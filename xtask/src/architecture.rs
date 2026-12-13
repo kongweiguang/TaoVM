@@ -1,0 +1,1090 @@
+// @author kongweiguang
+
+//! Architecture gate for the P03 workspace.
+//!
+//! The gate answers three questions with the graph Cargo actually resolved:
+//! which workspace crates exist, which way dependencies point, and whether the
+//! GPUI snapshot is still exactly the reviewed one. Rules are pure functions
+//! over [`WorkspaceModel`] so valid and invalid graphs can be exercised without
+//! creating disposable Cargo workspaces.
+
+use crate::metadata::{self, LockPackage, Metadata};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
+
+pub const GPUI_PRE_VERSION: &str = "0.3.14";
+pub const GPUI_KIT_VERSION: &str = "0.11.0";
+
+const EXPECTED_MEMBERS: [&str; 3] = ["taovm-desktop", "taovm-ui", "xtask"];
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 1] = [("taovm-desktop", "taovm-ui")];
+const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
+const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
+
+/// Packages that would pull a browser engine into the native shell. P03 does
+/// not embed a WebView, so both direct and transitive appearances are failures.
+const FORBIDDEN_PACKAGES: [&str; 7] = [
+    "wry",
+    "tao",
+    "tauri",
+    "webview2-com",
+    "webview2-com-sys",
+    "webkit2gtk",
+    "gpui-webview",
+];
+
+/// The UI crate must stay platform-neutral. Platform APIs belong to desktop.
+const UI_FORBIDDEN_DIRECT: [&str; 8] = [
+    "windows",
+    "windows-sys",
+    "objc2",
+    "cocoa",
+    "gtk",
+    "gtk4",
+    "x11",
+    "wayland-client",
+];
+
+/// Every package the reviewed snapshot consists of. Missing one is as much a
+/// drift as finding the wrong version.
+const REQUIRED_PINS: [(&str, &str); 7] = [
+    ("gpui-pre", GPUI_PRE_VERSION),
+    ("gpui-pre-platform", GPUI_PRE_VERSION),
+    ("gpui-pre-macros", GPUI_PRE_VERSION),
+    ("gpui-kit", GPUI_KIT_VERSION),
+    ("gpui-kit-assets", GPUI_KIT_VERSION),
+    ("gpui-base", GPUI_KIT_VERSION),
+    ("gpui-component", GPUI_KIT_VERSION),
+];
+
+/// The hosts P03 promises to build. Linux support is a later milestone, so an
+/// unsupported host must fail clearly instead of producing a shell nobody
+/// validated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Host {
+    WindowsX64,
+    MacOsArm64,
+}
+
+/// Supported-host detection is compile-time; keeping it on the enum makes the
+/// gate independent of registry or environment probing.
+impl Host {
+    /// Detect the compile host from the toolchain target, not from the OS name
+    /// alone, so a 32-bit or ARM Windows build cannot silently pass.
+    pub fn current() -> Result<Self, String> {
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            Ok(Self::WindowsX64)
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            Ok(Self::MacOsArm64)
+        } else {
+            Err("P03 桌面基线仅支持 Windows x64 与 macOS Apple Silicon；\
+                 当前平台尚未纳入验收，请使用受支持宿主。"
+                .to_owned())
+        }
+    }
+
+    /// Stable label for gate output and diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "Windows x64",
+            Self::MacOsArm64 => "macOS Apple Silicon",
+        }
+    }
+}
+
+/// A dependency as declared by one package.
+#[derive(Debug, Clone)]
+pub struct DependencyModel {
+    pub package: String,
+    pub key: String,
+    pub kind: String,
+    pub path: Option<PathBuf>,
+}
+
+/// A build target of a package.
+#[derive(Debug, Clone)]
+pub struct TargetModel {
+    pub kind: Vec<String>,
+    pub name: String,
+}
+
+/// One package in the resolved graph.
+#[derive(Debug, Clone)]
+pub struct PackageModel {
+    pub name: String,
+    pub version: String,
+    pub edition: String,
+    pub manifest_path: PathBuf,
+    pub source: Option<String>,
+    pub targets: Vec<TargetModel>,
+    pub dependencies: Vec<DependencyModel>,
+    pub features: Vec<String>,
+}
+
+/// Everything the rules need, decoupled from Cargo's JSON shape.
+#[derive(Debug, Clone)]
+pub struct WorkspaceModel {
+    pub root: PathBuf,
+    pub packages: Vec<PackageModel>,
+    pub members: BTreeSet<String>,
+    pub resolved: BTreeSet<(String, String)>,
+    pub lock: Vec<(String, String)>,
+    pub host: Host,
+}
+
+/// Convert Cargo metadata into the gate's small model.
+impl WorkspaceModel {
+    /// Convert Cargo metadata into the gate's small model.
+    ///
+    /// Dependency aliases are resolved back to the package name here. Keeping
+    /// the manifest key in `DependencyModel::key` lets error messages show what
+    /// the author actually wrote without letting that key affect the verdict.
+    pub fn from_metadata(metadata: &Metadata, lock: Vec<LockPackage>, host: Host) -> Self {
+        let id_to_name: BTreeMap<String, String> = metadata
+            .packages
+            .iter()
+            .map(|package| (package.id.clone(), package.name.clone()))
+            .collect();
+        let features: BTreeMap<String, Vec<String>> = metadata
+            .resolve
+            .as_ref()
+            .map(|resolve| {
+                resolve
+                    .nodes
+                    .iter()
+                    .map(|node| (node.id.clone(), node.features.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let members = metadata
+            .workspace_members
+            .iter()
+            .filter_map(|id| id_to_name.get(id).cloned())
+            .collect();
+
+        let packages = metadata
+            .packages
+            .iter()
+            .map(|package| PackageModel {
+                name: package.name.clone(),
+                version: package.version.clone(),
+                edition: package.edition.clone(),
+                manifest_path: package.manifest_path.clone(),
+                source: package.source.clone(),
+                targets: package
+                    .targets
+                    .iter()
+                    .map(|target| TargetModel {
+                        kind: target.kind.clone(),
+                        name: target.name.clone(),
+                    })
+                    .collect(),
+                dependencies: package
+                    .dependencies
+                    .iter()
+                    .map(|dependency| DependencyModel {
+                        package: dependency.name.clone(),
+                        key: dependency
+                            .rename
+                            .clone()
+                            .unwrap_or_else(|| dependency.name.clone()),
+                        kind: dependency
+                            .kind
+                            .clone()
+                            .unwrap_or_else(|| "normal".to_owned()),
+                        path: dependency.path.clone(),
+                    })
+                    .collect(),
+                features: features.get(&package.id).cloned().unwrap_or_default(),
+            })
+            .collect();
+
+        let resolved = metadata
+            .packages
+            .iter()
+            .map(|package| (package.name.clone(), package.version.clone()))
+            .collect();
+        let lock = lock
+            .into_iter()
+            .map(|package| (package.name, package.version))
+            .collect();
+
+        Self {
+            root: metadata.workspace_root.clone(),
+            packages,
+            members,
+            resolved,
+            lock,
+            host,
+        }
+    }
+
+    /// Find a package by package name, never by manifest key.
+    fn package(&self, name: &str) -> Option<&PackageModel> {
+        self.packages.iter().find(|package| package.name == name)
+    }
+
+    /// All versions of one package currently present in the resolve graph.
+    fn resolved_versions(&self, name: &str) -> Vec<&str> {
+        self.resolved
+            .iter()
+            .filter(|(package, _)| package == name)
+            .map(|(_, version)| version.as_str())
+            .collect()
+    }
+}
+
+/// Run the architecture gate against the real workspace.
+pub fn check(root: &Path) -> Result<(), Box<dyn Error>> {
+    let host = Host::current()?;
+    let metadata = metadata::load_metadata(root)?;
+    let lock = metadata::load_lock(root)?;
+    let model = WorkspaceModel::from_metadata(&metadata, lock, host);
+    let mut violations = validate(&model);
+    check_repository_files(&model, &mut violations);
+
+    if !violations.is_empty() {
+        let mut message = String::from("architecture check failed:\n");
+        for violation in &violations {
+            let _ = writeln!(message, "  - {violation}");
+        }
+        return Err(message.into());
+    }
+
+    println!("TaoVM architecture: ok");
+    println!("  host: {}", model.host.label());
+    println!(
+        "  packages: {}",
+        model.members.iter().cloned().collect::<Vec<_>>().join(", ")
+    );
+    println!("  pinned: gpui-pre {GPUI_PRE_VERSION}, gpui-kit {GPUI_KIT_VERSION}");
+    Ok(())
+}
+
+/// Validate a model and return every violation instead of stopping at the
+/// first one. A single run should give the author the complete repair list.
+pub fn validate(model: &WorkspaceModel) -> Vec<String> {
+    let mut violations = Vec::new();
+    check_workspace_shape(model, &mut violations);
+    check_targets(model, &mut violations);
+    check_edges(model, &mut violations);
+    check_paths(model, &mut violations);
+    check_features(model, &mut violations);
+    check_snapshot(model, &mut violations);
+    violations
+}
+
+/// The member set is an allowlist: silently adding a crate would bypass the
+/// phase plan and the "no empty crates" rule.
+fn check_workspace_shape(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    let expected: BTreeSet<&str> = EXPECTED_MEMBERS.into_iter().collect();
+    let expected_names: BTreeSet<String> = expected.iter().map(|name| (*name).to_owned()).collect();
+    for member in model.members.difference(&expected_names) {
+        violations.push(format!(
+            "workspace 成员 `{member}` 未在 P03 允许清单中；新增 crate 需要先更新阶段计划与门禁"
+        ));
+    }
+    for member in expected {
+        if !model.members.contains(member) {
+            violations.push(format!("缺少 workspace 成员 `{member}`"));
+        }
+    }
+
+    for package in &model.packages {
+        if !model.members.contains(&package.name) {
+            continue;
+        }
+        if package.edition != "2024" {
+            violations.push(format!(
+                "`{}` 使用 edition `{}`，workspace 要求 2024",
+                package.name, package.edition
+            ));
+        }
+        if package.version != "0.1.0" {
+            violations.push(format!(
+                "`{}` 版本为 `{}`，P03 workspace 统一为 0.1.0",
+                package.name, package.version
+            ));
+        }
+        if package.source.is_some() {
+            violations.push(format!(
+                "workspace 成员 `{}` 不应来自 registry 或 git",
+                package.name
+            ));
+        }
+    }
+}
+
+/// Only the desktop crate owns the executable; the UI crate is a library and
+/// xtask is the gate executable.
+fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    let has_kind = |name: &str, kind: &str| {
+        model
+            .package(name)
+            .map(|package| {
+                package
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.iter().any(|value| value == kind))
+            })
+            .unwrap_or(false)
+    };
+
+    if !has_kind("taovm-desktop", "bin") {
+        violations.push("`taovm-desktop` 必须提供 bin target".to_owned());
+    }
+    if !has_kind("taovm-ui", "lib") {
+        violations.push("`taovm-ui` 必须是 lib target".to_owned());
+    }
+    if has_kind("taovm-ui", "bin") {
+        violations.push("`taovm-ui` 不应提供 bin target；原生窗口只由桌面入口拥有".to_owned());
+    }
+    if !has_kind("xtask", "bin") {
+        violations.push("`xtask` 必须提供 bin target".to_owned());
+    }
+}
+
+/// Every GPUI-adjacent package belongs to the same boundary, not just the two
+/// facade names. Package names are used here, so an alias like `ui_alias`
+/// cannot route a non-UI crate around the rule.
+fn is_gpui_family(name: &str) -> bool {
+    name == "gpui" || name.starts_with("gpui-") || name.starts_with("gpui_")
+}
+
+/// Dependencies between workspace members are allowed only along the reviewed
+/// direction. The package name is checked, so aliasing a dependency key cannot
+/// make a reversed edge look legal.
+fn check_edges(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    for package in &model.packages {
+        if !model.members.contains(&package.name) {
+            continue;
+        }
+
+        for dependency in &package.dependencies {
+            if model.members.contains(&dependency.package)
+                && !ALLOWED_WORKSPACE_EDGES
+                    .contains(&(package.name.as_str(), dependency.package.as_str()))
+            {
+                violations.push(format!(
+                    "workspace 依赖方向不允许：`{}` -> `{}`（声明键 `{}`，kind {}）",
+                    package.name, dependency.package, dependency.key, dependency.kind
+                ));
+            }
+
+            if is_gpui_family(&dependency.package) && !UI_OWNERS.contains(&package.name.as_str()) {
+                violations.push(format!(
+                    "`{}` 不得依赖 GPUI 家族包 `{}`（声明键 `{}`）；UI 依赖只允许出现在 taovm-ui/taovm-desktop",
+                    package.name, dependency.package, dependency.key
+                ));
+            }
+
+            if package.name == "taovm-ui"
+                && UI_FORBIDDEN_DIRECT.contains(&dependency.package.as_str())
+            {
+                violations.push(format!(
+                    "`taovm-ui` 直接依赖平台包 `{}`；平台适配应留在 taovm-desktop",
+                    dependency.package
+                ));
+            }
+
+            if FORBIDDEN_PACKAGES.contains(&dependency.package.as_str()) {
+                violations.push(format!(
+                    "`{}` 直接依赖 WebView 相关包 `{}`；P03 不引入 WebView",
+                    package.name, dependency.package
+                ));
+            }
+        }
+    }
+
+    for (name, _) in &model.resolved {
+        if FORBIDDEN_PACKAGES.contains(&name.as_str()) {
+            violations.push(format!(
+                "解析图中出现 WebView 相关包 `{name}`；P03 不引入 WebView"
+            ));
+        }
+    }
+}
+
+/// Path dependencies must stay inside this repository. Reference projects and
+/// adjacent working copies are read-only references, never build inputs.
+fn check_paths(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    for package in &model.packages {
+        if package.source.is_none() && !package.manifest_path.starts_with(&model.root) {
+            violations.push(format!(
+                "包 `{}` 来自 workspace 之外的路径 `{}`；禁止引用相邻工程或参考源码",
+                package.name,
+                package.manifest_path.display()
+            ));
+        }
+        for dependency in &package.dependencies {
+            if let Some(path) = &dependency.path
+                && !path.starts_with(&model.root)
+            {
+                violations.push(format!(
+                    "`{}` 的依赖 `{}` 指向 workspace 之外的路径 `{}`",
+                    package.name,
+                    dependency.package,
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// Feature checks pin the parts of the snapshot that affect DPI and the
+/// platform surface. `gpui-pre` always enables its Linux features; only the
+/// Kit level is expected to remain free of x11/wayland on Windows/macOS.
+fn check_features(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    if let Some(gpui_pre) = model.package("gpui-pre") {
+        if !gpui_pre
+            .features
+            .iter()
+            .any(|feature| feature == "font-kit")
+        {
+            violations.push("gpui-pre 未启用 font-kit，文本与 DPI 渲染依赖该特性".to_owned());
+        }
+        if model.host == Host::WindowsX64
+            && !gpui_pre
+                .features
+                .iter()
+                .any(|feature| feature == "windows-manifest")
+        {
+            violations.push(
+                "gpui-pre 未启用 windows-manifest；Windows 高 DPI 清单由该特性嵌入".to_owned(),
+            );
+        }
+    }
+
+    if let Some(gpui_kit) = model.package("gpui-kit") {
+        for required in ["component", "assets"] {
+            if !gpui_kit.features.iter().any(|feature| feature == required) {
+                violations.push(format!(
+                    "gpui-kit 未启用 `{required}`；TaoVM 使用组件与图标资源包"
+                ));
+            }
+        }
+        for forbidden in ["x11", "wayland", "gpui-fast"] {
+            if gpui_kit.features.iter().any(|feature| feature == forbidden) {
+                violations.push(format!(
+                    "gpui-kit 启用了 `{forbidden}`；P03 只保留 Windows/macOS 所需特性"
+                ));
+            }
+        }
+    }
+
+    if let Some(desktop) = model.package("taovm-desktop")
+        && !desktop
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.package == "gpui-kit")
+    {
+        violations.push("taovm-desktop 必须通过 gpui-kit 装配 UI".to_owned());
+    }
+}
+
+/// Check the exact GPUI snapshot in both the resolve graph and the lockfile.
+/// The lockfile is the reproducibility boundary; the resolve graph shows what
+/// the build would actually use.
+fn check_snapshot(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    for (name, version) in REQUIRED_PINS {
+        if !model
+            .resolved
+            .contains(&(name.to_owned(), version.to_owned()))
+        {
+            let found = model.resolved_versions(name);
+            let found = if found.is_empty() {
+                "未解析".to_owned()
+            } else {
+                found.join(", ")
+            };
+            violations.push(format!("缺少固定依赖 `{name} {version}`（实际：{found}）"));
+        }
+    }
+
+    if model.lock.is_empty() {
+        violations.push(
+            "Cargo.lock 缺失或没有 package 条目；快照版本必须可复现，请提交 Cargo.lock".to_owned(),
+        );
+    }
+
+    for (name, version) in model.resolved.iter().chain(model.lock.iter()) {
+        check_snapshot_version(name, version, violations);
+    }
+
+    let pre_versions: BTreeSet<&str> = model
+        .resolved
+        .iter()
+        .chain(model.lock.iter())
+        .filter(|(name, _)| name == "gpui-pre")
+        .map(|(_, version)| version.as_str())
+        .collect();
+    if pre_versions.len() > 1 {
+        violations.push(format!(
+            "Cargo.lock/解析图包含多个 gpui-pre 版本：{}；同一工作区只能有一份快照",
+            pre_versions.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+}
+
+/// One package name/version must match the pinned family. This is split out so
+/// both lock and resolved entries use exactly the same rule.
+fn check_snapshot_version(name: &str, version: &str, violations: &mut Vec<String>) {
+    if name == "gpui" {
+        violations
+            .push("检测到官方 `gpui` 包；TaoVM 只依赖 gpui-pre 快照，避免同名包混用".to_owned());
+    }
+    if name.starts_with("gpui-fast") {
+        violations.push(format!(
+            "检测到 `{name}`；P03 固定 GPUI Pre，不切换到 GPUI Fast"
+        ));
+    }
+    // `gpui-pre-reqwest` is the HTTP client fork that keeps reqwest's own
+    // version line; every other gpui-pre-* crate belongs to the UI snapshot.
+    if name.starts_with("gpui-pre") && name != "gpui-pre-reqwest" && version != GPUI_PRE_VERSION {
+        violations.push(format!(
+            "`{name}` 版本为 `{version}`，要求 `{GPUI_PRE_VERSION}`"
+        ));
+    }
+    if (name == "gpui-kit" || name.starts_with("gpui-kit-")) && version != GPUI_KIT_VERSION {
+        violations.push(format!(
+            "`{name}` 版本为 `{version}`，要求 `{GPUI_KIT_VERSION}`"
+        ));
+    }
+    if (name == "gpui-base" || name == "gpui-component" || name.starts_with("gpui-component-"))
+        && version != GPUI_KIT_VERSION
+    {
+        violations.push(format!(
+            "`{name}` 版本为 `{version}`，要求 `{GPUI_KIT_VERSION}`"
+        ));
+    }
+}
+
+/// Configuration and source files the gate relies on. These are intentionally
+/// small existence checks; compiling is `ci`'s job, not the gate's.
+fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    for relative in [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "crates/taovm-ui/src/lib.rs",
+        "crates/taovm-desktop/src/main.rs",
+        "xtask/src/main.rs",
+    ] {
+        let path = model.root.join(relative);
+        let missing_or_empty = std::fs::metadata(&path)
+            .map(|metadata| metadata.len() == 0)
+            .unwrap_or(true);
+        if missing_or_empty {
+            violations.push(format!("缺少必要文件或文件为空：{relative}"));
+        }
+    }
+
+    let manifest = std::fs::read_to_string(model.root.join("Cargo.toml")).unwrap_or_default();
+    violations.extend(manifest_policy_violations(&manifest));
+
+    let config = std::fs::read_to_string(model.root.join(".cargo/config.toml")).unwrap_or_default();
+    violations.extend(cargo_config_violations(&config));
+}
+
+/// Parse the root manifest instead of searching for `[patch` text. Comments,
+/// quoted dependency names and legal TOML whitespace must not trip the gate,
+/// while a real patch/replace table must.
+fn manifest_policy_violations(manifest: &str) -> Vec<String> {
+    let value: toml::Value = match toml::from_str(manifest) {
+        Ok(value) => value,
+        Err(error) => return vec![format!("根 Cargo.toml 无法解析为 TOML：{error}")],
+    };
+
+    let mut violations = Vec::new();
+    if value.get("patch").is_some() {
+        violations.push("根 Cargo.toml 含 [patch] 表；P03 禁止改写依赖来源".to_owned());
+    }
+    if value.get("replace").is_some() {
+        violations.push("根 Cargo.toml 含 [replace] 表；P03 禁止替换依赖".to_owned());
+    }
+    violations
+}
+
+/// Parse the Cargo config and compare the alias value as data. The previous
+/// `contains` check accepted the alias in a comment and rejected harmless
+/// whitespace; TOML parsing removes both false positives and false negatives.
+fn cargo_config_violations(config: &str) -> Vec<String> {
+    let value: toml::Value = match toml::from_str(config) {
+        Ok(value) => value,
+        Err(error) => return vec![format!("`.cargo/config.toml` 无法解析为 TOML：{error}")],
+    };
+
+    let alias = value
+        .get("alias")
+        .and_then(|alias| alias.get("xtask"))
+        .and_then(|alias| alias.as_str());
+
+    match alias {
+        Some(EXPECTED_XTASK_ALIAS) => Vec::new(),
+        Some(actual) => vec![format!(
+            "`.cargo/config.toml` 的 xtask 别名为 `{actual}`，要求 `{EXPECTED_XTASK_ALIAS}`"
+        )],
+        None => vec!["`.cargo/config.toml` 缺少字符串形式的 xtask 别名".to_owned()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build synthetic paths without touching the filesystem or launching Cargo.
+    /// The gate tests path containment and ownership as pure data, so a stable
+    /// in-repository prefix is enough and keeps failures reproducible.
+    fn test_root() -> PathBuf {
+        std::env::current_dir()
+            .expect("test process needs a current directory")
+            .join("target")
+            .join("xtask-architecture-tests")
+    }
+
+    /// Mark third-party packages with a registry source so the path-containment
+    /// rule only inspects local workspace packages, matching Cargo metadata.
+    fn external(name: &str, version: &str, features: &[&str]) -> PackageModel {
+        PackageModel {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            edition: "2024".to_owned(),
+            manifest_path: test_root().join("registry").join(name).join("Cargo.toml"),
+            source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+            targets: vec![TargetModel {
+                kind: vec!["lib".to_owned()],
+                name: name.replace('-', "_"),
+            }],
+            dependencies: Vec::new(),
+            features: features
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Build a workspace package with no registry source. This mirrors Cargo's
+    /// metadata for a local path package and lets target and version rules be
+    /// tested without building a temporary workspace.
+    fn workspace_package(
+        name: &str,
+        dependencies: Vec<DependencyModel>,
+        kinds: &[&str],
+    ) -> PackageModel {
+        PackageModel {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            edition: "2024".to_owned(),
+            manifest_path: test_root().join("crates").join(name).join("Cargo.toml"),
+            source: None,
+            targets: vec![TargetModel {
+                kind: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+                name: name.replace('-', "_"),
+            }],
+            dependencies,
+            features: Vec::new(),
+        }
+    }
+
+    /// Keep the package name and manifest alias separate. The gate must judge
+    /// the package, while error messages still show the key the author wrote.
+    fn dependency(package: &str, key: &str) -> DependencyModel {
+        DependencyModel {
+            package: package.to_owned(),
+            key: key.to_owned(),
+            kind: "normal".to_owned(),
+            path: None,
+        }
+    }
+
+    /// A complete valid graph. Tests mutate one fact at a time so a failure
+    /// names the rule under test rather than cascading shape errors.
+    fn base_model() -> WorkspaceModel {
+        let packages = vec![
+            workspace_package(
+                "taovm-desktop",
+                vec![
+                    dependency("taovm-ui", "ui"),
+                    dependency("gpui-pre", "gpui"),
+                    dependency("gpui-kit", "gpui_kit"),
+                ],
+                &["bin"],
+            ),
+            workspace_package(
+                "taovm-ui",
+                vec![
+                    dependency("gpui-pre", "gpui"),
+                    dependency("gpui-kit", "kit_alias"),
+                ],
+                &["lib"],
+            ),
+            workspace_package("xtask", Vec::new(), &["bin"]),
+            external(
+                "gpui-pre",
+                GPUI_PRE_VERSION,
+                &["font-kit", "windows-manifest"],
+            ),
+            external("gpui-pre-platform", GPUI_PRE_VERSION, &[]),
+            external("gpui-pre-macros", GPUI_PRE_VERSION, &[]),
+            external("gpui-kit", GPUI_KIT_VERSION, &["component", "assets"]),
+            external("gpui-kit-assets", GPUI_KIT_VERSION, &[]),
+            external("gpui-base", GPUI_KIT_VERSION, &[]),
+            external("gpui-component", GPUI_KIT_VERSION, &[]),
+        ];
+
+        WorkspaceModel {
+            root: test_root(),
+            packages,
+            members: EXPECTED_MEMBERS.into_iter().map(str::to_owned).collect(),
+            resolved: REQUIRED_PINS
+                .into_iter()
+                .map(|(name, version)| (name.to_owned(), version.to_owned()))
+                .collect(),
+            lock: REQUIRED_PINS
+                .into_iter()
+                .map(|(name, version)| (name.to_owned(), version.to_owned()))
+                .collect(),
+            host: Host::WindowsX64,
+        }
+    }
+
+    /// Assert the expected violation is present and print the complete list on
+    /// failure. This distinguishes a broken rule from an unrelated shape error
+    /// that would otherwise make every negative test look the same.
+    fn assert_violation(model: &WorkspaceModel, needle: &str) {
+        let violations = validate(model);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains(needle)),
+            "expected a violation containing {needle:?}, got: {violations:#?}"
+        );
+    }
+
+    #[test]
+    /// A commented-out patch section is documentation, not a dependency
+    /// rewrite. The text-only gate used to reject this valid manifest.
+    fn commented_patch_text_is_not_a_violation() {
+        let manifest = r#"
+# [patch.crates-io]
+# gpui = { path = "../gpui" }
+[package]
+name = "taovm-ui"
+version = "0.1.0"
+"#;
+        assert!(manifest_policy_violations(manifest).is_empty());
+    }
+
+    #[test]
+    /// TOML permits whitespace in table headers; the parsed table must still be
+    /// treated as a real patch, which the old `contains("[patch.")` missed.
+    fn spaced_patch_table_is_rejected() {
+        let manifest = r#"
+[ package ]
+name = "taovm-ui"
+version = "0.1.0"
+[ patch . crates-io ]
+gpui = { path = "../gpui" }
+"#;
+        let violations = manifest_policy_violations(manifest);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("[patch]")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    /// `[replace]` has the same dependency-source effect and must be rejected
+    /// semantically, not only when it matches one exact spelling.
+    fn replace_table_is_rejected() {
+        let manifest = r#"
+[package]
+name = "taovm-ui"
+version = "0.1.0"
+[ replace ]
+"gpui-pre:0.3.14" = { path = "../gpui" }
+"#;
+        let violations = manifest_policy_violations(manifest);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("[replace]")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    /// The alias has to be present as TOML data; mentioning it in a comment
+    /// must not satisfy the gate anymore.
+    fn commented_xtask_alias_is_rejected() {
+        let config = r#"
+# [alias]
+# xtask = "run --locked -p xtask --"
+[build]
+incremental = false
+"#;
+        let violations = cargo_config_violations(config);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("缺少")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    /// Legal whitespace around the assignment must not change the parsed alias
+    /// value; this is the false-negative side of the old text check.
+    fn xtask_alias_with_legal_whitespace_passes() {
+        let config = r#"
+[ alias ]
+xtask   =   "run --locked -p xtask --"
+"#;
+        assert!(cargo_config_violations(config).is_empty());
+    }
+
+    #[test]
+    /// A different alias value is still a real failure.
+    fn wrong_xtask_alias_is_rejected() {
+        let config = r#"
+[alias]
+xtask = "run -p other --"
+"#;
+        let violations = cargo_config_violations(config);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("run -p other")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    /// UI owners may use the lower-level family packages directly; the rule is
+    /// about who is allowed to cross the boundary, not about hiding internals.
+    fn ui_package_may_depend_on_gpui_family() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies
+            .push(dependency("gpui-component", "component_alias"));
+        assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+    }
+
+    #[test]
+    /// Every member of the GPUI family is reserved for UI owners, including
+    /// internal component/base/platform packages and the official `gpui` crate.
+    fn non_ui_package_cannot_depend_on_gpui_family() {
+        for package in ["gpui", "gpui-pre-platform", "gpui-component", "gpui-base"] {
+            let mut model = base_model();
+            let xtask = model
+                .packages
+                .iter_mut()
+                .find(|package| package.name == "xtask")
+                .expect("xtask package");
+            xtask
+                .dependencies
+                .push(dependency(package, "convenient_alias"));
+            assert_violation(&model, "不得依赖 GPUI 家族包");
+        }
+    }
+
+    #[test]
+    /// The allowlisted graph must be green before negative cases can be
+    /// trusted; otherwise every test fails for the same unrelated reason.
+    fn valid_workspace_passes() {
+        assert!(
+            validate(&base_model()).is_empty(),
+            "{:#?}",
+            validate(&base_model())
+        );
+    }
+
+    #[test]
+    /// Our real manifest renames `gpui-kit` to `kit_alias`; the gate must judge
+    /// the package, not the key, or a rename could evade the ownership rule.
+    fn aliased_dependency_key_is_resolved_by_package_name() {
+        let model = base_model();
+        assert!(
+            model
+                .packages
+                .iter()
+                .find(|package| package.name == "taovm-ui")
+                .expect("ui package")
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.package == "gpui-kit"
+                    && dependency.key == "kit_alias")
+        );
+        assert!(validate(&model).is_empty());
+    }
+
+    #[test]
+    /// A UI crate depending back on its desktop entry would invert the planned
+    /// layering and create a build cycle at the next refactor.
+    fn reversed_workspace_edge_is_rejected() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies.push(dependency("taovm-desktop", "desktop"));
+        assert_violation(&model, "`taovm-ui` -> `taovm-desktop`");
+    }
+
+    #[test]
+    /// The same reversed edge under an innocuous alias must still be rejected;
+    /// this is the alias half of the wrong-direction regression.
+    fn alias_cannot_hide_reversed_edge() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies
+            .push(dependency("taovm-desktop", "harmless_ui_part"));
+        assert_violation(&model, "声明键 `harmless_ui_part`");
+    }
+
+    #[test]
+    /// The gate must not depend on the code it checks; xtask consuming the UI
+    /// would make architecture checks available only after a UI build.
+    fn xtask_cannot_depend_on_ui() {
+        let mut model = base_model();
+        let xtask = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "xtask")
+            .expect("xtask package");
+        xtask.dependencies.push(dependency("taovm-ui", "ui"));
+        assert_violation(&model, "`xtask` -> `taovm-ui`");
+    }
+
+    #[test]
+    /// Official `gpui` and `gpui-pre` share a crate name namespace; mixing
+    /// them would compile against two incompatible UI runtimes.
+    fn official_gpui_package_is_rejected() {
+        let mut model = base_model();
+        model
+            .resolved
+            .insert(("gpui".to_owned(), "0.2.2".to_owned()));
+        model.lock.push(("gpui".to_owned(), "0.2.2".to_owned()));
+        assert_violation(&model, "官方 `gpui` 包");
+    }
+
+    #[test]
+    /// GPUI Fast is a different backend with different platform wiring; P03
+    /// pinned Pre and must not drift onto Fast through a feature update.
+    fn gpui_fast_is_rejected() {
+        let mut model = base_model();
+        model
+            .resolved
+            .insert(("gpui-fast".to_owned(), "0.1.19".to_owned()));
+        assert_violation(&model, "gpui-fast");
+    }
+
+    #[test]
+    /// A lockfile containing an older snapshot is a reproducibility failure
+    /// even if the fresh resolve graph happens to select the pinned version.
+    fn wrong_snapshot_version_is_rejected() {
+        let mut model = base_model();
+        model.lock.push(("gpui-pre".to_owned(), "0.3.9".to_owned()));
+        assert_violation(&model, "`gpui-pre` 版本为 `0.3.9`");
+        assert_violation(&model, "多个 gpui-pre 版本");
+    }
+
+    #[test]
+    /// Icons are required for every visible control; losing the assets package
+    /// would make the shell compile while rendering blank glyphs.
+    fn missing_assets_package_is_rejected() {
+        let mut model = base_model();
+        model
+            .resolved
+            .remove(&("gpui-kit-assets".to_owned(), GPUI_KIT_VERSION.to_owned()));
+        model.lock.retain(|(name, _)| name != "gpui-kit-assets");
+        assert_violation(&model, "`gpui-kit-assets 0.11.0`");
+    }
+
+    #[test]
+    /// P03 is a native shell; a direct WebView dependency must fail before a
+    /// future refactor quietly embeds a browser engine.
+    fn webview_dependency_is_rejected() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies.push(dependency("wry", "wry"));
+        assert_violation(&model, "WebView 相关包 `wry`");
+    }
+
+    #[test]
+    /// Adjacent projects and reference source trees are read-only references.
+    /// A path dependency outside this repository must not build.
+    fn outside_path_dependency_is_rejected() {
+        let mut model = base_model();
+        let outside = test_root().parent().expect("parent").join("other-project");
+        model.packages.push(PackageModel {
+            name: "shared-ui".to_owned(),
+            version: "0.1.0".to_owned(),
+            edition: "2024".to_owned(),
+            manifest_path: outside.join("Cargo.toml"),
+            source: None,
+            targets: vec![TargetModel {
+                kind: vec!["lib".to_owned()],
+                name: "shared_ui".to_owned(),
+            }],
+            dependencies: Vec::new(),
+            features: Vec::new(),
+        });
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies.push(DependencyModel {
+            package: "shared-ui".to_owned(),
+            key: "shared".to_owned(),
+            kind: "normal".to_owned(),
+            path: Some(outside),
+        });
+        assert_violation(&model, "workspace 之外的路径");
+    }
+
+    #[test]
+    /// Adding a crate is a phase decision, not an incidental manifest edit.
+    fn unexpected_workspace_member_is_rejected() {
+        let mut model = base_model();
+        model.members.insert("taovm-domain".to_owned());
+        assert_violation(&model, "`taovm-domain` 未在 P03 允许清单中");
+    }
+
+    #[test]
+    /// The UI library must stay renderable inside the desktop binary; a second
+    /// executable would bypass the single-window startup path.
+    fn ui_binary_target_is_rejected() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.targets.push(TargetModel {
+            kind: vec!["bin".to_owned()],
+            name: "taovm-ui-bin".to_owned(),
+        });
+        assert_violation(&model, "`taovm-ui` 不应提供 bin target");
+    }
+}

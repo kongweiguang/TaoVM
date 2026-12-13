@@ -1,9 +1,59 @@
 <!-- @author kongweiguang -->
 # TaoVM
 
-支持 Windows 与 macOS 宿主、多操作系统客体、桌面融合与本地 AI 自动化的原生虚拟机工作台。产品与仓库统一使用 TaoVM 名称。本目录是独立 Git 仓库，位于外层工作区的 `code/taovm/`。
+目标支持 Windows 与 macOS 宿主、多操作系统客体、桌面融合与本地 AI 自动化的原生虚拟机工作台。产品与仓库统一使用 TaoVM 名称。本目录是独立 Git 仓库，位于外层工作区的 `code/taovm/`。
 
 本仓库不重复记录阶段状态。阶段划分、验收条件与唯一进度表见外层[实施计划](../../TaoVM-实施计划.md)与[实施进度](../../TaoVM-实施进度.md)；两份文件不在本仓库内。下文能力均为目标，未在真实环境验证前不承诺可用。
+
+## 当前实现（P03 收尾）
+
+P03 只完成原生工作台外壳，不表示虚拟机能力可用。
+
+已实现：
+
+- Rust 2024 workspace，Windows x64 上编译与门禁通过。
+- `taovm-desktop` 原生窗口生命周期代码：创建失败时退出码 1，最后一个窗口关闭时请求退出。
+- `taovm-ui` 自定义标题栏、240px 可收起侧栏、搜索与单一空态、状态栏、浅色/深色/跟随系统、关于与“新建虚拟机”说明弹窗。
+- 快捷键已注册：侧栏、搜索、外观、关于、Esc 清除搜索。
+
+未实现：虚拟机创建与运行、镜像库、任务中心、设置页、外观持久化、侧栏拖动调宽、MCP、WebView。点击“新建虚拟机”只显示说明。
+
+未验证：可见窗口、视觉与窄屏布局、DPI、焦点链、创建失败分支、最后窗口关闭后的进程退出。实施者未操作真实窗口；上述行为由主控独立验收。
+
+## 开发与门禁
+
+Windows x64 是当前验收平台；macOS 是目标平台，P03 未验证。Rust edition 2024，workspace `rust-version = "1.95"`（默认 stable 实际通过；清单中的 1.98 基线未通过 `rust-toolchain.toml` 固定）。`gpui-pre =0.3.14`、`gpui-kit =0.11.0` 固定，`Cargo.lock` 提交。
+
+```powershell
+cargo run -p taovm-desktop
+cargo run -p taovm-desktop -- --check
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo xtask architecture
+cargo xtask ci
+```
+
+`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。
+
+| 操作 | Windows 快捷键 |
+|---|---|
+| 收起 / 展开侧栏 | `Ctrl+B` |
+| 聚焦搜索 | `Ctrl+F` |
+| 循环切换外观 | `Ctrl+Shift+L` |
+| 关于 | `F1` |
+| 清除搜索 / 关闭弹窗 | `Esc` |
+
+窗口最小 560 × 360 逻辑像素；宽度低于 860 收窄留白，高度低于 560 缩小空态图标并隐藏底部提示。侧栏收起后 `Ctrl+F` 的代码路径是先展开、在输入重新渲染后聚焦，此焦点链未实机验证；搜索词不显示在空态正文，避免超长词撑破布局。关于弹窗按窗口尺寸限制宽度并滚动正文。以上为代码和单测行为，视觉、焦点链、DPI 仍需主控验收。
+
+主控验收：
+
+1. 运行 `cargo run -p taovm-desktop`，检查标题栏、侧栏、空态与状态栏。
+2. `Ctrl+B` 收起后按 `Ctrl+F`，确认侧栏展开、搜索获得焦点且后续输入不被吞；`Esc` 确认清空并回到工作台。输入超长搜索词，确认主区和按钮不被撑开。
+3. `F1` 检查关于弹窗；缩到 560 × 360 检查按钮和弹窗不裁切。
+4. `Alt+F4` 关闭最后一个窗口，确认进程退出；`--check` 退出码为 0 且不打开窗口。
+
+创建失败与关闭退出目前是代码路径：`open_window` 出错立即 `exit(1)`，最后一个窗口关闭时调用 `quit`；两项均未在真实窗口失败/关闭中复现，需主控验收。
 
 ## 能力矩阵
 

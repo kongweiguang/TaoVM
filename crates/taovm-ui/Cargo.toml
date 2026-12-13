@@ -1,0 +1,16 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_kit.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+# @author kongweiguang
+
+# One stable entry point for the architecture gate and the full local CI path.
+# `--locked` makes a stale Cargo.lock fail instead of silently rewriting it.
+[alias]
+xtask = "run --locked -p xtask --"
+
+[build]
+# The global developer config already disables incremental builds; keeping the
+# workspace setting explicit makes clean-machine behavior reproducible.
+incremental = false

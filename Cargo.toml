@@ -1,0 +1,63 @@
+# @author kongweiguang
+
+[workspace]
+members = ["crates/taovm-desktop", "crates/taovm-ui", "xtask"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["kongweiguang"]
+publish = false
+
+[workspace.dependencies]
+# GPUI is consumed through both its real package name and the Kit facade. The
+# alias is intentional: `architecture` matches the package name, not the key,
+# so a rename cannot hide a wrong snapshot or a wrong dependency direction.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_kit = { package = "gpui-kit", version = "=0.11.0", default-features = false, features = ["component", "assets"] }
+taovm-ui = { path = "crates/taovm-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# P03 is a desktop shell whose dependency graph is dominated by GPUI. Keep
+# line tables for our crates, drop symbols from dependencies, and disable
+# incremental copies so target/ stays small on a data-constrained machine.
+[profile.dev]
+debug = 1
+incremental = false
+
+[profile.test]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
+
+# GPUI renders every frame; an unoptimized dev build makes even an empty
+# workbench visibly sluggish. Optimizing only the UI stack is a deliberate
+# compile-time tradeoff and does not change application semantics.
+[profile.dev.package.gpui-pre]
+opt-level = 2
+
+[profile.dev.package.gpui-pre-platform]
+opt-level = 2
+
+[profile.dev.package.gpui-component]
+opt-level = 2
+
+[profile.dev.package.gpui-base]
+opt-level = 2
