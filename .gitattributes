@@ -1,0 +1,29 @@
+# @author kongweiguang
+# 统一以 LF 入库，检出时按平台脚本类型还原，避免 Windows 工具链出现换行差异。
+* text=auto eol=lf
+
+# PowerShell 与批处理脚本保持 CRLF，兼容 Windows PowerShell 5.1 与旧工具。
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资源与安装介质不做换行转换，禁止文本 diff。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.webp binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.exe binary
+*.dll binary
+*.pdb binary
+*.ipsw binary
+*.iso binary
+*.img binary
+*.qcow2 binary
+*.dmg binary
+*.tar.zst binary

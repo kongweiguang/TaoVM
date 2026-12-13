@@ -1,0 +1,84 @@
+# @author kongweiguang
+# TaoVM 仓库只收产品代码、资源与文档；虚拟机数据与参考源码留在仓库之外。
+
+# 构建产物
+/target/
+**/target/
+/dist/
+/release/
+/artifacts/
+*.pdb
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地环境与凭据
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kdbx
+id_rsa*
+id_ed25519*
+credentials.json
+secrets.*
+
+# 虚拟机、镜像、磁盘与运行时数据（不按目录位置约束，散落文件同样排除）
+/machines/
+/runtimes/
+/images/
+/cache/
+/data/
+/logs/
+*.ipsw
+*.iso
+*.img
+*.qcow2
+*.qed
+*.vhd
+*.vhdx
+*.vmdk
+*.vdi
+*.dmg
+*.wim
+*.esd
+*.ova
+*.tar.zst
+*.raw
+
+# 固件：.efi 与 UEFI 变量/引导镜像 .fd
+*.efi
+*.fd
+
+# 单机实例配置与运行时锁
+machine.json
+runtime.lock
+
+# SQLite 状态家族：主库、WAL、SHM 与回滚日志
+state.db
+state.db-*
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# 参考源码与历史原型保留在外层工作区
+/ref/
+
+# 日志
+*.log
+
+# Cargo.lock、源代码与文档必须提交，不要加入忽略规则。
