@@ -15,6 +15,7 @@ use crate::settings::HostProbeInputs;
 use ::gpui::{
     AnyElement, Context, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -959,6 +960,20 @@ impl Workbench {
                                     .text_color(cx.theme().foreground)
                                     .child(detail),
                             ),
+                        )
+                        .child(
+                            Button::new("restore-open-desktop")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Monitor)
+                                .label("打开桌面")
+                                .tooltip("QMP 单帧观察窗口；关闭窗口不会停止虚拟机")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(machine) = this.selected_machine() else {
+                                        return;
+                                    };
+                                    this.open_desktop_id(machine.id(), window, cx);
+                                })),
                         )
                         .child(
                             Button::new("restore-install-cancel")

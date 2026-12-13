@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod console;
 pub mod images;
 pub mod install;
 pub mod paths;
@@ -26,7 +27,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use taovm_application::{
-    CancelToken, ControlResult, CreateMachineRequest, DisklessCheckResult, ImageImportObserver,
+    CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus,
+    ControlResult, CreateMachineRequest, DisklessCheckResult, ImageImportObserver,
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
     ObservationResult, OperationResult, RestoreInstallObserver, RestoreInstallRequest,
@@ -551,6 +553,41 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
     ) -> Result<RestoreInstallStatus, ServiceError> {
         ManagerBackend::abandon_restore_launch(self, request, cancel)
+    }
+
+    /// P10：读取同一台机器的 QMP 控制台状态；没有活动会话时给出原因。
+    fn console_status(&self, id: MachineId) -> Result<ConsoleSessionStatus, ServiceError> {
+        ManagerBackend::console_status(self, id)
+    }
+
+    /// P10：等待最新一帧。只在后台执行器调用；不建立第二路 QMP。
+    fn console_frame(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<Option<ConsoleFrame>, ServiceError> {
+        ManagerBackend::console_frame(self, id, expected_session, after_seq, timeout_ms)
+    }
+
+    /// P10：把纯值控制命令交给唯一会话；闸门与代次在门面内再次校验。
+    fn console_control(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+        control: ConsoleControl,
+    ) -> Result<ConsoleControlResult, ServiceError> {
+        ManagerBackend::console_control(self, id, expected_session, control)
+    }
+
+    /// P10：用户显式停止走 P09 取消路径，不是窗口关闭的副作用。
+    fn console_request_stop(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+    ) -> Result<ConsoleSessionStatus, ServiceError> {
+        ManagerBackend::console_request_stop(self, id, expected_session)
     }
 
     /// Read-only host probe. The caller runs this on a background executor; the

@@ -11,6 +11,9 @@ publish.workspace = true
 [dependencies]
 gpui.workspace = true
 gpui_kit.workspace = true
+# P10 只使用 `image` 的像素缓冲类型构造 GPUI `RenderImage`，不做解码；默认特性
+# 关闭避免额外编解码器。`gpui` 已依赖同版本，特性合并不会引入第二份。
+image = { version = "0.25", default-features = false }
 taovm-application.workspace = true
 taovm-domain.workspace = true
 

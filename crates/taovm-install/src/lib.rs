@@ -45,11 +45,18 @@ pub use prepare::{OpenReport, PrepareOptions, PrepareReport, PrepareRequest, Pre
 pub use reconcile::{KnownProcessOwner, Reconciliation, abandon_unreconciled_launch, reconcile};
 pub use supervise::{
     DriveReport, PhaseOutcome, PhaseReport, SupervisorSettings, drive_until_settled,
-    drive_with_defaults, run_phase, run_phase_with_defaults,
+    drive_until_settled_with_console, drive_with_defaults, drive_with_defaults_and_console,
+    run_phase, run_phase_with_console, run_phase_with_defaults,
 };
 pub use taovm_restore::preflight::{HostFacts, MediaAuthorization};
 pub use taovm_restore::{Error, ErrorCode};
 pub use trust::{RuntimeTrust, TrustedRuntime, ensure_record_matches, verify_trusted_runtime};
+
+/// P10 控制台类型从 install 门面转出；Manager/UI 不需要新增依赖边，也不会
+/// 直接接触 QMP 客户端或进程句柄。
+pub mod console {
+    pub use taovm_console::*;
+}
 
 /// 组件标识，避免与产品版本号混淆。
 pub const COMPONENT: &str = "taovm-install";

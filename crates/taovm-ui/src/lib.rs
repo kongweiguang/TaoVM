@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod appearance;
 pub mod components;
+pub mod desktop;
 pub mod error;
 pub mod model;
 pub mod settings;

@@ -182,6 +182,10 @@ fn print_check(command: &Command) {
         "layout: sidebar 204-320 px, rail 58 px, detail stacks below 1150 px, rail below 900 px"
     );
     println!("shortcuts: {}", shortcuts::summary());
+    println!(
+        "desktop: P09 安装期间可打开 QMP screendump 单帧窗口；关闭窗口不停止虚拟机，停止任务才走 P09 取消路径"
+    );
+    println!("engine: 正常启动引擎尚未接入；桌面观察只在 P09 恢复/首次启动/设置助理监督期间可用");
     match command.data_dir.as_ref() {
         Some(path) => println!("data-dir: {}（仅打印，未创建）", path.display()),
         None => match default_data_root() {

@@ -29,6 +29,62 @@ fn main() {
                 let response = serde_json::json!({"return": {}, "id": id});
                 write_line(&mut stdout, &response.to_string());
             }
+            Some("query-mice") => {
+                let response = serde_json::json!({
+                    "return": {"mice": [{
+                        "name": "taovm-fixture-tablet",
+                        "index": 0,
+                        "current": true,
+                        "absolute": true
+                    }]},
+                    "id": id
+                });
+                write_line(&mut stdout, &response.to_string());
+            }
+            Some("screendump") => {
+                // P10 夹具：只写调用方给出的 PPM 路径，不加载固件/磁盘、不建窗口。
+                let filename = value
+                    .get("arguments")
+                    .and_then(|arguments| arguments.get("filename"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let mut ppm = b"P6\n64 48\n255\n".to_vec();
+                ppm.extend(std::iter::repeat_n(0x2Au8, 64 * 48 * 3));
+                match std::fs::write(filename, ppm) {
+                    Ok(()) => {
+                        let response = serde_json::json!({"return": {}, "id": id});
+                        write_line(&mut stdout, &response.to_string());
+                    }
+                    Err(error) => {
+                        let response = serde_json::json!({
+                            "error": {"class": "GenericError", "desc": format!("fixture screendump: {error}")},
+                            "id": id
+                        });
+                        write_line(&mut stdout, &response.to_string());
+                    }
+                }
+            }
+            Some("input-send-event") => {
+                // 协议形状由 taovm-console 单测覆盖；这里只接受合法请求。
+                let valid = value
+                    .get("arguments")
+                    .and_then(|arguments| arguments.get("events"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|events| !events.is_empty());
+                let response = if valid {
+                    serde_json::json!({"return": {}, "id": id})
+                } else {
+                    serde_json::json!({
+                        "error": {"class": "GenericError", "desc": "fixture input requires events"},
+                        "id": id
+                    })
+                };
+                write_line(&mut stdout, &response.to_string());
+            }
+            Some("system_powerdown") | Some("system_reset") => {
+                let response = serde_json::json!({"return": {}, "id": id});
+                write_line(&mut stdout, &response.to_string());
+            }
             Some("query-status") => {
                 let response = serde_json::json!({
                     "return": {"status": "prelaunch", "running": false},

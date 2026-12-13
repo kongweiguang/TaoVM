@@ -22,6 +22,7 @@ use crate::plan::{BootPlanner, finalize_boot_plan};
 use crate::prepare::PreparedInstall;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use taovm_console::{ConsoleHub, ConsoleOptions, ScreendumpLimits};
 use taovm_images::NoopProgress;
 use taovm_restore::command::LaunchPhase;
 use taovm_restore::serial::{SerialProgress, read_serial};
@@ -43,6 +44,41 @@ impl Default for SupervisorSettings {
         Self {
             poll_interval: Duration::from_millis(500),
             qmp_status_every: 10,
+        }
+    }
+}
+
+/// 控制台会话守卫。无论正常结束、错误返回还是 panic 展开，都关闭门面会话，
+/// 避免界面在 QEMU 已不存在时仍收到“已连接”。它不停止进程——进程清理由
+/// `stop_driver`/`SupervisedChild::Drop` 负责。
+struct ConsoleSessionGuard<'a> {
+    hub: Option<&'a ConsoleHub>,
+    reason: String,
+}
+
+impl<'a> ConsoleSessionGuard<'a> {
+    /// 新建守卫；`hub` 为空表示本阶段没有控制台。
+    fn new(hub: Option<&'a ConsoleHub>) -> Self {
+        Self {
+            hub,
+            reason: "阶段结束".to_owned(),
+        }
+    }
+
+    /// 结束会话并记录原因。
+    fn finish(&mut self, reason: &str) {
+        self.reason = reason.to_owned();
+        if let Some(hub) = self.hub.take() {
+            hub.end_session(reason);
+        }
+    }
+}
+
+impl Drop for ConsoleSessionGuard<'_> {
+    /// Drop 是最后一道防线：任何早退路径都不能留下“控制台仍连接”的假状态。
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.take() {
+            hub.end_session(&self.reason);
         }
     }
 }
@@ -134,6 +170,25 @@ pub fn run_phase(
     progress: &mut dyn FnMut(&SerialProgress),
     settings: &SupervisorSettings,
 ) -> Result<PhaseOutcome> {
+    run_phase_with_console(
+        prepared, phase, retry, planner, driver, cancel, progress, settings, None,
+    )
+}
+
+/// 带可选控制台的阶段监督。控制台只借用 `driver` 已建立的唯一 QMP 通道；
+/// 本函数不会启动第二个进程，也不会在界面关闭时停止虚拟机。
+#[allow(clippy::too_many_arguments)]
+pub fn run_phase_with_console(
+    prepared: &mut PreparedInstall,
+    phase: LaunchPhase,
+    retry: Option<&crate::authorization::RetryAuthorization>,
+    planner: &mut dyn BootPlanner,
+    driver: &mut dyn MachineDriver,
+    cancel: &InstallCancelToken,
+    progress: &mut dyn FnMut(&SerialProgress),
+    settings: &SupervisorSettings,
+    console: Option<&ConsoleHub>,
+) -> Result<PhaseOutcome> {
     prepared.ensure_authorized_for_phase(phase)?;
     ensure_next_action_matches(prepared, phase, retry)?;
     prepared.ensure_launch_host()?;
@@ -223,6 +278,7 @@ pub fn run_phase(
     let mut fault: Option<Diagnostic> = None;
     let mut exit: Option<taovm_stambha::process::ExitInfo> = None;
     let mut final_serial_offset: Option<u64> = None;
+    let mut console_guard = ConsoleSessionGuard::new(None);
 
     // 握手失败也属于“进程已启动但无法控制”：先停止并写回 Exit，再作为 fault
     // 返回。不能留下 Launching/Running 的假运行态。
@@ -237,6 +293,17 @@ pub fn run_phase(
             stop_reason = "qmp_handshake_failed".to_owned();
         }
     } else {
+        // 握手成功后立即绑定控制台；失败只记录说明，不能让“界面无画面”
+        // 反向阻断 P09 的恢复/首次启动状态机。
+        if let Some(hub) = console {
+            match attach_console(prepared, phase, driver, hub) {
+                Ok(()) => console_guard = ConsoleSessionGuard::new(Some(hub)),
+                Err(error) => {
+                    hub.record_error("console_attach_failed", error.to_string());
+                    hub.note("P09 继续运行；桌面窗口会显示接入失败原因与重试入口");
+                }
+            }
+        }
         loop {
             if cancel.is_cancelled() {
                 prepared
@@ -245,6 +312,10 @@ pub fn run_phase(
                 stop_reason = "user_cancelled".to_owned();
                 break;
             }
+
+            // 控制台服务在每次轮询前执行：采集一帧、串行应用少量控制；
+            // 通道失败只记录到门面，真正停止仍由下面的 P09 路径决定。
+            serve_console(driver, console);
 
             let maybe_exit = driver.try_wait()?;
             if let Some(exit_info) = maybe_exit {
@@ -296,8 +367,12 @@ pub fn run_phase(
                     break;
                 }
                 NextAction::WaitingForUser { reason } if !waiting_reported => {
-                    // Setup Assistant 首帧已出现。保持 QEMU 运行，让用户完成设置；
-                    // 当前没有显示通道（P10），任务卡必须显示“等待用户”并允许停止。
+                    // Setup Assistant 首帧已出现。保持 QEMU 运行，让用户通过桌面
+                    // 窗口完成设置；任务卡必须显示“等待用户”并允许停止。
+                    if let Some(hub) = console {
+                        hub.set_phase("设置助理（等待用户）");
+                        hub.note("设置助理已出现；完成初始化后停止任务即可保留已安装系统盘");
+                    }
                     let mut waiting = last_progress.clone();
                     waiting.phase_key = "waiting_for_user".to_owned();
                     waiting.step = Some(reason);
@@ -305,6 +380,14 @@ pub fn run_phase(
                     waiting_reported = true;
                 }
                 NextAction::WaitingForUser { .. } => {}
+                NextAction::Done { stage } if stage.is_terminal_success() => {
+                    // 串口已经看到桌面/登录。不要在这里 stop：桌面窗口仍要可用，
+                    // 用户明确停止后由 P09 按句柄回收并写回进程退出。
+                    if let Some(hub) = console {
+                        hub.set_phase("已就绪（虚拟机仍在运行）");
+                        hub.note("系统已到达就绪；关闭桌面窗口不会停止虚拟机，停止任务才回收进程");
+                    }
+                }
                 _ => {}
             }
 
@@ -335,7 +418,12 @@ pub fn run_phase(
                 }
             }
 
-            std::thread::sleep(settings.poll_interval);
+            // 有控制台时用条件变量等待请求/下一帧，替代固定 sleep；没有
+            // 控制台时保持原有 500 ms 轮询，不引入额外唤醒。
+            match console {
+                Some(hub) => hub.wait_for_work(settings.poll_interval),
+                None => std::thread::sleep(settings.poll_interval),
+            }
         }
     }
 
@@ -344,9 +432,11 @@ pub fn run_phase(
         Ok(stop) => stop,
         Err(error) => {
             // 状态无法安全写回；保留错误让调用方要求人工对账。
+            console_guard.finish("QEMU 停止失败");
             return Err(error);
         }
     };
+    console_guard.finish("QEMU 已停止");
     let qmp_events = driver.qmp_events();
     if exit.is_none() {
         exit = stop.exit.clone();
@@ -405,6 +495,116 @@ pub fn run_phase(
         report,
         fault,
     })
+}
+
+/// 把控制台会话接到当前阶段。只借用驱动已建立的 QMP 通道；目录必须位于
+/// recovery 内，截图也不是可执行输入。
+fn attach_console(
+    prepared: &PreparedInstall,
+    phase: LaunchPhase,
+    driver: &mut dyn MachineDriver,
+    hub: &ConsoleHub,
+) -> Result<()> {
+    let Some(channel) = driver.console_channel() else {
+        return Err(blocked(
+            ErrorCode::ProcessFailed,
+            "driver does not expose a console channel",
+            "use the real P09 driver for the desktop window; scripted drivers have no picture",
+        ));
+    };
+    let options = console_options(prepared, phase)?;
+    hub.begin_session(phase_label(phase), channel, options)
+        .map(|_| ())
+        .map_err(|error| {
+            blocked(
+                ErrorCode::ProcessFailed,
+                format!("bind console to the existing QMP session: {error}"),
+                "P09 keeps running; the window shows the reason and can retry without a second QMP",
+            )
+        })
+}
+
+/// 控制台参数。临时帧与截图都落在 recovery 内；设备 ID 是固定常量，不来自
+/// 状态文件或用户输入。
+fn console_options(prepared: &PreparedInstall, phase: LaunchPhase) -> Result<ConsoleOptions> {
+    let recovery = prepared.layout().recovery_dir();
+    let screendump_root = prepared.layout().temp_dir().join("console");
+    let screenshot_root = recovery.join("console").join("shots");
+    ensure_console_dir(&screendump_root, recovery)?;
+    ensure_console_dir(&screenshot_root, recovery)?;
+    Ok(ConsoleOptions {
+        limits: ScreendumpLimits::default(),
+        frame_max_age: Duration::from_millis(1500),
+        screendump_root,
+        screenshot_root,
+        // 恢复阶段的 VGA 没有固定 id；首次启动/设置助理使用 plan 里同一个
+        // `stela-console`。引擎拒绝 device 参数时，控制台会记录并回退一次。
+        screendump_device: match phase {
+            LaunchPhase::Restore => None,
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
+                Some(crate::plan::CONSOLE_DEVICE_ID.to_owned())
+            }
+        },
+    })
+}
+
+/// 校验控制台目录位于 recovery 内，且不是重解析点。目录由产品创建，但用户
+/// 可以在机器目录里放 junction；不校验就会把 `screendump` 变成任意写入口。
+fn ensure_console_dir(path: &Path, recovery: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|error| {
+        blocked(
+            ErrorCode::Io,
+            format!("create console directory {}: {error}", path.display()),
+            "ensure the recovery directory is writable; do not redirect console files",
+        )
+    })?;
+    let canonical = taovm_restore::fsx::canonicalize_existing(path, "console directory")?;
+    if !taovm_restore::fsx::is_within(recovery, &canonical) {
+        return Err(blocked(
+            ErrorCode::PathEscape,
+            format!(
+                "console directory {} escapes the machine recovery",
+                canonical.display()
+            ),
+            "remove the link/junction and retry; console frames must stay inside recovery",
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(&canonical).map_err(|error| {
+        blocked(
+            ErrorCode::Io,
+            format!("stat console directory {}: {error}", canonical.display()),
+            "inspect the recovery directory",
+        )
+    })?;
+    if taovm_stambha::fsutil::is_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(blocked(
+            ErrorCode::PathConflict,
+            format!(
+                "console directory is a link or non-directory: {}",
+                canonical.display()
+            ),
+            "use a real directory inside recovery; do not redirect console output",
+        ));
+    }
+    Ok(())
+}
+
+/// 每次轮询服务一次控制台；QMP 失败由门面记录，不在这里停止进程。
+fn serve_console(driver: &mut dyn MachineDriver, hub: Option<&ConsoleHub>) {
+    if let Some(hub) = hub
+        && let Some(channel) = driver.console_channel()
+    {
+        hub.serve(channel, Instant::now());
+    }
+}
+
+/// 阶段标签只用于界面/证据，不参与状态机判断。
+fn phase_label(phase: LaunchPhase) -> &'static str {
+    match phase {
+        LaunchPhase::Restore => "恢复",
+        LaunchPhase::FirstBoot => "首次启动",
+        LaunchPhase::SetupAssistant => "设置助理",
+    }
 }
 
 /// 确保 preview.3 期望的 `recovery/uefi-vars.fd` 存在，并区分“模板来源”与
@@ -652,6 +852,18 @@ pub fn drive_with_defaults(
     progress: &mut dyn FnMut(&SerialProgress),
     settings: &SupervisorSettings,
 ) -> Result<DriveReport> {
+    drive_with_defaults_and_console(prepared, retry, cancel, progress, settings, None)
+}
+
+/// 带控制台的生产入口：真实驱动、唯一 QMP 通道、同样的阶段门禁。
+pub fn drive_with_defaults_and_console(
+    prepared: &mut PreparedInstall,
+    retry: Option<&crate::authorization::RetryAuthorization>,
+    cancel: &InstallCancelToken,
+    progress: &mut dyn FnMut(&SerialProgress),
+    settings: &SupervisorSettings,
+    console: Option<&ConsoleHub>,
+) -> Result<DriveReport> {
     let mut planner = crate::plan::RealBootPlanner::new(prepared.trusted_runtime().root.clone())?;
     let layout = prepared.layout().clone();
     let runtime_root = prepared.trusted_runtime().root.clone();
@@ -667,7 +879,7 @@ pub fn drive_with_defaults(
             trusted_manifest.clone(),
         )?) as Box<dyn MachineDriver>)
     };
-    drive_until_settled(
+    drive_until_settled_with_console(
         prepared,
         retry,
         &mut planner,
@@ -675,6 +887,7 @@ pub fn drive_with_defaults(
         cancel,
         progress,
         settings,
+        console,
     )
 }
 
@@ -688,6 +901,31 @@ pub fn drive_until_settled(
     cancel: &InstallCancelToken,
     progress: &mut dyn FnMut(&SerialProgress),
     settings: &SupervisorSettings,
+) -> Result<DriveReport> {
+    drive_until_settled_with_console(
+        prepared,
+        retry,
+        planner,
+        make_driver,
+        cancel,
+        progress,
+        settings,
+        None,
+    )
+}
+
+/// 自动衔接恢复 → 首次启动 → 设置助理，并把同一个控制台门面传给每个阶段。
+/// 每个阶段结束会关闭该阶段会话；下一阶段建立新代次，旧帧与旧坐标不会复用。
+#[allow(clippy::too_many_arguments)]
+pub fn drive_until_settled_with_console(
+    prepared: &mut PreparedInstall,
+    retry: Option<&crate::authorization::RetryAuthorization>,
+    planner: &mut dyn BootPlanner,
+    make_driver: &mut dyn FnMut(LaunchPhase) -> Result<Box<dyn MachineDriver>>,
+    cancel: &InstallCancelToken,
+    progress: &mut dyn FnMut(&SerialProgress),
+    settings: &SupervisorSettings,
+    console: Option<&ConsoleHub>,
 ) -> Result<DriveReport> {
     let mut phases = Vec::new();
     let mut decisions = Vec::new();
@@ -728,7 +966,7 @@ pub fn drive_until_settled(
             });
         }
         let mut driver = make_driver(phase)?;
-        let outcome = run_phase(
+        let outcome = run_phase_with_console(
             prepared,
             phase,
             retry,
@@ -737,6 +975,7 @@ pub fn drive_until_settled(
             cancel,
             progress,
             settings,
+            console,
         )?;
         phases.push(outcome.report);
         decisions.push(outcome.decision.clone());
@@ -981,5 +1220,23 @@ mod tests {
         let settings = SupervisorSettings::default();
         assert!(!settings.poll_interval.is_zero());
         assert!(settings.qmp_status_every > 0);
+    }
+
+    /// P10 临时帧/截图目录必须留在 recovery 内；外部目录即使存在也拒绝。
+    #[test]
+    fn console_directories_must_stay_inside_recovery() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-console-paths-{}", uuid::Uuid::new_v4()));
+        let recovery = root.join("recovery");
+        std::fs::create_dir_all(&recovery).expect("recovery");
+        let inside = recovery.join("tmp").join("console");
+        ensure_console_dir(&inside, &recovery).expect("inside recovery");
+        assert!(inside.is_dir());
+
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        let error = ensure_console_dir(&outside, &recovery).expect_err("outside must fail");
+        assert_eq!(error.code(), ErrorCode::PathEscape);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

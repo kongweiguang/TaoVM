@@ -12,6 +12,10 @@ use crate::{ErrorCode, finalize_boot_plan};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use taovm_console::{
+    ConsoleCore, ConsoleOptions, Control, MouseButton, ScreendumpLimits, ViewportPoint,
+};
 use taovm_images::NoopProgress;
 use taovm_restore::command::{
     BootPlan, BootPlanExpectation, LaunchPhase, ProcessCommand, QemuRequirements,
@@ -373,6 +377,183 @@ fn real_driver_uses_rebuilt_argv_and_qmp_child_fixture() {
     fixture.cleanup();
 }
 
+/// P10：控制台借用 `RealMachineDriver` 的唯一 QMP 通道，完成截图/指针/键入/
+/// 截图落盘后，同一会话仍能回应 P09 的 query-status。fixture 不加载固件或磁盘。
+#[test]
+fn real_driver_console_uses_the_same_qmp_channel() {
+    let fixture = Fixture::new("driver-console");
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare");
+    crate::media::produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("media");
+    ensure_uefi_vars(&fixture);
+    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-restore.json");
+    let rebuilt = finalize_boot_plan(
+        prepared.layout(),
+        prepared.record(),
+        LaunchPhase::Restore,
+        raw,
+        &fixture.runtime_dir,
+        true,
+        None,
+    )
+    .expect("finalize");
+
+    let fixture_exe = qemu_fixture_exe();
+    let (runtime_root, qemu_path, expected_hash, expected_firmware_hash, trusted_manifest) =
+        make_qmp_runtime(&fixture.root, &fixture_exe);
+
+    let layout = prepared.layout().clone();
+    let recovery = layout.recovery_dir().to_path_buf();
+    let qmp_socket = layout.qmp_socket();
+    let child_plan = FinalBootPlan::for_test_child(
+        LaunchPhase::Restore,
+        qemu_path.clone(),
+        rebuilt.args().to_vec(),
+        recovery.clone(),
+        layout.serial_log(),
+    );
+    let spec = LaunchSpec {
+        phase: LaunchPhase::Restore,
+        attempt: 1,
+        permit: LaunchPermit {
+            id: Uuid::new_v4(),
+            machine_id: fixture.machine_id,
+            phase: LaunchPhase::Restore,
+            attempt: 1,
+            requested_at: Timestamp::now(),
+        },
+        boot_plan_command: ProcessCommand {
+            program: fixture_exe.clone(),
+            args: Vec::new(),
+            cwd: recovery.clone(),
+            path_prepend: Vec::new(),
+            env: BTreeMap::new(),
+            stdout_path: None,
+            stderr_path: None,
+            timeout_ms: 1000,
+        },
+        boot_plan_expectation: BootPlanExpectation {
+            runtime_api: "0.1.0".to_owned(),
+            qemu_exe: qemu_path.clone(),
+            work_dir: recovery.clone(),
+            serial_log: layout.serial_log(),
+        },
+        qemu: QemuRequirements::for_phase(LaunchPhase::Restore, &qmp_socket),
+        serial_log: layout.serial_log(),
+        qemu_stdout_log: recovery.join("qemu.log"),
+        qemu_stderr_log: recovery.join("qemu.log"),
+        timeout_ms: 1000,
+    };
+    let mut driver = RealMachineDriver::for_layout(
+        &layout,
+        runtime_root.clone(),
+        expected_hash,
+        expected_firmware_hash,
+        trusted_manifest,
+    )
+    .expect("driver");
+    let spawn = driver
+        .spawn(&child_plan, &spec, &fixture.cancel)
+        .expect("spawn QMP fixture");
+    assert!(spawn.pid > 0);
+    driver.handshake(&fixture.cancel).expect("QMP handshake");
+
+    let options = ConsoleOptions {
+        limits: ScreendumpLimits::default(),
+        frame_max_age: Duration::from_secs(5),
+        screendump_root: layout.temp_dir().join("console"),
+        screenshot_root: recovery.join("console").join("shots"),
+        screendump_device: None,
+    };
+    {
+        let channel = driver
+            .console_channel()
+            .expect("driver must expose the same QMP channel");
+        let mut console = ConsoleCore::attach(1, options).expect("console core");
+        let mice = console.query_pointer(channel).expect("query-mice");
+        assert!(mice.absolute);
+        console.set_viewport(64.0, 48.0).expect("viewport");
+        console.focus_gained();
+        let marker = console.capture(channel).expect("capture");
+        assert_eq!((marker.width, marker.height), (64, 48));
+        assert_eq!(
+            console.latest_frame().expect("frame").pixels.len(),
+            64 * 48 * 3
+        );
+        assert!(
+            !layout
+                .temp_dir()
+                .join("console")
+                .join("frame-1-1.ppm")
+                .exists()
+        );
+
+        let moved = console
+            .apply(
+                channel,
+                Control::PointerMove {
+                    frame: marker.id(),
+                    at: ViewportPoint { x: 32.0, y: 24.0 },
+                },
+            )
+            .expect("pointer move");
+        assert!(moved.pointer.is_some());
+        let typed = console
+            .apply(
+                channel,
+                Control::Text {
+                    frame: marker.id(),
+                    text: "ls".to_owned(),
+                },
+            )
+            .expect("type");
+        assert_eq!(typed.typed.expect("typed report").strokes, 2);
+        // 鼠标按下/抬起也走同一通道，证明不是只读截图。
+        console
+            .apply(
+                channel,
+                Control::PointerPress {
+                    frame: marker.id(),
+                    at: ViewportPoint { x: 32.0, y: 24.0 },
+                    button: MouseButton::Left,
+                },
+            )
+            .expect("pointer press");
+        console
+            .apply(
+                channel,
+                Control::PointerRelease {
+                    button: MouseButton::Left,
+                },
+            )
+            .expect("pointer release");
+
+        let shot = console
+            .apply(channel, Control::Screenshot)
+            .expect("screenshot")
+            .screenshot
+            .expect("screenshot receipt");
+        assert!(shot.path.exists(), "screenshot file must exist");
+        assert!(
+            std::fs::read(&shot.path)
+                .expect("read screenshot")
+                .starts_with(b"P6\n64 48\n255\n")
+        );
+    }
+
+    // 同一个 QMP 会话仍必须回应 P09 的状态查询：控制台没有另开连接。
+    let status = driver.query_status().expect("same QMP session");
+    assert_eq!(status.status, "prelaunch");
+    let stop = driver.request_stop(&fixture.cancel).expect("stop");
+    assert!(stop.exit.is_some());
+    fixture.cleanup();
+}
+
 /// 构造一个最小、完整、可通过执行前闸门的 QMP fixture runtime：QEMU 位置放
 /// harness=false fixture，manifest 如实覆盖该文件和 firmware code；不包含真实
 /// QEMU 或用户运行时。
@@ -439,15 +620,23 @@ fn qemu_fixture_exe() -> PathBuf {
                 .is_some_and(|name| name.starts_with("qemu_fixture-"))
         })
         .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_none_or(|extension| extension != "d")
+            // 依赖目录同时保留 .d/.pdb 等伴随文件；只接受可执行夹具本身。
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                None | Some("exe")
+            )
         })
         .collect();
-    candidates.sort();
+    candidates.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    // 取最新构建的夹具：`target/debug/deps` 会保留旧哈希产物，按文件名排序
+    // 可能选中不含新命令的旧二进制，让“新测试”实际跑在旧协议上。
     candidates
         .into_iter()
-        .next()
+        .next_back()
         .expect("qemu_fixture test target must be built (run cargo test, not --lib only)")
 }
 

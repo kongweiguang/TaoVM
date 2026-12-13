@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cancel;
+pub mod console;
 pub mod error;
 pub mod host;
 pub mod image;
@@ -23,6 +24,11 @@ pub mod workbench;
 mod tests;
 
 pub use cancel::CancelToken;
+pub use console::{
+    CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP, ConsoleControl, ConsoleControlResult, ConsoleErrorInfo,
+    ConsoleFrame, ConsoleFrameInfo, ConsoleModifier, ConsoleNamedKey, ConsolePointerButton,
+    ConsoleScreenshot, ConsoleSessionStatus, ConsoleStrokeKey,
+};
 pub use error::{ServiceError, ServiceErrorCode};
 pub use image::{
     ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,

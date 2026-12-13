@@ -34,10 +34,11 @@ use taovm_application::restore::{RestoreMode, RestorePreparationState};
 use taovm_application::{CancelToken, ServiceError, ServiceErrorCode};
 use taovm_domain::{Machine, MachineId};
 use taovm_images::{Progress, ProgressPhase, ProgressSink};
+use taovm_install::console::ConsoleHub;
 use taovm_install::{
     InstallAuthorization, InstallCancelToken, ObservedPhase, PrepareOptions, PreparedInstall,
     Reconciliation, RestoreMode as InstallRestoreMode, RetryAuthorization, SupervisorSettings,
-    drive_with_defaults, produce_media_with_default, reconcile,
+    drive_with_defaults_and_console, produce_media_with_default, reconcile,
 };
 use taovm_restore::command::LaunchPhase;
 use taovm_restore::preflight::{CatalogTrustEvidence, MediaAuthorization};
@@ -47,16 +48,26 @@ use taovm_restore::time::Timestamp;
 /// 本进程内正在运行的安装任务。只保存进度与开始时间；实际的 recovery 锁由
 /// `PreparedInstall` 持有，不能把会话状态复制到 UI。
 pub(crate) struct ActiveInstall {
-    progress: Arc<InstallProgressCell>,
-    started_at: Instant,
+    pub(crate) progress: Arc<InstallProgressCell>,
+    pub(crate) started_at: Instant,
+    /// 控制台门面；桌面窗口通过它观察同一 QMP 会话。窗口关闭只 detach。
+    pub(crate) console: Arc<ConsoleHub>,
+    /// P09 取消令牌。桌面窗口的“停止任务”走同一取消路径，不直接 quit。
+    pub(crate) cancel: Arc<Mutex<Option<InstallCancelToken>>>,
 }
 
 impl ActiveInstall {
     /// 测试/启动路径登记会话时使用；开始时间由这里统一记录。
-    pub(crate) fn new(progress: Arc<InstallProgressCell>) -> Self {
+    pub(crate) fn new(
+        progress: Arc<InstallProgressCell>,
+        console: Arc<ConsoleHub>,
+        cancel: Arc<Mutex<Option<InstallCancelToken>>>,
+    ) -> Self {
         Self {
             progress,
             started_at: Instant::now(),
+            console,
+            cancel,
         }
     }
 
@@ -262,7 +273,7 @@ impl ManagerBackend {
         &self,
         machine_id: MachineId,
         progress: Arc<InstallProgressCell>,
-    ) -> Result<ActiveInstallGuard, ServiceError> {
+    ) -> Result<(ActiveInstallGuard, Arc<ActiveInstall>), ServiceError> {
         let mut sessions = self
             .active_installs
             .lock()
@@ -278,11 +289,19 @@ impl ManagerBackend {
             )
             .with_hint("等待当前任务结束或先请求取消；不要并发启动第二个恢复进程"));
         }
-        sessions.insert(machine_id, Arc::new(ActiveInstall::new(progress)));
-        Ok(ActiveInstallGuard {
-            sessions: self.active_installs.clone(),
-            machine_id,
-        })
+        let active = Arc::new(ActiveInstall::new(
+            progress,
+            Arc::new(ConsoleHub::new()),
+            Arc::new(Mutex::new(None)),
+        ));
+        sessions.insert(machine_id, active.clone());
+        Ok((
+            ActiveInstallGuard {
+                sessions: self.active_installs.clone(),
+                machine_id,
+            },
+            active,
+        ))
     }
 
     /// 配置/启动/绑定等写入前检查后台安装会话。
@@ -570,8 +589,14 @@ impl ManagerBackend {
         }
 
         let progress = Arc::new(InstallProgressCell::new(observer));
-        let guard = self.begin_install_session(request.machine_id, progress.clone())?;
+        let (guard, active) = self.begin_install_session(request.machine_id, progress.clone())?;
         let install_cancel = InstallCancelToken::new();
+        // 桌面窗口的“停止任务”使用同一个取消令牌；它只请求 P09 的正常停止
+        // 路径，不直接发送 quit，也不按 PID 操作进程。
+        *active
+            .cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(install_cancel.clone());
         let _bridge = CancelBridge::new(cancel.clone(), install_cancel.clone());
 
         let mode = install_mode(request.mode);
@@ -735,18 +760,20 @@ impl ManagerBackend {
                 .with_serial(serial.percent, serial.step.clone());
             if serial.phase_key == "waiting_for_user" {
                 value.detail =
-                    "设置助理已出现；当前未接入 QEMU 显示通道（P10），可停止任务".to_owned();
+                    "设置助理已出现；可打开桌面窗口通过 QMP 单帧查看/操作（关闭窗口不停止虚拟机），也可停止任务"
+                        .to_owned();
             } else if let Some(failure) = serial.failure.as_ref() {
                 value.detail = format!("串口报告异常：{failure:?}");
             }
             progress.emit(value);
         };
-        let report = drive_with_defaults(
+        let report = drive_with_defaults_and_console(
             &mut install,
             retry.as_ref(),
             &install_cancel,
             &mut serial_observer,
             &SupervisorSettings::default(),
+            Some(&active.console),
         )
         .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
 

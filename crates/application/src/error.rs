@@ -76,6 +76,12 @@ pub enum ServiceErrorCode {
     /// Media creation, QEMU supervision or state write-back failed. The message
     /// carries the classified P09 reason; no automatic destructive retry happens.
     RestoreInstallFailed,
+    /// 没有可用的 QMP 控制台会话：未启动、阶段已切换、已停止或调用方代次过期。
+    ConsoleUnavailable,
+    /// 控制台输入被闸门/引擎拒绝；调用方应重新截图或处理焦点，不要自动重放。
+    ConsoleInputRejected,
+    /// 控制台取帧/截图失败；通道可能仍在，允许用户显式重试。
+    ConsoleCaptureFailed,
     Internal,
 }
 
@@ -118,6 +124,9 @@ impl ServiceErrorCode {
             }
             Self::RestoreInstallBlocked => "TAOVM_APP_RESTORE_INSTALL_BLOCKED",
             Self::RestoreInstallFailed => "TAOVM_APP_RESTORE_INSTALL_FAILED",
+            Self::ConsoleUnavailable => "TAOVM_APP_CONSOLE_UNAVAILABLE",
+            Self::ConsoleInputRejected => "TAOVM_APP_CONSOLE_INPUT_REJECTED",
+            Self::ConsoleCaptureFailed => "TAOVM_APP_CONSOLE_CAPTURE_FAILED",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

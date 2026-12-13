@@ -14,6 +14,7 @@
 //! the CLI and MCP entry points without adding a capability.
 
 use crate::cancel::CancelToken;
+use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
 use crate::host::{HostProbeRequest, HostReport};
 use crate::image::{
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
@@ -464,6 +465,42 @@ pub trait WorkbenchBackend: Send + Sync {
         request: RestoreLaunchAbandonRequest,
         cancel: &CancelToken,
     ) -> Result<RestoreInstallStatus, ServiceError>;
+
+    /// 读取某台机器的桌面控制台状态。只读；没有活动安装/恢复会话时返回
+    /// `attached=false` 与明确原因，不创建进程或 QMP 连接。
+    fn console_status(&self, id: MachineId) -> Result<ConsoleSessionStatus, ServiceError>;
+
+    /// 等待一帧新画面。`expected_session` 必须来自 `console_status`/上一帧；
+    /// `after_seq` 是界面已渲染的帧序号。超时返回 `Ok(None)`，表示“暂时没有
+    /// 新帧”，不是会话成功或失败。
+    ///
+    /// 契约：在后台执行器调用；只读取同一 QMP 会话的最新一帧，不建立第二路
+    /// QMP、不推流、不排队。像素只保留最新一份，调用方必须自行丢弃旧帧。
+    fn console_frame(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<Option<ConsoleFrame>, ServiceError>;
+
+    /// 提交一条控制命令（视口/焦点/键鼠/截图/关机）。实现必须串行化到唯一
+    /// QMP 通道，并在发送前再次检查会话代次与输入闸门；失败时返回稳定错误码。
+    fn console_control(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+        control: ConsoleControl,
+    ) -> Result<ConsoleControlResult, ServiceError>;
+
+    /// 用户显式请求停止当前安装/首次启动任务。它必须走 P09 的取消路径
+    /// （记录停止、QMP quit、按 Child 句柄等待/终止、写回状态），不能直接
+    /// JSON 关闭窗口或按 PID 结束进程。
+    fn console_request_stop(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+    ) -> Result<ConsoleSessionStatus, ServiceError>;
 
     /// Run one read-only host probe with the caller's explicit assets.
     ///

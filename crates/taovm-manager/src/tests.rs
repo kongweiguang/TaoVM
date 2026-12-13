@@ -19,6 +19,57 @@ use taovm_domain::{
     RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
 };
 
+/// P10 stop test channel：只回答 query-mice；不启动进程、不写用户数据。
+struct StopConsoleChannel;
+
+impl taovm_install::console::Channel for StopConsoleChannel {
+    fn execute(
+        &mut self,
+        command: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> taovm_install::console::Result<serde_json::Value> {
+        if command == "query-mice" {
+            return Ok(serde_json::json!({
+                "mice": [{"name": "test-tablet", "index": 0, "current": true, "absolute": true}]
+            }));
+        }
+        if command == "screendump" {
+            let path = arguments
+                .as_ref()
+                .and_then(|value| value.get("filename"))
+                .and_then(serde_json::Value::as_str)
+                .expect("screendump filename");
+            let mut ppm = b"P6\n4 3\n255\n".to_vec();
+            ppm.extend(std::iter::repeat_n(1u8, 4 * 3 * 3));
+            std::fs::write(path, ppm).expect("write test screendump");
+            return Ok(serde_json::json!({}));
+        }
+        Err(taovm_install::console::ConsoleError::qmp(
+            "command",
+            taovm_install::console::QmpFail::CommandRejected,
+            Some(command),
+            None,
+            "stop test channel only answers query-mice",
+        ))
+    }
+
+    fn is_usable(&self) -> bool {
+        true
+    }
+}
+
+/// 构造一个测试用活动安装会话。控制台门面为空，取消槽未登记；这些用例只
+/// 验证并发/占用判断，不启动 QEMU。
+fn active_install(
+    progress: Arc<crate::install::InstallProgressCell>,
+) -> Arc<crate::install::ActiveInstall> {
+    Arc::new(crate::install::ActiveInstall::new(
+        progress,
+        Arc::new(taovm_install::console::ConsoleHub::new()),
+        Arc::new(std::sync::Mutex::new(None)),
+    ))
+}
+
 /// Unique temporary root. Only this path is removed on drop, so a failure leaves
 /// no state under the repository or the user's real TaoVM directory.
 struct TempRoot(PathBuf);
@@ -1821,10 +1872,11 @@ fn active_install_blocks_concurrent_mutation_and_start() {
     let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
         NoopRestoreInstallObserver,
     )));
-    backend.active_installs.lock().unwrap().insert(
-        machine.id(),
-        Arc::new(crate::install::ActiveInstall::new(progress)),
-    );
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .insert(machine.id(), active_install(progress));
 
     let rename = backend
         .rename_machine(
@@ -1865,10 +1917,11 @@ fn active_install_on_one_machine_does_not_block_another_machine_preflight() {
     let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
         NoopRestoreInstallObserver,
     )));
-    backend.active_installs.lock().unwrap().insert(
-        first.id(),
-        Arc::new(crate::install::ActiveInstall::new(progress)),
-    );
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .insert(first.id(), active_install(progress));
 
     let error = backend
         .restore_preflight(
@@ -1938,10 +1991,11 @@ fn active_install_blocks_image_mutation_for_bound_reference() {
     let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
         NoopRestoreInstallObserver,
     )));
-    backend.active_installs.lock().unwrap().insert(
-        machine.id(),
-        Arc::new(crate::install::ActiveInstall::new(progress)),
-    );
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .insert(machine.id(), active_install(progress));
     let error = backend
         .ensure_image_not_in_active_install(imported.record.reference_id)
         .unwrap_err();
@@ -1950,4 +2004,136 @@ fn active_install_blocks_image_mutation_for_bound_reference() {
     backend
         .ensure_image_not_in_active_install(imported.record.reference_id + 1)
         .expect("other image is not in use");
+}
+
+/// P10：桌面“停止任务”必须取消当前安装会话登记的 P09 令牌，而不是发 quit
+/// 或按 PID 操作；状态同时标记 stop_requested。
+#[test]
+fn console_stop_uses_the_registered_install_cancel_token() {
+    let root = TempRoot::new("console-stop");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "停止任务"))
+        .unwrap();
+    let hub = Arc::new(taovm_install::console::ConsoleHub::new());
+    let mut channel = StopConsoleChannel;
+    let options = taovm_install::console::ConsoleOptions {
+        limits: Default::default(),
+        frame_max_age: std::time::Duration::from_secs(1),
+        screendump_root: root.0.join("console-frames"),
+        screenshot_root: root.0.join("console-shots"),
+        screendump_device: None,
+    };
+    let session = hub
+        .begin_session("设置助理", &mut channel, options)
+        .expect("begin console session");
+    let token = taovm_install::InstallCancelToken::new();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend.active_installs.lock().unwrap().insert(
+        machine.id(),
+        Arc::new(crate::install::ActiveInstall::new(
+            progress,
+            hub.clone(),
+            Arc::new(std::sync::Mutex::new(Some(token.clone()))),
+        )),
+    );
+
+    let status = backend.console_status(machine.id()).expect("status");
+    assert!(status.attached);
+    assert_eq!(status.session, session);
+    hub.watch(session).expect("watch");
+    hub.serve(&mut channel, std::time::Instant::now());
+    let frame = backend
+        .console_frame(machine.id(), session, 0, 1000)
+        .expect("frame")
+        .expect("one frame");
+    assert_eq!(frame.info.session, session);
+    assert_eq!((frame.info.width, frame.info.height), (4, 3));
+    assert_eq!(frame.pixels.len(), 4 * 3 * 3);
+    let stopped = backend
+        .console_request_stop(machine.id(), session)
+        .expect("request stop");
+    assert!(stopped.stop_requested);
+    assert!(
+        token.is_cancelled(),
+        "console stop must cancel the P09 token"
+    );
+}
+
+/// P10：同一台机器重新开始任务会新建 Hub；manager 必须返回更大的全局代次，
+/// 旧代次的控制请求必须被拒绝，不能把旧画面/旧点击投到新会话。
+#[test]
+fn console_restart_gets_a_new_session_and_rejects_old_control() {
+    let root = TempRoot::new("console-restart");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "重开控制台"))
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    let first = Arc::new(taovm_install::console::ConsoleHub::new());
+    let mut first_channel = StopConsoleChannel;
+    let first_options = taovm_install::console::ConsoleOptions {
+        limits: Default::default(),
+        frame_max_age: std::time::Duration::from_secs(1),
+        screendump_root: root.0.join("first-frames"),
+        screenshot_root: root.0.join("first-shots"),
+        screendump_device: None,
+    };
+    let first_session = first
+        .begin_session("首次启动", &mut first_channel, first_options)
+        .expect("first session");
+    backend.active_installs.lock().unwrap().insert(
+        machine.id(),
+        Arc::new(crate::install::ActiveInstall::new(
+            progress.clone(),
+            first,
+            Arc::new(std::sync::Mutex::new(None)),
+        )),
+    );
+    assert_eq!(
+        backend.console_status(machine.id()).unwrap().session,
+        first_session
+    );
+
+    let second = Arc::new(taovm_install::console::ConsoleHub::new());
+    let mut second_channel = StopConsoleChannel;
+    let second_options = taovm_install::console::ConsoleOptions {
+        limits: Default::default(),
+        frame_max_age: std::time::Duration::from_secs(1),
+        screendump_root: root.0.join("second-frames"),
+        screenshot_root: root.0.join("second-shots"),
+        screendump_device: None,
+    };
+    let second_session = second
+        .begin_session("首次启动", &mut second_channel, second_options)
+        .expect("second session");
+    assert!(second_session > first_session);
+    backend.active_installs.lock().unwrap().insert(
+        machine.id(),
+        Arc::new(crate::install::ActiveInstall::new(
+            progress,
+            second,
+            Arc::new(std::sync::Mutex::new(None)),
+        )),
+    );
+    let status = backend.console_status(machine.id()).unwrap();
+    assert_eq!(status.session, second_session);
+    let error = backend
+        .console_control(
+            machine.id(),
+            first_session,
+            taovm_application::ConsoleControl::SetViewport {
+                width: 16.0,
+                height: 12.0,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ConsoleUnavailable);
+    assert!(error.message().contains("console_stale_session"));
 }

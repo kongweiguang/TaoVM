@@ -19,12 +19,13 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 12] = [
+const EXPECTED_MEMBERS: [&str; 13] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
     "taovm-images",
     "taovm-stambha",
+    "taovm-console",
     "taovm-restore",
     "taovm-install",
     "taovm-host",
@@ -33,7 +34,7 @@ const EXPECTED_MEMBERS: [&str; 12] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 22] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 23] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -54,6 +55,10 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 22] = [
     ("taovm-install", "taovm-restore"),
     ("taovm-install", "taovm-stambha"),
     ("taovm-install", "taovm-images"),
+    // P10 console: only the P09 execution adapter may serve the UI, and it
+    // does so through the same QMP client. The console crate never owns a
+    // process or a second channel.
+    ("taovm-install", "taovm-console"),
     // P09 reuses P07's BuildManifest reader and never copies IPSW parsing.
     ("taovm-restore", "taovm-images"),
     ("taovm-ui", "taovm-application"),
@@ -145,6 +150,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 9] = [
             "serde_json",
             "same-file",
             "uuid",
+            "taovm-console",
             "taovm-images",
             "taovm-restore",
             "taovm-stambha",

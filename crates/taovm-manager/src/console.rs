@@ -1,0 +1,497 @@
+// @author kongweiguang
+//!
+//! P10：把 P09 安装会话里的唯一 QMP 控制台接到应用契约。
+//!
+//! 这里不启动进程、不打开文件、不解析 PPM：`taovm-install` 的门面已经持有
+//! 会话代次、最新帧与控制队列。Manager 只做三件事：
+//! 1. 按机器找到活动安装会话，没有就返回带原因的 `ConsoleUnavailable`；
+//! 2. 把应用层纯值命令映射成门面命令，并把结构化错误映射回稳定服务码；
+//! 3. 把“停止任务”接到 P09 的取消令牌，绝不直接 quit 或按 PID 操作。
+//!
+//! 会话代次是硬边界：旧窗口/旧帧不能控制新阶段。关闭窗口只调用 `detach`，
+//! 由门面停止观察并排一次释放，不会停止虚拟机。
+
+use crate::ManagerBackend;
+use crate::install::ActiveInstall;
+use std::time::Duration;
+use taovm_application::{
+    ConsoleControl, ConsoleControlResult, ConsoleErrorInfo, ConsoleFrame, ConsoleFrameInfo,
+    ConsoleModifier, ConsoleNamedKey, ConsolePointerButton, ConsoleScreenshot,
+    ConsoleSessionStatus, ConsoleStrokeKey, ServiceError, ServiceErrorCode,
+};
+use taovm_domain::MachineId;
+use taovm_install::console::{
+    ConsoleError, Control as ConsoleCommand, FrameId as ConsoleFrameId, FrameMarker, HubStatus,
+    Modifier as ConsoleModifierKey, MouseButton as ConsoleMouseButton,
+    NamedKey as ConsoleNamedKeyCode, StrokeKey as ConsoleStroke, ViewportPoint,
+};
+
+/// 控制请求等待上限。QMP 单命令超时是 5 s；留 3 s 给队列与文件写入，
+/// 超过就按“可能已发送”返回，不能自动重放。
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
+/// 截图要落盘并 sync，给同一上限即可；它不是高频路径。
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl ManagerBackend {
+    /// 当前活动安装会话的控制台门面；没有会话时返回 `None`。
+    fn console_active(&self, id: MachineId) -> Option<std::sync::Arc<ActiveInstall>> {
+        self.active_install(id)
+    }
+
+    /// 读取控制台状态。只读，不创建 QMP；没有活动会话时明确说明原因。
+    pub(crate) fn console_status(
+        &self,
+        id: MachineId,
+    ) -> Result<ConsoleSessionStatus, ServiceError> {
+        let _ = self.service.get_machine(id)?;
+        match self.console_active(id) {
+            Some(active) => Ok(status_from_hub(id, &active.console.status())),
+            None => Ok(ConsoleSessionStatus::absent(
+                id,
+                "没有正在运行的恢复/首次启动/设置助理会话；先开始安装并等待 QEMU 启动",
+            )),
+        }
+    }
+
+    /// 等待一帧新画面。超时是“暂时没有新帧”，不是会话失败。
+    pub(crate) fn console_frame(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> Result<Option<ConsoleFrame>, ServiceError> {
+        let active = self
+            .console_active(id)
+            .ok_or_else(|| console_unavailable(id))?;
+        let hub = active.console.clone();
+        hub.watch(expected_session).map_err(map_capture_error)?;
+        let timeout = Duration::from_millis(timeout_ms.clamp(1, 5_000));
+        match hub.wait_frame(expected_session, after_seq, timeout) {
+            Ok(Some(frame)) => Ok(Some(ConsoleFrame {
+                info: frame_info(&frame.marker),
+                pixels: frame.pixels,
+            })),
+            Ok(None) => Ok(None),
+            Err(error) => Err(map_capture_error(error)),
+        }
+    }
+
+    /// 应用一条控制命令。门面在执行线程上再次校验代次与输入闸门。
+    pub(crate) fn console_control(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+        control: ConsoleControl,
+    ) -> Result<ConsoleControlResult, ServiceError> {
+        let active = self
+            .console_active(id)
+            .ok_or_else(|| console_unavailable(id))?;
+        let hub = active.console.clone();
+        // 关闭窗口只停止观察；它不是停止虚拟机，也不进入 P09 取消路径。
+        if matches!(control, ConsoleControl::Detach) {
+            hub.detach(expected_session);
+            return Ok(ConsoleControlResult {
+                status: status_from_hub(id, &hub.status()),
+                pointer_guest: None,
+                typed_strokes: None,
+                screenshot: None,
+            });
+        }
+        let screenshot = matches!(control, ConsoleControl::Screenshot);
+        let command = to_console_command(expected_session, control);
+        let timeout = if screenshot {
+            SCREENSHOT_TIMEOUT
+        } else {
+            CONTROL_TIMEOUT
+        };
+        let report = hub
+            .submit(expected_session, command, timeout)
+            .map_err(map_control_error)?;
+        let status = status_from_hub(id, &hub.status());
+        Ok(ConsoleControlResult {
+            status,
+            pointer_guest: report
+                .pointer
+                .map(|pointer| (pointer.guest.x, pointer.guest.y)),
+            typed_strokes: report.typed.map(|typed| typed.strokes),
+            screenshot: report.screenshot.map(|receipt| ConsoleScreenshot {
+                path: receipt.path.display().to_string(),
+                bytes: receipt.bytes,
+                frame: frame_info(&receipt.marker),
+            }),
+        })
+    }
+
+    /// 用户显式停止：请求 P09 取消令牌，并记录“等待状态写回”。
+    ///
+    /// 这不是“关闭窗口”的副作用；只有用户点击停止/正常关机后才调用。
+    pub(crate) fn console_request_stop(
+        &self,
+        id: MachineId,
+        expected_session: u64,
+    ) -> Result<ConsoleSessionStatus, ServiceError> {
+        let active = self
+            .console_active(id)
+            .ok_or_else(|| console_unavailable(id))?;
+        let status = active.console.status();
+        if status.session != expected_session {
+            return Err(ServiceError::new(
+                ServiceErrorCode::ConsoleUnavailable,
+                format!(
+                    "控制台会话已切换（当前 {}，请求 {expected_session}）",
+                    status.session
+                ),
+            )
+            .with_hint("刷新桌面窗口，新会话必须重新截图后才能输入"));
+        }
+        if !status.attached {
+            // 介质制作阶段还没有 QMP，但安装任务仍持有取消令牌；窗口里的
+            // “停止任务”仍应走同一 P09 路径，而不是要求用户回任务卡操作。
+            active
+                .console
+                .note("当前阶段还没有 QMP 会话；停止任务仍会请求 P09 取消");
+        }
+        let cancel = active
+            .cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                ServiceError::new(
+                    ServiceErrorCode::ConsoleUnavailable,
+                    "后台安装任务还没有登记停止入口",
+                )
+                .with_hint("等待任务开始后再停止；不要结束进程或关闭窗口来强行停止")
+            })?;
+        cancel.cancel();
+        active.console.note_stop_requested();
+        Ok(status_from_hub(id, &active.console.status()))
+    }
+}
+
+/// 把门面状态映射成应用层状态。能力说明固定标注 QMP 单帧，未验证的一致性
+/// 保持 `false`。
+fn status_from_hub(machine_id: MachineId, status: &HubStatus) -> ConsoleSessionStatus {
+    let mut notes = status.notes.clone();
+    for note in [
+        "画面来自 QMP screendump 单帧（PPM）；不是原生桌面采集，也不保证与托管 vGPU 画面一致",
+        "关闭桌面窗口不会停止虚拟机；停止任务才走 P09 的 QMP quit/Child 句柄停止与状态写回",
+    ] {
+        if !notes.iter().any(|existing| existing == note) {
+            notes.push(note.to_owned());
+        }
+    }
+    ConsoleSessionStatus {
+        machine_id,
+        session: status.session,
+        attached: status.attached,
+        phase: status.phase.clone(),
+        frame: status.frame.as_ref().map(frame_info),
+        absolute_pointer: status.absolute_pointer,
+        pointer_device: status.pointer_device.clone(),
+        watching: status.watching,
+        viewport: status.viewport,
+        focus_owned: status.focus_owned,
+        taken_over: status.taken_over,
+        stop_requested: status.stop_requested,
+        power_down_sent: status.power_down_sent,
+        reset_sent: status.reset_sent,
+        ended: status.ended.clone(),
+        last_error: status.last_error.as_ref().map(|error| ConsoleErrorInfo {
+            code: error.code.clone(),
+            message: error.detail.clone(),
+            ambiguous: error.ambiguous,
+        }),
+        notes,
+        pixel_source: taovm_application::CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP.to_owned(),
+        verified_guest_pixels: false,
+    }
+}
+
+/// 门面帧标记 → 应用层帧标记。
+fn frame_info(marker: &FrameMarker) -> ConsoleFrameInfo {
+    ConsoleFrameInfo {
+        schema: marker.schema,
+        session: marker.session,
+        seq: marker.seq,
+        width: marker.width,
+        height: marker.height,
+        bytes: marker.bytes,
+        checksum: marker.checksum,
+        captured_unix_ms: marker.captured_unix_ms,
+    }
+}
+
+/// 应用层纯值命令 → 门面命令。`frame_seq` 与会话分开，门面会用 `session+seq`
+/// 校验；旧页码不能把旧坐标套到新会话。
+fn to_console_command(session: u64, control: ConsoleControl) -> ConsoleCommand {
+    let frame = |seq: u64| ConsoleFrameId { session, seq };
+    match control {
+        ConsoleControl::SetViewport { width, height } => {
+            ConsoleCommand::SetViewport { width, height }
+        }
+        ConsoleControl::FocusGained => ConsoleCommand::FocusGained,
+        ConsoleControl::FocusLost => ConsoleCommand::FocusLost,
+        ConsoleControl::Takeover => ConsoleCommand::Takeover,
+        ConsoleControl::Resume => ConsoleCommand::Resume,
+        ConsoleControl::PointerMove { frame_seq, x, y } => ConsoleCommand::PointerMove {
+            frame: frame(frame_seq),
+            at: ViewportPoint { x, y },
+        },
+        ConsoleControl::PointerPress {
+            frame_seq,
+            x,
+            y,
+            button,
+        } => ConsoleCommand::PointerPress {
+            frame: frame(frame_seq),
+            at: ViewportPoint { x, y },
+            button: mouse_button(button),
+        },
+        ConsoleControl::PointerRelease { button } => ConsoleCommand::PointerRelease {
+            button: mouse_button(button),
+        },
+        ConsoleControl::Wheel { frame_seq, notches } => ConsoleCommand::Wheel {
+            frame: frame(frame_seq),
+            notches,
+        },
+        ConsoleControl::Text { frame_seq, text } => ConsoleCommand::Text {
+            frame: frame(frame_seq),
+            text,
+        },
+        ConsoleControl::NamedKey { frame_seq, key } => ConsoleCommand::NamedKey {
+            frame: frame(frame_seq),
+            key: named_key(key),
+        },
+        ConsoleControl::Combo {
+            frame_seq,
+            modifiers,
+            key,
+        } => ConsoleCommand::Combo {
+            frame: frame(frame_seq),
+            modifiers: modifiers.into_iter().map(modifier).collect(),
+            key: stroke_key(key),
+        },
+        ConsoleControl::ReleaseAll => ConsoleCommand::ReleaseAll,
+        ConsoleControl::Screenshot => ConsoleCommand::Screenshot,
+        ConsoleControl::PowerDown => ConsoleCommand::PowerDown,
+        ConsoleControl::Reset => ConsoleCommand::Reset,
+        // Detach 在 Manager 里提前处理；这里保留一个安全停止动作，不能落到
+        // `quit`/取消令牌路径。
+        ConsoleControl::Detach => ConsoleCommand::ReleaseAll,
+    }
+}
+
+fn mouse_button(button: ConsolePointerButton) -> ConsoleMouseButton {
+    match button {
+        ConsolePointerButton::Left => ConsoleMouseButton::Left,
+        ConsolePointerButton::Middle => ConsoleMouseButton::Middle,
+        ConsolePointerButton::Right => ConsoleMouseButton::Right,
+    }
+}
+
+fn modifier(modifier: ConsoleModifier) -> ConsoleModifierKey {
+    match modifier {
+        ConsoleModifier::Ctrl => ConsoleModifierKey::Ctrl,
+        ConsoleModifier::Alt => ConsoleModifierKey::Alt,
+        ConsoleModifier::Shift => ConsoleModifierKey::Shift,
+        ConsoleModifier::Meta => ConsoleModifierKey::Meta,
+    }
+}
+
+fn named_key(key: ConsoleNamedKey) -> ConsoleNamedKeyCode {
+    match key {
+        ConsoleNamedKey::Return => ConsoleNamedKeyCode::Return,
+        ConsoleNamedKey::Escape => ConsoleNamedKeyCode::Escape,
+        ConsoleNamedKey::Tab => ConsoleNamedKeyCode::Tab,
+        ConsoleNamedKey::Backspace => ConsoleNamedKeyCode::Backspace,
+        ConsoleNamedKey::ArrowUp => ConsoleNamedKeyCode::ArrowUp,
+        ConsoleNamedKey::ArrowDown => ConsoleNamedKeyCode::ArrowDown,
+        ConsoleNamedKey::ArrowLeft => ConsoleNamedKeyCode::ArrowLeft,
+        ConsoleNamedKey::ArrowRight => ConsoleNamedKeyCode::ArrowRight,
+    }
+}
+
+fn stroke_key(key: ConsoleStrokeKey) -> ConsoleStroke {
+    match key {
+        ConsoleStrokeKey::Char(ch) => ConsoleStroke::Char(ch),
+        ConsoleStrokeKey::Named(key) => ConsoleStroke::Named(named_key(key)),
+    }
+}
+
+/// 没有活动会话时的统一拒绝；重试需要先开始安装，不能靠刷新页面变出画面。
+fn console_unavailable(id: MachineId) -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::ConsoleUnavailable,
+        format!("虚拟机 {id} 没有正在运行的 QMP 控制台"),
+    )
+    .with_hint("先开始恢复/首次启动并等待 QEMU 启动；不要并发启动第二个进程")
+}
+
+/// 取帧失败：通道/帧错误可显式重试；会话过期/结束必须先刷新状态。
+fn map_capture_error(error: ConsoleError) -> ServiceError {
+    let code = error.code();
+    let unavailable = matches!(
+        code,
+        "console_not_attached" | "console_stale_session" | "console_ended" | "session_bind"
+    );
+    let (service_code, hint, retryable) = if unavailable {
+        (
+            ServiceErrorCode::ConsoleUnavailable,
+            "刷新桌面窗口并按当前会话重新连接；旧帧不能用于输入",
+            false,
+        )
+    } else {
+        (
+            ServiceErrorCode::ConsoleCaptureFailed,
+            "可重新取帧；若引擎不支持 screendump，窗口会显示原因而不是伪造画面",
+            true,
+        )
+    };
+    ServiceError::new(service_code, format!("{code}: {error}"))
+        .with_hint(hint)
+        .retryable(retryable)
+}
+
+/// 控制失败：闸门拒绝/引擎拒绝不应自动重放；通道断开归为会话不可用。
+fn map_control_error(error: ConsoleError) -> ServiceError {
+    let code = error.code();
+    let (service_code, hint, retryable) = match code {
+        "console_not_attached"
+        | "console_stale_session"
+        | "console_ended"
+        | "session_bind"
+        | "qmp_not_sent"
+        | "qmp_transport"
+        | "qmp_malformed" => (
+            ServiceErrorCode::ConsoleUnavailable,
+            "刷新桌面窗口并按当前会话重新连接；旧坐标不会重放",
+            false,
+        ),
+        "console_busy" => (
+            ServiceErrorCode::ConsoleInputRejected,
+            "输入可能已发送但未确认；不要自动重试，重新截图后再操作",
+            false,
+        ),
+        "input_engine_rejected" | "qmp_command_rejected" => (
+            ServiceErrorCode::ConsoleInputRejected,
+            "引擎拒绝了输入；检查当前阶段是否提供键盘/绝对指针设备",
+            false,
+        ),
+        _ => (
+            ServiceErrorCode::ConsoleInputRejected,
+            "输入被闸门拒绝；重新截图并确认窗口焦点后再操作",
+            false,
+        ),
+    };
+    ServiceError::new(service_code, format!("{code}: {error}"))
+        .with_hint(hint)
+        .retryable(retryable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taovm_install::console::{FrameMarker, HubFail};
+
+    /// 帧标记的会话/序号必须原样映射，界面不能用旧帧套新会话。
+    #[test]
+    fn frame_mapping_keeps_session_and_sequence() {
+        let marker = FrameMarker {
+            schema: 1,
+            session: 9,
+            seq: 4,
+            width: 1280,
+            height: 800,
+            captured_unix_ms: 1,
+            bytes: 1280 * 800 * 3,
+            checksum: 7,
+        };
+        let info = frame_info(&marker);
+        assert_eq!((info.session, info.seq), (9, 4));
+        assert_eq!((info.width, info.height), (1280, 800));
+    }
+
+    /// 能力声明必须保留 QMP 单帧来源与“未验证真实桌面”。
+    #[test]
+    fn status_never_claims_real_guest_pixels() {
+        let status = HubStatus {
+            session: 2,
+            attached: true,
+            phase: "设置助理".to_owned(),
+            frame: None,
+            absolute_pointer: false,
+            pointer_device: None,
+            watching: true,
+            viewport: None,
+            focus_owned: true,
+            taken_over: false,
+            stop_requested: false,
+            power_down_sent: false,
+            reset_sent: false,
+            ended: None,
+            last_error: None,
+            notes: vec![],
+        };
+        let mapped = status_from_hub(MachineId::new_v4(), &status);
+        assert_eq!(
+            mapped.pixel_source,
+            taovm_application::CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP
+        );
+        assert!(!mapped.verified_guest_pixels);
+        assert!(
+            mapped
+                .notes
+                .iter()
+                .any(|note| note.contains("QMP screendump")),
+            "notes must name the actual pixel source: {:?}",
+            mapped.notes
+        );
+        assert!(
+            mapped
+                .notes
+                .iter()
+                .any(|note| note.contains("关闭桌面窗口不会停止虚拟机")),
+            "notes must state the close/window boundary: {:?}",
+            mapped.notes
+        );
+    }
+
+    /// 控制命令必须把当前会话写进 FrameId，而不是依赖界面序号。
+    #[test]
+    fn control_mapping_binds_the_session_generation() {
+        let command = to_console_command(
+            7,
+            ConsoleControl::PointerMove {
+                frame_seq: 3,
+                x: 10.0,
+                y: 20.0,
+            },
+        );
+        match command {
+            ConsoleCommand::PointerMove { frame, at } => {
+                assert_eq!(frame.session, 7);
+                assert_eq!(frame.seq, 3);
+                assert_eq!((at.x, at.y), (10.0, 20.0));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    /// 会话过期是“不可用”，输入超时是“可能已发送”；二者都不能自动重放。
+    #[test]
+    fn error_mapping_separates_unavailable_from_ambiguous_input() {
+        let stale = map_capture_error(ConsoleError::hub(HubFail::StaleSession, "old generation"));
+        assert_eq!(stale.code(), ServiceErrorCode::ConsoleUnavailable);
+        assert!(!stale.is_retryable());
+
+        let busy = map_control_error(ConsoleError::hub(
+            HubFail::Busy,
+            "no acknowledgement; may have been sent",
+        ));
+        assert_eq!(busy.code(), ServiceErrorCode::ConsoleInputRejected);
+        assert!(!busy.is_retryable());
+        assert!(busy.message().contains("console_busy"));
+    }
+}

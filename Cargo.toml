@@ -8,6 +8,7 @@ members = [
     "crates/taovm-images",
     "crates/taovm-host",
     "crates/taovm-stambha",
+    "crates/taovm-console",
     "crates/taovm-restore",
     "crates/taovm-install",
     "crates/taovm-desktop",
@@ -38,6 +39,7 @@ taovm-application = { path = "crates/application" }
 taovm-infrastructure = { path = "crates/infrastructure" }
 taovm-images = { path = "crates/taovm-images" }
 taovm-stambha = { path = "crates/taovm-stambha" }
+taovm-console = { path = "crates/taovm-console" }
 taovm-restore = { path = "crates/taovm-restore" }
 taovm-install = { path = "crates/taovm-install" }
 serde = { version = "1", features = ["derive"] }

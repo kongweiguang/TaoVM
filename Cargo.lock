@@ -6226,6 +6226,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "taovm-console"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "taovm-desktop"
 version = "0.1.0"
 dependencies = [
@@ -6286,6 +6293,7 @@ version = "0.1.0"
 dependencies = [
  "same-file",
  "serde_json",
+ "taovm-console",
  "taovm-images",
  "taovm-restore",
  "taovm-stambha",
@@ -6341,6 +6349,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
+ "image",
  "taovm-application",
  "taovm-domain",
 ]

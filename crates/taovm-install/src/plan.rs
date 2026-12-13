@@ -28,6 +28,10 @@ use taovm_restore::state::InstallRecord;
 use taovm_stambha::manifest::REL_QEMU;
 use taovm_stambha::plan::Accel;
 
+/// 首次启动/设置助理的图形控制台设备 ID。`screendump` 用它选择同一块
+/// 受控 VGA 控制台；恢复阶段没有该 id，控制台会使用默认控制台。
+pub const CONSOLE_DEVICE_ID: &str = "stela-console";
+
 /// boot-plan 执行接口。生产实现启动固定引擎；测试替身只返回合成 JSON，
 /// 不启动任何外部程序。命令本身由 P09 `LaunchSpec` 构造，调用方不能替换程序。
 pub trait BootPlanner {
@@ -1002,12 +1006,12 @@ impl ParsedQemu {
                     "virtio-blk-pci,drive=volume".to_owned(),
                 ]);
                 for device in [
-                    "VGA,id=stela-console",
-                    "virtio-keyboard-pci",
-                    "virtio-tablet-pci",
-                    "reims-graphics-pci,id=gfx,x-hosted-arm64=on",
+                    format!("VGA,id={CONSOLE_DEVICE_ID}"),
+                    "virtio-keyboard-pci".to_owned(),
+                    "virtio-tablet-pci".to_owned(),
+                    "reims-graphics-pci,id=gfx,x-hosted-arm64=on".to_owned(),
                 ] {
-                    args.extend(["-device".to_owned(), device.to_owned()]);
+                    args.extend(["-device".to_owned(), device]);
                 }
             }
         }

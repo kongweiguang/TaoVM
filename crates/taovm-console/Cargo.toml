@@ -1,0 +1,25 @@
+# @author kongweiguang
+#
+# P10 控制台后端：只借用调用方已建立的唯一 QMP 通道，做有界单帧、坐标换算、
+# 键鼠注入、输入闸门与线程间有界门面。它不启动进程、不建连接、不依赖 UI/存储。
+#
+# 依赖取舍：只保留 serde_json。QMP 协议对象用 `serde_json::Value` 构造，避免为
+# 十几种固定事件新增派生类型；像素与文件格式全部由本 crate 的严格解析器处理。
+
+[package]
+name = "taovm-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "taovm_console"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

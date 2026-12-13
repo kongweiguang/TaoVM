@@ -147,6 +147,12 @@ impl QmpClient {
         self.poisoned.as_deref()
     }
 
+    /// 会话是否仍可发送命令。poisoned 或写端已关闭时必须重建（P09 只能在
+    /// 新进程上重建，不能在同一 stdio 上重连）。
+    pub fn is_usable(&self) -> bool {
+        self.poisoned.is_none() && self.writer.is_some()
+    }
+
     /// 握手：先读 greeting，再发 `qmp_capabilities` 并等到同 id 的 return。
     pub fn handshake(&mut self) -> Result<Greeting> {
         let started = Instant::now();
@@ -224,6 +230,12 @@ impl QmpClient {
     /// 发一条无参数命令并等待匹配 id 的回包。
     pub fn execute(&mut self, command: &str) -> Result<Value> {
         self.execute_inner(command, None, None)
+    }
+
+    /// 发一条带参数命令。参数由调用方用 `serde_json` 构造，避免手拼字符串；
+    /// 控制台的 `screendump`/`input-send-event` 都走这里。
+    pub fn execute_with(&mut self, command: &str, arguments: Value) -> Result<Value> {
+        self.execute_inner(command, Some(arguments), None)
     }
 
     pub fn query_status(&mut self) -> Result<QueryStatus> {

@@ -8,6 +8,7 @@
 //! ordering are view preferences persisted by the parent, not fields on the
 //! machine aggregate.
 
+use super::installation::TaskStatus;
 use super::{DetailTab, Workbench, WorkspacePage, disabled_menu_item};
 use crate::model::LayoutMetrics;
 use crate::{
@@ -395,6 +396,13 @@ impl Workbench {
     ) -> AnyElement {
         let id = machine.id();
         let selected = self.selected == Some(id);
+        let console_active = self.installation.view(id).is_some_and(|view| {
+            view.status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.active)
+                || view.install.status == TaskStatus::Running
+        });
         let renaming = self
             .rename
             .as_ref()
@@ -479,6 +487,7 @@ impl Workbench {
                     favorite,
                     sort,
                     state,
+                    console_active,
                 )
             })
             .child(
@@ -776,6 +785,7 @@ pub(super) fn machine_menu(
     favorite: bool,
     sort: MachineSort,
     state: LifecycleState,
+    console_active: bool,
 ) -> PopupMenu {
     let id = machine.id();
     let settled = state.is_settled();
@@ -787,6 +797,7 @@ pub(super) fn machine_menu(
             .is_available();
 
     let start_weak = weak.clone();
+    let open_weak = weak.clone();
     let edit_weak = weak.clone();
     let snapshot_weak = weak.clone();
     let rename_weak = weak.clone();
@@ -795,7 +806,13 @@ pub(super) fn machine_menu(
     let down_weak = weak.clone();
 
     let mut menu = menu
-        .item(disabled_menu_item("打开桌面", "运行环境未配置"))
+        .item(if console_active {
+            PopupMenuItem::new("打开桌面").on_click(move |_, window, cx| {
+                let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
+            })
+        } else {
+            disabled_menu_item("打开桌面", "后台恢复/首次启动未运行")
+        })
         .item(if can_start {
             PopupMenuItem::new("启动").on_click(move |_, window, cx| {
                 let _ = start_weak.update(cx, |this, cx| this.start_machine_id(id, window, cx));
@@ -806,7 +823,14 @@ pub(super) fn machine_menu(
             disabled_menu_item("启动", "当前状态需要先确认")
         })
         .item(disabled_menu_item("暂停 / 继续", "运行环境未配置"))
-        .item(disabled_menu_item("正常关机", "运行环境未配置"))
+        .item(disabled_menu_item(
+            "正常关机",
+            if console_active {
+                "请在桌面窗口发送"
+            } else {
+                "运行环境未配置"
+            },
+        ))
         .separator()
         .item(
             PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {

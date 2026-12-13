@@ -8,7 +8,10 @@
 //! bars or resource numbers in this module.
 
 use super::sidebar::machine_menu;
-use super::{BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage};
+use super::{
+    BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage,
+    installation::TaskStatus,
+};
 use crate::model::LayoutMetrics;
 use crate::{components, model};
 use ::gpui::{
@@ -187,6 +190,13 @@ impl Workbench {
         let context_machine = machine.clone();
         let favorite = self.preferences.is_favorite(machine.id());
         let sort = self.preferences.sort;
+        let console_active = self.installation.view(machine.id()).is_some_and(|view| {
+            view.status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.active)
+                || view.install.status == TaskStatus::Running
+        });
         let state = machine.state();
         let can_start = state.is_settled()
             && machine.runtime().is_some()
@@ -322,6 +332,7 @@ impl Workbench {
                                 favorite,
                                 sort,
                                 state,
+                                console_active,
                             )
                         }),
                     ),
@@ -554,6 +565,13 @@ impl Workbench {
             .runtime_status
             .as_ref()
             .is_some_and(|status| status.bound && status.ready);
+        let console_active = self.installation.view(machine_id).is_some_and(|view| {
+            view.status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.active)
+                || view.install.status == TaskStatus::Running
+        });
         let draft_dirty = self.config_has_unsaved_changes(cx);
         let info = components::card(cx)
             .when(!metrics.stacked_detail(), |this| {
@@ -766,7 +784,10 @@ impl Workbench {
                             .text_size(px(11.5))
                             .line_height(px(17.))
                             .text_color(rgb(0x8A97A8))
-                            .child("安装系统后在这里显示桌面。"),
+                            .child(
+                                "恢复/首次启动任务运行时，可在独立窗口观察 QMP 单帧；\
+                                 这不是原生桌面采集。",
+                            ),
                     ),
             )
             .child(
@@ -790,9 +811,9 @@ impl Workbench {
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(if runtime_ready {
-                                        "运行环境已就绪；系统安装后将在这里显示桌面。"
+                                        "运行环境已就绪；开始恢复/首次启动后可打开桌面观察窗口。"
                                     } else {
-                                        "绑定并准备运行环境后可打开桌面窗口。"
+                                        "绑定并准备运行环境后可打开桌面观察窗口。"
                                     }),
                             ),
                     )
@@ -801,12 +822,15 @@ impl Workbench {
                             .secondary()
                             .small()
                             .label("打开桌面")
-                            .disabled(true)
-                            .tooltip(if runtime_ready {
-                                "系统安装后可打开桌面"
+                            .disabled(!console_active)
+                            .tooltip(if console_active {
+                                "打开 QMP 单帧观察窗口；关闭窗口不会停止虚拟机"
                             } else {
-                                "绑定并准备运行环境后可打开桌面"
-                            }),
+                                "先开始恢复/首次启动并等待 QEMU 启动；窗口不会自行启动进程"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_desktop_id(machine_id, window, cx)
+                            })),
                     ),
             );
 

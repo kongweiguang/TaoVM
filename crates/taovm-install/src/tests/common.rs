@@ -618,6 +618,67 @@ pub struct FakeDriver {
     lines_at_exit: bool,
     fail_qmp: bool,
     spawn_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    console: Option<FakeConsoleChannel>,
+}
+
+/// 控制台粘合测试用的脚本化通道：只回最小 QMP 形状并写一张 16×12 PPM。
+/// 它不启动进程，也不冒充真实画面。
+pub struct FakeConsoleChannel {
+    ppm: Vec<u8>,
+}
+
+impl FakeConsoleChannel {
+    /// 构造 16×12 的固定 P6 画面。
+    pub fn new() -> Self {
+        let mut ppm = b"P6\n16 12\n255\n".to_vec();
+        ppm.extend(std::iter::repeat_n(0x5Au8, 16 * 12 * 3));
+        Self { ppm }
+    }
+}
+
+impl taovm_console::Channel for FakeConsoleChannel {
+    /// 只实现控制台会发的命令；未知命令明确拒绝，便于发现接线错误。
+    fn execute(
+        &mut self,
+        command: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> taovm_console::Result<serde_json::Value> {
+        match command {
+            "query-mice" => Ok(serde_json::json!({
+                "mice": [{"name": "fake-tablet", "index": 0, "current": true, "absolute": true}]
+            })),
+            "screendump" => {
+                let path = arguments
+                    .and_then(|value| value.get("filename").cloned())
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .ok_or_else(|| {
+                        taovm_console::ConsoleError::qmp(
+                            "screendump",
+                            taovm_console::QmpFail::Malformed,
+                            Some(command),
+                            None,
+                            "missing filename",
+                        )
+                    })?;
+                std::fs::write(path, &self.ppm).map_err(|error| {
+                    taovm_console::ConsoleError::io("write fake screendump", &error)
+                })?;
+                Ok(serde_json::json!({}))
+            }
+            "input-send-event" => Ok(serde_json::json!({})),
+            other => Err(taovm_console::ConsoleError::qmp(
+                "command",
+                taovm_console::QmpFail::CommandRejected,
+                Some(other),
+                None,
+                "fake channel has no such command",
+            )),
+        }
+    }
+
+    fn is_usable(&self) -> bool {
+        true
+    }
 }
 
 impl FakeDriver {
@@ -640,7 +701,20 @@ impl FakeDriver {
             lines_at_exit: false,
             fail_qmp: false,
             spawn_count: None,
+            console: None,
         }
+    }
+
+    /// 提供一个可截图的脚本化控制台通道，用于验证监督线程的 attach/serve。
+    pub fn with_console(mut self) -> Self {
+        self.console = Some(FakeConsoleChannel::new());
+        self
+    }
+
+    /// 调整脚本退出前的轮询次数；控制台粘合测试需要足够时间取一帧。
+    pub fn with_exit_after(mut self, polls: u32) -> Self {
+        self.exit_after = polls;
+        self
     }
 
     /// 共享 spawn 计数；用于断言“无显式重试授权时没有启动新进程”。
@@ -697,6 +771,12 @@ impl MachineDriver for FakeDriver {
 
     fn handshake(&mut self, _cancel: &InstallCancelToken) -> Result<(), taovm_restore::Error> {
         Ok(())
+    }
+
+    fn console_channel(&mut self) -> Option<&mut dyn taovm_console::Channel> {
+        self.console
+            .as_mut()
+            .map(|channel| channel as &mut dyn taovm_console::Channel)
     }
 
     fn query_status(&mut self) -> Result<QmpStatus, taovm_restore::Error> {

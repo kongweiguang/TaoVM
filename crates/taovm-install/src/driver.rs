@@ -18,6 +18,9 @@ use crate::exec::{CommandSpec, SupervisedChild, WaitOutcome};
 use crate::plan::FinalBootPlan;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use taovm_console::{
+    Channel as ConsoleChannel, ConsoleError, QmpFail as ConsoleQmpFail, Result as ConsoleResult,
+};
 use taovm_images::CancelToken;
 use taovm_restore::ErrorCode;
 use taovm_restore::layout::RecoveryLayout;
@@ -85,6 +88,100 @@ pub trait MachineDriver: Send {
     fn join(&mut self);
     /// 返回有界 QMP 事件证据。
     fn qmp_events(&self) -> Vec<QmpEventInfo>;
+    /// 控制台借用同一个 QMP 会话。默认不提供：脚本化测试驱动没有真实画面。
+    /// 生产驱动必须返回内部唯一的 `QmpClient` 适配器，禁止另开连接。
+    fn console_channel(&mut self) -> Option<&mut dyn ConsoleChannel> {
+        None
+    }
+}
+
+/// 把 P09 已持有的 `QmpClient` 适配成控制台通道。
+///
+/// 这个类型不拥有传输之外的生命周期：它只是同一 `QmpClient` 的借用包装，
+/// 随驱动里的 `Option` 存在。控制台因此不可能建立第二路 QMP，也不能在
+/// 通道作废后自行重连。
+struct QmpConsoleChannel {
+    qmp: QmpClient,
+}
+
+impl QmpConsoleChannel {
+    /// 接管已由 P09 启动的 QMP 客户端。
+    fn new(qmp: QmpClient) -> Self {
+        Self { qmp }
+    }
+
+    /// 供驱动自身的握手/状态/停止复用同一会话。
+    fn qmp(&mut self) -> &mut QmpClient {
+        &mut self.qmp
+    }
+}
+
+impl ConsoleChannel for QmpConsoleChannel {
+    fn execute(
+        &mut self,
+        command: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> ConsoleResult<serde_json::Value> {
+        match arguments {
+            Some(arguments) => self.qmp.execute_with(command, arguments),
+            None => self.qmp.execute(command),
+        }
+        .map_err(map_console_qmp)
+    }
+
+    fn is_usable(&self) -> bool {
+        self.qmp.is_usable()
+    }
+}
+
+/// 把 stambha 的 QMP 失败映射成控制台错误，保留“未发出 / 已发出未确认 /
+/// 明确拒绝”的语义。不能压成 `not_sent`：那会让界面在超时后自动重放点击。
+fn map_console_qmp(error: taovm_stambha::Error) -> ConsoleError {
+    match error {
+        taovm_stambha::Error::Qmp {
+            phase,
+            kind,
+            command,
+            id,
+            detail,
+            timed_out,
+        } => {
+            let kind = match kind {
+                taovm_stambha::QmpFail::NotSent => ConsoleQmpFail::NotSent,
+                taovm_stambha::QmpFail::SentUnacknowledged => ConsoleQmpFail::SentUnacknowledged,
+                taovm_stambha::QmpFail::CommandRejected => ConsoleQmpFail::CommandRejected,
+                taovm_stambha::QmpFail::Transport => ConsoleQmpFail::Transport,
+                taovm_stambha::QmpFail::Malformed => ConsoleQmpFail::Malformed,
+                taovm_stambha::QmpFail::Unsupported => ConsoleQmpFail::CommandRejected,
+            };
+            ConsoleError::Qmp {
+                phase,
+                kind,
+                command,
+                id,
+                detail: if timed_out {
+                    format!("{detail} (timed out before acknowledgement)")
+                } else {
+                    detail
+                },
+                timed_out,
+            }
+        }
+        taovm_stambha::Error::Cancelled { phase } => ConsoleError::Timeout {
+            phase,
+            waited_ms: 0,
+        },
+        taovm_stambha::Error::Timeout { phase, waited_ms } => {
+            ConsoleError::Timeout { phase, waited_ms }
+        }
+        other => ConsoleError::qmp(
+            "console",
+            ConsoleQmpFail::Transport,
+            None,
+            None,
+            other.to_string(),
+        ),
+    }
 }
 
 /// 真实 QEMU/QMP 驱动。持有子进程句柄和 QMP 会话，直到被显式停止或 drop。
@@ -95,7 +192,7 @@ pub(crate) struct RealMachineDriver {
     expected_firmware_code_sha256: String,
     trusted_manifest: taovm_stambha::manifest::Manifest,
     child: Option<SupervisedChild>,
-    qmp: Option<QmpClient>,
+    qmp: Option<QmpConsoleChannel>,
     events: Vec<QmpEventInfo>,
     qmp_socket: PathBuf,
 }
@@ -317,7 +414,7 @@ impl MachineDriver for RealMachineDriver {
                 "inspect the child creation; QMP cannot be established without stdio",
             ));
         };
-        self.qmp = Some(QmpClient::start(
+        self.qmp = Some(QmpConsoleChannel::new(QmpClient::start(
             stdout,
             stdin,
             QmpOptions {
@@ -326,7 +423,7 @@ impl MachineDriver for RealMachineDriver {
                 command_timeout: Duration::from_secs(5),
                 cancel: Some(cancel.qemu()),
             },
-        ));
+        )));
         self.child = Some(child);
         Ok(DriverSpawn {
             pid,
@@ -343,7 +440,8 @@ impl MachineDriver for RealMachineDriver {
                 "spawn QEMU first; do not acknowledge a process that was never started",
             )
         })?;
-        qmp.handshake()
+        qmp.qmp()
+            .handshake()
             .map(|_| ())
             .map_err(|error| map_stambha("QMP handshake", error))
     }
@@ -359,6 +457,7 @@ impl MachineDriver for RealMachineDriver {
         let QueryStatus {
             status, running, ..
         } = qmp
+            .qmp()
             .query_status()
             .map_err(|error| map_stambha("QMP query-status", error))?;
         Ok(QmpStatus { status, running })
@@ -374,7 +473,7 @@ impl MachineDriver for RealMachineDriver {
     fn request_stop(&mut self, cancel: &InstallCancelToken) -> Result<StopReport> {
         let mut quit = "not_started".to_owned();
         if let Some(qmp) = self.qmp.as_mut() {
-            quit = match qmp.quit() {
+            quit = match qmp.qmp().quit() {
                 Ok(QuitOutcome::Replied) => "replied".to_owned(),
                 Ok(QuitOutcome::ShutdownEvent(reason)) => {
                     format!("shutdown_event({reason})")
@@ -384,6 +483,7 @@ impl MachineDriver for RealMachineDriver {
                 Err(error) => format!("error({error})"),
             };
             self.events = qmp
+                .qmp()
                 .events()
                 .iter()
                 .map(|event| QmpEventInfo {
@@ -444,6 +544,7 @@ impl MachineDriver for RealMachineDriver {
     fn qmp_events(&self) -> Vec<QmpEventInfo> {
         if let Some(qmp) = self.qmp.as_ref() {
             return qmp
+                .qmp
                 .events()
                 .iter()
                 .map(|event: &QmpEvent| QmpEventInfo {
@@ -453,6 +554,10 @@ impl MachineDriver for RealMachineDriver {
                 .collect();
         }
         self.events.clone()
+    }
+
+    fn console_channel(&mut self) -> Option<&mut dyn ConsoleChannel> {
+        self.qmp.as_mut().map(|qmp| qmp as &mut dyn ConsoleChannel)
     }
 }
 

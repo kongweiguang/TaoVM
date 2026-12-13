@@ -7,8 +7,11 @@
 //! diagnostics are modal dialogs because they are short and must return focus to
 //! the action that opened them.
 
+use super::installation::TaskStatus;
 use super::{ToastKind, Workbench, about_scroll_height, dialog_width, shortcut_row};
-use crate::{PRODUCT_NAME, components, settings, shortcuts, wizard::WizardView};
+use crate::{
+    PRODUCT_NAME, components, desktop::DesktopView, settings, shortcuts, wizard::WizardView,
+};
 use ::gpui::{
     AnyWindowHandle, App, Bounds, Context, ParentElement as _, Styled as _, Window, WindowBounds,
     WindowOptions, div, point, px, size,
@@ -23,6 +26,63 @@ use gpui_kit::*;
 use taovm_application::WorkspaceDiagnostics;
 
 impl Workbench {
+    /// P10：打开这台机器的桌面观察窗口。只有活动安装/恢复任务才允许打开；
+    /// 窗口会显示 QMP 单帧，不可用时给出原因与重试，不伪造画面。
+    pub(super) fn open_desktop_id(
+        &mut self,
+        id: taovm_domain::MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(machine) = self.machines.iter().find(|machine| machine.id() == id) else {
+            self.show_toast("先选择一台虚拟机", ToastKind::Info, cx);
+            return;
+        };
+        let available = self.installation.view(id).is_some_and(|view| {
+            view.status
+                .value
+                .as_ref()
+                .is_some_and(|status| status.active)
+                || view.install.status == TaskStatus::Running
+        });
+        if !available {
+            self.show_toast(
+                "后台恢复/首次启动任务未运行；先开始安装并等待 QEMU 启动，桌面窗口不会自行启动进程",
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        if let Some(handle) = self
+            .desktop_windows
+            .get(&id)
+            .copied()
+            .filter(|handle| window_exists(cx, *handle))
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            self.show_toast("桌面窗口已打开", ToastKind::Info, cx);
+            return;
+        }
+        self.desktop_windows.remove(&id);
+        let backend = self.backend.clone();
+        let machine_id = id;
+        let name = machine.name().as_str().to_owned();
+        let parent = window.bounds();
+        let options =
+            child_window_options(parent, &format!("{name} — 桌面"), 1120., 760., 790., 560.);
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| DesktopView::new(window, cx, backend, machine_id, name))
+        }) {
+            Ok((handle, view)) => {
+                self.desktop_windows.insert(id, handle);
+                view.update(cx, |view, cx| view.start(cx));
+            }
+            Err(error) => {
+                self.show_toast(format!("无法打开桌面窗口：{error}"), ToastKind::Info, cx);
+            }
+        }
+    }
+
     /// Open the four-step wizard as a separate window. If it is already open, do
     /// not create a second draft; the existing window stays where it is.
     pub(super) fn open_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -413,7 +473,8 @@ fn about_content(cx: &App) -> impl IntoElement {
                 .text_color(cx.theme().muted_foreground)
                 .child(
                     "TaoVM 是本地优先的虚拟机工作台。当前版本提供配置存储、工作台、\
-                     主题与建机配置；运行环境、桌面画面和 MCP 暂不可用。",
+                     主题、建机配置、运行环境绑定与安装监督；桌面窗口是 QMP 单帧观察，\
+                     正常启动引擎、Tools 与 MCP 仍暂不可用。",
                 ),
         )
         .child(div().h(px(1.)).w_full().bg(cx.theme().border))

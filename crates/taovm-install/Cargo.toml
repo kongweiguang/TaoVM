@@ -23,6 +23,7 @@ path = "src/lib.rs"
 serde_json.workspace = true
 same-file.workspace = true
 uuid.workspace = true
+taovm-console.workspace = true
 taovm-images.workspace = true
 taovm-restore.workspace = true
 taovm-stambha.workspace = true

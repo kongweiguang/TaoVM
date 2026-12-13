@@ -42,7 +42,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use taovm_application::{LoadIssue, WindowGeometry, WorkbenchBackend, WorkbenchPreferences};
 use taovm_domain::{HostPlatform, Machine, MachineId};
 
@@ -219,6 +219,8 @@ pub struct Workbench {
     wizard_window: Option<AnyWindowHandle>,
     settings_window: Option<AnyWindowHandle>,
     settings_entity: Option<Entity<crate::settings::SettingsView>>,
+    /// P10 每台机器最多一个桌面观察窗口；关闭窗口不停止虚拟机。
+    desktop_windows: HashMap<MachineId, AnyWindowHandle>,
     sidebar_drag: Option<SidebarDragStart>,
     _subscriptions: Vec<Subscription>,
     _appearance_subscription: Subscription,
@@ -377,6 +379,7 @@ impl Workbench {
             wizard_window: None,
             settings_window: None,
             settings_entity: None,
+            desktop_windows: HashMap::new(),
             sidebar_drag: None,
             _subscriptions: subscriptions,
             _appearance_subscription: appearance_subscription,
