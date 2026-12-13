@@ -7,9 +7,9 @@
 //! either shows a real read-only fact (data root, shortcuts, host) or names the
 //! missing backend. There are no decorative switches that do nothing.
 
-use crate::{actions::CloseOverlay, components};
+use crate::{actions::CloseOverlay, components, error::UiError};
 use ::gpui::{
-    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement,
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use gpui_kit::component::{
@@ -20,9 +20,23 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
+use std::sync::Arc;
+use taovm_application::host::HostProbeRequest;
+use taovm_application::{CancelToken, WorkbenchBackend};
 use taovm_domain::HostPlatform;
 
+mod host_environment;
 mod sections;
+
+/// Latest user-edited probe inputs.
+///
+/// The settings window publishes them before each run; the workbench observes the
+/// global and persists the value into `ui-state.json`. That keeps the view free
+/// of filesystem access while still restoring explicitly supplied paths.
+#[derive(Clone, Default)]
+pub struct HostProbeInputs(pub HostProbeRequest);
+
+impl Global for HostProbeInputs {}
 
 /// Fixed settings categories from the reviewed design. The order is the nav
 /// order and the search walks the same list.
@@ -110,6 +124,21 @@ impl SettingsSection {
     }
 }
 
+/// Everything the workbench hands to a new settings window.
+///
+/// Grouping the arguments keeps the constructor readable and makes the source of
+/// each value explicit: the view receives loaded preferences, the display-only
+/// data root and the backend handle, and never reads those itself.
+pub struct SettingsSeed {
+    pub host: HostPlatform,
+    pub section: SettingsSection,
+    pub data_root: String,
+    pub notices: Vec<String>,
+    pub parent_window: AnyWindowHandle,
+    pub backend: Arc<dyn WorkbenchBackend>,
+    pub host_probe_request: HostProbeRequest,
+}
+
 /// The settings view. It holds no machine mutation path; the only writable
 /// setting here is the global appearance preference.
 pub struct SettingsView {
@@ -121,22 +150,41 @@ pub struct SettingsView {
     parent_window: AnyWindowHandle,
     focus_handle: FocusHandle,
     clear_search_pending: bool,
+    backend: Arc<dyn WorkbenchBackend>,
+    host_probe: host_environment::HostEnvironmentState,
+    runtime_dir_input: Entity<InputState>,
+    firmware_input: Entity<InputState>,
     _search_subscription: Subscription,
 }
 
 impl SettingsView {
     /// Build the window with the requested category preselected. The caller
-    /// supplies already-loaded startup notices and the data-root label.
-    pub fn new(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        host: HostPlatform,
-        section: SettingsSection,
-        data_root: String,
-        notices: Vec<String>,
-        parent_window: AnyWindowHandle,
-    ) -> Self {
+    /// supplies a [`SettingsSeed`] so the probe runs through the application
+    /// contract and the explicit asset paths come from preferences.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, seed: SettingsSeed) -> Self {
+        let SettingsSeed {
+            host,
+            section,
+            data_root,
+            notices,
+            parent_window,
+            backend,
+            host_probe_request,
+        } = seed;
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
+        let runtime_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 D:\\TaoVM\\runtimes\\stambha-hosted\\preview.3")
+        });
+        if let Some(runtime_dir) = host_probe_request.runtime_dir.clone() {
+            runtime_dir_input.update(cx, |state, cx| state.set_value(runtime_dir, window, cx));
+        }
+        let firmware_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 D:\\firmware\\stambha-amd-wire3.efi")
+        });
+        if let Some(firmware) = host_probe_request.firmware_paths.first().cloned() {
+            firmware_input.update(cx, |state, cx| state.set_value(firmware, window, cx));
+        }
         let subscription = cx.subscribe_in(
             &search,
             window,
@@ -151,9 +199,22 @@ impl SettingsView {
         window.defer(cx, move |window, cx| {
             window.focus(&initial_focus, cx);
         });
+        // Start the first probe after the first frame instead of inside the
+        // constructor or render: the window opens immediately and the PowerShell
+        // call/hashing happens on the background executor.
+        let probe_weak = cx.entity().downgrade();
+        window.defer(cx, move |_window, cx| {
+            if let Some(this) = probe_weak.upgrade() {
+                this.update(cx, |this, cx| this.maybe_start_probe(cx));
+            }
+        });
         let parent_for_close = parent_window;
+        // Closing the settings window must not leave a probe running against a
+        // dead view; the worker observes this token between stages and hashes.
+        let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             let _ = parent_for_close.update(cx, |_, window, _| window.activate_window());
+            let _ = weak.update(cx, |this, cx| this.cancel_probe(cx));
             true
         });
         Self {
@@ -165,15 +226,76 @@ impl SettingsView {
             parent_window,
             focus_handle,
             clear_search_pending: false,
+            backend,
+            host_probe: host_environment::HostEnvironmentState::default(),
+            runtime_dir_input,
+            firmware_input,
             _search_subscription: subscription,
         }
     }
 
+    /// Start one read-only probe on the background executor.
+    ///
+    /// The request is built from the two explicit path fields, published to the
+    /// workbench through [`HostProbeInputs`] for persistence, and executed by the
+    /// backend. The generation returned by `begin` discards a late result from an
+    /// older run; render stays responsive because nothing here blocks.
+    pub(super) fn start_probe(&mut self, cx: &mut Context<Self>) {
+        if self.host_probe.is_running() {
+            return;
+        }
+        let request = host_environment::request_from_inputs(
+            self.runtime_dir_input.read(cx).value().as_ref(),
+            self.firmware_input.read(cx).value().as_ref(),
+        );
+        cx.set_global(HostProbeInputs(request.clone()));
+        let cancel = CancelToken::new();
+        let generation = self.host_probe.begin(cancel.clone());
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.probe_host_environment(request, &cancel) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .host_probe
+                    .apply(generation, result.map_err(UiError::from))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Request cancellation of the running probe.
+    ///
+    /// The status stays "正在取消" until the worker returns `Cancelled`, so the
+    /// page never claims the probe stopped while PowerShell is still exiting.
+    pub(super) fn cancel_probe(&mut self, cx: &mut Context<Self>) {
+        if self.host_probe.request_cancel() {
+            cx.notify();
+        }
+    }
+
+    /// Start the first probe when the active category needs it.
+    ///
+    /// Failure and cancellation are not retried here: the reason stays visible
+    /// and `start_probe` is only reachable from the user's "检测" action.
+    fn maybe_start_probe(&mut self, cx: &mut Context<Self>) {
+        if host_environment::should_auto_start(self.section, &self.host_probe) {
+            self.start_probe(cx);
+        }
+    }
+
     /// Select a category from another window, such as the status-bar MCP entry.
-    /// Clear the search on the next frame so the requested category is visible.
-    pub(crate) fn set_section(&mut self, section: SettingsSection) {
+    /// Clear the search on the next frame so the requested category is visible
+    /// and start the host probe when this category needs it.
+    pub(crate) fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.section = section;
         self.clear_search_pending = true;
+        self.maybe_start_probe(cx);
     }
 
     /// 当前搜索词；空值表示按分类显示。
@@ -186,6 +308,7 @@ impl SettingsView {
         self.section = section;
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.maybe_start_probe(cx);
         cx.notify();
     }
 
@@ -325,6 +448,15 @@ impl Focusable for SettingsView {
     }
 }
 
+impl Drop for SettingsView {
+    /// 所有销毁路径都要停止探测：Esc 的 `remove_window` 不会触发
+    /// `on_window_should_close`，父窗口退出也可能直接丢弃视图。取消令牌是共享的，
+    /// 后台 PowerShell/哈希在下一个阶段或分块边界看到后就会停止。
+    fn drop(&mut self) {
+        self.host_probe.request_cancel();
+    }
+}
+
 impl Render for SettingsView {
     /// Compose title bar, nav and one scrolling content column.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -332,14 +464,20 @@ impl Render for SettingsView {
             self.search
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
+        // First-frame probe start happens in the deferred callback registered by
+        // the constructor, so render never spawns a task.
         v_flex()
             .id("taovm-settings")
             .size_full()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|this, _: &CloseOverlay, window, _cx| {
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                // Esc calls `remove_window` directly, which does not run the
+                // platform close hook; cancel here as well as in `Drop` so the
+                // probe stops on every close path.
+                this.cancel_probe(cx);
                 let _ = this
                     .parent_window
-                    .update(_cx, |_, window, _| window.activate_window());
+                    .update(cx, |_, window, _| window.activate_window());
                 window.remove_window();
             }))
             .bg(cx.theme().background)

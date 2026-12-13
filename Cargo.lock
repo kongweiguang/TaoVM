@@ -6176,6 +6176,7 @@ name = "taovm-application"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "taovm-domain",
 ]
 
@@ -6200,6 +6201,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "taovm-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "taovm-application",
+]
+
+[[package]]
 name = "taovm-infrastructure"
 version = "0.1.0"
 dependencies = [
@@ -6219,6 +6230,7 @@ dependencies = [
  "serde_json",
  "taovm-application",
  "taovm-domain",
+ "taovm-host",
  "taovm-infrastructure",
 ]
 

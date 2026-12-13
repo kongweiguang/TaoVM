@@ -10,6 +10,7 @@
 
 pub mod cancel;
 pub mod error;
+pub mod host;
 pub mod ports;
 pub mod service;
 pub mod workbench;

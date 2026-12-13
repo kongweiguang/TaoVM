@@ -1,0 +1,164 @@
+{
+  "ps": {
+    "ok": true,
+    "data": {
+      "version": "7.7.0",
+      "edition": "Core"
+    }
+  },
+  "os": {
+    "ok": true,
+    "data": {
+      "caption": "Microsoft Windows 11 专业版",
+      "version": "10.0.26300",
+      "build": "26300",
+      "ubr": 10075,
+      "display_version": "26H2",
+      "arch": "64 位"
+    }
+  },
+  "cpu": {
+    "ok": true,
+    "data": [
+      {
+        "name": "AMD Ryzen 9 7950X 16-Core Processor",
+        "manufacturer": "AuthenticAMD",
+        "cores": 16,
+        "logical": 32,
+        "max_clock_mhz": 4501,
+        "arch": 9,
+        "virtualization_firmware_enabled": true
+      }
+    ]
+  },
+  "memory": {
+    "ok": true,
+    "data": {
+      "total_kb": 66215788,
+      "free_kb": 37256072
+    }
+  },
+  "disk": {
+    "ok": true,
+    "data": {
+      "device_id": "C:",
+      "size_bytes": 1998993747968,
+      "free_bytes": 293815652352,
+      "file_system": "NTFS",
+      "drive_type": 3
+    }
+  },
+  "computer": {
+    "ok": true,
+    "data": {
+      "hypervisor_present": true
+    }
+  },
+  "feature": {
+    "ok": true,
+    "data": {
+      "name": "HypervisorPlatform",
+      "install_state": 2
+    }
+  },
+  "whpx": {
+    "ok": true,
+    "data": {
+      "call_ok": true,
+      "hresult": 0,
+      "api_hypervisor_present": true,
+      "error": null,
+      "dll_present": true,
+      "dll_version": "10.0.26100.10068 (WinBuild.160101.0800)"
+    }
+  },
+  "gpus": {
+    "ok": true,
+    "data": [
+      {
+        "name": "GameViewer Virtual Display Adapter",
+        "compatibility": "GameViewer",
+        "driver_version": "15.6.5.199",
+        "driver_date": "2026-02-28",
+        "status": "Error",
+        "config_manager_error": 22,
+        "pnp_id": "ROOT\\DISPLAY\\0000"
+      },
+      {
+        "name": "NVIDIA GeForce RTX 5080",
+        "compatibility": "NVIDIA",
+        "driver_version": "32.0.16.1088",
+        "driver_date": "2026-07-22",
+        "status": "OK",
+        "config_manager_error": 0,
+        "pnp_id": "PCI\\VEN_10DE&DEV_2C02&SUBSYS_89D71043&REV_A1\\9C84F0BB0A2DB04800"
+      },
+      {
+        "name": "AMD Radeon(TM) Graphics",
+        "compatibility": "Advanced Micro Devices, Inc.",
+        "driver_version": "32.0.21042.62",
+        "driver_date": "2026-04-17",
+        "status": "OK",
+        "config_manager_error": 0,
+        "pnp_id": "PCI\\VEN_1002&DEV_164E&SUBSYS_88771043&REV_C1\\4&1EBE6A9C&0&0041"
+      }
+    ]
+  },
+  "vulkan_loader": {
+    "ok": true,
+    "data": {
+      "loader_present": true,
+      "loader_version": "1.4.341.0",
+      "icd_manifests": []
+    }
+  },
+  "npcap": {
+    "ok": true,
+    "data": {
+      "wpcap_present": true,
+      "packet_present": true,
+      "driver_present": true,
+      "winpcap_dll_present": false,
+      "service_present": true,
+      "service_status": "Running",
+      "driver_version": "1.90",
+      "library_version": "1.10.7"
+    }
+  },
+  "nics": {
+    "ok": true,
+    "source": "Get-NetAdapter",
+    "data": [
+      {
+        "name": "WLAN 2",
+        "description": "MediaTek Wi-Fi 7 MT7925 Wireless LAN Card",
+        "status": "Not Present",
+        "media": "Native 802.11",
+        "link_speed": "0 bps",
+        "virtual_adapter": false,
+        "driver_version": "5.4.0.3044",
+        "driver_provider": "MediaTek, Inc."
+      },
+      {
+        "name": "以太网",
+        "description": "Realtek PCIe 2.5GbE Family Controller",
+        "status": "Up",
+        "media": "802.3",
+        "link_speed": "1 Gbps",
+        "virtual_adapter": false,
+        "driver_version": "1125.21.903.2024",
+        "driver_provider": "Realtek"
+      },
+      {
+        "name": "WLAN",
+        "description": "MediaTek Wi-Fi 7 MT7925 Wireless LAN Card",
+        "status": "Disconnected",
+        "media": "Native 802.11",
+        "link_speed": "0 bps",
+        "virtual_adapter": false,
+        "driver_version": "5.4.0.3044",
+        "driver_provider": "MediaTek, Inc."
+      }
+    ]
+  }
+}

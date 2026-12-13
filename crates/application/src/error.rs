@@ -35,6 +35,13 @@ pub enum ServiceErrorCode {
     ObservationRejected,
     OperationInProgress,
     Cancelled,
+    /// The read-only host probe exceeded its own budget. Retrying is safe
+    /// because nothing was modified; the message names the stage that ran long.
+    HostProbeTimedOut,
+    /// The probe could not complete for a non-cancellation reason (entry I/O).
+    /// The machine facts in the report are not affected because no report is
+    /// produced in this case.
+    HostProbeFailed,
     Internal,
 }
 
@@ -60,6 +67,8 @@ impl ServiceErrorCode {
             Self::ObservationRejected => "TAOVM_APP_OBSERVATION_REJECTED",
             Self::OperationInProgress => "TAOVM_APP_OPERATION_IN_PROGRESS",
             Self::Cancelled => "TAOVM_APP_CANCELLED",
+            Self::HostProbeTimedOut => "TAOVM_APP_HOST_PROBE_TIMEOUT",
+            Self::HostProbeFailed => "TAOVM_APP_HOST_PROBE_FAILED",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

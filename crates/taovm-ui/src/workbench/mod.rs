@@ -24,6 +24,7 @@ use crate::{
     appearance::{self, AppearancePreference},
     error::UiError,
     model::restored_selection,
+    settings::HostProbeInputs,
     shortcuts,
 };
 use ::gpui::{
@@ -275,6 +276,18 @@ impl Workbench {
 
         subscriptions.push(system_subscription);
 
+        // The settings window publishes the explicit probe paths as a global
+        // before each run. Persisting here keeps the view out of the filesystem
+        // while still restoring the user's paths after a restart.
+        let host_probe_subscription = cx.observe_global::<HostProbeInputs>(|this, cx| {
+            let request = cx.global::<HostProbeInputs>().0.clone();
+            if this.preferences.host_probe != request {
+                this.preferences.host_probe = request;
+                this.persist_preferences(cx);
+            }
+        });
+        subscriptions.push(host_probe_subscription);
+
         // Main-window close is guarded here: a dirty config draft, an open
         // wizard, or an in-flight mutation must not be discarded by the OS close
         // button. The desktop entry only handles the already-approved quit.
@@ -285,6 +298,7 @@ impl Workbench {
         });
 
         cx.set_global(PreferencesSnapshot(preferences.clone()));
+        cx.set_global(HostProbeInputs(preferences.host_probe.clone()));
 
         let initial_focus = focus_handle.clone();
         window.defer(cx, move |window, cx| {
@@ -913,7 +927,15 @@ impl Workbench {
             wizard_open,
             self.config_has_unsaved_changes(cx),
         ) {
-            crate::model::CloseDecision::Allow => true,
+            crate::model::CloseDecision::Allow => {
+                // Closing the main window quits the app. Stop a settings probe that
+                // may still be waiting on PowerShell or hashing files so quitting
+                // does not leave a child process running behind the UI.
+                if let Some(entity) = self.settings_entity.clone() {
+                    entity.update(cx, |view, cx| view.cancel_probe(cx));
+                }
+                true
+            }
             crate::model::CloseDecision::Block => {
                 if self.busy.is_some() || self.rename.is_some() || writes_pending {
                     self.show_toast("请等待当前操作完成", ToastKind::Info, cx);
@@ -937,6 +959,9 @@ impl Workbench {
     /// "继续编辑"; only the explicit discard exits the process.
     fn open_exit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = dialog_width(window.bounds().size.width, 420.);
+        // The discard-and-quit path does not pass through the window close guard
+        // again, so stop a settings probe here before the process exits.
+        let settings = self.settings_entity.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
             dialog.title("退出 TaoVM？").width(width).child(
                 v_flex()
@@ -962,9 +987,17 @@ impl Workbench {
                                 Button::new("exit-discard")
                                     .danger()
                                     .label("放弃并退出")
-                                    .on_click(|_, window, cx| {
-                                        window.close_dialog(cx);
-                                        cx.quit();
+                                    .on_click({
+                                        let settings = settings.clone();
+                                        move |_, window, cx| {
+                                            if let Some(entity) = settings.as_ref() {
+                                                entity.update(cx, |view, cx| {
+                                                    view.cancel_probe(cx);
+                                                });
+                                            }
+                                            window.close_dialog(cx);
+                                            cx.quit();
+                                        }
                                     }),
                             ),
                     ),

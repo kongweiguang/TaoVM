@@ -5,9 +5,21 @@
 
 本仓库不重复记录阶段状态。阶段划分、验收条件与唯一进度表见外层[实施计划](../../TaoVM-实施计划.md)与[实施进度](../../TaoVM-实施进度.md)；两份文件不在本仓库内。下文能力均为目标，未在真实环境验证前不承诺可用。
 
-## 当前实现（P05 原生工作台，P04 持久化）
+## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测）
 
-P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；仍然没有运行引擎，所以安装、启动、桌面画面、Tools、快照、MCP 与资源采样都被明确阻断或标注为不可用。
+P06b 把 P06a 隔离验收通过的只读宿主探测接入产品，形成 `taovm-host` 适配器、`taovm-application::host` 报告契约，以及设置·运行环境/开发与诊断的真实入口。P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；仍然没有运行引擎，所以安装、启动、桌面画面、Tools、快照、MCP 与资源采样都被明确阻断或标注为不可用。
+
+P06b 已实现：
+
+- 新增 `taovm-host`：系统/CPU/内存/数据盘、`WHvGetCapability`、GPU 与 Vulkan 物理设备、物理网卡/Npcap/桥接前置条件、显式运行时清单逐文件 SHA-256、显式固件哈希与 PE/固件卷头、检查清单建议。
+- 报告契约与取消令牌位于 `taovm-application::host`；UI 只依赖应用层，由 `taovm-manager` 在 GPUI 后台执行器上调用适配器，渲染不等待进程或哈希。
+- 设置·运行环境：首次进入自动探测一次；显示“正在检测/正在取消/检测完成/检测失败/已取消”、原因与“重新检测/取消”；取消是独立终态，提示“已取消，未更改设置”并可重试，不显示红色错误；可选填写绝对路径的运行时目录与固件文件，默认留空且不扫描旧环境；点击检测时把输入写入 `ui-state.json` 的 `host_probe`，重启回填。
+- 设置·开发与诊断：同一份探测结果、探测边界说明和启动恢复提示；主窗口状态栏“诊断”对话框提供“打开运行环境”入口。
+- WHPX API 与 Windows 可选功能分开展示，静态元数据与 API 冲突时保留“证据冲突”警告；内存同时显示总量与当前空闲，数据盘显示剩余空间；运行时显示 kind/commit/API、manifest SHA-256、完整性计数与五个关键文件角色；固件显示 SHA-256 与关联/已知样本说明。
+- 安全：只运行库内固定 PowerShell 脚本（`-EncodedCommand`，数据目录经环境变量作为纯数据传入）；PowerShell 按“标准 MSI → 官方 Microsoft Store 包（发布者 `8wekyb3d8bbwe`，WindowsApps 根目录）→ 系统 5.1 回退”选择，商店发现只用 5.1 执行一次固定 `Get-AppxPackage` 只读查询并由 Rust 校验；不使用 PATH、当前目录或应用执行别名，5.1 回退在报告与设置页明确标注；清单条目拒绝 `..`/绝对路径/UNC 并做 realpath 包含检查；哈希按 64 KiB 分块检查取消与总截止时间；不请求管理员权限、不执行运行时或固件二进制。
+- `xtask` 增加 `taovm-host` 成员、依赖边、lib-only、直接依赖白名单；新增 UI 源码门禁，禁止 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_infrastructure` 直接进入视图层。
+
+P06b 不声明：探测到 WHPX API 成功、Vulkan 设备或运行时哈希一致，都不等于虚拟机可启动；未创建 WHPX 分区、未启动 VM、未渲染、未建立网络。
 
 P05 已实现：
 
@@ -19,7 +31,7 @@ P05 已实现：
 - 独立四步建机窗口：操作系统家族 → 镜像来源/版本 → 硬件与网络 → 预检确认；上一步保留输入；名称、CPU、内存、磁盘、桥接与 macOS 内存下限由领域校验；保存后立即选中并读回。当前只提供“稍后安装（仅保存配置）”，不会把保存写成安装成功。
 - 搜索式配置编辑：分类导航、字段生效时机、真实保存/放弃/恢复推荐；名称/描述/CPU/内存/磁盘/网络/剪贴板/显示/工具/共享移除；固件、系统和架构按只读原因展示。
 - 后台执行列表、创建、改名、配置保存、启动、任务取消、偏好保存和诊断读取；请求带代次，关闭窗口后的回调因 weak entity 失效；保存/改名/创建/启动错误就地显示并给出安全重试。主窗关闭会拦截脏配置草稿、打开的新建向导和在途保存；偏好退出刷新在后台执行，旧代次不能覆盖新代次。
-- 独立设置窗口：13 个分类、搜索、实际主题切换、数据目录/快捷键/宿主只读事实；未接入的类别逐项说明，不使用假开关。
+- 独立设置窗口：13 个分类、搜索、实际主题切换、数据目录/快捷键/宿主只读事实；“运行环境”与“开发与诊断”接真实宿主探测（含 PowerShell 来源、取消正常终态、重试与显式运行时/固件路径），其余未接入类别逐项说明，不使用假开关。
 
 P04 已实现：
 
@@ -29,9 +41,9 @@ P04 已实现：
 - `taovm-manager`：唯一装配层；打开数据根、修复投影、执行恢复、构造 `MachineService` 与 `NoEngine`，并向 UI 暴露 `WorkbenchBackend`；偏好文件读写也在后台执行。
 - `xtask`：成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 只依赖应用/领域/管理器，不依赖基础设施。
 
-未实现：虚拟化引擎、镜像导入与识别、安装任务执行器、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
+未实现：虚拟化引擎、镜像导入与识别、安装任务执行器、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
 
-未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。
+未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。宿主探测在 P06a 隔离目录与本机真实运行时上只读复跑过，并确认使用官方商店 PowerShell 7.7；设置页可见交互、取消、Esc 关闭与真实点击仍需原生窗口验收。
 
 ## 开发与门禁
 
@@ -41,6 +53,8 @@ Windows x64 是当前验收平台；macOS 是目标平台，P05 原生窗口尚�
 cargo run -p taovm-desktop
 cargo run -p taovm-desktop -- --data-dir <隔离临时目录>
 cargo run -p taovm-desktop -- --check
+cargo run -p taovm-host --example probe -- --data-dir <绝对临时目录>
+cargo run -p taovm-host --example probe -- --data-dir <绝对临时目录> --runtime <绝对运行时目录> --firmware <绝对 efi> --compact
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -50,7 +64,7 @@ cargo xtask ci
 
 `--check` 与 `--help` 不初始化 GPUI、不打开窗口，也不创建数据目录；`--data-dir` 只在该次运行和写入偏好时使用。默认数据根在 Windows 为 `%LOCALAPPDATA%\TaoVM`，macOS 为 `~/Library/Application Support/TaoVM`，Linux 按 `XDG_DATA_HOME`，不会回退到当前工作目录。
 
-`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施，其他越层边失败。
+`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、host、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施与宿主探测适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_infrastructure`。
 
 P04 的 SQLite 通过 `rusqlite 0.43`（MIT）以 bundled 方式引入，内含 SQLite（public domain），Windows 与 macOS 使用同一版本；`uuid 1`（Apache-2.0/MIT）只用于强类型标识；`fs2 0.4`（MIT/Apache-2.0）提供进程崩溃自动释放的 OS 文件锁。首次构建会编译 SQLite，耗时高于纯 Rust crate。核心用例可用 `cargo test -p taovm-domain -p taovm-application -p taovm-infrastructure -p taovm-manager` 单独验证。
 
@@ -82,17 +96,19 @@ cargo run -p taovm-desktop -- --data-dir $root
 5. 收藏/排序/侧栏：收藏同一台机器后它同时出现在“收藏”和“我的虚拟机”，选中态同步；切换最近使用/名称/创建时间/手动后重启保持；拖动分隔条 204–320px、双击复位、`Ctrl+B` 收起为 58px，重启后宽度与收起状态保留。窗口缩到 720×560 检查无整页横向滚动、主操作可见；低于 900px 侧栏为图标栏，展开为抽屉并可点遮罩或 Esc 关闭。
 6. 主题：外观菜单与 `Ctrl+Shift+L` 在跟随系统→浅色→深色间循环；设置→外观也可切换；重启后保留。检查标题栏、侧栏、卡片、选中行、错误/状态色与禁用项；深色不是浅色反相。
 7. 阻断与错误：点击概览“启动”，应出现缺少运行时或能力未验证的就地错误并保持已关机；概览显示“暂无画面/暂无采样”，无示例机器、假截图或假指标。图片页“导入镜像”、快照页“创建快照”、互通页“安装 Tools”、设置 MCP 按钮都应显示具体限制对话框或可见原因。
-8. 设置与关于：侧栏“设置”打开独立窗口，13 个分类可切换、搜索可过滤并保留分类上下文；MCP 分类明确未启用；关于页显示版本、宿主和快捷键。设置窗口关闭不退出主窗口；主窗口关闭退出进程。
-9. 重开与恢复：关闭主窗口后重新运行同一 `--data-dir`，确认机器、收藏、排序、选择、主题、侧栏宽度和窗口位置/尺寸恢复；将某台机器的 `machines/<uuid>/machine.json` 改为非法 JSON 后重开，确认启动诊断报告修复、列表仍可用、投影被重写为合法 JSON。
+8. 设置与关于：侧栏“设置”打开独立窗口，13 个分类可切换、搜索可过滤并保留分类上下文；进入“运行环境”自动开始只读检测并显示真实分区，可取消、重新检测、填写绝对路径的运行时/固件；PowerShell 行显示商店/MSI 来源；进入“开发与诊断”显示同一份结果、边界说明与启动恢复提示；MCP 分类明确未启用；关于页显示版本、宿主和快捷键。设置窗口关闭不退出主窗口；主窗口关闭退出进程。
+9. 宿主探测与诊断：状态栏“诊断”打开存储诊断，包含“宿主探测 → 设置·运行环境”和“打开运行环境”按钮；探测失败时页面保留错误码、原因与“重新检测”；取消后显示独立的“已取消”与“已取消，未更改设置”，可重新检测，不显示红色报错；`Esc` 关闭设置后不应继续跑探测；不填运行时/固件时仍显示系统、WHPX、GPU/Vulkan、网络与建议，并明确“未指定”。
+10. 重开与恢复：关闭主窗口后重新运行同一 `--data-dir`，确认机器、收藏、排序、选择、主题、侧栏宽度和窗口位置/尺寸恢复；将某台机器的 `machines/<uuid>/machine.json` 改为非法 JSON 后重开，确认启动诊断报告修复、列表仍可用、投影被重写为合法 JSON。
 
 无窗口可复跑用例：
 
 ```powershell
 cargo test -p taovm-manager
 cargo test -p taovm-ui
+cargo test -p taovm-host
 ```
 
-`taovm-manager` 测试用各自新建临时目录，覆盖真实创建、保存、切机选择、关闭重开、非法名称/资源、无引擎启动保持已关机、修订冲突不覆盖、损坏投影修复与偏好读回。它们不替代上面的原生窗口与真实引擎验收。
+`taovm-manager` 测试用各自新建临时目录，覆盖真实创建、保存、切机选择、关闭重开、非法名称/资源、无引擎启动保持已关机、修订冲突不覆盖、损坏投影修复、偏好读回与宿主探测请求的路径/取消/错误分类。`taovm-ui` 覆盖工作台视图状态与宿主探测行（WHPX 分行、冲突、PowerShell 来源与 5.1 回退、内存/磁盘、运行时/固件哈希、建议分级、代次、取消正常终态与重新发起、首次触发）。`taovm-host` 覆盖真实本机探测、受信任 PowerShell 选择、相对路径/固件数量拒绝、运行时篡改/缺失/路径逃逸、固件格式与端到端资产关联。它们不替代上面的原生窗口与真实引擎验收。
 
 ## 领域与持久化（P04）
 
@@ -159,6 +175,7 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
 - **Domain**：`taovm-domain`，领域模型、状态机与规则；不依赖文件、进程、数据库、UI 或异步运行时。
 - **Ports**：能力契约 `HostProbe`、`GuestRecipe`、`EngineProvider`、`MachineController`、`ImageInspector`、`DisplayProvider`、`InputProvider`、`NetworkProvider`、`GuestChannel`、`AppProvider`、`SnapshotProvider`；P04 已落地仓储、运行时注册、引擎、时钟与取消。
 - **适配层**：`taovm-infrastructure`，宿主平台、运行引擎（QEMU/WHPX/HVF、Stambha/Reims vGPU、Apple Virtualization）、来宾系统配方、来宾协作（TaoVM Tools）、存储与运行时（SQLite、虚拟磁盘）。P04 只有 SQLite 与 `NoEngine`。
+- **宿主探测适配器**：`taovm-host`，只读宿主与显式资产测量，依赖 `taovm-application::host` 契约；由 `taovm-manager` 在后台执行器调用。UI 不链接它。
 
 约定：首版静态注册内置实现，配合独立运行时进程与版本化协议；同一个系统配方可匹配不同引擎，同一个引擎也可服务多种配方。虚拟化命令、文件操作与系统调用不得直接写在 UI 回调中。模块按真实依赖逐步拆分，不预建空 crate。
 
@@ -192,7 +209,7 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
   ├── runtimes/
   ├── images/
   ├── cache/
-  ├── ui-state.json      # 主题、侧栏宽度/收起、排序、收藏、上次选择与窗口位置；非权威
+  ├── ui-state.json      # 主题、侧栏宽度/收起、排序、收藏、上次选择、窗口位置与显式探测路径；非权威
   └── state.db
   ```
 

@@ -4,16 +4,22 @@
 //! each category can be reviewed without the shell and navigation code.
 
 use super::SettingsView;
+use super::host_environment::{self, ProbeStatus, Row, RowTone};
 use crate::{
     appearance::{self, AppearancePreference},
     components,
 };
-use ::gpui::{App, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div, px};
+use ::gpui::{
+    App, Context, Entity, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 impl SettingsView {
@@ -34,19 +40,19 @@ impl SettingsView {
                     cx,
                     "关闭主窗口",
                     "退出 TaoVM",
-                    "主窗口关闭会退出进程；新建与设置窗口不会代替主窗口保活。",
+                    "关闭主窗口会退出应用；新建与设置窗口不会让应用继续运行。",
                 ),
                 disabled_row(
                     cx,
                     "系统托盘",
                     "暂不可用",
-                    "托盘图标、最小化到托盘与后台驻留没有实现。",
+                    "托盘图标、最小化到托盘与后台驻留暂不支持。",
                 ),
                 disabled_row(
                     cx,
                     "启动页面",
                     "当前固定为虚拟机列表",
-                    "上次页面恢复尚未实现；不会假装已经记住。",
+                    "上次打开的页面不会被记住。",
                 ),
             ],
         )
@@ -109,7 +115,7 @@ impl SettingsView {
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     "正文按 12–13px 渲染，辅助文字不小于 11.5px；\
-                                     减少动画与界面密度设置暂不可用，不使用假开关。",
+                                     减少动画与界面密度暂不可用。",
                                 ),
                         ),
                 ),
@@ -143,7 +149,7 @@ impl SettingsView {
                     cx,
                     "保存为全局默认",
                     "暂不可用",
-                    "全局默认需要独立持久化与冲突处理；当前不会覆盖新建向导的值。",
+                    "暂不支持保存全局默认；新建向导仍使用内置值。",
                 ),
             ],
         )
@@ -184,7 +190,9 @@ impl SettingsView {
         )
     }
 
-    /// Runtime status is a product limitation, not a settings toggle.
+    /// Runtime settings: a real read-only probe over the machine and the
+    /// explicitly supplied runtime/firmware. Nothing is installed or started, and
+    /// every unavailable/unknown section keeps the reason it came with.
     pub(super) fn render_runtime(&self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .w_full()
@@ -192,38 +200,10 @@ impl SettingsView {
             .child(section_heading(
                 cx,
                 "运行环境",
-                "运行环境尚未配置；当前不能安装或启动系统。",
+                "只读检测本机与显式指定的运行时/固件，不会安装、启动或修改系统设置。",
             ))
-            .child(components::notice_panel(
-                cx,
-                "当前不可用",
-                "配置运行环境后，才能安装系统、启动虚拟机并使用桌面、Tools 与资源监控。",
-            ))
-            .child(
-                components::card(cx).child(
-                    v_flex()
-                        .p_4()
-                        .gap_2()
-                        .child(fact_row_inner(
-                            cx,
-                            "宿主",
-                            self.host.label(),
-                            "来自当前编译目标。",
-                        ))
-                        .child(fact_row_inner(
-                            cx,
-                            "硬件加速",
-                            "未验证",
-                            "暂不能检测；配置运行环境后显示。",
-                        ))
-                        .child(fact_row_inner(
-                            cx,
-                            "运行环境记录",
-                            "尚未使用",
-                            "新建机器还没有绑定运行环境；启动前会提示先配置。",
-                        )),
-                ),
-            )
+            .child(self.render_probe_controls(cx, true))
+            .children(self.render_probe_results(cx, false))
             .into_any_element()
     }
 
@@ -246,8 +226,8 @@ impl SettingsView {
                     "未验证",
                     "必须选择具体网卡，且不会静默回退到 NAT。",
                 ),
-                disabled_row(cx, "端口转发", "尚未实现", "端口映射暂不可用。"),
-                disabled_row(cx, "代理配置", "尚未实现", "全局代理不会伪造为已生效。"),
+                disabled_row(cx, "端口转发", "暂不可用", "端口映射暂不可用。"),
+                disabled_row(cx, "代理配置", "暂不可用", "全局代理暂不可用。"),
             ],
         )
     }
@@ -272,12 +252,7 @@ impl SettingsView {
                     "暂不可用",
                     "需要目录选择器、挂载与只读约束。",
                 ),
-                disabled_row(
-                    cx,
-                    "SSH / Kerminal",
-                    "暂不可用",
-                    "不会复制假连接命令或宣称登录可用。",
-                ),
+                disabled_row(cx, "SSH / Kerminal", "暂不可用", "远程登录暂不可用。"),
             ],
         )
     }
@@ -296,12 +271,7 @@ impl SettingsView {
                     "关于页",
                     "打开关于页查看当前实际注册的快捷键。",
                 ),
-                disabled_row(
-                    cx,
-                    "编辑快捷键",
-                    "暂不可用",
-                    "绑定编辑需要冲突检测与跨平台修饰键处理，当前不提供假输入框。",
-                ),
+                disabled_row(cx, "编辑快捷键", "暂不可用", "暂不支持编辑快捷键。"),
                 fact_row(
                     cx,
                     "输入法",
@@ -326,7 +296,7 @@ impl SettingsView {
             .child(section_heading(
                 cx,
                 "AI 与 MCP",
-                "本地 MCP 服务、配对与工具调用属于后续版本；当前不显示已连接的假状态。",
+                "本地 MCP 服务、配对与工具调用暂不可用；当前未启用。",
             ))
             .child(components::notice_panel(
                 cx,
@@ -447,12 +417,14 @@ impl SettingsView {
         )
     }
 
-    /// Diagnostics exposes startup recovery findings without dumping paths or
-    /// payloads. Full SQLite counts are available from the status bar.
+    /// Development diagnostics: startup recovery findings plus the same host
+    /// probe, including its boundary notes and advisory basis. Payloads and
+    /// credentials never enter this panel; paths are limited to the data root and
+    /// the asset names the user supplied.
     pub(super) fn render_diagnostics(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = v_flex().w_full().gap_2();
+        let mut notices = v_flex().w_full().gap_2();
         if self.notices.is_empty() {
-            body = body.child(
+            notices = notices.child(
                 div()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
@@ -460,7 +432,7 @@ impl SettingsView {
             );
         } else {
             for notice in &self.notices {
-                body = body.child(
+                notices = notices.child(
                     div()
                         .text_size(px(11.5))
                         .line_height(px(17.))
@@ -475,9 +447,19 @@ impl SettingsView {
             .child(section_heading(
                 cx,
                 "开发与诊断",
-                "恢复报告只说明修复或跳过的事实；工作台不会自动删除用户目录。",
+                "这里显示启动恢复与宿主检测的结果；检测不会修改系统设置。",
             ))
-            .child(components::card(cx).child(v_flex().p_4().gap_2().child(body)))
+            .child(self.render_probe_controls(cx, false))
+            .children(self.render_probe_results(cx, true))
+            .child(
+                components::card(cx).child(
+                    v_flex()
+                        .p_4()
+                        .gap_2()
+                        .child(div().text_size(px(12.)).font_semibold().child("启动恢复"))
+                        .child(notices),
+                ),
+            )
             .child(
                 div()
                     .text_size(px(11.5))
@@ -485,6 +467,223 @@ impl SettingsView {
                     .child("存储计数、日志模式与完整性检查请从主窗口状态栏的“诊断”打开。"),
             )
             .into_any_element()
+    }
+
+    /// Probe controls and current state.
+    ///
+    /// `editable_paths` is true only on the runtime category: diagnostics shows
+    /// the same measurements, but the explicit assets are edited in one place so
+    /// two fields cannot disagree about what was inspected.
+    fn render_probe_controls(&self, cx: &mut Context<Self>, editable_paths: bool) -> AnyElement {
+        let running = self.host_probe.is_running();
+        let cancelled = self.host_probe.status() == ProbeStatus::Cancelled;
+        let status = self.host_probe.status_label();
+        let can_cancel = self.host_probe.can_cancel();
+        let has_report = self.host_probe.report().is_some();
+        let mut body = v_flex().w_full().gap_3().child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_size(px(12.)).font_semibold().child("宿主探测"))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("状态：{status}")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("host-probe-start")
+                                .secondary()
+                                .small()
+                                .label(if has_report || cancelled {
+                                    "重新检测"
+                                } else {
+                                    "检测"
+                                })
+                                .disabled(running)
+                                .tooltip(if running {
+                                    "检测正在进行；先取消或等待完成"
+                                } else {
+                                    "读取本机情况与已填写的运行时/固件"
+                                })
+                                .on_click(cx.listener(|this, _, _window, cx| this.start_probe(cx))),
+                        )
+                        .when(can_cancel, |this| {
+                            this.child(
+                                Button::new("host-probe-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .tooltip("请求取消；当前阶段结束后停止")
+                                    .on_click(
+                                        cx.listener(|this, _, _window, cx| this.cancel_probe(cx)),
+                                    ),
+                            )
+                        }),
+                ),
+        );
+        if editable_paths {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("本机"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.host.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("检测只读取本机信息，不会修改系统设置。"),
+                    ),
+            );
+            body = body.child(self.render_probe_path_field(
+                cx,
+                "运行时目录（可选）",
+                &self.runtime_dir_input,
+                "留空则不检查运行时。只读取你填写的目录。",
+            ));
+            body = body.child(self.render_probe_path_field(
+                cx,
+                "固件文件（可选）",
+                &self.firmware_input,
+                "留空则不检查固件。只读取这个文件。",
+            ));
+        } else {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("运行时与固件路径在「运行环境」中设置；这里显示最近一次检测结果。"),
+            );
+        }
+        if running {
+            body = body.child(components::notice_panel(
+                cx,
+                "正在进行检测",
+                if has_report {
+                    "上一次结果仍显示在下方，本次完成后替换；可以取消。"
+                } else {
+                    "首次检测可能需要几秒；最多等待 120 秒，可以随时取消。"
+                },
+            ));
+        }
+        if let Some(error) = self.host_probe.error() {
+            body = body.child(probe_error_panel(cx, error));
+            if has_report {
+                body = body.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child("下方为上一次检测结果，可能已过时。"),
+                );
+            }
+        } else if cancelled {
+            body = body.child(components::notice_panel(
+                cx,
+                "已取消",
+                "已取消，未更改设置。需要时可以重新检测。",
+            ));
+        } else if !has_report && !running {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("尚未检测。点击“检测”查看本机情况。"),
+            );
+        }
+        components::card(cx)
+            .child(v_flex().p_4().gap_3().child(body))
+            .into_any_element()
+    }
+
+    /// One explicit asset field with the reason it is optional.
+    fn render_probe_path_field(
+        &self,
+        cx: &mut Context<Self>,
+        label: &'static str,
+        input: &Entity<InputState>,
+        hint: &'static str,
+    ) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().text_size(px(12.)).font_medium().child(label))
+            .child(Input::new(input).small().w_full())
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+            .into_any_element()
+    }
+
+    /// Rendered probe groups. `include_notes` adds the probe's boundary notes;
+    /// the runtime category keeps them out so the page stays compact.
+    fn render_probe_results(&self, cx: &mut Context<Self>, include_notes: bool) -> Vec<AnyElement> {
+        let Some(report) = self.host_probe.report() else {
+            return Vec::new();
+        };
+        let mut elements = Vec::new();
+        for group in host_environment::row_groups(report) {
+            let mut card = v_flex()
+                .p_4()
+                .gap_1()
+                .child(div().text_size(px(12.)).font_semibold().child(group.title));
+            for row in &group.rows {
+                card = card.child(probe_row(cx, row));
+            }
+            elements.push(components::card(cx).child(card).into_any_element());
+        }
+        if include_notes && !report.notes.is_empty() {
+            let mut notes = v_flex()
+                .p_4()
+                .gap_1()
+                .child(div().text_size(px(12.)).font_semibold().child("探测说明"));
+            for note in &report.notes {
+                notes = notes.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.clone()),
+                );
+            }
+            elements.push(components::card(cx).child(notes).into_any_element());
+        }
+        elements
     }
 
     /// About page. Version and host are real build facts.
@@ -742,4 +941,111 @@ fn truncate_path(value: &str, max_chars: usize) -> String {
     let head: String = chars.iter().take(32).collect();
     let tail: String = chars.iter().skip(chars.len() - 16).collect();
     format!("{head}…{tail}")
+}
+
+/// One probe row.
+///
+/// The tone color only reinforces the text: the value always carries the
+/// conclusion (可用/不可用/未知/一致/缺失), so a grayscale screenshot or a
+/// color-blind user can still read it. Evidence wraps under the row so a long
+/// reason or hash is never clipped.
+fn probe_row(cx: &App, row: &Row) -> AnyElement {
+    let color = probe_tone(cx, row.tone);
+    v_flex()
+        .w_full()
+        .gap_1()
+        .py_2()
+        .border_b_1()
+        .border_color(cx.theme().border.alpha(0.55))
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(row.label.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_right()
+                        .font_medium()
+                        .text_color(color)
+                        .when(row.mono, |this| {
+                            this.font_family("Cascadia Mono").text_size(px(11.5))
+                        })
+                        .child(row.value.clone()),
+                ),
+        )
+        .when_some(row.note.clone(), |this, note| {
+            this.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note),
+            )
+        })
+        .into_any_element()
+}
+
+/// Map a semantic row tone to the active theme. No raw color is used here.
+fn probe_tone(cx: &App, tone: RowTone) -> Hsla {
+    match tone {
+        RowTone::Neutral => cx.theme().foreground,
+        RowTone::Success => cx.theme().success,
+        RowTone::Warning => cx.theme().warning,
+        RowTone::Danger => cx.theme().danger,
+        RowTone::Muted => cx.theme().muted_foreground,
+    }
+}
+
+/// Classified probe failure with its wire code and next step.
+///
+/// The code stays visible because it is what a bug report needs; the page never
+/// replaces the classified error with a generic "失败".
+fn probe_error_panel(cx: &App, error: &crate::error::UiError) -> AnyElement {
+    let mut panel = v_flex()
+        .w_full()
+        .gap_1()
+        .p_3()
+        .rounded(px(8.))
+        .bg(cx.theme().danger.alpha(0.08))
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_semibold()
+                .text_color(cx.theme().danger)
+                .child(error.message.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_family("Cascadia Mono")
+                .text_color(cx.theme().muted_foreground)
+                .child(error.code.clone()),
+        );
+    if let Some(hint) = &error.hint {
+        panel = panel.child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(cx.theme().muted_foreground)
+                .child(hint.clone()),
+        );
+    }
+    panel
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(cx.theme().muted_foreground)
+                .child("可以重新检测；检测不会修改任何设置。"),
+        )
+        .into_any_element()
 }

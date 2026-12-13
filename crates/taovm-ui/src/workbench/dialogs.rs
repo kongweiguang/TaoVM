@@ -80,7 +80,7 @@ impl Workbench {
         {
             if let Some(entity) = self.settings_entity.clone() {
                 entity.update(cx, |view, cx| {
-                    view.set_section(section);
+                    view.set_section(section, cx);
                     cx.notify();
                 });
             }
@@ -97,16 +97,25 @@ impl Workbench {
         let parent = window.bounds();
         let options = child_window_options(parent, "设置", 950., 680., 720., 560.);
         let parent_window = window.window_handle();
+        // The probe runs through the application backend, never from the view.
+        // The explicit asset paths come from preferences so a user does not have
+        // to retype them after every restart.
+        let backend = self.backend.clone();
+        let host_probe = self.preferences.host_probe.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 settings::SettingsView::new(
                     window,
                     cx,
-                    host,
-                    section,
-                    data_root,
-                    notices,
-                    parent_window,
+                    settings::SettingsSeed {
+                        host,
+                        section,
+                        data_root,
+                        notices,
+                        parent_window,
+                        backend,
+                        host_probe_request: host_probe,
+                    },
                 )
             })
         }) {
@@ -229,9 +238,14 @@ impl Workbench {
     ) {
         let width = dialog_width(window.bounds().size.width, 560.);
         let data_root = self.backend.data_root_display();
+        // The host probe has its own cancellable surface in settings. The dialog
+        // links there instead of starting a second worker whose lifetime would be
+        // tied to a modal that can be dismissed mid-run.
+        let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let mut body = v_flex().w_full().gap_2();
             body = body.child(row(cx, "数据目录", data_root.clone(), true));
+            body = body.child(row(cx, "宿主探测", "设置 → 运行环境", false));
             match &result {
                 Ok(diagnostics) => {
                     body = body
@@ -327,12 +341,34 @@ impl Workbench {
                         )
                     })
                     .child(
-                        h_flex().justify_end().gap_2().child(
-                            Button::new("diagnostics-close")
-                                .primary()
-                                .label("关闭")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child({
+                                let weak = weak.clone();
+                                Button::new("diagnostics-open-runtime")
+                                    .secondary()
+                                    .label("打开运行环境")
+                                    .tooltip("宿主探测结果、取消与重试在设置 → 运行环境")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        if let Some(this) = weak.upgrade() {
+                                            this.update(cx, |this, cx| {
+                                                this.open_settings(
+                                                    settings::SettingsSection::Runtime,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                            })
+                            .child(
+                                Button::new("diagnostics-close")
+                                    .primary()
+                                    .label("关闭")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
                     ),
             )
         });

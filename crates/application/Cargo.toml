@@ -16,5 +16,10 @@ path = "src/lib.rs"
 serde.workspace = true
 taovm-domain.workspace = true
 
+# The host-environment contract is serialized in tests to prove a stored report
+# round-trips; production code only needs `serde` itself.
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

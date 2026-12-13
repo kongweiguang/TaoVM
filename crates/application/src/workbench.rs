@@ -13,6 +13,8 @@
 //! background executor, so making every method async would force a runtime into
 //! the CLI and MCP entry points without adding a capability.
 
+use crate::cancel::CancelToken;
+use crate::host::{HostProbeRequest, HostReport};
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, StartResult,
     UpdateResult,
@@ -130,6 +132,9 @@ pub struct WorkbenchPreferences {
     /// Monotonic write generation. Older background writes are ignored by the
     /// preferences store so a slow save cannot overwrite a newer close flush.
     pub generation: u64,
+    /// Explicit assets the read-only host probe may inspect. Empty by default:
+    /// TaoVM never scans a previous Reims-Go directory or guesses a runtime.
+    pub host_probe: HostProbeRequest,
 }
 
 impl Default for WorkbenchPreferences {
@@ -149,6 +154,7 @@ impl Default for WorkbenchPreferences {
             last_selected: None,
             window: None,
             generation: 0,
+            host_probe: HostProbeRequest::default(),
         }
     }
 }
@@ -182,6 +188,7 @@ impl WorkbenchPreferences {
         self.manual_order = manual;
 
         self.window = self.window.and_then(WindowGeometry::sanitized);
+        self.host_probe.normalize();
     }
 
     /// Whether a machine is shown in the favorites group. Favorites are a view,
@@ -326,6 +333,20 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// Real storage diagnostics for the diagnostics panel.
     fn diagnostics(&self) -> Result<WorkspaceDiagnostics, crate::StoreError>;
+
+    /// Run one read-only host probe with the caller's explicit assets.
+    ///
+    /// Contract: the implementation runs on a background executor and must not
+    /// touch the view; it returns measured facts, or a classified error when the
+    /// probe could not finish (cancel, timeout, invalid path). An `Ok` report may
+    /// still contain `Unavailable`/`Unknown` sections and must be shown with
+    /// those reasons. Nothing here starts a VM, installs a driver or writes to
+    /// the data directory.
+    fn probe_host_environment(
+        &self,
+        request: HostProbeRequest,
+        cancel: &CancelToken,
+    ) -> Result<HostReport, ServiceError>;
 }
 
 #[cfg(test)]
@@ -431,7 +452,8 @@ mod tests {
         assert_eq!(preferences.manual_order, vec![first, fourth, second]);
     }
 
-    /// The default must match the reviewed 236px sidebar and name order.
+    /// The default must match the reviewed 236px sidebar and name order, and the
+    /// host probe must not inspect any asset before the user names one.
     #[test]
     fn defaults_match_the_interaction_spec() {
         let preferences = WorkbenchPreferences::default();
@@ -439,5 +461,26 @@ mod tests {
         assert_eq!(preferences.sort, MachineSort::Name);
         assert_eq!(preferences.appearance, AppearanceMode::System);
         assert!(!preferences.sidebar_collapsed);
+        assert!(preferences.host_probe.inspects_no_asset());
+    }
+
+    /// A hand-edited preferences file must not leave blank or duplicate probe
+    /// paths that would be hashed again on every refresh.
+    #[test]
+    fn normalize_repairs_explicit_probe_assets() {
+        let mut preferences = WorkbenchPreferences {
+            host_probe: HostProbeRequest {
+                runtime_dir: Some("  ".to_owned()),
+                firmware_paths: vec![
+                    " ".to_owned(),
+                    "D:\\a.efi".to_owned(),
+                    "D:\\a.efi".to_owned(),
+                ],
+            },
+            ..WorkbenchPreferences::default()
+        };
+        preferences.normalize();
+        assert!(preferences.host_probe.runtime_dir.is_none());
+        assert_eq!(preferences.host_probe.firmware_paths, vec!["D:\\a.efi"]);
     }
 }

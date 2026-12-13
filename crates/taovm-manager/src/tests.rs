@@ -382,3 +382,94 @@ fn saved_selection_survives_restart() {
     assert_eq!(loaded.last_selected, Some(machine.id()));
     assert!(loaded.sidebar_collapsed);
 }
+
+/// The probe request is built from the manager's data root and only from the
+/// paths the caller named; empty/duplicate entries are dropped rather than
+/// scanned. This is the regression against "look for the old runtime".
+#[test]
+fn probe_options_use_the_data_root_and_explicit_assets() {
+    let root = TempRoot::new("probe-options");
+    let request = HostProbeRequest {
+        runtime_dir: Some(format!("{}\\runtime", root.0.display())),
+        firmware_paths: vec![
+            "  ".to_owned(),
+            format!("{}\\a.efi", root.0.display()),
+            format!("{}\\A.EFI", root.0.display()),
+        ],
+    };
+    let options = probe_options(&root.0, &request).expect("显式绝对路径应通过");
+    assert_eq!(options.data_dir.as_deref(), Some(root.0.as_path()));
+    assert_eq!(options.firmware_paths.len(), 1);
+    assert_eq!(
+        options.runtime_dir.as_deref(),
+        Some(root.0.join("runtime").as_path())
+    );
+}
+
+/// A relative path would be resolved against the process working directory,
+/// which the user cannot see in settings, so it must be rejected before any
+/// child process starts.
+#[test]
+fn probe_rejects_relative_assets_without_spawning() {
+    let root = TempRoot::new("probe-relative");
+    let request = HostProbeRequest {
+        runtime_dir: Some("runtimes\\stambha".to_owned()),
+        firmware_paths: Vec::new(),
+    };
+    let error = probe_options(&root.0, &request).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+    assert!(error.message().contains("绝对路径"));
+
+    let too_many = HostProbeRequest {
+        runtime_dir: None,
+        firmware_paths: (0..=taovm_application::host::MAX_FIRMWARE_PATHS)
+            .map(|index| format!("{}\\{index}.efi", root.0.display()))
+            .collect(),
+    };
+    let error = probe_options(&root.0, &too_many).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+}
+
+/// A pre-cancelled token must end the probe immediately; nothing is spawned and
+/// no report is invented.
+#[test]
+fn cancelled_host_probe_returns_cancelled() {
+    let root = TempRoot::new("probe-cancel");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let request = HostProbeRequest {
+        runtime_dir: Some(root.0.join("missing-runtime").display().to_string()),
+        firmware_paths: Vec::new(),
+    };
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let started = std::time::Instant::now();
+    let error = backend
+        .probe_host_environment(request, &cancel)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+    assert!(!error.is_retryable());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// A probe timeout is a safe retry because the probe is read-only; an invalid
+/// option is not retryable until the path is corrected.
+#[test]
+fn probe_errors_keep_their_category() {
+    let timeout = map_probe_error(taovm_host::ProbeError::TimedOut {
+        stage: "核验运行时",
+        timeout: std::time::Duration::from_secs(120),
+    });
+    assert_eq!(timeout.code(), ServiceErrorCode::HostProbeTimedOut);
+    assert!(timeout.is_retryable());
+    assert!(timeout.message().contains("核验运行时"));
+
+    let invalid = map_probe_error(taovm_host::ProbeError::InvalidOptions(
+        "路径不能为空".to_owned(),
+    ));
+    assert_eq!(invalid.code(), ServiceErrorCode::InvalidRequest);
+    assert!(!invalid.is_retryable());
+
+    let cancelled = map_probe_error(taovm_host::ProbeError::Cancelled);
+    assert_eq!(cancelled.code(), ServiceErrorCode::Cancelled);
+}

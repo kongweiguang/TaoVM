@@ -17,13 +17,14 @@ mod tests;
 
 use crate::preferences::PreferencesFile;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use taovm_application::{
     CancelToken, ControlResult, CreateMachineRequest, MachineList, MachineService,
-    ObservationResult, OperationResult, ServiceError, StartResult, StoreError, UpdateResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    ObservationResult, OperationResult, ServiceError, ServiceErrorCode, StartResult, StoreError,
+    UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
     ClientHolder, ClientKind, ConfigChange, HostPlatform, Machine, MachineId, MachineName,
@@ -331,6 +332,103 @@ impl WorkbenchBackend for ManagerBackend {
             runtime_count: diagnostics.runtime_count,
             quick_check: diagnostics.quick_check,
         })
+    }
+
+    /// Read-only host probe. The caller runs this on a background executor; the
+    /// probe has its own deadline and checks the shared cancellation token
+    /// between stages and hashing chunks.
+    ///
+    /// Constraints: the data directory is always this manager's data root (never
+    /// the process working directory), and only explicitly supplied runtime and
+    /// firmware paths are read. No directory is scanned, no binary is executed
+    /// and no administrator call is made.
+    fn probe_host_environment(
+        &self,
+        request: HostProbeRequest,
+        cancel: &CancelToken,
+    ) -> Result<HostReport, ServiceError> {
+        let options = probe_options(&self.data_root, &request)?;
+        taovm_host::HostProbe::new(options)
+            .probe_with_cancel(cancel)
+            .map_err(map_probe_error)
+    }
+}
+
+/// Turn an explicit probe request into adapter options.
+///
+/// The adapter accepts relative paths (they are joined to its working directory),
+/// but the workbench must not depend on a process CWD the user cannot see, so
+/// every supplied path is required to be absolute here. Empty entries are
+/// dropped; the request is normalized in place on a copy so the persisted
+/// preferences keep what the user typed.
+fn probe_options(
+    data_root: &Path,
+    request: &HostProbeRequest,
+) -> Result<taovm_host::ProbeOptions, ServiceError> {
+    let mut normalized = request.clone();
+    normalized.normalize();
+    if normalized.firmware_paths.len() > MAX_FIRMWARE_PATHS {
+        return Err(ServiceError::new(
+            ServiceErrorCode::InvalidRequest,
+            format!(
+                "一次最多核验 {MAX_FIRMWARE_PATHS} 个固件文件，当前为 {} 个",
+                normalized.firmware_paths.len()
+            ),
+        )
+        .with_hint("在设置 → 运行环境中只保留需要核对的固件路径"));
+    }
+
+    let mut options = taovm_host::ProbeOptions::new().with_data_dir(data_root.to_path_buf());
+    if let Some(runtime_dir) = normalized.runtime_dir.as_deref() {
+        options = options.with_runtime_dir(absolute_asset_path(runtime_dir, "运行时目录")?);
+    }
+    for firmware in &normalized.firmware_paths {
+        options = options.with_firmware(absolute_asset_path(firmware, "固件文件")?);
+    }
+    Ok(options)
+}
+
+/// Require an absolute path from the UI/CLI.
+///
+/// Returning `InvalidRequest` (instead of letting the adapter join the process
+/// working directory) keeps an unqualified lookup from reading a different path
+/// than the one the user sees in the settings window.
+fn absolute_asset_path(value: &str, label: &str) -> Result<PathBuf, ServiceError> {
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Err(ServiceError::new(
+            ServiceErrorCode::InvalidRequest,
+            format!("{label}必须是绝对路径：{value}"),
+        )
+        .with_hint(
+            "填写完整路径（如 D:\\TaoVM\\...）；TaoVM 不会相对当前工作目录猜测，也不会扫描旧环境",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Classify a probe failure for the workbench.
+///
+/// Cancellation is not retryable on its own (the user asked for it), while a
+/// timeout and an entry I/O failure are safe to repeat because the probe is
+/// read-only. Invalid options are never retryable until the path is corrected.
+fn map_probe_error(error: taovm_host::ProbeError) -> ServiceError {
+    use taovm_host::ProbeError;
+    let message = error.to_string();
+    match error {
+        ProbeError::Cancelled => ServiceError::cancelled(),
+        ProbeError::TimedOut { .. } => {
+            ServiceError::new(ServiceErrorCode::HostProbeTimedOut, message)
+                .with_hint("缩小显式运行时/固件范围或稍后重试；探测没有修改任何系统设置")
+                .retryable(true)
+        }
+        ProbeError::InvalidOptions(_) => {
+            ServiceError::new(ServiceErrorCode::InvalidRequest, message)
+                .with_hint("检查设置 → 运行环境中的绝对路径")
+        }
+        ProbeError::Io { .. } => ServiceError::new(ServiceErrorCode::HostProbeFailed, message)
+            .with_hint("确认数据目录可读后重试")
+            .retryable(true),
     }
 }
 

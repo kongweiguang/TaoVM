@@ -19,16 +19,17 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 7] = [
+const EXPECTED_MEMBERS: [&str; 8] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
+    "taovm-host",
     "taovm-manager",
     "taovm-desktop",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 12] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 14] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -36,11 +37,15 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 12] = [
     ("taovm-manager", "taovm-application"),
     ("taovm-manager", "taovm-domain"),
     ("taovm-manager", "taovm-infrastructure"),
+    ("taovm-manager", "taovm-host"),
     ("taovm-ui", "taovm-application"),
     ("taovm-ui", "taovm-domain"),
     ("taovm-application", "taovm-domain"),
     ("taovm-infrastructure", "taovm-domain"),
     ("taovm-infrastructure", "taovm-application"),
+    // The probe adapter implements the report contract; the dependency points at
+    // the application layer, never at storage or the UI.
+    ("taovm-host", "taovm-application"),
 ];
 const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
 const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-infrastructure"];
@@ -48,7 +53,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 4] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 5] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -70,7 +75,14 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 4] = [
             "taovm-domain",
             "taovm-application",
             "taovm-infrastructure",
+            "taovm-host",
         ],
+    ),
+    // The probe adapter has no UI, storage or platform dependency. Hashing is the
+    // only non-application crate it needs.
+    (
+        "taovm-host",
+        &["serde", "serde_json", "sha2", "taovm-application"],
     ),
 ];
 
@@ -144,6 +156,18 @@ const FORBIDDEN_PACKAGES: [&str; 7] = [
 
 /// The UI crate must stay platform-neutral. Platform APIs belong to desktop.
 const UI_FORBIDDEN_DIRECT: [&str; 8] = PLATFORM_PACKAGES;
+
+/// Imports the view layer must never contain. The probe adapter is a workspace
+/// crate, so the dependency-edge rule alone would allow `taovm-ui -> taovm-host`.
+/// This scan is the second lock: the view consumes the report contract from
+/// `taovm-application` and cannot spawn a process or hash a file itself.
+const UI_FORBIDDEN_IMPORTS: [&str; 5] = [
+    "std::fs",
+    "std::process",
+    "std::net",
+    "taovm_host",
+    "taovm_infrastructure",
+];
 
 /// Every package the reviewed snapshot consists of. Missing one is as much a
 /// drift as finding the wrong version.
@@ -371,6 +395,7 @@ pub fn validate(model: &WorkspaceModel) -> Vec<String> {
     check_edges(model, &mut violations);
     check_direct_dependencies(model, &mut violations);
     check_layer_sources(model, &mut violations);
+    check_ui_sources(model, &mut violations);
     check_paths(model, &mut violations);
     check_features(model, &mut violations);
     check_snapshot(model, &mut violations);
@@ -452,7 +477,12 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
     if !has_kind("xtask", "bin") {
         violations.push("`xtask` 必须提供 bin target".to_owned());
     }
-    for name in ["taovm-domain", "taovm-application", "taovm-infrastructure"] {
+    for name in [
+        "taovm-domain",
+        "taovm-application",
+        "taovm-infrastructure",
+        "taovm-host",
+    ] {
         if !has_kind(name, "lib") {
             violations.push(format!("`{name}` 必须是 lib target"));
         }
@@ -583,6 +613,33 @@ fn check_layer_sources(model: &WorkspaceModel, violations: &mut Vec<String>) {
             for message in layer_source_violations(crate_name, &content, forbidden) {
                 violations.push(format!("{}（{}）", message, file.display()));
             }
+        }
+    }
+}
+
+/// Scan the view layer for direct I/O and probe-adapter imports.
+///
+/// The UI must go through `WorkbenchBackend`; a view that can call `std::process`
+/// or `taovm_host` can block a frame on a child process. This rule is checked on
+/// the real sources, so a future helper module cannot route around it.
+fn check_ui_sources(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    let Some(package) = model.package("taovm-ui") else {
+        return;
+    };
+    let Some(manifest_dir) = package.manifest_path.parent() else {
+        return;
+    };
+    let source_dir = manifest_dir.join("src");
+    if !source_dir.is_dir() {
+        return;
+    }
+    for file in rust_sources(&source_dir) {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            violations.push(format!("`taovm-ui` 源码 `{}` 无法读取", file.display()));
+            continue;
+        };
+        for message in layer_source_violations("taovm-ui", &content, &UI_FORBIDDEN_IMPORTS) {
+            violations.push(format!("{}（{}）", message, file.display()));
         }
     }
 }
@@ -805,6 +862,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/domain/src/lib.rs",
         "crates/application/src/lib.rs",
         "crates/infrastructure/src/lib.rs",
+        "crates/taovm-host/src/lib.rs",
         "crates/taovm-manager/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",
         "crates/taovm-desktop/src/main.rs",
@@ -983,6 +1041,17 @@ mod tests {
                     dependency("taovm-domain", "domain"),
                     dependency("taovm-application", "application"),
                     dependency("taovm-infrastructure", "infra"),
+                    dependency("taovm-host", "host"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-host",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("sha2", "sha2"),
+                    dependency("taovm-application", "application"),
                 ],
                 &["lib"],
             ),
@@ -1350,6 +1419,74 @@ xtask = "run -p other --"
         let mut model = base_model();
         model.members.insert("taovm-runtime-api".to_owned());
         assert_violation(&model, "`taovm-runtime-api` 未在本阶段允许清单中");
+    }
+
+    #[test]
+    /// The probe adapter belongs to the assembly side; the view consumes only the
+    /// application contract so it cannot spawn a process inside a render.
+    fn ui_cannot_depend_on_the_probe_adapter() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies.push(dependency("taovm-host", "host"));
+        assert_violation(&model, "`taovm-ui` -> `taovm-host`");
+    }
+
+    #[test]
+    /// A probe binary would bypass the application contract and give the entry
+    /// points a second, unaudited launch path.
+    fn probe_adapter_must_stay_lib_only() {
+        let mut model = base_model();
+        let host = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-host")
+            .expect("host package");
+        host.targets = vec![TargetModel {
+            kind: vec!["bin".to_owned()],
+            name: "taovm_host".to_owned(),
+        }];
+        assert_violation(&model, "`taovm-host` 必须是 lib target");
+        assert_violation(&model, "`taovm-host` 不应提供 bin target");
+    }
+
+    #[test]
+    /// The UI source scan is the second lock behind the dependency edge: even if
+    /// a manifest edit slipped through, direct I/O imports fail the gate.
+    fn ui_sources_must_not_import_io_or_the_probe_adapter() {
+        for token in [
+            "std::fs",
+            "std::process",
+            "std::net",
+            "taovm_host",
+            "taovm_infrastructure",
+        ] {
+            let violations = layer_source_violations(
+                "taovm-ui",
+                &format!("use {token};\n"),
+                &UI_FORBIDDEN_IMPORTS,
+            );
+            assert!(!violations.is_empty(), "应拒绝 {token}");
+        }
+        assert!(
+            layer_source_violations(
+                "taovm-ui",
+                "use taovm_application::host::HostReport;\n",
+                &UI_FORBIDDEN_IMPORTS
+            )
+            .is_empty()
+        );
+        assert!(
+            layer_source_violations(
+                "taovm-ui",
+                "        // std::fs is documented here as forbidden\n",
+                &UI_FORBIDDEN_IMPORTS
+            )
+            .is_empty()
+        );
     }
 
     #[test]

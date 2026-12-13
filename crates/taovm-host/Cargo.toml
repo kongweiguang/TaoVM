@@ -1,0 +1,26 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "TaoVM 宿主只读探测适配器：系统、CPU、内存、磁盘、WHPX、GPU/Vulkan、网络与运行时/固件完整性"
+
+[lib]
+name = "taovm_host"
+path = "src/lib.rs"
+
+# The report contract and the cancellation handle belong to the application
+# layer, so this adapter depends on it instead of owning a second copy. The
+# dependency list stays minimal on purpose: no UI, no storage, no async runtime.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+taovm-application.workspace = true
+
+[lints]
+workspace = true
