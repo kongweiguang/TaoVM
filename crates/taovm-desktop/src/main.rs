@@ -2,62 +2,140 @@
 
 //! TaoVM desktop entry.
 //!
-//! This binary owns platform startup: application init, window bounds, custom
-//! title bar options and keybinding registration. All visual content and
-//! window-local interaction live in `taovm-ui`.
+//! This binary owns platform startup: argument parsing, data-root resolution,
+//! manager assembly, window bounds and keybinding registration. All visual content
+//! and window-local interaction live in `taovm-ui`; persistence and use cases live
+//! below the manager. Running the application never writes into the repository.
 
 #![forbid(unsafe_code)]
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     App, AppContext as _, Bounds, Global, Pixels, Subscription, TitlebarOptions, WindowBounds,
-    WindowOptions, point, px, size,
+    WindowId, WindowOptions, point, px, size,
 };
+use std::path::PathBuf;
 use std::process::ExitCode;
+use taovm_application::{WindowGeometry, WorkbenchPreferences};
+use taovm_manager::Manager;
+use taovm_manager::paths::default_data_root;
+use taovm_ui::workbench::PreferencesSnapshot;
 use taovm_ui::{PRODUCT_NAME, Workbench, appearance, shortcuts};
 
 /// No-argument startup opens the window; the remaining modes are headless so a
 /// supervising acceptance run can inspect the build without touching the
-/// foreground desktop.
+/// foreground desktop or creating a data directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     Run,
     Check,
     Help,
 }
 
-/// Parse only the two documented flags. Rejecting extra arguments keeps the
-/// entry point from silently accepting a future flag that has no behavior.
-fn parse_mode(arguments: Vec<String>) -> Result<Mode, String> {
-    match arguments.as_slice() {
-        [] => Ok(Mode::Run),
-        [flag] if flag == "--check" => Ok(Mode::Check),
-        [flag] if flag == "--help" || flag == "-h" => Ok(Mode::Help),
-        _ => Err(format!("未知参数：{}", arguments.join(" "))),
-    }
+/// Parsed command line. A data directory is optional and is only opened in Run
+/// mode; Check and Help never create it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Command {
+    mode: Mode,
+    data_dir: Option<PathBuf>,
 }
 
-/// Use a 1280 x 800 logical default, clamped to the usable area of the primary
-/// display. This keeps the window inside small high-DPI screens instead of
-/// scaling the application or changing the system's DPI settings.
-fn initial_bounds(cx: &App) -> Bounds<Pixels> {
+/// Parse the documented flags. `--data-dir` accepts both `--data-dir PATH` and
+/// `--data-dir=PATH`; every other combination is rejected instead of being
+/// silently ignored.
+fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
+    let mut mode = Mode::Run;
+    let mut data_dir = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        match argument.as_str() {
+            "--check" => {
+                if mode == Mode::Help {
+                    return Err("--check 与 --help 不能同时使用".to_owned());
+                }
+                mode = Mode::Check;
+            }
+            "--help" | "-h" => {
+                if mode == Mode::Check {
+                    return Err("--check 与 --help 不能同时使用".to_owned());
+                }
+                mode = Mode::Help;
+            }
+            "--data-dir" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--data-dir 需要一个目录参数".to_owned())?;
+                if value.is_empty() {
+                    return Err("--data-dir 不能为空".to_owned());
+                }
+                data_dir = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--data-dir=") => {
+                let value = &other["--data-dir=".len()..];
+                if value.is_empty() {
+                    return Err("--data-dir 不能为空".to_owned());
+                }
+                data_dir = Some(PathBuf::from(value));
+            }
+            other => return Err(format!("未知参数：{other}")),
+        }
+        index += 1;
+    }
+    Ok(Command { mode, data_dir })
+}
+
+/// Use the persisted logical window bounds when they are sane and still on a
+/// visible display; otherwise center a 1280 x 800 default. This restores the last
+/// position without letting an unplugged monitor hide the main window.
+fn initial_bounds(cx: &App, preferences: &WorkbenchPreferences) -> Bounds<Pixels> {
     const DEFAULT_WIDTH: f32 = 1280.;
     const DEFAULT_HEIGHT: f32 = 800.;
     const EDGE_MARGIN: f32 = 32.;
 
     let Some(display) = cx.primary_display() else {
-        return Bounds::new(
-            point(px(60.), px(60.)),
-            size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT)),
-        );
+        let saved = preferences.window.and_then(WindowGeometry::sanitized);
+        let (width, height) = saved
+            .map(|geometry| (geometry.width, geometry.height))
+            .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        let (x, y) = saved
+            .map(|geometry| (geometry.x, geometry.y))
+            .unwrap_or((60., 60.));
+        return Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
     };
 
     let visible = display.visible_bounds();
     let available_width = (visible.size.width.as_f32() - EDGE_MARGIN).max(320.);
     let available_height = (visible.size.height.as_f32() - EDGE_MARGIN).max(240.);
-    let width = DEFAULT_WIDTH.min(available_width);
-    let height = DEFAULT_HEIGHT.min(available_height);
-    let origin_x = visible.origin.x.as_f32() + (visible.size.width.as_f32() - width) / 2.;
-    let origin_y = visible.origin.y.as_f32() + (visible.size.height.as_f32() - height) / 2.;
+    let saved = preferences.window.and_then(WindowGeometry::sanitized);
+    let width = saved
+        .map(|geometry| geometry.width.min(available_width))
+        .unwrap_or(DEFAULT_WIDTH.min(available_width));
+    let height = saved
+        .map(|geometry| geometry.height.min(available_height))
+        .unwrap_or(DEFAULT_HEIGHT.min(available_height));
+    let (origin_x, origin_y) = match saved {
+        Some(geometry) => {
+            let max_x = visible.origin.x.as_f32() + visible.size.width.as_f32() - width;
+            let max_y = visible.origin.y.as_f32() + visible.size.height.as_f32() - height;
+            (
+                geometry.x.clamp(
+                    visible.origin.x.as_f32(),
+                    max_x.max(visible.origin.x.as_f32()),
+                ),
+                geometry.y.clamp(
+                    visible.origin.y.as_f32(),
+                    max_y.max(visible.origin.y.as_f32()),
+                ),
+            )
+        }
+        None => {
+            let origin_x = visible.origin.x.as_f32() + (visible.size.width.as_f32() - width) / 2.;
+            let origin_y = visible.origin.y.as_f32() + (visible.size.height.as_f32() - height) / 2.;
+            (origin_x, origin_y)
+        }
+    };
 
     Bounds::new(
         point(px(origin_x), px(origin_y)),
@@ -65,12 +143,11 @@ fn initial_bounds(cx: &App) -> Bounds<Pixels> {
     )
 }
 
-/// Build window options that let `TitleBar` own dragging and the native
-/// controls while the application owns the visual title bar.
-fn window_options(cx: &App) -> WindowOptions {
+/// Build window options that let `TitleBar` own dragging and native controls.
+fn window_options(cx: &App, preferences: &WorkbenchPreferences) -> WindowOptions {
     let mut options = TitleBar::window_options();
-    options.window_bounds = Some(WindowBounds::Windowed(initial_bounds(cx)));
-    options.window_min_size = Some(size(px(560.), px(360.)));
+    options.window_bounds = Some(WindowBounds::Windowed(initial_bounds(cx, preferences)));
+    options.window_min_size = Some(size(px(720.), px(560.)));
     options.titlebar = Some(TitlebarOptions {
         title: Some(PRODUCT_NAME.into()),
         ..TitleBar::title_bar_options()
@@ -78,106 +155,191 @@ fn window_options(cx: &App) -> WindowOptions {
     options
 }
 
-/// Keep the window-closed subscription alive for the whole application.
-///
-/// GPUI subscriptions are RAII: dropping the value unregisters the callback.
-/// A global is the smallest owner that lives exactly as long as the app and
-/// avoids leaking the subscription for a single-window shell.
+/// Store the main window id and keep the close subscription alive for the whole
+/// application. Child windows do not keep the process alive on their own.
+struct MainWindow(Option<WindowId>);
+impl Global for MainWindow {}
+
 struct WindowLifecycle {
     _subscription: Subscription,
+    _quit_subscription: Subscription,
 }
-
 impl Global for WindowLifecycle {}
 
-/// A single-window TaoVM process must not outlive its main window. The future
-/// multi-window workbench can relax this rule deliberately; until then, a
-/// normal close is a normal process exit.
-fn should_quit_after_window_close(remaining_windows: usize) -> bool {
-    remaining_windows == 0
-}
-
-/// Map a fatal startup failure to a process exit code. `open_window` can fail
-/// before any window or user state exists, so we terminate immediately instead
-/// of relying on platform-specific quit behavior (macOS `NSApp terminate`
-/// normally exits 0). This constant is factored out so the value is testable
-/// without exiting the test process.
+/// Map a fatal startup/open failure to a process exit code. There is no usable
+/// window to continue with, so a scripted run must see a non-zero status.
 fn startup_failure_exit_code() -> i32 {
     1
 }
 
-/// Initialize GPUI, register lifecycle and appearance handlers, then open the
-/// only window. `gpui_kit::init` must precede appearance init because it installs
-/// the `Theme` global. A failed `open_window` is fatal: there is no window to
-/// continue with and a scripted acceptance must see a non-zero status.
-fn run_app() {
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            appearance::init(cx);
-            cx.bind_keys(Workbench::key_bindings());
-
-            let closed_subscription = cx.on_window_closed(|cx, _window_id| {
-                if should_quit_after_window_close(cx.windows().len()) {
-                    cx.quit();
-                }
-            });
-            cx.set_global(WindowLifecycle {
-                _subscription: closed_subscription,
-            });
-
-            if let Err(error) = gpui_kit::open_window(window_options(cx), cx, |window, cx| {
-                cx.new(|cx| Workbench::new(window, cx))
-            }) {
-                eprintln!("无法创建 TaoVM 主窗口: {error}");
-                std::process::exit(startup_failure_exit_code());
-            }
-        });
-}
-
-/// Headless evidence path. It proves the binary starts, reports its host and
-/// the exact shortcuts, and exits without creating a window or touching user
-/// data. This is what a background desktop acceptance can run first.
-fn print_check() {
+/// Headless evidence path. It proves the binary starts, reports the host and the
+/// exact shortcuts, and exits without opening a window or creating the data root.
+fn print_check(command: &Command) {
     println!("{PRODUCT_NAME} {}", env!("CARGO_PKG_VERSION"));
     println!("host: {} {}", std::env::consts::OS, std::env::consts::ARCH);
-    println!("window: 1280x800 default, clamped to the primary display; minimum 560x360");
-    println!("layout: compact below 860x560; sidebar remains collapsible with its shortcut");
-    println!("lifecycle: startup failure exits 1; closing the last window quits the process");
+    println!("window: 1280x800 default, clamped to the primary display; minimum 720x560");
+    println!(
+        "layout: sidebar 204-320 px, rail 58 px, detail stacks below 1150 px, rail below 900 px"
+    );
     println!("shortcuts: {}", shortcuts::summary());
-    println!("当前版本不创建虚拟机；--check 不打开窗口");
+    match command.data_dir.as_ref() {
+        Some(path) => println!("data-dir: {}（仅打印，未创建）", path.display()),
+        None => match default_data_root() {
+            Ok(path) => println!("data-dir: {}（默认位置，未创建）", path.display()),
+            Err(error) => println!("data-dir: 未确定（{error}）"),
+        },
+    }
+    println!("当前版本不安装或启动虚拟机；--check 不打开窗口、不写入用户目录");
 }
 
 /// Print the documented entry-point surface without initializing GPUI.
 fn print_help() {
     println!("{PRODUCT_NAME} {}", env!("CARGO_PKG_VERSION"));
-    println!("用法: taovm-desktop [--check | --help]");
-    println!("  (无参数)  打开原生工作台窗口");
-    println!("  --check   只打印平台、窗口约束与键盘路径，不打开窗口");
-    println!("  --help    显示本说明");
+    println!("用法: taovm-desktop [--data-dir <目录>] [--check | --help]");
+    println!("  (无参数)              打开原生工作台窗口");
+    println!("  --data-dir <目录>     使用隔离的数据根；默认使用本地用户 TaoVM 目录");
+    println!("  --check               打印平台、窗口约束与键盘路径，不打开窗口、不创建目录");
+    println!("  --help                显示本说明");
 }
 
-/// Keep GUI startup out of the CLI parse path so `--check`/`--help` can run in
-/// a terminal-only session.
+/// Resolve the root to open. Check/Help only print; Run opens it.
+fn resolve_data_root(command: &Command) -> Result<PathBuf, String> {
+    match command.data_dir.clone() {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                Err("数据目录不能为空".to_owned())
+            } else {
+                Ok(path)
+            }
+        }
+        None => default_data_root(),
+    }
+}
+
+/// Open the manager, restore preferences and run the native application.
+fn run_app(root: PathBuf) {
+    let manager = match Manager::open(root) {
+        Ok(manager) => manager,
+        Err(error) => {
+            eprintln!("无法打开 TaoVM 数据目录：{error}");
+            std::process::exit(startup_failure_exit_code());
+        }
+    };
+    let backend = manager.backend();
+    let host = backend.host_platform();
+    let mut notices = manager.startup_notices();
+    let preferences = match backend.load_preferences() {
+        Ok(preferences) => preferences,
+        Err(error) => {
+            notices.push(format!(
+                "工作台偏好无法读取（{}）；本次使用默认外观与侧栏设置",
+                error.message()
+            ));
+            WorkbenchPreferences::default()
+        }
+    };
+    let initial_appearance = appearance::AppearancePreference::from_stored(preferences.appearance);
+    drop(manager);
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            appearance::init_with(cx, initial_appearance);
+            cx.bind_keys(Workbench::key_bindings());
+            cx.set_global(MainWindow(None));
+
+            let closed_subscription = cx.on_window_closed(|cx, window_id| {
+                if cx
+                    .try_global::<MainWindow>()
+                    .and_then(|main| main.0)
+                    .is_some_and(|id| id == window_id)
+                {
+                    cx.quit();
+                }
+            });
+
+            // Flush the latest preferences from the background executor during
+            // shutdown; the UI thread never opens or locks the file. Generation
+            // checks in the store make an older in-flight write harmless.
+            let backend_for_quit = backend.clone();
+            let quit_subscription = cx.on_app_quit(move |cx| {
+                let snapshot = cx.try_global::<PreferencesSnapshot>().cloned();
+                let backend = backend_for_quit.clone();
+                let async_cx = cx.to_async();
+                async move {
+                    if let Some(snapshot) = snapshot {
+                        let _ = async_cx
+                            .background_spawn(async move { backend.save_preferences(&snapshot.0) })
+                            .await;
+                    }
+                }
+            });
+            cx.set_global(WindowLifecycle {
+                _subscription: closed_subscription,
+                _quit_subscription: quit_subscription,
+            });
+
+            let backend_for_window = backend.clone();
+            let preferences_for_window = preferences.clone();
+            let notices_for_window = notices.clone();
+            let opened =
+                gpui_kit::open_window(window_options(cx, &preferences), cx, move |window, cx| {
+                    cx.new(|cx| {
+                        Workbench::new(
+                            window,
+                            cx,
+                            backend_for_window,
+                            host,
+                            preferences_for_window,
+                            notices_for_window,
+                        )
+                    })
+                });
+            match opened {
+                Ok((handle, workbench)) => {
+                    let main_id = handle.window_id();
+                    cx.set_global(MainWindow(Some(main_id)));
+                    workbench.update(cx, |view, cx| view.start(cx));
+                }
+                Err(error) => {
+                    eprintln!("无法创建 TaoVM 主窗口: {error}");
+                    std::process::exit(startup_failure_exit_code());
+                }
+            }
+        });
+}
+
+/// Keep headless modes out of the GUI path so `--check`/`--help` can run in a
+/// terminal-only session without touching the desktop.
 fn main() -> ExitCode {
-    match parse_mode(std::env::args().skip(1).collect()) {
-        Ok(Mode::Run) => {
-            run_app();
-            ExitCode::SUCCESS
-        }
-        Ok(Mode::Check) => {
-            print_check();
-            ExitCode::SUCCESS
-        }
-        Ok(Mode::Help) => {
-            print_help();
-            ExitCode::SUCCESS
-        }
+    let command = match parse_args(std::env::args().skip(1).collect()) {
+        Ok(command) => command,
         Err(message) => {
             eprintln!("{message}");
             print_help();
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
+    };
+    match command.mode {
+        Mode::Help => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        Mode::Check => {
+            print_check(&command);
+            ExitCode::SUCCESS
+        }
+        Mode::Run => match resolve_data_root(&command) {
+            Ok(root) => {
+                run_app(root);
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(2)
+            }
+        },
     }
 }
 
@@ -185,33 +347,76 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// The entry point accepts only documented flags; a typo must fail instead of
+    /// being ignored by a headless acceptance run.
     #[test]
-    /// `--check` and `--help` must stay terminal-only; accepting an unknown
-    /// flag would make a future headless call ambiguous.
-    fn accepts_only_the_documented_flags() {
-        assert!(matches!(parse_mode(Vec::new()), Ok(Mode::Run)));
-        assert!(matches!(
-            parse_mode(vec!["--check".into()]),
-            Ok(Mode::Check)
-        ));
-        assert!(matches!(parse_mode(vec!["--help".into()]), Ok(Mode::Help)));
-        assert!(parse_mode(vec!["--check".into(), "--help".into()]).is_err());
-        assert!(parse_mode(vec!["--unknown".into()]).is_err());
+    fn parses_documented_flags() {
+        assert_eq!(
+            parse_args(Vec::new()).unwrap(),
+            Command {
+                mode: Mode::Run,
+                data_dir: None
+            }
+        );
+        assert_eq!(
+            parse_args(vec!["--check".into()]).unwrap(),
+            Command {
+                mode: Mode::Check,
+                data_dir: None
+            }
+        );
+        assert_eq!(
+            parse_args(vec!["--help".into()]).unwrap(),
+            Command {
+                mode: Mode::Help,
+                data_dir: None
+            }
+        );
+        assert!(parse_args(vec!["--check".into(), "--help".into()]).is_err());
+        assert!(parse_args(vec!["--unknown".into()]).is_err());
+        assert!(parse_args(vec!["--data-dir".into()]).is_err());
     }
 
+    /// Both data-dir spellings must resolve to the same command and never create
+    /// or read the path during parsing.
     #[test]
-    /// The last-window callback is the only thing that turns a normal close
-    /// into process exit; pin the boundary so a second window is not broken.
-    fn only_the_last_window_requests_quit() {
-        assert!(should_quit_after_window_close(0));
-        assert!(!should_quit_after_window_close(1));
-        assert!(!should_quit_after_window_close(2));
+    fn parses_data_dir_without_touching_it() {
+        let separated = parse_args(vec![
+            "--data-dir".into(),
+            "C:\\tmp\\taovm-p05".into(),
+            "--check".into(),
+        ])
+        .unwrap();
+        let joined = parse_args(vec![
+            "--check".into(),
+            "--data-dir=C:\\tmp\\taovm-p05".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            separated.data_dir,
+            Some(PathBuf::from("C:\\tmp\\taovm-p05"))
+        );
+        assert_eq!(joined.data_dir, separated.data_dir);
+        assert_eq!(joined.mode, Mode::Check);
     }
 
+    /// A startup failure must exit non-zero even on hosts where a normal quit
+    /// exits zero; pin the explicit status.
     #[test]
-    /// A startup failure must exit 1 even on hosts where the normal quit path
-    /// exits 0; pin the explicit fatal status used by `process::exit`.
     fn startup_failure_exit_code_is_one() {
         assert_eq!(startup_failure_exit_code(), 1);
+    }
+
+    /// The reviewed appearance values map one-to-one into persisted preferences.
+    #[test]
+    fn appearance_modes_round_trip() {
+        for mode in [
+            taovm_application::AppearanceMode::System,
+            taovm_application::AppearanceMode::Light,
+            taovm_application::AppearanceMode::Dark,
+        ] {
+            let preference = appearance::AppearancePreference::from_stored(mode);
+            assert_eq!(preference.stored(), mode);
+        }
     }
 }

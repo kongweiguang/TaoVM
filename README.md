@@ -5,34 +5,41 @@
 
 本仓库不重复记录阶段状态。阶段划分、验收条件与唯一进度表见外层[实施计划](../../TaoVM-实施计划.md)与[实施进度](../../TaoVM-实施进度.md)；两份文件不在本仓库内。下文能力均为目标，未在真实环境验证前不承诺可用。
 
-## 当前实现（P04 领域与持久化）
+## 当前实现（P05 原生工作台，P04 持久化）
 
-P04 完成领域模型、共用用例、SQLite 仓储、任务状态与恢复，但仍未接入运行引擎和 GPUI。当前构建不能启动、暂停或关闭虚拟机；`NoEngine` 对所有引擎操作返回“不可用”。
+P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；仍然没有运行引擎，所以安装、启动、桌面画面、Tools、快照、MCP 与资源采样都被明确阻断或标注为不可用。
+
+P05 已实现：
+
+- 主窗口 1280 × 800，最小 720 × 560；236px 侧栏可拖到 204–320、可收起为 58px、双击复位；窄于 900px 自动用图标栏和可关闭抽屉。
+- 浅色、深色、跟随系统三态与统一令牌；标题栏、侧栏、画布、卡片、选中态和状态色使用同一套颜色；主题、侧栏宽度/收起状态、收藏/排序与主窗口位置尺寸写入数据根下的 `ui-state.json`，跨重启恢复。
+- 真实机器列表：搜索名称/系统/架构/描述；收藏与“我的虚拟机”分组；最近使用、名称、创建时间、手动排序；收藏、折叠状态和手动顺序持久化；内联重命名支持 Enter 提交、Esc 取消、F2 进入。
+- 右键与“更多”菜单：收藏、编辑配置、重命名、启动、手动上移/下移；未接入的桌面、暂停、关机、快照恢复、目录、删除、日志和 SSH 均写明原因，不产生空点击。
+- 页头、概览、配置、快照、活动、互通、镜像库、任务中心、设置和 MCP 入口；概览只显示真实配置和“暂无画面/暂无采样”，不放置示例机器、假截图、假进度或假指标。
+- 独立四步建机窗口：操作系统家族 → 镜像来源/版本 → 硬件与网络 → 预检确认；上一步保留输入；名称、CPU、内存、磁盘、桥接与 macOS 内存下限由领域校验；保存后立即选中并读回。当前只提供“稍后安装（仅保存配置）”，不会把保存写成安装成功。
+- 搜索式配置编辑：分类导航、字段生效时机、真实保存/放弃/恢复推荐；名称/描述/CPU/内存/磁盘/网络/剪贴板/显示/工具/共享移除；固件、系统和架构按只读原因展示。
+- 后台执行列表、创建、改名、配置保存、启动、任务取消、偏好保存和诊断读取；请求带代次，关闭窗口后的回调因 weak entity 失效；保存/改名/创建/启动错误就地显示并给出安全重试。主窗关闭会拦截脏配置草稿、打开的新建向导和在途保存；偏好退出刷新在后台执行，旧代次不能覆盖新代次。
+- 独立设置窗口：13 个分类、搜索、实际主题切换、数据目录/快捷键/宿主只读事实；未接入的类别逐项说明，不使用假开关。
 
 P04 已实现：
 
 - `taovm-domain`：强类型 UUID、结构化错误；配置/待生效/观测/会话/租约/任务/能力/运行时锁分离；macOS ARM、Windows、Linux 宿主矩阵与资源、桥接校验；立即/下次启动/关机后/不可修改四类生效规则；运行中延迟修改只在成功启动后应用；任务两阶段取消与中断恢复。
 - `taovm-application`：桌面、CLI、MCP 共用的 `MachineService`；修订号 CAS、启动代次校验、单控制租约、协作取消；每台机器持有 OS 级会话锁，其他连接不能 recover/observe/start 活跃会话；独立观测不能改写进行中的启动/停止/暂停；引擎事实与并发配置写入冲突时重读合并；确定未执行的失败回退，结果未知时保留意图并可用 `recover_machine` 同会话转入对账。
 - `taovm-infrastructure`：SQLite WAL 单权威；独立 UUID 目录、`.taovm-machine` 标记；`machine.json` 与 `runtime.lock` 在数据库写事务内原子生成，跨连接按写锁串行；`open_with_recovery` 返回投影修复报告；`locks/` 下的 OS 文件锁随进程崩溃自动释放；陌生目录、链接/重解析点、越界路径、外来数据库、未知格式均被拒绝且不删除；单条损坏记录不遮蔽其他机器；运行时多版本并存，机器锁不被新版本覆盖。
-- `xtask`：新增成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 可依赖应用与领域，但不得依赖基础设施。
+- `taovm-manager`：唯一装配层；打开数据根、修复投影、执行恢复、构造 `MachineService` 与 `NoEngine`，并向 UI 暴露 `WorkbenchBackend`；偏好文件读写也在后台执行。
+- `xtask`：成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 只依赖应用/领域/管理器，不依赖基础设施。
 
-P03 已实现（未改动）：
+未实现：虚拟化引擎、镜像导入与识别、安装任务执行器、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
 
-- Rust 2024 workspace，Windows x64 上编译与门禁通过。
-- `taovm-desktop` 原生窗口生命周期代码：创建失败时退出码 1，最后一个窗口关闭时请求退出。
-- `taovm-ui` 自定义标题栏、240px 可收起侧栏、搜索与单一空态、状态栏、浅色/深色/跟随系统、关于与“新建虚拟机”说明弹窗。
-- 快捷键已注册：侧栏、搜索、外观、关于、Esc 清除搜索。
-
-未实现：虚拟化引擎、镜像库、任务执行器、CLI/MCP 可执行程序、GPUI 与 P04 用例接线、设置页、外观持久化、侧栏拖动调宽、WebView。点击“新建虚拟机”仍只显示 P03 说明。
-
-未验证：可见窗口、视觉与窄屏布局、DPI、焦点链、创建失败分支、最后窗口关闭后的进程退出（P03 由主控验收）；P04 的领域与存储行为只在单元/集成测试和本机临时数据目录中验证，未经真实引擎、真实界面或用户数据验收。
+未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。
 
 ## 开发与门禁
 
-Windows x64 是当前验收平台；macOS 是目标平台，P03 未验证。Rust edition 2024，workspace `rust-version = "1.95"`（默认 stable 实际通过；清单中的 1.98 基线未通过 `rust-toolchain.toml` 固定）。`gpui-pre =0.3.14`、`gpui-kit =0.11.0` 固定，`Cargo.lock` 提交。
+Windows x64 是当前验收平台；macOS 是目标平台，P05 原生窗口尚未实机验收。Rust edition 2024，workspace `rust-version = "1.95"`（默认 stable 实际通过；清单中的 1.98 基线未通过 `rust-toolchain.toml` 固定）。`gpui-pre =0.3.14`、`gpui-kit =0.11.0` 固定，`Cargo.lock` 提交。
 
 ```powershell
 cargo run -p taovm-desktop
+cargo run -p taovm-desktop -- --data-dir <隔离临时目录>
 cargo run -p taovm-desktop -- --check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -41,52 +48,66 @@ cargo xtask architecture
 cargo xtask ci
 ```
 
-`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。P04 增加领域/应用/基础设施成员、lib-only 目标、每层直接依赖白名单与源码越层扫描；UI/desktop 可向下依赖应用与领域，但不得依赖基础设施。
+`--check` 与 `--help` 不初始化 GPUI、不打开窗口，也不创建数据目录；`--data-dir` 只在该次运行和写入偏好时使用。默认数据根在 Windows 为 `%LOCALAPPDATA%\TaoVM`，macOS 为 `~/Library/Application Support/TaoVM`，Linux 按 `XDG_DATA_HOME`，不会回退到当前工作目录。
 
-P04 的 SQLite 通过 `rusqlite 0.43`（MIT）以 bundled 方式引入，内含 SQLite（public domain），Windows 与 macOS 使用同一版本；`uuid 1`（Apache-2.0/MIT）只用于强类型标识；`fs2 0.4`（MIT/Apache-2.0）提供进程崩溃自动释放的 OS 文件锁。首次构建会编译 SQLite，耗时高于纯 Rust crate。核心用例可用 `cargo test -p taovm-domain -p taovm-application -p taovm-infrastructure` 单独验证。
+`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施，其他越层边失败。
+
+P04 的 SQLite 通过 `rusqlite 0.43`（MIT）以 bundled 方式引入，内含 SQLite（public domain），Windows 与 macOS 使用同一版本；`uuid 1`（Apache-2.0/MIT）只用于强类型标识；`fs2 0.4`（MIT/Apache-2.0）提供进程崩溃自动释放的 OS 文件锁。首次构建会编译 SQLite，耗时高于纯 Rust crate。核心用例可用 `cargo test -p taovm-domain -p taovm-application -p taovm-infrastructure -p taovm-manager` 单独验证。
 
 | 操作 | Windows 快捷键 |
 |---|---|
+| 新建虚拟机 | `Ctrl+N` |
+| 重命名所选虚拟机 | `F2` |
 | 收起 / 展开侧栏 | `Ctrl+B` |
 | 聚焦搜索 | `Ctrl+F` |
 | 循环切换外观 | `Ctrl+Shift+L` |
 | 关于 | `F1` |
-| 清除搜索 / 关闭弹窗 | `Esc` |
+| 清除搜索 / 关闭弹层 | `Esc` |
 
-窗口最小 560 × 360 逻辑像素；宽度低于 860 收窄留白，高度低于 560 缩小空态图标并隐藏底部提示。侧栏收起后 `Ctrl+F` 的代码路径是先展开、在输入重新渲染后聚焦，此焦点链未实机验证；搜索词不显示在空态正文，避免超长词撑破布局。关于弹窗按窗口尺寸限制宽度并滚动正文。以上为代码和单测行为，视觉、焦点链、DPI 仍需主控验收。
+窗口最小 720 × 560 逻辑像素。侧栏默认 236px，可拖到 204–320px，双击分隔条复位，收起为 58px；宽度低于 1150px 详情信息列下移，低于 900px 侧栏变为图标栏，展开时以 236px 抽屉覆盖并加遮罩。快捷键只在菜单和关于/设置中显示，不在搜索框或按钮上重复。
 
-主控验收：
+## 主控实机验收路径（P05）
 
-1. 运行 `cargo run -p taovm-desktop`，检查标题栏、侧栏、空态与状态栏。
-2. `Ctrl+B` 收起后按 `Ctrl+F`，确认侧栏展开、搜索获得焦点且后续输入不被吞；`Esc` 确认清空并回到工作台。输入超长搜索词，确认主区和按钮不被撑开。
-3. `F1` 检查关于弹窗；缩到 560 × 360 检查按钮和弹窗不裁切。
-4. `Alt+F4` 关闭最后一个窗口，确认进程退出；`--check` 退出码为 0 且不打开窗口。
+以下路径待主控在隔离桌面执行；本文不把未执行的步骤写成通过。使用临时数据根，避免触碰真实用户数据：
 
-创建失败与关闭退出目前是代码路径：`open_window` 出错立即 `exit(1)`，最后一个窗口关闭时调用 `quit`；两项均未在真实窗口失败/关闭中复现，需主控验收。
+```powershell
+$root = Join-Path $env:TEMP ("taovm-p05-" + [guid]::NewGuid().ToString())
+cargo run -p taovm-desktop -- --data-dir $root
+```
+
+1. 首屏：标题栏左侧侧栏开关、蓝色叠层标志、新建按钮、外观菜单；侧栏搜索、收藏/我的虚拟机分组、排序下拉、底部镜像库/任务/设置；状态栏显示本机、0 台运行中、MCP 未启用、无运行任务、诊断。
+2. 新建与保存：`Ctrl+N` 或标题栏按钮打开独立窗口；步骤 1 选 Windows/macOS/Linux，macOS 自动 ARM64 且内存低于 12GB 会阻止，Windows/Linux 的 ARM64 选项标注未验证；步骤 2 确认只有“稍后安装（仅保存配置）”可选；步骤 3 输入名称、CPU、内存、磁盘、网络；步骤 4 查看预检并点“保存配置”（无需形式性勾选）。窗口关闭后列表出现新机器并自动选中，状态为已关机。`Esc` 或取消在有草稿时打开放弃确认；选择“继续编辑”回到原步骤，输入不丢。
+3. 配置编辑：选中机器 → “编辑配置”；搜索“桥接”“内存”等；修改名称、CPU、内存、磁盘、网络、剪贴板、Tools；点“保存”后重启应用，字段仍在。重名、空名称、CPU 0、macOS 内存 8GB、桥接空网卡都应就地报错且不提交；离开再回来仍能继续修正。
+4. 列表交互：搜索无结果显示“没有匹配的虚拟机”与清除入口；`Esc` 清空并回到列表；`Ctrl+F` 展开并聚焦搜索。点击行选中，`↑`/`↓`/`Home`/`End` 在列表获得焦点后移动；双击名称或 `F2` 进入内联重命名，Enter 提交、Esc 取消；右键与“更多”菜单中收藏、编辑、重命名、手动上移/下移可用；未配置运行环境时“启动”显示原因，不再是无反馈点击。
+5. 收藏/排序/侧栏：收藏同一台机器后它同时出现在“收藏”和“我的虚拟机”，选中态同步；切换最近使用/名称/创建时间/手动后重启保持；拖动分隔条 204–320px、双击复位、`Ctrl+B` 收起为 58px，重启后宽度与收起状态保留。窗口缩到 720×560 检查无整页横向滚动、主操作可见；低于 900px 侧栏为图标栏，展开为抽屉并可点遮罩或 Esc 关闭。
+6. 主题：外观菜单与 `Ctrl+Shift+L` 在跟随系统→浅色→深色间循环；设置→外观也可切换；重启后保留。检查标题栏、侧栏、卡片、选中行、错误/状态色与禁用项；深色不是浅色反相。
+7. 阻断与错误：点击概览“启动”，应出现缺少运行时或能力未验证的就地错误并保持已关机；概览显示“暂无画面/暂无采样”，无示例机器、假截图或假指标。图片页“导入镜像”、快照页“创建快照”、互通页“安装 Tools”、设置 MCP 按钮都应显示具体限制对话框或可见原因。
+8. 设置与关于：侧栏“设置”打开独立窗口，13 个分类可切换、搜索可过滤并保留分类上下文；MCP 分类明确未启用；关于页显示版本、宿主和快捷键。设置窗口关闭不退出主窗口；主窗口关闭退出进程。
+9. 重开与恢复：关闭主窗口后重新运行同一 `--data-dir`，确认机器、收藏、排序、选择、主题、侧栏宽度和窗口位置/尺寸恢复；将某台机器的 `machines/<uuid>/machine.json` 改为非法 JSON 后重开，确认启动诊断报告修复、列表仍可用、投影被重写为合法 JSON。
+
+无窗口可复跑用例：
+
+```powershell
+cargo test -p taovm-manager
+cargo test -p taovm-ui
+```
+
+`taovm-manager` 测试用各自新建临时目录，覆盖真实创建、保存、切机选择、关闭重开、非法名称/资源、无引擎启动保持已关机、修订冲突不覆盖、损坏投影修复与偏好读回。它们不替代上面的原生窗口与真实引擎验收。
 
 ## 领域与持久化（P04）
 
-详细已实现行为见[领域模型与持久化](.updeng/docs/business/领域模型与持久化.md)，取舍见[P04 设计](.updeng/docs/design/P04-领域与持久化设计.md)。
+详细已实现行为见[原生工作台](.updeng/docs/business/原生工作台.md)与[领域模型与持久化](.updeng/docs/business/领域模型与持久化.md)，取舍见[P04 设计](.updeng/docs/design/P04-领域与持久化设计.md)。
 
-`MachineService` 是三个入口共用的用例接口。P05 接线时的最小组装：
+`MachineService` 是三个入口共用的用例接口。P05 已把这套装进 `taovm-manager`，桌面入口只打开数据根并取得 `WorkbenchBackend`：
 
 ```rust
-// 先修复派生投影，再由应用层处理会话与任务的中断恢复。
-let (store, projection_report) =
-    taovm_infrastructure::SqliteStore::open_with_recovery(data_root)?;
-let store = std::sync::Arc::new(store);
-let service = taovm_application::MachineService::new(
-    store.clone(),
-    store.clone(),
-    std::sync::Arc::new(taovm_infrastructure::NoEngine),
-    std::sync::Arc::new(taovm_infrastructure::SystemClock),
-    std::sync::Arc::new(taovm_infrastructure::FileOperationLock::new(
-        store.data_root().clone(),
-    )),
-    taovm_domain::HostPlatform::WindowsX64,
-);
-let recovery = service.recover(&taovm_application::CancelToken::new())?;
+let manager = taovm_manager::Manager::open(data_root)?;
+let backend = manager.backend();
+let preferences = backend.load_preferences().unwrap_or_default();
+// 主窗口只持有 backend；SQLite、锁与 NoEngine 都在 manager 内装配。
 ```
+
+`Manager::open` 先调用 `SqliteStore::open_with_recovery` 修复派生投影，再调用 `MachineService::recover` 把活动会话改为待确认并中断运行中的任务；两件事都返回报告，不自动启动或继续。UI crate 不依赖 infrastructure，管理器也不做安装或启动。
 
 - 数据目录内 `state.db` 是唯一权威；`machines/<uuid>/machine.json` 与 `runtime.lock` 是从已提交记录生成的投影，手工修改会在恢复时被覆盖并报告。
 - 修改必须带 `expected_revision`；启停必须带当前 `generation`；控制租约只保证单写者，不是认证。
@@ -131,6 +152,7 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
 目标分层见计划第八章。依赖自上而下，领域层不依赖 GPUI、Tokio 运行器、SQLite、QEMU 或 Win32。
 
 - **入口层**：`taovm-desktop`（GPUI）、`taovm-cli`、`taovm-mcp`（本地 stdio）。
+- **装配层**：`taovm-manager` 打开数据根、执行恢复、构造 `MachineService` 与偏好存储，并向 UI 提供 `WorkbenchBackend`；不包含视图或引擎。
 - **统一应用接口**：三个入口共用同一用例，不复制业务逻辑。
 - **用户级会话管理器**：桌面窗口关闭后仍能观察和控制现有虚拟机。
 - **Application**：`taovm-application`，用例、任务编排与长任务进度；只依赖领域与端口。
@@ -142,7 +164,7 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
 
 ## 交互约束
 
-- 单主窗口工作台：默认 1280 × 800，适配 100% 至 200% DPI；侧栏 228 至 240px，可拖动与收起；只提供浅色、深色两套主题，支持跟随系统；不使用大面积装饰性渐变、无意义卡片和过度阴影。
+- 单主窗口工作台：默认 1280 × 800，最小 720 × 560，适配 100% 至 200% DPI；侧栏 204 至 320px、可收起为 58px；只提供浅色、深色两套主题与跟随系统；不使用大面积装饰性渐变、无意义卡片和过度阴影。
 - 新建虚拟机使用独立的四步窗口：操作系统 → 安装镜像与版本 → 硬件配置 → 确认与预检。系统类型与具体镜像版本分离，创建后可修改适用配置。
 - 编辑配置在详情页按分类导航与搜索；更多操作为锚定下拉菜单；右键使用原生上下文菜单；重命名内联编辑；虚拟机桌面与单个应用各用独立原生窗口。
 - 菜单、快捷键、CLI、MCP 必须调用同一个应用用例，不允许不同入口各自实现。
@@ -170,6 +192,7 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
   ├── runtimes/
   ├── images/
   ├── cache/
+  ├── ui-state.json      # 主题、侧栏宽度/收起、排序、收藏、上次选择与窗口位置；非权威
   └── state.db
   ```
 

@@ -1,0 +1,1174 @@
+// @author kongweiguang
+
+//! Native workbench: title bar, sidebar, real machine list, detail pages and
+//! status bar.
+//!
+//! The view is deliberately assembled from small modules. It holds no storage
+//! handle: `Arc<dyn WorkbenchBackend>` is the only way to read or mutate state,
+//! and every blocking call is moved to GPUI's background executor. Responses are
+//! tagged with a generation so a slow list request cannot overwrite a newer one,
+//! and every callback updates through a weak entity so closing the window never
+//! delivers a result into a dead view.
+
+mod config;
+mod dialogs;
+mod overview;
+mod shell;
+mod sidebar;
+
+use crate::{
+    actions::{
+        CloseOverlay, CycleAppearance, FocusSearch, NewMachine, RenameSelected, ShowAbout,
+        ToggleSidebar,
+    },
+    appearance::{self, AppearancePreference},
+    error::UiError,
+    model::restored_selection,
+    shortcuts,
+};
+use ::gpui::{
+    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement as _,
+    Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{InputEvent, InputState},
+    menu::PopupMenuItem,
+    v_flex,
+};
+use gpui_kit::*;
+use std::{sync::Arc, time::Duration};
+use taovm_application::{LoadIssue, WindowGeometry, WorkbenchBackend, WorkbenchPreferences};
+use taovm_domain::{HostPlatform, Machine, MachineId};
+
+use config::ConfigEditor;
+
+/// Main workspace pages. Settings is a separate native window, not a page, so it
+/// is intentionally absent from this enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkspacePage {
+    Machines,
+    Images,
+    Tasks,
+}
+
+impl WorkspacePage {
+    /// 稳定的页面标题，页头和导航共用。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Machines => "虚拟机",
+            Self::Images => "镜像库",
+            Self::Tasks => "任务中心",
+        }
+    }
+}
+
+/// Detail tabs for one selected machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetailTab {
+    Overview,
+    Config,
+    Snapshots,
+    Activity,
+    Interop,
+}
+
+impl DetailTab {
+    /// 标签顺序与设计稿一致，左右键切换依赖该数组。
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Config,
+        Self::Snapshots,
+        Self::Activity,
+        Self::Interop,
+    ];
+
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "概览",
+            Self::Config => "配置",
+            Self::Snapshots => "快照",
+            Self::Activity => "活动",
+            Self::Interop => "互通",
+        }
+    }
+}
+
+/// A mutation is allowed one at a time. This is what prevents a double-clicked
+/// save from issuing two writes with the same expected revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BusyKind {
+    Mutation,
+    Diagnostics,
+}
+
+/// Inline rename input plus its event subscription. Dropping the value cancels
+/// the input and unregisters the callback.
+struct RenameState {
+    machine_id: MachineId,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// Non-blocking success/info toast. Errors stay in the page where the action
+/// failed; they are not auto-dismissed.
+struct Toast {
+    kind: ToastKind,
+    message: SharedString,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Success,
+    Info,
+}
+
+/// Retry is attached to an error only when it is safe to repeat. A stale
+/// revision prefers a reload; a failed save can be retried from the same draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryAction {
+    ReloadMachines,
+    SaveConfig,
+}
+
+/// An error plus its safe recovery action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ShownError {
+    pub error: UiError,
+    pub retry: Option<RetryAction>,
+}
+
+impl ShownError {
+    /// Attach a retry only when the caller knows the action is idempotent.
+    fn with_retry(error: UiError, retry: RetryAction) -> Self {
+        Self {
+            error,
+            retry: Some(retry),
+        }
+    }
+}
+
+/// Sidebar drag origin. GPUI's drag event does not carry the press position, so
+/// the press is recorded here and the move computes a delta from it.
+struct SidebarDragStart {
+    start_x: f32,
+    start_width: f32,
+}
+
+/// Latest preferences snapshot for the desktop entry's synchronous close flush.
+/// GPUI global reads are cheap and avoid reaching into the view from a close
+/// callback, which may run while the entity is no longer updatable.
+#[derive(Clone)]
+pub struct PreferencesSnapshot(pub WorkbenchPreferences);
+impl Global for PreferencesSnapshot {}
+
+/// The only main-window view.
+pub struct Workbench {
+    backend: Arc<dyn WorkbenchBackend>,
+    host: HostPlatform,
+    startup_notices: Vec<String>,
+    focus_handle: FocusHandle,
+    list_focus: FocusHandle,
+    search: Entity<InputState>,
+    machines: Vec<Machine>,
+    load_issues: Vec<LoadIssue>,
+    selected: Option<MachineId>,
+    page: WorkspacePage,
+    tab: DetailTab,
+    preferences: WorkbenchPreferences,
+    loading: bool,
+    error: Option<ShownError>,
+    /// An operation error that must survive the follow-up list reload. A start
+    /// attempt may have rolled back an intent, so the list is re-read; the user
+    /// still needs to see why the action failed.
+    pending_error_after_reload: Option<ShownError>,
+    /// Error value when the current list read started. A newer save/observe
+    /// error changes this value and must survive the stale list response.
+    reload_error_before: Option<Option<ShownError>>,
+    busy: Option<BusyKind>,
+    started: bool,
+    initial_focus_applied: bool,
+    focus_list_pending: bool,
+    request_generation: u64,
+    rename: Option<RenameState>,
+    rename_error: Option<UiError>,
+    config: Option<ConfigEditor>,
+    toast: Option<Toast>,
+    toast_generation: u64,
+    pref_save_in_flight: bool,
+    pref_dirty: bool,
+    pref_error: Option<UiError>,
+    search_focus_pending: bool,
+    wizard_window: Option<AnyWindowHandle>,
+    settings_window: Option<AnyWindowHandle>,
+    settings_entity: Option<Entity<crate::settings::SettingsView>>,
+    sidebar_drag: Option<SidebarDragStart>,
+    _subscriptions: Vec<Subscription>,
+    _appearance_subscription: Subscription,
+}
+
+impl Workbench {
+    /// Build the view from already-loaded preferences. Reading the preferences
+    /// file is the desktop entry's job: the UI never opens files itself, and the
+    /// window can open with the correct theme on the first frame.
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        backend: Arc<dyn WorkbenchBackend>,
+        host: HostPlatform,
+        mut preferences: WorkbenchPreferences,
+        startup_notices: Vec<String>,
+    ) -> Self {
+        preferences.normalize();
+        appearance::sync_system_appearance(window.appearance(), cx);
+
+        let focus_handle = cx.focus_handle();
+        let list_focus = cx.focus_handle();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索虚拟机"));
+
+        let mut subscriptions = vec![cx.subscribe_in(
+            &search,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )];
+
+        let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
+            let bounds = window.bounds();
+            this.preferences.window = Some(WindowGeometry {
+                x: bounds.origin.x.as_f32(),
+                y: bounds.origin.y.as_f32(),
+                width: bounds.size.width.as_f32(),
+                height: bounds.size.height.as_f32(),
+            });
+            this.persist_preferences(_cx);
+        });
+        subscriptions.push(bounds_subscription);
+
+        // Persist the appearance choice from the same global source the menu and
+        // shortcut mutate. This also runs when the settings window changes it.
+        let appearance_subscription = cx.observe_global::<AppearancePreference>(|this, cx| {
+            let preference = appearance::current(cx);
+            if this.preferences.appearance != preference.stored() {
+                this.preferences.appearance = preference.stored();
+                this.persist_preferences(cx);
+            }
+            cx.notify();
+        });
+
+        // A system appearance change should update the theme when following the
+        // system; explicit choices must stay untouched.
+        let weak = cx.entity().downgrade();
+        let system_subscription = window.observe_window_appearance(move |window, cx| {
+            if let Some(workbench) = weak.upgrade() {
+                workbench.update(cx, |_this, cx| {
+                    appearance::sync_system_appearance(window.appearance(), cx);
+                });
+            }
+        });
+
+        subscriptions.push(system_subscription);
+
+        // Main-window close is guarded here: a dirty config draft, an open
+        // wizard, or an in-flight mutation must not be discarded by the OS close
+        // button. The desktop entry only handles the already-approved quit.
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.should_close_main(window, cx))
+                .unwrap_or(true)
+        });
+
+        cx.set_global(PreferencesSnapshot(preferences.clone()));
+
+        let initial_focus = focus_handle.clone();
+        window.defer(cx, move |window, cx| {
+            window.focus(&initial_focus, cx);
+        });
+
+        Self {
+            backend,
+            host,
+            startup_notices,
+            focus_handle,
+            list_focus,
+            search,
+            machines: Vec::new(),
+            load_issues: Vec::new(),
+            selected: None,
+            page: WorkspacePage::Machines,
+            tab: DetailTab::Overview,
+            preferences,
+            loading: true,
+            error: None,
+            pending_error_after_reload: None,
+            reload_error_before: None,
+            busy: None,
+            started: false,
+            initial_focus_applied: false,
+            focus_list_pending: false,
+            request_generation: 0,
+            rename: None,
+            rename_error: None,
+            config: None,
+            toast: None,
+            toast_generation: 0,
+            pref_save_in_flight: false,
+            pref_dirty: false,
+            pref_error: None,
+            search_focus_pending: false,
+            wizard_window: None,
+            settings_window: None,
+            settings_entity: None,
+            sidebar_drag: None,
+            _subscriptions: subscriptions,
+            _appearance_subscription: appearance_subscription,
+        }
+    }
+
+    /// Called by the wizard after a successful save. The record is already in
+    /// SQLite; this only updates the view and reloads the authoritative list.
+    pub(crate) fn on_machine_created(&mut self, machine: Machine, cx: &mut Context<Self>) {
+        self.invalidate_list_requests();
+        self.replace_machine(machine.clone());
+        let draft_dirty = self.config_has_unsaved_changes(cx);
+        let next = crate::model::selection_after_create(self.selected, machine.id(), draft_dirty);
+        if next != Some(machine.id()) {
+            // The wizard completion must not discard a config draft edited after
+            // the wizard was opened. Keep the current page and selection.
+            let preferred = self.selected;
+            self.reload_machines(cx, preferred);
+            self.show_toast("配置已保存；主窗口未保存的更改仍保留", ToastKind::Info, cx);
+            cx.notify();
+            return;
+        }
+        self.page = WorkspacePage::Machines;
+        self.tab = DetailTab::Overview;
+        self.selected = Some(machine.id());
+        self.preferences.last_selected = Some(machine.id());
+        self.config = None;
+        self.rename = None;
+        self.rename_error = None;
+        self.persist_preferences(cx);
+        let preferred = Some(machine.id());
+        self.reload_machines(cx, preferred);
+        self.show_toast("配置已保存；尚未安装或启动", ToastKind::Success, cx);
+        cx.notify();
+    }
+
+    /// Load the first snapshot. Called by the desktop entry after the window is
+    /// mounted; render also calls it defensively so a manual `cx.new` in a test
+    /// cannot leave the view permanently empty.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.reload_machines(cx, None);
+    }
+
+    /// Bindings are registered by the desktop entry before opening the window.
+    /// Input-context duplicates keep TaoVM's search and Esc authoritative while
+    /// the text field is focused.
+    pub fn key_bindings() -> Vec<KeyBinding> {
+        let input_context = Some(shortcuts::INPUT_CONTEXT);
+        vec![
+            KeyBinding::new(shortcuts::NEW_MACHINE, NewMachine, None),
+            KeyBinding::new(shortcuts::TOGGLE_SIDEBAR, ToggleSidebar, None),
+            KeyBinding::new(shortcuts::FOCUS_SEARCH, FocusSearch, None),
+            KeyBinding::new(shortcuts::CYCLE_APPEARANCE, CycleAppearance, None),
+            KeyBinding::new("f2", RenameSelected, None),
+            KeyBinding::new("f1", ShowAbout, None),
+            KeyBinding::new("escape", CloseOverlay, None),
+            KeyBinding::new(shortcuts::FOCUS_SEARCH, FocusSearch, input_context),
+            KeyBinding::new("escape", CloseOverlay, input_context),
+        ]
+    }
+
+    /// Read preferences for callers that need the exact current values.
+    pub fn preferences(&self) -> &WorkbenchPreferences {
+        &self.preferences
+    }
+
+    /// Current search query as a trimmed owned string. The view never stores a
+    /// second copy that could disagree with the input.
+    fn query(&self, cx: &App) -> String {
+        self.search.read(cx).value().trim().to_owned()
+    }
+
+    /// The selected machine, cloned so callbacks and render cannot hold a borrow
+    /// across a state mutation.
+    fn selected_machine(&self) -> Option<Machine> {
+        let id = self.selected?;
+        self.machines
+            .iter()
+            .find(|machine| machine.id() == id)
+            .cloned()
+    }
+
+    /// Replace one machine after a successful edit or start attempt.
+    fn replace_machine(&mut self, machine: Machine) {
+        if let Some(existing) = self
+            .machines
+            .iter_mut()
+            .find(|candidate| candidate.id() == machine.id())
+        {
+            *existing = machine;
+        } else {
+            self.machines.push(machine);
+        }
+    }
+
+    /// Number of non-terminal tasks across all machines. This is the only count
+    /// the status bar shows; no placeholder task is ever added.
+    fn active_task_count(&self) -> usize {
+        self.machines
+            .iter()
+            .flat_map(|machine| machine.operations())
+            .filter(|operation| !operation.status().is_terminal())
+            .count()
+    }
+
+    /// Count running machines for the status bar. Paused machines are not
+    /// "running" and are shown on the machine badge instead.
+    fn running_count(&self) -> usize {
+        self.machines
+            .iter()
+            .filter(|machine| machine.state() == taovm_domain::LifecycleState::Running)
+            .count()
+    }
+
+    /// Select a machine and persist the choice. Selection is view state, but it
+    /// is restored on restart only when the record still exists.
+    pub(super) fn select_machine(
+        &mut self,
+        id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let exists = self.machines.iter().any(|machine| machine.id() == id);
+        if !exists {
+            return false;
+        }
+        if !crate::model::selection_change_allowed(
+            self.selected,
+            id,
+            self.config_has_unsaved_changes(cx),
+        ) {
+            self.show_toast("请先保存或放弃配置更改", ToastKind::Info, cx);
+            return false;
+        }
+        if self.selected == Some(id) {
+            window.focus(&self.list_focus, cx);
+            return true;
+        }
+        self.selected = Some(id);
+        self.preferences.last_selected = Some(id);
+        self.config = None;
+        self.rename = None;
+        self.rename_error = None;
+        if window.bounds().size.width < px(900.) {
+            self.preferences.sidebar_collapsed = true;
+            window.focus(&self.focus_handle, cx);
+        } else {
+            window.focus(&self.list_focus, cx);
+        }
+        self.persist_preferences(cx);
+        cx.notify();
+        true
+    }
+
+    /// Switch detail tab, creating the config draft lazily when needed.
+    fn set_tab(&mut self, tab: DetailTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == DetailTab::Config {
+            self.ensure_config_editor(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Switch the main workspace page. Settings is a separate window and is
+    /// handled by [`Self::open_settings`].
+    fn set_page(&mut self, page: WorkspacePage, cx: &mut Context<Self>) {
+        self.page = page;
+        self.rename = None;
+        self.rename_error = None;
+        cx.notify();
+    }
+
+    /// Reload the machine list. `preferred` is used after create/rename so the
+    /// new record becomes selected even when the filtered list is empty.
+    fn reload_machines(&mut self, cx: &mut Context<Self>, preferred: Option<MachineId>) {
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let generation = self.request_generation;
+        self.loading = self.machines.is_empty();
+        self.reload_error_before = Some(self.error.clone());
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.list_machines() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.request_generation != generation {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok(list) => this.apply_machine_list(list, preferred),
+                    Err(error) => {
+                        this.error = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Invalidate any in-flight list read before applying a newer mutation
+    /// snapshot. The generation check otherwise only protects list-vs-list.
+    fn invalidate_list_requests(&mut self) {
+        self.request_generation = self.request_generation.wrapping_add(1);
+    }
+
+    /// Apply a loaded list, preserving a valid selection and restoring the
+    /// persisted one only when the record still exists.
+    fn apply_machine_list(
+        &mut self,
+        list: taovm_application::MachineList,
+        preferred: Option<MachineId>,
+    ) {
+        self.machines = list.machines;
+        self.load_issues = list.issues;
+        let selected = preferred
+            .filter(|id| self.machines.iter().any(|machine| machine.id() == *id))
+            .or_else(|| restored_selection(&self.machines, self.selected))
+            .or_else(|| restored_selection(&self.machines, self.preferences.last_selected))
+            .or_else(|| self.machines.first().map(|machine| machine.id()));
+        self.selected = selected;
+        if let Some(id) = selected {
+            self.preferences.last_selected = Some(id);
+        }
+        if !self.initial_focus_applied && self.selected.is_some() {
+            self.initial_focus_applied = true;
+            self.focus_list_pending = true;
+        }
+        let error_before = self.reload_error_before.take();
+        if let Some(pending) = self.pending_error_after_reload.take() {
+            self.error = Some(pending);
+        } else if error_before.is_some_and(|before| before == self.error) {
+            // Only a list error that was present when this read started may be
+            // cleared by its success. A save/observe error raised meanwhile stays.
+            self.error = None;
+        }
+        if self.machines.is_empty()
+            || self
+                .config
+                .as_ref()
+                .is_some_and(|editor| Some(editor.machine_id()) != self.selected)
+        {
+            self.config = None;
+        }
+        if self.machines.is_empty() && self.selected.is_some() {
+            self.selected = None;
+        }
+    }
+
+    /// Persist preferences without blocking render. While a save is in flight,
+    /// later changes only mark the state dirty and are coalesced into the next
+    /// write; this prevents a 60Hz sidebar drag from spawning one write per frame.
+    fn persist_preferences(&mut self, cx: &mut Context<Self>) {
+        self.preferences.generation = self.preferences.generation.wrapping_add(1);
+        self.pref_dirty = true;
+        cx.set_global(PreferencesSnapshot(self.preferences.clone()));
+        if self.pref_save_in_flight {
+            return;
+        }
+        self.pref_dirty = false;
+        self.pref_save_in_flight = true;
+        let backend = self.backend.clone();
+        let preferences = self.preferences.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.save_preferences(&preferences) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.pref_save_in_flight = false;
+                match result {
+                    Ok(()) => this.pref_error = None,
+                    Err(error) => this.pref_error = Some(error.into()),
+                }
+                if this.pref_dirty {
+                    this.persist_preferences(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Show one non-blocking toast and clear it after three seconds. A newer
+    /// toast cancels the older timer via the generation check.
+    fn show_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        let generation = self.toast_generation;
+        self.toast = Some(Toast {
+            kind,
+            message: message.into(),
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast_generation == generation {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Toggle the sidebar. In the narrow layout this opens/closes the drawer; in
+    /// the wide layout it switches between the full list and the 58px rail.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.sidebar_collapsed = !self.preferences.sidebar_collapsed;
+        if self.preferences.sidebar_collapsed {
+            self.search_focus_pending = false;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    /// Focus the search field. When the sidebar is collapsed or the search field
+    /// is not in the last frame, expand first and schedule focus for the next
+    /// rendered frame; focusing a missing handle would swallow keystrokes.
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search_handle = self.search.read(cx).focus_handle(cx).clone();
+        let rendered = search_handle.is_rendered(window);
+        if rendered && search_handle.is_focused(window) {
+            return;
+        }
+        if self.preferences.sidebar_collapsed || self.search_focus_pending || !rendered {
+            self.preferences.sidebar_collapsed = false;
+            self.search_focus_pending = true;
+            window.focus(&self.focus_handle, cx);
+            self.persist_preferences(cx);
+            cx.notify();
+        } else {
+            window.focus(&search_handle, cx);
+        }
+    }
+
+    /// Clear the query and return focus to the list/root. This is the single Esc
+    /// path for search; dialogs and menus own their own dismissal.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        if self.list_focus.is_rendered(window) {
+            window.focus(&self.list_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Esc closes the innermost state the workbench owns: an inline rename, then
+    /// a search query, then a transient toast. It never quits the application.
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            self.cancel_rename(window, cx);
+            return;
+        }
+        // In the narrow layout the expanded sidebar is a drawer layer; Esc
+        // closes that layer before it touches the search query.
+        if window.bounds().size.width < px(900.) && !self.preferences.sidebar_collapsed {
+            self.preferences.sidebar_collapsed = true;
+            self.search_focus_pending = false;
+            window.focus(&self.focus_handle, cx);
+            self.persist_preferences(cx);
+            cx.notify();
+            return;
+        }
+        let has_text = !self.search.read(cx).value().is_empty();
+        if has_text {
+            self.clear_search(window, cx);
+            return;
+        }
+        if self.toast.is_some() {
+            self.toast = None;
+            cx.notify();
+        }
+    }
+
+    /// Start an inline rename for the selected row.
+    fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.rename.is_some() {
+            return;
+        }
+        if self.config_has_unsaved_changes(cx) {
+            self.show_toast("请先保存或放弃配置更改", ToastKind::Info, cx);
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            self.show_toast("先选择一台虚拟机", ToastKind::Info, cx);
+            return;
+        };
+        let value = machine.name().as_str().to_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("虚拟机名称"));
+        input.update(cx, |state, cx| state.set_value(value, window, cx));
+        let machine_id = machine.id();
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
+                InputEvent::Blur if this.busy.is_none() && this.rename.is_some() => {
+                    this.cancel_rename(window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.rename = Some(RenameState {
+            machine_id,
+            input: input.clone(),
+            _subscription: subscription,
+        });
+        self.rename_error = None;
+        let handle = input.read(cx).focus_handle(cx).clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Commit the inline name through the shared rename use case. The input stays
+    /// open on failure so the user can correct it without retyping.
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(rename) = self.rename.as_ref() else {
+            return;
+        };
+        let id = rename.machine_id;
+        let value = rename.input.read(cx).value().to_owned();
+        let name = match taovm_domain::MachineName::parse(&value) {
+            Ok(name) => name,
+            Err(error) => {
+                self.rename_error = Some(taovm_application::ServiceError::from(error).into());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(machine) = self.machines.iter().find(|machine| machine.id() == id) else {
+            self.cancel_rename(window, cx);
+            return;
+        };
+        let revision = machine.revision();
+        self.busy = Some(BusyKind::Mutation);
+        self.rename_error = None;
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.rename_machine(id, revision, name) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(updated) => {
+                        this.invalidate_list_requests();
+                        this.replace_machine(updated.machine);
+                        this.rename = None;
+                        this.rename_error = None;
+                        window.focus(&this.list_focus, cx);
+                        this.show_toast("名称已更新", ToastKind::Success, cx);
+                    }
+                    Err(error) => {
+                        this.rename_error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Cancel the inline rename and return focus to the list.
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename = None;
+        self.rename_error = None;
+        if self.list_focus.is_rendered(window) {
+            window.focus(&self.list_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// Start the selected machine through the real use case. With `NoEngine`
+    /// this returns a capability error; the UI never invents a running state.
+    fn start_selected(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let id = machine.id();
+        let revision = machine.revision();
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.start_machine(id, revision) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(started) => {
+                        this.replace_machine(started.machine);
+                        this.error = None;
+                        this.show_toast("虚拟机已启动", ToastKind::Success, cx);
+                    }
+                    Err(error) => {
+                        this.pending_error_after_reload = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                // A blocked start may have written and rolled back an intent;
+                // re-read the authoritative record instead of assuming.
+                let preferred = this.selected;
+                this.reload_machines(cx, preferred);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Refresh an unknown/intent machine through the engine observation use case.
+    /// With no engine this returns a truthful error; the action still gives
+    /// feedback instead of leaving the header on a dead "启动" button.
+    fn observe_selected(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let id = machine.id();
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.observe_machine(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(observed) => {
+                        this.invalidate_list_requests();
+                        this.replace_machine(observed.machine);
+                        this.error = None;
+                        this.show_toast("状态已刷新", ToastKind::Success, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Guard the main-window close path. The desktop entry still owns process
+    /// exit, but it must only receive an approved close: no dirty config draft,
+    /// no open wizard and no in-flight mutation.
+    fn should_close_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let wizard_open = self
+            .wizard_window
+            .is_some_and(|handle| dialogs::window_exists(cx, handle));
+        let writes_pending = self.pref_save_in_flight || self.pref_dirty;
+        match crate::model::CloseDecision::for_state(
+            self.busy.is_some() || self.rename.is_some() || writes_pending,
+            wizard_open,
+            self.config_has_unsaved_changes(cx),
+        ) {
+            crate::model::CloseDecision::Allow => true,
+            crate::model::CloseDecision::Block => {
+                if self.busy.is_some() || self.rename.is_some() || writes_pending {
+                    self.show_toast("请等待当前操作完成", ToastKind::Info, cx);
+                } else if let Some(handle) = self
+                    .wizard_window
+                    .filter(|handle| dialogs::window_exists(cx, *handle))
+                {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    self.show_toast("请先完成或关闭新建向导", ToastKind::Info, cx);
+                }
+                false
+            }
+            crate::model::CloseDecision::ConfirmDiscard => {
+                self.open_exit_confirm(window, cx);
+                false
+            }
+        }
+    }
+
+    /// Ask before discarding a dirty config draft on exit. The safe action is
+    /// "继续编辑"; only the explicit discard exits the process.
+    fn open_exit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = dialog_width(window.bounds().size.width, 420.);
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            dialog.title("退出 TaoVM？").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("配置页有未保存的更改。退出后会丢失这些修改。"),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("exit-keep-editing")
+                                    .secondary()
+                                    .label("继续编辑")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("exit-discard")
+                                    .danger()
+                                    .label("放弃并退出")
+                                    .on_click(|_, window, cx| {
+                                        window.close_dialog(cx);
+                                        cx.quit();
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Action adapters. Every keyboard path lands in the same method as the
+    /// button path, so the two cannot drift.
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_sidebar(window, cx);
+    }
+
+    /// Action adapter for Ctrl/Cmd+F.
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_search(window, cx);
+    }
+
+    /// Action adapter for Ctrl/Cmd+N.
+    fn on_new_machine(&mut self, _: &NewMachine, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_wizard(window, cx);
+    }
+
+    /// F2 must not hijack a text field. The inline rename and search inputs are
+    /// the two places where this would otherwise be surprising.
+    fn on_rename_selected(
+        &mut self,
+        _: &RenameSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.read(cx).focus_handle(cx).is_focused(window) || self.rename.is_some() {
+            return;
+        }
+        self.begin_rename(window, cx);
+    }
+
+    /// Action adapter for Escape.
+    fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
+    }
+
+    /// F1 opens the in-app reference. It is the only place besides menus where
+    /// shortcuts appear.
+    fn on_show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_about(window, cx);
+    }
+
+    /// List keyboard navigation. The list owns focus after a row click, so Up,
+    /// Down, Home and End cannot steal keys from the search field.
+    fn on_list_key_down(
+        &mut self,
+        event: &::gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers != ::gpui::Modifiers::default() {
+            return;
+        }
+        let ordered = crate::model::ordered_machines(
+            &self.machines,
+            &self.query(cx),
+            self.preferences.sort,
+            &self.preferences.manual_order,
+        );
+        let next = match event.keystroke.key.as_str() {
+            "up" => crate::model::move_selection(&ordered, self.selected, -1),
+            "down" => crate::model::move_selection(&ordered, self.selected, 1),
+            "home" => crate::model::edge_selection(&ordered, false),
+            "end" => crate::model::edge_selection(&ordered, true),
+            _ => return,
+        };
+        if let Some(id) = next {
+            // Keyboard movement uses the same dirty-draft guard as clicks and
+            // menu actions; direct selection here was the reviewed bypass.
+            self.select_machine(id, window, cx);
+        }
+    }
+
+    /// Retry the action attached to the inline error. Only actions that are safe
+    /// to repeat are offered.
+    fn retry(&mut self, action: RetryAction, _window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            RetryAction::ReloadMachines => {
+                let preferred = self.selected;
+                self.reload_machines(cx, preferred);
+            }
+            RetryAction::SaveConfig => self.save_config(cx),
+        }
+    }
+}
+
+impl Focusable for Workbench {
+    /// The root focus handle is the fallback after a search or overlay closes.
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workbench {
+    /// GPUI's render entry point delegates to the shell composition. Keeping the
+    /// layout in one method makes it obvious that the root does not scroll.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_shell(window, cx)
+    }
+}
+
+/// A menu row that explains why it is disabled instead of hiding the action.
+fn disabled_menu_item(label: impl Into<SharedString>, reason: &'static str) -> PopupMenuItem {
+    PopupMenuItem::new(format!("{}（{}）", label.into(), reason)).disabled(true)
+}
+
+/// Dialog width inside the current window, with a readable floor for small
+/// windows. The dialog body is expected to scroll; this only bounds the shell.
+pub(crate) fn dialog_width(window_width: Pixels, preferred_max: f32) -> Pixels {
+    px((window_width.as_f32() - 96.).clamp(320., preferred_max.max(320.)))
+}
+
+/// About body scroll bound so the footer stays reachable at the minimum window.
+pub(crate) fn about_scroll_height(window_height: Pixels) -> Pixels {
+    px((window_height.as_f32() - 210.).clamp(120., 420.))
+}
+
+/// One label/shortcut row in About. The key cap is visual only.
+fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .py_0p5()
+        .child(div().text_size(px(12.)).child(label))
+        .child(
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_size(px(11.5))
+                .text_color(cx.theme().muted_foreground)
+                .child(keys),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Workbench, about_scroll_height, dialog_width};
+    use crate::shortcuts;
+    use gpui_kit::component::input::{Escape, Search};
+    use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, px};
+
+    /// Build a keymap in startup order: GPUI Kit input defaults first, then the
+    /// workbench bindings. This reproduces the real precedence problem.
+    fn keymap_with_input_defaults() -> Keymap {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new(
+                shortcuts::FOCUS_SEARCH,
+                Search,
+                Some(shortcuts::INPUT_CONTEXT),
+            ),
+            KeyBinding::new("escape", Escape, Some(shortcuts::INPUT_CONTEXT)),
+        ]);
+        keymap.add_bindings(Workbench::key_bindings());
+        keymap
+    }
+
+    #[test]
+    /// Ctrl/Cmd+F must resolve to the workbench search action while the input is
+    /// focused, not to the library's own search action.
+    fn focus_search_binding_has_precedence_over_input_search() {
+        let keymap = keymap_with_input_defaults();
+        let context = [KeyContext::parse(shortcuts::INPUT_CONTEXT).expect("valid context")];
+        let keystrokes = [Keystroke::parse(shortcuts::FOCUS_SEARCH).expect("valid shortcut")];
+        let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
+        assert_eq!(
+            bindings.first().map(|binding| binding.action().name()),
+            Some("taovm::FocusSearch")
+        );
+    }
+
+    #[test]
+    /// Esc must clear the query through the workbench instead of the input-only
+    /// dismiss action.
+    fn close_overlay_binding_has_precedence_over_input_escape() {
+        let keymap = keymap_with_input_defaults();
+        let context = [KeyContext::parse(shortcuts::INPUT_CONTEXT).expect("valid context")];
+        let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
+        let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
+        assert_eq!(
+            bindings.first().map(|binding| binding.action().name()),
+            Some("taovm::CloseOverlay")
+        );
+    }
+
+    #[test]
+    /// Dialogs and About must stay inside the 720x560 minimum window.
+    fn dialogs_fit_the_minimum_window() {
+        assert_eq!(dialog_width(px(720.), 470.), px(470.));
+        assert_eq!(dialog_width(px(400.), 470.), px(320.));
+        assert_eq!(about_scroll_height(px(560.)), px(350.));
+        assert_eq!(about_scroll_height(px(200.)), px(120.));
+    }
+}

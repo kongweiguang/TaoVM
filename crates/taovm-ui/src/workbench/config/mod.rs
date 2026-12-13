@@ -1,0 +1,655 @@
+// @author kongweiguang
+
+//! Searchable configuration editor.
+//!
+//! The editor never invents a second validation table: values are parsed into a
+//! candidate `MachineSpec`, the domain validates it against the host matrix, and
+//! only changed fields are submitted. Effect badges come from `ConfigField`, so
+//! the UI cannot claim a field is immediate when the domain defers it.
+
+use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench};
+use ::gpui::{App, AppContext as _, Context, Entity, Subscription, Window};
+use gpui_kit::component::input::{InputEvent, InputState};
+use taovm_application::ServiceErrorCode;
+use taovm_domain::{
+    ChangeEffect, ClipboardPolicy, ConfigChange, ConfigField, DisplayMode, Machine, MachineId,
+    MachineName, MachineSpec, NetworkMode, SharedFolder,
+};
+
+mod form;
+
+use crate::error::UiError;
+
+/// One editable category. The nav is intentionally smaller than the plan's
+/// long-term 17 categories: only categories backed by real fields are shown, and
+/// the advanced page explains what is not yet modeled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfigCategory {
+    General,
+    Cpu,
+    Memory,
+    Disk,
+    Display,
+    Network,
+    Clipboard,
+    Shares,
+    Tools,
+    Advanced,
+}
+
+impl ConfigCategory {
+    /// 导航顺序与配置页一致。
+    const ALL: [Self; 10] = [
+        Self::General,
+        Self::Cpu,
+        Self::Memory,
+        Self::Disk,
+        Self::Display,
+        Self::Network,
+        Self::Clipboard,
+        Self::Shares,
+        Self::Tools,
+        Self::Advanced,
+    ];
+
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "常规",
+            Self::Cpu => "处理器",
+            Self::Memory => "内存",
+            Self::Disk => "磁盘",
+            Self::Display => "显示",
+            Self::Network => "网络",
+            Self::Clipboard => "剪贴板",
+            Self::Shares => "共享",
+            Self::Tools => "来宾工具",
+            Self::Advanced => "高级",
+        }
+    }
+}
+
+/// One editable field. Immutable and firmware fields are shown read-only rather
+/// than hidden, so the user does not conclude the setting does not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldId {
+    Name,
+    Description,
+    Guest,
+    Cpu,
+    Memory,
+    Disk,
+    Display,
+    Network,
+    Clipboard,
+    Shares,
+    Tools,
+    Firmware,
+}
+
+impl FieldId {
+    /// 所有字段按分类顺序排列，搜索会跨分类匹配。
+    const ALL: [Self; 12] = [
+        Self::Name,
+        Self::Description,
+        Self::Guest,
+        Self::Cpu,
+        Self::Memory,
+        Self::Disk,
+        Self::Display,
+        Self::Network,
+        Self::Clipboard,
+        Self::Shares,
+        Self::Tools,
+        Self::Firmware,
+    ];
+
+    /// 字段所属分类；导航与搜索结果都使用同一映射。
+    fn category(self) -> ConfigCategory {
+        match self {
+            Self::Name | Self::Description | Self::Guest => ConfigCategory::General,
+            Self::Cpu => ConfigCategory::Cpu,
+            Self::Memory => ConfigCategory::Memory,
+            Self::Disk => ConfigCategory::Disk,
+            Self::Display => ConfigCategory::Display,
+            Self::Network => ConfigCategory::Network,
+            Self::Clipboard => ConfigCategory::Clipboard,
+            Self::Shares => ConfigCategory::Shares,
+            Self::Tools => ConfigCategory::Tools,
+            Self::Firmware => ConfigCategory::Advanced,
+        }
+    }
+
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => ConfigField::Name.label(),
+            Self::Description => ConfigField::Description.label(),
+            Self::Guest => ConfigField::Guest.label(),
+            Self::Cpu => ConfigField::CpuCount.label(),
+            Self::Memory => ConfigField::MemoryMib.label(),
+            Self::Disk => ConfigField::DiskGib.label(),
+            Self::Display => ConfigField::Display.label(),
+            Self::Network => ConfigField::Network.label(),
+            Self::Clipboard => ConfigField::Clipboard.label(),
+            Self::Shares => ConfigField::Shares.label(),
+            Self::Tools => ConfigField::GuestTools.label(),
+            Self::Firmware => ConfigField::Firmware.label(),
+        }
+    }
+
+    /// 生效时机由领域字段决定；只读字段单独标注。
+    fn effect(self) -> ChangeEffect {
+        match self {
+            Self::Name => ConfigField::Name.effect(),
+            Self::Description => ConfigField::Description.effect(),
+            Self::Guest => ConfigField::Guest.effect(),
+            Self::Cpu => ConfigField::CpuCount.effect(),
+            Self::Memory => ConfigField::MemoryMib.effect(),
+            Self::Disk => ConfigField::DiskGib.effect(),
+            Self::Display => ConfigField::Display.effect(),
+            Self::Network => ConfigField::Network.effect(),
+            Self::Clipboard => ConfigField::Clipboard.effect(),
+            Self::Shares => ConfigField::Shares.effect(),
+            Self::Tools => ConfigField::GuestTools.effect(),
+            Self::Firmware => ConfigField::Firmware.effect(),
+        }
+    }
+
+    /// 说明解释影响，而不是复述字段名。
+    fn help(self) -> &'static str {
+        match self {
+            Self::Name => "立即生效。名称不区分大小写和多余空格，重名会在保存时就地拒绝。",
+            Self::Description => "立即生效。最多 512 个字符，不包含控制字符。",
+            Self::Guest => "创建后不可修改。系统与架构由建机向导决定；需要其他架构时新建一台。",
+            Self::Cpu => "保存后写入期望配置；运行中的改动会进入待生效列表。",
+            Self::Memory => "运行中的改动在下次启动生效。macOS ARM 至少需要 12 GB。",
+            Self::Disk => "运行中的改动在下次启动生效。这里不会删除或改写现有磁盘。",
+            Self::Display => {
+                "运行中的改动在下次启动生效。固定分辨率需在 320×240 至 8192×8192 之间。"
+            }
+            Self::Network => "桥接必须选择具体网卡；当前不会猜测或静默回退到 NAT。",
+            Self::Clipboard => "保存剪贴板策略；实际复制粘贴需要 Tools 与已安装的系统。",
+            Self::Shares => "已有共享可以移除。添加目录需要系统目录选择器，当前版本暂不可用。",
+            Self::Tools => "下次启动生效。实际安装与配对需要来宾会话，当前只能保存意图。",
+            Self::Firmware => "固件由运行环境管理，不能直接改写；需要重新选择运行环境。",
+        }
+    }
+
+    /// Search matches the category label, field label and help text.
+    fn matches(self, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let query = query.to_lowercase();
+        self.category().label().to_lowercase().contains(&query)
+            || self.label().to_lowercase().contains(&query)
+            || self.help().to_lowercase().contains(&query)
+    }
+}
+
+/// A live draft. Inputs are child entities, so focusing a field does not rebuild
+/// the whole workbench and the text caret survives a redraw.
+pub(super) struct ConfigEditor {
+    machine_id: MachineId,
+    base_revision: u64,
+    base_spec: MachineSpec,
+    category: ConfigCategory,
+    search: Entity<InputState>,
+    name: Entity<InputState>,
+    description: Entity<InputState>,
+    cpu: Entity<InputState>,
+    memory_gb: Entity<InputState>,
+    disk_gb: Entity<InputState>,
+    bridge: Entity<InputState>,
+    display_width: Entity<InputState>,
+    display_height: Entity<InputState>,
+    network: NetworkMode,
+    clipboard: ClipboardPolicy,
+    display_auto: bool,
+    shares: Vec<SharedFolder>,
+    guest_tools: bool,
+    _search_subscription: Option<Subscription>,
+}
+
+impl ConfigEditor {
+    /// Build inputs from the authoritative spec and subscribe to search changes.
+    fn new(window: &mut Window, cx: &mut Context<Workbench>, machine: &Machine) -> Self {
+        let spec = machine.spec().clone();
+        let name = text_input(window, cx, "虚拟机名称", spec.name.as_str());
+        let description = text_input(window, cx, "描述（可选）", &spec.description);
+        let cpu = text_input(window, cx, "核", &spec.cpu_count.to_string());
+        let memory_gb = text_input(window, cx, "GB", &(spec.memory_mib / 1024).to_string());
+        let disk_gb = text_input(window, cx, "GB", &spec.disk_gib.to_string());
+        let bridge = text_input(
+            window,
+            cx,
+            "网卡名称",
+            match &spec.network {
+                NetworkMode::Bridged { interface } => interface,
+                _ => "",
+            },
+        );
+        let (display_auto, width, height) = match spec.display {
+            DisplayMode::Auto => (true, 1280, 800),
+            DisplayMode::Fixed { width, height } => (false, width, height),
+        };
+        let display_width = text_input(window, cx, "宽", &width.to_string());
+        let display_height = text_input(window, cx, "高", &height.to_string());
+        let search = text_input(window, cx, "搜索配置", "");
+
+        let mut editor = Self {
+            machine_id: machine.id(),
+            base_revision: machine.revision(),
+            base_spec: spec.clone(),
+            category: ConfigCategory::General,
+            search,
+            name,
+            description,
+            cpu,
+            memory_gb,
+            disk_gb,
+            bridge,
+            display_width,
+            display_height,
+            network: spec.network.clone(),
+            clipboard: spec.clipboard,
+            display_auto,
+            shares: spec.shares.clone(),
+            guest_tools: spec.guest_tools,
+            _search_subscription: None,
+        };
+
+        let search = editor.search.clone();
+        editor._search_subscription = Some(cx.subscribe_in(
+            &search,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        editor
+    }
+
+    /// 编辑器绑定的机器标识；选择变化时据此重建草稿。
+    pub(super) fn machine_id(&self) -> MachineId {
+        self.machine_id
+    }
+}
+
+/// Create a small single-line input with a stable starting value.
+fn text_input(
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+    placeholder: &'static str,
+    value: &str,
+) -> Entity<InputState> {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    if !value.is_empty() {
+        input.update(cx, |state, cx| state.set_value(value, window, cx));
+    }
+    input
+}
+
+impl Workbench {
+    /// Create the config draft when the tab is opened or the machine revision
+    /// changed. Keeping the same editor while switching tabs preserves unsaved
+    /// edits; a revision change deliberately discards them because the base is
+    /// no longer authoritative.
+    pub(super) fn ensure_config_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(machine) = self.selected_machine() else {
+            self.config = None;
+            return;
+        };
+        if self.config.as_ref().is_some_and(|editor| {
+            editor.machine_id == machine.id() && editor.base_revision == machine.revision()
+        }) {
+            return;
+        }
+        let dirty_reload = self.config.as_ref().is_some_and(|editor| {
+            editor.machine_id != machine.id() || editor.base_revision != machine.revision()
+        }) && self.config_has_unsaved_changes(cx);
+        if dirty_reload {
+            self.error = Some(ShownError {
+                error: UiError::new(
+                    "TAOVM_CONFIG_RELOADED",
+                    "配置已在别处更新，当前草稿已重新载入",
+                    Some("核对当前值后再保存"),
+                ),
+                retry: None,
+            });
+        }
+        self.config = Some(ConfigEditor::new(window, cx, &machine));
+    }
+
+    /// Category switching clears the search so the selected section is visible.
+    fn set_config_category(
+        &mut self,
+        category: ConfigCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.category = category;
+            editor
+                .search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Network choice is editor state; bridge validation happens on save.
+    fn set_config_network(&mut self, network: NetworkMode, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.network = network;
+        }
+        cx.notify();
+    }
+
+    /// Clipboard choice is editor state; the actual sync capability is reported
+    /// separately on the interop page.
+    fn set_config_clipboard(&mut self, policy: ClipboardPolicy, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.clipboard = policy;
+        }
+        cx.notify();
+    }
+
+    /// Toggle the display mode without discarding the remembered fixed size.
+    fn set_config_display_auto(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.display_auto = auto;
+        }
+        cx.notify();
+    }
+
+    /// Tools intent is part of the config, not a claim that Tools is installed.
+    fn set_config_tools(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.guest_tools = enabled;
+        }
+        cx.notify();
+    }
+
+    /// Remove one existing share. Adding is blocked until a system directory
+    /// picker exists; removing an existing entry is a real edit.
+    fn remove_config_share(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut()
+            && index < editor.shares.len()
+        {
+            editor.shares.remove(index);
+            cx.notify();
+        }
+    }
+
+    /// Restore the reviewed defaults while keeping user identity and shares.
+    fn restore_recommended_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.config.as_mut() else {
+            return;
+        };
+        let is_macos = editor.base_spec.guest.family == taovm_domain::GuestFamily::Macos;
+        let memory = if is_macos { 16_384 } else { 8_192 };
+        set_input(&editor.cpu, "4", window, cx);
+        set_input(&editor.memory_gb, &(memory / 1024).to_string(), window, cx);
+        set_input(&editor.disk_gb, "64", window, cx);
+        set_input(&editor.bridge, "", window, cx);
+        set_input(&editor.display_width, "1280", window, cx);
+        set_input(&editor.display_height, "800", window, cx);
+        editor.network = NetworkMode::Nat;
+        editor.clipboard = ClipboardPolicy::Bidirectional;
+        editor.display_auto = true;
+        editor.guest_tools = true;
+        cx.notify();
+    }
+
+    /// Discard the draft and recreate it from the current persisted spec.
+    fn reset_config_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config = None;
+        self.error = None;
+        self.ensure_config_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Parse the draft, validate it through the domain, and submit only fields
+    /// that changed. The candidate spec is validated as a whole so cross-field
+    /// rules (macOS memory floor, bridge interface) cannot be bypassed by field
+    /// edits that each look locally valid.
+    fn collect_config_changes(&self, cx: &App) -> Result<Vec<ConfigChange>, UiError> {
+        let Some(editor) = self.config.as_ref() else {
+            return Err(UiError::new(
+                "TAOVM_FORM_MISSING",
+                "配置草稿尚未准备",
+                None::<String>,
+            ));
+        };
+        let base = &editor.base_spec;
+
+        let name = MachineName::parse(&editor.name.read(cx).value()).map_err(|error| {
+            UiError::new(
+                "TAOVM_FORM_NAME",
+                error.message().to_owned(),
+                error.hint().map(str::to_owned),
+            )
+        })?;
+        let description = editor.description.read(cx).value().to_string();
+        let cpu = parse_u16(editor.cpu.read(cx).value().as_str(), "处理器")?;
+        let memory_gb = parse_u64(editor.memory_gb.read(cx).value().as_str(), "内存")?;
+        let memory_mib = memory_gb.checked_mul(1024).ok_or_else(|| {
+            UiError::new("TAOVM_FORM_RANGE", "内存容量超出可表示范围", None::<String>)
+        })?;
+        let disk_gib = parse_u64(editor.disk_gb.read(cx).value().as_str(), "磁盘")?;
+
+        let network = match &editor.network {
+            NetworkMode::Bridged { .. } => NetworkMode::bridged(
+                editor.bridge.read(cx).value().to_owned(),
+            )
+            .map_err(|error| {
+                UiError::new(
+                    "TAOVM_FORM_NETWORK",
+                    error.message().to_owned(),
+                    error.hint().map(str::to_owned),
+                )
+            })?,
+            other => other.clone(),
+        };
+
+        let display = if editor.display_auto {
+            DisplayMode::Auto
+        } else {
+            let width = parse_u32(editor.display_width.read(cx).value().as_str(), "显示宽度")?;
+            let height = parse_u32(editor.display_height.read(cx).value().as_str(), "显示高度")?;
+            DisplayMode::fixed(width, height).map_err(|error| {
+                UiError::new(
+                    "TAOVM_FORM_DISPLAY",
+                    error.message().to_owned(),
+                    error.hint().map(str::to_owned),
+                )
+            })?
+        };
+
+        let mut candidate = base.clone();
+        candidate.name = name.clone();
+        candidate.description = description.clone();
+        candidate.cpu_count = cpu;
+        candidate.memory_mib = memory_mib;
+        candidate.disk_gib = disk_gib;
+        candidate.network = network.clone();
+        candidate.display = display;
+        candidate.clipboard = editor.clipboard;
+        candidate.shares = editor.shares.clone();
+        candidate.guest_tools = editor.guest_tools;
+
+        candidate.validate(self.host).map_err(|error| {
+            UiError::new(
+                "TAOVM_FORM_INVALID",
+                error.message().to_owned(),
+                error.hint().map(str::to_owned),
+            )
+        })?;
+
+        let mut changes = Vec::new();
+        if name.as_str() != base.name.as_str() {
+            changes.push(ConfigChange::name(name));
+        }
+        if description != base.description {
+            changes.push(ConfigChange::description(description));
+        }
+        if cpu != base.cpu_count {
+            changes.push(ConfigChange::cpu_count(cpu));
+        }
+        if memory_mib != base.memory_mib {
+            changes.push(ConfigChange::memory_mib(memory_mib));
+        }
+        if disk_gib != base.disk_gib {
+            changes.push(ConfigChange::disk_gib(disk_gib));
+        }
+        if network != base.network {
+            changes.push(ConfigChange::network(network));
+        }
+        if editor.clipboard != base.clipboard {
+            changes.push(ConfigChange::clipboard(editor.clipboard));
+        }
+        if display != base.display {
+            changes.push(ConfigChange::display(display));
+        }
+        if editor.shares != base.shares {
+            changes.push(ConfigChange::shares(editor.shares.clone()));
+        }
+        if editor.guest_tools != base.guest_tools {
+            changes.push(ConfigChange::guest_tools(editor.guest_tools));
+        }
+        Ok(changes)
+    }
+
+    /// Whether the current config draft differs from the last committed spec.
+    /// Invalid input counts as dirty so a selection change cannot discard a
+    /// partially typed value without telling the user.
+    pub(super) fn config_has_unsaved_changes(&self, cx: &App) -> bool {
+        if self.config.is_none() {
+            return false;
+        }
+        match self.collect_config_changes(cx) {
+            Ok(changes) => !changes.is_empty(),
+            Err(_) => true,
+        }
+    }
+
+    /// Submit the batch. The draft stays on failure so the user can correct it;
+    /// a successful save invalidates the editor and reloads from the committed
+    /// machine revision.
+    pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let changes = match self.collect_config_changes(cx) {
+            Ok(changes) => changes,
+            Err(error) => {
+                self.error = Some(ShownError { error, retry: None });
+                cx.notify();
+                return;
+            }
+        };
+        if changes.is_empty() {
+            self.show_toast("没有需要保存的更改", ToastKind::Info, cx);
+            return;
+        }
+        let Some(editor) = self.config.as_ref() else {
+            return;
+        };
+        let id = editor.machine_id;
+        let revision = editor.base_revision;
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.update_config(id, revision, changes) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(updated) => {
+                        let deferred = updated
+                            .outcomes
+                            .iter()
+                            .filter(|outcome| !outcome.applied)
+                            .count();
+                        this.invalidate_list_requests();
+                        this.replace_machine(updated.machine);
+                        this.config = None;
+                        this.error = None;
+                        if deferred == 0 {
+                            this.show_toast("配置已保存", ToastKind::Success, cx);
+                        } else {
+                            this.show_toast(
+                                format!("配置已保存；{deferred} 项将在下次启动生效"),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let retry = if error.code() == ServiceErrorCode::StaleRevision {
+                            RetryAction::ReloadMachines
+                        } else {
+                            RetryAction::SaveConfig
+                        };
+                        let shown = ShownError {
+                            error: error.into(),
+                            retry: Some(retry),
+                        };
+                        this.error = Some(shown);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+/// Parse a u16 with a field name in the error, so the user knows which control
+/// to correct.
+fn parse_u16(value: &str, field: &'static str) -> Result<u16, UiError> {
+    value.trim().parse::<u16>().map_err(|_| {
+        UiError::new(
+            "TAOVM_FORM_NUMBER",
+            format!("「{field}」需要整数"),
+            Some("输入范围内的整数后再保存"),
+        )
+    })
+}
+
+/// Parse a u64 with a field name in the error.
+fn parse_u64(value: &str, field: &'static str) -> Result<u64, UiError> {
+    value.trim().parse::<u64>().map_err(|_| {
+        UiError::new(
+            "TAOVM_FORM_NUMBER",
+            format!("「{field}」需要正整数"),
+            Some("输入范围内的整数后再保存"),
+        )
+    })
+}
+
+/// Parse a u32 for display dimensions.
+fn parse_u32(value: &str, field: &'static str) -> Result<u32, UiError> {
+    value.trim().parse::<u32>().map_err(|_| {
+        UiError::new(
+            "TAOVM_FORM_NUMBER",
+            format!("「{field}」需要整数"),
+            Some("输入 320×240 至 8192×8192"),
+        )
+    })
+}
+
+/// Replace an input's value and notify its editor.
+fn set_input(
+    input: &Entity<InputState>,
+    value: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    input.update(cx, |state, cx| state.set_value(value, window, cx));
+}

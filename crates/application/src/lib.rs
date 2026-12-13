@@ -12,6 +12,7 @@ pub mod cancel;
 pub mod error;
 pub mod ports;
 pub mod service;
+pub mod workbench;
 
 #[cfg(test)]
 mod tests;
@@ -27,4 +28,9 @@ pub use service::{
     AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,
     MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
     StartResult, UpdateResult,
+};
+pub use workbench::{
+    AppearanceMode, DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort,
+    RAIL_SIDEBAR_WIDTH, WindowGeometry, WorkbenchBackend, WorkbenchPreferences,
+    WorkspaceDiagnostics,
 };

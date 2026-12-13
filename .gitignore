@@ -64,6 +64,9 @@ secrets.*
 machine.json
 runtime.lock
 
+# 本地工作台偏好（主题、侧栏、收藏）；真实产品在用户数据根生成
+ui-state.json
+
 # SQLite 状态家族：主库、WAL、SHM 与回滚日志
 state.db
 state.db-*

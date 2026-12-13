@@ -6,6 +6,7 @@ members = [
     "crates/application",
     "crates/infrastructure",
     "crates/taovm-desktop",
+    "crates/taovm-manager",
     "crates/taovm-ui",
     "xtask",
 ]
@@ -25,6 +26,7 @@ publish = false
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_kit = { package = "gpui-kit", version = "=0.11.0", default-features = false, features = ["component", "assets"] }
 taovm-ui = { path = "crates/taovm-ui" }
+taovm-manager = { path = "crates/taovm-manager" }
 taovm-domain = { path = "crates/domain" }
 taovm-application = { path = "crates/application" }
 taovm-infrastructure = { path = "crates/infrastructure" }

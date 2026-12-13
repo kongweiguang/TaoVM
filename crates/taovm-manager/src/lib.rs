@@ -1,0 +1,361 @@
+// @author kongweiguang
+
+//! TaoVM desktop assembly layer.
+//!
+//! This crate is the only place where the workbench view is wired to concrete
+//! infrastructure. `taovm-ui` depends on the application API, not on SQLite; the
+//! desktop binary depends on this manager. Keeping the composition here preserves
+//! the P04 rule that UI/desktop code never imports the storage layer directly.
+
+#![forbid(unsafe_code)]
+
+pub mod paths;
+pub mod preferences;
+
+#[cfg(test)]
+mod tests;
+
+use crate::preferences::PreferencesFile;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use taovm_application::{
+    CancelToken, ControlResult, CreateMachineRequest, MachineList, MachineService,
+    ObservationResult, OperationResult, ServiceError, StartResult, StoreError, UpdateResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+};
+use taovm_domain::{
+    ClientHolder, ClientKind, ConfigChange, HostPlatform, Machine, MachineId, MachineName,
+    MachineSpec, OperationId,
+};
+use taovm_infrastructure::{FileOperationLock, NoEngine, SqliteStore, SystemClock};
+
+/// Fatal startup failure. The desktop entry prints this and exits non-zero before
+/// opening a window, so a broken data root cannot look like an empty workbench.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerError {
+    message: String,
+    hint: Option<String>,
+}
+
+impl ManagerError {
+    /// Build a user-facing startup failure with an optional next step.
+    pub fn new(message: impl Into<String>, hint: Option<String>) -> Self {
+        Self {
+            message: message.into(),
+            hint,
+        }
+    }
+
+    /// 面向启动日志的中文说明；不包含凭据。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// 可执行的处理建议。
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+}
+
+impl std::fmt::Display for ManagerError {
+    /// Startup errors are printed verbatim by the desktop entry; keep the hint in
+    /// the same line so a terminal-only acceptance run sees it once.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.message)?;
+        if let Some(hint) = &self.hint {
+            write!(formatter, "（{hint}）")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ManagerError {}
+
+impl From<StoreError> for ManagerError {
+    /// Storage failures already carry a hint; pass them through unchanged.
+    fn from(error: StoreError) -> Self {
+        Self::new(error.message().to_owned(), error.hint().map(str::to_owned))
+    }
+}
+
+impl From<ServiceError> for ManagerError {
+    /// Application failures during recovery are startup failures here, not a
+    /// silently ignored workbench issue.
+    fn from(error: ServiceError) -> Self {
+        Self::new(error.message().to_owned(), error.hint().map(str::to_owned))
+    }
+}
+
+/// Open manager. The backend is `Arc`-shared with child windows (wizard and
+/// settings) so they all use the same service and preferences path.
+pub struct Manager {
+    backend: Arc<ManagerBackend>,
+    data_root: PathBuf,
+}
+
+impl Manager {
+    /// Open the data root, repair derived projections, and run machine recovery.
+    ///
+    /// Recovery converts active sessions to "waiting for observation" and
+    /// interrupts running tasks. It never starts an engine or auto-continues a
+    /// task, which is what makes opening the workbench safe.
+    pub fn open(data_root: PathBuf) -> Result<Self, ManagerError> {
+        let host = current_host_platform()?;
+        let (store, projection_report) =
+            SqliteStore::open_with_recovery(&data_root).map_err(ManagerError::from)?;
+        let store = Arc::new(store);
+        let data_root = store.data_root().root().to_path_buf();
+
+        let service = Arc::new(MachineService::new(
+            store.clone(),
+            store.clone(),
+            Arc::new(NoEngine),
+            Arc::new(SystemClock),
+            Arc::new(FileOperationLock::new(store.data_root().clone())),
+            host,
+        ));
+
+        let recovery = service
+            .recover(&CancelToken::new())
+            .map_err(ManagerError::from)?;
+        let mut notices = Vec::new();
+        for repair in &projection_report.repairs {
+            notices.push(format!(
+                "已修复虚拟机 {} 的派生文件（{}）",
+                repair.machine_id,
+                projection_reason(repair.reason)
+            ));
+        }
+        for issue in &projection_report.issues {
+            notices.push(format!("恢复未处理：{}", issue.message));
+        }
+        for entry in &recovery.entries {
+            if entry.outcome.needs_observation() {
+                notices.push(format!(
+                    "「{}」的活动会话需要重新观测确认；启动前不会假定它仍在运行",
+                    entry.name
+                ));
+            }
+            if entry.outcome.interrupted_operations > 0 {
+                notices.push(format!(
+                    "「{}」有 {} 个任务已中断，可在任务中心查看",
+                    entry.name, entry.outcome.interrupted_operations
+                ));
+            }
+        }
+        for issue in recovery.issues {
+            notices.push(format!("恢复跳过了损坏或有冲突的记录：{}", issue.message));
+        }
+
+        let backend = Arc::new(ManagerBackend {
+            service,
+            store,
+            preferences: PreferencesFile::in_root(&data_root),
+            preferences_lock: Mutex::new(()),
+            data_root: data_root.clone(),
+            host,
+            notices,
+        });
+        Ok(Self { backend, data_root })
+    }
+
+    /// Backend shared by the main window and child windows.
+    pub fn backend(&self) -> Arc<dyn WorkbenchBackend> {
+        self.backend.clone()
+    }
+
+    /// Concrete backend for tests and diagnostics that need manager-only data.
+    pub fn backend_handle(&self) -> Arc<ManagerBackend> {
+        self.backend.clone()
+    }
+
+    /// Startup findings captured during open. Empty when everything was clean.
+    pub fn startup_notices(&self) -> Vec<String> {
+        self.backend.notices.clone()
+    }
+
+    /// Actual data root used by this process. Printed by `--check` only if the
+    /// caller supplied one; the UI shows it in storage diagnostics.
+    pub fn data_root(&self) -> &PathBuf {
+        &self.data_root
+    }
+}
+
+/// Concrete backend. It is public so tests can inspect startup notices without
+/// adding test-only methods to the UI contract.
+pub struct ManagerBackend {
+    service: Arc<MachineService>,
+    store: Arc<SqliteStore>,
+    preferences: PreferencesFile,
+    preferences_lock: Mutex<()>,
+    data_root: PathBuf,
+    host: HostPlatform,
+    notices: Vec<String>,
+}
+
+impl ManagerBackend {
+    /// Desktop actions all use the desktop holder. A future second window can
+    /// pass a distinct label without changing the lease rule.
+    fn holder() -> Result<ClientHolder, ServiceError> {
+        ClientHolder::new(ClientKind::Desktop, "TaoVM 工作台").map_err(ServiceError::from)
+    }
+
+    /// 后台线程每次操作使用独立取消令牌；P05 的调用都可快速完成。
+    fn cancel() -> CancelToken {
+        CancelToken::new()
+    }
+}
+
+impl WorkbenchBackend for ManagerBackend {
+    /// The host matrix is a compile/product decision; it does not claim that an
+    /// engine exists.
+    fn host_platform(&self) -> HostPlatform {
+        self.host
+    }
+
+    /// Display-only path. The UI never appends machine ids or writes here.
+    fn data_root_display(&self) -> String {
+        self.data_root.display().to_string()
+    }
+
+    /// Recovery findings remain visible in diagnostics instead of being lost.
+    fn startup_notices(&self) -> Vec<String> {
+        self.notices.clone()
+    }
+
+    /// List healthy records and decode issues together.
+    fn list_machines(&self) -> Result<MachineList, ServiceError> {
+        self.service.list_machines_report()
+    }
+
+    /// Persist a new machine configuration. No installation task is created.
+    fn create_machine(&self, spec: MachineSpec) -> Result<Machine, ServiceError> {
+        self.service
+            .create_machine(CreateMachineRequest::new(spec), &Self::cancel())
+    }
+
+    /// Immediate rename through the shared config use case.
+    fn rename_machine(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        name: MachineName,
+    ) -> Result<UpdateResult, ServiceError> {
+        self.service
+            .rename_machine(id, expected_revision, name, &Self::cancel())
+    }
+
+    /// Batch config edit; the domain decides pending vs applied.
+    fn update_config(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        changes: Vec<ConfigChange>,
+    ) -> Result<UpdateResult, ServiceError> {
+        self.service
+            .update_config(id, expected_revision, changes, &Self::cancel())
+    }
+
+    /// Start is blocked by `NoEngine` capability before any process call, so the
+    /// returned error is a truthful "not available", not a failed simulation.
+    fn start_machine(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<StartResult, ServiceError> {
+        self.service
+            .start_machine(id, expected_revision, Self::holder()?, &Self::cancel())
+    }
+
+    /// Stop requires a generation so a stale window cannot stop a later boot.
+    fn stop_machine(
+        &self,
+        id: MachineId,
+        expected_generation: u64,
+    ) -> Result<ControlResult, ServiceError> {
+        self.service
+            .stop_machine(id, expected_generation, Self::holder()?, &Self::cancel())
+    }
+
+    /// Pause hides reservation generation behind the application use case.
+    fn pause_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
+        self.service
+            .pause_machine(id, Self::holder()?, &Self::cancel())
+    }
+
+    /// Resume uses the same holder and generation rules as pause.
+    fn resume_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
+        self.service
+            .resume_machine(id, Self::holder()?, &Self::cancel())
+    }
+
+    /// Reconcile with the engine; no engine means a structured unavailable error.
+    fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError> {
+        self.service.observe_machine(id, &Self::cancel())
+    }
+
+    /// Request cancellation only; the task remains running until a checkpoint.
+    fn request_cancel_operation(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        operation: OperationId,
+    ) -> Result<OperationResult, ServiceError> {
+        self.service
+            .request_cancel_operation(id, expected_revision, operation, &Self::cancel())
+    }
+
+    /// Missing preferences are first-run defaults; corrupt files report an error.
+    fn load_preferences(&self) -> Result<WorkbenchPreferences, StoreError> {
+        self.preferences.load()
+    }
+
+    /// Atomic save on a background thread.
+    fn save_preferences(&self, preferences: &WorkbenchPreferences) -> Result<(), StoreError> {
+        let _guard = self
+            .preferences_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.preferences.save(preferences)
+    }
+
+    /// Storage facts without absolute paths or credentials.
+    fn diagnostics(&self) -> Result<WorkspaceDiagnostics, StoreError> {
+        let diagnostics = self.store.diagnostics()?;
+        Ok(WorkspaceDiagnostics {
+            schema_version: diagnostics.schema_version,
+            journal_mode: diagnostics.journal_mode,
+            machine_count: diagnostics.machine_count,
+            runtime_count: diagnostics.runtime_count,
+            quick_check: diagnostics.quick_check,
+        })
+    }
+}
+
+/// Map the reviewed desktop hosts onto the domain matrix. Other targets are
+/// refused instead of silently claiming a support level that was never reviewed.
+fn current_host_platform() -> Result<HostPlatform, ManagerError> {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok(HostPlatform::WindowsX64)
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Ok(HostPlatform::MacOsAppleSilicon)
+    } else {
+        Err(ManagerError::new(
+            "当前宿主尚未纳入 TaoVM 工作台验收范围",
+            Some("使用 Windows x64 或 macOS Apple Silicon；Linux 适配属于后续阶段".to_owned()),
+        ))
+    }
+}
+
+/// User-facing projection repair reason. Internal enum names are not shown.
+fn projection_reason(reason: taovm_infrastructure::ProjectionRepairReason) -> &'static str {
+    use taovm_infrastructure::ProjectionRepairReason;
+    match reason {
+        ProjectionRepairReason::Missing => "文件缺失，已从数据库重建",
+        ProjectionRepairReason::Corrupt => "文件损坏，已从数据库重建",
+        ProjectionRepairReason::Drift => "文件落后于数据库，已重写",
+        ProjectionRepairReason::DirectoryRecreated => "目录缺失，已重建",
+    }
+}

@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 gpui.workspace = true
 gpui_kit.workspace = true
+taovm-application.workspace = true
+taovm-domain.workspace = true
 
 [lints]
 workspace = true

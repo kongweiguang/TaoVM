@@ -6185,6 +6185,8 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
+ "taovm-application",
+ "taovm-manager",
  "taovm-ui",
 ]
 
@@ -6210,11 +6212,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "taovm-manager"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "taovm-application",
+ "taovm-domain",
+ "taovm-infrastructure",
+]
+
+[[package]]
 name = "taovm-ui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
+ "taovm-application",
+ "taovm-domain",
 ]
 
 [[package]]

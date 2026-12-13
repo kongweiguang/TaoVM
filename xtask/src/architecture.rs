@@ -19,18 +19,23 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 6] = [
+const EXPECTED_MEMBERS: [&str; 7] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
+    "taovm-manager",
     "taovm-desktop",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 8] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 12] = [
     ("taovm-desktop", "taovm-ui"),
+    ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
     ("taovm-desktop", "taovm-domain"),
+    ("taovm-manager", "taovm-application"),
+    ("taovm-manager", "taovm-domain"),
+    ("taovm-manager", "taovm-infrastructure"),
     ("taovm-ui", "taovm-application"),
     ("taovm-ui", "taovm-domain"),
     ("taovm-application", "taovm-domain"),
@@ -43,7 +48,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 3] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 4] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -55,6 +60,16 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 3] = [
             "serde_json",
             "taovm-domain",
             "taovm-application",
+        ],
+    ),
+    (
+        "taovm-manager",
+        &[
+            "serde",
+            "serde_json",
+            "taovm-domain",
+            "taovm-application",
+            "taovm-infrastructure",
         ],
     ),
 ];
@@ -427,6 +442,13 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
     if has_kind("taovm-ui", "bin") {
         violations.push("`taovm-ui` 不应提供 bin target；原生窗口只由桌面入口拥有".to_owned());
     }
+    if !has_kind("taovm-manager", "lib") {
+        violations.push("`taovm-manager` 必须是 lib target".to_owned());
+    }
+    if has_kind("taovm-manager", "bin") {
+        violations
+            .push("`taovm-manager` 不应提供 bin target；入口保持 desktop/CLI/MCP 三处".to_owned());
+    }
     if !has_kind("xtask", "bin") {
         violations.push("`xtask` 必须提供 bin target".to_owned());
     }
@@ -783,6 +805,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/domain/src/lib.rs",
         "crates/application/src/lib.rs",
         "crates/infrastructure/src/lib.rs",
+        "crates/taovm-manager/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",
         "crates/taovm-desktop/src/main.rs",
         "xtask/src/main.rs",
@@ -949,6 +972,17 @@ mod tests {
                     dependency("serde_json", "json"),
                     dependency("taovm-domain", "domain"),
                     dependency("taovm-application", "application"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-manager",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("taovm-domain", "domain"),
+                    dependency("taovm-application", "application"),
+                    dependency("taovm-infrastructure", "infra"),
                 ],
                 &["lib"],
             ),

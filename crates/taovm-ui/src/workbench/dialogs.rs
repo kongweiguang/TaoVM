@@ -1,0 +1,447 @@
+// @author kongweiguang
+
+//! Dialogs and child native windows.
+//!
+//! The wizard and settings are real GPUI windows, not page overlays: they own
+//! their focus domain and can be moved independently. About, limitation and
+//! diagnostics are modal dialogs because they are short and must return focus to
+//! the action that opened them.
+
+use super::{ToastKind, Workbench, about_scroll_height, dialog_width, shortcut_row};
+use crate::{PRODUCT_NAME, components, settings, shortcuts, wizard::WizardView};
+use ::gpui::{
+    AnyWindowHandle, App, Bounds, Context, ParentElement as _, Styled as _, Window, WindowBounds,
+    WindowOptions, div, point, px, size,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, StyledExt as _, TitleBar, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use taovm_application::WorkspaceDiagnostics;
+
+impl Workbench {
+    /// Open the four-step wizard as a separate window. If it is already open, do
+    /// not create a second draft; the existing window stays where it is.
+    pub(super) fn open_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config_has_unsaved_changes(cx) {
+            self.show_toast("请先保存或放弃配置更改", ToastKind::Info, cx);
+            return;
+        }
+        if let Some(handle) = self
+            .wizard_window
+            .filter(|handle| window_exists(cx, *handle))
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            self.show_toast("新建虚拟机窗口已打开", ToastKind::Info, cx);
+            return;
+        }
+        self.wizard_window = None;
+
+        let backend = self.backend.clone();
+        let host = self.host;
+        let names = self
+            .machines
+            .iter()
+            .map(|machine| machine.name().key())
+            .collect::<Vec<_>>();
+        let parent = window.bounds();
+        let options = child_window_options(parent, "新建虚拟机", 900., 716., 640., 560.);
+        let weak = cx.entity().downgrade();
+        let parent_window = window.window_handle();
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| WizardView::new(window, cx, backend, weak, parent_window, host, names))
+        }) {
+            Ok((handle, _)) => {
+                self.wizard_window = Some(handle);
+            }
+            Err(error) => {
+                self.show_toast(
+                    format!("无法打开新建虚拟机窗口：{error}"),
+                    ToastKind::Info,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Open settings as a separate native window at the requested category.
+    pub(super) fn open_settings(
+        &mut self,
+        section: settings::SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self
+            .settings_window
+            .filter(|handle| window_exists(cx, *handle))
+        {
+            if let Some(entity) = self.settings_entity.clone() {
+                entity.update(cx, |view, cx| {
+                    view.set_section(section);
+                    cx.notify();
+                });
+            }
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            self.show_toast("设置窗口已打开", ToastKind::Info, cx);
+            return;
+        }
+        self.settings_window = None;
+        self.settings_entity = None;
+
+        let data_root = self.backend.data_root_display();
+        let host = self.host;
+        let notices = self.startup_notices.clone();
+        let parent = window.bounds();
+        let options = child_window_options(parent, "设置", 950., 680., 720., 560.);
+        let parent_window = window.window_handle();
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                settings::SettingsView::new(
+                    window,
+                    cx,
+                    host,
+                    section,
+                    data_root,
+                    notices,
+                    parent_window,
+                )
+            })
+        }) {
+            Ok((handle, settings)) => {
+                self.settings_window = Some(handle);
+                self.settings_entity = Some(settings);
+            }
+            Err(error) => {
+                self.show_toast(format!("无法打开设置窗口：{error}"), ToastKind::Info, cx);
+            }
+        }
+    }
+
+    /// About panel doubles as the keyboard reference. It is the only in-app
+    /// place besides menus where shortcut labels appear.
+    pub(super) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = dialog_width(window.bounds().size.width, 470.);
+        let content_max_height = about_scroll_height(window.bounds().size.height);
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            dialog
+                .title(format!("关于 {PRODUCT_NAME}"))
+                .width(width)
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("about-scroll")
+                                .max_h(content_max_height)
+                                .overflow_y_scroll()
+                                .child(about_content(cx)),
+                        )
+                        .child(
+                            h_flex().justify_end().child(
+                                Button::new("about-close")
+                                    .primary()
+                                    .label("关闭")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                        ),
+                )
+        });
+    }
+
+    /// Short, explicit limitation dialog. It names the missing backend and the
+    /// next step instead of leaving a clicked control without feedback.
+    pub(super) fn open_limitation(
+        &mut self,
+        title: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = title.into();
+        let body = body.into();
+        let width = dialog_width(window.bounds().size.width, 520.);
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            dialog.title(title.clone()).width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(body.clone()),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("limitation-close")
+                                .primary()
+                                .label("知道了")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                    ),
+            )
+        });
+    }
+
+    /// Fetch storage diagnostics off the UI thread, then open a dialog with the
+    /// result. The busy flag prevents repeated clicks from queuing several reads.
+    pub(super) fn open_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            self.show_toast("请等待当前操作完成", ToastKind::Info, cx);
+            return;
+        }
+        self.busy = Some(super::BusyKind::Diagnostics);
+        let backend = self.backend.clone();
+        let mut notices = self.startup_notices.clone();
+        notices.extend(
+            self.load_issues
+                .iter()
+                .map(|issue| format!("读取记录失败：{}", issue.message)),
+        );
+        let pref_error = self.pref_error.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.diagnostics() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                let result = result.map_err(crate::error::UiError::from);
+                this.open_diagnostics_dialog(result, notices, pref_error, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Render the diagnostics result. Absolute paths are limited to the data root
+    /// label; record payloads and credentials never enter this panel.
+    fn open_diagnostics_dialog(
+        &mut self,
+        result: Result<WorkspaceDiagnostics, crate::error::UiError>,
+        notices: Vec<String>,
+        pref_error: Option<crate::error::UiError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 560.);
+        let data_root = self.backend.data_root_display();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let mut body = v_flex().w_full().gap_2();
+            body = body.child(row(cx, "数据目录", data_root.clone(), true));
+            match &result {
+                Ok(diagnostics) => {
+                    body = body
+                        .child(row(
+                            cx,
+                            "格式版本",
+                            diagnostics.schema_version.to_string(),
+                            false,
+                        ))
+                        .child(row(cx, "日志模式", diagnostics.journal_mode.clone(), true))
+                        .child(row(
+                            cx,
+                            "虚拟机记录",
+                            diagnostics.machine_count.to_string(),
+                            false,
+                        ))
+                        .child(row(
+                            cx,
+                            "运行时记录",
+                            diagnostics.runtime_count.to_string(),
+                            false,
+                        ))
+                        .child(row(cx, "完整性检查", diagnostics.quick_check.clone(), true));
+                }
+                Err(error) => {
+                    body = body.child(
+                        v_flex()
+                            .gap_1()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(cx.theme().danger.alpha(0.08))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(cx.theme().danger)
+                                    .child(error.message.clone()),
+                            )
+                            .when_some(error.hint.clone(), |this, hint| {
+                                this.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(hint),
+                                )
+                            }),
+                    );
+                }
+            }
+            if !notices.is_empty() {
+                body = body.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("诊断提示（{}）", notices.len())),
+                );
+                for notice in &notices {
+                    body = body.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(notice.clone()),
+                    );
+                }
+            }
+            if let Some(error) = &pref_error {
+                body = body.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child(format!("工作台偏好保存失败：{}", error.message)),
+                );
+            }
+            let retry = result.is_err();
+            dialog.title("诊断").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("diagnostics-scroll")
+                            .max_h(px(380.))
+                            .overflow_y_scroll()
+                            .child(body),
+                    )
+                    .when(retry, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("关闭后从状态栏再次打开诊断即可重试。"),
+                        )
+                    })
+                    .child(
+                        h_flex().justify_end().gap_2().child(
+                            Button::new("diagnostics-close")
+                                .primary()
+                                .label("关闭")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                    ),
+            )
+        });
+    }
+}
+
+/// One diagnostics label/value row.
+fn row(
+    cx: &App,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    mono: bool,
+) -> impl IntoElement {
+    components::info_row(cx, label, value, mono)
+}
+
+/// About content. Static and cheap, rebuilt only while the dialog exists.
+fn about_content(cx: &App) -> impl IntoElement {
+    v_flex()
+        .gap_4()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_3()
+                .child(components::themed_brand_mark(px(48.), cx))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_size(px(16.)).font_semibold().child(PRODUCT_NAME))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("版本 {}", env!("CARGO_PKG_VERSION"))),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "TaoVM 是本地优先的虚拟机工作台。当前版本提供配置存储、工作台、\
+                     主题与建机配置；运行环境、桌面画面和 MCP 暂不可用。",
+                ),
+        )
+        .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+        .child(
+            v_flex()
+                .gap_1()
+                .child(shortcut_row(cx, "新建虚拟机", shortcuts::NEW_MACHINE_LABEL))
+                .child(shortcut_row(
+                    cx,
+                    "重命名所选虚拟机",
+                    shortcuts::RENAME_SELECTED_LABEL,
+                ))
+                .child(shortcut_row(
+                    cx,
+                    "收起 / 展开侧栏",
+                    shortcuts::TOGGLE_SIDEBAR_LABEL,
+                ))
+                .child(shortcut_row(cx, "聚焦搜索", shortcuts::FOCUS_SEARCH_LABEL))
+                .child(shortcut_row(
+                    cx,
+                    "循环切换外观",
+                    shortcuts::CYCLE_APPEARANCE_LABEL,
+                ))
+                .child(shortcut_row(cx, "关于", shortcuts::SHOW_ABOUT_LABEL))
+                .child(shortcut_row(
+                    cx,
+                    "关闭弹窗 / 清除搜索",
+                    shortcuts::CLOSE_OVERLAY_LABEL,
+                )),
+        )
+}
+
+/// Whether a stored window handle still refers to a live window.
+pub(super) fn window_exists(cx: &App, handle: AnyWindowHandle) -> bool {
+    cx.windows()
+        .iter()
+        .any(|candidate| candidate.window_id() == handle.window_id())
+}
+
+/// Create window options centered on the parent, bounded so the child always fits
+/// inside the caller's window even at the minimum size.
+fn child_window_options(
+    parent: Bounds<Pixels>,
+    title: &str,
+    preferred_width: f32,
+    preferred_height: f32,
+    min_width: f32,
+    min_height: f32,
+) -> WindowOptions {
+    let width = preferred_width.min((parent.size.width.as_f32() - 40.).max(320.));
+    let height = preferred_height.min((parent.size.height.as_f32() - 24.).max(240.));
+    let origin = point(
+        px(parent.origin.x.as_f32() + (parent.size.width.as_f32() - width) / 2.),
+        px(parent.origin.y.as_f32() + (parent.size.height.as_f32() - height) / 2.),
+    );
+    let mut options = TitleBar::window_options();
+    options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
+        origin,
+        size(px(width), px(height)),
+    )));
+    options.window_min_size = Some(size(px(min_width.min(width)), px(min_height.min(height))));
+    options.titlebar = Some(TitlebarOptions {
+        title: Some(title.into()),
+        ..TitleBar::title_bar_options()
+    });
+    options
+}

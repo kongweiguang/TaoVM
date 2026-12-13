@@ -1,0 +1,443 @@
+// @author kongweiguang
+
+//! Workbench-facing use cases shared by the native desktop entry.
+//!
+//! The GPUI view must not reach into SQLite, the filesystem or a process. This
+//! module is the single seam: the desktop assembly implements
+//! [`WorkbenchBackend`] with `MachineService` and a small preferences store, while
+//! the UI only sees domain values and stable application errors. Keeping the
+//! trait here (instead of in the UI crate) also keeps the dependency direction
+//! one-way: UI -> application, manager -> application + infrastructure.
+//!
+//! The trait stays synchronous on purpose. The UI runs these calls on GPUI's
+//! background executor, so making every method async would force a runtime into
+//! the CLI and MCP entry points without adding a capability.
+
+use crate::{
+    ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, StartResult,
+    UpdateResult,
+};
+use serde::{Deserialize, Serialize};
+use taovm_domain::{HostPlatform, Machine, MachineId, MachineName, MachineSpec, OperationId};
+
+/// Defaults from the reviewed interaction spec. They live here so the wizard,
+/// the settings window and persistence agree on one number.
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 236.;
+pub const MIN_SIDEBAR_WIDTH: f32 = 204.;
+pub const MAX_SIDEBAR_WIDTH: f32 = 320.;
+pub const RAIL_SIDEBAR_WIDTH: f32 = 58.;
+
+/// The three appearance choices the product commits to. This is deliberately
+/// smaller than GPUI's full mode list: no high-contrast or custom palette option
+/// is presented until a real implementation exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    /// 界面文案与持久化解读共用同一组稳定标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+}
+
+/// Sidebar ordering. `Manual` uses [`WorkbenchPreferences::manual_order`]; the
+/// other modes are derived from the machine record so a failed rename cannot
+/// leave the persisted list stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineSort {
+    Recent,
+    #[default]
+    Name,
+    Created,
+    Manual,
+}
+
+impl MachineSort {
+    /// 菜单顺序与设置页共用，避免两处各写一套排序名称。
+    pub const ALL: [Self; 4] = [Self::Recent, Self::Name, Self::Created, Self::Manual];
+
+    /// 界面文案；不参与持久化分支。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "最近使用",
+            Self::Name => "名称",
+            Self::Created => "创建时间",
+            Self::Manual => "手动",
+        }
+    }
+}
+
+/// Persisted window position and logical size. Values are sanitized on load so
+/// an unplugged monitor cannot make the main window unreachable.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl WindowGeometry {
+    /// Reject non-finite and below-minimum geometry; the caller falls back to a
+    /// centered 1280x800 window instead of asking the platform to place an
+    /// invisible or unusable window.
+    pub fn sanitized(self) -> Option<Self> {
+        if !self.x.is_finite() || !self.y.is_finite() {
+            return None;
+        }
+        if !self.width.is_finite() || !self.height.is_finite() {
+            return None;
+        }
+        if self.width < 720. || self.height < 560. {
+            return None;
+        }
+        Some(self)
+    }
+}
+
+/// Persisted workbench state. The file is small and non-authoritative; if it is
+/// missing or damaged, the UI falls back to these defaults instead of refusing
+/// to open the machine database.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkbenchPreferences {
+    pub appearance: AppearanceMode,
+    /// Logical pixels. Clamped on load and before every save so a hand-edited
+    /// file cannot produce an off-screen or unclickable sidebar.
+    pub sidebar_width: f32,
+    pub sidebar_collapsed: bool,
+    pub sort: MachineSort,
+    pub favorites: Vec<MachineId>,
+    pub favorites_collapsed: bool,
+    pub machines_collapsed: bool,
+    /// Only consulted when `sort` is `Manual`; unknown ids are ignored on load.
+    pub manual_order: Vec<MachineId>,
+    /// Restored after a restart when the record still exists.
+    pub last_selected: Option<MachineId>,
+    /// Main window position/size; `None` until the first move or resize.
+    pub window: Option<WindowGeometry>,
+    /// Monotonic write generation. Older background writes are ignored by the
+    /// preferences store so a slow save cannot overwrite a newer close flush.
+    pub generation: u64,
+}
+
+impl Default for WorkbenchPreferences {
+    /// Create the reviewed first-run state: 236px sidebar, no favorites, name
+    /// order. A stable default matters because it is also the fallback for a
+    /// damaged preferences file.
+    fn default() -> Self {
+        Self {
+            appearance: AppearanceMode::default(),
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_collapsed: false,
+            sort: MachineSort::default(),
+            favorites: Vec::new(),
+            favorites_collapsed: false,
+            machines_collapsed: false,
+            manual_order: Vec::new(),
+            last_selected: None,
+            window: None,
+            generation: 0,
+        }
+    }
+}
+
+impl WorkbenchPreferences {
+    /// Repair values that are valid JSON but invalid UI state. Duplicates are
+    /// removed rather than rejected: this is presentation state, not a machine
+    /// record, so a tolerant load is safer than discarding the whole file.
+    pub fn normalize(&mut self) {
+        if !self.sidebar_width.is_finite() {
+            self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+        }
+        self.sidebar_width = self
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+
+        let mut favorites = Vec::with_capacity(self.favorites.len());
+        for id in self.favorites.drain(..) {
+            if !favorites.contains(&id) {
+                favorites.push(id);
+            }
+        }
+        self.favorites = favorites;
+
+        let mut manual = Vec::with_capacity(self.manual_order.len());
+        for id in self.manual_order.drain(..) {
+            if !manual.contains(&id) {
+                manual.push(id);
+            }
+        }
+        self.manual_order = manual;
+
+        self.window = self.window.and_then(WindowGeometry::sanitized);
+    }
+
+    /// Whether a machine is shown in the favorites group. Favorites are a view,
+    /// not a second copy: the same id stays in the main list and keeps one
+    /// selection state.
+    pub fn is_favorite(&self, id: MachineId) -> bool {
+        self.favorites.contains(&id)
+    }
+
+    /// Toggle a favorite without moving it in the manual order. Returns the new
+    /// state so the caller can give a precise confirmation.
+    pub fn toggle_favorite(&mut self, id: MachineId) -> bool {
+        if let Some(index) = self.favorites.iter().position(|existing| *existing == id) {
+            self.favorites.remove(index);
+            false
+        } else {
+            self.favorites.push(id);
+            true
+        }
+    }
+
+    /// Move a machine in manual order. The list is materialized before moving so
+    /// a keyboard command works even when the user has never dragged a row.
+    pub fn move_manual(&mut self, id: MachineId, delta: isize) {
+        let position = self
+            .manual_order
+            .iter()
+            .position(|existing| *existing == id);
+        let position = match position {
+            Some(position) => position,
+            None => {
+                // Materialize an unlisted machine at the end, then still apply
+                // the requested delta; ignoring it made the first move look like
+                // a jump or a no-op.
+                self.manual_order.push(id);
+                self.manual_order.len() - 1
+            }
+        };
+        let target = (position as isize + delta)
+            .clamp(0, self.manual_order.len().saturating_sub(1) as isize)
+            as usize;
+        if target != position {
+            self.manual_order.swap(position, target);
+        }
+    }
+}
+
+/// Read-only storage facts the diagnostics panel may show. Absolute paths and
+/// credentials are deliberately absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiagnostics {
+    pub schema_version: i64,
+    pub journal_mode: String,
+    pub machine_count: usize,
+    pub runtime_count: usize,
+    pub quick_check: String,
+}
+
+/// The one backend contract the native workbench consumes.
+///
+/// Every mutation must go through the application use cases; implementations
+/// must not write `machine.json` or the database directly. Preference methods are
+/// here because they are the only UI state that survives a restart and the view
+/// is forbidden from touching the filesystem itself.
+pub trait WorkbenchBackend: Send + Sync {
+    /// Host matrix used by the wizard and diagnostics. It is not a claim that an
+    /// engine is installed.
+    fn host_platform(&self) -> HostPlatform;
+
+    /// A display-only data root label. The UI never joins paths itself.
+    fn data_root_display(&self) -> String;
+
+    /// Non-fatal recovery findings captured while opening the store. The list
+    /// is shown in diagnostics rather than silently dropped.
+    fn startup_notices(&self) -> Vec<String>;
+
+    /// Healthy records plus per-record decode issues; corruption must stay
+    /// visible instead of being filtered out by the view.
+    fn list_machines(&self) -> Result<MachineList, ServiceError>;
+
+    /// Create a persisted machine configuration. Creation does not install or
+    /// start anything.
+    fn create_machine(&self, spec: MachineSpec) -> Result<Machine, ServiceError>;
+
+    /// Rename is immediate and can happen while a machine runs.
+    fn rename_machine(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        name: MachineName,
+    ) -> Result<UpdateResult, ServiceError>;
+
+    /// Apply a batch of real configuration edits. The application decides which
+    /// fields apply now and which become pending.
+    fn update_config(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        changes: Vec<taovm_domain::ConfigChange>,
+    ) -> Result<UpdateResult, ServiceError>;
+
+    /// Start a saved machine. With `NoEngine` this returns a capability error and
+    /// must never surface a running state.
+    fn start_machine(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<StartResult, ServiceError>;
+
+    /// Stop a running/paused machine; only an engine-confirmed observation can
+    /// move it to stopped.
+    fn stop_machine(
+        &self,
+        id: MachineId,
+        expected_generation: u64,
+    ) -> Result<ControlResult, ServiceError>;
+
+    /// Pause a running machine; no optimistic state change.
+    fn pause_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
+
+    /// Resume a paused machine; no optimistic state change.
+    fn resume_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
+
+    /// Reconcile a machine whose state is waiting for engine confirmation.
+    fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError>;
+
+    /// Persist a cancellation request for a real task. The application keeps the
+    /// task running until the current stage reaches a safe checkpoint.
+    fn request_cancel_operation(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        operation: OperationId,
+    ) -> Result<OperationResult, ServiceError>;
+
+    /// Load persisted workbench preferences; missing files use defaults.
+    fn load_preferences(&self) -> Result<WorkbenchPreferences, crate::StoreError>;
+
+    /// Persist workbench preferences atomically. Called off the UI thread.
+    fn save_preferences(&self, preferences: &WorkbenchPreferences)
+    -> Result<(), crate::StoreError>;
+
+    /// Real storage diagnostics for the diagnostics panel.
+    fn diagnostics(&self) -> Result<WorkspaceDiagnostics, crate::StoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A damaged prefs file may contain an extreme width and duplicate ids.
+    /// Normalization must always produce a usable sidebar and unique lists.
+    #[test]
+    fn preferences_normalize_invalid_width_and_duplicates() {
+        let id = MachineId::new_v4();
+        let mut preferences = WorkbenchPreferences {
+            sidebar_width: f32::NAN,
+            favorites: vec![id, id],
+            manual_order: vec![id, id],
+            ..WorkbenchPreferences::default()
+        };
+        preferences.normalize();
+        assert_eq!(preferences.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert_eq!(preferences.favorites, vec![id]);
+        assert_eq!(preferences.manual_order, vec![id]);
+
+        preferences.sidebar_width = 9_000.;
+        preferences.normalize();
+        assert_eq!(preferences.sidebar_width, MAX_SIDEBAR_WIDTH);
+
+        preferences.sidebar_width = -10.;
+        preferences.normalize();
+        assert_eq!(preferences.sidebar_width, MIN_SIDEBAR_WIDTH);
+    }
+
+    /// Window geometry below the native minimum or with non-finite coordinates
+    /// falls back to the centered default instead of hiding the window.
+    #[test]
+    fn invalid_window_geometry_is_discarded() {
+        let mut preferences = WorkbenchPreferences {
+            window: Some(WindowGeometry {
+                x: f32::NAN,
+                y: 0.,
+                width: 1280.,
+                height: 800.,
+            }),
+            ..WorkbenchPreferences::default()
+        };
+        preferences.normalize();
+        assert!(preferences.window.is_none());
+
+        preferences.window = Some(WindowGeometry {
+            x: 40.,
+            y: 40.,
+            width: 500.,
+            height: 400.,
+        });
+        preferences.normalize();
+        assert!(preferences.window.is_none());
+
+        let valid = WindowGeometry {
+            x: 40.,
+            y: 40.,
+            width: 1280.,
+            height: 800.,
+        };
+        preferences.window = Some(valid);
+        preferences.normalize();
+        assert_eq!(preferences.window, Some(valid));
+    }
+
+    /// The same machine must stay in both groups; toggling favorites is a view
+    /// operation and never removes it from manual ordering.
+    #[test]
+    fn favorite_is_a_view_not_a_move() {
+        let id = MachineId::new_v4();
+        let mut preferences = WorkbenchPreferences::default();
+        assert!(preferences.toggle_favorite(id));
+        assert!(preferences.is_favorite(id));
+        assert!(!preferences.toggle_favorite(id));
+        assert!(!preferences.is_favorite(id));
+    }
+
+    /// Keyboard reordering starts from the visible order, not only from a prior
+    /// drag, so the first move command must materialize the id.
+    #[test]
+    fn manual_move_materializes_and_reorders() {
+        let first = MachineId::new_v4();
+        let second = MachineId::new_v4();
+        let mut preferences = WorkbenchPreferences {
+            manual_order: vec![first, second],
+            ..WorkbenchPreferences::default()
+        };
+        preferences.move_manual(second, -1);
+        assert_eq!(preferences.manual_order, vec![second, first]);
+        preferences.move_manual(first, 1);
+        assert_eq!(preferences.manual_order, vec![second, first]);
+        let third = MachineId::new_v4();
+        preferences.move_manual(third, 1);
+        assert_eq!(preferences.manual_order.last(), Some(&third));
+
+        // An unlisted id is materialized at the end and still moves one step;
+        // returning after push would silently ignore the requested direction.
+        let fourth = MachineId::new_v4();
+        preferences.manual_order = vec![first, second];
+        preferences.move_manual(fourth, -1);
+        assert_eq!(preferences.manual_order, vec![first, fourth, second]);
+    }
+
+    /// The default must match the reviewed 236px sidebar and name order.
+    #[test]
+    fn defaults_match_the_interaction_spec() {
+        let preferences = WorkbenchPreferences::default();
+        assert_eq!(preferences.sidebar_width, 236.);
+        assert_eq!(preferences.sort, MachineSort::Name);
+        assert_eq!(preferences.appearance, AppearanceMode::System);
+        assert!(!preferences.sidebar_collapsed);
+    }
+}

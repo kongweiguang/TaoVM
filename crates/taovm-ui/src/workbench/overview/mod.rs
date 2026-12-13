@@ -1,0 +1,805 @@
+// @author kongweiguang
+
+//! Workspace pages: page header, machine detail tabs, overview, tasks, images
+//! and the blocked-capability pages.
+//!
+//! Everything on these pages is derived from the persisted machine snapshot or
+//! an explicit limitation. There are no sample machines, screenshots, progress
+//! bars or resource numbers in this module.
+
+use super::sidebar::machine_menu;
+use super::{BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage};
+use crate::model::LayoutMetrics;
+use crate::{components, model};
+use ::gpui::{
+    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px, rgb,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    menu::DropdownMenu as _,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use taovm_domain::{DisplayMode, Machine, NetworkMode, Timestamp};
+
+mod pages;
+
+impl Workbench {
+    /// Compose the page header, optional tabs, and the only scrolling container.
+    /// The header stays fixed so long machine names and paths cannot push the
+    /// primary actions out of view.
+    pub(super) fn render_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        metrics: LayoutMetrics,
+    ) -> impl IntoElement {
+        if self.page == WorkspacePage::Machines && self.tab == DetailTab::Config {
+            self.ensure_config_editor(window, cx);
+        }
+
+        let selected = self.selected_machine();
+        let header: AnyElement = match self.page {
+            WorkspacePage::Machines => {
+                if let Some(machine) = selected.as_ref() {
+                    self.render_machine_header(machine, cx, metrics)
+                        .into_any_element()
+                } else {
+                    // The empty state owns the only title and primary action; a
+                    // duplicate "我的虚拟机" page header would push it off-center.
+                    div().into_any_element()
+                }
+            }
+            WorkspacePage::Images => self
+                .render_page_header(
+                    "镜像库",
+                    "镜像导入、哈希校验和重新定位暂不可用；当前不会显示示例镜像。",
+                    cx,
+                )
+                .into_any_element(),
+            WorkspacePage::Tasks => self
+                .render_page_header(
+                    "任务中心",
+                    "安装、导入和快照任务会在这里显示阶段、错误和取消状态。",
+                    cx,
+                )
+                .into_any_element(),
+        };
+
+        let tabs = if self.page == WorkspacePage::Machines && selected.is_some() {
+            Some(self.render_tabs(cx))
+        } else {
+            None
+        };
+
+        let content = match self.page {
+            WorkspacePage::Machines => match selected.as_ref() {
+                Some(machine) => self.render_machine_content(machine, cx, metrics),
+                None => self.render_machines_empty(cx, metrics),
+            },
+            WorkspacePage::Images => self.render_images_page(cx),
+            WorkspacePage::Tasks => self.render_tasks_page(cx),
+        };
+
+        let horizontal = if metrics.narrow { px(16.) } else { px(24.) };
+        let centered_empty = self.page == WorkspacePage::Machines
+            && selected.is_none()
+            && self.machines.is_empty()
+            && self.error.is_none();
+        let content_area: AnyElement = if centered_empty {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .child(content)
+                .into_any_element()
+        } else {
+            div()
+                .id("workspace-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(1180.))
+                        .mx_auto()
+                        .px(horizontal)
+                        .py(if metrics.compact_height {
+                            px(12.)
+                        } else {
+                            px(20.)
+                        })
+                        .child(content),
+                )
+                .into_any_element()
+        };
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex_col()
+            .child(header)
+            .when_some(tabs, |this, tabs| this.child(tabs))
+            .when(
+                self.page == WorkspacePage::Machines && selected.is_some(),
+                |this| {
+                    this.child(div().px(horizontal).pb_3().child(components::notice_panel(
+                        cx,
+                        "开始前还差一步",
+                        "目前可以保存配置；安装系统需先配置运行环境。",
+                    )))
+                },
+            )
+            .child(content_area)
+    }
+
+    /// Header for the image/task pages. One secondary action at most; a page
+    /// with no real action does not get a decorative primary button.
+    fn render_page_header(
+        &self,
+        title: &'static str,
+        subtitle: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .px(px(24.))
+            .pt(px(20.))
+            .pb_4()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(subtitle),
+                    ),
+            )
+    }
+
+    /// Header for one machine: real name, status, guest identity and actions.
+    /// Only "编辑配置" is the filled primary action; start and more are secondary.
+    fn render_machine_header(
+        &self,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+        metrics: LayoutMetrics,
+    ) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        let context_machine = machine.clone();
+        let favorite = self.preferences.is_favorite(machine.id());
+        let sort = self.preferences.sort;
+        let state = machine.state();
+        let can_start = state.is_settled()
+            && machine.runtime().is_some()
+            && machine
+                .capabilities()
+                .status(taovm_domain::CapabilityId::MachineStart)
+                .is_available();
+        let needs_observation = state.needs_observation();
+        let blocked_detail = if machine.runtime().is_none() {
+            "这台虚拟机还没有绑定运行环境。目前可以保存配置；安装系统需先配置运行环境。"
+        } else {
+            "运行环境尚未准备好。目前可以保存配置；安装系统需先配置运行环境。"
+        };
+        let description = if machine.spec().description.is_empty() {
+            format!(
+                "{} {} · 创建于 {}",
+                machine.spec().guest.family.label(),
+                machine.spec().guest.arch.label(),
+                model::relative_time(machine.created_at(), now())
+            )
+        } else {
+            machine.spec().description.clone()
+        };
+
+        h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .px(if metrics.narrow { px(16.) } else { px(24.) })
+            .pt(if metrics.compact_height {
+                px(12.)
+            } else {
+                px(20.)
+            })
+            .pb_4()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap_3()
+                    .child(components::guest_tile(
+                        machine.spec().guest.family,
+                        px(40.),
+                        cx,
+                    ))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(22.))
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child(machine.name().as_str().to_owned()),
+                                    )
+                                    .child(components::status_badge(cx, state)),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(620.))
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(description),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(if needs_observation {
+                        Button::new("machine-observe")
+                            .secondary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("刷新状态")
+                            .on_click(cx.listener(|this, _, _window, cx| this.observe_selected(cx)))
+                    } else if can_start {
+                        Button::new("machine-start")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("启动")
+                            .on_click(cx.listener(|this, _, _window, cx| this.start_selected(cx)))
+                    } else {
+                        Button::new("machine-reason")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Info)
+                            .label("查看原因")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_limitation("暂不能启动", blocked_detail, window, cx)
+                            }))
+                    })
+                    .when(self.tab != DetailTab::Config, |this| {
+                        this.child(
+                            Button::new("machine-edit")
+                                .primary()
+                                .small()
+                                .icon(IconName::Settings2)
+                                .label("编辑配置")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_tab(DetailTab::Config, window, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        components::icon_button(
+                            "machine-more",
+                            IconName::Ellipsis,
+                            "更多操作",
+                            "更多操作",
+                        )
+                        .dropdown_menu(move |menu, _, _| {
+                            machine_menu(
+                                menu,
+                                weak.clone(),
+                                &context_machine,
+                                favorite,
+                                sort,
+                                state,
+                            )
+                        }),
+                    ),
+            )
+    }
+
+    /// Detail tabs use a 2px underline and text weight, not only color. Each tab
+    /// is a button for keyboard focus; left/right cycle the tab set from a focused
+    /// tab instead of requiring the pointer.
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut tabs = h_flex()
+            .w_full()
+            .items_end()
+            .gap_5()
+            .px(px(24.))
+            .border_b_1()
+            .border_color(cx.theme().border);
+        for tab in DetailTab::ALL {
+            let selected = self.tab == tab;
+            tabs =
+                tabs.child(
+                    v_flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            Button::new(format!("detail-tab-{}", tab.label()))
+                                .ghost()
+                                .compact()
+                                .text_size(px(12.))
+                                .when(selected, |this| {
+                                    this.font_semibold().text_color(cx.theme().foreground)
+                                })
+                                .when(!selected, |this| {
+                                    this.text_color(cx.theme().muted_foreground)
+                                })
+                                .label(tab.label())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_tab(tab, window, cx)
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &::gpui::KeyDownEvent, window, cx| {
+                                        match event.keystroke.key.as_str() {
+                                            "left" => this.cycle_tab(-1, window, cx),
+                                            "right" => this.cycle_tab(1, window, cx),
+                                            _ => {}
+                                        }
+                                    },
+                                )),
+                        )
+                        .child(div().h(px(2.)).w(px(20.)).rounded(px(1.)).bg(if selected {
+                            cx.theme().ring
+                        } else {
+                            cx.theme().transparent
+                        })),
+                );
+        }
+        tabs
+    }
+
+    /// Cycle the tab set when a focused tab receives left/right.
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = DetailTab::ALL
+            .iter()
+            .position(|tab| *tab == self.tab)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(DetailTab::ALL.len() as isize) as usize;
+        self.set_tab(DetailTab::ALL[next], window, cx);
+    }
+
+    /// Content for the selected machine. Error banners are local to the page so
+    /// retry does not require reopening the application.
+    fn render_machine_content(
+        &self,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+        metrics: LayoutMetrics,
+    ) -> AnyElement {
+        let mut content = v_flex().w_full().gap_4();
+        if let Some(error) = self.error.clone() {
+            content = content.child(self.render_error_banner(&error, cx));
+        }
+        let body = match self.tab {
+            DetailTab::Overview => self.render_overview(machine, cx, metrics),
+            DetailTab::Config => self.render_config(machine, cx, metrics),
+            DetailTab::Snapshots => self.render_snapshots(cx),
+            DetailTab::Activity => self.render_activity(machine, cx),
+            DetailTab::Interop => self.render_interop(machine, cx),
+        };
+        content.child(body).into_any_element()
+    }
+
+    /// Inline error banner with a safe retry. The wire code and hint are shown;
+    /// "操作失败" alone would not tell the user what to do next.
+    fn render_error_banner(&self, error: &ShownError, cx: &mut Context<Self>) -> impl IntoElement {
+        let retry = error.retry;
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_3()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().danger.alpha(0.35))
+            .bg(cx.theme().danger.alpha(0.08))
+            .child(
+                Icon::new(IconName::CircleAlert)
+                    .size(px(15.))
+                    .text_color(cx.theme().danger),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(cx.theme().danger)
+                            .child(error.error.message.clone()),
+                    )
+                    .when_some(error.error.hint.clone(), |this, hint| {
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(hint),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family("Cascadia Mono")
+                            .text_color(cx.theme().muted_foreground)
+                            .child(error.error.code.clone()),
+                    ),
+            )
+            .when_some(retry, |this, retry| {
+                this.child(
+                    Button::new("error-retry")
+                        .secondary()
+                        .small()
+                        .disabled(self.busy.is_some())
+                        .label(match retry {
+                            RetryAction::ReloadMachines => "重新读取",
+                            RetryAction::SaveConfig => "重试保存",
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.retry(retry, window, cx)),
+                        ),
+                )
+            })
+    }
+
+    /// Empty machine workspace. Creation is the only primary action and is
+    /// repeated from the title bar only as a secondary entry.
+    fn render_machines_empty(&self, cx: &mut Context<Self>, _metrics: LayoutMetrics) -> AnyElement {
+        if self.loading {
+            return v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .p_12()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::Loader)
+                        .size(px(24.))
+                        .text_color(cx.theme().ring),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("正在读取虚拟机…"),
+                )
+                .into_any_element();
+        }
+        if let Some(error) = self.error.clone() {
+            return v_flex()
+                .w_full()
+                .gap_3()
+                .child(self.render_error_banner(&error, cx))
+                .into_any_element();
+        }
+        let action = Button::new("empty-new-machine")
+            .primary()
+            .icon(IconName::Plus)
+            .label("新建虚拟机")
+            .on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx)));
+        v_flex()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_8()
+            .max_w(px(460.))
+            .text_center()
+            .child(components::themed_brand_mark(px(64.), cx))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child("还没有虚拟机"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("目前可以保存配置；安装系统需先配置运行环境。"),
+            )
+            .child(action)
+            .into_any_element()
+    }
+
+    /// Overview: honest desktop preview, configuration summary and capability
+    /// limitations. The preview deliberately contains no simulated guest image.
+    fn render_overview(
+        &self,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+        metrics: LayoutMetrics,
+    ) -> AnyElement {
+        let spec = machine.spec();
+        let info = components::card(cx)
+            .when(!metrics.stacked_detail(), |this| {
+                this.w(px(310.)).flex_shrink_0()
+            })
+            .child(components::card_header(cx, "虚拟机信息"))
+            .child(
+                v_flex()
+                    .px_4()
+                    .pb_3()
+                    .child(components::info_row(
+                        cx,
+                        "状态",
+                        machine.state().label(),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "系统",
+                        format!("{} {}", spec.guest.family.label(), spec.guest.arch.label()),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "处理器",
+                        format!("{} 核", spec.cpu_count),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "内存",
+                        model::memory_gib_label(spec.memory_mib),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "磁盘",
+                        format!("{} GB", spec.disk_gib),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "网络",
+                        network_label(&spec.network),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "显示",
+                        display_label(spec.display),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "剪贴板",
+                        spec.clipboard.label(),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "TaoVM Tools",
+                        if spec.guest_tools {
+                            "启用（尚未安装）"
+                        } else {
+                            "未启用"
+                        },
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "创建时间",
+                        model::relative_time(machine.created_at(), now()),
+                        false,
+                    )),
+            );
+
+        let preview = components::card(cx)
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .max_h(px(360.))
+                    .aspect_ratio(16. / 9.)
+                    .bg(rgb(0x10151D))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Monitor)
+                            .size(px(34.))
+                            .text_color(rgb(0x8A97A8)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(rgb(0xD6DDE7))
+                            .child("暂无画面"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(320.))
+                            .text_center()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(rgb(0x8A97A8))
+                            .child("安装系统后在这里显示桌面。"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("桌面"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("配置运行环境后可打开桌面窗口"),
+                            ),
+                    )
+                    .child(
+                        Button::new("overview-desktop")
+                            .secondary()
+                            .small()
+                            .label("打开桌面")
+                            .disabled(true)
+                            .tooltip("配置运行环境后可打开桌面"),
+                    ),
+            );
+
+        let resources = components::card(cx)
+            .child(
+                components::card_header(cx, "资源监控").child(components::effect_badge(
+                    cx,
+                    taovm_domain::ChangeEffect::NextStart,
+                )),
+            )
+            .child(
+                v_flex()
+                    .px_4()
+                    .pb_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("暂无可显示的资源数据"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "配置运行环境后可显示资源占用；\
+                                 当前不显示示例数据。",
+                            ),
+                    ),
+            );
+
+        let apps = components::card(cx)
+            .child(
+                components::card_header(cx, "常用应用").child(
+                    Button::new("apps-manage")
+                        .ghost()
+                        .compact()
+                        .label("管理")
+                        .disabled(true)
+                        .tooltip("需要 TaoVM Tools 与来宾应用目录"),
+                ),
+            )
+            .child(
+                v_flex()
+                    .px_4()
+                    .pb_3()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("暂无应用目录"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "应用发现、独立窗口和 Tools 配对暂不可用；\
+                                 这里不会放置示例应用图标。",
+                            ),
+                    ),
+            );
+
+        let main = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_4()
+            .child(preview)
+            .child(apps)
+            .child(resources);
+
+        if metrics.stacked_detail() {
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(main)
+                .child(info)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_5()
+                .child(main)
+                .child(info)
+                .into_any_element()
+        }
+    }
+}
+
+fn network_label(network: &NetworkMode) -> String {
+    match network {
+        NetworkMode::Nat => "NAT".to_owned(),
+        NetworkMode::Bridged { interface } => format!("桥接 · {interface}"),
+        NetworkMode::HostOnly => "仅主机".to_owned(),
+        NetworkMode::Disconnected => "断开".to_owned(),
+    }
+}
+
+/// Display a fixed resolution without implying the guest is currently using it.
+fn display_label(display: DisplayMode) -> String {
+    match display {
+        DisplayMode::Auto => "自动适配".to_owned(),
+        DisplayMode::Fixed { width, height } => format!("{width}×{height}"),
+    }
+}
+
+/// Wall-clock millis for relative labels. The UI's clock is only used for
+/// presentation; persisted timestamps remain the domain values.
+fn now() -> Timestamp {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default();
+    Timestamp::from_millis(millis)
+}

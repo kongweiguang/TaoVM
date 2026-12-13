@@ -7,6 +7,11 @@
 //! other supported desktop host uses Control.
 
 #[cfg(target_os = "macos")]
+pub const NEW_MACHINE: &str = "cmd-n";
+#[cfg(not(target_os = "macos"))]
+pub const NEW_MACHINE: &str = "ctrl-n";
+
+#[cfg(target_os = "macos")]
 pub const TOGGLE_SIDEBAR: &str = "cmd-b";
 #[cfg(not(target_os = "macos"))]
 pub const TOGGLE_SIDEBAR: &str = "ctrl-b";
@@ -36,6 +41,13 @@ pub const CYCLE_APPEARANCE_LABEL: &str = "⌘⇧L";
 #[cfg(not(target_os = "macos"))]
 pub const CYCLE_APPEARANCE_LABEL: &str = "Ctrl+Shift+L";
 
+#[cfg(target_os = "macos")]
+pub const NEW_MACHINE_LABEL: &str = "⌘N";
+#[cfg(not(target_os = "macos"))]
+pub const NEW_MACHINE_LABEL: &str = "Ctrl+N";
+
+pub const RENAME_SELECTED_LABEL: &str = "F2";
+
 pub const SHOW_ABOUT_LABEL: &str = "F1";
 pub const CLOSE_OVERLAY_LABEL: &str = "Esc";
 
@@ -50,7 +62,9 @@ pub const INPUT_CONTEXT: &str = "Input";
 /// future host port cannot accidentally document a different key.
 pub fn summary() -> String {
     format!(
-        "侧栏 {} · 搜索 {} · 外观 {} · 关于 {} · 关闭 {}",
+        "新建 {} · 重命名 {} · 侧栏 {} · 搜索 {} · 外观 {} · 关于 {} · 关闭 {}",
+        NEW_MACHINE_LABEL,
+        RENAME_SELECTED_LABEL,
         TOGGLE_SIDEBAR_LABEL,
         FOCUS_SEARCH_LABEL,
         CYCLE_APPEARANCE_LABEL,
@@ -69,6 +83,8 @@ mod tests {
     fn labels_are_platform_consistent() {
         let summary = summary();
         assert!(summary.contains(TOGGLE_SIDEBAR_LABEL));
+        assert!(summary.contains(NEW_MACHINE_LABEL));
+        assert!(summary.contains(RENAME_SELECTED_LABEL));
         assert!(summary.contains(FOCUS_SEARCH_LABEL));
         assert!(summary.contains(CYCLE_APPEARANCE_LABEL));
         #[cfg(target_os = "macos")]
