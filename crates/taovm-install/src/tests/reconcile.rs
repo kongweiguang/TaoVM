@@ -9,8 +9,11 @@ use super::common::{
 use crate::RetryAuthorization;
 use crate::media::produce_media;
 use crate::prepare::PreparedInstall;
-use crate::reconcile::{Reconciliation, abandon_unreconciled_launch, reconcile};
+use crate::reconcile::{
+    KnownProcessOwner, Reconciliation, abandon_unreconciled_launch_with_scan, reconcile,
+};
 use crate::supervise::{SupervisorSettings, drive_until_settled};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -20,6 +23,7 @@ use taovm_restore::command::LaunchPhase;
 use taovm_restore::layout::RecoveryLayout;
 use taovm_restore::state::{ExitDecision, LaunchAck, Stage};
 use taovm_restore::time::Timestamp;
+use taovm_stambha::process::{ImageProcessCandidate, ImageProcessScan, ProcessIdentity};
 
 fn settings() -> SupervisorSettings {
     SupervisorSettings {
@@ -29,44 +33,141 @@ fn settings() -> SupervisorSettings {
 }
 
 /// 未 ACK 的 Launching 不能被猜成已退出；用户显式放弃时必须先通过 permit，
-/// 再在系统进程表无受信 QEMU 时写回退出，且不会启动新进程。
+/// 再由注入的进程事实决定是否存在可排除候选，且不会启动新进程。
 #[test]
 fn unacknowledged_launch_can_be_abandoned_only_with_matching_permit() {
     let (fixture, prepared) = prepared_fixture("abandon");
     drop(prepared);
-    let permit = {
-        let mut orchestrator = Orchestrator::open(&fixture.machine_dir).expect("orchestrator");
-        orchestrator
-            .begin_launch(LaunchPhase::Restore, Timestamp::now())
-            .expect("begin launch")
-            .permit
-            .id
-    };
+    let permit = begin_launch(&fixture);
     let qemu = fixture.runtime_dir.join("qemu/bin/qemu-system-x86_64.exe");
     let wrong = uuid::Uuid::new_v4();
-    let error = abandon_unreconciled_launch(&fixture.machine_dir, &wrong.to_string(), &qemu, &[])
-        .expect_err("wrong permit");
+    let error = abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &wrong.to_string(),
+        &qemu,
+        &[],
+        &empty_scan,
+    )
+    .expect_err("wrong permit");
     assert_code(&error, taovm_restore::ErrorCode::LaunchNotReconciled);
 
-    abandon_unreconciled_launch(&fixture.machine_dir, &permit.to_string(), &qemu, &[])
-        .expect("abandon");
-    let record = taovm_restore::store::read_prepared_state(&fixture.machine_dir)
-        .expect("state")
-        .expect("prepared")
-        .record;
-    let process = record
-        .restore
-        .as_ref()
-        .expect("restore attempt")
-        .process
-        .clone();
-    assert!(
-        !process.is_active(),
-        "unexpected process state: {process:?}"
-    );
-    assert!(!record.stage.is_terminal_success());
+    abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &permit.to_string(),
+        &qemu,
+        &[],
+        &empty_scan,
+    )
+    .expect("abandon");
+    assert!(!launch_is_active(&fixture));
 
     fixture.cleanup();
+}
+
+/// 同映像未绑定、同名但映像不可读、进程表不可用都必须 fail closed，且不写回
+/// 阶段；只有 PID + 启动时间 + 同一已知运行时能证明属于另一台机器时才能排除。
+#[test]
+fn abandon_is_fail_closed_unless_another_owner_is_proven() {
+    let (fixture, prepared) = prepared_fixture("abandon-fail-closed");
+    drop(prepared);
+    let permit = begin_launch(&fixture);
+    let qemu = fixture.runtime_dir.join("qemu/bin/qemu-system-x86_64.exe");
+    let same_image = candidate(4242, 7, true, &qemu);
+    let unreadable = candidate(4343, 8, false, &qemu);
+    let permit_text = permit.to_string();
+
+    let same_scan = |_: &Path| ImageProcessScan::Processes(vec![same_image.clone()]);
+    let error = abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &permit_text,
+        &qemu,
+        &[],
+        &same_scan,
+    )
+    .expect_err("unowned same image");
+    assert_code(&error, taovm_restore::ErrorCode::LaunchNotReconciled);
+    assert!(launch_is_active(&fixture), "fail closed must not write");
+
+    let unreadable_scan = |_: &Path| ImageProcessScan::Processes(vec![unreadable.clone()]);
+    let error = abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &permit_text,
+        &qemu,
+        &[],
+        &unreadable_scan,
+    )
+    .expect_err("unreadable same-name process");
+    assert_code(&error, taovm_restore::ErrorCode::LaunchNotReconciled);
+    assert!(launch_is_active(&fixture));
+
+    let unavailable = |_: &Path| ImageProcessScan::Unavailable {
+        reason: "synthetic process table unavailable".to_owned(),
+    };
+    let error = abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &permit_text,
+        &qemu,
+        &[],
+        &unavailable,
+    )
+    .expect_err("unavailable process table");
+    assert_code(&error, taovm_restore::ErrorCode::LaunchNotReconciled);
+    assert!(launch_is_active(&fixture));
+
+    let known = vec![KnownProcessOwner {
+        pid: 4242,
+        start_time: 7,
+        runtime_image: qemu.clone(),
+    }];
+    abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &permit_text,
+        &qemu,
+        &known,
+        &same_scan,
+    )
+    .expect("known other machine owner");
+    assert!(!launch_is_active(&fixture));
+
+    fixture.cleanup();
+}
+
+/// 明确的空进程事实；测试不读取本机进程表。
+fn empty_scan(_: &Path) -> ImageProcessScan {
+    ImageProcessScan::Processes(Vec::new())
+}
+
+/// 构造一个合成候选；`same_image` 为 false 表示同名但映像不可读/路径不一致。
+fn candidate(pid: u32, start_time: u64, same_image: bool, image: &Path) -> ImageProcessCandidate {
+    ImageProcessCandidate {
+        identity: ProcessIdentity {
+            pid,
+            start_time: Some(start_time),
+            image_path: same_image.then(|| image.display().to_string()),
+        },
+        same_image,
+    }
+}
+
+/// 在已准备夹具上持久化 Launching，返回 permit。
+fn begin_launch(fixture: &Fixture) -> uuid::Uuid {
+    let mut orchestrator = Orchestrator::open(&fixture.machine_dir).expect("orchestrator");
+    orchestrator
+        .begin_launch(LaunchPhase::Restore, Timestamp::now())
+        .expect("begin launch")
+        .permit
+        .id
+}
+
+/// 读取夹具状态，确认放弃失败时进程仍是 Launching。
+fn launch_is_active(fixture: &Fixture) -> bool {
+    taovm_restore::store::read_prepared_state(&fixture.machine_dir)
+        .expect("state")
+        .expect("prepared")
+        .record
+        .restore
+        .as_ref()
+        .is_some_and(|restore| restore.process.is_active())
 }
 
 fn prepared_fixture(prefix: &str) -> (Fixture, PreparedInstall) {

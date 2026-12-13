@@ -300,7 +300,26 @@ pub fn abandon_unreconciled_launch(
     qemu_exe: &Path,
     known_other: &[KnownProcessOwner],
 ) -> Result<ExitDecision> {
-    use taovm_stambha::process::{ImageProcessScan, processes_with_image};
+    abandon_unreconciled_launch_with_scan(
+        machine_dir,
+        expected_permit,
+        qemu_exe,
+        known_other,
+        &taovm_stambha::process::processes_with_image,
+    )
+}
+
+/// 注入式实现：生产入口传入真实进程表扫描，隔离测试传入明确的合成候选。
+/// 许可、归属与 fail-closed 逻辑与生产完全相同，测试不依赖本机是否恰好运行
+/// 同名 QEMU，也不会因并行夹具造成间歇失败。
+pub(crate) fn abandon_unreconciled_launch_with_scan(
+    machine_dir: &Path,
+    expected_permit: &str,
+    qemu_exe: &Path,
+    known_other: &[KnownProcessOwner],
+    scan: &dyn Fn(&Path) -> taovm_stambha::process::ImageProcessScan,
+) -> Result<ExitDecision> {
+    use taovm_stambha::process::ImageProcessScan;
     let expected_permit = uuid::Uuid::parse_str(expected_permit).map_err(|error| {
         blocked(
             ErrorCode::InvalidInput,
@@ -334,7 +353,7 @@ pub fn abandon_unreconciled_launch(
             "refresh the status; a proven-running process must be closed or waited for, not abandoned",
         ));
     }
-    match processes_with_image(qemu_exe) {
+    match scan(qemu_exe) {
         ImageProcessScan::Unavailable { reason } => {
             return Err(blocked(
                 ErrorCode::LaunchNotReconciled,
