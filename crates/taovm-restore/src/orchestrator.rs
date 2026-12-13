@@ -18,6 +18,7 @@ use crate::state::{
 use crate::store::{OrchestratorEvent, PreparedMachine, StateStore};
 use crate::time::Timestamp;
 use std::path::{Path, PathBuf};
+use taovm_images::{CancelToken as ImageCancelToken, NoopProgress, ProgressSink};
 
 /// 可持久化的安装编排器。持有机器目录排它锁，直到 drop 或进程退出。
 #[derive(Debug)]
@@ -83,14 +84,36 @@ impl Orchestrator {
     /// 为某阶段持久化 `Launching` 并返回带 permit 的启动描述。调用方必须先提交
     /// 本方法返回的状态，再让 P08 spawn；顺序不能颠倒。
     pub fn begin_launch(&mut self, phase: LaunchPhase, now: Timestamp) -> Result<LaunchSpec> {
+        // Preserve the original one-shot behavior; the cancellable variant below
+        // is used by the install adapter immediately after its own gate checks.
+        let cancel = ImageCancelToken::new();
+        let mut progress = NoopProgress;
+        self.begin_launch_with(phase, now, &cancel, &mut progress)
+    }
+
+    /// Cancellable variant of [`Self::begin_launch`]. Media verification can
+    /// hash tens of gigabytes; the shared cancel token lets the caller stop
+    /// before or between bounded reads while the state still transitions only
+    /// after verification succeeds.
+    pub fn begin_launch_with(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<LaunchSpec> {
         let serial_size = self.serial_size()?;
         let before = self.record.clone();
         // 先克隆布局，避免可变借用 record 时同时借用 store 中的 layout。
         let layout = self.layout().clone();
-        let spec = match self
-            .record
-            .begin_launch(phase, now.clone(), serial_size, &layout)
-        {
+        let spec = match self.record.begin_launch_with(
+            phase,
+            now.clone(),
+            serial_size,
+            &layout,
+            cancel,
+            progress,
+        ) {
             Ok(spec) => spec,
             Err(error) => {
                 self.record = before;

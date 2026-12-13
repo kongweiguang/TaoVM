@@ -19,20 +19,21 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 11] = [
+const EXPECTED_MEMBERS: [&str; 12] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
     "taovm-images",
     "taovm-stambha",
     "taovm-restore",
+    "taovm-install",
     "taovm-host",
     "taovm-manager",
     "taovm-desktop",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 18] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 22] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -48,6 +49,11 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 18] = [
     // may link them; the UI consumes plain application reports instead.
     ("taovm-manager", "taovm-stambha"),
     ("taovm-manager", "taovm-restore"),
+    // P09d execution adapter: only the manager may drive real media/QEMU.
+    ("taovm-manager", "taovm-install"),
+    ("taovm-install", "taovm-restore"),
+    ("taovm-install", "taovm-stambha"),
+    ("taovm-install", "taovm-images"),
     // P09 reuses P07's BuildManifest reader and never copies IPSW parsing.
     ("taovm-restore", "taovm-images"),
     ("taovm-ui", "taovm-application"),
@@ -65,7 +71,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 8] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 9] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -103,6 +109,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 8] = [
             "taovm-images",
             "taovm-stambha",
             "taovm-restore",
+            "taovm-install",
         ],
     ),
     // Runtime verification adapter: no UI, storage or platform crate. Process
@@ -129,6 +136,19 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 8] = [
     (
         "taovm-host",
         &["serde", "serde_json", "sha2", "taovm-application"],
+    ),
+    // Execution adapter: consumes P09/P08/P07 evidence and adds only serde_json
+    // plus same-file/uuid for receipts and file identity. It has no UI/CLI entry.
+    (
+        "taovm-install",
+        &[
+            "serde_json",
+            "same-file",
+            "uuid",
+            "taovm-images",
+            "taovm-restore",
+            "taovm-stambha",
+        ],
     ),
 ];
 
@@ -537,6 +557,7 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-images",
         "taovm-stambha",
         "taovm-restore",
+        "taovm-install",
         "taovm-host",
     ] {
         if !has_kind(name, "lib") {
@@ -919,6 +940,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/application/src/lib.rs",
         "crates/infrastructure/src/lib.rs",
         "crates/taovm-images/src/lib.rs",
+        "crates/taovm-install/src/lib.rs",
         "crates/taovm-host/src/lib.rs",
         "crates/taovm-manager/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",
@@ -1102,6 +1124,7 @@ mod tests {
                     dependency("taovm-images", "images"),
                     dependency("taovm-stambha", "stambha"),
                     dependency("taovm-restore", "restore"),
+                    dependency("taovm-install", "install"),
                 ],
                 &["lib"],
             ),
@@ -1126,6 +1149,18 @@ mod tests {
                     dependency("same-file", "same-file"),
                     dependency("zip", "zip"),
                     dependency("taovm-images", "images"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-install",
+                vec![
+                    dependency("serde_json", "json"),
+                    dependency("same-file", "same-file"),
+                    dependency("uuid", "uuid"),
+                    dependency("taovm-images", "images"),
+                    dependency("taovm-restore", "restore"),
+                    dependency("taovm-stambha", "stambha"),
                 ],
                 &["lib"],
             ),

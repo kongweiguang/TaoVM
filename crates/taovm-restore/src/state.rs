@@ -140,6 +140,9 @@ pub enum ProcessState {
         permit_id: Uuid,
         pid: u32,
         started_at: Timestamp,
+        /// 启动时记录的进程启动时间；旧状态没有该字段，重开时按“无法证明”处理。
+        #[serde(default)]
+        process_start_time: Option<u64>,
     },
     Exited {
         permit_id: Uuid,
@@ -201,6 +204,10 @@ pub struct LaunchAck {
     pub started_at: Timestamp,
     pub qemu_args_sha256: String,
     pub qmp_socket: PathBuf,
+    /// 进程启动时间（sysinfo 口径）。用于重开对账时区分 PID 复用；旧状态/读取
+    /// 失败时为 None，此时不能证明 PID 仍属于本机，也不能据此重复开盘。
+    #[serde(default)]
+    pub process_start_time: Option<u64>,
 }
 
 /// 交给 P08 的完整启动描述：先跑 boot-plan，再按 QemuRequirements 改写并启动 QEMU。
@@ -1047,6 +1054,26 @@ impl InstallRecord {
         serial_size: u64,
         layout: &RecoveryLayout,
     ) -> Result<LaunchSpec> {
+        // Keep the historical API uncancellable for callers that only need a
+        // one-shot launch; the adapter uses `begin_launch_with` so a 40 GB media
+        // re-check can be interrupted without weakening the verification.
+        let cancel = ImageCancelToken::new();
+        let mut progress = taovm_images::NoopProgress;
+        self.begin_launch_with(phase, now, serial_size, layout, &cancel, &mut progress)
+    }
+
+    /// Cancellable/progress-aware variant of [`Self::begin_launch`]. The permit
+    /// is still allocated only after the phase media check succeeds, and the
+    /// caller must commit the returned spec before spawning anything.
+    pub fn begin_launch_with(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        serial_size: u64,
+        layout: &RecoveryLayout,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<LaunchSpec> {
         let permit_id = Uuid::new_v4();
         if let Some(media) = &self.media {
             // Before the first launch/write, the original system.raw content is
@@ -1055,14 +1082,7 @@ impl InstallRecord {
             // again would reject a legitimate restore retry. This fact is
             // persisted and monotonic, not derived from serial log progress.
             let verify_system_source = !self.system_disk_exposed;
-            let cancel = ImageCancelToken::new();
-            let mut progress = taovm_images::NoopProgress;
-            media.verify_for_phase_with_policy(
-                phase,
-                verify_system_source,
-                &cancel,
-                &mut progress,
-            )?;
+            media.verify_for_phase_with_policy(phase, verify_system_source, cancel, progress)?;
         }
         match phase {
             LaunchPhase::Restore => self.begin_restore(now.clone(), serial_size, permit_id)?,
@@ -1255,6 +1275,7 @@ impl InstallRecord {
                     permit_id: ack.permit_id,
                     pid: ack.pid,
                     started_at: ack.started_at.clone(),
+                    process_start_time: ack.process_start_time,
                 };
             }
             ProcessState::Running { permit_id, pid, .. }

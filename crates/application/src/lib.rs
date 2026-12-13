@@ -12,6 +12,7 @@ pub mod cancel;
 pub mod error;
 pub mod host;
 pub mod image;
+pub mod install;
 pub mod ports;
 pub mod restore;
 pub mod runtime;
@@ -28,6 +29,12 @@ pub use image::{
     ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
     ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageSourceReference,
     ImageUsage, NoopImageObserver, OFFICIAL_IMAGE_SOURCES, OfficialImageSource,
+};
+pub use install::{
+    InstallConsent, NoopRestoreInstallObserver, RestoreInstallObserver, RestoreInstallPhase,
+    RestoreInstallProgress, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
+    RestoreLaunchAbandonRequest, RestorePendingLaunch, RestorePhaseSummary,
+    RestoreReconciliationKind, RestoreRetryConfirmation, RestoreRetryOffer,
 };
 pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,

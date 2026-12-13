@@ -1,0 +1,1391 @@
+// @author kongweiguang
+
+//! P09d：把已准备的 recovery 目录接到真实介质制作与分阶段恢复监督。
+//!
+//! 这个模块是唯一同时接触 `taovm-install`、P04 机器目录和镜像库的装配点：
+//! - UI 只提交三项明确确认与恢复模式；没有确认时在触碰任何文件/宿主调用之前
+//!   返回授权错误。
+//! - 每次真实写盘/启动前，`taovm-install` 会重新复核受信运行时、P04 绑定、
+//!   介质回执、官方来源配对、WHPX/临时分区与空间；本模块负责把最新宿主探测
+//!   和镜像库实时证据传进去，并拒绝并发改配置/并发启动。
+//! - 后台任务持有 recovery OS 锁；注销由 RAII guard 完成，异常/取消也不会留下
+//!   “界面认为仍在运行”的假状态。
+//! - 重开工作台时只做进程对账；`Launching`、孤立进程和未知身份都不会被自动
+//!   重新启动，也不会按 PID 终止。
+//!
+//! 没有在这里执行真实安装：测试只覆盖拒绝路径、状态映射与并发/授权边界。
+
+use crate::restore::{map_restore_error, next_action_text, stage_label};
+use crate::{ManagerBackend, runtime::ensure_real_runtime_dir};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering},
+};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use taovm_application::install::{
+    RestoreInstallObserver, RestoreInstallPhase, RestoreInstallProgress, RestoreInstallRequest,
+    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePendingLaunch,
+    RestorePhaseSummary, RestoreReconciliationKind, RestoreRetryConfirmation, RestoreRetryOffer,
+};
+use taovm_application::restore::{RestoreMode, RestorePreparationState};
+use taovm_application::{CancelToken, ServiceError, ServiceErrorCode};
+use taovm_domain::{Machine, MachineId};
+use taovm_images::{Progress, ProgressPhase, ProgressSink};
+use taovm_install::{
+    InstallAuthorization, InstallCancelToken, ObservedPhase, PrepareOptions, PreparedInstall,
+    Reconciliation, RestoreMode as InstallRestoreMode, RetryAuthorization, SupervisorSettings,
+    drive_with_defaults, produce_media_with_default, reconcile,
+};
+use taovm_restore::command::LaunchPhase;
+use taovm_restore::preflight::{CatalogTrustEvidence, MediaAuthorization};
+use taovm_restore::state::{InstallRecord, NextAction, Stage};
+use taovm_restore::time::Timestamp;
+
+/// 本进程内正在运行的安装任务。只保存进度与开始时间；实际的 recovery 锁由
+/// `PreparedInstall` 持有，不能把会话状态复制到 UI。
+pub(crate) struct ActiveInstall {
+    progress: Arc<InstallProgressCell>,
+    started_at: Instant,
+}
+
+impl ActiveInstall {
+    /// 测试/启动路径登记会话时使用；开始时间由这里统一记录。
+    pub(crate) fn new(progress: Arc<InstallProgressCell>) -> Self {
+        Self {
+            progress,
+            started_at: Instant::now(),
+        }
+    }
+
+    /// 供状态读取显示“已运行多久”；不参与授权或重试判断。
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+}
+
+/// 注销 guard。`Drop` 在正常返回、`?` 提前返回和 panic 展开时都会移除会话，
+/// 避免后台任务结束后页面仍然显示“正在安装”。
+pub(crate) struct ActiveInstallGuard {
+    sessions: Arc<Mutex<HashMap<MachineId, Arc<ActiveInstall>>>>,
+    machine_id: MachineId,
+}
+
+impl Drop for ActiveInstallGuard {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.remove(&self.machine_id);
+    }
+}
+
+/// 共享给后台线程、状态读取和 UI observer 的进度单元。
+///
+/// `RestoreInstallObserver` 在 worker 上被频繁调用；这里只用原子量保存数值，
+/// 文本放在短锁内，避免 UI 线程等待磁盘/哈希。`percent < 0` 表示未知。
+pub(crate) struct InstallProgressCell {
+    phase: AtomicU8,
+    percent: AtomicI32,
+    processed: AtomicU64,
+    total: AtomicU64,
+    step: Mutex<Option<String>>,
+    detail: Mutex<String>,
+    observer: Arc<dyn RestoreInstallObserver>,
+}
+
+impl InstallProgressCell {
+    /// 新建进度单元；初始阶段为“正在复核 IPSW”之前的准备态。
+    pub(crate) fn new(observer: Arc<dyn RestoreInstallObserver>) -> Self {
+        Self {
+            phase: AtomicU8::new(phase_code(RestoreInstallPhase::CheckingRuntime)),
+            percent: AtomicI32::new(-1),
+            processed: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            step: Mutex::new(None),
+            detail: Mutex::new("正在准备安装".to_owned()),
+            observer,
+        }
+    }
+
+    /// 记录一次进度并转发给 UI；空文本也允许，界面用阶段标签兜底。
+    fn emit(&self, progress: RestoreInstallProgress) {
+        self.phase
+            .store(phase_code(progress.phase), Ordering::Relaxed);
+        self.percent
+            .store(progress.percent.map_or(-1, i32::from), Ordering::Relaxed);
+        self.processed
+            .store(progress.processed_bytes.unwrap_or(0), Ordering::Relaxed);
+        self.total
+            .store(progress.total_bytes.unwrap_or(0), Ordering::Relaxed);
+        *self
+            .step
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = progress.step.clone();
+        *self
+            .detail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = progress.detail.clone();
+        self.observer.observe(progress);
+    }
+
+    /// 读取一致快照；字段之间允许有极短的时间差，因此只用于显示，不用于判定。
+    pub(crate) fn snapshot(&self) -> RestoreInstallProgress {
+        let total = self.total.load(Ordering::Relaxed);
+        let processed = self.processed.load(Ordering::Relaxed);
+        let percent = self.percent.load(Ordering::Relaxed);
+        RestoreInstallProgress {
+            phase: phase_from_code(self.phase.load(Ordering::Relaxed)),
+            percent: (percent >= 0).then_some(percent as u8),
+            processed_bytes: (processed > 0 || total > 0).then_some(processed),
+            total_bytes: (total > 0).then_some(total),
+            step: self
+                .step
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            detail: self
+                .detail
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        }
+    }
+}
+
+/// 把镜像层的阶段映射成安装阶段；`Committing` 只表示即将调用 `stela-dev`。
+struct ImageProgressSink(Arc<InstallProgressCell>);
+
+impl ProgressSink for ImageProgressSink {
+    fn on_progress(&mut self, progress: Progress) {
+        let phase = match progress.phase {
+            ProgressPhase::Hashing | ProgressPhase::Verifying => RestoreInstallPhase::VerifyingIpsw,
+            ProgressPhase::Committing => RestoreInstallPhase::BuildingMedia,
+            _ => RestoreInstallPhase::CheckingRuntime,
+        };
+        let mut value = RestoreInstallProgress::new(phase, phase.label());
+        if phase == RestoreInstallPhase::VerifyingIpsw {
+            value = value.with_bytes(progress.processed, progress.total);
+        }
+        self.0.emit(value);
+    }
+}
+
+/// 把镜像层/QMP 层的取消令牌桥接到应用层单一取消标志。
+///
+/// `taovm-images` 与 `taovm-stambha` 的取消令牌没有共享标志的构造入口，而 UI
+/// 只能拿到应用层 `CancelToken`。这个轻量线程只读应用标志并转调 `cancel()`；
+/// 它不操作进程、不写文件，停止时由 `Drop` join，避免泄漏。
+struct CancelBridge {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CancelBridge {
+    /// 启动桥接。轮询间隔很短，保证 QMP 握手/等待能看到取消；轮询本身不
+    /// 产生磁盘或子进程副作用。
+    fn new(application: CancelToken, install: InstallCancelToken) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Relaxed) {
+                if application.is_cancelled() {
+                    install.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for CancelBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 活跃会话表；`Arc` 让注销 guard 与状态读取共享同一份映射。
+pub(crate) type InstallSessions = Arc<Mutex<HashMap<MachineId, Arc<ActiveInstall>>>>;
+
+/// 新建空会话表；`Manager::open` 使用。
+pub(crate) fn sessions() -> InstallSessions {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// 阶段枚举与原子字节的稳定映射；未知值按“复核运行时”处理，不伪造阶段。
+const fn phase_code(phase: RestoreInstallPhase) -> u8 {
+    match phase {
+        RestoreInstallPhase::VerifyingIpsw => 1,
+        RestoreInstallPhase::CheckingRuntime => 2,
+        RestoreInstallPhase::BuildingMedia => 3,
+        RestoreInstallPhase::Restore => 4,
+        RestoreInstallPhase::FirstBoot => 5,
+        RestoreInstallPhase::SetupAssistant => 6,
+    }
+}
+
+/// 反向映射；未知值回到“复核运行时”，避免显示一个不存在的阶段。
+const fn phase_from_code(code: u8) -> RestoreInstallPhase {
+    match code {
+        1 => RestoreInstallPhase::VerifyingIpsw,
+        3 => RestoreInstallPhase::BuildingMedia,
+        4 => RestoreInstallPhase::Restore,
+        5 => RestoreInstallPhase::FirstBoot,
+        6 => RestoreInstallPhase::SetupAssistant,
+        _ => RestoreInstallPhase::CheckingRuntime,
+    }
+}
+
+impl ManagerBackend {
+    /// 当前是否有后台安装任务。持有锁的时间很短，不等待 worker。
+    pub(crate) fn active_install(&self, machine_id: MachineId) -> Option<Arc<ActiveInstall>> {
+        self.active_installs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&machine_id)
+            .cloned()
+    }
+
+    /// 注册会话；同一机器已有任务时拒绝，防止并发启动/并发写状态。
+    fn begin_install_session(
+        &self,
+        machine_id: MachineId,
+        progress: Arc<InstallProgressCell>,
+    ) -> Result<ActiveInstallGuard, ServiceError> {
+        let mut sessions = self
+            .active_installs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = sessions.get(&machine_id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                format!(
+                    "这台虚拟机已有安装任务在运行（{}，{} 秒）",
+                    active.progress.snapshot().phase.label(),
+                    active.elapsed().as_secs()
+                ),
+            )
+            .with_hint("等待当前任务结束或先请求取消；不要并发启动第二个恢复进程"));
+        }
+        sessions.insert(machine_id, Arc::new(ActiveInstall::new(progress)));
+        Ok(ActiveInstallGuard {
+            sessions: self.active_installs.clone(),
+            machine_id,
+        })
+    }
+
+    /// 配置/启动/绑定等写入前检查后台安装会话。
+    ///
+    /// 恢复期间修改 CPU/内存/镜像或启动同一台机器会让现场与 P04 投影不一致，
+    /// 甚至在 QEMU 持锁时启动第二个进程。这里在应用层提前拒绝，P09 的
+    /// recovery 锁仍是最后一道防线。
+    pub(crate) fn ensure_no_install_session(
+        &self,
+        machine_id: MachineId,
+        action: &str,
+    ) -> Result<(), ServiceError> {
+        if let Some(active) = self.active_install(machine_id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                format!(
+                    "后台安装任务正在运行（{}），不能{action}",
+                    active.progress.snapshot().phase.label()
+                ),
+            )
+            .with_hint("先等待任务结束或请求取消；恢复期间不能并发修改配置或启动虚拟机"));
+        }
+        Ok(())
+    }
+
+    /// 镜像引用被任何活跃安装任务使用时，禁止移除/重新校验/重定位，避免运行中的
+    /// 媒体门禁读到一半被改写。只读查询不在此列。
+    pub(crate) fn ensure_image_not_in_active_install(
+        &self,
+        reference_id: i64,
+    ) -> Result<(), ServiceError> {
+        let active: Vec<MachineId> = self
+            .active_installs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        if active.is_empty() {
+            return Ok(());
+        }
+        for machine_id in active {
+            let machine = self.service.get_machine(machine_id)?;
+            if machine
+                .spec()
+                .image
+                .as_ref()
+                .is_some_and(|binding| binding.reference_id == reference_id)
+            {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::OperationInProgress,
+                    "该镜像正被运行中的安装任务使用",
+                )
+                .with_hint("等待安装任务结束后再移除、重定位或重新校验镜像"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 读取单一恢复状态：持久化准备 + 介质回执 + 进程对账。
+    ///
+    /// 先读显示状态（不加锁、不写盘），再对账进程。对账可能把“进程已退出”
+    /// 写回 P09，这是诚实的观测修正，不会生成 permit、不会启动进程或删除介质。
+    pub(crate) fn restore_install_status(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<RestoreInstallStatus, ServiceError> {
+        let _ = self.service.get_machine(machine_id)?;
+        let machine_dir = self
+            .store
+            .data_root()
+            .machine_dir(machine_id)
+            .map_err(ServiceError::from)?;
+        let preparation = self.restore_preparation(machine_id)?;
+        let mut status = status_from_preparation(machine_id, &preparation);
+        if !status.recovery_exists {
+            return Ok(status);
+        }
+
+        // 活跃会话持有 recovery 锁，不能再调用 reconcile；用无锁读取展示当前
+        // 持久化阶段，并附上内存中的真实进度。
+        if let Some(active) = self.active_install(machine_id) {
+            status.active = true;
+            status.progress = Some(active.progress.snapshot());
+            // 活跃会话持有 recovery 锁，不能 reconcile；但状态文件是原子替换的，
+            // 可以无锁读取介质回执与重试提议，避免运行中把“已制作”显示成“未制作”。
+            if let Ok((record, layout)) = self.read_install_record(&machine_dir) {
+                status.preparation_revision = Some(record.revision);
+                status.media_ready = record.media.is_some();
+                status.media_label = if status.media_ready {
+                    "已制作（安装尚未完成）".to_owned()
+                } else {
+                    "未制作".to_owned()
+                };
+                status.media_receipt_sha256 = record
+                    .media
+                    .as_ref()
+                    .map(|receipt| receipt.receipt_sha256.clone());
+                let action = record.next_action(&layout).unwrap_or_else(|error| {
+                    NextAction::NeedsUserDecision {
+                        reason: error.diagnostic.message,
+                        diagnostic: None,
+                    }
+                });
+                status.retry = retry_offer(&record, &action);
+            }
+            status.reconciliation = RestoreReconciliationKind::Idle;
+            status.reconciliation_detail = format!(
+                "本进程内的后台任务正在运行（{} 秒），已持有恢复锁",
+                active.elapsed().as_secs()
+            );
+            status.may_launch = false;
+            status
+                .notes
+                .push("任务结束前不会并发启动第二个进程，也不能修改配置或镜像绑定".to_owned());
+            return Ok(status);
+        }
+
+        let (record, layout) = self.read_install_record(&machine_dir)?;
+        status.preparation_revision = Some(record.revision);
+        status.media_ready = record.media.is_some();
+        status.media_label = if status.media_ready {
+            "已制作（安装尚未完成）".to_owned()
+        } else {
+            "未制作".to_owned()
+        };
+        status.media_receipt_sha256 = record
+            .media
+            .as_ref()
+            .map(|receipt| receipt.receipt_sha256.clone());
+        let action =
+            record
+                .next_action(&layout)
+                .unwrap_or_else(|error| NextAction::NeedsUserDecision {
+                    reason: error.diagnostic.message,
+                    diagnostic: None,
+                });
+        status.retry = retry_offer(&record, &action);
+
+        match reconcile(&machine_dir) {
+            Ok(reconciliation) => {
+                let (kind, detail) = reconcile_kind(&reconciliation);
+                status.reconciliation = kind;
+                status.reconciliation_detail = detail.clone();
+                status.may_launch = reconciliation.may_launch();
+                status.pending_launch = pending_launch(&record, &detail);
+                if matches!(reconciliation, Reconciliation::ProcessGone { .. }) {
+                    // 对账已写入退出事实；重新读取阶段与重试提议，避免显示旧值。
+                    let (record, layout) = self.read_install_record(&machine_dir)?;
+                    status.preparation_revision = Some(record.revision);
+                    status.stage = Some(record.stage.as_str().to_owned());
+                    status.stage_label = stage_label(record.stage).to_owned();
+                    status.installation_label =
+                        installation_label(record.stage, record.media.is_some());
+                    let action = record.next_action(&layout).unwrap_or_else(|error| {
+                        NextAction::NeedsUserDecision {
+                            reason: error.diagnostic.message,
+                            diagnostic: None,
+                        }
+                    });
+                    status.next_action = next_action_text(&action);
+                    status.retry = retry_offer(&record, &action);
+                }
+            }
+            Err(error) if error.code() == taovm_restore::ErrorCode::MachineBusy => {
+                status.reconciliation = RestoreReconciliationKind::Unknown;
+                status.reconciliation_detail =
+                    "恢复目录正被另一个进程持有；本进程不能判断 QEMU 是否仍在运行".to_owned();
+                status.may_launch = false;
+                if let Some(pending) = status.pending_launch.as_mut() {
+                    pending.can_abandon = false;
+                    pending.reason = status.reconciliation_detail.clone();
+                }
+                status.notes.push(
+                    "不要同时打开第二个 TaoVM 实例操作同一台机器；先关闭占用恢复目录的进程"
+                        .to_owned(),
+                );
+            }
+            Err(error) => {
+                return Err(map_restore_error(
+                    error,
+                    ServiceErrorCode::RestoreInstallFailed,
+                ));
+            }
+        }
+        Ok(status)
+    }
+
+    /// 读取持久化记录与只读布局；不取得 recovery 锁。
+    fn read_install_record(
+        &self,
+        machine_dir: &std::path::Path,
+    ) -> Result<(InstallRecord, taovm_restore::layout::RecoveryLayout), ServiceError> {
+        let prepared = taovm_restore::store::read_prepared_state(machine_dir)
+            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?
+            .ok_or_else(|| {
+                ServiceError::new(
+                    ServiceErrorCode::RestoreInstallBlocked,
+                    "找不到已准备的恢复目录",
+                )
+                .with_hint("先完成恢复预检并准备恢复目录；安装执行不会自行创建恢复目录")
+            })?;
+        let layout = taovm_restore::layout::RecoveryLayout::open(machine_dir)
+            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
+        Ok((prepared.record, layout))
+    }
+
+    /// 执行一次完整的后台安装：打开已准备 recovery → 制作介质（如未制作）→
+    /// 分阶段监督。所有写入/启动前的重新校验在 `taovm-install` 内完成。
+    pub(crate) fn run_restore_install(
+        &self,
+        request: RestoreInstallRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn RestoreInstallObserver>,
+    ) -> Result<RestoreInstallResult, ServiceError> {
+        // 授权是第一步：缺少任何一项确认时，不读机器、不探测宿主、不写盘。
+        if !request.consent.all_confirmed() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallAuthorizationRequired,
+                "制作安装介质与联网签名需要三项明确确认",
+            )
+            .with_hint("请在安装卡片逐项确认 Apple 条款、联网签名和来源可信；TaoVM 不会代为确认")
+            .retryable(false));
+        }
+        cancel.check()?;
+        let machine = self.service.get_machine(request.machine_id)?;
+        if machine.state().is_active() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "虚拟机运行中不能启动恢复",
+            )
+            .with_hint("先正常关机；恢复执行需要独占机器目录"));
+        }
+        let machine_dir = self
+            .store
+            .data_root()
+            .machine_dir(request.machine_id)
+            .map_err(ServiceError::from)?;
+        if !machine_dir.join("recovery").is_dir() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "这台虚拟机还没有已准备的恢复目录",
+            )
+            .with_hint("先完成恢复预检并准备恢复目录；安装执行不会自行创建或覆盖目录"));
+        }
+        // 显示分类与执行门禁是两件事：名称/修订/投影变化仍可展示，但严格路径
+        // 会拒绝打开旧准备；这里提前拒绝，避免先探测宿主/临时分区再失败。
+        let preparation = self.restore_preparation(request.machine_id)?;
+        if preparation.state != RestorePreparationState::Current {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "机器记录在准备后发生变化，旧恢复目录不能继续执行",
+            )
+            .with_hint("恢复原配置或创建新机器后重新准备；不要删除或覆盖恢复目录"));
+        }
+        self.ensure_no_install_session(request.machine_id, "启动安装")?;
+        // 直接调用管理器也必须先结算失联/未 ACK 的进程；不能在 ReconcileLaunch
+        // 上继续开车，也不能把旧的启动许可当成新的启动。
+        match reconcile(&machine_dir) {
+            Ok(Reconciliation::Idle { .. } | Reconciliation::ProcessGone { .. }) => {}
+            Ok(
+                Reconciliation::Launching { .. }
+                | Reconciliation::OrphanRunning { .. }
+                | Reconciliation::Unknown { .. },
+            ) => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::RestoreInstallBlocked,
+                    "当前记录还有未确认/仍在运行的启动许可，不能开始新的安装",
+                )
+                .with_hint("回到恢复状态卡片完成进程对账；未确认启动可按安全入口处理，已证明运行的进程必须等待/关闭"));
+            }
+            Err(error) if error.code() == taovm_restore::ErrorCode::MachineBusy => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::RestoreInstallBlocked,
+                    "恢复目录正被另一个进程持有",
+                )
+                .with_hint("关闭占用恢复目录的窗口/进程后再试；不要并发启动"));
+            }
+            Err(error) => {
+                return Err(map_restore_error(
+                    error,
+                    ServiceErrorCode::RestoreInstallFailed,
+                ));
+            }
+        }
+
+        let progress = Arc::new(InstallProgressCell::new(observer));
+        let guard = self.begin_install_session(request.machine_id, progress.clone())?;
+        let install_cancel = InstallCancelToken::new();
+        let _bridge = CancelBridge::new(cancel.clone(), install_cancel.clone());
+
+        let mode = install_mode(request.mode);
+        let authorization = InstallAuthorization::explicit(
+            request.machine_id.as_uuid(),
+            mode,
+            MediaAuthorization {
+                user_confirmed_terms: true,
+                network_confirmed: true,
+                trusted_source_confirmed: true,
+            },
+            Timestamp::now(),
+        )
+        .map_err(|error| {
+            map_restore_error(error, ServiceErrorCode::RestoreInstallAuthorizationRequired)
+        })?;
+
+        progress.emit(RestoreInstallProgress::new(
+            RestoreInstallPhase::VerifyingIpsw,
+            "正在重新核对 IPSW、运行时与机器绑定",
+        ));
+        let (runtime_dir, ipsw_path, catalog_trust) = self.install_inputs(&machine)?;
+        // 状态里记录的是准备时的现场路径；目录被重定位或换绑后必须拒绝，
+        // 不能把当前目录/镜像当作原来那一份。
+        let (record, _layout) = self.read_install_record(&machine_dir)?;
+        let recorded_runtime = taovm_restore::fsx::canonicalize_existing(
+            &record.source.runtime_dir,
+            "recorded runtime",
+        )
+        .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallBlocked))?;
+        let current_runtime =
+            taovm_restore::fsx::canonicalize_existing(&runtime_dir, "current runtime").map_err(
+                |error| map_restore_error(error, ServiceErrorCode::RestoreInstallBlocked),
+            )?;
+        if recorded_runtime != current_runtime {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "机器绑定的运行时与准备恢复时记录的位置不同",
+            )
+            .with_hint("恢复原来的受信副本，或创建新机器后重新准备；不要就地替换运行时"));
+        }
+        let recorded_ipsw =
+            taovm_restore::fsx::canonicalize_existing(&record.source.ipsw_path, "recorded IPSW")
+                .map_err(|error| {
+                    map_restore_error(error, ServiceErrorCode::RestoreInstallBlocked)
+                })?;
+        let current_ipsw = taovm_restore::fsx::canonicalize_existing(&ipsw_path, "current IPSW")
+            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallBlocked))?;
+        if recorded_ipsw != current_ipsw {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "镜像库当前引用与准备恢复时记录的 IPSW 路径不同",
+            )
+            .with_hint("恢复原镜像或创建新机器后重新准备；不要用另一个文件冒充同一份 IPSW"));
+        }
+        // 宿主探测包含一次临时空 WHPX 分区自检（创建后立即释放），不创建 VP、
+        // 不分配来宾内存、不运行系统；失败会作为未验证事实阻断，不修改设置。
+        let host = self.host_facts_for_preflight(cancel, true)?;
+        cancel.check()?;
+
+        let (mut install, open_report) = PreparedInstall::open(
+            &machine_dir,
+            authorization,
+            PrepareOptions::default(),
+            Some(host),
+            catalog_trust,
+        )
+        .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
+        progress.emit(RestoreInstallProgress::new(
+            RestoreInstallPhase::CheckingRuntime,
+            format!("已打开恢复目录（{}）", open_report.stage.as_str()),
+        ));
+
+        // 已经到达 Ready 的机器不需要再次探测宿主、制作介质或启动 QEMU；直接返回
+        // 状态机结论，避免因当前 WHPX/内存不足而把一个已完成的恢复误报为失败。
+        if install.record().stage.is_terminal_success() {
+            let result = result_from_state(&install, false, false, false, None, Vec::new());
+            drop(guard);
+            return Ok(result);
+        }
+
+        let mut media_built = false;
+        if install.media_receipt().is_none() {
+            progress.emit(RestoreInstallProgress::new(
+                RestoreInstallPhase::VerifyingIpsw,
+                "制作介质前重新计算 IPSW 摘要",
+            ));
+            let mut sink = ImageProgressSink(progress.clone());
+            let report = produce_media_with_default(&mut install, &install_cancel, &mut sink)
+                .map_err(|error| {
+                    map_restore_error(error, ServiceErrorCode::RestoreInstallFailed)
+                })?;
+            media_built = true;
+            progress.emit(RestoreInstallProgress::new(
+                RestoreInstallPhase::BuildingMedia,
+                format!(
+                    "介质已制作：回执 {}…，安装尚未开始",
+                    short_hash(&report.receipt_sha256)
+                ),
+            ));
+        }
+
+        // 介质制作可能持续很久；真正启动前再探测一次内存/WHPX/分区，避免用
+        // 数小时前的宿主事实启动 QEMU。
+        cancel.check()?;
+        let host = self.host_facts_for_preflight(cancel, true)?;
+        install.update_host_facts(host);
+
+        let action = install
+            .next_action()
+            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
+        let offer = retry_offer(install.record(), &action);
+        if let Some(offer) = offer {
+            let Some(confirmation) = request.retry.as_ref() else {
+                return Ok(result_from_state(
+                    &install,
+                    media_built,
+                    true,
+                    cancel.is_cancelled(),
+                    None,
+                    Vec::new(),
+                ));
+            };
+            // 绑定机器、模式、准备修订、阶段与界面展示的具体尝试号。旧页面或
+            // 另一个实例推进状态后，任何一项不同都以“确认已过期”拒绝。
+            let expected = offer.confirmation(request.machine_id, request.mode);
+            if *confirmation != expected
+                || !retry_confirmation_matches(install.record(), request.mode, offer, confirmation)
+            {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::RestoreInstallBlocked,
+                    "重试确认已过期：机器、模式、准备修订、阶段或尝试号与当前状态不一致",
+                )
+                .with_hint("刷新恢复状态，重新查看重试提议并再次确认；旧确认不会被重放"));
+            }
+        } else if request.retry.is_some() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "当前没有需要确认的破坏性重试",
+            )
+            .with_hint("刷新安装状态后按最新步骤操作；不要重复提交旧的重试确认"));
+        }
+        let retry = offer
+            .map(|offer| {
+                RetryAuthorization::explicit(
+                    request.machine_id.as_uuid(),
+                    launch_phase(offer.phase),
+                    offer.next_attempt,
+                    Timestamp::now(),
+                )
+            })
+            .transpose()
+            .map_err(|error| {
+                map_restore_error(error, ServiceErrorCode::RestoreInstallAuthorizationRequired)
+            })?;
+
+        let phase_watch = install.phase_watch();
+        let mut serial_observer = move |serial: &taovm_restore::serial::SerialProgress| {
+            let phase = observed_phase_to_install(phase_watch.load(Ordering::Relaxed));
+            let mut value = RestoreInstallProgress::new(phase, phase.label())
+                .with_serial(serial.percent, serial.step.clone());
+            if serial.phase_key == "waiting_for_user" {
+                value.detail =
+                    "设置助理已出现；当前未接入 QEMU 显示通道（P10），可停止任务".to_owned();
+            } else if let Some(failure) = serial.failure.as_ref() {
+                value.detail = format!("串口报告异常：{failure:?}");
+            }
+            progress.emit(value);
+        };
+        let report = drive_with_defaults(
+            &mut install,
+            retry.as_ref(),
+            &install_cancel,
+            &mut serial_observer,
+            &SupervisorSettings::default(),
+        )
+        .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
+
+        let mut result = result_from_state(
+            &install,
+            media_built,
+            report.retry_required,
+            cancel.is_cancelled(),
+            report.fault.as_ref().map(|fault| fault.message.clone()),
+            report
+                .phases
+                .iter()
+                .map(|phase| RestorePhaseSummary {
+                    phase: launch_phase_to_install(phase.phase),
+                    attempt: phase.attempt,
+                    pid: phase.pid,
+                    exit_code: phase.exit_code,
+                    serial_bytes: phase.serial_bytes,
+                    cleaned_up: phase.cleaned_up,
+                    stop_reason: phase.stop_reason.clone(),
+                })
+                .collect(),
+        );
+        result.notes.push(format!(
+            "状态机结论：{:?}；进程报告 {} 个阶段",
+            report.decisions,
+            report.phases.len()
+        ));
+        // Keep the guard alive until every state/report field was read; dropping it
+        // earlier would let another run start while this one still holds the lock.
+        drop(guard);
+        Ok(result)
+    }
+
+    /// 解析运行时副本与镜像库实时证据。只读，不复制/不执行。
+    fn install_inputs(
+        &self,
+        machine: &Machine,
+    ) -> Result<(PathBuf, PathBuf, CatalogTrustEvidence), ServiceError> {
+        let status = self.runtime_status_for(machine)?;
+        if !status.ready {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "运行环境尚未就绪，不能开始安装",
+            )
+            .with_hint(status.blockers.join("；")));
+        }
+        let install_rel = status.install_rel.ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "机器已绑定运行时，但数据根内找不到已登记副本",
+            )
+        })?;
+        let runtime_dir = self.store.data_root().runtimes_dir().join(install_rel);
+        ensure_real_runtime_dir(&runtime_dir)?;
+
+        let snapshot = machine.spec().image.as_ref().ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "这台虚拟机还没有绑定安装镜像",
+            )
+            .with_hint("在机器配置中绑定已核对的 IPSW；安装执行不会猜测镜像")
+        })?;
+        let image = self.images.current_binding(snapshot)?;
+        let record = self.images.record(image.reference_id)?.ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "镜像库中找不到这台虚拟机绑定的镜像引用",
+            )
+            .with_hint("刷新镜像库；不要按文件名猜测")
+        })?;
+        if !snapshot
+            .content_sha256
+            .eq_ignore_ascii_case(&image.content_sha256)
+            || snapshot.size_bytes != image.size_bytes
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "机器记录的镜像摘要与镜像库当前引用不一致",
+            )
+            .with_hint("重新导入并绑定当前文件；不要只改绑定值"));
+        }
+        let source_url = record
+            .source_reference
+            .as_ref()
+            .map(|reference| reference.source_url.clone());
+        let catalog_trust = CatalogTrustEvidence {
+            trust: record.trust.as_str().to_owned(),
+            content_sha256: Some(record.content_sha256.clone()),
+            source_url,
+            source: "镜像库当前引用".to_owned(),
+        };
+        Ok((runtime_dir, PathBuf::from(&image.path), catalog_trust))
+    }
+}
+
+/// 把 `RestorePreparationStatus` 转成安装状态骨架；媒体/对账字段随后填充。
+fn status_from_preparation(
+    machine_id: MachineId,
+    preparation: &taovm_application::restore::RestorePreparationStatus,
+) -> RestoreInstallStatus {
+    let mut status = RestoreInstallStatus::absent(machine_id);
+    status.recovery_exists = preparation.recovery_exists;
+    status.mode = preparation.mode;
+    status.stage = preparation.stage.clone();
+    status.stage_label = preparation.stage_label.clone();
+    status.next_action = preparation.next_action.clone();
+    status.installation_label = preparation.installation_label.clone();
+    status.digest_verified = preparation.digest_verified;
+    status.image_sha256 = preparation.image_sha256.clone();
+    status.preparation_state = preparation.state;
+    status.changes = preparation.changes.clone();
+    status.reconciliation_detail = if preparation.recovery_exists {
+        "尚未对账".to_owned()
+    } else {
+        "尚无恢复目录".to_owned()
+    };
+    status
+}
+
+/// 把 `Reconciliation` 映射成不含内部路径/类型名的显示事实。
+fn reconcile_kind(reconciliation: &Reconciliation) -> (RestoreReconciliationKind, String) {
+    match reconciliation {
+        Reconciliation::Idle {
+            stage, media_ready, ..
+        } => (
+            RestoreReconciliationKind::Idle,
+            format!(
+                "无活动进程；阶段 {}，介质{}",
+                stage.as_str(),
+                if *media_ready {
+                    "已制作"
+                } else {
+                    "未制作"
+                }
+            ),
+        ),
+        Reconciliation::Launching { phase, .. } => (
+            RestoreReconciliationKind::Launching,
+            format!("{phase} 启动许可已持久化但未确认；无法证明子进程是否存在，不会自动再次启动"),
+        ),
+        Reconciliation::OrphanRunning { phase, pid, .. } => (
+            RestoreReconciliationKind::OrphanRunning,
+            format!(
+                "{phase} 有进程（PID {pid}）仍在运行；原始句柄已丢失，不能安全重连或按 PID 终止"
+            ),
+        ),
+        Reconciliation::ProcessGone {
+            phase,
+            decision,
+            percent,
+            ..
+        } => (
+            RestoreReconciliationKind::ProcessGone,
+            format!(
+                "{phase} 原进程已退出（串口进度 {percent}%）；状态机结论 {decision:?}，退出码未由原始句柄提供"
+            ),
+        ),
+        Reconciliation::Unknown { stage, message } => (
+            RestoreReconciliationKind::Unknown,
+            format!("阶段 {} 的进程身份无法确认：{message}", stage.as_str()),
+        ),
+    }
+}
+
+/// 从持久化进程状态提取“无法证明的启动许可”。只有在状态确实无法证明时才返回；
+/// 已证明仍在运行的进程必须等待/关闭，不能通过此入口放弃。
+fn pending_launch(record: &InstallRecord, detail: &str) -> Option<RestorePendingLaunch> {
+    let (phase, process) = if let Some(restore) = record.restore.as_ref()
+        && restore.process.is_active()
+    {
+        (RestoreInstallPhase::Restore, &restore.process)
+    } else if let Some(post) = record.post_install.as_ref()
+        && post.process.is_active()
+    {
+        let phase = if post.stage == Stage::FirstBoot {
+            RestoreInstallPhase::FirstBoot
+        } else {
+            RestoreInstallPhase::SetupAssistant
+        };
+        (phase, &post.process)
+    } else {
+        return None;
+    };
+    let (permit_id, can_abandon) = match process {
+        taovm_restore::state::ProcessState::Launching { permit_id, .. } => (*permit_id, true),
+        taovm_restore::state::ProcessState::Running {
+            permit_id,
+            process_start_time: None,
+            ..
+        } => (*permit_id, true),
+        _ => return None,
+    };
+    Some(RestorePendingLaunch {
+        permit_id: permit_id.hyphenated().to_string(),
+        phase,
+        reason: detail.to_owned(),
+        can_abandon,
+    })
+}
+
+/// 从一条持久化记录提取可证明的进程归属。只有活动 Running 且记录了启动时间
+/// 才构成证据；Launching/Exited/缺失启动时间都不算。
+fn known_owner_from_record(record: &InstallRecord) -> Option<taovm_install::KnownProcessOwner> {
+    let process = if let Some(restore) = record.restore.as_ref()
+        && restore.process.is_active()
+    {
+        Some(&restore.process)
+    } else if let Some(post) = record.post_install.as_ref()
+        && post.process.is_active()
+    {
+        Some(&post.process)
+    } else {
+        None
+    };
+    let taovm_restore::state::ProcessState::Running {
+        pid,
+        process_start_time: Some(start_time),
+        ..
+    } = process?
+    else {
+        return None;
+    };
+    Some(taovm_install::KnownProcessOwner {
+        pid: *pid,
+        start_time: *start_time,
+        runtime_image: record
+            .source
+            .runtime_dir
+            .join(taovm_restore::runtime::QEMU_SYSTEM),
+    })
+}
+
+/// 用户显式放弃无法证明的启动许可。
+///
+/// 只在用户勾选确认、机器/模式/准备修订/permit 与当前记录一致、且系统进程表
+/// 中没有该运行时 QEMU 时写回退出；不生成 permit、不删除介质。
+impl ManagerBackend {
+    pub(crate) fn abandon_restore_launch(
+        &self,
+        request: RestoreLaunchAbandonRequest,
+        cancel: &CancelToken,
+    ) -> Result<RestoreInstallStatus, ServiceError> {
+        cancel.check()?;
+        if !request.confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallAuthorizationRequired,
+                "放弃未确认启动需要用户明确确认真实系统中没有该运行时的 QEMU",
+            )
+            .with_hint("先检查任务管理器/进程列表；本操作只写回退出状态，不删除文件"));
+        }
+        let _machine = self.service.get_machine(request.machine_id)?;
+        self.ensure_no_install_session(request.machine_id, "放弃未确认启动")?;
+        let machine_dir = self
+            .store
+            .data_root()
+            .machine_dir(request.machine_id)
+            .map_err(ServiceError::from)?;
+        let (record, _layout) = self.read_install_record(&machine_dir)?;
+        let persisted_mode = if record.resources.development_restore {
+            RestoreMode::Development
+        } else {
+            RestoreMode::Standard
+        };
+        if persisted_mode != request.mode {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "恢复模式与持久化准备不一致",
+            )
+            .with_hint("刷新恢复状态后按当前模式重新确认"));
+        }
+        if record.revision != request.preparation_revision {
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleRevision,
+                "恢复记录已更新，旧页面的放弃确认不再有效",
+            )
+            .with_hint("刷新恢复状态并检查新的启动许可"));
+        }
+        let Some(pending) = pending_launch(&record, "用户请求放弃未确认启动") else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "当前记录没有可安全放弃的未确认启动",
+            )
+            .with_hint("已证明仍在运行的进程必须等待/关闭；不要按 PID 终止"));
+        };
+        if pending.permit_id != request.permit_id {
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleRevision,
+                "启动许可已变化，旧页面的确认不再有效",
+            )
+            .with_hint("刷新恢复状态后重新确认"));
+        }
+        let runtime_dir = record.source.runtime_dir.clone();
+        ensure_real_runtime_dir(&runtime_dir)?;
+        let qemu = runtime_dir.join(taovm_restore::runtime::QEMU_SYSTEM);
+        let known_other = self.known_other_processes(request.machine_id);
+        taovm_install::abandon_unreconciled_launch(
+            &machine_dir,
+            &request.permit_id,
+            &qemu,
+            &known_other,
+        )
+        .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallBlocked))?;
+        self.restore_install_status(request.machine_id)
+    }
+
+    /// 收集其他机器已持久化的运行会话身份：PID + 启动时间 + 已知运行时映像。
+    /// 只读状态文件，不查命令行、不操作进程；读取失败的机器不会提供归属证据，
+    /// 因而候选进程会 fail closed。
+    fn known_other_processes(&self, current: MachineId) -> Vec<taovm_install::KnownProcessOwner> {
+        let Ok(list) = self.service.list_machines_report() else {
+            return Vec::new();
+        };
+        let mut owners = Vec::new();
+        for machine in list.machines {
+            if machine.id() == current {
+                continue;
+            }
+            let Ok(machine_dir) = self.store.data_root().machine_dir(machine.id()) else {
+                continue;
+            };
+            let Ok(Some(read)) = taovm_restore::store::read_prepared_state(&machine_dir) else {
+                continue;
+            };
+            let record = read.record;
+            if let Some(owner) = known_owner_from_record(&record) {
+                owners.push(owner);
+            }
+        }
+        owners
+    }
+}
+
+/// 重试确认必须逐项匹配：机器、模式、准备修订、阶段、尝试号。任何一项不同
+/// 都说明页面或状态已过期，不能把旧确认重放成新的擦写。
+fn retry_confirmation_matches(
+    record: &InstallRecord,
+    mode: RestoreMode,
+    offer: RestoreRetryOffer,
+    confirmation: &RestoreRetryConfirmation,
+) -> bool {
+    confirmation.machine_id == MachineId::from_uuid(record.machine_id)
+        && confirmation.mode == mode
+        && confirmation.preparation_revision == record.revision
+        && confirmation.phase == offer.phase
+        && confirmation.next_attempt == offer.next_attempt
+}
+
+/// 从持久化记录与下一步动作算出唯一的重试提议；没有重试动作时返回 None。
+fn retry_offer(record: &InstallRecord, action: &NextAction) -> Option<RestoreRetryOffer> {
+    match action {
+        NextAction::RetryRestore => Some(RestoreRetryOffer {
+            phase: RestoreInstallPhase::Restore,
+            next_attempt: record
+                .restore
+                .as_ref()
+                .map_or(1, |restore| restore.attempt.saturating_add(1)),
+            preparation_revision: record.revision,
+        }),
+        NextAction::RetryFirstBoot => Some(RestoreRetryOffer {
+            phase: RestoreInstallPhase::FirstBoot,
+            next_attempt: record
+                .post_install
+                .as_ref()
+                .map_or(1, |post| post.attempt.saturating_add(1)),
+            preparation_revision: record.revision,
+        }),
+        NextAction::RetrySetupAssistant => Some(RestoreRetryOffer {
+            phase: RestoreInstallPhase::SetupAssistant,
+            next_attempt: record
+                .post_install
+                .as_ref()
+                .map_or(1, |post| post.attempt.saturating_add(1)),
+            preparation_revision: record.revision,
+        }),
+        _ => None,
+    }
+}
+
+/// 组装结果；所有字段来自持久化记录与本次监督报告。
+fn result_from_state(
+    install: &PreparedInstall,
+    media_built: bool,
+    retry_required: bool,
+    cancelled: bool,
+    fault: Option<String>,
+    phases: Vec<RestorePhaseSummary>,
+) -> RestoreInstallResult {
+    let record = install.record();
+    let action = install.next_action().ok();
+    RestoreInstallResult {
+        machine_id: MachineId::from_uuid(record.machine_id),
+        stage: record.stage.as_str().to_owned(),
+        stage_label: stage_label(record.stage).to_owned(),
+        next_action: action
+            .as_ref()
+            .map(next_action_text)
+            .unwrap_or_else(|| "无法计算下一步；请重新读取安装状态".to_owned()),
+        installation_label: installation_label(record.stage, record.media.is_some()),
+        media_built,
+        retry_required,
+        retry: action
+            .as_ref()
+            .and_then(|action| retry_offer(record, action)),
+        cancelled,
+        fault,
+        phases,
+        notes: vec![
+            "介质已制作或恢复阶段已到达都仍不代表系统安装成功；只有状态机的桌面/登录证据才是 Ready"
+                .to_owned(),
+        ],
+    }
+}
+
+/// 安装状态里的“未安装/就绪”文案必须由状态机阶段决定。
+fn installation_label(stage: Stage, media_ready: bool) -> String {
+    if stage.is_terminal_success() {
+        "恢复阶段已到达就绪；系统安装结果仍需实际验收".to_owned()
+    } else if media_ready {
+        "未安装（介质已制作，安装尚未完成）".to_owned()
+    } else {
+        "未安装（恢复准备不等于安装完成）".to_owned()
+    }
+}
+
+/// 监督阶段编码映射；未知值不回退到“恢复完成”。
+const fn observed_phase_to_install(code: u8) -> RestoreInstallPhase {
+    match ObservedPhase::from_code(code) {
+        ObservedPhase::Restore | ObservedPhase::Unknown => RestoreInstallPhase::Restore,
+        ObservedPhase::FirstBoot => RestoreInstallPhase::FirstBoot,
+        ObservedPhase::SetupAssistant => RestoreInstallPhase::SetupAssistant,
+    }
+}
+
+/// 应用层恢复模式映射到适配器；没有默认推荐。
+const fn install_mode(mode: RestoreMode) -> InstallRestoreMode {
+    match mode {
+        RestoreMode::Development => InstallRestoreMode::Development,
+        RestoreMode::Standard => InstallRestoreMode::Standard,
+    }
+}
+
+/// 重试阶段映射到 P09 启动阶段；介质阶段不允许作为重试授权。
+const fn launch_phase(phase: RestoreInstallPhase) -> LaunchPhase {
+    match phase {
+        RestoreInstallPhase::Restore => LaunchPhase::Restore,
+        RestoreInstallPhase::FirstBoot => LaunchPhase::FirstBoot,
+        RestoreInstallPhase::SetupAssistant => LaunchPhase::SetupAssistant,
+        // 介质阶段没有破坏性重试；映射到 Restore 会在 P09 尝试号核对时被拒绝，
+        // 而不是静默执行错误阶段。
+        RestoreInstallPhase::VerifyingIpsw
+        | RestoreInstallPhase::CheckingRuntime
+        | RestoreInstallPhase::BuildingMedia => LaunchPhase::Restore,
+    }
+}
+
+/// 监督报告阶段反向映射；仅三个运行阶段会出现在报告里。
+const fn launch_phase_to_install(phase: LaunchPhase) -> RestoreInstallPhase {
+    match phase {
+        LaunchPhase::Restore => RestoreInstallPhase::Restore,
+        LaunchPhase::FirstBoot => RestoreInstallPhase::FirstBoot,
+        LaunchPhase::SetupAssistant => RestoreInstallPhase::SetupAssistant,
+    }
+}
+
+/// 短哈希只用于界面提示；完整值留在持久化回执/证据 JSON。
+fn short_hash(hash: &str) -> String {
+    if hash.len() > 12 {
+        format!("{}…{}", &hash[..6], &hash[hash.len() - 6..])
+    } else {
+        hash.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taovm_application::install::InstallConsent;
+
+    /// 阶段原子映射必须可逆；未知值不能显示成“恢复完成”。
+    #[test]
+    fn phase_codes_round_trip() {
+        for phase in [
+            RestoreInstallPhase::VerifyingIpsw,
+            RestoreInstallPhase::CheckingRuntime,
+            RestoreInstallPhase::BuildingMedia,
+            RestoreInstallPhase::Restore,
+            RestoreInstallPhase::FirstBoot,
+            RestoreInstallPhase::SetupAssistant,
+        ] {
+            assert_eq!(phase_from_code(phase_code(phase)), phase);
+        }
+        assert_eq!(phase_from_code(255), RestoreInstallPhase::CheckingRuntime);
+    }
+
+    /// 重试提议必须绑定阶段和下一次尝试号；普通启动动作不产生提议。
+    #[test]
+    fn retry_offer_uses_persisted_attempt() {
+        let id = MachineId::new_v4().as_uuid();
+        let mut record = InstallRecord::new(
+            id,
+            "测试".to_owned(),
+            Timestamp::from_unix_ms(0),
+            taovm_restore::state::SourcePaths {
+                runtime_dir: PathBuf::from("C:/runtime"),
+                ipsw_path: PathBuf::from("C:/image.ipsw"),
+            },
+            taovm_restore::runtime::RuntimeIdentity {
+                kind: "stambha-hosted".to_owned(),
+                commit: "stambha-arm64-preview.3".to_owned(),
+                full_commit: None,
+                api: "0.1.0".to_owned(),
+                manifest_sha256: "a".repeat(64),
+                qemu_version: None,
+                channel: None,
+                origin: None,
+                publisher: None,
+                capabilities: Vec::new(),
+                files: std::collections::BTreeMap::new(),
+                full_manifest_verified: true,
+                manifest_file_count: None,
+                manifest_hash_count: 0,
+            },
+            taovm_restore::image::IpswIdentity {
+                path: PathBuf::from("C:/image.ipsw"),
+                bytes: 1,
+                modified_unix_ms: None,
+                platform: "macOS".to_owned(),
+                product_version: "27.2.1".to_owned(),
+                product_build: "26B131".to_owned(),
+                display_name: "macOS".to_owned(),
+                models: vec!["VirtualMac2,1".to_owned()],
+                architectures: vec!["arm64".to_owned()],
+                manifest_entry: "BuildManifest.plist".to_owned(),
+                manifest_sha256: "b".repeat(64),
+                manifest_bytes: 1,
+                archive_entries: 1,
+                warnings: Vec::new(),
+                verified_content_sha256: Some("c".repeat(64)),
+            },
+            taovm_restore::state::ResourcePlan {
+                cpus: 4,
+                memory_mib: 16_384,
+                disk_gib: 100,
+                expected_build: "26B131".to_owned(),
+                development_restore: true,
+            },
+            taovm_restore::p04::P04BindingRecord {
+                machine_id: id,
+                revision: 1,
+                display_name: "测试".to_owned(),
+                cpus: 4,
+                memory_mib: 16_384,
+                disk_gib: 100,
+                guest_family: "macos".to_owned(),
+                guest_arch: "aarch64".to_owned(),
+                marker_sha256: "d".repeat(64),
+                projection_sha256: "e".repeat(64),
+                operations_empty: true,
+                image: None,
+            },
+        );
+        record.restore = Some(taovm_restore::state::RestoreAttempt {
+            attempt: 2,
+            started_at: Timestamp::from_unix_ms(0),
+            last_serial_growth_at: Timestamp::from_unix_ms(0),
+            log_offset: 0,
+            wrote_any: true,
+            development_restore: true,
+            process: taovm_restore::state::ProcessState::NotStarted,
+            completion: taovm_restore::state::CompletionEvidence::default(),
+            last_progress: None,
+            user_stopped: false,
+            retry_pending: true,
+            last_error: None,
+            qemu_args_sha256: None,
+            qmp_socket: None,
+        });
+        let offer = retry_offer(&record, &NextAction::RetryRestore).expect("offer");
+        assert_eq!(offer.phase, RestoreInstallPhase::Restore);
+        assert_eq!(offer.next_attempt, 3);
+        assert!(retry_offer(&record, &NextAction::LaunchRestore).is_none());
+
+        record.restore.as_mut().expect("restore").process =
+            taovm_restore::state::ProcessState::Running {
+                permit_id: MachineId::new_v4().as_uuid(),
+                pid: 77,
+                started_at: Timestamp::from_unix_ms(0),
+                process_start_time: Some(11),
+            };
+        let owner = known_owner_from_record(&record).expect("owner");
+        assert_eq!(owner.pid, 77);
+        assert_eq!(owner.start_time, 11);
+        assert!(
+            owner
+                .runtime_image
+                .ends_with(taovm_restore::runtime::QEMU_SYSTEM)
+        );
+
+        let confirmation = offer.confirmation(
+            MachineId::from_uuid(record.machine_id),
+            RestoreMode::Development,
+        );
+        assert!(retry_confirmation_matches(
+            &record,
+            RestoreMode::Development,
+            offer,
+            &confirmation
+        ));
+        // 旧页面沿用新次数：尝试号/修订任一不同都必须拒绝。
+        let mut stale = confirmation;
+        stale.next_attempt = 4;
+        assert!(!retry_confirmation_matches(
+            &record,
+            RestoreMode::Development,
+            offer,
+            &stale
+        ));
+        let mut other_revision = confirmation;
+        other_revision.preparation_revision = record.revision.saturating_add(1);
+        assert!(!retry_confirmation_matches(
+            &record,
+            RestoreMode::Development,
+            offer,
+            &other_revision
+        ));
+    }
+
+    /// 未安装文案不能因为介质制作完成就变成“已安装”。
+    #[test]
+    fn media_ready_is_not_installed() {
+        assert!(installation_label(Stage::MediaReady, true).contains("未安装"));
+        assert!(installation_label(Stage::Ready, true).contains("仍需实际验收"));
+    }
+
+    /// 三项确认全部为 true 才允许通过应用层前置检查；该测试不触碰磁盘。
+    #[test]
+    fn consent_gate_is_explicit() {
+        assert!(!InstallConsent::new(true, true, false).all_confirmed());
+        assert!(InstallConsent::new(true, true, true).all_confirmed());
+    }
+}

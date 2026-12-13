@@ -147,7 +147,7 @@ fn initial_bounds(cx: &App, preferences: &WorkbenchPreferences) -> Bounds<Pixels
 fn window_options(cx: &App, preferences: &WorkbenchPreferences) -> WindowOptions {
     let mut options = TitleBar::window_options();
     options.window_bounds = Some(WindowBounds::Windowed(initial_bounds(cx, preferences)));
-    options.window_min_size = Some(size(px(720.), px(560.)));
+    options.window_min_size = Some(size(px(790.), px(600.)));
     options.titlebar = Some(TitlebarOptions {
         title: Some(PRODUCT_NAME.into()),
         ..TitleBar::title_bar_options()
@@ -177,7 +177,7 @@ fn startup_failure_exit_code() -> i32 {
 fn print_check(command: &Command) {
     println!("{PRODUCT_NAME} {}", env!("CARGO_PKG_VERSION"));
     println!("host: {} {}", std::env::consts::OS, std::env::consts::ARCH);
-    println!("window: 1280x800 default, clamped to the primary display; minimum 720x560");
+    println!("window: 1280x800 default, clamped to the primary display; minimum 790x600");
     println!(
         "layout: sidebar 204-320 px, rail 58 px, detail stacks below 1150 px, rail below 900 px"
     );
@@ -189,7 +189,7 @@ fn print_check(command: &Command) {
             Err(error) => println!("data-dir: 未确定（{error}）"),
         },
     }
-    println!("当前版本不安装或启动虚拟机；--check 不打开窗口、不写入用户目录");
+    println!("安装/恢复入口仅在用户逐项确认后可用；--check 不打开窗口、不执行安装、不写入用户目录");
 }
 
 /// Print the documented entry-point surface without initializing GPUI.

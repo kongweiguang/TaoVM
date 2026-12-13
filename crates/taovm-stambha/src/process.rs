@@ -119,6 +119,31 @@ pub struct ProcessIdentity {
     pub image_path: Option<String>,
 }
 
+/// 进程身份读取结果。`NotRunning` 与 `Unavailable` 必须分开：前者可以安全地
+/// 写回“进程已退出”，后者只说明本机拿不到证据，不能据此假装成功或重复启动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProbe {
+    Running(ProcessIdentity),
+    NotRunning,
+    Unavailable { reason: String },
+}
+
+/// 按映像路径扫描的结果。只在用户显式要求对账时调用；不按 PID 做任何操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageProcessScan {
+    Processes(Vec<ImageProcessCandidate>),
+    Unavailable { reason: String },
+}
+
+/// 一个可能属于同路径 QEMU 的进程。`same_image` 为 true 表示映像路径精确等于
+/// 受信 QEMU；为 false 表示只按进程名命中（例如映像不可读或同名但路径不同），
+/// 调用方**不得**静默跳过，必须要求归属证据或 fail closed。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageProcessCandidate {
+    pub identity: ProcessIdentity,
+    pub same_image: bool,
+}
+
 impl ProcessIdentity {
     /// 读取身份。进程已退出或权限不足时字段为 `None`，而不是报错：
     /// 身份读不到不该阻止清理（清理走句柄）。
@@ -131,7 +156,7 @@ impl ProcessIdentity {
         }
     }
 
-    /// 判断"这个 pid 现在还是不是当初那个进程"。只用于核对与报告；
+    /// 判断“这个 pid 现在还是不是当初那个进程”。只用于核对与报告；
     /// 返回 `false` 时调用方**不得**改为按 pid 发操作。
     pub fn is_same_process_running(&self) -> bool {
         match (self.start_time, read_identity(self.pid).0) {
@@ -151,6 +176,97 @@ impl ProcessIdentity {
                 .unwrap_or_else(|| "unknown".to_owned()),
             self.image_path.as_deref().unwrap_or("unknown")
         )
+    }
+}
+
+/// 读取一个 PID 的当前事实，并区分“没有这个进程”和“系统不允许读取”。
+///
+/// `sysinfo` 初始化失败或进程表不可用时返回 `Unavailable`；进程确实不在时返回
+/// `NotRunning`。调用方只能在 `NotRunning` 时把持久化的 Running 写回 Exited。
+pub fn probe_process(pid: u32) -> ProcessProbe {
+    let Ok(mut system) = System::new() else {
+        return ProcessProbe::Unavailable {
+            reason: "系统进程表不可用".to_owned(),
+        };
+    };
+    let pid_value = Pid::from_u32(pid);
+    let kind = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid_value]), true, kind);
+    match system.process(pid_value) {
+        Some(process) => ProcessProbe::Running(ProcessIdentity {
+            pid,
+            start_time: Some(process.start_time()),
+            image_path: process.exe().map(|path| path.display().to_string()),
+        }),
+        None => ProcessProbe::NotRunning,
+    }
+}
+
+/// 扫描当前进程表中映像路径等于给定 QEMU、或进程名等于该 QEMU 文件名的进程。
+/// 只读，不发送任何信号。返回候选而不是 PID 列表：调用方必须用“PID + 启动时间 +
+/// 已知运行时”证明候选属于其他机器，否则 fail closed。绝不读取命令行。
+pub fn processes_with_image(image: &Path) -> ImageProcessScan {
+    let Ok(system) = System::new_all() else {
+        return ImageProcessScan::Unavailable {
+            reason: "系统进程表不可用".to_owned(),
+        };
+    };
+    let image_name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let image_stem = image
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let mut candidates = Vec::new();
+    for (pid, process) in system.processes() {
+        let exe = process.exe();
+        let same_image = exe.is_some_and(|path| process_paths_match(path, image));
+        let name_matches = {
+            let actual = process.name().to_string_lossy();
+            let matches = |expected: Option<&str>| {
+                expected.is_some_and(|expected| {
+                    #[cfg(windows)]
+                    {
+                        actual.eq_ignore_ascii_case(expected)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        actual == expected
+                    }
+                })
+            };
+            matches(image_name.as_deref()) || matches(image_stem.as_deref())
+        };
+        if same_image || name_matches {
+            candidates.push(ImageProcessCandidate {
+                identity: ProcessIdentity {
+                    pid: pid.as_u32(),
+                    start_time: Some(process.start_time()),
+                    image_path: exe.map(|path| path.display().to_string()),
+                },
+                same_image,
+            });
+        }
+    }
+    candidates.sort_by_key(|candidate| candidate.identity.pid);
+    ImageProcessScan::Processes(candidates)
+}
+
+/// 比较进程映像与受信 QEMU 路径。Windows 大小写不敏感；无法规范化的路径按
+/// 原始字符串保守比较，不做“前缀相同”之类会误认的判断。
+fn process_paths_match(left: &Path, right: &Path) -> bool {
+    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
     }
 }
 
@@ -530,5 +646,43 @@ mod tests {
             std::thread::sleep(EXIT_POLL);
         }
         assert!(!identity.is_same_process_running());
+    }
+
+    /// 进程已退出必须返回 `NotRunning`，而不是让调用方误判为“身份未知”并永久
+    /// 阻断；读取当前测试进程则必须返回 Running 且带启动时间。
+    #[test]
+    fn probe_distinguishes_running_from_not_running() {
+        match probe_process(std::process::id()) {
+            ProcessProbe::Running(identity) => assert!(identity.start_time.is_some()),
+            other => panic!("current process should be Running, got {other:?}"),
+        }
+
+        let mut child = Command::new(std::env::current_exe().expect("exe"))
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let _ = child.wait();
+        let started = Instant::now();
+        loop {
+            match probe_process(pid) {
+                ProcessProbe::NotRunning => break,
+                ProcessProbe::Running(_) if started.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(EXIT_POLL);
+                }
+                other => panic!("exited child should be NotRunning, got {other:?}"),
+            }
+        }
+    }
+
+    /// 映像路径比较必须精确到同一路径，不能把同目录不同程序或前缀相同当成同一个。
+    #[test]
+    fn process_image_comparison_is_exact() {
+        let exe = std::env::current_exe().expect("exe");
+        assert!(process_paths_match(&exe, &exe));
+        let sibling = exe.with_file_name("another-taovm-test.exe");
+        assert!(!process_paths_match(&exe, &sibling));
     }
 }

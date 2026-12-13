@@ -67,6 +67,15 @@ pub enum ServiceErrorCode {
     RestorePreflightFailed,
     /// Creating the P09 recovery directory failed; P04 files were not modified.
     RestorePrepareFailed,
+    /// The user did not confirm all three media items, or the live catalog source
+    /// is not the reviewed Apple digest/URL pair. Nothing was executed.
+    RestoreInstallAuthorizationRequired,
+    /// A persisted launch/unknown process must be reconciled, another install
+    /// session owns the recovery, or the machine changed after preparation.
+    RestoreInstallBlocked,
+    /// Media creation, QEMU supervision or state write-back failed. The message
+    /// carries the classified P09 reason; no automatic destructive retry happens.
+    RestoreInstallFailed,
     Internal,
 }
 
@@ -104,6 +113,11 @@ impl ServiceErrorCode {
             Self::DisklessCheckFailed => "TAOVM_APP_DISKLESS_CHECK_FAILED",
             Self::RestorePreflightFailed => "TAOVM_APP_RESTORE_PREFLIGHT_FAILED",
             Self::RestorePrepareFailed => "TAOVM_APP_RESTORE_PREPARE_FAILED",
+            Self::RestoreInstallAuthorizationRequired => {
+                "TAOVM_APP_RESTORE_INSTALL_AUTHORIZATION_REQUIRED"
+            }
+            Self::RestoreInstallBlocked => "TAOVM_APP_RESTORE_INSTALL_BLOCKED",
+            Self::RestoreInstallFailed => "TAOVM_APP_RESTORE_INSTALL_FAILED",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

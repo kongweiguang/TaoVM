@@ -6281,6 +6281,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "taovm-install"
+version = "0.1.0"
+dependencies = [
+ "same-file",
+ "serde_json",
+ "taovm-images",
+ "taovm-restore",
+ "taovm-stambha",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "taovm-manager"
 version = "0.1.0"
 dependencies = [
@@ -6292,6 +6305,7 @@ dependencies = [
  "taovm-host",
  "taovm-images",
  "taovm-infrastructure",
+ "taovm-install",
  "taovm-restore",
  "taovm-stambha",
  "zip",

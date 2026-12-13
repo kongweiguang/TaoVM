@@ -14,6 +14,7 @@
 use crate::ManagerBackend;
 use crate::runtime::ensure_real_runtime_dir;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use taovm_application::host::{FeatureState, HostReport, Outcome as HostOutcome};
 use taovm_application::restore::{
@@ -39,6 +40,11 @@ use taovm_restore::store::{PreparedChange, PreparedProjection};
 /// a slow disk; the progress callback also observes user cancellation.
 const IPSW_RECHECK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// 临时 WHPX 分区自检是本进程内唯一需要互斥的短操作。不同机器的安装/预检可以
+/// 并行；只在真正创建-配置-Setup-释放临时分区的瞬间串行，避免两个自检或
+/// 自检与另一个自检互相观察半个周期。这里不阻止其他机器启动或预检。
+static PARTITION_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Stable failure for a P04/projection mismatch. The message names the exact
 /// comparison, because "preflight failed" would hide an authority conflict.
 fn p04_mismatch(message: impl Into<String>) -> ServiceError {
@@ -58,7 +64,7 @@ fn user_facing(text: impl Into<String>) -> String {
 
 /// Map P09 errors to the application contract. Cancellation keeps its own code
 /// so the UI shows a neutral terminal state instead of a red failure.
-fn map_restore_error(error: restore::Error, code: ServiceErrorCode) -> ServiceError {
+pub(crate) fn map_restore_error(error: restore::Error, code: ServiceErrorCode) -> ServiceError {
     if error.code() == restore::ErrorCode::Cancelled {
         return ServiceError::cancelled();
     }
@@ -142,11 +148,11 @@ fn map_check_status(status: CheckStatus) -> RestoreCheckStatus {
 
 /// Convert a P09 next action to a natural Chinese sentence without exposing
 /// internal enum names.
-fn next_action_text(action: &restore::state::NextAction) -> String {
+pub(crate) fn next_action_text(action: &restore::state::NextAction) -> String {
     use restore::state::NextAction;
     match action {
         NextAction::BuildMedia { .. } => {
-            "等待用户单独确认制作安装介质；本阶段不会执行，也不会联系 Apple 服务".to_owned()
+            "等待用户在安装卡片确认三项介质条款后制作安装介质".to_owned()
         }
         NextAction::LaunchRestore | NextAction::RetryRestore => {
             user_facing("下一步由 P08 启动恢复（尚未执行）")
@@ -170,7 +176,7 @@ fn next_action_text(action: &restore::state::NextAction) -> String {
 ///
 /// The label is display text only; the stable stage string is kept separately for
 /// diagnostics and persisted state. No label claims an installed guest.
-fn stage_label(stage: restore::state::Stage) -> &'static str {
+pub(crate) fn stage_label(stage: restore::state::Stage) -> &'static str {
     use restore::state::Stage;
     match stage {
         Stage::Preparing => "准备中",
@@ -314,7 +320,7 @@ impl ManagerBackend {
     /// non-cancel probe failure is downgraded to unverified facts with the reason,
     /// because the preflight still has value while the host evidence is missing;
     /// cancellation remains a cancellation.
-    fn host_facts_for_preflight(
+    pub(crate) fn host_facts_for_preflight(
         &self,
         cancel: &CancelToken,
         run_partition_check: bool,
@@ -330,8 +336,13 @@ impl ManagerBackend {
             },
         };
         if run_partition_check {
-            // Only the explicit P09 preflight calls this. Normal P06/settings
-            // never creates a partition.
+            // Only the explicit P09 preflight/P09d fresh launch probe calls this.
+            // Normal P06/settings never creates a partition. The mutex covers only
+            // this short probe, not the whole preflight or installation, so another
+            // machine can still preflight/start independently.
+            let _probe = PARTITION_PROBE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let report =
                 taovm_host::whpx_partition_self_check(cancel).map_err(|error| match error {
                     taovm_host::ProbeError::Cancelled => ServiceError::cancelled(),
@@ -666,6 +677,8 @@ impl ManagerBackend {
         request: RestorePreflightRequest,
         cancel: &CancelToken,
     ) -> Result<RestorePreflightResult, ServiceError> {
+        // 不同机器可以独立预检/安装；只有临时 WHPX 分区自检在
+        // `host_facts_for_preflight` 内短暂互斥，不在此处全局阻断。
         self.preflight_p09(&request, None, cancel, true)
             .map(|(_, _, result)| result)
     }
@@ -681,6 +694,7 @@ impl ManagerBackend {
         observer: std::sync::Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError> {
         cancel.check()?;
+        self.ensure_no_install_session(request.machine_id, "准备恢复目录")?;
         let machine = self.service.get_machine(request.machine_id)?;
         let image = self.current_image_for(&machine)?;
         observer.observe(

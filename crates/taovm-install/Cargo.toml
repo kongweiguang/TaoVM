@@ -1,0 +1,40 @@
+# @author kongweiguang
+#
+# 全新恢复执行适配器：把 P09 的 recovery 状态机、P08 的受信运行时副本与
+# QMP 客户端组合成一个可被 Manager 在后台线程调用的后端。
+#
+# 本 crate 只有 lib：不提供 CLI、任意命令入口或 UI 依赖。所有外部程序调用
+# 都由 taovm-restore 生成的固定 argv 描述驱动，并在执行前重新核对受信副本、
+# 机器目录、运行时锁、介质回执和引导计划。
+
+[package]
+name = "taovm-install"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "taovm_install"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+same-file.workspace = true
+uuid.workspace = true
+taovm-images.workspace = true
+taovm-restore.workspace = true
+taovm-stambha.workspace = true
+
+[dev-dependencies]
+# Synthetic IPSW fixtures for the isolated unit-test flow; no real image is read.
+zip.workspace = true
+
+[[test]]
+name = "qemu_fixture"
+path = "tests/qemu_fixture.rs"
+harness = false
+
+[lints]
+workspace = true

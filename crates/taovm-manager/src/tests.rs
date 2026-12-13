@@ -8,7 +8,10 @@
 //! no-engine start path, and projection recovery.
 
 use super::*;
-use std::{fs, path::PathBuf, time::SystemTime};
+use std::{fs, path::PathBuf, sync::Arc, time::SystemTime};
+use taovm_application::install::{
+    InstallConsent, NoopRestoreInstallObserver, RestoreInstallRequest, RestoreInstallStatus,
+};
 use taovm_application::{AppearanceMode, BindRuntimeRequest, ServiceErrorCode};
 use taovm_domain::{
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
@@ -1745,4 +1748,206 @@ fn real_preview3_import_bind_and_diskless_check() {
         diskless.engine_sha256.as_deref(),
         Some(taovm_stambha::preview3::PREVIEW3_ENGINE_SHA256)
     );
+}
+
+/// 未确认三项介质条款时，安装调用必须在读取/写入/探测宿主之前拒绝；恢复目录
+/// 不存在时也不会被顺手创建。
+#[test]
+fn unauthorized_install_has_no_side_effects() {
+    let root = TempRoot::new("install-consent");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "未授权安装"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let request = RestoreInstallRequest::new(
+        machine.id(),
+        taovm_application::RestoreMode::Development,
+        InstallConsent::new(true, true, false),
+        None,
+    );
+    let error = backend
+        .run_restore_install(
+            request,
+            &CancelToken::new(),
+            Arc::new(NoopRestoreInstallObserver),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::RestoreInstallAuthorizationRequired
+    );
+    assert!(!machine_dir.join("recovery").exists());
+    assert!(backend.active_install(machine.id()).is_none());
+}
+
+/// 完整确认后也必须已有恢复目录；安装路径不得自行创建/覆盖 recovery。
+#[test]
+fn install_requires_a_prepared_recovery() {
+    let root = TempRoot::new("install-no-recovery");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "无恢复目录"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let request = RestoreInstallRequest::new(
+        machine.id(),
+        taovm_application::RestoreMode::Standard,
+        InstallConsent::new(true, true, true),
+        None,
+    );
+    let error = backend
+        .run_restore_install(
+            request,
+            &CancelToken::new(),
+            Arc::new(NoopRestoreInstallObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::RestoreInstallBlocked);
+    assert!(!machine_dir.join("recovery").exists());
+}
+
+/// 后台任务运行期间不能并发改配置、改名、绑定运行时或启动同一台机器。
+#[test]
+fn active_install_blocks_concurrent_mutation_and_start() {
+    let root = TempRoot::new("install-busy");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "占用的机器"))
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend.active_installs.lock().unwrap().insert(
+        machine.id(),
+        Arc::new(crate::install::ActiveInstall::new(progress)),
+    );
+
+    let rename = backend
+        .rename_machine(
+            machine.id(),
+            machine.revision(),
+            MachineName::parse("新名字").unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(rename.code(), ServiceErrorCode::OperationInProgress);
+    let edit = backend
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![ConfigChange::memory_mib(20_480)],
+        )
+        .unwrap_err();
+    assert_eq!(edit.code(), ServiceErrorCode::OperationInProgress);
+    let start = backend
+        .start_machine(machine.id(), machine.revision())
+        .unwrap_err();
+    assert_eq!(start.code(), ServiceErrorCode::OperationInProgress);
+}
+
+/// 一台机器的后台安装不应全局阻断另一台机器的预检/状态读取；只有临时 WHPX
+/// 分区自检在探测瞬间互斥。这里用未绑定运行时的 B 验证错误是“预检前置缺失”
+/// 而不是“其他操作进行中”。
+#[test]
+fn active_install_on_one_machine_does_not_block_another_machine_preflight() {
+    let root = TempRoot::new("install-cross-machine");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let first = backend
+        .create_machine(spec(GuestFamily::Macos, "后台安装 A"))
+        .unwrap();
+    let second = backend
+        .create_machine(spec(GuestFamily::Macos, "独立预检 B"))
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend.active_installs.lock().unwrap().insert(
+        first.id(),
+        Arc::new(crate::install::ActiveInstall::new(progress)),
+    );
+
+    let error = backend
+        .restore_preflight(
+            taovm_application::RestorePreflightRequest {
+                machine_id: second.id(),
+                mode: taovm_application::RestoreMode::Standard,
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_ne!(error.code(), ServiceErrorCode::OperationInProgress);
+    assert_eq!(error.code(), ServiceErrorCode::RestorePreflightFailed);
+
+    let status = backend.restore_install_status(second.id()).unwrap();
+    assert!(!status.recovery_exists);
+
+    // Starting B is also not globally blocked by A; without a prepared recovery
+    // it fails on its own precondition, not on another machine's session.
+    let error = backend
+        .run_restore_install(
+            RestoreInstallRequest::new(
+                second.id(),
+                taovm_application::RestoreMode::Standard,
+                InstallConsent::new(true, true, true),
+                None,
+            ),
+            &CancelToken::new(),
+            Arc::new(NoopRestoreInstallObserver),
+        )
+        .unwrap_err();
+    assert_ne!(error.code(), ServiceErrorCode::OperationInProgress);
+    assert_eq!(error.code(), ServiceErrorCode::RestoreInstallBlocked);
+}
+
+/// 没有恢复目录时状态读取返回 absent，不创建目录，也不把“未准备”写成失败。
+#[test]
+fn install_status_absent_is_normal_and_read_only() {
+    let root = TempRoot::new("install-status-absent");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "没有恢复"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let status: RestoreInstallStatus = backend.restore_install_status(machine.id()).unwrap();
+    assert!(!status.recovery_exists);
+    assert_eq!(status.stage_label, "尚未准备");
+    assert!(!status.start_allowed());
+    assert!(!machine_dir.join("recovery").exists());
+}
+
+/// 活跃安装任务使用镜像时，镜像的移除/重定位/重新校验必须在应用层拒绝，
+/// 避免运行中的媒体门禁读取被替换的证据。
+#[test]
+fn active_install_blocks_image_mutation_for_bound_reference() {
+    let root = TempRoot::new("install-image-busy");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_test.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2", "VirtualMac2,1"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let imported = import_image(backend.as_ref(), &source);
+    let binding = imported.record.binding.clone().expect("macOS binding");
+    let machine = backend
+        .create_machine(with_binding(spec(GuestFamily::Macos, "镜像占用"), binding))
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend.active_installs.lock().unwrap().insert(
+        machine.id(),
+        Arc::new(crate::install::ActiveInstall::new(progress)),
+    );
+    let error = backend
+        .ensure_image_not_in_active_install(imported.record.reference_id)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+    // 未被安装任务使用的引用不误报。
+    backend
+        .ensure_image_not_in_active_install(imported.record.reference_id + 1)
+        .expect("other image is not in use");
 }

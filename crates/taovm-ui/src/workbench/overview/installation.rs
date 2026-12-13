@@ -21,6 +21,7 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
+use taovm_application::install::{RestoreInstallProgress, RestoreInstallResult, RestoreRetryOffer};
 use taovm_application::restore::{
     RestoreCheckStatus, RestoreMode, RestorePreflightResult, RestorePreparationState,
 };
@@ -39,15 +40,24 @@ fn friendly_runtime_name(label: &str) -> String {
 
 /// One short status label for the diskless action.
 fn diskless_status_label(panel: &InstallationPanel) -> &'static str {
-    match panel.diskless.status {
+    match panel
+        .current_diskless()
+        .map(|task| task.status)
+        .unwrap_or(TaskStatus::Idle)
+    {
         TaskStatus::Idle => "未检查",
-        TaskStatus::Running if panel.diskless.cancel_requested => "正在取消",
+        TaskStatus::Running
+            if panel
+                .current_diskless()
+                .is_some_and(|task| task.cancel_requested) =>
+        {
+            "正在取消"
+        }
         TaskStatus::Running => "检查中",
         TaskStatus::Ready
             if panel
-                .diskless
-                .value
-                .as_ref()
+                .current_diskless()
+                .and_then(|task| task.value.as_ref())
                 .is_some_and(|result| result.ok) =>
         {
             "通过"
@@ -67,36 +77,61 @@ fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> String
         return "下一步：处理运行环境问题。".to_owned();
     }
     if let Some(status) = panel
-        .prepared
-        .value
-        .as_ref()
+        .current_status()
+        .and_then(|task| task.value.as_ref())
         .filter(|status| status.recovery_exists)
     {
-        return match status.state {
+        return match status.preparation_state {
+            RestorePreparationState::Current if status.active => {
+                "后台安装任务正在运行；查看下方进度或请求取消。".to_owned()
+            }
+            RestorePreparationState::Current if status.retry.is_some() => {
+                "恢复需要显式重试确认；查看下方风险说明。".to_owned()
+            }
+            RestorePreparationState::Current if status.start_allowed() => {
+                "下一步：在下方逐项确认介质条款后继续。".to_owned()
+            }
             RestorePreparationState::Current => {
-                "恢复目录已准备；查看“已有恢复准备”的阶段与下一步。".to_owned()
+                "查看下方恢复状态；先处理进程对账或未满足项。".to_owned()
             }
             RestorePreparationState::Changed => {
-                "恢复目录已准备，但机器记录已变更；查看变更说明。".to_owned()
+                "恢复目录已准备，但机器记录已变更；查看下方变更说明。".to_owned()
             }
             RestorePreparationState::Blocked => {
                 "已有恢复准备与当前机器不一致；执行保持禁止，先处理变更。".to_owned()
             }
         };
     }
-    if panel.prepare.status == TaskStatus::Running {
+    if panel
+        .current_prepare()
+        .map(|task| task.status)
+        .unwrap_or(TaskStatus::Idle)
+        == TaskStatus::Running
+    {
         return "正在准备恢复目录…".to_owned();
     }
-    if panel.prepare.value.is_some() {
+    if panel
+        .current_prepare()
+        .and_then(|task| task.value.as_ref())
+        .is_some()
+    {
         return "恢复准备完成；系统尚未安装。".to_owned();
     }
-    if panel.preflight.status == TaskStatus::Running {
+    if panel
+        .current_preflight()
+        .map(|task| task.status)
+        .unwrap_or(TaskStatus::Idle)
+        == TaskStatus::Running
+    {
         return "正在恢复预检…".to_owned();
     }
-    if panel.mode.is_none() {
+    if panel.current_mode().is_none() {
         return "下一步：选择恢复模式并预检。".to_owned();
     }
-    let Some(preflight) = panel.preflight.value.as_ref() else {
+    let Some(preflight) = panel
+        .current_preflight()
+        .and_then(|task| task.value.as_ref())
+    else {
         return "下一步：进行恢复预检。".to_owned();
     };
     if !preflight.prepare_allowed {
@@ -314,6 +349,24 @@ fn progress_bytes(processed: u64, total: Option<u64>) -> String {
     }
 }
 
+/// One progress line. Serial percent and byte progress are separate facts; the
+/// line never invents a percentage when only one of them is known.
+fn progress_line(progress: &RestoreInstallProgress) -> String {
+    let mut parts = vec![progress.phase.label().to_owned(), progress.detail.clone()];
+    if let Some(percent) = progress.percent {
+        parts.push(format!("{percent}%"));
+    } else if let (Some(processed), Some(total)) = (progress.processed_bytes, progress.total_bytes)
+    {
+        parts.push(progress_bytes(processed, Some(total)));
+    } else if let Some(processed) = progress.processed_bytes {
+        parts.push(progress_bytes(processed, None));
+    }
+    if let Some(step) = progress.step.as_deref().filter(|step| !step.is_empty()) {
+        parts.push(step.to_owned());
+    }
+    parts.join(" · ")
+}
+
 /// Severity color for a restore check. Text labels are always shown beside it.
 fn check_color(cx: &Context<Workbench>, status: RestoreCheckStatus) -> Hsla {
     match status {
@@ -333,6 +386,11 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let panel = &self.installation;
+        let installed_hint = panel
+            .current_status()
+            .and_then(|task| task.value.as_ref())
+            .and_then(|status| status.stage.as_deref())
+            .is_some_and(|stage| stage == "ready");
         let mut body = v_flex()
             .w_full()
             .gap_3()
@@ -350,8 +408,16 @@ impl Workbench {
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(cx.theme().warning)
-                                    .child("未安装"),
+                                    .text_color(if installed_hint {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().warning
+                                    })
+                                    .child(if installed_hint {
+                                        "恢复已就绪"
+                                    } else {
+                                        "未安装"
+                                    }),
                             ),
                     )
                     .child(
@@ -403,8 +469,8 @@ impl Workbench {
                         .child("尚未读取运行环境。"),
                 );
             }
-            if let Some(prepared) = self.render_prepared_status(cx) {
-                body = body.child(prepared);
+            if let Some(restore) = self.render_restore_status(false, cx) {
+                body = body.child(restore);
             }
             return components::card(cx)
                 .child(v_flex().w_full().min_w_0().p_4().gap_3().child(body))
@@ -420,12 +486,18 @@ impl Workbench {
                 .child(next_step(panel, status)),
         );
         body = body.child(self.render_runtime_binding(machine, status, cx));
-        // The persisted preparation is independent of the runtime status; it
-        // must remain visible after reopening even if the runtime read failed.
-        if let Some(prepared) = self.render_prepared_status(cx) {
-            body = body.child(prepared);
+        // One recovery status card only: persisted preparation, media receipt and
+        // process reconciliation are read from one value, never rendered twice.
+        if let Some(restore) = self.render_restore_status(status.bound && status.ready, cx) {
+            body = body.child(restore);
         }
-        if status.bound && status.ready {
+        if status.bound
+            && status.ready
+            && !panel
+                .current_status()
+                .and_then(|task| task.value.as_ref())
+                .is_some_and(|s| s.recovery_exists)
+        {
             body = body.child(self.render_restore_actions(cx));
         }
         if panel.show_details {
@@ -584,65 +656,240 @@ impl Workbench {
     /// Existing recovery preparation card.
     ///
     /// It is rendered from the read-only status, not from an in-session
-    /// `RestorePrepareResult`, so reopening the workbench shows the persisted
-    /// mode and stage. Keeping it outside the runtime-ready branch means a
-    /// prepared machine still has a place to inspect when the runtime status is
-    /// unavailable; it never writes or deletes recovery files.
-    fn render_prepared_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// A prepared recovery still needs a ready runtime before the start controls
+    /// make sense; showing them earlier would be a fake entry that always fails.
+    fn runtime_not_ready(cx: &Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .text_size(px(11.5))
+            .line_height(px(17.))
+            .text_color(cx.theme().warning)
+            .child("运行环境尚未就绪；先在上方处理绑定与校验，再回到本卡片继续。")
+            .into_any_element()
+    }
+
+    /// Single recovery status card.
+    ///
+    /// It is rendered from one backend value (persisted preparation + media
+    /// receipt + process reconciliation), so reopening the workbench cannot show
+    /// two different "current" stages. It never writes or deletes recovery files.
+    /// Authorization controls are only rendered when the backend says the current
+    /// state may launch; a blocked/orphan/unknown process gets an explanation,
+    /// not a fake retry button.
+    fn render_restore_status(
+        &self,
+        runtime_ready: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let panel = &self.installation;
         let mut body = v_flex().w_full().gap_2();
         let mut visible = false;
-        if panel.prepared.status == TaskStatus::Running && panel.prepared.value.is_none() {
+        if panel
+            .current_status()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Running
+            && panel
+                .current_status()
+                .and_then(|task| task.value.as_ref())
+                .is_none()
+        {
             visible = true;
             body = body.child(
                 div()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child("正在读取已有恢复准备…"),
+                    .child("正在读取恢复状态与进程对账…"),
             );
         }
-        if let Some(error) = panel.prepared.error.as_ref() {
+        if let Some(error) = panel.current_status().and_then(|task| task.error.as_ref()) {
             visible = true;
             body = body.child(inline_error(cx, error)).child(
-                Button::new("prepared-status-retry")
+                Button::new("restore-status-retry")
                     .secondary()
                     .small()
-                    .label("重新读取已有恢复")
+                    .label("重新读取恢复状态")
                     .on_click(cx.listener(|this, _, _window, cx| {
-                        this.retry_prepared_status(cx);
+                        this.retry_restore_status(cx);
                     })),
             );
         }
-        if let Some(status) = panel.prepared.value.as_ref()
-            && status.recovery_exists
+        let Some(status) = panel.current_status().and_then(|task| task.value.as_ref()) else {
+            return visible.then(|| body.into_any_element());
+        };
+        if !status.recovery_exists {
+            return visible.then(|| body.into_any_element());
+        }
+        let blocked = status.preparation_state == RestorePreparationState::Blocked
+            || status.reconciliation.blocks_launch();
+        let running = panel
+            .current_install()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Running
+            || status.active;
+        let current_progress = panel
+            .current_progress()
+            .and_then(|snapshot| snapshot.snapshot())
+            .or_else(|| status.progress.clone());
+        let stage_text = if running {
+            current_progress.as_ref().map_or_else(
+                || status.stage_label.clone(),
+                |p| p.phase.label().to_owned(),
+            )
+        } else {
+            status.stage_label.clone()
+        };
+        let tone = if blocked {
+            cx.theme().danger
+        } else if status.preparation_state == RestorePreparationState::Changed
+            || status.retry.is_some()
+            || status.active
         {
-            visible = true;
-            let (tone, title, note) = match status.state {
-                RestorePreparationState::Current => (
-                    cx.theme().success,
-                    "已有恢复准备",
-                    "恢复目录不会被重复准备、覆盖或删除；如需继续，请按上面的下一步处理。",
+            cx.theme().warning
+        } else {
+            cx.theme().success
+        };
+        body = body
+            .child(components::hairline(cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(tone)
+                            .child("恢复状态"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(status.mode_label()),
+                            )
+                            .child(
+                                Button::new("restore-status-refresh")
+                                    .ghost()
+                                    .compact()
+                                    .label("刷新")
+                                    .tooltip("重新读取持久化状态并做一次只读进程对账")
+                                    .disabled(running)
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.retry_restore_status(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(info_row(cx, "阶段", stage_text))
+            .child(info_row(cx, "下一步", status.next_action.clone()))
+            .child(info_row(cx, "安装状态", status.installation_label.clone()))
+            .child(info_row(cx, "安装介质", status.media_label.clone()))
+            .child(info_row(
+                cx,
+                "进程对账",
+                format!(
+                    "{} · {}",
+                    status.reconciliation.label(),
+                    status.reconciliation_detail
                 ),
-                RestorePreparationState::Changed => (
-                    cx.theme().warning,
-                    "已有恢复准备（机器记录已变更）",
-                    "机器在准备后改名，修订与投影随之更新；旧准备仍可查看。严格执行路径当前会因修订变化拒绝，本版本不提供自动重新接入；不要删除或覆盖恢复目录。",
-                ),
-                RestorePreparationState::Blocked => (
-                    cx.theme().danger,
-                    "已有恢复准备（机器变化，执行禁止）",
-                    "准备时的机器归属、配置、镜像或任务状态与当前不一致；不要删除或覆盖恢复目录，恢复原配置或创建新机器。执行保持禁止。",
-                ),
-            };
+            ))
+            .child(info_row(
+                cx,
+                "镜像摘要",
+                if status.digest_verified {
+                    "准备时已流式重算并匹配绑定"
+                } else {
+                    "准备记录未包含摘要核对"
+                },
+            ))
+            .when(!status.changes.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_semibold()
+                        .text_color(tone)
+                        .child("与准备时不一致："),
+                )
+                .children(status.changes.iter().map(|change| {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().foreground)
+                        .child(format!("· {change}"))
+                }))
+            })
+            .when(blocked, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(cx.theme().danger)
+                        .child(
+                            "此状态不允许新的启动；不要删除或覆盖恢复目录。先处理进程对账或机器变更。",
+                        ),
+                )
+            });
+
+        if let Some(pending) = status.pending_launch.as_ref() {
+            let confirmed = panel.current_abandon_confirmed();
+            let abandoning = panel
+                .current_view()
+                .is_some_and(|view| view.abandon.status == TaskStatus::Running);
             body = body
                 .child(components::hairline(cx))
                 .child(
                     v_flex()
                         .w_full()
-                        .gap_1()
+                        .gap_2()
                         .p_2()
                         .rounded(px(6.))
-                        .bg(tone.alpha(0.08))
+                        .bg(cx.theme().danger.alpha(0.06))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(cx.theme().danger)
+                                .child("启动许可无法证明；不会自动重新开盘"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(pending.reason.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "安全操作：先在任务管理器确认没有该运行时的 QEMU，再勾选并放弃本次启动许可。该操作只按现有串口证据写回退出，不删除 recovery/介质，也不会启动新进程；若发现候选 QEMU 会被拒绝。",
+                                ),
+                        )
+                        .child(
+                            Button::new("restore-abandon-confirm")
+                                .ghost()
+                                .compact()
+                                .selected(confirmed)
+                                .label(format!(
+                                    "{} 我已确认系统中没有该运行时的 QEMU",
+                                    if confirmed { "☑" } else { "☐" }
+                                ))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    if let Some(view) = this.installation.current_view_mut() {
+                                        view.abandon_confirmed = !view.abandon_confirmed;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             h_flex()
                                 .w_full()
@@ -651,92 +898,420 @@ impl Workbench {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .font_semibold()
-                                        .text_color(tone)
-                                        .child(title),
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if pending.can_abandon {
+                                            "此入口不会按 PID 终止任何进程。"
+                                        } else {
+                                            "当前状态不能放弃；先重新对账或等待进程退出。"
+                                        }),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(status.mode_label()),
+                                    Button::new("restore-abandon-start")
+                                        .secondary()
+                                        .small()
+                                        .label("放弃未确认启动")
+                                        .disabled(
+                                            !pending.can_abandon || !confirmed || abandoning,
+                                        )
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            let Some(machine) = this.selected_machine() else {
+                                                return;
+                                            };
+                                            this.abandon_restore_launch(&machine, cx);
+                                        })),
                                 ),
-                        )
-                        .child(info_row(cx, "恢复模式", status.mode_label().to_owned()))
-                        .child(info_row(cx, "阶段", status.stage_label.clone()))
-                        .child(info_row(
-                            cx,
-                            if status.state == RestorePreparationState::Current {
-                                "下一步"
-                            } else {
-                                "下一步（准备时）"
-                            },
-                            status.next_action.clone(),
-                        ))
-                        .child(info_row(cx, "安装状态", status.installation_label.clone()))
-                        .child(info_row(
-                            cx,
-                            "镜像摘要",
-                            if status.digest_verified {
-                                "准备时已流式重算并匹配绑定"
-                            } else {
-                                "准备记录未包含摘要核对"
-                            },
-                        ))
-                        .when(!status.changes.is_empty(), |this| {
-                            this.child(
+                        ),
+                );
+            if let Some(error) = panel
+                .current_view()
+                .and_then(|view| view.abandon.error.as_ref())
+            {
+                body = body.child(inline_error(cx, error));
+            }
+        }
+
+        let running = panel
+            .current_install()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Running
+            || status.active;
+        if running {
+            let progress = current_progress.as_ref();
+            let detail = match progress {
+                Some(progress) => progress_line(progress),
+                None => "后台任务正在运行；等待阶段回报".to_owned(),
+            };
+            body = body
+                .child(components::hairline(cx))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex().min_w_0().flex_1().gap_0p5().child(
                                 div()
                                     .text_size(px(11.5))
-                                    .font_semibold()
-                                    .text_color(tone)
-                                    .child("与准备时不一致："),
-                            )
-                            .children(status.changes.iter().map(|change| {
-                                div()
-                                    .text_size(px(11.))
+                                    .line_height(px(17.))
                                     .text_color(cx.theme().foreground)
-                                    .child(format!("· {change}"))
-                            }))
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(note),
+                                    .child(detail),
+                            ),
                         )
                         .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child("“准备时已流式重算”来自准备阶段；重开不会重复扫描整份 IPSW。"),
+                            Button::new("restore-install-cancel")
+                                .ghost()
+                                .small()
+                                .label("取消安装")
+                                .disabled(panel.current_install().is_some_and(|task| task.cancel_requested))
+                                .tooltip("恢复阶段会先记录停止请求，再按句柄停止 QEMU 并写回状态")
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.cancel_installation_task(InstallationTask::Install, cx)
+                                })),
                         ),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(if status.state == RestorePreparationState::Current {
-                            cx.theme().warning
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if panel.current_install().is_some_and(|task| task.cancel_requested) {
+                            "正在取消；状态写回完成前任务仍显示为运行中。"
                         } else {
-                            tone
-                        })
-                        .child(if status.state == RestorePreparationState::Current {
-                            "已存在恢复准备；准备按钮保持禁用，预检不会重复准备或覆盖目录。"
-                        } else {
-                            "准备按钮保持禁用；严格执行路径仍会复核投影、任务与运行时，本卡片不能绕过。"
+                            "取消不会删除已准备的 recovery 或已制作介质；发布/写盘边界由执行层说明。"
                         }),
                 );
+        } else {
+            if let Some(offer) = status.retry.as_ref() {
+                if runtime_ready
+                    && status.may_launch
+                    && status.preparation_state == RestorePreparationState::Current
+                {
+                    body = body.child(self.render_retry_controls(*offer, cx));
+                } else {
+                    body = body.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().danger)
+                            .child("需要先处理进程对账或机器变更，当前不能确认重试。"),
+                    );
+                }
+            } else if status.start_allowed() {
+                if runtime_ready {
+                    body = body.child(self.render_install_authorization(cx));
+                } else {
+                    body = body.child(Self::runtime_not_ready(cx));
+                }
+            } else if status.preparation_state != RestorePreparationState::Blocked
+                && status.reconciliation.may_launch()
+            {
+                body = body.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child("当前状态没有可执行的安装步骤；查看进程对账与下一步。"),
+                );
+            }
         }
-        visible.then(|| body.into_any_element())
+
+        if let Some(error) = panel.current_install().and_then(|task| task.error.as_ref()) {
+            body = body.child(inline_error(cx, error));
+        }
+        if let Some(result) = panel.current_install().and_then(|task| task.value.as_ref()) {
+            body = body.child(self.render_install_result(result, cx));
+        }
+        Some(body.into_any_element())
     }
 
-    /// Diskless check and restore actions. The QMP result is one compact line;
-    /// diagnostics are shown only when the user expands details.
+    /// Three explicit confirmations plus one start button. The confirmation is
+    /// cleared by the view when the request starts; it is not a saved setting.
+    fn render_install_authorization(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel = &self.installation;
+        let mut body = v_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .bg(cx.theme().warning.alpha(0.06))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(cx.theme().warning)
+                    .child("本次安装需要你逐项确认（仅对这台机器、本次运行有效）"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "将使用已绑定的现有 IPSW 和单独的新系统盘；不会覆盖原盘、已有恢复目录或旧客户端数据。Apple 条款与授权需你自行确认，制作/恢复可能联网使用 Apple 签名服务。",
+                    ),
+            );
+        let items = [
+            (
+                "install-consent-terms",
+                "我已自行确认 Apple 授权与条款",
+                panel.current_consent().apple_terms,
+            ),
+            (
+                "install-consent-network",
+                "允许本次联网使用 Apple 签名服务",
+                panel.current_consent().network_signing,
+            ),
+            (
+                "install-consent-source",
+                "我确认所选 IPSW 与运行环境来源可信",
+                panel.current_consent().trusted_source,
+            ),
+        ];
+        for (id, label, selected) in items {
+            body = body.child(
+                Button::new(id)
+                    .ghost()
+                    .compact()
+                    .selected(selected)
+                    .label(format!("{} {label}", if selected { "☑" } else { "☐" }))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let Some(view) = this.installation.current_view_mut() else {
+                            return;
+                        };
+                        let draft = &mut view.consent;
+                        match id {
+                            "install-consent-terms" => draft.apple_terms = !draft.apple_terms,
+                            "install-consent-network" => {
+                                draft.network_signing = !draft.network_signing
+                            }
+                            _ => draft.trusted_source = !draft.trusted_source,
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let ready = panel.current_consent().all();
+        body = body.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if ready {
+                            "三项已确认；点击后由后台执行介质制作与恢复监督。"
+                        } else {
+                            "三项全部确认前不能制作介质或启动恢复。"
+                        }),
+                )
+                .child(
+                    Button::new("restore-install-start")
+                        .primary()
+                        .small()
+                        .label("开始安装")
+                        .disabled(!ready)
+                        .tooltip("先重新核对实际摘要、官方来源、受信运行时、WHPX 临时分区与空间")
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            let Some(machine) = this.selected_machine() else {
+                                return;
+                            };
+                            this.start_restore_install(&machine, cx);
+                        })),
+                ),
+        );
+        body.into_any_element()
+    }
+
+    /// Destructive retry is a separate, explicit confirmation bound to the
+    /// persisted next attempt. It never auto-runs after a failure.
+    fn render_retry_controls(
+        &self,
+        offer: RestoreRetryOffer,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = &self.installation;
+        let label = offer.confirm_label();
+        let mut body = v_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .bg(cx.theme().danger.alpha(0.06))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(cx.theme().danger)
+                    .child("恢复未完成，需要你显式决定是否重试"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{} 第 {} 次尝试失败或未确认；重试可能再次擦写系统盘。不会自动重跑。",
+                        offer.phase.label(),
+                        offer.next_attempt.saturating_sub(1)
+                    )),
+            );
+        if panel
+            .current_install()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Failed
+        {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("先处理上方错误并重新读取状态；确认按钮只绑定当前尝试号。"),
+            );
+        }
+        body = body
+            .child(
+                Button::new("restore-retry-confirm")
+                    .ghost()
+                    .compact()
+                    .selected(panel.current_retry_confirmed())
+                    .label(format!(
+                        "{} 我已理解可能再次擦写系统盘",
+                        if panel.current_retry_confirmed() {
+                            "☑"
+                        } else {
+                            "☐"
+                        }
+                    ))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        if let Some(view) = this.installation.current_view_mut() {
+                            view.retry_confirmed = !view.retry_confirmed;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("旧页面/旧尝试号会被状态机拒绝，不会执行第二次破坏性写入。"),
+                    )
+                    .child(
+                        Button::new("restore-retry-start")
+                            .primary()
+                            .small()
+                            .label(label)
+                            .disabled(
+                                !panel.current_retry_confirmed()
+                                    || panel
+                                        .current_install()
+                                        .map(|task| task.status)
+                                        .unwrap_or(TaskStatus::Idle)
+                                        == TaskStatus::Running,
+                            )
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                let Some(machine) = this.selected_machine() else {
+                                    return;
+                                };
+                                this.start_restore_install(&machine, cx);
+                            })),
+                    ),
+            );
+        body.into_any_element()
+    }
+
+    /// The result summary is an event line, not a second state card: the stage
+    /// is only rendered once above from the persisted status.
+    fn render_install_result(
+        &self,
+        result: &RestoreInstallResult,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = v_flex().w_full().gap_1();
+        if result.cancelled {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().warning)
+                    .child("已请求停止；执行层已写回状态。已准备 recovery 与介质不会被删除。"),
+            );
+        }
+        if let Some(fault) = result.fault.as_ref() {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().danger)
+                    .child(format!("监督故障：{fault}")),
+            );
+        }
+        if result.retry_required {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().warning)
+                    .child("状态机要求显式重试；查看上方重试确认。"),
+            );
+        }
+        if !result.phases.is_empty() {
+            let summary = result
+                .phases
+                .iter()
+                .map(|phase| {
+                    format!(
+                        "{}第 {} 次：退出码 {}，串口 {} 字节，{}；{}",
+                        phase.phase.label(),
+                        phase.attempt,
+                        phase
+                            .exit_code
+                            .map_or_else(|| "未知".to_owned(), |code| code.to_string()),
+                        phase.serial_bytes,
+                        if phase.cleaned_up {
+                            "已按句柄清理"
+                        } else {
+                            "未确认清理"
+                        },
+                        phase.stop_reason.as_deref().unwrap_or("无停止原因")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("；");
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("阶段证据：{summary}")),
+            );
+        }
+        body.into_any_element()
+    }
     fn render_restore_actions(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.installation;
-        let diskless = &panel.diskless;
-        let diskless_status = diskless_status_label(panel);
-        let diskless_action = if diskless.status == TaskStatus::Idle {
+        let diskless_state = panel
+            .current_diskless()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle);
+        let diskless_cancel_requested = panel
+            .current_diskless()
+            .is_some_and(|task| task.cancel_requested);
+        let diskless_error = panel
+            .current_diskless()
+            .and_then(|task| task.error.as_ref());
+        let diskless_value = panel
+            .current_diskless()
+            .and_then(|task| task.value.as_ref());
+        let diskless_label = diskless_status_label(panel);
+        let diskless_action = if diskless_state == TaskStatus::Idle {
             "无盘检查"
         } else {
             "重新检查"
@@ -766,7 +1341,7 @@ impl Workbench {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("状态：{diskless_status}")),
+                                    .child(format!("状态：{diskless_label}")),
                             ),
                     )
                     .child(
@@ -778,7 +1353,7 @@ impl Workbench {
                                     .secondary()
                                     .small()
                                     .label(diskless_action)
-                                    .disabled(diskless.status == TaskStatus::Running)
+                                    .disabled(diskless_state == TaskStatus::Running)
                                     .tooltip(
                                         "确认后端控制通道可用；无盘、无固件、无网络、无显示，不会启动系统",
                                     )
@@ -789,13 +1364,13 @@ impl Workbench {
                                         this.start_diskless_check(&machine, cx);
                                     })),
                             )
-                            .when(diskless.status == TaskStatus::Running, |this| {
+                            .when(diskless_state == TaskStatus::Running, |this| {
                                 this.child(
                                     Button::new("diskless-cancel")
                                         .ghost()
                                         .small()
                                         .label("取消")
-                                        .disabled(diskless.cancel_requested)
+                                        .disabled(diskless_cancel_requested)
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.cancel_installation_task(
                                                 InstallationTask::Diskless,
@@ -807,17 +1382,17 @@ impl Workbench {
                     ),
             );
 
-        if let Some(error) = diskless.error.as_ref() {
+        if let Some(error) = diskless_error {
             section = section.child(inline_error(cx, error));
         }
-        if diskless.status == TaskStatus::Running && diskless.value.is_some() {
+        if diskless_state == TaskStatus::Running && diskless_value.is_some() {
             section = section.child(
                 div()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
                     .child("正在重新检查…"),
             );
-        } else if let Some(result) = diskless.value.as_ref() {
+        } else if let Some(result) = diskless_value {
             let line = if result.ok {
                 format!(
                     "{} 次状态查询 · {} ms",
@@ -836,7 +1411,7 @@ impl Workbench {
                     })
                     .child(line),
             );
-        } else if diskless.status == TaskStatus::Cancelled {
+        } else if diskless_state == TaskStatus::Cancelled {
             section = section.child(
                 div()
                     .text_size(px(11.5))
@@ -845,36 +1420,46 @@ impl Workbench {
             );
         }
 
-        let preflight_running = panel.preflight.status == TaskStatus::Running;
-        let prepare_running = panel.prepare.status == TaskStatus::Running;
+        let preflight_running = panel
+            .current_preflight()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Running;
+        let prepare_running = panel
+            .current_prepare()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Running;
         let prepared_exists = panel
-            .prepared
-            .value
-            .as_ref()
+            .current_status()
+            .and_then(|task| task.value.as_ref())
             .is_some_and(|status| status.recovery_exists)
             // A successful prepare in this session already created recovery, even
             // if the follow-up status read has not returned yet.
-            || panel.prepare.value.is_some();
+            || panel.current_prepare().and_then(|task| task.value.as_ref()).is_some();
         let prepare_allowed = panel
-            .preflight
-            .value
-            .as_ref()
+            .current_preflight()
+            .and_then(|task| task.value.as_ref())
             .is_some_and(|value| value.prepare_allowed)
             && !prepared_exists;
-        let preflight_tip = if panel.mode.is_none() {
+        let preflight_tip = if panel.current_mode().is_none() {
             "先选择开发恢复或标准恢复"
         } else if preflight_running {
             "预检正在进行"
         } else {
             "检查镜像与磁盘，创建并立即释放临时 WHPX 空分区。不会启动系统"
         };
-        let prepare_tip = if panel.mode.is_none() {
+        let prepare_tip = if panel.current_mode().is_none() {
             "先选择恢复模式并完成预检"
         } else if prepared_exists {
             "已有恢复准备；不能重复准备或覆盖"
         } else if preflight_running {
             "等待恢复预检完成"
-        } else if panel.preflight.value.is_none() {
+        } else if panel
+            .current_preflight()
+            .and_then(|task| task.value.as_ref())
+            .is_none()
+        {
             "先完成恢复预检"
         } else if !prepare_allowed {
             "预检未通过或存在未验证项"
@@ -908,8 +1493,8 @@ impl Workbench {
             ),
         );
 
-        // Existing preparation is rendered above by `render_prepared_status` so
-        // it stays visible even when the runtime status is unavailable.
+        // The single recovery status is rendered above; this section only keeps
+        // the preflight/prepare actions for machines without a recovery yet.
 
         restore = restore.child(
             h_flex()
@@ -920,30 +1505,36 @@ impl Workbench {
                 .child(
                     Button::new("restore-mode-development")
                         .small()
-                        .selected(panel.mode == Some(RestoreMode::Development))
+                        .selected(panel.current_mode() == Some(RestoreMode::Development))
                         .label(RestoreMode::Development.label())
                         .on_click(cx.listener(|this, _, _window, cx| {
-                            this.installation.mode = Some(RestoreMode::Development);
-                            this.installation.preflight = Default::default();
-                            this.installation.prepare = Default::default();
+                            if let Some(view) = this.installation.current_view_mut() {
+                                view.mode = Some(RestoreMode::Development);
+                                view.preflight = Default::default();
+                                view.prepare = Default::default();
+                                view.prepare_progress = None;
+                            }
                             cx.notify();
                         })),
                 )
                 .child(
                     Button::new("restore-mode-standard")
                         .small()
-                        .selected(panel.mode == Some(RestoreMode::Standard))
+                        .selected(panel.current_mode() == Some(RestoreMode::Standard))
                         .label(RestoreMode::Standard.label())
                         .on_click(cx.listener(|this, _, _window, cx| {
-                            this.installation.mode = Some(RestoreMode::Standard);
-                            this.installation.preflight = Default::default();
-                            this.installation.prepare = Default::default();
+                            if let Some(view) = this.installation.current_view_mut() {
+                                view.mode = Some(RestoreMode::Standard);
+                                view.preflight = Default::default();
+                                view.prepare = Default::default();
+                                view.prepare_progress = None;
+                            }
                             cx.notify();
                         })),
                 ),
         );
 
-        if let Some(mode) = panel.mode {
+        if let Some(mode) = panel.current_mode() {
             restore = restore.child(
                 div()
                     .text_size(px(11.5))
@@ -970,7 +1561,9 @@ impl Workbench {
                         .secondary()
                         .small()
                         .label("恢复预检")
-                        .disabled(panel.mode.is_none() || preflight_running)
+                        .disabled(
+                            panel.current_mode().is_none() || preflight_running || prepare_running,
+                        )
                         .tooltip(preflight_tip)
                         .on_click(cx.listener(|this, _, _window, cx| {
                             let Some(machine) = this.selected_machine() else {
@@ -985,7 +1578,7 @@ impl Workbench {
                         .small()
                         .label("准备恢复目录")
                         .disabled(
-                            panel.mode.is_none()
+                            panel.current_mode().is_none()
                                 || preflight_running
                                 || !prepare_allowed
                                 || prepare_running,
@@ -1004,7 +1597,11 @@ impl Workbench {
                             .ghost()
                             .small()
                             .label("取消预检")
-                            .disabled(panel.preflight.cancel_requested)
+                            .disabled(
+                                panel
+                                    .current_preflight()
+                                    .is_some_and(|task| task.cancel_requested),
+                            )
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.cancel_installation_task(InstallationTask::Preflight, cx)
                             })),
@@ -1012,13 +1609,16 @@ impl Workbench {
                 }),
         );
 
-        if let Some(error) = panel.preflight.error.as_ref() {
+        if let Some(error) = panel
+            .current_preflight()
+            .and_then(|task| task.error.as_ref())
+            .as_ref()
+        {
             restore = restore.child(inline_error(cx, error));
         }
         if prepare_running {
             let progress = panel
-                .prepare_progress
-                .as_ref()
+                .current_prepare_progress()
                 .map(|snapshot| snapshot.snapshot());
             let publishing = progress
                 .as_ref()
@@ -1042,18 +1642,28 @@ impl Workbench {
                         div()
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
-                            .child(if panel.prepare.cancel_requested {
-                                "正在取消准备；不改动已有文件".to_owned()
-                            } else {
-                                detail
-                            }),
+                            .child(
+                                if panel
+                                    .current_prepare()
+                                    .is_some_and(|task| task.cancel_requested)
+                                {
+                                    "正在取消准备；不改动已有文件".to_owned()
+                                } else {
+                                    detail
+                                },
+                            ),
                     )
                     .child(
                         Button::new("restore-prepare-cancel")
                             .ghost()
                             .small()
                             .label("取消准备")
-                            .disabled(panel.prepare.cancel_requested || publishing)
+                            .disabled(
+                                panel
+                                    .current_prepare()
+                                    .is_some_and(|task| task.cancel_requested)
+                                    || publishing,
+                            )
                             .tooltip(if publishing {
                                 "发布阶段不可取消；恢复目录发布后取消不再适用"
                             } else {
@@ -1066,7 +1676,10 @@ impl Workbench {
             );
         }
 
-        if let Some(result) = panel.preflight.value.as_ref()
+        if let Some(result) = panel
+            .current_preflight()
+            .and_then(|task| task.value.as_ref())
+            .as_ref()
             && !prepared_exists
         {
             let passed = result.prepare_allowed;
@@ -1105,8 +1718,16 @@ impl Workbench {
                 );
             }
         }
-        if let Some(result) = panel.prepare.value.as_ref() {
-            if panel.prepared.value.is_none() {
+        if let Some(result) = panel
+            .current_prepare()
+            .and_then(|task| task.value.as_ref())
+            .as_ref()
+        {
+            if !panel
+                .current_status()
+                .and_then(|task| task.value.as_ref())
+                .is_some_and(|status| status.recovery_exists)
+            {
                 restore = restore.child(
                     div()
                         .w_full()
@@ -1182,7 +1803,11 @@ impl Workbench {
                     .child("已有绑定不会被自动替换；更换绑定需显式操作。"),
             );
         }
-        if let Some(result) = panel.diskless.value.as_ref() {
+        if let Some(result) = panel
+            .current_diskless()
+            .and_then(|task| task.value.as_ref())
+            .as_ref()
+        {
             body = body
                 .child(div().text_size(px(11.5)).font_semibold().child("无盘检查"))
                 .child(info_row(cx, "结果", result.outcome.clone()))
@@ -1232,7 +1857,11 @@ impl Workbench {
                 );
             }
         }
-        if let Some(result) = panel.preflight.value.as_ref() {
+        if let Some(result) = panel
+            .current_preflight()
+            .and_then(|task| task.value.as_ref())
+            .as_ref()
+        {
             body = body
                 .child(div().text_size(px(11.5)).font_semibold().child("恢复预检"))
                 .child(info_row(
@@ -1393,45 +2022,24 @@ impl Workbench {
                 );
             }
         }
-        if let Some(status) = panel.prepared.value.as_ref()
+        if let Some(status) = panel.current_status().and_then(|task| task.value.as_ref())
             && status.recovery_exists
         {
             body = body
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_semibold()
-                        .child("已有恢复准备"),
-                )
-                .child(info_row(cx, "恢复模式", status.mode_label().to_owned()))
+                .child(div().text_size(px(11.5)).font_semibold().child("恢复证据"))
                 .child(info_row(
                     cx,
-                    "阶段",
+                    "进程对账",
                     format!(
-                        "{} ({})",
-                        status.stage_label,
-                        status.stage.clone().unwrap_or_else(|| "-".to_owned())
+                        "{} · {}",
+                        status.reconciliation.label(),
+                        status.reconciliation_detail
                     ),
                 ))
-                .child(info_row(
-                    cx,
-                    if status.state == RestorePreparationState::Current {
-                        "下一步"
-                    } else {
-                        "下一步（准备时）"
-                    },
-                    status.next_action.clone(),
-                ))
-                .child(info_row(cx, "安装状态", status.installation_label.clone()))
-                .child(info_row(
-                    cx,
-                    "一致性",
-                    match status.state {
-                        RestorePreparationState::Current => "与当前机器一致",
-                        RestorePreparationState::Changed => "仅名称/修订/投影变化",
-                        RestorePreparationState::Blocked => "启动关键字段变化，执行禁止",
-                    },
-                ))
+                .child(info_row(cx, "安装介质", status.media_label.clone()))
+                .when_some(status.media_receipt_sha256.clone(), |this, digest| {
+                    this.child(info_row(cx, "介质回执", short_hash(&digest)))
+                })
                 .when(!status.changes.is_empty(), |this| {
                     this.child(info_row(cx, "变更", status.changes.join("；")))
                 })
@@ -1447,13 +2055,30 @@ impl Workbench {
                 .when_some(status.image_sha256.clone(), |this, digest| {
                     this.child(info_row(cx, "实际摘要", short_hash(&digest)))
                 });
+            for note in &status.notes {
+                body = body.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note.clone()),
+                );
+            }
         }
-        if let Some(result) = panel.prepare.value.as_ref() {
-            body = body
-                .child(div().text_size(px(11.5)).font_semibold().child("恢复目录"))
-                .child(info_row(cx, "阶段", result.stage.clone()))
-                .child(info_row(cx, "下一步", result.next_action.clone()))
-                .child(info_row(cx, "安装状态", result.installation_label.clone()));
+        if let Some(result) = panel
+            .current_prepare()
+            .and_then(|task| task.value.as_ref())
+            .as_ref()
+            && result.cancellation_ignored
+        {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().warning)
+                    .child(
+                        "上次准备取消请求到达时 recovery 已发布；发布阶段不可取消，未删除任何文件。",
+                    ),
+            );
         }
         body.into_any_element()
     }
@@ -1481,10 +2106,22 @@ mod tests {
     fn diskless_default_is_not_checked() {
         let panel = InstallationPanel::default();
         assert_eq!(diskless_status_label(&panel), "未检查");
-        assert!(panel.mode.is_none());
+        assert!(panel.current_mode().is_none());
         assert!(!panel.show_details);
-        assert_eq!(panel.prepared.status, TaskStatus::Idle);
-        assert!(panel.prepared.value.is_none());
+        assert_eq!(
+            panel
+                .current_status()
+                .map(|task| task.status)
+                .unwrap_or(TaskStatus::Idle),
+            TaskStatus::Idle
+        );
+        assert!(
+            panel
+                .current_status()
+                .and_then(|task| task.value.as_ref())
+                .is_none()
+        );
+        assert!(!panel.current_consent().all());
     }
 
     /// The media execution row must name every missing gate; "not authorized"
@@ -1521,16 +2158,71 @@ mod tests {
             blockers: Vec::new(),
             notes: Vec::new(),
         };
-        let selected = InstallationPanel {
-            mode: Some(RestoreMode::Standard),
-            ..InstallationPanel::default()
-        };
+        let mut selected = InstallationPanel::default();
+        let id = taovm_domain::MachineId::new_v4();
+        selected.selected = Some(id);
+        selected.ensure_view(id).mode = Some(RestoreMode::Standard);
         assert_eq!(next_step(&selected, &status), "下一步：进行恢复预检。");
         let unselected = InstallationPanel::default();
         assert_eq!(
             next_step(&unselected, &status),
             "下一步：选择恢复模式并预检。"
         );
+    }
+
+    /// 串口百分比与字节进度不能互相伪装；缺百分比时显示字节，缺字节时显示百分比。
+    #[test]
+    fn progress_line_never_invents_a_percentage() {
+        let serial = RestoreInstallProgress::new(
+            taovm_application::RestoreInstallPhase::Restore,
+            "正在恢复系统",
+        )
+        .with_serial(42, Some("writing".to_owned()));
+        let line = progress_line(&serial);
+        assert!(line.contains("42%"));
+        assert!(line.contains("writing"));
+
+        let bytes = RestoreInstallProgress::new(
+            taovm_application::RestoreInstallPhase::VerifyingIpsw,
+            "正在核对",
+        )
+        .with_bytes(2 * 1024 * 1024 * 1024, Some(4 * 1024 * 1024 * 1024));
+        let line = progress_line(&bytes);
+        assert!(line.contains("2.0 / 4.0 GiB"));
+        assert!(!line.contains('%'));
+    }
+
+    /// 重试提议必须让下一步文案指向显式确认，而不是直接开始。
+    #[test]
+    fn next_step_points_to_retry_confirmation() {
+        let status = MachineRuntimeStatus {
+            bound: true,
+            runtime_id: None,
+            runtime_label: Some("Stambha preview.3".to_owned()),
+            manifest_sha256: None,
+            install_rel: None,
+            runtime_present: true,
+            manifest_matches: true,
+            engine_hash_matches: true,
+            firmware_matches: true,
+            firmware_label: "官方预览包 EFI".to_owned(),
+            ready: true,
+            blockers: Vec::new(),
+            notes: Vec::new(),
+        };
+        let mut install_status =
+            taovm_application::RestoreInstallStatus::absent(taovm_domain::MachineId::new_v4());
+        install_status.recovery_exists = true;
+        install_status.retry = Some(RestoreRetryOffer {
+            phase: taovm_application::RestoreInstallPhase::Restore,
+            next_attempt: 2,
+            preparation_revision: 3,
+        });
+        let mut panel = InstallationPanel::default();
+        let id = install_status.machine_id;
+        panel.selected = Some(id);
+        panel.ensure_view(id).status.value = Some(install_status);
+        assert!(next_step(&panel, &status).contains("重试"));
     }
 
     /// The compact launch line lists only the conditions that are actually

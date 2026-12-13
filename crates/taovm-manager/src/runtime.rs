@@ -713,6 +713,7 @@ impl ManagerBackend {
         cancel: &CancelToken,
     ) -> Result<DisklessCheckResult, ServiceError> {
         cancel.check()?;
+        self.ensure_no_install_session(id, "执行无盘检查")?;
         let machine = self.service.get_machine(id)?;
         let status = self.runtime_status_for(&machine)?;
         if !status.ready {

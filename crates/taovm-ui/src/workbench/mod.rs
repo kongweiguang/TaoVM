@@ -997,10 +997,7 @@ impl Workbench {
             .is_some_and(|handle| dialogs::window_exists(cx, handle));
         let writes_pending = self.pref_save_in_flight || self.pref_dirty;
         let image_import_running = image_task_running(&self.images.task);
-        let installation_running = self.installation.diskless.status
-            == installation::TaskStatus::Running
-            || self.installation.preflight.status == installation::TaskStatus::Running
-            || self.installation.prepare.status == installation::TaskStatus::Running;
+        let installation_running = self.installation.any_work_running();
         let settings_runtime_running = self
             .settings_entity
             .as_ref()
@@ -1040,7 +1037,7 @@ impl Workbench {
                     );
                 } else if installation_running {
                     self.show_toast(
-                        "无盘检查或恢复预检/准备正在进行；请先取消或等待完成，子进程会按句柄清理",
+                        "无盘检查、恢复预检/准备或某台机器的后台安装正在进行；请先取消或等待完成，子进程会按句柄清理",
                         ToastKind::Info,
                         cx,
                     );
@@ -1310,11 +1307,11 @@ mod tests {
     }
 
     #[test]
-    /// Dialogs and About must stay inside the 720x560 minimum window.
+    /// Dialogs and About must stay inside the 790x600 minimum window.
     fn dialogs_fit_the_minimum_window() {
-        assert_eq!(dialog_width(px(720.), 470.), px(470.));
+        assert_eq!(dialog_width(px(790.), 470.), px(470.));
         assert_eq!(dialog_width(px(400.), 470.), px(320.));
-        assert_eq!(about_scroll_height(px(560.)), px(350.));
+        assert_eq!(about_scroll_height(px(600.)), px(390.));
         assert_eq!(about_scroll_height(px(200.)), px(120.));
     }
 }

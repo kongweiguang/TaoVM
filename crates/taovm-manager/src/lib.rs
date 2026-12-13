@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod images;
+pub mod install;
 pub mod paths;
 pub mod preferences;
 mod restore;
@@ -28,10 +29,12 @@ use taovm_application::{
     CancelToken, ControlResult, CreateMachineRequest, DisklessCheckResult, ImageImportObserver,
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationResult, RestorePreflightRequest, RestorePreflightResult,
-    RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest,
-    RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult,
-    StoreError, UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    ObservationResult, OperationResult, RestoreInstallObserver, RestoreInstallRequest,
+    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
+    RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest, RuntimeInspection,
+    RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
@@ -167,6 +170,7 @@ impl Manager {
             data_root: data_root.clone(),
             host,
             notices,
+            active_installs: install::sessions(),
         });
         Ok(Self { backend, data_root })
     }
@@ -204,6 +208,9 @@ pub struct ManagerBackend {
     data_root: PathBuf,
     host: HostPlatform,
     notices: Vec<String>,
+    /// 本进程内正在运行的安装会话；用于阻止并发启动、并发改配置，并为状态卡
+    /// 提供实时进度。recovery OS 锁仍是跨进程的最后一道防线。
+    active_installs: install::InstallSessions,
 }
 
 impl ManagerBackend {
@@ -290,6 +297,7 @@ impl WorkbenchBackend for ManagerBackend {
         expected_revision: u64,
         name: MachineName,
     ) -> Result<UpdateResult, ServiceError> {
+        self.ensure_no_install_session(id, "重命名")?;
         self.service
             .rename_machine(id, expected_revision, name, &Self::cancel())
     }
@@ -303,6 +311,7 @@ impl WorkbenchBackend for ManagerBackend {
         expected_revision: u64,
         mut changes: Vec<ConfigChange>,
     ) -> Result<UpdateResult, ServiceError> {
+        self.ensure_no_install_session(id, "修改配置")?;
         let image_index = changes
             .iter()
             .rposition(|change| change.field == ConfigField::Image);
@@ -365,6 +374,7 @@ impl WorkbenchBackend for ManagerBackend {
         id: MachineId,
         expected_revision: u64,
     ) -> Result<StartResult, ServiceError> {
+        self.ensure_no_install_session(id, "启动虚拟机")?;
         self.service
             .start_machine(id, expected_revision, Self::holder()?, &Self::cancel())
     }
@@ -468,6 +478,7 @@ impl WorkbenchBackend for ManagerBackend {
         user_firmware_path: Option<String>,
         allow_rebind: bool,
     ) -> Result<Machine, ServiceError> {
+        self.ensure_no_install_session(id, "更换运行时绑定")?;
         ManagerBackend::bind_machine_runtime(
             self,
             id,
@@ -511,6 +522,35 @@ impl WorkbenchBackend for ManagerBackend {
     /// persisted mode and stage instead of only "already exists".
     fn restore_preparation(&self, id: MachineId) -> Result<RestorePreparationStatus, ServiceError> {
         ManagerBackend::restore_preparation(self, id)
+    }
+
+    /// One recovery status: prepared files, media receipt and process
+    /// reconciliation. Read-only except for the honest "process gone" write-back.
+    fn restore_install_status(&self, id: MachineId) -> Result<RestoreInstallStatus, ServiceError> {
+        ManagerBackend::restore_install_status(self, id)
+    }
+
+    /// Background media creation plus staged restore supervision. The caller must
+    /// run this on GPUI's background executor and let the observer update the
+    /// view through cheap snapshots. Consent is validated before any side effect.
+    fn run_restore_install(
+        &self,
+        request: RestoreInstallRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn RestoreInstallObserver>,
+    ) -> Result<RestoreInstallResult, ServiceError> {
+        ManagerBackend::run_restore_install(self, request, cancel, observer)
+    }
+
+    /// Explicit abandonment of a launch permit that cannot be proven. It writes
+    /// back only after checking the permit/revision and seeing no approved QEMU
+    /// process in the system table; it never kills by PID or deletes media.
+    fn abandon_restore_launch(
+        &self,
+        request: RestoreLaunchAbandonRequest,
+        cancel: &CancelToken,
+    ) -> Result<RestoreInstallStatus, ServiceError> {
+        ManagerBackend::abandon_restore_launch(self, request, cancel)
     }
 
     /// Read-only host probe. The caller runs this on a background executor; the
@@ -565,6 +605,7 @@ impl WorkbenchBackend for ManagerBackend {
         reference_id: i64,
         new_path: &str,
     ) -> Result<ImageRecord, ServiceError> {
+        self.ensure_image_not_in_active_install(reference_id)?;
         ImageLibrary::relocate(self, reference_id, new_path)
     }
 
@@ -576,11 +617,13 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
         observer: Arc<dyn ImageImportObserver>,
     ) -> Result<ImageRecord, ServiceError> {
+        self.ensure_image_not_in_active_install(reference_id)?;
         ImageLibrary::verify(self, reference_id, expected_sha256, cancel, observer)
     }
 
     /// Remove the reference only. Usage is re-read from fresh machine records.
     fn remove_image(&self, reference_id: i64) -> Result<(), ServiceError> {
+        self.ensure_image_not_in_active_install(reference_id)?;
         ImageLibrary::remove(self, reference_id)
     }
 }

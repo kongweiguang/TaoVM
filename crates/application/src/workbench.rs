@@ -19,6 +19,10 @@ use crate::image::{
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage,
 };
+use crate::install::{
+    RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
+    RestoreLaunchAbandonRequest,
+};
 use crate::restore::{
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult,
@@ -423,6 +427,43 @@ pub trait WorkbenchBackend: Send + Sync {
     /// persisted state; it must not create, repair or overwrite recovery files.
     /// A machine without recovery returns `recovery_exists = false`.
     fn restore_preparation(&self, id: MachineId) -> Result<RestorePreparationStatus, ServiceError>;
+
+    /// Single recovery status for the machine page: persisted preparation,
+    /// media receipt and process reconciliation in one value.
+    ///
+    /// Contract: read-only except that `reconcile` may write back the honest
+    /// "process gone" observation for a persisted launch. It never creates
+    /// media, starts a process or deletes recovery files. A launch that was
+    /// persisted but not acknowledged (`Launching`) and an orphan process must
+    /// keep `may_launch=false`; the UI must not offer a second start.
+    fn restore_install_status(&self, id: MachineId) -> Result<RestoreInstallStatus, ServiceError>;
+
+    /// Run media creation and staged restore supervision on a background worker.
+    ///
+    /// Preconditions: the machine already has a prepared recovery, the user
+    /// confirmed all three media items in `consent`, and no other session owns
+    /// the recovery. The implementation must re-check authorization, the live
+    /// image catalog trust pair, the P04 binding, the media receipt, host WHPX
+    /// and free space immediately before each write/spawn. A missing consent is
+    /// rejected before any filesystem or host side effect. Destruction retries
+    /// require `retry_confirmed`; the adapter validates the persisted attempt.
+    fn run_restore_install(
+        &self,
+        request: RestoreInstallRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn RestoreInstallObserver>,
+    ) -> Result<RestoreInstallResult, ServiceError>;
+
+    /// Explicitly abandon an unacknowledged launch permit after the user checked
+    /// the real process table. The implementation may write back an honest
+    /// "process exited" observation, but must first verify the permit, machine,
+    /// mode and preparation revision and must refuse when any process using the
+    /// approved QEMU image is visible. It never starts a process or deletes media.
+    fn abandon_restore_launch(
+        &self,
+        request: RestoreLaunchAbandonRequest,
+        cancel: &CancelToken,
+    ) -> Result<RestoreInstallStatus, ServiceError>;
 
     /// Run one read-only host probe with the caller's explicit assets.
     ///

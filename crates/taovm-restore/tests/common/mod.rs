@@ -413,6 +413,7 @@ pub fn ack_for(spec: &LaunchSpec, pid: u32) -> LaunchAck {
         started_at: Timestamp::now(),
         qemu_args_sha256: spec.boot_plan_command.fingerprint(),
         qmp_socket: spec.qemu.qmp_socket.clone(),
+        process_start_time: None,
     }
 }
 
