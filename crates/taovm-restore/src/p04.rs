@@ -476,7 +476,9 @@ impl P04Binding {
                     stored.revision, self.record.revision
                 ),
             )
-            .with_remediation("refresh P04, confirm the machine config, and explicitly re-adopt; do not silently continue a restore"));
+            .with_remediation(
+                "restore the machine config to the prepared snapshot, or create a new machine; execution stays blocked until reviewed, and recovery must not be deleted or overwritten",
+            ));
         }
         if !self.record.operations_empty {
             return Err(Error::new(

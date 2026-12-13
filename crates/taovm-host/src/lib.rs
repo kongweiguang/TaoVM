@@ -60,9 +60,11 @@ mod runtime;
 mod script;
 #[cfg(test)]
 mod test_support;
+mod whpx_partition;
 
 pub use error::ProbeError;
 pub use probe::{HostProbe, ProbeOptions};
+pub use whpx_partition::{WhpxPartitionReport, whpx_partition_self_check};
 // The report contract and the cancellation handle live in `taovm-application`
 // so the UI can consume them without linking this adapter. Re-exporting them
 // keeps the adapter's own API self-contained for CLI/MCP entry points.

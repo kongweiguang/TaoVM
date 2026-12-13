@@ -703,6 +703,8 @@ mod tests {
         let memory = Outcome::available(MemoryFacts {
             total_bytes: 8 * 1024 * 1024 * 1024,
             free_physical_bytes: 4 * 1024 * 1024 * 1024,
+            commit_limit_bytes: None,
+            available_commit_bytes: None,
         });
         let mut fields = empty_input_fields(&whpx);
         fields.memory = &memory;

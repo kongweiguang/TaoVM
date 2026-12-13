@@ -285,14 +285,43 @@ pub(crate) fn format_image_bytes(bytes: u64) -> String {
     }
 }
 
-/// Human trust line. "已计算" and "导入/校验时一致" are deliberately
-/// different words: a local hash is not proof of an official source, and a
-/// recorded match is historical rather than a live re-check.
+/// Human trust line. "已计算", "提供的摘要一致" and "内置参考记录" are
+/// deliberately different words: a local hash proves nothing about the source,
+/// a pasted value only proves what the user pasted, and only the built-in record
+/// was reviewed together with the product.
+///
+/// When the file is not currently present, the line must not imply that the
+/// current bytes are verified: the digest and source are historical facts about
+/// the imported content, and the presence badge tells the user what to do next.
 pub(crate) fn trust_label(record: &ImageRecord) -> String {
+    if record.presence != ImagePresence::Present {
+        return match record.trust {
+            taovm_domain::ImageTrust::ReferenceVerified => {
+                "曾核对内置 Apple 参考记录；当前文件不可用，需重新定位或校验".to_owned()
+            }
+            taovm_domain::ImageTrust::VerifiedDigest => {
+                "导入/校验时摘要一致；当前文件不可用".to_owned()
+            }
+            taovm_domain::ImageTrust::Unverified if record.builtin_reference_known => {
+                "已计算 SHA-256；当前文件不可用".to_owned()
+            }
+            taovm_domain::ImageTrust::Unverified => {
+                "未收录于内置 Apple 参考记录；当前文件不可用".to_owned()
+            }
+        };
+    }
     match record.trust {
-        taovm_domain::ImageTrust::Unverified => "已计算 SHA-256（未与官方来源核对）".to_owned(),
+        taovm_domain::ImageTrust::ReferenceVerified => {
+            "内置 Apple 参考记录已核对（实际摘要一致）".to_owned()
+        }
         taovm_domain::ImageTrust::VerifiedDigest => {
-            "导入/校验时 SHA-256 与提供的摘要一致".to_owned()
+            "导入/校验时摘要与提供的值一致（非官方来源）".to_owned()
+        }
+        taovm_domain::ImageTrust::Unverified if record.builtin_reference_known => {
+            "已计算 SHA-256（内置参考记录可核对，待重新校验）".to_owned()
+        }
+        taovm_domain::ImageTrust::Unverified => {
+            "已计算 SHA-256（未收录于内置 Apple 参考记录）".to_owned()
         }
     }
 }
@@ -1042,8 +1071,9 @@ impl Workbench {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "将重新读取「{name}」（{size}）并计算 SHA-256；不会修改文件。\
-                                 留空只确认字节与记录一致；填写期望摘要则同时核对来源，\
-                                 匹配后才记录为导入/校验时一致。不一致会报告并保持原记录。"
+                                 留空时把实际摘要与内置 Apple 参考记录比对，命中才升级为\
+                                 “已核对”；填写期望摘要则同时核对提供的值，匹配只记录为\
+                                 “摘要一致”（不是官方来源）。不一致会报告并保持原记录。"
                             )),
                     )
                     .child(Input::new(&expected_for_confirm).small().w_full())
@@ -1701,8 +1731,9 @@ impl Workbench {
                                 .text_size(px(11.5))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
-                                    "只从官方或发布方校验页复制。留空时仍计算本地 SHA-256，\
-                                 但标记为“未与官方来源核对”。",
+                                    "内置 Apple 参考记录会与实际摘要自动比对；填写期望摘要只核对\
+                                     用户提供的值，不代表官方来源。留空时仍计算本地 SHA-256，\
+                                     未命中内置记录则明确标记为未核对。",
                                 ),
                         )
                         .child(Input::new(&self.image_expected).small().w(px(520.))),
@@ -2047,6 +2078,11 @@ impl Workbench {
             format!("{used} 台虚拟机使用：{names}")
         };
         let selectable = record.is_selectable();
+        let source_prefix = if record.presence == ImagePresence::Present {
+            "来源"
+        } else {
+            "历史来源"
+        };
 
         let weak = cx.entity().downgrade();
         let weak_verify = weak.clone();
@@ -2144,6 +2180,31 @@ impl Workbench {
                             .truncate()
                             .child(record.display_path()),
                     )
+                    .when_some(record.source_reference.clone(), |this, source| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().success)
+                                .truncate()
+                                .child(format!(
+                                    "{source_prefix}：Apple 官方记录 · {} ({}) · {}",
+                                    source.product_version, source.product_build, source.source_url
+                                )),
+                        )
+                    })
+                    .when(record.can_promote_to_reference(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().warning)
+                                .child(
+                                    "记录的摘要与内置 Apple 参考记录相同；点“重新校验…”\
+                                         完成实际读取后会升级为已核对。",
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(11.5))
@@ -2333,6 +2394,8 @@ mod tests {
             size_bytes: binding.size_bytes,
             trust: ImageTrust::Unverified,
             verified_at: None,
+            source_reference: None,
+            builtin_reference_known: false,
             last_seen_at: 0,
             presence,
             binding: Some(binding),
@@ -2428,14 +2491,38 @@ mod tests {
         assert!(usage_names(&usage, 9).is_empty());
     }
 
-    /// The trust wording is the part users rely on to tell a local hash from an
-    /// official-source check; it must never say "已验证" for the local case.
+    /// The trust wording separates three different facts: a local hash, a pasted
+    /// expected value, and a reviewed built-in Apple record. A reference whose
+    /// digest merely matches the record is not described as verified yet.
     #[test]
-    fn trust_labels_separate_local_hash_from_source_check() {
+    fn trust_labels_separate_local_hash_expected_value_and_reviewed_record() {
         let mut image = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Present);
-        assert!(trust_label(&image).contains("未与官方来源核对"));
+        assert!(trust_label(&image).contains("未收录于内置 Apple 参考记录"));
+        image.builtin_reference_known = true;
+        assert!(trust_label(&image).contains("待重新校验"));
         image.trust = ImageTrust::VerifiedDigest;
-        assert_eq!(trust_label(&image), "导入/校验时 SHA-256 与提供的摘要一致");
+        assert_eq!(
+            trust_label(&image),
+            "导入/校验时摘要与提供的值一致（非官方来源）"
+        );
+        image.trust = ImageTrust::ReferenceVerified;
+        image.source_reference = Some(taovm_application::ImageSourceReference {
+            source_url: "https://example.test/a.ipsw".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+        });
+        assert_eq!(
+            trust_label(&image),
+            "内置 Apple 参考记录已核对（实际摘要一致）"
+        );
+
+        // The same trust must not claim the current bytes are verified when the
+        // file is missing or has changed.
+        image.presence = ImagePresence::Changed;
+        assert!(trust_label(&image).contains("当前文件不可用"));
+        assert!(!trust_label(&image).contains("实际摘要一致"));
+        image.presence = ImagePresence::Missing;
+        assert!(trust_label(&image).contains("当前文件不可用"));
     }
 
     /// A cancelled task is a terminal state with a real retry entry; a running

@@ -71,6 +71,8 @@ try {
     $result.memory = @{ ok = $true; data = [ordered]@{
         total_kb = [uint64]$os.TotalVisibleMemorySize
         free_kb = [uint64]$os.FreePhysicalMemory
+        commit_limit_kb = [uint64]$os.TotalVirtualMemorySize
+        commit_free_kb = [uint64]$os.FreeVirtualMemory
     } }
 } catch { $result.memory = @{ ok = $false; error = $_.Exception.Message } }
 try {
@@ -462,6 +464,13 @@ pub(crate) struct RawMemory {
     pub total_kb: Option<u64>,
     #[serde(default)]
     pub free_kb: Option<u64>,
+    /// `Win32_OperatingSystem.TotalVirtualMemorySize` in KiB. It is the commit
+    /// limit, not another name for physical memory.
+    #[serde(default)]
+    pub commit_limit_kb: Option<u64>,
+    /// `Win32_OperatingSystem.FreeVirtualMemory` in KiB.
+    #[serde(default)]
+    pub commit_free_kb: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -885,6 +894,14 @@ fn map_memory(section: &RawSection<RawMemory>) -> Outcome<MemoryFacts> {
     Outcome::available(MemoryFacts {
         total_bytes: total_kb.saturating_mul(1024),
         free_physical_bytes: free_kb.saturating_mul(1024),
+        // Both commit values are optional: an older fixture or a partially
+        // failed query must not be turned into a fabricated zero.
+        commit_limit_bytes: memory
+            .commit_limit_kb
+            .map(|value| value.saturating_mul(1024)),
+        available_commit_bytes: memory
+            .commit_free_kb
+            .map(|value| value.saturating_mul(1024)),
     })
 }
 

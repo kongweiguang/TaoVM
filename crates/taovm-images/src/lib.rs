@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apple;
 pub mod catalog;
 pub mod error;
 pub mod hash;
@@ -27,6 +28,7 @@ pub mod progress;
 
 mod fscheck;
 
+pub use apple::{APPLE_REFERENCES, AppleReference, match_reference, matches_reviewed_source};
 pub use catalog::{
     CATALOG_APPLICATION_ID, CATALOG_FILE_NAME, CatalogContent, CatalogReference, ChangedPathPolicy,
     CommitCheck, ImageCatalog, ImportOptions, ImportOutcome, ReferenceIssue, RemovalOutcome,

@@ -548,12 +548,40 @@ impl ImageCatalog {
     /// SHA-256. The transaction is written only after both complete and the
     /// digest expectation, if any, matches. Cancellation or a changed file
     /// therefore leaves no partial row.
+    ///
+    /// The production call uses the reviewed Apple records. Tests pass a
+    /// synthetic table through [`Self::import_ipsw_with_references`] so the
+    /// upgrade path can be proven with an isolated fixture; production constants
+    /// are never generated from user state.
     pub fn import_ipsw(
         &mut self,
         inspector: &dyn ImageInspector,
         path: &Path,
         options: &ImportOptions,
         progress: &mut dyn ProgressSink,
+    ) -> Result<ImportOutcome> {
+        self.import_ipsw_with_references(
+            inspector,
+            path,
+            options,
+            progress,
+            crate::apple::APPLE_REFERENCES,
+        )
+    }
+
+    /// Import with an explicit reviewed Apple reference table.
+    ///
+    /// The table is a parameter rather than a hidden global so the upgrade rule
+    /// can be tested with a synthetic image whose digest is known. The stored
+    /// trust is always decided from the bytes read in this call; an existing
+    /// reference's trust is never copied onto replacement content.
+    pub fn import_ipsw_with_references(
+        &mut self,
+        inspector: &dyn ImageInspector,
+        path: &Path,
+        options: &ImportOptions,
+        progress: &mut dyn ProgressSink,
+        references: &[crate::apple::AppleReference],
     ) -> Result<ImportOutcome> {
         options.cancel.check()?;
         let opened = fscheck::open_regular(path)?;
@@ -594,7 +622,22 @@ impl ImageCatalog {
                             ref_id: existing.ref_id,
                         });
                     }
-                    self.mark_trusted(existing.ref_id, &report.identity)?;
+                    let trust = if crate::apple::match_reference(
+                        references,
+                        &report.digest,
+                        report.bytes_hashed,
+                        existing.format,
+                        &existing.metadata,
+                    )
+                    .is_some()
+                    {
+                        TrustState::ReferenceVerified
+                    } else {
+                        // The caller supplied the expected value; the library
+                        // cannot judge its origin, so this is not official.
+                        TrustState::TrustedDigest
+                    };
+                    self.mark_trust(existing.ref_id, trust, &report.identity)?;
                     let updated = self.get_reference(existing.ref_id)?.ok_or(
                         ImageError::ReferenceNotFound {
                             ref_id: existing.ref_id,
@@ -652,7 +695,9 @@ impl ImageCatalog {
                 actual: report.digest,
             });
         }
-        self.commit_import(&canonical, &metadata, &report, options, progress)
+        self.commit_import(
+            &canonical, &metadata, &report, options, progress, references,
+        )
     }
 
     /// Commits one inspected/hashed import.
@@ -670,6 +715,7 @@ impl ImageCatalog {
         report: &hash::HashReport,
         options: &ImportOptions,
         progress: &mut dyn ProgressSink,
+        references: &[crate::apple::AppleReference],
     ) -> Result<ImportOutcome> {
         options.cancel.check()?;
         progress.on_progress(Progress::new(ProgressPhase::Committing, 0, None));
@@ -680,15 +726,27 @@ impl ImageCatalog {
         let format_text = metadata.format.as_str();
         let metadata_json = serde_json::to_string(metadata)?;
         let identity_json = serde_json::to_string(&report.identity)?;
-        let trust = if options.expected_sha256.is_some() {
+        // Trust is decided from this call's streamed bytes. A reviewed Apple
+        // record outranks a caller-supplied expected digest; a pasted value is
+        // never promoted to "official source".
+        let matched_reference = crate::apple::match_reference(
+            references,
+            &report.digest,
+            report.bytes_hashed,
+            metadata.format,
+            metadata,
+        );
+        let trust = if matched_reference.is_some() {
+            TrustState::ReferenceVerified
+        } else if options.expected_sha256.is_some() {
             TrustState::TrustedDigest
         } else {
             TrustState::Unverified
         };
-        let verified_at = if trust == TrustState::TrustedDigest {
-            Some(now)
-        } else {
+        let verified_at = if trust == TrustState::Unverified {
             None
+        } else {
+            Some(now)
         };
         let size_bytes =
             i64::try_from(report.bytes_hashed).map_err(|_| ImageError::CatalogCorrupt {
@@ -713,11 +771,15 @@ impl ImageCatalog {
                 // must be refreshed, otherwise the next presence check reports
                 // "changed" immediately after a reported success.
                 options.cancel.check()?;
-                let (trust_value, verified_at_value) = if options.expected_sha256.is_some() {
+                // A fresh hash happened in this call. If it matched a reviewed
+                // Apple record (or the caller supplied an expected digest),
+                // record that evidence; otherwise an identity refresh is not a
+                // new verification and must preserve the stored trust state.
+                let (trust_value, verified_at_value) = if matched_reference.is_some() {
+                    (TrustState::ReferenceVerified, Some(now))
+                } else if options.expected_sha256.is_some() {
                     (TrustState::TrustedDigest, Some(now))
                 } else {
-                    // Identity refresh is not a new verification: preserve
-                    // the stored trust state and its verification time.
                     (existing.trust, existing.verified_at)
                 };
                 let updated = transaction.execute(
@@ -1027,12 +1089,39 @@ impl ImageCatalog {
     /// This is the explicit content-verification path. A normal unchanged
     /// import fast-path does not call it and therefore does not claim that the
     /// bytes were re-verified.
+    ///
+    /// A digest match against a reviewed Apple record promotes the reference even
+    /// when the user left the expected field empty: the proof is the streamed
+    /// bytes and the built-in record, not a pasted value or a file name. An
+    /// unlisted image keeps its stored trust and is not silently upgraded.
     pub fn verify_reference(
         &mut self,
         ref_id: i64,
         expected: Option<Sha256Digest>,
         cancel: &CancelToken,
         progress: &mut dyn ProgressSink,
+    ) -> Result<VerifyOutcome> {
+        self.verify_reference_with_references(
+            ref_id,
+            expected,
+            cancel,
+            progress,
+            crate::apple::APPLE_REFERENCES,
+        )
+    }
+
+    /// Explicit re-hash against a caller-supplied reviewed Apple table.
+    ///
+    /// The table parameter exists so an isolated test can prove the promotion
+    /// rule without a real 25 GB image. Production always passes the reviewed
+    /// constant list.
+    pub fn verify_reference_with_references(
+        &mut self,
+        ref_id: i64,
+        expected: Option<Sha256Digest>,
+        cancel: &CancelToken,
+        progress: &mut dyn ProgressSink,
+        references: &[crate::apple::AppleReference],
     ) -> Result<VerifyOutcome> {
         let existing = self
             .get_reference(ref_id)?
@@ -1061,12 +1150,21 @@ impl ImageCatalog {
         if report.digest != existing.sha256 || report.bytes_hashed != existing.size_bytes {
             return Err(ImageError::ReferenceContentMismatch { ref_id });
         }
-        if expected.is_some() {
-            self.mark_trusted(ref_id, &report.identity)?;
+        let matched_reference = crate::apple::match_reference(
+            references,
+            &report.digest,
+            report.bytes_hashed,
+            existing.format,
+            &existing.metadata,
+        );
+        if matched_reference.is_some() {
+            self.mark_trust(ref_id, TrustState::ReferenceVerified, &report.identity)?;
+        } else if expected.is_some() {
+            self.mark_trust(ref_id, TrustState::TrustedDigest, &report.identity)?;
         } else {
-            // A re-hash without a trusted expectation proves the bytes still
-            // match the stored digest, but it is not a new trusted verification
-            // and must not change `verified_at`.
+            // A re-hash without a reviewed match or trusted expectation proves
+            // the bytes still match the stored digest, but it is not a new
+            // trusted verification and must not change `verified_at`.
             self.update_identity_and_seen(ref_id, &report.identity)?;
         }
         let reference = self
@@ -1079,21 +1177,21 @@ impl ImageCatalog {
         })
     }
 
-    /// Promotes a reference after an expected digest matched, recording the
-    /// verification timestamp rather than reusing an old proof.
-    fn mark_trusted(&mut self, ref_id: i64, identity: &FileIdentity) -> Result<()> {
+    /// Promotes a reference after an actual hash established the given trust,
+    /// recording the verification timestamp rather than reusing an old proof.
+    fn mark_trust(
+        &mut self,
+        ref_id: i64,
+        trust: TrustState,
+        identity: &FileIdentity,
+    ) -> Result<()> {
         let identity_json = serde_json::to_string(identity)?;
         let now = unix_now();
         let updated = self.connection.execute(
             "UPDATE image_references
              SET trust = ?1, identity_json = ?2, verified_at = ?3, last_seen_at = ?3
              WHERE ref_id = ?4",
-            params![
-                TrustState::TrustedDigest.as_str(),
-                identity_json,
-                now,
-                ref_id
-            ],
+            params![trust.as_str(), identity_json, now, ref_id],
         )?;
         if updated == 0 {
             return Err(ImageError::ReferenceNotFound { ref_id });

@@ -18,8 +18,8 @@ use std::sync::{
 use std::time::Duration;
 use taovm_application::CancelToken;
 use taovm_application::restore::{
-    RestoreMode, RestorePreflightRequest, RestorePreflightResult, RestorePrepareObserver,
-    RestorePreparePhase, RestorePrepareResult,
+    RestoreMode, RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
+    RestorePrepareObserver, RestorePreparePhase, RestorePrepareResult,
 };
 use taovm_application::runtime::{DisklessCheckResult, MachineRuntimeStatus, RuntimeRegistration};
 use taovm_domain::MachineId;
@@ -172,6 +172,10 @@ pub(super) struct InstallationPanel {
     pub preflight: Task<RestorePreflightResult>,
     pub prepare: Task<RestorePrepareResult>,
     pub prepare_progress: Option<Arc<PrepareProgressSnapshot>>,
+    /// Read-only existing recovery state. Loaded once per selection so a
+    /// preparation made before the workbench reopened is visible with its mode
+    /// and stage instead of only a "directory exists" error.
+    pub prepared: Task<RestorePreparationStatus>,
     pub diskless: Task<DisklessCheckResult>,
 }
 
@@ -193,6 +197,15 @@ impl InstallationPanel {
         self.preflight = Task::default();
         self.prepare = Task::default();
         self.prepare_progress = None;
+        // Keep the generation monotonic across selections. The automatic
+        // status read may still be in flight when the user switches machines;
+        // resetting the counter to zero would let its late result match the new
+        // machine's first request (generation 1).
+        let prepared_generation = self.prepared.generation;
+        self.prepared = Task {
+            generation: prepared_generation,
+            ..Task::default()
+        };
         self.diskless = Task::default();
     }
 }
@@ -207,6 +220,12 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) {
         self.installation.select_machine(machine.id());
+        if self.installation.prepared.status == TaskStatus::Idle
+            && self.installation.prepared.value.is_none()
+            && self.installation.prepared.error.is_none()
+        {
+            self.request_prepared_status(machine.id(), cx);
+        }
         if self.installation.runtime_status.is_none()
             && !self.installation.runtime_loading
             && self.installation.runtime_error.is_none()
@@ -219,6 +238,52 @@ impl Workbench {
         {
             self.request_registered_runtimes(cx);
         }
+    }
+
+    /// Read-only existing recovery status. It must be available even before the
+    /// runtime status finishes, because it explains why a prepared machine no
+    /// longer offers "准备恢复目录".
+    fn request_prepared_status(&mut self, id: MachineId, cx: &mut gpui::Context<Self>) {
+        if self.installation.prepared.status == TaskStatus::Running {
+            return;
+        }
+        let generation = self.installation.prepared.begin(CancelToken::new());
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.restore_preparation(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .installation
+                    .prepared
+                    .apply(generation, result.map_err(UiError::from))
+                {
+                    // Adopt the persisted mode only when the user has not made an
+                    // explicit choice in this session; the recovery directory is
+                    // never rewritten by this read.
+                    if let Some(status) = this.installation.prepared.value.as_ref()
+                        && status.recovery_exists
+                        && this.installation.mode.is_none()
+                    {
+                        this.installation.mode = status.mode;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Explicit retry after a status read failed. The automatic path does not
+    /// loop on an unreadable recovery directory.
+    pub(super) fn retry_prepared_status(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        self.installation.prepared = Task::default();
+        self.request_prepared_status(machine.id(), cx);
+        cx.notify();
     }
 
     /// Spawn one status read. A generation makes a late result from the previous
@@ -445,6 +510,7 @@ impl Workbench {
             machine_id: machine.id(),
             mode,
         };
+        let machine_id = machine.id();
         let backend = self.backend.clone();
         let cancel = CancelToken::new();
         self.installation.prepare.value = None;
@@ -481,6 +547,10 @@ impl Workbench {
                                 .prepare
                                 .apply(generation, result.map_err(UiError::from))
                             {
+                                // The recovery directory may now exist; re-read it
+                                // so the visible state is the persisted one, not a
+                                // locally assembled copy.
+                                this.request_prepared_status(machine_id, cx);
                                 cx.notify();
                             }
                             false
@@ -509,7 +579,21 @@ impl Workbench {
         let changed = match which {
             InstallationTask::Diskless => self.installation.diskless.request_cancel(),
             InstallationTask::Preflight => self.installation.preflight.request_cancel(),
-            InstallationTask::Prepare => self.installation.prepare.request_cancel(),
+            InstallationTask::Prepare => {
+                // Once the publish phase starts, recovery is atomic; a cancel
+                // click is not accepted here. The manager reports a late request
+                // on the returned result instead of silently deleting files.
+                let publishing = self
+                    .installation
+                    .prepare_progress
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.snapshot().0.cancellable());
+                if publishing {
+                    false
+                } else {
+                    self.installation.prepare.request_cancel()
+                }
+            }
         };
         if changed {
             cx.notify();
@@ -555,5 +639,24 @@ mod tests {
         panel.select_machine(second);
         assert_eq!(panel.diskless.status, TaskStatus::Idle);
         assert!(panel.registered.is_some());
+    }
+
+    /// The automatic prepared-status read can outlive a selection change. Its
+    /// generation must stay monotonic so a late result cannot be applied to the
+    /// next machine.
+    #[test]
+    fn prepared_status_generation_survives_selection_change() {
+        let first = MachineId::new_v4();
+        let second = MachineId::new_v4();
+        let mut panel = InstallationPanel::default();
+        panel.select_machine(first);
+        let stale = panel.prepared.begin(CancelToken::new());
+        panel.select_machine(second);
+        let fresh = panel.prepared.begin(CancelToken::new());
+        assert!(fresh > stale);
+        assert!(!panel.prepared.apply(
+            stale,
+            Ok(taovm_application::RestorePreparationStatus::absent(second))
+        ));
     }
 }

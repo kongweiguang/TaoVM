@@ -12,8 +12,8 @@ use std::{fs, path::PathBuf, time::SystemTime};
 use taovm_application::{AppearanceMode, BindRuntimeRequest, ServiceErrorCode};
 use taovm_domain::{
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
-    MachineName, MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId,
-    RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
+    ImageTrust, MachineName, MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor,
+    RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
 };
 
 /// Unique temporary root. Only this path is removed on drop, so a failure leaves
@@ -1325,6 +1325,338 @@ fn existing_runtime_lock_is_not_replaced_by_another_bind() {
     assert!(attempt.is_err(), "missing staged copy must not bind");
     let after = backend.service.get_machine(machine.id()).unwrap();
     assert_eq!(after.runtime().unwrap().runtime, original);
+}
+
+/// The live catalog row is promoted only by an actual streamed digest against the
+/// reviewed table; the projected machine binding follows the live row without
+/// rewriting the machine record. A forged stored claim is downgraded on read.
+#[test]
+fn reviewed_reference_projects_to_record_and_binding_without_rewriting_history() {
+    let root = TempRoot::new("image-reviewed-projection");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("reviewed.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let report = taovm_images::hash_file(&source, &taovm_images::HashOptions::default(), &mut ())
+        .expect("hash fixture");
+    let digest_text = report.digest.to_string();
+    let reviewed = taovm_images::AppleReference {
+        source_url: "https://example.test/UniversalMac_27.2.1_26B131_Restore.ipsw",
+        product_version: "27.2.1",
+        product_build: "26B131",
+        architectures: &[taovm_images::Architecture::Arm64],
+        size_bytes: report.bytes_hashed,
+        sha256: Box::leak(digest_text.clone().into_boxed_str()),
+    };
+    let mut catalog = taovm_images::ImageCatalog::open(&data_root).expect("catalog");
+    let imported = catalog
+        .import_ipsw_with_references(
+            &taovm_images::IpswInspector,
+            &source,
+            &taovm_images::ImportOptions::default(),
+            &mut (),
+            std::slice::from_ref(&reviewed),
+        )
+        .expect("import with reviewed table");
+    let reference = imported.reference().clone();
+    assert_eq!(reference.trust, taovm_images::TrustState::ReferenceVerified);
+
+    let record = crate::images::record_from_reference_with_references(
+        &reference,
+        taovm_application::ImagePresence::Present,
+        std::slice::from_ref(&reviewed),
+    );
+    assert_eq!(record.trust, ImageTrust::ReferenceVerified);
+    assert_eq!(
+        record
+            .source_reference
+            .as_ref()
+            .map(|source| source.source_url.as_str()),
+        Some("https://example.test/UniversalMac_27.2.1_26B131_Restore.ipsw")
+    );
+    assert!(record.builtin_reference_known);
+    assert_eq!(
+        record.binding.as_ref().map(|binding| binding.trust),
+        Some(ImageTrust::ReferenceVerified)
+    );
+
+    // A stored "verified_reference" is not accepted when the built-in table
+    // does not contain the content: the read model downgrades instead of
+    // repeating an unproven claim.
+    let downgraded = crate::images::record_from_reference_with_references(
+        &reference,
+        taovm_application::ImagePresence::Present,
+        &[],
+    );
+    assert_eq!(downgraded.trust, ImageTrust::Unverified);
+    assert!(downgraded.source_reference.is_none());
+    assert!(!downgraded.builtin_reference_known);
+    assert_eq!(
+        downgraded.binding.as_ref().map(|binding| binding.trust),
+        Some(ImageTrust::Unverified)
+    );
+}
+
+/// P06 facts keep physical availability, commit headroom, the WHPX API result and
+/// the optional-feature state separate; a missing memory section stays unknown.
+#[test]
+fn host_report_maps_physical_commit_whpx_api_and_feature_separately() {
+    use taovm_application::host::{
+        FeatureState, GraphicsFacts, HostReport, MemoryFacts, NatFacts, NetworkFacts, Outcome,
+        REPORT_SCHEMA, WhpxFacts,
+    };
+
+    let mut report = HostReport {
+        schema: REPORT_SCHEMA.to_owned(),
+        generated_at_unix_ms: 0,
+        duration_ms: 0,
+        host: Outcome::unknown("synthetic"),
+        cpu: Outcome::unknown("synthetic"),
+        memory: Outcome::available(MemoryFacts {
+            total_bytes: 64 * 1024 * 1024 * 1024,
+            free_physical_bytes: 32 * 1024 * 1024 * 1024,
+            commit_limit_bytes: Some(96 * 1024 * 1024 * 1024),
+            available_commit_bytes: Some(48 * 1024 * 1024 * 1024),
+        }),
+        data_disk: Outcome::unknown("synthetic"),
+        whpx: Outcome::available(WhpxFacts {
+            hypervisor_present: Some(true),
+            optional_feature: Some(FeatureState::Disabled),
+            api_call_succeeded: true,
+            api_hresult: Some("0x00000000".to_owned()),
+            api_hypervisor_present: Some(true),
+            api_dll_present: true,
+            api_dll_version: None,
+            virtualization_firmware_enabled: Some(true),
+            note: Some("evidence conflict".to_owned()),
+        }),
+        graphics: GraphicsFacts {
+            adapters: Outcome::unknown("synthetic"),
+            vulkan_loader: Outcome::unknown("synthetic"),
+            vulkan: Outcome::unknown("synthetic"),
+        },
+        network: NetworkFacts {
+            adapters: Outcome::unknown("synthetic"),
+            npcap: Outcome::unknown("synthetic"),
+            bridge: Outcome::unknown("synthetic"),
+            nat: NatFacts {
+                requires_host_adapter: false,
+                requires_npcap: false,
+            },
+        },
+        runtime: None,
+        firmware: Vec::new(),
+        advisories: Vec::new(),
+        notes: Vec::new(),
+    };
+
+    let facts = crate::restore::host_facts_from_report(&report);
+    assert_eq!(facts.physical_available_mib, Some(32 * 1024));
+    assert_eq!(facts.commit_limit_mib, Some(96 * 1024));
+    assert_eq!(facts.commit_available_mib, Some(48 * 1024));
+    assert_eq!(facts.whpx_api_present, Some(true));
+    assert_eq!(
+        facts.whpx_feature,
+        Some(taovm_restore::preflight::HostFeatureState::Disabled)
+    );
+    assert!(
+        facts
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("evidence conflict")),
+        "the conflict must be preserved: {:?}",
+        facts.note
+    );
+
+    report.memory = Outcome::unknown("query failed");
+    report.whpx = Outcome::unknown("query failed");
+    let facts = crate::restore::host_facts_from_report(&report);
+    assert!(facts.physical_available_mib.is_none());
+    assert!(facts.commit_available_mib.is_none());
+    assert!(facts.whpx_api_present.is_none());
+    assert!(
+        facts
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("query failed"))
+    );
+}
+
+/// A P06 WHPX section that was unavailable may be supplemented by a passing
+/// partition self-check's own present/written facts. A definitive P06 false is
+/// never overwritten, and a failed/unavailable check never supplements.
+#[test]
+fn partition_self_check_backfills_only_a_passing_cycle() {
+    use taovm_restore::preflight::HostFacts as RestoreHostFacts;
+
+    let passing = taovm_host::WhpxPartitionReport {
+        passed: Some(true),
+        released: true,
+        detail: "synthetic pass".to_owned(),
+    };
+    let mut facts = RestoreHostFacts {
+        whpx_api_present: None,
+        note: Some("P06 WHPX query failed".to_owned()),
+        source: "P06 宿主探测（只读）".to_owned(),
+        ..RestoreHostFacts::default()
+    };
+    crate::restore::apply_partition_report(&mut facts, &passing);
+    assert_eq!(facts.whpx_api_present, Some(true));
+    assert_eq!(facts.whpx_partition_passed, Some(true));
+    assert!(facts.whpx_partition_released);
+    let note = facts.note.as_deref().unwrap_or_default();
+    assert!(note.contains("P06 WHPX query failed"), "note: {note}");
+    assert!(note.contains("补充"), "note: {note}");
+    assert!(
+        facts.source.contains("本次临时分区自检"),
+        "source: {}",
+        facts.source
+    );
+
+    // A definitive P06 false is evidence of a conflict; do not overwrite it,
+    // even if the dynamic cycle passed.
+    let mut definitive = RestoreHostFacts {
+        whpx_api_present: Some(false),
+        note: Some("API reports hypervisor not present".to_owned()),
+        source: "P06 宿主探测（只读）".to_owned(),
+        ..RestoreHostFacts::default()
+    };
+    crate::restore::apply_partition_report(&mut definitive, &passing);
+    assert_eq!(definitive.whpx_api_present, Some(false));
+    assert_eq!(
+        definitive.note.as_deref(),
+        Some("API reports hypervisor not present")
+    );
+
+    // A failed or unavailable cycle never supplements the API fact.
+    let failed = taovm_host::WhpxPartitionReport {
+        passed: Some(false),
+        released: true,
+        detail: "synthetic failure".to_owned(),
+    };
+    let mut no_evidence = RestoreHostFacts {
+        whpx_api_present: None,
+        ..RestoreHostFacts::default()
+    };
+    crate::restore::apply_partition_report(&mut no_evidence, &failed);
+    assert_eq!(no_evidence.whpx_api_present, None);
+    assert_eq!(no_evidence.whpx_partition_passed, Some(false));
+
+    let unavailable = taovm_host::WhpxPartitionReport {
+        passed: None,
+        released: false,
+        detail: "synthetic unavailable".to_owned(),
+    };
+    let mut unavailable_facts = RestoreHostFacts {
+        whpx_api_present: None,
+        ..RestoreHostFacts::default()
+    };
+    crate::restore::apply_partition_report(&mut unavailable_facts, &unavailable);
+    assert_eq!(unavailable_facts.whpx_api_present, None);
+    assert_eq!(unavailable_facts.whpx_partition_passed, None);
+}
+
+/// Reopening reports "no recovery" as a normal state, not an error; the UI then
+/// keeps the restore actions available.
+#[test]
+fn restore_preparation_absent_is_a_normal_state() {
+    let root = TempRoot::new("restore-preparation-absent");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "无恢复准备"))
+        .unwrap();
+    let status = backend.restore_preparation(machine.id()).unwrap();
+    assert!(!status.recovery_exists);
+    assert_eq!(status.mode_label(), "未记录");
+    assert!(status.installation_label.contains("未安装"));
+}
+
+/// Old/foreign catalogs are not migrated or rebuilt. The error must tell the user
+/// to re-import and must not erase the machine's historical image binding.
+#[test]
+fn old_or_foreign_catalog_is_explained_and_machine_bindings_stay_visible() {
+    let root = TempRoot::new("image-old-catalog");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let binding = taovm_domain::ImageBinding {
+        reference_id: 1,
+        content_sha256: "a".repeat(64),
+        path: "D:\\images\\kept.ipsw".to_owned(),
+        display_name: "kept.ipsw".to_owned(),
+        family: GuestFamily::Macos,
+        platform: "macOS".to_owned(),
+        product_version: "27.2.1".to_owned(),
+        product_build: "26B131".to_owned(),
+        architectures: vec![taovm_domain::ImageArch::Arm64],
+        size_bytes: 25_595_954_706,
+        trust: ImageTrust::Unverified,
+    };
+    let machine = backend
+        .service
+        .create_machine(
+            taovm_application::CreateMachineRequest::new(with_binding(
+                spec(GuestFamily::Macos, "保留绑定"),
+                binding.clone(),
+            )),
+            &CancelToken::new(),
+        )
+        .expect("create machine with historical image binding");
+
+    let images = root.0.join("images");
+    fs::create_dir_all(&images).unwrap();
+    let catalog_path = images.join("catalog.sqlite");
+    let connection = rusqlite::Connection::open(&catalog_path).unwrap();
+    connection
+        .pragma_update(None, "application_id", 0x5456_494D_i32)
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", 1_i32)
+        .unwrap();
+    drop(connection);
+
+    let error = backend
+        .image_library()
+        .expect_err("old catalog must not be migrated or rebuilt");
+    assert_eq!(error.code(), ServiceErrorCode::ImageLibraryUnavailable);
+    assert!(
+        error.message().contains("不受当前版本支持"),
+        "message: {}",
+        error.message()
+    );
+    let hint = error.hint().unwrap_or_default();
+    assert!(hint.contains("重新导入"), "hint: {hint}");
+    assert!(hint.contains("不会自动迁移"), "hint: {hint}");
+    assert!(hint.contains("绑定"), "hint: {hint}");
+
+    // The machine database is independent of the image catalog; the historical
+    // binding remains visible even while the image page is unavailable.
+    let machines = backend.list_machines().expect("machine list still reads");
+    assert_eq!(machines.machines.len(), 1);
+    let stored = machines.machines[0]
+        .spec()
+        .image
+        .as_ref()
+        .expect("binding kept");
+    assert_eq!(stored.content_sha256, binding.content_sha256);
+    assert_eq!(
+        stored.reference_id,
+        machine.spec().image.as_ref().unwrap().reference_id
+    );
+}
+
+/// The direct classifier must not reuse the old generic hint for a version
+/// mismatch; it names the actionable path and the preservation of user files.
+#[test]
+fn catalog_version_error_hint_is_actionable() {
+    let error = crate::images::map_image_error(taovm_images::ImageError::UnsupportedSchema {
+        found: 1,
+        supported: 2,
+    });
+    assert_eq!(error.code(), ServiceErrorCode::ImageLibraryUnavailable);
+    assert!(error.message().contains("1") && error.message().contains("2"));
+    let hint = error.hint().unwrap_or_default();
+    assert!(hint.contains("重新导入"), "hint: {hint}");
+    assert!(hint.contains("不会自动迁移"), "hint: {hint}");
 }
 
 /// Real preview.3 integration: inspect → import into a fresh data root → bind →

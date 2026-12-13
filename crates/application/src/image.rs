@@ -47,6 +47,19 @@ impl ImagePresence {
     }
 }
 
+/// Reviewed Apple source facts attached to a reference whose streamed digest
+/// matched the built-in record. This is display evidence only: it never
+/// replaces the digest comparison or the manifest checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSourceReference {
+    /// Official HTTPS URL reviewed together with the digest.
+    pub source_url: String,
+    /// Product version from the reviewed record.
+    pub product_version: String,
+    /// Build number from the reviewed record.
+    pub product_build: String,
+}
+
 /// One catalog reference with its derived presence and bindable snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -67,6 +80,16 @@ pub struct ImageRecord {
     pub size_bytes: u64,
     pub trust: ImageTrust,
     pub verified_at: Option<i64>,
+    /// Present only when the live catalog row was promoted by an actual
+    /// streamed digest comparison against a reviewed Apple record. An image
+    /// whose stored digest merely looks similar is not described here.
+    #[serde(default)]
+    pub source_reference: Option<ImageSourceReference>,
+    /// The recorded digest, size and manifest identity equal a reviewed record,
+    /// so an explicit re-verify can promote this reference. It is not a claim
+    /// that the file on disk is still those bytes.
+    #[serde(default)]
+    pub builtin_reference_known: bool,
     /// Unix seconds of the last successful import/relocation/verification. Used
     /// to order the table; it is not a freshness guarantee for the file bytes.
     pub last_seen_at: i64,
@@ -122,6 +145,14 @@ impl ImageRecord {
             .map(|arch| arch.label())
             .collect::<Vec<_>>()
             .join(" · ")
+    }
+
+    /// Whether an explicit re-verify can promote this reference to the reviewed
+    /// Apple record. When false, the UI must not promise an upgrade.
+    pub fn can_promote_to_reference(&self) -> bool {
+        self.builtin_reference_known
+            && self.trust != ImageTrust::ReferenceVerified
+            && self.presence.is_usable()
     }
 }
 
@@ -319,7 +350,11 @@ pub trait ImageLibrary: Send + Sync {
     /// must import the file as a new reference.
     fn relocate(&self, reference_id: i64, new_path: &str) -> Result<ImageRecord, ServiceError>;
 
-    /// Recompute the digest, optionally against an expected value.
+    /// Recompute the digest, optionally against a caller-supplied expected
+    /// value. With no expected value the adapter still compares the streamed
+    /// digest with the reviewed Apple records: that comparison is what may
+    /// promote the reference to `ReferenceVerified`, and an unlisted image stays
+    /// unverified with an explicit state.
     fn verify(
         &self,
         reference_id: i64,
@@ -404,6 +439,8 @@ mod tests {
             size_bytes: 1,
             trust: ImageTrust::Unverified,
             verified_at: None,
+            source_reference: None,
+            builtin_reference_known: false,
             last_seen_at: 0,
             presence: ImagePresence::Present,
             binding: None,
@@ -430,6 +467,41 @@ mod tests {
         assert_eq!(record.display_path(), r"C:\images\a.ipsw");
         record.path = r"\\?\UNC\server\share\a.ipsw".to_owned();
         assert_eq!(record.display_path(), r"\\server\share\a.ipsw");
+    }
+
+    /// Only a usable record whose recorded identity matches a reviewed record can
+    /// be promoted, and an existing reference-verified record has nothing to do.
+    #[test]
+    fn reference_promotion_is_explicit_and_presence_bound() {
+        let mut record = ImageRecord {
+            reference_id: 1,
+            content_sha256: "a".repeat(64),
+            path: "D:\\a.ipsw".to_owned(),
+            display_name: "a.ipsw".to_owned(),
+            format_label: "IPSW".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![ImageArch::Arm64],
+            size_bytes: 1,
+            trust: ImageTrust::Unverified,
+            verified_at: None,
+            source_reference: None,
+            builtin_reference_known: true,
+            last_seen_at: 0,
+            presence: ImagePresence::Present,
+            binding: Some(binding()),
+        };
+        assert!(record.can_promote_to_reference());
+        record.presence = ImagePresence::Missing;
+        assert!(!record.can_promote_to_reference());
+        record.presence = ImagePresence::Present;
+        record.builtin_reference_known = false;
+        assert!(!record.can_promote_to_reference());
+        record.builtin_reference_known = true;
+        record.trust = ImageTrust::ReferenceVerified;
+        assert!(!record.can_promote_to_reference());
     }
 
     /// The official list is link-only and must not contain a download endpoint or

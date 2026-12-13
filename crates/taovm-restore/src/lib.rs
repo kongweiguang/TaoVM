@@ -31,8 +31,9 @@ pub use error::{Diagnostic, Error, ErrorCode, Result};
 pub use orchestrator::Orchestrator;
 pub use p04::{P04Binding, P04BindingRecord};
 pub use preflight::{
-    Check, CheckStatus, Gates, HostFacts, MediaAuthorization, PreflightPolicy, PreflightReport,
-    PreflightRequest, run_preflight,
+    CatalogTrustEvidence, Check, CheckStatus, Gates, HostFacts, HostFeatureState,
+    MediaAuthorization, PreflightPolicy, PreflightReport, PreflightRequest, ReviewedSource,
+    run_preflight, run_preflight_with_reviewed_sources,
 };
 pub use state::{
     CancelPolicy, ExitDecision, InstallRecord, LaunchAck, LaunchPermit, LaunchSpec, MediaReceipt,

@@ -20,7 +20,8 @@ use crate::image::{
     ImageScanResult, ImageUsage,
 };
 use crate::restore::{
-    RestorePreflightRequest, RestorePreflightResult, RestorePrepareObserver, RestorePrepareResult,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
+    RestorePrepareObserver, RestorePrepareResult,
 };
 use crate::runtime::{
     DisklessCheckResult, MachineRuntimeStatus, RuntimeImportRequest, RuntimeInspection,
@@ -393,9 +394,11 @@ pub trait WorkbenchBackend: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<DisklessCheckResult, ServiceError>;
 
-    /// Read-only P09 preflight. Requires a live P04 machine whose runtime and
-    /// image bindings are present and whose marker/SQLite/projections agree.
-    /// Nothing is written; `installed` stays false.
+    /// P09 preflight. Requires a live P04 machine whose runtime and image
+    /// bindings are present and whose marker/SQLite/projections agree. No
+    /// machine, catalog or recovery data is written; the explicit preflight may
+    /// create and immediately delete one temporary empty WHPX partition as
+    /// dynamic evidence. `installed` stays false.
     fn restore_preflight(
         &self,
         request: RestorePreflightRequest,
@@ -412,6 +415,14 @@ pub trait WorkbenchBackend: Send + Sync {
         cancel: &CancelToken,
         observer: Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError>;
+
+    /// Read-only status of an existing P09 recovery directory.
+    ///
+    /// Reopening the workbench must show the prepared mode and stage instead of
+    /// only reporting "already exists". The implementation only reads the
+    /// persisted state; it must not create, repair or overwrite recovery files.
+    /// A machine without recovery returns `recovery_exists = false`.
+    fn restore_preparation(&self, id: MachineId) -> Result<RestorePreparationStatus, ServiceError>;
 
     /// Run one read-only host probe with the caller's explicit assets.
     ///

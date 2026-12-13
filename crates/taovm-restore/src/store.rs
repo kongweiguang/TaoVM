@@ -15,6 +15,7 @@ use crate::fsx::{
     ensure_regular_file, read_json, sha256_eq, sha256_file, write_json_atomic, write_json_new,
 };
 use crate::layout::{PREPARE_LOCK_FILE, RecoveryLayout};
+use crate::p04::P04BindingRecord;
 use crate::preflight::{PreflightReport, PreflightRequest};
 use crate::runtime::{FIRMWARE_EFI, FIRMWARE_VARS, RuntimeIdentity};
 use crate::state::{InstallRecord, MediaReceipt, Stage};
@@ -720,6 +721,217 @@ pub fn read_media_receipt(
 ) -> Result<MediaReceipt> {
     let layout = RecoveryLayout::open(machine_dir)?;
     MediaReceipt::load_and_validate(&layout.install_dir(), expected_build, dev, Timestamp::now())
+}
+
+/// 只读读取已准备的恢复状态；`recovery/` 尚不存在时返回 `None`。
+///
+/// 重新打开工作台时需要显示“已有恢复准备”的模式与阶段，而不是只报“已存在”。
+/// 本函数不取得 OS 锁、不写回任何文件，也不修复不完整的目录：链接或非目录仍是
+/// 拒绝，状态损坏仍是错误，由上层提示用户人工检查。
+///
+/// 返回的 [`InstallRecord`] 已经过 P04 身份与投影一致性核对，可直接把
+/// `resources.development_restore` 与 `stage` 用于只读展示。
+///
+/// This is the *strict* read used by execution paths: any revision, marker or
+/// projection change is an error. The overview uses [`read_prepared_state`] for
+/// display-only status and must not use that classification to authorize a
+/// launch.
+pub fn read_prepared_record(machine_dir: &Path) -> Result<Option<InstallRecord>> {
+    let layout = RecoveryLayout::open(machine_dir)?;
+    match std::fs::symlink_metadata(layout.recovery_dir()) {
+        Ok(metadata) => {
+            if crate::fsx::is_link_like(&metadata) || !metadata.is_dir() {
+                return Err(Error::new(
+                    ErrorCode::P04LinkRejected,
+                    format!(
+                        "P09 recovery path is a link or non-directory: {}",
+                        layout.recovery_dir().display()
+                    ),
+                ));
+            }
+            layout.require_existing()?;
+            read_record(machine_dir).map(Some)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io(
+            format!("stat {}", layout.recovery_dir().display()),
+            &error,
+        )),
+    }
+}
+
+/// One launch-relevant difference between the persisted P09 snapshot and the
+/// current P04 projection.
+///
+/// Display-only changes (name, revision, projection bytes) are deliberately not
+/// listed here: they can be shown while execution stays blocked by the strict
+/// reader. A resource, image, task, marker or machine-identity change means the
+/// old preparation no longer describes the machine that would launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedChange {
+    MachineId,
+    Marker,
+    Resources,
+    Guest,
+    Image,
+    Operations,
+    /// Revision or projection bytes changed without a matching name change. The
+    /// change may be a runtime/config edit rather than a rename, so it is treated
+    /// as launch-relevant and execution stays prohibited.
+    Projection,
+}
+
+impl PreparedChange {
+    /// Stable key for the manager's user-facing mapping; not a display string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MachineId => "machine_id",
+            Self::Marker => "marker",
+            Self::Resources => "resources",
+            Self::Guest => "guest",
+            Self::Image => "image",
+            Self::Operations => "operations",
+            Self::Projection => "projection",
+        }
+    }
+}
+
+/// Display-only classification of a persisted preparation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedProjection {
+    /// The snapshot still matches the current P04 projection representation.
+    Current,
+    /// Only the display name/revision/projection bytes changed. The launch
+    /// fields are equal, so the old preparation can still be shown, but the
+    /// strict execution path refuses it until the change is reviewed.
+    DisplayOnly {
+        display_name_changed: bool,
+        revision_changed: bool,
+        projection_changed: bool,
+    },
+    /// A launch-relevant field differs. Display is still allowed so the user can
+    /// see the persisted mode/stage, but execution must stay blocked.
+    Blocked(Vec<PreparedChange>),
+}
+
+/// Result of the display-only P09 state read.
+#[derive(Debug, Clone)]
+pub struct PreparedStateRead {
+    pub record: InstallRecord,
+    pub projection: PreparedProjection,
+}
+
+/// Read an existing recovery for *display only*, classifying projection changes
+/// instead of rejecting the whole card.
+///
+/// Why this is separate from [`read_prepared_record`]: a machine rename advances
+/// the P04 revision and rewrites `machine.json`, so the strict reader necessarily
+/// rejects the old preparation. The overview still needs to show the persisted
+/// mode and stage. This function therefore validates the state identity and
+/// record schema, then compares the stored P04 snapshot with the current one:
+///
+/// * name/revision/projection-only changes are reported as [`PreparedProjection::DisplayOnly`];
+/// * resource, guest, image, marker, machine-id or task changes are reported as
+///   [`PreparedProjection::Blocked`] with every affected item.
+///
+/// It never calls `verify_unchanged` and never writes. The execution paths
+/// (`StateStore::open`, `Orchestrator::open`, `begin_launch`) keep using the
+/// strict check and therefore cannot bypass it through this function.
+pub fn read_prepared_state(machine_dir: &Path) -> Result<Option<PreparedStateRead>> {
+    let layout = RecoveryLayout::open(machine_dir)?;
+    match std::fs::symlink_metadata(layout.recovery_dir()) {
+        Ok(metadata) => {
+            if crate::fsx::is_link_like(&metadata) || !metadata.is_dir() {
+                return Err(Error::new(
+                    ErrorCode::P04LinkRejected,
+                    format!(
+                        "P09 recovery path is a link or non-directory: {}",
+                        layout.recovery_dir().display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::io(
+                format!("stat {}", layout.recovery_dir().display()),
+                &error,
+            ));
+        }
+    }
+    layout.require_existing()?;
+    let record: InstallRecord = read_json(&layout.state_path(), 8 * 1024 * 1024)?;
+    if record.machine_id != layout.machine_id() {
+        return Err(Error::new(
+            ErrorCode::StateIdentityMismatch,
+            format!(
+                "state machine id {} does not match P04 directory {}",
+                record.machine_id,
+                layout.machine_id()
+            ),
+        ));
+    }
+    record.validate()?;
+    let projection = classify_prepared_projection(&record.p04, &layout.p04().record);
+    Ok(Some(PreparedStateRead { record, projection }))
+}
+
+/// Compare only the facts that determine whether the old preparation still
+/// describes the current machine.
+///
+/// The comparison is deliberately asymmetric: unknown/newly added P04 config
+/// fields can only change `projection_sha256`, which is classified as a display
+/// change and never authorizes execution. Launch-relevant fields are compared
+/// explicitly so the card can name them.
+fn classify_prepared_projection(
+    stored: &P04BindingRecord,
+    current: &P04BindingRecord,
+) -> PreparedProjection {
+    let mut blocked = Vec::new();
+    if stored.machine_id != current.machine_id {
+        blocked.push(PreparedChange::MachineId);
+    }
+    if stored.marker_sha256 != current.marker_sha256 {
+        blocked.push(PreparedChange::Marker);
+    }
+    if stored.cpus != current.cpus
+        || stored.memory_mib != current.memory_mib
+        || stored.disk_gib != current.disk_gib
+    {
+        blocked.push(PreparedChange::Resources);
+    }
+    if stored.guest_family != current.guest_family || stored.guest_arch != current.guest_arch {
+        blocked.push(PreparedChange::Guest);
+    }
+    if stored.image != current.image {
+        blocked.push(PreparedChange::Image);
+    }
+    if stored.operations_empty != current.operations_empty || !current.operations_empty {
+        blocked.push(PreparedChange::Operations);
+    }
+    if !blocked.is_empty() {
+        return PreparedProjection::Blocked(blocked);
+    }
+    let display_name_changed = stored.display_name != current.display_name;
+    let revision_changed = stored.revision != current.revision;
+    let projection_changed = stored.projection_sha256 != current.projection_sha256;
+    if display_name_changed {
+        // A rename also advances the revision and rewrites the projection. It is
+        // the only change we can show as non-blocking; execution is still refused
+        // by the strict reader.
+        PreparedProjection::DisplayOnly {
+            display_name_changed,
+            revision_changed,
+            projection_changed,
+        }
+    } else if revision_changed || projection_changed {
+        // Without a name change, a revision/projection difference may be a
+        // runtime or config edit. It affects launch eligibility, so prohibit
+        // execution rather than treating it as a harmless rename.
+        PreparedProjection::Blocked(vec![PreparedChange::Projection])
+    } else {
+        PreparedProjection::Current
+    }
 }
 
 /// 状态路径，避免调用方拼字符串。

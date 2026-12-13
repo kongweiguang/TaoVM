@@ -21,7 +21,9 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use taovm_application::restore::{RestoreCheckStatus, RestoreMode};
+use taovm_application::restore::{
+    RestoreCheckStatus, RestoreMode, RestorePreflightResult, RestorePreparationState,
+};
 use taovm_application::runtime::MachineRuntimeStatus;
 use taovm_domain::Machine;
 
@@ -64,23 +66,32 @@ fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> String
     if !status.ready {
         return "下一步：处理运行环境问题。".to_owned();
     }
-    if panel.diskless.status == TaskStatus::Running {
-        return "正在检查后端控制通道…".to_owned();
-    }
-    let diskless_passed = panel.diskless.status == TaskStatus::Ready
-        && panel
-            .diskless
-            .value
-            .as_ref()
-            .is_some_and(|result| result.ok);
-    if !diskless_passed {
-        return "下一步：检查后端控制通道。".to_owned();
-    }
-    if panel.preflight.status == TaskStatus::Running {
-        return "正在恢复预检…".to_owned();
+    if let Some(status) = panel
+        .prepared
+        .value
+        .as_ref()
+        .filter(|status| status.recovery_exists)
+    {
+        return match status.state {
+            RestorePreparationState::Current => {
+                "恢复目录已准备；查看“已有恢复准备”的阶段与下一步。".to_owned()
+            }
+            RestorePreparationState::Changed => {
+                "恢复目录已准备，但机器记录已变更；查看变更说明。".to_owned()
+            }
+            RestorePreparationState::Blocked => {
+                "已有恢复准备与当前机器不一致；执行保持禁止，先处理变更。".to_owned()
+            }
+        };
     }
     if panel.prepare.status == TaskStatus::Running {
         return "正在准备恢复目录…".to_owned();
+    }
+    if panel.prepare.value.is_some() {
+        return "恢复准备完成；系统尚未安装。".to_owned();
+    }
+    if panel.preflight.status == TaskStatus::Running {
+        return "正在恢复预检…".to_owned();
     }
     if panel.mode.is_none() {
         return "下一步：选择恢复模式并预检。".to_owned();
@@ -89,12 +100,133 @@ fn next_step(panel: &InstallationPanel, status: &MachineRuntimeStatus) -> String
         return "下一步：进行恢复预检。".to_owned();
     };
     if !preflight.prepare_allowed {
-        return "下一步：处理预检阻断项。".to_owned();
+        return "下一步：处理预检未满足项。".to_owned();
     }
-    if panel.prepare.value.is_none() {
-        return "下一步：准备恢复目录。".to_owned();
+    "下一步：准备恢复目录。".to_owned()
+}
+
+/// Compact view of the launch gate. Grouping the facts keeps the display helper
+/// testable without constructing a full preflight result; technical rows stay in
+/// the details section.
+#[derive(Debug, Clone, Copy)]
+struct LaunchGateView {
+    media_plan_ready: bool,
+    historical_digest_matches: bool,
+    actual_digest_verified: bool,
+    memory: Option<RestoreCheckStatus>,
+    api: Option<RestoreCheckStatus>,
+    partition: Option<RestoreCheckStatus>,
+    space: Option<RestoreCheckStatus>,
+    launch_met: bool,
+}
+
+impl LaunchGateView {
+    /// Extract the compact facts from one preflight result.
+    fn from_result(result: &RestorePreflightResult) -> Self {
+        let status = |id: &str| {
+            result
+                .checks
+                .iter()
+                .find(|check| check.id == id)
+                .map(|check| check.status)
+        };
+        Self {
+            media_plan_ready: result.media_plan_ready,
+            historical_digest_matches: result.historical_digest_matches,
+            actual_digest_verified: result.actual_digest_verified,
+            memory: status("PF-022"),
+            api: status("PF-023"),
+            partition: status("PF-025"),
+            space: status("PF-050"),
+            launch_met: result.launch_prerequisites_met,
+        }
     }
-    "恢复准备完成；系统尚未安装。".to_owned()
+
+    /// Only conditions that are actually unmet, so a passing host does not read
+    /// as if every requirement failed.
+    fn unmet(self) -> Vec<&'static str> {
+        if self.launch_met {
+            return Vec::new();
+        }
+        let mut reasons = Vec::new();
+        if !self.media_plan_ready {
+            reasons.push("介质或运行时未就绪");
+        }
+        if !self.historical_digest_matches {
+            reasons.push("历史绑定与镜像库不一致");
+        }
+        if !self.actual_digest_verified {
+            reasons.push("实际摘要未核对（准备时重算）");
+        }
+        if self.memory != Some(RestoreCheckStatus::Pass) {
+            reasons.push("宿主内存/提交余量未通过");
+        }
+        if self.api != Some(RestoreCheckStatus::Pass) {
+            reasons.push("WHPX API 未确认");
+        }
+        if self.partition != Some(RestoreCheckStatus::Pass) {
+            reasons.push("临时 WHPX 分区自检未通过");
+        }
+        if self.space == Some(RestoreCheckStatus::Fail) {
+            reasons.push("磁盘空间不足");
+        }
+        if reasons.is_empty() {
+            reasons.push("启动前置未满足");
+        }
+        reasons
+    }
+}
+
+/// Extract the compact launch blockers from one preflight result.
+fn launch_unmet_labels(result: &RestorePreflightResult) -> Vec<&'static str> {
+    LaunchGateView::from_result(result).unmet()
+}
+
+/// Reasons the media-execution gate is closed, in a stable display order.
+///
+/// "Not authorized" is only one of several independent gates: without an actual
+/// digest, a reviewed source, a ready media plan or a matching runtime, the user
+/// must not be told that granting authorization alone would allow execution.
+fn media_blocker_labels(
+    media_plan_ready: bool,
+    runtime_matches_binding: bool,
+    historical_digest_matches: bool,
+    actual_digest_verified: bool,
+    source_trusted: bool,
+    media_execution_authorized: bool,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if !media_plan_ready {
+        reasons.push("介质计划未就绪");
+    }
+    if !runtime_matches_binding {
+        reasons.push("运行时与绑定不一致");
+    }
+    if !historical_digest_matches {
+        reasons.push("历史绑定与镜像库不一致");
+    }
+    if !actual_digest_verified {
+        reasons.push("未做实际摘要核对");
+    }
+    if !source_trusted {
+        reasons.push("来源未锁定到内置 Apple 参考记录");
+    }
+    if !media_execution_authorized {
+        reasons.push("未获用户执行授权");
+    }
+    reasons
+}
+
+/// Reasons for one preflight result; used by the details row.
+fn media_execution_blockers(result: &RestorePreflightResult) -> Vec<&'static str> {
+    media_blocker_labels(
+        result.media_plan_ready,
+        result.runtime_matches_binding,
+        result.historical_digest_matches,
+        result.actual_digest_verified,
+        result.source_trusted,
+        result.media_execution_authorized,
+    )
 }
 
 /// Short hash display, used only when diagnostics are expanded.
@@ -271,18 +403,28 @@ impl Workbench {
                         .child("尚未读取运行环境。"),
                 );
             }
+            if let Some(prepared) = self.render_prepared_status(cx) {
+                body = body.child(prepared);
+            }
             return components::card(cx)
-                .child(v_flex().p_4().gap_3().child(body))
+                .child(v_flex().w_full().min_w_0().p_4().gap_3().child(body))
                 .into_any_element();
         };
 
         body = body.child(
             div()
+                .w_full()
                 .text_size(px(12.))
+                .line_height(px(18.))
                 .text_color(cx.theme().foreground)
                 .child(next_step(panel, status)),
         );
         body = body.child(self.render_runtime_binding(machine, status, cx));
+        // The persisted preparation is independent of the runtime status; it
+        // must remain visible after reopening even if the runtime read failed.
+        if let Some(prepared) = self.render_prepared_status(cx) {
+            body = body.child(prepared);
+        }
         if status.bound && status.ready {
             body = body.child(self.render_restore_actions(cx));
         }
@@ -290,7 +432,7 @@ impl Workbench {
             body = body.child(self.render_installation_details(status, cx));
         }
         components::card(cx)
-            .child(v_flex().p_4().gap_3().child(body))
+            .child(v_flex().w_full().min_w_0().p_4().gap_3().child(body))
             .into_any_element()
     }
 
@@ -439,6 +581,155 @@ impl Workbench {
         body.into_any_element()
     }
 
+    /// Existing recovery preparation card.
+    ///
+    /// It is rendered from the read-only status, not from an in-session
+    /// `RestorePrepareResult`, so reopening the workbench shows the persisted
+    /// mode and stage. Keeping it outside the runtime-ready branch means a
+    /// prepared machine still has a place to inspect when the runtime status is
+    /// unavailable; it never writes or deletes recovery files.
+    fn render_prepared_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = &self.installation;
+        let mut body = v_flex().w_full().gap_2();
+        let mut visible = false;
+        if panel.prepared.status == TaskStatus::Running && panel.prepared.value.is_none() {
+            visible = true;
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("正在读取已有恢复准备…"),
+            );
+        }
+        if let Some(error) = panel.prepared.error.as_ref() {
+            visible = true;
+            body = body.child(inline_error(cx, error)).child(
+                Button::new("prepared-status-retry")
+                    .secondary()
+                    .small()
+                    .label("重新读取已有恢复")
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.retry_prepared_status(cx);
+                    })),
+            );
+        }
+        if let Some(status) = panel.prepared.value.as_ref()
+            && status.recovery_exists
+        {
+            visible = true;
+            let (tone, title, note) = match status.state {
+                RestorePreparationState::Current => (
+                    cx.theme().success,
+                    "已有恢复准备",
+                    "恢复目录不会被重复准备、覆盖或删除；如需继续，请按上面的下一步处理。",
+                ),
+                RestorePreparationState::Changed => (
+                    cx.theme().warning,
+                    "已有恢复准备（机器记录已变更）",
+                    "机器在准备后改名，修订与投影随之更新；旧准备仍可查看。严格执行路径当前会因修订变化拒绝，本版本不提供自动重新接入；不要删除或覆盖恢复目录。",
+                ),
+                RestorePreparationState::Blocked => (
+                    cx.theme().danger,
+                    "已有恢复准备（机器变化，执行禁止）",
+                    "准备时的机器归属、配置、镜像或任务状态与当前不一致；不要删除或覆盖恢复目录，恢复原配置或创建新机器。执行保持禁止。",
+                ),
+            };
+            body = body
+                .child(components::hairline(cx))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(tone.alpha(0.08))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_semibold()
+                                        .text_color(tone)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(status.mode_label()),
+                                ),
+                        )
+                        .child(info_row(cx, "恢复模式", status.mode_label().to_owned()))
+                        .child(info_row(cx, "阶段", status.stage_label.clone()))
+                        .child(info_row(
+                            cx,
+                            if status.state == RestorePreparationState::Current {
+                                "下一步"
+                            } else {
+                                "下一步（准备时）"
+                            },
+                            status.next_action.clone(),
+                        ))
+                        .child(info_row(cx, "安装状态", status.installation_label.clone()))
+                        .child(info_row(
+                            cx,
+                            "镜像摘要",
+                            if status.digest_verified {
+                                "准备时已流式重算并匹配绑定"
+                            } else {
+                                "准备记录未包含摘要核对"
+                            },
+                        ))
+                        .when(!status.changes.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_semibold()
+                                    .text_color(tone)
+                                    .child("与准备时不一致："),
+                            )
+                            .children(status.changes.iter().map(|change| {
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("· {change}"))
+                            }))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(note),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("“准备时已流式重算”来自准备阶段；重开不会重复扫描整份 IPSW。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(if status.state == RestorePreparationState::Current {
+                            cx.theme().warning
+                        } else {
+                            tone
+                        })
+                        .child(if status.state == RestorePreparationState::Current {
+                            "已存在恢复准备；准备按钮保持禁用，预检不会重复准备或覆盖目录。"
+                        } else {
+                            "准备按钮保持禁用；严格执行路径仍会复核投影、任务与运行时，本卡片不能绕过。"
+                        }),
+                );
+        }
+        visible.then(|| body.into_any_element())
+    }
+
     /// Diskless check and restore actions. The QMP result is one compact line;
     /// diagnostics are shown only when the user expands details.
     fn render_restore_actions(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -556,20 +847,31 @@ impl Workbench {
 
         let preflight_running = panel.preflight.status == TaskStatus::Running;
         let prepare_running = panel.prepare.status == TaskStatus::Running;
+        let prepared_exists = panel
+            .prepared
+            .value
+            .as_ref()
+            .is_some_and(|status| status.recovery_exists)
+            // A successful prepare in this session already created recovery, even
+            // if the follow-up status read has not returned yet.
+            || panel.prepare.value.is_some();
         let prepare_allowed = panel
             .preflight
             .value
             .as_ref()
-            .is_some_and(|value| value.prepare_allowed);
+            .is_some_and(|value| value.prepare_allowed)
+            && !prepared_exists;
         let preflight_tip = if panel.mode.is_none() {
             "先选择开发恢复或标准恢复"
         } else if preflight_running {
             "预检正在进行"
         } else {
-            "只读检查运行环境、安装镜像与磁盘空间；不会制作介质或启动系统"
+            "检查镜像与磁盘，创建并立即释放临时 WHPX 空分区。不会启动系统"
         };
         let prepare_tip = if panel.mode.is_none() {
             "先选择恢复模式并完成预检"
+        } else if prepared_exists {
+            "已有恢复准备；不能重复准备或覆盖"
         } else if preflight_running {
             "等待恢复预检完成"
         } else if panel.preflight.value.is_none() {
@@ -579,7 +881,7 @@ impl Workbench {
         } else if prepare_running {
             "准备正在进行"
         } else {
-            "预检通过后创建恢复目录；不会制作介质或安装系统"
+            "预检通过后创建恢复目录；摘要重算可取消，发布阶段不可取消；不会制作介质或安装系统"
         };
 
         let mut restore = v_flex()
@@ -587,66 +889,66 @@ impl Workbench {
             .gap_2()
             .child(components::hairline(cx))
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+            h_flex().w_full().min_w_0().items_center().gap_3().child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_size(px(12.)).font_semibold().child("恢复预检"))
                     .child(
-                        v_flex()
-                            .gap_0p5()
+                        div()
+                            .w_full()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
                             .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_semibold()
-                                    .child("恢复预检"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("只读检查运行环境、安装镜像与磁盘空间；不会制作介质或启动系统。"),
+                                "检查镜像与磁盘，创建并立即释放临时 WHPX 空分区。不会启动系统。",
                             ),
                     ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("restore-mode-development")
-                            .small()
-                            .selected(panel.mode == Some(RestoreMode::Development))
-                            .label(RestoreMode::Development.label())
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.installation.mode = Some(RestoreMode::Development);
-                                this.installation.preflight = Default::default();
-                                this.installation.prepare = Default::default();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("restore-mode-standard")
-                            .small()
-                            .selected(panel.mode == Some(RestoreMode::Standard))
-                            .label(RestoreMode::Standard.label())
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.installation.mode = Some(RestoreMode::Standard);
-                                this.installation.preflight = Default::default();
-                                this.installation.prepare = Default::default();
-                                cx.notify();
-                            })),
-                    ),
-            );
+            ),
+        );
+
+        // Existing preparation is rendered above by `render_prepared_status` so
+        // it stays visible even when the runtime status is unavailable.
+
+        restore = restore.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("restore-mode-development")
+                        .small()
+                        .selected(panel.mode == Some(RestoreMode::Development))
+                        .label(RestoreMode::Development.label())
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.installation.mode = Some(RestoreMode::Development);
+                            this.installation.preflight = Default::default();
+                            this.installation.prepare = Default::default();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("restore-mode-standard")
+                        .small()
+                        .selected(panel.mode == Some(RestoreMode::Standard))
+                        .label(RestoreMode::Standard.label())
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.installation.mode = Some(RestoreMode::Standard);
+                            this.installation.preflight = Default::default();
+                            this.installation.prepare = Default::default();
+                            cx.notify();
+                        })),
+                ),
+        );
 
         if let Some(mode) = panel.mode {
             restore = restore.child(
                 div()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("已选择 {}；TaoVM 不会默认替你选择。", mode.label())),
+                    .child(format!("已选择 {}。", mode.label())),
             );
         } else {
             restore = restore.child(
@@ -710,23 +1012,6 @@ impl Workbench {
                 }),
         );
 
-        if panel.mode.is_some() && panel.preflight.value.is_none() {
-            restore = restore.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("下一步：进行恢复预检。"),
-            );
-        }
-        if panel.preflight.value.is_some() && !prepare_allowed {
-            restore = restore.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().warning)
-                    .child("预检未通过或存在未验证项；准备目录保持禁用，展开详情查看阻断项。"),
-            );
-        }
-
         if let Some(error) = panel.preflight.error.as_ref() {
             restore = restore.child(inline_error(cx, error));
         }
@@ -735,7 +1020,13 @@ impl Workbench {
                 .prepare_progress
                 .as_ref()
                 .map(|snapshot| snapshot.snapshot());
+            let publishing = progress
+                .as_ref()
+                .is_some_and(|(phase, _, _)| !phase.cancellable());
             let detail = match progress {
+                Some((phase, _processed, _total)) if publishing => {
+                    format!("{}（此阶段不可取消）", phase.label())
+                }
                 Some((phase, processed, total)) => {
                     format!("{} · {}", phase.label(), progress_bytes(processed, total))
                 }
@@ -762,7 +1053,12 @@ impl Workbench {
                             .ghost()
                             .small()
                             .label("取消准备")
-                            .disabled(panel.prepare.cancel_requested)
+                            .disabled(panel.prepare.cancel_requested || publishing)
+                            .tooltip(if publishing {
+                                "发布阶段不可取消；恢复目录发布后取消不再适用"
+                            } else {
+                                "在当前读取结束前停止；不会删除已发布目录"
+                            })
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.cancel_installation_task(InstallationTask::Prepare, cx)
                             })),
@@ -770,7 +1066,9 @@ impl Workbench {
             );
         }
 
-        if let Some(result) = panel.preflight.value.as_ref() {
+        if let Some(result) = panel.preflight.value.as_ref()
+            && !prepared_exists
+        {
             let passed = result.prepare_allowed;
             let summary = match (passed, result.overall) {
                 (true, RestoreCheckStatus::Pass) => "预检通过 · 准备目录允许 · 实际介质制作关闭",
@@ -784,7 +1082,9 @@ impl Workbench {
             };
             restore = restore.child(
                 div()
+                    .w_full()
                     .text_size(px(12.))
+                    .line_height(px(18.))
                     .font_semibold()
                     .text_color(if passed && result.overall == RestoreCheckStatus::Pass {
                         cx.theme().success
@@ -793,14 +1093,40 @@ impl Workbench {
                     })
                     .child(summary),
             );
+            if prepare_allowed && !result.launch_prerequisites_met {
+                let unmet = launch_unmet_labels(result);
+                restore = restore.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().warning)
+                        .child(format!("启动未满足：{}", unmet.join(" · "))),
+                );
+            }
         }
-        if panel.prepare.value.is_some() {
-            restore = restore.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().success)
-                    .child("恢复目录已准备；系统尚未安装。"),
-            );
+        if let Some(result) = panel.prepare.value.as_ref() {
+            if panel.prepared.value.is_none() {
+                restore = restore.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().success)
+                        .child("恢复目录已准备；系统尚未安装。"),
+                );
+            }
+            if result.cancellation_ignored {
+                restore = restore.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().warning)
+                        .child(
+                            "取消请求到达时 recovery 已发布；发布阶段不可取消，未删除任何文件。",
+                        ),
+                );
+            }
         }
         section.child(restore).into_any_element()
     }
@@ -931,9 +1257,14 @@ impl Workbench {
                     cx,
                     "实际介质制作",
                     if result.media_execution_allowed {
-                        "允许"
+                        "允许".to_owned()
                     } else {
-                        "关闭（未获用户授权）"
+                        let reasons = media_execution_blockers(result);
+                        if reasons.is_empty() {
+                            "关闭".to_owned()
+                        } else {
+                            format!("关闭（未满足：{}）", reasons.join("、"))
+                        }
                     },
                 ))
                 .child(info_row(
@@ -958,10 +1289,28 @@ impl Workbench {
                     cx,
                     "来源可信",
                     if result.source_trusted {
-                        "历史摘要曾与期望值一致"
+                        "镜像库实时证据：内置 Apple 参考记录一致"
                     } else {
-                        "未确认"
+                        "未确认（不等于文件不可用）"
                     },
+                ))
+                .child(info_row(
+                    cx,
+                    "历史绑定信任",
+                    result.binding_trust.label().to_owned(),
+                ))
+                .child(info_row(
+                    cx,
+                    "镜像库实时信任",
+                    result.live_trust.label().to_owned(),
+                ))
+                .child(info_row(
+                    cx,
+                    "参考来源",
+                    result
+                        .source_reference_url
+                        .clone()
+                        .unwrap_or_else(|| "未命中内置 Apple 参考记录".to_owned()),
                 ))
                 .child(info_row(
                     cx,
@@ -988,7 +1337,9 @@ impl Workbench {
                         .gap_0p5()
                         .child(
                             h_flex()
-                                .items_center()
+                                .w_full()
+                                .min_w_0()
+                                .items_start()
                                 .gap_2()
                                 .child(
                                     div()
@@ -1005,7 +1356,10 @@ impl Workbench {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .flex_1()
                                         .text_size(px(11.5))
+                                        .line_height(px(16.))
                                         .text_color(cx.theme().foreground)
                                         .child(check.summary.clone()),
                                 ),
@@ -1013,7 +1367,9 @@ impl Workbench {
                         .when_some(check.remediation.clone(), |this, hint| {
                             this.child(
                                 div()
+                                    .w_full()
                                     .text_size(px(11.))
+                                    .line_height(px(16.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(hint),
                             )
@@ -1036,6 +1392,61 @@ impl Workbench {
                         .child(blocking.clone()),
                 );
             }
+        }
+        if let Some(status) = panel.prepared.value.as_ref()
+            && status.recovery_exists
+        {
+            body = body
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_semibold()
+                        .child("已有恢复准备"),
+                )
+                .child(info_row(cx, "恢复模式", status.mode_label().to_owned()))
+                .child(info_row(
+                    cx,
+                    "阶段",
+                    format!(
+                        "{} ({})",
+                        status.stage_label,
+                        status.stage.clone().unwrap_or_else(|| "-".to_owned())
+                    ),
+                ))
+                .child(info_row(
+                    cx,
+                    if status.state == RestorePreparationState::Current {
+                        "下一步"
+                    } else {
+                        "下一步（准备时）"
+                    },
+                    status.next_action.clone(),
+                ))
+                .child(info_row(cx, "安装状态", status.installation_label.clone()))
+                .child(info_row(
+                    cx,
+                    "一致性",
+                    match status.state {
+                        RestorePreparationState::Current => "与当前机器一致",
+                        RestorePreparationState::Changed => "仅名称/修订/投影变化",
+                        RestorePreparationState::Blocked => "启动关键字段变化，执行禁止",
+                    },
+                ))
+                .when(!status.changes.is_empty(), |this| {
+                    this.child(info_row(cx, "变更", status.changes.join("；")))
+                })
+                .child(info_row(
+                    cx,
+                    "镜像摘要",
+                    if status.digest_verified {
+                        "准备时已流式重算并匹配绑定"
+                    } else {
+                        "准备记录未包含摘要核对"
+                    },
+                ))
+                .when_some(status.image_sha256.clone(), |this, digest| {
+                    this.child(info_row(cx, "实际摘要", short_hash(&digest)))
+                });
         }
         if let Some(result) = panel.prepare.value.as_ref() {
             body = body
@@ -1072,5 +1483,115 @@ mod tests {
         assert_eq!(diskless_status_label(&panel), "未检查");
         assert!(panel.mode.is_none());
         assert!(!panel.show_details);
+        assert_eq!(panel.prepared.status, TaskStatus::Idle);
+        assert!(panel.prepared.value.is_none());
+    }
+
+    /// The media execution row must name every missing gate; "not authorized"
+    /// alone would wrongly imply that authorization is the only remaining step.
+    #[test]
+    fn media_gate_lists_each_unmet_gate_not_just_authorization() {
+        let reasons = media_blocker_labels(true, true, true, false, false, false);
+        assert!(reasons.contains(&"未做实际摘要核对"));
+        assert!(reasons.contains(&"来源未锁定到内置 Apple 参考记录"));
+        assert!(reasons.contains(&"未获用户执行授权"));
+        assert!(!reasons.contains(&"介质计划未就绪"));
+
+        let all_closed = media_blocker_labels(false, false, false, false, false, false);
+        assert_eq!(all_closed.len(), 6);
+        assert!(media_blocker_labels(true, true, true, true, true, true).is_empty());
+    }
+
+    /// A ready runtime with a selected mode and no preflight must point at the
+    /// actual restore step, not at the optional diskless diagnostic.
+    #[test]
+    fn next_step_does_not_require_the_diskless_check() {
+        let status = MachineRuntimeStatus {
+            bound: true,
+            runtime_id: None,
+            runtime_label: Some("Stambha preview.3".to_owned()),
+            manifest_sha256: None,
+            install_rel: None,
+            runtime_present: true,
+            manifest_matches: true,
+            engine_hash_matches: true,
+            firmware_matches: true,
+            firmware_label: "官方预览包 EFI".to_owned(),
+            ready: true,
+            blockers: Vec::new(),
+            notes: Vec::new(),
+        };
+        let selected = InstallationPanel {
+            mode: Some(RestoreMode::Standard),
+            ..InstallationPanel::default()
+        };
+        assert_eq!(next_step(&selected, &status), "下一步：进行恢复预检。");
+        let unselected = InstallationPanel::default();
+        assert_eq!(
+            next_step(&unselected, &status),
+            "下一步：选择恢复模式并预检。"
+        );
+    }
+
+    /// The compact launch line lists only the conditions that are actually
+    /// unmet, instead of reading like every requirement failed.
+    #[test]
+    fn launch_blockers_list_only_unmet_conditions() {
+        assert!(
+            LaunchGateView {
+                media_plan_ready: true,
+                historical_digest_matches: true,
+                actual_digest_verified: true,
+                memory: Some(RestoreCheckStatus::Pass),
+                api: Some(RestoreCheckStatus::Pass),
+                partition: Some(RestoreCheckStatus::Pass),
+                space: Some(RestoreCheckStatus::Pass),
+                launch_met: true,
+            }
+            .unmet()
+            .is_empty()
+        );
+        assert_eq!(
+            LaunchGateView {
+                media_plan_ready: true,
+                historical_digest_matches: true,
+                actual_digest_verified: false,
+                memory: Some(RestoreCheckStatus::Pass),
+                api: Some(RestoreCheckStatus::Pass),
+                partition: Some(RestoreCheckStatus::Pass),
+                space: Some(RestoreCheckStatus::Pass),
+                launch_met: false,
+            }
+            .unmet(),
+            vec!["实际摘要未核对（准备时重算）"]
+        );
+        assert_eq!(
+            LaunchGateView {
+                media_plan_ready: true,
+                historical_digest_matches: true,
+                actual_digest_verified: true,
+                memory: Some(RestoreCheckStatus::Pass),
+                api: Some(RestoreCheckStatus::Pass),
+                partition: Some(RestoreCheckStatus::Warn),
+                space: Some(RestoreCheckStatus::Pass),
+                launch_met: false,
+            }
+            .unmet(),
+            vec!["临时 WHPX 分区自检未通过"]
+        );
+        let mixed = LaunchGateView {
+            media_plan_ready: false,
+            historical_digest_matches: true,
+            actual_digest_verified: true,
+            memory: Some(RestoreCheckStatus::Unverified),
+            api: Some(RestoreCheckStatus::Pass),
+            partition: Some(RestoreCheckStatus::Pass),
+            space: Some(RestoreCheckStatus::Fail),
+            launch_met: false,
+        }
+        .unmet();
+        assert!(mixed.contains(&"介质或运行时未就绪"));
+        assert!(mixed.contains(&"宿主内存/提交余量未通过"));
+        assert!(mixed.contains(&"磁盘空间不足"));
     }
 }

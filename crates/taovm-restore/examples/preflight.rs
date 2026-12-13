@@ -52,6 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         verified_ipsw_sha256: None,
         media_authorization: MediaAuthorization::default(),
         host: HostFacts::default(),
+        // The example reads no image catalog; trust therefore stays unverified
+        // rather than being copied from the machine projection.
+        catalog_trust: taovm_restore::preflight::CatalogTrustEvidence::default(),
         policy: PreflightPolicy::default(),
     };
     match run_preflight(&request, None) {

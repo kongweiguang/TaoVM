@@ -69,16 +69,33 @@ impl ImageArch {
 
 /// How the binding's digest was established.
 ///
-/// This is intentionally narrower than "verified": `VerifiedDigest` means the
-/// streaming SHA-256 matched an expected digest the caller supplied. It does not
-/// mean Apple signed the file or that the expected digest came from Apple.
+/// The three values are deliberately not interchangeable:
+///
+/// * `Unverified` is a locally computed digest. It says nothing about the
+///   source.
+/// * `VerifiedDigest` matched an expected value the caller supplied. The
+///   expected value could have been copied from anywhere, so this is *not* an
+///   official-source claim and must not open the media execution gate.
+/// * `ReferenceVerified` matched a reviewed Apple restore-image record built
+///   into the product (URL, version, build, architecture, size and SHA-256),
+///   using the streamed digest. Only this value means "this content is the
+///   reviewed Apple image"; it is still not a signature check.
+///
+/// A replacement file never inherits the old value: the trust is recomputed
+/// from the bytes actually read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageTrust {
     /// The digest was computed locally but not compared with a trusted value.
     Unverified,
-    /// The digest matched a caller-supplied expected value.
+    /// The digest matched a caller-supplied expected value. Not an official
+    /// source proof.
     VerifiedDigest,
+    /// The streamed digest, size and manifest identity matched a reviewed
+    /// built-in Apple reference record. The wire name matches the catalog/P04
+    /// string (`verified_reference`), not the Rust variant name.
+    #[serde(rename = "verified_reference")]
+    ReferenceVerified,
 }
 
 impl ImageTrust {
@@ -87,6 +104,7 @@ impl ImageTrust {
         match self {
             Self::Unverified => "已计算 SHA-256",
             Self::VerifiedDigest => "导入/校验时摘要一致",
+            Self::ReferenceVerified => "内置 Apple 参考记录一致",
         }
     }
 
@@ -95,6 +113,7 @@ impl ImageTrust {
         match self {
             Self::Unverified => "unverified",
             Self::VerifiedDigest => "verified_digest",
+            Self::ReferenceVerified => "verified_reference",
         }
     }
 }
@@ -369,5 +388,50 @@ mod tests {
         let parsed: ImageBinding = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, binding);
         assert!(text.contains("\"architectures\":[\"arm64\"]"));
+    }
+
+    /// The reviewed-source trust is persisted as `verified_reference` and must
+    /// survive a real serialize/deserialize cycle through the machine aggregate;
+    /// an in-memory-only assertion would not catch a wire-name mismatch.
+    #[test]
+    fn reviewed_reference_binding_roundtrips_through_machine_spec() {
+        let mut binding = macos_binding();
+        binding.trust = ImageTrust::ReferenceVerified;
+        let binding_text = serde_json::to_string(&binding).expect("binding json");
+        assert!(
+            binding_text.contains("\"trust\":\"verified_reference\""),
+            "unexpected wire name: {binding_text}"
+        );
+        let reparsed: ImageBinding = serde_json::from_str(&binding_text).expect("binding read");
+        assert_eq!(reparsed.trust, ImageTrust::ReferenceVerified);
+        assert_eq!(reparsed, binding);
+
+        let mut spec = MachineSpec::new(
+            MachineName::parse("macOS 参考镜像").unwrap(),
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+        )
+        .with_memory_mib(16_384);
+        spec.image = Some(reparsed);
+        let spec_text = serde_json::to_string(&spec).expect("spec json");
+        let parsed_spec: MachineSpec = serde_json::from_str(&spec_text).expect("spec read");
+        assert_eq!(
+            parsed_spec.image.as_ref().map(|image| image.trust),
+            Some(ImageTrust::ReferenceVerified)
+        );
+    }
+
+    /// Machine config stores the trust as text; the JSON name must be exactly the
+    /// stable database/P04 string, otherwise preflight would read an unknown
+    /// value after a restart.
+    #[test]
+    fn trust_wire_names_match_stable_text() {
+        for trust in [
+            ImageTrust::Unverified,
+            ImageTrust::VerifiedDigest,
+            ImageTrust::ReferenceVerified,
+        ] {
+            let encoded = serde_json::to_string(&trust).expect("serialize trust");
+            assert_eq!(encoded, format!("\"{}\"", trust.as_str()));
+        }
     }
 }

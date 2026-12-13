@@ -29,9 +29,9 @@ use taovm_application::{
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
     ObservationResult, OperationResult, RestorePreflightRequest, RestorePreflightResult,
-    RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest, RuntimeInspection,
-    RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest,
+    RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult,
+    StoreError, UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
@@ -504,6 +504,13 @@ impl WorkbenchBackend for ManagerBackend {
         observer: std::sync::Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError> {
         ManagerBackend::prepare_restore(self, request, cancel, observer)
+    }
+
+    /// Read-only existing preparation for the machine overview. No lock is taken
+    /// and no recovery file is created, so reopening the workbench can show the
+    /// persisted mode and stage instead of only "already exists".
+    fn restore_preparation(&self, id: MachineId) -> Result<RestorePreparationStatus, ServiceError> {
+        ManagerBackend::restore_preparation(self, id)
     }
 
     /// Read-only host probe. The caller runs this on a background executor; the

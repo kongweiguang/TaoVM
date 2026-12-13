@@ -6,28 +6,34 @@
 //! SQLite authority. This module checks that all of those agree with the live
 //! machine record before P09 is allowed to create `recovery/`. It never edits a
 //! P04 file, never runs `stela-dev`, never downloads an IPSW and never accepts
-//! Apple or runtime terms. `media_execution_allowed` therefore remains closed.
+//! Apple or runtime terms. The explicit preflight may create and immediately
+//! delete one temporary empty WHPX partition as dynamic evidence; the prepare
+//! revalidation does not create a second one. `media_execution_allowed` therefore
+//! remains closed.
 
 use crate::ManagerBackend;
 use crate::runtime::ensure_real_runtime_dir;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use taovm_application::host::{FeatureState, HostReport, Outcome as HostOutcome};
 use taovm_application::restore::{
     RestoreCheck, RestoreCheckStatus, RestoreMode, RestorePreflightRequest, RestorePreflightResult,
-    RestorePrepareObserver, RestorePreparePhase, RestorePrepareResult,
+    RestorePreparationState, RestorePreparationStatus, RestorePrepareObserver, RestorePreparePhase,
+    RestorePrepareResult,
 };
 use taovm_application::{CancelToken, ServiceError, ServiceErrorCode};
-use taovm_domain::{ImageBinding, ImageTrust, Machine};
+use taovm_domain::{ImageBinding, Machine, MachineId};
 use taovm_images::{
     CancelToken as ImageCancelToken, FnProgress, HashOptions, ImageError, ProgressPhase,
 };
 use taovm_infrastructure::projection::{machine_projection_bytes, runtime_lock_bytes};
 use taovm_restore as restore;
 use taovm_restore::preflight::{
-    CheckStatus, HostFacts, MediaAuthorization, PreflightPolicy, PreflightReport, PreflightRequest,
-    run_preflight,
+    CatalogTrustEvidence, CheckStatus, HostFacts, HostFeatureState, MediaAuthorization,
+    PreflightPolicy, PreflightReport, PreflightRequest, run_preflight,
 };
 use taovm_restore::runtime::{PREVIEW3_BUILD, RuntimePolicy};
+use taovm_restore::store::{PreparedChange, PreparedProjection};
 
 /// Upper bound for the prepare-time IPSW rehash. Generous for a 25 GB image on
 /// a slow disk; the progress callback also observes user cancellation.
@@ -160,14 +166,297 @@ fn next_action_text(action: &restore::state::NextAction) -> String {
     }
 }
 
+/// Convert a P09 stage into a compact Chinese label.
+///
+/// The label is display text only; the stable stage string is kept separately for
+/// diagnostics and persisted state. No label claims an installed guest.
+fn stage_label(stage: restore::state::Stage) -> &'static str {
+    use restore::state::Stage;
+    match stage {
+        Stage::Preparing => "准备中",
+        Stage::Prepared => "已准备",
+        Stage::MediaReady => "等待恢复启动",
+        Stage::Restoring => "正在恢复",
+        Stage::FirstBoot => "首次启动",
+        Stage::SetupAssistant => "设置助理",
+        Stage::Ready => "已就绪",
+        Stage::Blocked => "已阻止",
+        Stage::Failed => "失败",
+    }
+}
+
+/// Convert bytes to MiB without rounding up. A shortfall must stay visible, so
+/// this floors rather than hiding a borderline case behind a rounded value.
+fn bytes_to_mib(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
+
+/// Map the probe's optional-feature state onto P09's copy.
+///
+/// The mapping is explicit so an unknown or newly added state is reported as
+/// unknown instead of being guessed as enabled.
+fn map_host_feature(state: FeatureState) -> HostFeatureState {
+    match state {
+        FeatureState::Enabled => HostFeatureState::Enabled,
+        FeatureState::Disabled => HostFeatureState::Disabled,
+        FeatureState::Absent => HostFeatureState::Absent,
+        FeatureState::Unknown => HostFeatureState::Unknown,
+    }
+}
+
+/// Convert a launch-relevant persisted/current difference to compact Chinese
+/// text. The list is shown under the prepared card so the user can see which
+/// check failed instead of a generic "machine changed".
+fn prepared_change_label(change: PreparedChange) -> &'static str {
+    match change {
+        PreparedChange::MachineId => "机器归属不一致",
+        PreparedChange::Marker => "机器标记不一致",
+        PreparedChange::Resources => "CPU/内存/磁盘配置变化",
+        PreparedChange::Guest => "来宾系统变化",
+        PreparedChange::Image => "安装镜像绑定变化",
+        PreparedChange::Operations => "准备后新增了未完成任务",
+        PreparedChange::Projection => "机器配置投影变化（可能影响启动资格）",
+    }
+}
+
+/// Convert a P06 host report into the facts P09 needs.
+///
+/// Only measured sections become values: an unavailable/unknown memory or WHPX
+/// section leaves the corresponding facts empty and keeps the probe's reason in
+/// `note`, so the preflight shows "unverified" rather than a fabricated pass.
+/// Physical availability, commit headroom, the WHPX API result and the optional
+/// feature state stay separate all the way into the report.
+pub(crate) fn host_facts_from_report(report: &HostReport) -> HostFacts {
+    let mut notes = Vec::new();
+    let (physical_available_mib, commit_limit_mib, commit_available_mib) = match &report.memory {
+        HostOutcome::Available { value } => (
+            Some(bytes_to_mib(value.free_physical_bytes)),
+            value.commit_limit_bytes.map(bytes_to_mib),
+            value.available_commit_bytes.map(bytes_to_mib),
+        ),
+        HostOutcome::Unavailable { reason } => {
+            notes.push(format!("内存探测不可用：{reason}"));
+            (None, None, None)
+        }
+        HostOutcome::Unknown { reason } => {
+            notes.push(format!("内存探测未完成：{reason}"));
+            (None, None, None)
+        }
+    };
+    let (whpx_api_present, whpx_feature, whpx_check_note) = match &report.whpx {
+        HostOutcome::Available { value } => (
+            value.api_hypervisor_present,
+            value.optional_feature.map(map_host_feature),
+            value.note.clone(),
+        ),
+        HostOutcome::Unavailable { reason } => {
+            notes.push(format!("WHPX 探测不可用：{reason}"));
+            (None, None, None)
+        }
+        HostOutcome::Unknown { reason } => {
+            notes.push(format!("WHPX 探测未完成：{reason}"));
+            (None, None, None)
+        }
+    };
+    if let Some(note) = whpx_check_note {
+        notes.push(note);
+    }
+    HostFacts {
+        physical_available_mib,
+        commit_limit_mib,
+        commit_available_mib,
+        whpx_api_present,
+        whpx_feature,
+        // The normal P06 probe never creates a partition. Only the explicit P09
+        // preflight fills these fields via the separate host adapter call.
+        whpx_partition_passed: None,
+        whpx_partition_released: false,
+        whpx_partition_detail: None,
+        note: (!notes.is_empty()).then(|| notes.join("；")),
+        source: "P06 宿主探测（只读）".to_owned(),
+    }
+}
+
+/// Apply the explicit P09 partition self-check to the host facts.
+///
+/// The dynamic report always fills the partition fields. Only when the whole
+/// cycle passed (the self-check reaches that state only after verifying
+/// present=1, written=4 and all five HRESULTs) and the P06 WHPX section left the
+/// API fact empty does it supplement `whpx_api_present`. A definitive P06
+/// `Some(false)` is never overwritten. The original P06 note and source are
+/// preserved and the supplement is appended, so a static conflict or a missing
+/// P06 segment remains visible.
+pub(crate) fn apply_partition_report(
+    facts: &mut HostFacts,
+    report: &taovm_host::WhpxPartitionReport,
+) {
+    facts.whpx_partition_passed = report.passed;
+    facts.whpx_partition_released = report.released;
+    facts.whpx_partition_detail = Some(report.detail.clone());
+    if facts.whpx_api_present.is_none() && report.passed == Some(true) {
+        facts.whpx_api_present = Some(true);
+        facts.source = format!("{} + 本次临时分区自检", facts.source);
+        let supplement = "P06 WHPX 段不可用；已由本次临时分区自检补充 API present=1/written=4";
+        facts.note = Some(match facts.note.take() {
+            Some(note) if !note.is_empty() => format!("{note}；{supplement}"),
+            _ => supplement.to_owned(),
+        });
+    }
+}
+
+impl ManagerBackend {
+    /// Measure the host facts for a restore preflight.
+    ///
+    /// The preflight must not pretend it knows the host: it asks P06's fixed,
+    /// read-only probe for measured system facts. No runtime or firmware path is
+    /// supplied, so the 940-file runtime verification and the 25 GB IPSW hash are
+    /// not repeated here; report sections other than memory/WHPX are ignored. A
+    /// non-cancel probe failure is downgraded to unverified facts with the reason,
+    /// because the preflight still has value while the host evidence is missing;
+    /// cancellation remains a cancellation.
+    fn host_facts_for_preflight(
+        &self,
+        cancel: &CancelToken,
+        run_partition_check: bool,
+    ) -> Result<HostFacts, ServiceError> {
+        let options = taovm_host::ProbeOptions::new().with_data_dir(self.data_root.clone());
+        let mut facts = match taovm_host::HostProbe::new(options).probe_with_cancel(cancel) {
+            Ok(report) => host_facts_from_report(&report),
+            Err(taovm_host::ProbeError::Cancelled) => return Err(ServiceError::cancelled()),
+            Err(error) => HostFacts {
+                note: Some(format!("宿主探测失败：{error}")),
+                source: "P06 宿主探测（失败）".to_owned(),
+                ..HostFacts::default()
+            },
+        };
+        if run_partition_check {
+            // Only the explicit P09 preflight calls this. Normal P06/settings
+            // never creates a partition.
+            let report =
+                taovm_host::whpx_partition_self_check(cancel).map_err(|error| match error {
+                    taovm_host::ProbeError::Cancelled => ServiceError::cancelled(),
+                    other => ServiceError::new(
+                        ServiceErrorCode::RestorePreflightFailed,
+                        format!("临时分区自检未完成：{other}"),
+                    ),
+                })?;
+            apply_partition_report(&mut facts, &report);
+        }
+        Ok(facts)
+    }
+
+    /// Read back an existing recovery preparation for the overview.
+    ///
+    /// This is display-only: `read_prepared_state` opens no lock, writes nothing
+    /// and classifies a name/revision change instead of rejecting the card. It
+    /// never authorizes execution; the strict reader remains in the launch path.
+    /// A missing recovery is a normal "absent" value, not an error.
+    pub(crate) fn restore_preparation(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<RestorePreparationStatus, ServiceError> {
+        // Reject an unknown or undecodable machine before reading any directory.
+        let _ = self.service.get_machine(machine_id)?;
+        let machine_dir = self
+            .store
+            .data_root()
+            .machine_dir(machine_id)
+            .map_err(ServiceError::from)?;
+        let Some(prepared) =
+            taovm_restore::store::read_prepared_state(&machine_dir).map_err(|error| {
+                let mapped = map_restore_error(error, ServiceErrorCode::RestorePreflightFailed);
+                if mapped.hint().is_some() {
+                    mapped
+                } else {
+                    mapped
+                        .with_hint("不要删除或覆盖恢复目录；先修复机器记录，或创建新机器后重新准备")
+                }
+            })?
+        else {
+            return Ok(RestorePreparationStatus::absent(machine_id));
+        };
+        let record = prepared.record;
+        let (state, changes) = match prepared.projection {
+            PreparedProjection::Current => (RestorePreparationState::Current, Vec::new()),
+            PreparedProjection::DisplayOnly {
+                display_name_changed,
+                revision_changed,
+                projection_changed,
+            } => {
+                let mut changes = Vec::new();
+                if display_name_changed {
+                    changes.push("机器名称已更改".to_owned());
+                }
+                if revision_changed {
+                    changes.push("机器修订号已更新".to_owned());
+                }
+                if projection_changed {
+                    changes.push("机器配置投影已更新".to_owned());
+                }
+                (RestorePreparationState::Changed, changes)
+            }
+            PreparedProjection::Blocked(changes) => (
+                RestorePreparationState::Blocked,
+                changes
+                    .into_iter()
+                    .map(|change| prepared_change_label(change).to_owned())
+                    .collect(),
+            ),
+        };
+        let layout = restore::layout::RecoveryLayout::open(&machine_dir)
+            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestorePreflightFailed))?;
+        let next_action = match record.next_action(&layout) {
+            Ok(action) => user_facing(next_action_text(&action)),
+            Err(error) => user_facing(error.diagnostic.message),
+        };
+        // The prepare-time actual digest is persisted in `restore-state.json`.
+        // Reading it back lets the overview show that the 25 GiB file was really
+        // re-hashed, without hashing it again just to reopen the page.
+        let image_sha256 = record.image.verified_content_sha256.clone();
+        let digest_verified = image_sha256.as_deref().is_some_and(|value| {
+            record
+                .p04
+                .image
+                .as_ref()
+                .is_some_and(|binding| value.eq_ignore_ascii_case(&binding.content_sha256))
+        });
+        Ok(RestorePreparationStatus {
+            machine_id,
+            recovery_exists: true,
+            mode: Some(if record.resources.development_restore {
+                RestoreMode::Development
+            } else {
+                RestoreMode::Standard
+            }),
+            stage: Some(record.stage.as_str().to_owned()),
+            stage_label: stage_label(record.stage).to_owned(),
+            next_action,
+            installation_label: if record.stage.is_terminal_success() {
+                "恢复阶段已到达就绪；系统安装结果仍需实际验收".to_owned()
+            } else {
+                "未安装（恢复准备不等于安装完成）".to_owned()
+            },
+            digest_verified,
+            image_sha256,
+            state,
+            changes,
+        })
+    }
+}
+
 impl ManagerBackend {
     /// Shared raw preflight. The raw P09 report is kept for `prepare`, while the
     /// view receives a path-free contract with stable check codes.
+    ///
+    /// `run_partition_check` is true only for the explicit preflight. The
+    /// prepare-time revalidation reuses the host facts without creating a second
+    /// temporary partition; the launch gate is not part of prepare.
     fn preflight_p09(
         &self,
         request: &RestorePreflightRequest,
         verified_ipsw_sha256: Option<String>,
         cancel: &CancelToken,
+        run_partition_check: bool,
     ) -> Result<(PreflightReport, PreflightRequest, RestorePreflightResult), ServiceError> {
         cancel.check()?;
         let machine = self.service.get_machine(request.machine_id)?;
@@ -234,13 +523,27 @@ impl ManagerBackend {
             .with_hint("在机器配置中绑定已核对的 IPSW；恢复准备不会猜测镜像")
         })?;
         // The catalog is the path/digest authority; the machine snapshot may
-        // predate a relocation or an explicit re-verification.
+        // predate a relocation or an explicit re-verification. Read the live row
+        // separately so trust evidence is never copied from the historical
+        // binding.
         let image = self.images.current_binding(image_snapshot)?;
+        let image_record = self.images.record(image.reference_id)?.ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::RestorePreflightFailed,
+                "镜像库中找不到这台虚拟机绑定的镜像引用",
+            )
+            .with_hint("刷新镜像库；不要按文件名猜测")
+        })?;
         let historical_digest_matches = image_snapshot
             .content_sha256
             .eq_ignore_ascii_case(&image.content_sha256)
             && image_snapshot.size_bytes == image.size_bytes;
-        let source_trusted = image.trust == ImageTrust::VerifiedDigest;
+        let live_trust = image_record.trust;
+        let binding_trust = image_snapshot.trust;
+        let source_reference_url = image_record
+            .source_reference
+            .as_ref()
+            .map(|reference| reference.source_url.clone());
         if image.path.trim().is_empty() {
             return Err(p04_mismatch("镜像绑定缺少路径"));
         }
@@ -249,6 +552,17 @@ impl ManagerBackend {
             return Err(p04_mismatch("镜像路径不是绝对路径"));
         }
         let digest_supplied = verified_ipsw_sha256.is_some();
+        // P06 facts are measured for every preflight instead of being invented
+        // here. No runtime or firmware asset is passed, so neither the 940-file
+        // verification nor the 25 GiB IPSW hash is repeated; no Windows setting
+        // is changed.
+        let host = self.host_facts_for_preflight(cancel, run_partition_check)?;
+        let catalog_trust = CatalogTrustEvidence {
+            trust: live_trust.as_str().to_owned(),
+            content_sha256: Some(image_record.content_sha256.clone()),
+            source_url: source_reference_url.clone(),
+            source: "镜像库当前引用".to_owned(),
+        };
         let runtime_policy = RuntimePolicy {
             verify_all_files: true,
             ..RuntimePolicy::default()
@@ -264,7 +578,8 @@ impl ManagerBackend {
             // Never supply authorization here. Media execution must remain a
             // separate, explicit user action outside this preflight.
             media_authorization: MediaAuthorization::default(),
-            host: HostFacts::default(),
+            host,
+            catalog_trust,
             policy: PreflightPolicy {
                 runtime: runtime_policy,
                 ..PreflightPolicy::default()
@@ -307,6 +622,9 @@ impl ManagerBackend {
             notes.push("预检使用的运行时与机器绑定不一致；准备门禁保持关闭".to_owned());
         }
         let gates = &report.gates;
+        // Use P09's exact reviewed digest/URL verdict, not a weaker local guess
+        // from the stored trust string.
+        let source_trusted = gates.source_trust_ok;
         let actual_digest_verified = digest_supplied && !gates.digest_recheck_required;
         let result = RestorePreflightResult {
             machine_id: request.machine_id,
@@ -329,6 +647,9 @@ impl ManagerBackend {
             actual_digest_verified,
             digest_recheck_required: gates.digest_recheck_required,
             source_trusted,
+            binding_trust,
+            live_trust,
+            source_reference_url,
             media_execution_authorized: false,
             installed: false,
             installation_label: "未安装（预检与准备不会安装系统）".to_owned(),
@@ -345,7 +666,7 @@ impl ManagerBackend {
         request: RestorePreflightRequest,
         cancel: &CancelToken,
     ) -> Result<RestorePreflightResult, ServiceError> {
-        self.preflight_p09(&request, None, cancel)
+        self.preflight_p09(&request, None, cancel, true)
             .map(|(_, _, result)| result)
     }
 
@@ -369,7 +690,8 @@ impl ManagerBackend {
         );
         let actual = self.rehash_ipsw(&image, cancel, observer.as_ref())?;
         observer.observe(RestorePreparePhase::VerifyingRuntime, 0, None);
-        let (report, p09_request, summary) = self.preflight_p09(&request, Some(actual), cancel)?;
+        let (report, p09_request, summary) =
+            self.preflight_p09(&request, Some(actual), cancel, false)?;
         cancel.check()?;
         if !summary.prepare_allowed
             || summary.digest_recheck_required
@@ -387,8 +709,13 @@ impl ManagerBackend {
             }));
         }
         observer.observe(RestorePreparePhase::CreatingRecovery, 0, None);
+        // Recovery publication is atomic and not cancellable once entered. A
+        // request that arrived before this point stops here, so no directory is
+        // published; a request during the publish is reported after it returns.
+        cancel.check()?;
         let orchestrator = restore::Orchestrator::prepare(&report, &p09_request)
             .map_err(|error| map_restore_error(error, ServiceErrorCode::RestorePrepareFailed))?;
+        let cancellation_ignored = cancel.is_cancelled();
         let stage = orchestrator.record().stage.as_str().to_owned();
         let next_action = orchestrator
             .next_action()
@@ -399,6 +726,7 @@ impl ManagerBackend {
             stage,
             next_action,
             installation_label: "未安装（recovery 已准备，安装尚未开始）".to_owned(),
+            cancellation_ignored,
         })
     }
 

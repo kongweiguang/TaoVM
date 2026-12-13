@@ -9,7 +9,7 @@
 //! that a read-only preparation is allowed.
 
 use serde::{Deserialize, Serialize};
-use taovm_domain::MachineId;
+use taovm_domain::{ImageTrust, MachineId};
 
 /// Explicit restore mode. There is no default recommendation: the user chooses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,8 +91,20 @@ pub struct RestorePreflightResult {
     /// True when the catalog's historical digest was used and prepare must
     /// re-read the image before creating recovery.
     pub digest_recheck_required: bool,
-    /// The catalog's digest was matched against a user-supplied expected value.
+    /// True when the catalog's live row was promoted against a reviewed Apple
+    /// reference record. This is live evidence from the image library, not the
+    /// machine's historical binding value.
     pub source_trusted: bool,
+    /// Trust stored in the machine record when the image was bound. It is
+    /// historical: it must be shown for audit but never used as live proof.
+    pub binding_trust: ImageTrust,
+    /// Trust derived from the live catalog row. A machine created before an
+    /// upgrade inherits this value by reading the catalog, without rewriting its
+    /// own configuration.
+    pub live_trust: ImageTrust,
+    /// Official URL from the reviewed record when the live row is verified.
+    /// Display only; the digest comparison is the proof.
+    pub source_reference_url: Option<String>,
     /// Explicit user authorization for media creation. Product wiring never
     /// sets this; it is separate from the historical digest and prepare gate.
     pub media_execution_authorized: bool,
@@ -115,6 +127,84 @@ impl RestorePreflightResult {
     }
 }
 
+/// How the persisted preparation relates to the current P04 projection.
+///
+/// `Changed` covers name/revision/projection-only changes and stays displayable;
+/// `Blocked` means a launch-relevant field changed and execution must remain
+/// prohibited. Neither variant bypasses the strict execution-path checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePreparationState {
+    #[default]
+    Current,
+    Changed,
+    Blocked,
+}
+
+/// Read-only view of an existing P09 recovery directory.
+///
+/// Reopening the workbench must not claim "recovery already exists" without a
+/// place to see what it is. This value is read from `restore-state.json` (never
+/// written by the status read), so it can show the mode and stage of a
+/// preparation created in an earlier session. It is not an installation proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePreparationStatus {
+    pub machine_id: MachineId,
+    /// False when this machine has no `recovery/` directory yet.
+    pub recovery_exists: bool,
+    /// Mode persisted by the preparation, when it can be read.
+    pub mode: Option<RestoreMode>,
+    /// Stable stage name from P09, for diagnostics.
+    pub stage: Option<String>,
+    /// Chinese stage label for the compact view.
+    pub stage_label: String,
+    /// Next action text from P09, without internal phase abbreviations.
+    pub next_action: String,
+    /// Installation is not implied by preparation; this label says so.
+    pub installation_label: String,
+    /// True when the persisted preparation recorded the actual streamed IPSW
+    /// digest and it matches the machine's binding. This is how the preflight's
+    /// "actual digest" gate survives a restart without re-reading 25 GiB.
+    #[serde(default)]
+    pub digest_verified: bool,
+    /// The persisted actual digest, display only.
+    #[serde(default)]
+    pub image_sha256: Option<String>,
+    /// Whether the persisted preparation still matches the current machine.
+    #[serde(default)]
+    pub state: RestorePreparationState,
+    /// User-facing differences from the current P04 projection.
+    #[serde(default)]
+    pub changes: Vec<String>,
+}
+
+impl RestorePreparationStatus {
+    /// No recovery directory: the restore actions remain available.
+    pub fn absent(machine_id: MachineId) -> Self {
+        Self {
+            machine_id,
+            recovery_exists: false,
+            mode: None,
+            stage: None,
+            stage_label: "尚未准备".to_owned(),
+            next_action: "选择恢复模式并完成预检".to_owned(),
+            installation_label: "未安装".to_owned(),
+            digest_verified: false,
+            image_sha256: None,
+            state: RestorePreparationState::Current,
+            changes: Vec::new(),
+        }
+    }
+
+    /// 界面上的恢复模式文案；状态读取失败时为未知。
+    pub fn mode_label(&self) -> &'static str {
+        match self.mode {
+            Some(mode) => mode.label(),
+            None => "未记录",
+        }
+    }
+}
+
 /// Streaming IPSW digest phase, reported to the view during `prepare`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -132,6 +222,13 @@ impl RestorePreparePhase {
             Self::VerifyingRuntime => "正在复查运行时",
             Self::CreatingRecovery => "正在创建恢复目录",
         }
+    }
+
+    /// Whether a user cancellation can still stop this phase before recovery is
+    /// published. The publish step is atomic: once it starts, a late request is
+    /// reported instead of pretending the operation was cancelled.
+    pub const fn cancellable(self) -> bool {
+        !matches!(self, Self::CreatingRecovery)
     }
 }
 
@@ -157,6 +254,12 @@ pub struct RestorePrepareResult {
     pub stage: String,
     pub next_action: String,
     pub installation_label: String,
+    /// True when the user requested cancellation after the non-cancellable
+    /// publish step had already completed. The recovery is valid and remains;
+    /// the UI must say that cancellation no longer applies instead of showing a
+    /// silent success.
+    #[serde(default)]
+    pub cancellation_ignored: bool,
 }
 
 #[cfg(test)]
@@ -181,6 +284,9 @@ mod tests {
             actual_digest_verified: false,
             digest_recheck_required: true,
             source_trusted: false,
+            binding_trust: ImageTrust::Unverified,
+            live_trust: ImageTrust::Unverified,
+            source_reference_url: None,
             media_execution_authorized: false,
             installed: false,
             installation_label: "未安装".to_owned(),
@@ -188,5 +294,38 @@ mod tests {
         };
         assert!(result.stage_label().contains("未安装"));
         assert_eq!(result.installation_label, "未安装");
+    }
+
+    /// A prepared recovery read back after reopening carries the persisted mode
+    /// and stage; it is still explicitly not an installed guest.
+    #[test]
+    fn prepared_status_keeps_mode_and_non_installation_label() {
+        let status = RestorePreparationStatus {
+            machine_id: MachineId::new_v4(),
+            recovery_exists: true,
+            mode: Some(RestoreMode::Standard),
+            stage: Some("prepared".to_owned()),
+            stage_label: "已准备".to_owned(),
+            next_action: "等待制作介质".to_owned(),
+            installation_label: "未安装".to_owned(),
+            digest_verified: true,
+            image_sha256: Some("a".repeat(64)),
+            state: RestorePreparationState::Current,
+            changes: Vec::new(),
+        };
+        assert_eq!(status.mode_label(), "标准恢复");
+        assert!(status.installation_label.contains("未安装"));
+        let absent = RestorePreparationStatus::absent(MachineId::new_v4());
+        assert!(!absent.recovery_exists);
+        assert_eq!(absent.mode_label(), "未记录");
+    }
+
+    /// The publish phase is the only non-cancellable part; the UI must be able to
+    /// state that boundary before the user clicks cancel.
+    #[test]
+    fn publish_phase_is_not_cancellable() {
+        assert!(RestorePreparePhase::VerifyingIpsw.cancellable());
+        assert!(RestorePreparePhase::VerifyingRuntime.cancellable());
+        assert!(!RestorePreparePhase::CreatingRecovery.cancellable());
     }
 }

@@ -110,6 +110,11 @@ impl ImageOrigin {
 }
 
 /// Digest verification state for one reference.
+///
+/// The variants are kept separate because they answer different questions: a
+/// locally computed digest, a match against a value the caller pasted, and a
+/// match against a reviewed built-in Apple record. Only the last one may be
+/// presented as a trusted source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -121,6 +126,11 @@ pub enum TrustState {
     /// library cannot judge where that expectation came from; it records only
     /// that the comparison passed.
     TrustedDigest,
+    /// The streamed digest, size and manifest identity matched a reviewed
+    /// Apple reference record from [`crate::apple`]. This is not a signature
+    /// check, and it is never inferred from a file name or a pasted value.
+    #[serde(rename = "verified_reference")]
+    ReferenceVerified,
 }
 
 impl TrustState {
@@ -130,6 +140,7 @@ impl TrustState {
         match self {
             Self::Unverified => "unverified",
             Self::TrustedDigest => "trusted_digest",
+            Self::ReferenceVerified => "verified_reference",
         }
     }
 
@@ -139,6 +150,7 @@ impl TrustState {
         match value {
             "unverified" => Some(Self::Unverified),
             "trusted_digest" => Some(Self::TrustedDigest),
+            "verified_reference" => Some(Self::ReferenceVerified),
             _ => None,
         }
     }

@@ -416,13 +416,35 @@ fn firmware_virtualization_row(enabled: Option<bool>) -> Row {
     }
 }
 
-/// Memory total and currently free RAM, both with units.
+/// Memory total, currently free RAM and the commit headroom.
+///
+/// Free physical memory and available commit are different facts: Windows can
+/// refuse a VM allocation because of the commit limit even when RAM looks free.
+/// They are shown as separate rows so the restore preflight gate has visible
+/// evidence instead of a single ambiguous number.
 fn memory_group(report: &HostReport) -> RowGroup {
     let mut rows = Vec::new();
     match &report.memory {
         Outcome::Available { value } => {
             rows.push(memory_row(value));
             rows.push(Row::new("当前空闲", format_gib(value.free_physical_bytes)));
+            match (value.commit_limit_bytes, value.available_commit_bytes) {
+                (Some(limit), Some(available)) => {
+                    rows.push(
+                        Row::new("提交上限", format_gib(limit))
+                            .note("系统报告的提交上限；不是物理内存总量"),
+                    );
+                    rows.push(
+                        Row::new("可用提交", format_gib(available))
+                            .note("分配虚拟机内存时会与物理可用量分别核对"),
+                    );
+                }
+                _ => rows.push(
+                    Row::new("提交上限", "未报告")
+                        .tone(RowTone::Warning)
+                        .note("恢复预检不会据此假定内存足够；重启探测可重试"),
+                ),
+            }
         }
         other => rows.push(outcome_row("物理内存", other)),
     }
@@ -1195,6 +1217,8 @@ mod tests {
         report.memory = Outcome::available(MemoryFacts {
             total_bytes: 64 * 1024 * 1024 * 1024,
             free_physical_bytes: 32 * 1024 * 1024 * 1024,
+            commit_limit_bytes: Some(96 * 1024 * 1024 * 1024),
+            available_commit_bytes: Some(48 * 1024 * 1024 * 1024),
         });
         report.data_disk = Outcome::available(DiskFacts {
             root: "C:".to_owned(),
@@ -1210,6 +1234,20 @@ mod tests {
             .expect("memory group");
         assert_eq!(memory.rows[0].value, "64.0 GiB");
         assert_eq!(memory.rows[1].value, "32.0 GiB");
+        // Physical availability and commit headroom are separate rows: the
+        // restore gate checks both and must not hide one behind the other.
+        assert!(
+            memory
+                .rows
+                .iter()
+                .any(|row| { row.label == "提交上限" && row.value == "96.0 GiB" })
+        );
+        assert!(
+            memory
+                .rows
+                .iter()
+                .any(|row| { row.label == "可用提交" && row.value == "48.0 GiB" })
+        );
         let disk = groups
             .iter()
             .find(|group| group.title == "数据盘")

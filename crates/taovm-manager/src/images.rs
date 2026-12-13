@@ -103,6 +103,21 @@ impl ImageWorkspace {
         Ok(ImageLibraryView { images, issues })
     }
 
+    /// Read one reference with derived presence. Used by source-evidence checks
+    /// (preflight) so the live catalog row, not the machine's historical
+    /// snapshot, decides the current trust.
+    pub fn record(&self, reference_id: i64) -> Result<Option<ImageRecord>, ServiceError> {
+        let catalog = self.open_catalog()?;
+        let Some(reference) = catalog
+            .get_reference(reference_id)
+            .map_err(map_catalog_error)?
+        else {
+            return Ok(None);
+        };
+        let presence = observe_presence(&reference);
+        Ok(Some(record_from_reference(&reference, presence)))
+    }
+
     /// Import one file. Everything here runs on the caller's worker thread.
     ///
     /// `commit_check` runs inside the catalog write transaction only when an
@@ -377,12 +392,13 @@ pub(crate) fn current_binding_in(
         )
         .with_hint("在镜像库中重新定位或重新导入后再使用"));
     }
-    let binding = binding_from_reference(&reference).ok_or_else(|| {
-        ServiceError::new(
-            ServiceErrorCode::ImageRejected,
-            "所选镜像的格式或架构无法映射为可安装介质",
-        )
-    })?;
+    let binding =
+        binding_from_reference(&reference, taovm_images::APPLE_REFERENCES).ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::ImageRejected,
+                "所选镜像的格式或架构无法映射为可安装介质",
+            )
+        })?;
     Ok(binding)
 }
 
@@ -513,9 +529,48 @@ pub(crate) fn usage_from_machines(
         .unwrap_or_default()
 }
 
+/// Reconcile the stored trust with the reviewed Apple records.
+///
+/// A stored `verified_reference` is accepted only when the row's digest, size
+/// and manifest identity still match a record built into this binary; a forged
+/// or stale claim is shown as unverified rather than trusted. `matched` is
+/// returned even for an unverified reference so the UI can tell the user that an
+/// explicit re-verify is available without implying the file is already proven.
+pub(crate) fn reconcile_trust<'a>(
+    reference: &CatalogReference,
+    references: &'a [taovm_images::AppleReference],
+) -> (ImageTrust, Option<&'a taovm_images::AppleReference>) {
+    let matched = taovm_images::apple::match_reference(
+        references,
+        &reference.sha256,
+        reference.size_bytes,
+        reference.format,
+        &reference.metadata,
+    );
+    let trust = match reference.trust {
+        taovm_images::TrustState::ReferenceVerified if matched.is_some() => {
+            ImageTrust::ReferenceVerified
+        }
+        taovm_images::TrustState::ReferenceVerified => ImageTrust::Unverified,
+        taovm_images::TrustState::TrustedDigest => ImageTrust::VerifiedDigest,
+        _ => ImageTrust::Unverified,
+    };
+    (trust, matched)
+}
+
 /// Convert a catalog row to the UI read model. The presence value is supplied by
 /// the caller because it requires filesystem access the catalog does not own.
 fn record_from_reference(reference: &CatalogReference, presence: ImagePresence) -> ImageRecord {
+    record_from_reference_with_references(reference, presence, taovm_images::APPLE_REFERENCES)
+}
+
+/// Read-model conversion against an explicit reviewed table. Tests use this to
+/// prove promotion and downgrade without a real Apple image.
+pub(crate) fn record_from_reference_with_references(
+    reference: &CatalogReference,
+    presence: ImagePresence,
+    references: &[taovm_images::AppleReference],
+) -> ImageRecord {
     let metadata = &reference.metadata;
     let architectures = metadata
         .architectures
@@ -529,6 +584,16 @@ fn record_from_reference(reference: &CatalogReference, presence: ImagePresence) 
     let format_label = match reference.format {
         taovm_images::ImageFormat::Ipsw => "IPSW".to_owned(),
         _ => "未识别格式".to_owned(),
+    };
+    let (trust, matched) = reconcile_trust(reference, references);
+    let source_reference = if trust == ImageTrust::ReferenceVerified {
+        matched.map(|record| taovm_application::ImageSourceReference {
+            source_url: record.source_url.to_owned(),
+            product_version: record.product_version.to_owned(),
+            product_build: record.product_build.to_owned(),
+        })
+    } else {
+        None
     };
     ImageRecord {
         reference_id: reference.ref_id,
@@ -546,15 +611,13 @@ fn record_from_reference(reference: &CatalogReference, presence: ImagePresence) 
         product_build: metadata.product_build.clone(),
         architectures,
         size_bytes: reference.size_bytes,
-        trust: match reference.trust {
-            taovm_images::TrustState::Unverified => ImageTrust::Unverified,
-            taovm_images::TrustState::TrustedDigest => ImageTrust::VerifiedDigest,
-            _ => ImageTrust::Unverified,
-        },
+        trust,
         verified_at: reference.verified_at,
+        source_reference,
+        builtin_reference_known: matched.is_some(),
         last_seen_at: reference.last_seen_at,
         presence,
-        binding: binding_from_reference(reference),
+        binding: binding_from_reference(reference, references),
     }
 }
 
@@ -563,7 +626,10 @@ fn record_from_reference(reference: &CatalogReference, presence: ImagePresence) 
 ///
 /// IPSW is macOS-only by definition. A future ISO inspector must add an explicit
 /// mapping instead of guessing a family from a display string.
-fn binding_from_reference(reference: &CatalogReference) -> Option<ImageBinding> {
+fn binding_from_reference(
+    reference: &CatalogReference,
+    references: &[taovm_images::AppleReference],
+) -> Option<ImageBinding> {
     let family = match reference.format {
         taovm_images::ImageFormat::Ipsw => GuestFamily::Macos,
         _ => return None,
@@ -595,11 +661,7 @@ fn binding_from_reference(reference: &CatalogReference) -> Option<ImageBinding> 
         product_build: reference.metadata.product_build.clone(),
         architectures,
         size_bytes: reference.size_bytes,
-        trust: match reference.trust {
-            taovm_images::TrustState::Unverified => ImageTrust::Unverified,
-            taovm_images::TrustState::TrustedDigest => ImageTrust::VerifiedDigest,
-            _ => ImageTrust::Unverified,
-        },
+        trust: reconcile_trust(reference, references).0,
     })
 }
 
@@ -772,7 +834,7 @@ fn parse_expected(value: Option<&str>) -> Result<Option<Sha256Digest>, ServiceEr
 /// Retryability is decided here: transient I/O and cancellation are retryable,
 /// a digest mismatch or an unsupported file is not (the user must choose another
 /// file or fix the expectation).
-fn map_image_error(error: ImageError) -> ServiceError {
+pub(crate) fn map_image_error(error: ImageError) -> ServiceError {
     let message = error.to_string();
     match error {
         ImageError::Cancelled => ServiceError::cancelled(),
@@ -836,18 +898,49 @@ fn map_image_error(error: ImageError) -> ServiceError {
             .retryable(true)
             .with_hint("刷新镜像库；已存在的引用可直接使用，不需要重复导入")
         }
-        ImageError::CatalogEmpty { .. }
-        | ImageError::CatalogForeign { .. }
-        | ImageError::CatalogNotSqlite { .. }
-        | ImageError::CatalogPathRejected { .. }
-        | ImageError::CatalogSchemaMismatch { .. }
+        ImageError::UnsupportedSchema { found, supported } => ServiceError::new(
+            ServiceErrorCode::ImageLibraryUnavailable,
+            format!("镜像库版本 {found} 不受当前版本支持（当前支持 {supported}）"),
+        )
+        .with_hint(
+            "不会自动迁移、覆盖或重建；先备份或移走原 catalog.sqlite，再让 TaoVM 创建新的空镜像库并重新导入 IPSW。原镜像文件与各机器的安装镜像绑定不会被修改。",
+        ),
+        ImageError::CatalogForeign {
+            application_id,
+            expected,
+            ..
+        } => ServiceError::new(
+            ServiceErrorCode::ImageLibraryUnavailable,
+            format!(
+                "镜像库文件不属于 TaoVM（application_id={application_id:#x}，期望 {expected:#x}）"
+            ),
+        )
+        .with_hint(
+            "保留原文件；先备份或移走后再让 TaoVM 创建新的空镜像库并重新导入 IPSW；机器的安装镜像绑定仍保存在机器记录中。",
+        ),
+        ImageError::CatalogEmpty { .. } | ImageError::CatalogNotSqlite { .. } => {
+            ServiceError::new(
+                ServiceErrorCode::ImageLibraryUnavailable,
+                format!("镜像库文件为空或不是有效的 SQLite 库：{message}"),
+            )
+            .with_hint(
+                "保留原文件；先备份或移走，再让 TaoVM 创建新的空镜像库并重新导入 IPSW。TaoVM 不会自动迁移、覆盖或重建，机器绑定仍可从机器记录查看。",
+            )
+        }
+        ImageError::CatalogPathRejected { ref path } => ServiceError::new(
+            ServiceErrorCode::ImageLibraryUnavailable,
+            format!("镜像库路径被拒绝：{}", path.display()),
+        )
+        .with_hint("镜像库必须使用数据根下的 images/catalog.sqlite；不要用 state.db 或其它文件替换"),
+        ImageError::CatalogSchemaMismatch { .. }
         | ImageError::CatalogCorrupt { .. }
-        | ImageError::UnsupportedSchema { .. }
         | ImageError::Catalog(_) => ServiceError::new(
             ServiceErrorCode::ImageLibraryUnavailable,
-            format!("镜像库无法使用：{message}"),
+            format!("镜像库结构损坏或与当前版本不一致：{message}"),
         )
-        .with_hint("检查数据目录中的 images/catalog.sqlite；TaoVM 不会自动迁移或覆盖它"),
+        .with_hint(
+            "先保留原 catalog.sqlite 并人工检查；如需继续使用，备份或移走后重新导入 IPSW。TaoVM 不自动重建，机器绑定仍可从机器记录查看。",
+        ),
         ImageError::NotRegularFile { ref path } => image_rejected(
             format!("所选路径不是普通文件：{}", path.display()),
             "选择或拖入一个 IPSW 文件；文件夹请用“选择文件夹…”做单层扫描",

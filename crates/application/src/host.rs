@@ -300,11 +300,20 @@ pub struct CpuFacts {
 }
 
 /// Physical memory facts. `free_physical_bytes` is currently free RAM, not the
-/// available commit charge.
+/// available commit charge. The commit values are reported separately because
+/// Windows can refuse a VM allocation even when free physical memory looks
+/// sufficient; they come from the same `Win32_OperatingSystem` query as the
+/// physical totals and are absent on reports written before this field existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryFacts {
     pub total_bytes: u64,
     pub free_physical_bytes: u64,
+    /// System commit limit (virtual memory) in bytes, when reported.
+    #[serde(default)]
+    pub commit_limit_bytes: Option<u64>,
+    /// Available commit charge in bytes, when reported.
+    #[serde(default)]
+    pub available_commit_bytes: Option<u64>,
 }
 
 /// Capacity of the volume that holds the requested data directory. Only that
@@ -668,6 +677,8 @@ mod tests {
             memory: Outcome::available(MemoryFacts {
                 total_bytes: 1,
                 free_physical_bytes: 0,
+                commit_limit_bytes: None,
+                available_commit_bytes: None,
             }),
             data_disk: Outcome::available(DiskFacts {
                 root: "D:".to_owned(),

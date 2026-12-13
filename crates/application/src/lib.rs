@@ -26,8 +26,8 @@ pub use error::{ServiceError, ServiceErrorCode};
 pub use image::{
     ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
     ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
-    ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageUsage, NoopImageObserver,
-    OFFICIAL_IMAGE_SOURCES, OfficialImageSource,
+    ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageSourceReference,
+    ImageUsage, NoopImageObserver, OFFICIAL_IMAGE_SOURCES, OfficialImageSource,
 };
 pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
@@ -36,8 +36,8 @@ pub use ports::{
 };
 pub use restore::{
     NoopRestorePrepareObserver, RestoreCheck, RestoreCheckStatus, RestoreMode,
-    RestorePreflightRequest, RestorePreflightResult, RestorePrepareObserver, RestorePreparePhase,
-    RestorePrepareResult,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationState,
+    RestorePreparationStatus, RestorePrepareObserver, RestorePreparePhase, RestorePrepareResult,
 };
 pub use runtime::{
     DisklessCheckResult, MachineRuntimeStatus, RuntimeFirmware, RuntimeImportRequest,

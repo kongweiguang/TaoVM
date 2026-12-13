@@ -20,7 +20,7 @@ use taovm_restore::image::IpswPolicy;
 use taovm_restore::orchestrator::Orchestrator;
 use taovm_restore::preflight::{
     HostFacts, MediaAuthorization, PreflightPolicy, PreflightReport, PreflightRequest,
-    run_preflight,
+    ReviewedSource, run_preflight, run_preflight_with_reviewed_sources,
 };
 use taovm_restore::runtime::{RuntimePolicy, STAMBHA_API, STAMBHA_KIND};
 use taovm_restore::space::SpacePolicy;
@@ -162,6 +162,20 @@ pub fn synthetic_ipsw_at(path: &Path, build: &str) {
     writer.finish().expect("finish ipsw");
 }
 
+/// Synthetic official-source pair used by tests that need the reviewed-source
+/// gate. It is injected only through the testable entry point; production
+/// preflight uses the compiled Apple table.
+pub const SYNTHETIC_SOURCE_URL: &str =
+    "https://example.test/UniversalMac_27.2.1_26B131_Restore.ipsw";
+
+/// Build a reviewed source pair for the synthetic IPSW digest.
+pub fn reviewed_sources_for(sha256: &str) -> Vec<ReviewedSource> {
+    vec![ReviewedSource {
+        sha256: sha256.to_owned(),
+        source_url: SYNTHETIC_SOURCE_URL.to_string(),
+    }]
+}
+
 /// 创建 P04 机器目录：marker + machine.json + runtime.lock 投影。只写测试临时根。
 pub fn synthetic_p04_machine(
     root: &Path,
@@ -275,12 +289,27 @@ pub fn base_request(root: &Path) -> (PreflightRequest, PathBuf, PathBuf) {
         ipsw_path: ipsw.clone(),
         expected_build: "26B131".to_string(),
         development_restore: true,
-        verified_ipsw_sha256: Some(image_sha),
+        verified_ipsw_sha256: Some(image_sha.clone()),
         media_authorization: taovm_restore::preflight::MediaAuthorization::default(),
         host: HostFacts {
-            available_memory_mib: Some(64 * 1024),
-            whpx_ready: Some(true),
+            physical_available_mib: Some(64 * 1024),
+            commit_limit_mib: Some(96 * 1024),
+            commit_available_mib: Some(80 * 1024),
+            whpx_api_present: Some(true),
+            whpx_feature: Some(taovm_restore::preflight::HostFeatureState::Enabled),
+            whpx_partition_passed: Some(true),
+            whpx_partition_released: true,
+            whpx_partition_detail: Some("synthetic temporary partition released".to_string()),
+            note: None,
             source: "synthetic test".to_string(),
+        },
+        // The synthetic fixture supplies live catalog evidence so the reviewed
+        // Apple trust path is exercised without a real image or real catalog.
+        catalog_trust: taovm_restore::preflight::CatalogTrustEvidence {
+            trust: "verified_reference".to_string(),
+            content_sha256: Some(image_sha.clone()),
+            source_url: Some(SYNTHETIC_SOURCE_URL.to_string()),
+            source: "synthetic catalog".to_string(),
         },
         policy,
     };
@@ -303,23 +332,14 @@ pub fn ready_report(request: &PreflightRequest) -> PreflightReport {
 
 /// 创建带外层执行授权的合成机器，仅用于测试 `media_execution_allowed` 真实闸门。
 pub fn prepared_with_execution(root: &Path) -> (Orchestrator, PreflightRequest, PreflightReport) {
-    let (mut request, _runtime, _ipsw) = base_request(root);
-    let machine_path = request.machine_dir.join("machine.json");
-    let mut machine: serde_json::Value =
-        serde_json::from_slice(&fs::read(&machine_path).expect("read projection"))
-            .expect("parse projection");
-    machine["machine"]["spec"]["image"]["trust"] = serde_json::json!("trusted_digest");
-    fs::write(
-        &machine_path,
-        serde_json::to_vec_pretty(&machine).expect("serialize projection"),
-    )
-    .expect("write projection");
+    let (mut request, _runtime, ipsw) = base_request(root);
     request.media_authorization = MediaAuthorization {
         user_confirmed_terms: true,
         network_confirmed: true,
         trusted_source_confirmed: true,
     };
-    let report = run_preflight(&request, None).expect("preflight");
+    let sources = reviewed_sources_for(&sha256_hex(&ipsw));
+    let report = run_preflight_with_reviewed_sources(&request, None, &sources).expect("preflight");
     assert!(
         report.gates.media_execution_allowed,
         "execution gate: {:?}",

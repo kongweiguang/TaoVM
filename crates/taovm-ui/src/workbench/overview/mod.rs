@@ -596,7 +596,10 @@ impl Workbench {
                         match &spec.image {
                             Some(binding) => match binding.trust {
                                 taovm_domain::ImageTrust::Unverified => "已记录摘要",
-                                taovm_domain::ImageTrust::VerifiedDigest => "已比对摘要",
+                                taovm_domain::ImageTrust::VerifiedDigest => "已比对提供的摘要",
+                                taovm_domain::ImageTrust::ReferenceVerified => {
+                                    "内置 Apple 参考记录一致"
+                                }
                             },
                             None => "—",
                         },
