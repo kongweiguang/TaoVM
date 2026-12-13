@@ -1,0 +1,322 @@
+// @author kongweiguang
+
+//! Application errors.
+//!
+//! Three sources are kept distinguishable: a rule violation (domain), a storage
+//! failure (repository/registry) and an engine failure. UI, CLI and MCP need to
+//! know whether retrying helps and whether the machine state is still trustworthy,
+//! so each variant maps to a stable code and a `retryable` flag instead of a
+//! generic "operation failed".
+
+use crate::ports::{EngineError, StoreError};
+use serde::{Deserialize, Serialize};
+use std::{error::Error, fmt};
+use taovm_domain::{DomainError, ErrorCode as DomainCode};
+
+/// Stable service-level classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ServiceErrorCode {
+    InvalidRequest,
+    NotFound,
+    NameConflict,
+    StaleRevision,
+    StaleGeneration,
+    InvalidState,
+    LeaseConflict,
+    CapabilityUnverified,
+    RuntimeUnavailable,
+    Storage,
+    StorageCorrupt,
+    StorageBusy,
+    EngineUnavailable,
+    EngineFailed,
+    EngineProtocol,
+    ObservationRejected,
+    OperationInProgress,
+    Cancelled,
+    Internal,
+}
+
+impl ServiceErrorCode {
+    /// 稳定的持久化与日志文本；未知值不会被接受。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "TAOVM_APP_INVALID_REQUEST",
+            Self::NotFound => "TAOVM_APP_NOT_FOUND",
+            Self::NameConflict => "TAOVM_APP_NAME_CONFLICT",
+            Self::StaleRevision => "TAOVM_APP_STALE_REVISION",
+            Self::StaleGeneration => "TAOVM_APP_STALE_GENERATION",
+            Self::InvalidState => "TAOVM_APP_INVALID_STATE",
+            Self::LeaseConflict => "TAOVM_APP_LEASE_CONFLICT",
+            Self::CapabilityUnverified => "TAOVM_APP_CAPABILITY_UNVERIFIED",
+            Self::RuntimeUnavailable => "TAOVM_APP_RUNTIME_UNAVAILABLE",
+            Self::Storage => "TAOVM_APP_STORAGE",
+            Self::StorageCorrupt => "TAOVM_APP_STORAGE_CORRUPT",
+            Self::StorageBusy => "TAOVM_APP_STORAGE_BUSY",
+            Self::EngineUnavailable => "TAOVM_APP_ENGINE_UNAVAILABLE",
+            Self::EngineFailed => "TAOVM_APP_ENGINE_FAILED",
+            Self::EngineProtocol => "TAOVM_APP_ENGINE_PROTOCOL",
+            Self::ObservationRejected => "TAOVM_APP_OBSERVATION_REJECTED",
+            Self::OperationInProgress => "TAOVM_APP_OPERATION_IN_PROGRESS",
+            Self::Cancelled => "TAOVM_APP_CANCELLED",
+            Self::Internal => "TAOVM_APP_INTERNAL",
+        }
+    }
+}
+
+/// One failure as seen by the application API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceError {
+    code: ServiceErrorCode,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    #[serde(default)]
+    retryable: bool,
+}
+
+impl ServiceError {
+    /// 构造时完成必要校验或显式默认值，避免非法或未决状态进入后续流程。
+    pub fn new(code: ServiceErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+            retryable: false,
+        }
+    }
+
+    /// 附加可执行的下一步；错误消息本身不重复建议。
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// 标记是否可安全重试；不可逆失败不得标记为可重试。
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// 稳定错误码，调用方按码分支而不是解析消息。
+    pub fn code(&self) -> ServiceErrorCode {
+        self.code
+    }
+
+    /// 对外协议中的错误码，改名等同破坏兼容。
+    pub fn wire_code(&self) -> &'static str {
+        self.code.as_str()
+    }
+
+    /// 面向用户的中文说明；日志与 MCP 响应复用该文本。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// 可执行的处理建议，没有建议时保持为空。
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// 告知调用方是否可安全重试，避免盲目重放不可逆操作。
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
+
+    /// 取消错误统一构造，避免各层拼出不同分类。
+    pub fn cancelled() -> Self {
+        Self::new(ServiceErrorCode::Cancelled, "操作已取消")
+            .with_hint("未写入任何更改；需要时重新发起")
+    }
+
+    /// 缺失记录统一错误；不返回空聚合让调用方误判。
+    pub fn not_found(machine: impl fmt::Display) -> Self {
+        Self::new(
+            ServiceErrorCode::NotFound,
+            format!("找不到虚拟机 {machine}"),
+        )
+        .with_hint("刷新列表；虚拟机可能已被移除，但磁盘与目录不会被自动删除")
+    }
+
+    /// 旧修订错误可重试，并提示先重新读取。
+    pub fn stale_revision(current: u64) -> Self {
+        Self::new(
+            ServiceErrorCode::StaleRevision,
+            format!("配置已被其他操作更新（当前修订 {current}）"),
+        )
+        .with_hint("重新读取虚拟机后再提交修改")
+        .retryable(true)
+    }
+}
+
+impl fmt::Display for ServiceError {
+    /// 统一以稳定文本输出，日志、错误与界面依赖该形式，不随内部结构变化。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code.as_str(), self.message)?;
+        if let Some(hint) = &self.hint {
+            write!(formatter, "（{hint}）")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for ServiceError {}
+
+/// Map domain codes onto the service surface. Retryability is decided here so
+/// every entry point gets the same answer.
+impl From<DomainError> for ServiceError {
+    /// 将底层错误映射为统一错误码，调用方只依赖稳定分类而不是消息文本。
+    fn from(error: DomainError) -> Self {
+        let code = match error.code() {
+            DomainCode::StaleRevision => ServiceErrorCode::StaleRevision,
+            DomainCode::StaleGeneration => ServiceErrorCode::StaleGeneration,
+            DomainCode::LeaseConflict | DomainCode::LeaseMissing => ServiceErrorCode::LeaseConflict,
+            DomainCode::InvalidTransition => ServiceErrorCode::InvalidState,
+            DomainCode::ImmutableField | DomainCode::RequiresStopped => {
+                ServiceErrorCode::InvalidState
+            }
+            DomainCode::ObservationRejected => ServiceErrorCode::ObservationRejected,
+            DomainCode::CapabilityUnverified => ServiceErrorCode::CapabilityUnverified,
+            DomainCode::RuntimeMissing
+            | DomainCode::RuntimeUnknown
+            | DomainCode::RuntimeNotVerified
+            | DomainCode::RuntimeDuplicate
+            | DomainCode::RuntimeLocked
+            | DomainCode::RuntimeApiMismatch => ServiceErrorCode::RuntimeUnavailable,
+            DomainCode::OperationMissing => ServiceErrorCode::NotFound,
+            DomainCode::InvalidName | DomainCode::InvalidSpec | DomainCode::InvalidId => {
+                ServiceErrorCode::InvalidRequest
+            }
+            DomainCode::UnsupportedGuest => ServiceErrorCode::InvalidRequest,
+            DomainCode::InvalidResource
+            | DomainCode::InvalidNetwork
+            | DomainCode::InvalidShare
+            | DomainCode::PendingInvalid => ServiceErrorCode::InvalidRequest,
+            DomainCode::OperationTransition | DomainCode::OperationNotCancellable => {
+                ServiceErrorCode::InvalidState
+            }
+            DomainCode::CorruptRecord => ServiceErrorCode::StorageCorrupt,
+        };
+        let retryable = matches!(
+            code,
+            ServiceErrorCode::StaleRevision | ServiceErrorCode::StaleGeneration
+        );
+        Self {
+            code,
+            message: error.message().to_owned(),
+            hint: error.hint().map(str::to_owned),
+            retryable,
+        }
+    }
+}
+
+/// Storage failures are translated, never swallowed: a failed write must not look
+/// like a completed one.
+impl From<StoreError> for ServiceError {
+    /// 将底层错误映射为统一错误码，调用方只依赖稳定分类而不是消息文本。
+    fn from(error: StoreError) -> Self {
+        let code = match error.code() {
+            crate::ports::StoreErrorCode::Conflict => ServiceErrorCode::StaleRevision,
+            crate::ports::StoreErrorCode::NotFound => ServiceErrorCode::NotFound,
+            crate::ports::StoreErrorCode::DuplicateName => ServiceErrorCode::NameConflict,
+            crate::ports::StoreErrorCode::DuplicateEntry
+            | crate::ports::StoreErrorCode::InvalidValue => ServiceErrorCode::InvalidRequest,
+            crate::ports::StoreErrorCode::Cancelled => ServiceErrorCode::Cancelled,
+            crate::ports::StoreErrorCode::Busy => ServiceErrorCode::StorageBusy,
+            crate::ports::StoreErrorCode::Corrupt => ServiceErrorCode::StorageCorrupt,
+            crate::ports::StoreErrorCode::IncompatibleFormat => ServiceErrorCode::StorageCorrupt,
+            crate::ports::StoreErrorCode::UnsafePath => ServiceErrorCode::Storage,
+            crate::ports::StoreErrorCode::ForeignData => ServiceErrorCode::Storage,
+            crate::ports::StoreErrorCode::Io => ServiceErrorCode::Storage,
+            crate::ports::StoreErrorCode::Internal => ServiceErrorCode::Internal,
+        };
+        Self {
+            code,
+            message: error.message().to_owned(),
+            hint: error.hint().map(str::to_owned),
+            // A CAS conflict is not transient at the storage layer but is
+            // retryable after re-reading the latest machine record.
+            retryable: error.is_transient()
+                || matches!(
+                    code,
+                    ServiceErrorCode::StaleRevision | ServiceErrorCode::StorageBusy
+                ),
+        }
+    }
+}
+
+impl From<EngineError> for ServiceError {
+    /// 将底层错误映射为统一错误码，调用方只依赖稳定分类而不是消息文本。
+    fn from(error: EngineError) -> Self {
+        let code = match error.code() {
+            crate::ports::EngineErrorCode::Unavailable => ServiceErrorCode::EngineUnavailable,
+            crate::ports::EngineErrorCode::Failed => ServiceErrorCode::EngineFailed,
+            crate::ports::EngineErrorCode::Protocol => ServiceErrorCode::EngineProtocol,
+            crate::ports::EngineErrorCode::Rejected => ServiceErrorCode::ObservationRejected,
+        };
+        Self {
+            code,
+            message: error.message().to_owned(),
+            hint: error.hint().map(str::to_owned),
+            retryable: matches!(code, ServiceErrorCode::EngineUnavailable),
+        }
+    }
+}
+
+/// Whether two errors describe the same failure category. Used by tests to
+/// assert on classification without matching the rendered Chinese message.
+pub fn same_code(error: &ServiceError, code: ServiceErrorCode) -> bool {
+    error.code() == code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taovm_domain::{DomainError, ErrorCode};
+
+    /// Stale revisions and generations are retryable; a lease conflict is not.
+    #[test]
+    fn domain_errors_map_to_stable_codes() {
+        let stale = ServiceError::from(DomainError::new(ErrorCode::StaleRevision, "旧修订"));
+        assert_eq!(stale.code(), ServiceErrorCode::StaleRevision);
+        assert!(stale.is_retryable());
+
+        let lease = ServiceError::from(DomainError::new(ErrorCode::LeaseConflict, "占用"));
+        assert_eq!(lease.code(), ServiceErrorCode::LeaseConflict);
+        assert!(!lease.is_retryable());
+
+        let fake = ServiceError::from(DomainError::new(
+            ErrorCode::ObservationRejected,
+            "无引擎观测",
+        ));
+        assert_eq!(fake.code(), ServiceErrorCode::ObservationRejected);
+    }
+
+    /// Storage corruption is never retryable and never presented as a transient
+    /// I/O hiccup; the user must be told data needs inspection.
+    #[test]
+    fn storage_errors_keep_their_category() {
+        let corrupt = ServiceError::from(StoreError::new(
+            crate::ports::StoreErrorCode::Corrupt,
+            "记录损坏",
+        ));
+        assert_eq!(corrupt.code(), ServiceErrorCode::StorageCorrupt);
+        assert!(!corrupt.is_retryable());
+
+        let busy = ServiceError::from(
+            StoreError::new(crate::ports::StoreErrorCode::Busy, "数据库忙").transient(),
+        );
+        assert_eq!(busy.code(), ServiceErrorCode::StorageBusy);
+        assert!(busy.is_retryable());
+
+        // A CAS conflict is retryable through re-read even though the store does
+        // not mark it as a transient I/O condition.
+        let conflict = ServiceError::from(StoreError::new(
+            crate::ports::StoreErrorCode::Conflict,
+            "修订冲突",
+        ));
+        assert_eq!(conflict.code(), ServiceErrorCode::StaleRevision);
+        assert!(conflict.is_retryable());
+    }
+}

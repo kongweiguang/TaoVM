@@ -1,12 +1,12 @@
 // @author kongweiguang
 
-//! Architecture gate for the P03 workspace.
+//! Architecture gate for the TaoVM workspace.
 //!
-//! The gate answers three questions with the graph Cargo actually resolved:
-//! which workspace crates exist, which way dependencies point, and whether the
-//! GPUI snapshot is still exactly the reviewed one. Rules are pure functions
-//! over [`WorkspaceModel`] so valid and invalid graphs can be exercised without
-//! creating disposable Cargo workspaces.
+//! The gate answers four questions with the graph Cargo actually resolved:
+//! which workspace crates exist, which way dependencies point, whether a layer
+//! keeps its allowed dependencies, and whether the GPUI snapshot is still exactly
+//! the reviewed one. Rules are pure functions over [`WorkspaceModel`] so valid and
+//! invalid graphs can be exercised without creating disposable Cargo workspaces.
 
 use crate::metadata::{self, LockPackage, Metadata};
 use std::{
@@ -19,9 +19,100 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 3] = ["taovm-desktop", "taovm-ui", "xtask"];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 1] = [("taovm-desktop", "taovm-ui")];
+const EXPECTED_MEMBERS: [&str; 6] = [
+    "taovm-domain",
+    "taovm-application",
+    "taovm-infrastructure",
+    "taovm-desktop",
+    "taovm-ui",
+    "xtask",
+];
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 8] = [
+    ("taovm-desktop", "taovm-ui"),
+    ("taovm-desktop", "taovm-application"),
+    ("taovm-desktop", "taovm-domain"),
+    ("taovm-ui", "taovm-application"),
+    ("taovm-ui", "taovm-domain"),
+    ("taovm-application", "taovm-domain"),
+    ("taovm-infrastructure", "taovm-domain"),
+    ("taovm-infrastructure", "taovm-application"),
+];
 const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
+const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-infrastructure"];
+
+/// Direct dependencies each layer is allowed to declare. This is stricter than
+/// the edge rule: a new registry crate cannot be smuggled into the domain by a
+/// manifest edit, and application code cannot reach into storage or an engine.
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 3] = [
+    ("taovm-domain", &["serde", "uuid"]),
+    ("taovm-application", &["serde", "taovm-domain"]),
+    (
+        "taovm-infrastructure",
+        &[
+            "fs2",
+            "rusqlite",
+            "serde",
+            "serde_json",
+            "taovm-domain",
+            "taovm-application",
+        ],
+    ),
+];
+
+/// Imports that would put I/O, storage, an async runtime or UI into a layer that
+/// must stay independent of them. Comments are stripped before matching, and the
+/// scan reads all lines so a multiline `use` cannot hide a forbidden path.
+const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
+    (
+        "taovm-domain",
+        &[
+            "std::fs",
+            "std::process",
+            "std::net",
+            "std::time::SystemTime",
+            "rusqlite",
+            "tokio",
+            "gpui",
+            "taovm_application",
+            "taovm_infrastructure",
+        ],
+    ),
+    (
+        "taovm-application",
+        &[
+            "std::fs",
+            "std::process",
+            "std::net",
+            "rusqlite",
+            "tokio",
+            "gpui",
+            "taovm_infrastructure",
+        ],
+    ),
+    (
+        "taovm-infrastructure",
+        &[
+            "gpui",
+            "taovm_ui",
+            "taovm_desktop",
+            "taovm-ui",
+            "taovm-desktop",
+        ],
+    ),
+];
+
+/// Platform crates are reserved for the desktop adapter. Domain, application and
+/// infrastructure must stay portable so the same logic runs on Windows and macOS.
+const PLATFORM_PACKAGES: [&str; 8] = [
+    "windows",
+    "windows-sys",
+    "objc2",
+    "cocoa",
+    "gtk",
+    "gtk4",
+    "x11",
+    "wayland-client",
+];
 const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 
 /// Packages that would pull a browser engine into the native shell. P03 does
@@ -37,16 +128,7 @@ const FORBIDDEN_PACKAGES: [&str; 7] = [
 ];
 
 /// The UI crate must stay platform-neutral. Platform APIs belong to desktop.
-const UI_FORBIDDEN_DIRECT: [&str; 8] = [
-    "windows",
-    "windows-sys",
-    "objc2",
-    "cocoa",
-    "gtk",
-    "gtk4",
-    "x11",
-    "wayland-client",
-];
+const UI_FORBIDDEN_DIRECT: [&str; 8] = PLATFORM_PACKAGES;
 
 /// Every package the reviewed snapshot consists of. Missing one is as much a
 /// drift as finding the wrong version.
@@ -272,6 +354,8 @@ pub fn validate(model: &WorkspaceModel) -> Vec<String> {
     check_workspace_shape(model, &mut violations);
     check_targets(model, &mut violations);
     check_edges(model, &mut violations);
+    check_direct_dependencies(model, &mut violations);
+    check_layer_sources(model, &mut violations);
     check_paths(model, &mut violations);
     check_features(model, &mut violations);
     check_snapshot(model, &mut violations);
@@ -285,7 +369,7 @@ fn check_workspace_shape(model: &WorkspaceModel, violations: &mut Vec<String>) {
     let expected_names: BTreeSet<String> = expected.iter().map(|name| (*name).to_owned()).collect();
     for member in model.members.difference(&expected_names) {
         violations.push(format!(
-            "workspace 成员 `{member}` 未在 P03 允许清单中；新增 crate 需要先更新阶段计划与门禁"
+            "workspace 成员 `{member}` 未在本阶段允许清单中；新增 crate 需要先更新阶段计划与门禁"
         ));
     }
     for member in expected {
@@ -306,7 +390,7 @@ fn check_workspace_shape(model: &WorkspaceModel, violations: &mut Vec<String>) {
         }
         if package.version != "0.1.0" {
             violations.push(format!(
-                "`{}` 版本为 `{}`，P03 workspace 统一为 0.1.0",
+                "`{}` 版本为 `{}`，workspace 统一为 0.1.0",
                 package.name, package.version
             ));
         }
@@ -345,6 +429,16 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
     }
     if !has_kind("xtask", "bin") {
         violations.push("`xtask` 必须提供 bin target".to_owned());
+    }
+    for name in ["taovm-domain", "taovm-application", "taovm-infrastructure"] {
+        if !has_kind(name, "lib") {
+            violations.push(format!("`{name}` 必须是 lib target"));
+        }
+        if has_kind(name, "bin") {
+            violations.push(format!(
+                "`{name}` 不应提供 bin target；入口保持 desktop/CLI/MCP 三处"
+            ));
+        }
     }
 }
 
@@ -391,6 +485,15 @@ fn check_edges(model: &WorkspaceModel, violations: &mut Vec<String>) {
                 ));
             }
 
+            if LAYER_CRATES.contains(&package.name.as_str())
+                && PLATFORM_PACKAGES.contains(&dependency.package.as_str())
+            {
+                violations.push(format!(
+                    "`{}` 直接依赖平台包 `{}`；领域、应用与基础设施必须保持跨平台",
+                    package.name, dependency.package
+                ));
+            }
+
             if FORBIDDEN_PACKAGES.contains(&dependency.package.as_str()) {
                 violations.push(format!(
                     "`{}` 直接依赖 WebView 相关包 `{}`；P03 不引入 WebView",
@@ -407,6 +510,113 @@ fn check_edges(model: &WorkspaceModel, violations: &mut Vec<String>) {
             ));
         }
     }
+}
+
+/// Direct dependencies are an allowlist per layer. The workspace-edge rule only
+/// covers crates in this repository; this rule also stops a storage or async
+/// runtime crate from entering the domain, or UI from entering any layer.
+fn check_direct_dependencies(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    for (name, allowed) in ALLOWED_DIRECT_DEPENDENCIES {
+        let Some(package) = model.package(name) else {
+            continue;
+        };
+        for dependency in &package.dependencies {
+            // Dev-dependencies are test scaffolding and never part of the shipped
+            // production graph; normal and build dependencies stay allowlisted.
+            if dependency.kind != "normal" {
+                continue;
+            }
+            if !allowed.contains(&dependency.package.as_str()) {
+                violations.push(format!(
+                    "`{name}` 直接依赖 `{}`（声明键 `{}`）不在本层允许清单中；允许：{}",
+                    dependency.package,
+                    dependency.key,
+                    allowed.join(", ")
+                ));
+            }
+        }
+    }
+}
+
+/// Read production sources and reject imports that cross a layer boundary.
+/// Missing source directories are skipped so the pure unit tests can use a
+/// synthetic model without creating files; the real gate always has them.
+fn check_layer_sources(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    for (crate_name, forbidden) in LAYER_FORBIDDEN_IMPORTS {
+        let Some(package) = model.package(crate_name) else {
+            continue;
+        };
+        let Some(manifest_dir) = package.manifest_path.parent() else {
+            continue;
+        };
+        let source_dir = manifest_dir.join("src");
+        if !source_dir.is_dir() {
+            continue;
+        }
+        for file in rust_sources(&source_dir) {
+            let Ok(content) = std::fs::read_to_string(&file) else {
+                violations.push(format!("`{crate_name}` 源码 `{}` 无法读取", file.display()));
+                continue;
+            };
+            for message in layer_source_violations(crate_name, &content, forbidden) {
+                violations.push(format!("{}（{}）", message, file.display()));
+            }
+        }
+    }
+}
+
+/// Pure scanner used by the gate and its tests. Line comments and doc comments
+/// are stripped first, so explaining a prohibited dependency in prose does not
+/// fail the build; string literals are not parsed, which is acceptable for these
+/// module paths.
+fn layer_source_violations(crate_name: &str, content: &str, forbidden: &[&str]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let code = strip_line_comment(line);
+        if code.trim().is_empty() {
+            continue;
+        }
+        for token in forbidden {
+            if code.contains(token) {
+                violations.push(format!(
+                    "`{crate_name}` 第 {} 行导入了禁止的 `{token}`",
+                    index + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// Strip a line comment before scanning. The gate only needs import paths; a
+/// `//` inside a string would shorten that line, which is acceptable because the
+/// scanned tokens never appear in ordinary literals.
+fn strip_line_comment(line: &str) -> &str {
+    match line.find("//") {
+        Some(index) => &line[..index],
+        None => line,
+    }
+}
+
+/// List `.rs` files below a crate's `src`, sorted for deterministic messages.
+fn rust_sources(directory: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return files;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            files.extend(rust_sources(&path));
+        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
 }
 
 /// Path dependencies must stay inside this repository. Reference projects and
@@ -570,6 +780,9 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "Cargo.toml",
         "Cargo.lock",
         ".cargo/config.toml",
+        "crates/domain/src/lib.rs",
+        "crates/application/src/lib.rs",
+        "crates/infrastructure/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",
         "crates/taovm-desktop/src/main.rs",
         "xtask/src/main.rs",
@@ -701,10 +914,44 @@ mod tests {
         }
     }
 
+    /// Dev-dependencies are test scaffolding, not shipped production edges; the
+    /// allowlist must not reject a test-only serializer.
+    fn dev_dependency(package: &str, key: &str) -> DependencyModel {
+        DependencyModel {
+            package: package.to_owned(),
+            key: key.to_owned(),
+            kind: "dev".to_owned(),
+            path: None,
+        }
+    }
+
     /// A complete valid graph. Tests mutate one fact at a time so a failure
     /// names the rule under test rather than cascading shape errors.
     fn base_model() -> WorkspaceModel {
         let packages = vec![
+            workspace_package(
+                "taovm-domain",
+                vec![dependency("serde", "serde"), dependency("uuid", "uuid")],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-application",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("taovm-domain", "domain"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-infrastructure",
+                vec![
+                    dependency("rusqlite", "rusqlite"),
+                    dependency("serde_json", "json"),
+                    dependency("taovm-domain", "domain"),
+                    dependency("taovm-application", "application"),
+                ],
+                &["lib"],
+            ),
             workspace_package(
                 "taovm-desktop",
                 vec![
@@ -1067,8 +1314,131 @@ xtask = "run -p other --"
     /// Adding a crate is a phase decision, not an incidental manifest edit.
     fn unexpected_workspace_member_is_rejected() {
         let mut model = base_model();
-        model.members.insert("taovm-domain".to_owned());
-        assert_violation(&model, "`taovm-domain` 未在 P03 允许清单中");
+        model.members.insert("taovm-runtime-api".to_owned());
+        assert_violation(&model, "`taovm-runtime-api` 未在本阶段允许清单中");
+    }
+
+    #[test]
+    /// The domain must stay free of storage; a direct rusqlite dependency is the
+    /// shortest path to IO in what should be a pure model.
+    fn domain_storage_dependency_is_rejected() {
+        let mut model = base_model();
+        let domain = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-domain")
+            .expect("domain package");
+        domain.dependencies.push(dependency("rusqlite", "sqlite"));
+        assert_violation(&model, "`taovm-domain` 直接依赖 `rusqlite`");
+    }
+
+    /// Dev-dependencies are allowed inside a layer; only the shipped normal/build
+    /// graph must stay inside the allowlist.
+    #[test]
+    fn dev_dependency_is_not_a_layer_violation() {
+        let mut model = base_model();
+        let domain = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-domain")
+            .expect("domain package");
+        domain
+            .dependencies
+            .push(dev_dependency("serde_json", "json"));
+        assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+    }
+
+    #[test]
+    /// Application code must go through ports; depending on infrastructure would
+    /// make the in-memory tests and a future CLI build require SQLite.
+    fn application_cannot_depend_on_infrastructure() {
+        let mut model = base_model();
+        let application = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-application")
+            .expect("application package");
+        application
+            .dependencies
+            .push(dependency("taovm-infrastructure", "infra"));
+        assert_violation(&model, "`taovm-application` -> `taovm-infrastructure`");
+    }
+
+    #[test]
+    /// The domain cannot depend back on the application that orchestrates it.
+    fn domain_cannot_depend_on_application() {
+        let mut model = base_model();
+        let domain = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-domain")
+            .expect("domain package");
+        domain
+            .dependencies
+            .push(dependency("taovm-application", "app"));
+        assert_violation(&model, "`taovm-domain` -> `taovm-application`");
+    }
+
+    /// P05 consumes the same use cases as CLI/MCP; downward edges from UI to the
+    /// application API and domain types are allowed, storage is still not.
+    #[test]
+    fn ui_may_use_the_shared_application_api() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies.push(dependency("taovm-application", "app"));
+        ui.dependencies.push(dependency("taovm-domain", "domain"));
+        assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+    }
+
+    #[test]
+    /// UI skips the application boundary at its peril; the graph has no edge from
+    /// UI to storage.
+    fn ui_cannot_depend_on_infrastructure() {
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies
+            .push(dependency("taovm-infrastructure", "infra"));
+        assert_violation(&model, "`taovm-ui` -> `taovm-infrastructure`");
+    }
+
+    #[test]
+    /// Layers must stay portable; a Windows-only crate in the application would
+    /// block macOS builds.
+    fn layer_platform_dependency_is_rejected() {
+        let mut model = base_model();
+        let application = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-application")
+            .expect("application package");
+        application
+            .dependencies
+            .push(dependency("windows", "win32"));
+        assert_violation(&model, "平台包 `windows`");
+    }
+
+    #[test]
+    /// The scan reads every line, so a multiline import cannot hide storage.
+    fn multiline_import_is_scanned() {
+        let content = "use crate::{\n    std::fs::File,\n    serde::Serialize,\n};\n";
+        let violations = layer_source_violations("taovm-domain", content, &["std::fs"]);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0].contains("std::fs"));
+    }
+
+    #[test]
+    /// Prose that explains a prohibited dependency is not an import.
+    fn commented_import_is_not_a_violation() {
+        let content = "// use std::fs::File;\n/// never import std::fs here\nfn ok() {}\n";
+        assert!(layer_source_violations("taovm-domain", content, &["std::fs"]).is_empty());
     }
 
     #[test]

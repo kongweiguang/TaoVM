@@ -1,0 +1,30 @@
+// @author kongweiguang
+
+//! TaoVM application layer.
+//!
+//! Use-case orchestration shared by the GPUI workbench, CLI and MCP. It depends
+//! only on the domain and on port traits; concrete storage and engines live in
+//! `taovm-infrastructure`.
+
+#![forbid(unsafe_code)]
+
+pub mod cancel;
+pub mod error;
+pub mod ports;
+pub mod service;
+
+#[cfg(test)]
+mod tests;
+
+pub use cancel::CancelToken;
+pub use error::{ServiceError, ServiceErrorCode};
+pub use ports::{
+    Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
+    MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard, RuntimeRegistry,
+    StartRequest, StoreError, StoreErrorCode,
+};
+pub use service::{
+    AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,
+    MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
+    StartResult, UpdateResult,
+};

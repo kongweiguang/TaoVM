@@ -1,0 +1,161 @@
+// @author kongweiguang
+
+//! Engine/time adapters available in P04.
+//!
+//! P04 has no virtualization backend. `NoEngine` exists so the application and
+//! UI wiring can be completed without pretending a backend is present: every
+//! operation returns `Unavailable`, `probe` fails, and no observation is ever
+//! produced. A fake `Running` here would defeat the "no fake success" rule the
+//! whole lifecycle is built around.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+use taovm_application::{
+    Clock, ControlRequest, EngineError, EngineGateway, ObserveRequest, StartRequest,
+};
+use taovm_domain::{CapabilityReport, EngineObservation, Timestamp};
+
+/// Placeholder engine for builds without an integrated backend (P04/P05).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoEngine;
+
+const UNAVAILABLE: &str = "当前版本尚未接入运行引擎，无法启动或控制虚拟机";
+
+impl EngineGateway for NoEngine {
+    /// 占位引擎只返回不可用；真实能力必须由后续适配器提供。
+    fn probe(&self) -> Result<CapabilityReport, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+
+    /// 占位引擎不产生启动观测，绝不伪造 Running。
+    fn start(&self, _request: &StartRequest) -> Result<EngineObservation, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+
+    /// 占位引擎不产生停止观测，状态只能由真实引擎确认。
+    fn stop(&self, _request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+
+    /// 占位引擎不产生暂停观测，避免虚假生命周期。
+    fn pause(&self, _request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+
+    /// 占位引擎不产生继续观测，避免虚假生命周期。
+    fn resume(&self, _request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+
+    /// 占位引擎不返回状态，调用方必须看到不可用而不是猜测。
+    fn observe(&self, _request: &ObserveRequest) -> Result<EngineObservation, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+}
+
+/// System wall clock for production wiring. The domain never calls it; the
+/// application passes the resulting timestamp down.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    /// 统一时间来源；领域层不直接读系统时钟。
+    fn now(&self) -> Timestamp {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default();
+        Timestamp::from_millis(millis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taovm_domain::{
+        FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile, HostPlatform,
+        MachineId, MachineName, MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor,
+        RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex,
+    };
+
+    /// 测试用确定摘要，避免依赖真实固件或凭据。
+    fn digest(seed: &str) -> Sha256Hex {
+        let byte = seed.bytes().fold(0u8, |acc, value| acc.wrapping_add(value));
+        Sha256Hex::parse(&format!("{byte:02x}").repeat(32)).unwrap()
+    }
+
+    /// 测试装配一个合法启动请求，覆盖占位引擎的全部拒绝路径。
+    fn start_request() -> StartRequest {
+        let spec = MachineSpec::new(
+            MachineName::parse("macOS 开发").unwrap(),
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+        )
+        .with_memory_mib(16_384);
+        let runtime = RuntimeDescriptor {
+            id: RuntimeId::new_v4(),
+            kind: RuntimeKind::Stambha,
+            version: RuntimeVersion::parse("preview.3").unwrap(),
+            build: "c3f40085".to_owned(),
+            api: RuntimeApiVersion::parse("0.1.0").unwrap(),
+            channel: RuntimeChannel::Alpha,
+            manifest_sha256: digest("manifest"),
+            install_rel: "stambha/preview.3".to_owned(),
+            verified: true,
+            registered_at: Timestamp::from_millis(1),
+        };
+        let lock = taovm_domain::RuntimeLock::pin(
+            &runtime,
+            FirmwareSelection::RuntimeDefault,
+            FirmwareDigests {
+                edk2_code: digest("edk2"),
+                edk2_vars: None,
+                boot_efi: None,
+            },
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+        StartRequest {
+            machine_id: MachineId::new_v4(),
+            generation: 1,
+            spec,
+            runtime: lock,
+        }
+    }
+
+    /// Every operation must fail with `Unavailable`; no observation is ever
+    /// produced by the placeholder.
+    #[test]
+    fn no_engine_never_reports_a_state() {
+        let engine = NoEngine;
+        assert_eq!(
+            engine.probe().unwrap_err().code(),
+            taovm_application::EngineErrorCode::Unavailable
+        );
+        let request = start_request();
+        assert!(engine.start(&request).is_err());
+        assert!(
+            engine
+                .stop(&ControlRequest {
+                    machine_id: request.machine_id,
+                    generation: 1
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .observe(&ObserveRequest {
+                    machine_id: request.machine_id,
+                    generation: Some(1)
+                })
+                .is_err()
+        );
+        assert!(HostPlatform::WindowsX64.label().contains("Windows"));
+    }
+
+    /// System clock must produce a non-zero Unix timestamp; the exact value is not
+    /// asserted because it depends on the test machine.
+    #[test]
+    fn system_clock_is_after_2020() {
+        let now = SystemClock.now();
+        assert!(now.millis() > 1_577_836_800_000);
+    }
+}

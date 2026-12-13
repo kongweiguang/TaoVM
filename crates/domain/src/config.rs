@@ -1,0 +1,934 @@
+// @author kongweiguang
+
+//! Machine configuration: name, spec, change classification and pending changes.
+//!
+//! The plan requires every setting to declare when it takes effect. That is not
+//! a UI hint: it decides whether a change is written immediately, deferred to
+//! the next successful start, refused until shutdown, or refused forever. The
+//! classification lives next to the field so a new setting cannot be added
+//! without answering the question.
+
+use crate::{
+    error::{DomainError, DomainResult, ErrorCode},
+    guest::{GuestProfile, HostPlatform, SupportLevel},
+    runtime::FirmwareSelection,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+
+/// Human-facing machine name. Uniqueness is enforced by the application and the
+/// store; this type only guarantees a displayable, canonical value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct MachineName(String);
+
+/// Deserialization reuses the same parser as user input. A hand-edited payload or
+/// an older file cannot smuggle an empty/control-character name past the domain.
+impl<'de> Deserialize<'de> for MachineName {
+    /// Parse through the same validator as user input so stored data cannot
+    /// bypass name rules. Stored names must already be trimmed: normalizing on
+    /// read would silently change a persisted record.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let parsed = Self::parse(&raw).map_err(serde::de::Error::custom)?;
+        if parsed.as_str() != raw {
+            return Err(serde::de::Error::custom(
+                "存储的虚拟机名称必须已去除首尾空白",
+            ));
+        }
+        Ok(parsed)
+    }
+}
+
+impl MachineName {
+    pub const MAX_CHARS: usize = 64;
+
+    /// 严格解析输入；失败时返回可展示的结构化错误。
+    pub fn parse(raw: &str) -> DomainResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                DomainError::new(ErrorCode::InvalidName, "虚拟机名称不能为空")
+                    .with_hint("输入 1 至 64 个可见字符"),
+            );
+        }
+        if trimmed.chars().count() > Self::MAX_CHARS {
+            return Err(DomainError::new(
+                ErrorCode::InvalidName,
+                format!("虚拟机名称最多 {} 个字符", Self::MAX_CHARS),
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidName,
+                "虚拟机名称不能包含控制字符",
+            ));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    /// 稳定的持久化与日志文本；未知值不会被接受。
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Uniqueness key: case-insensitive, whitespace-collapsed. Two names that
+    /// render almost identically would make list operations ambiguous.
+    pub fn key(&self) -> String {
+        let mut key = String::with_capacity(self.0.len());
+        let mut pending_space = false;
+        for character in self.0.chars().flat_map(char::to_lowercase) {
+            if character.is_whitespace() {
+                pending_space = !key.is_empty();
+                continue;
+            }
+            if pending_space {
+                key.push(' ');
+                pending_space = false;
+            }
+            key.push(character);
+        }
+        key
+    }
+}
+
+impl fmt::Display for MachineName {
+    /// 统一以稳定文本输出，日志、错误与界面依赖该形式，不随内部结构变化。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Network attachment. Bridged always names a concrete interface: a bridge with
+/// no adapter is a configuration error, not a "choose later" state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum NetworkMode {
+    Nat,
+    Bridged { interface: String },
+    HostOnly,
+    Disconnected,
+}
+
+impl NetworkMode {
+    /// 桥接必须携带具体网卡，空网卡不是“稍后选择”状态。
+    pub fn bridged(interface: impl Into<String>) -> DomainResult<Self> {
+        let interface = interface.into();
+        let trimmed = interface.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 128 {
+            return Err(
+                DomainError::new(ErrorCode::InvalidNetwork, "桥接网络必须选择具体网卡")
+                    .with_hint("先在宿主网络列表中选一块可用网卡"),
+            );
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidNetwork,
+                "网卡名称不能包含控制字符",
+            ));
+        }
+        Ok(Self::Bridged {
+            interface: trimmed.to_owned(),
+        })
+    }
+
+    /// 集中校验不变量；失败不得产生部分写入或部分状态迁移。
+    pub fn validate(&self) -> DomainResult<()> {
+        match self {
+            Self::Bridged { interface } => {
+                if interface.trim().is_empty() || interface.chars().count() > 128 {
+                    return Err(DomainError::new(
+                        ErrorCode::InvalidNetwork,
+                        "桥接网络必须选择具体网卡",
+                    ));
+                }
+                if interface.chars().any(char::is_control) {
+                    return Err(DomainError::new(
+                        ErrorCode::InvalidNetwork,
+                        "网卡名称不能包含控制字符",
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Nat => "NAT",
+            Self::Bridged { .. } => "桥接",
+            Self::HostOnly => "仅主机",
+            Self::Disconnected => "断开",
+        }
+    }
+}
+
+impl fmt::Display for NetworkMode {
+    /// 统一以稳定文本输出，日志、错误与界面依赖该形式，不随内部结构变化。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
+/// Clipboard direction. Image and file transfer are separate future settings,
+/// so this enum only covers text, matching the plan's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardPolicy {
+    Disabled,
+    HostToGuest,
+    GuestToHost,
+    Bidirectional,
+}
+
+impl ClipboardPolicy {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "关闭",
+            Self::HostToGuest => "仅传入虚拟机",
+            Self::GuestToHost => "仅传出虚拟机",
+            Self::Bidirectional => "双向",
+        }
+    }
+}
+
+/// Display sizing. `Auto` is the reviewed default; a fixed size must be sane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DisplayMode {
+    Auto,
+    Fixed { width: u32, height: u32 },
+}
+
+impl DisplayMode {
+    /// 固定分辨率有上下界，越界配置在保存前拒绝。
+    pub fn fixed(width: u32, height: u32) -> DomainResult<Self> {
+        if !(320..=8192).contains(&width) || !(240..=8192).contains(&height) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidResource,
+                format!("显示分辨率 {width}×{height} 超出范围"),
+            )
+            .with_hint("宽度 320 至 8192，高度 240 至 8192"));
+        }
+        Ok(Self::Fixed { width, height })
+    }
+
+    /// 集中校验不变量；失败不得产生部分写入或部分状态迁移。
+    pub fn validate(self) -> DomainResult<()> {
+        match self {
+            Self::Auto => Ok(()),
+            Self::Fixed { width, height } => Self::fixed(width, height).map(|_| ()),
+        }
+    }
+}
+
+/// One host folder exposed to the guest. The host path is validated only for
+/// shape here; existence, links and traversal are checked by the storage/share
+/// adapter at mount time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFolder {
+    pub guest_name: String,
+    pub host_path: String,
+    pub read_only: bool,
+}
+
+impl SharedFolder {
+    /// 构造时完成必要校验或显式默认值，避免非法或未决状态进入后续流程。
+    pub fn new(
+        guest_name: impl Into<String>,
+        host_path: impl Into<String>,
+        read_only: bool,
+    ) -> DomainResult<Self> {
+        let guest_name = guest_name.into();
+        let host_path = host_path.into();
+        if guest_name.trim().is_empty() || guest_name.chars().count() > 64 {
+            return Err(DomainError::new(
+                ErrorCode::InvalidShare,
+                "共享名称必须为 1 至 64 个字符",
+            ));
+        }
+        if guest_name.contains(['/', '\\', ':']) || guest_name.chars().any(char::is_control) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidShare,
+                format!("共享名称 `{guest_name}` 不能包含路径分隔符或控制字符"),
+            ));
+        }
+        if host_path.trim().is_empty() || host_path.chars().count() > 1024 {
+            return Err(DomainError::new(
+                ErrorCode::InvalidShare,
+                "共享目录路径不能为空，且不超过 1024 个字符",
+            ));
+        }
+        if host_path.chars().any(char::is_control) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidShare,
+                "共享目录路径不能包含控制字符",
+            ));
+        }
+        Ok(Self {
+            guest_name,
+            host_path,
+            read_only,
+        })
+    }
+}
+
+/// Complete desired configuration (`MachineSpec` in the plan).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineSpec {
+    pub name: MachineName,
+    pub description: String,
+    pub guest: GuestProfile,
+    pub cpu_count: u16,
+    pub memory_mib: u64,
+    pub disk_gib: u64,
+    pub network: NetworkMode,
+    pub clipboard: ClipboardPolicy,
+    pub display: DisplayMode,
+    pub shares: Vec<SharedFolder>,
+    pub guest_tools: bool,
+    pub firmware: FirmwareSelection,
+}
+
+impl MachineSpec {
+    pub const MIN_CPU: u16 = 1;
+    pub const MAX_CPU: u16 = 64;
+    pub const MIN_MEMORY_MIB: u64 = 512;
+    pub const MAX_MEMORY_MIB: u64 = 1_048_576;
+    pub const MEMORY_STEP_MIB: u64 = 256;
+    pub const MIN_DISK_GIB: u64 = 8;
+    pub const MAX_DISK_GIB: u64 = 16_384;
+    /// Reference evidence: below 12 GiB the macOS guest cannot complete setup.
+    /// This is a hard refusal, not an advisory.
+    pub const MACOS_MIN_MEMORY_MIB: u64 = 12_288;
+    pub const MAX_SHARES: usize = 32;
+
+    /// Recommended defaults from the plan: do not exhaust the host. macOS needs
+    /// an explicit memory choice because the default is below its minimum.
+    pub fn new(name: MachineName, guest: GuestProfile) -> Self {
+        Self {
+            name,
+            description: String::new(),
+            guest,
+            cpu_count: 4,
+            memory_mib: 8_192,
+            disk_gib: 64,
+            network: NetworkMode::Nat,
+            clipboard: ClipboardPolicy::Bidirectional,
+            display: DisplayMode::Auto,
+            shares: Vec::new(),
+            guest_tools: true,
+            firmware: FirmwareSelection::RuntimeDefault,
+        }
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_cpu_count(mut self, cpu_count: u16) -> Self {
+        self.cpu_count = cpu_count;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_memory_mib(mut self, memory_mib: u64) -> Self {
+        self.memory_mib = memory_mib;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_disk_gib(mut self, disk_gib: u64) -> Self {
+        self.disk_gib = disk_gib;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_network(mut self, network: NetworkMode) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_clipboard(mut self, clipboard: ClipboardPolicy) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_display(mut self, display: DisplayMode) -> Self {
+        self.display = display;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_shares(mut self, shares: Vec<SharedFolder>) -> Self {
+        self.shares = shares;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_guest_tools(mut self, guest_tools: bool) -> Self {
+        self.guest_tools = guest_tools;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_firmware(mut self, firmware: FirmwareSelection) -> Self {
+        self.firmware = firmware;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// Validate the whole spec against the host matrix. Called on create, on
+    /// every accepted change and on every stored record before it is trusted.
+    pub fn validate(&self, host: HostPlatform) -> DomainResult<()> {
+        self.guest.validate()?;
+        if host.support_level(self.guest) == SupportLevel::Unsupported {
+            return Err(DomainError::new(
+                ErrorCode::UnsupportedGuest,
+                format!("{host} 不支持 {}", self.guest),
+            )
+            .with_hint("选择当前宿主支持的系统与架构"));
+        }
+
+        if !(Self::MIN_CPU..=Self::MAX_CPU).contains(&self.cpu_count) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidResource,
+                format!(
+                    "处理器数量 {} 超出 {} 至 {}",
+                    self.cpu_count,
+                    Self::MIN_CPU,
+                    Self::MAX_CPU
+                ),
+            ));
+        }
+
+        if !(Self::MIN_MEMORY_MIB..=Self::MAX_MEMORY_MIB).contains(&self.memory_mib)
+            || !self.memory_mib.is_multiple_of(Self::MEMORY_STEP_MIB)
+        {
+            return Err(DomainError::new(
+                ErrorCode::InvalidResource,
+                format!(
+                    "内存 {} MiB 必须是 {} 至 {} MiB 之间、{} MiB 的整数倍",
+                    self.memory_mib,
+                    Self::MIN_MEMORY_MIB,
+                    Self::MAX_MEMORY_MIB,
+                    Self::MEMORY_STEP_MIB
+                ),
+            ));
+        }
+        if self.guest.family == crate::guest::GuestFamily::Macos
+            && self.memory_mib < Self::MACOS_MIN_MEMORY_MIB
+        {
+            return Err(DomainError::new(
+                ErrorCode::InvalidResource,
+                format!(
+                    "macOS ARM 至少需要 {} MiB 内存，当前 {} MiB",
+                    Self::MACOS_MIN_MEMORY_MIB,
+                    self.memory_mib
+                ),
+            )
+            .with_hint("参考恢复环境实测，低于 12 GiB 无法完成安装"));
+        }
+
+        if !(Self::MIN_DISK_GIB..=Self::MAX_DISK_GIB).contains(&self.disk_gib) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidResource,
+                format!(
+                    "磁盘容量 {} GiB 超出 {} 至 {} GiB",
+                    self.disk_gib,
+                    Self::MIN_DISK_GIB,
+                    Self::MAX_DISK_GIB
+                ),
+            ));
+        }
+
+        self.network.validate()?;
+        self.display.validate()?;
+        self.firmware.validate()?;
+
+        if self.description.chars().count() > 512 {
+            return Err(DomainError::new(
+                ErrorCode::InvalidSpec,
+                "描述最多 512 个字符",
+            ));
+        }
+        if self.description.chars().any(char::is_control) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidSpec,
+                "描述不能包含控制字符",
+            ));
+        }
+
+        if self.shares.len() > Self::MAX_SHARES {
+            return Err(DomainError::new(
+                ErrorCode::InvalidShare,
+                format!("共享目录最多 {} 个", Self::MAX_SHARES),
+            ));
+        }
+        let mut seen = Vec::with_capacity(self.shares.len());
+        for share in &self.shares {
+            SharedFolder::new(
+                share.guest_name.clone(),
+                share.host_path.clone(),
+                share.read_only,
+            )?;
+            let key = share.guest_name.to_lowercase();
+            if seen.contains(&key) {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidShare,
+                    format!("共享名称 `{}` 重复", share.guest_name),
+                ));
+            }
+            seen.push(key);
+        }
+
+        Ok(())
+    }
+}
+
+/// Settings that can be edited after creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigField {
+    Name,
+    Description,
+    Guest,
+    CpuCount,
+    MemoryMib,
+    DiskGib,
+    Network,
+    Clipboard,
+    Display,
+    Shares,
+    GuestTools,
+    Firmware,
+}
+
+impl ConfigField {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Description => "描述",
+            Self::Guest => "系统与架构",
+            Self::CpuCount => "处理器",
+            Self::MemoryMib => "内存",
+            Self::DiskGib => "磁盘",
+            Self::Network => "网络",
+            Self::Clipboard => "剪贴板",
+            Self::Display => "显示",
+            Self::Shares => "共享目录",
+            Self::GuestTools => "TaoVM Tools",
+            Self::Firmware => "固件",
+        }
+    }
+
+    /// The effect contract from plan section 4.1. New fields must choose one.
+    pub const fn effect(self) -> ChangeEffect {
+        match self {
+            Self::Name | Self::Description | Self::Clipboard => ChangeEffect::Immediate,
+            Self::CpuCount
+            | Self::MemoryMib
+            | Self::DiskGib
+            | Self::Network
+            | Self::Display
+            | Self::Shares
+            | Self::GuestTools => ChangeEffect::NextStart,
+            Self::Firmware => ChangeEffect::RequiresStopped,
+            Self::Guest => ChangeEffect::Immutable,
+        }
+    }
+}
+
+/// When a change takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeEffect {
+    Immediate,
+    NextStart,
+    RequiresStopped,
+    Immutable,
+}
+
+impl ChangeEffect {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Immediate => "立即生效",
+            Self::NextStart => "下次启动生效",
+            Self::RequiresStopped => "关机后修改",
+            Self::Immutable => "创建后不可修改",
+        }
+    }
+}
+
+/// Typed value for a change. The variant must match the field; mismatch is
+/// rejected rather than coerced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ConfigValue {
+    Text(String),
+    Count(u64),
+    Network(NetworkMode),
+    Clipboard(ClipboardPolicy),
+    Display(DisplayMode),
+    Shares(Vec<SharedFolder>),
+    Toggle(bool),
+    Firmware(FirmwareSelection),
+    Guest(GuestProfile),
+}
+
+/// One requested edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChange {
+    pub field: ConfigField,
+    pub value: ConfigValue,
+}
+
+impl ConfigChange {
+    /// 构造时完成必要校验或显式默认值，避免非法或未决状态进入后续流程。
+    pub fn new(field: ConfigField, value: ConfigValue) -> Self {
+        Self { field, value }
+    }
+
+    /// 只读名称；重命名是立即生效的配置变更。
+    pub fn name(name: MachineName) -> Self {
+        Self::new(
+            ConfigField::Name,
+            ConfigValue::Text(name.as_str().to_owned()),
+        )
+    }
+
+    /// 构造描述变更；写入时仍按字段类型校验。
+    pub fn description(text: impl Into<String>) -> Self {
+        Self::new(ConfigField::Description, ConfigValue::Text(text.into()))
+    }
+
+    /// 构造处理器变更；数量范围由校验统一执行。
+    pub fn cpu_count(count: u16) -> Self {
+        Self::new(ConfigField::CpuCount, ConfigValue::Count(u64::from(count)))
+    }
+
+    /// 构造内存变更；容量与步进由校验统一执行。
+    pub fn memory_mib(mib: u64) -> Self {
+        Self::new(ConfigField::MemoryMib, ConfigValue::Count(mib))
+    }
+
+    /// 构造磁盘变更；容量范围由校验统一执行。
+    pub fn disk_gib(gib: u64) -> Self {
+        Self::new(ConfigField::DiskGib, ConfigValue::Count(gib))
+    }
+
+    /// 构造网络变更；桥接网卡仍由领域校验。
+    pub fn network(mode: NetworkMode) -> Self {
+        Self::new(ConfigField::Network, ConfigValue::Network(mode))
+    }
+
+    /// 构造剪贴板策略变更；方向枚举限定取值。
+    pub fn clipboard(policy: ClipboardPolicy) -> Self {
+        Self::new(ConfigField::Clipboard, ConfigValue::Clipboard(policy))
+    }
+
+    /// 构造显示变更；固定分辨率仍由领域校验。
+    pub fn display(mode: DisplayMode) -> Self {
+        Self::new(ConfigField::Display, ConfigValue::Display(mode))
+    }
+
+    /// 构造共享目录变更；名称与数量在保存前校验。
+    pub fn shares(shares: Vec<SharedFolder>) -> Self {
+        Self::new(ConfigField::Shares, ConfigValue::Shares(shares))
+    }
+
+    /// 构造 Tools 开关变更。
+    pub fn guest_tools(enabled: bool) -> Self {
+        Self::new(ConfigField::GuestTools, ConfigValue::Toggle(enabled))
+    }
+
+    /// 构造固件选择变更；重绑仍需要关机与显式策略。
+    pub fn firmware(selection: FirmwareSelection) -> Self {
+        Self::new(ConfigField::Firmware, ConfigValue::Firmware(selection))
+    }
+
+    /// Produce a candidate spec. Type mismatches are reported as `InvalidSpec`
+    /// so a corrupted pending record cannot be applied half-way.
+    pub fn apply_to(&self, spec: &MachineSpec) -> DomainResult<MachineSpec> {
+        let mut next = spec.clone();
+        match (&self.field, &self.value) {
+            (ConfigField::Name, ConfigValue::Text(text)) => {
+                next.name = MachineName::parse(text)?;
+            }
+            (ConfigField::Description, ConfigValue::Text(text)) => {
+                next.description = text.clone();
+            }
+            (ConfigField::Guest, ConfigValue::Guest(guest)) => {
+                next.guest = *guest;
+            }
+            (ConfigField::CpuCount, ConfigValue::Count(value)) => {
+                next.cpu_count = u16::try_from(*value).map_err(|_| {
+                    DomainError::new(
+                        ErrorCode::InvalidResource,
+                        format!("处理器数量 {value} 超出范围"),
+                    )
+                })?;
+            }
+            (ConfigField::MemoryMib, ConfigValue::Count(value)) => {
+                next.memory_mib = *value;
+            }
+            (ConfigField::DiskGib, ConfigValue::Count(value)) => {
+                next.disk_gib = *value;
+            }
+            (ConfigField::Network, ConfigValue::Network(mode)) => {
+                next.network = mode.clone();
+            }
+            (ConfigField::Clipboard, ConfigValue::Clipboard(policy)) => {
+                next.clipboard = *policy;
+            }
+            (ConfigField::Display, ConfigValue::Display(mode)) => {
+                next.display = *mode;
+            }
+            (ConfigField::Shares, ConfigValue::Shares(shares)) => {
+                next.shares = shares.clone();
+            }
+            (ConfigField::GuestTools, ConfigValue::Toggle(enabled)) => {
+                next.guest_tools = *enabled;
+            }
+            (ConfigField::Firmware, ConfigValue::Firmware(selection)) => {
+                next.firmware = selection.clone();
+            }
+            _ => {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidSpec,
+                    format!("「{}」的取值类型不匹配", self.field.label()),
+                ));
+            }
+        }
+        Ok(next)
+    }
+}
+
+/// Deferred edits for the next successful start. Stored as an ordered list with
+/// last-write-wins per field, so "set memory 8G, then 16G" sends one change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingChanges {
+    #[serde(default)]
+    changes: Vec<ConfigChange>,
+}
+
+impl PendingChanges {
+    /// 待生效列表为空时 UI 不显示待生效入口。
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// 待生效项按字段去重后的数量，供列表与提示使用。
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    /// 只读暴露待生效项，写入必须经过 record 维持字段唯一。
+    pub fn changes(&self) -> &[ConfigChange] {
+        &self.changes
+    }
+
+    /// 按字段读取待生效项，供成功启动后报告实际应用了哪些字段。
+    pub fn fields(&self) -> Vec<ConfigField> {
+        self.changes.iter().map(|change| change.field).collect()
+    }
+
+    /// Replace any earlier value for the same field; ordering is irrelevant
+    /// afterward because each field appears once.
+    pub fn record(&mut self, change: ConfigChange) {
+        self.changes
+            .retain(|existing| existing.field != change.field);
+        self.changes.push(change);
+    }
+
+    /// 仅在成功启动并写入新配置后调用，失败路径必须保留待生效值。
+    pub fn clear(&mut self) {
+        self.changes.clear();
+    }
+
+    /// Remove a pending field; returns whether anything was removed.
+    pub fn remove(&mut self, field: ConfigField) -> bool {
+        let before = self.changes.len();
+        self.changes.retain(|existing| existing.field != field);
+        before != self.changes.len()
+    }
+
+    /// Project pending changes onto a spec. The caller validates the result;
+    /// this only applies typed values.
+    pub fn apply_to(&self, spec: &MachineSpec) -> DomainResult<MachineSpec> {
+        let mut next = spec.clone();
+        for change in &self.changes {
+            next = change.apply_to(&next)?;
+        }
+        Ok(next)
+    }
+}
+
+/// Outcome of applying one edit to a machine in a given lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeOutcome {
+    pub field: ConfigField,
+    pub effect: ChangeEffect,
+    /// True when the desired spec changed now; false when the edit was deferred.
+    pub applied: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest::{GuestArch, GuestFamily};
+
+    /// 测试构造指定系统家族的合法配置，宿主矩阵用例复用。
+    fn spec(family: GuestFamily) -> MachineSpec {
+        MachineSpec::new(
+            MachineName::parse("开发环境").unwrap(),
+            GuestProfile::new(
+                family,
+                if family == GuestFamily::Macos {
+                    GuestArch::Aarch64
+                } else {
+                    GuestArch::X86_64
+                },
+            ),
+        )
+        .with_memory_mib(16_384)
+    }
+
+    /// Names are trimmed once, so the stored value is what the list shows.
+    #[test]
+    fn names_are_trimmed_and_limited() {
+        let name = MachineName::parse("  macOS 开发  ").unwrap();
+        assert_eq!(name.as_str(), "macOS 开发");
+        assert!(MachineName::parse("   ").is_err());
+        assert!(MachineName::parse(&"a".repeat(65)).is_err());
+        assert!(MachineName::parse("bad\nname").is_err());
+    }
+
+    /// Case and whitespace variants must collide for uniqueness purposes.
+    #[test]
+    fn name_keys_collapse_case_and_spaces() {
+        assert_eq!(
+            MachineName::parse("macOS   Dev").unwrap().key(),
+            MachineName::parse("macos dev").unwrap().key()
+        );
+    }
+
+    /// macOS memory below the reference minimum is refused outright.
+    #[test]
+    fn macos_memory_floor_is_enforced() {
+        let mut macos = spec(GuestFamily::Macos);
+        macos.memory_mib = 8_192;
+        assert_eq!(
+            macos.validate(HostPlatform::WindowsX64).unwrap_err().code(),
+            ErrorCode::InvalidResource
+        );
+        macos.memory_mib = 12_288;
+        assert!(macos.validate(HostPlatform::WindowsX64).is_ok());
+    }
+
+    /// Unsupported host/guest pairs are refused; experimental ones are allowed
+    /// so the Windows x64 macOS chain can be prepared.
+    #[test]
+    fn host_matrix_is_applied_to_specs() {
+        let macos = spec(GuestFamily::Macos);
+        assert!(macos.validate(HostPlatform::WindowsX64).is_ok());
+        let error = macos.validate(HostPlatform::LinuxX64).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::UnsupportedGuest);
+    }
+
+    /// Bridged networking cannot be saved without a concrete interface.
+    #[test]
+    fn bridged_requires_interface() {
+        assert!(NetworkMode::bridged("").is_err());
+        assert!(NetworkMode::bridged("以太网").is_ok());
+        let mut machine = spec(GuestFamily::Windows);
+        machine.network = NetworkMode::Bridged {
+            interface: " ".to_owned(),
+        };
+        assert_eq!(
+            machine
+                .validate(HostPlatform::WindowsX64)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidNetwork
+        );
+    }
+
+    /// Shares must be distinct by guest name; duplicate mounts are ambiguous.
+    #[test]
+    fn duplicate_share_names_are_rejected() {
+        let mut machine = spec(GuestFamily::Linux);
+        machine.shares = vec![
+            SharedFolder::new("Projects", "/host/projects", true).unwrap(),
+            SharedFolder::new("projects", "/host/other", false).unwrap(),
+        ];
+        assert_eq!(
+            machine
+                .validate(HostPlatform::WindowsX64)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidShare
+        );
+    }
+
+    /// Pending changes are field-keyed and last write wins.
+    #[test]
+    fn pending_changes_last_write_wins() {
+        let machine = spec(GuestFamily::Linux);
+        let mut pending = PendingChanges::default();
+        pending.record(ConfigChange::memory_mib(4_096));
+        pending.record(ConfigChange::memory_mib(8_192));
+        pending.record(ConfigChange::cpu_count(8));
+        assert_eq!(pending.len(), 2);
+        let next = pending.apply_to(&machine).unwrap();
+        assert_eq!(next.memory_mib, 8_192);
+        assert_eq!(next.cpu_count, 8);
+    }
+
+    /// The effect table is a contract; every field must answer it.
+    #[test]
+    fn effect_classification_matches_the_plan() {
+        assert_eq!(ConfigField::Name.effect(), ChangeEffect::Immediate);
+        assert_eq!(ConfigField::Clipboard.effect(), ChangeEffect::Immediate);
+        assert_eq!(ConfigField::MemoryMib.effect(), ChangeEffect::NextStart);
+        assert_eq!(ConfigField::DiskGib.effect(), ChangeEffect::NextStart);
+        assert_eq!(
+            ConfigField::Firmware.effect(),
+            ChangeEffect::RequiresStopped
+        );
+        assert_eq!(ConfigField::Guest.effect(), ChangeEffect::Immutable);
+    }
+
+    /// Persisted/hand-edited names must pass the same parser as user input.
+    #[test]
+    fn name_deserialization_rejects_invalid_values() {
+        assert!(serde_json::from_str::<MachineName>("\"   \"").is_err());
+        assert!(serde_json::from_str::<MachineName>("\"bad\\nname\"").is_err());
+        assert!(serde_json::from_str::<MachineName>("\" 开发环境 \"").is_err());
+        let name: MachineName = serde_json::from_str("\"开发环境\"").unwrap();
+        assert_eq!(name.as_str(), "开发环境");
+    }
+
+    /// Removing a pending field is what prevents a stale deferred value from
+    /// overriding a newer edit made while the machine is stopped.
+    #[test]
+    fn pending_can_drop_a_superseded_field() {
+        let mut pending = PendingChanges::default();
+        pending.record(ConfigChange::memory_mib(32_768));
+        assert!(pending.remove(ConfigField::MemoryMib));
+        assert!(!pending.remove(ConfigField::MemoryMib));
+        assert!(pending.is_empty());
+    }
+}

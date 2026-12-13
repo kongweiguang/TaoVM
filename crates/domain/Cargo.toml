@@ -1,0 +1,23 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "taovm_domain"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
