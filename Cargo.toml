@@ -5,6 +5,7 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/infrastructure",
+    "crates/taovm-images",
     "crates/taovm-host",
     "crates/taovm-desktop",
     "crates/taovm-manager",
@@ -32,6 +33,7 @@ taovm-host = { path = "crates/taovm-host" }
 taovm-domain = { path = "crates/domain" }
 taovm-application = { path = "crates/application" }
 taovm-infrastructure = { path = "crates/infrastructure" }
+taovm-images = { path = "crates/taovm-images" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The host probe hashes runtime manifests and firmware files. `sha2` is the
@@ -48,6 +50,13 @@ rusqlite = { version = "0.43", default-features = false, features = ["bundled"] 
 # OS-level advisory file locks for per-machine lifecycle ownership. The lock is
 # released by the OS when the owning process exits, including a crash.
 fs2 = "0.4"
+# IPSW inspection reads only the ZIP central directory and one manifest entry.
+# The pure-Rust zlib backend avoids a second native compression library, and the
+# plist reader never writes a plist back. Both are pinned at the versions
+# validated by the isolated P07a library.
+zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+plist = { version = "1.10", default-features = false }
+thiserror = "2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -88,3 +97,25 @@ opt-level = 2
 
 [profile.dev.package.gpui-base]
 opt-level = 2
+
+# SHA-256 runs on the image import worker. An unoptimized crypto stack makes a
+# real 25 GB IPSW hash take tens of minutes in a dev run, which hides progress
+# and makes cancellation acceptance impractical. Optimizing only the digest
+# stack changes no semantics and keeps debug UI iterations usable.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
+[profile.dev.package.crypto-common]
+opt-level = 3
+
+[profile.dev.package.generic-array]
+opt-level = 3
+
+[profile.dev.package.cpufeatures]
+opt-level = 3

@@ -4,16 +4,18 @@
 //! transition rules and the visual steps remain independently reviewable.
 
 use super::{
-    CheckLevel, FAMILY_LABELS, GuestArch, GuestFamily, MachineSpec, NetworkMode, WizardView,
-    network_label,
+    CheckLevel, FAMILY_LABELS, GuestArch, GuestFamily, ImageSource, MachineSpec, NetworkMode,
+    WizardView, network_label,
 };
 use crate::components;
+use crate::workbench::images::{format_image_bytes, trust_label};
 use ::gpui::{
-    AnyElement, App, Context, Div, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, App, Context, Div, ElementId, IntoElement, ParentElement as _, SharedString,
+    Styled as _, WeakEntity, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -21,6 +23,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use taovm_application::OFFICIAL_IMAGE_SOURCES;
 use taovm_domain::{ClipboardPolicy, GuestProfile};
 
 impl WizardView {
@@ -171,84 +174,355 @@ impl WizardView {
             .into_any_element()
     }
 
-    /// Step 2: source and version. The mirror backend is not present, so the only
-    /// honest choice is to save the configuration for later.
+    /// Step 2: source and version.
+    ///
+    /// The library card lists only real, present, manifest-compatible records.
+    /// The local card imports through the same background worker as the library
+    /// page, with visible phase/progress/cancel; "later" stays the honest default
+    /// and saves configuration only.
     pub(super) fn render_source_step(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = div()
-            .w_full()
-            .p_4()
-            .rounded(px(11.))
-            .border_1()
-            .border_color(cx.theme().ring)
-            .bg(cx.theme().accent)
-            .child(
+        let guest = GuestProfile::new(self.family, self.arch);
+        let applicable = self.applicable_images();
+        let weak = cx.entity().downgrade();
+
+        let later_card = source_card(
+            weak.clone(),
+            ImageSource::Later,
+            self.image_source == ImageSource::Later,
+            cx,
+            "保存一份可编辑的虚拟机配置。不会下载镜像、写入磁盘或启动系统。",
+        );
+
+        let mut library_body = v_flex().w_full().gap_2();
+        if self.images_loading && !self.images_loaded {
+            library_body = library_body.child(
                 h_flex()
-                    .items_start()
-                    .gap_3()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        Icon::new(IconName::CircleCheck)
-                            .size(px(16.))
-                            .text_color(cx.theme().ring),
+                        Icon::new(IconName::Loader)
+                            .size(px(13.))
+                            .text_color(cx.theme().muted_foreground),
                     )
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .child("稍后安装（仅保存配置）"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        "保存一份可编辑的虚拟机配置。不会下载镜像、写入磁盘或启动系统。",
-                                    ),
-                            ),
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("正在读取镜像库…"),
                     ),
             );
-
-        let disabled = |title: &'static str, body: String| {
-            div()
-                .w_full()
-                .p_4()
-                .rounded(px(11.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted)
-                .child(
-                    v_flex()
-                        .gap_1()
+        } else if let Some(error) = &self.images_error {
+            library_body = library_body.child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().danger)
+                            .child(format!("镜像库不可用：{}", error.message)),
+                    )
+                    .child(
+                        Button::new("wizard-images-retry")
+                            .secondary()
+                            .small()
+                            .label("重新读取")
+                            .on_click(cx.listener(|this, _, _window, cx| this.reload_images(cx))),
+                    ),
+            );
+        } else if applicable.is_empty() {
+            library_body = library_body.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "镜像库还没有适用于 {guest} 的镜像。可先在镜像库导入本地 IPSW，\
+                                 或改为“稍后安装”。"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("TaoVM 不会用示例或伪造的版本填充这一步。"),
+                    ),
+            );
+        } else {
+            for record in applicable {
+                let Some(binding) = record.binding.clone() else {
+                    continue;
+                };
+                let selected = self.selected_image.as_ref().is_some_and(|current| {
+                    current.reference_id == binding.reference_id
+                        && current.content_sha256 == binding.content_sha256
+                });
+                let binding_for_click = binding.clone();
+                library_body = library_body.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if selected {
+                            cx.theme().ring
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(if selected {
+                            cx.theme().accent
+                        } else {
+                            cx.theme().popover
+                        })
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(200.))
+                                .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .font_semibold()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(title),
+                                        .text_size(px(12.))
+                                        .font_medium()
+                                        .truncate()
+                                        .child(record.display_name.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("暂不可用"),
+                                        .child(format!(
+                                            "{} · {} · {} · {}",
+                                            record.version_label(),
+                                            record.architecture_label(),
+                                            format_image_bytes(record.size_bytes),
+                                            trust_label(record)
+                                        )),
                                 ),
                         )
                         .child(
-                            div()
-                                .text_size(px(11.5))
-                                .line_height(px(17.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(body),
+                            Button::new(format!("wizard-image-choose-{}", record.reference_id))
+                                .small()
+                                .compact()
+                                .selected(selected)
+                                .label(if selected { "已选择" } else { "选择" })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.select_library_image(binding_for_click.clone(), cx)
+                                })),
+                        ),
+                );
+            }
+        }
+
+        // The main window can import while this child window is open; an explicit
+        // refresh keeps the list from silently going stale.
+        library_body = library_body.child(
+            Button::new("wizard-images-refresh")
+                .ghost()
+                .small()
+                .label("刷新镜像库")
+                .disabled(self.images_loading)
+                .on_click(cx.listener(|this, _, _window, cx| this.reload_images(cx))),
+        );
+
+        let library_card = div()
+            .w_full()
+            .rounded(px(11.))
+            .border_1()
+            .border_color(if self.image_source == ImageSource::Library {
+                cx.theme().ring
+            } else {
+                cx.theme().border
+            })
+            .bg(if self.image_source == ImageSource::Library {
+                cx.theme().accent
+            } else {
+                cx.theme().popover
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .p_4()
+                    .child(source_header(
+                        weak.clone(),
+                        ImageSource::Library,
+                        self.image_source == ImageSource::Library,
+                        cx,
+                        "只列出镜像库中已识别、文件存在且与当前系统架构匹配的镜像。",
+                    ))
+                    .when(self.image_source == ImageSource::Library, |this| {
+                        this.child(library_body)
+                    }),
+            );
+
+        let mut local_body = v_flex().w_full().gap_2();
+        local_body =
+            local_body
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(Input::new(&self.local_path).small().w(px(340.)))
+                        .child(
+                            Button::new("wizard-image-pick")
+                                .secondary()
+                                .small()
+                                .icon(IconName::FolderOpen)
+                                .label("选择文件…")
+                                .disabled(self.importing())
+                                .when(self.importing(), |this| {
+                                    this.tooltip("正在导入当前文件；完成或取消后再选择")
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_local_image(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("wizard-image-start")
+                                .primary()
+                                .small()
+                                .label(if self.importing() {
+                                    "正在导入…"
+                                } else {
+                                    "导入并选择"
+                                })
+                                .disabled(self.importing())
+                                .on_click(
+                                    cx.listener(|this, _, _window, cx| this.start_local_import(cx)),
+                                ),
                         ),
                 )
-        };
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("文件留在原位；导入只读取清单并计算 SHA-256，不复制或修改。"),
+                );
+        if let Some(task) = &self.import_task {
+            let mut task_body = v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border);
+            if let Some(percent) = task.percent() {
+                task_body = task_body.child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(cx.theme().muted)
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded(px(2.))
+                                .bg(cx.theme().ring)
+                                .w(::gpui::relative(f32::from(percent) / 100.)),
+                        ),
+                );
+            }
+            task_body = task_body
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{} · {}", task.phase_label(), task.amount_label())),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .when(task.running, |this| {
+                                    this.child(
+                                        Button::new("wizard-image-cancel")
+                                            .secondary()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.cancel_local_import(cx)
+                                            })),
+                                    )
+                                })
+                                .when(
+                                    !task.running && (task.error.is_some() || task.cancelled),
+                                    |this| {
+                                        this.child(
+                                            Button::new("wizard-image-retry")
+                                                .secondary()
+                                                .small()
+                                                .label(if task.cancelled {
+                                                    "重新导入"
+                                                } else {
+                                                    "重试"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.retry_local_import(window, cx)
+                                                })),
+                                        )
+                                    },
+                                ),
+                        ),
+                )
+                .when_some(task.summary.clone(), |this, summary| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(summary),
+                    )
+                })
+                .when_some(task.error.clone(), |this, error| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().danger)
+                            .child(error.message),
+                    )
+                });
+            local_body = local_body.child(task_body);
+        }
+
+        let local_card = div()
+            .w_full()
+            .rounded(px(11.))
+            .border_1()
+            .border_color(if self.image_source == ImageSource::LocalFile {
+                cx.theme().ring
+            } else {
+                cx.theme().border
+            })
+            .bg(if self.image_source == ImageSource::LocalFile {
+                cx.theme().accent
+            } else {
+                cx.theme().popover
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .p_4()
+                    .child(source_header(
+                        weak,
+                        ImageSource::LocalFile,
+                        self.image_source == ImageSource::LocalFile,
+                        cx,
+                        "选择一个本地 IPSW；识别、哈希、取消与失败重试都在后台执行。",
+                    ))
+                    .when(self.image_source == ImageSource::LocalFile, |this| {
+                        this.child(local_body)
+                    }),
+            );
 
         v_flex()
             .w_full()
@@ -267,23 +541,53 @@ impl WizardView {
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "系统家族与具体版本分开。当前没有镜像库，因此不显示虚构的版本、Build 或哈希。",
+                                "系统家族与具体版本分开。版本、Build、架构与 SHA-256 只来自镜像内容；\
+                                 不会按文件名猜测，也不会显示未实际导入的版本。",
                             ),
                     ),
             )
-            .child(selected)
-            .child(disabled(
-                "从镜像库选择",
-                "镜像导入、内容识别和哈希校验暂不可用；不会显示示例镜像或伪造版本。".to_owned(),
-            ))
-            .child(disabled(
-                "选择本地文件",
-                "文件选择和识别将在镜像功能提供后可用；当前版本不会读取或复制本地文件。".to_owned(),
-            ))
+            .when_some(self.image_notice.clone(), |this, notice| {
+                this.child(components::notice_panel(cx, "镜像选择", notice))
+            })
+            .child(later_card)
+            .child(library_card)
+            .child(local_card)
+            .when_some(
+                OFFICIAL_IMAGE_SOURCES
+                    .iter()
+                    .find(|source| source.family == self.family)
+                    .copied(),
+                |this, source| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("wizard-official")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label(format!("打开{}官方页面", source.label))
+                                    .on_click(move |_, _window, cx| {
+                                        cx.open_url(source.url);
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("TaoVM 不下载镜像；下载完成后在这里导入本地文件。"),
+                            ),
+                    )
+                },
+            )
             .child(components::notice_panel(
                 cx,
                 "这一步不会安装系统",
-                "保存后虚拟机保持已关机。配置运行环境并导入镜像后，才能选择版本和安装系统。",
+                "保存后虚拟机保持已关机，并记录所选的镜像引用。安装系统需要运行环境；\
+                 本阶段不会写入磁盘或启动虚拟机。",
             ))
             .into_any_element()
     }
@@ -454,6 +758,19 @@ impl WizardView {
                 ))
                 .child(components::info_row(
                     cx,
+                    "安装镜像",
+                    match (&self.image_source, &self.selected_image) {
+                        (ImageSource::Later, _) => "未选择；仅保存配置".to_owned(),
+                        (_, Some(binding)) => format!(
+                            "{} · {} ({})",
+                            binding.display_name, binding.product_version, binding.product_build
+                        ),
+                        _ => "尚未选择".to_owned(),
+                    },
+                    true,
+                ))
+                .child(components::info_row(
+                    cx,
                     "数据目录",
                     short_path(&self.backend.data_root_display()),
                     true,
@@ -567,8 +884,18 @@ impl WizardView {
                 .child(components::info_row(
                     cx,
                     "镜像来源",
-                    "未选择；仅保存配置",
-                    false,
+                    match (&self.image_source, &self.selected_image) {
+                        (ImageSource::Later, _) => "未选择；仅保存配置".to_owned(),
+                        (_, Some(binding)) => format!(
+                            "{} · {} ({}) · {}",
+                            binding.display_name,
+                            binding.product_version,
+                            binding.product_build,
+                            binding.trust.label()
+                        ),
+                        _ => "未选择；仅保存配置".to_owned(),
+                    },
+                    true,
                 ))
                 .child(components::info_row(
                     cx,
@@ -714,6 +1041,96 @@ impl WizardView {
             )
             .into_any_element()
     }
+}
+
+/// Header row for one image-source card. The click target is the whole header,
+/// including the title and subtitle, so a narrow window does not rely on a small
+/// radio control.
+fn source_header(
+    weak: WeakEntity<WizardView>,
+    source: ImageSource,
+    selected: bool,
+    cx: &App,
+    body: &'static str,
+) -> impl IntoElement {
+    div()
+        .id(ElementId::Name(
+            format!("wizard-source-{}", source.label()).into(),
+        ))
+        .w_full()
+        .cursor_pointer()
+        .on_click(move |_, _window, cx| {
+            let _ = weak.update(cx, |this, cx| this.select_image_source(source, cx));
+        })
+        .child(
+            h_flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if selected {
+                            cx.theme().ring
+                        } else {
+                            cx.theme().border
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |this| {
+                            this.child(div().size(px(6.)).rounded(px(3.)).bg(cx.theme().ring))
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .child(source.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(17.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(body),
+                        ),
+                ),
+        )
+}
+
+/// One complete source card. Only the header needs to be interactive; the body is
+/// added separately when the source is selected.
+fn source_card(
+    weak: WeakEntity<WizardView>,
+    source: ImageSource,
+    selected: bool,
+    cx: &App,
+    body: &'static str,
+) -> Div {
+    div()
+        .w_full()
+        .p_4()
+        .rounded(px(11.))
+        .border_1()
+        .border_color(if selected {
+            cx.theme().ring
+        } else {
+            cx.theme().border
+        })
+        .bg(if selected {
+            cx.theme().accent
+        } else {
+            cx.theme().popover
+        })
+        .child(source_header(weak, source, selected, cx, body))
 }
 
 /// Keep long paths inside the wizard summary; the settings page offers the full

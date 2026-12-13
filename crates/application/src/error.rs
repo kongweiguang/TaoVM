@@ -42,6 +42,20 @@ pub enum ServiceErrorCode {
     /// The machine facts in the report are not affected because no report is
     /// produced in this case.
     HostProbeFailed,
+    /// The local image catalog could not be opened or read. The workbench stays
+    /// usable; the image page must show the reason instead of an empty library.
+    ImageLibraryUnavailable,
+    /// The selected file is not a supported image, changed while read, failed the
+    /// expected digest, or cannot be relocated. No catalog row is written.
+    ImageRejected,
+    /// The image reference no longer exists; a machine-bound or UI-held id is stale.
+    ImageNotFound,
+    /// At least one machine binds the reference, so removing it would leave a
+    /// stale install medium. The real file is never deleted by this failure.
+    ImageInUse,
+    /// A machine create request carried a binding that no longer matches the live
+    /// catalog (removed, re-imported, or a different path). Nothing was created.
+    ImageStaleBinding,
     Internal,
 }
 
@@ -69,6 +83,11 @@ impl ServiceErrorCode {
             Self::Cancelled => "TAOVM_APP_CANCELLED",
             Self::HostProbeTimedOut => "TAOVM_APP_HOST_PROBE_TIMEOUT",
             Self::HostProbeFailed => "TAOVM_APP_HOST_PROBE_FAILED",
+            Self::ImageLibraryUnavailable => "TAOVM_APP_IMAGE_UNAVAILABLE",
+            Self::ImageRejected => "TAOVM_APP_IMAGE_REJECTED",
+            Self::ImageNotFound => "TAOVM_APP_IMAGE_NOT_FOUND",
+            Self::ImageInUse => "TAOVM_APP_IMAGE_IN_USE",
+            Self::ImageStaleBinding => "TAOVM_APP_IMAGE_STALE",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

@@ -172,32 +172,6 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// Image library: real empty state plus a limitation dialog. There is no
-    /// sample image and no fake "validated" badge.
-    pub(super) fn render_images_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let action = Button::new("images-import-empty")
-            .secondary()
-            .icon(IconName::Plus)
-            .label("导入镜像")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_limitation(
-                    "镜像导入暂不可用",
-                    "导入需要读取文件内容、识别系统与架构、计算哈希并维护引用。\
-                     当前版本不会写入镜像库，也不会按文件名猜测镜像信息。",
-                    window,
-                    cx,
-                )
-            }));
-        components::empty_state(
-            cx,
-            IconName::GalleryVerticalEnd,
-            "镜像库为空",
-            "镜像导入与校验暂不可用。镜像库准备好后可在这里查看版本、架构、大小和哈希状态。",
-            Some(action.into_any_element()),
-        )
-        .into_any_element()
-    }
-
     /// Task center built from persisted operations only. Cancellation is a
     /// request; the status remains running until the task reaches a checkpoint.
     pub(super) fn render_tasks_page(&self, cx: &mut Context<Self>) -> AnyElement {

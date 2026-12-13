@@ -1,0 +1,444 @@
+// @author kongweiguang
+
+//! Image library read model and import contract shared by every entry point.
+//!
+//! The image crate is a library with no UI or storage policy. This module is the
+//! application boundary: the UI and future CLI/MCP consume these stable values,
+//! and the manager adapts `taovm-images` to them. Keeping the adapter out of the
+//! UI is what guarantees hashing and ZIP parsing never run on a GPUI frame.
+//!
+//! `binding` is the only value the wizard may copy into a machine spec. It is a
+//! snapshot (reference id + digest + manifest metadata), so a later removal or
+//! relocation of the catalog row cannot silently change an existing machine.
+
+use crate::ServiceError;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use taovm_domain::{GuestFamily, ImageArch, ImageBinding, ImageTrust, MachineId};
+
+/// Observed state of a referenced path at the last refresh.
+///
+/// Presence is derived by `stat`-level checks, never by opening or hashing the
+/// image. `Changed` means the stored file identity no longer matches; the digest
+/// is still the stored one until the user explicitly re-verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePresence {
+    Present,
+    Missing,
+    Changed,
+    Unreadable,
+}
+
+impl ImagePresence {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Present => "可用",
+            Self::Missing => "文件缺失",
+            Self::Changed => "文件已变化",
+            Self::Unreadable => "无法读取",
+        }
+    }
+
+    /// 只有已知内容与身份都未变化的引用才允许绑定或启动安装。
+    pub const fn is_usable(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
+/// One catalog reference with its derived presence and bindable snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRecord {
+    pub reference_id: i64,
+    pub content_sha256: String,
+    pub path: String,
+    pub display_name: String,
+    /// Container label for display (`IPSW`). Unknown formats are never described
+    /// as recognized images.
+    pub format_label: String,
+    /// Where the reference came from (for example `本地文件`). Kept separate from
+    /// the trust state: a local file is never shown as source-verified.
+    pub origin_label: String,
+    pub platform: String,
+    pub product_version: String,
+    pub product_build: String,
+    pub architectures: Vec<ImageArch>,
+    pub size_bytes: u64,
+    pub trust: ImageTrust,
+    pub verified_at: Option<i64>,
+    /// Unix seconds of the last successful import/relocation/verification. Used
+    /// to order the table; it is not a freshness guarantee for the file bytes.
+    pub last_seen_at: i64,
+    pub presence: ImagePresence,
+    /// Snapshot acceptable for a machine binding. `None` means the container or
+    /// architecture could not be mapped to a supported guest family; the record is
+    /// still listed so the user can see and remove it.
+    pub binding: Option<ImageBinding>,
+}
+
+impl ImageRecord {
+    /// Only a present file with a bindable family/architecture is selectable.
+    /// The binding is re-validated here so an image whose models are all unknown
+    /// (or whose metadata is malformed) cannot be offered merely because a
+    /// snapshot object exists.
+    pub fn is_selectable(&self) -> bool {
+        self.presence.is_usable()
+            && self
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.validate().is_ok())
+    }
+
+    /// Version/Build summary that never falls back to the file name.
+    pub fn version_label(&self) -> String {
+        if self.product_version.is_empty() && self.product_build.is_empty() {
+            "版本未识别".to_owned()
+        } else {
+            format!("{} ({})", self.product_version, self.product_build)
+        }
+    }
+
+    /// Path for display only. Windows canonicalisation returns a verbatim
+    /// `\\?\` path, which is valid but unreadable in the table; stripping the
+    /// prefix for display does not change the stored reference or any lookup.
+    pub fn display_path(&self) -> String {
+        if let Some(rest) = self.path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = self.path.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            self.path.clone()
+        }
+    }
+
+    /// Architecture list for the table; unknown is shown, not hidden.
+    pub fn architecture_label(&self) -> String {
+        if self.architectures.is_empty() {
+            return "未识别".to_owned();
+        }
+        self.architectures
+            .iter()
+            .map(|arch| arch.label())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// One machine holding a binding to an image reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageMachineUsage {
+    pub machine_id: MachineId,
+    pub name: String,
+}
+
+/// Usage of one catalog reference computed from machine records, not from a
+/// second copy of "referenced by" state that could drift.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUsage {
+    pub reference_id: i64,
+    pub machines: Vec<ImageMachineUsage>,
+}
+
+/// Whole library snapshot plus non-fatal findings. A catalog row that cannot be
+/// decoded is reported as an issue with its reference id; the healthy rows stay
+/// listed and the broken row can still be removed explicitly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageLibraryView {
+    pub images: Vec<ImageRecord>,
+    pub issues: Vec<ImageLibraryIssue>,
+}
+
+/// One catalog row that could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageLibraryIssue {
+    /// Row id when it could be read; needed to remove exactly the broken row.
+    pub reference_id: Option<i64>,
+    /// Sanitized description for diagnostics.
+    pub message: String,
+}
+
+/// Import request. `expected_sha256` must come from a trusted source the user
+/// obtained separately; the library cannot judge its provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageImportRequest {
+    pub path: String,
+    pub expected_sha256: Option<String>,
+    /// Explicitly allow replacing a reference whose file at the same path changed.
+    /// This always re-hashes the file; the adapter refuses when a machine still
+    /// binds the reference. Defaults to false so a background/scan import cannot
+    /// swap content silently.
+    #[serde(default)]
+    pub replace_changed: bool,
+}
+
+/// Phases shown by the import task. Inspection always precedes hashing, so a
+/// cancelled import cannot leave a reference row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageImportPhase {
+    Inspecting,
+    Hashing,
+    Committing,
+    Verifying,
+}
+
+impl ImageImportPhase {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inspecting => "识别镜像内容",
+            Self::Hashing => "计算 SHA-256",
+            Self::Committing => "写入镜像库",
+            Self::Verifying => "重新校验内容",
+        }
+    }
+}
+
+/// One bounded progress observation. `total = None` means the phase has no byte
+/// total (for example archive indexing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageImportProgress {
+    pub phase: ImageImportPhase,
+    pub processed: u64,
+    pub total: Option<u64>,
+}
+
+impl ImageImportProgress {
+    /// Percentage in 0..=100, or `None` when the phase has no known total. The UI
+    /// must show the phase name instead of a fabricated bar in that case.
+    pub fn percent(self) -> Option<u8> {
+        let total = self.total.filter(|total| *total > 0)?;
+        let percent = self.processed.saturating_mul(100) / total;
+        Some(u8::try_from(percent.min(100)).unwrap_or(100))
+    }
+}
+
+/// Receives bounded progress from the import worker. Called on that worker, so
+/// implementations must not block or touch a window.
+pub trait ImageImportObserver: Send + Sync {
+    fn observe(&self, progress: ImageImportProgress);
+}
+
+/// No-op observer for CLI/tests; progress is optional, success is not.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopImageObserver;
+
+impl ImageImportObserver for NoopImageObserver {
+    fn observe(&self, _progress: ImageImportProgress) {}
+}
+
+/// Result of a completed import. Success here means the reference row is
+/// committed; it does not mean the image was verified against an official source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageImportResult {
+    pub record: ImageRecord,
+    /// The digest already existed and was reused for this reference.
+    pub deduplicated: bool,
+    /// The full file was streamed through SHA-256 during this call.
+    pub hash_computed: bool,
+    /// An existing reference at the same path was explicitly replaced.
+    pub replaced: bool,
+}
+
+/// One `.ipsw` candidate found by a non-recursive directory scan. Extension only
+/// decides whether to offer the file; the import still validates the content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageScanCandidate {
+    pub path: String,
+    pub display_name: String,
+    pub size_bytes: u64,
+}
+
+/// Result of a bounded directory scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageScanResult {
+    pub directory: String,
+    pub candidates: Vec<ImageScanCandidate>,
+    pub skipped: usize,
+    /// More than the display cap were found; only the first entries are listed.
+    pub truncated: bool,
+}
+
+/// Official download entry. TaoVM does not download in this phase; opening the
+/// official page is the only action, so no mirror or unofficial URL is offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficialImageSource {
+    pub family: GuestFamily,
+    pub label: &'static str,
+    pub url: &'static str,
+    pub note: &'static str,
+}
+
+/// Reviewed official entries. Apple's developer download page is the only
+/// official place that publishes Universal Mac restore images; it requires an
+/// Apple ID and is not a TaoVM download endpoint.
+pub const OFFICIAL_IMAGE_SOURCES: [OfficialImageSource; 3] = [
+    OfficialImageSource {
+        family: GuestFamily::Macos,
+        label: "Apple 开发者下载",
+        url: "https://developer.apple.com/download/all/",
+        note: "官方页面；需要 Apple ID，镜像由 Apple 提供",
+    },
+    OfficialImageSource {
+        family: GuestFamily::Windows,
+        label: "Microsoft 软件下载",
+        url: "https://www.microsoft.com/software-download/",
+        note: "官方页面；ISO 下载与版本选择由 Microsoft 提供",
+    },
+    OfficialImageSource {
+        family: GuestFamily::Linux,
+        label: "Ubuntu 官方下载",
+        url: "https://ubuntu.com/download",
+        note: "官方页面；其他发行版请使用其官网",
+    },
+];
+
+/// Adapter-facing image library contract. Implemented by `taovm-manager` over
+/// `taovm-images`; kept here so the UI can be built and tested against the
+/// application types without linking the image crate.
+pub trait ImageLibrary: Send + Sync {
+    /// Current library snapshot with presence derived from the filesystem.
+    fn list(&self) -> Result<ImageLibraryView, ServiceError>;
+
+    /// Import one local file on the caller's worker thread.
+    fn import(
+        &self,
+        request: &ImageImportRequest,
+        cancel: &crate::CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageImportResult, ServiceError>;
+
+    /// Re-stat only; never hashes.
+    fn refresh(&self) -> Result<ImageLibraryView, ServiceError>;
+
+    /// Non-recursive `.ipsw` listing for the explicit directory the user chose.
+    fn scan_directory(&self, directory: &str) -> Result<ImageScanResult, ServiceError>;
+
+    /// Relocate a missing reference. Identity must match; otherwise the caller
+    /// must import the file as a new reference.
+    fn relocate(&self, reference_id: i64, new_path: &str) -> Result<ImageRecord, ServiceError>;
+
+    /// Recompute the digest, optionally against an expected value.
+    fn verify(
+        &self,
+        reference_id: i64,
+        expected_sha256: Option<String>,
+        cancel: &crate::CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageRecord, ServiceError>;
+
+    /// Remove the catalog reference only. The real file is never deleted.
+    fn remove(&self, reference_id: i64) -> Result<(), ServiceError>;
+
+    /// Reject a stale or incompatible binding before a machine record is created.
+    fn validate_binding(&self, binding: &ImageBinding) -> Result<(), ServiceError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Percentages must never exceed 100 or divide by zero; a phase without a
+    /// total must yield `None` so the UI cannot draw a fake bar.
+    #[test]
+    fn progress_percentage_is_bounded() {
+        let known = ImageImportProgress {
+            phase: ImageImportPhase::Hashing,
+            processed: 50,
+            total: Some(200),
+        };
+        assert_eq!(known.percent(), Some(25));
+        let overshoot = ImageImportProgress {
+            processed: 500,
+            total: Some(200),
+            ..known
+        };
+        assert_eq!(overshoot.percent(), Some(100));
+        let unknown = ImageImportProgress {
+            total: None,
+            ..known
+        };
+        assert_eq!(unknown.percent(), None);
+        let zero = ImageImportProgress {
+            total: Some(0),
+            ..known
+        };
+        assert_eq!(zero.percent(), None);
+    }
+
+    use taovm_domain::{GuestFamily, ImageArch, ImageBinding, ImageTrust};
+
+    /// Build a valid binding used by the selectable/usage tests.
+    fn binding() -> ImageBinding {
+        ImageBinding {
+            reference_id: 1,
+            content_sha256: "a".repeat(64),
+            path: "D:\\a.ipsw".to_owned(),
+            display_name: "a.ipsw".to_owned(),
+            family: GuestFamily::Macos,
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![ImageArch::Arm64],
+            size_bytes: 1,
+            trust: ImageTrust::Unverified,
+        }
+    }
+
+    /// Only a present file with a supported binding may be selected; a missing or
+    /// unrecognized row stays visible but is not offered as install media.
+    #[test]
+    fn selectable_requires_presence_and_binding() {
+        let mut record = ImageRecord {
+            reference_id: 1,
+            content_sha256: "a".repeat(64),
+            path: "D:\\a.ipsw".to_owned(),
+            display_name: "a.ipsw".to_owned(),
+            format_label: "IPSW".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![ImageArch::Arm64],
+            size_bytes: 1,
+            trust: ImageTrust::Unverified,
+            verified_at: None,
+            last_seen_at: 0,
+            presence: ImagePresence::Present,
+            binding: None,
+        };
+        assert!(!record.is_selectable());
+        record.presence = ImagePresence::Missing;
+        assert!(!record.is_selectable());
+        assert_eq!(record.version_label(), "27.2.1 (26B131)");
+        assert_eq!(record.architecture_label(), "ARM64");
+
+        // A snapshot whose models are all unknown is listed but not bindable.
+        let mut unknown = binding();
+        unknown.architectures = vec![ImageArch::Unknown];
+        record.presence = ImagePresence::Present;
+        record.binding = Some(unknown);
+        assert!(!record.is_selectable());
+
+        record.binding = Some(binding());
+        assert!(record.is_selectable());
+
+        // The catalog stores the canonical verbatim path on Windows; the table
+        // must show a path the user can compare with Explorer.
+        record.path = r"\\?\C:\images\a.ipsw".to_owned();
+        assert_eq!(record.display_path(), r"C:\images\a.ipsw");
+        record.path = r"\\?\UNC\server\share\a.ipsw".to_owned();
+        assert_eq!(record.display_path(), r"\\server\share\a.ipsw");
+    }
+
+    /// The official list is link-only and must not contain a download endpoint or
+    /// a non-HTTPS URL.
+    #[test]
+    fn official_sources_are_https_pages() {
+        for source in OFFICIAL_IMAGE_SOURCES {
+            assert!(source.url.starts_with("https://"));
+            assert!(!source.url.contains("mirror"));
+        }
+    }
+}

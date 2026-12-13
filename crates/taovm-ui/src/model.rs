@@ -208,6 +208,17 @@ pub fn memory_gib_label(mib: u64) -> String {
     }
 }
 
+/// File name for compact notices. The view never needs to parse a path to show
+/// which file was dropped; it must not derive version information from it either,
+/// so this helper deliberately returns only the final component.
+pub fn short_file_name(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
 /// Relative timestamp with a stable "较早" floor. The UI never claims a precise
 /// local time it cannot format without a date-time dependency.
 pub fn relative_time(timestamp: Timestamp, now: Timestamp) -> String {

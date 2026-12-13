@@ -11,6 +11,7 @@
 pub mod cancel;
 pub mod error;
 pub mod host;
+pub mod image;
 pub mod ports;
 pub mod service;
 pub mod workbench;
@@ -20,6 +21,12 @@ mod tests;
 
 pub use cancel::CancelToken;
 pub use error::{ServiceError, ServiceErrorCode};
+pub use image::{
+    ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
+    ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
+    ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageUsage, NoopImageObserver,
+    OFFICIAL_IMAGE_SOURCES, OfficialImageSource,
+};
 pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
     MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard, RuntimeRegistry,

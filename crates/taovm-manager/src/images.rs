@@ -1,0 +1,886 @@
+// @author kongweiguang
+
+//! Native image library adapter.
+//!
+//! This is the only place that opens `taovm-images`. The UI calls the
+//! `WorkbenchBackend` contract; this module runs inspection, streaming hashes and
+//! SQLite work on the caller's worker thread and maps failures onto stable
+//! application codes. Two invariants are enforced here rather than in the view:
+//!
+//! * Listing only stats referenced paths. It never hashes, so opening the page or
+//!   the wizard cannot start a multi-gigabyte read.
+//! * Removal is refused while a machine binds the reference. The catalog and the
+//!   machine database are separate files, so there is no cross-database
+//!   transaction; the check is re-run against a fresh machine list immediately
+//!   before the delete and any concurrent binding after that point remains a
+//!   documented, non-destructive race (the machine keeps its digest snapshot).
+
+use crate::ManagerBackend;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use taovm_application::{
+    CancelToken, ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
+    ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
+    ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageUsage, MachineService,
+    ServiceError, ServiceErrorCode,
+};
+use taovm_domain::{GuestFamily, ImageArch, ImageBinding, ImageTrust, Machine};
+use taovm_images::{
+    CatalogReference, ChangedPathPolicy, CommitCheck, FileIdentity, ImageCatalog, ImageError,
+    ImageOrigin, ImportOptions, ImportOutcome, IpswInspector, Progress, ProgressPhase,
+    ProgressSink, Sha256Digest,
+};
+
+/// Maximum number of `.ipsw` files returned by one directory scan. The cap keeps
+/// a huge folder from turning the UI response into an unbounded payload; the
+/// result reports `truncated` so the user knows to narrow the folder.
+const MAX_SCAN_CANDIDATES: usize = 64;
+
+/// How often the cancellation bridge copies the application token into the image
+/// library token. Short enough that a cancel feels immediate, long enough that an
+/// import does not spin a core.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Image library rooted at one data directory. The catalog lives in
+/// `<data_root>/images/catalog.sqlite`, never in `state.db`.
+pub struct ImageWorkspace {
+    data_root: PathBuf,
+}
+
+impl ImageWorkspace {
+    /// Bind the workspace to a data root. No directory or file is created here;
+    /// opening the catalog is deferred to the first list/import call.
+    pub fn new(data_root: impl Into<PathBuf>) -> Self {
+        Self {
+            data_root: data_root.into(),
+        }
+    }
+
+    /// 只读数据根，用于诊断与测试；调用方不直接拼接 catalog 路径。
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    /// Open the catalog with the library's own ownership and schema checks.
+    fn open_catalog(&self) -> Result<ImageCatalog, ServiceError> {
+        ImageCatalog::open(&self.data_root).map_err(map_catalog_error)
+    }
+
+    /// Read the library and derive presence by stat only. A malformed row is
+    /// reported with its ref id; it does not hide healthy references and remains
+    /// removable by id.
+    pub fn list(&self) -> Result<ImageLibraryView, ServiceError> {
+        let catalog = self.open_catalog()?;
+        let (references, bad_rows) = catalog
+            .list_references_tolerant()
+            .map_err(map_catalog_error)?;
+        let mut images = Vec::with_capacity(references.len());
+        for reference in references {
+            let presence = observe_presence(&reference);
+            images.push(record_from_reference(&reference, presence));
+        }
+        images.sort_by(|left, right| {
+            right
+                .last_seen_at
+                .cmp(&left.last_seen_at)
+                .then_with(|| left.display_name.cmp(&right.display_name))
+        });
+        let issues = bad_rows
+            .into_iter()
+            .map(|issue| ImageLibraryIssue {
+                reference_id: (issue.ref_id > 0).then_some(issue.ref_id),
+                message: format!("镜像引用 {} 无法解码：{}", issue.ref_id, issue.detail),
+            })
+            .collect();
+        Ok(ImageLibraryView { images, issues })
+    }
+
+    /// Import one file. Everything here runs on the caller's worker thread.
+    ///
+    /// `commit_check` runs inside the catalog write transaction only when an
+    /// existing reference would be replaced. It lets the assembly refuse a swap
+    /// while a machine still binds the old content, without holding a lock during
+    /// the long hash.
+    pub fn import(
+        &self,
+        request: &ImageImportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+        commit_check: Option<CommitCheck>,
+    ) -> Result<ImageImportResult, ServiceError> {
+        let path = request.path.trim();
+        if path.is_empty() {
+            return Err(image_rejected(
+                "镜像路径为空",
+                "选择或粘贴一个本地 IPSW 文件路径",
+            ));
+        }
+        let expected = parse_expected(request.expected_sha256.as_deref())?;
+        let mut catalog = self.open_catalog()?;
+        let bridge = CancelBridge::new(cancel.clone());
+        let mut progress = ObserverSink::new(observer, cancel.clone(), bridge.image_token());
+        let on_changed = if request.replace_changed {
+            ChangedPathPolicy::ReplaceReference
+        } else {
+            ChangedPathPolicy::Reject
+        };
+        let options = ImportOptions {
+            origin: ImageOrigin::LocalFile,
+            expected_sha256: expected,
+            limits: Default::default(),
+            cancel: bridge.image_token(),
+            on_changed,
+            commit_check,
+        };
+        let outcome = catalog
+            .import_ipsw(&IpswInspector, Path::new(path), &options, &mut progress)
+            .map_err(map_image_error)?;
+        bridge.stop();
+        let reference = outcome.reference().clone();
+        let presence = observe_presence(&reference);
+        let record = record_from_reference(&reference, presence);
+        match outcome {
+            ImportOutcome::Imported {
+                deduplicated,
+                hash_computed,
+                replaced,
+                ..
+            } => Ok(ImageImportResult {
+                record,
+                deduplicated,
+                hash_computed,
+                replaced,
+            }),
+            ImportOutcome::Unchanged { hash_computed, .. } => Ok(ImageImportResult {
+                record,
+                deduplicated: false,
+                hash_computed,
+                replaced: false,
+            }),
+        }
+    }
+
+    /// Advisory pre-check for an explicit replacement: if the path already has a
+    /// reference, run the same usage check before spending minutes hashing. The
+    /// authoritative check still runs inside the commit transaction.
+    pub fn precheck_replace(&self, path: &str, check: &CommitCheck) -> Result<(), ServiceError> {
+        let catalog = self.open_catalog()?;
+        let Some(reference) = catalog
+            .find_reference_by_path(Path::new(path))
+            .map_err(map_catalog_error)?
+        else {
+            return Ok(());
+        };
+        // An unchanged file is not a replacement; the import will take the
+        // identity fast path. Do not block it merely because the reference is
+        // currently bound by a machine.
+        if let Ok(metadata) = fs::symlink_metadata(Path::new(path))
+            && metadata.is_file()
+            && FileIdentity::from_metadata(&metadata).matches(&reference.identity)
+        {
+            return Ok(());
+        }
+        check.call(reference.ref_id).map_err(map_image_error)
+    }
+
+    /// Non-recursive scan of one explicit directory. Extension filtering only
+    /// selects candidates; the import still validates content and never derives
+    /// version information from the name.
+    pub fn scan_directory(&self, directory: &str) -> Result<ImageScanResult, ServiceError> {
+        let directory = directory.trim();
+        if directory.is_empty() {
+            return Err(image_rejected(
+                "目录路径为空",
+                "选择要扫描的文件夹；只扫描这一层，不递归",
+            ));
+        }
+        let directory = Path::new(directory);
+        if !directory.is_absolute() {
+            return Err(image_rejected(
+                "目录必须是绝对路径",
+                "选择完整路径，TaoVM 不会相对当前工作目录猜测",
+            ));
+        }
+        let metadata = fs::symlink_metadata(directory).map_err(|error| {
+            image_rejected(
+                format!("无法读取目录：{error}"),
+                "确认目录存在且当前用户可以读取",
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(image_rejected(
+                "所选路径不是普通目录",
+                "选择真实文件夹；链接和重解析点不会被扫描",
+            ));
+        }
+        let entries = fs::read_dir(directory).map_err(|error| {
+            image_rejected(format!("无法列出目录内容：{error}"), "确认目录权限后重试")
+        })?;
+        let mut candidates = Vec::new();
+        let mut skipped = 0_usize;
+        let mut truncated = false;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let is_candidate = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ipsw"))
+                && fs::symlink_metadata(&path)
+                    .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                    .unwrap_or(false);
+            if !is_candidate {
+                skipped += 1;
+                continue;
+            }
+            if candidates.len() >= MAX_SCAN_CANDIDATES {
+                truncated = true;
+                continue;
+            }
+            let size_bytes = fs::symlink_metadata(&path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            candidates.push(ImageScanCandidate {
+                path: path.to_string_lossy().into_owned(),
+                display_name: entry.file_name().to_string_lossy().into_owned(),
+                size_bytes,
+            });
+        }
+        candidates.sort_by(|left, right| left.display_name.cmp(&right.display_name));
+        Ok(ImageScanResult {
+            directory: directory.to_string_lossy().into_owned(),
+            candidates,
+            skipped,
+            truncated,
+        })
+    }
+
+    /// Relocate one reference after the user moved the file.
+    pub fn relocate(&self, reference_id: i64, new_path: &str) -> Result<ImageRecord, ServiceError> {
+        let path = new_path.trim();
+        if path.is_empty() {
+            return Err(image_rejected("新路径为空", "选择文件被移动到的位置"));
+        }
+        let mut catalog = self.open_catalog()?;
+        let reference = catalog
+            .relocate_reference(reference_id, Path::new(path))
+            .map_err(map_image_error)?;
+        let presence = observe_presence(&reference);
+        Ok(record_from_reference(&reference, presence))
+    }
+
+    /// Explicit re-hash. `expected` is optional; without it the call proves the
+    /// file still matches the stored digest but does not mark it source-verified.
+    pub fn verify(
+        &self,
+        reference_id: i64,
+        expected_sha256: Option<String>,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageRecord, ServiceError> {
+        let expected = parse_expected(expected_sha256.as_deref())?;
+        let mut catalog = self.open_catalog()?;
+        let bridge = CancelBridge::new(cancel.clone());
+        let mut progress = ObserverSink::new(observer, cancel.clone(), bridge.image_token());
+        let verified = catalog
+            .verify_reference(reference_id, expected, &bridge.image_token(), &mut progress)
+            .map_err(map_image_error)?;
+        bridge.stop();
+        let presence = observe_presence(&verified.reference);
+        Ok(record_from_reference(&verified.reference, presence))
+    }
+
+    /// Remove a reference with the caller's usage check inside the catalog write
+    /// transaction. A machine binding or an unreadable machine record refuses the
+    /// remove without touching rows.
+    pub fn remove_checked(
+        &self,
+        reference_id: i64,
+        check: CommitCheck,
+    ) -> Result<(), ServiceError> {
+        let mut catalog = self.open_catalog()?;
+        catalog
+            .remove_reference_checked(reference_id, Some(&check))
+            .map_err(map_image_error)?;
+        Ok(())
+    }
+
+    /// Run a short action while holding the catalog write lock. The action may
+    /// read the catalog and write the machine database; it must not hold the lock
+    /// for inspection or hashing.
+    pub fn with_catalog_write_guard<T>(
+        &self,
+        action: impl FnOnce(&ImageCatalog) -> Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        let catalog = self.open_catalog()?;
+        catalog
+            .with_write_guard(|| action(&catalog))
+            .map_err(map_catalog_error)?
+    }
+
+    /// Build a binding from the live catalog row, rejecting a stale snapshot.
+    ///
+    /// The digest identifies content, so a mismatch means the reference was
+    /// removed/re-imported or the wizard held a row that no longer exists. A
+    /// missing file is also rejected: creating a machine with an already-missing
+    /// medium would only move the failure to install time.
+    pub fn current_binding(&self, expected: &ImageBinding) -> Result<ImageBinding, ServiceError> {
+        let catalog = self.open_catalog()?;
+        current_binding_in(&catalog, expected)
+    }
+}
+
+/// Validate a binding snapshot against the catalog and the file's current
+/// presence. Shared by create and explicit rebind so both use one rule.
+pub(crate) fn current_binding_in(
+    catalog: &ImageCatalog,
+    expected: &ImageBinding,
+) -> Result<ImageBinding, ServiceError> {
+    let reference = catalog
+        .get_reference(expected.reference_id)
+        .map_err(map_catalog_error)?
+        .ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::ImageStaleBinding,
+                format!("镜像「{}」已不在镜像库中", expected.display_name),
+            )
+            .with_hint("重新选择镜像；已填写配置不会丢失")
+        })?;
+    if reference.sha256.to_string() != expected.content_sha256 {
+        return Err(ServiceError::new(
+            ServiceErrorCode::ImageStaleBinding,
+            format!(
+                "镜像「{}」的内容已变化，不再是选择时的文件",
+                expected.display_name
+            ),
+        )
+        .with_hint("重新选择；TaoVM 不会把不同内容写到同一绑定上"));
+    }
+    if !observe_presence(&reference).is_usable() {
+        return Err(ServiceError::new(
+            ServiceErrorCode::ImageStaleBinding,
+            format!("镜像「{}」当前不可用", expected.display_name),
+        )
+        .with_hint("在镜像库中重新定位或重新导入后再使用"));
+    }
+    let binding = binding_from_reference(&reference).ok_or_else(|| {
+        ServiceError::new(
+            ServiceErrorCode::ImageRejected,
+            "所选镜像的格式或架构无法映射为可安装介质",
+        )
+    })?;
+    Ok(binding)
+}
+
+/// Implement the application port on the assembly backend. This is where usage
+/// becomes authoritative: the fresh machine list is read in the same call that
+/// removes the reference.
+impl ImageLibrary for ManagerBackend {
+    /// Snapshot with stat-only presence; a list never hashes.
+    fn list(&self) -> Result<ImageLibraryView, ServiceError> {
+        self.images.list()
+    }
+
+    /// Long-running import; the adapter bridges the application cancel token.
+    fn import(
+        &self,
+        request: &ImageImportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageImportResult, ServiceError> {
+        let service = self.service.clone();
+        let check = CommitCheck::new(move |ref_id| machine_usage_check(&service, ref_id));
+        // Advisory only: avoid a long hash when the reference is already used.
+        // The commit check below remains authoritative under the write lock.
+        if request.replace_changed {
+            self.images.precheck_replace(&request.path, &check)?;
+        }
+        self.images.import(request, cancel, observer, Some(check))
+    }
+
+    /// Refresh is the same stat-only read; the catalog is not rewritten.
+    fn refresh(&self) -> Result<ImageLibraryView, ServiceError> {
+        self.images.list()
+    }
+
+    /// Non-recursive candidate listing; nothing is imported or hashed.
+    fn scan_directory(&self, directory: &str) -> Result<ImageScanResult, ServiceError> {
+        self.images.scan_directory(directory)
+    }
+
+    /// Relocation is identity-checked by the library; a different file is rejected.
+    fn relocate(&self, reference_id: i64, new_path: &str) -> Result<ImageRecord, ServiceError> {
+        self.images.relocate(reference_id, new_path)
+    }
+
+    fn verify(
+        &self,
+        reference_id: i64,
+        expected_sha256: Option<String>,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageRecord, ServiceError> {
+        self.images
+            .verify(reference_id, expected_sha256, cancel, observer)
+    }
+
+    /// Remove with a usage check that runs inside the catalog write transaction.
+    fn remove(&self, reference_id: i64) -> Result<(), ServiceError> {
+        let service = self.service.clone();
+        let check = CommitCheck::new(move |ref_id| machine_usage_check(&service, ref_id));
+        self.images.remove_checked(reference_id, check)
+    }
+
+    /// Validate a create-time snapshot against the live catalog and file presence.
+    fn validate_binding(&self, binding: &ImageBinding) -> Result<(), ServiceError> {
+        self.images.current_binding(binding).map(|_| ())
+    }
+}
+
+/// Cross-store usage check used by removal and replacement.
+///
+/// It runs while the catalog write lock is held, so a concurrent create/rebind
+/// (which takes the same lock) cannot bind between this read and the write. A
+/// damaged machine record makes usage unprovable and therefore refuses the
+/// destructive catalog change rather than silently dropping a binding.
+fn machine_usage_check(service: &MachineService, reference_id: i64) -> Result<(), ImageError> {
+    let list = service
+        .list_machines_report()
+        .map_err(|_| ImageError::UsageUnverifiable)?;
+    if !list.issues.is_empty() {
+        return Err(ImageError::UsageUnverifiable);
+    }
+    if !usage_from_machines(&list.machines, reference_id).is_empty() {
+        return Err(ImageError::ReferenceInUse {
+            ref_id: reference_id,
+        });
+    }
+    Ok(())
+}
+
+/// Group machine bindings by reference id. Kept pure so the cross-store
+/// relationship is testable without SQLite.
+pub(crate) fn machine_usage(machines: &[Machine]) -> Vec<ImageUsage> {
+    let mut grouped: std::collections::BTreeMap<i64, Vec<ImageMachineUsage>> =
+        std::collections::BTreeMap::new();
+    for machine in machines {
+        let Some(image) = machine.spec().image.as_ref() else {
+            continue;
+        };
+        grouped
+            .entry(image.reference_id)
+            .or_default()
+            .push(ImageMachineUsage {
+                machine_id: machine.id(),
+                name: machine.name().as_str().to_owned(),
+            });
+    }
+    grouped
+        .into_iter()
+        .map(|(reference_id, mut machines)| {
+            machines.sort_by(|left, right| left.name.cmp(&right.name));
+            ImageUsage {
+                reference_id,
+                machines,
+            }
+        })
+        .collect()
+}
+
+/// Usage for one reference id from a flat machine list.
+pub(crate) fn usage_from_machines(
+    machines: &[Machine],
+    reference_id: i64,
+) -> Vec<ImageMachineUsage> {
+    machine_usage(machines)
+        .into_iter()
+        .find(|usage| usage.reference_id == reference_id)
+        .map(|usage| usage.machines)
+        .unwrap_or_default()
+}
+
+/// Convert a catalog row to the UI read model. The presence value is supplied by
+/// the caller because it requires filesystem access the catalog does not own.
+fn record_from_reference(reference: &CatalogReference, presence: ImagePresence) -> ImageRecord {
+    let metadata = &reference.metadata;
+    let architectures = metadata
+        .architectures
+        .iter()
+        .map(|arch| match arch {
+            taovm_images::Architecture::Arm64 => ImageArch::Arm64,
+            taovm_images::Architecture::X86_64 => ImageArch::X86_64,
+            _ => ImageArch::Unknown,
+        })
+        .collect::<Vec<_>>();
+    let format_label = match reference.format {
+        taovm_images::ImageFormat::Ipsw => "IPSW".to_owned(),
+        _ => "未识别格式".to_owned(),
+    };
+    ImageRecord {
+        reference_id: reference.ref_id,
+        content_sha256: reference.sha256.to_string(),
+        path: reference.path.to_string_lossy().into_owned(),
+        display_name: reference.display_name.clone(),
+        format_label,
+        origin_label: match reference.origin {
+            ImageOrigin::LocalFile => "本地文件".to_owned(),
+            ImageOrigin::Unknown => "未知来源".to_owned(),
+            _ => "未知来源".to_owned(),
+        },
+        platform: metadata.platform.clone(),
+        product_version: metadata.product_version.clone(),
+        product_build: metadata.product_build.clone(),
+        architectures,
+        size_bytes: reference.size_bytes,
+        trust: match reference.trust {
+            taovm_images::TrustState::Unverified => ImageTrust::Unverified,
+            taovm_images::TrustState::TrustedDigest => ImageTrust::VerifiedDigest,
+            _ => ImageTrust::Unverified,
+        },
+        verified_at: reference.verified_at,
+        last_seen_at: reference.last_seen_at,
+        presence,
+        binding: binding_from_reference(reference),
+    }
+}
+
+/// Build an install-medium snapshot, or `None` when the container/platform
+/// cannot map to a supported guest family.
+///
+/// IPSW is macOS-only by definition. A future ISO inspector must add an explicit
+/// mapping instead of guessing a family from a display string.
+fn binding_from_reference(reference: &CatalogReference) -> Option<ImageBinding> {
+    let family = match reference.format {
+        taovm_images::ImageFormat::Ipsw => GuestFamily::Macos,
+        _ => return None,
+    };
+    let architectures = reference
+        .metadata
+        .architectures
+        .iter()
+        .map(|arch| match arch {
+            taovm_images::Architecture::Arm64 => ImageArch::Arm64,
+            taovm_images::Architecture::X86_64 => ImageArch::X86_64,
+            _ => ImageArch::Unknown,
+        })
+        .collect::<Vec<_>>();
+    // A binding is only useful when at least one architecture was proven from the
+    // manifest. "Unknown only" rows stay visible in the library and can be
+    // removed, but must never be offered as install media.
+    if !architectures.iter().any(|arch| *arch != ImageArch::Unknown) {
+        return None;
+    }
+    Some(ImageBinding {
+        reference_id: reference.ref_id,
+        content_sha256: reference.sha256.to_string(),
+        path: reference.path.to_string_lossy().into_owned(),
+        display_name: reference.display_name.clone(),
+        family,
+        platform: reference.metadata.platform.clone(),
+        product_version: reference.metadata.product_version.clone(),
+        product_build: reference.metadata.product_build.clone(),
+        architectures,
+        size_bytes: reference.size_bytes,
+        trust: match reference.trust {
+            taovm_images::TrustState::Unverified => ImageTrust::Unverified,
+            taovm_images::TrustState::TrustedDigest => ImageTrust::VerifiedDigest,
+            _ => ImageTrust::Unverified,
+        },
+    })
+}
+
+/// Derive presence without hashing. A link is `Unreadable` because the catalog
+/// refuses links; reporting it as present would suggest it can be used.
+fn observe_presence(reference: &CatalogReference) -> ImagePresence {
+    let metadata = match fs::symlink_metadata(&reference.path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ImagePresence::Missing;
+        }
+        Err(_) => return ImagePresence::Unreadable,
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return ImagePresence::Unreadable;
+    }
+    let observed = FileIdentity::from_metadata(&metadata);
+    if observed.matches(&reference.identity) {
+        ImagePresence::Present
+    } else {
+        ImagePresence::Changed
+    }
+}
+
+/// Adapter from the application observer to the image library's progress sink.
+/// It also copies the phase name, so the UI never sees library internals.
+struct ObserverSink {
+    observer: Arc<dyn ImageImportObserver>,
+    app_cancel: CancelToken,
+    image_cancel: taovm_images::CancelToken,
+}
+
+impl ObserverSink {
+    /// Keep the observer behind an `Arc` so the worker can share it with the
+    /// polling view without cloning event buffers. The two tokens let progress
+    /// itself forward a cancellation even if the watchdog thread could not start.
+    fn new(
+        observer: Arc<dyn ImageImportObserver>,
+        app_cancel: CancelToken,
+        image_cancel: taovm_images::CancelToken,
+    ) -> Self {
+        Self {
+            observer,
+            app_cancel,
+            image_cancel,
+        }
+    }
+}
+
+impl ProgressSink for ObserverSink {
+    fn on_progress(&mut self, progress: Progress) {
+        if self.app_cancel.is_cancelled() {
+            self.image_cancel.cancel();
+        }
+        // Inspection reports per-subphase totals (entry scan, manifest read,
+        // parse). Aggregating them as one percent bar makes the bar jump
+        // 0→100 three times, so inspection is reported as a phase only.
+        let (phase, processed, total) = match progress.phase {
+            ProgressPhase::OpeningArchive
+            | ProgressPhase::ScanningEntries
+            | ProgressPhase::ReadingManifest
+            | ProgressPhase::ParsingManifest => (ImageImportPhase::Inspecting, 0, None),
+            ProgressPhase::Hashing => (
+                ImageImportPhase::Hashing,
+                progress.processed,
+                progress.total,
+            ),
+            ProgressPhase::Committing => (
+                ImageImportPhase::Committing,
+                progress.processed,
+                progress.total,
+            ),
+            ProgressPhase::Verifying => (
+                ImageImportPhase::Verifying,
+                progress.processed,
+                progress.total,
+            ),
+            _ => (ImageImportPhase::Inspecting, 0, None),
+        };
+        self.observer.observe(ImageImportProgress {
+            phase,
+            processed,
+            total,
+        });
+    }
+}
+
+/// Bridges the application cancellation token to the image library token.
+///
+/// The image library checks its own token between bounded reads. Copying the app
+/// token from a short-lived watchdog means a cancel takes effect without changing
+/// the library's tested cancellation semantics. `Drop` stops the thread so an
+/// early error cannot leak a polling thread.
+struct CancelBridge {
+    token: taovm_images::CancelToken,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CancelBridge {
+    /// Start the watchdog for one operation.
+    fn new(app: CancelToken) -> Self {
+        let token = taovm_images::CancelToken::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watch_stop = stop.clone();
+        let watch_token = token.clone();
+        let handle = thread::Builder::new()
+            .name("taovm-image-cancel".to_owned())
+            .spawn(move || {
+                while !watch_stop.load(Ordering::Relaxed) {
+                    if app.is_cancelled() {
+                        watch_token.cancel();
+                        return;
+                    }
+                    thread::sleep(CANCEL_POLL);
+                }
+            })
+            // If the watchdog cannot start, the progress sink still forwards a
+            // cancellation at the next bounded callback; the operation remains
+            // correct but may stop later than usual.
+            .ok();
+        Self {
+            token,
+            stop,
+            handle,
+        }
+    }
+
+    /// Token handed to the image library.
+    fn image_token(&self) -> taovm_images::CancelToken {
+        self.token.clone()
+    }
+
+    /// Stop the watchdog and wait for it, so no thread survives the operation.
+    fn stop(mut self) {
+        self.shutdown();
+    }
+
+    /// Shared shutdown used by both the explicit stop and `Drop`.
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for CancelBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Parse an optional expected digest strictly; a malformed value is a user error,
+/// never silently ignored.
+fn parse_expected(value: Option<&str>) -> Result<Option<Sha256Digest>, ServiceError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    Sha256Digest::from_hex(value).map(Some).map_err(|_| {
+        image_rejected(
+            "期望的 SHA-256 不是 64 位十六进制",
+            "从官方校验页复制完整摘要，或留空只计算本地摘要",
+        )
+    })
+}
+
+/// Map a catalog/inspection/digest failure to a stable application error.
+///
+/// Retryability is decided here: transient I/O and cancellation are retryable,
+/// a digest mismatch or an unsupported file is not (the user must choose another
+/// file or fix the expectation).
+fn map_image_error(error: ImageError) -> ServiceError {
+    let message = error.to_string();
+    match error {
+        ImageError::Cancelled => ServiceError::cancelled(),
+        ImageError::Io { ref path, .. } => image_rejected(
+            format!("读取失败：{message}"),
+            format!("确认 {} 可读后重试", path.display()),
+        )
+        .retryable(true),
+        ImageError::FileChanged { ref path } => image_rejected(
+            format!("文件在读取期间发生变化：{}", path.display()),
+            "关闭正在写入该文件的程序后重试",
+        )
+        .retryable(true),
+        ImageError::DigestMismatch { .. } => image_rejected(
+            format!("SHA-256 与提供的期望值不一致：{message}"),
+            "确认文件与校验页来自同一版本；未通过校验的文件不会写入镜像库",
+        ),
+        ImageError::ExistingReferenceChanged { ref_id, .. } => image_rejected(
+            format!("同一路径的文件已变化（引用 {ref_id}）"),
+            "勾选“替换同一路径的旧引用”后重新导入；使用中的引用必须先在该虚拟机中更换或移除绑定",
+        ),
+        ImageError::ReferenceInUse { ref_id } => ServiceError::new(
+            ServiceErrorCode::ImageInUse,
+            format!("镜像引用 {ref_id} 正被虚拟机使用"),
+        )
+        .with_hint("在虚拟机概览的安装镜像中更换或移除绑定后重试；不要用删机绕过"),
+        ImageError::UsageUnverifiable => ServiceError::new(
+            ServiceErrorCode::StorageCorrupt,
+            "无法确认镜像使用关系：存在损坏的虚拟机记录",
+        )
+        .with_hint("先在诊断中修复损坏记录，再移除或替换引用；本次未修改镜像库"),
+        ImageError::RelocationIdentityMismatch { ref_id } => image_rejected(
+            format!("新位置的文件身份与原引用不一致（引用 {ref_id}）"),
+            "只有同一个文件移动后可以重新定位；不同文件请作为新镜像导入",
+        ),
+        ImageError::ReferenceContentMismatch { ref_id } => image_rejected(
+            format!("引用 {ref_id} 的当前内容与记录的 SHA-256 不一致"),
+            "文件已被修改；不要继续使用该引用，必要时重新导入",
+        ),
+        ImageError::ReferenceNotFound { ref_id } => ServiceError::new(
+            ServiceErrorCode::ImageNotFound,
+            format!("镜像引用 {ref_id} 不存在"),
+        )
+        .with_hint("刷新镜像库；不要按文件名猜测路径"),
+        ImageError::PathAlreadyReferenced { ref path } => image_rejected(
+            format!("该路径已被另一条镜像引用使用：{}", path.display()),
+            "不要覆盖现有引用；先确认两条引用各自的位置，或把文件作为新镜像导入",
+        ),
+        ImageError::CatalogBusy => {
+            ServiceError::new(ServiceErrorCode::StorageBusy, "镜像库正被其他操作写入")
+                .retryable(true)
+                .with_hint("等待当前导入结束或稍后重试")
+        }
+        ImageError::CatalogConflict => {
+            // A concurrent import won the unique path/digest constraint. Nothing
+            // was committed for this call; a refresh shows the winner.
+            ServiceError::new(
+                ServiceErrorCode::ImageRejected,
+                "另一个导入已同时写入同一镜像；本次未提交",
+            )
+            .retryable(true)
+            .with_hint("刷新镜像库；已存在的引用可直接使用，不需要重复导入")
+        }
+        ImageError::CatalogEmpty { .. }
+        | ImageError::CatalogForeign { .. }
+        | ImageError::CatalogNotSqlite { .. }
+        | ImageError::CatalogPathRejected { .. }
+        | ImageError::CatalogSchemaMismatch { .. }
+        | ImageError::CatalogCorrupt { .. }
+        | ImageError::UnsupportedSchema { .. }
+        | ImageError::Catalog(_) => ServiceError::new(
+            ServiceErrorCode::ImageLibraryUnavailable,
+            format!("镜像库无法使用：{message}"),
+        )
+        .with_hint("检查数据目录中的 images/catalog.sqlite；TaoVM 不会自动迁移或覆盖它"),
+        ImageError::NotRegularFile { ref path } => image_rejected(
+            format!("所选路径不是普通文件：{}", path.display()),
+            "选择或拖入一个 IPSW 文件；文件夹请用“选择文件夹…”做单层扫描",
+        ),
+        ImageError::LinkRejected { ref path } => image_rejected(
+            format!("不接受链接或重解析点：{}", path.display()),
+            "选择真实文件；TaoVM 不会跟随链接记录引用",
+        ),
+        ImageError::EmptyFile { ref path } => image_rejected(
+            format!("文件为空：{}", path.display()),
+            "选择有内容的 IPSW；文件不会被修改",
+        ),
+        _ => image_rejected(
+            format!("不是可用的 IPSW 安装镜像：{message}"),
+            "当前只支持包含 BuildManifest.plist 的 Apple IPSW；文件不会被修改或复制",
+        ),
+    }
+}
+
+/// Catalog open/read failures are library failures, not "no images"; the view
+/// must show the reason instead of an empty library.
+fn map_catalog_error(error: ImageError) -> ServiceError {
+    match error {
+        ImageError::ReferenceNotFound { ref_id } => ServiceError::new(
+            ServiceErrorCode::ImageNotFound,
+            format!("镜像引用 {ref_id} 不存在"),
+        )
+        .with_hint("刷新镜像库"),
+        other => map_image_error(other),
+    }
+}
+
+/// Standard rejection constructor.
+fn image_rejected(message: impl Into<String>, hint: impl Into<String>) -> ServiceError {
+    ServiceError::new(ServiceErrorCode::ImageRejected, message).with_hint(hint)
+}

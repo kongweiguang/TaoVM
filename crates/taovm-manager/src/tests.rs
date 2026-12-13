@@ -11,9 +11,9 @@ use super::*;
 use std::{fs, path::PathBuf, time::SystemTime};
 use taovm_application::{AppearanceMode, BindRuntimeRequest, ServiceErrorCode};
 use taovm_domain::{
-    FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile, MachineName,
-    MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind,
-    RuntimeVersion, Sha256Hex, Timestamp,
+    ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
+    MachineName, MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId,
+    RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
 };
 
 /// Unique temporary root. Only this path is removed on drop, so a failure leaves
@@ -472,4 +472,713 @@ fn probe_errors_keep_their_category() {
 
     let cancelled = map_probe_error(taovm_host::ProbeError::Cancelled);
     assert_eq!(cancelled.code(), ServiceErrorCode::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
+// P07b image library and machine-image binding
+// ---------------------------------------------------------------------------
+
+/// Build a tiny but structurally valid IPSW for adapter tests.
+///
+/// The real catalog reads only the root BuildManifest.plist; every version/build
+/// value below is placed in the manifest, never in the file name. The helper is
+/// intentionally local to tests so no synthetic image ships with the product.
+fn synthetic_ipsw(path: &PathBuf, version: &str, build: &str, models: &[&str]) {
+    use std::io::Write as _;
+    let identities = models
+        .iter()
+        .map(|model| {
+            format!(
+                "<dict><key>Ap,ProductType</key><string>{model}</string>\
+                 <key>Ap,SDKPlatform</key><string>macosx</string>\
+                 <key>Info</key><dict><key>BuildNumber</key><string>{build}</string></dict></dict>"
+            )
+        })
+        .collect::<String>();
+    let supported = models
+        .iter()
+        .map(|model| format!("<string>{model}</string>"))
+        .collect::<String>();
+    let manifest = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <plist version=\"1.0\"><dict>\
+         <key>BuildIdentities</key><array>{identities}</array>\
+         <key>ProductBuildVersion</key><string>{build}</string>\
+         <key>ProductVersion</key><string>{version}</string>\
+         <key>SupportedProductTypes</key><array>{supported}</array>\
+         </dict></plist>\n"
+    );
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    writer.start_file("BuildManifest.plist", options).unwrap();
+    writer.write_all(manifest.as_bytes()).unwrap();
+    writer.start_file("Firmware/pad.bin", options).unwrap();
+    writer.write_all(&vec![0_u8; 64 * 1024]).unwrap();
+    writer.finish().unwrap();
+}
+
+/// Import one file through the real adapter and return its bindable snapshot.
+fn import_image(
+    backend: &dyn taovm_application::WorkbenchBackend,
+    path: &std::path::Path,
+) -> taovm_application::ImageImportResult {
+    backend
+        .import_image(
+            taovm_application::ImageImportRequest {
+                path: path.to_string_lossy().into_owned(),
+                expected_sha256: None,
+                replace_changed: false,
+            },
+            &CancelToken::new(),
+            std::sync::Arc::new(taovm_application::NoopImageObserver),
+        )
+        .unwrap()
+}
+
+/// Same import with the explicit same-path replacement opt-in.
+fn import_image_replace(
+    backend: &dyn taovm_application::WorkbenchBackend,
+    path: &std::path::Path,
+) -> Result<taovm_application::ImageImportResult, ServiceError> {
+    backend.import_image(
+        taovm_application::ImageImportRequest {
+            path: path.to_string_lossy().into_owned(),
+            expected_sha256: None,
+            replace_changed: true,
+        },
+        &CancelToken::new(),
+        std::sync::Arc::new(taovm_application::NoopImageObserver),
+    )
+}
+
+/// Add a binding to a spec; the caller obtained it from a real catalog record.
+fn with_binding(mut spec: MachineSpec, binding: taovm_domain::ImageBinding) -> MachineSpec {
+    spec.image = Some(binding);
+    spec
+}
+
+// The full first loop: import once, see it in the library, create a machine that
+// binds it, block removal while used, and read the binding back after reopening.
+#[test]
+fn imported_image_binds_to_machine_and_survives_reopen() {
+    let root = TempRoot::new("image-bind");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_test.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2", "VirtualMac2,1"]);
+    let before = fs::read(&source).unwrap();
+
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    assert!(backend.image_library().unwrap().images.is_empty());
+
+    let imported = import_image(backend.as_ref(), &source);
+    assert!(imported.hash_computed);
+    assert!(!imported.deduplicated);
+    assert_eq!(imported.record.product_version, "27.2.1");
+    assert_eq!(imported.record.product_build, "26B131");
+    assert!(imported.record.is_selectable());
+
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert!(library.issues.is_empty());
+    assert_eq!(backend.image_usage().unwrap(), Vec::new());
+
+    let binding = imported.record.binding.clone().expect("macOS binding");
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Macos, "镜像绑定机"),
+            binding.clone(),
+        ))
+        .unwrap();
+    assert_eq!(machine.spec().image.as_ref(), Some(&binding));
+
+    let usage = backend.image_usage().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].reference_id, binding.reference_id);
+    assert_eq!(usage[0].machines.len(), 1);
+    assert_eq!(usage[0].machines[0].name, "镜像绑定机");
+
+    let blocked = backend.remove_image(binding.reference_id).unwrap_err();
+    assert_eq!(blocked.code(), ServiceErrorCode::ImageInUse);
+    assert!(source.exists());
+
+    drop(manager);
+    let reopened = Manager::open(data_root).unwrap();
+    let backend = reopened.backend();
+    let record = backend
+        .list_machines()
+        .unwrap()
+        .machines
+        .into_iter()
+        .next()
+        .expect("machine survives reopen");
+    let stored = record.spec().image.clone().expect("image binding persists");
+    assert_eq!(stored.content_sha256, binding.content_sha256);
+    assert_eq!(stored.reference_id, binding.reference_id);
+    assert_eq!(backend.image_usage().unwrap()[0].machines.len(), 1);
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        before,
+        "import must not alter the file"
+    );
+}
+
+// A removed reference must not be usable by a wizard-held snapshot, and a family
+// mismatch must be refused before the machine is inserted.
+#[test]
+fn stale_or_mismatched_binding_never_creates_a_machine() {
+    let root = TempRoot::new("image-stale");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("ipsw").join("a.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+
+    let imported = import_image(backend.as_ref(), &source);
+    let binding = imported.record.binding.clone().unwrap();
+
+    let mismatch = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Windows, "错误绑定"),
+            binding.clone(),
+        ))
+        .unwrap_err();
+    assert_eq!(mismatch.code(), ServiceErrorCode::ImageStaleBinding);
+    assert!(backend.list_machines().unwrap().machines.is_empty());
+
+    backend.remove_image(binding.reference_id).unwrap();
+    let stale = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Macos, "过期绑定"),
+            binding.clone(),
+        ))
+        .unwrap_err();
+    assert_eq!(stale.code(), ServiceErrorCode::ImageStaleBinding);
+    assert!(backend.list_machines().unwrap().machines.is_empty());
+    assert!(source.exists(), "removing a reference keeps the file");
+
+    // The file can be imported again as a new reference.
+    let reimported = import_image(backend.as_ref(), &source);
+    assert_ne!(reimported.record.reference_id, binding.reference_id);
+    assert_eq!(
+        reimported.record.content_sha256, binding.content_sha256,
+        "same bytes keep the same content digest"
+    );
+}
+
+// Rewriting an already referenced path is refused; the catalog must not swap
+// content behind a machine binding without an explicit remove + import.
+#[test]
+fn changed_file_at_referenced_path_is_rejected() {
+    let root = TempRoot::new("image-changed");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("change.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let first = import_image(backend.as_ref(), &source);
+
+    synthetic_ipsw(&source, "27.2.1", "26B999", &["Mac14,3"]);
+    let second = backend.import_image(
+        taovm_application::ImageImportRequest {
+            path: source.to_string_lossy().into_owned(),
+            expected_sha256: None,
+            replace_changed: false,
+        },
+        &CancelToken::new(),
+        std::sync::Arc::new(taovm_application::NoopImageObserver),
+    );
+    let error = second.unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert_eq!(
+        library.images[0].content_sha256,
+        first.record.content_sha256
+    );
+}
+
+// A pre-cancelled import must return the cancelled code and leave no reference.
+#[test]
+fn cancelled_import_leaves_the_library_empty() {
+    let root = TempRoot::new("image-cancel");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("cancel.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = backend
+        .import_image(
+            taovm_application::ImageImportRequest {
+                path: source.to_string_lossy().into_owned(),
+                expected_sha256: None,
+                replace_changed: false,
+            },
+            &cancel,
+            std::sync::Arc::new(taovm_application::NoopImageObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+    assert!(backend.image_library().unwrap().images.is_empty());
+    assert!(source.exists());
+}
+
+// P04 records written without an image must keep loading and saving unchanged.
+#[test]
+fn machine_without_image_still_round_trips() {
+    let root = TempRoot::new("image-none");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "无镜像"))
+        .unwrap();
+    assert!(machine.spec().image.is_none());
+    drop(manager);
+
+    let reopened = Manager::open(data_root).unwrap();
+    let loaded = reopened
+        .backend()
+        .list_machines()
+        .unwrap()
+        .machines
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(loaded.spec().image.is_none());
+}
+
+// Directory scanning is non-recursive and filters by extension only; the import
+// still validates content afterwards.
+#[test]
+fn directory_scan_is_non_recursive_and_filters_ipsw() {
+    let root = TempRoot::new("image-scan");
+    let data_root = root.0.join("data");
+    let scan_root = root.0.join("scan");
+    fs::create_dir_all(scan_root.join("nested")).unwrap();
+    fs::write(scan_root.join("a.ipsw"), b"placeholder").unwrap();
+    fs::write(scan_root.join("b.txt"), b"not an image").unwrap();
+    fs::write(scan_root.join("nested").join("c.ipsw"), b"nested").unwrap();
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let scan = backend
+        .scan_image_directory(&scan_root.to_string_lossy())
+        .unwrap();
+    assert_eq!(scan.candidates.len(), 1);
+    assert_eq!(scan.candidates[0].display_name, "a.ipsw");
+    assert_eq!(scan.skipped, 2);
+    assert!(!scan.truncated);
+}
+
+// Usage is derived from machine records and sorted by name, not cached in the
+// catalog. Two machines may share one reference.
+#[test]
+fn image_usage_groups_multiple_machines() {
+    let root = TempRoot::new("image-usage");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("shared.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
+    let binding = imported.record.binding.clone().unwrap();
+    backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Macos, "Beta 环境"),
+            binding.clone(),
+        ))
+        .unwrap();
+    backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Macos, "Alpha 环境"),
+            binding.clone(),
+        ))
+        .unwrap();
+    let usage = backend.image_usage().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].machines.len(), 2);
+    assert_eq!(usage[0].machines[0].name, "Alpha 环境");
+    assert_eq!(usage[0].machines[1].name, "Beta 环境");
+}
+
+// ---------------------------------------------------------------------------
+// P07b rework: repair paths for the independent review
+// ---------------------------------------------------------------------------
+
+// Unknown-only models stay in the library but must not produce a bindable
+// snapshot; the manager no longer offers a record that the domain would reject.
+#[test]
+fn unknown_architecture_is_visible_but_not_bindable() {
+    let root = TempRoot::new("image-unknown");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("unknown.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["MacUnknown99,1"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
+    assert!(imported.record.binding.is_none());
+    assert!(!imported.record.is_selectable());
+    assert_eq!(imported.record.architecture_label(), "未识别");
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert!(!library.images[0].is_selectable());
+    backend.remove_image(imported.record.reference_id).unwrap();
+    assert!(source.exists());
+}
+
+// A stopped machine can explicitly rebind or clear its image. This is the real
+// release path for an in-use reference (no delete-machine workaround).
+#[test]
+fn stopped_machine_can_rebind_and_clear_image_to_release_references() {
+    let root = TempRoot::new("image-rebind");
+    let data_root = root.0.join("data");
+    let first = root.0.join("source").join("first.ipsw");
+    let second = root.0.join("source").join("second.ipsw");
+    synthetic_ipsw(&first, "27.2.1", "26B131", &["Mac14,2"]);
+    synthetic_ipsw(&second, "27.2.1", "26B132", &["Mac14,3"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let first_image = import_image(backend.as_ref(), &first);
+    let second_image = import_image(backend.as_ref(), &second);
+    let first_binding = first_image.record.binding.clone().unwrap();
+    let second_binding = second_image.record.binding.clone().unwrap();
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Macos, "换镜像机"),
+            first_binding.clone(),
+        ))
+        .unwrap();
+
+    let rebound = backend
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![ConfigChange::image(Some(second_binding.clone()))],
+        )
+        .unwrap();
+    assert_eq!(rebound.machine.spec().image.as_ref(), Some(&second_binding));
+    let usage = backend.image_usage().unwrap();
+    assert_eq!(
+        usage
+            .iter()
+            .find(|entry| entry.reference_id == first_binding.reference_id)
+            .map(|entry| entry.machines.len())
+            .unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        usage
+            .iter()
+            .find(|entry| entry.reference_id == second_binding.reference_id)
+            .map(|entry| entry.machines.len())
+            .unwrap_or(0),
+        1
+    );
+    backend.remove_image(first_binding.reference_id).unwrap();
+    assert!(first.exists());
+
+    let cleared = backend
+        .update_config(
+            machine.id(),
+            rebound.machine.revision(),
+            vec![ConfigChange::image(None)],
+        )
+        .unwrap();
+    assert!(cleared.machine.spec().image.is_none());
+    backend.remove_image(second_binding.reference_id).unwrap();
+    assert!(second.exists());
+}
+
+// Explicit same-path replacement is reachable only with the opt-in and is
+// refused while a machine binds the old content. Clearing the binding makes the
+// replacement possible without deleting the machine.
+#[test]
+fn explicit_changed_path_replacement_is_refused_while_in_use_then_works() {
+    let root = TempRoot::new("image-replace-changed");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("change.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let first = import_image(backend.as_ref(), &source);
+    let binding = first.record.binding.clone().unwrap();
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Macos, "替换保护机"),
+            binding.clone(),
+        ))
+        .unwrap();
+
+    // The file is still unchanged at this point: the replacement opt-in must
+    // take the identity fast path instead of being blocked by usage.
+    let unchanged = import_image_replace(backend.as_ref(), &source).unwrap();
+    assert!(!unchanged.hash_computed);
+    synthetic_ipsw(&source, "27.2.1", "26B999", &["Mac14,9"]);
+    let refused = import_image_replace(backend.as_ref(), &source).unwrap_err();
+    assert_eq!(refused.code(), ServiceErrorCode::ImageInUse);
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert_eq!(library.images[0].content_sha256, binding.content_sha256);
+    assert_eq!(
+        backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .into_iter()
+            .find(|stored| stored.id() == machine.id())
+            .expect("machine remains")
+            .spec()
+            .image
+            .as_ref()
+            .expect("binding remains")
+            .content_sha256,
+        binding.content_sha256
+    );
+
+    backend
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![ConfigChange::image(None)],
+        )
+        .unwrap();
+    let replaced = import_image_replace(backend.as_ref(), &source).unwrap();
+    assert!(replaced.replaced);
+    assert_ne!(replaced.record.content_sha256, binding.content_sha256);
+    assert_eq!(replaced.record.reference_id, binding.reference_id);
+    assert!(source.exists());
+}
+
+// One broken catalog row must not hide healthy references; the issue carries
+// the ref id so the broken row can be removed explicitly.
+#[test]
+fn broken_catalog_row_is_reported_and_removable_without_hiding_others() {
+    let root = TempRoot::new("image-broken-row");
+    let data_root = root.0.join("data");
+    let first = root.0.join("source").join("first.ipsw");
+    let second = root.0.join("source").join("second.ipsw");
+    synthetic_ipsw(&first, "27.2.1", "26B131", &["Mac14,2"]);
+    synthetic_ipsw(&second, "27.2.1", "26B132", &["Mac14,3"]);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let first_image = import_image(backend.as_ref(), &first);
+    let second_image = import_image(backend.as_ref(), &second);
+    let broken_id = second_image.record.reference_id;
+    drop(manager);
+
+    let connection =
+        rusqlite::Connection::open(data_root.join("images").join("catalog.sqlite")).unwrap();
+    connection
+        .execute(
+            "UPDATE image_contents SET metadata_json = '{'
+             WHERE content_id = (SELECT content_id FROM image_references WHERE ref_id = ?1)",
+            [broken_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert_eq!(
+        library.images[0].reference_id,
+        first_image.record.reference_id
+    );
+    assert_eq!(library.issues.len(), 1);
+    assert_eq!(library.issues[0].reference_id, Some(broken_id));
+    assert!(!library.issues[0].message.is_empty());
+
+    backend.remove_image(broken_id).unwrap();
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert!(library.issues.is_empty());
+    assert!(second.exists());
+}
+
+// Damaged machine rows make usage unprovable. Removal must refuse instead of
+// leaving a machine binding pointing at a deleted catalog reference.
+#[test]
+fn damaged_machine_record_blocks_reference_removal() {
+    let root = TempRoot::new("image-broken-machine");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("image.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
+    let reference_id = imported.record.reference_id;
+    let _machine = backend
+        .create_machine(spec(GuestFamily::Macos, "正常机"))
+        .unwrap();
+    drop(manager);
+
+    let connection = rusqlite::Connection::open(data_root.join("state.db")).unwrap();
+    let broken_id = taovm_domain::MachineId::new_v4().canonical();
+    connection
+        .execute(
+            "INSERT INTO machines (id, name, name_key, revision, state, updated_at, payload)
+             VALUES (?1, '损坏记录', '损坏记录', 1, 'stopped', 0, '{')",
+            [broken_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let error = backend.remove_image(reference_id).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::StorageCorrupt);
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert!(source.exists());
+}
+
+// Create + remove across two managers must be serialized by the catalog write
+// lock: either the machine exists and the reference exists, or neither does.
+#[test]
+fn create_and_remove_across_managers_have_no_toctou_window() {
+    let root = TempRoot::new("image-toctou");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("image.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager_a = Manager::open(data_root.clone()).unwrap();
+    let manager_b = Manager::open(data_root.clone()).unwrap();
+    let backend_a = manager_a.backend();
+    let backend_b = manager_b.backend();
+    let imported = import_image(backend_a.as_ref(), &source);
+    let binding = imported.record.binding.clone().unwrap();
+    let reference_id = binding.reference_id;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+    let (create_ok, remove_ok) = std::thread::scope(|scope| {
+        let create_backend = backend_a.clone();
+        let create_binding = binding.clone();
+        let create_barrier = barrier.clone();
+        let create = scope.spawn(move || {
+            create_barrier.wait();
+            create_backend
+                .create_machine(with_binding(
+                    spec(GuestFamily::Macos, "并发建机"),
+                    create_binding,
+                ))
+                .is_ok()
+        });
+        let remove_backend = backend_b.clone();
+        let remove_barrier = barrier.clone();
+        let remove = scope.spawn(move || {
+            remove_barrier.wait();
+            remove_backend.remove_image(reference_id).is_ok()
+        });
+        (
+            create.join().expect("create thread"),
+            remove.join().expect("remove thread"),
+        )
+    });
+    assert!(
+        !(create_ok && remove_ok),
+        "create and remove must not both succeed"
+    );
+
+    let machines = backend_a.list_machines().unwrap().machines;
+    let images = backend_a.image_library().unwrap().images;
+    let machine_bound = machines.iter().any(|machine| {
+        machine
+            .spec()
+            .image
+            .as_ref()
+            .is_some_and(|image| image.reference_id == reference_id)
+    });
+    let reference_exists = images
+        .iter()
+        .any(|image| image.reference_id == reference_id);
+    assert_eq!(
+        machine_bound, reference_exists,
+        "machine binding and catalog reference must agree (create_ok={create_ok}, remove_ok={remove_ok})"
+    );
+}
+
+// Import and removal of the same reference may interleave, but no content row
+// may survive without a reference.
+#[test]
+fn concurrent_import_and_remove_leave_no_orphan_content() {
+    let root = TempRoot::new("image-import-remove-race");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("image.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
+    let reference_id = imported.record.reference_id;
+    let path = source.to_string_lossy().into_owned();
+
+    std::thread::scope(|scope| {
+        let import_backend = backend.clone();
+        let import = scope.spawn(move || {
+            import_backend.import_image(
+                taovm_application::ImageImportRequest {
+                    path,
+                    expected_sha256: None,
+                    replace_changed: false,
+                },
+                &CancelToken::new(),
+                std::sync::Arc::new(taovm_application::NoopImageObserver),
+            )
+        });
+        let remove_backend = backend.clone();
+        let remove = scope.spawn(move || remove_backend.remove_image(reference_id));
+        let _ = import.join().expect("import thread");
+        let _ = remove.join().expect("remove thread");
+    });
+
+    let catalog = taovm_images::ImageCatalog::open(&data_root).expect("reopen catalog");
+    for content in catalog.list_contents().expect("contents") {
+        assert!(
+            content.reference_count > 0,
+            "orphan content row left after the race"
+        );
+    }
+}
+
+// Same bytes, new file identity: the import must refresh the stored identity so
+// the library/presence check does not immediately report "changed" after a
+// reported success. This is the path the explicit replacement toggle uses.
+#[test]
+fn same_content_new_identity_refreshes_presence() {
+    let root = TempRoot::new("image-same-content-new-identity");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("image.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let first = import_image(backend.as_ref(), &source);
+    let bytes = fs::read(&source).unwrap();
+    let copy = root.0.join("source").join("copy.ipsw");
+    fs::write(&copy, &bytes).unwrap();
+    let moved = root.0.join("source").join("original.ipsw");
+    fs::rename(&source, &moved).unwrap();
+    fs::rename(&copy, &source).unwrap();
+
+    let replaced = import_image_replace(backend.as_ref(), &source).unwrap();
+    assert_eq!(replaced.record.content_sha256, first.record.content_sha256);
+    assert_eq!(
+        replaced.record.presence,
+        taovm_application::ImagePresence::Present,
+        "identity must be refreshed, not reported as changed"
+    );
+    assert!(replaced.record.is_selectable());
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 1);
+    assert_eq!(
+        library.images[0].presence,
+        taovm_application::ImagePresence::Present
+    );
+    assert!(source.exists());
+    assert!(moved.exists(), "the original fixture is retained");
 }

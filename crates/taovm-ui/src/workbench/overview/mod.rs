@@ -56,7 +56,7 @@ impl Workbench {
             WorkspacePage::Images => self
                 .render_page_header(
                     "镜像库",
-                    "镜像导入、哈希校验和重新定位暂不可用；当前不会显示示例镜像。",
+                    "本地 IPSW 只读引用：识别版本与架构、计算 SHA-256、去重与重新定位；不复制或删除原文件。",
                     cx,
                 )
                 .into_any_element(),
@@ -545,6 +545,10 @@ impl Workbench {
         metrics: LayoutMetrics,
     ) -> AnyElement {
         let spec = machine.spec();
+        let machine_id = machine.id();
+        let revision = machine.revision();
+        let active = machine.state().is_active();
+        let draft_dirty = self.config_has_unsaved_changes(cx);
         let info = components::card(cx)
             .when(!metrics.stacked_detail(), |this| {
                 this.w(px(310.)).flex_shrink_0()
@@ -564,6 +568,29 @@ impl Workbench {
                         cx,
                         "系统",
                         format!("{} {}", spec.guest.family.label(), spec.guest.arch.label()),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "安装镜像",
+                        match &spec.image {
+                            Some(binding) => format!(
+                                "{} · {} ({})",
+                                binding.display_name,
+                                binding.product_version,
+                                binding.product_build
+                            ),
+                            None => "未选择；仅保存配置".to_owned(),
+                        },
+                        spec.image.is_some(),
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "镜像校验",
+                        match &spec.image {
+                            Some(binding) => binding.trust.label().to_owned(),
+                            None => "—".to_owned(),
+                        },
                         false,
                     ))
                     .child(components::info_row(
@@ -617,7 +644,83 @@ impl Workbench {
                         "创建时间",
                         model::relative_time(machine.created_at(), now()),
                         false,
-                    )),
+                    ))
+                    .child(components::hairline(cx))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_2()
+                            .py_2()
+                            .child(
+                                Button::new("overview-change-image")
+                                    .secondary()
+                                    .small()
+                                    .label(if self.image_rebind_open {
+                                        "收起更换"
+                                    } else {
+                                        "更换镜像…"
+                                    })
+                                    .disabled(self.busy.is_some() || active || draft_dirty)
+                                    .when(active, |this| {
+                                        this.tooltip("运行中不能更换安装镜像；先正常关机")
+                                    })
+                                    .when(draft_dirty && !active, |this| {
+                                        this.tooltip("先保存或放弃配置更改，再更换安装镜像")
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        if this.image_rebind_open {
+                                            this.close_image_rebind(cx);
+                                        } else {
+                                            this.open_image_rebind(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("overview-clear-image")
+                                    .ghost()
+                                    .small()
+                                    .label("移除绑定…")
+                                    .disabled(
+                                        spec.image.is_none()
+                                            || self.busy.is_some()
+                                            || active
+                                            || draft_dirty,
+                                    )
+                                    .when(spec.image.is_none(), |this| {
+                                        this.tooltip("当前没有绑定安装镜像")
+                                    })
+                                    .when(draft_dirty && spec.image.is_some(), |this| {
+                                        this.tooltip("先保存或放弃配置更改，再移除安装镜像绑定")
+                                    })
+                                    .when(spec.image.is_some() && active, |this| {
+                                        this.tooltip("运行中不能移除绑定；先正常关机")
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_clear_machine_image(
+                                            machine_id, revision, window, cx,
+                                        )
+                                    })),
+                            ),
+                    )
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("运行中只能查看；关机后可显式更换或移除绑定。"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "摘要状态来自导入/校验记录；外部替换文件不会自动复核，\
+                                 可在镜像库中重新校验。",
+                            ),
+                    ),
             );
 
         let preview = components::card(cx)
@@ -750,10 +853,16 @@ impl Workbench {
                     ),
             );
 
+        let rebind_panel = if self.image_rebind_open {
+            Some(self.render_image_rebind_panel(machine, cx))
+        } else {
+            None
+        };
         let main = v_flex()
             .flex_1()
             .min_w_0()
             .gap_4()
+            .when_some(rebind_panel, |this, panel| this.child(panel))
             .child(preview)
             .child(apps)
             .child(resources);

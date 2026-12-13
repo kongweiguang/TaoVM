@@ -1,0 +1,2502 @@
+// @author kongweiguang
+
+//! Native image library page and the shared import task state.
+//!
+//! The page is a pure view over `ImageRecord`/`ImageUsage` values. It never keeps
+//! a path handle or a catalog connection: every action goes through
+//! `WorkbenchBackend` on the background executor, and progress arrives from the
+//! worker snapshot. Presence is derived by the adapter's stat pass, so the view
+//! never calls `std::fs` (the architecture gate enforces this too).
+//!
+//! Two user-facing rules are encoded here rather than in copy:
+//! * A record that is missing, unreadable or unrecognized stays visible but is not
+//!   selectable, and its actions explain the next step.
+//! * Removing a reference is blocked while a machine binds it; the real image file
+//!   is never deleted by this page.
+
+mod worker;
+
+use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, dialog_width};
+use crate::components;
+use crate::error::UiError;
+use crate::model;
+use ::gpui::{
+    AnyElement, App, Context, ExternalPaths, IntoElement, ParentElement as _, PathPromptOptions,
+    SharedString, Styled as _, Window, div, px, relative,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::sync::Arc;
+use taovm_application::{
+    CancelToken, ImageImportPhase, ImageImportProgress, ImageImportRequest, ImageLibraryIssue,
+    ImageLibraryView, ImagePresence, ImageRecord, ImageScanResult, ImageUsage,
+    OFFICIAL_IMAGE_SOURCES, ServiceError, ServiceErrorCode,
+};
+use taovm_domain::{ConfigChange, GuestFamily, GuestProfile, ImageBinding, Machine, MachineId};
+pub(crate) use worker::{
+    ImageWorkerJob, ImageWorkerResult, ImportProgressSnapshot, spawn_image_worker,
+};
+
+/// Family filter on the image table. Records without a bindable family only
+/// appear under `All`, so they cannot masquerade as an install medium.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ImageFamilyFilter {
+    #[default]
+    All,
+    Macos,
+    Windows,
+    Linux,
+}
+
+impl ImageFamilyFilter {
+    /// Ordered segments shown in the toolbar.
+    pub(super) const ALL: [Self; 4] = [Self::All, Self::Macos, Self::Windows, Self::Linux];
+
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Macos => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+        }
+    }
+
+    /// 只按镜像声明的家族筛选；未识别的记录不进入具体家族分组。
+    pub(super) fn matches(self, record: &ImageRecord) -> bool {
+        let family = record.binding.as_ref().map(|binding| binding.family);
+        match self {
+            Self::All => true,
+            Self::Macos => family == Some(GuestFamily::Macos),
+            Self::Windows => family == Some(GuestFamily::Windows),
+            Self::Linux => family == Some(GuestFamily::Linux),
+        }
+    }
+}
+
+/// One retryable image operation. Keeping the request payload lets "重试" repeat
+/// exactly the operation that failed, including the expected digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageRetryJob {
+    Import {
+        path: String,
+        expected_sha256: Option<String>,
+        replace_changed: bool,
+    },
+    Verify {
+        reference_id: i64,
+        expected_sha256: Option<String>,
+    },
+}
+
+impl ImageRetryJob {
+    /// 任务标题区分导入与校验，避免同一个进度条被误读。
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::Import { .. } => "导入镜像",
+            Self::Verify { .. } => "重新校验镜像",
+        }
+    }
+
+    /// 转成 worker 任务；克隆是因为任务状态需要保留以便重试。
+    pub(crate) fn worker_job(&self) -> ImageWorkerJob {
+        match self {
+            Self::Import {
+                path,
+                expected_sha256,
+                replace_changed,
+            } => ImageWorkerJob::Import(ImageImportRequest {
+                path: path.clone(),
+                expected_sha256: expected_sha256.clone(),
+                replace_changed: *replace_changed,
+            }),
+            Self::Verify {
+                reference_id,
+                expected_sha256,
+            } => ImageWorkerJob::Verify {
+                reference_id: *reference_id,
+                expected_sha256: expected_sha256.clone(),
+            },
+        }
+    }
+}
+
+/// Visible state of the single running image task.
+pub(crate) struct ImageTask {
+    pub job: ImageRetryJob,
+    pub cancel: CancelToken,
+    pub progress: ImageImportProgress,
+    pub running: bool,
+    pub error: Option<UiError>,
+    pub summary: Option<SharedString>,
+    /// A user-requested cancellation is a terminal state with a real retry
+    /// action; it is not an error and must not look like a failure.
+    pub cancelled: bool,
+}
+
+impl ImageTask {
+    /// 百分比；仅在总量已知时返回，避免为未知阶段画假进度条。
+    pub(crate) fn percent(&self) -> Option<u8> {
+        self.progress.percent()
+    }
+
+    /// A finished failure or a user cancellation both keep the job payload, so
+    /// the same request can be retried without rebuilding it in the UI.
+    pub(crate) fn can_retry(&self) -> bool {
+        !self.running && (self.error.is_some() || self.cancelled)
+    }
+
+    /// 用户可见的阶段描述；未知总量时只显示阶段，不画假百分比。
+    pub(crate) fn phase_label(&self) -> String {
+        match self.progress.percent() {
+            Some(percent) => format!("{} · {percent}%", self.progress.phase.label()),
+            None => self.progress.phase.label().to_owned(),
+        }
+    }
+
+    /// 已处理/总量的可读文本；总量未知时只说“正在处理”。
+    pub(crate) fn amount_label(&self) -> String {
+        match self.progress.total {
+            Some(total) if total > 0 => format!(
+                "{} / {}",
+                format_image_bytes(self.progress.processed),
+                format_image_bytes(total)
+            ),
+            _ => "正在处理…".to_owned(),
+        }
+    }
+}
+
+/// Page state. Kept together so a page change does not drop a running task or an
+/// import panel the user was filling in.
+#[derive(Default)]
+pub(super) struct ImageLibraryState {
+    pub records: Vec<ImageRecord>,
+    pub usage: Vec<ImageUsage>,
+    /// Catalog rows that failed to decode; each may still carry a ref id for an
+    /// explicit removal.
+    pub issues: Vec<ImageLibraryIssue>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<UiError>,
+    pub filter: ImageFamilyFilter,
+    pub panel_open: bool,
+    /// Explicit opt-in to replace a changed file at an existing path. The manager
+    /// still refuses while a machine binds the reference.
+    pub replace_changed: bool,
+    pub scanning: bool,
+    pub scan: Option<ImageScanResult>,
+    pub scan_error: Option<UiError>,
+    pub busy: bool,
+    pub task: Option<ImageTask>,
+    pub notice: Option<SharedString>,
+    pub request_generation: u64,
+}
+
+/// Filter the table by family and a case-insensitive query over name, version,
+/// build and architecture. Path is included because users recognise folders, but
+/// the query never changes what is imported.
+pub(super) fn filter_images<'a>(
+    records: &'a [ImageRecord],
+    query: &str,
+    filter: ImageFamilyFilter,
+) -> Vec<&'a ImageRecord> {
+    let query = query.trim().to_lowercase();
+    records
+        .iter()
+        .filter(|record| filter.matches(record))
+        .filter(|record| {
+            if query.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {} {}",
+                record.display_name,
+                record.product_version,
+                record.product_build,
+                record.architecture_label(),
+                record.path
+            )
+            .to_lowercase();
+            haystack.contains(&query)
+        })
+        .collect()
+}
+
+/// Images the wizard may offer for a concrete guest.
+///
+/// Selectability requires presence and a binding; applicability additionally
+/// requires the manifest-declared family and architecture. A same-family image
+/// with only unknown models is therefore listed in the library but never offered.
+pub(crate) fn applicable_images(records: &[ImageRecord], guest: GuestProfile) -> Vec<&ImageRecord> {
+    records
+        .iter()
+        .filter(|record| record.is_selectable())
+        .filter(|record| {
+            record
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.supports(guest))
+        })
+        .collect()
+}
+
+/// Whether a wizard-held snapshot still matches a selectable library row.
+///
+/// The digest is compared as well as the id: a reference removed and re-imported
+/// with different bytes reuses no id, but comparing both makes the invariant
+/// explicit and protects a future id reuse. This is the pure half of clearing a
+/// stale selection when the guest family/architecture changes.
+pub(crate) fn binding_still_selectable(
+    selected: &ImageBinding,
+    records: &[ImageRecord],
+    guest: GuestProfile,
+) -> bool {
+    records.iter().any(|record| {
+        record.is_selectable()
+            && record.binding.as_ref().is_some_and(|binding| {
+                binding.reference_id == selected.reference_id
+                    && binding.content_sha256 == selected.content_sha256
+                    && binding.supports(guest)
+            })
+    })
+}
+
+/// Decimal size label. Image sizes are quoted in decimal GB by the plan and by
+/// download pages, so a 25,595,954,706-byte IPSW reads as `25.6 GB` instead of a
+/// binary unit the user cannot compare with the source page.
+pub(crate) fn format_image_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Human trust line. "已计算" and "导入/校验时一致" are deliberately
+/// different words: a local hash is not proof of an official source, and a
+/// recorded match is historical rather than a live re-check.
+pub(crate) fn trust_label(record: &ImageRecord) -> String {
+    match record.trust {
+        taovm_domain::ImageTrust::Unverified => "已计算 SHA-256（未与官方来源核对）".to_owned(),
+        taovm_domain::ImageTrust::VerifiedDigest => {
+            "导入/校验时 SHA-256 与提供的摘要一致".to_owned()
+        }
+    }
+}
+
+/// Usage count for one reference from a usage list.
+pub(super) fn usage_count(usage: &[ImageUsage], reference_id: i64) -> usize {
+    usage
+        .iter()
+        .find(|entry| entry.reference_id == reference_id)
+        .map(|entry| entry.machines.len())
+        .unwrap_or(0)
+}
+
+/// Names of machines using a reference, joined for a compact row.
+pub(super) fn usage_names(usage: &[ImageUsage], reference_id: i64) -> String {
+    let Some(entry) = usage
+        .iter()
+        .find(|entry| entry.reference_id == reference_id)
+    else {
+        return String::new();
+    };
+    entry
+        .machines
+        .iter()
+        .map(|machine| format!("「{}」", machine.name))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+impl Workbench {
+    /// Load the library and usage together. Two backend calls are issued in one
+    /// background job so the badge and the rows come from the same instant.
+    pub(crate) fn load_images(&mut self, cx: &mut Context<Self>) {
+        self.images.request_generation = self.images.request_generation.wrapping_add(1);
+        let generation = self.images.request_generation;
+        self.images.loading = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let library = backend.image_library()?;
+                    let usage = backend.image_usage()?;
+                    Ok::<_, ServiceError>((library, usage))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.images.request_generation != generation {
+                    return;
+                }
+                this.images.loading = false;
+                this.images.loaded = true;
+                match result {
+                    Ok((library, usage)) => {
+                        this.apply_image_library(library, usage);
+                        this.images.error = None;
+                    }
+                    Err(error) => {
+                        this.images.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Replace the read model. Applied separately so a usage-only refresh cannot
+    /// overwrite rows with stale ones.
+    fn apply_image_library(&mut self, library: ImageLibraryView, usage: Vec<ImageUsage>) {
+        self.images.records = library.images;
+        self.images.usage = usage;
+        self.images.issues = library.issues;
+    }
+
+    /// Reload after a mutation; keeps the toolbar query and filter.
+    fn reload_images_after_task(&mut self, cx: &mut Context<Self>) {
+        self.load_images(cx);
+    }
+
+    /// Start (or retry) one background job. A second job cannot start while one is
+    /// running, so two workers can never race on the same catalog row from here.
+    pub(super) fn start_image_task(&mut self, job: ImageRetryJob, cx: &mut Context<Self>) {
+        if self.images.task.as_ref().is_some_and(|task| task.running) {
+            return;
+        }
+        let tracker = Arc::new(ImportProgressSnapshot::new());
+        let cancel = CancelToken::new();
+        self.images.task = Some(ImageTask {
+            job: job.clone(),
+            cancel: cancel.clone(),
+            progress: ImageImportProgress {
+                phase: ImageImportPhase::Inspecting,
+                processed: 0,
+                total: None,
+            },
+            running: true,
+            error: None,
+            summary: None,
+            cancelled: false,
+        });
+        self.images.notice = None;
+        let backend = self.backend.clone();
+        spawn_image_worker(
+            cx,
+            backend,
+            job.worker_job(),
+            cancel,
+            tracker,
+            |this, cx, progress| {
+                if let Some(task) = this.images.task.as_mut() {
+                    task.progress = progress;
+                }
+                cx.notify();
+            },
+            |this, cx, result| this.finish_image_task(result, cx),
+        );
+        cx.notify();
+    }
+
+    /// Apply the real worker result. Success is only shown here, after the
+    /// catalog committed; a cancelled or failed run never renders as imported.
+    fn finish_image_task(
+        &mut self,
+        result: Result<ImageWorkerResult, ServiceError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.images.task.as_mut() else {
+            return;
+        };
+        task.running = false;
+        task.error = None;
+        task.summary = None;
+        task.cancelled = false;
+        match result {
+            Ok(ImageWorkerResult::Imported(result)) => {
+                let record = &result.record;
+                let mut summary = if result.hash_computed {
+                    format!(
+                        "已导入「{}」· {} · {}",
+                        record.display_name,
+                        record.version_label(),
+                        record.architecture_label()
+                    )
+                } else {
+                    // The unchanged fast path reused the stored digest. Saying
+                    // "已导入" would imply a new read that did not happen.
+                    format!(
+                        "已在镜像库中「{}」（内容未变，未重新计算 SHA-256）",
+                        record.display_name
+                    )
+                };
+                if result.deduplicated {
+                    summary.push_str(" · 内容已存在，复用同一份记录");
+                }
+                if result.hash_computed {
+                    summary.push_str(" · 已计算 SHA-256");
+                }
+                task.summary = Some(summary.clone().into());
+                self.show_toast(summary, ToastKind::Success, cx);
+                self.images.panel_open = false;
+                self.images.scan = None;
+                // Replacement is an explicit one-shot choice; a later import must
+                // opt in again instead of inheriting the previous state.
+                self.images.replace_changed = false;
+                self.reload_images_after_task(cx);
+            }
+            Ok(ImageWorkerResult::Verified(record)) => {
+                let summary = format!(
+                    "已重新读取「{}」；SHA-256 与记录一致（{}）",
+                    record.display_name,
+                    trust_label(&record)
+                );
+                task.summary = Some(summary.clone().into());
+                self.show_toast(summary, ToastKind::Success, cx);
+                self.reload_images_after_task(cx);
+            }
+            Err(error) => {
+                if error.code() == ServiceErrorCode::Cancelled {
+                    task.cancelled = true;
+                    task.summary = Some("已取消；未写入或修改任何引用".into());
+                } else {
+                    task.error = Some(error.into());
+                }
+                self.reload_images_after_task(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Request cancellation. The task keeps saying "正在取消" until the worker
+    /// observes it and returns `Cancelled`; the row is not removed optimistically.
+    pub(super) fn cancel_image_task(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.images.task.as_mut()
+            && task.running
+        {
+            task.cancel.cancel();
+            task.summary = Some("正在取消；当前读取结束后停止".into());
+            cx.notify();
+        }
+    }
+
+    /// Retry the failed job with the same request payload.
+    pub(super) fn retry_image_task(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.images.task.as_ref() else {
+            return;
+        };
+        if task.running {
+            return;
+        }
+        let job = task.job.clone();
+        self.start_image_task(job, cx);
+    }
+
+    /// Dismiss a finished task card; a running task cannot be dismissed silently.
+    pub(super) fn dismiss_image_task(&mut self, cx: &mut Context<Self>) {
+        if self.images.task.as_ref().is_some_and(|task| task.running) {
+            return;
+        }
+        self.images.task = None;
+        cx.notify();
+    }
+
+    /// Open the inline rebind panel for the selected machine and ensure the
+    /// catalog is loaded. The panel is the reachable way to release an in-use
+    /// reference without deleting the machine.
+    pub(super) fn open_image_rebind(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.image_rebind_open = true;
+        self.load_images(cx);
+        cx.notify();
+    }
+
+    /// Close the rebind panel without changing the binding.
+    pub(super) fn close_image_rebind(&mut self, cx: &mut Context<Self>) {
+        self.image_rebind_open = false;
+        cx.notify();
+    }
+
+    /// Apply a stopped-only image change (Some) or clear the binding (None).
+    ///
+    /// The manager re-validates a new snapshot under the catalog write lock and
+    /// the domain rejects an active machine. A failure leaves the old binding and
+    /// shows the structured reason; success refreshes usage so the old reference
+    /// becomes removable.
+    fn apply_machine_image_change(
+        &mut self,
+        machine_id: MachineId,
+        expected_revision: u64,
+        image: Option<ImageBinding>,
+        success: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let backend = self.backend.clone();
+        let changes = vec![ConfigChange::image(image)];
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    backend.update_config(machine_id, expected_revision, changes)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(updated) => {
+                        this.invalidate_list_requests();
+                        this.replace_machine(updated.machine);
+                        this.image_rebind_open = false;
+                        this.error = None;
+                        this.show_toast(success, ToastKind::Success, cx);
+                        this.load_images(cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(ShownError {
+                            error: error.into(),
+                            retry: Some(RetryAction::ReloadMachines),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Select a new install image from the loaded library.
+    pub(super) fn choose_machine_image(
+        &mut self,
+        machine_id: MachineId,
+        expected_revision: u64,
+        binding: ImageBinding,
+        cx: &mut Context<Self>,
+    ) {
+        let name = binding.display_name.clone();
+        self.apply_machine_image_change(
+            machine_id,
+            expected_revision,
+            Some(binding),
+            format!("安装镜像已更换为「{name}」"),
+            cx,
+        );
+    }
+
+    /// Confirm clearing the binding. The catalog reference and file stay intact.
+    pub(super) fn confirm_clear_machine_image(
+        &mut self,
+        machine_id: MachineId,
+        expected_revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 460.);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            dialog.title("移除安装镜像绑定").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "只清除这台虚拟机的安装镜像绑定，不删除镜像库引用或真实文件。\
+                                 之后可在镜像库中移除不再使用的引用。",
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("machine-image-clear-cancel")
+                                    .secondary()
+                                    .label("取消")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("machine-image-clear-confirm")
+                                    .danger()
+                                    .label("移除绑定")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.apply_machine_image_change(
+                                                machine_id,
+                                                expected_revision,
+                                                None,
+                                                "已移除安装镜像绑定；文件与库引用保留".to_owned(),
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Inline rebind panel rendered on the overview. It only lists images that
+    /// are present, decodable and compatible with this machine's guest.
+    pub(super) fn render_image_rebind_panel(
+        &self,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let applicable = applicable_images(&self.images.records, machine.spec().guest);
+        let active = machine.state().is_active();
+        let busy = self.busy.is_some();
+        let mut rows = v_flex().w_full().gap_2();
+        if self.images.loading && !self.images.loaded {
+            rows = rows.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("正在读取镜像库…"),
+            );
+        } else if let Some(error) = &self.images.error {
+            rows = rows.child(render_image_error(cx, error, false));
+        } else if applicable.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "镜像库没有适用于 {} 的可用镜像。先在镜像库导入或重新定位后再更换。",
+                        machine.spec().guest
+                    )),
+            );
+        } else {
+            for record in applicable {
+                let Some(binding) = record.binding.clone() else {
+                    continue;
+                };
+                let same = machine.spec().image.as_ref().is_some_and(|current| {
+                    current.reference_id == binding.reference_id
+                        && current.content_sha256 == binding.content_sha256
+                });
+                let machine_id = machine.id();
+                let revision = machine.revision();
+                let binding_for_click = binding.clone();
+                rows = rows.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(7.))
+                        .bg(cx.theme().muted)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(200.))
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_medium()
+                                        .truncate()
+                                        .child(record.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} · {} · {} · {}",
+                                            record.version_label(),
+                                            record.architecture_label(),
+                                            format_image_bytes(record.size_bytes),
+                                            trust_label(record)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("machine-image-use-{}", record.reference_id))
+                                .small()
+                                .compact()
+                                .selected(same)
+                                .label(if same { "当前" } else { "使用此镜像" })
+                                .disabled(same || busy || active)
+                                .when(active, |this| {
+                                    this.tooltip("运行中不能更换安装镜像；先正常关机")
+                                })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.choose_machine_image(
+                                        machine_id,
+                                        revision,
+                                        binding_for_click.clone(),
+                                        cx,
+                                    )
+                                })),
+                        ),
+                );
+            }
+        }
+
+        components::card(cx).child(
+            v_flex()
+                .p_4()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .child("更换安装镜像"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            "只在关机状态可换；更换后旧引用不再被这台虚拟机占用。",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("overview-image-rebind-refresh")
+                                        .ghost()
+                                        .small()
+                                        .label("刷新")
+                                        .disabled(self.images.loading)
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.load_images(cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("overview-image-rebind-close")
+                                        .ghost()
+                                        .small()
+                                        .label("收起")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.close_image_rebind(cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .when(active, |this| {
+                    this.child(components::notice_panel(
+                        cx,
+                        "运行中不能更换",
+                        "请先正常关机；本次不会修改当前配置。",
+                    ))
+                })
+                .child(rows),
+        )
+        .into_any_element()
+    }
+
+    /// File picker for the import panel. The picked path is written into the
+    /// visible input so the user can confirm or edit it before starting.
+    pub(super) fn pick_image_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 IPSW 安装镜像".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        let path = path.to_string_lossy().into_owned();
+                        this.image_path
+                            .update(cx, |state, cx| state.set_value(path, window, cx));
+                        // The previous file's expected digest does not describe
+                        // this file; clear it before the user starts the import.
+                        this.image_expected
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        this.images.panel_open = true;
+                        this.images.scan = None;
+                        this.images.scan_error = None;
+                        this.images.notice =
+                            Some("已选择文件；点击“开始导入”读取内容并计算 SHA-256".into());
+                    }
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    this.images.notice = Some(format!("无法打开文件选择器：{error}").into());
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.images.notice = Some(format!("文件选择器已关闭：{error}").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Directory picker then non-recursive scan. The scan itself runs in the
+    /// background; only candidate names and sizes come back.
+    pub(super) fn pick_image_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择包含 IPSW 的文件夹（只扫描这一层）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, _window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        this.scan_image_directory(path.to_string_lossy().into_owned(), cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    this.images.scan_error = Some(UiError::new(
+                        "TAOVM_IMAGE_PICKER",
+                        format!("无法打开文件夹选择器：{error}"),
+                        Some("也可以粘贴绝对路径后使用文件夹扫描"),
+                    ));
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.images.scan_error = Some(UiError::new(
+                        "TAOVM_IMAGE_PICKER",
+                        format!("文件夹选择器已关闭：{error}"),
+                        None::<String>,
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Scan one explicit directory. Non-recursive by contract; the adapter filters
+    /// `.ipsw` candidates and never hashes them.
+    pub(super) fn scan_image_directory(&mut self, directory: String, cx: &mut Context<Self>) {
+        if directory.trim().is_empty() {
+            self.images.scan_error = Some(UiError::new(
+                "TAOVM_IMAGE_SCAN",
+                "先填写要扫描的文件夹",
+                Some("只扫描这一层，不递归"),
+            ));
+            cx.notify();
+            return;
+        }
+        self.images.scanning = true;
+        self.images.scan_error = None;
+        self.images.scan = None;
+        self.images.panel_open = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.scan_image_directory(&directory) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.images.scanning = false;
+                match result {
+                    Ok(scan) => this.images.scan = Some(scan),
+                    Err(error) => this.images.scan_error = Some(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Start an import for a path from the panel, a scan row or a dropped file.
+    pub(super) fn import_image_path(
+        &mut self,
+        path: String,
+        expected_sha256: Option<String>,
+        replace_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if path.trim().is_empty() {
+            self.images.scan_error = Some(UiError::new(
+                "TAOVM_IMAGE_PATH",
+                "先填写或选择镜像文件",
+                Some("支持 Apple IPSW；文件不会被复制或修改"),
+            ));
+            cx.notify();
+            return;
+        }
+        if self.images.task.as_ref().is_some_and(|task| task.running) {
+            return;
+        }
+        self.start_image_task(
+            ImageRetryJob::Import {
+                path,
+                expected_sha256,
+                replace_changed,
+            },
+            cx,
+        );
+    }
+
+    /// Read the visible panel inputs and start the import.
+    pub(super) fn import_image_from_panel(&mut self, cx: &mut Context<Self>) {
+        let path = self.image_path.read(cx).value().trim().to_owned();
+        let expected = self.image_expected.read(cx).value().trim().to_owned();
+        let expected = (!expected.is_empty()).then_some(expected);
+        self.import_image_path(path, expected, self.images.replace_changed, cx);
+    }
+
+    /// Dropped OS files become imports. A directory is not silently scanned: the
+    /// hint tells the user which explicit folder action to use.
+    pub(super) fn on_image_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dropped = paths
+            .paths()
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let Some(first) = dropped.first() else {
+            return;
+        };
+        self.images.panel_open = true;
+        self.image_path
+            .update(cx, |state, cx| state.set_value(first.clone(), window, cx));
+        // A dropped file is imported without an expected digest; clear a value
+        // left from a previous file so the visible panel matches the action.
+        self.image_expected
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        if dropped.len() > 1 {
+            self.images.notice = Some(
+                format!(
+                    "一次只导入一个文件；已选择「{}」，其余 {} 个未处理",
+                    model::short_file_name(first),
+                    dropped.len() - 1
+                )
+                .into(),
+            );
+        }
+        self.import_image_path(first.clone(), None, false, cx);
+    }
+
+    /// Open the explicit re-hash confirmation. The whole file is read again, so
+    /// the cost is stated before the action, not after it.
+    pub(super) fn open_verify_image(
+        &mut self,
+        record: ImageRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 460.);
+        let reference_id = record.reference_id;
+        let name = record.display_name.clone();
+        let size = format_image_bytes(record.size_bytes);
+        let expected = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("可选：粘贴官方或发布方提供的 64 位 SHA-256")
+        });
+        let expected_for_confirm = expected.clone();
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let expected_for_button = expected_for_confirm.clone();
+            dialog.title("重新校验镜像").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "将重新读取「{name}」（{size}）并计算 SHA-256；不会修改文件。\
+                                 留空只确认字节与记录一致；填写期望摘要则同时核对来源，\
+                                 匹配后才记录为导入/校验时一致。不一致会报告并保持原记录。"
+                            )),
+                    )
+                    .child(Input::new(&expected_for_confirm).small().w_full())
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("image-verify-cancel")
+                                    .secondary()
+                                    .label("取消")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("image-verify-start")
+                                    .primary()
+                                    .label("重新计算")
+                                    .on_click(move |_, window, cx| {
+                                        let value =
+                                            expected_for_button.read(cx).value().trim().to_owned();
+                                        let expected = (!value.is_empty()).then_some(value);
+                                        window.close_dialog(cx);
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.start_image_task(
+                                                ImageRetryJob::Verify {
+                                                    reference_id,
+                                                    expected_sha256: expected,
+                                                },
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Relocate a missing reference through the OS picker. Identity matching is
+    /// enforced by the adapter, so this cannot silently point at a different file.
+    pub(super) fn relocate_image(
+        &mut self,
+        record: ImageRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.images.busy {
+            return;
+        }
+        let reference_id = record.reference_id;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择移动后的镜像文件".into()),
+        });
+        self.images.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.images.busy = false;
+                match picked {
+                    Ok(Ok(Some(paths))) => {
+                        let Some(path) = paths.first() else {
+                            cx.notify();
+                            return;
+                        };
+                        let path = path.to_string_lossy().into_owned();
+                        this.run_relocate(reference_id, path, cx);
+                    }
+                    Ok(Ok(None)) => {
+                        this.images.notice = Some("已取消重新定位；引用保持缺失状态".into());
+                        cx.notify();
+                    }
+                    Ok(Err(error)) => {
+                        this.images.notice = Some(format!("无法打开文件选择器：{error}").into());
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.images.notice = Some(format!("文件选择器已关闭：{error}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Background relocate. Success only comes from the adapter's identity check.
+    fn run_relocate(&mut self, reference_id: i64, path: String, cx: &mut Context<Self>) {
+        self.images.busy = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.relocate_image(reference_id, &path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.images.busy = false;
+                match result {
+                    Ok(record) => {
+                        this.show_toast(
+                            format!("已重新定位「{}」；未重新计算哈希", record.display_name),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        this.images.notice = None;
+                        this.load_images(cx);
+                    }
+                    Err(error) => {
+                        this.images.notice = Some(error.message().to_owned().into());
+                        this.images.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Confirm removal. The dialog lists the machines so the guard is visible
+    /// before the user clicks, not only after the backend refuses.
+    pub(super) fn open_remove_image(
+        &mut self,
+        record: ImageRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 480.);
+        let reference_id = record.reference_id;
+        let name = record.display_name.clone();
+        let machines = usage_names(&self.images.usage, reference_id);
+        let in_use = !machines.is_empty();
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let body = if in_use {
+                format!(
+                    "「{name}」正被 {machines} 使用。仍在使用的引用不能移除；\
+                     请先在对应虚拟机的概览中“更换镜像…”或“移除绑定…”，\
+                     不需要删除虚拟机。原文件不会被删除。"
+                )
+            } else {
+                format!(
+                    "将从镜像库移除「{name}」的引用。原文件不会被删除或修改；\
+                     之后可以重新导入同一文件。"
+                )
+            };
+            let mut actions = h_flex().justify_end().gap_2().child(
+                Button::new("image-remove-cancel")
+                    .secondary()
+                    .label(if in_use { "关闭" } else { "取消" })
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            );
+            if !in_use {
+                actions = actions.child(
+                    Button::new("image-remove-confirm")
+                        .danger()
+                        .label("移除引用")
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let _ =
+                                weak.update(cx, |this, cx| this.run_remove_image(reference_id, cx));
+                        }),
+                );
+            }
+            dialog.title("移除镜像引用").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(body),
+                    )
+                    .child(actions),
+            )
+        });
+    }
+
+    /// Remove a catalog row that cannot be decoded. The row is identified by id,
+    /// not by a reconstructed record, because decoding it is exactly what failed.
+    pub(super) fn open_remove_broken_reference(
+        &mut self,
+        reference_id: i64,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 480.);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            dialog.title("移除损坏的镜像引用").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "镜像引用 {reference_id} 无法解码：{message}\n\
+                                 移除只删除镜像库中的这条损坏记录，不删除或修改任何真实文件。"
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("image-issue-cancel")
+                                    .secondary()
+                                    .label("取消")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("image-issue-confirm")
+                                    .danger()
+                                    .label("移除引用")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.run_remove_image(reference_id, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Background remove. Usage is re-read by the adapter in the same call.
+    fn run_remove_image(&mut self, reference_id: i64, cx: &mut Context<Self>) {
+        if self.images.busy {
+            return;
+        }
+        self.images.busy = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.remove_image(reference_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.images.busy = false;
+                match result {
+                    Ok(()) => {
+                        this.show_toast("已移除引用；原文件仍在原位置", ToastKind::Success, cx);
+                        this.images.notice = None;
+                        this.load_images(cx);
+                    }
+                    Err(error) => {
+                        this.images.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the reviewed official download pages. Only https pages from the
+    /// platform vendor/发行版 are listed; TaoVM does not download in this phase.
+    pub(super) fn open_official_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let width = dialog_width(window.bounds().size.width, 560.);
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let mut body = v_flex().gap_2();
+            for source in OFFICIAL_IMAGE_SOURCES {
+                body = body.child(
+                    components::card(cx).child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .p_3()
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .child(source.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(source.note),
+                                    ),
+                            )
+                            .child(
+                                Button::new(format!("image-official-{}", source.family.as_str()))
+                                    .secondary()
+                                    .small()
+                                    .label("打开官方页面")
+                                    .on_click(move |_, _window, cx| {
+                                        cx.open_url(source.url);
+                                    }),
+                            ),
+                    ),
+                );
+            }
+            dialog.title("获取系统镜像").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "只打开系统提供方的官方页面。TaoVM 当前不下载镜像，\
+                                 也不会从第三方镜像站获取文件；下载完成后在“导入镜像”中选择文件。",
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("image-official-close")
+                                .secondary()
+                                .label("关闭")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                    ),
+            )
+        });
+    }
+
+    /// Full page. Narrow windows get the same card rows with wrapping actions; the
+    /// table has no fixed pixel width, so it cannot clip horizontally.
+    pub(super) fn render_images_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.image_search.read(cx).value().trim().to_owned();
+        let visible = filter_images(&self.images.records, &query, self.images.filter);
+        let backend = self.backend.clone();
+
+        let mut toolbar = h_flex().w_full().flex_wrap().items_center().gap_2();
+        toolbar =
+            toolbar
+                .child(Input::new(&self.image_search).small().w(px(220.)))
+                .child(h_flex().flex_wrap().gap_1().children(
+                    ImageFamilyFilter::ALL.into_iter().map(|filter| {
+                        Button::new(format!("image-filter-{}", filter.label()))
+                            .small()
+                            .compact()
+                            .selected(self.images.filter == filter)
+                            .label(filter.label())
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.images.filter = filter;
+                                cx.notify();
+                            }))
+                    }),
+                ))
+                .child(div().flex_1())
+                .child(
+                    Button::new("images-import")
+                        .primary()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("导入镜像")
+                        .disabled(self.images.busy)
+                        .when(self.images.busy, |this| {
+                            this.tooltip("正在移除或重新定位镜像引用，请稍候")
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let opening = !this.images.panel_open;
+                            this.images.panel_open = opening;
+                            this.images.scan_error = None;
+                            if opening {
+                                // A digest copied for a previous file must not
+                                // silently apply to the next import. The task
+                                // keeps its own copy for retry; the visible field
+                                // starts clean.
+                                this.image_expected
+                                    .update(cx, |state, cx| state.set_value("", window, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("images-official")
+                        .secondary()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .label("获取系统镜像")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_official_sources(window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("images-refresh")
+                        .secondary()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .label("刷新")
+                        .disabled(self.images.loading)
+                        .when(self.images.loading, |this| {
+                            this.tooltip("正在重新读取镜像库与使用关系")
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| this.load_images(cx))),
+                );
+
+        let mut page = v_flex()
+            .w_full()
+            .gap_4()
+            .child(toolbar)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.on_image_drop(paths, window, cx)
+            }));
+
+        if self.images.panel_open {
+            page = page.child(self.render_import_panel(cx));
+        }
+        if let Some(task) = &self.images.task {
+            page = page.child(self.render_image_task(task, cx));
+        }
+        if let Some(error) = &self.images.error {
+            page = page.child(render_image_error(cx, error, true));
+        }
+        if let Some(notice) = &self.images.notice {
+            page = page.child(components::notice_panel(cx, "镜像库提示", notice.clone()));
+        }
+        if !self.images.issues.is_empty() {
+            page = page.child(self.render_image_issues(cx));
+        }
+        if self.images.loading && !self.images.loaded {
+            page = page.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .p_4()
+                    .child(
+                        Icon::new(IconName::Loader)
+                            .size(px(14.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("正在读取镜像库…"),
+                    ),
+            );
+        } else if visible.is_empty() && self.images.error.is_none() {
+            let (title, body) = if self.images.records.is_empty() {
+                (
+                    "镜像库为空",
+                    "导入本地 IPSW 作为只读引用。TaoVM 会读取清单识别版本与架构，\
+                     流式计算 SHA-256，不复制、不下载、不删除原文件。",
+                )
+            } else {
+                (
+                    "没有匹配的镜像",
+                    "清除搜索或切换系统筛选；镜像仍保留在库中。",
+                )
+            };
+            page = page.child(components::empty_state(
+                cx,
+                IconName::GalleryVerticalEnd,
+                title,
+                body,
+                None,
+            ));
+        } else {
+            let mut list = v_flex().w_full().gap_2();
+            for record in visible {
+                list = list.child(self.render_image_row(record, cx));
+            }
+            page = page.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        h_flex().justify_between().child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{} 个镜像引用", self.images.records.len())),
+                        ),
+                    )
+                    .child(list),
+            );
+        }
+
+        let _ = backend;
+        page.into_any_element()
+    }
+
+    /// Broken catalog rows stay visible with the exact ref id. Healthy rows are
+    /// rendered normally; removing a broken row only deletes the catalog record.
+    fn render_image_issues(&self, cx: &mut Context<Self>) -> AnyElement {
+        let task_running = image_task_running(&self.images.task);
+        let mut rows = v_flex().w_full().gap_2();
+        for issue in &self.images.issues {
+            let reference_id = issue.reference_id;
+            let message = issue.message.clone();
+            let weak = cx.entity().downgrade();
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(7.))
+                    .bg(cx.theme().muted)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(cx.theme().danger)
+                                    .child(message.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("健康记录不受影响；修复前不要按文件名重建。"),
+                            ),
+                    )
+                    .when_some(reference_id, |this, id| {
+                        this.child(
+                            Button::new(format!("image-issue-remove-{id}"))
+                                .secondary()
+                                .small()
+                                .label("移除损坏引用…")
+                                .disabled(self.images.busy || task_running)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.open_remove_broken_reference(
+                                            id,
+                                            message.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        )
+                    }),
+            );
+        }
+        components::card(cx)
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .child(div().text_size(px(12.)).font_semibold().child(format!(
+                        "无法解码的镜像引用（{}）",
+                        self.images.issues.len()
+                    )))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("这些行不会被当作可用镜像；可逐条移除库记录，真实文件保留。"),
+                    )
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    /// Import panel. It is inline, not modal, so a long hash keeps the toolbar and
+    /// the task card usable. The path stays visible after import for reference.
+    fn render_import_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.images.task.as_ref().is_some_and(|task| task.running);
+        let mut body =
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_semibold()
+                        .child("导入本地镜像"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "支持 Apple IPSW（根目录含 BuildManifest.plist）。\
+                         版本、Build 与架构只从清单读取，不按文件名猜测；\
+                         文件留在原位置，只记录引用与 SHA-256。",
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_medium()
+                                .child("镜像文件或文件夹"),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(Input::new(&self.image_path).small().w(px(360.)))
+                                .child(
+                                    Button::new("images-pick-file")
+                                        .secondary()
+                                        .small()
+                                        .icon(IconName::FolderOpen)
+                                        .label("选择文件…")
+                                        .disabled(running)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_image_file(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("images-scan-dir")
+                                        .secondary()
+                                        .small()
+                                        .icon(IconName::Folder)
+                                        .label("选择文件夹…")
+                                        .disabled(running)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_image_directory(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("images-scan-typed")
+                                        .ghost()
+                                        .small()
+                                        .label("扫描已填路径")
+                                        .tooltip("把输入框当作文件夹，只扫描这一层")
+                                        .disabled(running)
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            let directory =
+                                                this.image_path.read(cx).value().trim().to_owned();
+                                            this.scan_image_directory(directory, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_medium()
+                                .child("期望的 SHA-256（可选）"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "只从官方或发布方校验页复制。留空时仍计算本地 SHA-256，\
+                                 但标记为“未与官方来源核对”。",
+                                ),
+                        )
+                        .child(Input::new(&self.image_expected).small().w(px(520.))),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("images-replace-changed")
+                                .small()
+                                .compact()
+                                .selected(self.images.replace_changed)
+                                .label("替换同一路径的旧引用")
+                                .disabled(running)
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.images.replace_changed = !this.images.replace_changed;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "仅在原路径文件内容已变化时生效，会重新计算 SHA-256；\
+                                     被虚拟机使用的引用不会被替换。",
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("images-start-import")
+                                .primary()
+                                .small()
+                                .label(if running {
+                                    "正在导入…"
+                                } else {
+                                    "开始导入"
+                                })
+                                .disabled(running || self.images.busy)
+                                .when(self.images.busy && !running, |this| {
+                                    this.tooltip("正在移除或重新定位镜像引用，请稍候")
+                                })
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.import_image_from_panel(cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("images-close-panel")
+                                .ghost()
+                                .small()
+                                .label("收起")
+                                .disabled(running)
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.images.panel_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("也可把 IPSW 文件直接拖到本页"),
+                        ),
+                );
+
+        if self.images.scanning {
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Loader)
+                            .size(px(13.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("正在扫描文件夹（只读取这一层的文件名与大小）…"),
+                    ),
+            );
+        }
+        if let Some(error) = &self.images.scan_error {
+            body = body.child(render_image_error(cx, error, false));
+        }
+        if let Some(scan) = &self.images.scan {
+            let mut rows = v_flex().w_full().gap_1();
+            for candidate in &scan.candidates {
+                let path = candidate.path.clone();
+                rows = rows.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(7.))
+                        .bg(cx.theme().muted)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_medium()
+                                        .truncate()
+                                        .child(candidate.display_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format_image_bytes(candidate.size_bytes)),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("image-scan-import-{}", candidate.display_name))
+                                .secondary()
+                                .small()
+                                .label("导入")
+                                .disabled(running)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.image_path.update(cx, |state, cx| {
+                                        state.set_value(path.clone(), window, cx)
+                                    });
+                                    this.image_expected
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                    this.import_image_path(path.clone(), None, false, cx)
+                                })),
+                        ),
+                );
+            }
+            if scan.candidates.is_empty() {
+                rows = rows.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("这个文件夹（这一层）没有 .ipsw 文件。"),
+                );
+            }
+            if scan.truncated {
+                rows = rows.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child("文件过多，只列出前 64 个；请换一个更具体的文件夹。"),
+                );
+            }
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_medium()
+                            .child(format!("扫描结果 · {}", scan.directory)),
+                    )
+                    .child(rows),
+            );
+        }
+
+        components::card(cx)
+            .child(v_flex().p_4().gap_3().child(body))
+            .into_any_element()
+    }
+
+    /// Task card with real phase/progress, a cancel action while running, and a
+    /// retry action only after a real failure.
+    fn render_image_task(&self, task: &ImageTask, cx: &mut Context<Self>) -> AnyElement {
+        let percent = task.progress.percent();
+        let running = task.running;
+        let failed = task.error.is_some();
+        let cancelled = task.cancelled;
+        let retryable = task.can_retry();
+        let mut card = components::card(cx).child(
+            v_flex()
+                .p_4()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(if running {
+                                        IconName::Loader
+                                    } else if failed {
+                                        IconName::CircleAlert
+                                    } else if cancelled {
+                                        IconName::CircleX
+                                    } else {
+                                        IconName::CircleCheck
+                                    })
+                                    .size(px(15.))
+                                    .text_color(if running {
+                                        cx.theme().ring
+                                    } else if failed {
+                                        cx.theme().danger
+                                    } else if cancelled {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().success
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_semibold()
+                                        .child(task.job.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(task.phase_label()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .when(running, |this| {
+                                    this.child(
+                                        Button::new("image-task-cancel")
+                                            .secondary()
+                                            .small()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.cancel_image_task(cx)
+                                            })),
+                                    )
+                                })
+                                .when(!running, |this| {
+                                    this.child(
+                                        Button::new("image-task-dismiss")
+                                            .ghost()
+                                            .small()
+                                            .label("关闭")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.dismiss_image_task(cx)
+                                            })),
+                                    )
+                                })
+                                .when(retryable, |this| {
+                                    this.child(
+                                        Button::new("image-task-retry")
+                                            .secondary()
+                                            .small()
+                                            .label(if cancelled {
+                                                "重新导入"
+                                            } else {
+                                                "重试"
+                                            })
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.retry_image_task(cx)
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(percent, |this, percent| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(px(2.))
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded(px(2.))
+                                    .bg(cx.theme().ring)
+                                    .w(relative(f32::from(percent) / 100.)),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(task.amount_label()),
+                )
+                .when_some(task.summary.clone(), |this, summary| {
+                    this.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().foreground)
+                            .child(summary),
+                    )
+                })
+                .when_some(task.error.clone(), |this, error| {
+                    this.child(render_image_error(cx, &error, false))
+                }),
+        );
+        if task.running {
+            card = card.child(
+                div()
+                    .px_4()
+                    .pb_3()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "离开本页不会中断导入；取消会在当前读取结束后生效，已写入的引用保持原样。",
+                    ),
+            );
+        }
+        card.into_any_element()
+    }
+
+    /// One image row. Actions are wrapped so a narrow window pushes them to the
+    /// next line instead of clipping the remove button.
+    fn render_image_row(&self, record: &ImageRecord, cx: &mut Context<Self>) -> AnyElement {
+        let used = usage_count(&self.images.usage, record.reference_id);
+        let names = usage_names(&self.images.usage, record.reference_id);
+        let task_running = image_task_running(&self.images.task);
+        let removable = used == 0 && !self.images.busy && !task_running;
+        let missing = record.presence != ImagePresence::Present;
+        let relocatable = record.presence == ImagePresence::Missing;
+        let presence_color = match record.presence {
+            ImagePresence::Present => cx.theme().success,
+            ImagePresence::Missing | ImagePresence::Unreadable => cx.theme().danger,
+            ImagePresence::Changed => cx.theme().warning,
+        };
+        let usage_text = if used == 0 {
+            "未被虚拟机使用".to_owned()
+        } else {
+            format!("{used} 台虚拟机使用：{names}")
+        };
+        let selectable = record.is_selectable();
+
+        let weak = cx.entity().downgrade();
+        let weak_verify = weak.clone();
+        let weak_relocate = weak.clone();
+        let weak_remove = weak.clone();
+        let record_for_verify = record.clone();
+        let record_for_relocate = record.clone();
+        let record_for_remove = record.clone();
+        let row_id = format!("image-row-{}", record.reference_id);
+
+        components::card(cx)
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_semibold()
+                                            .truncate()
+                                            .child(record.display_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{} · {} · {} · {} · {}",
+                                                record.format_label,
+                                                record.origin_label,
+                                                record.version_label(),
+                                                record.architecture_label(),
+                                                format_image_bytes(record.size_bytes)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(9999.))
+                                            .bg(presence_color.alpha(0.12))
+                                            .text_size(px(11.5))
+                                            .text_color(presence_color)
+                                            .child(record.presence.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(9999.))
+                                            .bg(cx.theme().muted)
+                                            .text_size(px(11.5))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(trust_label(record)),
+                                    )
+                                    .when(!selectable, |this| {
+                                        this.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(9999.))
+                                                .bg(cx.theme().warning.alpha(0.12))
+                                                .text_size(px(11.5))
+                                                .text_color(cx.theme().warning)
+                                                .child("不可用于建机"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.5))
+                            .font_family("Cascadia Mono")
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(record.display_path()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(usage_text),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                Button::new(format!("{row_id}-verify"))
+                                    .secondary()
+                                    .small()
+                                    .label("重新校验…")
+                                    .disabled(missing || self.images.busy || task_running)
+                                    .when(missing, |this| {
+                                        this.tooltip("文件当前不可用；先重新定位或重新导入")
+                                    })
+                                    .when(self.images.busy || task_running, |this| {
+                                        this.tooltip("另一个镜像任务正在进行，完成后再校验")
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_verify.update(cx, |this, cx| {
+                                            this.open_verify_image(
+                                                record_for_verify.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                            .when(relocatable, |this| {
+                                this.child(
+                                    Button::new(format!("{row_id}-relocate"))
+                                        .secondary()
+                                        .small()
+                                        .label("重新定位…")
+                                        .disabled(self.images.busy || task_running)
+                                        .when(self.images.busy || task_running, |this| {
+                                            this.tooltip("另一个镜像任务正在进行，完成后再定位")
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_relocate.update(cx, |this, cx| {
+                                                this.relocate_image(
+                                                    record_for_relocate.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("{row_id}-remove"))
+                                    .ghost()
+                                    .small()
+                                    .label("移除引用…")
+                                    .disabled(!removable)
+                                    .when(used > 0, |this| {
+                                        this.tooltip(format!("正在被{names}使用，不能移除"))
+                                    })
+                                    .when(used == 0 && task_running, |this| {
+                                        this.tooltip("镜像任务进行中；完成后再移除")
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        let _ = weak_remove.update(cx, |this, cx| {
+                                            this.open_remove_image(
+                                                record_for_remove.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// Shared inline error block. `retry` decides whether the copy suggests a reload
+/// or only reports the failure next to the field that caused it.
+fn render_image_error(cx: &App, error: &UiError, retry: bool) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_2()
+        .p_3()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(cx.theme().danger.alpha(0.35))
+        .bg(cx.theme().danger.alpha(0.08))
+        .child(
+            Icon::new(IconName::CircleAlert)
+                .size(px(15.))
+                .text_color(cx.theme().danger),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_medium()
+                        .text_color(cx.theme().danger)
+                        .child(error.message.clone()),
+                )
+                .when_some(error.hint.clone(), |this, hint| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint),
+                    )
+                })
+                .when(retry, |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("可点“刷新”重新读取镜像库；未写入的内容不会显示为成功。"),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_family("Cascadia Mono")
+                        .text_color(cx.theme().muted_foreground)
+                        .child(error.code.clone()),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn image_task_running(task: &Option<ImageTask>) -> bool {
+    task.as_ref().is_some_and(|task| task.running)
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports, not `use super::*`: the parent imports `gpui_kit::*`,
+    // which re-exports GPUI's own `test` macro and would shadow Rust's built-in
+    // `#[test]` in a glob-importing child module.
+    use super::{
+        ImageFamilyFilter, ImageRetryJob, ImageTask, applicable_images, binding_still_selectable,
+        filter_images, format_image_bytes, trust_label, usage_count, usage_names,
+    };
+    use crate::error::UiError;
+    use taovm_application::{
+        CancelToken, ImageImportPhase, ImageImportProgress, ImageMachineUsage, ImagePresence,
+        ImageRecord, ImageUsage,
+    };
+    use taovm_domain::{
+        GuestArch, GuestFamily, GuestProfile, ImageArch, ImageBinding, ImageTrust, MachineId,
+    };
+
+    /// Build one record with a valid binding for applicability tests.
+    fn record(family: GuestFamily, arch: ImageArch, presence: ImagePresence) -> ImageRecord {
+        let binding = ImageBinding {
+            reference_id: 3,
+            content_sha256: "a".repeat(64),
+            path: "D:\\images\\a.ipsw".to_owned(),
+            display_name: "UniversalMac_27.2.1_26B131_Restore.ipsw".to_owned(),
+            family,
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![arch],
+            size_bytes: 25_595_954_706,
+            trust: ImageTrust::Unverified,
+        };
+        ImageRecord {
+            reference_id: 3,
+            content_sha256: binding.content_sha256.clone(),
+            path: binding.path.clone(),
+            display_name: binding.display_name.clone(),
+            format_label: "IPSW".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![arch],
+            size_bytes: binding.size_bytes,
+            trust: ImageTrust::Unverified,
+            verified_at: None,
+            last_seen_at: 0,
+            presence,
+            binding: Some(binding),
+        }
+    }
+
+    /// Only a present, family- and architecture-compatible image is offered to
+    /// the wizard; a missing file or an Intel image must not be selectable for a
+    /// macOS ARM guest.
+    #[test]
+    fn only_present_compatible_images_are_offered() {
+        let present = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Present);
+        let missing = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Missing);
+        let intel = record(
+            GuestFamily::Macos,
+            ImageArch::X86_64,
+            ImagePresence::Present,
+        );
+        let unknown = record(
+            GuestFamily::Macos,
+            ImageArch::Unknown,
+            ImagePresence::Present,
+        );
+        assert!(
+            !unknown.is_selectable(),
+            "unknown-only must not be bindable"
+        );
+        let records = vec![present, missing, intel, unknown];
+        let offered = applicable_images(
+            &records,
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+        );
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].presence, ImagePresence::Present);
+        assert!(offered[0].architectures.contains(&ImageArch::Arm64));
+    }
+
+    /// Search and family filters must not hide a record's actual family or match a
+    /// bare file name guess; they only filter the already-recognized table.
+    #[test]
+    fn filter_uses_manifest_fields_and_family() {
+        let mac = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Present);
+        let mut linux = record(
+            GuestFamily::Linux,
+            ImageArch::X86_64,
+            ImagePresence::Present,
+        );
+        linux.display_name = "ubuntu.ipsw".to_owned();
+        linux.product_version = "24.04".to_owned();
+        linux.product_build = "".to_owned();
+        let records = vec![mac, linux];
+
+        let all = filter_images(&records, "26B131", ImageFamilyFilter::All);
+        assert_eq!(all.len(), 1);
+        let linux_only = filter_images(&records, "", ImageFamilyFilter::Linux);
+        assert_eq!(linux_only.len(), 1);
+        assert_eq!(linux_only[0].product_version, "24.04");
+        let mac_on_linux = filter_images(&records, "", ImageFamilyFilter::Macos);
+        assert_eq!(mac_on_linux.len(), 1);
+        assert!(filter_images(&records, "no-such-name", ImageFamilyFilter::All).is_empty());
+    }
+
+    /// Size labels must follow decimal units so they can be compared with the
+    /// source page, and small values must not round to zero.
+    #[test]
+    fn byte_labels_are_comparable_with_source_pages() {
+        assert_eq!(format_image_bytes(25_595_954_706), "25.6 GB");
+        assert_eq!(format_image_bytes(7_200_000_000), "7.2 GB");
+        assert_eq!(format_image_bytes(1_500_000), "2 MB");
+        assert_eq!(format_image_bytes(12), "12 B");
+    }
+
+    /// Usage is derived from machine bindings; counts and names must agree with
+    /// the protection rule used by the remove dialog.
+    #[test]
+    fn usage_counts_and_names_are_consistent() {
+        let usage = vec![ImageUsage {
+            reference_id: 3,
+            machines: vec![
+                ImageMachineUsage {
+                    machine_id: MachineId::new_v4(),
+                    name: "开发环境".to_owned(),
+                },
+                ImageMachineUsage {
+                    machine_id: MachineId::new_v4(),
+                    name: "测试环境".to_owned(),
+                },
+            ],
+        }];
+        assert_eq!(usage_count(&usage, 3), 2);
+        assert_eq!(usage_names(&usage, 3), "「开发环境」、「测试环境」");
+        assert_eq!(usage_count(&usage, 9), 0);
+        assert!(usage_names(&usage, 9).is_empty());
+    }
+
+    /// The trust wording is the part users rely on to tell a local hash from an
+    /// official-source check; it must never say "已验证" for the local case.
+    #[test]
+    fn trust_labels_separate_local_hash_from_source_check() {
+        let mut image = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Present);
+        assert!(trust_label(&image).contains("未与官方来源核对"));
+        image.trust = ImageTrust::VerifiedDigest;
+        assert_eq!(trust_label(&image), "导入/校验时 SHA-256 与提供的摘要一致");
+    }
+
+    /// A cancelled task is a terminal state with a real retry entry; a running
+    /// task is not retryable, and a clean success has nothing to retry.
+    #[test]
+    fn cancelled_and_failed_tasks_keep_a_retry_path() {
+        fn task(running: bool, failed: bool, cancelled: bool) -> ImageTask {
+            ImageTask {
+                job: ImageRetryJob::Import {
+                    path: "D:\\a.ipsw".to_owned(),
+                    expected_sha256: None,
+                    replace_changed: false,
+                },
+                cancel: CancelToken::new(),
+                progress: ImageImportProgress {
+                    phase: ImageImportPhase::Inspecting,
+                    processed: 0,
+                    total: None,
+                },
+                running,
+                error: failed
+                    .then(|| UiError::new("TAOVM_APP_IMAGE_REJECTED", "失败", None::<String>)),
+                summary: None,
+                cancelled,
+            }
+        }
+        assert!(!task(true, false, true).can_retry());
+        assert!(task(false, false, true).can_retry());
+        assert!(task(false, true, false).can_retry());
+        assert!(!task(false, false, false).can_retry());
+    }
+
+    /// A wizard selection must become invalid when the family/architecture changes
+    /// or the row disappears; only this guard stands between the draft and a
+    /// mismatched install medium.
+    #[test]
+    fn selection_is_valid_only_for_the_current_guest_and_live_row() {
+        let image = record(GuestFamily::Macos, ImageArch::Arm64, ImagePresence::Present);
+        let binding = image.binding.clone().unwrap();
+        let records = vec![image.clone()];
+        assert!(binding_still_selectable(
+            &binding,
+            &records,
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64)
+        ));
+        assert!(!binding_still_selectable(
+            &binding,
+            &records,
+            GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64)
+        ));
+        assert!(!binding_still_selectable(
+            &binding,
+            &[],
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64)
+        ));
+        let mut missing = image;
+        missing.presence = ImagePresence::Missing;
+        assert!(!binding_still_selectable(
+            &binding,
+            &[missing],
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64)
+        ));
+    }
+}

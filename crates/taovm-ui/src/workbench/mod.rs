@@ -12,6 +12,7 @@
 
 mod config;
 mod dialogs;
+pub(crate) mod images;
 mod overview;
 mod shell;
 mod sidebar;
@@ -45,6 +46,7 @@ use taovm_application::{LoadIssue, WindowGeometry, WorkbenchBackend, WorkbenchPr
 use taovm_domain::{HostPlatform, Machine, MachineId};
 
 use config::ConfigEditor;
+use images::{ImageLibraryState, image_task_running};
 
 /// Main workspace pages. Settings is a separate native window, not a page, so it
 /// is intentionally absent from this enum.
@@ -174,6 +176,15 @@ pub struct Workbench {
     focus_handle: FocusHandle,
     list_focus: FocusHandle,
     search: Entity<InputState>,
+    /// Image library toolbar inputs. They live with the view so switching pages or
+    /// opening the wizard never loses a path the user was about to import.
+    image_search: Entity<InputState>,
+    image_path: Entity<InputState>,
+    image_expected: Entity<InputState>,
+    images: ImageLibraryState,
+    /// Inline "change install image" panel on the overview. It is per selected
+    /// machine and closes on selection changes.
+    image_rebind_open: bool,
     machines: Vec<Machine>,
     load_issues: Vec<LoadIssue>,
     selected: Option<MachineId>,
@@ -229,6 +240,14 @@ impl Workbench {
         let focus_handle = cx.focus_handle();
         let list_focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索虚拟机"));
+        let image_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索镜像"));
+        let image_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("镜像文件或文件夹的绝对路径，也可选择 / 拖入文件")
+        });
+        let image_expected = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("64 位十六进制；留空表示只计算本地摘要")
+        });
 
         let mut subscriptions = vec![cx.subscribe_in(
             &search,
@@ -239,6 +258,17 @@ impl Workbench {
                 }
             },
         )];
+        // The image table filters from this input on every render; without a
+        // subscription, typing would update the field but not the rows.
+        subscriptions.push(cx.subscribe_in(
+            &image_search,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
 
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             let bounds = window.bounds();
@@ -312,6 +342,11 @@ impl Workbench {
             focus_handle,
             list_focus,
             search,
+            image_search,
+            image_path,
+            image_expected,
+            images: ImageLibraryState::default(),
+            image_rebind_open: false,
             machines: Vec::new(),
             load_issues: Vec::new(),
             selected: None,
@@ -350,6 +385,12 @@ impl Workbench {
     pub(crate) fn on_machine_created(&mut self, machine: Machine, cx: &mut Context<Self>) {
         self.invalidate_list_requests();
         self.replace_machine(machine.clone());
+        self.image_rebind_open = false;
+        // Image usage is derived from machine records; a new binding must show up
+        // on the library page even when the user created the machine from there.
+        if self.page == WorkspacePage::Images {
+            self.load_images(cx);
+        }
         let draft_dirty = self.config_has_unsaved_changes(cx);
         let next = crate::model::selection_after_create(self.selected, machine.id(), draft_dirty);
         if next != Some(machine.id()) {
@@ -486,6 +527,7 @@ impl Workbench {
         self.config = None;
         self.rename = None;
         self.rename_error = None;
+        self.image_rebind_open = false;
         if window.bounds().size.width < px(900.) {
             self.preferences.sidebar_collapsed = true;
             window.focus(&self.focus_handle, cx);
@@ -512,6 +554,12 @@ impl Workbench {
         self.page = page;
         self.rename = None;
         self.rename_error = None;
+        if page == WorkspacePage::Images {
+            // Load on entry instead of at startup: the catalog is only opened when
+            // the user actually visits the library, so a broken catalog cannot
+            // delay the first machine list.
+            self.load_images(cx);
+        }
         cx.notify();
     }
 
@@ -560,6 +608,7 @@ impl Workbench {
         list: taovm_application::MachineList,
         preferred: Option<MachineId>,
     ) {
+        let previous_selection = self.selected;
         self.machines = list.machines;
         self.load_issues = list.issues;
         let selected = preferred
@@ -593,6 +642,10 @@ impl Workbench {
         }
         if self.machines.is_empty() && self.selected.is_some() {
             self.selected = None;
+        }
+        if self.selected != previous_selection {
+            // The rebind panel belongs to the previously selected machine.
+            self.image_rebind_open = false;
         }
     }
 
@@ -672,6 +725,13 @@ impl Workbench {
     /// is not in the last frame, expand first and schedule focus for the next
     /// rendered frame; focusing a missing handle would swallow keystrokes.
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The image page has its own search field in the toolbar; Ctrl+F should
+        // focus the visible search instead of the hidden machine list.
+        if self.page == WorkspacePage::Images {
+            let handle = self.image_search.read(cx).focus_handle(cx).clone();
+            window.focus(&handle, cx);
+            return;
+        }
         let search_handle = self.search.read(cx).focus_handle(cx).clone();
         let rendered = search_handle.is_rendered(window);
         if rendered && search_handle.is_focused(window) {
@@ -718,10 +778,21 @@ impl Workbench {
             cx.notify();
             return;
         }
-        let has_text = !self.search.read(cx).value().is_empty();
-        if has_text {
-            self.clear_search(window, cx);
-            return;
+        // Each page owns one search field; Esc clears the visible one before it
+        // falls through to dismissing a toast.
+        if self.page == WorkspacePage::Images {
+            if !self.image_search.read(cx).value().is_empty() {
+                self.image_search
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                cx.notify();
+                return;
+            }
+        } else {
+            let has_text = !self.search.read(cx).value().is_empty();
+            if has_text {
+                self.clear_search(window, cx);
+                return;
+            }
         }
         if self.toast.is_some() {
             self.toast = None;
@@ -922,8 +993,9 @@ impl Workbench {
             .wizard_window
             .is_some_and(|handle| dialogs::window_exists(cx, handle));
         let writes_pending = self.pref_save_in_flight || self.pref_dirty;
+        let image_import_running = image_task_running(&self.images.task);
         match crate::model::CloseDecision::for_state(
-            self.busy.is_some() || self.rename.is_some() || writes_pending,
+            self.busy.is_some() || self.rename.is_some() || writes_pending || image_import_running,
             wizard_open,
             self.config_has_unsaved_changes(cx),
         ) {
@@ -937,7 +1009,13 @@ impl Workbench {
                 true
             }
             crate::model::CloseDecision::Block => {
-                if self.busy.is_some() || self.rename.is_some() || writes_pending {
+                if image_import_running {
+                    self.show_toast(
+                        "正在导入镜像；请先取消或等待完成，已写入的引用不会半途丢失",
+                        ToastKind::Info,
+                        cx,
+                    );
+                } else if self.busy.is_some() || self.rename.is_some() || writes_pending {
                     self.show_toast("请等待当前操作完成", ToastKind::Info, cx);
                 } else if let Some(handle) = self
                     .wizard_window

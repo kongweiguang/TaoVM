@@ -4,8 +4,9 @@
 //!
 //! This window creates a real, persisted, not-yet-installed machine
 //! configuration. It does not create an install task, write a disk or claim a
-//! system was installed. The source step is explicit about the missing image
-//! backend; the only selectable source is "save configuration for later".
+//! system was installed. Step 2 can bind a real local IPSW reference from the
+//! image library or import one file through the same background worker; "save for
+//! later" remains valid and never fakes an installed system.
 //!
 //! Back/next never rebuild the draft from scratch: every input is an entity that
 //! survives a step change, so returning to a previous step keeps the user's
@@ -15,7 +16,13 @@
 use crate::{
     components,
     error::UiError,
-    workbench::{Workbench, dialog_width},
+    workbench::{
+        Workbench, dialog_width,
+        images::{
+            ImageRetryJob, ImageTask, ImportProgressSnapshot, applicable_images,
+            binding_still_selectable, image_task_running, spawn_image_worker,
+        },
+    },
 };
 use ::gpui::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement as _,
@@ -31,10 +38,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
-use taovm_application::WorkbenchBackend;
+use taovm_application::{ImageImportProgress, WorkbenchBackend};
 use taovm_domain::{
-    ClipboardPolicy, GuestArch, GuestFamily, GuestProfile, HostPlatform, MachineSpec, NetworkMode,
-    SupportLevel,
+    ClipboardPolicy, GuestArch, GuestFamily, GuestProfile, HostPlatform, ImageBinding, MachineSpec,
+    NetworkMode, SupportLevel,
 };
 
 mod steps;
@@ -78,6 +85,26 @@ struct Check {
     detail: String,
 }
 
+/// Where the install medium comes from in step 2. `Later` is always valid and
+/// saves configuration only; the other two require a real image snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageSource {
+    Library,
+    LocalFile,
+    Later,
+}
+
+impl ImageSource {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Library => "从镜像库选择",
+            Self::LocalFile => "选择本地文件",
+            Self::Later => "稍后安装（仅保存配置）",
+        }
+    }
+}
+
 /// The wizard view and its editable draft.
 pub struct WizardView {
     backend: Arc<dyn WorkbenchBackend>,
@@ -102,6 +129,15 @@ pub struct WizardView {
     saved: bool,
     last_suggested: String,
     name_user_edited: bool,
+    image_source: ImageSource,
+    images: Vec<taovm_application::ImageRecord>,
+    images_loading: bool,
+    images_loaded: bool,
+    images_error: Option<UiError>,
+    selected_image: Option<ImageBinding>,
+    local_path: Entity<InputState>,
+    import_task: Option<ImageTask>,
+    image_notice: Option<::gpui::SharedString>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -127,6 +163,7 @@ impl WizardView {
         let memory_gb = text_input(window, cx, "GB", "8");
         let disk_gb = text_input(window, cx, "GB", "64");
         let bridge = text_input(window, cx, "网卡名称", "");
+        let local_path = text_input(window, cx, "本地 IPSW 的绝对路径", "");
         let focus_handle = cx.focus_handle();
 
         let subscription = cx.subscribe_in(
@@ -154,7 +191,7 @@ impl WizardView {
                 .unwrap_or(true)
         });
 
-        Self {
+        let view = Self {
             backend,
             parent,
             parent_window,
@@ -177,10 +214,23 @@ impl WizardView {
             saved: false,
             last_suggested: suggested,
             name_user_edited: false,
+            image_source: ImageSource::Later,
+            images: Vec::new(),
+            images_loading: false,
+            images_loaded: false,
+            images_error: None,
+            selected_image: None,
+            local_path,
+            import_task: None,
+            image_notice: None,
             focus_handle,
             scroll: ScrollHandle::new(),
             _subscriptions: vec![subscription],
-        }
+        };
+        // The catalog is read after the entity exists, so a slow or broken library
+        // never blocks the window from opening. Step 2 shows loading/error state.
+        cx.defer_in(window, |this, _window, cx| this.reload_images(cx));
+        view
     }
 
     /// Ask before discarding a draft. The OS close button is intercepted through
@@ -201,13 +251,22 @@ impl WizardView {
             cx.notify();
             return false;
         }
+        if self.importing() {
+            self.error = Some(UiError::new(
+                "TAOVM_WIZARD_IMAGE_BUSY",
+                "镜像仍在导入",
+                Some("等待导入完成，或先取消；取消不会写入任何引用"),
+            ));
+            cx.notify();
+            return false;
+        }
         self.request_close(window, cx);
         false
     }
 
     /// Show the discard confirmation. "Continue editing" is the safe default.
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.importing() {
             return;
         }
         let parent_window = self.parent_window;
@@ -282,6 +341,7 @@ impl WizardView {
             self.name
                 .update(cx, |state, cx| state.set_value(suggested, window, cx));
         }
+        self.reconcile_image_selection();
         self.error = None;
         cx.notify();
     }
@@ -290,14 +350,342 @@ impl WizardView {
     fn set_arch(&mut self, arch: GuestArch, cx: &mut Context<Self>) {
         if self.family != GuestFamily::Macos {
             self.arch = arch;
+            self.reconcile_image_selection();
             self.error = None;
             cx.notify();
         }
     }
 
+    /// Read the catalog for step 2. Runs in the background; only the read model is
+    /// stored, never a catalog handle or a path read on the UI thread.
+    fn reload_images(&mut self, cx: &mut Context<Self>) {
+        self.images_loading = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.image_library() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.images_loading = false;
+                this.images_loaded = true;
+                match result {
+                    Ok(library) => {
+                        this.images = library.images;
+                        this.images_error = None;
+                        this.reconcile_image_selection();
+                    }
+                    Err(error) => this.images_error = Some(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Clear a selection that stopped being applicable.
+    ///
+    /// Two cases matter: the user changed family/architecture after choosing an
+    /// image, or the reference disappeared/changed while the wizard stayed open.
+    /// Keeping the old binding would let the summary show an image that cannot
+    /// install the selected guest, so the draft is cleared and says why.
+    fn reconcile_image_selection(&mut self) {
+        let Some(selected) = self.selected_image.clone() else {
+            return;
+        };
+        let guest = GuestProfile::new(self.family, self.arch);
+        if !binding_still_selectable(&selected, &self.images, guest) {
+            self.selected_image = None;
+            self.image_notice = Some(
+                format!(
+                    "已清除不再适用的镜像「{}」；请为当前系统重新选择",
+                    selected.display_name
+                )
+                .into(),
+            );
+        }
+    }
+
+    /// Choose the source card. Choosing "later" drops a binding so the saved
+    /// configuration cannot carry an image the summary no longer shows.
+    fn select_image_source(&mut self, source: ImageSource, cx: &mut Context<Self>) {
+        if self.importing() || source == self.image_source {
+            return;
+        }
+        // Changing source changes which medium the summary will save. Keeping a
+        // library selection while the card says "local file" (or the reverse)
+        // would make the confirm step contradict the visible choice.
+        self.selected_image = None;
+        self.image_source = source;
+        self.image_notice = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Select a specific library image. Only callable for an applicable record.
+    fn select_library_image(&mut self, binding: ImageBinding, cx: &mut Context<Self>) {
+        self.selected_image = Some(binding);
+        self.image_source = ImageSource::Library;
+        self.image_notice = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Images that can install the currently selected guest.
+    fn applicable_images(&self) -> Vec<&taovm_application::ImageRecord> {
+        applicable_images(&self.images, GuestProfile::new(self.family, self.arch))
+    }
+
+    /// Whether the current task is still reading the image.
+    fn importing(&self) -> bool {
+        image_task_running(&self.import_task)
+    }
+
+    /// Step 2 gate. Later is valid; a selected image must still be present,
+    /// recognized and compatible, and a local import must have finished.
+    fn image_step_error(&self) -> Option<UiError> {
+        if self.importing() {
+            return Some(UiError::new(
+                "TAOVM_WIZARD_IMAGE_BUSY",
+                "镜像仍在导入",
+                Some("等待导入完成，或先取消；取消不会写入任何引用"),
+            ));
+        }
+        match self.image_source {
+            ImageSource::Later => None,
+            ImageSource::Library => {
+                let guest = GuestProfile::new(self.family, self.arch);
+                match self.selected_image.as_ref() {
+                    Some(binding) if binding.supports(guest) => None,
+                    _ => Some(UiError::new(
+                        "TAOVM_WIZARD_IMAGE_REQUIRED",
+                        "从镜像库选择一个与系统匹配的镜像",
+                        Some("也可以改为“稍后安装（仅保存配置）”"),
+                    )),
+                }
+            }
+            ImageSource::LocalFile => {
+                let guest = GuestProfile::new(self.family, self.arch);
+                match self.selected_image.as_ref() {
+                    Some(binding) if binding.supports(guest) => None,
+                    _ => Some(UiError::new(
+                        "TAOVM_WIZARD_IMAGE_LOCAL",
+                        "先导入并选择一个本地镜像",
+                        Some("选择 IPSW 后点击“导入并选择”；也可以改为稍后安装"),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// File picker for a local import. The path is written into the visible input;
+    /// the import itself starts only after the user confirms.
+    fn pick_local_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.importing() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(::gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 IPSW 安装镜像".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        let path = path.to_string_lossy().into_owned();
+                        this.local_path
+                            .update(cx, |state, cx| state.set_value(path, window, cx));
+                        this.image_notice =
+                            Some("已选择文件；点击“导入并选择”读取内容并计算 SHA-256".into());
+                    }
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    this.error = Some(UiError::new(
+                        "TAOVM_WIZARD_IMAGE_PICKER",
+                        format!("无法打开文件选择器：{error}"),
+                        None::<String>,
+                    ));
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.error = Some(UiError::new(
+                        "TAOVM_WIZARD_IMAGE_PICKER",
+                        format!("文件选择器已关闭：{error}"),
+                        None::<String>,
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Import the path in the local input and select the real result.
+    fn start_local_import(&mut self, cx: &mut Context<Self>) {
+        if self.importing() {
+            return;
+        }
+        let path = self.local_path.read(cx).value().trim().to_owned();
+        if path.is_empty() {
+            self.error = Some(UiError::new(
+                "TAOVM_WIZARD_IMAGE_PATH",
+                "先选择或填写 IPSW 文件",
+                Some("支持 Apple IPSW；文件不会被复制或修改"),
+            ));
+            cx.notify();
+            return;
+        }
+        let tracker = Arc::new(ImportProgressSnapshot::new());
+        let cancel = taovm_application::CancelToken::new();
+        let job = ImageRetryJob::Import {
+            path,
+            expected_sha256: None,
+            replace_changed: false,
+        };
+        self.import_task = Some(ImageTask {
+            job: job.clone(),
+            cancel: cancel.clone(),
+            progress: ImageImportProgress {
+                phase: taovm_application::ImageImportPhase::Inspecting,
+                processed: 0,
+                total: None,
+            },
+            running: true,
+            error: None,
+            summary: None,
+            cancelled: false,
+        });
+        self.error = None;
+        let backend = self.backend.clone();
+        spawn_image_worker(
+            cx,
+            backend,
+            job.worker_job(),
+            cancel,
+            tracker,
+            |this, cx, progress| {
+                if let Some(task) = this.import_task.as_mut() {
+                    task.progress = progress;
+                }
+                cx.notify();
+            },
+            |this, cx, result| this.finish_local_import(result, cx),
+        );
+        cx.notify();
+    }
+
+    /// Apply the real import result. A record is selected only when it supports
+    /// the current guest; otherwise the imported row is offered through the library
+    /// option and the notice says why it was not selected.
+    fn finish_local_import(
+        &mut self,
+        result: Result<
+            crate::workbench::images::ImageWorkerResult,
+            taovm_application::ServiceError,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.import_task.as_mut() else {
+            return;
+        };
+        task.running = false;
+        task.error = None;
+        task.summary = None;
+        task.cancelled = false;
+        match result {
+            Ok(crate::workbench::images::ImageWorkerResult::Imported(result)) => {
+                let guest = GuestProfile::new(self.family, self.arch);
+                if let Some(binding) = result
+                    .record
+                    .binding
+                    .clone()
+                    .filter(|binding| binding.supports(guest))
+                {
+                    self.selected_image = Some(binding);
+                    self.image_source = ImageSource::LocalFile;
+                    self.image_notice = Some(
+                        format!(
+                            "已导入并选择「{}」· {}",
+                            result.record.display_name,
+                            result.record.version_label()
+                        )
+                        .into(),
+                    );
+                } else {
+                    self.image_notice = Some(
+                        format!(
+                            "已导入「{}」，但它不适用于 {} {}；请选择其他镜像",
+                            result.record.display_name,
+                            self.family.label(),
+                            self.arch.label()
+                        )
+                        .into(),
+                    );
+                }
+                task.summary = Some("镜像引用已写入镜像库".into());
+                self.reload_images(cx);
+                // The library page may be open behind this child window; refresh
+                // its read model instead of waiting for a manual page reload.
+                if let Some(parent) = self.parent.upgrade() {
+                    parent.update(cx, |workbench, cx| workbench.load_images(cx));
+                }
+            }
+            Ok(crate::workbench::images::ImageWorkerResult::Verified(_)) => {}
+            Err(error) => {
+                if error.code() == taovm_application::ServiceErrorCode::Cancelled {
+                    task.cancelled = true;
+                    task.summary = Some("已取消；未写入任何引用".into());
+                } else {
+                    task.error = Some(error.into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancel the local import; the task reports Cancelled only after the worker
+    /// observes the token, so no reference row is written early.
+    fn cancel_local_import(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.import_task.as_mut()
+            && task.running
+        {
+            task.cancel.cancel();
+            task.summary = Some("正在取消；当前读取结束后停止".into());
+            cx.notify();
+        }
+    }
+
+    /// Retry the failed local import with the same path.
+    fn retry_local_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.importing() {
+            return;
+        }
+        let Some(job) = self.import_task.as_ref().map(|task| task.job.clone()) else {
+            return;
+        };
+        let ImageRetryJob::Import { path, .. } = job else {
+            return;
+        };
+        self.local_path
+            .update(cx, |state, cx| state.set_value(path, window, cx));
+        self.start_local_import(cx);
+    }
+
     /// Move one step forward only after the current step validates.
     fn next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.importing() {
+            if self.importing() {
+                self.error = Some(UiError::new(
+                    "TAOVM_WIZARD_IMAGE_BUSY",
+                    "镜像仍在导入",
+                    Some("等待导入完成，或先取消；取消不会写入任何引用"),
+                ));
+                cx.notify();
+            }
             return;
         }
         match self.step {
@@ -317,10 +705,13 @@ impl WizardView {
                     self.error = None;
                 }
             }
-            1 => {
-                self.step = 2;
-                self.error = None;
-            }
+            1 => match self.image_step_error() {
+                None => {
+                    self.step = 2;
+                    self.error = None;
+                }
+                Some(error) => self.error = Some(error),
+            },
             2 => match self.build_spec(cx) {
                 Ok(_) => {
                     self.step = 3;
@@ -335,9 +726,18 @@ impl WizardView {
         cx.notify();
     }
 
-    /// Back never mutates the draft, so every input is still present.
+    /// Back never mutates the draft, so every input is still present. A running
+    /// import is not hidden by navigating away; it must finish or be cancelled.
     fn back(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.importing() {
+            if self.importing() {
+                self.error = Some(UiError::new(
+                    "TAOVM_WIZARD_IMAGE_BUSY",
+                    "镜像仍在导入",
+                    Some("先取消或等待导入完成，再切换步骤"),
+                ));
+                cx.notify();
+            }
             return;
         }
         if self.step > 0 {
@@ -399,6 +799,27 @@ impl WizardView {
             .with_clipboard(self.clipboard)
             .with_guest_tools(self.guest_tools);
         spec.display = taovm_domain::DisplayMode::Auto;
+        // Only a real, applicable selection becomes a binding. "Later" leaves the
+        // spec image-free, which the domain accepts and the store persists as an
+        // absent field (compatible with P04 records).
+        if self.image_source != ImageSource::Later
+            && let Some(binding) = &self.selected_image
+        {
+            let guest = GuestProfile::new(self.family, self.arch);
+            if !binding.supports(guest) {
+                return Err(UiError::new(
+                    "TAOVM_WIZARD_IMAGE_MISMATCH",
+                    format!(
+                        "镜像「{}」不适用于 {} {}",
+                        binding.display_name,
+                        self.family.label(),
+                        self.arch.label()
+                    ),
+                    Some("返回第二步重新选择；切回“稍后安装”也会清除镜像选择"),
+                ));
+            }
+            spec.image = Some(binding.clone());
+        }
         spec.validate(self.host).map_err(|error| {
             UiError::new(
                 "TAOVM_WIZARD_INVALID",
@@ -465,8 +886,26 @@ impl WizardView {
         }
         checks.push(Check {
             label: "安装介质",
-            level: CheckLevel::Warn,
-            detail: "未选择镜像；本次只保存配置，不安装系统".to_owned(),
+            level: match (&self.image_source, &self.selected_image) {
+                (ImageSource::Later, _) => CheckLevel::Warn,
+                (_, Some(binding))
+                    if binding.supports(GuestProfile::new(self.family, self.arch)) =>
+                {
+                    CheckLevel::Pass
+                }
+                _ => CheckLevel::Fail,
+            },
+            detail: match (&self.image_source, &self.selected_image) {
+                (ImageSource::Later, _) => "未选择镜像；本次只保存配置，不安装系统".to_owned(),
+                (_, Some(binding)) => format!(
+                    "{} · {} · {} · {}",
+                    binding.display_name,
+                    binding.product_version,
+                    binding.product_build,
+                    binding.trust.label()
+                ),
+                _ => "尚未选择或导入可用的镜像".to_owned(),
+            },
         });
         checks.push(Check {
             label: "运行环境",
@@ -492,7 +931,15 @@ impl WizardView {
     /// Persist the configuration. Success closes the wizard; failure keeps every
     /// input and shows the structured error. No install task is created.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.saved {
+        if self.busy || self.saved || self.importing() {
+            if self.importing() {
+                self.error = Some(UiError::new(
+                    "TAOVM_WIZARD_IMAGE_BUSY",
+                    "镜像仍在导入",
+                    Some("等待导入完成，或先取消；取消不会写入任何引用"),
+                ));
+                cx.notify();
+            }
             return;
         }
         let spec = match self.build_spec(cx) {
@@ -526,7 +973,15 @@ impl WizardView {
                         window.remove_window();
                     }
                     Err(error) => {
+                        // A stale binding means the catalog changed while the
+                        // wizard was open. Reload it so the invalid selection is
+                        // cleared and the user sees which image disappeared.
+                        let stale =
+                            error.code() == taovm_application::ServiceErrorCode::ImageStaleBinding;
                         this.error = Some(error.into());
+                        if stale {
+                            this.reload_images(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -647,7 +1102,9 @@ impl Render for WizardView {
                     .ghost()
                     .label("取消")
                     .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.should_close(window, cx);
+                    })),
             )
             .child(
                 h_flex()

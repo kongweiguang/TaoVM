@@ -19,17 +19,18 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 8] = [
+const EXPECTED_MEMBERS: [&str; 9] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
+    "taovm-images",
     "taovm-host",
     "taovm-manager",
     "taovm-desktop",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 14] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 15] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -38,6 +39,9 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 14] = [
     ("taovm-manager", "taovm-domain"),
     ("taovm-manager", "taovm-infrastructure"),
     ("taovm-manager", "taovm-host"),
+    // The image library is a standalone adapter crate; only the assembly layer
+    // may link it, so hashing and ZIP parsing cannot enter the view or a layer.
+    ("taovm-manager", "taovm-images"),
     ("taovm-ui", "taovm-application"),
     ("taovm-ui", "taovm-domain"),
     ("taovm-application", "taovm-domain"),
@@ -53,9 +57,21 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 5] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 6] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
+    (
+        "taovm-images",
+        &[
+            "serde",
+            "serde_json",
+            "sha2",
+            "thiserror",
+            "zip",
+            "plist",
+            "rusqlite",
+        ],
+    ),
     (
         "taovm-infrastructure",
         &[
@@ -76,6 +92,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 5] = [
             "taovm-application",
             "taovm-infrastructure",
             "taovm-host",
+            "taovm-images",
         ],
     ),
     // The probe adapter has no UI, storage or platform dependency. Hashing is the
@@ -102,6 +119,7 @@ const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
             "gpui",
             "taovm_application",
             "taovm_infrastructure",
+            "taovm_images",
         ],
     ),
     (
@@ -114,6 +132,7 @@ const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
             "tokio",
             "gpui",
             "taovm_infrastructure",
+            "taovm_images",
         ],
     ),
     (
@@ -161,11 +180,12 @@ const UI_FORBIDDEN_DIRECT: [&str; 8] = PLATFORM_PACKAGES;
 /// crate, so the dependency-edge rule alone would allow `taovm-ui -> taovm-host`.
 /// This scan is the second lock: the view consumes the report contract from
 /// `taovm-application` and cannot spawn a process or hash a file itself.
-const UI_FORBIDDEN_IMPORTS: [&str; 5] = [
+const UI_FORBIDDEN_IMPORTS: [&str; 6] = [
     "std::fs",
     "std::process",
     "std::net",
     "taovm_host",
+    "taovm_images",
     "taovm_infrastructure",
 ];
 
@@ -481,6 +501,7 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-domain",
         "taovm-application",
         "taovm-infrastructure",
+        "taovm-images",
         "taovm-host",
     ] {
         if !has_kind(name, "lib") {
@@ -862,6 +883,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/domain/src/lib.rs",
         "crates/application/src/lib.rs",
         "crates/infrastructure/src/lib.rs",
+        "crates/taovm-images/src/lib.rs",
         "crates/taovm-host/src/lib.rs",
         "crates/taovm-manager/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",
@@ -1042,6 +1064,20 @@ mod tests {
                     dependency("taovm-application", "application"),
                     dependency("taovm-infrastructure", "infra"),
                     dependency("taovm-host", "host"),
+                    dependency("taovm-images", "images"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-images",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("sha2", "sha2"),
+                    dependency("thiserror", "thiserror"),
+                    dependency("zip", "zip"),
+                    dependency("plist", "plist"),
+                    dependency("rusqlite", "rusqlite"),
                 ],
                 &["lib"],
             ),
@@ -1352,6 +1388,45 @@ xtask = "run -p other --"
         model.lock.push(("gpui-pre".to_owned(), "0.3.9".to_owned()));
         assert_violation(&model, "`gpui-pre` 版本为 `0.3.9`");
         assert_violation(&model, "多个 gpui-pre 版本");
+    }
+
+    /// The image crate is an adapter, not a layer: the domain and application must
+    /// not link it, so a future edit cannot put ZIP/SQLite inspection in a view or
+    /// in the configuration model.
+    #[test]
+    fn image_crate_cannot_enter_the_layers() {
+        let mut model = base_model();
+        let domain = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-domain")
+            .expect("domain package");
+        domain
+            .dependencies
+            .push(dependency("taovm-images", "images"));
+        assert_violation(&model, "`taovm-domain` -> `taovm-images`");
+
+        let mut model = base_model();
+        let ui = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-ui")
+            .expect("ui package");
+        ui.dependencies
+            .push(dependency("taovm-images", "images_alias"));
+        assert_violation(&model, "`taovm-ui` -> `taovm-images`");
+    }
+
+    #[test]
+    /// A UI or layer source importing the image adapter directly must fail even if
+    /// the manifest dependency was not added; the source scan is the second lock.
+    fn ui_source_cannot_import_the_image_adapter() {
+        let violations = layer_source_violations(
+            "taovm-ui",
+            "use taovm_images::ImageCatalog;",
+            &UI_FORBIDDEN_IMPORTS,
+        );
+        assert!(violations.iter().any(|line| line.contains("taovm_images")));
     }
 
     #[test]

@@ -1351,6 +1351,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), ErrorCode::RequiresStopped);
 
+        // A running machine cannot change or clear its install image either.
+        let image = crate::image::ImageBinding {
+            reference_id: 9,
+            content_sha256: "c".repeat(64),
+            path: "D:\\images\\mac.ipsw".to_owned(),
+            display_name: "mac.ipsw".to_owned(),
+            family: GuestFamily::Macos,
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![crate::image::ImageArch::Arm64],
+            size_bytes: 1_024,
+            trust: crate::image::ImageTrust::Unverified,
+        };
+        let error = machine
+            .apply_changes(vec![ConfigChange::image(Some(image))], now(25))
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::RequiresStopped);
+        assert!(machine.spec().image.is_none());
+
         let error = machine
             .apply_changes(
                 vec![ConfigChange::new(

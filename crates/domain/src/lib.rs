@@ -15,6 +15,7 @@ pub mod config;
 pub mod error;
 pub mod guest;
 pub mod ids;
+pub mod image;
 pub mod machine;
 pub mod operation;
 pub mod runtime;
@@ -32,6 +33,7 @@ pub use config::{
 pub use error::{DomainError, DomainResult, ErrorCode};
 pub use guest::{GuestArch, GuestFamily, GuestProfile, HostPlatform, SupportLevel};
 pub use ids::{LeaseId, MachineId, OperationId, RuntimeId, SessionId};
+pub use image::{ImageArch, ImageBinding, ImageTrust};
 pub use machine::{Machine, RuntimeBindOutcome};
 pub use operation::{
     AdvanceOutcome, CancelDisposition, Operation, OperationKind, OperationStage, OperationStatus,

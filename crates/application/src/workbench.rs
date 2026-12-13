@@ -15,11 +15,16 @@
 
 use crate::cancel::CancelToken;
 use crate::host::{HostProbeRequest, HostReport};
+use crate::image::{
+    ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
+    ImageScanResult, ImageUsage,
+};
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, StartResult,
     UpdateResult,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use taovm_domain::{HostPlatform, Machine, MachineId, MachineName, MachineSpec, OperationId};
 
 /// Defaults from the reviewed interaction spec. They live here so the wizard,
@@ -347,6 +352,57 @@ pub trait WorkbenchBackend: Send + Sync {
         request: HostProbeRequest,
         cancel: &CancelToken,
     ) -> Result<HostReport, ServiceError>;
+
+    /// Current image library snapshot with presence derived from the filesystem.
+    ///
+    /// Contract: the implementation runs on a background executor and only stats
+    /// referenced paths; it never hashes an image for a list refresh. A row that
+    /// cannot be decoded is reported in `issues` with its reference id; healthy
+    /// rows stay listed and the broken row remains removable by id.
+    fn image_library(&self) -> Result<ImageLibraryView, ServiceError>;
+
+    /// Machines that reference each image. Usage is derived from machine records,
+    /// so it cannot drift from the bindings the UI shows.
+    fn image_usage(&self) -> Result<Vec<ImageUsage>, ServiceError>;
+
+    /// Import one local image file.
+    ///
+    /// Contract: runs on a worker thread; reports bounded progress through
+    /// `observer`; cancellation is observed between reads and before commit. A
+    /// returned `Ok` means the catalog row exists, never that a download or an
+    /// official-source check happened.
+    fn import_image(
+        &self,
+        request: ImageImportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageImportResult, ServiceError>;
+
+    /// Non-recursive scan of one directory the user explicitly chose. Returns
+    /// candidate paths only; nothing is imported or hashed here.
+    fn scan_image_directory(&self, directory: &str) -> Result<ImageScanResult, ServiceError>;
+
+    /// Relocate a reference to a moved file. Identity must match the stored one;
+    /// otherwise the caller must re-import as a new reference.
+    fn relocate_image(
+        &self,
+        reference_id: i64,
+        new_path: &str,
+    ) -> Result<ImageRecord, ServiceError>;
+
+    /// Explicitly re-read and hash one reference, optionally against an expected
+    /// digest. This is user-initiated because a 25 GB IPSW takes time.
+    fn verify_image(
+        &self,
+        reference_id: i64,
+        expected_sha256: Option<String>,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageRecord, ServiceError>;
+
+    /// Remove the catalog reference only. Implementations must refuse while a
+    /// machine binds it, and must never delete or modify the real file.
+    fn remove_image(&self, reference_id: i64) -> Result<(), ServiceError>;
 }
 
 #[cfg(test)]

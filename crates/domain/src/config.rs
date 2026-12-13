@@ -11,6 +11,7 @@
 use crate::{
     error::{DomainError, DomainResult, ErrorCode},
     guest::{GuestProfile, HostPlatform, SupportLevel},
+    image::ImageBinding,
     runtime::FirmwareSelection,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -294,6 +295,10 @@ pub struct MachineSpec {
     pub shares: Vec<SharedFolder>,
     pub guest_tools: bool,
     pub firmware: FirmwareSelection,
+    /// Install medium chosen at creation. Optional because a machine may be saved
+    /// without an image; P04 records predate the field and deserialize as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageBinding>,
 }
 
 impl MachineSpec {
@@ -325,6 +330,7 @@ impl MachineSpec {
             shares: Vec::new(),
             guest_tools: true,
             firmware: FirmwareSelection::RuntimeDefault,
+            image: None,
         }
     }
 
@@ -379,6 +385,14 @@ impl MachineSpec {
     /// 链式构造；最终必须经过 MachineSpec::validate。
     pub fn with_firmware(mut self, firmware: FirmwareSelection) -> Self {
         self.firmware = firmware;
+        self
+    }
+
+    /// Binds an install medium snapshot. The caller must have obtained it from
+    /// the live image catalog; `validate` still re-checks family and architecture
+    /// so a stale or hand-edited value cannot slip in.
+    pub fn with_image(mut self, image: ImageBinding) -> Self {
+        self.image = Some(image);
         self
     }
 
@@ -469,6 +483,14 @@ impl MachineSpec {
             ));
         }
 
+        // A binding is part of the machine record, so the guest compatibility is
+        // a domain rule rather than a UI filter. `None` stays valid: a saved
+        // configuration without an installed medium must remain creatable.
+        if let Some(image) = &self.image {
+            image.validate()?;
+            image.validate_for(self.guest)?;
+        }
+
         if self.shares.len() > Self::MAX_SHARES {
             return Err(DomainError::new(
                 ErrorCode::InvalidShare,
@@ -512,6 +534,9 @@ pub enum ConfigField {
     Shares,
     GuestTools,
     Firmware,
+    /// Install-medium binding. Only editable while the machine is stopped; the
+    /// value is a catalog snapshot, not a path to a file.
+    Image,
 }
 
 impl ConfigField {
@@ -530,6 +555,7 @@ impl ConfigField {
             Self::Shares => "共享目录",
             Self::GuestTools => "TaoVM Tools",
             Self::Firmware => "固件",
+            Self::Image => "安装镜像",
         }
     }
 
@@ -545,6 +571,7 @@ impl ConfigField {
             | Self::Shares
             | Self::GuestTools => ChangeEffect::NextStart,
             Self::Firmware => ChangeEffect::RequiresStopped,
+            Self::Image => ChangeEffect::RequiresStopped,
             Self::Guest => ChangeEffect::Immutable,
         }
     }
@@ -586,6 +613,9 @@ pub enum ConfigValue {
     Toggle(bool),
     Firmware(FirmwareSelection),
     Guest(GuestProfile),
+    /// `None` explicitly removes the binding; it is not the same as leaving a
+    /// field untouched.
+    Image(Option<ImageBinding>),
 }
 
 /// One requested edit.
@@ -659,6 +689,13 @@ impl ConfigChange {
         Self::new(ConfigField::Firmware, ConfigValue::Firmware(selection))
     }
 
+    /// Change or explicitly clear the install-medium binding. The domain re-checks
+    /// that this is a stopped machine and that the snapshot still matches the
+    /// guest; existence/usage in the catalog is the application adapter's check.
+    pub fn image(image: Option<ImageBinding>) -> Self {
+        Self::new(ConfigField::Image, ConfigValue::Image(image))
+    }
+
     /// Produce a candidate spec. Type mismatches are reported as `InvalidSpec`
     /// so a corrupted pending record cannot be applied half-way.
     pub fn apply_to(&self, spec: &MachineSpec) -> DomainResult<MachineSpec> {
@@ -704,6 +741,9 @@ impl ConfigChange {
             }
             (ConfigField::Firmware, ConfigValue::Firmware(selection)) => {
                 next.firmware = selection.clone();
+            }
+            (ConfigField::Image, ConfigValue::Image(image)) => {
+                next.image = image.clone();
             }
             _ => {
                 return Err(DomainError::new(
@@ -789,6 +829,7 @@ pub struct ChangeOutcome {
 mod tests {
     use super::*;
     use crate::guest::{GuestArch, GuestFamily};
+    use crate::image::{ImageArch, ImageTrust};
 
     /// 测试构造指定系统家族的合法配置，宿主矩阵用例复用。
     fn spec(family: GuestFamily) -> MachineSpec {
@@ -930,5 +971,34 @@ mod tests {
         assert!(pending.remove(ConfigField::MemoryMib));
         assert!(!pending.remove(ConfigField::MemoryMib));
         assert!(pending.is_empty());
+    }
+
+    /// The image binding is explicitly replaceable/removable while stopped, and
+    /// the change table must classify it as requiring a stop.
+    #[test]
+    fn image_binding_can_be_changed_or_cleared_while_stopped() {
+        let binding = crate::image::ImageBinding {
+            reference_id: 4,
+            content_sha256: "b".repeat(64),
+            path: "D:\\images\\mac.ipsw".to_owned(),
+            display_name: "mac.ipsw".to_owned(),
+            family: GuestFamily::Macos,
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![ImageArch::Arm64],
+            size_bytes: 1_024,
+            trust: ImageTrust::Unverified,
+        };
+        let spec = spec(GuestFamily::Macos);
+        assert_eq!(ConfigField::Image.effect(), ChangeEffect::RequiresStopped);
+        let with_image = ConfigChange::image(Some(binding.clone()))
+            .apply_to(&spec)
+            .expect("bind image");
+        assert_eq!(with_image.image, Some(binding));
+        let cleared = ConfigChange::image(None)
+            .apply_to(&with_image)
+            .expect("clear image");
+        assert!(cleared.image.is_none());
     }
 }

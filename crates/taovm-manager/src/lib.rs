@@ -9,26 +9,30 @@
 
 #![forbid(unsafe_code)]
 
+pub mod images;
 pub mod paths;
 pub mod preferences;
 
 #[cfg(test)]
 mod tests;
 
+use crate::images::{ImageWorkspace, current_binding_in};
 use crate::preferences::PreferencesFile;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use taovm_application::{
-    CancelToken, ControlResult, CreateMachineRequest, MachineList, MachineService,
-    ObservationResult, OperationResult, ServiceError, ServiceErrorCode, StartResult, StoreError,
-    UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    CancelToken, ControlResult, CreateMachineRequest, ImageImportObserver, ImageImportRequest,
+    ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
+    MachineList, MachineService, ObservationResult, OperationResult, ServiceError,
+    ServiceErrorCode, StartResult, StoreError, UpdateResult, WorkbenchBackend,
+    WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
-    ClientHolder, ClientKind, ConfigChange, HostPlatform, Machine, MachineId, MachineName,
-    MachineSpec, OperationId,
+    ClientHolder, ClientKind, ConfigChange, ConfigField, ConfigValue, HostPlatform, Machine,
+    MachineId, MachineName, MachineSpec, OperationId,
 };
 use taovm_infrastructure::{FileOperationLock, NoEngine, SqliteStore, SystemClock};
 
@@ -153,6 +157,7 @@ impl Manager {
         let backend = Arc::new(ManagerBackend {
             service,
             store,
+            images: ImageWorkspace::new(data_root.clone()),
             preferences: PreferencesFile::in_root(&data_root),
             preferences_lock: Mutex::new(()),
             data_root: data_root.clone(),
@@ -189,6 +194,7 @@ impl Manager {
 pub struct ManagerBackend {
     service: Arc<MachineService>,
     store: Arc<SqliteStore>,
+    images: ImageWorkspace,
     preferences: PreferencesFile,
     preferences_lock: Mutex<()>,
     data_root: PathBuf,
@@ -206,6 +212,12 @@ impl ManagerBackend {
     /// 后台线程每次操作使用独立取消令牌；P05 的调用都可快速完成。
     fn cancel() -> CancelToken {
         CancelToken::new()
+    }
+
+    /// Fresh machine list for cross-store usage checks. The image adapter must not
+    /// hold a stale view while a binding is created or removed.
+    pub(crate) fn machine_list_for_usage(&self) -> Result<Vec<Machine>, ServiceError> {
+        Ok(self.service.list_machines_report()?.machines)
     }
 }
 
@@ -232,9 +244,39 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// Persist a new machine configuration. No installation task is created.
-    fn create_machine(&self, spec: MachineSpec) -> Result<Machine, ServiceError> {
-        self.service
-            .create_machine(CreateMachineRequest::new(spec), &Self::cancel())
+    ///
+    /// A binding is checked against the live catalog and refreshed from it before
+    /// the insert. This is the cross-store guard: a wizard that stayed open while
+    /// the reference was removed or re-imported cannot create a machine pointing
+    /// at content the user did not choose.
+    fn create_machine(&self, mut spec: MachineSpec) -> Result<Machine, ServiceError> {
+        let Some(binding) = spec.image.clone() else {
+            return self
+                .service
+                .create_machine(CreateMachineRequest::new(spec), &Self::cancel());
+        };
+        let guest = spec.guest;
+        // Hold the catalog write lock across the binding validation and the
+        // state.db insert. Remove/import-replace use the same short lock, so they
+        // cannot interleave between "reference is valid" and "machine is saved".
+        self.images.with_catalog_write_guard(|catalog| {
+            let fresh = current_binding_in(catalog, &binding)?;
+            if !fresh.supports(guest) {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::ImageStaleBinding,
+                    format!(
+                        "镜像「{}」不适用于 {} {}",
+                        fresh.display_name,
+                        guest.family,
+                        guest.arch.label()
+                    ),
+                )
+                .with_hint("返回第二步重新选择与系统家族和架构匹配的镜像"));
+            }
+            spec.image = Some(fresh);
+            self.service
+                .create_machine(CreateMachineRequest::new(spec.clone()), &Self::cancel())
+        })
     }
 
     /// Immediate rename through the shared config use case.
@@ -248,15 +290,68 @@ impl WorkbenchBackend for ManagerBackend {
             .rename_machine(id, expected_revision, name, &Self::cancel())
     }
 
-    /// Batch config edit; the domain decides pending vs applied.
+    /// Batch config edit; the domain decides pending vs applied. An explicit image
+    /// change is validated against the live catalog under the same short write
+    /// lock as create/remove, so a stop-only rebind cannot race a removal.
     fn update_config(
         &self,
         id: MachineId,
         expected_revision: u64,
-        changes: Vec<ConfigChange>,
+        mut changes: Vec<ConfigChange>,
     ) -> Result<UpdateResult, ServiceError> {
-        self.service
-            .update_config(id, expected_revision, changes, &Self::cancel())
+        let image_index = changes
+            .iter()
+            .rposition(|change| change.field == ConfigField::Image);
+        let Some(index) = image_index else {
+            return self
+                .service
+                .update_config(id, expected_revision, changes, &Self::cancel());
+        };
+        let image = match &changes[index].value {
+            ConfigValue::Image(image) => image.clone(),
+            // Let the application/domain report the type mismatch instead of
+            // guessing here.
+            _ => {
+                return self
+                    .service
+                    .update_config(id, expected_revision, changes, &Self::cancel());
+            }
+        };
+        let Some(binding) = image else {
+            // Clearing a binding needs no catalog read; remove can only proceed
+            // after this state.db write is visible, and its check runs under the
+            // catalog lock.
+            return self
+                .service
+                .update_config(id, expected_revision, changes, &Self::cancel());
+        };
+        let machine = self.service.get_machine(id)?;
+        if machine.state().is_active() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "虚拟机运行中不能更换安装镜像",
+            )
+            .with_hint("先正常关机，再更换或移除安装镜像"));
+        }
+        let guest = machine.spec().guest;
+        let service = self.service.clone();
+        self.images.with_catalog_write_guard(move |catalog| {
+            let fresh = current_binding_in(catalog, &binding)?;
+            if !fresh.supports(guest) {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::ImageStaleBinding,
+                    format!(
+                        "镜像「{}」不适用于 {} {}",
+                        fresh.display_name,
+                        guest.family,
+                        guest.arch.label()
+                    ),
+                )
+                .with_hint("选择与系统家族和架构匹配的镜像"));
+            }
+            changes[index] = ConfigChange::image(Some(fresh));
+            service.update_config(id, expected_revision, changes, &CancelToken::new())
+        })
     }
 
     /// Start is blocked by `NoEngine` capability before any process call, so the
@@ -351,6 +446,58 @@ impl WorkbenchBackend for ManagerBackend {
         taovm_host::HostProbe::new(options)
             .probe_with_cancel(cancel)
             .map_err(map_probe_error)
+    }
+
+    /// Image library snapshot. Only stat-level checks run; the UI page already
+    /// exists and must show a library error rather than an empty list.
+    fn image_library(&self) -> Result<ImageLibraryView, ServiceError> {
+        ImageLibrary::list(self)
+    }
+
+    /// Usage derived from the current machine records.
+    fn image_usage(&self) -> Result<Vec<ImageUsage>, ServiceError> {
+        let machines = self.machine_list_for_usage()?;
+        Ok(crate::images::machine_usage(&machines))
+    }
+
+    /// Long-running import; the caller runs it on the GPUI background executor.
+    fn import_image(
+        &self,
+        request: ImageImportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageImportResult, ServiceError> {
+        ImageLibrary::import(self, &request, cancel, observer)
+    }
+
+    /// Explicit directory scan; no recursion and no hashing.
+    fn scan_image_directory(&self, directory: &str) -> Result<ImageScanResult, ServiceError> {
+        ImageLibrary::scan_directory(self, directory)
+    }
+
+    /// Relocate one missing reference after an identity check.
+    fn relocate_image(
+        &self,
+        reference_id: i64,
+        new_path: &str,
+    ) -> Result<ImageRecord, ServiceError> {
+        ImageLibrary::relocate(self, reference_id, new_path)
+    }
+
+    /// Explicit re-hash; the UI warns about the cost before calling it.
+    fn verify_image(
+        &self,
+        reference_id: i64,
+        expected_sha256: Option<String>,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageImportObserver>,
+    ) -> Result<ImageRecord, ServiceError> {
+        ImageLibrary::verify(self, reference_id, expected_sha256, cancel, observer)
+    }
+
+    /// Remove the reference only. Usage is re-read from fresh machine records.
+    fn remove_image(&self, reference_id: i64) -> Result<(), ServiceError> {
+        ImageLibrary::remove(self, reference_id)
     }
 }
 
