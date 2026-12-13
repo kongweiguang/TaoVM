@@ -13,6 +13,8 @@ pub mod error;
 pub mod host;
 pub mod image;
 pub mod ports;
+pub mod restore;
+pub mod runtime;
 pub mod service;
 pub mod workbench;
 
@@ -31,6 +33,15 @@ pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
     MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard, RuntimeRegistry,
     StartRequest, StoreError, StoreErrorCode,
+};
+pub use restore::{
+    NoopRestorePrepareObserver, RestoreCheck, RestoreCheckStatus, RestoreMode,
+    RestorePreflightRequest, RestorePreflightResult, RestorePrepareObserver, RestorePreparePhase,
+    RestorePrepareResult,
+};
+pub use runtime::{
+    DisklessCheckResult, MachineRuntimeStatus, RuntimeFirmware, RuntimeImportRequest,
+    RuntimeInspection, RuntimeRegistration, RuntimeStage, UserFirmwareInfo,
 };
 pub use service::{
     AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,

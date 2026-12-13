@@ -22,10 +22,12 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::sync::Arc;
 use taovm_application::host::HostProbeRequest;
+use taovm_application::runtime::RuntimeImportRequest;
 use taovm_application::{CancelToken, WorkbenchBackend};
 use taovm_domain::HostPlatform;
 
 mod host_environment;
+mod runtime_setup;
 mod sections;
 
 /// Latest user-edited probe inputs.
@@ -152,6 +154,7 @@ pub struct SettingsView {
     clear_search_pending: bool,
     backend: Arc<dyn WorkbenchBackend>,
     host_probe: host_environment::HostEnvironmentState,
+    runtime_setup: runtime_setup::RuntimeSetupState,
     runtime_dir_input: Entity<InputState>,
     firmware_input: Entity<InputState>,
     _search_subscription: Subscription,
@@ -213,9 +216,20 @@ impl SettingsView {
         // dead view; the worker observes this token between stages and hashes.
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
-            let _ = parent_for_close.update(cx, |_, window, _| window.activate_window());
-            let _ = weak.update(cx, |this, cx| this.cancel_probe(cx));
-            true
+            // An import copies and registers a runtime; closing the settings window
+            // must not hide a job that is still writing under the data root. Host
+            // probing is cancelled immediately; the window stays open until the
+            // import returns.
+            let allow = weak
+                .update(cx, |this, cx| {
+                    this.cancel_probe(cx);
+                    this.runtime_setup.task == runtime_setup::RuntimeTask::Idle
+                })
+                .unwrap_or(true);
+            if allow {
+                let _ = parent_for_close.update(cx, |_, window, _| window.activate_window());
+            }
+            allow
         });
         Self {
             host,
@@ -228,6 +242,7 @@ impl SettingsView {
             clear_search_pending: false,
             backend,
             host_probe: host_environment::HostEnvironmentState::default(),
+            runtime_setup: runtime_setup::RuntimeSetupState::default(),
             runtime_dir_input,
             firmware_input,
             _search_subscription: subscription,
@@ -260,6 +275,89 @@ impl SettingsView {
                 if this
                     .host_probe
                     .apply(generation, result.map_err(UiError::from))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Whether a runtime import is still writing under the data root. The main
+    /// window uses this to block exit; the settings window uses it to stay open.
+    pub(crate) fn runtime_task_running(&self) -> bool {
+        self.runtime_setup.task != runtime_setup::RuntimeTask::Idle
+    }
+
+    /// Start one read-only runtime inspection on the background executor.
+    ///
+    /// The field value is the user's explicit directory; there is no scan. The
+    /// result is applied through a generation so a late run cannot overwrite a
+    /// newer import.
+    pub(super) fn start_runtime_inspect(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_setup.task != runtime_setup::RuntimeTask::Idle {
+            return;
+        }
+        let source = self.runtime_dir_input.read(cx).value().trim().to_owned();
+        if source.is_empty() {
+            self.runtime_setup.error = Some(UiError::new(
+                "TAOVM_UI_RUNTIME_PATH",
+                "请先填写运行时目录",
+                Some("指向已解包的 stambha-arm64-preview.3，TaoVM 不会自动扫描"),
+            ));
+            cx.notify();
+            return;
+        }
+        let generation = self.runtime_setup.begin_inspect();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.inspect_runtime_source(&source) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .runtime_setup
+                    .apply_inspection(generation, result.map_err(UiError::from))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Stage and register the inspected runtime. The UI only asks; verification,
+    /// copying and registry writes happen in the manager.
+    pub(super) fn start_runtime_import(&mut self, cx: &mut Context<Self>) {
+        if !self.runtime_setup.can_import() {
+            return;
+        }
+        let source = self.runtime_dir_input.read(cx).value().trim().to_owned();
+        let firmware = self.firmware_input.read(cx).value().trim().to_owned();
+        // The same explicit paths are the bind-time firmware source. Publishing
+        // them here lets the machine page's AMD toggle work even when the user
+        // did not run the host probe first; the workbench persists the value.
+        cx.set_global(HostProbeInputs(host_environment::request_from_inputs(
+            &source, &firmware,
+        )));
+        let request = RuntimeImportRequest {
+            source_dir: source,
+            trusted_source_confirmed: true,
+            user_firmware_path: (!firmware.is_empty()).then_some(firmware),
+        };
+        let cancel = CancelToken::new();
+        let generation = self.runtime_setup.begin_import();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.import_runtime(request, &cancel) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .runtime_setup
+                    .apply_import(generation, result.map_err(UiError::from))
                 {
                     cx.notify();
                 }

@@ -19,13 +19,22 @@ use crate::image::{
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage,
 };
+use crate::restore::{
+    RestorePreflightRequest, RestorePreflightResult, RestorePrepareObserver, RestorePrepareResult,
+};
+use crate::runtime::{
+    DisklessCheckResult, MachineRuntimeStatus, RuntimeImportRequest, RuntimeInspection,
+    RuntimeRegistration,
+};
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, StartResult,
     UpdateResult,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use taovm_domain::{HostPlatform, Machine, MachineId, MachineName, MachineSpec, OperationId};
+use taovm_domain::{
+    HostPlatform, Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
+};
 
 /// Defaults from the reviewed interaction spec. They live here so the wizard,
 /// the settings window and persistence agree on one number.
@@ -338,6 +347,71 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// Real storage diagnostics for the diagnostics panel.
     fn diagnostics(&self) -> Result<WorkspaceDiagnostics, crate::StoreError>;
+
+    /// Read-only inspection of one explicitly selected runtime directory.
+    ///
+    /// Contract: runs on a background executor, reads only the manifest and the
+    /// fixed runtime files, never copies, registers or executes anything. The
+    /// report distinguishes "checked" from "approved": only a preview.3 match
+    /// may proceed to import.
+    fn inspect_runtime_source(&self, source_dir: &str) -> Result<RuntimeInspection, ServiceError>;
+
+    /// Verify, stage to a new directory under the data root, and register one
+    /// runtime. Existing directories, runtimes and machine locks are never
+    /// overwritten; the staged copy receives the copy marker before registration.
+    fn import_runtime(
+        &self,
+        request: RuntimeImportRequest,
+        cancel: &CancelToken,
+    ) -> Result<RuntimeRegistration, ServiceError>;
+
+    /// Registered runtime list for the settings page. No files are read.
+    fn registered_runtimes(&self) -> Result<Vec<RuntimeRegistration>, ServiceError>;
+
+    /// Compare the stored machine lock with the staged runtime and its actual
+    /// firmware. This is a read-only status, not a rebind.
+    fn machine_runtime_status(&self, id: MachineId) -> Result<MachineRuntimeStatus, ServiceError>;
+
+    /// Bind a registered runtime to a stopped machine. `allow_rebind` must be an
+    /// explicit user decision; the default path refuses to replace a lock.
+    fn bind_machine_runtime(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        runtime_id: RuntimeId,
+        user_firmware_path: Option<String>,
+        allow_rebind: bool,
+    ) -> Result<Machine, ServiceError>;
+
+    /// Run the only allowed engine execution: a diskless, no-firmware, no-NIC,
+    /// no-display QMP probe of the machine's own approved staged runtime. The
+    /// caller supplies cancellation; a request is acknowledged as cancelled only
+    /// after the worker cleans up its original child handle.
+    fn run_diskless_qmp_check(
+        &self,
+        id: MachineId,
+        cancel: &CancelToken,
+    ) -> Result<DisklessCheckResult, ServiceError>;
+
+    /// Read-only P09 preflight. Requires a live P04 machine whose runtime and
+    /// image bindings are present and whose marker/SQLite/projections agree.
+    /// Nothing is written; `installed` stays false.
+    fn restore_preflight(
+        &self,
+        request: RestorePreflightRequest,
+        cancel: &CancelToken,
+    ) -> Result<RestorePreflightResult, ServiceError>;
+
+    /// Create P09's own `recovery/` directory after a passing preflight. The
+    /// implementation must stream the IPSW, report progress, and compare the
+    /// actual SHA-256 with the catalog binding before writing. P04 files are not
+    /// touched and media execution remains closed.
+    fn prepare_restore(
+        &self,
+        request: RestorePreflightRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn RestorePrepareObserver>,
+    ) -> Result<RestorePrepareResult, ServiceError>;
 
     /// Run one read-only host probe with the caller's explicit assets.
     ///

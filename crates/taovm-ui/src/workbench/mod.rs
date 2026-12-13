@@ -13,6 +13,7 @@
 mod config;
 mod dialogs;
 pub(crate) mod images;
+mod installation;
 mod overview;
 mod shell;
 mod sidebar;
@@ -208,6 +209,7 @@ pub struct Workbench {
     rename: Option<RenameState>,
     rename_error: Option<UiError>,
     config: Option<ConfigEditor>,
+    installation: installation::InstallationPanel,
     toast: Option<Toast>,
     toast_generation: u64,
     pref_save_in_flight: bool,
@@ -365,6 +367,7 @@ impl Workbench {
             rename: None,
             rename_error: None,
             config: None,
+            installation: installation::InstallationPanel::default(),
             toast: None,
             toast_generation: 0,
             pref_save_in_flight: false,
@@ -994,8 +997,28 @@ impl Workbench {
             .is_some_and(|handle| dialogs::window_exists(cx, handle));
         let writes_pending = self.pref_save_in_flight || self.pref_dirty;
         let image_import_running = image_task_running(&self.images.task);
+        let installation_running = self.installation.diskless.status
+            == installation::TaskStatus::Running
+            || self.installation.preflight.status == installation::TaskStatus::Running
+            || self.installation.prepare.status == installation::TaskStatus::Running;
+        let settings_runtime_running = self
+            .settings_entity
+            .as_ref()
+            .map(|entity| {
+                let mut running = false;
+                entity.update(cx, |view, _| {
+                    running = view.runtime_task_running();
+                });
+                running
+            })
+            .unwrap_or(false);
         match crate::model::CloseDecision::for_state(
-            self.busy.is_some() || self.rename.is_some() || writes_pending || image_import_running,
+            self.busy.is_some()
+                || self.rename.is_some()
+                || writes_pending
+                || image_import_running
+                || installation_running
+                || settings_runtime_running,
             wizard_open,
             self.config_has_unsaved_changes(cx),
         ) {
@@ -1012,6 +1035,18 @@ impl Workbench {
                 if image_import_running {
                     self.show_toast(
                         "正在导入镜像；请先取消或等待完成，已写入的引用不会半途丢失",
+                        ToastKind::Info,
+                        cx,
+                    );
+                } else if installation_running {
+                    self.show_toast(
+                        "无盘检查或恢复预检/准备正在进行；请先取消或等待完成，子进程会按句柄清理",
+                        ToastKind::Info,
+                        cx,
+                    );
+                } else if settings_runtime_running {
+                    self.show_toast(
+                        "正在导入运行环境；请等待导入完成后再退出",
                         ToastKind::Info,
                         cx,
                     );

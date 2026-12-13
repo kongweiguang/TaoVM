@@ -24,7 +24,7 @@ impl Workbench {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.open_limitation(
                     "快照暂不可用",
-                    "快照暂不可用。安装系统并配置运行环境后，才能创建快照。",
+                    "快照暂不可用。安装系统并进入可运行状态后，才能创建快照。",
                     window,
                     cx,
                 )
@@ -47,7 +47,7 @@ impl Workbench {
             IconName::Inbox,
             "还没有活动记录",
             format!(
-                "「{}」的电源、配置和任务记录会在配置运行环境后显示在这里。",
+                "「{}」的电源、配置和任务记录会在系统安装并运行后显示在这里。",
                 machine.name().as_str()
             ),
             None,

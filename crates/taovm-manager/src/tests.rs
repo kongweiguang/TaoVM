@@ -1182,3 +1182,235 @@ fn same_content_new_identity_refreshes_presence() {
     assert!(source.exists());
     assert!(moved.exists(), "the original fixture is retained");
 }
+
+/// Build a structurally valid but unapproved runtime directory. It is useful to
+/// prove the product refuses a package whose hashes are not the reviewed ones,
+/// without ever touching a real preview.3.
+fn synthetic_runtime(root: &Path) -> PathBuf {
+    let dir = root.join("stambha-synthetic");
+    let files: &[(&str, &[u8])] = &[
+        ("bin/stambha-engine.exe", b"engine"),
+        ("qemu/bin/qemu-system-x86_64.exe", b"qemu"),
+        ("qemu/bin/qemu-img.exe", b"qemu-img"),
+        ("firmware/stambha.efi", b"efi"),
+        ("firmware/edk2-code.fd", b"code"),
+        ("firmware/edk2-vars.fd", b"vars"),
+    ];
+    let mut entries = Vec::new();
+    for (relative, bytes) in files {
+        let path = dir.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        entries.push(format!(
+            "\"{relative}\":\"{}\"",
+            taovm_stambha::sha256::hash_bytes(bytes)
+        ));
+    }
+    let manifest = format!(
+        "{{\"schema_version\":2,\"name\":\"synthetic\",\"commit\":\"stambha-arm64-preview.3\",\"full_commit\":\"ffffffffffffffffffffffffffffffffffffffff\",\"kind\":\"stambha-hosted\",\"runtime_api\":\"0.1.0\",\"file_count\":6,\"sha256\":{{{}}}}}",
+        entries.join(",")
+    );
+    fs::write(dir.join("manifest.json"), manifest).unwrap();
+    dir
+}
+
+/// A package with the right shape but wrong hashes is "checked" and explicitly
+/// not approved. Import must refuse without creating a data-root directory.
+#[test]
+fn unreviewed_runtime_is_rejected_before_staging() {
+    let root = TempRoot::new("runtime-unapproved");
+    let data_root = root.0.join("data");
+    let source = synthetic_runtime(&root.0);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+
+    let inspection = backend
+        .inspect_runtime_source(source.to_str().unwrap())
+        .expect("read-only inspection succeeds");
+    assert!(!inspection.approved, "synthetic hashes are not preview.3");
+    assert_eq!(inspection.kind, "stambha-hosted");
+    assert_eq!(inspection.verified_files, 6);
+
+    let unconfirmed = backend
+        .import_runtime(
+            taovm_application::RuntimeImportRequest {
+                source_dir: source.to_string_lossy().into_owned(),
+                trusted_source_confirmed: false,
+                user_firmware_path: None,
+            },
+            &CancelToken::new(),
+        )
+        .expect_err("unconfirmed source must not import");
+    assert_eq!(unconfirmed.code(), ServiceErrorCode::RuntimeSourceRejected);
+
+    let error = backend
+        .import_runtime(
+            taovm_application::RuntimeImportRequest {
+                source_dir: source.to_string_lossy().into_owned(),
+                trusted_source_confirmed: true,
+                user_firmware_path: None,
+            },
+            &CancelToken::new(),
+        )
+        .expect_err("unapproved runtime must not import");
+    assert_eq!(error.code(), ServiceErrorCode::RuntimeSourceRejected);
+    let runtimes = data_root.join("runtimes");
+    assert!(
+        !runtimes.exists()
+            || fs::read_dir(&runtimes)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+        "nothing may be staged for an unapproved runtime"
+    );
+}
+
+/// An unbound machine must not offer a fake ready state, a diskless success or a
+/// passing restore preflight. These are the three ways this phase could falsely
+/// claim progress.
+#[test]
+fn unbound_machine_never_reports_ready_or_passed() {
+    let root = TempRoot::new("runtime-unbound");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "macOS 未绑定"))
+        .unwrap();
+
+    let status = backend.machine_runtime_status(machine.id()).unwrap();
+    assert!(!status.bound);
+    assert!(!status.ready);
+    assert!(status.runtime_id.is_none());
+
+    let diskless = backend
+        .run_diskless_qmp_check(machine.id(), &CancelToken::new())
+        .expect_err("no runtime means no process");
+    assert_eq!(diskless.code(), ServiceErrorCode::DisklessCheckFailed);
+
+    let preflight = backend
+        .restore_preflight(
+            taovm_application::RestorePreflightRequest {
+                machine_id: machine.id(),
+                mode: taovm_application::RestoreMode::Development,
+            },
+            &CancelToken::new(),
+        )
+        .expect_err("no runtime means no restore preflight");
+    assert_eq!(preflight.code(), ServiceErrorCode::RestorePreflightFailed);
+    assert!(backend.registered_runtimes().unwrap().is_empty());
+}
+
+/// The workbench bind path never replaces an existing lock. Even when the staged
+/// copy is missing, the original runtime id must remain the machine's lock.
+#[test]
+fn existing_runtime_lock_is_not_replaced_by_another_bind() {
+    let root = TempRoot::new("runtime-no-rebind");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "macOS 已绑定"))
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let bound = backend.service.get_machine(machine.id()).unwrap();
+    let original = bound.runtime().expect("test lock").runtime;
+
+    let other = backend
+        .service
+        .list_runtimes()
+        .unwrap()
+        .runtimes()
+        .first()
+        .expect("registered test runtime")
+        .id;
+    let attempt = backend.bind_machine_runtime(machine.id(), bound.revision(), other, None, false);
+    assert!(attempt.is_err(), "missing staged copy must not bind");
+    let after = backend.service.get_machine(machine.id()).unwrap();
+    assert_eq!(after.runtime().unwrap().runtime, original);
+}
+
+/// Real preview.3 integration: inspect → import into a fresh data root → bind →
+/// diskless QMP. Ignored by default because it requires the user-supplied
+/// runtime and writes a ~225 MB temporary copy. It never touches the source
+/// directory and removes only its own temporary data root on drop.
+#[test]
+#[ignore = "requires TAOVM_STAMBHA_RUNTIME and a temporary data root"]
+fn real_preview3_import_bind_and_diskless_check() {
+    use crate::runtime::inspect_runtime_dir;
+
+    let source = std::env::var("TAOVM_STAMBHA_RUNTIME")
+        .expect("set TAOVM_STAMBHA_RUNTIME to the extracted preview.3 directory");
+    let root = TempRoot::new("runtime-real-preview3");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+
+    let inspection = inspect_runtime_dir(std::path::Path::new(&source)).expect("inspect");
+    assert!(inspection.approved, "fixture is not the reviewed preview.3");
+    assert_eq!(
+        inspection.manifest_sha256,
+        taovm_stambha::preview3::PREVIEW3_MANIFEST_SHA256
+    );
+    assert_eq!(
+        inspection.engine_sha256,
+        taovm_stambha::preview3::PREVIEW3_ENGINE_SHA256
+    );
+
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "macOS real import"))
+        .unwrap();
+    let imported = backend
+        .import_runtime(
+            taovm_application::RuntimeImportRequest {
+                source_dir: source.clone(),
+                trusted_source_confirmed: true,
+                user_firmware_path: None,
+            },
+            &CancelToken::new(),
+        )
+        .expect("import real preview.3");
+    assert!(!imported.already_registered);
+    let staged = std::path::PathBuf::from(&imported.destination);
+    assert!(staged.join("taovm-verified-copy.json").is_file());
+    assert!(
+        staged.starts_with(root.0.join("runtimes")),
+        "copy must live under the data root"
+    );
+
+    let again = backend
+        .import_runtime(
+            taovm_application::RuntimeImportRequest {
+                source_dir: source,
+                trusted_source_confirmed: true,
+                user_firmware_path: None,
+            },
+            &CancelToken::new(),
+        )
+        .expect("second import is idempotent");
+    assert!(again.already_registered);
+    assert_eq!(again.runtime_id, imported.runtime_id);
+
+    let before = backend.machine_runtime_status(machine.id()).unwrap();
+    assert!(!before.bound);
+    let bound = backend
+        .bind_machine_runtime(
+            machine.id(),
+            machine.revision(),
+            imported.runtime_id,
+            None,
+            false,
+        )
+        .expect("bind real runtime");
+    assert!(bound.runtime().is_some());
+    let status = backend.machine_runtime_status(machine.id()).unwrap();
+    assert!(status.bound);
+    assert!(status.ready, "blockers: {:?}", status.blockers);
+
+    let diskless = backend
+        .run_diskless_qmp_check(machine.id(), &CancelToken::new())
+        .expect("diskless probe");
+    assert!(diskless.ok, "probe: {diskless:?}");
+    assert_eq!(diskless.status_queries, 3);
+    assert!(diskless.cleaned_up);
+    assert_eq!(
+        diskless.engine_sha256.as_deref(),
+        Some(taovm_stambha::preview3::PREVIEW3_ENGINE_SHA256)
+    );
+}

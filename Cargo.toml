@@ -7,6 +7,8 @@ members = [
     "crates/infrastructure",
     "crates/taovm-images",
     "crates/taovm-host",
+    "crates/taovm-stambha",
+    "crates/taovm-restore",
     "crates/taovm-desktop",
     "crates/taovm-manager",
     "crates/taovm-ui",
@@ -34,6 +36,8 @@ taovm-domain = { path = "crates/domain" }
 taovm-application = { path = "crates/application" }
 taovm-infrastructure = { path = "crates/infrastructure" }
 taovm-images = { path = "crates/taovm-images" }
+taovm-stambha = { path = "crates/taovm-stambha" }
+taovm-restore = { path = "crates/taovm-restore" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The host probe hashes runtime manifests and firmware files. `sha2` is the
@@ -50,6 +54,9 @@ rusqlite = { version = "0.43", default-features = false, features = ["bundled"] 
 # OS-level advisory file locks for per-machine lifecycle ownership. The lock is
 # released by the OS when the owning process exits, including a crash.
 fs2 = "0.4"
+# Hard-link identity for the writable system disk. `same-file` compares volume
+# serial + file index on Windows through open handles, rather than timestamps.
+same-file = "1.0"
 # IPSW inspection reads only the ZIP central directory and one manifest entry.
 # The pure-Rust zlib backend avoids a second native compression library, and the
 # plist reader never writes a plist back. Both are pinned at the versions
@@ -57,6 +64,11 @@ fs2 = "0.4"
 zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 plist = { version = "1.10", default-features = false }
 thiserror = "2"
+# Process identity for the diskless QMP diagnostic. Only the safe `system`
+# feature is enabled: TaoVM never inspects disks, networks or GPUs through it and
+# never keeps a pid-only cleanup path. Pinning 0.40 keeps the validated API used
+# by the isolated P08 probe.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

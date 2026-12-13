@@ -5,11 +5,24 @@
 
 本仓库不重复记录阶段状态。阶段划分、验收条件与唯一进度表见外层[实施计划](../../TaoVM-实施计划.md)与[实施进度](../../TaoVM-实施进度.md)；两份文件不在本仓库内。下文能力均为目标，未在真实环境验证前不承诺可用。
 
-## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库）
+## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库、P08b/P09 运行环境与恢复预检）
 
 P07b 新增产品镜像库 crate 与原生接线：`taovm-images` 负责 IPSW 清单识别、流式 SHA-256 与独立引用库；`taovm-application` 新增镜像读模型/导入端口，`taovm-manager` 是唯一适配器，`taovm-ui` 的镜像库页与四步建机第二步只调用应用端口。导入、哈希、目录扫描与重定位都在 GPUI 后台执行器运行，有阶段进度、取消与失败重试。本轮只接本地 IPSW 引用，不下载、不复制、不删除真实镜像；ISO、下载与安装仍在后续阶段。
 
 P06b 把 P06a 隔离验收通过的只读宿主探测接入产品，形成 `taovm-host` 适配器、`taovm-application::host` 报告契约，以及设置·运行环境/开发与诊断的真实入口。P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；仍然没有运行引擎，所以安装、启动、桌面画面、Tools、快照、MCP 与资源采样都被明确阻断或标注为不可用。
+
+P08b/P09 已实现：
+
+- 新增 `taovm-stambha` 产品库：manifest/相对路径防护、全量哈希与清单外文件闸门、校验副本标记、运行时锁、批准条目、固定参数启动计划、有界 QMP 客户端、无盘探测与按句柄清理。引擎只能取副本内固定路径 `qemu/bin/qemu-system-x86_64.exe`，没有传入任意二进制的入口；`sysinfo` 只用于身份报告，不作为终止依据。
+- 新增 `taovm-restore` 产品库：P04 marker/投影只读核对、IPSW 内部 BuildManifest 识别、运行时/空间/宿主/镜像绑定检查、四层门禁、`recovery/` 状态与 P08 兼容锁。P09 只写 `machines/<uuid>/recovery/`，不创建机器、不写 P04 投影、不制作介质。
+- 设置·运行环境新增 preview.3 检查/导入卡片：只读检查来源，导入时重新校验并复制到数据根新目录，经 P04 注册；已有目录与登记不覆盖。阶段显示“未检查/已检查/已注册/无盘检查成功”，并固定显示“未安装”。内置批准常量绑定 preview.3 manifest、QEMU 与三份固件；AMD wire3 只按已知哈希记录为用户覆盖，不假装官方或已验证。
+- 机器·概览新增“安装与恢复”卡片：显式绑定已登记运行时；已有锁不被自动替换。就绪后可执行无盘 QMP 检查（无盘、无固件、无网、无显示、`-machine none -S`、stdio QMP），以及只读恢复预检与“准备 recovery”。取消、超时、故障都会区分，并在报告里给出是否已清理；无盘成功只证明控制通道。
+- 恢复预检先核对 SQLite 权威、marker、`machine.json`、`runtime.lock` 字节与 revision/资源一致性，再调用 P09。普通预检只显示 P07 目录/P04 绑定的历史摘要并标记“需重算”；prepare 必须流式重算 IPSW 实际 SHA-256（字节进度、1 小时超时、取消、文件变更检测），同时匹配目录与绑定后才写 recovery。`media_execution_allowed` 在产品入口恒为 false，不替用户接受许可，不联系 Apple 服务。
+- 运行时在 prepare/绑定前复用执行前闸门，扫描清单外文件与重解析点；媒体回执新增 installer/system/stela.cfg 的 SHA-256，并按阶段校验：恢复只校验 installer+system 的来源内容（system 仅在首次未写盘时做内容比对）；首次启动/设置助理只校验 installed-boot 与可写 system 盘的硬链接身份（拒绝同尺寸换盘，不把安装后已变化的 system.raw 与旧介质哈希比较）。`begin_launch` 前逐文件重验；同尺寸介质替换被拒绝。
+- prepare 在机器目录的 `recovery.prepare.lock` OS 锁下全程互斥，先在本次唯一的 `.recovery-prepare-<uuid>` 暂存目录构建，状态落盘后再发布为 `recovery/`；失败只清理本次暂存且不删除未知/已发布目录，崩溃留下的暂存不会被猜测回滚。
+- `xtask` 增加两个成员、manager→stambha/restore 与 restore→images 依赖边、lib-only、直接依赖白名单；UI 禁止导入两个适配器。
+- 本轮新增 `taovm-stambha` 72 项测试（另有 1 项真实运行时用例默认忽略）、`taovm-restore` 81 项、manager 4 项接线/真实用例与 UI 任务状态用例；`examples/preflight` 为只读预检示例，`examples/runtime_wiring` 供主控真实 P07 数据根接线验收（显式临时根、受信来源导入、绑定、QMP、预检；不做 prepare/安装/介质）。
+- 真实 preview.3 已在独立临时副本完成只读复核与无盘 QMP：940 个文件、224,545,869 字节一致，`-nodefaults -display none -machine none -S -qmp stdio`，3 次 `query-status`，退出码 0，`cleaned_up=true`；manager 集成用例完成“检查 → 导入临时数据根 → 再导入幂等 → 绑定 → 无盘检查”。
 
 P07b 已实现：
 
@@ -56,7 +69,7 @@ P04 已实现：
 - `taovm-manager`：唯一装配层；打开数据根、修复投影、执行恢复、构造 `MachineService` 与 `NoEngine`，并向 UI 暴露 `WorkbenchBackend`；偏好文件读写也在后台执行。
 - `xtask`：成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 只依赖应用/领域/管理器，不依赖基础设施。
 
-未实现：虚拟化引擎、ISO 与网络下载、安装任务执行器、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动。当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
+未实现：虚拟化引擎、ISO 与网络下载、安装任务执行器、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 只实现运行时导入、无盘 QMP 与恢复预检/准备，不制作介质、不安装系统、不启动真实虚拟机。当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
 
 未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。宿主探测在 P06a 隔离目录与本机真实运行时上只读复跑过，并确认使用官方商店 PowerShell 7.7；设置页可见交互、取消、Esc 关闭与真实点击仍需原生窗口验收。
 
@@ -71,6 +84,12 @@ cargo run -p taovm-desktop -- --check
 cargo run -p taovm-host --example probe -- --data-dir <绝对临时目录>
 cargo run -p taovm-host --example probe -- --data-dir <绝对临时目录> --runtime <绝对运行时目录> --firmware <绝对 efi> --compact
 cargo run --release -p taovm-manager --example import_image -- --ipsw <ipsw> --data-dir <绝对临时目录> --machine-name <名称>
+# 只读恢复预检示例：不创建 recovery、不制作介质、不启动 VM
+cargo run -p taovm-restore --example preflight -- <机器目录> <运行时目录> <ipsw> [development|standard]
+# 真实 P07 数据根接线验收：显式临时根、受信来源、绑定、无盘 QMP、只读预检
+cargo run -p taovm-manager --example runtime_wiring -- --data-root <隔离临时根> --runtime <preview.3 目录> --machine <机器 UUID> --restore-mode development|standard --confirm-trusted-source
+cargo test -p taovm-stambha
+cargo test -p taovm-restore
 cargo test -p taovm-images
 cargo test -p taovm-images --test real_ipsw -- --ignored --nocapture
 cargo fmt --all -- --check
@@ -82,7 +101,7 @@ cargo xtask ci
 
 `--check` 与 `--help` 不初始化 GPUI、不打开窗口，也不创建数据目录；`--data-dir` 只在该次运行和写入偏好时使用。默认数据根在 Windows 为 `%LOCALAPPDATA%\TaoVM`，macOS 为 `~/Library/Application Support/TaoVM`，Linux 按 `XDG_DATA_HOME`，不会回退到当前工作目录。
 
-`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、images、host、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施、宿主探测适配器与镜像适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2，`taovm-images` 不依赖任何 workspace crate；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_images`/`taovm_infrastructure`。
+`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、images、stambha、restore、host、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施、宿主探测适配器、镜像适配器与 P08/P09 适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2，`taovm-stambha` 只依赖 serde、serde_json、sha2 与 sysinfo，`taovm-restore` 只依赖 serde、serde_json、sha2、uuid、fs2、zip 与 `taovm-images`，`taovm-images` 不依赖任何 workspace crate；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_images`/`taovm_stambha`/`taovm_restore`/`taovm_infrastructure`。
 
 P04 的 SQLite 通过 `rusqlite 0.43`（MIT）以 bundled 方式引入，内含 SQLite（public domain），Windows 与 macOS 使用同一版本；`uuid 1`（Apache-2.0/MIT）只用于强类型标识；`fs2 0.4`（MIT/Apache-2.0）提供进程崩溃自动释放的 OS 文件锁。首次构建会编译 SQLite，耗时高于纯 Rust crate。核心用例可用 `cargo test -p taovm-domain -p taovm-application -p taovm-infrastructure -p taovm-manager` 单独验证。
 
@@ -174,7 +193,7 @@ cargo test -p taovm-images
 
 ## 领域与持久化（P04）
 
-详细已实现行为见[原生工作台](.updeng/docs/business/原生工作台.md)、[领域模型与持久化](.updeng/docs/business/领域模型与持久化.md)与[镜像库](.updeng/docs/business/镜像库.md)，取舍见[P04 设计](.updeng/docs/design/P04-领域与持久化设计.md)。
+详细已实现行为见[原生工作台](.updeng/docs/business/原生工作台.md)、[领域模型与持久化](.updeng/docs/business/领域模型与持久化.md)、[镜像库](.updeng/docs/business/镜像库.md)与[运行环境、无盘检查与恢复预检](.updeng/docs/business/运行环境与恢复预检.md)，取舍见[P04 设计](.updeng/docs/design/P04-领域与持久化设计.md)。
 
 `MachineService` 是三个入口共用的用例接口。P05 已把这套装进 `taovm-manager`，桌面入口只打开数据根并取得 `WorkbenchBackend`：
 
@@ -269,9 +288,9 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
   TaoVM/
   ├── machines/<uuid>/   # machine.json、runtime.lock、disks、firmware、snapshots、recovery、logs
   ├── locks/<uuid>.lock  # OS 会话/操作锁，崩溃自动释放，不自动删除
-  ├── runtimes/
+  ├── runtimes/          # P08b 校验副本（含 taovm-verified-copy.json）
   ├── images/catalog.sqlite # P07b 镜像引用库（独立于 state.db）
-  ├── cache/
+  ├── cache/            # 无盘 QMP 日志（stambha-diagnostics/）等可再生数据
   ├── ui-state.json      # 主题、侧栏宽度/收起、排序、收藏、上次选择、窗口位置与显式探测路径；非权威
   └── state.db
   ```

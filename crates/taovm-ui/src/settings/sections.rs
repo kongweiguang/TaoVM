@@ -203,7 +203,185 @@ impl SettingsView {
                 "只读检测本机与显式指定的运行时/固件，不会安装、启动或修改系统设置。",
             ))
             .child(self.render_probe_controls(cx, true))
+            .child(self.render_runtime_setup(cx))
             .children(self.render_probe_results(cx, false))
+            .into_any_element()
+    }
+
+    /// Stambha preview.3 import card. Inspection is read-only; import stages a
+    /// verified copy under the data root and registers it. Neither action installs
+    /// macOS or makes media execution available.
+    fn render_runtime_setup(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = &self.runtime_setup;
+        let busy = state.task != super::runtime_setup::RuntimeTask::Idle;
+        let mut body = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_size(px(12.)).font_semibold().child("Stambha preview.3"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("阶段：{}", state.status_label())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("安装状态：未安装"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("stambha-inspect")
+                                    .secondary()
+                                    .small()
+                                    .label("检查来源")
+                                    .disabled(busy)
+                                    .tooltip("只读核对清单、QEMU 与固件哈希，不复制、不执行")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.start_runtime_inspect(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("stambha-import")
+                                    .secondary()
+                                    .small()
+                                    .label("导入并登记")
+                                    .disabled(!state.can_import())
+                                    .tooltip(if state.can_import() {
+                                        "把已核对副本导入数据根的新目录并登记；不覆盖已有目录"
+                                    } else {
+                                        "先检查来源，且只有已核对的 preview.3 才能导入"
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.start_runtime_import(cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "上方“运行时目录”与“固件文件”同时用于只读探测和导入。导入会重新校验全部文件、\
+                         清单摘要、QEMU 哈希与三份固件；已有目录与机器绑定不会被覆盖。\
+                         点击“导入并登记”即确认该目录是你信任的来源。",
+                    ),
+            );
+        if let Some(error) = state.error.as_ref() {
+            body = body.child(probe_error_panel(cx, error));
+        }
+        if let Some(inspection) = state.inspection.as_ref() {
+            let approved = inspection.approved;
+            let mut rows = v_flex().w_full().gap_1();
+            rows = rows
+                .child(setup_row(
+                    cx,
+                    "运行时",
+                    format!("{} · API {}", inspection.kind, inspection.runtime_api),
+                ))
+                .child(setup_row(
+                    cx,
+                    "版本 / commit",
+                    format!("{} · {}", inspection.version, inspection.full_commit),
+                ))
+                .child(setup_row(
+                    cx,
+                    "清单摘要",
+                    short_hash(&inspection.manifest_sha256),
+                ))
+                .child(setup_row(
+                    cx,
+                    "QEMU 哈希",
+                    short_hash(&inspection.engine_sha256),
+                ))
+                .child(setup_row(
+                    cx,
+                    "引导固件",
+                    if inspection.firmware.official_efi {
+                        "官方预览包 EFI".to_owned()
+                    } else {
+                        "与官方 EFI 哈希不同".to_owned()
+                    },
+                ))
+                .child(setup_row(
+                    cx,
+                    "完整性",
+                    format!(
+                        "{} 个文件 / {:.1} MiB 已复核",
+                        inspection.verified_files,
+                        inspection.total_bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                ));
+            for warning in &inspection.warnings {
+                rows = rows.child(setup_row(cx, "提示", warning.clone()));
+            }
+            if !approved {
+                body = body.child(components::notice_panel(
+                    cx,
+                    "不是已核对的 preview.3",
+                    "清单摘要、QEMU 哈希或固件哈希至少一项不同；不会提供导入。不要修改清单去凑哈希。",
+                ));
+            }
+            body = body.child(components::card(cx).child(v_flex().p_4().gap_1().child(rows)));
+        }
+        if let Some(registration) = state.registration.as_ref() {
+            let mut extra = v_flex().w_full().gap_1();
+            extra = extra
+                .child(setup_row(
+                    cx,
+                    "已登记",
+                    format!("{} ({})", registration.version, registration.build),
+                ))
+                .child(setup_row(
+                    cx,
+                    "数据根副本",
+                    registration.destination.clone(),
+                ))
+                .child(setup_row(
+                    cx,
+                    "状态",
+                    "已注册；未安装，也不会自动启动".to_owned(),
+                ));
+            if let Some(firmware) = registration.user_firmware.as_ref() {
+                extra = extra.child(setup_row(
+                    cx,
+                    "用户固件",
+                    format!(
+                        "{} · {}（只读复用）",
+                        firmware.label,
+                        short_hash(&firmware.sha256)
+                    ),
+                ));
+            }
+            body = body.child(components::card(cx).child(v_flex().p_4().gap_1().child(extra)));
+        }
+        if state.inspection.is_none() && state.registration.is_none() && state.error.is_none() {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("尚未检查。填写目录后点击“检查来源”；检查不会执行任何运行时程序。"),
+            );
+        }
+        components::card(cx)
+            .child(v_flex().p_4().gap_3().child(body))
             .into_any_element()
     }
 
@@ -741,6 +919,42 @@ impl SettingsView {
                 ),
             )
             .into_any_element()
+    }
+}
+
+/// Compact label/value row for the runtime import card. Values are user data
+/// returned by the backend; no path is invented by the view.
+fn setup_row(cx: &App, label: &'static str, value: impl Into<SharedString>) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .py_1()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .max_w(px(420.))
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(cx.theme().foreground)
+                .child(value.into()),
+        )
+        .into_any_element()
+}
+
+/// Shorten a digest for display; the full value is not needed in the card and
+/// a user can re-run the check without reading a 64-character string.
+fn short_hash(hash: &str) -> String {
+    if hash.len() > 16 {
+        format!("{}…{}", &hash[..8], &hash[hash.len() - 8..])
+    } else {
+        hash.to_owned()
     }
 }
 

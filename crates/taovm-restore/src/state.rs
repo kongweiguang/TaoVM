@@ -1,0 +1,2264 @@
+// @author kongweiguang
+//!
+//! 每机安装状态、preview.3 介质回执与阶段决策。
+//!
+//! 状态机把“恢复 → 首次启动 → 设置助理 → 就绪”拆成显式阶段，并把进程状态与
+//! 串口证据分开保存。中断恢复时只复用已有介质与系统盘，不重新制作介质、不删除
+//! 虚拟机；拒绝/FDR/未知阶段永远不会被自动重跑。所有路径与日志偏移都持久化，
+//! 重启后可以从 serial.log 的已读位置继续。
+//!
+//! 关键边界：`next_action` 只描述“该做什么”，不生成未持久化的启动许可证；
+//! `begin_launch` 先把 `Launching` 写进状态，再返回带 permit 的 `LaunchSpec`。
+//! P08 必须按这个顺序执行，崩溃后才只需对账而不会重复启动。
+
+use crate::command::{
+    BootPlanExpectation, LaunchPhase, MediaPaths, ProcessCommand, QemuRequirements,
+    RuntimeCommandPaths, build_boot_plan_command, build_media_prepare_command,
+    validate_media_paths,
+};
+use crate::error::{Diagnostic, Error, ErrorCode, Result};
+use crate::fsx::{
+    canonicalize_existing, ensure_existing_dir, ensure_regular_file, is_within, read_json,
+    same_canonical_path, sha256_file, validate_sha256_hex,
+};
+use crate::image::IpswIdentity;
+use crate::layout::RecoveryLayout;
+use crate::p04::P04BindingRecord;
+use crate::runtime::RuntimeIdentity;
+use crate::serial::{SerialFailure, SerialMode, SerialProgress};
+use crate::time::{Timestamp, elapsed_ms};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use taovm_images::{
+    CancelToken as ImageCancelToken, FnProgress, HashOptions, ImageError, ProgressSink,
+};
+use uuid::Uuid;
+
+/// 状态文件 schema；字段含义变化必须递增。
+pub const RECORD_SCHEMA_VERSION: u32 = 1;
+/// 恢复总超时，上游默认 4 小时。
+pub const RESTORE_TOTAL_TIMEOUT_MS: i64 = 4 * 60 * 60 * 1000;
+/// 串口静置超时，上游默认 20 分钟。
+pub const RESTORE_SILENCE_TIMEOUT_MS: i64 = 20 * 60 * 1000;
+/// 首次启动总/静置超时，上游默认 20 分钟。
+pub const FIRST_BOOT_TIMEOUT_MS: i64 = 20 * 60 * 1000;
+/// 设置助理等待首帧的超时。
+pub const SETUP_FRAME_TIMEOUT_MS: i64 = 20 * 60 * 1000;
+/// 启动请求发出后等待 P08 回报 PID 的上限。
+pub const LAUNCH_ACK_TIMEOUT_MS: i64 = 5 * 60 * 1000;
+/// 同一阶段最多尝试次数，防止自动/人工重试无限循环。
+pub const MAX_STAGE_ATTEMPTS: u32 = 3;
+/// 恢复进程未写完成标记就退出时的稳定文案。
+pub const RESTORE_UNFINISHED_TEXT: &str = "ARM macOS system restore did not finish (the process exited before the completion marker); installation media and system disk are retained; start again to retry from the beginning";
+
+/// 安装阶段。前五个与 preview.3 上游阶段对应，后四个是 TaoVM 的控制阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Preparing,
+    Prepared,
+    MediaReady,
+    Restoring,
+    FirstBoot,
+    SetupAssistant,
+    Ready,
+    Blocked,
+    Failed,
+}
+
+impl Stage {
+    /// 稳定阶段名，用于日志和 P08 状态映射。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Prepared => "prepared",
+            Self::MediaReady => "restore_pending",
+            Self::Restoring => "restoring",
+            Self::FirstBoot => "first_boot",
+            Self::SetupAssistant => "setup_assistant",
+            Self::Ready => "ready",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// 是否处于上游可继续观察/自动续接的安装阶段。
+    pub const fn is_install_stage(self) -> bool {
+        matches!(
+            self,
+            Self::MediaReady | Self::Restoring | Self::FirstBoot | Self::SetupAssistant
+        )
+    }
+
+    /// 是否已经到达需要用户完成设置助理或桌面。
+    pub const fn is_terminal_success(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// 是否需要已校验介质才能继续。Failed/Blocked 可能发生在介质之前，因此不在此列。
+    pub const fn requires_media(self) -> bool {
+        matches!(
+            self,
+            Self::MediaReady
+                | Self::Restoring
+                | Self::FirstBoot
+                | Self::SetupAssistant
+                | Self::Ready
+        )
+    }
+
+    /// 任务取消策略。恢复写盘/自动重启属于不可取消期：请求只能记录，
+    /// 实际停止要由 P08 显式停止进程后在下一个检查点生效。
+    pub const fn cancel_policy(self) -> CancelPolicy {
+        match self {
+            Self::Preparing | Self::Prepared | Self::MediaReady => CancelPolicy::Allowed,
+            Self::Restoring | Self::FirstBoot | Self::SetupAssistant => CancelPolicy::RecordOnly,
+            Self::Ready | Self::Blocked | Self::Failed => CancelPolicy::NotRunning,
+        }
+    }
+}
+
+/// 取消语义；与 P04 任务模型的 CancelRequested 对齐，不把“记录请求”当成已停止。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelPolicy {
+    Allowed,
+    RecordOnly,
+    NotRunning,
+}
+
+/// 进程状态。`Launching` 必须先持久化，再允许 P08 spawn，确保崩溃后不会重复启动。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProcessState {
+    NotStarted,
+    Launching {
+        permit_id: Uuid,
+        requested_at: Timestamp,
+    },
+    Running {
+        permit_id: Uuid,
+        pid: u32,
+        started_at: Timestamp,
+    },
+    Exited {
+        permit_id: Uuid,
+        exit_code: Option<i32>,
+        at: Timestamp,
+    },
+}
+
+impl ProcessState {
+    /// 是否有已发出但尚未确认的启动请求；此时禁止再次 spawn。
+    pub fn is_launching(&self) -> bool {
+        matches!(self, Self::Launching { .. })
+    }
+
+    /// 是否有已确认运行的进程。
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    /// 是否仍占用一个运行中的进程/启动请求。
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Launching { .. } | Self::Running { .. })
+    }
+
+    /// 当前 PID，供 P08 对账。
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Running { pid, .. } => Some(*pid),
+            _ => None,
+        }
+    }
+
+    /// 当前 permit，供 P08 证明启动请求与回报匹配。
+    pub fn permit_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Launching { permit_id, .. }
+            | Self::Running { permit_id, .. }
+            | Self::Exited { permit_id, .. } => Some(*permit_id),
+            Self::NotStarted => None,
+        }
+    }
+}
+
+/// 一次启动的许可证。持久化在状态中，P08 的 ACK 必须带回同一个 ID。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchPermit {
+    pub id: Uuid,
+    pub machine_id: Uuid,
+    pub phase: LaunchPhase,
+    pub attempt: u32,
+    pub requested_at: Timestamp,
+}
+
+/// P08 启动成功的回报。`qemu_args_sha256` 用于证明实际参数与计划一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchAck {
+    pub permit_id: Uuid,
+    pub pid: u32,
+    pub started_at: Timestamp,
+    pub qemu_args_sha256: String,
+    pub qmp_socket: PathBuf,
+}
+
+/// 交给 P08 的完整启动描述：先跑 boot-plan，再按 QemuRequirements 改写并启动 QEMU。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchSpec {
+    pub phase: LaunchPhase,
+    pub attempt: u32,
+    pub permit: LaunchPermit,
+    pub boot_plan_command: ProcessCommand,
+    pub boot_plan_expectation: BootPlanExpectation,
+    pub qemu: QemuRequirements,
+    pub serial_log: PathBuf,
+    pub qemu_stdout_log: PathBuf,
+    pub qemu_stderr_log: PathBuf,
+    pub timeout_ms: u64,
+}
+
+/// 恢复尝试。`wrote_any` 区分“启动后没写任何东西”和“写了一半中断”，前者可安静退回。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreAttempt {
+    pub attempt: u32,
+    pub started_at: Timestamp,
+    pub last_serial_growth_at: Timestamp,
+    pub log_offset: u64,
+    pub wrote_any: bool,
+    pub development_restore: bool,
+    pub process: ProcessState,
+    pub completion: CompletionEvidence,
+    pub last_progress: Option<SerialProgress>,
+    pub user_stopped: bool,
+    pub retry_pending: bool,
+    pub last_error: Option<Diagnostic>,
+    pub qemu_args_sha256: Option<String>,
+    pub qmp_socket: Option<PathBuf>,
+}
+
+/// 完成证据。`promoted=true` 表示已经切换到已安装启动，后续不得再挂安装盘。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionEvidence {
+    pub complete_marker_seen: bool,
+    pub wrong_mode_marker_seen: bool,
+    pub promoted: bool,
+}
+
+/// 安装后阶段（首次启动 / 设置助理）。与恢复尝试分开，避免把安装盘路径带进已安装启动。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostInstallState {
+    pub stage: Stage,
+    pub attempt: u32,
+    pub started_at: Timestamp,
+    pub last_serial_growth_at: Timestamp,
+    pub log_offset: u64,
+    pub process: ProcessState,
+    pub repair_restarted: bool,
+    pub last_progress: Option<SerialProgress>,
+    pub user_stopped: bool,
+    pub retry_pending: bool,
+    pub last_error: Option<Diagnostic>,
+    pub qemu_args_sha256: Option<String>,
+    pub qmp_socket: Option<PathBuf>,
+}
+
+/// 介质制作来源与 IPSW 路径；状态重开后无需再问 UI 要一次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePaths {
+    pub runtime_dir: PathBuf,
+    pub ipsw_path: PathBuf,
+}
+
+/// 资源与 build 约束；CPU/内存/磁盘来自 P04 机器配置，P09 不再让调用方覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourcePlan {
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub disk_gib: u64,
+    pub expected_build: String,
+    pub development_restore: bool,
+}
+
+/// Role of one media file. The restore phase uses installer+system; later phases
+/// use the installed boot volume and the writable system disk, whose content is
+/// expected to change after installation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaFileRole {
+    #[default]
+    Unknown,
+    Installer,
+    SystemDisk,
+    BootVolume,
+}
+
+/// 介质文件的完整内容证据。大小用于快速检查，SHA-256 用于启动前重算；
+/// 两者都必须匹配，尺寸相同的替换文件不能通过。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaFile {
+    pub relative: String,
+    pub bytes: u64,
+    /// Lowercase 64-character SHA-256. Older receipts may deserialize as empty;
+    /// `begin_launch` rejects those instead of booting unverified media.
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub role: MediaFileRole,
+}
+
+/// preview.3 `install.json` 回执的已校验形式。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaReceipt {
+    pub build: String,
+    pub installer: String,
+    pub boot_volume: String,
+    pub disk: String,
+    pub development_restore: bool,
+    pub install_dir: PathBuf,
+    pub installer_path: PathBuf,
+    pub system_path: PathBuf,
+    pub boot_volume_path: PathBuf,
+    pub receipt_sha256: String,
+    pub files: Vec<MediaFile>,
+    /// Hard-link identity path for the writable system disk. It shares the file
+    /// object with system.raw, so guest writes preserve identity while a same-size
+    /// replacement changes it. A receipt without this identity is rejected; no
+    /// size or timestamp fallback is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_disk_link: Option<PathBuf>,
+    /// Explicit retirement of the restore-only installer. Never set implicitly;
+    /// a FirstBoot/Setup stage may retire it after promotion, while Restore
+    /// still requires the source content.
+    #[serde(default)]
+    pub installer_retired: bool,
+    pub validated_at: Timestamp,
+}
+
+/// install.json 的原始字段；只读取后端实际写入的五个键。
+#[derive(Debug, Deserialize)]
+struct RawInstallReceipt {
+    build: String,
+    installer: String,
+    boot_volume: String,
+    disk: String,
+    development_restore: bool,
+}
+
+impl MediaReceipt {
+    /// 读取并严格校验 `install/<receipt>`。名称必须是 preview.3 的固定产物，
+    /// 所有路径必须位于 install 目录内，安装盘与系统盘必须是不同文件。
+    pub fn load_and_validate(
+        install_dir: &Path,
+        expected_build: &str,
+        expected_development_restore: bool,
+        now: Timestamp,
+    ) -> Result<Self> {
+        ensure_existing_dir(install_dir, "media install directory")?;
+        let install_dir = canonicalize_existing(install_dir, "media install directory")?;
+        let receipt_path = install_dir.join("install.json");
+        ensure_regular_file(&receipt_path, "install.json receipt")?;
+        let raw: RawInstallReceipt = read_json(&receipt_path, 1024 * 1024)?;
+        if !raw.build.eq_ignore_ascii_case(expected_build) {
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                format!(
+                    "install.json build {:?} does not match expected {:?}",
+                    raw.build, expected_build
+                ),
+            )
+            .with_remediation(
+                "use the IPSW build supported by this preview.3 runtime; do not edit install.json",
+            ));
+        }
+        if raw.development_restore != expected_development_restore {
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                format!(
+                    "install.json development_restore={} does not match requested {}",
+                    raw.development_restore, expected_development_restore
+                ),
+            ));
+        }
+        for (name, expected) in [
+            (&raw.installer, "installer.raw"),
+            (&raw.disk, "system.raw"),
+            (&raw.boot_volume, "installed-boot"),
+        ] {
+            if name != expected {
+                return Err(Error::new(
+                    ErrorCode::MediaReceiptMismatch,
+                    format!("install.json names {name:?}, expected {expected:?}"),
+                ));
+            }
+        }
+        let installer_path = install_dir.join(&raw.installer);
+        let system_path = install_dir.join(&raw.disk);
+        let boot_volume_path = install_dir.join(&raw.boot_volume);
+        for path in [&installer_path, &system_path] {
+            let bytes = ensure_regular_file(path, "media file")?;
+            if bytes == 0 {
+                return Err(Error::new(
+                    ErrorCode::MediaFileMissing,
+                    format!("media file is empty: {}", path.display()),
+                ));
+            }
+        }
+        if !boot_volume_path.is_dir() {
+            return Err(Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "installed boot volume missing: {}",
+                    boot_volume_path.display()
+                ),
+            ));
+        }
+        let boot_metadata = std::fs::symlink_metadata(&boot_volume_path)
+            .map_err(|e| Error::io(format!("stat {}", boot_volume_path.display()), &e))?;
+        if boot_metadata.file_type().is_symlink() {
+            return Err(Error::new(
+                ErrorCode::PathConflict,
+                format!(
+                    "installed boot volume is a symlink: {}",
+                    boot_volume_path.display()
+                ),
+            ));
+        }
+        let canonical_boot = canonicalize_existing(&boot_volume_path, "installed boot volume")?;
+        if !is_within(&install_dir, &canonical_boot) {
+            return Err(Error::new(
+                ErrorCode::PathEscape,
+                format!(
+                    "installed boot volume {} escapes {}",
+                    canonical_boot.display(),
+                    install_dir.display()
+                ),
+            ));
+        }
+        let stela_cfg = boot_volume_path.join("EFI").join("stela").join("stela.cfg");
+        let cfg_bytes = ensure_regular_file(&stela_cfg, "installed boot stela.cfg")?;
+        if cfg_bytes == 0 {
+            return Err(Error::new(
+                ErrorCode::MediaFileMissing,
+                format!("installed boot stela.cfg is empty: {}", stela_cfg.display()),
+            ));
+        }
+        if same_canonical_path(&installer_path, &system_path, "media files")? {
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                "installer.raw and system.raw must be different files",
+            ));
+        }
+        let receipt_digest = sha256_file(&receipt_path, None)?;
+        let installer_digest = sha256_file(&installer_path, None)?;
+        let system_digest = sha256_file(&system_path, None)?;
+        let cfg_digest = sha256_file(&stela_cfg, None)?;
+        let files = vec![
+            MediaFile {
+                relative: raw.installer.clone(),
+                bytes: installer_digest.bytes,
+                sha256: installer_digest.sha256,
+                role: MediaFileRole::Installer,
+            },
+            MediaFile {
+                relative: raw.disk.clone(),
+                bytes: system_digest.bytes,
+                sha256: system_digest.sha256,
+                role: MediaFileRole::SystemDisk,
+            },
+            MediaFile {
+                relative: format!("{}/EFI/stela/stela.cfg", raw.boot_volume),
+                bytes: cfg_digest.bytes,
+                sha256: cfg_digest.sha256,
+                role: MediaFileRole::BootVolume,
+            },
+        ];
+        let system_disk_link = ensure_system_disk_link(&install_dir, &system_path)?;
+        Ok(Self {
+            build: raw.build,
+            installer: raw.installer,
+            boot_volume: raw.boot_volume,
+            disk: raw.disk,
+            development_restore: raw.development_restore,
+            install_dir,
+            installer_path,
+            system_path,
+            boot_volume_path,
+            receipt_sha256: receipt_digest.sha256,
+            files,
+            system_disk_link: Some(system_disk_link),
+            installer_retired: false,
+            validated_at: now,
+        })
+    }
+
+    /// 恢复阶段使用 installer.raw + system.raw；首次启动使用 installed-boot + system.raw。
+    pub fn paths(&self) -> MediaPaths {
+        MediaPaths {
+            installer_raw: self.installer_path.clone(),
+            system_raw: self.system_path.clone(),
+            installed_boot: self.boot_volume_path.clone(),
+        }
+    }
+
+    /// Check only the files required by this phase. Restore consumes the source
+    /// installer and, before any launch evidence, the original system media;
+    /// FirstBoot/Setup consume installed-boot and the writable system disk.
+    pub fn verify_for_phase(&self, phase: LaunchPhase) -> Result<()> {
+        let cancel = ImageCancelToken::new();
+        let mut progress = taovm_images::NoopProgress;
+        self.verify_for_phase_with_policy(phase, true, &cancel, &mut progress)
+    }
+
+    /// Cancellable/progress-aware phase check. The callback receives bytes and
+    /// total for the current file; cancellation is checked between bounded reads
+    /// by the shared image hasher. This wrapper keeps the original-system-hash
+    /// behavior for callers that have no restore attempt context.
+    pub fn verify_for_phase_with(
+        &self,
+        phase: LaunchPhase,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<()> {
+        self.verify_for_phase_with_policy(phase, true, cancel, progress)
+    }
+
+    /// Phase check with an explicit policy for the writable system image.
+    /// `verify_system_source` is true only before the first launch/write; after
+    /// that the original media hash is no longer evidence for the writable disk.
+    pub fn verify_for_phase_with_policy(
+        &self,
+        phase: LaunchPhase,
+        verify_system_source: bool,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<()> {
+        if phase == LaunchPhase::Restore && self.installer_retired {
+            return Err(Error::new(
+                ErrorCode::MediaFileMissing,
+                "installer.raw has been explicitly retired; restore cannot start",
+            )
+            .with_remediation(
+                "create a new machine for a fresh restore; do not reuse a retired media set",
+            ));
+        }
+        let required: &[MediaFileRole] = match phase {
+            LaunchPhase::Restore if verify_system_source => {
+                &[MediaFileRole::Installer, MediaFileRole::SystemDisk]
+            }
+            LaunchPhase::Restore => &[MediaFileRole::Installer],
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => &[MediaFileRole::BootVolume],
+        };
+        self.verify_roles(required, cancel, progress)?;
+        // The writable disk identity is checked in every phase; content is only
+        // compared above when the original media is still authoritative.
+        self.verify_writable_disk()?;
+        Ok(())
+    }
+
+    /// Hash only the requested roles. Missing required roles are a hard failure
+    /// so a receipt cannot silently degrade to "nothing to check".
+    fn verify_roles(
+        &self,
+        roles: &[MediaFileRole],
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<()> {
+        for role in roles {
+            if !self.files.iter().any(|file| file.role == *role) {
+                return Err(Error::new(
+                    ErrorCode::MediaFileMissing,
+                    format!("media receipt has no {} file", role.label()),
+                )
+                .with_remediation("rebuild media with the current recovery preparation"));
+            }
+        }
+        for file in self.files.iter().filter(|file| roles.contains(&file.role)) {
+            validate_sha256_hex(&file.sha256, "media file sha256").map_err(|_| {
+                Error::new(
+                    ErrorCode::MediaReceiptMismatch,
+                    format!("media file {} has no valid content digest", file.relative),
+                )
+                .with_remediation(
+                    "rebuild media with the current recovery preparation; do not boot unverified media",
+                )
+            })?;
+            let relative = crate::fsx::safe_relative_path(&file.relative, "media file")?;
+            let path = self.install_dir.join(&relative);
+            if !crate::fsx::is_within(&self.install_dir, &path) {
+                return Err(Error::new(
+                    ErrorCode::PathEscape,
+                    format!("media file escapes install directory: {}", path.display()),
+                ));
+            }
+            let digest = media_file_digest(&path, cancel, progress)?;
+            if digest.0 != file.bytes || !digest.1.eq_ignore_ascii_case(&file.sha256) {
+                return Err(Error::new(
+                    ErrorCode::MediaReceiptMismatch,
+                    format!("media file content changed: {}", path.display()),
+                )
+                .with_remediation("rebuild media; a same-size replacement must not be launched"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicitly retire the restore-only installer after promotion. Only that
+    /// one regular file inside the install directory is removed; the writable
+    /// system disk, boot volume and all unknown paths are retained.
+    pub fn retire_installer(&mut self) -> Result<()> {
+        if self.installer_retired {
+            return Ok(());
+        }
+        if !crate::fsx::is_within(&self.install_dir, &self.installer_path) {
+            return Err(Error::new(
+                ErrorCode::PathEscape,
+                "installer.raw is outside the install directory",
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&self.installer_path).map_err(|error| {
+            Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "installer.raw is missing or unreadable: {} ({error})",
+                    self.installer_path.display()
+                ),
+            )
+        })?;
+        if crate::fsx::is_link_like(&metadata) || !metadata.is_file() {
+            return Err(Error::new(
+                ErrorCode::PathConflict,
+                "installer.raw is not a regular file",
+            )
+            .with_remediation("do not remove links or unknown entries"));
+        }
+        std::fs::remove_file(&self.installer_path).map_err(|error| {
+            Error::io(format!("remove {}", self.installer_path.display()), &error)
+        })?;
+        self.installer_retired = true;
+        Ok(())
+    }
+
+    /// The installed system disk is writable after restore. Compare its identity
+    /// (regular file, not smaller, same creation time when available), never its
+    /// content against the immutable media hash.
+    fn verify_writable_disk(&self) -> Result<()> {
+        let system = self
+            .files
+            .iter()
+            .find(|file| file.role == MediaFileRole::SystemDisk)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::MediaFileMissing,
+                    "media receipt has no system disk",
+                )
+            })?;
+        let metadata = std::fs::symlink_metadata(&self.system_path).map_err(|error| {
+            Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "installed system disk is missing or unreadable: {} ({error})",
+                    self.system_path.display()
+                ),
+            )
+        })?;
+        if crate::fsx::is_link_like(&metadata) || !metadata.is_file() {
+            return Err(Error::new(
+                ErrorCode::PathConflict,
+                format!(
+                    "installed system disk is not a regular file: {}",
+                    self.system_path.display()
+                ),
+            )
+            .with_remediation(
+                "restore the disk from the user's backup; do not substitute a link",
+            ));
+        }
+        if metadata.len() < system.bytes {
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                format!(
+                    "installed system disk shrank below its media size: {} < {}",
+                    metadata.len(),
+                    system.bytes
+                ),
+            )
+            .with_remediation("do not launch a truncated system disk"));
+        }
+        let Some(link) = &self.system_disk_link else {
+            return Err(Error::new(
+                ErrorCode::MediaFileMissing,
+                "media receipt has no bound writable-disk identity",
+            )
+            .with_remediation(
+                "recreate media with the current recovery preparation; size or timestamps are not accepted as disk identity",
+            ));
+        };
+        let link_meta = std::fs::symlink_metadata(link).map_err(|error| {
+            Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "writable disk identity link is missing: {} ({error})",
+                    link.display()
+                ),
+            )
+            .with_remediation("restore the original disk or create a new machine; do not delete the identity link")
+        })?;
+        if crate::fsx::is_link_like(&link_meta) || !link_meta.is_file() {
+            return Err(Error::new(
+                ErrorCode::PathConflict,
+                format!(
+                    "writable disk identity link is not a regular file: {}",
+                    link.display()
+                ),
+            ));
+        }
+        let same = same_file::is_same_file(&self.system_path, link).map_err(|error| {
+            Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "cannot compare writable disk identity {} with {}: {error}",
+                    self.system_path.display(),
+                    link.display()
+                ),
+            )
+            .with_remediation("do not launch when the bound disk identity cannot be verified")
+        })?;
+        if !same {
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                "installed system disk identity changed (not the bound file object)",
+            )
+            .with_remediation(
+                "do not replace the writable disk between restore attempts; restore from backup",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl MediaFileRole {
+    /// User-facing role label for diagnostics; not persisted.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Installer => "installer.raw",
+            Self::SystemDisk => "system.raw",
+            Self::BootVolume => "installed-boot",
+        }
+    }
+}
+
+/// Hash one media file with cancellation, progress and file-change detection.
+/// The image hasher is reused because it checks the opened handle identity before
+/// and after reading; a same-size replacement cannot be attributed to old bytes.
+fn media_file_digest(
+    path: &Path,
+    cancel: &ImageCancelToken,
+    progress: &mut dyn ProgressSink,
+) -> Result<(u64, String)> {
+    let options = HashOptions {
+        cancel: cancel.clone(),
+        ..HashOptions::default()
+    };
+    let mut sink = FnProgress(|observation| progress.on_progress(observation));
+    taovm_images::hash_file(path, &options, &mut sink)
+        .map(|report| (report.bytes_hashed, report.digest.to_string()))
+        .map_err(|error| match error {
+            ImageError::Cancelled => Error::new(
+                ErrorCode::Cancelled,
+                "media verification cancelled before it completed",
+            )
+            .with_remediation("retry when ready; no media was changed"),
+            ImageError::FileChanged { .. } => Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                format!("media file changed while hashing: {}", path.display()),
+            )
+            .with_remediation("do not launch a file that changed during verification"),
+            ImageError::Io { .. }
+            | ImageError::NotRegularFile { .. }
+            | ImageError::EmptyFile { .. } => Error::new(
+                ErrorCode::MediaFileMissing,
+                format!("media file is missing or unreadable: {}", path.display()),
+            ),
+            other => Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                format!("cannot verify media file {}: {other}", path.display()),
+            ),
+        })
+}
+
+/// Create (or re-verify) a hard-link identity for the writable system disk.
+/// A hard link shares the object with `system.raw`, survives guest writes, and
+/// stops matching when the path is replaced by another same-size file. Hard
+/// links are required; silently falling back to a length-only check would defeat
+/// the disk-identity guarantee.
+fn ensure_system_disk_link(install_dir: &Path, system_path: &Path) -> Result<PathBuf> {
+    let name = system_path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorCode::InvalidPath, "system disk has no file name"))?;
+    let link = install_dir.join(format!("{}.taovm-id", name.to_string_lossy()));
+    match std::fs::symlink_metadata(&link) {
+        Ok(metadata) => {
+            if crate::fsx::is_link_like(&metadata) || !metadata.is_file() {
+                return Err(Error::new(
+                    ErrorCode::PathConflict,
+                    format!(
+                        "disk identity path is not a regular file: {}",
+                        link.display()
+                    ),
+                )
+                .with_remediation(
+                    "remove only the replacement link after confirming the disk; do not guess",
+                ));
+            }
+            if !same_file::is_same_file(system_path, &link).map_err(|error| {
+                Error::io(
+                    format!(
+                        "compare disk identity {} and {}",
+                        system_path.display(),
+                        link.display()
+                    ),
+                    &error,
+                )
+            })? {
+                return Err(Error::new(
+                    ErrorCode::MediaReceiptMismatch,
+                    format!(
+                        "disk identity link no longer points to system.raw: {}",
+                        link.display()
+                    ),
+                )
+                .with_remediation(
+                    "do not replace the writable disk; restore the original file or create a new machine",
+                ));
+            }
+            Ok(link)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::hard_link(system_path, &link).map_err(|error| {
+                Error::new(
+                    ErrorCode::MediaReceiptMismatch,
+                    format!(
+                        "cannot bind writable disk identity {}: {error}",
+                        link.display()
+                    ),
+                )
+                .with_remediation(
+                    "use a filesystem with hard-link support (NTFS/APFS) for the recovery directory; do not weaken identity checks",
+                )
+            })?;
+            Ok(link)
+        }
+        Err(error) => Err(Error::io(format!("stat {}", link.display()), &error)),
+    }
+}
+
+/// 每机完整状态。字段只追加不重命名，`schema_version` 控制迁移。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallRecord {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub machine_id: Uuid,
+    pub display_name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub stage: Stage,
+    pub source: SourcePaths,
+    pub runtime: RuntimeIdentity,
+    pub image: IpswIdentity,
+    pub resources: ResourcePlan,
+    pub p04: P04BindingRecord,
+    /// Monotonic fact that a launch was authorized and may have accessed or
+    /// written system.raw. Set before `begin_launch` returns and never cleared;
+    /// this must not depend on serial log progress. A later failed launch cannot
+    /// erase the fact from an earlier attempt.
+    #[serde(default)]
+    pub system_disk_exposed: bool,
+    pub media: Option<MediaReceipt>,
+    pub restore: Option<RestoreAttempt>,
+    pub post_install: Option<PostInstallState>,
+    pub last_error: Option<Diagnostic>,
+    pub notices: Vec<String>,
+}
+
+impl InstallRecord {
+    /// 创建 Prepared 记录。参数与持久化字段一一对应，保持构造处可读；调用方只在
+    /// 预检通过后使用，不能把未校验的 runtime/image 传进来。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        machine_id: Uuid,
+        display_name: String,
+        now: Timestamp,
+        source: SourcePaths,
+        runtime: RuntimeIdentity,
+        image: IpswIdentity,
+        resources: ResourcePlan,
+        p04: P04BindingRecord,
+    ) -> Self {
+        Self {
+            schema_version: RECORD_SCHEMA_VERSION,
+            revision: 1,
+            machine_id,
+            display_name,
+            created_at: now.clone(),
+            updated_at: now,
+            stage: Stage::Prepared,
+            source,
+            runtime,
+            image,
+            resources,
+            p04,
+            system_disk_exposed: false,
+            media: None,
+            restore: None,
+            post_install: None,
+            last_error: None,
+            notices: Vec::new(),
+        }
+    }
+
+    /// 加载/提交前的一致性检查，防止手工编辑把状态推进到没有证据的阶段。
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != RECORD_SCHEMA_VERSION {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                format!(
+                    "unsupported state schema {} (expected {})",
+                    self.schema_version, RECORD_SCHEMA_VERSION
+                ),
+            ));
+        }
+        if self.p04.machine_id != self.machine_id {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "P04 binding machine id does not match state machine id",
+            ));
+        }
+        if self.stage.requires_media() && self.media.is_none() {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "stage requires a validated media receipt",
+            ));
+        }
+        if !self.system_disk_exposed
+            && matches!(
+                self.stage,
+                Stage::Restoring | Stage::FirstBoot | Stage::SetupAssistant | Stage::Ready
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "stage implies a possible disk launch but the exposure fact is missing",
+            )
+            .with_remediation(
+                "inspect the original disk and recovery evidence; do not re-hash the writable disk as if it were media",
+            ));
+        }
+        if self.stage == Stage::Restoring && self.restore.is_none() {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "restoring stage has no restore attempt",
+            ));
+        }
+        if matches!(self.stage, Stage::FirstBoot | Stage::SetupAssistant)
+            && self.post_install.is_none()
+        {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "post-install stage has no post-install state",
+            ));
+        }
+        if let Some(post) = &self.post_install
+            && post.stage != self.stage
+            && matches!(self.stage, Stage::FirstBoot | Stage::SetupAssistant)
+        {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "post-install state stage does not match record stage",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 记录已校验介质。相同回执重复记录是幂等的；不同回执拒绝，防止静默换介质。
+    pub fn record_media(&mut self, receipt: MediaReceipt, now: Timestamp) -> Result<()> {
+        if let Some(existing) = &self.media {
+            if existing.receipt_sha256 == receipt.receipt_sha256 {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                "a different media receipt is already bound to this machine",
+            )
+            .with_remediation("create a new machine for a different IPSW/media set; do not replace media in place"));
+        }
+        if !matches!(self.stage, Stage::Prepared | Stage::MediaReady) {
+            return Err(Error::new(
+                ErrorCode::StageTransitionInvalid,
+                format!("cannot attach media in stage {}", self.stage.as_str()),
+            ));
+        }
+        self.media = Some(receipt);
+        self.stage = Stage::MediaReady;
+        self.restore = None;
+        self.post_install = None;
+        self.last_error = None;
+        self.notices.clear();
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// 显式退役恢复专用 installer.raw。只在首次启动/设置助理/就绪阶段可用；
+    /// 不自动删除，不接受“腾空间”之类的隐式路径。
+    pub fn retire_installer_media(&mut self, now: Timestamp) -> Result<()> {
+        if !matches!(
+            self.stage,
+            Stage::FirstBoot | Stage::SetupAssistant | Stage::Ready
+        ) {
+            return Err(Error::new(
+                ErrorCode::StageTransitionInvalid,
+                format!(
+                    "cannot retire installer.raw in stage {}",
+                    self.stage.as_str()
+                ),
+            )
+            .with_remediation(
+                "retire only after the restore is promoted; keep the installer for restore/retry",
+            ));
+        }
+        let media = self.media.as_mut().ok_or_else(|| {
+            Error::new(
+                ErrorCode::MediaNotReady,
+                "cannot retire installer.raw without a media receipt",
+            )
+        })?;
+        media.retire_installer()?;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// 为某个阶段持久化 `Launching` 并生成启动描述。状态必须先由调用方提交，
+    /// 再让 P08 执行；这样崩溃后最多需要一次进程对账，不会重复启动。
+    pub fn begin_launch(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        serial_size: u64,
+        layout: &RecoveryLayout,
+    ) -> Result<LaunchSpec> {
+        let permit_id = Uuid::new_v4();
+        if let Some(media) = &self.media {
+            // Before the first launch/write, the original system.raw content is
+            // still authoritative. Once a launch may have exposed the writable
+            // disk, only the bound disk identity is checked; hashing old media
+            // again would reject a legitimate restore retry. This fact is
+            // persisted and monotonic, not derived from serial log progress.
+            let verify_system_source = !self.system_disk_exposed;
+            let cancel = ImageCancelToken::new();
+            let mut progress = taovm_images::NoopProgress;
+            media.verify_for_phase_with_policy(
+                phase,
+                verify_system_source,
+                &cancel,
+                &mut progress,
+            )?;
+        }
+        match phase {
+            LaunchPhase::Restore => self.begin_restore(now.clone(), serial_size, permit_id)?,
+            LaunchPhase::FirstBoot => {
+                self.begin_post_install(Stage::FirstBoot, now.clone(), serial_size, permit_id)?
+            }
+            LaunchPhase::SetupAssistant => {
+                self.begin_post_install(Stage::SetupAssistant, now.clone(), serial_size, permit_id)?
+            }
+        }
+        // Persist the possibility of disk access before returning a launch spec;
+        // P08 must commit this state before spawning. Never reset on retry failure.
+        self.system_disk_exposed = true;
+        self.updated_at = now.clone();
+        let permit = LaunchPermit {
+            id: permit_id,
+            machine_id: self.machine_id,
+            phase,
+            attempt: self.current_attempt(phase),
+            requested_at: now,
+        };
+        self.build_launch_spec(layout, phase, permit)
+    }
+
+    /// 开始/重试恢复。恢复完成但尚未提升时拒绝再次启动，必须先走提升逻辑。
+    fn begin_restore(&mut self, now: Timestamp, serial_size: u64, permit_id: Uuid) -> Result<()> {
+        // 只有待启动或可重试的恢复阶段允许进入；Failed/Blocked/Ready 一律拒绝，
+        // 防止把拒绝或未知阶段包装成一次新尝试。
+        if !matches!(self.stage, Stage::MediaReady | Stage::Restoring) {
+            return Err(Error::new(
+                ErrorCode::StageTransitionInvalid,
+                format!("cannot launch restore from stage {}", self.stage.as_str()),
+            ));
+        }
+        if self.media.is_none() {
+            return Err(Error::new(
+                ErrorCode::MediaNotReady,
+                "cannot launch restore before media is built and validated",
+            ));
+        }
+        let attempt = if let Some(restore) = &self.restore {
+            if restore.process.is_active() {
+                return Err(Error::new(
+                    ErrorCode::LaunchAlreadyPending,
+                    "restore process is already launching or running",
+                ));
+            }
+            if restore.completion.complete_marker_seen {
+                return Err(Error::new(
+                    ErrorCode::StageTransitionInvalid,
+                    "restore already reached its completion marker; promote to first boot instead",
+                ));
+            }
+            restore.attempt + 1
+        } else {
+            1
+        };
+        if attempt > MAX_STAGE_ATTEMPTS {
+            return Err(Error::new(
+                ErrorCode::RetryNotAllowed,
+                format!("restore attempt {attempt} exceeds the {MAX_STAGE_ATTEMPTS}-attempt limit"),
+            )
+            .with_remediation(
+                "inspect serial.log and the data directory; do not loop destructive restores",
+            ));
+        }
+        self.stage = Stage::Restoring;
+        self.restore = Some(RestoreAttempt {
+            attempt,
+            started_at: now.clone(),
+            last_serial_growth_at: now.clone(),
+            log_offset: serial_size,
+            wrote_any: false,
+            development_restore: self.resources.development_restore,
+            process: ProcessState::Launching {
+                permit_id,
+                requested_at: now,
+            },
+            completion: CompletionEvidence::default(),
+            last_progress: None,
+            user_stopped: false,
+            retry_pending: false,
+            last_error: None,
+            qemu_args_sha256: None,
+            qmp_socket: None,
+        });
+        self.last_error = None;
+        self.post_install = None;
+        Ok(())
+    }
+
+    /// 开始/重试首次启动或设置助理。FirstBoot → SetupAssistant 是自动续接，不是重跑安装。
+    fn begin_post_install(
+        &mut self,
+        phase_stage: Stage,
+        now: Timestamp,
+        serial_size: u64,
+        permit_id: Uuid,
+    ) -> Result<()> {
+        let transition_to_setup =
+            phase_stage == Stage::SetupAssistant && self.stage == Stage::FirstBoot;
+        if !transition_to_setup && self.stage != phase_stage {
+            return Err(Error::new(
+                ErrorCode::StageTransitionInvalid,
+                format!(
+                    "cannot launch {:?} from stage {}",
+                    phase_stage,
+                    self.stage.as_str()
+                ),
+            ));
+        }
+        let previous = self.post_install.clone();
+        if let Some(post) = &previous
+            && post.process.is_active()
+        {
+            return Err(Error::new(
+                ErrorCode::LaunchAlreadyPending,
+                "post-install process is already launching or running",
+            ));
+        }
+        let attempt = if transition_to_setup {
+            1
+        } else {
+            previous.as_ref().map_or(1, |post| post.attempt + 1)
+        };
+        if attempt > MAX_STAGE_ATTEMPTS {
+            return Err(Error::new(
+                ErrorCode::RetryNotAllowed,
+                format!(
+                    "post-install attempt {attempt} exceeds the {MAX_STAGE_ATTEMPTS}-attempt limit"
+                ),
+            ));
+        }
+        let repair_restarted =
+            transition_to_setup || previous.as_ref().is_some_and(|post| post.repair_restarted);
+        self.stage = phase_stage;
+        self.post_install = Some(PostInstallState {
+            stage: phase_stage,
+            attempt,
+            started_at: now.clone(),
+            last_serial_growth_at: now.clone(),
+            log_offset: serial_size,
+            process: ProcessState::Launching {
+                permit_id,
+                requested_at: now,
+            },
+            repair_restarted,
+            last_progress: None,
+            user_stopped: false,
+            retry_pending: false,
+            last_error: None,
+            qemu_args_sha256: None,
+            qmp_socket: None,
+        });
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// 返回当前阶段尝试号，供 permit 与 LaunchSpec 使用。
+    fn current_attempt(&self, phase: LaunchPhase) -> u32 {
+        match phase {
+            LaunchPhase::Restore => self.restore.as_ref().map_or(1, |value| value.attempt),
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
+                self.post_install.as_ref().map_or(1, |value| value.attempt)
+            }
+        }
+    }
+
+    /// 确认 P08 已启动进程。重复 ACK 同一个 permit/PID 是幂等的；不同 permit 拒绝。
+    pub fn acknowledge_launch(&mut self, ack: LaunchAck) -> Result<()> {
+        validate_sha256_hex(&ack.qemu_args_sha256, "launch qemu_args_sha256")?;
+        let stage = self.stage;
+        let process = match stage {
+            Stage::Restoring => self.restore.as_mut().map(|value| &mut value.process),
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                self.post_install.as_mut().map(|value| &mut value.process)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::LaunchNotReconciled,
+                "no active launch slot for acknowledgement",
+            )
+        })?;
+        let current = process.clone();
+        match current {
+            ProcessState::Launching { permit_id, .. } if permit_id == ack.permit_id => {
+                *process = ProcessState::Running {
+                    permit_id: ack.permit_id,
+                    pid: ack.pid,
+                    started_at: ack.started_at.clone(),
+                };
+            }
+            ProcessState::Running { permit_id, pid, .. }
+                if permit_id == ack.permit_id && pid == ack.pid => {}
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::LaunchNotReconciled,
+                    format!(
+                        "launch acknowledgement {} does not match the pending permit",
+                        ack.permit_id
+                    ),
+                ));
+            }
+        }
+        match stage {
+            Stage::Restoring => {
+                if let Some(restore) = &mut self.restore {
+                    restore.qemu_args_sha256 = Some(ack.qemu_args_sha256);
+                    restore.qmp_socket = Some(ack.qmp_socket);
+                }
+            }
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                if let Some(post) = &mut self.post_install {
+                    post.qemu_args_sha256 = Some(ack.qemu_args_sha256);
+                    post.qmp_socket = Some(ack.qmp_socket);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 合并串口进度。恢复完成标记出现后不追认失败；错误模式标记直接阻断。
+    /// `next_offset` 必须不小于已记录偏移，否则说明日志被截断/轮转。
+    pub fn observe_serial(
+        &mut self,
+        progress: SerialProgress,
+        next_offset: u64,
+        now: Timestamp,
+    ) -> Result<()> {
+        if self.stage == Stage::Restoring {
+            let restore = self.restore.as_mut().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StateCorrupt,
+                    "restoring stage has no restore attempt",
+                )
+            })?;
+            if next_offset < restore.log_offset {
+                return Err(Error::new(
+                    ErrorCode::SerialUnreadable,
+                    "serial log moved backwards; refusing to skip completion evidence",
+                ));
+            }
+            if next_offset > restore.log_offset {
+                restore.wrote_any = true;
+                restore.last_serial_growth_at = now.clone();
+            }
+            restore.log_offset = next_offset;
+            restore.last_progress = Some(progress.clone());
+            if progress.wrong_mode_marker_seen {
+                let diagnostic = Error::new(
+                    ErrorCode::StageTransitionInvalid,
+                    "serial log shows the completion marker for a different restore mode",
+                )
+                .with_remediation(
+                    "inspect serial.log and recreate media with the intended mode; do not promote",
+                )
+                .at_stage(Stage::Restoring.as_str())
+                .diagnostic;
+                self.stage = Stage::Blocked;
+                self.last_error = Some(diagnostic);
+                return Ok(());
+            }
+            if progress.complete_marker_seen {
+                restore.completion.complete_marker_seen = true;
+                return Ok(());
+            }
+            if let Some(failure) = &progress.failure {
+                let diagnostic = diagnostic_from_failure(failure, Stage::Restoring);
+                if failure.retryable {
+                    restore.retry_pending = true;
+                    restore.last_error = Some(diagnostic.clone());
+                    self.last_error = Some(diagnostic);
+                } else {
+                    restore.retry_pending = false;
+                    restore.last_error = Some(diagnostic.clone());
+                    self.last_error = Some(diagnostic);
+                    self.stage = Stage::Failed;
+                }
+            }
+            return Ok(());
+        }
+        if matches!(self.stage, Stage::FirstBoot | Stage::SetupAssistant) {
+            let stage = self.stage;
+            let post = self.post_install.as_mut().ok_or_else(|| {
+                Error::new(ErrorCode::StateCorrupt, "post-install stage has no state")
+            })?;
+            if next_offset < post.log_offset {
+                return Err(Error::new(
+                    ErrorCode::SerialUnreadable,
+                    "serial log moved backwards; refusing to skip completion evidence",
+                ));
+            }
+            if next_offset > post.log_offset {
+                post.last_serial_growth_at = now.clone();
+            }
+            post.log_offset = next_offset;
+            post.last_progress = Some(progress.clone());
+            if progress.desktop_or_login_ready {
+                post.retry_pending = false;
+                post.last_error = None;
+                self.last_error = None;
+                self.stage = Stage::Ready;
+                return Ok(());
+            }
+            if stage == Stage::FirstBoot && progress.frame_ready {
+                self.stage = Stage::SetupAssistant;
+                post.stage = Stage::SetupAssistant;
+                post.repair_restarted = true;
+            }
+            if progress.watchdog_reset {
+                push_notice(&mut self.notices, "watchdog_reset");
+            }
+            if let Some(failure) = &progress.failure {
+                let diagnostic = diagnostic_from_failure(failure, self.stage);
+                if failure.retryable {
+                    post.retry_pending = true;
+                    post.last_error = Some(diagnostic.clone());
+                    self.last_error = Some(diagnostic);
+                } else {
+                    post.retry_pending = false;
+                    post.last_error = Some(diagnostic.clone());
+                    self.last_error = Some(diagnostic);
+                    self.stage = Stage::Failed;
+                }
+            }
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::StageTransitionInvalid,
+            format!(
+                "cannot merge serial progress in stage {}",
+                self.stage.as_str()
+            ),
+        ))
+    }
+
+    /// 处理进程退出并决定自动续接/重试/失败。调用前应先合并本次串口进度。
+    pub fn on_process_exit(
+        &mut self,
+        exit_code: Option<i32>,
+        progress: &SerialProgress,
+        serial_size: u64,
+        now: Timestamp,
+    ) -> Result<ExitDecision> {
+        // 先用退出前的阶段确定这是哪一次尝试；串口合并可能把 FirstBoot 推进到
+        // SetupAssistant，但退出的进程仍应走 first-boot 决策。
+        let phase = match self.stage {
+            Stage::Restoring => LaunchPhase::Restore,
+            Stage::FirstBoot => LaunchPhase::FirstBoot,
+            Stage::SetupAssistant => LaunchPhase::SetupAssistant,
+            Stage::Ready => {
+                self.mark_any_active_process_exited(exit_code, now.clone())?;
+                return Ok(ExitDecision::Ready);
+            }
+            Stage::Failed => {
+                self.mark_any_active_process_exited(exit_code, now.clone())?;
+                return Ok(ExitDecision::Failed);
+            }
+            Stage::Blocked => {
+                self.mark_any_active_process_exited(exit_code, now.clone())?;
+                return Ok(ExitDecision::NeedsUser {
+                    reason: "stage is blocked pending user decision".to_string(),
+                });
+            }
+            _ => {
+                return Ok(ExitDecision::NeedsUser {
+                    reason: format!("process exited in stage {}", self.stage.as_str()),
+                });
+            }
+        };
+        self.observe_serial(progress.clone(), serial_size, now.clone())?;
+        if matches!(self.stage, Stage::Ready | Stage::Failed | Stage::Blocked) {
+            self.mark_process_exited(phase, exit_code, now.clone())?;
+            return match self.stage {
+                Stage::Ready => Ok(ExitDecision::Ready),
+                Stage::Failed => Ok(ExitDecision::Failed),
+                Stage::Blocked => Ok(ExitDecision::NeedsUser {
+                    reason: "stage is blocked pending user decision".to_string(),
+                }),
+                _ => Ok(ExitDecision::NeedsUser {
+                    reason: "unexpected stage after serial merge".to_string(),
+                }),
+            };
+        }
+        self.mark_process_exited(phase, exit_code, now.clone())?;
+        if self.user_stopped(phase) {
+            return Ok(ExitDecision::Stopped);
+        }
+        match phase {
+            LaunchPhase::Restore => self.exit_restore(progress, serial_size, now),
+            LaunchPhase::FirstBoot => self.exit_first_boot(progress, serial_size, now),
+            LaunchPhase::SetupAssistant => self.exit_setup_assistant(progress),
+        }
+    }
+
+    /// 把当前阶段进程标记为 Exited；保留原 permit 以证明是哪一次尝试退出。
+    fn mark_process_exited(
+        &mut self,
+        phase: LaunchPhase,
+        exit_code: Option<i32>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let process = match phase {
+            LaunchPhase::Restore => self.restore.as_mut().map(|value| &mut value.process),
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
+                self.post_install.as_mut().map(|value| &mut value.process)
+            }
+        }
+        .ok_or_else(|| Error::new(ErrorCode::StateCorrupt, "missing process state"))?;
+        let permit_id = process
+            .permit_id()
+            .ok_or_else(|| Error::new(ErrorCode::LaunchNotReconciled, "process has no permit"))?;
+        *process = ProcessState::Exited {
+            permit_id,
+            exit_code,
+            at: now,
+        };
+        Ok(())
+    }
+
+    /// 在阶段已经变成 Ready/Failed/Blocked 后，仍把实际退出的进程标记为 Exited。
+    /// 否则 P08 停止 QEMU 后状态会一直显示 Running，后续对账和诊断都会失真。
+    fn mark_any_active_process_exited(
+        &mut self,
+        exit_code: Option<i32>,
+        now: Timestamp,
+    ) -> Result<()> {
+        if self
+            .restore
+            .as_ref()
+            .is_some_and(|restore| restore.process.is_active())
+        {
+            self.mark_process_exited(LaunchPhase::Restore, exit_code, now.clone())?;
+        }
+        if let Some(post) = &self.post_install
+            && post.process.is_active()
+        {
+            let phase = if post.stage == Stage::FirstBoot {
+                LaunchPhase::FirstBoot
+            } else {
+                LaunchPhase::SetupAssistant
+            };
+            self.mark_process_exited(phase, exit_code, now)?;
+        }
+        Ok(())
+    }
+
+    /// 恢复退出决策：完成标记优先提升；可重试失败保留介质与磁盘；其余终止。
+    fn exit_restore(
+        &mut self,
+        progress: &SerialProgress,
+        serial_size: u64,
+        now: Timestamp,
+    ) -> Result<ExitDecision> {
+        let (complete, wrong, wrote_any) = {
+            let restore = self.restore.as_ref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StateCorrupt,
+                    "restoring stage has no restore attempt",
+                )
+            })?;
+            (
+                restore.completion.complete_marker_seen,
+                restore.completion.wrong_mode_marker_seen,
+                restore.wrote_any,
+            )
+        };
+        if complete {
+            if wrong {
+                return Ok(ExitDecision::NeedsUser {
+                    reason: "wrong restore mode marker".to_string(),
+                });
+            }
+            self.promote_after_restore(serial_size, now)?;
+            return Ok(ExitDecision::LaunchFirstBoot);
+        }
+        if let Some(error) = &self.last_error
+            && !error.retryable
+        {
+            self.stage = Stage::Failed;
+            return Ok(ExitDecision::Failed);
+        }
+        if let Some(failure) = &progress.failure
+            && failure.retryable
+        {
+            return Ok(ExitDecision::RetryAvailable {
+                phase: LaunchPhase::Restore,
+            });
+        }
+        if wrote_any {
+            let diagnostic = Error::new(ErrorCode::RestoreIncomplete, RESTORE_UNFINISHED_TEXT)
+                .retryable(true)
+                .at_stage(Stage::Restoring.as_str())
+                .with_remediation(
+                    "start the same machine again; media and disk are retained and will be reused",
+                )
+                .diagnostic;
+            if let Some(restore) = &mut self.restore {
+                restore.retry_pending = true;
+                restore.last_error = Some(diagnostic.clone());
+            }
+            self.last_error = Some(diagnostic);
+            return Ok(ExitDecision::RetryAvailable {
+                phase: LaunchPhase::Restore,
+            });
+        }
+        // 进程在写入任何串口内容前退出：没有证据表明安装器动过盘，安静退回待启动。
+        self.stage = Stage::MediaReady;
+        self.last_error = None;
+        if let Some(restore) = &mut self.restore {
+            restore.retry_pending = true;
+            restore.last_error = None;
+        }
+        push_notice(&mut self.notices, "restore_exited_before_writing");
+        Ok(ExitDecision::RetryAvailable {
+            phase: LaunchPhase::Restore,
+        })
+    }
+
+    /// 首次启动退出决策：Metal 修复重启或首帧进入设置助理；缺少证据则允许人工重试。
+    fn exit_first_boot(
+        &mut self,
+        progress: &SerialProgress,
+        serial_size: u64,
+        now: Timestamp,
+    ) -> Result<ExitDecision> {
+        if self.stage == Stage::Ready {
+            return Ok(ExitDecision::Ready);
+        }
+        if let Some(error) = &self.last_error
+            && !error.retryable
+        {
+            self.stage = Stage::Failed;
+            return Ok(ExitDecision::Failed);
+        }
+        if progress.desktop_or_login_ready {
+            self.stage = Stage::Ready;
+            self.last_error = None;
+            return Ok(ExitDecision::Ready);
+        }
+        if (progress.bundle_repair_restart && progress.restart_code_15) || progress.frame_ready {
+            self.enter_setup_assistant(serial_size, now)?;
+            return Ok(ExitDecision::LaunchSetupAssistant);
+        }
+        if self.attempt_exhausted(LaunchPhase::FirstBoot) {
+            let diagnostic = Error::new(
+                ErrorCode::ProcessFailed,
+                "ARM macOS exited during first-boot graphics setup; check serial.log",
+            )
+            .retryable(false)
+            .at_stage(Stage::FirstBoot.as_str())
+            .diagnostic;
+            self.stage = Stage::Failed;
+            self.last_error = Some(diagnostic);
+            return Ok(ExitDecision::Failed);
+        }
+        let diagnostic = Error::new(
+            ErrorCode::ProcessFailed,
+            "ARM macOS exited during first-boot graphics setup; check serial.log",
+        )
+        .retryable(true)
+        .at_stage(Stage::FirstBoot.as_str())
+        .with_remediation("start the same machine again; the installed system disk is retained")
+        .diagnostic;
+        if let Some(post) = &mut self.post_install {
+            post.retry_pending = true;
+            post.last_error = Some(diagnostic.clone());
+        }
+        self.last_error = Some(diagnostic);
+        Ok(ExitDecision::RetryAvailable {
+            phase: LaunchPhase::FirstBoot,
+        })
+    }
+
+    /// 设置助理退出决策：桌面出现即就绪；首帧后进程退出仍允许重开窗口，不重跑安装。
+    fn exit_setup_assistant(&mut self, progress: &SerialProgress) -> Result<ExitDecision> {
+        if progress.desktop_or_login_ready {
+            self.stage = Stage::Ready;
+            self.last_error = None;
+            return Ok(ExitDecision::Ready);
+        }
+        if let Some(error) = &self.last_error
+            && !error.retryable
+        {
+            self.stage = Stage::Failed;
+            return Ok(ExitDecision::Failed);
+        }
+        if self.attempt_exhausted(LaunchPhase::SetupAssistant) {
+            let diagnostic = Error::new(
+                ErrorCode::ProcessFailed,
+                "ARM macOS exited during Setup Assistant; check serial.log",
+            )
+            .retryable(false)
+            .at_stage(Stage::SetupAssistant.as_str())
+            .diagnostic;
+            self.stage = Stage::Failed;
+            self.last_error = Some(diagnostic);
+            return Ok(ExitDecision::Failed);
+        }
+        let message = if progress.frame_ready {
+            "ARM macOS exited after showing Setup Assistant; open the VM again to continue"
+        } else {
+            "ARM macOS exited before opening Setup Assistant; check serial.log"
+        };
+        let diagnostic = Error::new(ErrorCode::ProcessFailed, message)
+            .retryable(true)
+            .at_stage(Stage::SetupAssistant.as_str())
+            .with_remediation(
+                "start the same machine again; do not rebuild media or recreate the machine",
+            )
+            .diagnostic;
+        if let Some(post) = &mut self.post_install {
+            post.retry_pending = true;
+            post.last_error = Some(diagnostic.clone());
+        }
+        self.last_error = Some(diagnostic);
+        Ok(ExitDecision::RetryAvailable {
+            phase: LaunchPhase::SetupAssistant,
+        })
+    }
+
+    /// 从恢复提升到已安装启动：保留 restore 证据，但后续启动只用 installed-boot。
+    fn promote_after_restore(&mut self, serial_size: u64, now: Timestamp) -> Result<()> {
+        if let Some(restore) = &mut self.restore {
+            restore.completion.promoted = true;
+            restore.retry_pending = false;
+            restore.last_error = None;
+        }
+        self.stage = Stage::FirstBoot;
+        self.post_install = Some(PostInstallState {
+            stage: Stage::FirstBoot,
+            attempt: 0,
+            started_at: now.clone(),
+            last_serial_growth_at: now,
+            log_offset: serial_size,
+            process: ProcessState::NotStarted,
+            repair_restarted: false,
+            last_progress: None,
+            user_stopped: false,
+            retry_pending: false,
+            last_error: None,
+            qemu_args_sha256: None,
+            qmp_socket: None,
+        });
+        self.last_error = None;
+        push_notice(&mut self.notices, "restore_complete_promoted");
+        Ok(())
+    }
+
+    /// 首次启动进入设置助理；这是自动续接，不重新挂安装盘。
+    fn enter_setup_assistant(&mut self, serial_size: u64, now: Timestamp) -> Result<()> {
+        let previous = self.post_install.clone();
+        let repair_restarted = previous.as_ref().is_some_and(|post| post.repair_restarted);
+        let last_progress = previous.and_then(|post| post.last_progress);
+        self.stage = Stage::SetupAssistant;
+        self.post_install = Some(PostInstallState {
+            stage: Stage::SetupAssistant,
+            attempt: 0,
+            started_at: now.clone(),
+            last_serial_growth_at: now,
+            log_offset: serial_size,
+            process: ProcessState::NotStarted,
+            repair_restarted,
+            last_progress,
+            user_stopped: false,
+            retry_pending: false,
+            last_error: None,
+            qemu_args_sha256: None,
+            qmp_socket: None,
+        });
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// 标记用户主动停止；不把停止包装成失败，也不自动重启。
+    pub fn mark_user_stopped(&mut self) {
+        if let Some(restore) = &mut self.restore {
+            restore.user_stopped = true;
+            restore.retry_pending = false;
+        }
+        if let Some(post) = &mut self.post_install {
+            post.user_stopped = true;
+            post.retry_pending = false;
+        }
+        self.last_error = None;
+    }
+
+    /// 当前阶段最近一次解析到的串口进度；没有新字节时轮询应返回它而不是初始值。
+    pub fn last_progress(&self) -> Option<&SerialProgress> {
+        match self.stage {
+            Stage::Restoring => self
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.last_progress.as_ref()),
+            Stage::FirstBoot | Stage::SetupAssistant => self
+                .post_install
+                .as_ref()
+                .and_then(|post| post.last_progress.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// 判断当前阶段是否已超过尝试上限。
+    fn attempt_exhausted(&self, phase: LaunchPhase) -> bool {
+        let attempt = match phase {
+            LaunchPhase::Restore => self.restore.as_ref().map_or(0, |value| value.attempt),
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
+                self.post_install.as_ref().map_or(0, |value| value.attempt)
+            }
+        };
+        attempt >= MAX_STAGE_ATTEMPTS
+    }
+
+    /// 读取当前阶段是否被用户停止。
+    fn user_stopped(&self, phase: LaunchPhase) -> bool {
+        match phase {
+            LaunchPhase::Restore => self
+                .restore
+                .as_ref()
+                .is_some_and(|value| value.user_stopped),
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => self
+                .post_install
+                .as_ref()
+                .is_some_and(|value| value.user_stopped),
+        }
+    }
+
+    /// 检查超时。只写诊断并请求 P08 停止，不在这里杀进程；P08 拥有进程生命周期。
+    pub fn evaluate_timers(&mut self, now: Timestamp) -> Option<Diagnostic> {
+        let violation = {
+            let (phase, process, started_at, last_growth, frame_ready) = match self.stage {
+                Stage::Restoring => {
+                    let restore = self.restore.as_ref()?;
+                    (
+                        LaunchPhase::Restore,
+                        &restore.process,
+                        &restore.started_at,
+                        &restore.last_serial_growth_at,
+                        false,
+                    )
+                }
+                Stage::FirstBoot | Stage::SetupAssistant => {
+                    let post = self.post_install.as_ref()?;
+                    (
+                        if self.stage == Stage::FirstBoot {
+                            LaunchPhase::FirstBoot
+                        } else {
+                            LaunchPhase::SetupAssistant
+                        },
+                        &post.process,
+                        &post.started_at,
+                        &post.last_serial_growth_at,
+                        post.last_progress
+                            .as_ref()
+                            .is_some_and(|progress| progress.frame_ready),
+                    )
+                }
+                _ => return None,
+            };
+            if let Some(diagnostic) = &self.last_error
+                && !diagnostic.retryable
+            {
+                return None;
+            }
+            if let ProcessState::Launching { requested_at, .. } = process
+                && elapsed_ms(&now, requested_at) > LAUNCH_ACK_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::LaunchNotReconciled,
+                    "P08 did not acknowledge the launch request within 5 minutes",
+                    phase,
+                    false,
+                ))
+            } else if !process.is_running() {
+                None
+            } else if phase == LaunchPhase::Restore
+                && elapsed_ms(&now, started_at) > RESTORE_TOTAL_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::ProcessTimeout,
+                    "ARM macOS restore timed out (4 hour limit)",
+                    phase,
+                    true,
+                ))
+            } else if phase == LaunchPhase::Restore
+                && elapsed_ms(&now, last_growth) > RESTORE_SILENCE_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::ProcessTimeout,
+                    "ARM macOS restore timed out (serial log silent for 20 minutes)",
+                    phase,
+                    true,
+                ))
+            } else if phase == LaunchPhase::FirstBoot
+                && elapsed_ms(&now, started_at) > FIRST_BOOT_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::ProcessTimeout,
+                    "ARM macOS first-boot setup timed out (20 minute limit)",
+                    phase,
+                    true,
+                ))
+            } else if phase == LaunchPhase::FirstBoot
+                && elapsed_ms(&now, last_growth) > RESTORE_SILENCE_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::ProcessTimeout,
+                    "ARM macOS first-boot setup timed out (serial log silent for 20 minutes)",
+                    phase,
+                    true,
+                ))
+            } else if phase == LaunchPhase::SetupAssistant
+                && !frame_ready
+                && elapsed_ms(&now, started_at) > SETUP_FRAME_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::ProcessTimeout,
+                    "ARM macOS did not open its accelerated display window within 20 minutes",
+                    phase,
+                    true,
+                ))
+            } else {
+                None
+            }
+        };
+        violation.map(|(code, message, phase, retryable)| {
+            self.set_timer_error(code, message, phase, retryable, now)
+        })
+    }
+
+    /// 设置超时诊断并标记可人工重试；不改变阶段，交由 P08 停止后走退出决策。
+    fn set_timer_error(
+        &mut self,
+        code: ErrorCode,
+        message: &str,
+        phase: LaunchPhase,
+        retryable: bool,
+        now: Timestamp,
+    ) -> Diagnostic {
+        let diagnostic = Error::new(code, message)
+            .retryable(retryable)
+            .at_stage(self.stage.as_str())
+            .diagnostic;
+        self.last_error = Some(diagnostic.clone());
+        match phase {
+            LaunchPhase::Restore => {
+                if let Some(restore) = &mut self.restore {
+                    restore.retry_pending = retryable;
+                    restore.last_error = Some(diagnostic.clone());
+                }
+            }
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
+                if let Some(post) = &mut self.post_install {
+                    post.retry_pending = retryable;
+                    post.last_error = Some(diagnostic.clone());
+                }
+            }
+        }
+        self.updated_at = now;
+        diagnostic
+    }
+
+    /// 生成下一步动作。启动动作只描述阶段；P08 必须调用 `begin_launch` 取得
+    /// 已持久化的 permit 与命令，避免“先生成 permit 再落盘”的竞态。
+    pub fn next_action(&self, layout: &RecoveryLayout) -> Result<NextAction> {
+        match self.stage {
+            Stage::Prepared => {
+                let command = build_media_prepare_command(
+                    layout,
+                    &RuntimeCommandPaths::new(&self.source.runtime_dir),
+                    &self.source.ipsw_path,
+                    self.resources.development_restore,
+                )?;
+                Ok(NextAction::BuildMedia {
+                    command,
+                    receipt_path: layout.install_receipt_path(),
+                })
+            }
+            Stage::MediaReady => {
+                if let Some(restore) = &self.restore
+                    && restore.process.is_active()
+                {
+                    return self.active_action(LaunchPhase::Restore);
+                }
+                if self
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|error| !error.retryable)
+                {
+                    return Ok(self.needs_user("previous restore attempt failed"));
+                }
+                Ok(self.launch_or_retry(LaunchPhase::Restore))
+            }
+            Stage::Restoring => {
+                let restore = self.restore.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::StateCorrupt,
+                        "restoring stage has no restore attempt",
+                    )
+                })?;
+                if restore.process.is_active() {
+                    return self.active_action(LaunchPhase::Restore);
+                }
+                if restore.completion.complete_marker_seen {
+                    return Ok(self.needs_user(
+                        "restore completed but was not promoted; reopen the machine state",
+                    ));
+                }
+                if self
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|error| !error.retryable)
+                {
+                    return Ok(self.needs_user("restore failed with a non-retryable error"));
+                }
+                Ok(self.launch_or_retry(LaunchPhase::Restore))
+            }
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                let phase = if self.stage == Stage::FirstBoot {
+                    LaunchPhase::FirstBoot
+                } else {
+                    LaunchPhase::SetupAssistant
+                };
+                let post = self.post_install.as_ref().ok_or_else(|| {
+                    Error::new(ErrorCode::StateCorrupt, "post-install stage has no state")
+                })?;
+                if post.process.is_active() {
+                    if phase == LaunchPhase::SetupAssistant
+                        && post
+                            .last_progress
+                            .as_ref()
+                            .is_some_and(|progress| progress.frame_ready)
+                    {
+                        return Ok(NextAction::WaitingForUser {
+                            reason: "Setup Assistant frame is ready; finish it in the VM window"
+                                .to_string(),
+                        });
+                    }
+                    return self.active_action(phase);
+                }
+                if self
+                    .last_error
+                    .as_ref()
+                    .is_some_and(|error| !error.retryable)
+                {
+                    return Ok(
+                        self.needs_user("post-install stage failed with a non-retryable error")
+                    );
+                }
+                Ok(self.launch_or_retry(phase))
+            }
+            Stage::Ready => Ok(NextAction::Done { stage: self.stage }),
+            Stage::Blocked => Ok(NextAction::NeedsUserDecision {
+                reason: "stage is blocked pending user decision".to_string(),
+                diagnostic: self.last_error.clone(),
+            }),
+            Stage::Failed => Ok(NextAction::NeedsUserDecision {
+                reason: "stage failed; inspect diagnosis before creating a new machine".to_string(),
+                diagnostic: self.last_error.clone(),
+            }),
+            Stage::Preparing => Ok(NextAction::NeedsUserDecision {
+                reason: "machine preparation did not finish".to_string(),
+                diagnostic: self.last_error.clone(),
+            }),
+        }
+    }
+
+    /// 根据最近错误决定是普通启动还是用户发起的重试；两者使用同一 `begin_launch`。
+    fn launch_or_retry(&self, phase: LaunchPhase) -> NextAction {
+        let retry = self
+            .last_error
+            .as_ref()
+            .is_some_and(|error| error.retryable);
+        match (phase, retry) {
+            (LaunchPhase::Restore, false) => NextAction::LaunchRestore,
+            (LaunchPhase::Restore, true) => NextAction::RetryRestore,
+            (LaunchPhase::FirstBoot, false) => NextAction::LaunchFirstBoot,
+            (LaunchPhase::FirstBoot, true) => NextAction::RetryFirstBoot,
+            (LaunchPhase::SetupAssistant, false) => NextAction::LaunchSetupAssistant,
+            (LaunchPhase::SetupAssistant, true) => NextAction::RetrySetupAssistant,
+        }
+    }
+
+    /// 活动进程的动作：Launching 需要对账，Running 需要等待或停止。
+    fn active_action(&self, phase: LaunchPhase) -> Result<NextAction> {
+        let process = match phase {
+            LaunchPhase::Restore => self.restore.as_ref().map(|value| &value.process),
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
+                self.post_install.as_ref().map(|value| &value.process)
+            }
+        }
+        .ok_or_else(|| Error::new(ErrorCode::StateCorrupt, "missing process state"))?;
+        if let ProcessState::Launching {
+            permit_id,
+            requested_at,
+        } = process
+        {
+            if let Some(error) = &self.last_error
+                && error.code == ErrorCode::LaunchNotReconciled
+            {
+                return Ok(NextAction::Stop {
+                    reason: error.message.clone(),
+                    diagnostic: error.clone(),
+                });
+            }
+            return Ok(NextAction::ReconcileLaunch {
+                permit: LaunchPermit {
+                    id: *permit_id,
+                    machine_id: self.machine_id,
+                    phase,
+                    attempt: self.current_attempt(phase),
+                    requested_at: requested_at.clone(),
+                },
+                phase,
+            });
+        }
+        if process.is_running() {
+            if let Some(error) = &self.last_error
+                && matches!(
+                    error.code,
+                    ErrorCode::ProcessTimeout
+                        | ErrorCode::LaunchNotReconciled
+                        | ErrorCode::RestoreRefused
+                        | ErrorCode::FdrDenied
+                        | ErrorCode::FirmwareFatal
+                )
+            {
+                return Ok(NextAction::Stop {
+                    reason: error.message.clone(),
+                    diagnostic: error.clone(),
+                });
+            }
+            return Ok(NextAction::Wait {
+                phase,
+                pid: process.pid(),
+            });
+        }
+        Err(Error::new(
+            ErrorCode::StageTransitionInvalid,
+            "active_action called without active process",
+        ))
+    }
+
+    /// 构造 boot-plan 命令、期望值与 QEMU 约束。
+    fn build_launch_spec(
+        &self,
+        layout: &RecoveryLayout,
+        phase: LaunchPhase,
+        permit: LaunchPermit,
+    ) -> Result<LaunchSpec> {
+        let media = self.media.as_ref().ok_or_else(|| {
+            Error::new(ErrorCode::MediaNotReady, "media receipt is not available")
+        })?;
+        let paths = media.paths();
+        validate_media_paths(layout, &paths)?;
+        let runtime = RuntimeCommandPaths::new(&self.source.runtime_dir);
+        let boot_plan_command = build_boot_plan_command(
+            layout,
+            &runtime,
+            self.resources.cpus,
+            self.resources.memory_mib,
+            phase,
+            &paths,
+        )?;
+        let timeout_ms = match phase {
+            LaunchPhase::Restore => RESTORE_TOTAL_TIMEOUT_MS as u64,
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => FIRST_BOOT_TIMEOUT_MS as u64,
+        };
+        Ok(LaunchSpec {
+            phase,
+            attempt: permit.attempt,
+            permit,
+            boot_plan_command,
+            boot_plan_expectation: BootPlanExpectation::for_machine(layout, &runtime),
+            qemu: QemuRequirements::for_phase(phase, &layout.qmp_socket()),
+            serial_log: layout.serial_log(),
+            qemu_stdout_log: layout.qemu_log(),
+            qemu_stderr_log: layout.qemu_log(),
+            timeout_ms,
+        })
+    }
+
+    /// 构造需要用户处理的动作，保留最近一次诊断。
+    fn needs_user(&self, reason: &str) -> NextAction {
+        NextAction::NeedsUserDecision {
+            reason: reason.to_string(),
+            diagnostic: self.last_error.clone(),
+        }
+    }
+}
+
+/// 进程退出后的决策。P08 按此执行自动续接或把控制权交还用户。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ExitDecision {
+    LaunchFirstBoot,
+    LaunchSetupAssistant,
+    Ready,
+    RetryAvailable { phase: LaunchPhase },
+    Failed,
+    Stopped,
+    NeedsUser { reason: String },
+}
+
+/// 下一步动作。启动动作只描述阶段；具体命令由 `begin_launch` 返回。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum NextAction {
+    BuildMedia {
+        command: ProcessCommand,
+        receipt_path: PathBuf,
+    },
+    LaunchRestore,
+    LaunchFirstBoot,
+    LaunchSetupAssistant,
+    RetryRestore,
+    RetryFirstBoot,
+    RetrySetupAssistant,
+    ReconcileLaunch {
+        permit: LaunchPermit,
+        phase: LaunchPhase,
+    },
+    Wait {
+        phase: LaunchPhase,
+        pid: Option<u32>,
+    },
+    Stop {
+        reason: String,
+        diagnostic: Diagnostic,
+    },
+    WaitingForUser {
+        reason: String,
+    },
+    Done {
+        stage: Stage,
+    },
+    NeedsUserDecision {
+        reason: String,
+        diagnostic: Option<Diagnostic>,
+    },
+}
+
+/// 把串口失败转成稳定诊断，保留 AMRError/checkpoint 码供排查。
+fn diagnostic_from_failure(failure: &SerialFailure, stage: Stage) -> Diagnostic {
+    let (code, remediation) = match failure.kind {
+        crate::serial::SerialFailureKind::TransferIncomplete => (
+            ErrorCode::ProcessFailed,
+            "start the same machine again; media and disk are retained and will be reused from the beginning",
+        ),
+        crate::serial::SerialFailureKind::FdrDenied => (
+            ErrorCode::FdrDenied,
+            "Apple denied FDR device provisioning; use a mode/path that does not require FDR, and do not retry the same standard restore blindly",
+        ),
+        crate::serial::SerialFailureKind::InstallRefused => (
+            ErrorCode::RestoreRefused,
+            "inspect serial.log; this attempt was refused. Do not claim Apple rejects every virtual device or erase the disk",
+        ),
+        crate::serial::SerialFailureKind::FirmwareFatal => (
+            ErrorCode::FirmwareFatal,
+            "inspect serial.log and runtime/firmware identity; do not substitute a different EFI silently",
+        ),
+        crate::serial::SerialFailureKind::Unknown => (ErrorCode::Unsupported, "inspect serial.log"),
+    };
+    Diagnostic {
+        code,
+        message: failure.message.clone(),
+        remediation: Some(remediation.to_string()),
+        stage: Some(stage.as_str().to_string()),
+        retryable: failure.retryable,
+    }
+}
+
+/// 去重追加通知，避免长时间轮询把同一 watchdog 事件写满状态。
+fn push_notice(notices: &mut Vec<String>, notice: &str) {
+    if !notices.iter().any(|item| item == notice) {
+        notices.push(notice.to_string());
+    }
+    if notices.len() > 20 {
+        notices.drain(0..notices.len() - 20);
+    }
+}
+
+/// 读取串口模式；仅供 P08/调用方在调用 `read_serial` 时保持一致。
+pub fn serial_mode_for(record: &InstallRecord) -> Option<SerialMode> {
+    match record.stage {
+        Stage::Restoring => Some(SerialMode::Restore {
+            development_restore: record
+                .restore
+                .as_ref()
+                .is_some_and(|value| value.development_restore),
+        }),
+        Stage::FirstBoot => Some(SerialMode::FirstBoot),
+        Stage::SetupAssistant => Some(SerialMode::SetupAssistant),
+        _ => None,
+    }
+}

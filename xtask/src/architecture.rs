@@ -19,18 +19,20 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 9] = [
+const EXPECTED_MEMBERS: [&str; 11] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
     "taovm-images",
+    "taovm-stambha",
+    "taovm-restore",
     "taovm-host",
     "taovm-manager",
     "taovm-desktop",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 15] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 18] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -42,6 +44,12 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 15] = [
     // The image library is a standalone adapter crate; only the assembly layer
     // may link it, so hashing and ZIP parsing cannot enter the view or a layer.
     ("taovm-manager", "taovm-images"),
+    // P08/P09 are adapters with hard safety boundaries. Only the assembly layer
+    // may link them; the UI consumes plain application reports instead.
+    ("taovm-manager", "taovm-stambha"),
+    ("taovm-manager", "taovm-restore"),
+    // P09 reuses P07's BuildManifest reader and never copies IPSW parsing.
+    ("taovm-restore", "taovm-images"),
     ("taovm-ui", "taovm-application"),
     ("taovm-ui", "taovm-domain"),
     ("taovm-application", "taovm-domain"),
@@ -57,7 +65,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 6] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 8] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -92,6 +100,27 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 6] = [
             "taovm-application",
             "taovm-infrastructure",
             "taovm-host",
+            "taovm-images",
+            "taovm-stambha",
+            "taovm-restore",
+        ],
+    ),
+    // Runtime verification adapter: no UI, storage or platform crate. Process
+    // identity uses `sysinfo`'s safe API instead of hand-written Win32 FFI.
+    ("taovm-stambha", &["serde", "serde_json", "sha2", "sysinfo"]),
+    // Restore adapter: reads P07's BuildManifest, owns only P09 recovery state.
+    // `same-file` is a narrow file-object identity crate used by the
+    // writable-disk hard-link check; it is not a general platform dependency.
+    (
+        "taovm-restore",
+        &[
+            "serde",
+            "serde_json",
+            "sha2",
+            "uuid",
+            "fs2",
+            "same-file",
+            "zip",
             "taovm-images",
         ],
     ),
@@ -133,6 +162,8 @@ const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
             "gpui",
             "taovm_infrastructure",
             "taovm_images",
+            "taovm_stambha",
+            "taovm_restore",
         ],
     ),
     (
@@ -180,12 +211,14 @@ const UI_FORBIDDEN_DIRECT: [&str; 8] = PLATFORM_PACKAGES;
 /// crate, so the dependency-edge rule alone would allow `taovm-ui -> taovm-host`.
 /// This scan is the second lock: the view consumes the report contract from
 /// `taovm-application` and cannot spawn a process or hash a file itself.
-const UI_FORBIDDEN_IMPORTS: [&str; 6] = [
+const UI_FORBIDDEN_IMPORTS: [&str; 8] = [
     "std::fs",
     "std::process",
     "std::net",
     "taovm_host",
     "taovm_images",
+    "taovm_stambha",
+    "taovm_restore",
     "taovm_infrastructure",
 ];
 
@@ -502,6 +535,8 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-application",
         "taovm-infrastructure",
         "taovm-images",
+        "taovm-stambha",
+        "taovm-restore",
         "taovm-host",
     ] {
         if !has_kind(name, "lib") {
@@ -1065,6 +1100,32 @@ mod tests {
                     dependency("taovm-infrastructure", "infra"),
                     dependency("taovm-host", "host"),
                     dependency("taovm-images", "images"),
+                    dependency("taovm-stambha", "stambha"),
+                    dependency("taovm-restore", "restore"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-stambha",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("sha2", "sha2"),
+                    dependency("sysinfo", "sysinfo"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-restore",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("sha2", "sha2"),
+                    dependency("uuid", "uuid"),
+                    dependency("fs2", "fs2"),
+                    dependency("same-file", "same-file"),
+                    dependency("zip", "zip"),
+                    dependency("taovm-images", "images"),
                 ],
                 &["lib"],
             ),
@@ -1592,6 +1653,28 @@ xtask = "run -p other --"
             .dependencies
             .push(dev_dependency("serde_json", "json"));
         assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+    }
+
+    /// `same-file` is a narrow file-object identity dependency for the restore
+    /// adapter. The positive case is the base model; adding it to another layer
+    /// must still fail, so the allowlist change cannot open other crates.
+    #[test]
+    fn same_file_is_limited_to_the_restore_adapter() {
+        let model = base_model();
+        assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+
+        for crate_name in ["taovm-application", "taovm-stambha"] {
+            let mut model = base_model();
+            let package = model
+                .packages
+                .iter_mut()
+                .find(|package| package.name == crate_name)
+                .expect("package");
+            package
+                .dependencies
+                .push(dependency("same-file", "same-file"));
+            assert_violation(&model, &format!("`{crate_name}` 直接依赖 `same-file`"));
+        }
     }
 
     #[test]

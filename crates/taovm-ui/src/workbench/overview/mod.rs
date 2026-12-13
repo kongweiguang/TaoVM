@@ -25,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use taovm_domain::{DisplayMode, Machine, NetworkMode, Timestamp};
 
+mod installation;
 mod pages;
 
 impl Workbench {
@@ -39,6 +40,13 @@ impl Workbench {
     ) -> impl IntoElement {
         if self.page == WorkspacePage::Machines && self.tab == DetailTab::Config {
             self.ensure_config_editor(window, cx);
+        }
+        // Installation status is loaded from the mutable render path, not from a
+        // pure view function; it only reads and is generation-guarded.
+        if self.page == WorkspacePage::Machines
+            && let Some(machine) = self.selected_machine()
+        {
+            self.ensure_installation_status(&machine, cx);
         }
 
         let selected = self.selected_machine();
@@ -128,16 +136,6 @@ impl Workbench {
             .flex_col()
             .child(header)
             .when_some(tabs, |this, tabs| this.child(tabs))
-            .when(
-                self.page == WorkspacePage::Machines && selected.is_some(),
-                |this| {
-                    this.child(div().px(horizontal).pb_3().child(components::notice_panel(
-                        cx,
-                        "开始前还差一步",
-                        "目前可以保存配置；安装系统需先配置运行环境。",
-                    )))
-                },
-            )
             .child(content_area)
     }
 
@@ -197,10 +195,13 @@ impl Workbench {
                 .status(taovm_domain::CapabilityId::MachineStart)
                 .is_available();
         let needs_observation = state.needs_observation();
-        let blocked_detail = if machine.runtime().is_none() {
-            "这台虚拟机还没有绑定运行环境。目前可以保存配置；安装系统需先配置运行环境。"
-        } else {
-            "运行环境尚未准备好。目前可以保存配置；安装系统需先配置运行环境。"
+        let blocked_detail = match self.installation.runtime_status.as_ref() {
+            Some(status) if status.ready => {
+                "运行环境已绑定并锁定；当前版本尚未接入启动引擎，系统尚未安装。"
+            }
+            Some(_) => "运行环境需要处理；打开概览查看阻断项。系统尚未安装。",
+            None if machine.runtime().is_some() => "运行环境已绑定；正在读取状态。系统尚未安装。",
+            None => "尚未绑定运行环境；打开概览绑定后再继续。系统尚未安装。",
         };
         let description = if machine.spec().description.is_empty() {
             format!(
@@ -530,7 +531,7 @@ impl Workbench {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(cx.theme().muted_foreground)
-                    .child("目前可以保存配置；安装系统需先配置运行环境。"),
+                    .child("创建后可在概览绑定运行环境；系统安装尚未开放。"),
             )
             .child(action)
             .into_any_element()
@@ -548,6 +549,11 @@ impl Workbench {
         let machine_id = machine.id();
         let revision = machine.revision();
         let active = machine.state().is_active();
+        let runtime_ready = self
+            .installation
+            .runtime_status
+            .as_ref()
+            .is_some_and(|status| status.bound && status.ready);
         let draft_dirty = self.config_has_unsaved_changes(cx);
         let info = components::card(cx)
             .when(!metrics.stacked_detail(), |this| {
@@ -588,8 +594,11 @@ impl Workbench {
                         cx,
                         "镜像校验",
                         match &spec.image {
-                            Some(binding) => binding.trust.label().to_owned(),
-                            None => "—".to_owned(),
+                            Some(binding) => match binding.trust {
+                                taovm_domain::ImageTrust::Unverified => "已记录摘要",
+                                taovm_domain::ImageTrust::VerifiedDigest => "已比对摘要",
+                            },
+                            None => "—",
                         },
                         false,
                     ))
@@ -717,8 +726,7 @@ impl Workbench {
                             .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "摘要状态来自导入/校验记录；外部替换文件不会自动复核，\
-                                 可在镜像库中重新校验。",
+                                "镜像校验为导入时记录；外部替换不会自动复核，可在镜像库重新校验。",
                             ),
                     ),
             );
@@ -778,7 +786,11 @@ impl Workbench {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("配置运行环境后可打开桌面窗口"),
+                                    .child(if runtime_ready {
+                                        "运行环境已就绪；系统安装后将在这里显示桌面。"
+                                    } else {
+                                        "绑定并准备运行环境后可打开桌面窗口。"
+                                    }),
                             ),
                     )
                     .child(
@@ -787,7 +799,11 @@ impl Workbench {
                             .small()
                             .label("打开桌面")
                             .disabled(true)
-                            .tooltip("配置运行环境后可打开桌面"),
+                            .tooltip(if runtime_ready {
+                                "系统安装后可打开桌面"
+                            } else {
+                                "绑定并准备运行环境后可打开桌面"
+                            }),
                     ),
             );
 
@@ -814,7 +830,7 @@ impl Workbench {
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "配置运行环境后可显示资源占用；\
+                                "安装系统后可显示资源占用；\
                                  当前不显示示例数据。",
                             ),
                     ),
@@ -858,11 +874,13 @@ impl Workbench {
         } else {
             None
         };
+        let installation = self.render_installation(machine, cx);
         let main = v_flex()
             .flex_1()
             .min_w_0()
             .gap_4()
             .when_some(rebind_panel, |this, panel| this.child(panel))
+            .child(installation)
             .child(preview)
             .child(apps)
             .child(resources);

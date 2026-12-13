@@ -12,6 +12,8 @@
 pub mod images;
 pub mod paths;
 pub mod preferences;
+mod restore;
+mod runtime;
 
 #[cfg(test)]
 mod tests;
@@ -23,16 +25,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 use taovm_application::{
-    CancelToken, ControlResult, CreateMachineRequest, ImageImportObserver, ImageImportRequest,
-    ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
-    MachineList, MachineService, ObservationResult, OperationResult, ServiceError,
-    ServiceErrorCode, StartResult, StoreError, UpdateResult, WorkbenchBackend,
-    WorkbenchPreferences, WorkspaceDiagnostics,
+    CancelToken, ControlResult, CreateMachineRequest, DisklessCheckResult, ImageImportObserver,
+    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
+    ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
+    ObservationResult, OperationResult, RestorePreflightRequest, RestorePreflightResult,
+    RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest, RuntimeInspection,
+    RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
     ClientHolder, ClientKind, ConfigChange, ConfigField, ConfigValue, HostPlatform, Machine,
-    MachineId, MachineName, MachineSpec, OperationId,
+    MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
 };
 use taovm_infrastructure::{FileOperationLock, NoEngine, SqliteStore, SystemClock};
 
@@ -427,6 +431,79 @@ impl WorkbenchBackend for ManagerBackend {
             runtime_count: diagnostics.runtime_count,
             quick_check: diagnostics.quick_check,
         })
+    }
+
+    /// Read-only runtime inspection. Nothing is copied or registered.
+    fn inspect_runtime_source(&self, source_dir: &str) -> Result<RuntimeInspection, ServiceError> {
+        ManagerBackend::inspect_runtime_source(self, source_dir)
+    }
+
+    /// Verify and stage a runtime into a new data-root directory, then register
+    /// it. Existing directories and registry rows are never replaced.
+    fn import_runtime(
+        &self,
+        request: RuntimeImportRequest,
+        cancel: &CancelToken,
+    ) -> Result<RuntimeRegistration, ServiceError> {
+        ManagerBackend::import_runtime(self, request, cancel)
+    }
+
+    /// Registered Stambha runtimes for the settings page.
+    fn registered_runtimes(&self) -> Result<Vec<RuntimeRegistration>, ServiceError> {
+        ManagerBackend::registered_runtimes(self)
+    }
+
+    /// Compare the machine lock with the staged copy and actual firmware.
+    fn machine_runtime_status(&self, id: MachineId) -> Result<MachineRuntimeStatus, ServiceError> {
+        ManagerBackend::machine_runtime_status(self, id)
+    }
+
+    /// Explicit binding; `allow_rebind` is never set by the view without a
+    /// separate confirmation and the domain still refuses running machines.
+    fn bind_machine_runtime(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        runtime_id: RuntimeId,
+        user_firmware_path: Option<String>,
+        allow_rebind: bool,
+    ) -> Result<Machine, ServiceError> {
+        ManagerBackend::bind_machine_runtime(
+            self,
+            id,
+            expected_revision,
+            runtime_id,
+            user_firmware_path,
+            allow_rebind,
+        )
+    }
+
+    /// The only engine execution: diskless QMP over stdio on the approved copy.
+    fn run_diskless_qmp_check(
+        &self,
+        id: MachineId,
+        cancel: &CancelToken,
+    ) -> Result<DisklessCheckResult, ServiceError> {
+        ManagerBackend::run_diskless_qmp_check(self, id, cancel)
+    }
+
+    /// Read-only P09 preflight; no recovery directory is created.
+    fn restore_preflight(
+        &self,
+        request: RestorePreflightRequest,
+        cancel: &CancelToken,
+    ) -> Result<RestorePreflightResult, ServiceError> {
+        ManagerBackend::restore_preflight(self, request, cancel)
+    }
+
+    /// Create P09's recovery directory only after a passing preflight.
+    fn prepare_restore(
+        &self,
+        request: RestorePreflightRequest,
+        cancel: &CancelToken,
+        observer: std::sync::Arc<dyn RestorePrepareObserver>,
+    ) -> Result<RestorePrepareResult, ServiceError> {
+        ManagerBackend::prepare_restore(self, request, cancel, observer)
     }
 
     /// Read-only host probe. The caller runs this on a background executor; the

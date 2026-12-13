@@ -1,0 +1,35 @@
+# @author kongweiguang
+#
+# P09 恢复预检、recovery 状态与 P08 启动接口的产品库。只拥有
+# `machines/<uuid>/recovery/`；P04 的机器目录、SQLite、marker 与投影只读。
+# 不提供独立可执行文件，产品入口统一走工作台。
+
+[package]
+name = "taovm-restore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "taovm_restore"
+path = "src/lib.rs"
+
+[[example]]
+name = "preflight"
+path = "examples/preflight.rs"
+test = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+fs2.workspace = true
+same-file.workspace = true
+zip.workspace = true
+taovm-images.workspace = true
+
+[lints]
+workspace = true

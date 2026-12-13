@@ -4,6 +4,8 @@
 # 构建产物
 /target/
 **/target/
+# 隔离测试的本地临时目录；只在本机生成，不进入仓库
+**/tmp/
 /dist/
 /release/
 /artifacts/

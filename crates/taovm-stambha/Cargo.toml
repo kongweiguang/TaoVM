@@ -1,0 +1,31 @@
+# @author kongweiguang
+#
+# Stambha 运行时校验、启动计划、无盘 QMP 探测与运行时锁的产品库。
+# 只有 lib：入口由工作台/CLI 后续阶段接入，本阶段不发布独立可执行文件。
+# `examples/fake_engine.rs` 仅由集成测试使用，产品代码没有任何指定引擎的开关。
+
+[package]
+name = "taovm-stambha"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "taovm_stambha"
+path = "src/lib.rs"
+
+[[example]]
+name = "fake-engine"
+path = "examples/fake_engine.rs"
+test = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+
+[lints]
+workspace = true

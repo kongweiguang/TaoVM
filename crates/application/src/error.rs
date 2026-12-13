@@ -56,6 +56,17 @@ pub enum ServiceErrorCode {
     /// A machine create request carried a binding that no longer matches the live
     /// catalog (removed, re-imported, or a different path). Nothing was created.
     ImageStaleBinding,
+    /// The selected runtime directory is not the reviewed preview.3 package, or
+    /// its manifest/engine/firmware hashes do not match. Nothing is copied.
+    RuntimeSourceRejected,
+    /// Staging or registering a verified runtime failed. The source is untouched.
+    RuntimeImportFailed,
+    /// The diskless QMP check failed, timed out, or was cancelled. No VM booted.
+    DisklessCheckFailed,
+    /// P09 preflight refused to prepare (P04/projection/image/runtime mismatch).
+    RestorePreflightFailed,
+    /// Creating the P09 recovery directory failed; P04 files were not modified.
+    RestorePrepareFailed,
     Internal,
 }
 
@@ -88,6 +99,11 @@ impl ServiceErrorCode {
             Self::ImageNotFound => "TAOVM_APP_IMAGE_NOT_FOUND",
             Self::ImageInUse => "TAOVM_APP_IMAGE_IN_USE",
             Self::ImageStaleBinding => "TAOVM_APP_IMAGE_STALE",
+            Self::RuntimeSourceRejected => "TAOVM_APP_RUNTIME_SOURCE_REJECTED",
+            Self::RuntimeImportFailed => "TAOVM_APP_RUNTIME_IMPORT_FAILED",
+            Self::DisklessCheckFailed => "TAOVM_APP_DISKLESS_CHECK_FAILED",
+            Self::RestorePreflightFailed => "TAOVM_APP_RESTORE_PREFLIGHT_FAILED",
+            Self::RestorePrepareFailed => "TAOVM_APP_RESTORE_PREPARE_FAILED",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

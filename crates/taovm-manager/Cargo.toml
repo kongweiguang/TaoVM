@@ -20,6 +20,8 @@ taovm-domain.workspace = true
 taovm-host.workspace = true
 taovm-images.workspace = true
 taovm-infrastructure.workspace = true
+taovm-stambha.workspace = true
+taovm-restore.workspace = true
 
 [dev-dependencies]
 # Manager tests build a tiny synthetic IPSW and exercise corrupted catalog/machine

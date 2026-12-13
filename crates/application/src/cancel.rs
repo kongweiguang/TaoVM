@@ -42,6 +42,12 @@ impl CancelToken {
             Ok(())
         }
     }
+
+    /// 共享底层标志给需要 `Arc<AtomicBool>` 的适配器（P09 运行时逐文件校验）。
+    /// 只暴露标志本身，不暴露取消的写入路径是单向的：适配器只能读，不能替用户取消。
+    pub fn shared_flag(&self) -> std::sync::Arc<AtomicBool> {
+        self.0.clone()
+    }
 }
 
 #[cfg(test)]
