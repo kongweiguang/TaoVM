@@ -1,0 +1,48 @@
+# @author kongweiguang
+#
+# Isolated HTTPS image downloader. The crate exposes only a synchronous,
+# policy-driven API that the image library runs on its own worker thread: no UI,
+# no GPUI, no Tokio runtime owned by the caller, no logging framework and no
+# catalog writes. Retry, pause and "import afterwards" stay in the caller so the
+# task card and the catalog keep one owner.
+#
+# `default-features = false` keeps reqwest from enabling compression (a
+# compressed body would make byte counts and Range arithmetic meaningless) and
+# from pulling a native-TLS backend; rustls with the webpki roots is the single
+# TLS implementation. Without the `http2` feature the client stays HTTP/1.1,
+# which is what a single large sequential transfer needs.
+
+[package]
+name = "taovm-download"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "Bounded, resumable HTTPS image downloader for the TaoVM local image library"
+
+[dependencies]
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# `macros` is only used for `tokio::select!`, which lets a stalled body read be
+# interrupted by a cancellation request instead of holding the task card for the
+# whole read deadline; `time` also drives the optional throughput pacing.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros"] }
+# Streaming SHA-256 over the bytes that were actually written to the partial
+# file, so the digest and the file cannot diverge.
+sha2.workspace = true
+# Resume metadata is a small versioned JSON sidecar; `serde` keeps its shape
+# explicit and rejects unknown/incompatible files by failing to parse.
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Free space probing plus an advisory exclusive lock on the partial file.
+# `available_space` avoids a second platform binding for disk headroom.
+fs2.workspace = true
+
+[dev-dependencies]
+# The integration tests build their own loopback HTTP server on std::net and
+# only need SHA-256 to predict the published digest.
+sha2.workspace = true
+
+[lints]
+workspace = true

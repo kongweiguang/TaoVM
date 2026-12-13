@@ -274,6 +274,14 @@ impl ManagerBackend {
         machine_id: MachineId,
         progress: Arc<InstallProgressCell>,
     ) -> Result<(ActiveInstallGuard, Arc<ActiveInstall>), ServiceError> {
+        // 同卷下载会与介质制作/恢复争抢同一个卷的剩余空间；预检通过后再开始
+        // 一个大下载可以让安装在半途失败。只拒绝写入数据根的下载，其他磁盘与
+        // 只读查询不受影响。gate 与下载登记共用，避免“两边都检查通过”的窗口。
+        let _coordination = self
+            .coordination
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_no_download_on_install_volume()?;
         let mut sessions = self
             .active_installs
             .lock()

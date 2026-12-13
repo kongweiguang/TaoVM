@@ -20,6 +20,10 @@ use crate::image::{
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage,
 };
+use crate::image_download::{
+    ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
+    PausedDownload, PreservedDownload,
+};
 use crate::install::{
     RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
     RestoreLaunchAbandonRequest,
@@ -155,6 +159,11 @@ pub struct WorkbenchPreferences {
     /// Explicit assets the read-only host probe may inspect. Empty by default:
     /// TaoVM never scans a previous Reims-Go directory or guesses a runtime.
     pub host_probe: HostProbeRequest,
+    /// Paused downloads remembered across a restart. The URL and every credential
+    /// are deliberately absent; the user must paste the same link again, and the
+    /// partial file is deleted only after its sidecar proves ownership.
+    #[serde(default)]
+    pub paused_downloads: Vec<PausedDownload>,
 }
 
 impl Default for WorkbenchPreferences {
@@ -175,6 +184,7 @@ impl Default for WorkbenchPreferences {
             window: None,
             generation: 0,
             host_probe: HostProbeRequest::default(),
+            paused_downloads: Vec::new(),
         }
     }
 }
@@ -209,6 +219,47 @@ impl WorkbenchPreferences {
 
         self.window = self.window.and_then(WindowGeometry::sanitized);
         self.host_probe.normalize();
+
+        // Keep the pause list bounded and unique by target. A hand-edited entry
+        // with a relative path or a separator in the file name is dropped rather
+        // than used to prefill the download panel; the panel would reject it, and
+        // a stale entry must not look like a real resumable download.
+        let mut paused: Vec<PausedDownload> = Vec::new();
+        for mut entry in self.paused_downloads.drain(..) {
+            entry.directory = entry.directory.trim().to_owned();
+            entry.file_name = entry.file_name.trim().to_owned();
+            if entry.directory.is_empty()
+                || entry.file_name.is_empty()
+                || !std::path::Path::new(&entry.directory).is_absolute()
+                || entry.file_name.contains('/')
+                || entry.file_name.contains('\\')
+            {
+                continue;
+            }
+            if !entry.import_after_download {
+                entry.managed_copy = false;
+            }
+            entry.expected_sha256 = entry
+                .expected_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(|value| value.to_ascii_lowercase());
+            if let Some(index) = paused
+                .iter()
+                .position(|existing| existing.same_target(&entry.directory, &entry.file_name))
+            {
+                // Last write wins; the newest partial length and flags describe the
+                // current file.
+                paused.remove(index);
+            }
+            paused.push(entry);
+        }
+        paused.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+        paused.truncate(16);
+        self.paused_downloads = paused;
     }
 
     /// Whether a machine is shown in the favorites group. Favorites are a view,
@@ -566,6 +617,65 @@ pub trait WorkbenchBackend: Send + Sync {
     /// Remove the catalog reference only. Implementations must refuse while a
     /// machine binds it, and must never delete or modify the real file.
     fn remove_image(&self, reference_id: i64) -> Result<(), ServiceError>;
+
+    /// Report how many bytes of an interrupted download are waiting to resume.
+    ///
+    /// This is a plain `stat` of the partial file, never a network request, so the
+    /// panel can offer "继续下载" without contacting the origin.
+    fn image_download_partial(
+        &self,
+        request: &ImageDownloadRequest,
+    ) -> Result<Option<u64>, ServiceError>;
+
+    /// Report the partial state and whether the pasted link owns those bytes.
+    ///
+    /// The caller must not offer deletion unless `belongs_to_source` is true; a
+    /// partial without a matching sidecar is never removed. The implementation
+    /// only stats and parses the sidecar; it does not connect.
+    fn image_download_status(
+        &self,
+        request: &ImageDownloadRequest,
+    ) -> Result<Option<ImageDownloadStatus>, ServiceError>;
+
+    /// Download one user-supplied HTTPS image and import it on completion.
+    ///
+    /// Contract: the caller starts this only after an explicit user confirmation;
+    /// implementations must never download on their own (no automatic network at
+    /// startup, refresh or library load). The transfer runs on a worker thread and
+    /// reports bounded progress. `pause` stops after the current bounded write and
+    /// keeps the partial file; `cancel` requests the same stop and, after the
+    /// caller has confirmed deletion, implementations discard the partial file.
+    /// The URL is user input: it is never persisted, logged or echoed in an
+    /// error, and no official credential is attached. A returned `Completed`
+    /// means the catalog reference exists; `Paused`/`Cancelled` mean nothing was
+    /// imported and the final file was not published.
+    fn download_image(
+        &self,
+        request: &ImageDownloadRequest,
+        pause: &CancelToken,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageDownloadObserver>,
+    ) -> Result<ImageDownloadOutcome, ServiceError>;
+
+    /// Delete only the partial and sidecar files of this request.
+    ///
+    /// The caller must have confirmed the action. The final image and any other
+    /// file in the directory are never touched; a missing partial is success.
+    fn discard_image_download(&self, request: &ImageDownloadRequest) -> Result<(), ServiceError>;
+
+    /// Move an unverifiable partial and its sidecar to recovery names.
+    ///
+    /// This is the "keep it and save it aside" action for bytes that cannot be
+    /// verified: a replaced prefix, an unbounded crash tail or an older sidecar
+    /// layout. The caller must have confirmed the action and pasted the original
+    /// link so ownership can be proven; a partial that belongs to another source
+    /// is refused and left in place, never moved. The bytes are preserved under
+    /// `*.part.recovered[-n]`, no existing file is overwritten and nothing is
+    /// truncated. `Ok(None)` means there was nothing on disk to preserve.
+    fn preserve_image_download(
+        &self,
+        request: &ImageDownloadRequest,
+    ) -> Result<Option<PreservedDownload>, ServiceError>;
 }
 
 #[cfg(test)]
@@ -701,5 +811,60 @@ mod tests {
         preferences.normalize();
         assert!(preferences.host_probe.runtime_dir.is_none());
         assert_eq!(preferences.host_probe.firmware_paths, vec!["D:\\a.efi"]);
+    }
+
+    /// Paused downloads survive a restart without their URL. Normalization drops
+    /// relative or malformed entries, keeps the newest copy of a target and never
+    /// turns off auto-import while keeping a managed copy.
+    #[test]
+    fn normalize_paused_downloads_drops_unsafe_and_duplicate_entries() {
+        let mut preferences = WorkbenchPreferences {
+            paused_downloads: vec![
+                PausedDownload {
+                    directory: "relative".to_owned(),
+                    file_name: "a.ipsw".to_owned(),
+                    partial_bytes: 1,
+                    updated_at: 1,
+                    import_after_download: true,
+                    managed_copy: false,
+                    expected_sha256: None,
+                },
+                PausedDownload {
+                    directory: "D:\\downloads".to_owned(),
+                    file_name: "a.ipsw".to_owned(),
+                    partial_bytes: 1,
+                    updated_at: 1,
+                    import_after_download: false,
+                    managed_copy: true,
+                    expected_sha256: None,
+                },
+                PausedDownload {
+                    directory: "D:\\downloads".to_owned(),
+                    file_name: "a.ipsw".to_owned(),
+                    partial_bytes: 2,
+                    updated_at: 2,
+                    import_after_download: false,
+                    managed_copy: true,
+                    expected_sha256: Some("A".repeat(64)),
+                },
+                PausedDownload {
+                    directory: "D:\\downloads".to_owned(),
+                    file_name: "a/b.ipsw".to_owned(),
+                    partial_bytes: 3,
+                    updated_at: 3,
+                    import_after_download: true,
+                    managed_copy: false,
+                    expected_sha256: None,
+                },
+            ],
+            ..WorkbenchPreferences::default()
+        };
+        preferences.normalize();
+        assert_eq!(preferences.paused_downloads.len(), 1);
+        let entry = &preferences.paused_downloads[0];
+        assert_eq!(entry.partial_bytes, 2);
+        assert!(!entry.import_after_download);
+        assert!(!entry.managed_copy, "no managed copy without import");
+        assert_eq!(entry.expected_sha256, Some("a".repeat(64)));
     }
 }

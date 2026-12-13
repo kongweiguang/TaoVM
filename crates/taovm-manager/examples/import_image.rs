@@ -68,6 +68,9 @@ impl ImageImportObserver for ProgressPrinter {
             ImageImportPhase::Hashing => 1,
             ImageImportPhase::Committing => 2,
             ImageImportPhase::Verifying => 3,
+            ImageImportPhase::Copying => 4,
+            ImageImportPhase::CopyVerifying => 5,
+            ImageImportPhase::CopyPublishing => 6,
         };
         if self.last_phase.swap(phase, Ordering::Relaxed) != phase {
             eprintln!("phase: {}", progress.phase.label());
@@ -105,6 +108,7 @@ fn run() -> Result<(), String> {
                 path: args.ipsw.to_string_lossy().into_owned(),
                 expected_sha256: args.expected_sha256,
                 replace_changed: false,
+                managed_copy: false,
             },
             &taovm_application::CancelToken::new(),
             Arc::new(ProgressPrinter::new()) as Arc<dyn ImageImportObserver>,

@@ -10,8 +10,10 @@
 #![forbid(unsafe_code)]
 
 mod console;
+mod image_download;
 pub mod images;
 pub mod install;
+mod managed;
 pub mod paths;
 pub mod preferences;
 mod restore;
@@ -21,6 +23,7 @@ mod runtime;
 mod tests;
 
 use crate::images::{ImageWorkspace, current_binding_in};
+use crate::paths::{VolumeKey, volume_key};
 use crate::preferences::PreferencesFile;
 use std::{
     path::{Path, PathBuf},
@@ -28,11 +31,12 @@ use std::{
 };
 use taovm_application::{
     CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus,
-    ControlResult, CreateMachineRequest, DisklessCheckResult, ImageImportObserver,
+    ControlResult, CreateMachineRequest, DisklessCheckResult, ImageDownloadObserver,
+    ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationResult, RestoreInstallObserver, RestoreInstallRequest,
-    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    ObservationResult, OperationResult, PreservedDownload, RestoreInstallObserver,
+    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest, RuntimeInspection,
     RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult,
@@ -173,6 +177,8 @@ impl Manager {
             host,
             notices,
             active_installs: install::sessions(),
+            active_downloads: Arc::new(Mutex::new(Vec::new())),
+            coordination: Mutex::new(()),
         });
         Ok(Self { backend, data_root })
     }
@@ -213,6 +219,44 @@ pub struct ManagerBackend {
     /// 本进程内正在运行的安装会话；用于阻止并发启动、并发改配置，并为状态卡
     /// 提供实时进度。recovery OS 锁仍是跨进程的最后一道防线。
     active_installs: install::InstallSessions,
+    /// 本进程内正在写盘的下载/托管复制会话。只用于同卷互斥：与安装同时写同一
+    /// 个卷会互相抢空间，但读写其他卷或只读查询不受影响。
+    active_downloads: Arc<Mutex<Vec<ActiveDownload>>>,
+    /// 串行化“检查另一类会话 + 登记自己”的组合。
+    ///
+    /// 两个互斥锁分开持有会留下一个窗口：下载先看到“无安装”、再登记之前，
+    /// 安装完成自己的检查并插入，两边就同时写同一个卷。本锁只包住这条短临界区，
+    /// 不跨越任何 I/O 或哈希；获取顺序固定为 gate → installs/downloads，不会反向。
+    coordination: Mutex<()>,
+}
+
+/// One download or managed copy that is currently writing to disk.
+///
+/// The lease records the volumes, not a machine or an image: the conflict this
+/// prevents is disk contention with an installation, and nothing else. It is
+/// process-local for the same reason the install session is: the recovery OS lock
+/// and the partial-file lock are the cross-process guards.
+pub(crate) struct ActiveDownload {
+    id: u64,
+    volumes: Vec<VolumeKey>,
+    label: &'static str,
+}
+
+/// Removes one download lease on every exit path, including an early error.
+pub(crate) struct ActiveDownloadGuard {
+    sessions: Arc<Mutex<Vec<ActiveDownload>>>,
+    id: u64,
+}
+
+impl Drop for ActiveDownloadGuard {
+    /// Removes only this lease; other tasks keep theirs.
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|entry| entry.id != self.id);
+    }
 }
 
 impl ManagerBackend {
@@ -231,6 +275,87 @@ impl ManagerBackend {
     /// hold a stale view while a binding is created or removed.
     pub(crate) fn machine_list_for_usage(&self) -> Result<Vec<Machine>, ServiceError> {
         Ok(self.service.list_machines_report()?.machines)
+    }
+
+    /// Volume the machine database and every installation write to.
+    ///
+    /// P09 keeps media, recovery state and the installed system disk under the
+    /// machine directory, so the data root is the install volume. The download
+    /// lease compares against it instead of blocking every download.
+    pub(crate) fn install_volume(&self) -> VolumeKey {
+        volume_key(&self.data_root)
+    }
+
+    /// Registers a writing download/managed copy on the given volumes.
+    ///
+    /// The install check and the lease insert happen under the coordination
+    /// lock, so an installation cannot pass its own check between them. An
+    /// installation already writing one of the volumes is refused: the install
+    /// preflight measured free space before the transfer, and letting a 25 GB
+    /// download start afterwards can make the installation fail halfway through.
+    /// Other volumes and every read-only query stay available.
+    pub(crate) fn begin_download_session(
+        &self,
+        volumes: Vec<VolumeKey>,
+        label: &'static str,
+    ) -> Result<ActiveDownloadGuard, ServiceError> {
+        let _coordination = self
+            .coordination
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for volume in &volumes {
+            let install_writes_volume = *volume == self.install_volume()
+                && !self
+                    .active_installs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty();
+            if install_writes_volume {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::OperationInProgress,
+                    "同一磁盘上正在制作安装介质或恢复系统，不能再开始下载或复制镜像",
+                )
+                .with_hint(
+                    "等待安装任务结束或在另一块磁盘上选择保存文件夹；只读浏览与其他磁盘不受影响",
+                ));
+            }
+        }
+        let mut sessions = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = sessions.iter().map(|entry| entry.id).max().unwrap_or(0) + 1;
+        sessions.push(ActiveDownload { id, volumes, label });
+        Ok(ActiveDownloadGuard {
+            sessions: self.active_downloads.clone(),
+            id,
+        })
+    }
+
+    /// Refuses an installation start while a download writes the same volume.
+    ///
+    /// An installation always writes the data root, so only a lease that includes
+    /// that volume is a conflict; a download to another disk proceeds. The
+    /// message names the task so the user knows what to pause or cancel.
+    pub(crate) fn ensure_no_download_on_install_volume(&self) -> Result<(), ServiceError> {
+        let volume = self.install_volume();
+        let sessions = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = sessions
+            .iter()
+            .find(|entry| entry.volumes.contains(&volume))
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                format!("{}正在写入同一块磁盘，不能开始安装任务", active.label),
+            )
+            .with_hint(
+                "先暂停或取消下载（临时文件会保留），或等下载完成后重试；其他任务不受影响",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -662,6 +787,54 @@ impl WorkbenchBackend for ManagerBackend {
     fn remove_image(&self, reference_id: i64) -> Result<(), ServiceError> {
         self.ensure_image_not_in_active_install(reference_id)?;
         ImageLibrary::remove(self, reference_id)
+    }
+
+    /// Stat-only probe for resumable bytes; no socket is opened.
+    fn image_download_partial(
+        &self,
+        request: &ImageDownloadRequest,
+    ) -> Result<Option<u64>, ServiceError> {
+        ManagerBackend::image_download_partial(self, request)
+    }
+
+    /// Stat-only ownership probe for the pause/cancel entry.
+    fn image_download_status(
+        &self,
+        request: &ImageDownloadRequest,
+    ) -> Result<Option<ImageDownloadStatus>, ServiceError> {
+        ManagerBackend::image_download_status(self, request)
+    }
+
+    /// Explicit, user-confirmed HTTPS download followed by a catalog import.
+    ///
+    /// Runs on the caller's worker thread. Pause keeps the partial file; cancel
+    /// removes only the partial state and never a final image. The URL is not
+    /// persisted, logged or returned in any error.
+    fn download_image(
+        &self,
+        request: &ImageDownloadRequest,
+        pause: &CancelToken,
+        cancel: &CancelToken,
+        observer: Arc<dyn ImageDownloadObserver>,
+    ) -> Result<ImageDownloadOutcome, ServiceError> {
+        ManagerBackend::download_image(self, request, pause, cancel, observer)
+    }
+
+    /// Delete only the `.part` files after the caller confirmed the action.
+    fn discard_image_download(&self, request: &ImageDownloadRequest) -> Result<(), ServiceError> {
+        ManagerBackend::discard_image_download(self, request)
+    }
+
+    /// Keep an unverifiable partial under recovery names after confirmation.
+    ///
+    /// Ownership is proven from the pasted link; a foreign partial is refused and
+    /// left in place. Nothing is deleted or truncated, and an existing recovery
+    /// name is never overwritten.
+    fn preserve_image_download(
+        &self,
+        request: &ImageDownloadRequest,
+    ) -> Result<Option<PreservedDownload>, ServiceError> {
+        ManagerBackend::preserve_image_download(self, request)
     }
 }
 

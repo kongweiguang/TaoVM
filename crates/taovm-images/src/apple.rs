@@ -59,6 +59,20 @@ pub const APPLE_REFERENCES: &[AppleReference] = &[AppleReference {
     sha256: "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f",
 }];
 
+/// Finds the reviewed record whose official HTTPS source is exactly `url`.
+///
+/// This is a source-address lookup, not a trust upgrade: the returned digest is
+/// used only to verify a local file before reuse or to check the bytes a user
+/// asked to download from that address. A redirect, query string or rewritten
+/// link does not match, so an arbitrary URL cannot borrow the record's digest.
+#[must_use]
+pub fn reference_for_url(url: &str) -> Option<&'static AppleReference> {
+    let url = url.trim();
+    APPLE_REFERENCES
+        .iter()
+        .find(|reference| reference.source_url == url)
+}
+
 /// Finds a reviewed record for content that was just streamed.
 ///
 /// The comparison is strict on purpose: format, size, digest and every
@@ -293,5 +307,30 @@ mod tests {
             &"a".repeat(64),
             reference.source_url
         ));
+    }
+
+    /// A URL lookup is exact: a query string, redirect or lookalike host must not
+    /// borrow the reviewed digest for reuse or download verification.
+    #[test]
+    fn reference_url_lookup_is_exact() {
+        let reference = &APPLE_REFERENCES[0];
+        assert_eq!(
+            reference_for_url(reference.source_url).map(|record| record.sha256),
+            Some(reference.sha256)
+        );
+        assert_eq!(
+            reference_for_url(&format!(" {} ", reference.source_url)).map(|r| r.sha256),
+            Some(reference.sha256)
+        );
+        assert!(reference_for_url("https://example.test/a.ipsw").is_none());
+        assert!(reference_for_url(&format!("{}?token=1", reference.source_url)).is_none());
+        assert!(
+            reference_for_url(
+                &reference
+                    .source_url
+                    .replace("updates.cdn-apple.com", "updates.example.com")
+            )
+            .is_none()
+        );
     }
 }

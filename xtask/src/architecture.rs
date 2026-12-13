@@ -19,11 +19,12 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 13] = [
+const EXPECTED_MEMBERS: [&str; 14] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
     "taovm-images",
+    "taovm-download",
     "taovm-stambha",
     "taovm-console",
     "taovm-restore",
@@ -34,7 +35,7 @@ const EXPECTED_MEMBERS: [&str; 13] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 23] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 24] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -46,6 +47,9 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 23] = [
     // The image library is a standalone adapter crate; only the assembly layer
     // may link it, so hashing and ZIP parsing cannot enter the view or a layer.
     ("taovm-manager", "taovm-images"),
+    // The HTTPS downloader is another assembly-only adapter. Sockets and partial
+    // files stay below the application layer; the UI consumes progress values.
+    ("taovm-manager", "taovm-download"),
     // P08/P09 are adapters with hard safety boundaries. Only the assembly layer
     // may link them; the UI consumes plain application reports instead.
     ("taovm-manager", "taovm-stambha"),
@@ -76,7 +80,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 9] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 10] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -89,6 +93,21 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 9] = [
             "zip",
             "plist",
             "rusqlite",
+        ],
+    ),
+    // The download adapter owns its own HTTP/TLS stack and partial-file state.
+    // `tokio` is a single-threaded transfer runtime created inside the call, not
+    // a runtime the application or the view has to provide.
+    (
+        "taovm-download",
+        &[
+            "reqwest",
+            "tokio",
+            "sha2",
+            "serde",
+            "serde_json",
+            "thiserror",
+            "fs2",
         ],
     ),
     (
@@ -112,9 +131,14 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 9] = [
             "taovm-infrastructure",
             "taovm-host",
             "taovm-images",
+            "taovm-download",
             "taovm-stambha",
             "taovm-restore",
             "taovm-install",
+            // Managed copies stream and hash next to the catalog and keep a
+            // free-space reserve; these stay adapter concerns, not layer deps.
+            "sha2",
+            "fs2",
         ],
     ),
     // Runtime verification adapter: no UI, storage or platform crate. Process
@@ -175,6 +199,7 @@ const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
             "taovm_application",
             "taovm_infrastructure",
             "taovm_images",
+            "taovm_download",
         ],
     ),
     (
@@ -190,6 +215,7 @@ const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
             "taovm_images",
             "taovm_stambha",
             "taovm_restore",
+            "taovm_download",
         ],
     ),
     (
@@ -237,12 +263,13 @@ const UI_FORBIDDEN_DIRECT: [&str; 8] = PLATFORM_PACKAGES;
 /// crate, so the dependency-edge rule alone would allow `taovm-ui -> taovm-host`.
 /// This scan is the second lock: the view consumes the report contract from
 /// `taovm-application` and cannot spawn a process or hash a file itself.
-const UI_FORBIDDEN_IMPORTS: [&str; 8] = [
+const UI_FORBIDDEN_IMPORTS: [&str; 9] = [
     "std::fs",
     "std::process",
     "std::net",
     "taovm_host",
     "taovm_images",
+    "taovm_download",
     "taovm_stambha",
     "taovm_restore",
     "taovm_infrastructure",
@@ -947,6 +974,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/infrastructure/src/lib.rs",
         "crates/taovm-images/src/lib.rs",
         "crates/taovm-install/src/lib.rs",
+        "crates/taovm-download/src/lib.rs",
         "crates/taovm-host/src/lib.rs",
         "crates/taovm-manager/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",

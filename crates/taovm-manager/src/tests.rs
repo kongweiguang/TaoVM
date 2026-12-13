@@ -8,11 +8,21 @@
 //! no-engine start path, and projection recovery.
 
 use super::*;
-use std::{fs, path::PathBuf, sync::Arc, time::SystemTime};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime},
+};
 use taovm_application::install::{
     InstallConsent, NoopRestoreInstallObserver, RestoreInstallRequest, RestoreInstallStatus,
 };
-use taovm_application::{AppearanceMode, BindRuntimeRequest, ServiceErrorCode};
+use taovm_application::{
+    AppearanceMode, BindRuntimeRequest, DownloadReuseReason, ImageDownloadOutcome,
+    ImageDownloadRequest, NoopDownloadObserver, ServiceErrorCode,
+};
 use taovm_domain::{
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
     ImageTrust, MachineName, MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor,
@@ -538,6 +548,19 @@ fn probe_errors_keep_their_category() {
 /// value below is placed in the manifest, never in the file name. The helper is
 /// intentionally local to tests so no synthetic image ships with the product.
 fn synthetic_ipsw(path: &PathBuf, version: &str, build: &str, models: &[&str]) {
+    synthetic_ipsw_with_pad(path, version, build, models, 64 * 1024);
+}
+
+/// Same fixture with a caller-chosen padding entry. Download tests need a payload
+/// large enough to observe pause/resume progress, while the importer still sees a
+/// valid BuildManifest at the ZIP root.
+fn synthetic_ipsw_with_pad(
+    path: &PathBuf,
+    version: &str,
+    build: &str,
+    models: &[&str],
+    pad_bytes: usize,
+) {
     use std::io::Write as _;
     let identities = models
         .iter()
@@ -572,7 +595,17 @@ fn synthetic_ipsw(path: &PathBuf, version: &str, build: &str, models: &[&str]) {
     writer.start_file("BuildManifest.plist", options).unwrap();
     writer.write_all(manifest.as_bytes()).unwrap();
     writer.start_file("Firmware/pad.bin", options).unwrap();
-    writer.write_all(&vec![0_u8; 64 * 1024]).unwrap();
+    // Deterministic pseudo-random padding instead of zeros: download tests need
+    // a payload whose size is close to the requested pad, because deflate turns
+    // a zero block into a few hundred bytes. The bytes are still reproducible.
+    let mut state = 0x1234_5678_u32;
+    let pad = (0..pad_bytes)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect::<Vec<u8>>();
+    writer.write_all(&pad).unwrap();
     writer.finish().unwrap();
 }
 
@@ -587,6 +620,7 @@ fn import_image(
                 path: path.to_string_lossy().into_owned(),
                 expected_sha256: None,
                 replace_changed: false,
+                managed_copy: false,
             },
             &CancelToken::new(),
             std::sync::Arc::new(taovm_application::NoopImageObserver),
@@ -604,6 +638,7 @@ fn import_image_replace(
             path: path.to_string_lossy().into_owned(),
             expected_sha256: None,
             replace_changed: true,
+            managed_copy: false,
         },
         &CancelToken::new(),
         std::sync::Arc::new(taovm_application::NoopImageObserver),
@@ -743,6 +778,7 @@ fn changed_file_at_referenced_path_is_rejected() {
             path: source.to_string_lossy().into_owned(),
             expected_sha256: None,
             replace_changed: false,
+            managed_copy: false,
         },
         &CancelToken::new(),
         std::sync::Arc::new(taovm_application::NoopImageObserver),
@@ -774,6 +810,7 @@ fn cancelled_import_leaves_the_library_empty() {
                 path: source.to_string_lossy().into_owned(),
                 expected_sha256: None,
                 replace_changed: false,
+                managed_copy: false,
             },
             &cancel,
             std::sync::Arc::new(taovm_application::NoopImageObserver),
@@ -1180,6 +1217,7 @@ fn concurrent_import_and_remove_leave_no_orphan_content() {
                     path,
                     expected_sha256: None,
                     replace_changed: false,
+                    managed_copy: false,
                 },
                 &CancelToken::new(),
                 std::sync::Arc::new(taovm_application::NoopImageObserver),
@@ -2136,4 +2174,1442 @@ fn console_restart_gets_a_new_session_and_rejects_old_control() {
         .unwrap_err();
     assert_eq!(error.code(), ServiceErrorCode::ConsoleUnavailable);
     assert!(error.message().contains("console_stale_session"));
+}
+
+/// Minimal real HTTP/1.1 fixture for the download tests.
+///
+/// It binds `127.0.0.1:0`, serves exactly one request per connection and honours
+/// `Range`/`If-Range` the way a correct origin does. Nothing here resolves a name
+/// or opens a non-loopback socket, so the tests prove the real streaming and
+/// resume path without contacting any network.
+mod download_server {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    /// One request as the fixture saw it.
+    #[derive(Clone, Debug)]
+    pub struct Request {
+        pub method: String,
+        pub path: String,
+        pub headers: BTreeMap<String, String>,
+    }
+
+    impl Request {
+        /// Case-insensitive header lookup; the fixture lower-cases names.
+        pub fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .get(&name.to_ascii_lowercase())
+                .map(String::as_str)
+        }
+    }
+
+    /// Scripted response.
+    pub struct Reply {
+        status: u16,
+        reason: &'static str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        /// Empty response with an explicit status.
+        pub fn new(status: u16, reason: &'static str) -> Self {
+            Self {
+                status,
+                reason,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+
+        /// `200 OK` carrying `body`.
+        pub fn with_body(body: &[u8]) -> Self {
+            let mut reply = Self::new(200, "OK");
+            reply.body = body.to_vec();
+            reply
+        }
+
+        /// Adds one header.
+        pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+            self.headers.push((name.to_owned(), value.into()));
+            self
+        }
+
+        /// Adds the strong validator used by resume.
+        pub fn etag(self, value: &str) -> Self {
+            self.header("etag", value)
+        }
+
+        /// Replaces the body so a status/header shape can be built first.
+        pub fn set_body(mut self, body: &[u8]) -> Self {
+            self.body = body.to_vec();
+            self
+        }
+    }
+
+    pub type Handler = Box<dyn FnMut(&Request) -> Reply + Send + 'static>;
+
+    /// Loopback server on a random port.
+    pub struct Server {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<Request>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Server {
+        /// Binds an ephemeral loopback port and serves on a background thread.
+        pub fn start(handler: Handler) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+            let addr = listener.local_addr().expect("local address");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_requests = Arc::clone(&requests);
+            let worker_stop = Arc::clone(&stop);
+            let thread =
+                thread::spawn(move || serve(listener, &worker_requests, &worker_stop, handler));
+            Self {
+                addr,
+                requests,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// Absolute URL for a path on this server.
+        pub fn url(&self, path: &str) -> String {
+            format!("http://{}{}", self.addr, path)
+        }
+
+        /// Number of requests received so far.
+        pub fn request_count(&self) -> usize {
+            self.requests.lock().map(|list| list.len()).unwrap_or(0)
+        }
+
+        /// Copy of the requests received so far, in order.
+        pub fn requests(&self) -> Vec<Request> {
+            self.requests
+                .lock()
+                .map(|list| list.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Server {
+        /// Wake the accept loop with a loopback connection so the thread exits.
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Accept loop: one request per connection, then close.
+    fn serve(
+        listener: TcpListener,
+        requests: &Arc<Mutex<Vec<Request>>>,
+        stop: &Arc<AtomicBool>,
+        mut handler: Handler,
+    ) {
+        for stream in listener.incoming() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+            let Some(request) = read_request(&mut stream) else {
+                continue;
+            };
+            let reply = {
+                if let Ok(mut list) = requests.lock() {
+                    list.push(request.clone());
+                }
+                handler(&request)
+            };
+            let _ = write_reply(&mut stream, &reply);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Reads the request line and headers with a hard bound.
+    fn read_request(stream: &mut TcpStream) -> Option<Request> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            head.push_str(&line);
+            if head.len() > 16 * 1024 {
+                return None;
+            }
+        }
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next()?;
+        let mut parts = request_line.split(' ');
+        let method = parts.next()?.to_owned();
+        let path = parts.next()?.to_owned();
+        let mut headers = BTreeMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        Some(Request {
+            method,
+            path,
+            headers,
+        })
+    }
+
+    /// Writes the status line, headers and body.
+    fn write_reply(stream: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
+        let mut head = format!("HTTP/1.1 {} {}\r\n", reply.status, reply.reason);
+        let has_length = reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+        for (name, value) in &reply.headers {
+            head.push_str(name);
+            head.push_str(": ");
+            head.push_str(value);
+            head.push_str("\r\n");
+        }
+        if !has_length {
+            head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+        }
+        head.push_str("Connection: close\r\n\r\n");
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&reply.body)
+    }
+
+    /// Serves `body` honouring `Range`/`If-Range`, including a full response when
+    /// the validator does not match (the downloader's restart path).
+    pub fn serve_range(request: &Request, body: &[u8], etag: &str) -> Reply {
+        let mut full = Reply::with_body(body)
+            .etag(etag)
+            .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT");
+        let Some(range) = request.header("range") else {
+            return full;
+        };
+        let validator_ok = request.header("if-range").is_none_or(|value| value == etag);
+        if !validator_ok {
+            return full;
+        }
+        let Some(offset) = range
+            .strip_prefix("bytes=")
+            .and_then(|value| value.strip_suffix('-'))
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return full;
+        };
+        if offset >= body.len() {
+            return Reply::new(416, "Range Not Satisfiable");
+        }
+        let slice = &body[offset..];
+        full = Reply::new(206, "Partial Content")
+            .header(
+                "content-range",
+                format!(
+                    "bytes {offset}-{}/{total}",
+                    body.len() - 1,
+                    total = body.len()
+                ),
+            )
+            .header("content-length", slice.len().to_string())
+            .etag(etag)
+            .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+            .set_body(slice);
+        full
+    }
+}
+
+/// Lower-case SHA-256 used to state the expected digest in download tests.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Build a request for the downloaded payload in `dir`.
+fn download_request(
+    server: &download_server::Server,
+    dir: &std::path::Path,
+) -> ImageDownloadRequest {
+    ImageDownloadRequest::new(
+        server.url("/image.ipsw"),
+        dir.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    )
+}
+
+/// A completed HTTPS download must become a verified catalog row with a distinct
+/// origin, and a second copy of the same bytes must reuse the content record
+/// instead of duplicating it. The URL must never appear in a catalog field.
+#[test]
+fn https_download_imports_with_download_origin_and_reuses_content() {
+    let root = TempRoot::new("download-import");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_download.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let expected = sha256_hex(&payload);
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+
+    let first_dir = root.0.join("downloads-one");
+    let second_dir = root.0.join("downloads-two");
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+
+    let first = download_request(&server, &first_dir).with_expected_sha256(Some(expected.clone()));
+    let outcome = backend
+        .download_image_with_policy(
+            &first,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("download completes and imports");
+    let (summary, import) = match outcome {
+        ImageDownloadOutcome::Completed(completed) => (completed.summary, completed.import),
+        other => panic!("expected completed, got {other:?}"),
+    };
+    assert!(summary.digest_verified);
+    assert_eq!(summary.sha256, expected);
+    assert_eq!(summary.size_bytes, payload.len() as u64);
+    assert_eq!(import.record.content_sha256, expected);
+    assert_eq!(import.record.origin_label, "HTTPS 下载（用户提供地址）");
+    assert!(!import.deduplicated);
+    assert!(import.record.is_selectable());
+    assert_eq!(fs::read(first_dir.join("image.ipsw")).unwrap(), payload);
+
+    let second =
+        download_request(&server, &second_dir).with_expected_sha256(Some(expected.clone()));
+    let outcome = backend
+        .download_image_with_policy(
+            &second,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("second download reuses the existing content");
+    match outcome {
+        ImageDownloadOutcome::Reused {
+            record,
+            reason: DownloadReuseReason::DownloadedContent,
+            note,
+        } => {
+            assert_eq!(record.content_sha256, expected);
+            assert_eq!(record.reference_id, 1);
+            assert!(note.contains("downloads-two"), "note: {note}");
+        }
+        other => panic!("expected reused content, got {other:?}"),
+    }
+
+    let library = backend.image_library().unwrap();
+    assert_eq!(
+        library.images.len(),
+        1,
+        "an already-present digest must not create a second reference"
+    );
+    assert!(library.issues.is_empty());
+    assert!(library.images.iter().all(|record| {
+        record.content_sha256 == expected
+            && record.origin_label.contains("HTTPS 下载")
+            && !record.path.contains("127.0.0.1")
+    }));
+    // The direct pipeline bypassed the preflight, so both transfers ran; the
+    // second file is retained on disk even though no second reference was made.
+    assert_eq!(server.request_count(), 2);
+    assert!(second_dir.join("image.ipsw").exists());
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method == "GET" && request.path == "/image.ipsw")
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.header("authorization").is_none()),
+        "TaoVM must never attach an official credential"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.header("accept-encoding") == Some("identity")),
+        "a compressed body would invalidate byte-accurate resume"
+    );
+}
+
+/// Pause must keep the partial file and report the exact byte position, and a
+/// later run must continue from it instead of restarting. The request carries a
+/// rate limit so the pause is deterministic rather than racing a fast loopback.
+#[test]
+fn paused_download_keeps_partial_and_resumes_to_a_complete_import() {
+    let root = TempRoot::new("download-pause");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_pause.ipsw");
+    synthetic_ipsw_with_pad(&source, "27.2.1", "26B131", &["Mac14,2"], 512 * 1024);
+    let payload = fs::read(&source).unwrap();
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let dir = root.0.join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    let request = download_request(&server, &dir);
+
+    let pause = CancelToken::new();
+    let cancel = CancelToken::new();
+    let pause_from_ui = pause.clone();
+    let pauser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        pause_from_ui.cancel();
+    });
+    let mut policy = taovm_download::DownloadPolicy::for_loopback_tests();
+    policy.max_bytes_per_second = Some(64 * 1024);
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            policy,
+            &pause,
+            &cancel,
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("pause is a normal outcome");
+    let _ = pauser.join();
+    let partial = match outcome {
+        ImageDownloadOutcome::Paused { partial_bytes } => partial_bytes,
+        other => panic!("expected paused, got {other:?}"),
+    };
+    assert!(
+        partial > 0 && partial < payload.len() as u64,
+        "partial {partial} of {}",
+        payload.len()
+    );
+    assert_eq!(
+        fs::metadata(dir.join("image.ipsw.part")).unwrap().len(),
+        partial
+    );
+    assert!(!dir.join("image.ipsw").exists());
+    assert!(backend.image_library().unwrap().images.is_empty());
+    let status = backend
+        .image_download_status_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+        )
+        .expect("probe")
+        .expect("partial exists");
+    assert_eq!(status.partial_bytes, partial);
+    assert!(status.belongs_to_source);
+
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("resume completes");
+    match outcome {
+        ImageDownloadOutcome::Completed(completed) => {
+            let summary = completed.summary;
+            let import = completed.import;
+            assert_eq!(summary.resumed_from, partial);
+            assert_eq!(summary.sha256, sha256_hex(&payload));
+            assert_eq!(import.record.content_sha256, summary.sha256);
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+    assert_eq!(fs::read(dir.join("image.ipsw")).unwrap(), payload);
+    assert!(!dir.join("image.ipsw.part").exists());
+    assert!(!dir.join("image.ipsw.part.json").exists());
+    assert_eq!(backend.image_library().unwrap().images.len(), 1);
+}
+
+/// Cancel is a separate action from pause: after the user confirms it, only the
+/// partial and sidecar files are removed, no final image is created, and no
+/// catalog row is written.
+#[test]
+fn cancelled_download_removes_only_partial_state() {
+    let root = TempRoot::new("download-cancel");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_cancel.ipsw");
+    synthetic_ipsw_with_pad(&source, "27.2.1", "26B131", &["Mac14,2"], 512 * 1024);
+    let payload = fs::read(&source).unwrap();
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let dir = root.0.join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    let request = download_request(&server, &dir);
+
+    let cancel = CancelToken::new();
+    let cancel_from_ui = cancel.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        cancel_from_ui.cancel();
+    });
+    let mut policy = taovm_download::DownloadPolicy::for_loopback_tests();
+    policy.max_bytes_per_second = Some(64 * 1024);
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            policy,
+            &CancelToken::new(),
+            &cancel,
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("cancel is an explicit outcome");
+    let _ = canceller.join();
+    assert!(matches!(outcome, ImageDownloadOutcome::Cancelled));
+    assert!(!dir.join("image.ipsw").exists());
+    assert!(!dir.join("image.ipsw.part").exists());
+    assert!(!dir.join("image.ipsw.part.json").exists());
+    assert!(backend.image_library().unwrap().images.is_empty());
+    let probe_request = ImageDownloadRequest::new(
+        "https://updates.example.invalid/image.ipsw",
+        dir.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    );
+    assert_eq!(
+        backend
+            .image_download_status_with_policy(
+                &probe_request,
+                taovm_download::DownloadPolicy::for_loopback_tests(),
+            )
+            .unwrap(),
+        None
+    );
+}
+
+/// The production entry must refuse cleartext and an existing target before any
+/// socket is opened, preserve the existing file, and never echo the URL.
+#[test]
+fn production_download_refuses_cleartext_and_existing_target() {
+    let root = TempRoot::new("download-refusal");
+    let manager = Manager::open(root.0.join("data")).unwrap();
+    let backend = manager.backend_handle();
+    let dir = root.0.join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    let sentinel = b"an existing file that must not be replaced".to_vec();
+    fs::write(dir.join("image.ipsw"), &sentinel).unwrap();
+
+    let existing = ImageDownloadRequest::new(
+        "https://updates.example.invalid/image.ipsw",
+        dir.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    );
+    let error = backend
+        .download_image(
+            &existing,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    assert!(error.message().contains("已存在"), "{}", error.message());
+    assert_eq!(fs::read(dir.join("image.ipsw")).unwrap(), sentinel);
+
+    let cleartext = ImageDownloadRequest::new(
+        "http://127.0.0.1:9/image.ipsw",
+        dir.to_string_lossy().into_owned(),
+        "other.ipsw".to_owned(),
+    );
+    let error = backend
+        .download_image(
+            &cleartext,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    assert!(error.message().contains("HTTPS"), "{}", error.message());
+    assert!(
+        !error.message().contains("127.0.0.1"),
+        "message leaked the URL: {}",
+        error.message()
+    );
+}
+
+/// The downloader's literal limits are mapped to an actionable, non-retryable
+/// rejection instead of a generic failure; the temporary state is removed.
+#[test]
+fn digest_mismatch_is_not_shown_as_a_successful_download() {
+    let root = TempRoot::new("download-digest");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_digest.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let dir = root.0.join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    let request = download_request(&server, &dir).with_expected_sha256(Some("0".repeat(64)));
+
+    let error = backend
+        .download_image_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageDownloadFailed);
+    assert!(
+        !error.is_retryable(),
+        "a digest mismatch needs a new expectation"
+    );
+    assert!(error.message().contains("SHA-256"));
+    assert!(!dir.join("image.ipsw").exists());
+    assert!(!dir.join("image.ipsw.part").exists());
+    assert!(backend.image_library().unwrap().images.is_empty());
+}
+
+/// A known digest already present in the library must short-circuit before the
+/// target check or any socket. This is the review's "内置记录或已知摘要命中" path.
+#[test]
+fn known_digest_reuses_library_without_network() {
+    let root = TempRoot::new("download-reuse-library");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_reuse.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let digest = sha256_hex(&payload);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let imported = import_image(backend.as_ref(), &source);
+    assert_eq!(imported.record.content_sha256, digest);
+
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let request = ImageDownloadRequest::new(
+        "https://updates.example.invalid/UniversalMac_reuse.ipsw",
+        downloads.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    )
+    .with_expected_sha256(Some(digest.clone()));
+    let outcome = backend
+        .download_image(
+            &request,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("known digest reuses the library");
+    match outcome {
+        ImageDownloadOutcome::Reused {
+            record,
+            reason: DownloadReuseReason::LibraryContent,
+            note,
+        } => {
+            assert_eq!(record.content_sha256, digest);
+            assert_eq!(record.reference_id, imported.record.reference_id);
+            assert!(note.contains("未重新下载"), "note: {note}");
+        }
+        other => panic!("expected library reuse, got {other:?}"),
+    }
+    assert!(!downloads.join("image.ipsw").exists());
+    assert_eq!(backend.image_library().unwrap().images.len(), 1);
+}
+
+/// A target that already exists with the known digest is verified and imported
+/// without a transfer. The reference records that it was reused, not downloaded.
+#[test]
+fn existing_target_with_known_digest_is_verified_and_reused() {
+    let root = TempRoot::new("download-reuse-target");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_existing.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let digest = sha256_hex(&payload);
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    fs::write(downloads.join("existing.ipsw"), &payload).unwrap();
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+
+    let request = ImageDownloadRequest::new(
+        "https://updates.example.invalid/existing.ipsw",
+        downloads.to_string_lossy().into_owned(),
+        "existing.ipsw".to_owned(),
+    )
+    .with_expected_sha256(Some(digest.clone()));
+    let outcome = backend
+        .download_image(
+            &request,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("existing target is verified and imported");
+    match outcome {
+        ImageDownloadOutcome::Reused {
+            record,
+            reason: DownloadReuseReason::ExistingFile,
+            note,
+        } => {
+            assert!(record.path.ends_with("existing.ipsw"));
+            assert_eq!(record.origin_label, "复用已有文件（未重新下载）");
+            assert_eq!(record.content_sha256, digest);
+            assert!(note.contains("未重新下载"), "note: {note}");
+        }
+        other => panic!("expected target reuse, got {other:?}"),
+    }
+    assert_eq!(fs::read(downloads.join("existing.ipsw")).unwrap(), payload);
+    assert_eq!(backend.image_library().unwrap().images.len(), 1);
+}
+
+/// A non-IPSW transfer is a successful download that is deliberately not
+/// imported. It must not surface as an import failure or a catalog row, and the
+/// file stays in the chosen directory.
+#[test]
+fn non_ipsw_download_is_saved_without_import() {
+    let root = TempRoot::new("download-only-iso");
+    let data_root = root.0.join("data");
+    let payload = b"this is an ISO fixture, not an IPSW".to_vec();
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"iso-v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let request = ImageDownloadRequest::new(
+        server.url("/ubuntu.iso"),
+        downloads.to_string_lossy().into_owned(),
+        "ubuntu.iso".to_owned(),
+    );
+
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("ISO is downloaded without import");
+    match outcome {
+        ImageDownloadOutcome::DownloadOnly { summary, reason } => {
+            assert_eq!(reason, taovm_application::DownloadOnlyReason::NotIpsw);
+            assert_eq!(summary.sha256, sha256_hex(&payload));
+            assert!(summary.path.ends_with("ubuntu.iso"));
+        }
+        other => panic!("expected download-only, got {other:?}"),
+    }
+    assert_eq!(fs::read(downloads.join("ubuntu.iso")).unwrap(), payload);
+    assert!(backend.image_library().unwrap().images.is_empty());
+}
+
+/// Even an IPSW can be downloaded without import when the user explicitly asks
+/// for that. The result is a published file, not a catalog row.
+#[test]
+fn user_can_choose_download_only_for_an_ipsw() {
+    let root = TempRoot::new("download-only-choice");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_choice.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let request = ImageDownloadRequest::new(
+        server.url("/image.ipsw"),
+        downloads.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    )
+    .with_import_after_download(false);
+
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("download-only by choice");
+    match outcome {
+        ImageDownloadOutcome::DownloadOnly { reason, .. } => {
+            assert_eq!(reason, taovm_application::DownloadOnlyReason::UserChosen);
+        }
+        other => panic!("expected download-only, got {other:?}"),
+    }
+    assert!(downloads.join("image.ipsw").exists());
+    assert!(backend.image_library().unwrap().images.is_empty());
+}
+
+/// Import one file with the explicit managed-copy option.
+fn import_image_managed(
+    backend: &ManagerBackend,
+    path: &std::path::Path,
+) -> Result<taovm_application::ImageImportResult, ServiceError> {
+    backend.import_image(
+        taovm_application::ImageImportRequest {
+            path: path.to_string_lossy().into_owned(),
+            expected_sha256: None,
+            replace_changed: false,
+            managed_copy: true,
+        },
+        &CancelToken::new(),
+        Arc::new(taovm_application::NoopImageObserver),
+    )
+}
+
+/// The managed copy is content-addressed under the data root, leaves the source
+/// untouched, and a second import reuses the same copy instead of writing a
+/// second file. The catalog origin is the copy, not a download claim.
+#[test]
+fn managed_import_copies_dedupes_and_keeps_the_source() {
+    let root = TempRoot::new("managed-import");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("UniversalMac_managed.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let digest = sha256_hex(&payload);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+
+    let first = import_image_managed(backend.as_ref(), &source).expect("managed import");
+    assert_eq!(first.record.origin_label, "托管副本");
+    assert_eq!(first.record.content_sha256, digest);
+    assert!(first.record.path.contains("images"));
+    assert!(first.record.path.contains("managed"));
+    assert!(first.record.path.contains(&digest));
+    assert!(std::path::Path::new(&first.record.path).is_file());
+    assert_eq!(fs::read(&source).unwrap(), payload);
+
+    let second = import_image_managed(backend.as_ref(), &source).expect("managed reuse");
+    assert_eq!(second.record.path, first.record.path);
+    assert_eq!(second.record.reference_id, first.record.reference_id);
+    let digest_dir = std::path::Path::new(&first.record.path)
+        .parent()
+        .expect("digest dir");
+    let files = fs::read_dir(digest_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .count();
+    assert_eq!(files, 1, "same content must reuse the managed copy");
+    assert_eq!(backend.image_library().unwrap().images.len(), 1);
+}
+
+/// Cancelling before the copy starts must not create a managed file or a catalog
+/// row. The source is untouched.
+#[test]
+fn cancelled_managed_copy_leaves_no_reference() {
+    let root = TempRoot::new("managed-cancel");
+    let data_root = root.0.join("data");
+    let source = root
+        .0
+        .join("source")
+        .join("UniversalMac_managed_cancel.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = backend
+        .import_image(
+            taovm_application::ImageImportRequest {
+                path: source.to_string_lossy().into_owned(),
+                expected_sha256: None,
+                replace_changed: false,
+                managed_copy: true,
+            },
+            &cancel,
+            Arc::new(taovm_application::NoopImageObserver),
+        )
+        .expect_err("cancelled");
+    assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+    assert!(backend.image_library().unwrap().images.is_empty());
+    assert!(source.exists());
+    let managed = data_root.join("images").join("managed");
+    if managed.exists() {
+        let incoming = managed.join(".incoming");
+        assert!(!incoming.exists() || fs::read_dir(incoming).unwrap().count() == 0);
+    }
+}
+
+/// The manager's pause/cancel entry only deletes a partial after the pasted link
+/// matches its sidecar. A different link gets a refusal and the bytes stay.
+#[test]
+fn paused_partial_is_only_deleted_after_the_same_link_is_proven() {
+    let root = TempRoot::new("download-pause-ownership");
+    let data_root = root.0.join("data");
+    let payload = vec![0x5a_u8; 2 * 1024 * 1024];
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let dir = root.0.join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    let request = ImageDownloadRequest::new(
+        server.url("/image.iso"),
+        dir.to_string_lossy().into_owned(),
+        "image.iso".to_owned(),
+    );
+
+    let pause = CancelToken::new();
+    let pause_from_ui = pause.clone();
+    let pauser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        pause_from_ui.cancel();
+    });
+    let mut policy = taovm_download::DownloadPolicy::for_loopback_tests();
+    policy.max_bytes_per_second = Some(64 * 1024);
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            policy,
+            &pause,
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("pause");
+    let _ = pauser.join();
+    assert!(matches!(outcome, ImageDownloadOutcome::Paused { .. }));
+    let part = dir.join("image.iso.part");
+    let kept = fs::read(&part).unwrap();
+
+    let status = backend
+        .image_download_status_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+        )
+        .expect("same link probe")
+        .expect("partial exists");
+    assert!(status.partial_bytes > 0);
+    assert!(status.belongs_to_source);
+    assert!(status.prefix_intact);
+
+    let foreign = ImageDownloadRequest::new(
+        server.url("/another-image.iso"),
+        dir.to_string_lossy().into_owned(),
+        "image.iso".to_owned(),
+    );
+    let foreign_status = backend
+        .image_download_status_with_policy(
+            &foreign,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+        )
+        .expect("foreign probe")
+        .expect("partial exists");
+    assert!(!foreign_status.belongs_to_source);
+    assert!(!foreign_status.prefix_intact);
+    let error = backend
+        .discard_image_download_with_policy(
+            &foreign,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+        )
+        .expect_err("foreign partial cannot be deleted");
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    assert_eq!(fs::read(&part).unwrap(), kept, "foreign bytes untouched");
+
+    backend
+        .discard_image_download_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+        )
+        .expect("matching link may delete");
+    assert!(!part.exists());
+    assert!(!dir.join("image.iso.part.json").exists());
+}
+
+/// A managed download copies the verified file under the data root, keeps the
+/// downloaded original, and references the managed copy with the managed origin.
+#[test]
+fn managed_download_copies_into_storage_and_keeps_the_download() {
+    let root = TempRoot::new("managed-download");
+    let data_root = root.0.join("data");
+    let source = root
+        .0
+        .join("source")
+        .join("UniversalMac_managed_download.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let request = ImageDownloadRequest::new(
+        server.url("/image.ipsw"),
+        downloads.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    )
+    .with_managed_copy(true);
+
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("managed download completes");
+    let (summary, import) = match outcome {
+        ImageDownloadOutcome::Completed(completed) => (completed.summary, completed.import),
+        other => panic!("expected completed, got {other:?}"),
+    };
+    assert!(summary.managed_copy);
+    assert_eq!(import.record.origin_label, "托管副本");
+    let managed_path = summary.managed_path.expect("managed path");
+    assert_eq!(
+        fs::canonicalize(&managed_path).unwrap(),
+        fs::canonicalize(std::path::Path::new(&import.record.path)).unwrap()
+    );
+    assert!(
+        managed_path.contains("images") && managed_path.contains("managed"),
+        "managed path: {managed_path}"
+    );
+    assert_eq!(fs::read(&managed_path).unwrap(), payload);
+    assert_eq!(fs::read(downloads.join("image.ipsw")).unwrap(), payload);
+    assert_eq!(backend.image_library().unwrap().images.len(), 1);
+}
+
+/// A managed copy of an unsupported file is not deleted when the inspector
+/// rejects it. The error names the retained copy and the original stays untouched;
+/// otherwise the UI would claim "not copied" while a file sits in the data root.
+#[test]
+fn failed_managed_import_keeps_the_copy_and_names_it() {
+    let root = TempRoot::new("managed-reject");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("not-an-image.iso");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"not an ipsw").unwrap();
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let error = import_image_managed(backend.as_ref(), &source).expect_err("not an IPSW");
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    let hint = error.hint().unwrap_or_default();
+    assert!(hint.contains("托管副本保留在"), "hint: {hint}");
+    assert!(hint.contains("原文件未修改"), "hint: {hint}");
+    assert_eq!(fs::read(&source).unwrap(), b"not an ipsw");
+    assert!(backend.image_library().unwrap().images.is_empty());
+    let managed = data_root.join("images").join("managed");
+    let files = if managed.exists() {
+        fs::read_dir(&managed)
+            .unwrap()
+            .filter_map(Result::ok)
+            .flat_map(|entry| fs::read_dir(entry.path()).into_iter().flatten())
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count()
+    } else {
+        0
+    };
+    assert_eq!(files, 1, "the failed import keeps its verified copy");
+}
+
+/// An explicit managed-choice download must honor the copy even when the same
+/// digest is already in the library as a local reference. It verifies the existing
+/// file, copies it into the managed store and creates the managed reference; no
+/// network connection or second download is involved.
+#[test]
+fn managed_choice_copies_an_existing_library_reference_without_download() {
+    let root = TempRoot::new("download-reuse-managed");
+    let data_root = root.0.join("data");
+    let source = root
+        .0
+        .join("source")
+        .join("UniversalMac_reuse_managed.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let digest = sha256_hex(&payload);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let imported = import_image(backend.as_ref(), &source);
+    assert_eq!(imported.record.origin_label, "本地文件");
+
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let request = ImageDownloadRequest::new(
+        "https://updates.example.invalid/UniversalMac_reuse_managed.ipsw",
+        downloads.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    )
+    .with_expected_sha256(Some(digest.clone()))
+    .with_managed_copy(true);
+    let outcome = backend
+        .download_image(
+            &request,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("managed reuse");
+    match outcome {
+        ImageDownloadOutcome::Reused { record, note, .. } => {
+            assert_eq!(record.origin_label, "托管副本");
+            assert_eq!(record.content_sha256, digest);
+            assert!(note.contains("已复制到托管目录"), "note: {note}");
+            assert!(std::path::Path::new(&record.path).is_file());
+        }
+        other => panic!("expected managed reuse, got {other:?}"),
+    }
+    assert!(!downloads.join("image.ipsw").exists());
+    assert_eq!(fs::read(&source).unwrap(), payload);
+    assert_eq!(backend.image_library().unwrap().images.len(), 2);
+}
+
+/// The pause entry survives a real manager reopen through `ui-state.json` and
+/// contains no URL or credential, so a restart can offer continue/cancel without
+/// remembering the link. Deletion still requires pasting the link again.
+#[test]
+fn paused_download_record_survives_reopen_without_a_url() {
+    let root = TempRoot::new("paused-prefs");
+    let data_root = root.0.join("data");
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let mut preferences = backend.load_preferences().unwrap();
+    preferences.paused_downloads = vec![taovm_application::PausedDownload {
+        directory: downloads.to_string_lossy().into_owned(),
+        file_name: "image.ipsw".to_owned(),
+        partial_bytes: 4096,
+        updated_at: 7,
+        import_after_download: true,
+        managed_copy: false,
+        expected_sha256: Some("a".repeat(64)),
+    }];
+    backend.save_preferences(&preferences).unwrap();
+    drop(manager);
+
+    let raw = fs::read_to_string(data_root.join("ui-state.json")).unwrap();
+    assert!(
+        !raw.to_ascii_lowercase().contains("https://"),
+        "pause state must not persist a URL"
+    );
+    assert!(!raw.contains("Authorization"));
+
+    let reopened = Manager::open(data_root).unwrap();
+    let loaded = reopened.backend().load_preferences().unwrap();
+    assert_eq!(loaded.paused_downloads.len(), 1);
+    let entry = &loaded.paused_downloads[0];
+    assert_eq!(entry.file_name, "image.ipsw");
+    assert_eq!(entry.partial_bytes, 4096);
+    assert_eq!(entry.expected_sha256, Some("a".repeat(64)));
+    assert_eq!(entry.directory, downloads.to_string_lossy());
+}
+
+/// The review regression: an explicit managed choice must still be honored when
+/// the library already contains the same content after the transfer. The finished
+/// file is copied into the managed store, not discarded as a reused reference;
+/// this never performs a second download.
+#[test]
+fn explicit_managed_copy_is_honored_after_a_completed_transfer() {
+    let root = TempRoot::new("managed-after-transfer");
+    let data_root = root.0.join("data");
+    let source = root
+        .0
+        .join("source")
+        .join("UniversalMac_managed_after.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let payload = fs::read(&source).unwrap();
+    let digest = sha256_hex(&payload);
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let local = import_image(backend.as_ref(), &source);
+    assert_eq!(local.record.origin_label, "本地文件");
+
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    // No expected digest so the production preflight cannot skip the transfer;
+    // the direct policy pipeline below is the transfer under test.
+    let request = ImageDownloadRequest::new(
+        server.url("/image.ipsw"),
+        downloads.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    )
+    .with_managed_copy(true);
+    let outcome = backend
+        .download_image_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("managed copy after transfer");
+    let (summary, import) = match outcome {
+        ImageDownloadOutcome::Completed(completed) => (completed.summary, completed.import),
+        other => panic!("expected completed managed copy, got {other:?}"),
+    };
+    assert!(
+        summary.managed_path.is_some(),
+        "managed choice must not be skipped by library reuse"
+    );
+    assert_eq!(import.record.origin_label, "托管副本");
+    assert_eq!(import.record.content_sha256, digest);
+    assert_eq!(fs::read(downloads.join("image.ipsw")).unwrap(), payload);
+    let library = backend.image_library().unwrap();
+    assert_eq!(library.images.len(), 2);
+    assert!(library.images.iter().any(|r| r.origin_label == "本地文件"));
+    assert!(library.images.iter().any(|r| r.origin_label == "托管副本"));
+}
+
+/// A download target inside the TaoVM data root must be refused before a socket
+/// or a `.part` exists. The data root holds the catalog, machine directories and
+/// managed copies; a temporary file next to them would look like product state
+/// and could later be confused with a managed copy.
+#[test]
+fn a_download_target_inside_the_data_root_is_refused() {
+    let root = TempRoot::new("download-reserved");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let request = ImageDownloadRequest::new(
+        "https://downloads.example.invalid/image.ipsw",
+        data_root.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    );
+
+    let error = backend
+        .download_image(
+            &request,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    assert!(
+        error.message().contains("数据目录"),
+        "message must name the reserved directory: {}",
+        error.message()
+    );
+    assert!(
+        !data_root.join("image.ipsw.part").exists(),
+        "no temporary file may be created inside the data root"
+    );
+    assert!(!data_root.join("image.ipsw").exists());
+}
+
+/// An installation and a download writing the same volume must not run at the
+/// same time: the install measured free space before the transfer, and a large
+/// download can make it fail halfway. The download is refused before any network
+/// request, while reads stay available.
+#[test]
+fn an_active_install_blocks_a_download_on_the_same_volume() {
+    let root = TempRoot::new("download-install-gate");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "安装占用的机器"))
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .insert(machine.id(), active_install(progress));
+    let downloads = root.0.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let request = ImageDownloadRequest::new(
+        "https://downloads.example.invalid/image.ipsw",
+        downloads.to_string_lossy().into_owned(),
+        "image.ipsw".to_owned(),
+    );
+
+    let error = backend
+        .download_image(
+            &request,
+            &CancelToken::new(),
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+    assert!(error.message().contains("安装"));
+    assert!(!downloads.join("image.ipsw.part").exists());
+    // Read-only listing is not part of the gate.
+    assert!(backend.image_library().is_ok());
+}
+
+/// The reverse direction: an installation cannot start while a download writes
+/// the data-root volume, and a download on another volume does not block it.
+#[test]
+fn an_active_download_blocks_an_install_on_the_same_volume_only() {
+    let root = TempRoot::new("install-download-gate");
+    let manager = Manager::open(root.0.join("data")).unwrap();
+    let backend = manager.backend_handle();
+
+    let lease = backend
+        .begin_download_session(vec![backend.install_volume()], "镜像下载")
+        .expect("lease");
+    let error = backend
+        .ensure_no_download_on_install_volume()
+        .expect_err("same-volume download blocks the install");
+    assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+    drop(lease);
+
+    let other = backend
+        .begin_download_session(
+            vec![crate::paths::VolumeKey::Unknown(
+                "another-volume".to_owned(),
+            )],
+            "镜像下载",
+        )
+        .expect("other volume lease");
+    backend
+        .ensure_no_download_on_install_volume()
+        .expect("a download on another volume does not block the install");
+    drop(other);
+}
+
+/// A managed copy writes the data root, so it takes the same lease as a download
+/// and is refused while an installation runs. Nothing is copied.
+#[test]
+fn a_managed_copy_import_is_refused_while_an_install_runs() {
+    let root = TempRoot::new("managed-install-gate");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "托管的机器"))
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .insert(machine.id(), active_install(progress));
+    let source = root.0.join("source").join("UniversalMac_managed.ipsw");
+    synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
+    let request = ImageImportRequest {
+        path: source.to_string_lossy().into_owned(),
+        expected_sha256: None,
+        replace_changed: false,
+        managed_copy: true,
+    };
+
+    let error = backend
+        .import_image(
+            request,
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopImageObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+    assert!(
+        !data_root.join("images").join("managed").exists(),
+        "the copy must not start"
+    );
+}
+
+/// Bytes whose prefix no longer matches the checkpoint are never deleted or
+/// truncated; the explicit preserve action keeps them under a recovery name and
+/// frees the original name. The catalog stays untouched.
+#[test]
+fn an_unverifiable_partial_is_preserved_aside_instead_of_deleted() {
+    let root = TempRoot::new("download-preserve");
+    let data_root = root.0.join("data");
+    let payload = vec![7_u8; 384 * 1024];
+    let served = payload.clone();
+    let server = download_server::Server::start(Box::new(move |request| {
+        download_server::serve_range(request, &served, "\"v1\"")
+    }));
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let dir = root.0.join("downloads");
+    fs::create_dir_all(&dir).unwrap();
+    let request = download_request(&server, &dir);
+
+    let pause = CancelToken::new();
+    let pause_from_ui = pause.clone();
+    let pauser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        pause_from_ui.cancel();
+    });
+    let mut policy = taovm_download::DownloadPolicy::for_loopback_tests();
+    policy.max_bytes_per_second = Some(64 * 1024);
+    let _ = backend
+        .download_image_with_policy(
+            &request,
+            policy,
+            &pause,
+            &CancelToken::new(),
+            Arc::new(NoopDownloadObserver),
+        )
+        .expect("paused");
+    let _ = pauser.join();
+    let part = dir.join("image.ipsw.part");
+    assert!(part.exists(), "paused download keeps its partial");
+    fs::write(&part, b"replaced bytes").expect("replace partial");
+
+    let preserved = backend
+        .preserve_image_download_with_policy(
+            &request,
+            taovm_download::DownloadPolicy::for_loopback_tests(),
+        )
+        .expect("preserve succeeds")
+        .expect("something to preserve");
+    let kept = preserved.part_path.expect("kept path");
+    assert!(kept.ends_with(".part.recovered"));
+    assert_eq!(fs::read(&kept).expect("kept bytes"), b"replaced bytes");
+    assert!(!part.exists());
+    assert!(!dir.join("image.ipsw.part.json").exists());
+    assert!(!dir.join("image.ipsw").exists());
+    assert!(backend.image_library().unwrap().images.is_empty());
 }

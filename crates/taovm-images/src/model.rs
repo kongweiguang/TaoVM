@@ -86,6 +86,16 @@ pub enum ImageOrigin {
     /// The user explicitly selected a local file. It is still unverified until
     /// an expected digest is supplied.
     LocalFile,
+    /// The user downloaded the file through TaoVM from an HTTPS address the user
+    /// supplied. The address is user input, not an official credential or a
+    /// reviewed source, so this origin must never be rendered as "official".
+    HttpsDownload,
+    /// The reference points at an explicit, verified copy under
+    /// `<data_root>/images/managed/`. The original file remains in place.
+    ManagedCopy,
+    /// A known digest was found at the download target, so the file was verified
+    /// and imported without transferring it again. It is not a download claim.
+    ReusedFile,
 }
 
 impl ImageOrigin {
@@ -95,6 +105,9 @@ impl ImageOrigin {
         match self {
             Self::Unknown => "unknown",
             Self::LocalFile => "local_file",
+            Self::HttpsDownload => "https_download",
+            Self::ManagedCopy => "managed_copy",
+            Self::ReusedFile => "reused_file",
         }
     }
 
@@ -104,6 +117,9 @@ impl ImageOrigin {
         match value {
             "unknown" => Some(Self::Unknown),
             "local_file" => Some(Self::LocalFile),
+            "https_download" => Some(Self::HttpsDownload),
+            "managed_copy" => Some(Self::ManagedCopy),
+            "reused_file" => Some(Self::ReusedFile),
             _ => None,
         }
     }
@@ -352,4 +368,35 @@ pub(crate) fn classify_architectures(models: &[String]) -> Vec<Architecture> {
         result.push(Architecture::Unknown);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Origin strings cross the SQLite boundary, so every variant must round-trip
+    /// through the same stable value. `HttpsDownload` is deliberately a separate
+    /// value from `LocalFile`: the catalog must be able to show that the bytes
+    /// arrived through a user-supplied download, which is not an official source.
+    #[test]
+    fn origin_values_round_trip_through_the_database_form() {
+        for origin in [
+            ImageOrigin::Unknown,
+            ImageOrigin::LocalFile,
+            ImageOrigin::HttpsDownload,
+            ImageOrigin::ManagedCopy,
+            ImageOrigin::ReusedFile,
+        ] {
+            assert_eq!(ImageOrigin::from_db(origin.as_str()), Some(origin));
+        }
+        assert_eq!(
+            ImageOrigin::from_db("https_download"),
+            Some(ImageOrigin::HttpsDownload)
+        );
+        assert_eq!(
+            ImageOrigin::from_db("managed_copy"),
+            Some(ImageOrigin::ManagedCopy)
+        );
+        assert_eq!(ImageOrigin::from_db("verified_source"), None);
+    }
 }

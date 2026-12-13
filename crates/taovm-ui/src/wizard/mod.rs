@@ -19,8 +19,8 @@ use crate::{
     workbench::{
         Workbench, dialog_width,
         images::{
-            ImageRetryJob, ImageTask, ImportProgressSnapshot, applicable_images,
-            binding_still_selectable, image_task_running, spawn_image_worker,
+            ImageRetryJob, ImageTask, TaskPhase, TaskProgress, TaskProgressSnapshot,
+            applicable_images, binding_still_selectable, image_task_running, spawn_image_worker,
         },
     },
 };
@@ -38,7 +38,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
-use taovm_application::{ImageImportProgress, WorkbenchBackend};
+use taovm_application::WorkbenchBackend;
 use taovm_domain::{
     ClipboardPolicy, GuestArch, GuestFamily, GuestProfile, HostPlatform, ImageBinding, MachineSpec,
     NetworkMode, SupportLevel,
@@ -136,6 +136,9 @@ pub struct WizardView {
     images_error: Option<UiError>,
     selected_image: Option<ImageBinding>,
     local_path: Entity<InputState>,
+    /// Optional managed copy for a local import from the wizard. It is off by
+    /// default; the wizard must not copy a 25 GB file into the data root silently.
+    managed_copy: bool,
     import_task: Option<ImageTask>,
     image_notice: Option<::gpui::SharedString>,
     focus_handle: FocusHandle,
@@ -221,6 +224,7 @@ impl WizardView {
             images_error: None,
             selected_image: None,
             local_path,
+            managed_copy: false,
             import_task: None,
             image_notice: None,
             focus_handle,
@@ -539,32 +543,33 @@ impl WizardView {
             cx.notify();
             return;
         }
-        let tracker = Arc::new(ImportProgressSnapshot::new());
+        let tracker = Arc::new(TaskProgressSnapshot::new());
         let cancel = taovm_application::CancelToken::new();
         let job = ImageRetryJob::Import {
             path,
             expected_sha256: None,
             replace_changed: false,
+            managed_copy: self.managed_copy,
         };
         self.import_task = Some(ImageTask {
             job: job.clone(),
             cancel: cancel.clone(),
-            progress: ImageImportProgress {
-                phase: taovm_application::ImageImportPhase::Inspecting,
-                processed: 0,
-                total: None,
-            },
+            pause: None,
+            progress: TaskProgress::new(TaskPhase::ImportInspecting, 0, None),
             running: true,
             error: None,
             summary: None,
             cancelled: false,
+            paused: false,
         });
         self.error = None;
         let backend = self.backend.clone();
         spawn_image_worker(
             cx,
             backend,
-            job.worker_job(),
+            // The wizard never starts a download; the pause token is unused for
+            // an import and exists only to share the worker signature.
+            job.worker_job(taovm_application::CancelToken::new(), cancel.clone()),
             cancel,
             tracker,
             |this, cx, progress| {
@@ -596,6 +601,7 @@ impl WizardView {
         task.error = None;
         task.summary = None;
         task.cancelled = false;
+        task.paused = false;
         match result {
             Ok(crate::workbench::images::ImageWorkerResult::Imported(result)) => {
                 let guest = GuestProfile::new(self.family, self.arch);
@@ -635,6 +641,9 @@ impl WizardView {
                 }
             }
             Ok(crate::workbench::images::ImageWorkerResult::Verified(_)) => {}
+            // The wizard only starts imports; a download result is not expected
+            // here and must not be shown as a selected image if it ever arrives.
+            Ok(crate::workbench::images::ImageWorkerResult::Downloaded(_)) => {}
             Err(error) => {
                 if error.code() == taovm_application::ServiceErrorCode::Cancelled {
                     task.cancelled = true;

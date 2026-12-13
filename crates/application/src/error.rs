@@ -48,6 +48,16 @@ pub enum ServiceErrorCode {
     /// The selected file is not a supported image, changed while read, failed the
     /// expected digest, or cannot be relocated. No catalog row is written.
     ImageRejected,
+    /// A user-initiated HTTPS download failed before any catalog row was written.
+    /// The message names the fixed failure category, never the URL; resumability
+    /// is carried by `retryable` so the task card can offer "continue" for a
+    /// transport failure and "start over" otherwise.
+    ImageDownloadFailed,
+    /// The partial file exists and belongs to this link, but its bytes no longer
+    /// match the saved checkpoint (or its tail cannot be verified). Nothing is
+    /// deleted, truncated or published; the UI offers an explicit preserve-aside
+    /// action instead of a retry.
+    ImagePartialUnusable,
     /// The image reference no longer exists; a machine-bound or UI-held id is stale.
     ImageNotFound,
     /// At least one machine binds the reference, so removing it would leave a
@@ -111,6 +121,8 @@ impl ServiceErrorCode {
             Self::HostProbeFailed => "TAOVM_APP_HOST_PROBE_FAILED",
             Self::ImageLibraryUnavailable => "TAOVM_APP_IMAGE_UNAVAILABLE",
             Self::ImageRejected => "TAOVM_APP_IMAGE_REJECTED",
+            Self::ImageDownloadFailed => "TAOVM_APP_IMAGE_DOWNLOAD_FAILED",
+            Self::ImagePartialUnusable => "TAOVM_APP_IMAGE_PARTIAL_UNUSABLE",
             Self::ImageNotFound => "TAOVM_APP_IMAGE_NOT_FOUND",
             Self::ImageInUse => "TAOVM_APP_IMAGE_IN_USE",
             Self::ImageStaleBinding => "TAOVM_APP_IMAGE_STALE",

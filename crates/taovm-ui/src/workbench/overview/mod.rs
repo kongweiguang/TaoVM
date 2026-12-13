@@ -67,7 +67,8 @@ impl Workbench {
             WorkspacePage::Images => self
                 .render_page_header(
                     "镜像库",
-                    "本地 IPSW 只读引用：识别版本与架构、计算 SHA-256、去重与重新定位；不复制或删除原文件。",
+                    "本地 IPSW 默认引用原文件：识别版本与架构、计算 SHA-256、去重与重新定位；\
+                     需要时另选复制到托管目录，原文件不移动、不删除。",
                     cx,
                 )
                 .into_any_element(),

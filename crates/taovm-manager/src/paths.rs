@@ -7,7 +7,51 @@
 //! isolated acceptance runs, so this function is only consulted when the flag is
 //! absent.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// Identity of the volume a directory lives on.
+///
+/// The product has no portable volume identifier in `std` for both platforms: a
+/// Unix device number is exact, while Windows only exposes a drive letter or a
+/// UNC share without an unstable API. The comparison is a safety gate for
+/// concurrent writes, not a security boundary: a volume mounted at a second
+/// drive letter or reached through a junction is treated as a different volume,
+/// which errs towards allowing work rather than blocking an unrelated disk.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum VolumeKey {
+    /// Windows drive (`C:`) or UNC share (`\\server\share`), upper-cased.
+    WindowsRoot(String),
+    /// Unix device number of the containing filesystem.
+    #[cfg(unix)]
+    UnixDevice(u64),
+    /// A path whose volume could not be determined; compared verbatim.
+    Unknown(String),
+}
+
+/// Returns the volume identity of an existing (or absolute) directory.
+///
+/// The checks that use this value run before a transfer starts, so a path that
+/// does not exist yet is still answered from its drive/root prefix rather than
+/// failing. On Unix the directory must exist for its device number; the callers
+/// only use directories they have already validated.
+pub(crate) fn volume_key(directory: &Path) -> VolumeKey {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(metadata) = std::fs::metadata(directory) {
+            return VolumeKey::UnixDevice(metadata.dev());
+        }
+    }
+    let absolute = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
+    for component in absolute.components() {
+        if let Component::Prefix(prefix) = component {
+            return VolumeKey::WindowsRoot(
+                prefix.as_os_str().to_string_lossy().to_ascii_uppercase(),
+            );
+        }
+    }
+    VolumeKey::Unknown(absolute.display().to_string())
+}
 
 /// Return the platform's local application-data directory for TaoVM.
 ///

@@ -28,7 +28,9 @@ pub mod progress;
 
 mod fscheck;
 
-pub use apple::{APPLE_REFERENCES, AppleReference, match_reference, matches_reviewed_source};
+pub use apple::{
+    APPLE_REFERENCES, AppleReference, match_reference, matches_reviewed_source, reference_for_url,
+};
 pub use catalog::{
     CATALOG_APPLICATION_ID, CATALOG_FILE_NAME, CatalogContent, CatalogReference, ChangedPathPolicy,
     CommitCheck, ImageCatalog, ImportOptions, ImportOutcome, ReferenceIssue, RemovalOutcome,

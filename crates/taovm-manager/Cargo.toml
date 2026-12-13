@@ -16,7 +16,14 @@ path = "src/lib.rs"
 serde.workspace = true
 serde_json.workspace = true
 taovm-application.workspace = true
+# Only the assembly layer links the downloader, so the UI and the application
+# layer stay free of sockets and partial-file handling.
+taovm-download.workspace = true
 taovm-domain.workspace = true
+# Managed-copy hashing and free-space checks run in this adapter, next to the
+# catalog that will own the published copy.
+sha2.workspace = true
+fs2.workspace = true
 taovm-host.workspace = true
 taovm-images.workspace = true
 taovm-infrastructure.workspace = true

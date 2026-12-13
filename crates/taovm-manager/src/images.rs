@@ -16,6 +16,7 @@
 //!   documented, non-destructive race (the machine keeps its digest snapshot).
 
 use crate::ManagerBackend;
+use crate::paths::volume_key;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -103,6 +104,32 @@ impl ImageWorkspace {
         Ok(ImageLibraryView { images, issues })
     }
 
+    /// Finds a present reference by content digest without hashing.
+    ///
+    /// Used before a download so a known digest (the user's expected value or a
+    /// built-in Apple record) can reuse an existing image instead of transferring
+    /// tens of gigabytes again. Only a `Present` file is returned; a missing or
+    /// changed file cannot satisfy the request.
+    pub fn find_present_by_digest(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<ImageRecord>, ServiceError> {
+        let catalog = self.open_catalog()?;
+        let (references, _) = catalog
+            .list_references_tolerant()
+            .map_err(map_catalog_error)?;
+        for reference in references {
+            if !reference.sha256.to_string().eq_ignore_ascii_case(sha256) {
+                continue;
+            }
+            let presence = observe_presence(&reference);
+            if presence.is_usable() {
+                return Ok(Some(record_from_reference(&reference, presence)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Read one reference with derived presence. Used by source-evidence checks
     /// (preflight) so the live catalog row, not the machine's historical
     /// snapshot, decides the current trust.
@@ -120,6 +147,12 @@ impl ImageWorkspace {
 
     /// Import one file. Everything here runs on the caller's worker thread.
     ///
+    /// `origin` records where the bytes came from (`LocalFile` for the import
+    /// panel, `HttpsDownload` for the download adapter). It is deliberately a
+    /// parameter instead of being inferred: only the caller knows whether the
+    /// user selected a file or confirmed a download, and guessing would make an
+    /// unverified source look more trustworthy than it is.
+    ///
     /// `commit_check` runs inside the catalog write transaction only when an
     /// existing reference would be replaced. It lets the assembly refuse a swap
     /// while a machine still binds the old content, without holding a lock during
@@ -127,6 +160,7 @@ impl ImageWorkspace {
     pub fn import(
         &self,
         request: &ImageImportRequest,
+        origin: ImageOrigin,
         cancel: &CancelToken,
         observer: Arc<dyn ImageImportObserver>,
         commit_check: Option<CommitCheck>,
@@ -139,6 +173,34 @@ impl ImageWorkspace {
             ));
         }
         let expected = parse_expected(request.expected_sha256.as_deref())?;
+        let mut import_path = PathBuf::from(path);
+        let mut import_origin = origin;
+        let mut import_expected = expected;
+        let mut managed_path: Option<PathBuf> = None;
+        if request.managed_copy {
+            // The copy runs before the catalog connection is opened and owns its
+            // own progress/cancel path. The source stays untouched; the catalog
+            // will reference the verified content-addressed copy.
+            let store = crate::managed::ManagedStore::new(&self.data_root);
+            let progress_observer = observer.clone();
+            let copy = store.copy(&import_path, expected, None, cancel, &mut |progress| {
+                let phase = match progress.phase {
+                    crate::managed::CopyPhase::Hashing => ImageImportPhase::Hashing,
+                    crate::managed::CopyPhase::Copying => ImageImportPhase::Copying,
+                    crate::managed::CopyPhase::Verifying => ImageImportPhase::CopyVerifying,
+                    crate::managed::CopyPhase::Publishing => ImageImportPhase::CopyPublishing,
+                };
+                progress_observer.observe(ImageImportProgress {
+                    phase,
+                    processed: progress.processed,
+                    total: progress.total,
+                });
+            })?;
+            import_path = copy.path;
+            import_origin = ImageOrigin::ManagedCopy;
+            import_expected = Some(copy.sha256);
+            managed_path = Some(import_path.clone());
+        }
         let mut catalog = self.open_catalog()?;
         let bridge = CancelBridge::new(cancel.clone());
         let mut progress = ObserverSink::new(observer, cancel.clone(), bridge.image_token());
@@ -148,16 +210,28 @@ impl ImageWorkspace {
             ChangedPathPolicy::Reject
         };
         let options = ImportOptions {
-            origin: ImageOrigin::LocalFile,
-            expected_sha256: expected,
+            origin: import_origin,
+            expected_sha256: import_expected,
             limits: Default::default(),
             cancel: bridge.image_token(),
             on_changed,
             commit_check,
         };
         let outcome = catalog
-            .import_ipsw(&IpswInspector, Path::new(path), &options, &mut progress)
-            .map_err(map_image_error)?;
+            .import_ipsw(&IpswInspector, &import_path, &options, &mut progress)
+            .map_err(|error| {
+                let mapped = map_image_error(error);
+                match &managed_path {
+                    Some(path) => {
+                        let hint = mapped.hint().unwrap_or("").to_owned();
+                        mapped.with_hint(format!(
+                            "托管副本保留在 {}；原文件未修改；{hint}",
+                            path.display()
+                        ))
+                    }
+                    None => mapped,
+                }
+            })?;
         bridge.stop();
         let reference = outcome.reference().clone();
         let presence = observe_presence(&reference);
@@ -412,12 +486,22 @@ impl ImageLibrary for ManagerBackend {
     }
 
     /// Long-running import; the adapter bridges the application cancel token.
+    ///
+    /// A managed copy writes tens of gigabytes into the data root, so it takes the
+    /// same volume lease as a download: an active installation on that volume is
+    /// refused, and an installation cannot start while the copy runs. A plain
+    /// import only reads the user's file and is not gated.
     fn import(
         &self,
         request: &ImageImportRequest,
         cancel: &CancelToken,
         observer: Arc<dyn ImageImportObserver>,
     ) -> Result<ImageImportResult, ServiceError> {
+        let _lease = if request.managed_copy {
+            Some(self.begin_download_session(vec![volume_key(&self.data_root)], "镜像托管复制")?)
+        } else {
+            None
+        };
         let service = self.service.clone();
         let check = CommitCheck::new(move |ref_id| machine_usage_check(&service, ref_id));
         // Advisory only: avoid a long hash when the reference is already used.
@@ -425,7 +509,13 @@ impl ImageLibrary for ManagerBackend {
         if request.replace_changed {
             self.images.precheck_replace(&request.path, &check)?;
         }
-        self.images.import(request, cancel, observer, Some(check))
+        self.images.import(
+            request,
+            ImageOrigin::LocalFile,
+            cancel,
+            observer,
+            Some(check),
+        )
     }
 
     /// Refresh is the same stat-only read; the catalog is not rewritten.
@@ -603,6 +693,9 @@ pub(crate) fn record_from_reference_with_references(
         format_label,
         origin_label: match reference.origin {
             ImageOrigin::LocalFile => "本地文件".to_owned(),
+            ImageOrigin::HttpsDownload => "HTTPS 下载（用户提供地址）".to_owned(),
+            ImageOrigin::ManagedCopy => "托管副本".to_owned(),
+            ImageOrigin::ReusedFile => "复用已有文件（未重新下载）".to_owned(),
             ImageOrigin::Unknown => "未知来源".to_owned(),
             _ => "未知来源".to_owned(),
         },
@@ -755,7 +848,7 @@ impl ProgressSink for ObserverSink {
 /// token from a short-lived watchdog means a cancel takes effect without changing
 /// the library's tested cancellation semantics. `Drop` stops the thread so an
 /// early error cannot leak a polling thread.
-struct CancelBridge {
+pub(crate) struct CancelBridge {
     token: taovm_images::CancelToken,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -763,7 +856,7 @@ struct CancelBridge {
 
 impl CancelBridge {
     /// Start the watchdog for one operation.
-    fn new(app: CancelToken) -> Self {
+    pub(crate) fn new(app: CancelToken) -> Self {
         let token = taovm_images::CancelToken::new();
         let stop = Arc::new(AtomicBool::new(false));
         let watch_stop = stop.clone();
@@ -791,12 +884,12 @@ impl CancelBridge {
     }
 
     /// Token handed to the image library.
-    fn image_token(&self) -> taovm_images::CancelToken {
+    pub(crate) fn image_token(&self) -> taovm_images::CancelToken {
         self.token.clone()
     }
 
     /// Stop the watchdog and wait for it, so no thread survives the operation.
-    fn stop(mut self) {
+    pub(crate) fn stop(mut self) {
         self.shutdown();
     }
 
@@ -955,7 +1048,7 @@ pub(crate) fn map_image_error(error: ImageError) -> ServiceError {
         ),
         _ => image_rejected(
             format!("不是可用的 IPSW 安装镜像：{message}"),
-            "当前只支持包含 BuildManifest.plist 的 Apple IPSW；文件不会被修改或复制",
+            "当前只支持包含 BuildManifest.plist 的 Apple IPSW；原文件不会被修改；托管复制是否发生取决于导入选项",
         ),
     }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/application",
     "crates/infrastructure",
     "crates/taovm-images",
+    "crates/taovm-download",
     "crates/taovm-host",
     "crates/taovm-stambha",
     "crates/taovm-console",
@@ -38,6 +39,10 @@ taovm-domain = { path = "crates/domain" }
 taovm-application = { path = "crates/application" }
 taovm-infrastructure = { path = "crates/infrastructure" }
 taovm-images = { path = "crates/taovm-images" }
+# The downloader is a standalone adapter. Only the assembly layer links it, so
+# sockets and partial-file handling never enter the view or the application
+# layer; the manager exposes plain progress and outcome values instead.
+taovm-download = { path = "crates/taovm-download" }
 taovm-stambha = { path = "crates/taovm-stambha" }
 taovm-console = { path = "crates/taovm-console" }
 taovm-restore = { path = "crates/taovm-restore" }

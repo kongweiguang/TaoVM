@@ -361,48 +361,73 @@ impl WizardView {
             );
 
         let mut local_body = v_flex().w_full().gap_2();
-        local_body =
-            local_body
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(Input::new(&self.local_path).small().w(px(340.)))
-                        .child(
-                            Button::new("wizard-image-pick")
-                                .secondary()
-                                .small()
-                                .icon(IconName::FolderOpen)
-                                .label("选择文件…")
-                                .disabled(self.importing())
-                                .when(self.importing(), |this| {
-                                    this.tooltip("正在导入当前文件；完成或取消后再选择")
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
+        local_body = local_body
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(Input::new(&self.local_path).small().w(px(340.)))
+                    .child(
+                        Button::new("wizard-image-pick")
+                            .secondary()
+                            .small()
+                            .icon(IconName::FolderOpen)
+                            .label("选择文件…")
+                            .disabled(self.importing())
+                            .when(self.importing(), |this| {
+                                this.tooltip("正在导入当前文件；完成或取消后再选择")
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
                                     this.pick_local_image(window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("wizard-image-start")
-                                .primary()
-                                .small()
-                                .label(if self.importing() {
-                                    "正在导入…"
-                                } else {
-                                    "导入并选择"
-                                })
-                                .disabled(self.importing())
-                                .on_click(
-                                    cx.listener(|this, _, _window, cx| this.start_local_import(cx)),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .child("文件留在原位；导入只读取清单并计算 SHA-256，不复制或修改。"),
-                );
+                                }),
+                            ),
+                    )
+                    .child(
+                        Button::new("wizard-image-start")
+                            .primary()
+                            .small()
+                            .label(if self.importing() {
+                                "正在导入…"
+                            } else {
+                                "导入并选择"
+                            })
+                            .disabled(self.importing())
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.start_local_import(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("wizard-image-managed")
+                            .small()
+                            .compact()
+                            .selected(self.managed_copy)
+                            .label("复制到托管目录（可选）")
+                            .disabled(self.importing())
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.managed_copy = !this.managed_copy;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("复制后引用托管副本；原文件保留，内容相同会复用，不覆盖。"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("文件留在原位；默认不复制；勾选托管复制后才写入数据根下的托管目录。"),
+            );
         if let Some(task) = &self.import_task {
             let mut task_body = v_flex()
                 .w_full()
@@ -578,7 +603,7 @@ impl WizardView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("TaoVM 不下载镜像；下载完成后在这里导入本地文件。"),
+                                    .child("向导不下载镜像；可在镜像库“下载镜像”取得文件后在这里导入，或直接选择本地文件。"),
                             ),
                     )
                 },

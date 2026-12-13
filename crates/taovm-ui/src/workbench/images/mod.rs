@@ -36,13 +36,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 use taovm_application::{
-    CancelToken, ImageImportPhase, ImageImportProgress, ImageImportRequest, ImageLibraryIssue,
-    ImageLibraryView, ImagePresence, ImageRecord, ImageScanResult, ImageUsage,
-    OFFICIAL_IMAGE_SOURCES, ServiceError, ServiceErrorCode,
+    CancelToken, DOWNLOAD_RATE_PRESETS, DownloadOnlyReason, DownloadReuseReason,
+    IMAGE_DOWNLOAD_MAX_BYTES, ImageDownloadOutcome, ImageDownloadRequest, ImageImportRequest,
+    ImageLibraryIssue, ImageLibraryView, ImagePresence, ImageRecord, ImageScanResult, ImageUsage,
+    OFFICIAL_IMAGE_SOURCES, PausedDownload, ServiceError, ServiceErrorCode, suggested_file_name,
+    unix_now,
 };
 use taovm_domain::{ConfigChange, GuestFamily, GuestProfile, ImageBinding, Machine, MachineId};
 pub(crate) use worker::{
-    ImageWorkerJob, ImageWorkerResult, ImportProgressSnapshot, spawn_image_worker,
+    ImageWorkerJob, ImageWorkerResult, TaskPhase, TaskProgress, TaskProgressSnapshot,
+    spawn_image_worker,
 };
 
 /// Family filter on the image table. Records without a bindable family only
@@ -90,33 +93,46 @@ pub(crate) enum ImageRetryJob {
         path: String,
         expected_sha256: Option<String>,
         replace_changed: bool,
+        managed_copy: bool,
     },
     Verify {
         reference_id: i64,
         expected_sha256: Option<String>,
     },
+    /// A user-confirmed HTTPS download. The URL stays inside this in-memory job
+    /// and is never written to preferences or the catalog.
+    Download(ImageDownloadRequest),
 }
 
 impl ImageRetryJob {
-    /// 任务标题区分导入与校验，避免同一个进度条被误读。
+    /// 任务标题区分导入、校验与下载，避免同一个进度条被误读。
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Import { .. } => "导入镜像",
             Self::Verify { .. } => "重新校验镜像",
+            Self::Download(_) => "下载镜像",
         }
     }
 
-    /// 转成 worker 任务；克隆是因为任务状态需要保留以便重试。
-    pub(crate) fn worker_job(&self) -> ImageWorkerJob {
+    /// Whether this task has the separate pause/cancel pair of a download.
+    pub(crate) fn is_download(&self) -> bool {
+        matches!(self, Self::Download(_))
+    }
+
+    /// Convert to a worker job. A download keeps both stop tokens; import and
+    /// verification only use the shared cancel token.
+    pub(crate) fn worker_job(&self, pause: CancelToken, cancel: CancelToken) -> ImageWorkerJob {
         match self {
             Self::Import {
                 path,
                 expected_sha256,
                 replace_changed,
+                managed_copy,
             } => ImageWorkerJob::Import(ImageImportRequest {
                 path: path.clone(),
                 expected_sha256: expected_sha256.clone(),
                 replace_changed: *replace_changed,
+                managed_copy: *managed_copy,
             }),
             Self::Verify {
                 reference_id,
@@ -124,6 +140,11 @@ impl ImageRetryJob {
             } => ImageWorkerJob::Verify {
                 reference_id: *reference_id,
                 expected_sha256: expected_sha256.clone(),
+            },
+            Self::Download(request) => ImageWorkerJob::Download {
+                request: request.clone(),
+                pause,
+                cancel,
             },
         }
     }
@@ -133,13 +154,18 @@ impl ImageRetryJob {
 pub(crate) struct ImageTask {
     pub job: ImageRetryJob,
     pub cancel: CancelToken,
-    pub progress: ImageImportProgress,
+    /// Present for a download: stops after the current bounded write and keeps
+    /// the partial file. Import and verification do not have a pause path.
+    pub pause: Option<CancelToken>,
+    pub progress: TaskProgress,
     pub running: bool,
     pub error: Option<UiError>,
     pub summary: Option<SharedString>,
     /// A user-requested cancellation is a terminal state with a real retry
     /// action; it is not an error and must not look like a failure.
     pub cancelled: bool,
+    /// A paused download keeps its partial file; the retry starts where it stopped.
+    pub paused: bool,
 }
 
 impl ImageTask {
@@ -148,10 +174,30 @@ impl ImageTask {
         self.progress.percent()
     }
 
-    /// A finished failure or a user cancellation both keep the job payload, so
-    /// the same request can be retried without rebuilding it in the UI.
-    pub(crate) fn can_retry(&self) -> bool {
-        !self.running && (self.error.is_some() || self.cancelled)
+    /// Label for the retry button, or `None` when repeating the same request
+    /// cannot help. A non-retryable download failure (digest mismatch, existing
+    /// target, catalog import failure) must be corrected in the panel first;
+    /// offering "重试" would start another multi-gigabyte transfer that fails the
+    /// same way.
+    pub(crate) fn retry_label(&self) -> Option<&'static str> {
+        if self.running {
+            return None;
+        }
+        if self.paused {
+            return Some("继续下载");
+        }
+        if self.cancelled {
+            return Some(if self.job.is_download() {
+                "重新下载"
+            } else {
+                "重新导入"
+            });
+        }
+        let error = self.error.as_ref()?;
+        if self.job.is_download() && !error.retryable {
+            return None;
+        }
+        Some("重试")
     }
 
     /// 用户可见的阶段描述；未知总量时只显示阶段，不画假百分比。
@@ -177,7 +223,6 @@ impl ImageTask {
 
 /// Page state. Kept together so a page change does not drop a running task or an
 /// import panel the user was filling in.
-#[derive(Default)]
 pub(super) struct ImageLibraryState {
     pub records: Vec<ImageRecord>,
     pub usage: Vec<ImageUsage>,
@@ -189,8 +234,23 @@ pub(super) struct ImageLibraryState {
     pub error: Option<UiError>,
     pub filter: ImageFamilyFilter,
     pub panel_open: bool,
-    /// Explicit opt-in to replace a changed file at an existing path. The manager
-    /// still refuses while a machine binds the reference.
+    /// Inline HTTPS download panel. It is separate from the local-import panel so
+    /// a pasted URL cannot be confused with a local path.
+    pub download_open: bool,
+    /// Index into `DOWNLOAD_RATE_PRESETS`; 0 is unlimited.
+    pub download_speed: usize,
+    pub download_notice: Option<SharedString>,
+    /// Automatic import for a completed IPSW. ISO and other formats ignore it.
+    pub download_import: bool,
+    /// Explicit managed copy before import. Only valid with `download_import`.
+    pub download_managed: bool,
+    /// Set by the pause-list "取消…" action. The panel asks for the same link so
+    /// deletion can only happen after the sidecar proves ownership.
+    pub download_delete_target: Option<(String, String)>,
+    /// Explicit opt-in to copy the imported local file into the managed store.
+    pub managed_copy: bool,
+    /// Explicitly allow replacing a reference whose file at the same path changed.
+    /// The manager still refuses while a machine binds the reference.
     pub replace_changed: bool,
     pub scanning: bool,
     pub scan: Option<ImageScanResult>,
@@ -199,6 +259,39 @@ pub(super) struct ImageLibraryState {
     pub task: Option<ImageTask>,
     pub notice: Option<SharedString>,
     pub request_generation: u64,
+}
+
+impl Default for ImageLibraryState {
+    /// Download auto-import defaults to on; every other toggle starts off. The
+    /// explicit implementation exists because `derive(Default)` would make
+    /// automatic import off, which is not the reviewed default.
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            usage: Vec::new(),
+            issues: Vec::new(),
+            loading: false,
+            loaded: false,
+            error: None,
+            filter: ImageFamilyFilter::default(),
+            panel_open: false,
+            download_open: false,
+            download_speed: 0,
+            download_notice: None,
+            download_import: true,
+            download_managed: false,
+            download_delete_target: None,
+            managed_copy: false,
+            replace_changed: false,
+            scanning: false,
+            scan: None,
+            scan_error: None,
+            busy: false,
+            task: None,
+            notice: None,
+            request_generation: 0,
+        }
+    }
 }
 
 /// Filter the table by family and a case-insensitive query over name, version,
@@ -270,6 +363,14 @@ pub(crate) fn binding_still_selectable(
     })
 }
 
+/// Whether the visible file name opts into automatic import at all. The content
+/// is still validated by the inspector; this only decides whether the product
+/// promises import, so an ISO is reported as download-only instead of an import
+/// failure after the whole transfer.
+pub(crate) fn is_ipsw_file_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().ends_with(".ipsw")
+}
+
 /// Decimal size label. Image sizes are quoted in decimal GB by the plan and by
 /// download pages, so a 25,595,954,706-byte IPSW reads as `25.6 GB` instead of a
 /// binary unit the user cannot compare with the source page.
@@ -285,10 +386,10 @@ pub(crate) fn format_image_bytes(bytes: u64) -> String {
     }
 }
 
-/// Human trust line. "已计算", "提供的摘要一致" and "内置参考记录" are
-/// deliberately different words: a local hash proves nothing about the source,
-/// a pasted value only proves what the user pasted, and only the built-in record
-/// was reviewed together with the product.
+/// Human trust line. "已计算", "摘要一致" and "内置参考记录" are deliberately
+/// different words: a local hash proves nothing about the source, a pasted or
+/// transfer-derived digest only proves that one comparison passed, and only the
+/// built-in record was reviewed together with the product.
 ///
 /// When the file is not currently present, the line must not imply that the
 /// current bytes are verified: the digest and source are historical facts about
@@ -300,7 +401,13 @@ pub(crate) fn trust_label(record: &ImageRecord) -> String {
                 "曾核对内置 Apple 参考记录；当前文件不可用，需重新定位或校验".to_owned()
             }
             taovm_domain::ImageTrust::VerifiedDigest => {
-                "导入/校验时摘要一致；当前文件不可用".to_owned()
+                if record.origin_label.contains("HTTPS 下载") {
+                    "下载与入库摘要一致；当前文件不可用".to_owned()
+                } else if record.origin_label.contains("托管副本") {
+                    "托管副本摘要一致；当前文件不可用".to_owned()
+                } else {
+                    "导入/校验时摘要一致；当前文件不可用".to_owned()
+                }
             }
             taovm_domain::ImageTrust::Unverified if record.builtin_reference_known => {
                 "已计算 SHA-256；当前文件不可用".to_owned()
@@ -315,7 +422,17 @@ pub(crate) fn trust_label(record: &ImageRecord) -> String {
             "内置 Apple 参考记录已核对（实际摘要一致）".to_owned()
         }
         taovm_domain::ImageTrust::VerifiedDigest => {
-            "导入/校验时摘要与提供的值一致（非官方来源）".to_owned()
+            // The expectation for a downloaded file is the digest computed while
+            // the bytes were written, then re-checked during import. Calling that
+            // "user-provided" would overstate it; the source is still not
+            // official in either case.
+            if record.origin_label.contains("HTTPS 下载") {
+                "下载与入库摘要一致（非官方来源）".to_owned()
+            } else if record.origin_label.contains("托管副本") {
+                "托管副本摘要一致（非官方来源）".to_owned()
+            } else {
+                "导入/校验时摘要一致（非官方来源）".to_owned()
+            }
         }
         taovm_domain::ImageTrust::Unverified if record.builtin_reference_known => {
             "已计算 SHA-256（内置参考记录可核对，待重新校验）".to_owned()
@@ -407,27 +524,31 @@ impl Workbench {
         if self.images.task.as_ref().is_some_and(|task| task.running) {
             return;
         }
-        let tracker = Arc::new(ImportProgressSnapshot::new());
+        let tracker = Arc::new(TaskProgressSnapshot::new());
         let cancel = CancelToken::new();
+        let pause = job.is_download().then(CancelToken::new);
+        let initial_phase = if job.is_download() {
+            TaskPhase::PreparingDownload
+        } else {
+            TaskPhase::ImportInspecting
+        };
         self.images.task = Some(ImageTask {
             job: job.clone(),
             cancel: cancel.clone(),
-            progress: ImageImportProgress {
-                phase: ImageImportPhase::Inspecting,
-                processed: 0,
-                total: None,
-            },
+            pause: pause.clone(),
+            progress: TaskProgress::new(initial_phase, 0, None),
             running: true,
             error: None,
             summary: None,
             cancelled: false,
+            paused: false,
         });
         self.images.notice = None;
         let backend = self.backend.clone();
         spawn_image_worker(
             cx,
             backend,
-            job.worker_job(),
+            job.worker_job(pause.unwrap_or_default(), cancel.clone()),
             cancel,
             tracker,
             |this, cx, progress| {
@@ -455,6 +576,10 @@ impl Workbench {
         task.error = None;
         task.summary = None;
         task.cancelled = false;
+        task.paused = false;
+        let job = task.job.clone();
+        let mut pause_record: Option<(ImageDownloadRequest, u64)> = None;
+        let mut clear_paused = false;
         match result {
             Ok(ImageWorkerResult::Imported(result)) => {
                 let record = &result.record;
@@ -476,6 +601,9 @@ impl Workbench {
                 if result.deduplicated {
                     summary.push_str(" · 内容已存在，复用同一份记录");
                 }
+                if record.origin_label.contains("托管副本") {
+                    summary.push_str(" · 已复制到托管目录");
+                }
                 if result.hash_computed {
                     summary.push_str(" · 已计算 SHA-256");
                 }
@@ -483,9 +611,10 @@ impl Workbench {
                 self.show_toast(summary, ToastKind::Success, cx);
                 self.images.panel_open = false;
                 self.images.scan = None;
-                // Replacement is an explicit one-shot choice; a later import must
-                // opt in again instead of inheriting the previous state.
+                // Replacement and managed copy are explicit one-shot choices; a
+                // later import must opt in again instead of inheriting them.
                 self.images.replace_changed = false;
+                self.images.managed_copy = false;
                 self.reload_images_after_task(cx);
             }
             Ok(ImageWorkerResult::Verified(record)) => {
@@ -498,17 +627,164 @@ impl Workbench {
                 self.show_toast(summary, ToastKind::Success, cx);
                 self.reload_images_after_task(cx);
             }
+            Ok(ImageWorkerResult::Downloaded(ImageDownloadOutcome::Completed(completed))) => {
+                let summary = &completed.summary;
+                let import = &completed.import;
+                let record = &import.record;
+                let mut text = format!(
+                    "已下载并入库「{}」· {} · {}",
+                    record.display_name,
+                    record.version_label(),
+                    record.architecture_label()
+                );
+                // The downloader's digest check and the catalog's own streamed
+                // digest are two different facts; only the first is described
+                // by the user-supplied value.
+                if summary.digest_verified {
+                    text.push_str(" · 下载摘要与提供的值一致");
+                } else {
+                    text.push_str(" · 已计算 SHA-256");
+                }
+                if import.deduplicated {
+                    text.push_str(" · 内容已存在，复用同一份记录");
+                }
+                if summary.managed_path.is_some() {
+                    text.push_str(" · 已复制到托管目录");
+                }
+                task.summary = Some(text.clone().into());
+                self.show_toast(text, ToastKind::Success, cx);
+                self.images.download_notice =
+                    Some("下载已完成并入库；可继续粘贴下一个地址，或关闭下载面板".into());
+                clear_paused = true;
+                self.reload_images_after_task(cx);
+            }
+            Ok(ImageWorkerResult::Downloaded(ImageDownloadOutcome::DownloadOnly {
+                summary,
+                reason,
+            })) => {
+                let name = model::short_file_name(&summary.path);
+                let text = match reason {
+                    DownloadOnlyReason::NotIpsw => format!(
+                        "已下载「{name}」；非 Apple IPSW，未入库。文件保留在 {}",
+                        summary.path
+                    ),
+                    DownloadOnlyReason::UserChosen => {
+                        format!("已下载「{name}」；按你的选择仅保存文件，未入库")
+                    }
+                    DownloadOnlyReason::ExistingFileVerified => format!(
+                        "目标文件已存在且摘要匹配，未重新下载；按设置未入库：{}",
+                        summary.path
+                    ),
+                };
+                task.summary = Some(text.clone().into());
+                self.show_toast(text, ToastKind::Success, cx);
+                self.images.download_notice = Some(
+                    "文件已保存；非 IPSW 不会出现在镜像库。自动入库只支持 Apple IPSW。".into(),
+                );
+                // A verified existing target did not transfer anything, so a
+                // paused partial at the same path may still exist; keep its entry
+                // rather than orphaning it. A fresh download has no partial left.
+                clear_paused = !matches!(reason, DownloadOnlyReason::ExistingFileVerified);
+            }
+            Ok(ImageWorkerResult::Downloaded(ImageDownloadOutcome::Reused {
+                record: _,
+                reason,
+                note,
+            })) => {
+                // The manager owns the wording: it knows whether this was a pure
+                // library reuse or an explicit managed copy of an existing file.
+                task.summary = Some(note.clone().into());
+                self.show_toast(note.clone(), ToastKind::Success, cx);
+                self.images.download_notice = Some(note.into());
+                // Library/existing-file reuse did not transfer or delete a
+                // partial; keep a matching pause entry so its .part is not lost.
+                clear_paused = matches!(
+                    reason,
+                    DownloadReuseReason::DownloadedContent | DownloadReuseReason::ManagedContent
+                );
+                self.reload_images_after_task(cx);
+            }
+            Ok(ImageWorkerResult::Downloaded(ImageDownloadOutcome::Paused { partial_bytes })) => {
+                task.paused = true;
+                let text = format!(
+                    "已暂停；已保存 {}。继续下载会优先从断点续传，服务器不支持范围时会重新开始",
+                    format_image_bytes(partial_bytes)
+                );
+                task.summary = Some(text.into());
+                if let ImageRetryJob::Download(request) = &job {
+                    pause_record = Some((request.clone(), partial_bytes));
+                }
+                self.show_toast("下载已暂停；临时文件保留，可继续下载", ToastKind::Info, cx);
+            }
+            Ok(ImageWorkerResult::Downloaded(ImageDownloadOutcome::Cancelled)) => {
+                task.cancelled = true;
+                task.summary = Some("已取消；未完成的临时文件已删除，未写入镜像库".into());
+                clear_paused = true;
+            }
             Err(error) => {
                 if error.code() == ServiceErrorCode::Cancelled {
                     task.cancelled = true;
                     task.summary = Some("已取消；未写入或修改任何引用".into());
+                    clear_paused = true;
                 } else {
                     task.error = Some(error.into());
                 }
                 self.reload_images_after_task(cx);
             }
         }
+        if let Some((request, bytes)) = pause_record {
+            self.record_paused_download(&request, bytes, cx);
+        }
+        if clear_paused {
+            self.clear_paused_download_for_job(&job, cx);
+        }
         cx.notify();
+    }
+
+    /// Remember a paused download without the URL, so a restart can offer a
+    /// continue/cancel entry while still requiring the link to be pasted again.
+    fn record_paused_download(
+        &mut self,
+        request: &ImageDownloadRequest,
+        partial_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = request.directory.trim().to_owned();
+        let file_name = request.file_name.trim().to_owned();
+        self.preferences
+            .paused_downloads
+            .retain(|entry| !entry.same_target(&directory, &file_name));
+        self.preferences
+            .paused_downloads
+            .push(PausedDownload::from_request(
+                request,
+                partial_bytes,
+                unix_now(),
+            ));
+        self.preferences
+            .paused_downloads
+            .sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
+        self.preferences.paused_downloads.truncate(16);
+        self.persist_preferences(cx);
+    }
+
+    /// Remove the remembered pause for a finished/cancelled job.
+    fn clear_paused_download_for_job(&mut self, job: &ImageRetryJob, cx: &mut Context<Self>) {
+        if let ImageRetryJob::Download(request) = job {
+            self.clear_paused_download(&request.directory, &request.file_name, cx);
+        }
+    }
+
+    /// Remove one pause entry. This never deletes a file; deletion is a separate
+    /// action that requires the pasted link's ownership proof.
+    fn clear_paused_download(&mut self, directory: &str, file_name: &str, cx: &mut Context<Self>) {
+        let before = self.preferences.paused_downloads.len();
+        self.preferences
+            .paused_downloads
+            .retain(|entry| !entry.same_target(directory.trim(), file_name.trim()));
+        if self.preferences.paused_downloads.len() != before {
+            self.persist_preferences(cx);
+        }
     }
 
     /// Request cancellation. The task keeps saying "正在取消" until the worker
@@ -523,7 +799,715 @@ impl Workbench {
         }
     }
 
-    /// Retry the failed job with the same request payload.
+    /// Request a download pause. The partial file stays on disk, and "继续下载"
+    /// reuses the same request so the transfer resumes at the stored offset.
+    pub(super) fn pause_image_task(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.images.task.as_mut()
+            && task.running
+        {
+            if let Some(pause) = &task.pause {
+                pause.cancel();
+                task.summary = Some("正在暂停；当前数据块写完后停止，已下载部分保留".into());
+            } else {
+                // Import/verification have no pause path; the generic cancel is
+                // still a correct stop, but the UI never offers "暂停" for them.
+                task.cancel.cancel();
+                task.summary = Some("正在取消；当前读取结束后停止".into());
+            }
+            cx.notify();
+        }
+    }
+
+    /// Open the download panel and focus the address field.
+    pub(super) fn open_download_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.images.download_open = true;
+        self.images.download_notice = None;
+        self.images.download_delete_target = None;
+        let handle = self.download_url.read(cx).focus_handle(cx).clone();
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Directory picker for the download target. The chosen folder is visible in
+    /// the input so the user can verify it before the confirmation dialog.
+    pub(super) fn pick_download_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择下载保存文件夹".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        let path = path.to_string_lossy().into_owned();
+                        this.download_dir
+                            .update(cx, |state, cx| state.set_value(path, window, cx));
+                        if this.download_name.read(cx).value().trim().is_empty() {
+                            let url = this.download_url.read(cx).value().trim().to_owned();
+                            if let Some(name) = suggested_file_name(&url) {
+                                this.download_name
+                                    .update(cx, |state, cx| state.set_value(name, window, cx));
+                            }
+                        }
+                        this.images.download_notice = None;
+                    }
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    this.images.download_notice =
+                        Some(format!("无法打开文件夹选择器：{error}").into());
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.images.download_notice =
+                        Some(format!("文件夹选择器已关闭：{error}").into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Read the panel, validate it, then ask for explicit confirmation.
+    ///
+    /// Nothing is downloaded before the dialog's "开始下载" button: opening the
+    /// page, pasting a URL or choosing a folder must never contact a server.
+    pub(super) fn start_download_from_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.images.task.as_ref().is_some_and(|task| task.running) {
+            return;
+        }
+        if self.images.busy {
+            return;
+        }
+        let url = self.download_url.read(cx).value().trim().to_owned();
+        let directory = self.download_dir.read(cx).value().trim().to_owned();
+        let file_name = self.download_name.read(cx).value().trim().to_owned();
+        let expected = self.download_expected.read(cx).value().trim().to_owned();
+        let expected = (!expected.is_empty()).then_some(expected);
+        let speed = DOWNLOAD_RATE_PRESETS
+            .get(self.images.download_speed)
+            .and_then(|preset| preset.bytes_per_second);
+        let import_after = self.images.download_import;
+        let managed = self.images.download_managed && import_after && is_ipsw_file_name(&file_name);
+        self.images.download_delete_target = None;
+        let request = ImageDownloadRequest::new(url, directory, file_name)
+            .with_expected_sha256(expected)
+            .with_speed_limit(speed)
+            .with_import_after_download(import_after)
+            .with_managed_copy(managed);
+        if let Err(message) = request.validate() {
+            self.images.download_notice = Some(message.into());
+            cx.notify();
+            return;
+        }
+        self.confirm_download(request, window, cx);
+    }
+
+    /// Confirmation dialog. It names the redacted source, the exact directory and
+    /// the limits, and repeats that no official credential is used.
+    fn confirm_download(
+        &mut self,
+        request: ImageDownloadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 540.);
+        let weak = cx.entity().downgrade();
+        let source = request.redacted_source();
+        let directory = request.directory.clone();
+        let file_name = request.file_name.clone();
+        let import_label = if !request.import_after_download {
+            "仅保存文件（你已关闭自动入库）".to_owned()
+        } else if !is_ipsw_file_name(&request.file_name) {
+            "仅保存文件（非 Apple IPSW，暂不入库）".to_owned()
+        } else if request.managed_copy {
+            "自动入库（仅 Apple IPSW），并先复制到托管目录".to_owned()
+        } else {
+            "自动入库（仅 Apple IPSW）".to_owned()
+        };
+        let speed_label = DOWNLOAD_RATE_PRESETS
+            .get(self.images.download_speed)
+            .map_or("不限速", |preset| preset.label);
+        let max_gb = IMAGE_DOWNLOAD_MAX_BYTES / (1024 * 1024 * 1024);
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let request_for_confirm = request.clone();
+            dialog.title("下载镜像").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .child(format!(
+                                "将从 {source} 下载到「{directory}」，文件名为「{file_name}」。"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "地址由你提供，TaoVM 不托管镜像，也不经过 TaoVM 服务器。\
+                                 地址不会保存；TaoVM 不会登录，也不会保存或转发 Apple ID 等官方凭据。",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "只接受 HTTPS；单个镜像上限 {max_gb} GB；限速：{speed_label}；\
+                                 同名文件不会被覆盖。完成后：{import_label}。\
+                                 暂停会保留临时文件，取消会删除未完成的临时文件。"
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("image-download-confirm-cancel")
+                                    .secondary()
+                                    .label("取消")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("image-download-confirm-start")
+                                    .primary()
+                                    .label("开始下载")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let request = request_for_confirm.clone();
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.images.download_notice =
+                                                Some("正在准备下载…".into());
+                                            this.start_image_task(
+                                                ImageRetryJob::Download(request),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Confirm a download cancellation before deleting the partial files.
+    pub(super) fn open_cancel_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .images
+            .task
+            .as_ref()
+            .is_some_and(|task| task.running && task.job.is_download())
+        {
+            return;
+        }
+        let width = dialog_width(window.bounds().size.width, 460.);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            dialog.title("取消下载").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "将停止下载并删除未完成的临时文件（.part 与 .part.json）。\
+                                 已发布的镜像、同名文件和下载目录中的其他文件不会被删除。",
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("image-download-cancel-abort")
+                                    .secondary()
+                                    .label("继续下载")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("image-download-cancel-confirm")
+                                    .danger()
+                                    .label("取消并删除临时文件")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = weak
+                                            .update(cx, |this, cx| this.cancel_download_task(cx));
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Stop the download and let the adapter delete the partial state.
+    fn cancel_download_task(&mut self, cx: &mut Context<Self>) {
+        if let Some(task) = self.images.task.as_mut()
+            && task.running
+            && task.job.is_download()
+        {
+            task.cancel.cancel();
+            task.summary = Some("正在取消；停止后删除未完成的临时文件".into());
+            cx.notify();
+        }
+    }
+
+    /// Confirm deleting the partial state of a finished (paused/cancelled) task.
+    pub(super) fn open_discard_paused_download(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.images.task.as_ref() else {
+            return;
+        };
+        if task.running || !task.job.is_download() {
+            return;
+        }
+        let ImageRetryJob::Download(request) = task.job.clone() else {
+            return;
+        };
+        let width = dialog_width(window.bounds().size.width, 460.);
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let request = request.clone();
+            dialog.title("删除未完成的下载").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "只删除这次下载的临时文件（.part 与 .part.json）。\
+                                 已发布的镜像、同名文件和下载目录中的其他文件不会被删除。",
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("image-download-discard-abort")
+                                    .secondary()
+                                    .label("保留临时文件")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("image-download-discard-confirm")
+                                    .danger()
+                                    .label("删除临时文件")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let request = request.clone();
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.run_discard_download(request, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Background delete of the partial state after the confirmation.
+    fn run_discard_download(&mut self, request: ImageDownloadRequest, cx: &mut Context<Self>) {
+        if self.images.busy {
+            return;
+        }
+        self.images.busy = true;
+        let directory = request.directory.clone();
+        let file_name = request.file_name.clone();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.discard_image_download(&request) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.images.busy = false;
+                match result {
+                    Ok(()) => {
+                        let clears_task = this.images.task.as_ref().is_some_and(|task| match &task
+                            .job
+                        {
+                            ImageRetryJob::Download(request) => {
+                                request
+                                    .directory
+                                    .trim()
+                                    .eq_ignore_ascii_case(directory.trim())
+                                    && request.file_name.trim() == file_name.trim()
+                            }
+                            _ => false,
+                        });
+                        if clears_task {
+                            this.images.task = None;
+                        }
+                        this.images.download_delete_target = None;
+                        this.clear_paused_download(&directory, &file_name, cx);
+                        this.images.download_notice =
+                            Some("已删除未完成的临时文件；未写入镜像库".into());
+                        this.show_toast("已删除未完成的临时文件", ToastKind::Info, cx);
+                    }
+                    Err(error) => {
+                        this.images.download_notice = Some(error.message().to_owned().into());
+                        this.images.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Prefill the download panel from a remembered pause. The URL field is
+    /// deliberately cleared: TaoVM never stored it, and both continue and delete
+    /// require the user to paste the same link again so ownership can be proven.
+    fn prefill_paused_download(
+        &mut self,
+        entry: &PausedDownload,
+        delete: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.images.download_open = true;
+        self.images.panel_open = false;
+        self.images.download_delete_target =
+            delete.then(|| (entry.directory.clone(), entry.file_name.clone()));
+        self.images.download_import = entry.import_after_download;
+        self.images.download_managed = entry.managed_copy;
+        self.download_dir.update(cx, |state, cx| {
+            state.set_value(entry.directory.clone(), window, cx)
+        });
+        self.download_name.update(cx, |state, cx| {
+            state.set_value(entry.file_name.clone(), window, cx)
+        });
+        self.download_expected.update(cx, |state, cx| {
+            state.set_value(
+                entry.expected_sha256.clone().unwrap_or_default(),
+                window,
+                cx,
+            )
+        });
+        self.download_url
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let notice = if delete {
+            format!(
+                "为证明临时文件归属，请重新粘贴原来生成「{}」的同一 HTTPS 链接，然后点“核对并删除临时文件”。TaoVM 不会删除无法证明归属的 .part。",
+                entry.file_name
+            )
+        } else {
+            format!(
+                "TaoVM 不保存下载地址；请重新粘贴原来生成「{}」的同一 HTTPS 链接，然后点“开始下载”。临时文件会在核对归属后续传。",
+                entry.file_name
+            )
+        };
+        self.images.download_notice = Some(notice.into());
+        let handle = self.download_url.read(cx).focus_handle(cx).clone();
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Open the panel to continue a remembered pause. The user must paste the
+    /// original link; the transfer then checks the sidecar before resuming.
+    pub(super) fn resume_paused_download(
+        &mut self,
+        entry: PausedDownload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefill_paused_download(&entry, false, window, cx);
+    }
+
+    /// Open the panel to cancel a remembered pause. Deleting the partial is a
+    /// second step after the pasted link proves ownership.
+    pub(super) fn cancel_paused_download(
+        &mut self,
+        entry: PausedDownload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefill_paused_download(&entry, true, window, cx);
+    }
+
+    /// Check the pasted link against the partial sidecar before offering deletion.
+    ///
+    /// A foreign or unreadable sidecar is reported and left untouched; the pause
+    /// record is only removed when there is no partial file at all.
+    pub(super) fn prepare_discard_from_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.images.task.as_ref().is_some_and(|task| task.running) || self.images.busy {
+            return;
+        }
+        let Some((directory, file_name)) = self.images.download_delete_target.clone() else {
+            return;
+        };
+        let visible_directory = self.download_dir.read(cx).value().trim().to_owned();
+        let visible_name = self.download_name.read(cx).value().trim().to_owned();
+        if !visible_directory.eq_ignore_ascii_case(&directory) || visible_name != file_name {
+            self.images.download_notice = Some(
+                "目录或文件名与暂停记录不一致；请恢复原值后再核对删除，TaoVM 不会猜测目标".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let url = self.download_url.read(cx).value().trim().to_owned();
+        let request = ImageDownloadRequest::new(url, directory.clone(), file_name.clone());
+        if let Err(message) = request.validate() {
+            self.images.download_notice = Some(message.into());
+            cx.notify();
+            return;
+        }
+        let backend = self.backend.clone();
+        let dialog_request = request.clone();
+        self.images.busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let status = cx
+                .background_spawn(async move { backend.image_download_status(&request) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.images.busy = false;
+                match status {
+                    Ok(None) => {
+                        this.images.download_delete_target = None;
+                        this.clear_paused_download(&directory, &file_name, cx);
+                        this.images.download_notice = Some(
+                            "没有找到可删除的临时文件；已移除暂停记录，未删除任何文件".into(),
+                        );
+                    }
+                    Ok(Some(state))
+                        if state.partial_bytes > 0
+                            && state.belongs_to_source
+                            && state.prefix_intact =>
+                    {
+                        this.open_ownership_discard_confirm(
+                            dialog_request.clone(),
+                            state.partial_bytes,
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Some(state)) if state.belongs_to_source && !state.prefix_intact => {
+                        // Ownership is proven but the bytes no longer match the
+                        // checkpoint. Nothing may be deleted or truncated; offer
+                        // the explicit "keep it and save it aside" action.
+                        this.open_preserve_confirm(dialog_request.clone(), window, cx);
+                    }
+                    Ok(Some(_)) => {
+                        this.images.download_notice = Some(
+                            "该地址与现有临时文件不匹配，不能删除；TaoVM 不会删除无法证明归属的 .part。请粘贴原来生成该临时文件的地址。"
+                                .into(),
+                        );
+                    }
+                    Err(error) => {
+                        this.images.download_notice = Some(error.message().to_owned().into());
+                        this.images.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Show the final confirmation for a proven partial deletion.
+    fn open_ownership_discard_confirm(
+        &mut self,
+        request: ImageDownloadRequest,
+        partial_bytes: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 460.);
+        let weak = cx.entity().downgrade();
+        let name = request.file_name.clone();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let request = request.clone();
+            dialog.title("删除未完成的下载").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "重新粘贴的地址与「{name}」的临时文件归属一致（已保存 {}）。\
+                                 只删除 .part 与 .part.json；已发布的镜像、同名文件和其他文件不会被删除。",
+                                format_image_bytes(partial_bytes)
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("paused-download-discard-cancel")
+                                    .secondary()
+                                    .label("保留临时文件")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("paused-download-discard-confirm")
+                                    .danger()
+                                    .label("删除临时文件")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let request = request.clone();
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.run_discard_download(request, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Confirm moving an unverifiable partial aside instead of deleting it.
+    ///
+    /// This is the only action offered for bytes whose prefix no longer matches
+    /// the checkpoint: they are never deleted or truncated, and the user keeps
+    /// them under a recovery name while the original file name becomes free.
+    fn open_preserve_confirm(
+        &mut self,
+        request: ImageDownloadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = dialog_width(window.bounds().size.width, 480.);
+        let weak = cx.entity().downgrade();
+        let name = request.file_name.clone();
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let request = request.clone();
+            dialog.title("保留未完成的下载").width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "「{name}」的临时文件无法通过检查点校验，TaoVM 不会删除、截断或发布它。\
+                                 可以把它与 .part.json 一起另存为 .recovered 名称，腾出原文件名；\
+                                 不覆盖任何已有文件。",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("paused-download-preserve-cancel")
+                                    .secondary()
+                                    .label("保留在原处")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("paused-download-preserve-confirm")
+                                    .primary()
+                                    .label("保留并另存")
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let request = request.clone();
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.run_preserve_download(request, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Keep the task's request for a preserve action opened from the error card.
+    pub(super) fn open_preserve_task_download(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.images.task.as_ref() else {
+            return;
+        };
+        if task.running {
+            return;
+        }
+        let ImageRetryJob::Download(request) = task.job.clone() else {
+            return;
+        };
+        self.open_preserve_confirm(request, window, cx);
+    }
+
+    /// Background preserve after the confirmation.
+    fn run_preserve_download(&mut self, request: ImageDownloadRequest, cx: &mut Context<Self>) {
+        if self.images.busy {
+            return;
+        }
+        self.images.busy = true;
+        let directory = request.directory.clone();
+        let file_name = request.file_name.clone();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.preserve_image_download(&request) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.images.busy = false;
+                match result {
+                    Ok(Some(preserved)) => {
+                        let kept = preserved
+                            .part_path
+                            .clone()
+                            .unwrap_or_else(|| "（仅元数据）".to_owned());
+                        this.clear_paused_download(&directory, &file_name, cx);
+                        this.images.download_delete_target = None;
+                        this.images.task = None;
+                        this.images.download_notice = Some(
+                            format!("已保留并另存为 {kept}；未删除或截断任何内容，原文件名已释放")
+                                .into(),
+                        );
+                        this.show_toast("已保留临时文件并另存", ToastKind::Success, cx);
+                    }
+                    Ok(None) => {
+                        this.clear_paused_download(&directory, &file_name, cx);
+                        this.images.download_notice =
+                            Some("没有找到可保留的临时文件；未删除任何文件".into());
+                    }
+                    Err(error) => {
+                        this.images.download_notice = Some(error.message().to_owned().into());
+                        this.images.error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn retry_image_task(&mut self, cx: &mut Context<Self>) {
         let Some(task) = self.images.task.as_ref() else {
             return;
@@ -992,6 +1976,7 @@ impl Workbench {
                 path,
                 expected_sha256,
                 replace_changed,
+                managed_copy: self.images.managed_copy,
             },
             cx,
         );
@@ -1037,8 +2022,16 @@ impl Workbench {
                 )
                 .into(),
             );
+        } else {
+            self.images.notice = Some(
+                format!(
+                    "已拖入「{}」；确认文件名与选项后点“开始导入”，不会自动读取",
+                    model::short_file_name(first)
+                )
+                .into(),
+            );
         }
-        self.import_image_path(first.clone(), None, false, cx);
+        cx.notify();
     }
 
     /// Open the explicit re-hash confirmation. The whole file is read again, so
@@ -1387,8 +2380,9 @@ impl Workbench {
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "只打开系统提供方的官方页面。TaoVM 当前不下载镜像，\
-                                 也不会从第三方镜像站获取文件；下载完成后在“导入镜像”中选择文件。",
+                                "只打开系统提供方的官方页面。TaoVM 不提供镜像站或第三方链接，\
+                                 也不会代登录或保存 Apple ID 等官方凭据；可在官网自行登录取得直链，\
+                                 或在镜像库“下载镜像”面板粘贴 HTTPS 地址。",
                             ),
                     )
                     .child(body)
@@ -1402,6 +2396,115 @@ impl Workbench {
                     ),
             )
         });
+    }
+
+    /// Remembered pauses from previous sessions. The card explains that no URL is
+    /// stored and that both actions need the same link pasted again.
+    fn render_paused_downloads(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = v_flex().w_full().gap_2();
+        for (index, entry) in self.preferences.paused_downloads.iter().enumerate() {
+            let resume = entry.clone();
+            let cancel = entry.clone();
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(7.))
+                    .bg(cx.theme().muted)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .truncate()
+                                    .child(entry.file_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(entry.directory.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "已保存 {} · 下载地址未保存{}{}",
+                                        format_image_bytes(entry.partial_bytes),
+                                        if entry.expected_sha256.is_some() {
+                                            " · 已保存期望摘要"
+                                        } else {
+                                            ""
+                                        },
+                                        if entry.import_after_download {
+                                            " · 自动入库"
+                                        } else {
+                                            " · 仅保存"
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(
+                                Button::new(format!("paused-download-resume-{index}"))
+                                    .secondary()
+                                    .small()
+                                    .label("继续…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.resume_paused_download(resume.clone(), window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("paused-download-cancel-{index}"))
+                                    .ghost()
+                                    .small()
+                                    .label("取消…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cancel_paused_download(cancel.clone(), window, cx)
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        components::card(cx)
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .child(format!(
+                                "未完成的下载（{}）",
+                                self.preferences.paused_downloads.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "TaoVM 不保存下载地址；继续或取消都需要重新粘贴同一链接。\
+                                 取消只会在核对临时文件归属后删除 .part，无法证明归属的文件不会被删除。",
+                            ),
+                    )
+                    .child(rows),
+            )
+            .into_any_element()
     }
 
     /// Full page. Narrow windows get the same card rows with wrapping actions; the
@@ -1455,6 +2558,23 @@ impl Workbench {
                         })),
                 )
                 .child(
+                    Button::new("images-download")
+                        .secondary()
+                        .small()
+                        .icon(IconName::ArrowDown)
+                        .label("下载镜像")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let opening = !this.images.download_open;
+                            if opening {
+                                this.open_download_panel(window, cx);
+                            } else {
+                                this.images.download_open = false;
+                                this.images.download_delete_target = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
                     Button::new("images-official")
                         .secondary()
                         .small()
@@ -1488,8 +2608,14 @@ impl Workbench {
         if self.images.panel_open {
             page = page.child(self.render_import_panel(cx));
         }
+        if self.images.download_open {
+            page = page.child(self.render_download_panel(cx));
+        }
         if let Some(task) = &self.images.task {
             page = page.child(self.render_image_task(task, cx));
+        }
+        if !self.preferences.paused_downloads.is_empty() {
+            page = page.child(self.render_paused_downloads(cx));
         }
         if let Some(error) = &self.images.error {
             page = page.child(render_image_error(cx, error, true));
@@ -1522,8 +2648,10 @@ impl Workbench {
             let (title, body) = if self.images.records.is_empty() {
                 (
                     "镜像库为空",
-                    "导入本地 IPSW 作为只读引用。TaoVM 会读取清单识别版本与架构，\
-                     流式计算 SHA-256，不复制、不下载、不删除原文件。",
+                    "导入本地 IPSW 作为只读引用，或粘贴 HTTPS 地址下载后自动入库。\
+                     TaoVM 读取清单识别版本与架构并流式计算 SHA-256，默认只引用原文件；\
+                     需要时可在导入面板勾选复制到托管目录，原文件不移动、不删除。\
+                     下载直接连到地址提供方，不经过 TaoVM 服务器。",
                 )
             } else {
                 (
@@ -1663,7 +2791,7 @@ impl Workbench {
                         .child(
                             "支持 Apple IPSW（根目录含 BuildManifest.plist）。\
                          版本、Build 与架构只从清单读取，不按文件名猜测；\
-                         文件留在原位置，只记录引用与 SHA-256。",
+                         默认文件留在原位置，只记录引用与 SHA-256；勾选托管复制时另行写入数据根托管目录。",
                         ),
                 )
                 .child(
@@ -1762,6 +2890,33 @@ impl Workbench {
                                 .child(
                                     "仅在原路径文件内容已变化时生效，会重新计算 SHA-256；\
                                      被虚拟机使用的引用不会被替换。",
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("images-managed-copy")
+                                .small()
+                                .compact()
+                                .selected(self.images.managed_copy)
+                                .label("复制到托管目录（可选）")
+                                .disabled(running)
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.images.managed_copy = !this.images.managed_copy;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "复制到数据根下的托管目录后再引用；原文件保留。\
+                                     内容相同会复用已有副本，不覆盖；大文件会显示复制进度并可取消。",
                                 ),
                         ),
                 )
@@ -1911,6 +3066,263 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Inline HTTPS download panel.
+    ///
+    /// The copy separates three facts the table must not blur: the address is
+    /// user input, the official pages remain the only reviewed source entries,
+    /// and TaoVM never attaches an account credential. Fields are full width and
+    /// the actions wrap, so every control stays reachable in a narrow window.
+    fn render_download_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running = self.images.task.as_ref().is_some_and(|task| task.running);
+        let preset_index = self.images.download_speed;
+        let speed_label = DOWNLOAD_RATE_PRESETS
+            .get(preset_index)
+            .map_or("不限速", |preset| preset.label);
+        let max_gb = IMAGE_DOWNLOAD_MAX_BYTES / (1024 * 1024 * 1024);
+        let file_name = self.download_name.read(cx).value().trim().to_owned();
+        let ipsw = is_ipsw_file_name(&file_name);
+        let import_on = self.images.download_import;
+        let managed_on = self.images.download_managed && import_on && ipsw;
+        let delete_mode = self.images.download_delete_target.is_some();
+        let field_label = |text: &'static str| div().text_size(px(12.)).font_medium().child(text);
+        let hint = |text: String| {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+
+        let mut body = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_semibold()
+                    .child("从 HTTPS 地址下载"),
+            )
+            .child(hint(
+                "粘贴系统提供方页面上的 HTTPS 直链。TaoVM 直接下载到你选择的文件夹，\
+                 不托管镜像、不经过 TaoVM 服务器；地址只保留在本次任务中，不写入设置或镜像库。\
+                 官方页面仍需自行登录，TaoVM 不保存、不转发 Apple ID 等官方凭据。"
+                    .to_owned(),
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(field_label("HTTPS 地址"))
+                    .child(Input::new(&self.download_url).small().w_full()),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(field_label("保存文件夹"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .child(Input::new(&self.download_dir).small().w_full()),
+                            )
+                            .child(
+                                Button::new("images-download-pick-dir")
+                                    .secondary()
+                                    .small()
+                                    .icon(IconName::FolderOpen)
+                                    .label("选择文件夹…")
+                                    .disabled(running)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_download_directory(window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap_1()
+                            .child(field_label("文件名"))
+                            .child(Input::new(&self.download_name).small().w_full()),
+                    )
+                    .child(
+                        v_flex().gap_1().child(field_label("限速")).child(
+                            h_flex().flex_wrap().gap_1().children(
+                                DOWNLOAD_RATE_PRESETS
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, preset)| {
+                                        Button::new(format!("image-download-speed-{index}"))
+                                            .small()
+                                            .compact()
+                                            .selected(preset_index == index)
+                                            .label(preset.label)
+                                            .disabled(running)
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.images.download_speed = index;
+                                                cx.notify();
+                                            }))
+                                    }),
+                            ),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(field_label("期望的 SHA-256（可选）"))
+                    .child(Input::new(&self.download_expected).small().w_full())
+                    .child(hint(
+                        "填写后，下载摘要不一致会拒绝入库并删除临时文件；留空仍计算本地摘要。\
+                         它只核对你的值，不代表官方来源。"
+                            .to_owned(),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("images-download-import-toggle")
+                            .small()
+                            .compact()
+                            .selected(import_on && ipsw)
+                            .label(if ipsw {
+                                "下载后自动入库（仅 IPSW）"
+                            } else {
+                                "非 IPSW：仅保存文件"
+                            })
+                            .disabled(running || !ipsw)
+                            .tooltip("ISO 等非 IPSW 只保存文件，不入库；入库前会重新校验摘要")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.images.download_import = !this.images.download_import;
+                                if !this.images.download_import {
+                                    this.images.download_managed = false;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("images-download-managed-toggle")
+                            .small()
+                            .compact()
+                            .selected(managed_on)
+                            .label("复制到托管目录（可选）")
+                            .disabled(running || !import_on || !ipsw)
+                            .when(!ipsw, |this| {
+                                this.tooltip("只有 Apple IPSW 支持自动入库与托管复制")
+                            })
+                            .when(ipsw && !import_on, |this| {
+                                this.tooltip("先开启自动入库；仅下载不会复制")
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.images.download_managed = !this.images.download_managed;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint(
+                        "自动入库仅支持 Apple IPSW；ISO 等格式只保存文件，不会出现在镜像库。\
+                         托管复制需要入库；内容相同会复用现有副本，不覆盖。"
+                            .to_owned(),
+                    )),
+            )
+            .child(hint(format!(
+                "单文件上限 {max_gb} GB；同名文件不会被覆盖；同一地址与文件名会尝试从断点继续，\
+                 服务器不支持范围时会从零重新开始。当前限速：{speed_label}。"
+            )))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("images-download-start")
+                            .primary()
+                            .small()
+                            .label(if running {
+                                "任务进行中…"
+                            } else {
+                                "开始下载…"
+                            })
+                            .disabled(running || self.images.busy)
+                            .when(running, |this| this.tooltip("先在任务卡暂停或取消当前下载"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_download_from_panel(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("images-download-close")
+                            .ghost()
+                            .small()
+                            .label("收起")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.images.download_open = false;
+                                this.images.download_delete_target = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint(
+                        "本地导入、拖拽和文件夹扫描仍在“导入镜像”面板；两者使用同一镜像库。"
+                            .to_owned(),
+                    )),
+            );
+
+        if delete_mode {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(cx.theme().warning.alpha(0.08))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_medium()
+                            .text_color(cx.theme().warning)
+                            .child("正在处理暂停的下载"),
+                    )
+                    .child(hint(
+                        "TaoVM 不保存地址。请重新粘贴原来生成该临时文件的同一 HTTPS 链接，\
+                         先核对归属；只有核对通过后才会删除 .part 与 .part.json。"
+                            .to_owned(),
+                    ))
+                    .child(
+                        Button::new("images-download-check-delete")
+                            .secondary()
+                            .small()
+                            .label("核对并删除临时文件…")
+                            .disabled(running || self.images.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prepare_discard_from_panel(window, cx)
+                            })),
+                    ),
+            );
+        }
+
+        if let Some(notice) = &self.images.download_notice {
+            body = body.child(components::notice_panel(cx, "下载提示", notice.clone()));
+        }
+
+        components::card(cx)
+            .child(v_flex().p_4().gap_3().child(body))
+            .into_any_element()
+    }
+
     /// Task card with real phase/progress, a cancel action while running, and a
     /// retry action only after a real failure.
     fn render_image_task(&self, task: &ImageTask, cx: &mut Context<Self>) -> AnyElement {
@@ -1918,7 +3330,20 @@ impl Workbench {
         let running = task.running;
         let failed = task.error.is_some();
         let cancelled = task.cancelled;
-        let retryable = task.can_retry();
+        let paused = task.paused;
+        let is_download = task.job.is_download();
+        // Pausing only stops the network body. Once the verified file is being
+        // finalized, published or imported, the only meaningful stop is cancel;
+        // showing an ineffective pause button there would lie about the effect.
+        let pause_available = is_download
+            && matches!(
+                task.progress.phase,
+                TaskPhase::PreparingDownload
+                    | TaskPhase::Rehashing
+                    | TaskPhase::Connecting
+                    | TaskPhase::Transferring
+            );
+        let retry_label = task.retry_label();
         let mut card = components::card(cx).child(
             v_flex()
                 .p_4()
@@ -1938,6 +3363,8 @@ impl Workbench {
                                         IconName::Loader
                                     } else if failed {
                                         IconName::CircleAlert
+                                    } else if paused {
+                                        IconName::Pause
                                     } else if cancelled {
                                         IconName::CircleX
                                     } else {
@@ -1948,6 +3375,8 @@ impl Workbench {
                                         cx.theme().ring
                                     } else if failed {
                                         cx.theme().danger
+                                    } else if paused {
+                                        cx.theme().warning
                                     } else if cancelled {
                                         cx.theme().muted_foreground
                                     } else {
@@ -1969,8 +3398,31 @@ impl Workbench {
                         )
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .gap_2()
-                                .when(running, |this| {
+                                .when(running && is_download && pause_available, |this| {
+                                    this.child(
+                                        Button::new("image-task-pause")
+                                            .secondary()
+                                            .small()
+                                            .label("暂停")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.pause_image_task(cx)
+                                            })),
+                                    )
+                                })
+                                .when(running && is_download, |this| {
+                                    this.child(
+                                        Button::new("image-task-cancel-download")
+                                            .secondary()
+                                            .small()
+                                            .label("取消…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_cancel_download(window, cx)
+                                            })),
+                                    )
+                                })
+                                .when(running && !is_download, |this| {
                                     this.child(
                                         Button::new("image-task-cancel")
                                             .secondary()
@@ -1992,21 +3444,50 @@ impl Workbench {
                                             })),
                                     )
                                 })
-                                .when(retryable, |this| {
+                                .when_some(retry_label, |this, label| {
                                     this.child(
                                         Button::new("image-task-retry")
                                             .secondary()
                                             .small()
-                                            .label(if cancelled {
-                                                "重新导入"
-                                            } else {
-                                                "重试"
-                                            })
+                                            .label(label)
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.retry_image_task(cx)
                                             })),
                                     )
-                                }),
+                                })
+                                .when(!running && is_download && paused, |this| {
+                                    this.child(
+                                        Button::new("image-task-discard")
+                                            .ghost()
+                                            .small()
+                                            .label("删除临时文件…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_discard_paused_download(window, cx)
+                                            })),
+                                    )
+                                })
+                                // A failed download whose partial cannot be verified
+                                // gets the preserve action instead of a retry: the
+                                // bytes are kept and only the name is freed.
+                                .when(
+                                    !running
+                                        && is_download
+                                        && task.error.as_ref().is_some_and(|error| {
+                                            error.code.as_ref()
+                                                == "TAOVM_APP_IMAGE_PARTIAL_UNUSABLE"
+                                        }),
+                                    |this| {
+                                        this.child(
+                                            Button::new("image-task-preserve")
+                                                .secondary()
+                                                .small()
+                                                .label("保留并另存…")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_preserve_task_download(window, cx)
+                                                })),
+                                        )
+                                    },
+                                ),
                         ),
                 )
                 .when_some(percent, |this, percent| {
@@ -2044,15 +3525,19 @@ impl Workbench {
                 }),
         );
         if task.running {
+            let hint = if is_download {
+                "离开本页不会中断下载；暂停会保留已下载部分，取消会删除未完成的临时文件。\
+                 下载不经过 TaoVM 服务器。"
+            } else {
+                "离开本页不会中断导入；取消会在当前读取结束后生效，已写入的引用保持原样。"
+            };
             card = card.child(
                 div()
                     .px_4()
                     .pb_3()
                     .text_size(px(11.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "离开本页不会中断导入；取消会在当前读取结束后生效，已写入的引用保持原样。",
-                    ),
+                    .child(hint),
             );
         }
         card.into_any_element()
@@ -2353,13 +3838,14 @@ mod tests {
     // which re-exports GPUI's own `test` macro and would shadow Rust's built-in
     // `#[test]` in a glob-importing child module.
     use super::{
-        ImageFamilyFilter, ImageRetryJob, ImageTask, applicable_images, binding_still_selectable,
-        filter_images, format_image_bytes, trust_label, usage_count, usage_names,
+        ImageFamilyFilter, ImageRetryJob, ImageTask, TaskPhase, TaskProgress, applicable_images,
+        binding_still_selectable, filter_images, format_image_bytes, is_ipsw_file_name,
+        trust_label, usage_count, usage_names,
     };
     use crate::error::UiError;
     use taovm_application::{
-        CancelToken, ImageImportPhase, ImageImportProgress, ImageMachineUsage, ImagePresence,
-        ImageRecord, ImageUsage,
+        CancelToken, ImageDownloadRequest, ImageMachineUsage, ImagePresence, ImageRecord,
+        ImageUsage,
     };
     use taovm_domain::{
         GuestArch, GuestFamily, GuestProfile, ImageArch, ImageBinding, ImageTrust, MachineId,
@@ -2501,10 +3987,14 @@ mod tests {
         image.builtin_reference_known = true;
         assert!(trust_label(&image).contains("待重新校验"));
         image.trust = ImageTrust::VerifiedDigest;
-        assert_eq!(
-            trust_label(&image),
-            "导入/校验时摘要与提供的值一致（非官方来源）"
-        );
+        assert_eq!(trust_label(&image), "导入/校验时摘要一致（非官方来源）");
+        // A downloaded file is checked against the transfer digest during import;
+        // naming it "user-provided" would be wrong, and it is still not official.
+        image.origin_label = "HTTPS 下载（用户提供地址）".to_owned();
+        assert_eq!(trust_label(&image), "下载与入库摘要一致（非官方来源）");
+        image.origin_label = "托管副本".to_owned();
+        assert_eq!(trust_label(&image), "托管副本摘要一致（非官方来源）");
+        image.origin_label = "本地文件".to_owned();
         image.trust = ImageTrust::ReferenceVerified;
         image.source_reference = Some(taovm_application::ImageSourceReference {
             source_url: "https://example.test/a.ipsw".to_owned(),
@@ -2525,34 +4015,92 @@ mod tests {
         assert!(trust_label(&image).contains("当前文件不可用"));
     }
 
+    /// Build an import task with the requested terminal flags.
+    fn import_task(running: bool, failed: bool, cancelled: bool) -> ImageTask {
+        ImageTask {
+            job: ImageRetryJob::Import {
+                path: "D:\\a.ipsw".to_owned(),
+                expected_sha256: None,
+                replace_changed: false,
+                managed_copy: false,
+            },
+            cancel: CancelToken::new(),
+            pause: None,
+            progress: TaskProgress::new(TaskPhase::ImportInspecting, 0, None),
+            running,
+            error: failed.then(|| UiError::new("TAOVM_APP_IMAGE_REJECTED", "失败", None::<String>)),
+            summary: None,
+            cancelled,
+            paused: false,
+        }
+    }
+
     /// A cancelled task is a terminal state with a real retry entry; a running
     /// task is not retryable, and a clean success has nothing to retry.
     #[test]
     fn cancelled_and_failed_tasks_keep_a_retry_path() {
-        fn task(running: bool, failed: bool, cancelled: bool) -> ImageTask {
-            ImageTask {
-                job: ImageRetryJob::Import {
-                    path: "D:\\a.ipsw".to_owned(),
-                    expected_sha256: None,
-                    replace_changed: false,
-                },
-                cancel: CancelToken::new(),
-                progress: ImageImportProgress {
-                    phase: ImageImportPhase::Inspecting,
-                    processed: 0,
-                    total: None,
-                },
-                running,
-                error: failed
-                    .then(|| UiError::new("TAOVM_APP_IMAGE_REJECTED", "失败", None::<String>)),
-                summary: None,
-                cancelled,
-            }
-        }
-        assert!(!task(true, false, true).can_retry());
-        assert!(task(false, false, true).can_retry());
-        assert!(task(false, true, false).can_retry());
-        assert!(!task(false, false, false).can_retry());
+        assert_eq!(import_task(true, false, true).retry_label(), None);
+        assert_eq!(
+            import_task(false, false, true).retry_label(),
+            Some("重新导入")
+        );
+        assert_eq!(import_task(false, true, false).retry_label(), Some("重试"));
+        assert_eq!(import_task(false, false, false).retry_label(), None);
+    }
+
+    /// A download failure that needs a new address or digest must not offer the
+    /// same request again; pausing is the one terminal state whose retry is a
+    /// real "continue".
+    #[test]
+    fn download_retry_labels_follow_the_real_recovery_path() {
+        let mut download = ImageTask {
+            job: ImageRetryJob::Download(ImageDownloadRequest::new(
+                "https://example.com/a.ipsw",
+                "D:\\downloads",
+                "a.ipsw",
+            )),
+            cancel: CancelToken::new(),
+            pause: Some(CancelToken::new()),
+            progress: TaskProgress::new(TaskPhase::Transferring, 10, Some(100)),
+            running: false,
+            error: Some(UiError::new(
+                "TAOVM_APP_IMAGE_DOWNLOAD_FAILED",
+                "SHA-256 不一致",
+                None::<String>,
+            )),
+            summary: None,
+            cancelled: false,
+            paused: false,
+        };
+        assert_eq!(
+            download.retry_label(),
+            None,
+            "a non-retryable download must be corrected in the panel first"
+        );
+
+        download.error = None;
+        download.paused = true;
+        assert_eq!(download.retry_label(), Some("继续下载"));
+        download.paused = false;
+        download.cancelled = true;
+        assert_eq!(download.retry_label(), Some("重新下载"));
+
+        let import = import_task(false, false, false);
+        assert_eq!(import.retry_label(), None);
+        let cancelled_import = import_task(false, false, true);
+        assert_eq!(cancelled_import.retry_label(), Some("重新导入"));
+    }
+
+    /// Automatic import is promised only for a `.ipsw` name. An ISO must be a
+    /// download-only success, not an import failure after the whole transfer.
+    #[test]
+    fn only_ipsw_names_opt_into_automatic_import() {
+        assert!(is_ipsw_file_name("UniversalMac_27.2.1.ipsw"));
+        assert!(is_ipsw_file_name("IMAGE.IPSW"));
+        assert!(is_ipsw_file_name("  image.ipsw  "));
+        assert!(!is_ipsw_file_name("ubuntu.iso"));
+        assert!(!is_ipsw_file_name("image.ipsw.part"));
+        assert!(!is_ipsw_file_name(""));
     }
 
     /// A wizard selection must become invalid when the family/architecture changes

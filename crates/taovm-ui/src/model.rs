@@ -197,6 +197,63 @@ impl CloseDecision {
     }
 }
 
+/// Background work that must finish (or be cancelled) before the process exits.
+///
+/// The window-close guard and the "discard and quit" confirmation must agree: a
+/// dialog opened while the view was idle can outlive a settings-window runtime
+/// import that starts afterwards. Keeping the signals in one value lets the real
+/// exit path re-evaluate them instead of trusting the state when the dialog was
+/// built. Each field is a separate observable job so the message can name the
+/// one that blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundWork {
+    /// Image import, verification or download worker.
+    pub image_task: bool,
+    /// Installation, preflight, media preparation, diskless check or abandon.
+    pub installation: bool,
+    /// Runtime import/probe started from the independent settings window.
+    pub runtime_probe: bool,
+    /// A preferences write is queued or already in flight.
+    pub preferences_write: bool,
+    /// A short mutation (rename, delete, rebind) is waiting for its result.
+    pub busy_mutation: bool,
+    /// The rename dialog owns an input that must not be discarded.
+    pub rename_open: bool,
+}
+
+impl BackgroundWork {
+    /// Whether any signal requires blocking an exit.
+    pub fn running(self) -> bool {
+        self.image_task
+            || self.installation
+            || self.runtime_probe
+            || self.preferences_write
+            || self.busy_mutation
+            || self.rename_open
+    }
+
+    /// Short label of the first blocking job, for the toast that explains why
+    /// the process did not quit. Ordering follows the close decision: an image
+    /// download is the job a user is most likely to pause first.
+    pub fn describe(self) -> Option<&'static str> {
+        if self.image_task {
+            Some("镜像下载或导入")
+        } else if self.installation {
+            Some("安装、预检或恢复准备")
+        } else if self.runtime_probe {
+            Some("设置窗口的运行环境导入")
+        } else if self.preferences_write {
+            Some("偏好保存")
+        } else if self.busy_mutation {
+            Some("正在执行的界面操作")
+        } else if self.rename_open {
+            Some("重命名对话框")
+        } else {
+            None
+        }
+    }
+}
+
 /// Human memory label in GiB. Domain stores MiB, so the conversion belongs in one
 /// place instead of being repeated by the overview and the wizard.
 pub fn memory_gib_label(mib: u64) -> String {
@@ -409,6 +466,54 @@ mod tests {
             CloseDecision::for_state(false, false, false),
             CloseDecision::Allow
         );
+    }
+
+    /// Every background signal must block the real quit path, and the label must
+    /// name the first one. This is the regression guard for the exit-confirmation
+    /// window: a settings-window runtime import started afterwards must still
+    /// stop `cx.quit()` instead of being killed.
+    #[test]
+    fn every_background_signal_blocks_an_exit_after_confirmation() {
+        assert!(!BackgroundWork::default().running());
+        assert_eq!(BackgroundWork::default().describe(), None);
+        let signals = [
+            BackgroundWork {
+                image_task: true,
+                ..BackgroundWork::default()
+            },
+            BackgroundWork {
+                installation: true,
+                ..BackgroundWork::default()
+            },
+            BackgroundWork {
+                runtime_probe: true,
+                ..BackgroundWork::default()
+            },
+            BackgroundWork {
+                preferences_write: true,
+                ..BackgroundWork::default()
+            },
+            BackgroundWork {
+                busy_mutation: true,
+                ..BackgroundWork::default()
+            },
+            BackgroundWork {
+                rename_open: true,
+                ..BackgroundWork::default()
+            },
+        ];
+        for signal in signals {
+            assert!(signal.running(), "{signal:?} must block the exit");
+            assert!(signal.describe().is_some());
+        }
+        // The first active signal wins, so the message names the job the user
+        // should stop rather than an unrelated one.
+        let both = BackgroundWork {
+            image_task: true,
+            runtime_probe: true,
+            ..BackgroundWork::default()
+        };
+        assert_eq!(both.describe(), Some("镜像下载或导入"));
     }
 
     /// The reviewed breakpoints must stack the information column below 1150 and

@@ -5,9 +5,9 @@
 
 本仓库不重复记录阶段状态。阶段划分、验收条件与唯一进度表见外层[实施计划](../../TaoVM-实施计划.md)与[实施进度](../../TaoVM-实施进度.md)；两份文件不在本仓库内。下文能力均为目标，未在真实环境验证前不承诺可用。
 
-## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库、P08b/P09 运行环境与恢复预检、P09d 安装执行接入）
+## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库、P07e HTTPS 下载、P08b/P09 运行环境与恢复预检、P09d 安装执行接入）
 
-P07b 新增产品镜像库 crate 与原生接线：`taovm-images` 负责 IPSW 清单识别、流式 SHA-256 与独立引用库；`taovm-application` 新增镜像读模型/导入端口，`taovm-manager` 是唯一适配器，`taovm-ui` 的镜像库页与四步建机第二步只调用应用端口。导入、哈希、目录扫描与重定位都在 GPUI 后台执行器运行，有阶段进度、取消与失败重试。本轮只接本地 IPSW 引用，不下载、不复制、不删除真实镜像；ISO、下载与安装仍在后续阶段。
+P07b 新增产品镜像库 crate 与原生接线：`taovm-images` 负责 IPSW 清单识别、流式 SHA-256 与独立引用库；`taovm-application` 新增镜像读模型/导入端口，`taovm-manager` 是唯一适配器，`taovm-ui` 的镜像库页与四步建机第二步只调用应用端口。导入、哈希、目录扫描与重定位都在 GPUI 后台执行器运行，有阶段进度、取消与失败重试。P07b 阶段只接本地 IPSW 引用，不复制、不删除真实镜像；网络下载由 P07e 单独接入。
 
 P06b 把 P06a 隔离验收通过的只读宿主探测接入产品，形成 `taovm-host` 适配器、`taovm-application::host` 报告契约，以及设置·运行环境/开发与诊断的真实入口。P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；P09d/P10 已接入安装监督与同一 QMP 会话的单帧观察窗口，但正常启动引擎、Tools、快照、MCP 与资源采样仍被明确阻断或标注为不可用。
 
@@ -37,7 +37,31 @@ P07b 已实现：
 - `xtask` 增加 `taovm-images` 成员、manager→images 依赖边、lib-only 与直接依赖白名单；领域/应用/UI 不得导入镜像适配器。
 - 测试新增 74 项镜像 crate 用例、15 项 manager 端到端接线用例与 7 项 UI 纯逻辑用例；真实 IPSW 只读元数据测试已在产品 workspace 重跑。
 
-P07b 不声明：下载器、ISO、安装/恢复、Apple 签名或官方来源校验已经可用；本地 SHA-256 只是内容摘要。
+P07b 不声明：ISO、安装/恢复、Apple 签名或官方来源校验已经可用；本地 SHA-256 只是内容摘要。网络下载由 P07e 接入，见下节。
+
+P07e 已实现：
+
+- 新增 `taovm-download` 适配器：只接受 HTTPS，拒绝 URL 中的用户名/密码与含凭据的地址；手动跟随每一跳并拒绝重定向到本机/内网；无压缩编码、无 `Authorization`、不关闭 TLS 校验；内容上限 32 GiB；`Content-Length`/`Content-Range`/实际写入三重限长。
+- 断点续传只在服务器以 `206`、`Content-Range` 和同一强校验器证明连续时追加；更换内容会从零重建，绝不拼接。暂停保留 `.part` 与只含来源指纹、校验器、总长度和实际前缀长度/SHA-256 的 sidecar；取消由用户确认后只删除来源与前缀都匹配的临时文件，不碰已发布镜像、同名文件或其他文件。无 sidecar、异源（含同路径不同 query）或前缀被替换时一律保留、不发布、不删除（`TAOVM_DOWNLOAD_PARTIAL_FOREIGN` / `TAOVM_DOWNLOAD_PARTIAL_CHANGED`）。
+- 发布只使用 create-if-absent 硬链接，不用可覆盖的 `rename` 回退；目标已存在或并发创建时冲突，不支持硬链接的文件系统（部分 exFAT、网络共享）明确返回 `TAOVM_DOWNLOAD_PUBLISH_UNSUPPORTED`、保留临时文件并提示换到 NTFS/APFS 本地目录。托管副本同样只硬链接发布。
+- 可选限速按累计字节与时间差节流，限速等待期间仍轮询暂停/取消；0 值在构造时拒绝，避免“永远不开始”。
+- 镜像库页新增“下载镜像”内联面板：粘贴 HTTPS 地址、选择已有文件夹、可编辑文件名、限速预设、可选期望 SHA-256；开始前弹出确认（地址主机、目录、文件名、上限、暂停/取消语义、是否自动入库/托管复制、无官方凭据），确认前不建立任何连接。
+- **显式托管副本**：下载面板、镜像库导入面板与建机向导第二步都可勾选（默认关闭）。复制到 `<数据根>/images/managed/<sha256>/<文件名>`，流式校验、进度、取消、内容去重、同名冲突拒绝；成功后导入来源为 `managed_copy`（“托管副本”），原文件保留。
+- **自动入库范围明确**：只有 `.ipsw` 文件名且用户未关闭自动入库时才导入。ISO 等非 IPSW 下载成功但返回 `DownloadOnly`，只保存文件、不入库、不显示为失败；用户也可显式关闭 `.ipsw` 的自动入库。
+- **已知摘要复用**：自动入库开启时，用户期望 SHA-256 或精确匹配内置 Apple 官方 URL 先查镜像库同摘要引用，并完整流式哈希验证现有文件后复用（25 GB 读取一次，不重新下载）；再验证目标路径已有文件，命中则直接复用/导入；显式“仅下载”且目标不存在时仍会传输文件。内置 URL 的摘要同时作为传输校验值。
+- 应用层新增 `WorkbenchBackend::download_image`、`image_download_partial`、`image_download_status`、`discard_image_download` 与 `preserve_image_download`；URL 只存在内存任务中，不在错误、日志、镜像库或偏好里出现（`Debug` 也脱敏）。暂停记录只写目录、文件名、字节数、选项与用户期望摘要，不含 URL/query；重启后“继续/取消”都要求重新粘贴同一完整链接（含 query），取消先核对 sidecar 来源与检查点前缀摘要。
+- **默认引用、可选复制**：镜像库页与概览的说明改为“默认引用原文件；需要时另选复制到托管目录”，不再用“不复制或删除原文件”与托管勾选并列。
+- **有界检查点与崩溃恢复**：每 16 MiB（可配置 1–64 MiB）先 `fsync` 数据，再以 `create_new` 临时文件 + `fsync` + `rename` 原子替换 sidecar。硬杀或断电后 `.part` 最多比检查点长一个区间：下一次同链接尝试从检查点偏移重新请求 `Range` 并覆盖尾部，**不截断、不删除、不信任**这些字节；sidecar 无总长度时拒绝续传并原样保留。上一版 v2 sidecar 仍可续传，不会被误判为异源。
+- **未知归属不删除**：来源不符、前缀被替换或旧 v1 sidecar 的文件一律保留；只有来源与前缀都能证明时才允许“取消并删除”。前缀被替换或尾部无法验证时，任务卡提供“保留并另存…”：以 create-if-absent 硬链接移动到 `<文件名>.part.recovered[-n]`，不覆盖已有 recovery 文件，并释放原文件名。
+- **产品目录保留**：下载目标不能位于数据根（含 `images/managed`、`machines/<uuid>`）内，按绝对路径与规范路径比较，别名/短名同样拒绝；应用自己的托管复制不走该入口。
+- **同卷互斥与磁盘余量**：下载与托管复制在开始前登记目标卷；安装开始前检查数据根卷；“检查另一类 + 登记自己”由同一把进程内锁串行化，不会出现两边同时通过检查。写同一卷时互相拒绝，避免安装预检后下载耗尽空间；只读浏览与其他磁盘不受影响。
+- **真实退出前重查**：“放弃并退出”确认框在点击时重新检查全部后台任务（下载/导入、安装与恢复、设置窗运行环境导入、偏好写入、进行中的界面操作）；仍有任务时关闭对话框并提示，不调用退出。
+- 失败可重试：传输/超时/磁盘/中断保留已下载字节并继续；摘要不符、目标已存在、异源临时文件与入库失败不提供“重试”，提示改用导入、修改期望值或换文件名。401/403 明确说明 TaoVM 不保存、不转发 Apple ID 等官方凭据。
+- 拖入文件改为填入导入面板并等待“开始导入”，不再自动开始读取；单层文件夹扫描保留。
+- 后台任务关闭保护覆盖下载与托管复制：运行中关闭主窗会被阻断，提示先暂停/取消或等待完成；暂停与取消是两条独立确认路径。
+- 测试覆盖 `taovm-download` 28 项单元 + 35 项真实 loopback HTTP 集成（含崩溃尾部从检查点重取、无总长度尾部保留、带尾部取消删除、保留并另存、v2 sidecar 续传、数据根拒写、原子 sidecar、暂停/续传/取消/限速/重定向后 Range/完整 query 归属/替换前缀拒发/无硬链接拒绝/越界/路径穿越/连接挂起），manager 22 项下载与托管复制接线/策略/同卷互斥用例；P07f 返工后复跑：`taovm-images` 84 项通过，`taovm-manager` 85 项通过（另 1 项真实运行时用例默认忽略），`taovm-ui` 61 项通过，`taovm-application` 55 项通过。
+
+P07e 不声明：真实公网来源、Apple 官方页面直链、代理/TLS 中间设备、25 GB 级下载/托管复制/前缀校验耗时与限速精度、真实原生窗口的下载面板/暂停记录卡片/托管勾选截图与键盘巡游、真实 exFAT/网络共享上的硬链接不可用提示与保留并另存、真实进程硬杀/断电后的检查点尾部与原子 sidecar 恢复（用“暂停后追加尾部”模拟）、真实双卷/挂载点上的同卷互斥（用合成卷键验证）、旧 v1 sidecar 升级数据已经验收；真实下载仍需主控在隔离桌面与临时目录完成。
 
 P06b 已实现：
 
@@ -71,7 +95,7 @@ P04 已实现：
 - `taovm-manager`：唯一装配层；打开数据根、修复投影、执行恢复、构造 `MachineService` 与 `NoEngine`，并向 UI 暴露 `WorkbenchBackend`；偏好文件读写也在后台执行。
 - `xtask`：成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 只依赖应用/领域/管理器，不依赖基础设施。
 
-未验证/未实现：真实 macOS 安装与启动、虚拟化引擎的实际运行、ISO 与网络下载、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 实现运行时导入、无盘 QMP 与恢复预检/准备，P09d 接入介质制作与恢复监督，但真实 `stela-dev`、QEMU/WHPX、首帧、设置助理和 Apple 签名尚未验证，不写成可用。当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
+未验证/未实现：真实 macOS 安装与启动、虚拟化引擎的实际运行、ISO 镜像的识别与入库（ISO 可下载但不入库）、桌面/单应用窗口、Tools 与剪贴板、SSH、快照、CLI/MCP 可执行程序、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入、P07e HTTPS 下载/托管复制与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 实现运行时导入、无盘 QMP 与恢复预检/准备，P09d 接入介质制作与恢复监督，但真实 `stela-dev`、QEMU/WHPX、首帧、设置助理和 Apple 签名尚未验证，不写成可用。当前“启动”按钮会调用真实用例，但新建机器尚未绑定运行时时返回“缺少运行时”，绑定后仍会因能力未验证而阻断，状态保持已关机；“保存配置”不会创建安装任务。
 
 未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。宿主探测在 P06a 隔离目录与本机真实运行时上只读复跑过，并确认使用官方商店 PowerShell 7.7；设置页可见交互、取消、Esc 关闭与真实点击仍需原生窗口验收。
 
@@ -104,7 +128,7 @@ cargo xtask ci
 
 `--check` 与 `--help` 不初始化 GPUI、不打开窗口，也不创建数据目录；`--data-dir` 只在该次运行和写入偏好时使用。默认数据根在 Windows 为 `%LOCALAPPDATA%\TaoVM`，macOS 为 `~/Library/Application Support/TaoVM`，Linux 按 `XDG_DATA_HOME`，不会回退到当前工作目录。
 
-`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、images、stambha、console、restore、install、host、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施、宿主探测适配器、镜像适配器、P08/P09 适配器与 P09d 执行适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2，`taovm-stambha` 只依赖 serde、serde_json、sha2 与 sysinfo，`taovm-restore` 只依赖 serde、serde_json、sha2、uuid、fs2、same-file、zip 与 `taovm-images`，`taovm-install` 只依赖 serde_json、same-file、uuid、`taovm-console`、`taovm-images`、`taovm-restore` 与 `taovm-stambha`，`taovm-console` 只依赖 serde_json 且不启动进程，`taovm-images` 不依赖任何 workspace crate；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_images`/`taovm_stambha`/`taovm_restore`/`taovm_infrastructure`。
+`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、images、download、stambha、console、restore、install、host、manager、ui、desktop、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域，manager 才可依赖基础设施、宿主探测适配器、镜像适配器、下载适配器、P08/P09 适配器与 P09d 执行适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2，`taovm-stambha` 只依赖 serde、serde_json、sha2 与 sysinfo，`taovm-restore` 只依赖 serde、serde_json、sha2、uuid、fs2、same-file、zip 与 `taovm-images`，`taovm-install` 只依赖 serde_json、same-file、uuid、`taovm-console`、`taovm-images`、`taovm-restore` 与 `taovm-stambha`，`taovm-console` 只依赖 serde_json 且不启动进程，`taovm-images` 与 `taovm-download` 不依赖任何 workspace crate（后者只用 reqwest/tokio/sha2/serde/serde_json/thiserror/fs2）；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_images`/`taovm_download`/`taovm_stambha`/`taovm_restore`/`taovm_infrastructure`。
 
 P04 的 SQLite 通过 `rusqlite 0.43`（MIT）以 bundled 方式引入，内含 SQLite（public domain），Windows 与 macOS 使用同一版本；`uuid 1`（Apache-2.0/MIT）只用于强类型标识；`fs2 0.4`（MIT/Apache-2.0）提供进程崩溃自动释放的 OS 文件锁。首次构建会编译 SQLite，耗时高于纯 Rust crate。核心用例可用 `cargo test -p taovm-domain -p taovm-application -p taovm-infrastructure -p taovm-manager` 单独验证。
 
@@ -130,7 +154,7 @@ cargo run -p taovm-desktop -- --data-dir $root
 ```
 
 1. 镜像库：左侧“镜像库”应显示空状态，不显示示例镜像。点“导入镜像”，粘贴真实 IPSW 的绝对路径（或“选择文件…”、拖入文件），点“开始导入”。观察“识别镜像内容 → 计算 SHA-256 → 写入镜像库”与百分比；取消应在当前读取结束后停止，并显示“未写入或修改任何引用”；失败可点“重试”。
-2. 导入成功后应显示真实文件名、`27.2.1`/`26B131`、`ARM64`、约 `25.6 GB`、`可用`、`已计算 SHA-256（未与官方来源核对）`；填写的期望摘要不匹配时应拒绝且不写库。文件名被改动不会改变版本显示。
+2. 导入成功后应显示真实文件名、`27.2.1`/`26B131`、`ARM64`、约 `25.6 GB`、`可用`、`已计算 SHA-256（未收录于内置 Apple 参考记录）`；填写的期望摘要不匹配时应拒绝且不写库。文件名被改动不会改变版本显示。
 3. “获取系统镜像”只列出 Apple/Microsoft/Ubuntu 官方 HTTPS 页面；“选择文件夹…”只列出该层的 `.ipsw`，不递归。
 4. 建机绑定：`Ctrl+N` → 第一步 macOS（ARM64）→ 第二步“从镜像库选择”并选择刚导入的记录（显示版本/Build/摘要状态）→ 第三、四步确认镜像行 → 保存。概览应显示安装镜像与摘要状态；镜像库该行应显示“1 台虚拟机使用”。点“移除引用…”应被拒绝并列出使用机器。
 5. 切家族：回到向导第一步改选 Windows，再进第二步；原先的 macOS 镜像应被清除并显示“已清除不再适用的镜像”，不能继续用旧选择保存。
@@ -160,6 +184,41 @@ cargo test -p taovm-images --test real_ipsw -- --ignored --nocapture
 ```powershell
 cargo test -p taovm-images
 cargo test -p taovm-manager
+cargo test -p taovm-ui
+```
+
+## 镜像下载验收路径（P07e）
+
+下载只接受用户粘贴的 HTTPS 地址，且必须在确认框中点“开始下载”后才建立连接。验收使用隔离数据根与临时下载目录，不指向真实用户资料或真实镜像：
+
+```powershell
+$root = Join-Path $env:TEMP ("taovm-p07e-" + [guid]::NewGuid().ToString())
+$downloads = Join-Path $env:TEMP ("taovm-p07e-downloads-" + [guid]::NewGuid().ToString())
+New-Item -ItemType Directory $downloads | Out-Null
+cargo run -p taovm-desktop -- --data-dir $root
+```
+
+1. 镜像库 → “下载镜像”：只应在确认后联网；只粘贴 `https://` 地址，`http://` 与带用户名/密码的地址应就地拒绝且不建连接。确认框应显示脱敏主机、目录、文件名、32 GB 上限与当前限速，并说明 TaoVM 不保存/转发官方凭据。
+2. 暂停与跨重开：开始后点“暂停”，任务卡应显示“已暂停”和已保存字节；`<文件名>.part` 与 `.part.json` 保留，工作台偏好出现一条不含 URL 的暂停记录（若填写了期望 SHA-256，卡片显示“已保存期望摘要”，继续时摘要框应回填）。关闭并重开同一数据根：镜像库页应显示“未完成的下载”卡片；点“继续…”会清空地址并提示重新粘贴同一完整链接（含 query），粘贴后从断点续传（服务器不支持 `Range`/`If-Range` 时会从零重新开始）。
+3. 取消与归属：运行中点“取消…”应弹出确认；确认后 `.part` 与 `.part.json` 被删除，不创建同名文件、不写镜像库。重启后的“取消…”同样要求重新粘贴链接；粘贴同路径但不同 query 的链接、或先手工把 `.part` 替换成同长度不同字节，再点“核对并删除临时文件”应提示归属/前缀不匹配，`.part` 原字节不变且不会发布；无法证明的临时文件永远保留。
+4. 校验与 ISO：填写错误的 64 位期望摘要应下载完成后拒绝入库、删除临时文件并显示 `TAOVM_APP_IMAGE_DOWNLOAD_FAILED`，不提供重复下载的“重试”；留空时仍计算本地 SHA-256，入库状态不能显示为官方来源。下载 `.iso` 或不勾选“下载后自动入库”时，应成功保存文件、显示“未入库”，表格不出现镜像，也不显示为入库失败。
+5. 托管副本：在导入面板勾选“复制到托管目录（可选）”导入一个小型 IPSW，应看到“复制到托管目录 → 校验托管副本 → 发布托管副本 → 入库”，记录路径位于数据根 `images/managed/<sha256>/`，原文件保留；再次导入同一文件应复用同一副本，不新增文件。下载面板勾选托管复制时同样验证；同名冲突应拒绝且不覆盖。
+6. 已知摘要复用：先导入一个镜像，再用其 SHA-256 作为期望值发起“下载”到空目录；应直接显示“镜像库已有同一内容，未重新下载”，不建立网络连接、不产生新文件。目标目录已有同摘要文件时应在验证后直接入库；摘要不一致时拒绝且原文件不变。
+7. 拒绝路径：目标目录已有同名文件时不得覆盖（已知摘要匹配时验证后复用）；并发创建同名目标时保留现有文件并报冲突；401/403 应说明需要登录且 TaoVM 不会转发 Apple ID 等凭据。把下载目录放到不支持硬链接的文件系统（如部分 exFAT/网络共享）时应返回 `TAOVM_DOWNLOAD_PUBLISH_UNSUPPORTED`，临时文件保留、不覆盖，并提示换到 NTFS/APFS 本地目录。
+8. 拖入与扫描：拖入一个 IPSW 应只填入导入面板并等待“开始导入”，不再自动读取；“选择文件夹…”仍只列出一层的 `.ipsw`，点候选行的“导入”才启动。
+9. 关闭保护：下载或托管复制进行中关闭主窗应被阻断并提示先暂停/取消或等待完成；暂停后关闭不应丢失已下载部分。
+10. 窄窗与键盘：缩窄到最小窗口（790×600）时面板字段与按钮应换行且可点到，Tab 能依次到达地址、文件夹、文件名、限速、自动入库/托管、摘要与开始按钮；Esc 关闭确认框不启动下载。
+11. 数据根拒写：把保存文件夹手工填成数据根或其 `images/managed` 子目录，点“开始下载”应就地拒绝并说明该目录属于 TaoVM，不建立连接、不创建 `.part`。
+12. 同卷互斥：已准备恢复目录且允许安装时，先开始一个下载再启动该机器的安装任务，应被拒绝并提示先暂停/取消下载；下载到另一块磁盘时安装不受影响。反向（安装运行中开始下载到数据根所在卷）同样拒绝；镜像列表与暂停状态探测仍可打开。
+13. 退出重查：让下载处于暂停状态（主窗可关闭），打开有未保存配置的退出确认框，再从独立设置窗口开始运行环境导入，点“放弃并退出”应被阻断并提示后台任务未结束；取消导入后再次退出才结束进程。
+14. 崩溃尾部与保留并另存：由 `cargo test -p taovm-download` 的 loopback 用例覆盖（暂停后追加尾部、无总长度尾部、原子 sidecar、v2 sidecar、保留并另存）；本轮不以手工断电替代。
+无窗口（真实 loopback 夹具，不访问公网）：
+
+```powershell
+cargo test -p taovm-download
+cargo test -p taovm-application
+cargo test -p taovm-manager download
+cargo test -p taovm-manager managed
 cargo test -p taovm-ui
 ```
 

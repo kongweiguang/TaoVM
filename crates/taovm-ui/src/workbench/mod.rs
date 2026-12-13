@@ -25,7 +25,7 @@ use crate::{
     },
     appearance::{self, AppearancePreference},
     error::UiError,
-    model::restored_selection,
+    model::{BackgroundWork, restored_selection},
     settings::HostProbeInputs,
     shortcuts,
 };
@@ -43,7 +43,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use taovm_application::{LoadIssue, WindowGeometry, WorkbenchBackend, WorkbenchPreferences};
+use taovm_application::{
+    LoadIssue, WindowGeometry, WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
+};
 use taovm_domain::{HostPlatform, Machine, MachineId};
 
 use config::ConfigEditor;
@@ -182,6 +184,12 @@ pub struct Workbench {
     image_search: Entity<InputState>,
     image_path: Entity<InputState>,
     image_expected: Entity<InputState>,
+    /// Download panel inputs. The URL stays in memory only; the directory and file
+    /// name are the same values the worker validates and writes to.
+    download_url: Entity<InputState>,
+    download_dir: Entity<InputState>,
+    download_name: Entity<InputState>,
+    download_expected: Entity<InputState>,
     images: ImageLibraryState,
     /// Inline "change install image" panel on the overview. It is per selected
     /// machine and closes on selection changes.
@@ -252,6 +260,17 @@ impl Workbench {
         let image_expected = cx.new(|cx| {
             InputState::new(window, cx).placeholder("64 位十六进制；留空表示只计算本地摘要")
         });
+        let download_url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴 HTTPS 镜像直链；地址不会保存或上传")
+        });
+        let download_dir = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("保存文件夹绝对路径，或点“选择文件夹…”")
+        });
+        let download_name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("文件名，例如 UniversalMac_Restore.ipsw")
+        });
+        let download_expected = cx
+            .new(|cx| InputState::new(window, cx).placeholder("可选：官方校验页的 64 位 SHA-256"));
 
         let mut subscriptions = vec![cx.subscribe_in(
             &search,
@@ -271,6 +290,26 @@ impl Workbench {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        ));
+        // A pasted URL fills the file name only while the user has not typed one.
+        // The name is a convenience: the downloader validates it again and the
+        // final file is identified by content, never by this suggestion.
+        subscriptions.push(cx.subscribe_in(
+            &download_url,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let url = this.download_url.read(cx).value().trim().to_owned();
+                if this.download_name.read(cx).value().trim().is_empty()
+                    && let Some(name) = suggested_file_name(&url)
+                {
+                    this.download_name
+                        .update(cx, |state, cx| state.set_value(name, window, cx));
+                }
+                cx.notify();
             },
         ));
 
@@ -349,6 +388,10 @@ impl Workbench {
             image_search,
             image_path,
             image_expected,
+            download_url,
+            download_dir,
+            download_name,
+            download_expected,
             images: ImageLibraryState::default(),
             image_rebind_open: false,
             machines: Vec::new(),
@@ -998,27 +1041,9 @@ impl Workbench {
         let wizard_open = self
             .wizard_window
             .is_some_and(|handle| dialogs::window_exists(cx, handle));
-        let writes_pending = self.pref_save_in_flight || self.pref_dirty;
-        let image_import_running = image_task_running(&self.images.task);
-        let installation_running = self.installation.any_work_running();
-        let settings_runtime_running = self
-            .settings_entity
-            .as_ref()
-            .map(|entity| {
-                let mut running = false;
-                entity.update(cx, |view, _| {
-                    running = view.runtime_task_running();
-                });
-                running
-            })
-            .unwrap_or(false);
+        let work = self.background_work(cx);
         match crate::model::CloseDecision::for_state(
-            self.busy.is_some()
-                || self.rename.is_some()
-                || writes_pending
-                || image_import_running
-                || installation_running
-                || settings_runtime_running,
+            work.running(),
             wizard_open,
             self.config_has_unsaved_changes(cx),
         ) {
@@ -1032,25 +1057,25 @@ impl Workbench {
                 true
             }
             crate::model::CloseDecision::Block => {
-                if image_import_running {
+                if work.image_task {
                     self.show_toast(
-                        "正在导入镜像；请先取消或等待完成，已写入的引用不会半途丢失",
+                        "正在下载或导入镜像；请先暂停/取消或等待完成，已下载部分与已写入的引用不会半途丢失",
                         ToastKind::Info,
                         cx,
                     );
-                } else if installation_running {
+                } else if work.installation {
                     self.show_toast(
                         "无盘检查、恢复预检/准备或某台机器的后台安装正在进行；请先取消或等待完成，子进程会按句柄清理",
                         ToastKind::Info,
                         cx,
                     );
-                } else if settings_runtime_running {
+                } else if work.runtime_probe {
                     self.show_toast(
                         "正在导入运行环境；请等待导入完成后再退出",
                         ToastKind::Info,
                         cx,
                     );
-                } else if self.busy.is_some() || self.rename.is_some() || writes_pending {
+                } else if work.busy_mutation || work.rename_open || work.preferences_write {
                     self.show_toast("请等待当前操作完成", ToastKind::Info, cx);
                 } else if let Some(handle) = self
                     .wizard_window
@@ -1072,10 +1097,13 @@ impl Workbench {
     /// "继续编辑"; only the explicit discard exits the process.
     fn open_exit_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = dialog_width(window.bounds().size.width, 420.);
-        // The discard-and-quit path does not pass through the window close guard
-        // again, so stop a settings probe here before the process exits.
-        let settings = self.settings_entity.clone();
+        // The confirmation dialog does not pass through the window close guard
+        // again, and it can stay open while the independent settings window starts
+        // a runtime import. The click therefore re-checks every background signal
+        // before quitting instead of trusting the state at which the dialog opened.
+        let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
             dialog.title("退出 TaoVM？").width(width).child(
                 v_flex()
                     .gap_3()
@@ -1101,21 +1129,74 @@ impl Workbench {
                                     .danger()
                                     .label("放弃并退出")
                                     .on_click({
-                                        let settings = settings.clone();
+                                        let weak = weak.clone();
                                         move |_, window, cx| {
-                                            if let Some(entity) = settings.as_ref() {
-                                                entity.update(cx, |view, cx| {
-                                                    view.cancel_probe(cx);
-                                                });
-                                            }
-                                            window.close_dialog(cx);
-                                            cx.quit();
+                                            let Some(this) = weak.upgrade() else {
+                                                window.close_dialog(cx);
+                                                cx.quit();
+                                                return;
+                                            };
+                                            this.update(cx, |this, cx| {
+                                                let work = this.background_work(cx);
+                                                if work.running() {
+                                                    // A real background job started
+                                                    // after the dialog opened; killing
+                                                    // it would corrupt or lose work.
+                                                    window.close_dialog(cx);
+                                                    this.show_toast(
+                                                        format!(
+                                                            "{}尚未结束；请先等待或取消（下载可暂停），再退出",
+                                                            work.describe().unwrap_or("后台任务")
+                                                        ),
+                                                        ToastKind::Info,
+                                                        cx,
+                                                    );
+                                                    return;
+                                                }
+                                                if let Some(entity) =
+                                                    this.settings_entity.clone()
+                                                {
+                                                    entity.update(cx, |view, cx| {
+                                                        view.cancel_probe(cx);
+                                                    });
+                                                }
+                                                window.close_dialog(cx);
+                                                cx.quit();
+                                            });
                                         }
                                     }),
                             ),
                     ),
             )
         });
+    }
+
+    /// Collect every observable background signal used by both exit paths.
+    ///
+    /// The settings window is a separate entity, so its runtime import is queried
+    /// through the same entity the close guard uses. Reading it on each exit
+    /// attempt is what closes the gap between an idle dialog and a job started
+    /// afterwards.
+    fn background_work(&mut self, cx: &mut Context<Self>) -> BackgroundWork {
+        let runtime_probe = self
+            .settings_entity
+            .as_ref()
+            .map(|entity| {
+                let mut running = false;
+                entity.update(cx, |view, _| {
+                    running = view.runtime_task_running();
+                });
+                running
+            })
+            .unwrap_or(false);
+        BackgroundWork {
+            image_task: image_task_running(&self.images.task),
+            installation: self.installation.any_work_running(),
+            runtime_probe,
+            preferences_write: self.pref_save_in_flight || self.pref_dirty,
+            busy_mutation: self.busy.is_some(),
+            rename_open: self.rename.is_some(),
+        }
     }
 
     /// Action adapters. Every keyboard path lands in the same method as the

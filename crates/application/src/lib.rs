@@ -13,6 +13,7 @@ pub mod console;
 pub mod error;
 pub mod host;
 pub mod image;
+pub mod image_download;
 pub mod install;
 pub mod ports;
 pub mod restore;
@@ -35,6 +36,13 @@ pub use image::{
     ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
     ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageSourceReference,
     ImageUsage, NoopImageObserver, OFFICIAL_IMAGE_SOURCES, OfficialImageSource,
+};
+pub use image_download::{
+    CompletedImageDownload, DOWNLOAD_RATE_PRESETS, DownloadOnlyReason, DownloadRatePreset,
+    DownloadReuseReason, IMAGE_DOWNLOAD_MAX_BYTES, ImageDownloadObserver, ImageDownloadOutcome,
+    ImageDownloadPhase, ImageDownloadProgress, ImageDownloadRequest, ImageDownloadStatus,
+    ImageDownloadSummary, MAX_DOWNLOAD_RATE, MIN_DOWNLOAD_RATE, NoopDownloadObserver,
+    PausedDownload, PreservedDownload, redacted_source, suggested_file_name, unix_now,
 };
 pub use install::{
     InstallConsent, NoopRestoreInstallObserver, RestoreInstallObserver, RestoreInstallPhase,

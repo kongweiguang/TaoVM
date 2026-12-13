@@ -189,8 +189,11 @@ pub struct ImageLibraryIssue {
     pub message: String,
 }
 
-/// Import request. `expected_sha256` must come from a trusted source the user
-/// obtained separately; the library cannot judge its provenance.
+/// Import request. `expected_sha256` is optional and its provenance belongs to
+/// the caller: a local import uses a value the user obtained separately, while the
+/// download adapter passes the digest computed while it wrote the bytes (used to
+/// detect a replacement between publication and commit). The library records the
+/// comparison but cannot judge the source, so neither case is an official check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageImportRequest {
     pub path: String,
@@ -201,6 +204,11 @@ pub struct ImageImportRequest {
     /// swap content silently.
     #[serde(default)]
     pub replace_changed: bool,
+    /// Copy the file into `<data_root>/images/managed/` first and bind the copy.
+    /// Defaults to false: a plain import references the file in place. The copy
+    /// is content-addressed, verified, cancellable and never overwrites.
+    #[serde(default)]
+    pub managed_copy: bool,
 }
 
 /// Phases shown by the import task. Inspection always precedes hashing, so a
@@ -212,6 +220,12 @@ pub enum ImageImportPhase {
     Hashing,
     Committing,
     Verifying,
+    /// Streaming a managed copy into the data root before import.
+    Copying,
+    /// Verifying an existing content-addressed managed copy.
+    CopyVerifying,
+    /// Publishing the managed copy under its content-addressed name.
+    CopyPublishing,
 }
 
 impl ImageImportPhase {
@@ -222,6 +236,9 @@ impl ImageImportPhase {
             Self::Hashing => "计算 SHA-256",
             Self::Committing => "写入镜像库",
             Self::Verifying => "重新校验内容",
+            Self::Copying => "复制到托管目录",
+            Self::CopyVerifying => "校验托管副本",
+            Self::CopyPublishing => "发布托管副本",
         }
     }
 }
