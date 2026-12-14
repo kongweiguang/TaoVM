@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -52,9 +52,10 @@ impl RecordedRequest {
 
 /// A scripted response.
 ///
-/// `send_bytes` and `stall` exist so a test can reproduce a connection that ends
-/// early or stops sending without closing, which are the two failure shapes a
-/// resumable downloader has to survive.
+/// `send_bytes`, `stall` and `hold` exist so a test can reproduce a connection
+/// that ends early, stops sending for a fixed time, or stops until the test says
+/// so. The last one is a handshake rather than a clock: a test that inspects the
+/// files during a transfer must not race the writer's next step.
 pub struct TestResponse {
     /// Status code.
     pub status: u16,
@@ -68,6 +69,10 @@ pub struct TestResponse {
     pub send_bytes: Option<usize>,
     /// Sleep for this long after sending `after` bytes, then close.
     pub stall: Option<(usize, Duration)>,
+    /// Send `after` body bytes, then wait for the test to release the gate.
+    /// Unlike `stall`, the connection stays open exactly as long as the test
+    /// needs, so the observation point is deterministic.
+    pub hold: Option<(usize, Arc<HoldGate>)>,
     /// Omit `Content-Length` so the body is delimited by the connection closing.
     pub omit_length: bool,
 }
@@ -82,6 +87,7 @@ impl TestResponse {
             body: Vec::new(),
             send_bytes: None,
             stall: None,
+            hold: None,
             omit_length: false,
         }
     }
@@ -124,6 +130,19 @@ impl TestResponse {
         self
     }
 
+    /// Sends `after` bytes, then keeps the connection open until the gate is
+    /// released.
+    ///
+    /// This is the controllable handshake used by tests that inspect the partial
+    /// file and its sidecar while a transfer is still running. A fixed sleep can
+    /// end before the writer reaches the checkpoint or long after it finished,
+    /// which turns the observation into a timing race; the gate removes both
+    /// edges because only the test decides when the response may end.
+    pub fn held(mut self, after: usize, gate: Arc<HoldGate>) -> Self {
+        self.hold = Some((after, gate));
+        self
+    }
+
     /// Omits `Content-Length` so the body has no declared length.
     pub fn omitted_length(mut self) -> Self {
         self.omit_length = true;
@@ -133,6 +152,70 @@ impl TestResponse {
     /// Creates a `302` redirect to `location`.
     pub fn redirect(location: &str) -> Self {
         Self::new(302, "Found").header("location", location)
+    }
+}
+
+/// A gate the test releases explicitly to end a held response.
+///
+/// The server thread waits with a bounded timeout so a bug in a test fails
+/// instead of hanging the whole CI run; the normal path is released by
+/// [`HoldRelease`] when the test's observation is complete. The boolean lives
+/// behind the mutex that the condition variable requires; an atomic alone could
+/// miss a wake-up between the check and the wait.
+#[allow(clippy::mutex_atomic)]
+pub struct HoldGate {
+    released: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl HoldGate {
+    /// Creates a closed gate.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            released: Mutex::new(false),
+            signal: Condvar::new(),
+        })
+    }
+
+    /// Opens the gate; calling it more than once is harmless.
+    pub fn release(&self) {
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *released = true;
+        self.signal.notify_all();
+    }
+
+    /// Waits until released or the timeout expires; returns whether it opened.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let released = self
+            .released
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (released, _) = self
+            .signal
+            .wait_timeout_while(released, timeout, |released| !*released)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *released
+    }
+}
+
+/// Releases a [`HoldGate`] on drop, including during a panic, so a failed test
+/// cannot leave the server thread blocked on a response nobody will finish.
+pub struct HoldRelease(Arc<HoldGate>);
+
+impl HoldRelease {
+    /// Takes ownership of a gate and arms the drop-time release.
+    pub fn new(gate: Arc<HoldGate>) -> Self {
+        Self(gate)
+    }
+}
+
+impl Drop for HoldRelease {
+    /// Opens the gate so the connection can close and the server loop can stop.
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -353,6 +436,16 @@ fn write_response(stream: &mut TcpStream, response: &TestResponse) -> std::io::R
     }
     head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
+
+    if let Some((after, gate)) = &response.hold {
+        let cut = (*after).min(response.body.len());
+        stream.write_all(&response.body[..cut])?;
+        stream.flush()?;
+        // Bounded so a test bug cannot hang the suite; the test releases the
+        // gate as soon as it has observed the state it needs.
+        let _ = gate.wait(Duration::from_secs(20));
+        return Ok(());
+    }
 
     if let Some((after, wait)) = response.stall {
         let cut = after.min(response.body.len());

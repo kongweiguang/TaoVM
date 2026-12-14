@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use support::{HoldGate, HoldRelease};
 use support::{
     RecordedRequest, TempDir, TestResponse, TestServer, payload, serve_range, sha256_hex,
 };
@@ -1390,17 +1391,26 @@ fn a_reserved_product_directory_is_refused_before_any_request() {
 /// stay within one segment of the file. Without that, a hard kill would leave a
 /// sidecar far behind the partial and the whole tail would be unverifiable.
 ///
-/// The server sends 8 MiB and then holds the connection, so the test can inspect
-/// the files while the download is genuinely in flight.
+/// The server sends 4 MiB and then holds the connection until the test releases
+/// it. The hold is a handshake, not a sleep: the test waits until the client has
+/// consumed every byte the server sent and a checkpoint covers the written
+/// prefix, so the result cannot depend on how fast this machine writes 4 MiB and
+/// the observation cannot be the body-start checkpoint.
 #[test]
 fn checkpoints_bound_the_crash_tail_during_a_transfer() {
+    const HELD_BYTES: usize = 4 * 1024 * 1024;
     let body = payload(8 * 1024 * 1024, 31);
     let served = body.clone();
+    let gate = HoldGate::new();
+    let server_gate = gate.clone();
     let server = TestServer::start(Box::new(move |_request| {
         TestResponse::with_body(&served)
             .etag("\"v1\"")
-            .stalling(4 * 1024 * 1024, Duration::from_millis(1500))
+            .held(HELD_BYTES, server_gate.clone())
     }));
+    // Declared after the server so the gate opens before the server is dropped;
+    // a panic in the assertions below also releases the hold.
+    let _release = HoldRelease::new(gate.clone());
     let dir = TempDir::new("checkpoint-cadence");
     let request = request_for(&server, &dir);
     let mut policy = DownloadPolicy::for_loopback_tests();
@@ -1416,22 +1426,16 @@ fn checkpoints_bound_the_crash_tail_during_a_transfer() {
 
     let part = dir.join("image.ipsw.part");
     let meta = dir.join("image.ipsw.part.json");
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    let mut observed = None;
-    while std::time::Instant::now() < deadline {
-        if let (Ok(part_meta), Ok(sidecar)) = (fs::metadata(&part), fs::read(&meta))
-            && part_meta.len() >= 1024 * 1024
-        {
-            let value: serde_json::Value = serde_json::from_slice(&sidecar).expect("json");
-            let prefix = value["prefix_bytes"].as_u64().expect("prefix");
-            observed = Some((part_meta.len(), prefix));
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let (part_len, prefix) = match observed {
-        Some(observed) => observed,
-        None => {
+    // Wait until the client consumed every byte the held response will send and
+    // a checkpoint covers part of that written prefix. The body-start checkpoint
+    // deliberately has prefix 0, and the file can be ahead of the sidecar by the
+    // current write batch; requiring both conditions means the observation is of
+    // a live transfer that has already checkpointed, not of the initial state.
+    // The sidecar is read before the file length so the length is at or after the
+    // checkpoint that names it. The server is held open for the whole wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (part_len, prefix) = loop {
+        if std::time::Instant::now() >= deadline {
             let entries = fs::read_dir(dir.path())
                 .map(|dir| {
                     dir.filter_map(|entry| entry.ok())
@@ -1440,19 +1444,29 @@ fn checkpoints_bound_the_crash_tail_during_a_transfer() {
                 })
                 .unwrap_or_default();
             let len = fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-            panic!("the transfer reached the first segment: part={len} files={entries:?}");
+            panic!("no checkpoint while the response was held: part={len} files={entries:?}");
         }
+        if let (Ok(sidecar), Ok(part_meta)) = (fs::read(&meta), fs::metadata(&part))
+            && part_meta.len() >= HELD_BYTES as u64
+        {
+            let value: serde_json::Value = serde_json::from_slice(&sidecar).expect("json");
+            let prefix = value["prefix_bytes"].as_u64().expect("prefix");
+            if prefix > 0 {
+                break (part_meta.len(), prefix);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(
-        prefix > 0,
-        "a checkpoint was written before the stall ended"
-    );
+    assert!(prefix > 0, "a checkpoint was written during the transfer");
     assert!(part_len >= prefix);
     assert!(
         part_len - prefix <= 2 * 1024 * 1024,
         "tail {} is bounded by the checkpoint interval",
         part_len - prefix
     );
+    // The hold is still closed here, so the file cannot have been published;
+    // the observation really is of a live transfer.
+    assert!(!dir.join("image.ipsw").exists());
 
     cancel.cancel();
     let result = worker.join().expect("worker thread");
