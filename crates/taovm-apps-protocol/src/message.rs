@@ -13,13 +13,19 @@ use crate::budget::FrameBudget;
 use crate::bundle::{AppDisplayName, BundleId};
 use crate::error::{ProtocolErrorCode, ProtocolResult, invalid};
 use crate::ids::{Generation, RequestId, StreamId};
+use crate::input::InputEvent;
 use crate::permission::{PermissionReport, PermissionStatus};
 use crate::window::WindowRef;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 /// Control protocol version. The frame envelope version advances with it.
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 adds bounded input events and the explicit release request. The
+/// frame header stays at version 1: pixels did not change shape, only the
+/// control surface grew. The helper reports its own version in `welcome`, so an
+/// old helper is reported as incompatible instead of being fed version 2 work.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Upper bound on one catalog response; keeps a hostile helper from flooding.
 pub const MAX_LIST_APPS: u16 = 512;
 /// Upper bound on one window list for a single app.
@@ -271,6 +277,21 @@ impl HelperCapabilities {
         }
     }
 
+    /// P18 helper: the same control surface plus bounded input injection.
+    ///
+    /// Declaration is not permission. The host still requires the accessibility
+    /// grant and focus/first-frame gates before sending an event; this flag only
+    /// says the helper understands the input messages.
+    pub const fn p18() -> Self {
+        Self {
+            app_catalog: true,
+            icons: true,
+            window_capture: true,
+            window_focus: true,
+            input_injection: true,
+        }
+    }
+
     /// 只有握手声明的能力才可以被上层使用。
     pub const fn supports_capture(self) -> bool {
         self.window_capture
@@ -309,6 +330,9 @@ pub enum HelperErrorCode {
     FrameBudgetUnsupported,
     FrameTooLarge,
     UnsupportedRequest,
+    /// The target app/window is no longer frontmost. Input is refused instead of
+    /// posting a key into whatever window happens to be under the cursor.
+    InputNotFocused,
     Internal,
     ShuttingDown,
 }
@@ -330,6 +354,7 @@ impl HelperErrorCode {
             Self::FrameBudgetUnsupported => "frame_budget_unsupported",
             Self::FrameTooLarge => "frame_too_large",
             Self::UnsupportedRequest => "unsupported_request",
+            Self::InputNotFocused => "input_not_focused",
             Self::Internal => "internal",
             Self::ShuttingDown => "shutting_down",
         }
@@ -347,11 +372,16 @@ pub enum HelperStage {
     Launch,
     Capture,
     Focus,
+    Input,
     Shutdown,
 }
 
 /// Host → helper request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Eq` is deliberately not derived: pointer and wheel values are `f64`, and
+/// comparing them for total equality would suggest exact float semantics the
+/// protocol does not promise. `PartialEq` is enough for tests and diagnostics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperRequest {
     /// Must be the first message. The helper echoes its own protocol version so
@@ -397,6 +427,27 @@ pub enum HelperRequest {
     },
     FocusWindow {
         request_id: RequestId,
+        /// Stream whose window should become the active input target. Input for
+        /// another stream is refused by the helper even in the same app.
+        stream_id: StreamId,
+        window: WindowRef,
+    },
+    /// One bounded input event for a strictly identified window. The session
+    /// generation is the helper-session identity, not the engine generation.
+    Input {
+        request_id: RequestId,
+        session_generation: Generation,
+        stream_id: StreamId,
+        window: WindowRef,
+        event: InputEvent,
+    },
+    /// Release every key/button this helper currently holds. Used when the
+    /// proxy closes, loses focus or the host is about to restart the helper;
+    /// the helper also clears state on its own EOF.
+    ReleaseInput {
+        request_id: RequestId,
+        session_generation: Generation,
+        stream_id: StreamId,
         window: WindowRef,
     },
     Ping {
@@ -420,6 +471,8 @@ impl HelperRequest {
             | Self::StartCapture { request_id, .. }
             | Self::StopCapture { request_id, .. }
             | Self::FocusWindow { request_id, .. }
+            | Self::Input { request_id, .. }
+            | Self::ReleaseInput { request_id, .. }
             | Self::Ping { request_id }
             | Self::Shutdown { request_id } => *request_id,
         }
@@ -459,6 +512,34 @@ impl HelperRequest {
                 budget.validate()?;
             }
             Self::FocusWindow { window, .. } => window.validate()?,
+            Self::Input {
+                session_generation,
+                window,
+                event,
+                ..
+            } => {
+                window.validate()?;
+                if session_generation.get() == 0 {
+                    return Err(invalid(
+                        ProtocolErrorCode::InvalidIdentifier,
+                        "输入会话代次必须大于 0",
+                    ));
+                }
+                event.validate()?;
+            }
+            Self::ReleaseInput {
+                session_generation,
+                window,
+                ..
+            } => {
+                window.validate()?;
+                if session_generation.get() == 0 {
+                    return Err(invalid(
+                        ProtocolErrorCode::InvalidIdentifier,
+                        "输入会话代次必须大于 0",
+                    ));
+                }
+            }
             Self::Permissions { .. }
             | Self::ListWindows { .. }
             | Self::OpenApp { .. }
@@ -523,8 +604,16 @@ pub enum HelperResponse {
     },
     FocusResult {
         request_id: RequestId,
+        stream_id: StreamId,
         window: WindowRef,
         focused: bool,
+    },
+    /// The helper posted the event (or released state) for the identified
+    /// window. A false value is never reported as success; the helper returns a
+    /// stable error instead.
+    InputResult {
+        request_id: RequestId,
+        accepted: bool,
     },
     Pong {
         request_id: RequestId,
@@ -555,6 +644,7 @@ impl HelperResponse {
             | Self::CaptureStarted { request_id, .. }
             | Self::CaptureStopped { request_id, .. }
             | Self::FocusResult { request_id, .. }
+            | Self::InputResult { request_id, .. }
             | Self::Pong { request_id }
             | Self::Bye { request_id } => Some(*request_id),
             Self::Error { request_id, .. } => *request_id,
@@ -649,6 +739,7 @@ impl HelperResponse {
                 }
             }
             Self::FocusResult { window, .. } => window.validate()?,
+            Self::InputResult { .. } => {}
             Self::Welcome { .. }
             | Self::PermissionReport { .. }
             | Self::CaptureStopped { .. }
@@ -731,6 +822,58 @@ mod tests {
         assert!(capabilities.window_focus);
         assert!(!capabilities.input_injection);
         assert!(!HelperCapabilities::default().window_capture);
+    }
+
+    /// P18 adds input as an explicit declaration, not as an implied permission.
+    /// The host still gates it on accessibility and focus; the flag only says
+    /// the helper understands the messages.
+    #[test]
+    fn p18_capabilities_declare_input_without_implying_permission() {
+        let capabilities = HelperCapabilities::p18();
+        assert!(capabilities.input_injection);
+        assert!(capabilities.supports_capture());
+        assert!(!HelperCapabilities::default().input_injection);
+    }
+
+    /// Input and release requests carry window identity plus the helper-session
+    /// generation. The wire shape is pinned because the Swift decoder mirrors it
+    /// and a rename would turn a keystroke into an unknown request.
+    #[test]
+    fn input_request_shape_is_stable() {
+        let window =
+            WindowRef::new(42, 900, BundleId::parse("com.apple.TextEdit").unwrap()).unwrap();
+        let request = HelperRequest::Input {
+            request_id: RequestId::new(8).unwrap(),
+            session_generation: Generation::new(3).unwrap(),
+            stream_id: StreamId::new(1).unwrap(),
+            window: window.clone(),
+            event: crate::input::InputEvent::Key {
+                key: "s".to_owned(),
+                modifiers: crate::input::InputModifiers {
+                    platform: true,
+                    ..crate::input::InputModifiers::none()
+                },
+                pressed: true,
+            },
+        };
+        assert!(request.validate().is_ok());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["type"], "input");
+        assert_eq!(json["session_generation"], 3);
+        assert_eq!(json["stream_id"], 1);
+        assert_eq!(json["window"]["window_id"], 42);
+        assert_eq!(json["event"]["type"], "key");
+        assert_eq!(json["event"]["modifiers"]["platform"], true);
+
+        let release = HelperRequest::ReleaseInput {
+            request_id: RequestId::new(9).unwrap(),
+            session_generation: Generation::new(3).unwrap(),
+            stream_id: StreamId::new(1).unwrap(),
+            window,
+        };
+        assert!(release.validate().is_ok());
+        let json = serde_json::to_value(&release).unwrap();
+        assert_eq!(json["type"], "release_input");
     }
 
     /// JSON tags are the integration contract with Swift; a rename here without
@@ -896,6 +1039,7 @@ mod tests {
         assert!(
             HelperRequest::FocusWindow {
                 request_id: id,
+                stream_id: StreamId::new(1).unwrap(),
                 window: zero.clone(),
             }
             .validate()
@@ -915,6 +1059,7 @@ mod tests {
         assert!(
             HelperResponse::FocusResult {
                 request_id: id,
+                stream_id: StreamId::new(1).unwrap(),
                 window: zero,
                 focused: true,
             }
@@ -1003,6 +1148,7 @@ mod tests {
     #[test]
     fn helper_version_rejects_unsafe_text() {
         assert!(HelperVersion::parse("0.1.0-p17a").is_ok());
+        assert!(HelperVersion::parse("0.2.0-p18").is_ok());
         for value in ["", "0.1/2", "0.1 2", "0.1\n2", "版本"] {
             assert!(HelperVersion::parse(value).is_err(), "{value:?}");
         }

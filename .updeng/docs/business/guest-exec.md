@@ -45,17 +45,19 @@
   观察；用户接管期间写类操作被控制面拒绝，只读的 `terminal_read` 仍可用。
 - **与既有数据面共用一条 TLS 会话（candidate12 引入，candidate21 保持）**：执行面只是同一 P12
   会话上的 `exec_poll` 帧，宿主 `ChannelHandler` 按 `exec_` 前缀分流，与纯文本
-  剪贴板、共享目录/文件传输共存。交互式 `vm exec`、`run_transfer_plan` 与后台
+  剪贴板、共享目录/文件传输、应用助手 `apps_*` 中继共存。交互式 `vm exec`、`run_transfer_plan` 与后台
   代理（`--agent`）都把命令轮询并入已有的会话循环（`data.p12_mut()`），**不会**
   为命令另开 `open_session()`（那会按 P12 同机新会话规则把文本/共享数据面踢下线）；
+  应用中继也以同一方式附着在同一条会话上，配置 `apps` 或 `--apps` 只增加轮询与有界帧分块，不关闭文本/命令面。
   代理的续接批准（P12l 单次活跃会话确认）、固定端点（P12i）、撤销与共享目录授权
   完全沿用既有流程，执行面不新增监听、不绕过批准。
 - **协议版本与能力**：基线协议为 3.3（最低 3.3）；可选能力集合合并为
   `clipboard_text`、`clipboard_image`、`clipboard_files`、`file_transfer`、
-  `shared_folders`、`guest_exec`、`guest_files`（均不进入必需集合）。未配置 `exec` 时宿主与
+  `shared_folders`、`guest_exec`、`guest_files`、`apps`（均不进入必需集合）。未配置 `exec` 时宿主与
   来宾工具都不声明 `guest_exec`，也不接受执行帧；文本/共享/文件数据面不受影响。
   来宾文件接口（`guest_files`）的根由来宾本地授权，与执行面共用同一条会话轮询，
-  详见 [来宾文件接口](guest-files.md)。
+  详见 [来宾文件接口](guest-files.md)。应用助手中继（`apps`）同样与文本/共享/命令共用同一条
+  已认证会话，不另开连接或监听。
 
 未实现 / 未验证：
 
@@ -224,21 +226,23 @@
   终端历史有界且不淘汰运行中终端、标签脱敏、自由文本凭据形状脱敏、
   归属记录与复用拒绝、宿主析构杀进程、转义长度与 serde_json 一致、
   控制字符密集输出的帧预算切分、未派发启动/排队写入在取消后被丢弃、已派发启动在迟到确认后补取消。
-- `taovm-guest-host`：53 个测试（基线 38 + 本次执行面 15）：原有 12 条执行面回环
+- `taovm-guest-host`：66 个测试（基线 38 + 执行面 15 + 应用中继/受控文件 13）：原有 12 条执行面回环
   用例 + 终端归属校验 + 按客户端停止/用户接管（含“停全部不置接管态、真正接管才
   置位并拒绝”的回归）+ `exec_and_text_sync_share_one_authenticated_session`
-  （同一回环 TLS 会话上文本往返 + 固定命令执行 + 会话仍活）。
-- `taovm-tools`：46 个单元测试（基线 35 + 本次 11：非阻塞 stdin 在写满管道时不阻塞、
+  （同一回环 TLS 会话上文本往返 + 固定命令执行 + 受控根文件写入/读取 + 应用握手/目录/断线重连 + 会话仍活）。
+- `taovm-tools`：61 个单元测试（基线 35 + 执行面 11 + 受控文件/应用助手中继与配置公平调度 15）：非阻塞 stdin 在写满管道时不阻塞、
   执行循环无 600 轮上限、交换失败与宿主拒绝两条退出路径都停掉本地进程、
   `max_polls` 可选、已缓存退出码仍等读取线程结束并抽干最后一段输出、
   `agent_polls_exec_on_the_same_session_as_text_sync` 验证宿主只收到配对 + 一条
   数据会话且执行面轮询计数 > 0；`exec_host_binds_policy_before_system_runner_for_all_entrypoints`
-  验证三条入口共用策略绑定宿主且测试构建不派生进程）。
-- `taovm-application`：252 个（P16 执行端口默认拒绝、接管/恢复用例与 candidate21 的
-  P11 资源监控用例一同通过）。
-- `taovm-manager`：288 通过、1 项既有测试忽略（另有 1 项共享目录端到端测试通过；
-  产品执行策略最小允许列表与提权/shell 拒绝回归保留，P11 指标与 P21 快照/克隆用例全部通过）。
-- `taovm-control`：66 单元 + 52 控制通道集成 + 2 桌面启动 + 6 屏幕通道；新增
+  验证三条入口共用策略绑定宿主且测试构建不派生进程；应用侧新增 stdio 信封/固定 sibling 路径/最新帧覆盖/
+  多窗口帧轮转切片/释放响应优先/文件切片片间推进/协议撤销分类保留/helper 重启 epoch 隔离/优雅关闭/
+  `--apps` 与配置严格校验；受控文件配置也按显式、严格规则解析。
+- `taovm-application`：279 个（P16 执行端口默认拒绝、接管/恢复用例与 candidate21 的
+  P11 资源监控用例以及 P17/P18 应用用例一同通过）。
+- `taovm-manager`：330 通过、1 项既有测试忽略（另有 1 项共享目录端到端测试通过；
+  产品执行策略最小允许列表与提权/shell 拒绝回归保留，P11 指标、P21 快照/克隆与 P17/P18 应用用例全部通过）。
+- `taovm-control`：72 单元 + 55 控制通道集成 + 2 桌面启动 + 7 屏幕通道；新增
   `guest_exec_is_reachable_over_the_control_channel`（发现清单、参数形状、未运行
   生命周期拒绝、只读终端列表、接管后写拒绝/读允许、恢复后重新可达）与
   `disable_and_revoke_all_do_not_leave_guest_exec_taken_over`（disable→enable 与
@@ -257,9 +261,9 @@
   `guest_exec`/`terminal_*` 不再是 withheld；外部测试用真实 MCP 进程调用
   `guest_exec` 并看到应用层 `TAOVM_APP_NOT_FOUND`（证明链路可达、未执行任何命令），
   同时验证整行命令字段被拒绝为 `INVALID_REQUEST`。
-- `guest-protocol`：87 单元 + 43 回环集成（在基线 85+43 上新增 `guest_exec` 可选
-  能力协商用例与续接批准视图协商能力用例；版本仍为 3.3、最低 3.3）。
-- `taovm-ui`：179 个（新增续接批准命令能力披露与风险确认用例：已协商 `guest_exec` 显示风险、要求勾选风险确认且按钮为
+- `guest-protocol`：89 单元 + 43 回环集成（含 `guest_exec`/`guest_files`/`apps` 可选能力协商
+  与续接批准视图协商能力用例；版本仍为 3.3、最低 3.3）。
+- `taovm-ui`：218 个（新增续接批准命令能力披露与风险确认用例：已协商 `guest_exec` 显示风险、要求勾选风险确认且按钮为
   “含命令执行”，确认绑定当前请求并在替换/消失时清除；未协商/空能力明确显示不会开启命令执行且按钮为“不含命令执行”）。
 - `xtask`：72 个（架构门禁 + 离线打包）；`cargo xtask architecture` 通过，新成员
   `taovm-guest-exec` 与两条依赖边在合并后的白名单内。
@@ -267,7 +271,7 @@
   -p taovm-guest-exec -p taovm-guest-host -p taovm-tools -p taovm-application
   -p taovm-manager -p taovm-control -p taovm-cli -p taovm-mcp -p xtask` 与
   `-p taovm-ui --lib` 均 0 失败（含 P14g 共享目录、P12l 批准式续接、应用控制/快照、P11 资源监控、`vm_metrics`、
-  `vm_clone`、P16 策略竞态与续接批准披露、Ubuntu 既有用例；`taovm-ui` 179、manager 288 通过/1 ignored
+  `vm_clone`、P16 策略竞态与续接批准披露、Ubuntu 既有用例；`taovm-ui` 218、manager 330 通过/1 ignored
   + share_e2e 1 通过）。
 - `cargo fmt --all -- --check`；`cargo clippy --offline --locked -j 2 -p guest-protocol
   -p taovm-guest-exec -p taovm-guest-host -p taovm-tools -p taovm-application

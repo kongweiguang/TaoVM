@@ -69,8 +69,14 @@ fi
 
 mkdir -p "${PREFIX}/bin" "${HOME}/Library/Logs/TaoVM"
 install -m 0755 "${SCRIPT_DIR}/bin/taovm-tools" "${PREFIX}/bin/taovm-tools"
+if [[ -f "${SCRIPT_DIR}/bin/taovm-apps-helper" ]]; then
+    install -m 0755 "${SCRIPT_DIR}/bin/taovm-apps-helper" "${PREFIX}/bin/taovm-apps-helper"
+fi
 
 echo "installed: ${PREFIX}/bin/taovm-tools"
+if [[ -x "${PREFIX}/bin/taovm-apps-helper" ]]; then
+    echo "应用助手中继：在所有配置好的数据面之外加 "--apps" 或提供 apps 配置即可与文本/命令共用同一条会话，不另开连接。"
+fi
 echo "首次配对：在终端里执行 \"${PREFIX}/bin/taovm-tools\"，按提示输入宿主互通页显示的一次性配对码。"
 echo "配对成功后，后台入口才能在同一宿主代次内恢复连接；跨代次仍需要重新配对。"
 

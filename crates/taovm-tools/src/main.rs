@@ -68,6 +68,7 @@ use taovm_transfer_session::{
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+mod apps;
 mod system_runner;
 
 use system_runner::SystemRunner;
@@ -80,6 +81,14 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// 会话已被认证过，重连失败只可能是对端暂时不可用；短退避避免把宿主
 /// 忙碌变成 CPU 忙等，又不让用户感到“卡住”。
 const RECONNECT_DELAY: Duration = Duration::from_millis(200);
+
+/// 单次文件/图片分块切片上限。每片之后先推进共享会话上的应用控制与命令
+/// 轮询，再继续下一片；避免大文件把 Focus/ReleaseInput/StopCapture 或
+/// 首次助手握手拖到整文件结束。
+const TRANSFER_SLICE_CHUNKS: usize = 4;
+/// 后台代理/共享数据面每轮最多处理的宿主动作数；图片、文件分块与文本动作
+/// 都按同一上界切片，切片之间回到心跳、命令与应用轮询。
+const HOST_ACTION_SLICE: usize = 4;
 
 /// Stambha 用户态 NAT 中固定映射到宿主的来宾侧别名。
 ///
@@ -98,6 +107,8 @@ enum ToolMode {
     Interactive,
     /// LaunchAgent 入口：只能用已持久化的运行凭据恢复连接，不能输入配对码。
     Agent,
+    /// 交互式入口并启用应用助手中继；与已配置的文本/共享/命令共用同一条会话。
+    Apps,
 }
 
 /// 来宾持久身份与配对记录的存储选择。
@@ -244,6 +255,27 @@ impl fmt::Debug for TransferConfig {
             .field("source_root_configured", &true)
             .field("text_sync_configured", &self.text_sync.is_some())
             .field("plan_ops", &self.plan.len())
+            .finish()
+    }
+}
+
+/// 应用助手中继配置。显式给出才启用 `apps` 能力；`--apps` 等价于空配置。
+///
+/// 中继与文本/共享/命令共用同一 P12 会话，不会另开连接把其他数据面踢下线。
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+struct AppsConfig {
+    /// 轮询上限；只用于有界验收，产品省略即一直随会话运行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_polls: Option<u32>,
+}
+
+impl fmt::Debug for AppsConfig {
+    /// 只报轮询上限；不把配置细节写进日志。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AppsConfig")
+            .field("max_polls", &self.max_polls)
             .finish()
     }
 }
@@ -444,6 +476,9 @@ struct CommandConfig {
     /// 只有显式配置才启用来宾命令；缺省完全关闭（不声明 `guest_exec`）。
     #[serde(default)]
     exec: Option<ExecConfig>,
+    /// 只有显式配置或 `--apps` 才启用应用助手中继（不另开会话）。
+    #[serde(default)]
+    apps: Option<AppsConfig>,
     /// 只有显式配置才启用来宾文件接口；缺省完全关闭（不声明 `guest_files`）。
     #[serde(default)]
     files: Option<FilesConfig>,
@@ -472,6 +507,7 @@ impl fmt::Debug for CommandConfig {
             .field("host_fingerprint", &self.host_fingerprint)
             .field("transfer", &self.transfer)
             .field("exec", &self.exec)
+            .field("apps", &self.apps)
             .field("files", &self.files)
             .field("agent", &self.agent)
             .field("store", &self.store)
@@ -661,6 +697,8 @@ enum ToolError {
     TextSync(TextSyncError),
     /// 来宾命令规则层错误（策略、限额、状态机）。
     Exec(ExecError),
+    /// 应用助手中继错误（助手缺失/退出、协议/IO、能力未协商）。
+    Apps(apps::AppsError),
     /// 来宾文件规则层错误（受控根、路径、限额与提交）。
     File(FileError),
     Io(std::io::Error),
@@ -686,6 +724,7 @@ impl ToolError {
             Self::Integration(error) => error.code(),
             Self::TextSync(error) => error.code(),
             Self::Exec(error) => error.code(),
+            Self::Apps(error) => error.code(),
             Self::File(error) => error.code(),
             Self::Io(_) => "io_error",
             Self::Input { code, .. } => code,
@@ -701,6 +740,7 @@ impl ToolError {
             Self::Integration(_) => "检查两端能力协商与数据通道状态",
             Self::TextSync(_) => "检查焦点、锁屏、系统剪贴板权限与文本方向",
             Self::Exec(error) => error.user_action(),
+            Self::Apps(error) => error.action(),
             Self::File(error) => error.user_action(),
             Self::Io(_) => "检查文件路径与权限",
             Self::Input { action, .. } => action,
@@ -715,6 +755,7 @@ impl ToolError {
             Self::Transfer(_) | Self::Integration(_) => 6,
             Self::TextSync(_) => 6,
             Self::Exec(_) | Self::File(_) => 6,
+            Self::Apps(error) => error.exit_code(),
             Self::Io(_) | Self::Input { .. } => 2,
             Self::Mode { .. } => 2,
         }
@@ -739,6 +780,7 @@ impl fmt::Display for ToolError {
             Self::Integration(error) => error.fmt(formatter),
             Self::TextSync(error) => error.fmt(formatter),
             Self::Exec(error) => error.fmt(formatter),
+            Self::Apps(error) => write!(formatter, "{}（{}）", error.message(), error.action()),
             Self::File(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
             Self::Input { code, action } => write!(formatter, "{code}（{action}）"),
@@ -782,6 +824,13 @@ impl From<ExecError> for ToolError {
     }
 }
 
+impl From<apps::AppsError> for ToolError {
+    /// 应用助手中继保持稳定码与退出类别；不包装成通用 IO 错误。
+    fn from(error: apps::AppsError) -> Self {
+        Self::Apps(error)
+    }
+}
+
 impl From<FileError> for ToolError {
     /// 文件规则层错误与命令一样透传稳定码，不拼接本地路径。
     fn from(error: FileError) -> Self {
@@ -795,12 +844,14 @@ impl From<std::io::Error> for ToolError {
     }
 }
 
-/// 入口：只接受两种启动形态。
+/// 入口：只接受无参数、`--agent` 或 `--apps`。
 ///
-/// 参数一律不允许携带秘密；`--agent` 交给 launchd 入口，其余多余参数直接拒绝。
+/// 参数一律不允许携带秘密；`--agent` 交给 launchd 入口，`--apps` 只启用应用
+/// 助手中继，不会另开一条会话。其余多余参数直接拒绝。
 fn main() -> ExitCode {
     match parse_arguments(std::env::args().skip(1)) {
-        Ok(ToolMode::Interactive) => run_interactive(),
+        Ok(ToolMode::Interactive) => run_interactive(false),
+        Ok(ToolMode::Apps) => run_interactive(true),
         Ok(ToolMode::Agent) => run_agent(),
         Err(()) => {
             emit_error(
@@ -813,23 +864,24 @@ fn main() -> ExitCode {
     }
 }
 
-/// 只接受无参数或单个 `--agent`；其余组合都是配置错误。
+/// 只接受无参数、单个 `--agent` 或单个 `--apps`；其余组合都是配置错误。
 fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<ToolMode, ()> {
     let mut iter = args.into_iter();
     match (iter.next(), iter.next()) {
         (None, _) => Ok(ToolMode::Interactive),
         (Some(flag), None) if flag == "--agent" => Ok(ToolMode::Agent),
+        (Some(flag), None) if flag == "--apps" => Ok(ToolMode::Apps),
         _ => Err(()),
     }
 }
 
 /// 交互式入口：读**不含秘密**的配置，再走受保护的配对输入与会话流程。
-fn run_interactive() -> ExitCode {
+fn run_interactive(force_apps: bool) -> ExitCode {
     let config = match read_config() {
         Ok(config) => config,
         Err(code) => return ExitCode::from(code),
     };
-    match run(config) {
+    match run(config, force_apps) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             emit_error(error.code(), &error.to_string(), error.user_action());
@@ -892,7 +944,7 @@ fn run_agent() -> ExitCode {
     }
 }
 
-fn run(mut config: CommandConfig) -> Result<(), ToolError> {
+fn run(mut config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
     let peer = parse_peer(&config.peer, config.peer_transport)?;
     let expected_host = match &config.host_fingerprint {
         Some(hex) => Some(
@@ -932,6 +984,12 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     }
     let transfer = config.transfer.take();
     let exec = config.exec.take();
+    let configured_apps = config.apps.take();
+    let apps = if force_apps && configured_apps.is_none() {
+        Some(AppsConfig::default())
+    } else {
+        configured_apps
+    };
     let files = config.files.take();
     // 可选能力集中声明一次：两次 `with_optional` 不会累加，只会被后者覆盖。
     let mut optional: Vec<Capability> = Vec::new();
@@ -947,6 +1005,10 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     if exec.is_some() {
         // 命令能力是可选能力：不配置就绝不声明，宿主也不会声明，两边没有交集。
         optional.push(Capability::GuestExec);
+    }
+    if apps.is_some() {
+        // 应用助手中继与文本/共享/命令共用同一条会话；不配置就不声明。
+        optional.push(Capability::Apps);
     }
     if files.is_some() {
         // 文件面同样只在显式配置根时声明；根来自来宾本地配置，不来自宿主。
@@ -990,10 +1052,13 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     }));
 
     if let Some(transfer) = transfer {
-        return run_transfer_plan(&mut client, transfer, exec, files);
+        return run_transfer_plan(&mut client, transfer, exec, files, apps);
     }
     if exec.is_some() || files.is_some() {
-        return run_guest_ops_plan(&mut client, exec, files, config.reconnect_attempts);
+        return run_guest_ops_plan(&mut client, exec, files, config.reconnect_attempts, apps);
+    }
+    if let Some(apps) = apps {
+        return run_apps_plan(&mut client, apps, config.reconnect_attempts);
     }
     run_sessions(
         &mut client,
@@ -1138,6 +1203,208 @@ fn pump_exec_round(host: &mut GuestExecHost, session: &mut GuestSession) -> Resu
     Ok(())
 }
 
+/// 把应用助手中继附着到已建立的共享 P12 会话。
+///
+/// `required=true` 只用于 `--apps`/仅应用模式；与文本/共享/命令组合时能力未协商只报
+/// `apps_relay_blocked`，不中断其他数据面，也不向宿主发送任何 apps 帧。
+fn attach_apps_relay(
+    session: &GuestSession,
+    config: Option<&AppsConfig>,
+    required: bool,
+) -> Result<Option<apps::AppsRelay>, ToolError> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let mut relay = apps::AppsRelay::new();
+    match relay.start(session) {
+        Ok(()) => {
+            emit(serde_json::json!({
+                "event": "apps_relay_started",
+                "host_generation": session.host_generation(),
+                "capabilities": session.capabilities(),
+                "shared_session": true,
+                "max_polls": config.max_polls,
+            }));
+            Ok(Some(relay))
+        }
+        Err(error) if error.code() == "apps_relay_unsupported" && !required => {
+            emit(serde_json::json!({
+                "event": "apps_relay_blocked",
+                "blocker": "capability_missing",
+            }));
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 在共享会话上推进一轮应用中继；返回宿主建议的下一次轮询毫秒。
+fn pump_apps_round(
+    relay: &mut apps::AppsRelay,
+    session: &mut GuestSession,
+) -> Result<u64, ToolError> {
+    relay.pump(session).map_err(ToolError::from)
+}
+
+/// 推进共享会话上的非文本控制面（命令执行与应用助手）。
+///
+/// 文件和宿主动作按有界切片推进时，每片前后都调用这里：同一 P12 连接上
+/// 命令与应用控制不会等到大文件结束才被处理，撤销/关闭帧也会在每次
+/// 请求-响应中及时暴露。
+fn pump_shared_control(
+    session: &mut GuestTransferSession,
+    exec_host: &mut Option<GuestExecHost>,
+    file_host: &mut Option<GuestFileHost>,
+    apps_relay: &mut Option<apps::AppsRelay>,
+    app_limit: Option<u32>,
+    app_polls: &mut u32,
+) -> Result<(), ToolError> {
+    // 应用控制（含最优先的输入释放/停止采集）先于命令/文件轮询；三条都在同一
+    // P12 连接上，任一条遇到撤销/关闭都会立即返回错误。
+    if let Some(relay) = apps_relay.as_mut()
+        && app_limit.is_none_or(|limit| *app_polls < limit)
+    {
+        let _ = pump_apps_round(relay, session.p12_mut())?;
+        *app_polls = app_polls.saturating_add(1);
+    }
+    if let Some(host) = exec_host.as_mut() {
+        pump_exec_round(host, session.p12_mut())?;
+    }
+    if let Some(host) = file_host.as_mut() {
+        pump_file_round(host, session.p12_mut())?;
+    }
+    Ok(())
+}
+
+/// 计算下一次有界切片大小；总量上限与单次切片上限取较小者。
+fn bounded_slice_size(total: usize, limit: Option<usize>) -> usize {
+    limit
+        .map(|limit| limit.saturating_sub(total).min(TRANSFER_SLICE_CHUNKS))
+        .unwrap_or(TRANSFER_SLICE_CHUNKS)
+}
+
+/// 有界推进循环：每次 send 之前和循环结束后都先调用 pump。
+///
+/// 把循环抽成状态无关的函数，使得计划步骤的分块发送与单元测试共享
+/// 同一份“先推进控制面、再发至多 TRANSFER_SLICE_CHUNKS 个分块”的顺序。
+fn run_interleaved_slices<S, E>(
+    state: &mut S,
+    limit: Option<usize>,
+    mut pump: impl FnMut(&mut S) -> Result<(), E>,
+    mut send: impl FnMut(&mut S, usize) -> Result<usize, E>,
+) -> Result<usize, E> {
+    let mut total = 0usize;
+    loop {
+        if let Some(limit) = limit
+            && total >= limit
+        {
+            break;
+        }
+        pump(state)?;
+        let slice = bounded_slice_size(total, limit);
+        if slice == 0 {
+            break;
+        }
+        let sent = send(state, slice)?;
+        total = total.saturating_add(sent);
+        if sent < slice {
+            break;
+        }
+    }
+    pump(state)?;
+    Ok(total)
+}
+
+/// 按有界切片发送文件分块，并在每片前后推进共享控制面。
+///
+/// `send_chunks` 的 `limit` 只限制本次调用发送的块数；这里再把它裁成
+/// `TRANSFER_SLICE_CHUNKS`，确保一次计划步骤不会独占整条 TLS 会话。
+fn send_chunks_interleaved<F>(
+    session: &mut GuestTransferSession,
+    service: &mut TransferService,
+    transfer_id: Uuid,
+    limit: Option<usize>,
+    mut pump: F,
+) -> Result<usize, ToolError>
+where
+    F: FnMut(&mut GuestTransferSession) -> Result<(), ToolError>,
+{
+    run_interleaved_slices(
+        session,
+        limit,
+        |session| pump(session),
+        |session, slice| Ok(session.send_chunks(service, transfer_id, Some(slice))?),
+    )
+}
+
+/// 处理一片宿主动作（文本同步协调器或普通内存落点）。
+fn receive_host_action_slice(
+    session: &mut GuestTransferSession,
+    service: &mut TransferService,
+    text_sync: &mut Option<TextSync>,
+    memory_sink: &mut MemoryClipboard,
+    max_actions: usize,
+) -> Result<usize, ToolError> {
+    if let Some(sync) = text_sync.as_mut() {
+        Ok(session.receive_host_actions_synced_limited(service, sync, max_actions)?)
+    } else {
+        Ok(session.receive_host_actions_limited(service, memory_sink, max_actions)?)
+    }
+}
+
+/// 仅应用助手中继的有界/持续会话循环（同一 P12 会话，无第二条连接）。
+fn run_apps_plan(
+    client: &mut GuestClient,
+    config: AppsConfig,
+    reconnect_attempts: u32,
+) -> Result<(), ToolError> {
+    let mut used = 0u32;
+    loop {
+        let outcome = run_apps_session(client, &config);
+        match outcome {
+            Ok(()) => {
+                emit(serde_json::json!({ "event": "apps_plan_finished" }));
+                return Ok(());
+            }
+            Err(ToolError::Apps(error)) if error.retryable() && used < reconnect_attempts => {
+                used += 1;
+                emit(serde_json::json!({
+                    "event": "apps_session_reconnecting",
+                    "attempt": used,
+                }));
+                thread::sleep(RECONNECT_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 打开一条已认证会话并运行应用中继；不额外调用 `open_session`。
+fn run_apps_session(client: &mut GuestClient, config: &AppsConfig) -> Result<(), ToolError> {
+    let mut session = client.open_session()?;
+    let mut relay = apps::AppsRelay::new();
+    relay.start(&session)?;
+    emit(serde_json::json!({
+        "event": "apps_relay_started",
+        "host_generation": session.host_generation(),
+        "capabilities": session.capabilities(),
+        "shared_session": true,
+        "max_polls": config.max_polls,
+    }));
+    let limit = config.max_polls.unwrap_or(u32::MAX);
+    let mut polls = 0u32;
+    while polls < limit {
+        let next_poll_ms = pump_apps_round(&mut relay, &mut session)?;
+        polls = polls.saturating_add(1);
+        if polls >= limit {
+            break;
+        }
+        thread::sleep(Duration::from_millis(next_poll_ms));
+    }
+    emit(serde_json::json!({ "event": "apps_relay_stopped" }));
+    Ok(())
+}
+
 /// 构造与策略绑定的来宾命令宿主：交互式、共享数据面与 `--agent` 共用同一边界。
 ///
 /// 为什么必须只留一个入口：真实派生进程的 `SystemRunner` 本身不读策略，
@@ -1189,19 +1456,27 @@ fn file_rejected_error(code: &str) -> ToolError {
     }
 }
 
-/// 打开一条会话并在其中轮询命令/文件动作；两者共用同一条 P12 会话。
+/// 打开一条会话并在其中轮询应用/命令/文件动作；共用同一条 P12 会话。
+///
+/// 应用控制先于命令与文件轮询，避免任一控制面被连续数据面帧压住；缺失应用
+/// 能力只阻断应用面（`required=false`），已授权的命令/文件面仍继续工作。
 #[allow(clippy::too_many_arguments)]
 fn run_guest_ops_session(
     client: &mut GuestClient,
     exec: Option<&ExecConfig>,
     files: Option<&FilesConfig>,
     file_roots: Option<&[GuestFileRoot]>,
+    apps: Option<&AppsConfig>,
     exec_host: &mut Option<GuestExecHost>,
     file_host: &mut Option<GuestFileHost>,
     idle: Duration,
     max_polls: Option<u32>,
 ) -> Result<(), ToolError> {
     let mut session = client.open_session()?;
+    // 应用助手中继附着在同一条会话上，不另开连接；能力缺失时只阻断 apps。
+    let mut apps_relay = attach_apps_relay(&session, apps, false)?;
+    let app_limit = apps.and_then(|config| config.max_polls);
+    let mut app_polls = 0u32;
     if let Some(exec) = exec {
         if !session
             .capabilities()
@@ -1262,6 +1537,14 @@ fn run_guest_ops_session(
         {
             return Ok(());
         }
+        let mut sleep = idle;
+        if let Some(relay) = apps_relay.as_mut()
+            && app_limit.is_none_or(|limit| app_polls < limit)
+        {
+            let next_poll_ms = pump_apps_round(relay, &mut session)?;
+            app_polls = app_polls.saturating_add(1);
+            sleep = sleep.min(Duration::from_millis(next_poll_ms));
+        }
         if let Some(host) = exec_host.as_mut() {
             pump_exec_round(host, &mut session)?;
         }
@@ -1269,10 +1552,9 @@ fn run_guest_ops_session(
             pump_file_round(host, &mut session)?;
         }
         polls = polls.saturating_add(1);
-        thread::sleep(idle);
+        thread::sleep(sleep);
     }
 }
-
 /// 来宾侧命令/文件交互计划：共用一条已认证会话，默认无轮询上限。
 ///
 /// 可重试协议错误在 `reconnect_attempts` 内重建；每次退出都显式停掉本地命令
@@ -1282,6 +1564,7 @@ fn run_guest_ops_plan(
     exec: Option<ExecConfig>,
     files: Option<FilesConfig>,
     reconnect_attempts: u32,
+    apps: Option<AppsConfig>,
 ) -> Result<(), ToolError> {
     let exec_policy = exec.as_ref().map(|config| config.policy());
     if let Some(policy) = &exec_policy {
@@ -1312,6 +1595,7 @@ fn run_guest_ops_plan(
             exec.as_ref(),
             files.as_ref(),
             file_roots.as_deref(),
+            apps.as_ref(),
             &mut exec_host,
             &mut file_host,
             idle,
@@ -1329,6 +1613,16 @@ fn run_guest_ops_plan(
                 return Ok(());
             }
             Err(ToolError::Protocol(error)) if error.retryable() && used < reconnect_attempts => {
+                used += 1;
+                emit(serde_json::json!({
+                    "event": "guest_ops_session_reconnecting",
+                    "attempt": used,
+                }));
+                thread::sleep(RECONNECT_DELAY);
+            }
+            // 应用助手中继与命令共用会话；中继读到的可重试断线同样属于
+            // 会话断线，不能因为错误被包在 Apps 分支里就跳过重连。
+            Err(ToolError::Apps(error)) if error.retryable() && used < reconnect_attempts => {
                 used += 1;
                 emit(serde_json::json!({
                     "event": "guest_ops_session_reconnecting",
@@ -1410,6 +1704,7 @@ fn run_transfer_plan(
     transfer: TransferConfig,
     exec: Option<ExecConfig>,
     files: Option<FilesConfig>,
+    apps: Option<AppsConfig>,
 ) -> Result<(), ToolError> {
     let TransferConfig {
         staging_root,
@@ -1451,6 +1746,10 @@ fn run_transfer_plan(
     let mut current: Option<GuestTransferSession> = None;
     // 执行面与文本/共享数据面共用同一条已认证 P12 会话，不另开会话。
     let mut exec_host: Option<GuestExecHost> = None;
+    // 应用助手中继同样附着在这条会话上，不另开 open_session。
+    let mut apps_relay: Option<apps::AppsRelay> = None;
+    let app_limit = apps.as_ref().and_then(|config| config.max_polls);
+    let mut app_polls = 0u32;
     // 文件面同样并入该会话；根只在来宾本地配置并绑定真实目录身份。
     let file_roots = files.as_ref().map(FilesConfig::roots).transpose()?;
     let mut file_host: Option<GuestFileHost> = None;
@@ -1458,6 +1757,18 @@ fn run_transfer_plan(
     let mut download_mount: Option<MountId> = None;
 
     for op in plan {
+        // 每个计划步骤开始前先推进共享控制面；步骤内部的大文件分块也会继续
+        // 按有界切片回调这里，避免控制命令等到整文件结束。
+        if let Some(session) = current.as_mut() {
+            pump_shared_control(
+                session,
+                &mut exec_host,
+                &mut file_host,
+                &mut apps_relay,
+                app_limit,
+                &mut app_polls,
+            )?;
+        }
         match op {
             TransferOp::OpenData => {
                 if current.is_some() {
@@ -1467,7 +1778,7 @@ fn run_transfer_plan(
                     .into());
                 }
                 let p12 = client.open_session()?;
-                let session = GuestTransferSession::open(p12, &mut service)?;
+                let mut session = GuestTransferSession::open(p12, &mut service)?;
                 service.set_focus(session.host_machine())?;
                 service.set_clipboard_policy(
                     session.transfer_session(),
@@ -1568,6 +1879,7 @@ fn run_transfer_plan(
                     }));
                     exec_host = Some(host);
                 }
+                apps_relay = attach_apps_relay(session.p12_mut(), apps.as_ref(), false)?;
                 if let (Some(files_config), Some(roots)) = (files.as_ref(), file_roots.as_ref()) {
                     if !session
                         .capabilities()
@@ -1604,6 +1916,8 @@ fn run_transfer_plan(
                     host.shutdown();
                 }
                 exec_host = None;
+                // 中继随同一会话结束，先优雅关闭助手子进程。
+                apps_relay = None;
                 if let Some(host) = file_host.as_mut() {
                     host.shutdown();
                 }
@@ -1620,36 +1934,47 @@ fn run_transfer_plan(
                     }
                     .into());
                 };
-                let _handled = if let Some(sync) = text_sync.as_mut() {
-                    let handled = session.receive_host_actions_synced(&mut service, sync)?;
+                let mut memory_sink = MemoryClipboard::default();
+                let mut handled_total = 0usize;
+                loop {
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )?;
+                    let handled = receive_host_action_slice(
+                        session,
+                        &mut service,
+                        &mut text_sync,
+                        &mut memory_sink,
+                        HOST_ACTION_SLICE,
+                    )?;
+                    if handled == 0 {
+                        break;
+                    }
+                    handled_total = handled_total.saturating_add(handled);
+                }
+                if let Some(sync) = text_sync.as_mut() {
                     let status = sync.status(&mut service);
                     emit(serde_json::json!({
                         "event": "host_actions_received",
-                        "handled": handled,
+                        "handled": handled_total,
                         "applied_total": status.applied,
                         "suppressed_total": status.suppressed,
                         "text_ready": status.ready,
                         "host_mounts": session.host_mounts().len(),
                     }));
-                    handled
                 } else {
-                    let mut sink = MemoryClipboard::default();
-                    let handled = session.receive_host_actions(&mut service, &mut sink)?;
                     emit(serde_json::json!({
                         "event": "host_actions_received",
-                        "handled": handled,
-                        "texts": sink.texts().len(),
-                        "images": sink.images().len(),
+                        "handled": handled_total,
+                        "texts": memory_sink.texts().len(),
+                        "images": memory_sink.images().len(),
                         "host_mounts": session.host_mounts().len(),
                     }));
-                    handled
-                };
-                // 同一条会话再推进一轮命令与文件轮询：文本/共享数据面与它们共享 P12 会话。
-                if let (Some(host), Some(_)) = (exec_host.as_mut(), exec.as_ref()) {
-                    pump_exec_round(host, session.p12_mut())?;
-                }
-                if let (Some(host), Some(_)) = (file_host.as_mut(), files.as_ref()) {
-                    pump_file_round(host, session.p12_mut())?;
                 }
             }
             TransferOp::ListShare { mount_index, path } => {
@@ -1701,13 +2026,35 @@ fn run_transfer_plan(
                     reason: "fetch_share requires transfer download_root",
                 })?;
                 let transfer_id = session.fetch_share(mount, &path, destination.as_uuid())?;
-                let handled = match text_sync.as_mut() {
-                    Some(sync) => session.receive_host_actions_synced(&mut service, sync)?,
-                    None => {
-                        let mut sink = MemoryClipboard::default();
-                        session.receive_host_actions(&mut service, &mut sink)?
+                let mut memory_sink = MemoryClipboard::default();
+                let mut handled_total = 0usize;
+                loop {
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )?;
+                    let handled = receive_host_action_slice(
+                        session,
+                        &mut service,
+                        &mut text_sync,
+                        &mut memory_sink,
+                        HOST_ACTION_SLICE,
+                    )?;
+                    handled_total = handled_total.saturating_add(handled);
+                    if handled == 0 {
+                        if session.completed_file(transfer_id).is_some() {
+                            break;
+                        }
+                        return Err(TransferError::InvalidState {
+                            reason: "share fetch did not commit",
+                        }
+                        .into());
                     }
-                };
+                }
                 let receipt = session.completed_file(transfer_id).cloned().ok_or(
                     TransferError::InvalidState {
                         reason: "share fetch did not commit",
@@ -1718,7 +2065,7 @@ fn run_transfer_plan(
                     "event": "share_fetch_completed",
                     "mount_index": mount_index,
                     "transfer_id": transfer_id,
-                    "handled": handled,
+                    "handled": handled_total,
                     "bytes": receipt.byte_len,
                     "digest_verified": true,
                 }));
@@ -1732,6 +2079,18 @@ fn run_transfer_plan(
                 let limit = ticks.unwrap_or(u32::MAX);
                 let mut reported_locked = false;
                 for _ in 0..limit {
+                    // 应用中继优先一轮：即使文本被锁屏/忙阻塞，已授权的应用通道仍能
+                    // 取走控制/焦点命令而不会被跳过。
+                    if let Some(session) = current.as_mut() {
+                        pump_shared_control(
+                            session,
+                            &mut exec_host,
+                            &mut file_host,
+                            &mut apps_relay,
+                            app_limit,
+                            &mut app_polls,
+                        )?;
+                    }
                     // 来宾锁屏状态必须由平台证据决定；Unknown 也按锁屏。
                     let lock = taovm_platform_clipboard::session_lock_state();
                     let locked = lock.blocks_sync();
@@ -1776,7 +2135,11 @@ fn run_transfer_plan(
                         }
                         .into());
                     };
-                    session.receive_host_actions_synced(&mut service, sync)?;
+                    let handled = session.receive_host_actions_synced_limited(
+                        &mut service,
+                        sync,
+                        HOST_ACTION_SLICE,
+                    )?;
                     let outcome = session.poll_local_text(&mut service, sync)?;
                     let status = sync.status(&mut service);
                     if outcome.is_some() {
@@ -1786,11 +2149,18 @@ fn run_transfer_plan(
                             "suppressed_total": status.suppressed,
                         }));
                     }
-                    if let (Some(host), Some(_)) = (exec_host.as_mut(), exec.as_ref()) {
-                        pump_exec_round(host, session.p12_mut())?;
-                    }
-                    if let (Some(host), Some(_)) = (file_host.as_mut(), files.as_ref()) {
-                        pump_file_round(host, session.p12_mut())?;
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )?;
+                    if handled > 0 {
+                        // 有持续宿主动作时不睡满文本间隔；下一轮仍先经过心跳/
+                        // 应用/命令/文件轮询，再处理下一片上界动作。
+                        continue;
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -1828,7 +2198,23 @@ fn run_transfer_plan(
                 };
                 let bytes = fs::read(path)?;
                 let byte_len = bytes.len();
-                let outcome = session.send_image(&mut service, &name, bytes)?;
+                let mut pump = |session: &mut GuestTransferSession| {
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )
+                };
+                let offer = session.begin_image(&mut service, &name, bytes)?;
+                let transfer_id = offer.transfer_id;
+                pump(session)?;
+                session.offer_file(offer)?;
+                send_chunks_interleaved(session, &mut service, transfer_id, None, &mut pump)?;
+                let _ = session.finish_file(&mut service, transfer_id)?;
+                let outcome = session.complete_image(&mut service, transfer_id)?;
                 emit(serde_json::json!({
                     "event": "transfer_image_sent",
                     "bytes": byte_len,
@@ -1868,29 +2254,36 @@ fn run_transfer_plan(
                     mount_id: host_mount,
                     path: destination_path,
                 };
+                let mut pump = |session: &mut GuestTransferSession| {
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )
+                };
+                let offer =
+                    session.begin_file(&mut service, mount, source_path, destination, file_name)?;
+                let transfer_id = offer.transfer_id;
+                pump(session)?;
+                session.offer_file(offer)?;
                 if let Some(limit) = max_chunks {
-                    let offer = session.begin_file(
+                    let sent = send_chunks_interleaved(
+                        session,
                         &mut service,
-                        mount,
-                        source_path,
-                        destination,
-                        file_name,
+                        transfer_id,
+                        Some(limit),
+                        &mut pump,
                     )?;
-                    let transfer_id = offer.transfer_id;
-                    session.offer_file(offer)?;
-                    let sent = session.send_chunks(&mut service, transfer_id, Some(limit))?;
                     emit(serde_json::json!({
                         "event": "transfer_file_partial",
                         "chunks": sent,
                     }));
                 } else {
-                    let receipt = session.send_file(
-                        &mut service,
-                        mount,
-                        source_path,
-                        destination,
-                        file_name,
-                    )?;
+                    send_chunks_interleaved(session, &mut service, transfer_id, None, &mut pump)?;
+                    let receipt = session.finish_file(&mut service, transfer_id)?;
                     emit(serde_json::json!({
                         "event": "transfer_file_sent",
                         "bytes": receipt.byte_len,
@@ -1916,7 +2309,19 @@ fn run_transfer_plan(
                 };
                 let transfer_id = summary.transfer_id;
                 let byte_len = summary.byte_len;
-                let receipt = session.resume_file(&mut service, transfer_id)?;
+                session.prepare_resume_file(&mut service, transfer_id)?;
+                let mut pump = |session: &mut GuestTransferSession| {
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )
+                };
+                send_chunks_interleaved(session, &mut service, transfer_id, None, &mut pump)?;
+                let receipt = session.finish_file(&mut service, transfer_id)?;
                 emit(serde_json::json!({
                     "event": "recovery_resumed",
                     "direction": "send",
@@ -1943,7 +2348,37 @@ fn run_transfer_plan(
                 };
                 let transfer_id = summary.transfer_id;
                 let byte_len = summary.byte_len;
-                let receipt = session.resume_fetch(&mut service, transfer_id)?;
+                session.prepare_resume_fetch(&mut service, transfer_id)?;
+                let mut memory_sink = MemoryClipboard::default();
+                loop {
+                    pump_shared_control(
+                        session,
+                        &mut exec_host,
+                        &mut file_host,
+                        &mut apps_relay,
+                        app_limit,
+                        &mut app_polls,
+                    )?;
+                    let handled = receive_host_action_slice(
+                        session,
+                        &mut service,
+                        &mut text_sync,
+                        &mut memory_sink,
+                        HOST_ACTION_SLICE,
+                    )?;
+                    if handled == 0 {
+                        if session.completed_file(transfer_id).is_some() {
+                            break;
+                        }
+                        return Err(
+                            IntegrationError::Remote("resume_not_committed".to_owned()).into()
+                        );
+                    }
+                }
+                let receipt = session
+                    .completed_file(transfer_id)
+                    .cloned()
+                    .ok_or_else(|| IntegrationError::Remote("resume_not_committed".to_owned()))?;
                 verify_downloaded_file(&download_root, &path, &receipt)?;
                 emit(serde_json::json!({
                     "event": "recovery_resumed",
@@ -1982,8 +2417,11 @@ fn run_transfer_plan(
             sync.unbind();
         }
     }
-    // 计划结束：停掉仍属于这条会话的本地命令进程（Drop 也会做，这里显式收尾）。
+    // 计划结束：停掉仍属于这条会话的本地命令进程并清理文件面（Drop 也会做，这里显式收尾）。
     if let Some(host) = exec_host.as_mut() {
+        host.shutdown();
+    }
+    if let Some(host) = file_host.as_mut() {
         host.shutdown();
     }
     Ok(())
@@ -2364,7 +2802,7 @@ mod tests {
         }
     }
 
-    /// 命令行只接受 `--agent`；任何其他参数都拒绝，避免秘密进进程表。
+    /// 命令行只接受 `--agent` 或 `--apps`；任何其他参数都拒绝，避免秘密进进程表。
     #[test]
     fn arguments_accept_only_agent_mode() {
         assert_eq!(
@@ -2375,8 +2813,17 @@ mod tests {
             parse_arguments(vec!["--agent".to_owned()]),
             Ok(ToolMode::Agent)
         );
+        assert_eq!(
+            parse_arguments(vec!["--apps".to_owned()]),
+            Ok(ToolMode::Apps)
+        );
         assert!(parse_arguments(vec!["--token".to_owned(), "ab".to_owned()]).is_err());
         assert!(parse_arguments(vec!["--agent".to_owned(), "extra".to_owned()]).is_err());
+        assert!(parse_arguments(vec!["--apps".to_owned(), "extra".to_owned()]).is_err());
+        assert!(
+            parse_arguments(vec!["--agent".to_owned(), "--apps".to_owned()]).is_err(),
+            "two modes must not silently pick one"
+        );
     }
 
     /// 后台入口不能靠“读 stdin 一行”配对：配置通道不含秘密，事件单列出来。
@@ -2468,6 +2915,86 @@ mod tests {
         empty["exec"] = serde_json::json!({ "allowed_programs": [] });
         let parsed: CommandConfig = serde_json::from_value(empty).unwrap();
         assert!(!parsed.exec.unwrap().policy().program_allowed("uname"));
+    }
+
+    /// 文件分块按有界切片发送，并在第一片之前、每片之间与结束后推进控制面。
+    #[test]
+    fn interleaved_file_slices_pump_control_between_batches() {
+        const {
+            assert!(TRANSFER_SLICE_CHUNKS > 0 && TRANSFER_SLICE_CHUNKS <= 8);
+            assert!(HOST_ACTION_SLICE > 0 && HOST_ACTION_SLICE <= 8);
+        }
+        #[derive(Default)]
+        struct State {
+            pumped: usize,
+            batches: Vec<usize>,
+            sent: usize,
+        }
+        let mut state = State::default();
+        let total = run_interleaved_slices(
+            &mut state,
+            Some(19usize),
+            |state: &mut State| {
+                state.pumped += 1;
+                Ok::<(), ()>(())
+            },
+            |state: &mut State, slice| {
+                state.batches.push(slice);
+                let remaining = 19usize.saturating_sub(state.sent);
+                let sent = remaining.min(slice);
+                state.sent += sent;
+                Ok(sent)
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 19);
+        assert_eq!(state.batches, vec![4, 4, 4, 4, 3]);
+        assert_eq!(
+            state.pumped, 6,
+            "pump must run before every batch and once after the loop"
+        );
+
+        let mut short = State::default();
+        let total = run_interleaved_slices(
+            &mut short,
+            None,
+            |state: &mut State| {
+                state.pumped += 1;
+                Ok::<(), ()>(())
+            },
+            |state: &mut State, slice| {
+                state.batches.push(slice);
+                let remaining = 10usize.saturating_sub(state.sent);
+                let sent = remaining.min(slice);
+                state.sent += sent;
+                Ok(sent)
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 10);
+        assert_eq!(short.batches, vec![4, 4, 4]);
+        assert_eq!(short.pumped, 4);
+    }
+
+    /// 应用助手中继配置必须显式且严格；默认不启用，Debug 不泄漏配置细节。
+    #[test]
+    fn apps_config_is_explicit_and_strict() {
+        assert!(config().apps.is_none());
+        let mut value = config_json();
+        value["apps"] = serde_json::json!({});
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let apps = parsed.apps.unwrap();
+        assert!(apps.max_polls.is_none());
+        assert!(!format!("{apps:?}").contains("max_polls: Some"));
+        value["apps"] = serde_json::json!({ "max_polls": 7 });
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.apps.unwrap().max_polls, Some(7));
+        let mut unknown = config_json();
+        unknown["apps"] = serde_json::json!({ "helper_path": "/tmp/helper" });
+        assert!(
+            serde_json::from_value::<CommandConfig>(unknown).is_err(),
+            "host/config must never supply a helper path or arguments"
+        );
     }
 
     /// 命令配置的 Debug 只报数量与开关，不把程序列表带进日志样本。

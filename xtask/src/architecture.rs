@@ -58,7 +58,7 @@ const EXPECTED_MEMBERS: [&str; 29] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 68] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 71] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -135,6 +135,8 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 68] = [
     ("taovm-tools", "guest-protocol"),
     // P16：来宾工具负责真实派生进程，因此只有它链接执行器端口所在的规则 crate。
     ("taovm-tools", "taovm-guest-exec"),
+    // P17/P18：应用助手中继复用同一认证数据会话，只消费有界线值。
+    ("taovm-tools", "taovm-apps-protocol"),
     ("taovm-tools", "taovm-guest-files"),
     ("taovm-tools", "taovm-transfer"),
     ("taovm-tools", "taovm-transfer-session"),
@@ -156,6 +158,10 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 68] = [
     // 来宾文件规则复用已审核的相对路径/文件身份原语，不复制跨平台判断。
     ("taovm-guest-files", "taovm-transfer"),
     ("taovm-guest-host", "taovm-transfer-session"),
+    // P17/P18：应用助手中继把受限助手消息交给宿主状态机，不进入 UI/应用层；
+    // 中继仍不打开第二个监听。
+    ("taovm-guest-host", "taovm-apps-host"),
+    ("taovm-guest-host", "taovm-apps-protocol"),
     // Platform keystore adapter shared by the host service and the guest tool.
     ("taovm-secure-store", "guest-protocol"),
     ("taovm-guest-host", "taovm-secure-store"),
@@ -266,7 +272,10 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 25] = [
     // 宿主状态 crate 只读线上的事实（dev-dependency 只用于合成端到端用例）。
     ("taovm-apps-protocol", &["serde", "serde_json"]),
     ("taovm-apps", &["taovm-apps-protocol"]),
-    ("taovm-apps-host", &["taovm-apps-protocol"]),
+    (
+        "taovm-apps-host",
+        &["taovm-apps-protocol", "serde_json", "uuid"],
+    ),
     // Runtime verification adapter: no UI, storage or platform crate. Process
     // identity uses `sysinfo`'s safe API instead of hand-written Win32 FFI.
     ("taovm-stambha", &["serde", "serde_json", "sha2", "sysinfo"]),
@@ -402,6 +411,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 25] = [
             "taovm-transfer",
             "taovm-transfer-session",
             "taovm-guest-exec",
+            "taovm-apps-protocol",
             "taovm-guest-files",
             "taovm-platform-clipboard",
             "time",
@@ -423,6 +433,8 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 25] = [
             "taovm-transfer",
             "taovm-transfer-session",
             "taovm-guest-exec",
+            "taovm-apps-host",
+            "taovm-apps-protocol",
             "taovm-guest-files",
             "uuid",
             "zeroize",

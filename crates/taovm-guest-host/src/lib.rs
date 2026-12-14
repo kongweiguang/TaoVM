@@ -123,6 +123,8 @@ use guest_protocol::secure_store::{SecureStore, StoreError};
 use guest_protocol::session::ChannelPolicy;
 use guest_protocol::wire::unix_ms_now;
 use guest_protocol::{DataHandler, SessionDataContext, SessionObserver};
+use taovm_apps_host::{AppsRelayHub, AppsRelaySession};
+use taovm_apps_protocol::AppsRelayGuest;
 use taovm_transfer::{
     ClipboardPolicy, ServiceConfig, ShareRecord, TransferLimits, TransferService,
 };
@@ -978,11 +980,70 @@ impl SessionObserver for ChannelObserver {
 ///
 /// 没有数据面时等价于原观察者：只记录已认证事实，收到应用数据仍按协议错误
 /// 关闭；有数据面时先建立 P13 会话，失败则不发送 SessionAccept。
+///
+/// 应用助手中继是第三条数据面：它只在能力交集包含 `apps` 时创建，复用同一
+/// 条已认证连接，不新增监听，也不让宿主直接执行来宾命令。
 struct ChannelHandler<'a> {
     observer: &'a mut ChannelObserver,
     data: Option<HostDataHandler>,
     exec: Option<exec::HostExecHandler>,
     files: Option<files::HostFileHandler>,
+    apps: Option<AppsRelayBridge>,
+    apps_hub: Option<AppsRelayHub>,
+}
+
+/// 应用助手中继的协议交界。
+///
+/// 它只解析有界的中继消息并交给 `AppsRelaySession`；帧像素、命令和等待都由
+/// 会话状态机处理。没有中继能力时，`apps_*` 消息按协议错误处理，而不是被
+/// 静默忽略成“没有数据”。
+struct AppsRelayBridge {
+    hub: AppsRelayHub,
+    session: Arc<AppsRelaySession>,
+    machine: Uuid,
+    session_id: Uuid,
+}
+
+impl AppsRelayBridge {
+    /// 绑定一个已认证会话；注册由 `AppsRelayHub` 完成。
+    fn new(hub: AppsRelayHub, session: Arc<AppsRelaySession>) -> Self {
+        Self {
+            machine: session.machine(),
+            session_id: session.session_id(),
+            hub,
+            session,
+        }
+    }
+
+    /// 解析并处理一条中继消息；只有 `apps_poll` 会得到回复。
+    fn on_data(
+        &self,
+        payload: &serde_json::Value,
+    ) -> guest_protocol::error::ProtocolResult<Option<serde_json::Value>> {
+        let message: AppsRelayGuest = serde_json::from_value(payload.clone()).map_err(|_| {
+            ProtocolError::ProtocolViolation {
+                reason: "malformed app relay message",
+            }
+        })?;
+        let reply =
+            self.session
+                .observe(message)
+                .map_err(|_| ProtocolError::ProtocolViolation {
+                    reason: "app relay message rejected",
+                })?;
+        reply
+            .map(|reply| {
+                serde_json::to_value(reply).map_err(|_| ProtocolError::FrameInvalid {
+                    reason: "app relay reply serialization failed",
+                })
+            })
+            .transpose()
+    }
+
+    /// 会话关闭时注销；只移除仍属于本连接的会话。
+    fn close(self) {
+        self.hub.close(self.machine, self.session_id);
+    }
 }
 
 impl DataHandler for ChannelHandler<'_> {
@@ -1000,19 +1061,40 @@ impl DataHandler for ChannelHandler<'_> {
         if let Some(files) = self.files.as_mut() {
             files.on_open(context)?;
         }
+        if let Some(hub) = &self.apps_hub
+            && context
+                .capabilities
+                .iter()
+                .any(|name| name == Capability::Apps.as_str())
+        {
+            let session = hub.open(
+                context.peer.machine_uuid,
+                context.host_generation,
+                context.session_id,
+            );
+            self.apps = Some(AppsRelayBridge::new(hub.clone(), session));
+        }
         self.observer.on_open(context);
         Ok(())
     }
 
-    /// 按载荷类型分发到文本或执行数据面。
+    /// 按载荷类型分发到应用中继、执行面或文本/共享数据面。
     ///
-    /// 先看 `type` 前缀而不是“先试执行再试文本”：两个数据面都拒绝未知字段，
-    /// 试错式解析会把真实的文本请求误报成执行错误，而且让“哪个面该处理它”
+    /// 先看 `type` 前缀而不是“先试某面再试另一面”：各数据面都拒绝未知字段，
+    /// 试错式解析会把真实请求误报成另一面的错误，而且让“哪个面该处理它”
     /// 取决于解析顺序而不是契约。
     fn on_data(
         &mut self,
         payload: &serde_json::Value,
     ) -> guest_protocol::error::ProtocolResult<Option<serde_json::Value>> {
+        if is_apps_relay_payload(payload) {
+            return match self.apps.as_ref() {
+                Some(apps) => apps.on_data(payload),
+                None => Err(ProtocolError::ProtocolViolation {
+                    reason: "app relay is not enabled on this channel",
+                }),
+            };
+        }
         if is_exec_payload(payload) {
             return match self.exec.as_mut() {
                 Some(exec) => exec.on_data(payload),
@@ -1037,8 +1119,11 @@ impl DataHandler for ChannelHandler<'_> {
         }
     }
 
-    /// 会话结束先清数据面，再更新观察者；两者都必须幂等。
+    /// 会话结束先清数据面与中继，再更新观察者；所有清理都必须幂等。
     fn on_close(&mut self) {
+        if let Some(apps) = self.apps.take() {
+            apps.close();
+        }
         if let Some(data) = self.data.as_mut() {
             data.on_close();
         }
@@ -1050,6 +1135,15 @@ impl DataHandler for ChannelHandler<'_> {
         }
         self.observer.on_close();
     }
+}
+
+/// 应用中继消息是否属于 `apps_*` 前缀。所有应用消息共用同一检查，避免分派与
+/// 协议枚举漂移（例如漏掉 `apps_control_chunk` 会把大响应当作文本数据）。
+fn is_apps_relay_payload(payload: &serde_json::Value) -> bool {
+    matches!(
+        payload.get("type").and_then(serde_json::Value::as_str),
+        Some("apps_state" | "apps_control" | "apps_control_chunk" | "apps_frame" | "apps_poll")
+    )
 }
 
 /// 一条通道可用的数据面集合。
@@ -1064,6 +1158,8 @@ struct DataPlanes {
     exec: Option<HostExecPlane>,
     /// 来宾端受控根文件数据面。
     files: Option<HostFilePlane>,
+    /// 应用助手中继注册表。
+    apps: Option<AppsRelayHub>,
 }
 
 /// 一台机器的通道。
@@ -1102,6 +1198,8 @@ struct Channel {
     files: Option<HostFilePlane>,
     /// 该通道的文件面设置；变化需要重建通道。
     files_settings: Option<FileSettings>,
+    /// 应用助手中继注册表；与能力声明同源。
+    apps_relay: Option<AppsRelayHub>,
     /// 文本数据面；只有启动时系统适配器已就绪才会创建。
     data: Option<Arc<Mutex<HostTransferState>>>,
     /// 本次通道使用的文本方向策略；变化需要重建通道。
@@ -1249,6 +1347,8 @@ fn serve_connection(
         data: planes.text.clone().map(HostDataHandler::new),
         exec: planes.exec.clone().map(exec::HostExecHandler::new),
         files: planes.files.clone().map(files::HostFileHandler::new),
+        apps: None,
+        apps_hub: planes.apps.clone(),
     };
     let result = authority.serve_with_data(tcp, stop, &mut handler);
     match result {
@@ -1405,6 +1505,8 @@ pub struct GuestChannelService {
     settings: GuestChannelSettings,
     stores: Arc<dyn SecretStoreFactory>,
     channels: Mutex<BTreeMap<Uuid, Channel>>,
+    /// 应用助手中继注册表；`None` 表示不声明 `apps` 能力。
+    apps_relay: Option<AppsRelayHub>,
     /// 兼容旧 `file_submit`/`file_wait` 的有界票面表；新拆分路径使用
     /// [`FileWaitTicket`] 直接持有原文件面，不依赖全局表。
     pending_files: Mutex<PendingFileWaits>,
@@ -1464,9 +1566,20 @@ impl GuestChannelService {
             settings,
             stores,
             channels: Mutex::new(BTreeMap::new()),
+            apps_relay: None,
             pending_files: Mutex::new(PendingFileWaits::default()),
             text_focus: Mutex::new(None),
         })
+    }
+
+    /// 启用应用助手中继。
+    ///
+    /// 只有同时具备已配对会话与中继注册表时才在握手声明 `apps`；调用方
+    /// （装配层）必须在启动通道前完成设置，运行中更换注册表需要重建通道，
+    /// 避免同一代次悄悄改变协商能力。
+    pub fn with_apps_relay(mut self, relay: AppsRelayHub) -> Self {
+        self.apps_relay = Some(relay);
+        self
     }
 
     /// 构造数据面；文本同步和共享目录共用同一个 `TransferService`。
@@ -2172,6 +2285,7 @@ impl GuestChannelService {
                 // 允许列表、实际仍在用旧的。
                 && existing.exec_policy == expected_exec_policy
                 && existing.files_settings == files_settings
+                && existing.apps_relay.is_some() == self.apps_relay.is_some()
                 // 启动时未授权、现在刚授权：旧的“无数据面”通道不能复用，
                 // 否则界面永远停在 permission_required。
                 && (expected_text_policy.is_none()
@@ -2298,6 +2412,10 @@ impl GuestChannelService {
             // Tools 配置决定，宿主不持有任何根路径。
             optional.push(Capability::GuestFiles);
         }
+        if self.apps_relay.is_some() {
+            // 应用助手中继与文本/共享/命令共用同一条已认证连接；不另开监听。
+            optional.push(Capability::Apps);
+        }
         let authority = if optional.is_empty() {
             authority
         } else {
@@ -2339,6 +2457,7 @@ impl GuestChannelService {
                 text: data.clone(),
                 exec: exec.clone(),
                 files: files.clone(),
+                apps: self.apps_relay.clone(),
             },
         )?;
         let channel = Channel {
@@ -2363,6 +2482,7 @@ impl GuestChannelService {
             exec,
             files,
             files_settings,
+            apps_relay: self.apps_relay.clone(),
             data,
             text_policy: expected_text_policy,
         };
@@ -5140,12 +5260,280 @@ mod tests {
         session.close().unwrap();
     }
 
-    /// 文本同步与命令执行共用同一条已认证 P12 会话。
+    /// 没有装配中继时宿主不得声明 `apps`，即使来宾要求也一样。能力位不是配置项，
+    /// 不能因为对端打开就默认可用。
+    #[test]
+    fn apps_capability_requires_a_relay_hub() {
+        let service = service_with("apps-no-hub", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x62_u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::Apps]);
+        client.pair(&token_from(&offer)).unwrap();
+        let session = client.open_session().unwrap();
+        assert!(
+            !session.capabilities().iter().any(|name| name == "apps"),
+            "a service without a relay must not advertise apps"
+        );
+        service.stop(machine).unwrap();
+    }
+
+    /// 应用助手中继经过真实回环 TLS、真实配对与真实数据会话，而不是直接调用
+    /// 状态机：宿主发命令、来宾回响应、分块帧回到宿主，全部走同一条已认证连接。
+    #[test]
+    fn apps_relay_bridges_commands_and_frames_over_the_authenticated_session() {
+        use taovm_apps_host::AppsRelayHub;
+        use taovm_apps_protocol::{
+            AppDisplayName, AppListEntry, AppsRelayCommand, AppsRelayGuest, AppsRelayHost,
+            BundleId, ChunkBytes, FrameBudget, FrameHeader, Generation, HelperRequest,
+            HelperResponse, PROTOCOL_VERSION, PermissionStatus, RELAY_VERSION, RequestId, StreamId,
+            WindowRef,
+        };
+
+        let hub = AppsRelayHub::new();
+        let service = service_with("apps-relay", Arc::new(MemoryStores::default()))
+            .with_apps_relay(hub.clone());
+        let machine = Uuid::new_v4();
+        let secret = [0x61_u8; 32];
+        let generation = 3;
+        let addr = listening(
+            &service,
+            machine,
+            RunBinding::new(generation, secret).unwrap(),
+        );
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::Apps]);
+        client.pair(&token_from(&offer)).unwrap();
+        let mut session = client.open_session().unwrap();
+        assert!(
+            session.capabilities().iter().any(|name| name == "apps"),
+            "the host must advertise apps when a relay hub is installed"
+        );
+
+        let window =
+            WindowRef::new(42, 900, BundleId::parse("com.apple.TextEdit").unwrap()).unwrap();
+        let stream = StreamId::new(1).unwrap();
+        let host = {
+            let hub = hub.clone();
+            let window = window.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let relay = loop {
+                    if let Some(relay) = hub.session(machine, generation)
+                        && relay.report().report.helper.is_ready()
+                    {
+                        break relay;
+                    }
+                    assert!(Instant::now() < deadline, "relay handshake timed out");
+                    thread::sleep(Duration::from_millis(10));
+                };
+                let list = HelperRequest::ListApps {
+                    request_id: relay.next_request_id().unwrap(),
+                    limit: 512,
+                };
+                let list_id = list.request_id();
+                let response = relay.issue(list, Duration::from_secs(2)).unwrap();
+                assert!(
+                    matches!(&response, HelperResponse::Apps { apps, .. } if apps.len() == 512)
+                );
+
+                let start = HelperRequest::StartCapture {
+                    request_id: relay.next_request_id().unwrap(),
+                    stream_id: stream,
+                    generation: Generation::new(1).unwrap(),
+                    window: window.clone(),
+                    budget: FrameBudget::single_app(),
+                };
+                let start_id = start.request_id();
+                let response = relay.issue(start, Duration::from_secs(2)).unwrap();
+                assert!(matches!(response, HelperResponse::CaptureStarted { .. }));
+                let frame = relay
+                    .next_frame(stream, 0, Duration::from_secs(2))
+                    .unwrap()
+                    .expect("one assembled frame");
+                assert_eq!(frame.header.width, 320);
+                assert_eq!(frame.pixels.len(), 320 * 200 * 4);
+
+                let stop = HelperRequest::StopCapture {
+                    request_id: relay.next_request_id().unwrap(),
+                    stream_id: stream,
+                };
+                let stop_id = stop.request_id();
+                relay.issue(stop, Duration::from_secs(2)).unwrap();
+                (list_id, start_id, stop_id)
+            })
+        };
+
+        // Send the handshake facts before the first poll so the host can report
+        // a ready helper; then serve commands until the stop command arrives.
+        let relay_message = |message: AppsRelayGuest| serde_json::to_value(message).unwrap();
+        session
+            .send_data(&relay_message(AppsRelayGuest::AppsState {
+                relay_version: RELAY_VERSION,
+                state: taovm_apps_protocol::RelayHelperState::Starting,
+            }))
+            .unwrap();
+        session
+            .send_data(&relay_message(AppsRelayGuest::AppsControl {
+                relay_version: RELAY_VERSION,
+                response: HelperResponse::Welcome {
+                    request_id: RequestId::new(u64::MAX - 1).unwrap(),
+                    protocol_version: PROTOCOL_VERSION,
+                    helper_version: taovm_apps_protocol::HelperVersion::parse("0.2.0-p18").unwrap(),
+                    capabilities: taovm_apps_protocol::HelperCapabilities::p18(),
+                },
+            }))
+            .unwrap();
+        session
+            .send_data(&relay_message(AppsRelayGuest::AppsControl {
+                relay_version: RELAY_VERSION,
+                response: HelperResponse::PermissionReport {
+                    request_id: RequestId::new(u64::MAX - 2).unwrap(),
+                    screen_recording: PermissionStatus::Granted,
+                    accessibility: PermissionStatus::Granted,
+                },
+            }))
+            .unwrap();
+
+        let mut stopped = false;
+        while !stopped {
+            let poll = relay_message(AppsRelayGuest::AppsPoll {
+                relay_version: RELAY_VERSION,
+            });
+            let reply = session.request_data(&poll).unwrap();
+            let reply: AppsRelayHost = serde_json::from_value(reply).unwrap();
+            let AppsRelayHost::AppsCommand { command, .. } = reply;
+            match command {
+                Some(AppsRelayCommand::Helper {
+                    request: HelperRequest::ListApps { request_id, .. },
+                }) => {
+                    let apps = (0..512)
+                        .map(|index| {
+                            AppListEntry::new(
+                                BundleId::parse(&format!("com.example.longapp{index}")).unwrap(),
+                                AppDisplayName::parse(&"A".repeat(48)).unwrap(),
+                                false,
+                                0,
+                            )
+                            .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    let response = HelperResponse::Apps {
+                        request_id,
+                        apps,
+                        truncated: false,
+                    };
+                    let bytes = serde_json::to_vec(&response).unwrap();
+                    assert!(bytes.len() > taovm_apps_protocol::MAX_CHUNK_BYTES);
+                    let chunk_count = AppsRelayGuest::expected_control_chunks(bytes.len()).unwrap();
+                    for index in 0..chunk_count {
+                        let start = index as usize * taovm_apps_protocol::MAX_CHUNK_BYTES;
+                        let end = (start + taovm_apps_protocol::MAX_CHUNK_BYTES).min(bytes.len());
+                        session
+                            .send_data(&relay_message(AppsRelayGuest::AppsControlChunk {
+                                relay_version: RELAY_VERSION,
+                                chunk_index: index,
+                                chunk_count,
+                                data: ChunkBytes::new(bytes[start..end].to_vec()).unwrap(),
+                            }))
+                            .unwrap();
+                    }
+                }
+                Some(AppsRelayCommand::Helper {
+                    request:
+                        HelperRequest::StartCapture {
+                            request_id,
+                            stream_id,
+                            generation,
+                            window,
+                            ..
+                        },
+                }) => {
+                    session
+                        .send_data(&relay_message(AppsRelayGuest::AppsControl {
+                            relay_version: RELAY_VERSION,
+                            response: HelperResponse::CaptureStarted {
+                                request_id,
+                                stream_id,
+                                generation,
+                                window: window.clone(),
+                                width: 320,
+                                height: 200,
+                            },
+                        }))
+                        .unwrap();
+                    let header = FrameHeader {
+                        generation,
+                        stream_id,
+                        sequence: 1,
+                        window_id: window.window_id,
+                        owner_pid: window.owner_pid,
+                        width: 320,
+                        height: 200,
+                        stride: 320 * 4,
+                        timestamp_micros: 5,
+                    };
+                    let mut payload = header.encode().to_vec();
+                    payload.extend(std::iter::repeat_n(3_u8, header.pixel_bytes()));
+                    let chunk_count = AppsRelayGuest::expected_chunks(payload.len()).unwrap();
+                    for index in 0..chunk_count {
+                        let start = index as usize * taovm_apps_protocol::MAX_CHUNK_BYTES;
+                        let end = (start + taovm_apps_protocol::MAX_CHUNK_BYTES).min(payload.len());
+                        session
+                            .send_data(&relay_message(AppsRelayGuest::AppsFrame {
+                                relay_version: RELAY_VERSION,
+                                stream_id,
+                                frame_sequence: 1,
+                                chunk_index: index,
+                                chunk_count,
+                                data: ChunkBytes::new(payload[start..end].to_vec()).unwrap(),
+                            }))
+                            .unwrap();
+                    }
+                }
+                Some(AppsRelayCommand::Helper {
+                    request:
+                        HelperRequest::StopCapture {
+                            request_id,
+                            stream_id,
+                        },
+                }) => {
+                    session
+                        .send_data(&relay_message(AppsRelayGuest::AppsControl {
+                            relay_version: RELAY_VERSION,
+                            response: HelperResponse::CaptureStopped {
+                                request_id,
+                                stream_id,
+                            },
+                        }))
+                        .unwrap();
+                    stopped = true;
+                }
+                Some(AppsRelayCommand::RestartHelper) => {
+                    panic!("no reconnect was requested in this test");
+                }
+                Some(other) => panic!("unexpected command: {other:?}"),
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let (list_id, start_id, stop_id) = host.join().unwrap();
+        assert_ne!(list_id, start_id);
+        assert_ne!(start_id, stop_id);
+        let report = hub.report(machine, generation);
+        assert!(report.connected);
+        assert!(report.report.evidence.catalog_loaded);
+        assert!(!report.report.evidence.input_accepted);
+        service.stop(machine).unwrap();
+    }
+
+    /// 文本同步、命令执行、受控根文件与应用助手中继共用同一条已认证 P12 会话。
     ///
-    /// 两个功能都走同一个 `ChannelHandler` 的 `Data` 帧分流：文本/共享数据面与
-    /// 执行面各自开一条会话时，后开的会按 P12“同机新会话”规则把先开的踢下线
-    /// （`superseded`）。这里在同一会话上依次完成文本往返与固定测试命令，并验证
-    /// 会话标识未变、其后文本仍然可用。
+    /// 四个数据面都走同一个 `ChannelHandler` 的 `Data` 帧分流：任一面各自开一条
+    /// 会话时，后开的会按 P12“同机新会话”规则把先开的踢下线（`superseded`）。
+    /// 这里在同一回环 TLS 会话上依次完成文本往返、固定测试命令、guest_files 写入/
+    /// 读取、再次文本同步与应用中继握手/目录命令，并验证会话标识未变、应用断线后
+    /// 重连为新会话。
     #[test]
     fn exec_and_text_sync_share_one_authenticated_session() {
         let host_staging = TempDir::new().unwrap();
@@ -5169,7 +5557,9 @@ mod tests {
             })
             .with_exec(ExecSettings::new(exec_policy()))
             .with_files(FileSettings::new());
-        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let apps_hub = taovm_apps_host::AppsRelayHub::new();
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()))
+            .with_apps_relay(apps_hub.clone());
         let machine = Uuid::new_v4();
         let secret = [0x63u8; 32];
         let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
@@ -5183,6 +5573,7 @@ mod tests {
                 Capability::ClipboardText,
                 Capability::GuestExec,
                 Capability::GuestFiles,
+                Capability::Apps,
             ],
         );
         client.pair(&token_from(&offer)).unwrap();
@@ -5195,6 +5586,7 @@ mod tests {
         );
         assert!(p12.capabilities().iter().any(|name| name == "guest_exec"));
         assert!(p12.capabilities().iter().any(|name| name == "guest_files"));
+        assert!(p12.capabilities().iter().any(|name| name == "apps"));
         assert_eq!(
             service.status(machine).session.map(|s| s.session_id),
             Some(session_id)
@@ -5331,7 +5723,182 @@ mod tests {
                 .status(machine)
                 .session
                 .is_some_and(|s| s.is_open() && s.session_id == session_id),
-            "两条数据面必须共用同一条仍然活跃的 P12 会话"
+            "文本/命令/文件/应用数据面必须共用同一条仍然活跃的 P12 会话"
+        );
+
+        // 3) 应用助手中继也附着在这条会话上：握手、目录命令与文本/命令共用同一
+        // P12 会话，不另开 open_session。
+        use taovm_apps_protocol::{
+            AppsRelayGuest, AppsRelayHost, HelperCapabilities, HelperRequest, HelperResponse,
+            HelperVersion, PROTOCOL_VERSION, RELAY_VERSION, RequestId,
+        };
+        let p12 = data.p12_mut();
+        let send = |session: &mut GuestSession, message: AppsRelayGuest| {
+            session
+                .send_data(&serde_json::to_value(message).unwrap())
+                .unwrap();
+        };
+        send(
+            p12,
+            AppsRelayGuest::AppsState {
+                relay_version: RELAY_VERSION,
+                state: taovm_apps_protocol::RelayHelperState::Starting,
+            },
+        );
+        send(
+            p12,
+            AppsRelayGuest::AppsControl {
+                relay_version: RELAY_VERSION,
+                response: HelperResponse::Welcome {
+                    request_id: RequestId::new(u64::MAX - 1).unwrap(),
+                    protocol_version: PROTOCOL_VERSION,
+                    helper_version: HelperVersion::parse("0.2.0-p18").unwrap(),
+                    capabilities: HelperCapabilities::p18(),
+                },
+            },
+        );
+        send(
+            p12,
+            AppsRelayGuest::AppsControl {
+                relay_version: RELAY_VERSION,
+                response: HelperResponse::PermissionReport {
+                    request_id: RequestId::new(u64::MAX - 2).unwrap(),
+                    screen_recording: taovm_apps_protocol::PermissionStatus::Granted,
+                    accessibility: taovm_apps_protocol::PermissionStatus::Granted,
+                },
+            },
+        );
+        // 一次 poll 确保前面三条控制消息已被同一条会话线程按顺序处理。
+        let poll = serde_json::to_value(AppsRelayGuest::AppsPoll {
+            relay_version: RELAY_VERSION,
+        })
+        .unwrap();
+        let first_reply = p12.request_data(&poll).unwrap();
+        let first_reply: AppsRelayHost = serde_json::from_value(first_reply).unwrap();
+        assert!(matches!(
+            first_reply,
+            AppsRelayHost::AppsCommand { command: None, .. }
+        ));
+        let relay = apps_hub
+            .session(machine, 1)
+            .expect("apps session registered on the same P12 session");
+        assert!(relay.report().report.helper.is_ready());
+
+        let list = HelperRequest::ListApps {
+            request_id: relay.next_request_id().unwrap(),
+            limit: 512,
+        };
+        let list_id = list.request_id();
+        let host = thread::spawn(move || relay.issue(list, Duration::from_secs(2)));
+        let mut handled = false;
+        for _ in 0..100 {
+            let reply = data.p12_mut().request_data(&poll).unwrap();
+            let reply: AppsRelayHost = serde_json::from_value(reply).unwrap();
+            if let AppsRelayHost::AppsCommand {
+                command:
+                    Some(taovm_apps_protocol::AppsRelayCommand::Helper {
+                        request: HelperRequest::ListApps { .. },
+                    }),
+                ..
+            } = reply
+            {
+                data.p12_mut()
+                    .send_data(
+                        &serde_json::to_value(AppsRelayGuest::AppsControl {
+                            relay_version: RELAY_VERSION,
+                            response: HelperResponse::Apps {
+                                request_id: list_id,
+                                apps: Vec::new(),
+                                truncated: false,
+                            },
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                handled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handled,
+            "host command must arrive through the shared session"
+        );
+        let response = host.join().unwrap().unwrap();
+        assert!(matches!(response, HelperResponse::Apps { .. }));
+        assert!(apps_hub.report(machine, 1).report.evidence.catalog_loaded);
+        assert_eq!(data.p12_mut().session_id(), session_id);
+        assert!(
+            service
+                .status(machine)
+                .session
+                .is_some_and(|s| s.is_open() && s.session_id == session_id),
+            "应用中继不能取代或关闭同一条 P12 会话"
+        );
+
+        // 4) 宿主侧观察来宾断线：中继会话随已认证会话关闭并清除画面证据；
+        // 同一来宾重新建立会话后必须得到新的中继会话并重新握手。
+        drop(data);
+        wait_until("session closed after drop", || {
+            service
+                .status(machine)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.closed_at_unix_ms.is_some())
+        });
+        wait_until("apps relay disconnected with the session", || {
+            !apps_hub.report(machine, 1).connected
+        });
+        let mut p12 = client.open_session().unwrap();
+        let reconnected_session_id = p12.session_id();
+        assert_ne!(reconnected_session_id, session_id);
+        assert!(p12.capabilities().iter().any(|name| name == "apps"));
+        send(
+            &mut p12,
+            AppsRelayGuest::AppsState {
+                relay_version: RELAY_VERSION,
+                state: taovm_apps_protocol::RelayHelperState::Starting,
+            },
+        );
+        send(
+            &mut p12,
+            AppsRelayGuest::AppsControl {
+                relay_version: RELAY_VERSION,
+                response: HelperResponse::Welcome {
+                    request_id: RequestId::new(u64::MAX - 1).unwrap(),
+                    protocol_version: PROTOCOL_VERSION,
+                    helper_version: HelperVersion::parse("0.2.0-p18").unwrap(),
+                    capabilities: HelperCapabilities::p18(),
+                },
+            },
+        );
+        send(
+            &mut p12,
+            AppsRelayGuest::AppsControl {
+                relay_version: RELAY_VERSION,
+                response: HelperResponse::PermissionReport {
+                    request_id: RequestId::new(u64::MAX - 2).unwrap(),
+                    screen_recording: taovm_apps_protocol::PermissionStatus::Granted,
+                    accessibility: taovm_apps_protocol::PermissionStatus::Granted,
+                },
+            },
+        );
+        let reply = p12.request_data(&poll).unwrap();
+        let reply: AppsRelayHost = serde_json::from_value(reply).unwrap();
+        assert!(matches!(
+            reply,
+            AppsRelayHost::AppsCommand { command: None, .. }
+        ));
+        wait_until("reconnected apps session is ready", || {
+            apps_hub.session(machine, 1).is_some_and(|session| {
+                session.session_id() == reconnected_session_id
+                    && session.report().connected
+                    && session.report().report.helper.is_ready()
+            })
+        });
+        assert!(
+            !apps_hub.report(machine, 1).report.evidence.catalog_loaded,
+            "new session starts without the old catalog evidence"
         );
     }
 

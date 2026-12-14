@@ -13,6 +13,13 @@ publish.workspace = true
 # The status component consumes protocol messages but deliberately does not
 # depend on the catalog/session crate: it only needs the facts on the wire.
 taovm-apps-protocol.workspace = true
+# Relay sessions are keyed by the guest machine UUID that the authenticated
+# channel already provides; the crate never generates or trusts a caller UUID
+# for identity, it only uses it as a routing key.
+uuid.workspace = true
+# Chunked control responses are reassembled as JSON bytes before typed
+# validation; this is the same serde_json the helper protocol already uses.
+serde_json.workspace = true
 
 [dev-dependencies]
 # The integration test composes catalog + session + status. Keeping this as a

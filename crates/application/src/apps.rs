@@ -8,19 +8,23 @@
 //!   *stateful* part the view cannot: the per-machine launcher layout, the
 //!   catalog snapshot, the proxy session and the routing keys. Re-implementing
 //!   any of those rules here would let the gate and the UI disagree.
-//! * The real macOS helper channel is not merged into this build. [`GuestAppsChannel`]
-//!   is the stable seam; [`UnavailableAppsChannel`] is the production default and
-//!   reports the whole feature as unavailable with the helper reason instead of
-//!   returning a synthetic catalog. A fixture adapter lives in `taovm-manager`
-//!   and is reachable only through an explicit developer flag on a private data
-//!   root, so no fixture data can enter a normal user profile.
-//! * Routing is keyed by machine *and* engine generation. A window record opened
-//!   under generation N is never reused after the machine restarts; the session
-//!   is dropped with an explicit notice instead of silently re-pointing a host
-//!   window at a different guest process.
+//! * The real channel is an adapter over the paired Tools session; this module
+//!   never learns a socket, path or helper command. [`GuestAppsChannel`] is the
+//!   stable seam. [`UnavailableAppsChannel`] remains a refusing adapter used by
+//!   tests/builds without any relay and never fabricates a catalog. A fixture
+//!   adapter lives in `taovm-manager` and is reachable only through an explicit
+//!   developer flag on a private data root, so no fixture data can enter a normal
+//!   user profile.
+//! * Routing and capture are keyed by machine *and* engine generation. A window
+//!   record opened under generation N is never reused after the machine restarts;
+//!   the session is dropped with an explicit notice instead of silently
+//!   re-pointing a host window at a different guest process. Binding a window only
+//!   records identity; starting/stopping the helper capture is an explicit
+//!   lifecycle step so retry/rebind/reconnect can reuse the same guest window.
 //! * No screen capture, host input, process control or filesystem access happens
-//!   here. Frames are counted for budget/identity decisions only; the window
-//!   content remains "no picture" until a real helper channel exists.
+//!   here. Frames are validated and counted for budget/identity decisions; the
+//!   pixels come from the adapter and remain "no picture" until a real helper
+//!   channel produces them.
 
 use crate::app_shortcuts::{HostShortcut, ShortcutDispatch};
 use crate::{ServiceError, ServiceErrorCode};
@@ -31,7 +35,9 @@ use taovm_apps::{
     InputDecision, InputRejection, LaunchPlan, ProxyClose, SessionState, plan_launch,
 };
 use taovm_apps_host::{HostPlatform, HostStatus};
-use taovm_apps_protocol::{AppListEntry, FrameBudget, FrameHeader, Generation, StreamId};
+use taovm_apps_protocol::{
+    AppListEntry, FrameBudget, FrameHeader, Generation, HelperErrorCode, StreamId,
+};
 // Re-exported so the view names one surface (`taovm_application::apps`) instead of
 // importing the rule, protocol and host-status crates directly. That keeps the
 // dependency direction checkable, not just conventional.
@@ -278,6 +284,10 @@ pub enum AppsChannelErrorCode {
 pub struct AppsChannelError {
     code: AppsChannelErrorCode,
     message: String,
+    /// Stable helper error when the failure came from an `error` response. It is
+    /// kept separate from `code` so the application can map `permission_denied`
+    /// or `window_gone` without parsing the human message.
+    helper: Option<HelperErrorCode>,
 }
 
 impl AppsChannelError {
@@ -288,12 +298,28 @@ impl AppsChannelError {
         if message.chars().count() > 200 {
             message = message.chars().take(200).collect();
         }
-        Self { code, message }
+        Self {
+            code,
+            message,
+            helper: None,
+        }
+    }
+
+    /// Attach the helper's stable code so capture/input gates can choose a
+    /// precise failure and next step.
+    pub fn with_helper(mut self, helper: HelperErrorCode) -> Self {
+        self.helper = Some(helper);
+        self
     }
 
     /// Stable category used for mapping.
     pub const fn code(&self) -> AppsChannelErrorCode {
         self.code
+    }
+
+    /// Helper code when the failure originated from an `error` response.
+    pub const fn helper(&self) -> Option<HelperErrorCode> {
+        self.helper
     }
 
     /// User-facing text.
@@ -513,7 +539,7 @@ impl AppsInputHold {
     }
 }
 
-/// One bounded input request. The window identity and the helper session
+/// One bounded input request. The window identity, stream and helper session
 /// generation travel with every event so a stale send cannot target a different
 /// guest window or a previous helper session. `machine_generation` is the
 /// routing key; `session_generation` is the frame/input identity.
@@ -522,8 +548,41 @@ pub struct AppsInputRequest<'a> {
     pub machine: MachineId,
     pub machine_generation: u64,
     pub session_generation: u64,
+    /// Stream that currently owns the window. The helper refuses input for any
+    /// other stream of the same app, so a background W2 cannot receive W1 input.
+    pub stream_id: StreamId,
     pub window: &'a WindowRef,
     pub event: &'a AppsInputEvent,
+}
+
+/// One explicit guest-window focus request.
+///
+/// The host focus gate already knows the window is live and has a frame. This
+/// request is what makes the **guest** app/window frontmost; without it the
+/// helper still sees a background app and rejects input even though the host
+/// proxy window looks focused.
+#[derive(Debug, Clone)]
+pub struct AppsFocusRequest<'a> {
+    pub machine: MachineId,
+    pub machine_generation: u64,
+    pub session_generation: u64,
+    pub stream_id: StreamId,
+    pub window: &'a WindowRef,
+}
+
+/// One explicit release of held guest input.
+///
+/// It is separate from `input` on purpose: after a capture failure, a closed
+/// proxy or a lost focus the ordinary input gate must stay closed, but the
+/// guest still has to receive the key/button ups. The helper treats this as a
+/// recovery operation and releases all held input regardless of focus.
+#[derive(Debug, Clone)]
+pub struct AppsReleaseInputRequest<'a> {
+    pub machine: MachineId,
+    pub machine_generation: u64,
+    pub session_generation: u64,
+    pub stream_id: StreamId,
+    pub window: &'a WindowRef,
 }
 
 /// One bounded frame poll. `timeout_millis` is observed by the adapter; the
@@ -615,6 +674,37 @@ pub struct AppsReconnectRequest<'a> {
     pub attempt: &'a str,
 }
 
+/// One capture start for a bound proxy stream.
+///
+/// Binding a window only records identity; the helper must be told which stream
+/// to capture. Keeping this a separate request is what lets retry/reopen/rebind
+/// keep the same guest window while using a new stream id. `session_generation`
+/// is the helper-session identity carried by the frame header, not the engine
+/// generation used to route the connection.
+#[derive(Debug, Clone)]
+pub struct AppsCaptureRequest<'a> {
+    pub machine: MachineId,
+    pub machine_generation: u64,
+    pub session_generation: u64,
+    pub window: &'a WindowRef,
+    pub stream_id: StreamId,
+    pub budget: &'a FrameBudget,
+}
+
+/// One capture stop for a proxy stream.
+///
+/// It is sent on close, retry, reopen, rebind and reattach. The helper treats an
+/// unknown stream as already stopped, so a retried close after a helper restart
+/// remains idempotent.
+#[derive(Debug, Clone)]
+pub struct AppsStopCaptureRequest<'a> {
+    pub machine: MachineId,
+    pub machine_generation: u64,
+    pub session_generation: u64,
+    pub window: &'a WindowRef,
+    pub stream_id: StreamId,
+}
+
 /// Stable port between the application service and a guest-side app helper.
 ///
 /// Implementations must not capture or inject anything on their own; every
@@ -650,6 +740,21 @@ pub trait GuestAppsChannel: Send + Sync {
         machine_generation: u64,
         bundle: &BundleId,
     ) -> Result<IconImage, AppsChannelError>;
+    /// Start capture for one bound window/stream. The application has already
+    /// validated machine/session generations; the adapter must send the exact
+    /// stream id and window identity and must not invent a second stream.
+    fn start_capture(&self, request: &AppsCaptureRequest<'_>) -> Result<(), AppsChannelError>;
+    /// Stop one capture stream. Implementations must make repeated calls
+    /// idempotent; a missing helper is an error, not a silent success.
+    fn stop_capture(&self, request: &AppsStopCaptureRequest<'_>) -> Result<(), AppsChannelError>;
+    /// Make the guest app/window frontmost and bind it as the active input
+    /// target. A helper that cannot confirm focus must return an error; the
+    /// application then keeps the input gate closed.
+    fn focus_window(&self, request: &AppsFocusRequest<'_>) -> Result<(), AppsChannelError>;
+    /// Release all held guest input. This must not require host focus and must
+    /// remain usable after a capture failure or proxy close; otherwise a held
+    /// modifier stays down in the guest.
+    fn release_input(&self, request: &AppsReleaseInputRequest<'_>) -> Result<(), AppsChannelError>;
     /// Poll one frame for a bound stream. Implementations must wait up to
     /// `timeout_millis` and must not queue frames: the host keeps only the newest.
     fn next_frame(
@@ -773,6 +878,29 @@ impl GuestAppsChannel for UnavailableAppsChannel {
         _generation: u64,
         _bundle: &BundleId,
     ) -> Result<IconImage, AppsChannelError> {
+        Err(self.not_ready())
+    }
+
+    /// No helper exists to capture a stream.
+    fn start_capture(&self, _request: &AppsCaptureRequest<'_>) -> Result<(), AppsChannelError> {
+        Err(self.not_ready())
+    }
+
+    /// No helper exists to stop a stream.
+    fn stop_capture(&self, _request: &AppsStopCaptureRequest<'_>) -> Result<(), AppsChannelError> {
+        Err(self.not_ready())
+    }
+
+    /// No guest app can be focused without a helper.
+    fn focus_window(&self, _request: &AppsFocusRequest<'_>) -> Result<(), AppsChannelError> {
+        Err(self.not_ready())
+    }
+
+    /// No guest input exists to release without a helper.
+    fn release_input(
+        &self,
+        _request: &AppsReleaseInputRequest<'_>,
+    ) -> Result<(), AppsChannelError> {
         Err(self.not_ready())
     }
 
@@ -944,6 +1072,18 @@ pub enum AppsWindowCommand {
     AdoptDialogs,
 }
 
+/// One held key/button plus the identity and stream it was sent to.
+///
+/// The identity is retained because a capture failure or proxy close removes the
+/// live session entry; releasing then must still name the guest window that is
+/// holding input. Falling back to the current session record would skip exactly
+/// the failed window the release is meant to recover.
+struct HeldInput {
+    hold: AppsInputHold,
+    window: WindowRef,
+    stream_id: StreamId,
+}
+
 /// Per-machine app state machine around the verified P17a rules.
 ///
 /// The caller owns persistence: [`AppsService::layout`] must be saved after a
@@ -962,9 +1102,9 @@ pub struct AppsService {
     notice: Option<String>,
     rejected_rows: u16,
     /// Keys and buttons that were pressed through this service and have not been
-    /// released yet, with the window they were sent to. They are released on
-    /// focus loss, close, rebind, reconnect or an input failure.
-    held: Vec<(WindowKey, AppsInputHold)>,
+    /// released yet, with the identity and stream they were sent to. They are
+    /// released on focus loss, close, rebind, reconnect or an input failure.
+    held: Vec<(WindowKey, HeldInput)>,
 }
 
 impl AppsService {
@@ -1434,6 +1574,7 @@ impl AppsService {
         allow_launch: bool,
     ) -> Result<AppsOpenResult, ServiceError> {
         let (machine, generation) = self.require_routing()?;
+        self.notice = None;
         let capability = match mode {
             OpenMode::QuickLaunch => AppCapability::QuickLaunch,
             OpenMode::DetachedWindow => AppCapability::DetachedWindowCapture,
@@ -1472,8 +1613,9 @@ impl AppsService {
                 // A proxy can exist without a first frame yet; raising the host
                 // window is still correct, but input focus stays closed until a
                 // frame proves the window is really drawing.
+                let mut host_focused = false;
                 match self.session.focus(key) {
-                    Ok(_) => {}
+                    Ok(_) => host_focused = true,
                     Err(error) if error.code() == AppErrorCode::InputNotReady => {
                         if let Some(stream) = self.session.window(key) {
                             notice = Some(format!(
@@ -1488,15 +1630,27 @@ impl AppsService {
                     }
                     Err(error) => return Err(app_error_to_service(error)),
                 }
+                if host_focused {
+                    self.focus_guest_window(key)?;
+                }
                 AppsOpenStep::Focus { key }
             }
             LaunchPlan::RetryFailedProxy(key) => {
+                self.stop_capture_for(key);
                 let stream_id = self.alloc_stream()?;
                 let ticket = self
                     .session
                     .retry_capture(key, stream_id)
                     .map_err(app_error_to_service)?;
-                notice = Some("上次采集失败，正在重试同一窗口".to_owned());
+                if let Err(error) = self.begin_capture(key, &ticket.window, stream_id) {
+                    notice = Some(format!(
+                        "上次采集失败，重试未启动：{}；{}",
+                        error.message(),
+                        error.hint().unwrap_or("检查屏幕录制权限后重试")
+                    ));
+                } else {
+                    notice = Some("上次采集失败，正在重试同一窗口".to_owned());
+                }
                 AppsOpenStep::Attach {
                     key,
                     window: ticket.window,
@@ -1504,12 +1658,21 @@ impl AppsService {
                 }
             }
             LaunchPlan::ReopenClosedProxy(key) => {
+                self.stop_capture_for(key);
                 let stream_id = self.alloc_stream()?;
                 let ticket = self
                     .session
                     .reopen_proxy(key, stream_id)
                     .map_err(app_error_to_service)?;
-                notice = Some("已重新附着先前关闭的窗口；来宾应用没有被重新启动".to_owned());
+                if let Err(error) = self.begin_capture(key, &ticket.window, stream_id) {
+                    notice = Some(format!(
+                        "窗口代理已重开，但采集未启动：{}；{}",
+                        error.message(),
+                        error.hint().unwrap_or("检查屏幕录制权限后重试")
+                    ));
+                } else {
+                    notice = Some("已重新附着先前关闭的窗口；来宾应用没有被重新启动".to_owned());
+                }
                 AppsOpenStep::Attach {
                     key,
                     window: ticket.window,
@@ -1583,7 +1746,7 @@ impl AppsService {
                 }
             }
         };
-        self.notice = notice.clone();
+        self.notice = notice.clone().or_else(|| self.notice.take());
         Ok(AppsOpenResult {
             step,
             notice,
@@ -1686,9 +1849,18 @@ impl AppsService {
         let _ = self.require_routing()?;
         self.gate(AppCapability::DialogWindows)?;
         let stream_id = self.alloc_stream()?;
-        self.session
-            .bind_dialog(parent, window, stream_id)
-            .map_err(app_error_to_service)
+        let key = self
+            .session
+            .bind_dialog(parent, window.clone(), stream_id)
+            .map_err(app_error_to_service)?;
+        if let Err(error) = self.begin_capture(key, &window, stream_id) {
+            self.notice = Some(format!(
+                "对话框已附着，但采集未启动：{}；{}",
+                error.message(),
+                error.hint().unwrap_or("检查屏幕录制权限后重试")
+            ));
+        }
+        Ok(key)
     }
 
     /// Apply one window command from the proxy window or the overview.
@@ -1708,6 +1880,7 @@ impl AppsService {
                     // over, otherwise the guest keeps a modifier or button down.
                     self.release_held();
                 }
+                self.focus_guest_window(key)?;
             }
             AppsWindowCommand::FocusLost => {
                 // Only the window that still owns focus may release it. Focus
@@ -1719,11 +1892,15 @@ impl AppsService {
                 }
             }
             AppsWindowCommand::Close => {
+                self.release_held();
+                // Stop capture before the rule layer retires the stream. A
+                // failed stop is ignored on purpose: the proxy must still close,
+                // and a dead helper has no stream left to leak.
+                self.stop_capture_for(key);
                 let close: ProxyClose = self
                     .session
                     .close_proxy(key)
                     .map_err(app_error_to_service)?;
-                self.release_held();
                 if close.retained {
                     self.notice = Some(
                         "已关闭宿主窗口；来宾应用与未保存内容保留，重新打开会复用同一窗口"
@@ -1734,22 +1911,42 @@ impl AppsService {
             AppsWindowCommand::Reopen => {
                 let _ = self.require_routing()?;
                 self.gate(AppCapability::DetachedWindowCapture)?;
+                self.stop_capture_for(key);
                 let stream_id = self.alloc_stream()?;
-                self.session
+                let ticket = self
+                    .session
                     .reopen_proxy(key, stream_id)
                     .map_err(app_error_to_service)?;
+                if let Err(error) = self.begin_capture(key, &ticket.window, stream_id) {
+                    self.notice = Some(format!(
+                        "窗口代理已重开，但采集未启动：{}；{}",
+                        error.message(),
+                        error.hint().unwrap_or("检查屏幕录制权限后重试")
+                    ));
+                } else {
+                    self.notice = Some("已重新附着窗口；来宾应用没有被重新启动".to_owned());
+                }
                 self.release_held();
-                self.notice = Some("已重新附着窗口；来宾应用没有被重新启动".to_owned());
             }
             AppsWindowCommand::Retry => {
                 let _ = self.require_routing()?;
                 self.gate(AppCapability::DetachedWindowCapture)?;
+                self.stop_capture_for(key);
                 let stream_id = self.alloc_stream()?;
-                self.session
+                let ticket = self
+                    .session
                     .retry_capture(key, stream_id)
                     .map_err(app_error_to_service)?;
+                if let Err(error) = self.begin_capture(key, &ticket.window, stream_id) {
+                    self.notice = Some(format!(
+                        "采集重试未启动：{}；{}",
+                        error.message(),
+                        error.hint().unwrap_or("检查屏幕录制权限后重试")
+                    ));
+                } else {
+                    self.notice = Some("正在重试采集；应用不会被再次启动".to_owned());
+                }
                 self.release_held();
-                self.notice = Some("正在重试采集；应用不会被再次启动".to_owned());
             }
             AppsWindowCommand::Rebind => {
                 self.rebind_window(key)?;
@@ -1816,8 +2013,23 @@ impl AppsService {
                 self.session
                     .mark_reconnected()
                     .map_err(app_error_to_service)?;
-                self.notice =
-                    Some("应用通道已重连；已关闭与失败的窗口保持原状，需显式恢复".to_owned());
+                // The helper restarted, so every previous capture stream is gone.
+                // Restart only the windows the rule layer said were live; closed
+                // and failed windows stay explicit.
+                let mut restart_failures = 0usize;
+                for ticket in &plan.restart {
+                    if self
+                        .begin_capture(ticket.window.window_id, &ticket.window, ticket.stream_id)
+                        .is_err()
+                    {
+                        restart_failures = restart_failures.saturating_add(1);
+                    }
+                }
+                self.notice = Some(if restart_failures == 0 {
+                    "应用通道已重连；已关闭与失败的窗口保持原状，需显式恢复".to_owned()
+                } else {
+                    format!("应用通道已重连；{restart_failures} 个窗口采集未恢复，可在窗口内重试")
+                });
                 Ok(self.snapshot())
             }
             Err(error) => {
@@ -1872,6 +2084,37 @@ impl AppsService {
         self.session.route_input(key, generation)
     }
 
+    /// Send the explicit guest focus request for a window the rule session has
+    /// already accepted.
+    ///
+    /// Focus is not just host-side state: the helper must activate the owning app
+    /// and bind the exact stream/window before it will accept input. On failure
+    /// the host focus is rolled back so the next input is refused locally too.
+    fn focus_guest_window(&mut self, key: WindowKey) -> Result<(), ServiceError> {
+        let (machine, machine_generation) = self.require_routing()?;
+        let Some(stream) = self.session.window(key) else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::NotFound,
+                "窗口记录不存在，无法聚焦来宾窗口",
+            ));
+        };
+        let window = stream.window().clone();
+        let stream_id = stream.stream_id();
+        let request = AppsFocusRequest {
+            machine,
+            machine_generation,
+            session_generation: self.session.generation().get(),
+            stream_id,
+            window: &window,
+        };
+        if let Err(error) = self.channel.focus_window(&request) {
+            self.session.note_focus_lost();
+            self.release_held();
+            return Err(channel_to_service(error));
+        }
+        Ok(())
+    }
+
     /// Forward one input event to the focused proxy window.
     ///
     /// Order is the contract: validate the value, require the declared+granted
@@ -1895,6 +2138,7 @@ impl AppsService {
             .with_hint("重新附着窗口后再试"));
         };
         let window = stream.window().clone();
+        let stream_id = stream.stream_id();
         let session_generation = self.session.generation().get();
 
         if let Err(error) = self.gate(AppCapability::InputInjection) {
@@ -1917,26 +2161,48 @@ impl AppsService {
             && !self
                 .held
                 .iter()
-                .any(|(held_key, held)| *held_key == key && held == &hold)
+                .any(|(held_key, held)| *held_key == key && held.hold == hold)
         {
-            self.held.push((key, hold));
-        }
-        if let Some(hold) = event.release_target() {
-            self.held
-                .retain(|(held_key, held)| !(*held_key == key && held == &hold));
+            self.held.push((
+                key,
+                HeldInput {
+                    hold,
+                    window: window.clone(),
+                    stream_id,
+                },
+            ));
         }
 
         let result = self.channel.input(&AppsInputRequest {
             machine,
             machine_generation,
             session_generation,
+            stream_id,
             window: &window,
             event: &event,
         });
-        if result.is_err() {
-            // The transport failed mid-gesture; release locally so a recovered
-            // channel cannot inherit a stuck modifier.
-            self.release_held();
+        match &result {
+            Ok(()) => {
+                if let Some(hold) = event.release_target() {
+                    self.held
+                        .retain(|(held_key, held)| !(*held_key == key && held.hold == hold));
+                }
+            }
+            Err(error) => {
+                // The release was not delivered: keep the hold so the recovery
+                // request below can still clear it. On success we only now drop
+                // the local record.
+                if error.helper() == Some(HelperErrorCode::InputNotFocused) {
+                    // The guest app may have left the foreground even though the
+                    // host proxy window still looks active. Clear host focus so
+                    // later events are refused locally instead of repeating the
+                    // same guest refusal.
+                    self.session.note_focus_lost();
+                }
+                // The transport failed mid-gesture; release locally so a
+                // recovered channel cannot inherit a stuck modifier.
+                self.release_held();
+            }
         }
         result.map_err(channel_to_service)
     }
@@ -2043,10 +2309,9 @@ impl AppsService {
         request: &AppsFramePollRequest,
         error: &AppsChannelError,
     ) -> Result<AppsFramePoll, ServiceError> {
-        if matches!(error.code(), AppsChannelErrorCode::Failed) {
-            let _ = self
-                .session
-                .note_capture_failure(request.key, CaptureFailure::TransportLost);
+        if matches!(error.code(), AppsChannelErrorCode::Failed) || error.helper().is_some() {
+            let failure = capture_failure_from_error(error);
+            let _ = self.session.note_capture_failure(request.key, failure);
             self.release_held();
         }
         Err(channel_to_service(error.clone()))
@@ -2060,11 +2325,13 @@ impl AppsService {
     pub fn reattach(&mut self, key: WindowKey) -> Result<WindowKey, ServiceError> {
         let _ = self.require_routing()?;
         self.gate(AppCapability::DetachedWindowCapture)?;
-        let phase = self
-            .session
-            .window(key)
-            .ok_or_else(|| ServiceError::new(ServiceErrorCode::NotFound, "窗口记录不存在"))?
-            .phase();
+        let (phase, window) = {
+            let stream = self
+                .session
+                .window(key)
+                .ok_or_else(|| ServiceError::new(ServiceErrorCode::NotFound, "窗口记录不存在"))?;
+            (stream.phase(), stream.window().clone())
+        };
         if let StreamPhase::Failed(failure) = phase {
             return Err(ServiceError::new(
                 ServiceErrorCode::InvalidState,
@@ -2073,6 +2340,7 @@ impl AppsService {
             .with_hint(failure.hint()));
         }
         self.release_held();
+        self.stop_capture_for(key);
         if phase != StreamPhase::ProxyClosed {
             self.session
                 .close_proxy(key)
@@ -2082,8 +2350,16 @@ impl AppsService {
         self.session
             .reopen_proxy(key, stream_id)
             .map_err(app_error_to_service)?;
-        self.notice =
-            Some("宿主窗口已重新附着；来宾应用与未保存内容保留，应用未被重新启动".to_owned());
+        if let Err(error) = self.begin_capture(key, &window, stream_id) {
+            self.notice = Some(format!(
+                "宿主窗口已重新附着，但采集未启动：{}；{}",
+                error.message(),
+                error.hint().unwrap_or("检查屏幕录制权限后重试")
+            ));
+        } else {
+            self.notice =
+                Some("宿主窗口已重新附着；来宾应用与未保存内容保留，应用未被重新启动".to_owned());
+        }
         Ok(key)
     }
 
@@ -2127,11 +2403,20 @@ impl AppsService {
                     .with_hint("在来宾中重新打开该应用窗口后再试")
             })?;
         let stream_id = self.alloc_stream()?;
+        self.stop_capture_for(key);
         self.session
-            .rebind_window(key, candidate, stream_id)
+            .rebind_window(key, candidate.clone(), stream_id)
             .map_err(app_error_to_service)?;
+        if let Err(error) = self.begin_capture(key, &candidate, stream_id) {
+            self.notice = Some(format!(
+                "已换绑到新的来宾窗口，但采集未启动：{}；{}",
+                error.message(),
+                error.hint().unwrap_or("检查屏幕录制权限后重试")
+            ));
+        } else {
+            self.notice = Some("已换绑到新的来宾窗口；应用没有被再次启动".to_owned());
+        }
         self.release_held();
-        self.notice = Some("已换绑到新的来宾窗口；应用没有被再次启动".to_owned());
         Ok(key)
     }
 
@@ -2177,6 +2462,7 @@ impl AppsService {
             .map(|(_, stream)| stream.window().clone())
             .collect();
         let mut adopted = Vec::new();
+        let mut capture_failures = 0usize;
         for candidate in observed {
             if !candidate.is_well_formed()
                 || !candidate.bundle_id.matches(&bundle)
@@ -2187,25 +2473,47 @@ impl AppsService {
                 continue;
             }
             let stream_id = self.alloc_stream()?;
-            match self.session.bind_dialog(parent, candidate, stream_id) {
-                Ok(key) => adopted.push(key),
+            match self
+                .session
+                .bind_dialog(parent, candidate.clone(), stream_id)
+            {
+                Ok(key) => {
+                    if self.begin_capture(key, &candidate, stream_id).is_err() {
+                        capture_failures = capture_failures.saturating_add(1);
+                    }
+                    adopted.push(key);
+                }
                 // Stream limit or identity conflict: stop; the capability row and
                 // the window state already explain why no more dialogs attach.
                 Err(_) => break,
             }
         }
         if !adopted.is_empty() {
-            self.notice = Some(format!("已附着 {} 个所属对话框", adopted.len()));
+            self.notice = Some(if capture_failures == 0 {
+                format!("已附着 {} 个所属对话框", adopted.len())
+            } else {
+                format!(
+                    "已附着 {} 个所属对话框；{} 个采集未启动，可在窗口内重试",
+                    adopted.len(),
+                    capture_failures
+                )
+            });
         }
         Ok(adopted)
     }
 
-    /// Release every held key and button through the same authenticated channel.
+    /// Release every held key and button through the dedicated release port.
     ///
-    /// Releases bypass the focus gate on purpose: they correct guest state after
-    /// focus was taken away, so refusing them because "there is no focus" would
-    /// leave the guest with stuck input. A failed release is not retried; a lost
-    /// transport drops the guest-side input state with the connection.
+    /// Why this does not reuse ordinary input: the normal input gate requires a
+    /// live, focused, unfailed stream. The whole point of a release is to run
+    /// after focus loss, close or a capture failure, so routing it through that
+    /// gate would skip exactly the keys that can stay stuck. The helper's
+    /// `release_input` is a recovery operation and releases all held input.
+    ///
+    /// One request is enough because the helper clears its whole held-state set;
+    /// the stored window/stream only proves the request belongs to this session.
+    /// A failed request is not retried; a lost transport makes the helper clear
+    /// state on EOF.
     fn release_held(&mut self) {
         if self.held.is_empty() {
             return;
@@ -2214,24 +2522,17 @@ impl AppsService {
         let Some(machine_generation) = self.machine_generation else {
             return;
         };
+        let Some((_, first)) = held.into_iter().next() else {
+            return;
+        };
         let session_generation = self.session.generation().get();
-        for (key, hold) in held {
-            let Some(stream) = self.session.window(key) else {
-                continue;
-            };
-            if stream.phase() == StreamPhase::ProxyClosed || stream.failure().is_some() {
-                continue;
-            }
-            let window = stream.window().clone();
-            let event = hold.release_event();
-            let _ = self.channel.input(&AppsInputRequest {
-                machine: self.machine,
-                machine_generation,
-                session_generation,
-                window: &window,
-                event: &event,
-            });
-        }
+        let _ = self.channel.release_input(&AppsReleaseInputRequest {
+            machine: self.machine,
+            machine_generation,
+            session_generation,
+            stream_id: first.stream_id,
+            window: &first.window,
+        });
     }
 
     /// Offer one frame header to the session without pixels. [`AppsService::next_frame`]
@@ -2258,9 +2559,95 @@ impl AppsService {
     /// Bind one main window after the adapter returned its identity.
     fn bind_main(&mut self, window: WindowRef) -> Result<WindowKey, ServiceError> {
         let stream_id = self.alloc_stream()?;
-        self.session
-            .bind_main_window(window, stream_id)
-            .map_err(app_error_to_service)
+        let key = self
+            .session
+            .bind_main_window(window.clone(), stream_id)
+            .map_err(app_error_to_service)?;
+        if let Err(error) = self.begin_capture(key, &window, stream_id) {
+            // Binding succeeded, so the window remains visible with an explicit
+            // capture failure. Returning an error here would make the caller
+            // think no proxy was created and invite a second launch.
+            self.notice = Some(format!(
+                "窗口已附着，但采集未启动：{}；{}",
+                error.message(),
+                error.hint().unwrap_or("检查屏幕录制权限后重试")
+            ));
+        }
+        Ok(key)
+    }
+
+    /// Ask the adapter to start capture for a bound stream.
+    ///
+    /// The rule layer deliberately does not start capture on bind: a retry,
+    /// reopen or rebind reuses the same guest window with a new stream id, and
+    /// only the application knows when that identity is ready. A failed start is
+    /// recorded against the window as a precise capture failure (permission,
+    /// window gone, transport) instead of surfacing as "no picture".
+    ///
+    /// A start error can also be a host-side timeout after the helper actually
+    /// began ScreenCaptureKit; therefore every error path sends a best-effort
+    /// `stop_capture` for the same stream before recording the failure. Without
+    /// it a late helper success would keep sending frames for a stream the host
+    /// already abandoned; a stop error never masks the original failure.
+    fn begin_capture(
+        &mut self,
+        key: WindowKey,
+        window: &WindowRef,
+        stream_id: StreamId,
+    ) -> Result<(), ServiceError> {
+        let Some(machine_generation) = self.machine_generation else {
+            // The isolated fixture serves synthetic frames without a live engine
+            // generation; there is no adapter capture to start.
+            return Ok(());
+        };
+        let budget = self.session.budget();
+        let request = AppsCaptureRequest {
+            machine: self.machine,
+            machine_generation,
+            session_generation: self.session.generation().get(),
+            window,
+            stream_id,
+            budget: &budget,
+        };
+        match self.channel.start_capture(&request) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let stop_request = AppsStopCaptureRequest {
+                    machine: self.machine,
+                    machine_generation,
+                    session_generation: self.session.generation().get(),
+                    window,
+                    stream_id,
+                };
+                let _ = self.channel.stop_capture(&stop_request);
+                let failure = capture_failure_from_error(&error);
+                let _ = self.session.note_capture_failure(key, failure);
+                self.release_held();
+                Err(channel_to_service(error))
+            }
+        }
+    }
+
+    /// Ask the adapter to stop capture for a stream that is about to be closed,
+    /// retried or rebound. Errors are intentionally ignored: the host window
+    /// must still close, and a helper that is already gone has no stream left.
+    fn stop_capture_for(&mut self, key: WindowKey) {
+        let Some(stream) = self.session.window(key) else {
+            return;
+        };
+        let window = stream.window().clone();
+        let stream_id = stream.stream_id();
+        let Some(machine_generation) = self.machine_generation else {
+            return;
+        };
+        let request = AppsStopCaptureRequest {
+            machine: self.machine,
+            machine_generation,
+            session_generation: self.session.generation().get(),
+            window: &window,
+            stream_id,
+        };
+        let _ = self.channel.stop_capture(&request);
     }
 
     /// Remember the last use for the "recently used" view.
@@ -2286,6 +2673,19 @@ impl AppsService {
 /// programming error, not a user-visible state.
 fn fresh_session() -> GuestAppSession {
     GuestAppSession::new(FrameBudget::single_app()).expect("单应用帧预算常量必须通过校验")
+}
+
+/// Map a channel failure to a capture failure for the rule layer. A helper code
+/// is authoritative; otherwise a transport failure stays transport and every
+/// other refusal is a generic capture failure. Never returns success.
+fn capture_failure_from_error(error: &AppsChannelError) -> CaptureFailure {
+    error
+        .helper()
+        .map(CaptureFailure::from_helper)
+        .unwrap_or(match error.code() {
+            AppsChannelErrorCode::Failed => CaptureFailure::TransportLost,
+            _ => CaptureFailure::CaptureFailed,
+        })
 }
 
 /// Validate one host input event before it can reach the channel. Bounds are
@@ -2480,6 +2880,27 @@ mod tests {
         /// Attempts forwarded to the adapter; proves a refusal is not retried
         /// inside the application layer.
         reconnect_calls: u32,
+        /// Capture lifecycle observed by the adapter. The application must ask
+        /// for a stream only after binding, and must stop it before closing or
+        /// rebinding; a view-only test cannot prove that.
+        capture_starts: Vec<(u64, StreamId)>,
+        capture_stops: Vec<(u64, StreamId)>,
+        /// Force `start_capture` to fail with a permission code so the window
+        /// failure path is exercised without a real helper.
+        fail_start_capture: bool,
+        /// When failing, emulate a transport timeout instead of a helper
+        /// permission refusal so cleanup is tested on the timeout path too.
+        fail_start_transport: bool,
+        /// Focus requests forwarded to the adapter; the application must not
+        /// only update its own focus flag.
+        focus_calls: Vec<(u64, StreamId)>,
+        /// Explicit release requests. They must still be sent after a capture
+        /// failure or proxy close, unlike ordinary input.
+        release_calls: Vec<(u64, StreamId)>,
+        /// Force the adapter focus request to fail.
+        fail_focus: bool,
+        /// Force ordinary input to fail with this helper code.
+        fail_input: Option<HelperErrorCode>,
     }
 
     impl TestChannel {
@@ -2570,6 +2991,50 @@ mod tests {
         /// Number of reconnect handshakes forwarded to the adapter.
         fn reconnect_calls(&self) -> u32 {
             self.state.lock().unwrap().reconnect_calls
+        }
+
+        /// `(session_generation, stream_id)` for each capture start.
+        fn capture_starts(&self) -> Vec<(u64, StreamId)> {
+            self.state.lock().unwrap().capture_starts.clone()
+        }
+
+        /// `(session_generation, stream_id)` for each capture stop.
+        fn capture_stops(&self) -> Vec<(u64, StreamId)> {
+            self.state.lock().unwrap().capture_stops.clone()
+        }
+
+        /// Make the next capture start fail with a permission refusal.
+        fn fail_start_capture(&self, fail: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.fail_start_capture = fail;
+            state.fail_start_transport = false;
+        }
+
+        /// Make the next capture start fail like a host-side transport timeout.
+        fn fail_start_capture_transport(&self, fail: bool) {
+            let mut state = self.state.lock().unwrap();
+            state.fail_start_capture = fail;
+            state.fail_start_transport = fail;
+        }
+
+        /// Focus requests forwarded to the adapter.
+        fn focus_calls(&self) -> Vec<(u64, StreamId)> {
+            self.state.lock().unwrap().focus_calls.clone()
+        }
+
+        /// Explicit release requests forwarded to the adapter.
+        fn release_calls(&self) -> Vec<(u64, StreamId)> {
+            self.state.lock().unwrap().release_calls.clone()
+        }
+
+        /// Make the adapter focus request fail.
+        fn fail_focus(&self, fail: bool) {
+            self.state.lock().unwrap().fail_focus = fail;
+        }
+
+        /// Make ordinary input fail with a helper code such as `input_not_focused`.
+        fn fail_input_with(&self, code: HelperErrorCode) {
+            self.state.lock().unwrap().fail_input = Some(code);
         }
     }
 
@@ -2723,6 +3188,13 @@ mod tests {
                 .input_generations
                 .push((request.machine_generation, request.session_generation));
             state.input_calls.push(request.event.clone());
+            if let Some(code) = state.fail_input {
+                return Err(AppsChannelError::new(
+                    AppsChannelErrorCode::Rejected,
+                    "测试：输入被拒绝",
+                )
+                .with_helper(code));
+            }
             Ok(())
         }
 
@@ -2745,6 +3217,70 @@ mod tests {
                     ),
                 ));
             }
+            Ok(())
+        }
+
+        /// Record a start and optionally refuse it with the permission code.
+        fn start_capture(&self, request: &AppsCaptureRequest<'_>) -> Result<(), AppsChannelError> {
+            let mut state = self.state.lock().unwrap();
+            state
+                .capture_starts
+                .push((request.session_generation, request.stream_id));
+            if state.fail_start_capture {
+                if state.fail_start_transport {
+                    return Err(AppsChannelError::new(
+                        AppsChannelErrorCode::Failed,
+                        "测试：采集启动超时",
+                    ));
+                }
+                return Err(AppsChannelError::new(
+                    AppsChannelErrorCode::Rejected,
+                    "测试：屏幕录制未授权",
+                )
+                .with_helper(HelperErrorCode::ScreenRecordingNotGranted));
+            }
+            Ok(())
+        }
+
+        /// Record the stop; repeated stops are allowed and idempotent.
+        fn stop_capture(
+            &self,
+            request: &AppsStopCaptureRequest<'_>,
+        ) -> Result<(), AppsChannelError> {
+            self.state
+                .lock()
+                .unwrap()
+                .capture_stops
+                .push((request.session_generation, request.stream_id));
+            Ok(())
+        }
+
+        /// Record a guest focus request; optionally refuse it.
+        fn focus_window(&self, request: &AppsFocusRequest<'_>) -> Result<(), AppsChannelError> {
+            let mut state = self.state.lock().unwrap();
+            state
+                .focus_calls
+                .push((request.session_generation, request.stream_id));
+            if state.fail_focus {
+                return Err(AppsChannelError::new(
+                    AppsChannelErrorCode::Rejected,
+                    "测试：来宾窗口未获得焦点",
+                )
+                .with_helper(HelperErrorCode::InputNotFocused));
+            }
+            Ok(())
+        }
+
+        /// Record an explicit release even when the stream is failed/closed.
+        fn release_input(
+            &self,
+            request: &AppsReleaseInputRequest<'_>,
+        ) -> Result<(), AppsChannelError> {
+            self.state
+                .lock()
+                .unwrap()
+                .release_calls
+                .push((request.session_generation, request.stream_id));
             Ok(())
         }
     }
@@ -3204,19 +3740,101 @@ mod tests {
             AppDisplayName::parse("Safari").unwrap(),
         );
         channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
-        let mut service = service(channel);
+        let mut service = service(channel.clone());
         service.refresh().unwrap();
         let key = open_safari(&mut service);
+        assert_eq!(channel.capture_starts().len(), 1);
         let closed = service
             .window_command(key, AppsWindowCommand::Close)
             .unwrap();
         assert_eq!(closed.windows.len(), 1);
         assert_eq!(closed.windows[0].phase, StreamPhase::ProxyClosed);
+        assert_eq!(channel.capture_stops().len(), 1);
 
         let reopened = service
             .window_command(key, AppsWindowCommand::Reopen)
             .unwrap();
         assert_eq!(reopened.windows[0].phase, StreamPhase::AwaitingFirstFrame);
+        assert_eq!(channel.capture_starts().len(), 2);
+    }
+
+    /// A permission refusal from the capture start is a visible window failure,
+    /// not a proxy that silently waits for a frame that will never arrive.
+    #[test]
+    fn capture_start_failure_is_recorded_as_permission_denied() {
+        let channel = TestChannel::new();
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
+        channel.fail_start_capture(true);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_detached(&mut service, "com.apple.Safari");
+        let snapshot = service.snapshot();
+        let window = snapshot.window(key).expect("proxy window remains visible");
+        assert_eq!(window.failure, Some(CaptureFailure::PermissionDenied));
+        assert!(
+            snapshot
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("采集未启动")),
+            "notice must explain the blocked capture: {:?}",
+            snapshot.notice
+        );
+        assert_eq!(channel.capture_starts().len(), 1);
+    }
+
+    /// A timed-out/failed start must still send stop_capture for the same stream
+    /// so a late ScreenCaptureKit success cannot leave an orphan stream sending
+    /// frames after the host dropped the stream expectation.
+    #[test]
+    fn failed_capture_start_sends_stop_for_the_same_stream() {
+        let channel = TestChannel::new();
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
+        channel.fail_start_capture_transport(true);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_detached(&mut service, "com.apple.Safari");
+        let starts = channel.capture_starts();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            channel.capture_stops(),
+            vec![(starts[0].0, starts[0].1)],
+            "failed/timed-out start must clean up the stream it staged"
+        );
+        let snapshot = service.snapshot();
+        let window = snapshot.window(key).expect("proxy window remains visible");
+        assert_eq!(window.failure, Some(CaptureFailure::TransportLost));
+    }
+
+    /// Reconnect restarts capture for live proxies but never relaunches an app.
+    #[test]
+    fn reconnect_restarts_capture_without_relaunching() {
+        let channel = TestChannel::new();
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let _ = open_detached(&mut service, "com.apple.Safari");
+        assert_eq!(channel.open_calls(), 1);
+        assert_eq!(channel.capture_starts().len(), 1);
+
+        service.reconnect().unwrap();
+        assert_eq!(
+            channel.open_calls(),
+            1,
+            "reconnect must not open the app again"
+        );
+        assert_eq!(channel.capture_starts().len(), 2);
     }
 
     /// A generation change drops proxy records with a notice and keeps pins.
@@ -3923,15 +4541,11 @@ mod tests {
         service
             .window_command(key, AppsWindowCommand::FocusLost)
             .unwrap();
-        let calls = channel.input_calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(channel.input_calls().len(), 1, "no synthetic key event");
         assert_eq!(
-            calls[1],
-            AppsInputEvent::Key {
-                key: "a".to_owned(),
-                modifiers: AppsKeyModifiers::none(),
-                pressed: false,
-            }
+            channel.release_calls().len(),
+            1,
+            "explicit release must be sent after focus loss"
         );
         assert!(!service.snapshot().windows[0].input_ready);
     }
@@ -4017,14 +4631,11 @@ mod tests {
         service
             .window_command(key, AppsWindowCommand::FocusLost)
             .unwrap();
-        let calls = channel.input_calls();
+        assert_eq!(channel.input_calls().len(), 2);
         assert_eq!(
-            calls.last(),
-            Some(&AppsInputEvent::Key {
-                key: "s".to_owned(),
-                modifiers: chord,
-                pressed: false,
-            })
+            channel.release_calls().len(),
+            1,
+            "a chord release is one explicit recovery request"
         );
     }
 
@@ -4067,13 +4678,11 @@ mod tests {
         service
             .window_command(key, AppsWindowCommand::FocusLost)
             .unwrap();
+        assert_eq!(channel.input_calls().len(), 1);
         assert_eq!(
-            channel.input_calls().last(),
-            Some(&AppsInputEvent::Key {
-                key: "shift".to_owned(),
-                modifiers: shift,
-                pressed: false,
-            })
+            channel.release_calls().len(),
+            1,
+            "a modifier pressed alone must still be released"
         );
     }
 
@@ -4141,14 +4750,10 @@ mod tests {
             )
             .unwrap();
         service.reconnect().unwrap();
-        let calls = channel.input_calls();
-        assert_eq!(
-            calls.last(),
-            Some(&AppsInputEvent::PointerButton {
-                button: AppsPointerButton::Left,
-                pressed: false,
-            })
-        );
+        assert_eq!(channel.release_calls().len(), 1);
+        // The press itself stays in the input history; no synthesized key-up is
+        // expected because release is its own recovery request now.
+        assert_eq!(channel.input_calls().len(), 1);
         let error = service
             .send_input(
                 key,
@@ -4362,16 +4967,200 @@ mod tests {
             .window_command(second, AppsWindowCommand::Focus)
             .unwrap();
         assert_eq!(snapshot.focused, Some(second));
-        let calls = channel.input_calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(channel.input_calls().len(), 1);
         assert_eq!(
-            calls[1],
-            AppsInputEvent::Key {
-                key: "a".to_owned(),
-                modifiers: AppsKeyModifiers::none(),
-                pressed: false,
-            },
+            channel.release_calls().len(),
+            1,
             "切到另一窗口前必须释放旧窗口按下的键"
+        );
+        let focuses = channel.focus_calls();
+        assert_eq!(
+            focuses.len(),
+            2,
+            "both focus gestures must reach the helper"
+        );
+        assert_ne!(focuses[0].1, focuses[1].1, "each window has its own stream");
+    }
+
+    /// A failed or closed stream must still receive the explicit release. The
+    /// ordinary input gate would skip it, which is exactly how a held modifier
+    /// survives a capture failure.
+    #[test]
+    fn release_survives_capture_failure_and_proxy_close() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        let entry = named_entry("com.apple.Safari", "Safari").unwrap();
+        channel.push_entry(entry.bundle_id().clone(), entry.display_name().clone());
+        let safari = window(21, 4242, "com.apple.Safari");
+        channel.set_windows(vec![safari.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_detached(&mut service, "com.apple.Safari");
+        let generation = service.session_generation();
+        assert!(
+            service
+                .accept_frame(&frame_header(&safari, generation, 1, 0, 32, 16), 0)
+                .is_accepted()
+        );
+        service
+            .window_command(key, AppsWindowCommand::Focus)
+            .unwrap();
+        let shift = AppsKeyModifiers {
+            shift: true,
+            ..AppsKeyModifiers::none()
+        };
+        service
+            .send_input(
+                key,
+                AppsInputEvent::Key {
+                    key: "shift".to_owned(),
+                    modifiers: shift,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+
+        service
+            .note_capture_failure(key, CaptureFailure::CaptureFailed)
+            .unwrap();
+        assert_eq!(
+            channel.release_calls().len(),
+            1,
+            "failed stream must still release held input"
+        );
+
+        service
+            .window_command(key, AppsWindowCommand::Close)
+            .unwrap();
+        // The first release already cleared held state; closing a failed proxy
+        // must not invent a second release, but the stop must still be sent.
+        assert_eq!(channel.release_calls().len(), 1);
+        assert_eq!(channel.capture_stops().len(), 1);
+    }
+
+    /// Focus is not complete until the adapter confirms the guest window. A
+    /// refusal rolls the host focus back rather than pretending input is ready.
+    #[test]
+    fn focus_requires_adapter_confirmation_and_rolls_back_on_failure() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        let entry = named_entry("com.apple.Safari", "Safari").unwrap();
+        channel.push_entry(entry.bundle_id().clone(), entry.display_name().clone());
+        let safari = window(21, 4242, "com.apple.Safari");
+        channel.set_windows(vec![safari.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_detached(&mut service, "com.apple.Safari");
+        let generation = service.session_generation();
+        assert!(
+            service
+                .accept_frame(&frame_header(&safari, generation, 1, 0, 32, 16), 0)
+                .is_accepted()
+        );
+
+        channel.fail_focus(true);
+        let error = service
+            .window_command(key, AppsWindowCommand::Focus)
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+        assert_eq!(service.snapshot().focused, None);
+        assert_eq!(channel.focus_calls().len(), 1);
+
+        channel.fail_focus(false);
+        service
+            .window_command(key, AppsWindowCommand::Focus)
+            .unwrap();
+        assert_eq!(service.snapshot().focused, Some(key));
+        assert_eq!(channel.focus_calls().len(), 2);
+    }
+
+    /// An input rejection caused by the guest app leaving the foreground must
+    /// clear host focus; otherwise every later event repeats the same refusal.
+    #[test]
+    fn guest_focus_refusal_clears_host_focus() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        let entry = named_entry("com.apple.Safari", "Safari").unwrap();
+        channel.push_entry(entry.bundle_id().clone(), entry.display_name().clone());
+        let safari = window(21, 4242, "com.apple.Safari");
+        channel.set_windows(vec![safari.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_detached(&mut service, "com.apple.Safari");
+        let generation = service.session_generation();
+        assert!(
+            service
+                .accept_frame(&frame_header(&safari, generation, 1, 0, 32, 16), 0)
+                .is_accepted()
+        );
+        service
+            .window_command(key, AppsWindowCommand::Focus)
+            .unwrap();
+        channel.fail_input_with(HelperErrorCode::InputNotFocused);
+        let error = service
+            .send_input(
+                key,
+                AppsInputEvent::Key {
+                    key: "a".to_owned(),
+                    modifiers: AppsKeyModifiers::none(),
+                    pressed: true,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+        assert_eq!(service.snapshot().focused, None);
+        assert_eq!(channel.release_calls().len(), 1);
+    }
+
+    /// If the key-up itself is refused, the local hold must remain long enough
+    /// for the recovery request to clear it. Dropping the hold before the send
+    /// would leave exactly the key that failed stuck in the guest.
+    #[test]
+    fn failed_release_event_still_triggers_recovery_release() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        let entry = named_entry("com.apple.Safari", "Safari").unwrap();
+        channel.push_entry(entry.bundle_id().clone(), entry.display_name().clone());
+        let safari = window(21, 4242, "com.apple.Safari");
+        channel.set_windows(vec![safari.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_detached(&mut service, "com.apple.Safari");
+        let generation = service.session_generation();
+        assert!(
+            service
+                .accept_frame(&frame_header(&safari, generation, 1, 0, 32, 16), 0)
+                .is_accepted()
+        );
+        service
+            .window_command(key, AppsWindowCommand::Focus)
+            .unwrap();
+        service
+            .send_input(
+                key,
+                AppsInputEvent::Key {
+                    key: "a".to_owned(),
+                    modifiers: AppsKeyModifiers::none(),
+                    pressed: true,
+                },
+            )
+            .unwrap();
+        channel.fail_input_with(HelperErrorCode::InputNotFocused);
+        let error = service
+            .send_input(
+                key,
+                AppsInputEvent::Key {
+                    key: "a".to_owned(),
+                    modifiers: AppsKeyModifiers::none(),
+                    pressed: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+        assert_eq!(
+            channel.release_calls().len(),
+            1,
+            "the undelivered key-up must be retried through release_input"
         );
     }
 

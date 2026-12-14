@@ -92,9 +92,9 @@
   来宾由宿主目标/注册表约束。
 - 帧：4 字节大端长度 + JSON，64 KiB 上限；半帧超时保留缓冲。
 - 可选能力 `clipboard_text`、`clipboard_image`、`clipboard_files`、`file_transfer`、
-  `shared_folders` 由两端显式声明才进入交集。产品宿主按配置声明：文本需窄适配器
+  `shared_folders`、`guest_exec`、`apps` 由两端显式声明才进入交集（Tools 一次声明并集，不互相覆盖）。产品宿主按配置声明：文本需窄适配器
   就绪；共享服务启用时声明 `shared_folders`/`file_transfer`，但初始记录为空，
-  协商成功不代表任何宿主目录可访问。图片/文件剪贴板仍不进入产品默认路径。
+  协商成功不代表任何宿主目录可访问。图片/文件剪贴板仍不进入产品默认路径。应用助手中继只在双方声明 `apps` 时启用，附着在同一已认证会话；宿主不发送helper路径/参数/命令行，也不新增监听。
 - 不支持 TLS 会话恢复/0-RTT。
 
 ## 5. 消息
@@ -265,6 +265,9 @@ sealed = XChaCha20-Poly1305(key, nonce=随机 24B, aad, plaintext = 当前 run_s
   "store": {
     "kind": "platform",
     "path": "<可选：本用户持久数据目录>"
+  },
+  "apps": {
+    "max_polls": 1
   }
 }
 ```
@@ -293,14 +296,25 @@ sealed = XChaCha20-Poly1305(key, nonce=随机 24B, aad, plaintext = 当前 run_s
 | `agent.poll_ms` | 否 | 文本轮询间隔，50..=5000，默认 250 |
 | `agent.max_ticks` | 否 | 只用于有界验收：达到轮询次数后正常退出 |
 | `store` | 是 | `platform`（产品）或 `memory`（测试）；`protected_file` 仅测试构建 |
+| `apps` | 否 | 显式启用应用助手中继；与 `transfer`/`exec`/`agent` 同处一份配置时附着在同一条已认证会话上，不另开连接、不取代其他数据面；`--apps` 单独模式只启用中继。`apps.max_polls` 仅用于有界验收（省略即随会话持续轮询）；配置不接受 helper 路径/参数 |
 
 **不存在 `run_secret`、`token`、`pairing_code`、`mode`、`generation` 字段**；携带任一字段会因
 未知字段被拒绝。一次性配对码只在启动后由用户从控制终端输入（无回显）；输入允许带
 分组 `-` 与空白，工具去掉后严格校验 64 位十六进制。
 
-启动形态：无参数（交互式配对）或 `--agent`（LaunchAgent 入口）。其他参数一律拒绝，
+启动形态：无参数（交互式配对）、`--agent`（后台入口）或 `--apps`（仅应用助手中继循环，或与显式 `transfer`/`exec` 配置组合）。其他参数与组合一律拒绝，
 避免秘密进入进程表。两种形态都从 stdin 读同一份**不含秘密**的配置；launchd 用
 `StandardInPath` 提供文件。
+
+应用助手中继的 `--apps`/`apps` 不会为同一次运行再开一个 `open_session()`：`transfer` 计划、
+`exec` 循环与 `--agent` 循环都把 `apps_poll` 推进并入同一 P12 会话（`data.p12_mut()`），
+文本、共享文件、命令与应用控制共用一个 TLS 连接。仅当用户另起第二个 Tools 进程时，才按
+同机新会话规则取代旧会话。宿主每会话最多 4 条采集流、32 条普通待取命令加 8 条优先恢复命令
+（释放/停止采集/关闭/重启助手优先入队并先出队，普通队列满时仍可释放输入）；Tools 每轮先 poll 并处理
+控制/用户接管，再最多转发 4 条助手控制响应（释放/停止回复优先，等待期间暂停帧批次至多 1 秒），
+最后在多待发流间轮转、每次一块、合计最多 8 个 32 KiB 帧分块，画面不进入控制面/MCP 响应。
+文件/图片每 4 块、宿主动作每 4 个切片一次，片间推进应用与命令控制面；切片尾未发出的 P13 ack 保存在
+会话内于下一片首个 Poll 送出，真实回环 TLS 回归覆盖跨片确认与撤销优先。
 
 ### 6.1 `--agent`（P12h/P12j/P12l）
 
@@ -601,6 +615,10 @@ P12j/P12k 追加覆盖（真实回环 TCP + rustls）：
 - 分类回归：`peer_rejected_channel_is_transient`、
   `only_rejected_run_credentials_trigger_a_device_refresh`、
   `retry_budget_uses_attempts_and_window`、`rejected_refresh_does_not_require_a_new_pairing`。
+- P17/P18 应用中继组合：`taovm-guest-host` 的真实回环 TLS 测试在同一会话上完成文本、
+  固定命令、应用握手/512 条目录分块/分块帧/断线重连；`taovm-apps-host` 覆盖权限撤销降级、
+  释放非输入证据与采集流上限；`taovm-tools` 覆盖固定 sibling helper、epoch 隔离、最新帧覆盖
+  与配置/`--apps` 严格校验。
 
 双进程（真实宿主/工具进程）验收在隔离工作区完成，未随本仓库发布，由主控独立复验。
 
@@ -643,6 +661,9 @@ P12j/P12k/P12l 追加：续接必须由本机用户批准（未批准不发凭�
   非秘密示例配置，未在 macOS 构建或安装。`--agent` 已实现“同代次恢复、受控重启后
   请求批准并接入文本面”，但真实 launchd 会话、Keychain 首次访问、真实剪贴板与 TCC
   均未验证；不得据此声称已获系统授权。
+- **应用助手通道**：Swift 未在 macOS 编译，真实目录/图标/窗口/采集/TCC/输入与
+  `taovm-tools --apps` 真实 helper 子进程未验证；Windows 上只验证受控回环 TLS 双端
+  （同一会话多数据面、断线重连、释放语义与权限降级），不能替代真实来宾验收。
 - **固定端点的真实可达性**：宿主端口现在按机器固定，但“来宾 → 宿主”的最后一段
   仍需要可复现的转发（Stambha NAT 固定端口或用户自备）。本轮没有实现端点发现，
   候选 `10.0.2.2:<port>` 始终标记未验证；未在真实 NAT 下实测。

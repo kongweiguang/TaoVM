@@ -1541,7 +1541,9 @@ impl Workbench {
                             .child(tile)
                             .disabled(!enabled)
                             .when(!enabled, |this| {
-                                this.tooltip("应用目录不可用；接入 macOS 应用助手后重试")
+                                this.tooltip(
+                                    "应用目录不可用；先在来宾运行 TaoVM Tools 应用助手后重试",
+                                )
                             })
                             .when(enabled, |this| {
                                 this.tooltip(if self.apps.mode == GroupKind::DetachedWindow {
@@ -1564,7 +1566,7 @@ impl Workbench {
                     if catalog_usable {
                         "从“添加应用…”选择要固定到这里的应用。"
                     } else {
-                        "应用目录尚未接入；这里不会放示例应用或占位图标。"
+                        "应用目录尚未就绪；在来宾运行 taovm-tools --apps 后再刷新，这里不会放示例应用或占位图标。"
                     },
                     11.5,
                 ));

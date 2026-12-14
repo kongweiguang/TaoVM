@@ -1323,7 +1323,172 @@ fn tls_host_initiated_text_image_and_file_reach_guest() {
         .unwrap();
     assert_eq!(sink.file_sets().len(), 1);
     assert_eq!(sink.file_sets()[0][0].bytes.len(), 40_000);
+    // 文件发送完成后用有界切片继续：确认跨切片不会丢失，后续宿主动作仍
+    // 能推进；撤销在下一片请求中立即暴露，不会等整份接收结束。
     session.close(&mut guest.service).unwrap();
+}
+
+/// 有界接收切片在返回时保留未发出的确认，下一次 Poll 先送出；撤销与
+/// 后续动作都在单片上限内被观察到，不被大文件接收拖延。
+#[test]
+fn tls_bounded_host_actions_preserve_ack_and_surface_revocation() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_source_root = TempDir::new().unwrap();
+    let guest_destination_root = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let mut host_service = text_service(host_staging.path(), TransferLimits::default());
+    let host_source_mount = add_mount(
+        &mut host_service,
+        host_source_root.path(),
+        target,
+        MountAccess::ReadOnly,
+    );
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .service_mut()
+        .set_focus(target)
+        .unwrap();
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    let guest_destination_mount = add_mount(
+        &mut guest_service,
+        guest_destination_root.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    enable_image_clipboard(&harness, &mut guest.service, &session);
+    let host_session = harness.state().lock().unwrap().latest_session().unwrap();
+    let host_state = harness.state();
+    let mut sink = MemoryClipboard::default();
+    // 先完成 Mounts 交互，使后续动作序列固定为 Offer/Chunk/Finish。
+    assert_eq!(
+        session
+            .receive_host_actions(&mut guest.service, &mut sink)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 4)
+            .unwrap(),
+        0
+    );
+
+    fs::write(
+        host_source_root.path().join("bounded.bin"),
+        vec![7u8; 10_000],
+    )
+    .unwrap();
+    host_state
+        .lock()
+        .unwrap()
+        .queue_host_file_to_guest(
+            host_session,
+            guest_destination_mount.as_uuid(),
+            host_source_mount,
+            RelativePath::parse("bounded.bin").unwrap(),
+            FileName::parse("bounded.bin").unwrap(),
+        )
+        .unwrap();
+    // 第一片只处理 Offer + 单块 Chunk，不提交文件；ChunkAck 留在会话内。
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 2)
+            .unwrap(),
+        2
+    );
+    assert!(
+        !guest_destination_root.path().join("bounded.bin").exists(),
+        "bounded slice must not run Finish before its own chunk"
+    );
+    // 第二片先送上一片遗留的 ChunkAck，正好处理 FileFinish 后按上限返回；
+    // 此时 Commit 确认仍挂起。
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 1)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fs::read(guest_destination_root.path().join("bounded.bin")).unwrap(),
+        vec![7u8; 10_000]
+    );
+    host_state
+        .lock()
+        .unwrap()
+        .queue_host_text(host_session, "after file".to_owned())
+        .unwrap();
+    // 下一片必须先把 Commit 确认送出，宿主的文件任务才会出队并让后面的
+    // 文本动作到达；若切片丢确认，这里只能看到 Idle 而收不到文本。
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 4)
+            .unwrap(),
+        1
+    );
+    assert_eq!(sink.last_text(), Some("after file"));
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 4)
+            .unwrap(),
+        0
+    );
+
+    host_state
+        .lock()
+        .unwrap()
+        .queue_host_file_to_guest(
+            host_session,
+            guest_destination_mount.as_uuid(),
+            host_source_mount,
+            RelativePath::parse("bounded.bin").unwrap(),
+            FileName::parse("bounded2.bin").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 1)
+            .unwrap(),
+        1
+    );
+    let fingerprint = harness.authority.paired_guests()[0].fingerprint.clone();
+    harness.authority.revoke(&fingerprint).unwrap();
+    let error = session
+        .receive_host_actions_limited(&mut guest.service, &mut sink, 1)
+        .unwrap_err();
+    match error {
+        IntegrationError::Protocol(ProtocolError::Denied(DenialReason::IdentityRevoked)) => {}
+        other => panic!("bounded slice must surface revocation immediately: {other}"),
+    }
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .revoke_guest(target)
+        .unwrap();
 }
 
 /// 受限共享目录的真实 TLS 闭环：列举、宿主→来宾取回、来宾→宿主写入、

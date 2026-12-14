@@ -10,7 +10,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `build-user-package.sh` | 在 macOS 构建主机上编译 `taovm-tools` 并打包成 `TaoVM-Tools-<版本>-aarch64-apple-darwin.tar.gz`；只打包，不安装 |
+| `build-user-package.sh` | 在 macOS 构建主机上编译 `taovm-tools` 与 Swift `taovm-apps-helper`，并打包成 `TaoVM-Tools-<版本>-aarch64-apple-darwin.tar.gz`；只打包，不安装 |
 | `install-user.sh` | 由用户解包后手动运行；安装到 `~/Library/Application Support/TaoVM/Tools`，不需要 sudo |
 | `com.taovm.tools.plist` | 用户级 LaunchAgent 模板；`install-user.sh --launch-at-login --agent-config <文件>` 时写入 `~/Library/LaunchAgents`，由用户自己 `launchctl bootstrap` |
 | `agent-config.example.json` | 后台入口配置示例；**只有非秘密字段**，`__TAOVM_HOME__` 由安装脚本替换为 `$HOME` |
@@ -32,10 +32,14 @@ tar -xzf TaoVM-Tools-0.1.0-aarch64-apple-darwin.tar.gz -C ~/Downloads/taovm-tool
 
 ```bash
 "$HOME/Library/Application Support/TaoVM/Tools/bin/taovm-tools" < tools-config.json
+# 应用助手/受控中继模式（与 tools 同目录的 taovm-apps-helper）：
+"$HOME/Library/Application Support/TaoVM/Tools/bin/taovm-tools" --apps < tools-config.json
 ```
 
 配置从 stdin 读取且**不含任何秘密**；一次性配对码由工具直接从控制终端无回显
-读取。宿主互通页显示配对码与宿主指纹，用户核对后输入。配对成功时工具会把
+读取。宿主互通页显示配对码与宿主指纹，用户核对后输入。`--apps` 只是在同一
+已认证会话上启用应用助手中继：配置里的文本/共享/命令数据面仍共用这条连接，
+不会另开会话把其他数据面踢下线。配对成功时工具会把
 运行凭据写入平台安全存储（macOS 登录 Keychain；本构建未在真实 Mac 验证），
 这是后台入口**唯一**可用的连接凭据来源。
 

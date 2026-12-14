@@ -78,9 +78,13 @@ enum AppActivationService {
     /// Bring a strictly identified window's app to the front.
     ///
     /// The window lookup validates window id + pid + bundle id first; only then
-    /// is the owning process activated. A false result is a normal degraded
-    /// outcome, reported as `focused: false` rather than an error.
-    static func focus(_ ref: WindowRefWire) -> Bool {
+    /// is the owning process activated. `shouldProceed` is checked immediately
+    /// before activation so a focus token invalidated during the synchronous
+    /// lookup cannot still cause an activation side effect by this request.
+    static func focus(_ ref: WindowRefWire, shouldProceed: () -> Bool = { true }) -> Bool {
+        guard shouldProceed() else {
+            return false
+        }
         guard BundleIdentifier.isValid(ref.bundle_id),
               WindowLookup.find(
                   windowID: ref.window_id,
@@ -90,9 +94,15 @@ enum AppActivationService {
         else {
             return false
         }
+        guard shouldProceed() else {
+            return false
+        }
         guard let app = NSRunningApplication(processIdentifier: pid_t(ref.owner_pid)),
               app.bundleIdentifier?.caseInsensitiveCompare(ref.bundle_id) == .orderedSame
         else {
+            return false
+        }
+        guard shouldProceed() else {
             return false
         }
         return activate(app)

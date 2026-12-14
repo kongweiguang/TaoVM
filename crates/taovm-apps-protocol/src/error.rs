@@ -24,6 +24,10 @@ pub enum ProtocolErrorCode {
     InvalidWindow,
     InvalidBudget,
     InvalidIcon,
+    /// A bounded input event failed its range or character validation. It is a
+    /// separate code so diagnostics can distinguish a bad gesture from a bad
+    /// frame or icon without parsing free-form text.
+    InvalidInputEvent,
     UnsupportedPixelFormat,
     FrameLengthMismatch,
     StrideMismatch,
@@ -48,6 +52,7 @@ impl ProtocolErrorCode {
             Self::InvalidWindow => "invalid_window",
             Self::InvalidBudget => "invalid_budget",
             Self::InvalidIcon => "invalid_icon",
+            Self::InvalidInputEvent => "invalid_input_event",
             Self::UnsupportedPixelFormat => "unsupported_pixel_format",
             Self::FrameLengthMismatch => "frame_length_mismatch",
             Self::StrideMismatch => "stride_mismatch",

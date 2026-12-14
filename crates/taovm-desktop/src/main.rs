@@ -276,7 +276,9 @@ fn print_check(command: &Command) {
             "apps: 已启用隔离夹具（仅限 --data-dir 指定目录）；合成帧与按需发现的合成对话框，不含真实来宾或输入"
         );
     } else {
-        println!("apps: 应用目录与独立窗口未接入 macOS 应用助手通道；默认为未就绪，不显示模拟数据");
+        println!(
+            "apps: 应用目录与独立窗口经已配对工具连接接入 macOS 应用助手；未运行 taovm-tools --apps 时保持未就绪，不显示模拟数据"
+        );
     }
     match command.open_shortcut.as_ref() {
         Some(path) => println!(

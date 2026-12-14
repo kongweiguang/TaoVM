@@ -40,8 +40,8 @@ use taovm_transfer_session::{
 use uuid::Uuid;
 
 use crate::{
-    AgentConfig, CommandConfig, ExecConfig, FilesConfig, TextAdapter, TextSyncConfig, ToolError,
-    build_store, build_text_sync, channel_policy, emit, exit_code, parse_peer,
+    AgentConfig, AppsConfig, CommandConfig, ExecConfig, FilesConfig, TextAdapter, TextSyncConfig,
+    ToolError, build_store, build_text_sync, channel_policy, emit, exit_code, parse_peer,
 };
 
 /// 退避上限：单次失败后最多等 5 秒。
@@ -178,6 +178,8 @@ struct AgentPlane {
     reported_blocker: Option<&'static str>,
     /// 可选的来宾命令配置：与文本数据面共用同一条 P12 会话，跨重连保留配置。
     exec_config: Option<ExecConfig>,
+    /// 可选的应用程序助手配置：同样复用这条会话，不另开连接。
+    apps_config: Option<AppsConfig>,
     /// 可选的来宾文件配置；根在来宾本地授权，与文本/命令共用同一条会话。
     files_config: Option<FilesConfig>,
 }
@@ -191,6 +193,7 @@ impl AgentPlane {
         config: &TextSyncConfig,
         staging_root: &std::path::Path,
         exec_config: Option<ExecConfig>,
+        apps_config: Option<AppsConfig>,
         files_config: Option<FilesConfig>,
     ) -> Result<Self, ToolError> {
         std::fs::create_dir_all(staging_root)?;
@@ -213,6 +216,7 @@ impl AgentPlane {
             focused: config.focused,
             reported_blocker: None,
             exec_config,
+            apps_config,
             files_config,
         })
     }
@@ -367,6 +371,9 @@ fn run_with_parts_and_sink(
     if config.exec.is_some() {
         optional.push(Capability::GuestExec);
     }
+    if config.apps.is_some() {
+        optional.push(Capability::Apps);
+    }
     if config.files.is_some() {
         optional.push(Capability::GuestFiles);
     }
@@ -405,6 +412,7 @@ fn run_with_parts_and_sink(
         &text_config,
         &transfer.staging_root,
         config.exec.clone(),
+        config.apps.clone(),
         config.files.clone(),
     )?;
     run_loop(
@@ -779,12 +787,15 @@ fn run_attached(
             other => return Err(ToolError::Integration(other)),
         },
     };
+    let mut apps_relay =
+        crate::attach_apps_relay(data.p12_mut(), plane.apps_config.as_ref(), false)?;
     let outcome = run_attached_inner(
         &mut data,
         plane,
         config,
         stop,
         exec_host.as_mut(),
+        apps_relay.as_mut(),
         file_host.as_mut(),
     );
     // 会话结束：先杀掉归属这条会话的本地命令进程并删除未提交上传临时文件。
@@ -806,6 +817,7 @@ fn run_attached_inner(
     config: &AgentConfig,
     stop: &AtomicBool,
     mut exec_host: Option<&mut GuestExecHost>,
+    mut apps_relay: Option<&mut crate::apps::AppsRelay>,
     mut file_host: Option<&mut GuestFileHost>,
 ) -> Result<SessionEnd, ToolError> {
     let grant = data.grant()?;
@@ -855,6 +867,11 @@ fn run_attached_inner(
         .unwrap_or_else(Instant::now);
     let mut ticks = 0u32;
     let mut healthy = false;
+    let app_limit = plane
+        .apps_config
+        .as_ref()
+        .and_then(|config| config.max_polls);
+    let mut app_polls = 0u32;
     loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(SessionEnd::Cancelled);
@@ -876,6 +893,32 @@ fn run_attached_inner(
             last_ping = Instant::now();
         }
 
+        // 应用控制（含输入释放/停止采集）先于命令执行面轮询；心跳之后、
+        // 锁屏判断之前处理，锁屏/文本忙不会阻塞已授权的输入释放。
+        let mut tick_sleep = poll;
+        if let Some(relay) = apps_relay.as_deref_mut()
+            && app_limit.is_none_or(|limit| app_polls < limit)
+        {
+            match crate::pump_apps_round(relay, data.p12_mut()) {
+                Ok(next_poll_ms) => {
+                    app_polls = app_polls.saturating_add(1);
+                    tick_sleep = tick_sleep.min(Duration::from_millis(next_poll_ms));
+                }
+                Err(ToolError::Apps(error)) => {
+                    if let Some(protocol) = error.protocol_error() {
+                        return Ok(session_end_from_protocol(protocol, healthy));
+                    }
+                    if error.retryable() {
+                        return Ok(SessionEnd::Interrupted { healthy });
+                    }
+                    return Err(ToolError::Apps(error));
+                }
+                Err(ToolError::Protocol(error)) => {
+                    return Ok(session_end_from_protocol(&error, healthy));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         // 命令执行面轮询：同一条会话、同一轮循环。放在锁屏判断之前，因为
         // 剪贴板被锁/忙只应停文本，不应停已经由用户授权的来宾命令。
         if let Some(host) = exec_host.as_deref_mut() {
@@ -933,7 +976,7 @@ fn run_attached_inner(
                 plane.reported_blocker = Some(blocker);
             }
             ticks = ticks.saturating_add(1);
-            thread::sleep(poll);
+            thread::sleep(tick_sleep);
             continue;
         }
 
@@ -957,12 +1000,16 @@ fn run_attached_inner(
                 }
             }
             ticks = ticks.saturating_add(1);
-            thread::sleep(poll);
+            thread::sleep(tick_sleep);
             continue;
         }
         plane.reported_blocker = None;
 
-        match data.receive_host_actions_synced(&mut plane.service, &mut plane.sync) {
+        let received_actions = match data.receive_host_actions_synced_limited(
+            &mut plane.service,
+            &mut plane.sync,
+            crate::HOST_ACTION_SLICE,
+        ) {
             Ok(handled) => {
                 if handled > 0 {
                     emit(serde_json::json!({
@@ -970,17 +1017,18 @@ fn run_attached_inner(
                         "handled": handled,
                     }));
                 }
+                handled
             }
             Err(error) => match handle_data_plane_error(error, healthy, plane)? {
                 Some(end) => return Ok(end),
                 // 瞬时文本错误：本周期跳过，下个周期重试；会话由心跳保持。
                 None => {
                     ticks = ticks.saturating_add(1);
-                    thread::sleep(poll);
+                    thread::sleep(tick_sleep);
                     continue;
                 }
             },
-        }
+        };
         match data.poll_local_text(&mut plane.service, &mut plane.sync) {
             Ok(Some(outcome)) => {
                 let status = plane.sync.status(&mut plane.service);
@@ -996,14 +1044,19 @@ fn run_attached_inner(
                 Some(end) => return Ok(end),
                 None => {
                     ticks = ticks.saturating_add(1);
-                    thread::sleep(poll);
+                    thread::sleep(tick_sleep);
                     continue;
                 }
             },
         }
         healthy = true;
         ticks = ticks.saturating_add(1);
-        thread::sleep(poll);
+        if received_actions > 0 {
+            // 持续宿主动作按有界切片快速推进，但每一轮仍回到心跳、命令与
+            // 应用/控制轮询，避免一次 drain 到大文件结束才处理输入释放或撤销。
+            continue;
+        }
+        thread::sleep(tick_sleep);
     }
 }
 

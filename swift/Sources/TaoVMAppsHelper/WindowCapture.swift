@@ -120,13 +120,27 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         self.channel = channel
     }
 
+    /// Read cancellation under the same state lock used by requestCancel/stop.
+    private func isCancelled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
     /// Resolve the window, verify identity and screen-recording access, then
     /// start a desktop-independent window stream.
     ///
     /// The permission is re-checked here even though the host already asked for
     /// it: TCC can change between messages, and starting without the grant would
     /// produce an opaque failure later.
+    ///
+    /// ScreenCaptureKit awaits cannot be cancelled once entered; check the
+    /// cancellation flag at every return boundary so a timed-out/stopped start
+    /// creates no new stream and stops a late one before announcing frames.
     func start() async throws -> (width: Int, height: Int) {
+        guard !isCancelled() else {
+            throw CaptureError.failed
+        }
         guard CGPreflightScreenCaptureAccess() else {
             throw CaptureError.screenRecordingNotGranted
         }
@@ -138,6 +152,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             )
         } catch {
             throw Self.map(error)
+        }
+        guard !isCancelled() else {
+            throw CaptureError.failed
         }
         guard let scWindow = content.windows.first(where: {
             UInt64($0.windowID) == window.window_id
@@ -152,6 +169,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         guard let geometry = Self.geometry(for: scWindow, budget: budget) else {
             throw CaptureError.budgetUnsupported
+        }
+        guard !isCancelled() else {
+            throw CaptureError.failed
         }
         let filter = SCContentFilter(desktopIndependentWindow: scWindow)
         let configuration = SCStreamConfiguration()
@@ -170,6 +190,10 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // Enable before startCapture so a frame delivered immediately on the
         // sample queue is not dropped by a not-yet-flipped flag.
         lock.lock()
+        if cancelled {
+            lock.unlock()
+            throw CaptureError.failed
+        }
         active = true
         lastSendNanos = 0
         sequence = 0
@@ -231,16 +255,18 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     /// Enable frame output after `capture_started` has been written.
     func markAnnounced() {
         lock.lock()
-        announced = true
+        announced = active && !cancelled
         lock.unlock()
     }
 
-    /// Mark a start that outlived the manager's timeout. `start` checks this
-    /// after ScreenCaptureKit returns and stops the late stream itself, so a
-    /// timed-out request can never leave an untracked stream capturing.
-    func cancelIfPending() {
+    /// Mark this stream cancelled immediately without waiting on ScreenCaptureKit.
+    /// `stop()` then releases the SCStream asynchronously; calling this first
+    /// keeps stop_capture/shutdown responsive even if stopCapture() is slow.
+    func requestCancel() {
         lock.lock()
         cancelled = true
+        active = false
+        announced = false
         lock.unlock()
     }
 
@@ -414,49 +440,71 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 }
 
-/// Owns up to four streams. The control queue is serial, so the count check and
-/// insertion do not need a reservation table; the lock still protects reads from
-/// other queues.
+/// Owns up to four streams. Reservation and completion both take `lock`; slow
+/// ScreenCaptureKit setup runs in detached tasks and reports back on
+/// `callbackQueue`. The control queue therefore never waits up to eight seconds
+/// for `SCShareableContent`/`startCapture`, so release_input, stop_capture and
+/// shutdown are handled while a capture is starting.
 final class CaptureManager: @unchecked Sendable {
     static let maxStreams = 4
+    /// Helper-side deadline for one start, shorter than the host's 10-second
+    /// timeout. Expiry frees the pending slot and reports a deterministic error
+    /// before the host gives up; a late ScreenCaptureKit completion is cancelled
+    /// and can never be inserted or announced afterwards.
+    private static let startTimeout: DispatchTimeInterval = .milliseconds(8000)
 
     private let channel: WireChannel
+    private let callbackQueue: DispatchQueue
     private let lock = NSLock()
     private var sessions: [UInt64: CaptureSession] = [:]
+    private var pending: [UInt64: PendingCapture] = [:]
+    /// Tokens of underlying `CaptureSession.start()` tasks that have not yet
+    /// returned. A timed-out or stopped start stays counted here because
+    /// ScreenCaptureKit awaits cannot be cancelled; saturation therefore rejects
+    /// new starts with `stream_limit` instead of accumulating hung tasks.
+    private var runningStarts: Set<UInt64> = []
+    private var nextToken: UInt64 = 0
 
-    /// Create a manager bound to the control channel used for frame output.
-    init(channel: WireChannel) {
-        self.channel = channel
+    /// A capture start that has reserved its stream id but has not completed.
+    /// It owns the one-shot completion so timeout/stop can fail the host request
+    /// exactly once while a late `start()` result is ignored and stopped.
+    private struct PendingCapture {
+        let token: UInt64
+        let session: CaptureSession
+        let completion: (Result<(width: Int, height: Int), CaptureError>) -> Void
     }
 
-    /// Start one stream and wait for the async setup to finish.
-    ///
-    /// Blocking the control queue is acceptable: control messages are serial and
-    /// frames are written by a separate queue. A timeout guarantees a wedged
-    /// ScreenCaptureKit call cannot hang the helper forever. A timed-out session
-    /// is deliberately not inserted into `sessions`; `cancelIfPending` plus the
-    /// cancelled check inside `CaptureSession.start` stops a late stream, so it
-    /// cannot keep capturing untracked.
+    /// Create a manager bound to the control channel used for frame output.
+    init(channel: WireChannel, callbackQueue: DispatchQueue) {
+        self.channel = channel
+        self.callbackQueue = callbackQueue
+    }
+
+    /// Reserve one stream and start ScreenCaptureKit without blocking the control
+    /// queue. Validation errors return synchronously; async setup completion is
+    /// delivered on `callbackQueue` (the serialized control queue). Active
+    /// streams plus underlying start tasks (including timed-out/stale ones that
+    /// cannot be cancelled) share the `maxStreams` bound, so sustained hangs
+    /// degrade to `streamLimit` instead of growing tasks and sessions forever.
     func start(
         streamID: UInt64,
         generation: UInt64,
         window: WindowRefWire,
-        budget: CaptureBudget
-    ) throws -> (width: Int, height: Int) {
+        budget: CaptureBudget,
+        completion: @escaping (Result<(width: Int, height: Int), CaptureError>) -> Void
+    ) -> CaptureError? {
         lock.lock()
-        let existingCount = sessions.count
-        let duplicate = sessions[streamID] != nil
-        lock.unlock()
-        if duplicate {
-            throw CaptureError.failed
+        if sessions[streamID] != nil || pending[streamID] != nil {
+            lock.unlock()
+            return .failed
         }
-        if existingCount >= Self.maxStreams {
-            throw CaptureError.streamLimit
+        if sessions.count + runningStarts.count >= Self.maxStreams {
+            lock.unlock()
+            return .streamLimit
         }
-        guard CGPreflightScreenCaptureAccess() else {
-            throw CaptureError.screenRecordingNotGranted
-        }
-
+        // Permission preflight (`CGPreflightScreenCaptureAccess`) is a TCC
+        // system call of unknown duration; leave it to CaptureSession.start on
+        // the background start task, never on controlQueue.
         let session = CaptureSession(
             streamID: streamID,
             generation: generation,
@@ -464,36 +512,89 @@ final class CaptureManager: @unchecked Sendable {
             budget: budget,
             channel: channel
         )
-        let box = CaptureResultBox()
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
+        nextToken &+= 1
+        let token = nextToken
+        runningStarts.insert(token)
+        pending[streamID] = PendingCapture(
+            token: token,
+            session: session,
+            completion: completion
+        )
+        lock.unlock()
+
+        callbackQueue.asyncAfter(deadline: DispatchTime.now() + Self.startTimeout) { [weak self] in
+            self?.expireStart(streamID: streamID, token: token)
+        }
+        Task { [weak self] in
+            let result: Result<(width: Int, height: Int), CaptureError>
             do {
                 let size = try await session.start()
-                box.record(.success(size))
+                result = .success(size)
+            } catch let error as CaptureError {
+                result = .failure(error)
             } catch {
-                box.record(.failure(error))
+                result = .failure(CaptureSessionError.map(error))
             }
-            semaphore.signal()
+            guard let self else { return }
+            self.callbackQueue.async {
+                self.finishStart(
+                    streamID: streamID,
+                    token: token,
+                    session: session,
+                    result: result
+                )
+            }
         }
-        guard semaphore.wait(timeout: .now() + 8) == .success else {
-            session.cancelIfPending()
+        return nil
+    }
+
+    /// Finalize a start on `callbackQueue`, serialized with stop/shutdown. It
+    /// removes the reservation and calls its completion at most once; a late
+    /// result whose reservation was already cancelled/timed out only stops the
+    /// session and never enters `sessions` or announces frames.
+    private func finishStart(
+        streamID: UInt64,
+        token: UInt64,
+        session: CaptureSession,
+        result: Result<(width: Int, height: Int), CaptureError>
+    ) {
+        var completion: ((Result<(width: Int, height: Int), CaptureError>) -> Void)?
+        lock.lock()
+        runningStarts.remove(token)
+        if let entry = pending[streamID], entry.token == token {
+            pending.removeValue(forKey: streamID)
+            completion = entry.completion
+            if case .success(_) = result {
+                sessions[streamID] = session
+            }
+        }
+        lock.unlock()
+        guard let completion else {
+            session.requestCancel()
             Task { await session.stop() }
-            throw CaptureError.failed
+            return
         }
-        switch box.result() {
-        case .some(.success(let size)):
-            lock.lock()
-            sessions[streamID] = session
+        if case .failure(_) = result {
+            session.requestCancel()
+            Task { await session.stop() }
+        }
+        completion(result)
+    }
+
+    /// Fail one pending start on its deadline and release its stream slot.
+    /// `requestCancel()` makes the eventual ScreenCaptureKit completion stop the
+    /// late stream instead of starting an unmanaged capture.
+    private func expireStart(streamID: UInt64, token: UInt64) {
+        lock.lock()
+        guard let entry = pending[streamID], entry.token == token else {
             lock.unlock()
-            return size
-        case .some(.failure(let error)):
-            session.cancelIfPending()
-            Task { await session.stop() }
-            throw CaptureSessionError.map(error)
-        case .none:
-            session.cancelIfPending()
-            throw CaptureError.failed
+            return
         }
+        pending.removeValue(forKey: streamID)
+        lock.unlock()
+        entry.session.requestCancel()
+        Task { await entry.session.stop() }
+        entry.completion(.failure(.failed))
     }
 
     /// Called by the runner after it has sent `capture_started`; only then may
@@ -505,57 +606,44 @@ final class CaptureManager: @unchecked Sendable {
         session?.markAnnounced()
     }
 
-    /// Stop one stream. Unknown ids are treated as already stopped so a retried
-    /// close after a helper restart is idempotent.
+    /// Stop one stream without blocking the control queue. State is removed and
+    /// cancelled synchronously; `stopCapture()` runs asynchronously.
     func stop(streamID: UInt64) {
         lock.lock()
         let session = sessions.removeValue(forKey: streamID)
+        let pendingStart = pending.removeValue(forKey: streamID)
         lock.unlock()
-        guard let session else {
-            return
+        if let pendingStart {
+            pendingStart.session.requestCancel()
+            Task { await pendingStart.session.stop() }
+            // The host may already be waiting on start_capture; fail it once
+            // so a later ScreenCaptureKit completion cannot revive the stream.
+            pendingStart.completion(.failure(.failed))
         }
-        let semaphore = DispatchSemaphore(value: 0)
-        Task {
-            await session.stop()
-            semaphore.signal()
+        if let session {
+            session.requestCancel()
+            Task { await session.stop() }
         }
-        _ = semaphore.wait(timeout: .now() + 3)
     }
 
-    /// Stop every stream during shutdown.
+    /// Cancel every pending and active stream without waiting. Shutdown/EOF
+    /// releases input first and exits immediately; late ScreenCaptureKit start
+    /// completions observe `cancelled` and stop their stream themselves.
     func stopAll() {
         lock.lock()
-        let all = sessions
+        let all = Array(sessions.values)
+        let starts = Array(pending.values)
         sessions.removeAll()
+        pending.removeAll()
         lock.unlock()
-        for session in all.values {
-            let semaphore = DispatchSemaphore(value: 0)
-            Task {
-                await session.stop()
-                semaphore.signal()
-            }
-            _ = semaphore.wait(timeout: .now() + 2)
+        for entry in starts {
+            entry.session.requestCancel()
+            Task { await entry.session.stop() }
         }
-    }
-}
-
-/// Thread-safe result slot for the async capture start.
-final class CaptureResultBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Result<(width: Int, height: Int), Error>?
-
-    /// Store the completed start result.
-    func record(_ result: Result<(width: Int, height: Int), Error>) {
-        lock.lock()
-        value = result
-        lock.unlock()
-    }
-
-    /// Read the start result; nil means the task never completed.
-    func result() -> Result<(width: Int, height: Int), Error>? {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
+        for session in all {
+            session.requestCancel()
+            Task { await session.stop() }
+        }
     }
 }
 

@@ -1388,6 +1388,12 @@ pub struct GuestTransferSession {
     /// 为什么需要：取回请求只是“已受理”，工具/调用方必须在收完所有动作后
     /// 用回执核对目标文件的大小与摘要；只看 Poll 结束会把丢失的传输误报成功。
     completed_files: BTreeMap<Uuid, CommitReceipt>,
+    /// 有界接收切片结尾还没发出的宿主动作确认。
+    ///
+    /// P13 用一个独立的 Poll 请求携带上一个动作的 ack；切片返回后不能丢
+    /// 掉这个确认，否则宿主的任务队列会卡住或无法推进提交清理。下一次
+    /// 有界或完整接收会先把它送出。
+    pending_host_ack: Option<GuestAck>,
 }
 
 impl GuestTransferSession {
@@ -1421,6 +1427,7 @@ impl GuestTransferSession {
             capabilities,
             host_mounts: Vec::new(),
             completed_files: BTreeMap::new(),
+            pending_host_ack: None,
         })
     }
 
@@ -1614,11 +1621,32 @@ impl GuestTransferSession {
         name: &str,
         bytes: Vec<u8>,
     ) -> Result<SendOutcome, IntegrationError> {
-        let name = FileName::parse(name)?;
-        let offer =
-            service.begin_attachment_send(self.session, AttachmentKind::Image, name, bytes)?;
+        let offer = self.begin_image(service, name, bytes)?;
         let transfer_id = offer.transfer_id;
         self.transfer_out(service, offer)?;
+        self.complete_image(service, transfer_id)
+    }
+
+    /// 开始一次图片附件发送，返回 offer；分块由调用方按有界切片推进。
+    ///
+    /// 图片附件也走 P13 文件分块，大图不能在一次调用里独占会话上的控制
+    /// 轮询，因此把“开始/分块/提交”拆开，供 Tools 在切片之间推进 apps。
+    pub fn begin_image(
+        &mut self,
+        service: &mut TransferService,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<FileOffer, IntegrationError> {
+        let name = FileName::parse(name)?;
+        Ok(service.begin_attachment_send(self.session, AttachmentKind::Image, name, bytes)?)
+    }
+
+    /// 附件分块与提交完成后发送图片剪贴板引用并等待回执。
+    pub fn complete_image(
+        &mut self,
+        service: &mut TransferService,
+        transfer_id: Uuid,
+    ) -> Result<SendOutcome, IntegrationError> {
         let clipboard = service.send_image(self.session, transfer_id)?;
         let reply = self.request(GuestRequest::Clipboard { offer: clipboard })?;
         let receipt = match reply {
@@ -1637,9 +1665,28 @@ impl GuestTransferSession {
         service: &mut TransferService,
         sink: &mut dyn ClipboardSink,
     ) -> Result<usize, IntegrationError> {
-        let mut ack: Option<GuestAck> = None;
+        self.receive_host_actions_limited(service, sink, usize::MAX)
+    }
+
+    /// 有界接收宿主动作：最多处理 `max_actions` 个就返回。
+    ///
+    /// 为什么需要有界切片：宿主→来宾的 FileChunk 可以连续排满动作队列，
+    /// 如果一次调用一直 drain 到 Idle，同一条 TLS 连接上的应用控制/输入释放
+    /// 与撤销检查就只能等整个大文件结束。已经处理但尚未发出的确认保存在
+    /// `pending_host_ack`，下一次有界或完整接收的首个 Poll 会先送出，不改变
+    /// P13 的确认语义与任务顺序。
+    pub fn receive_host_actions_limited(
+        &mut self,
+        service: &mut TransferService,
+        sink: &mut dyn ClipboardSink,
+        max_actions: usize,
+    ) -> Result<usize, IntegrationError> {
+        if max_actions == 0 {
+            return Ok(0);
+        }
+        let mut ack = self.pending_host_ack.take();
         let mut handled = 0usize;
-        loop {
+        while handled < max_actions {
             let reply = self.request(GuestRequest::Poll { ack: ack.take() })?;
             let action = match reply {
                 HostReply::Action { action } => action,
@@ -1679,6 +1726,8 @@ impl GuestTransferSession {
             }
             handled = handled.saturating_add(1);
         }
+        self.pending_host_ack = ack;
+        Ok(handled)
     }
 
     /// 经文本协调器接收宿主主动文本与文件动作。
@@ -1691,9 +1740,22 @@ impl GuestTransferSession {
         service: &mut TransferService,
         sync: &mut TextSync,
     ) -> Result<usize, IntegrationError> {
-        let mut ack: Option<GuestAck> = None;
+        self.receive_host_actions_synced_limited(service, sync, usize::MAX)
+    }
+
+    /// 经文本协调器的有界宿主动作接收；确认跨切片保存在会话内。
+    pub fn receive_host_actions_synced_limited(
+        &mut self,
+        service: &mut TransferService,
+        sync: &mut TextSync,
+        max_actions: usize,
+    ) -> Result<usize, IntegrationError> {
+        if max_actions == 0 {
+            return Ok(0);
+        }
+        let mut ack = self.pending_host_ack.take();
         let mut handled = 0usize;
-        loop {
+        while handled < max_actions {
             let reply = self.request(GuestRequest::Poll { ack: ack.take() })?;
             let action = match reply {
                 HostReply::Action { action } => action,
@@ -1732,6 +1794,8 @@ impl GuestTransferSession {
             }
             handled = handled.saturating_add(1);
         }
+        self.pending_host_ack = ack;
+        Ok(handled)
     }
 
     /// 从授权源挂载创建文件发送任务，但不进入传输循环。
@@ -1827,6 +1891,19 @@ impl GuestTransferSession {
         service: &mut TransferService,
         transfer_id: Uuid,
     ) -> Result<CommitReceipt, IntegrationError> {
+        self.prepare_resume_file(service, transfer_id)?;
+        self.transfer_out_by_id(service, transfer_id)
+    }
+
+    /// 发送恢复请求并重建本地发送状态；分块/提交由调用方按有界切片推进。
+    ///
+    /// 大文件续传和全新发送一样不能在单次调用里占住整条连接，否则同连接的
+    /// 应用控制、输入释放与撤销检查会延迟到续传结束。
+    pub fn prepare_resume_file(
+        &mut self,
+        service: &mut TransferService,
+        transfer_id: Uuid,
+    ) -> Result<(), IntegrationError> {
         let reply = self.request(GuestRequest::Resume {
             transfer_id,
             point: None,
@@ -1836,7 +1913,7 @@ impl GuestTransferSession {
             _ => return Err(IntegrationError::Remote("unexpected_reply".to_owned())),
         };
         service.resume_recoverable_send(self.session, transfer_id, point)?;
-        self.transfer_out_by_id(service, transfer_id)
+        Ok(())
     }
 
     /// 恢复宿主→来宾取回方向：先恢复本端接收状态，再把接收续传点交给宿主，
@@ -1846,6 +1923,20 @@ impl GuestTransferSession {
         service: &mut TransferService,
         transfer_id: Uuid,
     ) -> Result<CommitReceipt, IntegrationError> {
+        self.prepare_resume_fetch(service, transfer_id)?;
+        let mut sink = MemoryClipboard::default();
+        self.receive_host_actions(service, &mut sink)?;
+        self.completed_file(transfer_id)
+            .cloned()
+            .ok_or_else(|| IntegrationError::Remote("resume_not_committed".to_owned()))
+    }
+
+    /// 校验恢复方向并把接收续传点交给宿主；真正接收由调用方有界推进。
+    pub fn prepare_resume_fetch(
+        &mut self,
+        service: &mut TransferService,
+        transfer_id: Uuid,
+    ) -> Result<(), IntegrationError> {
         let summary = service
             .recoverable_for_session(self.session)?
             .into_iter()
@@ -1873,17 +1964,12 @@ impl GuestTransferSession {
             }
         };
         match reply {
-            HostReply::ResumeQueued { transfer_id: id } if id == transfer_id => {}
+            HostReply::ResumeQueued { transfer_id: id } if id == transfer_id => Ok(()),
             _ => {
                 let _ = service.cancel_file(self.session, transfer_id);
-                return Err(IntegrationError::Remote("unexpected_reply".to_owned()));
+                Err(IntegrationError::Remote("unexpected_reply".to_owned()))
             }
         }
-        let mut sink = MemoryClipboard::default();
-        self.receive_host_actions(service, &mut sink)?;
-        self.completed_file(transfer_id)
-            .cloned()
-            .ok_or_else(|| IntegrationError::Remote("resume_not_committed".to_owned()))
     }
 
     /// 列出本端可恢复的共享文件传输。

@@ -17,13 +17,94 @@ import Foundation
 
 final class HelperRunner {
     private let channel = WireChannel()
+    private let controlQueue = DispatchQueue(
+        label: "taovm.apps.control",
+        qos: .userInitiated
+    )
+    private let workQueue = DispatchQueue(
+        label: "taovm.apps.work",
+        qos: .userInitiated
+    )
+    private let focusQueue = DispatchQueue(
+        label: "taovm.apps.focus",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let stateLock = NSLock()
     private let capture: CaptureManager
+    private let input = InputController()
     private var handshakeComplete = false
     private var shuttingDown = false
+    /// Bound for number of in-flight AX focus calls. AX calls cannot be
+    /// cancelled once entered, so saturated capacity degrades new FocusWindow
+    /// requests to focused:false instead of accumulating hung tasks.
+    private static let maxFocusOperations = 2
+    /// Helper-side focus deadline, shorter than the host's 5-second control
+    /// timeout. A timed-out job is answered focused:false and its token is
+    /// invalidated, while the underlying AX call remains counted until it returns.
+    private static let focusTimeout: DispatchTimeInterval = .milliseconds(4000)
+    /// Protects token/capacity state shared by controlQueue and concurrent
+    /// focusQueue workers. `focusJobs` itself is only touched on controlQueue.
+    private let focusLock = NSLock()
+    private var focusSerial: UInt64 = 0
+    private var pendingFocus: (token: UInt64, streamID: UInt64)?
+    private var activeFocusOperations = 0
+    /// One request awaiting AX completion or timeout; removed on whichever
+    /// happens first so a late AX return can never bind or answer twice.
+    private struct FocusJob {
+        let token: UInt64
+        let streamID: UInt64
+        let requestID: UInt64
+        let window: WindowRefWire
+    }
+    private var focusJobs: [UInt64: FocusJob] = [:]
+    /// Input jobs run on a concurrent worker pool, but each stream/window has a
+    /// controlQueue-owned pipeline that dispatches at most one active job in
+    /// order. Timed-out/cancelled in-flight AX calls become detached orphans and
+    /// remain counted in the window's inFlight until they return; a window may
+    /// have at most `maxInFlightInputsPerWindow` (one active + one orphan) and at
+    /// most `maxPendingInputsPerWindow` queued jobs. Release/focus invalidation
+    /// immediately clears queued jobs and detaches the active job, so a new
+    /// epoch can proceed on the same window without waiting for a hung AX call;
+    /// other windows have independent pipelines and are never blocked.
+    private let inputQueue = DispatchQueue(
+        label: "taovm.apps.input",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let maxPendingInputsPerWindow = 8
+    private static let maxInFlightInputsPerWindow = 2
+    /// Bound distinct stream pipelines (including stale ones whose AX call never
+    /// returned). Once saturated, new streams degrade with accepted:false until
+    /// an in-flight call returns or the helper restarts.
+    private static let maxInputPipelines = 8
+    private struct InputJob {
+        let token: UInt64
+        let requestID: UInt64
+        let event: InputEventWire
+        let window: WindowRefWire
+        let streamID: UInt64
+        let generation: UInt64
+    }
+    /// ControlQueue-owned per-window input scheduler. `pending` preserves order
+    /// within one window; only one non-invalidated job is dispatched at a time.
+    private struct InputPipeline {
+        var pending: [InputJob] = []
+        var inFlight: Int = 0
+        var activeRequestID: UInt64?
+    }
+    private var inputPipelines: [UInt64: InputPipeline] = [:]
+    private enum InputProcessingResult {
+        case accepted
+        case dropped
+        case refused(InputError)
+        case internalFailure
+    }
 
-    /// Bind the capture manager to the same channel used for control messages.
+    /// Bind the capture manager to the same channel used for control messages
+    /// and to the serialized control queue for async start completion.
     init() {
-        capture = CaptureManager(channel: channel)
+        capture = CaptureManager(channel: channel, callbackQueue: controlQueue)
     }
 
     /// Start the control loop on a background queue and keep the process alive
@@ -37,10 +118,16 @@ final class HelperRunner {
 
     /// Read and handle envelopes until EOF, shutdown or a broken wire.
     ///
+    /// The reader thread only parses envelopes and dispatches each handler on
+    /// the serialized control queue. Handlers that can wait on macOS APIs are
+    /// moved to `workQueue`, and capture setup completes asynchronously, so this
+    /// reader is never blocked behind an 8-second capture start: EOF/shutdown
+    /// and release_input/stop_capture are still serviced promptly.
+    ///
     /// A wire error is fatal: after a partial envelope the stream cannot be
     /// resynchronized, and guessing would risk interpreting frame bytes as JSON.
     private func loop() {
-        while !shuttingDown {
+        while !isShuttingDown() {
             let envelope: (WireKind, Data)?
             do {
                 envelope = try channel.readEnvelope()
@@ -52,18 +139,39 @@ final class HelperRunner {
                 break
             }
             guard kind == .control else {
-                sendError(
-                    requestID: nil,
-                    streamID: nil,
-                    code: HelperErrorCode.badRequest,
-                    stage: HelperStage.handshake
-                )
+                controlQueue.sync {
+                    self.sendError(
+                        requestID: nil,
+                        streamID: nil,
+                        code: HelperErrorCode.badRequest,
+                        stage: HelperStage.handshake
+                    )
+                }
                 continue
             }
-            handle(payload)
+            controlQueue.sync {
+                self.handle(payload)
+            }
         }
         capture.stopAll()
+        input.releaseAll()
         exit(0)
+    }
+
+    /// Read the shutdown flag under the lock; the reader thread and control
+    /// queue both observe it during EOF/shutdown transitions.
+    private func isShuttingDown() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return shuttingDown
+    }
+
+    /// Publish shutdown once; the reader loop exits on its next check and the
+    /// process releases held input without waiting for in-flight work.
+    private func setShuttingDown() {
+        stateLock.lock()
+        shuttingDown = true
+        stateLock.unlock()
     }
 
     /// Decode the envelope type and dispatch to one fixed handler.
@@ -97,6 +205,10 @@ final class HelperRunner {
             handleStopCapture(payload, decoder: decoder)
         case "focus_window":
             handleFocusWindow(payload, decoder: decoder)
+        case "input":
+            handleInput(payload, decoder: decoder)
+        case "release_input":
+            handleReleaseInput(payload, decoder: decoder)
         case "ping":
             handlePing(payload, decoder: decoder)
         case "shutdown":
@@ -126,14 +238,14 @@ final class HelperRunner {
         send(
             WelcomeMessage(
                 request_id: request.request_id,
-                protocol_version: 1,
-                helper_version: "0.1.0-p17a",
-                capabilities: .p17a
+                protocol_version: 2,
+                helper_version: "0.2.0-p18",
+                capabilities: .p18
             )
         )
-        if request.protocol_version != 1 {
+        if request.protocol_version != 2 {
             log("protocol mismatch")
-            shuttingDown = true
+            setShuttingDown()
             return
         }
         handshakeComplete = true
@@ -163,23 +275,32 @@ final class HelperRunner {
             )
             return
         }
-        let (apps, truncated) = AppCatalogService.list(limit: Int(request.limit))
-        let rows = apps.map { app in
-            AppRow(
-                bundle_id: app.bundleID,
-                display_name: app.displayName,
-                is_running: app.isRunning,
-                window_count: UInt16(min(max(app.windowCount, 0), 64))
-            )
+        let request = request
+        // LaunchServices enumeration can be slow; keep the control queue free
+        // for release_input/stop_capture/shutdown while it runs.
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let (apps, truncated) = AppCatalogService.list(limit: Int(request.limit))
+            let rows = apps.map { app in
+                AppRow(
+                    bundle_id: app.bundleID,
+                    display_name: app.displayName,
+                    is_running: app.isRunning,
+                    window_count: UInt16(min(max(app.windowCount, 0), 64))
+                )
+            }
+            self.controlQueue.async {
+                guard !self.isShuttingDown() else { return }
+                self.send(
+                    AppsMessage(
+                        request_id: request.request_id,
+                        apps: rows,
+                        truncated: truncated
+                    )
+                )
+                self.log("apps: \(rows.count)")
+            }
         }
-        send(
-            AppsMessage(
-                request_id: request.request_id,
-                apps: rows,
-                truncated: truncated
-            )
-        )
-        log("apps: \(rows.count)")
     }
 
     /// Return identity-only windows for one running app, bounded to 32 and
@@ -199,18 +320,26 @@ final class HelperRunner {
             )
             return
         }
-        let windows = WindowLookup.windows(forBundleID: request.bundle_id)
-            .sorted { $0.ref.window_id < $1.ref.window_id }
-            .prefix(32)
-            .map(\.ref)
-        send(
-            WindowsMessage(
-                request_id: request.request_id,
-                bundle_id: request.bundle_id,
-                windows: Array(windows)
-            )
-        )
-        log("windows: \(windows.count)")
+        let requestID = request.request_id
+        let bundleID = request.bundle_id
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let windows = WindowLookup.windows(forBundleID: bundleID)
+                .sorted { $0.ref.window_id < $1.ref.window_id }
+                .prefix(32)
+                .map(\.ref)
+            self.controlQueue.async {
+                guard !self.isShuttingDown() else { return }
+                self.send(
+                    WindowsMessage(
+                        request_id: requestID,
+                        bundle_id: bundleID,
+                        windows: Array(windows)
+                    )
+                )
+                self.log("windows: \(windows.count)")
+            }
+        }
     }
 
     /// Return one PNG icon for a validated bundle id.
@@ -238,27 +367,34 @@ final class HelperRunner {
             )
             return
         }
-        guard let png = AppCatalogService.iconPNG(
-            bundleID: request.bundle_id,
-            size: Int(request.size)
-        ) else {
-            sendError(
-                requestID: request.request_id,
-                streamID: nil,
-                code: HelperErrorCode.appNotFound,
-                stage: HelperStage.icon
-            )
-            return
+        let requestID = request.request_id
+        let bundleID = request.bundle_id
+        let size = request.size
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let png = AppCatalogService.iconPNG(bundleID: bundleID, size: Int(size))
+            self.controlQueue.async {
+                guard !self.isShuttingDown() else { return }
+                guard let png else {
+                    self.sendError(
+                        requestID: requestID,
+                        streamID: nil,
+                        code: HelperErrorCode.appNotFound,
+                        stage: HelperStage.icon
+                    )
+                    return
+                }
+                self.send(
+                    IconMessage(
+                        request_id: requestID,
+                        bundle_id: bundleID,
+                        width: size,
+                        height: size,
+                        png: png.base64EncodedString()
+                    )
+                )
+            }
         }
-        send(
-            IconMessage(
-                request_id: request.request_id,
-                bundle_id: request.bundle_id,
-                width: request.size,
-                height: request.size,
-                png: png.base64EncodedString()
-            )
-        )
     }
 
     /// Read-only permission report; never prompts.
@@ -275,15 +411,24 @@ final class HelperRunner {
             )
             return
         }
-        let snapshot = PermissionSnapshot.read()
-        send(
-            PermissionMessage(
-                request_id: request.request_id,
-                screen_recording: snapshot.screenRecording.rawValue,
-                accessibility: snapshot.accessibility.rawValue
-            )
-        )
-        log("permissions: screen=\(snapshot.screenRecording.rawValue) ax=\(snapshot.accessibility.rawValue)")
+        let request = request
+        // TCC preflight can block on system privacy services; never run it on
+        // controlQueue so release_input/stop_capture/shutdown stay responsive.
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let snapshot = PermissionSnapshot.read()
+            self.controlQueue.async {
+                guard !self.isShuttingDown() else { return }
+                self.send(
+                    PermissionMessage(
+                        request_id: request.request_id,
+                        screen_recording: snapshot.screenRecording.rawValue,
+                        accessibility: snapshot.accessibility.rawValue
+                    )
+                )
+                self.log("permissions: screen=\(snapshot.screenRecording.rawValue) ax=\(snapshot.accessibility.rawValue)")
+            }
+        }
     }
 
     /// Launch or activate the app; the response states what actually happened.
@@ -311,36 +456,52 @@ final class HelperRunner {
             )
             return
         }
-        do {
-            let result = try AppActivationService.open(
-                bundleID: request.bundle_id,
-                mode: request.mode,
-                focusExisting: request.focus_existing
-            )
-            send(
-                OpenResultMessage(
-                    request_id: request.request_id,
-                    bundle_id: request.bundle_id,
-                    mode: request.mode,
-                    outcome: result.outcome,
-                    window: result.window
+        let requestID = request.request_id
+        let bundleID = request.bundle_id
+        let mode = request.mode
+        let focusExisting = request.focus_existing
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try AppActivationService.open(
+                    bundleID: bundleID,
+                    mode: mode,
+                    focusExisting: focusExisting
                 )
-            )
-            log("open: \(result.outcome)")
-        } catch AppActivationError.notFound {
-            sendError(
-                requestID: request.request_id,
-                streamID: nil,
-                code: HelperErrorCode.appNotFound,
-                stage: HelperStage.launch
-            )
-        } catch {
-            sendError(
-                requestID: request.request_id,
-                streamID: nil,
-                code: HelperErrorCode.launchFailed,
-                stage: HelperStage.launch
-            )
+                self.controlQueue.async {
+                    guard !self.isShuttingDown() else { return }
+                    self.send(
+                        OpenResultMessage(
+                            request_id: requestID,
+                            bundle_id: bundleID,
+                            mode: mode,
+                            outcome: result.outcome,
+                            window: result.window
+                        )
+                    )
+                    self.log("open: \(result.outcome)")
+                }
+            } catch AppActivationError.notFound {
+                self.controlQueue.async {
+                    guard !self.isShuttingDown() else { return }
+                    self.sendError(
+                        requestID: requestID,
+                        streamID: nil,
+                        code: HelperErrorCode.appNotFound,
+                        stage: HelperStage.launch
+                    )
+                }
+            } catch {
+                self.controlQueue.async {
+                    guard !self.isShuttingDown() else { return }
+                    self.sendError(
+                        requestID: requestID,
+                        streamID: nil,
+                        code: HelperErrorCode.launchFailed,
+                        stage: HelperStage.launch
+                    )
+                }
+            }
         }
     }
 
@@ -382,29 +543,42 @@ final class HelperRunner {
             )
             return
         }
-        do {
-            let size = try capture.start(
-                streamID: request.stream_id,
-                generation: request.generation,
-                window: request.window,
-                budget: budget
-            )
-            send(
-                CaptureStartedMessage(
-                    request_id: request.request_id,
-                    stream_id: request.stream_id,
-                    generation: request.generation,
-                    window: request.window,
-                    width: UInt32(size.width),
-                    height: UInt32(size.height)
+        let request = request
+        let immediate = capture.start(
+            streamID: request.stream_id,
+            generation: request.generation,
+            window: request.window,
+            budget: budget
+        ) { [weak self] result in
+            guard let self, !self.isShuttingDown() else { return }
+            switch result {
+            case .success(let size):
+                self.send(
+                    CaptureStartedMessage(
+                        request_id: request.request_id,
+                        stream_id: request.stream_id,
+                        generation: request.generation,
+                        window: request.window,
+                        width: UInt32(size.width),
+                        height: UInt32(size.height)
+                    )
                 )
-            )
-            // Frames are released only after the response is on the wire, so
-            // the host observes `capture_started` before any frame from this
-            // stream.
-            capture.announce(streamID: request.stream_id)
-            log("capture started: stream=\(request.stream_id)")
-        } catch let error as CaptureError {
+                // Frames are released only after the response is on the wire, so
+                // the host observes `capture_started` before any frame from this
+                // stream.
+                self.capture.announce(streamID: request.stream_id)
+                self.log("capture started: stream=\(request.stream_id)")
+            case .failure(let error):
+                self.sendError(
+                    requestID: request.request_id,
+                    streamID: request.stream_id,
+                    code: error.code,
+                    stage: HelperStage.capture
+                )
+                self.log("capture refused: \(error.code)")
+            }
+        }
+        if let error = immediate {
             sendError(
                 requestID: request.request_id,
                 streamID: request.stream_id,
@@ -412,13 +586,6 @@ final class HelperRunner {
                 stage: HelperStage.capture
             )
             log("capture refused: \(error.code)")
-        } catch {
-            sendError(
-                requestID: request.request_id,
-                streamID: request.stream_id,
-                code: HelperErrorCode.captureFailed,
-                stage: HelperStage.capture
-            )
         }
     }
 
@@ -438,6 +605,24 @@ final class HelperRunner {
             )
             return
         }
+        // A closed active proxy must not leave a modifier or mouse button down.
+        // Release input before capture teardown (which is now non-blocking) so
+        // held keys are cleared first even if the stream stop is slow. If a
+        // pending focus for this stream is cancelled, expire queued input too.
+        var epochInvalidated = false
+        if invalidatePendingFocusIfStream(request.stream_id) {
+            input.invalidate()
+            epochInvalidated = true
+        }
+        if input.deactivate(streamID: request.stream_id) {
+            input.releaseAll()
+            epochInvalidated = true
+        }
+        if epochInvalidated {
+            cancelQueuedInputs()
+        } else {
+            cancelQueuedInputs(streamID: request.stream_id)
+        }
         capture.stop(streamID: request.stream_id)
         send(
             CaptureStoppedMessage(
@@ -455,6 +640,7 @@ final class HelperRunner {
         }
         guard let request = try? decoder.decode(FocusWindowRequest.self, from: payload),
               BundleIdentifier.isValid(request.window.bundle_id),
+              request.stream_id > 0,
               request.window.window_id > 0,
               request.window.owner_pid > 0,
               request.window.owner_pid <= UInt32(Int32.max)
@@ -467,15 +653,168 @@ final class HelperRunner {
             )
             return
         }
-        let focused = AppActivationService.focus(request.window)
+        // AX activation/raise can block indefinitely when the target app is
+        // unresponsive. Run it on a bounded concurrent queue, never on
+        // controlQueue, so release_input/stop_capture/shutdown stay responsive.
+        // Capacity is bounded by maxFocusOperations; saturation degrades this
+        // request to focused:false without creating another hanging task.
+        guard let token = beginFocus(streamID: request.stream_id) else {
+            send(
+                FocusResultMessage(
+                    request_id: request.request_id,
+                    stream_id: request.stream_id,
+                    window: request.window,
+                    focused: false
+                )
+            )
+            log("focus: false")
+            return
+        }
+        focusJobs[token] = FocusJob(
+            token: token,
+            streamID: request.stream_id,
+            requestID: request.request_id,
+            window: request.window
+        )
+        // A new focus intent expires input already queued for the previous
+        // target and detaches a hung active job; fresh inputs capture the new
+        // epoch after this handler returns.
+        input.invalidate()
+        cancelQueuedInputs()
+        controlQueue.asyncAfter(deadline: DispatchTime.now() + Self.focusTimeout) { [weak self] in
+            self?.expireFocus(token: token)
+        }
+        focusQueue.async { [weak self] in
+            guard let self else { return }
+            var focused = false
+            // Check the token immediately before each uncancellable AX side
+            // effect. Once a native call has started it cannot be rolled back,
+            // so a stale/timed-out result reports focused:false and never binds
+            // input; capacity is released only when the call really returns.
+            if self.isFocusCurrent(token: token) {
+                let activated = AppActivationService.focus(request.window) {
+                    self.isFocusCurrent(token: token)
+                }
+                if self.isFocusCurrent(token: token) {
+                    focused = activated
+                        && WindowLookup.raise(
+                            windowID: request.window.window_id,
+                            bundleID: request.window.bundle_id,
+                            ownerPID: request.window.owner_pid,
+                            shouldProceed: { self.isFocusCurrent(token: token) }
+                        )
+                }
+            }
+            self.controlQueue.async {
+                self.finishFocus(token: token, focused: focused)
+            }
+        }
+    }
+
+    /// Reserve a bounded focus operation and mint its token. Returns nil when
+    /// the in-flight AX cap is saturated or the caller must degrade immediately.
+    private func beginFocus(streamID: UInt64) -> UInt64? {
+        focusLock.lock()
+        defer { focusLock.unlock() }
+        guard activeFocusOperations < Self.maxFocusOperations else {
+            return nil
+        }
+        activeFocusOperations += 1
+        focusSerial &+= 1
+        let token = focusSerial
+        pendingFocus = (token: token, streamID: streamID)
+        return token
+    }
+
+    /// Check whether a focus token is still the current pending target; called
+    /// from focusQueue before each AX side effect.
+    private func isFocusCurrent(token: UInt64) -> Bool {
+        focusLock.lock()
+        defer { focusLock.unlock() }
+        return pendingFocus?.token == token
+    }
+
+    /// Complete one focus operation on controlQueue: decrement capacity (even
+    /// if the token was invalidated/timed out), bind input only when the token
+    /// is still current and AX reported success, and answer at most once.
+    private func finishFocus(token: UInt64, focused: Bool) {
+        focusLock.lock()
+        if activeFocusOperations > 0 {
+            activeFocusOperations -= 1
+        }
+        let stillCurrent = pendingFocus?.token == token
+        if stillCurrent {
+            focusSerial &+= 1
+            pendingFocus = nil
+        }
+        focusLock.unlock()
+        guard let job = focusJobs.removeValue(forKey: token) else {
+            return
+        }
+        guard !isShuttingDown() else { return }
+        let reported = focused && stillCurrent
+        if reported {
+            input.activate(window: job.window, streamID: job.streamID)
+        }
         send(
             FocusResultMessage(
-                request_id: request.request_id,
-                window: request.window,
-                focused: focused
+                request_id: job.requestID,
+                stream_id: job.streamID,
+                window: job.window,
+                focused: reported
             )
         )
-        log("focus: \(focused)")
+        log("focus: \(reported)")
+    }
+
+    /// Bound wait expiry on controlQueue: answer focused:false and invalidate
+    /// the target token, but keep the in-flight AX count occupied until the
+    /// native call actually returns (it cannot be cancelled).
+    private func expireFocus(token: UInt64) {
+        guard let job = focusJobs.removeValue(forKey: token) else {
+            return
+        }
+        focusLock.lock()
+        if pendingFocus?.token == token {
+            focusSerial &+= 1
+            pendingFocus = nil
+        }
+        focusLock.unlock()
+        guard !isShuttingDown() else { return }
+        send(
+            FocusResultMessage(
+                request_id: job.requestID,
+                stream_id: job.streamID,
+                window: job.window,
+                focused: false
+            )
+        )
+        log("focus: false")
+    }
+
+    /// Invalidate any in-flight focus target so a late AX result cannot bind
+    /// input after release/stop/shutdown or for a superseded request. Capacity
+    /// is intentionally not released here; it returns only when AX unwinds.
+    private func invalidatePendingFocus() {
+        focusLock.lock()
+        focusSerial &+= 1
+        pendingFocus = nil
+        focusLock.unlock()
+    }
+
+    /// Invalidate only when the pending target belongs to the stopped stream,
+    /// so stopping a background window does not cancel another stream's focus.
+    /// Returns whether a pending focus was cleared.
+    @discardableResult
+    private func invalidatePendingFocusIfStream(_ streamID: UInt64) -> Bool {
+        focusLock.lock()
+        defer { focusLock.unlock() }
+        guard pendingFocus?.streamID == streamID else {
+            return false
+        }
+        focusSerial &+= 1
+        pendingFocus = nil
+        return true
     }
 
     /// Liveness probe used by the host handshake and reconnect. Like every
@@ -512,8 +851,266 @@ final class HelperRunner {
             return
         }
         send(ByeMessage(request_id: request.request_id))
+        invalidatePendingFocus()
+        input.releaseAll()
+        setShuttingDown()
+        cancelQueuedInputs()
         log("shutdown")
-        shuttingDown = true
+    }
+
+    /// Queue one bounded input event after structural validation. All AX/TCC,
+    /// WindowLookup and key-window queries run on a per-window input pipeline,
+    /// never on controlQueue. Each pipeline preserves same-window order (one
+    /// active job at a time), allows one detached orphan while a previous AX
+    /// call hangs, and caps queued + in-flight work per window. Release/focus
+    /// cancellation clears queued jobs immediately and detaches the active job
+    /// so a fresh epoch can proceed without waiting for the hung AX call; other
+    /// windows run on independent pipelines and are never blocked.
+    private func handleInput(_ payload: Data, decoder: JSONDecoder) {
+        guard requireHandshake(requestID(from: payload)) else {
+            return
+        }
+        guard let request = try? decoder.decode(InputRequest.self, from: payload),
+              BundleIdentifier.isValid(request.window.bundle_id),
+              request.stream_id > 0,
+              request.window.window_id > 0,
+              request.window.owner_pid > 0,
+              request.window.owner_pid <= UInt32(Int32.max),
+              request.session_generation > 0
+        else {
+            sendError(
+                requestID: requestID(from: payload),
+                streamID: nil,
+                code: HelperErrorCode.badRequest,
+                stage: HelperStage.input
+            )
+            return
+        }
+        guard input.matchesActiveTarget(window: request.window, streamID: request.stream_id) else {
+            sendError(
+                requestID: request.request_id,
+                streamID: nil,
+                code: HelperErrorCode.inputNotFocused,
+                stage: HelperStage.input
+            )
+            log("input refused: \(HelperErrorCode.inputNotFocused)")
+            return
+        }
+        let job = InputJob(
+            token: input.currentEpoch(),
+            requestID: request.request_id,
+            event: request.event,
+            window: request.window,
+            streamID: request.stream_id,
+            generation: request.session_generation
+        )
+        var pipeline = inputPipelines[job.streamID] ?? InputPipeline()
+        if pipeline.activeRequestID == nil
+            && pipeline.inFlight >= Self.maxInFlightInputsPerWindow
+        {
+            // Both per-window in-flight slots are uncancellable orphans; this
+            // window degrades until one returns or the helper restarts. Other
+            // windows remain usable on their own pipelines.
+            sendInputDropped(job.requestID)
+            return
+        }
+        if pipeline.pending.count >= Self.maxPendingInputsPerWindow {
+            sendInputDropped(job.requestID)
+            return
+        }
+        if inputPipelines[job.streamID] == nil
+            && inputPipelines.count >= Self.maxInputPipelines
+        {
+            // Stale hung-stream entries are bounded globally; new streams
+            // degrade until an old call returns/restarts instead of growing maps.
+            sendInputDropped(job.requestID)
+            return
+        }
+        pipeline.pending.append(job)
+        inputPipelines[job.streamID] = pipeline
+        dispatchNextInputJob(for: job.streamID)
+    }
+
+    /// Dispatch the next queued job for one window if no non-invalidated job is
+    /// active and the per-window in-flight cap has room. Caller is controlQueue.
+    private func dispatchNextInputJob(for streamID: UInt64) {
+        guard !isShuttingDown() else { return }
+        guard var pipeline = inputPipelines[streamID] else { return }
+        guard pipeline.activeRequestID == nil, !pipeline.pending.isEmpty else { return }
+        guard pipeline.inFlight < Self.maxInFlightInputsPerWindow else { return }
+        let job = pipeline.pending.removeFirst()
+        pipeline.inFlight += 1
+        pipeline.activeRequestID = job.requestID
+        inputPipelines[streamID] = pipeline
+        inputQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.processInput(job)
+            self.controlQueue.async {
+                self.finishInputJob(job, result: result)
+            }
+        }
+    }
+
+    /// Run one input job on the concurrent worker pool; every AX/TCC/window
+    /// query happens here and epoch/target are rechecked atomically in apply.
+    private func processInput(_ job: InputJob) -> InputProcessingResult {
+        if !input.isEpochCurrent(job.token) {
+            return .dropped
+        }
+        do {
+            _ = try input.apply(
+                event: job.event,
+                window: job.window,
+                streamID: job.streamID,
+                generation: job.generation,
+                token: job.token
+            )
+            return .accepted
+        } catch let error as InputError {
+            switch error {
+            case .staleInput:
+                return .dropped
+            default:
+                return .refused(error)
+            }
+        } catch {
+            return .internalFailure
+        }
+    }
+
+    /// Retire one dispatched input job on controlQueue. Even a detached orphan
+    /// still decrements its window's inFlight count and answers once; no other
+    /// queued job for that window is promoted until this controlQueue turn.
+    private func finishInputJob(_ job: InputJob, result: InputProcessingResult) {
+        if var pipeline = inputPipelines[job.streamID] {
+            if pipeline.inFlight > 0 {
+                pipeline.inFlight -= 1
+            }
+            if pipeline.activeRequestID == job.requestID {
+                pipeline.activeRequestID = nil
+            }
+            inputPipelines[job.streamID] = pipeline
+        }
+        respondInput(job, result: result)
+        dispatchNextInputJob(for: job.streamID)
+        cleanupInputPipeline(job.streamID)
+    }
+
+    /// Remove an idle pipeline once no queued/in-flight/active work remains.
+    private func cleanupInputPipeline(_ streamID: UInt64) {
+        guard let pipeline = inputPipelines[streamID] else { return }
+        if pipeline.inFlight == 0
+            && pipeline.pending.isEmpty
+            && pipeline.activeRequestID == nil
+        {
+            inputPipelines.removeValue(forKey: streamID)
+        }
+    }
+
+    /// Answer one input job exactly once using the stable protocol result shape.
+    private func respondInput(_ job: InputJob, result: InputProcessingResult) {
+        guard !isShuttingDown() else { return }
+        switch result {
+        case .accepted:
+            send(
+                InputResultMessage(
+                    request_id: job.requestID,
+                    accepted: true
+                )
+            )
+            log("input: \(job.event.type)")
+        case .dropped:
+            sendInputDropped(job.requestID)
+        case .refused(let error):
+            sendError(
+                requestID: job.requestID,
+                streamID: nil,
+                code: error.code,
+                stage: HelperStage.input
+            )
+            log("input refused: \(error.code)")
+        case .internalFailure:
+            sendError(
+                requestID: job.requestID,
+                streamID: nil,
+                code: HelperErrorCode.internalFailure,
+                stage: HelperStage.input
+            )
+        }
+    }
+
+    /// Reply accepted:false to a dropped/expired input without creating work.
+    private func sendInputDropped(_ requestID: UInt64) {
+        guard !isShuttingDown() else { return }
+        send(
+            InputResultMessage(
+                request_id: requestID,
+                accepted: false
+            )
+        )
+        log("input: dropped")
+    }
+
+    /// Clear queued input jobs on controlQueue and detach active jobs from their
+    /// pipeline ordering. Detached in-flight calls remain counted in inFlight
+    /// until they really return, but no longer block a fresh epoch on the same
+    /// window; when `streamID` is nil all windows are invalidated (release/focus
+    /// epoch change), otherwise only the stopped stream's queue is dropped.
+    private func cancelQueuedInputs(streamID: UInt64? = nil) {
+        let keys: [UInt64]
+        if let streamID {
+            keys = inputPipelines[streamID] == nil ? [] : [streamID]
+        } else {
+            keys = Array(inputPipelines.keys).sorted()
+        }
+        for key in keys {
+            guard var pipeline = inputPipelines[key] else { continue }
+            let dropped = pipeline.pending
+            pipeline.pending.removeAll()
+            pipeline.activeRequestID = nil
+            if pipeline.inFlight == 0 {
+                inputPipelines.removeValue(forKey: key)
+            } else {
+                inputPipelines[key] = pipeline
+            }
+            for job in dropped {
+                sendInputDropped(job.requestID)
+            }
+        }
+    }
+
+    /// Release every held key/button without requiring focus or identity. This is
+    /// the recovery path for close, reconnect and lost focus; refusing it would
+    /// leave the guest with stuck input.
+    private func handleReleaseInput(_ payload: Data, decoder: JSONDecoder) {
+        guard requireHandshake(requestID(from: payload)) else {
+            return
+        }
+        guard let request = try? decoder.decode(ReleaseInputRequest.self, from: payload),
+              BundleIdentifier.isValid(request.window.bundle_id),
+              request.stream_id > 0,
+              request.window.window_id > 0,
+              request.window.owner_pid > 0,
+              request.session_generation > 0
+        else {
+            sendError(
+                requestID: requestID(from: payload),
+                streamID: nil,
+                code: HelperErrorCode.badRequest,
+                stage: HelperStage.input
+            )
+            return
+        }
+        invalidatePendingFocus()
+        input.releaseAll()
+        send(
+            InputResultMessage(
+                request_id: request.request_id,
+                accepted: true
+            )
+        )
+        cancelQueuedInputs()
+        log("input: released")
     }
 
     /// Refuse any work before a successful handshake.

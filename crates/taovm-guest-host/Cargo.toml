@@ -20,6 +20,10 @@ guest-protocol.workspace = true
 # 读写系统剪贴板，也不复制数据面状态机。
 taovm-transfer.workspace = true
 taovm-transfer-session.workspace = true
+# P17/P18：应用助手中继的状态机与线值；适配器只转发有界消息，不链接
+# 规则/视图，也不执行任何来宾命令。
+taovm-apps-host.workspace = true
+taovm-apps-protocol.workspace = true
 # 来宾命令/终端生命周期的规则层：宿主只排队与收敛状态，不派生任何进程。
 taovm-guest-exec.workspace = true
 # 来宾端授权根内受控文件操作的规则层：宿主只排队与收敛状态，不读写文件系统。

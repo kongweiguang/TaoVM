@@ -11,16 +11,19 @@
 //!
 //! * **Is the platform supported?** Only a macOS host can run the helper.
 //! * **Is the permission present?** Screen recording gates frames; accessibility
-//!   gates future input, which P17a does not implement.
+//!   gates input. P18 declares input only when the helper understands it; the
+//!   permission still has to be granted before any event is forwarded.
 //! * **Is there evidence?** A capability is `verified` only after this process
 //!   observed a real event (catalog loaded, icon loaded, capture started, a
-//!   frame accepted). Without evidence it is `available, unverified`, never
-//!   "supported".
+//!   frame accepted, input accepted). Without evidence it is `available,
+//!   unverified`, never "supported".
 
 #![forbid(unsafe_code)]
 
+pub mod relay;
 pub mod status;
 
+pub use relay::{AppsRelayHub, AppsRelaySession, RelayError, RelayErrorCode, RelayReport};
 pub use status::{
     AppCapability, CapabilityEntry, CapabilityReport, CapabilityStatus, Evidence, HelperState,
     HostPlatform, HostStatus, Limitation, Readiness, StatusError,

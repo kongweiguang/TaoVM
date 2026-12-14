@@ -15,10 +15,13 @@
 //!   windows on a host without a macOS guest. It is only constructed when the
 //!   desktop entry is started with an explicit data root and the fixture flag, and
 //!   it never captures, injects input, reads a real app directory or touches the
-//!   user's profile. Production defaults to [`UnavailableAppsChannel`].
+//!   user's profile. Production uses the real relay adapter; without a running
+//!   Tools app relay it reports the helper as missing/disconnected, never a
+//!   synthetic catalog.
 //!
 //! No process, network or screen call exists in this module.
 
+use crate::apps_helper::HostHelperAppsChannel;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{self, OpenOptions},
@@ -42,11 +45,10 @@ use taovm_application::app_shortcuts::{
 use taovm_application::apps::{
     AppsAdapterKind, AppsFramePoll, AppsInputEvent, AppsLayout, AppsMutation, AppsOpenResult,
     AppsOpenStep, AppsService, AppsSnapshot, AppsSort, AppsWindowCommand, GuestAppsChannel,
-    UnavailableAppsChannel,
 };
 // 仅隔离夹具（`FixtureAppsChannel`）使用的适配器类型。导入与夹具共享同一个
 // `cfg(any(test, debug_assertions))`：测试/调试构建保留完整合成适配器；发布构建
-// 只装配 `UnavailableAppsChannel`（`AppsChannelMode::Fixture` 本就不存在），既消除
+// 生产只装配 `HostHelperAppsChannel`（`AppsChannelMode::Fixture` 本就不存在），既消除
 // 测试专用导入的未使用警告，也不改变任何真实拒绝。
 #[cfg(any(test, debug_assertions))]
 use taovm_application::apps::{
@@ -98,10 +100,12 @@ pub enum AppsChannelMode {
 
 impl AppsChannelMode {
     /// Build the adapter for this mode. The fixture adapter is constructed here
-    /// (not by the UI) so a view cannot switch adapters on its own.
-    pub fn channel(self) -> Arc<dyn GuestAppsChannel> {
+    /// (not by the UI) so a view cannot switch adapters on its own. Production is
+    /// the real relay adapter: with no relay hub it reports helper missing and
+    /// never fabricates a catalog.
+    pub fn channel(self, hub: Option<taovm_apps_host::AppsRelayHub>) -> Arc<dyn GuestAppsChannel> {
         match self {
-            Self::Production => Arc::new(UnavailableAppsChannel::default()),
+            Self::Production => Arc::new(HostHelperAppsChannel::new(hub)),
             #[cfg(any(test, debug_assertions))]
             Self::Fixture => Arc::new(FixtureAppsChannel::new()),
         }
@@ -955,7 +959,20 @@ impl AppsRuntime {
     /// Open the runtime for one data root and adapter mode. Layout load issues
     /// are kept and returned through [`AppsRuntime::notices`].
     pub fn new(root: &Path, mode: AppsChannelMode) -> Self {
-        Self::with_channel(root, mode.channel(), mode)
+        Self::with_channel(root, mode.channel(None), mode)
+    }
+
+    /// Production assembly with the paired Tools relay registry.
+    ///
+    /// The registry is created by the manager and shared with the guest-channel
+    /// adapter; passing it here is the only way the view can reach real apps.
+    /// Without a relay the adapter still reports a complete unavailable matrix.
+    pub fn with_relay(root: &Path, hub: taovm_apps_host::AppsRelayHub) -> Self {
+        Self::with_channel(
+            root,
+            AppsChannelMode::Production.channel(Some(hub)),
+            AppsChannelMode::Production,
+        )
     }
 
     /// Assemble the runtime around one adapter. Production only calls this via
@@ -1034,7 +1051,7 @@ impl AppsRuntime {
         if self.mode.is_fixture() {
             AppsAdapterKind::Fixture
         } else {
-            AppsAdapterKind::Unavailable
+            AppsAdapterKind::HostHelper
         }
     }
 
@@ -2603,6 +2620,39 @@ impl GuestAppsChannel for FixtureAppsChannel {
         ))
     }
 
+    /// Synthetic frames need no capture process; accepting the lifecycle keeps
+    /// the application path identical to a real adapter.
+    fn start_capture(
+        &self,
+        _request: &taovm_application::apps::AppsCaptureRequest<'_>,
+    ) -> Result<(), AppsChannelError> {
+        Ok(())
+    }
+
+    /// The fixture has no real stream to stop.
+    fn stop_capture(
+        &self,
+        _request: &taovm_application::apps::AppsStopCaptureRequest<'_>,
+    ) -> Result<(), AppsChannelError> {
+        Ok(())
+    }
+
+    /// Synthetic windows need no guest activation.
+    fn focus_window(
+        &self,
+        _request: &taovm_application::apps::AppsFocusRequest<'_>,
+    ) -> Result<(), AppsChannelError> {
+        Ok(())
+    }
+
+    /// The fixture declares no input, so there is nothing to release.
+    fn release_input(
+        &self,
+        _request: &taovm_application::apps::AppsReleaseInputRequest<'_>,
+    ) -> Result<(), AppsChannelError> {
+        Ok(())
+    }
+
     /// Return one synthetic BGRA frame per poll. The request's session
     /// generation is echoed so the host's identity check is exercised, and the
     /// sequence advances per stream so late frames stay detectable.
@@ -2776,12 +2826,12 @@ mod tests {
         let runtime = AppsRuntime::new(&temp.0, AppsChannelMode::Production);
         let id = machine();
         let snapshot = runtime.snapshot(id, Some(1)).unwrap();
-        assert_eq!(snapshot.adapter, AppsAdapterKind::Unavailable);
+        assert_eq!(snapshot.adapter, AppsAdapterKind::HostHelper);
         assert!(snapshot.entries.is_empty());
         assert!(snapshot.adapter_detail.is_some());
         let error = runtime.refresh(id, Some(1)).unwrap_err();
         assert_eq!(error.code(), ServiceErrorCode::CapabilityUnverified);
-        assert_eq!(runtime.adapter(), AppsAdapterKind::Unavailable);
+        assert_eq!(runtime.adapter(), AppsAdapterKind::HostHelper);
     }
 
     /// Fixture mode exposes the first acceptance catalog but is labelled and
@@ -2901,7 +2951,7 @@ mod tests {
         let snapshot = runtime.snapshot(id, None).unwrap();
         assert!(snapshot.entries.is_empty());
         assert_eq!(snapshot.machine_generation, None);
-        assert_eq!(snapshot.adapter, AppsAdapterKind::Unavailable);
+        assert_eq!(snapshot.adapter, AppsAdapterKind::HostHelper);
     }
 
     /// 离线夹具（停机机器 + `allows_offline_session`）的“重新连接”必须真的完成：

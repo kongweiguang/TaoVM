@@ -45,11 +45,14 @@ pub enum Capability {
     /// 与共享目录不同：根由**来宾**配置显式授权，宿主只能按根标识与相对路径
     /// 访问；协商成功也不代表宿主能访问任意路径。
     GuestFiles,
+    /// 受控的 macOS 应用助手中继（经已配对会话的 Data 帧）。
+    /// 它不打开端口、不执行宿主命令；只有两端显式启用才进入交集。
+    Apps,
 }
 
 impl Capability {
     /// 本版本实现的能力全集。新增能力必须同时有实现与验收，不能先声明。
-    pub const SUPPORTED: [Self; 11] = [
+    pub const SUPPORTED: [Self; 12] = [
         Self::Pairing,
         Self::ConnectionState,
         Self::Heartbeat,
@@ -61,6 +64,7 @@ impl Capability {
         Self::SharedFolders,
         Self::GuestExec,
         Self::GuestFiles,
+        Self::Apps,
     ];
 
     /// 默认会话必需的基础能力；传输与命令能力必须显式启用并双方协商。
@@ -85,6 +89,7 @@ impl Capability {
             Self::SharedFolders => "shared_folders",
             Self::GuestExec => "guest_exec",
             Self::GuestFiles => "guest_files",
+            Self::Apps => "apps",
         }
     }
 
@@ -366,6 +371,21 @@ mod tests {
         let mut peer = CapabilityOffer::implemented();
         peer.advertised.push("clipboard_text".to_owned());
         assert!(local.negotiate(&peer).is_ok());
+    }
+
+    /// 应用助手中继和传输能力一样是可选的：只有两端都声明才协商成功。
+    #[test]
+    fn app_relay_requires_both_sides() {
+        let base = CapabilityOffer::implemented();
+        let enabled = base.clone().with_optional(&[Capability::Apps]);
+        assert!(!base.advertised.iter().any(|name| name == "apps"));
+        assert!(
+            enabled
+                .negotiate(&enabled)
+                .unwrap()
+                .contains(Capability::Apps)
+        );
+        assert!(!enabled.negotiate(&base).unwrap().contains(Capability::Apps));
     }
 
     /// 未知「必须」能力无法安全实现，必须拒绝并列出名称。

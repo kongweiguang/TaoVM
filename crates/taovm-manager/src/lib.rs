@@ -11,6 +11,7 @@
 
 mod activity;
 pub mod apps;
+pub mod apps_helper;
 mod console;
 mod engine;
 mod guest;
@@ -482,12 +483,14 @@ impl Manager {
             Arc::new(shares::ShareRecordFile::in_root(&data_root)),
             share_staging,
         ));
+        let apps_relay = taovm_apps_host::AppsRelayHub::new();
         let guest = build_guest_service(
             &data_root,
             store.clone(),
             Arc::new(guest_credentials),
             text_clipboard,
             shares.clone(),
+            Some(apps_relay.clone()),
         )?;
         // P14c 连接区域：每机一份 SSH 连接记录与单点服务检测。记录文件在数据根内，
         // 检测适配器只连用户在表单里填写的单个端点。
@@ -524,7 +527,11 @@ impl Manager {
             network_scope,
             snapshots,
             snapshot_runs,
-            apps: AppsRuntime::new(&data_root, apps_mode),
+            apps: if apps_mode.is_fixture() {
+                AppsRuntime::new(&data_root, apps_mode)
+            } else {
+                AppsRuntime::with_relay(&data_root, apps_relay)
+            },
             metrics: metrics::MetricsRuntime::new(Arc::new(SystemClock)),
             management_plans: management::empty_management_plans(),
         });
@@ -592,6 +599,7 @@ fn build_guest_service(
     credentials: Arc<crate::guest::ManagerRunCredentials>,
     text_clipboard: Option<SharedTextClipboard>,
     shares: Arc<SharedFolderService>,
+    apps_relay: Option<taovm_apps_host::AppsRelayHub>,
 ) -> Result<Arc<GuestInteropService>, ManagerError> {
     let mut settings =
         GuestChannelSettings::in_data_root(data_root).with_shares(ShareServiceSettings {
@@ -625,6 +633,12 @@ fn build_guest_service(
             .map_err(|error| {
                 ManagerError::new(error.to_string(), error.hint().map(str::to_owned))
             })?;
+    // 应用助手中继与文本/共享/命令共享同一注册表与同一条已认证连接；
+    // 只有已配对会话协商 `apps` 后才登记，不新开监听。
+    let channels = match apps_relay {
+        Some(relay) => channels.with_apps_relay(relay),
+        None => channels,
+    };
     Ok(Arc::new(GuestInteropService::new(
         store,
         Arc::new(crate::guest::ManagerGuestHost::new(channels, shares)),

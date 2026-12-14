@@ -17,8 +17,8 @@ use taovm_apps_host::{
 };
 use taovm_apps_protocol::{
     BundleId, FrameBudget, FrameHeader, Generation, HelperCapabilities, HelperResponse,
-    HelperVersion, OpenMode, OpenOutcome, PermissionReport, PermissionStatus, RequestId, StreamId,
-    WindowRef,
+    HelperVersion, OpenMode, OpenOutcome, PROTOCOL_VERSION, PermissionReport, PermissionStatus,
+    RequestId, StreamId, WindowRef,
 };
 
 /// Fixed first-acceptance entries; no icon and no real application lookup.
@@ -39,7 +39,7 @@ fn catalog() -> AppCatalog {
 fn welcome() -> HelperResponse {
     HelperResponse::Welcome {
         request_id: RequestId::new(1).unwrap(),
-        protocol_version: 1,
+        protocol_version: PROTOCOL_VERSION,
         helper_version: HelperVersion::parse("0.1.0-p17a").unwrap(),
         capabilities: HelperCapabilities::p17a(),
     }

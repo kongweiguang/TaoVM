@@ -29,8 +29,10 @@ pub mod codec;
 pub mod error;
 pub mod frame;
 pub mod ids;
+pub mod input;
 pub mod message;
 pub mod permission;
+pub mod relay;
 pub mod window;
 
 pub use budget::{
@@ -43,12 +45,24 @@ pub use codec::{
     parse_envelope, read_envelope,
 };
 pub use error::{ProtocolError, ProtocolErrorCode, ProtocolResult};
-pub use frame::{FRAME_HEADER_LEN, FRAME_VERSION, Frame, FrameHeader, FrameRef, PixelFormat};
+pub use frame::{
+    FRAME_HEADER_LEN, FRAME_VERSION, Frame, FrameHeader, FrameRef, PixelFormat, parse_frame,
+};
 pub use ids::{Generation, RequestId, StreamId};
+pub use input::{
+    InputButton, InputEvent, InputModifiers, MAX_INPUT_KEY_CHARS, MAX_INPUT_TEXT_CHARS,
+    MAX_WHEEL_DELTA,
+};
 pub use message::{
     AppListEntry, HelperCapabilities, HelperErrorCode, HelperRequest, HelperResponse, HelperStage,
     HelperVersion, IconBytes, MAX_ICON_BYTES, MAX_LIST_APPS, MAX_LIST_WINDOWS, OpenMode,
     OpenOutcome, PROTOCOL_VERSION,
 };
 pub use permission::{PermissionReport, PermissionStatus};
+pub use relay::{
+    AppsRelayCommand, AppsRelayGuest, AppsRelayHost, ChunkBytes, MAX_CHUNK_BYTES, MAX_CHUNK_COUNT,
+    MAX_CONTROL_CHUNKS, MAX_CONTROL_RELAY_BYTES, MAX_PENDING_COMMANDS, MAX_POLL_INTERVAL_MS,
+    POLL_INTERVAL_ACTIVE_MS, POLL_INTERVAL_BUSY_MS, POLL_INTERVAL_IDLE_MS, RELAY_VERSION,
+    RelayHelperState,
+};
 pub use window::{WindowRef, WindowRole};

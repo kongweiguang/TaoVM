@@ -69,9 +69,14 @@ impl HostPlatform {
 
 /// Helper handshake state. `Unverified` means the helper exists but no welcome
 /// has been processed; availability must not be inferred from a file on disk.
+///
+/// `Starting` and `Disconnected` describe the guest relay boundary rather than
+/// the helper's own answer. They exist so a missing link is not mislabeled as
+/// "not installed": the difference is what the user has to do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HelperState {
     Missing,
+    Starting,
     Incompatible {
         reported: u16,
     },
@@ -82,6 +87,7 @@ pub enum HelperState {
         version: HelperVersion,
         capabilities: HelperCapabilities,
     },
+    Disconnected,
 }
 
 impl HelperState {
@@ -94,6 +100,8 @@ impl HelperState {
     pub fn label(&self) -> String {
         match self {
             Self::Missing => "助手未安装".to_owned(),
+            Self::Starting => "助手正在启动".to_owned(),
+            Self::Disconnected => "助手连接已断开".to_owned(),
             Self::Incompatible { reported } => {
                 format!("助手协议版本不匹配（{reported}）")
             }
@@ -119,6 +127,10 @@ pub struct Evidence {
     pub focus_confirmed: bool,
     pub capture_started: bool,
     pub frames: u64,
+    /// At least one input event was accepted by a real helper. Declaration plus
+    /// permission is not evidence; this bit is what makes the input row
+    /// "可用，已验证" instead of "可用，未实机验证".
+    pub input_accepted: bool,
 }
 
 /// One feature and whether it can be offered right now.
@@ -166,8 +178,10 @@ impl AppCapability {
 pub enum Limitation {
     UnsupportedHost,
     HelperMissing,
+    HelperStarting,
     HelperIncompatible,
     HelperUnverified,
+    HelperDisconnected,
     ScreenRecordingNotGranted,
     ScreenRecordingRestricted,
     ScreenRecordingUnknown,
@@ -185,8 +199,12 @@ impl Limitation {
         match self {
             Self::UnsupportedHost => "单应用窗口目前只在 macOS 来宾上验证，其他平台不提供此能力",
             Self::HelperMissing => "安装 macOS 应用助手后重新检测",
+            Self::HelperStarting => "等待来宾应用助手完成启动与握手",
             Self::HelperIncompatible => "把助手升级到与本版本相同的协议版本",
             Self::HelperUnverified => "启动助手并完成握手后再试",
+            Self::HelperDisconnected => {
+                "在来宾终端运行 TaoVM Tools 应用助手（taovm-tools --apps），或检查应用助手进程后重连"
+            }
             Self::ScreenRecordingNotGranted => {
                 "打开 系统设置 → 隐私与安全性 → 屏幕录制，为 TaoVM 助手授权后重试"
             }
@@ -206,8 +224,10 @@ impl Limitation {
         match self {
             Self::UnsupportedHost => "unsupported_host",
             Self::HelperMissing => "helper_missing",
+            Self::HelperStarting => "helper_starting",
             Self::HelperIncompatible => "helper_incompatible",
             Self::HelperUnverified => "helper_unverified",
+            Self::HelperDisconnected => "helper_disconnected",
             Self::ScreenRecordingNotGranted => "screen_recording_not_granted",
             Self::ScreenRecordingRestricted => "screen_recording_restricted",
             Self::ScreenRecordingUnknown => "screen_recording_unknown",
@@ -405,6 +425,23 @@ impl HostStatus {
         self.last_window.as_ref()
     }
 
+    /// 标记助手正在启动：能力仍不可用，但原因不是“未安装”。
+    pub fn set_helper_starting(&mut self) {
+        self.helper = HelperState::Starting;
+    }
+
+    /// 标记已经完成过握手、但传输已断开。目录/窗口不得继续从缓存提供，
+    /// 因为旧代次的窗口身份在重连后可能已失效。
+    pub fn set_helper_disconnected(&mut self) {
+        self.helper = HelperState::Disconnected;
+    }
+
+    /// Record that a helper accepted one input event. Only a real helper answer
+    /// calls this; the host gate alone never promotes the capability.
+    pub fn record_input_accepted(&mut self) {
+        self.evidence.input_accepted = true;
+    }
+
     /// 标记助手文件不存在；同时清掉能力声明，避免上一轮握手残留。
     pub fn set_helper_missing(&mut self) {
         self.helper = HelperState::Missing;
@@ -591,6 +628,13 @@ impl HostStatus {
         if code == HelperErrorCode::ScreenRecordingNotGranted {
             self.permissions.screen_recording = PermissionStatus::NotDetermined;
         }
+        if code == HelperErrorCode::AccessibilityNotGranted {
+            // The helper only reports a preflight failure; it cannot distinguish
+            // "never granted" from "revoked". Downgrade conservatively and drop
+            // old input evidence so a later regrant must be re-verified.
+            self.permissions.accessibility = PermissionStatus::NotDetermined;
+            self.evidence.input_accepted = false;
+        }
         if matches!(
             code,
             HelperErrorCode::WindowIdentityMismatch
@@ -637,6 +681,12 @@ impl HostStatus {
                 HelperState::Missing => {
                     Some(CapabilityStatus::Unavailable(Limitation::HelperMissing))
                 }
+                HelperState::Starting => {
+                    Some(CapabilityStatus::Unavailable(Limitation::HelperStarting))
+                }
+                HelperState::Disconnected => Some(CapabilityStatus::Unavailable(
+                    Limitation::HelperDisconnected,
+                )),
                 HelperState::Incompatible { .. } => Some(CapabilityStatus::Unavailable(
                     Limitation::HelperIncompatible,
                 )),
@@ -714,7 +764,9 @@ impl HostStatus {
                 base.unwrap_or_else(|| match capabilities {
                     Some(capabilities) if capabilities.input_injection => {
                         if self.permissions.accessibility.is_granted() {
-                            CapabilityStatus::Ready { verified: false }
+                            CapabilityStatus::Ready {
+                                verified: self.evidence.input_accepted,
+                            }
                         } else {
                             // Input is binary: without accessibility no key or
                             // pointer event may be sent, so the row is unavailable
@@ -800,7 +852,7 @@ mod tests {
     use super::*;
     use taovm_apps_protocol::{
         BundleId, Generation, HelperCapabilities, HelperResponse, IconBytes, OpenMode,
-        PermissionStatus, RequestId, StreamId, WindowRef,
+        PROTOCOL_VERSION, PermissionStatus, RequestId, StreamId, WindowRef,
     };
 
     /// Builds the strict window identity used by the status tests.
@@ -854,7 +906,7 @@ mod tests {
     /// recording, without any real permission call.
     fn ready_status() -> HostStatus {
         let mut status = HostStatus::new(HostPlatform::MacOs);
-        status.apply_welcome(&welcome(1)).unwrap();
+        status.apply_welcome(&welcome(PROTOCOL_VERSION)).unwrap();
         status
             .apply_permissions(&permissions(
                 PermissionStatus::Granted,
@@ -874,10 +926,11 @@ mod tests {
         };
         let mut status = HostStatus::new(HostPlatform::MacOs);
         status
-            .apply_welcome(&welcome_with(1, capabilities))
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
             .unwrap();
         let response = HelperResponse::FocusResult {
             request_id: RequestId::new(5).unwrap(),
+            stream_id: StreamId::new(1).unwrap(),
             window: window(),
             focused: true,
         };
@@ -894,7 +947,7 @@ mod tests {
     #[test]
     fn non_macos_cannot_record_capture_evidence() {
         let mut status = HostStatus::new(HostPlatform::Windows);
-        status.apply_welcome(&welcome(1)).unwrap();
+        status.apply_welcome(&welcome(PROTOCOL_VERSION)).unwrap();
         status
             .apply_permissions(&permissions(
                 PermissionStatus::Granted,
@@ -922,7 +975,7 @@ mod tests {
         };
         let mut status = HostStatus::new(HostPlatform::MacOs);
         status
-            .apply_welcome(&welcome_with(1, capabilities))
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
             .unwrap();
         status
             .apply_permissions(&permissions(
@@ -933,7 +986,7 @@ mod tests {
         assert!(!status.capture_allowed());
 
         let mut declared = HostStatus::new(HostPlatform::MacOs);
-        declared.apply_welcome(&welcome(1)).unwrap();
+        declared.apply_welcome(&welcome(PROTOCOL_VERSION)).unwrap();
         assert!(!declared.capture_allowed(), "permission still required");
         declared
             .apply_permissions(&permissions(
@@ -955,7 +1008,7 @@ mod tests {
         };
         let mut status = HostStatus::new(HostPlatform::MacOs);
         status
-            .apply_welcome(&welcome_with(1, capabilities))
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
             .unwrap();
         // Accessibility not determined yet: structurally declared, not usable.
         status
@@ -986,6 +1039,77 @@ mod tests {
                 .status,
             CapabilityStatus::Ready { verified: false }
         );
+        // Only a helper acknowledgement promotes the row; the permission alone
+        // stays "available, unverified".
+        status.record_input_accepted();
+        assert_eq!(
+            status
+                .report()
+                .entry(AppCapability::InputInjection)
+                .unwrap()
+                .status,
+            CapabilityStatus::Ready { verified: true }
+        );
+    }
+
+    /// Revoking Accessibility at runtime must downgrade the permission row and
+    /// clear old input evidence. Regranting later must not resurrect "verified".
+    #[test]
+    fn accessibility_revocation_degrades_input_and_clears_evidence() {
+        let capabilities = HelperCapabilities {
+            input_injection: true,
+            ..HelperCapabilities::p17a()
+        };
+        let mut status = HostStatus::new(HostPlatform::MacOs);
+        status
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
+            .unwrap();
+        status
+            .apply_permissions(&permissions(
+                PermissionStatus::Granted,
+                PermissionStatus::Granted,
+            ))
+            .unwrap();
+        status.record_input_accepted();
+        assert_eq!(
+            status
+                .report()
+                .entry(AppCapability::InputInjection)
+                .unwrap()
+                .status,
+            CapabilityStatus::Ready { verified: true }
+        );
+
+        status.record_helper_error(HelperErrorCode::AccessibilityNotGranted);
+        assert_eq!(
+            status.permissions().accessibility,
+            PermissionStatus::NotDetermined
+        );
+        assert!(!status.evidence().input_accepted);
+        assert_eq!(
+            status
+                .report()
+                .entry(AppCapability::InputInjection)
+                .unwrap()
+                .status,
+            CapabilityStatus::Unavailable(Limitation::AccessibilityNotGranted)
+        );
+
+        status
+            .apply_permissions(&permissions(
+                PermissionStatus::Granted,
+                PermissionStatus::Granted,
+            ))
+            .unwrap();
+        assert_eq!(
+            status
+                .report()
+                .entry(AppCapability::InputInjection)
+                .unwrap()
+                .status,
+            CapabilityStatus::Ready { verified: false },
+            "old evidence must not survive a revocation"
+        );
     }
 
     /// Screen recording permission alone must not enable capture when the
@@ -999,7 +1123,7 @@ mod tests {
         };
         let mut status = HostStatus::new(HostPlatform::MacOs);
         status
-            .apply_welcome(&welcome_with(1, capabilities))
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
             .unwrap();
         status
             .apply_permissions(&permissions(
@@ -1048,7 +1172,7 @@ mod tests {
         };
         let mut status = HostStatus::new(HostPlatform::MacOs);
         status
-            .apply_welcome(&welcome_with(1, capabilities))
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
             .unwrap();
         status
             .apply_permissions(&permissions(
@@ -1101,7 +1225,7 @@ mod tests {
         };
         let mut status = HostStatus::new(HostPlatform::MacOs);
         status
-            .apply_welcome(&welcome_with(1, capabilities))
+            .apply_welcome(&welcome_with(PROTOCOL_VERSION, capabilities))
             .unwrap();
         status
             .apply_permissions(&permissions(
@@ -1139,7 +1263,7 @@ mod tests {
     #[test]
     fn declared_capture_still_requires_permission() {
         let mut status = HostStatus::new(HostPlatform::MacOs);
-        status.apply_welcome(&welcome(1)).unwrap();
+        status.apply_welcome(&welcome(PROTOCOL_VERSION)).unwrap();
         status
             .apply_permissions(&permissions(
                 PermissionStatus::Denied,
@@ -1198,8 +1322,15 @@ mod tests {
     #[test]
     fn protocol_mismatch_is_reported_not_tolerated() {
         let mut status = HostStatus::new(HostPlatform::MacOs);
-        status.apply_welcome(&welcome(2)).unwrap();
-        assert_eq!(status.helper(), &HelperState::Incompatible { reported: 2 });
+        status
+            .apply_welcome(&welcome(PROTOCOL_VERSION + 1))
+            .unwrap();
+        assert_eq!(
+            status.helper(),
+            &HelperState::Incompatible {
+                reported: PROTOCOL_VERSION + 1
+            }
+        );
         let report = status.report();
         assert_eq!(report.readiness, Readiness::Unavailable);
         assert!(report.entries.iter().all(|entry| {
@@ -1227,7 +1358,7 @@ mod tests {
     #[test]
     fn permission_denial_degrades_capture_only() {
         let mut status = HostStatus::new(HostPlatform::MacOs);
-        status.apply_welcome(&welcome(1)).unwrap();
+        status.apply_welcome(&welcome(PROTOCOL_VERSION)).unwrap();
         status
             .apply_permissions(&permissions(
                 PermissionStatus::NotDetermined,
@@ -1296,7 +1427,7 @@ mod tests {
                 .unwrap_err(),
             StatusError::HelperNotReady
         );
-        status.apply_welcome(&welcome(1)).unwrap();
+        status.apply_welcome(&welcome(PROTOCOL_VERSION)).unwrap();
         assert_eq!(
             status
                 .record_capture_started(window(), &capture_started())
@@ -1438,8 +1569,10 @@ mod tests {
         for limitation in [
             Limitation::UnsupportedHost,
             Limitation::HelperMissing,
+            Limitation::HelperStarting,
             Limitation::HelperIncompatible,
             Limitation::HelperUnverified,
+            Limitation::HelperDisconnected,
             Limitation::ScreenRecordingNotGranted,
             Limitation::ScreenRecordingRestricted,
             Limitation::ScreenRecordingUnknown,

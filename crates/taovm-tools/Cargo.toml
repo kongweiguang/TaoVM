@@ -24,6 +24,8 @@ serde_json.workspace = true
 taovm-secure-store.workspace = true
 taovm-transfer.workspace = true
 taovm-transfer-session.workspace = true
+# P17/P18：应用助手中继只消费线值与已有认证会话，不引入宿主适配器或 UI。
+taovm-apps-protocol.workspace = true
 taovm-platform-clipboard.workspace = true
 rpassword.workspace = true
 time.workspace = true

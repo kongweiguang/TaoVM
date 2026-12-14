@@ -392,6 +392,7 @@ mod tests {
             },
             HelperRequest::FocusWindow {
                 request_id: request_id(),
+                stream_id: StreamId::new(1).unwrap(),
                 window: window(),
             },
             HelperRequest::Ping {

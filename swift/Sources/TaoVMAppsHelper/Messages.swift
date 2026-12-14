@@ -66,6 +66,22 @@ struct StopCaptureRequest: Decodable {
 
 struct FocusWindowRequest: Decodable {
     let request_id: UInt64
+    let stream_id: UInt64
+    let window: WindowRefWire
+}
+
+struct InputRequest: Decodable {
+    let request_id: UInt64
+    let session_generation: UInt64
+    let stream_id: UInt64
+    let window: WindowRefWire
+    let event: InputEventWire
+}
+
+struct ReleaseInputRequest: Decodable {
+    let request_id: UInt64
+    let session_generation: UInt64
+    let stream_id: UInt64
     let window: WindowRefWire
 }
 
@@ -93,6 +109,31 @@ struct BudgetWire: Decodable {
     let max_bytes_per_second: UInt32
 }
 
+/// One decoded input event. The fields are optional because Rust emits only the
+/// fields for the selected `type`; the controller validates the combination
+/// instead of treating missing values as zero.
+struct InputEventWire: Decodable {
+    let type: String
+    let x: Double?
+    let y: Double?
+    let button: String?
+    let pressed: Bool?
+    let delta_x: Double?
+    let delta_y: Double?
+    let key: String?
+    let modifiers: ModifiersWire?
+    let text: String?
+}
+
+/// Modifier flags attached to one key event.
+struct ModifiersWire: Decodable {
+    let control: Bool
+    let alt: Bool
+    let shift: Bool
+    let platform: Bool
+    let `function`: Bool
+}
+
 struct HelperCapabilitiesWire: Encodable {
     let app_catalog: Bool
     let icons: Bool
@@ -108,6 +149,17 @@ struct HelperCapabilitiesWire: Encodable {
         window_capture: true,
         window_focus: true,
         input_injection: false
+    )
+
+    /// P18 declares bounded input. The declaration is not a permission: the
+    /// controller still requires Accessibility, a frontmost target window and a
+    /// frame/焦点 hand-off from the host before posting anything.
+    static let p18 = HelperCapabilitiesWire(
+        app_catalog: true,
+        icons: true,
+        window_capture: true,
+        window_focus: true,
+        input_injection: true
     )
 }
 
@@ -186,8 +238,15 @@ struct CaptureStoppedMessage: Encodable {
 struct FocusResultMessage: Encodable {
     let type = "focus_result"
     let request_id: UInt64
+    let stream_id: UInt64
     let window: WindowRefWire
     let focused: Bool
+}
+
+struct InputResultMessage: Encodable {
+    let type = "input_result"
+    let request_id: UInt64
+    let accepted: Bool
 }
 
 struct PongMessage: Encodable {
@@ -225,6 +284,7 @@ enum HelperErrorCode {
     static let frameBudgetUnsupported = "frame_budget_unsupported"
     static let frameTooLarge = "frame_too_large"
     static let unsupportedRequest = "unsupported_request"
+    static let inputNotFocused = "input_not_focused"
     static let internalFailure = "internal"
     static let shuttingDown = "shutting_down"
 }
@@ -238,6 +298,7 @@ enum HelperStage {
     static let launch = "launch"
     static let capture = "capture"
     static let focus = "focus"
+    static let input = "input"
     static let shutdown = "shutdown"
 }
 

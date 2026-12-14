@@ -6701,8 +6701,10 @@ dependencies = [
 name = "taovm-apps-host"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "taovm-apps",
  "taovm-apps-protocol",
+ "uuid",
 ]
 
 [[package]]
@@ -6825,6 +6827,8 @@ dependencies = [
  "guest-protocol",
  "serde_json",
  "sha2 0.10.9",
+ "taovm-apps-host",
+ "taovm-apps-protocol",
  "taovm-guest-exec",
  "taovm-guest-files",
  "taovm-secure-store",
@@ -6986,6 +6990,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "taovm-apps-protocol",
  "taovm-guest-exec",
  "taovm-guest-files",
  "taovm-platform-clipboard",

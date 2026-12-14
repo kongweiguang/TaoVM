@@ -1375,13 +1375,15 @@ fn input_limitation_text(limitation: Limitation) -> &'static str {
         Limitation::AccessibilityNotGranted => "辅助功能未授权",
         Limitation::CapabilityNotDeclared => "助手未声明注入",
         Limitation::HelperMissing => "应用助手未安装",
+        Limitation::HelperStarting => "应用助手正在启动",
         Limitation::HelperIncompatible => "应用助手版本不符",
         Limitation::HelperUnverified => "应用助手未握手",
+        Limitation::HelperDisconnected => "应用助手连接已断开",
         Limitation::UnsupportedHost => "当前平台不提供",
         Limitation::ScreenRecordingNotGranted => "屏幕录制未授权",
         Limitation::ScreenRecordingRestricted => "屏幕录制受限",
         Limitation::ScreenRecordingUnknown => "屏幕录制状态未知",
-        Limitation::PlannedForP18 => "输入注入未接入",
+        Limitation::PlannedForP18 => "输入注入未声明",
         Limitation::CaptureFailed => "采集失败",
     }
 }

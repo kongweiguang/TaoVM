@@ -9,14 +9,16 @@
 # - 只支持 aarch64-apple-darwin：当前目标来宾是 macOS ARM64，未验证的架构不做
 #   打包声明；
 # - 包内只有二进制、LaunchAgent 模板、示例配置与用户安装脚本，**不含**任何密钥、
-#   配对码、运行秘密或日志；示例配置只用占位值，不包含真实凭据。
+#   配对码、运行秘密或日志；示例配置只用占位值，不包含真实凭据。应用助手与
+#   tools 安装在同一 bin/，由 tools 固定路径启动；
 # - 构建失败即退出，不留下半成品；产物路径由调用方指定，不写用户数据目录。
 #
 # 用法：
 #   ./build-user-package.sh [--out <目录>] [--target <triple>]
 #
 # 环境要求：macOS 构建主机、Rust 1.95、已安装目标 triple、cargo 可用且能访问
-# 已锁定的依赖。本脚本不联网安装工具链。
+# 已锁定的依赖；Swift 5.9+ 与 Xcode Command Line Tools（构建应用助手）。
+# 本脚本不联网安装工具链。
 
 set -euo pipefail
 
@@ -75,10 +77,26 @@ echo "==> build taovm-tools ${VERSION} for ${TARGET}"
 cargo build --release --locked -p taovm-tools --target "${TARGET}" \
     --manifest-path "${REPO_ROOT}/Cargo.toml"
 
+# The app helper is a Swift executable with the same fixed sibling name the
+# guest relay resolves. It is built on this macOS host (no cross-compilation) and
+# installed next to taovm-tools; the host never sends a path or an argument.
+if ! command -v swift >/dev/null 2>&1; then
+    echo "swift not found: install Xcode Command Line Tools before packaging the app helper" >&2
+    exit 1
+fi
+echo "==> build taovm-apps-helper ${VERSION} for macOS"
+( cd "${REPO_ROOT}/swift" && swift build -c release )
+HELPER_BIN="$( cd "${REPO_ROOT}/swift" && swift build -c release --show-bin-path )/taovm-apps-helper"
+if [[ ! -x "${HELPER_BIN}" ]]; then
+    echo "helper binary not found: ${HELPER_BIN}" >&2
+    exit 1
+fi
+
 mkdir -p "${STAGE}/bin" "${STAGE}/share/LaunchAgents"
 install -m 0755 \
     "${REPO_ROOT}/target/${TARGET}/release/taovm-tools" \
     "${STAGE}/bin/taovm-tools"
+install -m 0755 "${HELPER_BIN}" "${STAGE}/bin/taovm-apps-helper"
 install -m 0644 \
     "${SCRIPT_DIR}/com.taovm.tools.plist" \
     "${STAGE}/share/LaunchAgents/com.taovm.tools.plist"

@@ -99,6 +99,7 @@ impl CaptureFailure {
             | HelperErrorCode::AppNotFound
             | HelperErrorCode::LaunchFailed
             | HelperErrorCode::AccessibilityNotGranted
+            | HelperErrorCode::InputNotFocused
             | HelperErrorCode::CaptureFailed
             | HelperErrorCode::StreamLimit
             | HelperErrorCode::UnsupportedRequest
@@ -168,6 +169,7 @@ mod tests {
             HelperErrorCode::AppNotFound,
             HelperErrorCode::LaunchFailed,
             HelperErrorCode::AccessibilityNotGranted,
+            HelperErrorCode::InputNotFocused,
             HelperErrorCode::CaptureFailed,
             HelperErrorCode::StreamLimit,
             HelperErrorCode::UnsupportedRequest,
