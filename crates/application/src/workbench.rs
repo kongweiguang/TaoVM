@@ -1149,6 +1149,25 @@ pub trait WorkbenchBackend: Send + Sync {
         confirmation: crate::SshConfirmation,
     ) -> Result<crate::SshConnectionView, ServiceError>;
 
+    /// 用户显式点击「使用 Kerminal 打开」时才调用的平台交接。
+    ///
+    /// 合同：实现必须从当前已保存的连接记录重新读取并生成/严格校验
+    /// `kerminal://ssh` 链接，不接受界面或外部传入的任意 URL；只读、不探测、
+    /// 不写记录，也不改变会话验证事实。`Ok(())` 只表示系统默认处理程序受理了
+    /// 打开请求，不代表 Kerminal 已安装、已打开或 SSH 已登录；失败时调用方保留
+    /// 标准 SSH 命令复制回退。
+    fn open_kerminal_connection(
+        &self,
+        _id: MachineId,
+        _opener: &dyn crate::KerminalLinkOpener,
+    ) -> Result<(), ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::KerminalOpenFailed,
+            "当前入口未接入 Kerminal 链接打开",
+        )
+        .with_hint("请复制连接页的标准 SSH 命令；TaoVM 不会退而启动终端或执行命令"))
+    }
+
     /// 共享目录页快照。
     ///
     /// 合同：只读台账与机器配置；配置里的路径只作为候选显示，不代表已授权。

@@ -453,3 +453,18 @@ pub trait SshServiceProbe: Send + Sync {
         cancel: &CancelToken,
     ) -> crate::connection::SshProbeOutcome;
 }
+
+/// 把一份经应用层严格校验的 Kerminal 公开链接交给系统默认处理程序的平台端口。
+///
+/// 为什么只接受 [`crate::connection::KerminalSshLink`] 而不是 `&str`：平台边界
+/// 必须无法接收任意 URL、shell 命令或附加参数；scheme/查询参数的子集限制在
+/// 应用层完成，适配器只负责一次系统分发。实现不得调用 shell 解释器、拼接参数、
+/// 检查或启动 Kerminal 自身，也不得把返回成功解释为远端已连接或已登录。
+/// `Ok(())` 只表示操作系统受理了打开请求。
+pub trait KerminalLinkOpener: Send + Sync {
+    /// 将已校验的 `kerminal://ssh?host=...&port=...&user=...` 交给系统默认处理程序。
+    fn open_kerminal_ssh(
+        &self,
+        link: &crate::connection::KerminalSshLink,
+    ) -> Result<(), crate::error::ServiceError>;
+}

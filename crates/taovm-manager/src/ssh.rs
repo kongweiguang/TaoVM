@@ -345,6 +345,19 @@ impl ManagerBackend {
         self.ssh.confirm(id, &context, &draft, confirmation)
     }
 
+    /// 用户显式点击「使用 Kerminal 打开」时的适配：从当前机器上下文重新读取
+    /// 已保存连接，由应用用例生成并严格校验公开链接，再交给注入的平台端口。
+    /// 这里不拼接 URL/命令、不检查或启动 Kerminal，也不写记录或改变验证事实；
+    /// 平台成功只代表系统受理打开请求，不代表远端已连接或已登录。
+    pub(crate) fn open_kerminal_connection(
+        &self,
+        id: MachineId,
+        opener: &dyn taovm_application::KerminalLinkOpener,
+    ) -> Result<(), ServiceError> {
+        let context = self.ssh_context(id)?;
+        self.ssh.open_in_kerminal(id, &context, opener)
+    }
+
     /// 从机器记录取得来宾系统、网络模式、当前已验证的启动代次，以及引擎**受控会话
     /// 确认**的回环转发。
     ///

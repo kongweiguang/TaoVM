@@ -60,9 +60,9 @@ pub use apps::{
 };
 pub use cancel::CancelToken;
 pub use connection::{
-    ConnectionDraft, KERMINAL_SSH_URL, MAX_IDENTITY_PATH, MAX_SSH_USERNAME, SSH_LOOPBACK_HOST,
-    SSH_RECORD_SCHEMA, SSH_STANDARD_PORT, SshAddressSource, SshAddressView, SshChecklistId,
-    SshChecklistItem, SshChecklistState, SshConfirmation, SshConnectionContext,
+    ConnectionDraft, KERMINAL_SSH_URL, KerminalSshLink, MAX_IDENTITY_PATH, MAX_SSH_USERNAME,
+    SSH_LOOPBACK_HOST, SSH_RECORD_SCHEMA, SSH_STANDARD_PORT, SshAddressSource, SshAddressView,
+    SshChecklistId, SshChecklistItem, SshChecklistState, SshConfirmation, SshConnectionContext,
     SshConnectionService, SshConnectionView, SshEndpoint, SshGuideStep, SshHostKey,
     SshProbeOutcome, SshProbeRecord, SshProbeView, SshRecord, SshReportedForward,
     SshServicePersistence, SshStatus, SshStatusView, sanitize_peer_text,
@@ -112,10 +112,10 @@ pub use metrics::{
     MetricsSampler, MetricsTarget, MetricsTick, MetricsUnavailable, ProcessUsage,
 };
 pub use ports::{
-    Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
-    MachineOperationLock, MachineRepository, NetworkScope, ObserveRequest, OperationGuard,
-    ProbeRequest, RuntimeRegistry, SshRecordStore, SshServiceProbe, StartRequest, StoreError,
-    StoreErrorCode,
+    Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, KerminalLinkOpener,
+    LoadIssue, LoadedMachines, MachineOperationLock, MachineRepository, NetworkScope,
+    ObserveRequest, OperationGuard, ProbeRequest, RuntimeRegistry, SshRecordStore, SshServiceProbe,
+    StartRequest, StoreError, StoreErrorCode,
 };
 pub use restore::{
     NoopRestorePrepareObserver, RestoreCheck, RestoreCheckStatus, RestoreMode,

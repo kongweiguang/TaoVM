@@ -423,6 +423,10 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
     let owner = Arc::new(AtomicIsize::new(0));
     let shortcut_links: Arc<dyn taovm_application::HostShortcutLinkExporter> =
         Arc::new(shell_link::PlatformShortcutLinkExporter::new(owner.clone()));
+    // Kerminal 打开只在用户点击连接页按钮后经平台端口交给系统默认处理程序；
+    // 构造时不检查安装、不启动 Kerminal、不执行命令。
+    let kerminal_links: Arc<dyn taovm_application::KerminalLinkOpener> =
+        Arc::new(shell_link::PlatformKerminalLinkOpener::new());
     #[cfg(not(windows))]
     let _ = &owner;
     let mut notices = manager.startup_notices();
@@ -547,6 +551,7 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
             let notices_for_window = notices.clone();
             let shortcut_for_window = queued_shortcut.clone();
             let links_for_window = shortcut_links.clone();
+            let kerminal_links_for_window = kerminal_links.clone();
             let handoff_events_for_window = handoff_events.clone();
             let opened =
                 gpui_kit::open_window(window_options(cx, &preferences), cx, move |window, cx| {
@@ -562,6 +567,7 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
                                 notices: notices_for_window,
                                 pending_shortcut: shortcut_for_window,
                                 shortcut_links: links_for_window,
+                                kerminal_links: kerminal_links_for_window,
                                 handoff_events: handoff_events_for_window,
                             },
                         )

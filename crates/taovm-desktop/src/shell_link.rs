@@ -1,11 +1,12 @@
 // @author kongweiguang
 #![allow(unsafe_code)]
 
-//! Constrained Windows Shell Link export.
+//! Constrained Windows Shell Link export and Kerminal link handoff.
 //!
 //! The only unsafe code in TaoVM is confined to this module and exists because
-//! the Shell Link COM interfaces are `unsafe fn` in the `windows` crate. The
-//! module deliberately exposes no general COM or shell surface:
+//! the Shell Link COM interfaces and `ShellExecuteW` are `unsafe fn` in the
+//! `windows` crate. The module deliberately exposes no general COM or shell
+//! surface:
 //!
 //! * a link is created only after an explicit user click in the workbench;
 //! * the destination comes from a folder picker, must already exist and must not
@@ -16,6 +17,13 @@
 //!   then hard-link with create semantics);
 //! * no registry write, file association, script or shell invocation exists.
 //!
+//! The Kerminal handoff below is similarly narrow: it accepts only the
+//! application-validated `KerminalSshLink` type and passes its exact text to the
+//! system default handler through `ShellExecuteW` as `lpFile`, with no custom
+//! verb, parameters, working directory or command interpreter. It runs only
+//! after an explicit workbench click and reports failure honestly so the user can
+//! copy the standard SSH command instead.
+//!
 //! The descriptor itself is re-read through `AppsRuntime::read_shortcut`, so a
 //! moved or edited descriptor invalidates the link at creation time and later at
 //! activation time.
@@ -23,10 +31,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use taovm_application::ServiceError;
 use taovm_application::app_shortcuts::{
     HostShortcut, HostShortcutLinkCallback, HostShortcutLinkExporter, HostShortcutLinkOutcome,
 };
+use taovm_application::{KerminalLinkOpener, KerminalSshLink, ServiceError};
 
 /// Desktop entry implementation of the Shell Link port.
 pub struct PlatformShortcutLinkExporter {
@@ -110,6 +118,52 @@ impl HostShortcutLinkExporter for PlatformShortcutLinkExporter {
                 )
             })?;
         Ok(())
+    }
+}
+
+/// Desktop entry implementation of the Kerminal handoff port.
+///
+/// Why it shares the reviewed Windows platform module: the workspace permits
+/// `unsafe` only in this file, and `ShellExecuteW` is the narrow OS API that
+/// invokes the registered `kerminal://` handler without a shell command string.
+/// Construction does no I/O and creates no process; only an explicit connection
+/// page click reaches the port with an application-validated link.
+pub struct PlatformKerminalLinkOpener;
+
+impl PlatformKerminalLinkOpener {
+    /// Construct the stateless opener without checking installation, touching the
+    /// registry or opening any handler; all work happens on the explicit click.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for PlatformKerminalLinkOpener {
+    /// Convenience constructor with the same no-side-effect behavior.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KerminalLinkOpener for PlatformKerminalLinkOpener {
+    /// Hand one strictly validated link to the OS default handler. `Ok(())` means
+    /// only that the system accepted the request; it never means Kerminal is
+    /// installed, opened, authenticated or connected. Non-Windows hosts fail
+    /// explicitly so the UI keeps the copy-command fallback available.
+    fn open_kerminal_ssh(&self, link: &KerminalSshLink) -> Result<(), ServiceError> {
+        #[cfg(windows)]
+        {
+            windows_impl::open_kerminal_link(link.as_str())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = link;
+            Err(ServiceError::new(
+                taovm_application::ServiceErrorCode::KerminalOpenFailed,
+                "当前宿主尚未接入 Kerminal 链接打开",
+            )
+            .with_hint("请复制连接页的标准 SSH 命令手动连接；TaoVM 不会退回启动终端或执行命令"))
+        }
     }
 }
 
@@ -799,6 +853,92 @@ mod windows_impl {
         String::from_utf16_lossy(&buffer[..length])
     }
 
+    /// 把已校验的 `kerminal://ssh` 链接交给系统默认处理程序。
+    ///
+    /// 为什么另起 STA 工作线程：`ShellExecuteW` 属 Windows Shell API，在专用
+    /// STA 线程调用可避免继承 GPUI 后台线程未知的 COM 单元状态；调用方在后台
+    /// 执行器等待，界面不被阻塞。这里不调用命令行解释器、不拼接参数、不传工作
+    /// 目录，`lpFile` 只接收应用层严格校验后的链接文本；verb 留空使用系统默认
+    /// open 动作。`ShellExecuteW` 返回值大于 32 只代表系统受理了打开请求，
+    /// 不代表 Kerminal 已启动、认证或建立 SSH 会话；失败时返回稳定错误供界面
+    /// 提示复制标准 SSH 命令回退。系统 Shell 分发阶段本身不可取消，因此只在
+    /// 独立工作线程中执行，不在 UI 线程调用。
+    pub(super) fn open_kerminal_link(link: &str) -> Result<(), ServiceError> {
+        // 类型边界已经保证链接只含 kerminal://ssh?host&port&user；这里再做一次
+        // 防御性复核，确保平台模块永远不会把任意 scheme/action 交给系统处理器。
+        let expected_prefix = link
+            .strip_prefix(taovm_application::KERMINAL_SSH_URL)
+            .is_some_and(|rest| rest.starts_with('?'));
+        if !expected_prefix
+            || link
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(kerminal_open_error("Kerminal 链接未通过平台边界复核"));
+        }
+        let link = link.to_owned();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("taovm-kerminal-open".to_owned())
+            .spawn(move || {
+                let result = match ComApartment::init() {
+                    Ok(_com) => shell_execute_kerminal_link(&link),
+                    Err(error) => Err(kerminal_open_error(format!(
+                        "无法初始化系统链接打开所需的 COM 单元：{}",
+                        error.message()
+                    ))),
+                };
+                let _ = sender.send(result);
+            })
+            .map_err(|error| {
+                kerminal_open_error(format!("无法创建 Kerminal 打开工作线程：{error}"))
+            })?;
+        let result = receiver.recv().map_err(|_| {
+            kerminal_open_error("Kerminal 打开工作线程异常终止，未确认系统是否受理请求")
+        });
+        let _ = worker.join();
+        result?
+    }
+
+    /// 在已初始化的 STA 线程上调用 `ShellExecuteW`。链接只作为 `lpFile` 传入，
+    /// 其余可选参数保持为空；返回值按 Win32 约定大于 32 才算系统受理。
+    fn shell_execute_kerminal_link(link: &str) -> Result<(), ServiceError> {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+
+        let wide: Vec<u16> = link.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is a live NUL-terminated UTF-16 buffer for the duration
+        // of the call; optional HWND/verb/parameters/directory are null, so no
+        // borrowed pointers are retained and ShellExecuteW copies what it needs.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR::null(),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result.0 as isize;
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(kerminal_open_error(format!(
+                "系统未受理 Kerminal 链接打开请求（ShellExecute 代码 {code}）"
+            )))
+        }
+    }
+
+    /// 构造 Kerminal 打开失败的稳定错误；固定回退提示不包含链接或用户输入，
+    /// 避免把主机/用户参数回显到错误文本，同时保证界面始终能引导复制标准命令。
+    fn kerminal_open_error(message: impl Into<String>) -> ServiceError {
+        ServiceError::new(ServiceErrorCode::KerminalOpenFailed, message).with_hint(
+            "确认 Kerminal 已安装、已注册 kerminal:// 协议并在设置中启用外部启动后重试；也可以复制连接页的标准 SSH 命令手动连接",
+        )
+    }
+
     fn invalid_request(message: impl Into<String>) -> ServiceError {
         ServiceError::new(ServiceErrorCode::InvalidRequest, message)
     }
@@ -1146,6 +1286,26 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// 平台入口在创建线程或调用 Shell 前拒绝任意 scheme/action 与带控制字符的
+    /// 伪造字符串；该测试不触发任何系统处理程序或外部进程。
+    #[test]
+    fn kerminal_handoff_rejects_arbitrary_scheme_before_shell_execute() {
+        for invalid in [
+            "https://example.invalid/",
+            "kerminal://sftp?host=127.0.0.1&port=22&user=developer",
+            "kerminal://ssh-other?host=127.0.0.1&port=22&user=developer",
+            "kerminal://ssh?host=127.0.0.1\n",
+        ] {
+            let error = super::windows_impl::open_kerminal_link(invalid).unwrap_err();
+            assert_eq!(
+                error.code(),
+                ServiceErrorCode::KerminalOpenFailed,
+                "{invalid}"
+            );
+            assert!(error.message().contains("复核"), "{invalid}");
+        }
     }
 
     /// A non-exe target is refused before COM writes anything.

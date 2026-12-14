@@ -318,6 +318,10 @@ pub struct Workbench {
     /// Platform port for Windows `.lnk` creation. The desktop entry owns the
     /// Shell Link API; the view only calls it after an explicit export click.
     shortcut_links: Arc<dyn taovm_application::HostShortcutLinkExporter>,
+    /// Platform port for handing one validated Kerminal public link to the OS
+    /// default handler. Only the explicit connection-page click reaches it; the
+    /// view never passes an arbitrary URL or shell command here.
+    kerminal_links: Arc<dyn taovm_application::KerminalLinkOpener>,
     /// A host shortcut (cold start or a second launch handed over by the local
     /// control channel) waits here until the user confirms it. Keeping the request
     /// out of the app service is what prevents an automatic launch.
@@ -422,6 +426,8 @@ pub struct WorkbenchStartup {
     /// queued here: the workbench is the sole place that may confirm it.
     pub pending_shortcut: Option<HostShortcut>,
     pub shortcut_links: Arc<dyn taovm_application::HostShortcutLinkExporter>,
+    /// Platform port for the connection page's explicit "使用 Kerminal 打开" action.
+    pub kerminal_links: Arc<dyn taovm_application::KerminalLinkOpener>,
     /// Wake-up for a request queued later by a second launch of the same data root.
     /// The desktop entry owns the sending half and installs it in the manager.
     pub handoff_events: handoff::HandoffEvents,
@@ -444,6 +450,7 @@ impl Workbench {
             notices: startup_notices,
             pending_shortcut,
             shortcut_links,
+            kerminal_links,
             handoff_events,
         } = startup;
         preferences.normalize();
@@ -656,6 +663,7 @@ impl Workbench {
             apps_query,
             apps: apps::AppsPanel::default(),
             shortcut_links,
+            kerminal_links,
             pending_shortcut: pending_shortcut.map(apps::PendingHostShortcut::new),
             handoff_events,
             handoff_wait_active: false,

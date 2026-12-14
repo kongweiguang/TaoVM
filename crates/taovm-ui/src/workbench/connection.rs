@@ -7,7 +7,9 @@
 //! 服务是否应答都由应用层与引擎报告决定；界面不提供绕过入口。
 //!
 //! 安全约束：
-//! - 指纹、命令与 Kerminal 链接都只展示/复制，界面不执行、不自动粘贴。
+//! - 指纹、命令与 Kerminal 链接都只展示/复制；只有用户点击「使用 Kerminal 打开」
+//!   才把后端重新校验生成的公开链接交给平台端口，界面不执行命令、不自动粘贴、
+//!   不自动打开，也不自己拼接地址、用户名或 URL。
 //! - 复制内容来自已校验的视图字段；界面不自己拼接地址或用户名。
 //! - 「保存并检测」只连接用户为这台来宾填写的单个端点；取消即停止，结果不落盘。
 //! - 转发报告只能来自 `port_forward_report`；界面不会把“配置了端口”显示成“已建立”。
@@ -41,6 +43,7 @@ pub(super) enum ConnectionPending {
     Save,
     Probe,
     Confirm,
+    OpenKerminal,
 }
 
 impl ConnectionPending {
@@ -51,9 +54,18 @@ impl ConnectionPending {
             Self::Save => "正在保存…",
             Self::Probe => "正在检测…",
             Self::Confirm => "正在记录确认…",
+            Self::OpenKerminal => "正在交给系统…",
         }
     }
 }
+
+/// 系统受理打开请求后的提示：只陈述链接已交接，不把请求受理说成 Kerminal
+/// 已打开、SSH 已连接或登录成功。
+const KERMINAL_HANDOFF_TOAST: &str =
+    "已将 Kerminal 公开链接交给系统默认处理程序；是否已打开或连接成功需在 Kerminal 中确认";
+
+/// Kerminal 打开失败时保留的错误提示，强调仍可用标准 SSH 命令手动回退。
+const KERMINAL_OPEN_FAILURE_HINT: &str = "确认 Kerminal 已安装、已注册 kerminal:// 协议并在设置中启用外部启动后重试；也可以复制连接页的标准 SSH 命令手动连接";
 
 /// 表单草稿。输入框是子实体，聚焦不会重建整页。
 pub(super) struct ConnectionForm {
@@ -396,6 +408,58 @@ impl Workbench {
         .detach();
     }
 
+    /// 用户显式点击「使用 Kerminal 打开」：只调用后端用例，由应用层从已保存记录
+    /// 重新生成并严格校验公开链接，再交给桌面平台适配器。界面不传递 URL 文本，
+    /// 成功仅表示系统受理了打开请求；失败保留标准 SSH 命令复制回退，不自动启动
+    /// 终端或执行命令，也不修改当前会话验证事实。
+    pub(super) fn open_kerminal_connection(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.connection.pending.is_some() {
+            return;
+        }
+        let Some(id) = self.connection.machine else {
+            return;
+        };
+        let has_link = self
+            .connection
+            .view
+            .as_ref()
+            .is_some_and(|view| view.kerminal_link.is_some());
+        if !has_link {
+            return;
+        }
+        let generation = self.connection.begin(ConnectionPending::OpenKerminal);
+        let backend = self.backend.clone();
+        let links = self.kerminal_links.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { backend.open_kerminal_connection(id, links.as_ref()) },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.connection.accepts(generation) {
+                    return;
+                }
+                this.connection.pending = None;
+                match result {
+                    Ok(()) => {
+                        this.connection.error = None;
+                        this.show_toast(KERMINAL_HANDOFF_TOAST, ToastKind::Info, cx);
+                    }
+                    Err(error) => {
+                        let mut shown = UiError::from(error);
+                        if shown.hint.is_none() {
+                            shown.hint = Some(KERMINAL_OPEN_FAILURE_HINT.into());
+                        }
+                        this.connection.error = Some(shown);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 编辑动作：所有字段改动只影响草稿，直到用户点击保存。
     fn edit_connection(
         &mut self,
@@ -432,8 +496,10 @@ fn field_block(cx: &App, label: &str, hint: Option<&str>, control: AnyElement) -
         .into_any_element()
 }
 
-/// 只读代码行 + 复制按钮。复制内容来自视图，不由界面拼接。
-fn code_line(cx: &App, label: &str, value: &str) -> AnyElement {
+/// 只读代码行 + 复制按钮。复制内容来自视图，不由界面拼接；`copy_label` 是
+/// 无障碍与工具提示的明确动作名称（例如“复制标准 SSH 命令”），避免只显示
+/// 图标时无法判断回退入口。
+fn code_line(cx: &App, label: &str, copy_label: &str, value: &str) -> AnyElement {
     let copy_value = value.to_owned();
     h_flex()
         .w_full()
@@ -455,7 +521,7 @@ fn code_line(cx: &App, label: &str, value: &str) -> AnyElement {
             components::icon_button(
                 format!("connection-copy-{label}"),
                 IconName::Copy,
-                "复制",
+                copy_label,
                 value.to_owned(),
             )
             .on_click(move |_, _, cx| {
@@ -463,6 +529,25 @@ fn code_line(cx: &App, label: &str, value: &str) -> AnyElement {
             }),
         )
         .into_any_element()
+}
+
+/// 连接入口的固定说明行；不拼接用户输入或秘密，保持与表单内容无关。
+fn entry_note(cx: &App, text: &str) -> AnyElement {
+    div()
+        .text_size(px(11.))
+        .line_height(px(17.))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.to_owned())
+        .into_any_element()
+}
+
+/// 错误详情必须保留稳定码与可执行提示（例如 Kerminal 失败后的复制命令回退），
+/// 同时不改变原错误分类或重试属性。
+fn connection_error_detail(error: &UiError) -> String {
+    match error.hint.as_deref() {
+        Some(hint) if !hint.is_empty() => format!("{}（{}）；{}", error.message, error.code, hint),
+        _ => format!("{}（{}）", error.message, error.code),
+    }
 }
 
 /// 清单状态的颜色与文本。
@@ -838,7 +923,7 @@ impl Workbench {
             page = page.child(components::notice_panel(
                 cx,
                 "上一次操作未完成",
-                format!("{}（{}）", error.message, error.code),
+                connection_error_detail(&error),
             ));
         }
 
@@ -1055,27 +1140,70 @@ impl Workbench {
         // 命令与 Kerminal 链接：只在功能开启且地址/用户合法时出现。
         let command = view.as_ref().and_then(|view| view.command.clone());
         let link = view.as_ref().and_then(|view| view.kerminal_link.clone());
+        let identity_configured = view
+            .as_ref()
+            .is_some_and(|view| view.identity_file.is_some());
         if let Some(command) = command {
-            page = page.child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(div().text_size(px(12.)).font_semibold().child("连接入口"))
-                    .child(code_line(cx, "command", &command))
-                    .when_some(link, |this, link| {
-                        this.child(code_line(cx, "kerminal", &link))
-                    })
+            let mut entry = v_flex()
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(div().text_size(px(12.)).font_semibold().child("连接入口"))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_medium()
+                        .child("标准 SSH 命令（PowerShell 7，可复制回退）"),
+                )
+                .child(code_line(cx, "command", "复制标准 SSH 命令", &command));
+            if let Some(link) = link {
+                entry = entry
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("命令与链接只用于复制/打开；TaoVM 不会自动执行或粘贴。"),
-                    ),
-            );
+                            .font_medium()
+                            .child("Kerminal 公开链接（仅 host / port / user）"),
+                    )
+                    .child(code_line(cx, "kerminal", "复制 Kerminal 链接", &link))
+                    .child(
+                        h_flex().gap_2().child(
+                            Button::new("connection-open-kerminal")
+                                .primary()
+                                .small()
+                                .label(if pending == Some(ConnectionPending::OpenKerminal) {
+                                    ConnectionPending::OpenKerminal.label()
+                                } else {
+                                    "使用 Kerminal 打开"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.open_kerminal_connection(cx)
+                                })),
+                        ),
+                    );
+            }
+            entry = entry.child(entry_note(
+                cx,
+                "「使用 Kerminal 打开」只把后端从已保存配置重新校验生成的 kerminal://ssh 链接交给系统默认处理程序；需要 Kerminal 已安装、注册协议并在设置中启用外部启动，且成功受理不代表已打开或已登录。",
+            ));
+            entry = entry.child(entry_note(
+                cx,
+                "Kerminal 公开链接不包含私钥路径、密码或保存连接参数；外部入口只创建临时目标，不写入 Kerminal 主机配置；需要保存连接请在 Kerminal 内手动完成。",
+            ));
+            if identity_configured {
+                entry = entry.child(entry_note(
+                    cx,
+                    "当前已配置私钥：Kerminal 链接不会携带它；请复制上面的标准 SSH 命令，或自行在 Kerminal 中加载/选择密钥。",
+                ));
+            }
+            entry = entry.child(entry_note(
+                cx,
+                "链接交给系统失败或被拒绝时不会自动启动终端或执行命令；请复制标准 SSH 命令手动连接。",
+            ));
+            page = page.child(entry);
         }
 
         // 清单与步骤。
@@ -1208,7 +1336,7 @@ impl Workbench {
                             .child(step.detail.clone()),
                     );
                 if let Some(command) = step.command.as_deref() {
-                    row = row.child(code_line(cx, "guide", command));
+                    row = row.child(code_line(cx, "guide", "复制引导命令", command));
                 }
                 guide = guide.child(row);
             }
@@ -1301,5 +1429,34 @@ mod tests {
         assert!(view.ready);
         assert!(SshStatus::Ready.is_ready());
         assert!(!SshStatus::NotChecked.is_ready());
+    }
+
+    /// Kerminal 打开只显示交接进度与诚实提示，不把系统受理说成已打开或已连接。
+    #[test]
+    fn kerminal_open_copy_keeps_handoff_honest() {
+        assert_eq!(ConnectionPending::OpenKerminal.label(), "正在交给系统…");
+        assert!(KERMINAL_HANDOFF_TOAST.contains("系统默认处理程序"));
+        assert!(KERMINAL_HANDOFF_TOAST.contains("是否已打开或连接成功需在 Kerminal 中确认"));
+        assert!(!KERMINAL_HANDOFF_TOAST.contains("已连接"));
+        assert!(KERMINAL_OPEN_FAILURE_HINT.contains("复制"));
+    }
+
+    /// 连接页错误详情保留错误码与可执行的复制命令回退提示。
+    #[test]
+    fn connection_error_detail_preserves_hint() {
+        let with_hint = UiError::new(
+            "TAOVM_APP_KERMINAL_OPEN_FAILED",
+            "系统未受理",
+            Some("复制标准 SSH 命令"),
+        );
+        let text = connection_error_detail(&with_hint);
+        assert!(text.contains("TAOVM_APP_KERMINAL_OPEN_FAILED"));
+        assert!(text.contains("系统未受理"));
+        assert!(text.contains("复制标准 SSH 命令"));
+        let no_hint = UiError::new("TAOVM_APP_INTERNAL", "失败", Option::<String>::None);
+        assert_eq!(
+            connection_error_detail(&no_hint),
+            "失败（TAOVM_APP_INTERNAL）"
+        );
     }
 }

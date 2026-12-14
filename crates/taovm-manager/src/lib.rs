@@ -1824,6 +1824,16 @@ impl WorkbenchBackend for ManagerBackend {
         ManagerBackend::confirm_ssh_connection(self, id, draft, confirmation)
     }
 
+    /// 用户显式点击「使用 Kerminal 打开」：重新读取已保存连接并严格校验链接后，
+    /// 交给桌面平台适配器交给系统默认处理程序；不写记录、不探测、不代替用户保存连接。
+    fn open_kerminal_connection(
+        &self,
+        id: MachineId,
+        opener: &dyn taovm_application::KerminalLinkOpener,
+    ) -> Result<(), ServiceError> {
+        ManagerBackend::open_kerminal_connection(self, id, opener)
+    }
+
     /// 共享目录页：只读台账与配置候选，不触发任何目录访问。
     fn shared_folders(&self, id: MachineId) -> Result<SharedFolderView, ServiceError> {
         let machine = self.service.get_machine(id)?;

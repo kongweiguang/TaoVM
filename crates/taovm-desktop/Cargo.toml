@@ -22,10 +22,11 @@ taovm-manager.workspace = true
 taovm-platform-clipboard.workspace = true
 taovm-ui.workspace = true
 
-# Windows Shell Link（COM）是本入口唯一的平台导出，由 `src/shell_link.rs` 独占。
-# workspace lint 已是 `unsafe_code = "deny"`（不是 `forbid`），所以该模块用模块级
-# `#![allow(unsafe_code)]` 显式开启就够，不需要把整个 crate 再单独声明一遍 lint；
-# `cargo xtask architecture` 另外钉住“只有这一个 desktop 模块可以有 unsafe”。
+# Windows Shell Link（COM）与受限 Kerminal 链接分发（ShellExecuteW）是本入口的
+# 平台导出，由 `src/shell_link.rs` 独占。workspace lint 已是 `unsafe_code = "deny"`
+# （不是 `forbid`），所以该模块用模块级 `#![allow(unsafe_code)]` 显式开启就够，
+# 不需要把整个 crate 再单独声明一遍 lint；`cargo xtask architecture` 另外钉住
+# “只有这一个 desktop 模块可以有 unsafe”。
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 # Shell Link 的临时文件名必须在 `create_new` 占位前不可预测；v4 走 OS CSPRNG，
@@ -38,6 +39,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    # ShellExecuteW 的参数类型来自 WindowsAndMessaging；只用于受限 Kerminal 链接分发。
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [lints]

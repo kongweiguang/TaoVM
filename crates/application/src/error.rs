@@ -100,6 +100,10 @@ pub enum ServiceErrorCode {
     /// 连接区域的输入被拒绝：地址、端口、用户、私钥路径或指纹不合法，或主机指纹
     /// 变化没有得到两个显式确认。没有写入记录。
     SshRequestRejected,
+    /// 平台未能把已校验的 Kerminal 公开链接交给系统默认处理程序（例如当前平台
+    /// 未接入、Shell 调用失败或处理器未注册）。这只说明系统未受理打开请求，不能
+    /// 被报告成已打开、已连接或已登录；调用方应保留标准 SSH 命令复制回退。
+    KerminalOpenFailed,
     /// 来宾配对需要已观测运行的虚拟机；非运行状态一律拒绝。
     GuestNotRunning,
     /// 来宾通道不可用：没有运行会话、后端未提供运行秘密、安全存储或监听失败。
@@ -170,6 +174,7 @@ impl ServiceErrorCode {
             Self::ConsoleInputRejected => "TAOVM_APP_CONSOLE_INPUT_REJECTED",
             Self::ConsoleCaptureFailed => "TAOVM_APP_CONSOLE_CAPTURE_FAILED",
             Self::SshRequestRejected => "TAOVM_APP_SSH_REQUEST_REJECTED",
+            Self::KerminalOpenFailed => "TAOVM_APP_KERMINAL_OPEN_FAILED",
             Self::GuestNotRunning => "TAOVM_APP_GUEST_NOT_RUNNING",
             Self::GuestChannelUnavailable => "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
             Self::GuestPairingFailed => "TAOVM_APP_GUEST_PAIRING_FAILED",

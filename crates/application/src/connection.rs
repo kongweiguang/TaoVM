@@ -19,10 +19,13 @@
 //!   指纹变化必须再次分别确认「已对照」与「更换」，二者不能合并成一次点击。
 //! - 生成的命令按 PowerShell 7 单引号规则引用：`$`、反引号、括号都成为字面量；
 //!   只用于复制，不在任何地方执行，也不把用户输入拼成可执行片段。
+//! - Kerminal 打开只由用户显式动作触发：应用层只从已保存记录生成并严格校验
+//!   `kerminal://ssh?host=&port=&user=` 链接，再交给平台端口；链接不携带私钥、
+//!   密码或保存参数，平台成功只代表系统受理请求，不宣称已打开或已连接。
 
 use crate::cancel::CancelToken;
 use crate::error::{ServiceError, ServiceErrorCode};
-use crate::ports::{Clock, SshRecordStore, SshServiceProbe};
+use crate::ports::{Clock, KerminalLinkOpener, SshRecordStore, SshServiceProbe};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +44,8 @@ pub const SSH_RECORD_SCHEMA: u32 = 2;
 const SSH_RECORD_SCHEMA_MIN: u32 = 1;
 /// Kerminal 公开的外部启动 URL 前缀（只读参考其 parser，不复制其实现）。
 pub const KERMINAL_SSH_URL: &str = "kerminal://ssh";
+/// 严格链接解析上限。合法链接远小于该值，异常长输入在解码前拒绝。
+const MAX_KERMINAL_LINK_BYTES: usize = 1024;
 /// 用户名上限与系统工具一致，避免过长输入进入命令行与链接。
 pub const MAX_SSH_USERNAME: usize = 64;
 /// 私钥路径上限；只保存路径，不读取密钥内容，也不接触系统密钥库。
@@ -649,12 +654,140 @@ pub fn build_ssh_command(
 /// 官方 Kerminal 外部链接。只带 host/port/user，绝不携带密码或未知参数；
 /// 参数值按 RFC 3986 未保留字符集百分号编码，供系统默认处理程序打开。
 pub fn build_kerminal_link(endpoint: &SshEndpoint, username: &str) -> String {
+    format_kerminal_link(&endpoint.host, endpoint.port, username)
+}
+
+/// 视图生成与严格解析共用的 canonical 拼装。两边必须同源，否则解析器无法
+/// 发现参数顺序或编码漂移；这里的字段集合固定为 host/port/user 三项。
+fn format_kerminal_link(host: &str, port: u16, username: &str) -> String {
     format!(
         "{KERMINAL_SSH_URL}?host={}&port={}&user={}",
-        percent_encode(&endpoint.host),
-        endpoint.port,
+        percent_encode(host),
+        port,
         percent_encode(username)
     )
+}
+
+/// 经严格校验的 Kerminal 公开 `kerminal://ssh` 链接。
+///
+/// 为什么平台端口只接收这个类型而不是字符串：Kerminal 当前公开协议还接受
+/// `username` 别名、`displayName`、`openSftp` 等可选字段，但 TaoVM 只使用
+/// host/port/user 这一最小子集，不携带私钥路径、密码或“保存连接”参数（Kerminal
+/// 外部入口只创建临时目标，不写入主机配置）。构造只能经过 [`Self::parse`]，
+/// 它按 canonical 形式逐字比对，从而把其它 scheme/action、未知或重复参数、
+/// userinfo、fragment、非规范编码和夹带空白挡在平台边界之前。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KerminalSshLink {
+    raw: String,
+}
+
+impl KerminalSshLink {
+    /// 严格解析并校验一份 Kerminal SSH 链接。只接受 `build_kerminal_link`
+    /// 能生成的规范形式：键固定为 host/port/user 且各出现一次，主机是精确的
+    /// `127.0.0.1` 或规范来宾 IPv4（拒绝首尾空白、控制字符等非规范写法），
+    /// 端口非零，用户白名单通过。失败不把原始输入拼接进错误文本，避免把
+    /// 夹带内容回显到界面或日志。
+    pub fn parse(raw: &str) -> Result<Self, ServiceError> {
+        if raw.is_empty()
+            || raw.len() > MAX_KERMINAL_LINK_BYTES
+            || raw
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+        {
+            return Err(invalid_kerminal_link());
+        }
+        let Some(query) = raw.strip_prefix("kerminal://ssh?") else {
+            return Err(invalid_kerminal_link());
+        };
+        let mut host = None;
+        let mut port = None;
+        let mut username = None;
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return Err(invalid_kerminal_link());
+            };
+            if value.is_empty() {
+                return Err(invalid_kerminal_link());
+            }
+            match key {
+                "host" if host.is_none() => host = Some(percent_decode_link_value(value)?),
+                "port" if port.is_none() => port = Some(percent_decode_link_value(value)?),
+                "user" if username.is_none() => username = Some(percent_decode_link_value(value)?),
+                _ => return Err(invalid_kerminal_link()),
+            }
+        }
+        let host = host.ok_or_else(invalid_kerminal_link)?;
+        let port = port.ok_or_else(invalid_kerminal_link)?;
+        let username = username.ok_or_else(invalid_kerminal_link)?;
+        // 统一走与持久化记录相同的规范主机规则：解码后的 host 必须逐字等于
+        // 规范 IPv4/回环文本，不能被 `%20`、`%0A` 等编码包装成看似同一目标。
+        let host_valid = is_canonical_endpoint_host(SshAddressSource::NatLoopbackForward, &host)
+            || is_canonical_endpoint_host(SshAddressSource::GuestAddress, &host);
+        if !host_valid {
+            return Err(invalid_kerminal_link());
+        }
+        let port = parse_port(&port).map_err(|_| invalid_kerminal_link())?;
+        let username = parse_username(&username).map_err(|_| invalid_kerminal_link())?;
+        let canonical = format_kerminal_link(&host, port, &username);
+        if canonical != raw {
+            return Err(invalid_kerminal_link());
+        }
+        Ok(Self { raw: canonical })
+    }
+
+    /// 返回已校验的完整链接文本，只供平台端口交给系统默认处理程序。
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+}
+
+/// 解码并限制查询参数值：只允许未保留 ASCII 字符或规范的 `%HH` 字节序列，
+/// 拒绝 `+`（Kerminal 会把加号解释为空格）与原始分隔符。当前主机/用户白名单
+/// 不含需要编码的字符，canonical 比对还会进一步拒绝“解码后相同但写法不同”
+/// 的输入，避免不同解析层对同一链接产生歧义。
+fn percent_decode_link_value(value: &str) -> Result<String, ServiceError> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let Some(high) = bytes.get(index + 1).and_then(|byte| hex_digit(*byte)) else {
+                    return Err(invalid_kerminal_link());
+                };
+                let Some(low) = bytes.get(index + 2).and_then(|byte| hex_digit(*byte)) else {
+                    return Err(invalid_kerminal_link());
+                };
+                decoded.push((high << 4) | low);
+                index += 3;
+            }
+            byte if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') => {
+                decoded.push(byte);
+                index += 1;
+            }
+            _ => return Err(invalid_kerminal_link()),
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| invalid_kerminal_link())
+}
+
+/// 十六进制字节只接受 ASCII 数字与大小写 a-f；其它字符视为无效百分号编码。
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 公开 Kerminal 链接被手工篡改或记录非法时统一拒绝；提示保留标准 SSH 命令回退。
+fn invalid_kerminal_link() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::SshRequestRejected,
+        "Kerminal 链接无效或包含不支持的参数",
+    )
+    .with_hint("请复制本页的标准 SSH 命令，或重新保存连接配置后再试")
 }
 
 /// 最小百分号编码：只放行未保留字符，其余按 UTF-8 字节转义。
@@ -1042,6 +1175,28 @@ impl SshConnectionService {
         Ok(self.view(machine_id, context, &record))
     }
 
+    /// 用户显式点击「使用 Kerminal 打开」时的应用用例。
+    ///
+    /// 只读取当前已保存记录生成的视图，并再次严格校验其中的公开链接；不写
+    /// 记录、不探测、不改变会话事实，也不把界面临时草稿或任意字符串交给平台。
+    /// 返回 `Ok(())` 仅表示平台把链接交给了系统默认处理程序，不代表 Kerminal
+    /// 已安装、已打开或 SSH 已登录；失败保持稳定错误码供界面提示复制命令回退。
+    pub fn open_in_kerminal(
+        &self,
+        machine_id: MachineId,
+        context: &SshConnectionContext,
+        opener: &dyn KerminalLinkOpener,
+    ) -> Result<(), ServiceError> {
+        let view = self.load(machine_id, context)?;
+        let Some(link) = view.kerminal_link.as_deref() else {
+            return Err(reject("当前没有可交给 Kerminal 的连接入口").with_hint(
+                "先开启远程登录并保存合法的地址与来宾用户；需要手动连接时复制标准 SSH 命令",
+            ));
+        };
+        let link = KerminalSshLink::parse(link)?;
+        opener.open_kerminal_ssh(&link)
+    }
+
     /// 读取记录；缺失按空记录处理，损坏或版本不符由存储适配器报告。
     fn load_record(&self, machine_id: MachineId) -> Result<SshRecord, ServiceError> {
         let stored = self.store.load(machine_id).map_err(ServiceError::from)?;
@@ -1306,8 +1461,29 @@ fn address_verified(
     }
 }
 
-/// 持久化地址的白名单：NAT 必须是回环，来宾地址必须是 IPv4 且不是回环/未指定，
-/// 端口非 0。手工编辑的记录也必须过这一关。
+/// 统一的主机规范检查：NAT 只接受精确的回环字面量；来宾地址必须与
+/// `parse_guest_host` 返回的规范 IPv4 文本逐字一致。表单输入仍由 `endpoint_from`
+/// 在保存前 trim 成规范值，这里服务于持久化记录和 Kerminal 公开链接：手工把
+/// 已保存主机改成带首尾空白/控制字符（或百分号编码包装）时一律拒绝，不能让
+/// 同一 IPv4 的非规范文本生成命令或进入平台入口。
+fn is_canonical_endpoint_host(source: SshAddressSource, host: &str) -> bool {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return false;
+    }
+    match source {
+        SshAddressSource::NatLoopbackForward => host == SSH_LOOPBACK_HOST,
+        SshAddressSource::GuestAddress => {
+            matches!(parse_guest_host(host), Ok(canonical) if canonical == host)
+        }
+    }
+}
+
+/// 持久化地址的白名单：NAT 必须是回环，来宾地址必须是规范 IPv4 且不是回环/
+/// 未指定，端口非 0。手工编辑的记录也必须过这一关。
 fn stored_endpoint_valid(endpoint: Option<&SshEndpoint>) -> bool {
     let Some(endpoint) = endpoint else {
         return false;
@@ -1315,10 +1491,7 @@ fn stored_endpoint_valid(endpoint: Option<&SshEndpoint>) -> bool {
     if endpoint.port == 0 {
         return false;
     }
-    match endpoint.source {
-        SshAddressSource::NatLoopbackForward => endpoint.host == SSH_LOOPBACK_HOST,
-        SshAddressSource::GuestAddress => parse_guest_host(&endpoint.host).is_ok(),
-    }
+    is_canonical_endpoint_host(endpoint.source, &endpoint.host)
 }
 
 /// 会话摘要：连接配置、网络上下文、引擎转发报告和本次运行代次任一变化，
@@ -1723,6 +1896,8 @@ fn notes(context: &SshConnectionContext, record: &SshRecord) -> Vec<String> {
     let mut notes = vec![
         "TaoVM 只连接你为这台虚拟机填写的单个地址，不扫描网段，也不尝试用户名或密码。".to_owned(),
         "连接命令与 Kerminal 链接只用于复制和打开，TaoVM 不会自动执行或粘贴开启命令。".to_owned(),
+        "Kerminal 公开链接只携带 host/port/user：不包含私钥路径、密码或保存连接参数；Kerminal 外部入口只创建临时目标，不写入主机配置。需要这些参数时请复制标准 SSH 命令或在 Kerminal 内手动设置。"
+            .to_owned(),
         "登录在系统 SSH 客户端中完成；TaoVM 不收集密码，也不把密码写进命令、链接或日志。"
             .to_owned(),
         "服务应答、指纹匹配和登录确认只在本进程运行内有效；重启或修改配置后需要重新确认。"
@@ -1740,6 +1915,11 @@ fn notes(context: &SshConnectionContext, record: &SshRecord) -> Vec<String> {
     }
     if record.host_key.is_some() {
         notes.push("固定指纹只代表你记录过该值，不代表本次连接已经匹配。".to_owned());
+    }
+    if record.identity_file.is_some() {
+        notes.push(
+            "已保存的私钥路径只在使用标准 SSH 命令时生效；Kerminal 链接不会携带它。".to_owned(),
+        );
     }
     notes
 }
@@ -2474,6 +2654,56 @@ mod tests {
     }
 
     #[test]
+    /// 手工把已保存来宾 IP 改成带首尾空白或控制字符时，记录校验和打开入口
+    /// 都按非规范主机拒绝，不生成命令/链接，也不调用平台打开端口。
+    fn edited_record_with_noncanonical_host_is_rejected_before_link_or_handoff() {
+        let fixture = Fixture::bridged();
+        let draft = guest_draft("192.168.1.32", "22");
+        fixture.save(&draft).unwrap();
+        let opener = FakeKerminalOpener::new();
+        for tampered in [
+            " 192.168.1.32 ",
+            "192.168.1.32\n",
+            "\t192.168.1.32",
+            "192.168.1.32\u{0007}",
+        ] {
+            let mut record = fixture.store.records.lock().unwrap()[&fixture.machine].clone();
+            record.endpoint = Some(SshEndpoint {
+                source: SshAddressSource::GuestAddress,
+                host: tampered.to_owned(),
+                port: 22,
+            });
+            fixture
+                .store
+                .records
+                .lock()
+                .unwrap()
+                .insert(fixture.machine, record);
+            let view = fixture.load();
+            assert!(view.command.is_none(), "{tampered:?}");
+            assert!(view.kerminal_link.is_none(), "{tampered:?}");
+            assert!(view.address.is_none(), "{tampered:?}");
+            assert!(
+                view.address_problem
+                    .as_deref()
+                    .is_some_and(|problem| problem.contains("已保存的连接地址无效")),
+                "{tampered:?}"
+            );
+            assert_eq!(view.status.code, SshStatus::NeedsAddress, "{tampered:?}");
+            let error = fixture
+                .service
+                .open_in_kerminal(fixture.machine, &fixture.context, &opener)
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                ServiceErrorCode::SshRequestRejected,
+                "{tampered:?}"
+            );
+            assert!(opener.opened().is_empty(), "{tampered:?}");
+        }
+    }
+
+    #[test]
     /// 手工编辑过的记录不能绕过地址白名单：无效主机不会变成可复制的命令。
     fn edited_record_with_invalid_host_cannot_generate_a_command() {
         let fixture = Fixture::nat_with_report(2222);
@@ -2781,5 +3011,209 @@ mod tests {
         assert!(view.last_probe.is_none());
         assert!(view.fingerprint_matched_at.is_none());
         assert!(view.login_confirmed_at.is_none());
+    }
+
+    /// 平台打开端口替身：只记录收到的已校验链接并可按需模拟系统拒绝；
+    /// 绝不启动 Kerminal、终端或调用系统 Shell。
+    struct FakeKerminalOpener {
+        opened: Mutex<Vec<String>>,
+        fail_with: Mutex<Option<ServiceError>>,
+    }
+
+    impl FakeKerminalOpener {
+        /// 正常替身：不预置失败，只记录平台端口收到的链接。
+        fn new() -> Self {
+            Self {
+                opened: Mutex::new(Vec::new()),
+                fail_with: Mutex::new(None),
+            }
+        }
+
+        /// 失败替身：仍记录调用次数，用于确认应用层没有吞掉平台错误。
+        fn failing(error: ServiceError) -> Self {
+            Self {
+                opened: Mutex::new(Vec::new()),
+                fail_with: Mutex::new(Some(error)),
+            }
+        }
+
+        /// 复制已记录链接文本，测试结束后不影响替身内部状态。
+        fn opened(&self) -> Vec<String> {
+            self.opened.lock().unwrap().clone()
+        }
+    }
+
+    impl KerminalLinkOpener for FakeKerminalOpener {
+        /// 记录应用层交来的已校验链接并按预置结果返回；不接触系统 Shell。
+        fn open_kerminal_ssh(&self, link: &KerminalSshLink) -> Result<(), ServiceError> {
+            self.opened.lock().unwrap().push(link.as_str().to_owned());
+            match self.fail_with.lock().unwrap().clone() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    /// 链接只携带已校验的 host/port/user；私钥只出现在可复制的标准命令中，
+    /// 公开协议也不接受保存连接或多出来的 Kerminal 可选参数。
+    fn kerminal_link_only_carries_validated_identity_and_never_private_key() {
+        let fixture = Fixture::nat_with_report(2222);
+        let mut draft = ready_draft();
+        draft.identity_file = "/keys/id_ed25519".to_owned();
+        let view = fixture.save(&draft).unwrap();
+        let command = view.command.clone().unwrap();
+        let link = view.kerminal_link.clone().unwrap();
+        assert!(command.contains("-i '/keys/id_ed25519'"));
+        assert_eq!(
+            link,
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=developer"
+        );
+        assert!(!link.contains("keys"));
+        assert!(!link.contains("identity"));
+        assert!(!link.contains("password"));
+        assert!(!link.contains("openSftp"));
+        assert!(
+            view.notes
+                .iter()
+                .any(|note| note.contains("私钥路径只在使用标准 SSH 命令时生效"))
+        );
+        assert!(
+            view.notes
+                .iter()
+                .any(|note| note.contains("不写入主机配置"))
+        );
+        assert_eq!(
+            KerminalSshLink::parse(&link).unwrap().as_str(),
+            link.as_str()
+        );
+        assert_eq!(percent_encode("a b@c"), "a%20b%40c");
+    }
+
+    #[test]
+    /// 平台协议校验只接受 canonical 的 kerminal://ssh?host&port&user；
+    /// 其它 scheme/action、未知或重复参数、userinfo/fragment 与歧义编码均拒绝。
+    fn kerminal_link_parser_rejects_other_schemes_params_and_sources() {
+        let valid = "kerminal://ssh?host=192.168.1.32&port=22&user=developer";
+        assert_eq!(KerminalSshLink::parse(valid).unwrap().as_str(), valid);
+        for invalid in [
+            "http://ssh?host=127.0.0.1&port=2222&user=developer",
+            "kerminal://sftp?host=127.0.0.1&port=2222&user=developer",
+            "kerminal://root@ssh?host=127.0.0.1&port=2222&user=developer",
+            "kerminal://ssh/?host=127.0.0.1&port=2222&user=developer",
+            "kerminal://ssh?host=127.0.0.1&port=2222&username=developer",
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=developer&openSftp=true",
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=developer&password=secret",
+            "kerminal://ssh?host=127.0.0.1&host=192.168.1.32&port=2222&user=developer",
+            "kerminal://ssh?port=2222&host=127.0.0.1&user=developer",
+            "kerminal://ssh?host=%31%32%37.0.0.1&port=2222&user=developer",
+            "kerminal://ssh?host=%20127.0.0.1%20&port=2222&user=developer",
+            "kerminal://ssh?host=%20192.168.1.32%20&port=22&user=developer",
+            "kerminal://ssh?host=192.168.1.32%0A&port=22&user=developer",
+            "kerminal://ssh?host=%09192.168.1.32&port=22&user=developer",
+            "kerminal://ssh?host=127.0.0.1&port=0&user=developer",
+            "kerminal://ssh?host=127.0.0.1&port=65536&user=developer",
+            "kerminal://ssh?host=0.0.0.0&port=2222&user=developer",
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=-oProxyCommand=calc",
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=developer#fragment",
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=developer%0Acalc",
+            " kerminal://ssh?host=127.0.0.1&port=2222&user=developer",
+            "kerminal://ssh?host=127.0.0.1&port=2222&user=developer&extra=",
+        ] {
+            let error = KerminalSshLink::parse(invalid).unwrap_err();
+            assert_eq!(
+                error.code(),
+                ServiceErrorCode::SshRequestRejected,
+                "{invalid}"
+            );
+            assert!(!error.message().contains("password"), "{invalid}");
+        }
+    }
+
+    #[test]
+    /// 只有显式调用打开用例才把已保存记录生成的链接交给替身；加载、保存、
+    /// 探测与确认都不会触发，成功不写存储/不改变会话事实，平台错误原样上报。
+    fn open_in_kerminal_only_on_explicit_action_and_reports_platform_failure() {
+        let fixture = Fixture::with_context(
+            |machine| nat_report_context(machine, LAUNCH, 2222),
+            vec![SshProbeOutcome::SshService {
+                banner: "SSH-2.0-Test".to_owned(),
+            }],
+        );
+        let opener = FakeKerminalOpener::new();
+        fixture.save(&ready_draft()).unwrap();
+        fixture
+            .confirm(&ready_draft(), SshConfirmation::FingerprintMatch)
+            .unwrap();
+        fixture.probe(&ready_draft(), &CancelToken::new()).unwrap();
+        assert!(opener.opened().is_empty());
+        let saves_before = fixture.store.saves.load(Ordering::SeqCst);
+        let probe_calls_before = fixture.probe.calls.load(Ordering::SeqCst);
+        let before = fixture.load();
+
+        fixture
+            .service
+            .open_in_kerminal(fixture.machine, &fixture.context, &opener)
+            .unwrap();
+        assert_eq!(
+            opener.opened(),
+            vec!["kerminal://ssh?host=127.0.0.1&port=2222&user=developer".to_owned()]
+        );
+        assert_eq!(fixture.store.saves.load(Ordering::SeqCst), saves_before);
+        assert_eq!(
+            fixture.probe.calls.load(Ordering::SeqCst),
+            probe_calls_before
+        );
+        let after = fixture.load();
+        assert_eq!(after.login_confirmed_at, before.login_confirmed_at);
+        assert_eq!(after.fingerprint_matched_at, before.fingerprint_matched_at);
+        assert_eq!(after.last_probe, before.last_probe);
+
+        let failure = ServiceError::new(ServiceErrorCode::KerminalOpenFailed, "系统未受理")
+            .with_hint("复制标准 SSH 命令");
+        let failing = FakeKerminalOpener::failing(failure.clone());
+        let error = fixture
+            .service
+            .open_in_kerminal(fixture.machine, &fixture.context, &failing)
+            .unwrap_err();
+        assert_eq!(error, failure);
+        assert_eq!(failing.opened().len(), 1);
+    }
+
+    #[test]
+    /// 关闭或手工改坏的记录不会生成入口，打开用例在调用平台前拒绝；
+    /// 关闭状态不暴露链接，也不会因为点击打开而绕过白名单。
+    fn open_in_kerminal_rejects_disabled_or_tampered_record_without_handoff() {
+        let opener = FakeKerminalOpener::new();
+        let fixture = Fixture::nat_with_report(2222);
+        let mut disabled = ready_draft();
+        disabled.enabled = false;
+        fixture.save(&disabled).unwrap();
+        let error = fixture
+            .service
+            .open_in_kerminal(fixture.machine, &fixture.context, &opener)
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::SshRequestRejected);
+        assert!(opener.opened().is_empty());
+
+        fixture.save(&ready_draft()).unwrap();
+        let mut record = fixture.store.records.lock().unwrap()[&fixture.machine].clone();
+        record.endpoint = Some(SshEndpoint {
+            source: SshAddressSource::NatLoopbackForward,
+            host: "192.168.1.32".to_owned(),
+            port: 2222,
+        });
+        fixture
+            .store
+            .records
+            .lock()
+            .unwrap()
+            .insert(fixture.machine, record);
+        let error = fixture
+            .service
+            .open_in_kerminal(fixture.machine, &fixture.context, &opener)
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::SshRequestRejected);
+        assert!(opener.opened().is_empty());
     }
 }
