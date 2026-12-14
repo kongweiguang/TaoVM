@@ -23,7 +23,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use taovm_application::{
-    SharedFolderApprovalView, SharedFolderEntryState, SharedFolderEntryView, SharedFolderView,
+    ServiceError, SharedFolderApprovalView, SharedFolderEntryState, SharedFolderEntryView,
+    SharedFolderView,
 };
 use taovm_domain::{Machine, MachineId};
 
@@ -98,6 +99,30 @@ impl SharesPanel {
     /// 代数仍匹配时才接受结果。
     fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
+    }
+
+    /// 异步结果必须同时属于当前机器与当前代次；切换机器或发起新动作后，
+    /// 迟到结果只能丢弃，不能把上一台机器/上一代的状态写回页面。
+    fn accepts_for(&self, machine: MachineId, generation: u64) -> bool {
+        self.machine == Some(machine) && self.accepts(generation)
+    }
+
+    /// 统一写回视图/错误结果；只有身份与代次仍匹配时才改变 loading/view/error。
+    fn apply_view_result(
+        &mut self,
+        machine: MachineId,
+        generation: u64,
+        result: Result<SharedFolderView, ServiceError>,
+    ) -> bool {
+        if !self.accepts_for(machine, generation) {
+            return false;
+        }
+        self.loading = false;
+        match result {
+            Ok(view) => self.view = Some(view),
+            Err(error) => self.error = Some(error.into()),
+        }
+        true
     }
 }
 
@@ -209,7 +234,7 @@ impl Workbench {
                 .background_spawn(async move { backend.shared_folders(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.shares.accepts(generation) {
+                if !this.shares.accepts_for(id, generation) {
                     return;
                 }
                 this.shares.loading = false;
@@ -261,7 +286,7 @@ impl Workbench {
                 .background_spawn(async move { backend.share_prepare(id, &path, &label) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.shares.accepts(generation) {
+                if !this.shares.accepts_for(id, generation) {
                     return;
                 }
                 this.shares.loading = false;
@@ -343,7 +368,7 @@ impl Workbench {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.shares.accepts(generation) {
+                if !this.shares.accepts_for(id, generation) {
                     return;
                 }
                 this.shares.loading = false;
@@ -369,26 +394,27 @@ impl Workbench {
             self.shares.preview = None;
             return;
         };
-        let request_id = self
+        let Some(request_id) = self
             .shares
             .preview
             .as_ref()
-            .map(|preview| preview.request_id.clone());
+            .map(|preview| preview.request_id.clone())
+        else {
+            self.shares.preview = None;
+            return;
+        };
         self.shares.preview = None;
+        let generation = self.shares.begin();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            if let Some(request_id) = request_id {
-                let result = cx
-                    .background_spawn(async move { backend.share_decline(id, &request_id) })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(view) => this.shares.view = Some(view),
-                        Err(error) => this.shares.error = Some(error.into()),
-                    }
+            let result = cx
+                .background_spawn(async move { backend.share_decline(id, &request_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.shares.apply_view_result(id, generation, result) {
                     cx.notify();
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -406,15 +432,9 @@ impl Workbench {
                 .background_spawn(async move { backend.share_revoke(id, &share_id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.shares.accepts(generation) {
-                    return;
+                if this.shares.apply_view_result(id, generation, result) {
+                    cx.notify();
                 }
-                this.shares.loading = false;
-                match result {
-                    Ok(view) => this.shares.view = Some(view),
-                    Err(error) => this.shares.error = Some(error.into()),
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -432,15 +452,9 @@ impl Workbench {
                 .background_spawn(async move { backend.share_revalidate(id, &share_id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.shares.accepts(generation) {
-                    return;
+                if this.shares.apply_view_result(id, generation, result) {
+                    cx.notify();
                 }
-                this.shares.loading = false;
-                match result {
-                    Ok(view) => this.shares.view = Some(view),
-                    Err(error) => this.shares.error = Some(error.into()),
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -1095,6 +1109,55 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_view(machine: MachineId) -> SharedFolderView {
+        SharedFolderView {
+            machine: machine.to_string(),
+            folders: Vec::new(),
+            candidates: Vec::new(),
+            machine_running: false,
+            guest_tools: true,
+            next_step: String::new(),
+            diagnostic: None,
+        }
+    }
+
+    /// 取消请求的迟到回调不能把上一台机器的视图写回当前机器。
+    #[test]
+    fn late_cancel_result_is_dropped_after_machine_switch() {
+        let mut panel = SharesPanel::default();
+        let first = MachineId::new_v4();
+        let second = MachineId::new_v4();
+        panel.select_machine(first);
+        let cancel_generation = panel.begin();
+        panel.select_machine(second);
+        let current = empty_view(second);
+        panel.view = Some(current.clone());
+        assert!(!panel.apply_view_result(first, cancel_generation, Ok(empty_view(first))));
+        assert_eq!(panel.view, Some(current));
+        assert!(!panel.loading);
+    }
+
+    /// 同一机器上新动作已开始时，旧取消结果不能清 loading 或覆盖新视图。
+    #[test]
+    fn stale_generation_cancel_result_is_dropped() {
+        let mut panel = SharesPanel::default();
+        let machine = MachineId::new_v4();
+        panel.select_machine(machine);
+        let old_cancel = panel.begin();
+        let newer_action = panel.begin();
+        let current = empty_view(machine);
+        panel.view = Some(current.clone());
+        assert!(!panel.apply_view_result(machine, old_cancel, Ok(empty_view(machine))));
+        assert!(
+            panel.loading,
+            "stale result must not clear a newer action's loading"
+        );
+        assert_eq!(panel.view, Some(current.clone()));
+        assert!(panel.apply_view_result(machine, newer_action, Ok(current.clone())));
+        assert!(!panel.loading);
+        assert_eq!(panel.view, Some(current));
+    }
 
     /// 切换机器必须推进选择器代次并清空待回填路径，迟到结果不能落到新机器。
     #[test]
