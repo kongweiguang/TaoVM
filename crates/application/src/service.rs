@@ -30,9 +30,9 @@ use std::{
 };
 use taovm_domain::{
     CapabilityReport, ChangeOutcome, ClientHolder, ClientKind, ConfigChange, ConfigField,
-    ConfigValue, DomainError, EngineObservation, FirmwareDigests, FirmwareSelection, HostPlatform,
-    Machine, MachineId, MachineName, MachineSpec, NetworkMode, Operation, OperationId,
-    OperationKind, OperationStage, RebindPolicy, RecoveryOutcome, RuntimeCatalog,
+    ConfigValue, DomainError, EngineObservation, FirmwareDigests, FirmwareSelection, GuestProfile,
+    HostPlatform, Machine, MachineId, MachineName, MachineSpec, NetworkMode, Operation,
+    OperationId, OperationKind, OperationStage, RebindPolicy, RecoveryOutcome, RuntimeCatalog,
     RuntimeDescriptor, RuntimeId, RuntimeKind, Timestamp,
 };
 
@@ -195,7 +195,7 @@ impl MachineService {
     ) -> Result<Machine, ServiceError> {
         cancel.check()?;
         // 网络范围按引擎能力校验：不能先存下来、等启动时才说“不支持”。
-        self.ensure_network_supported(&request.spec.network)?;
+        self.ensure_network_supported(request.spec.guest, &request.spec.network)?;
         let existing = self.machines.load_all()?.machines;
         self.ensure_name_available(&existing, &request.spec.name, None)?;
         let now = self.clock.now();
@@ -271,7 +271,7 @@ impl MachineService {
                 .apply_to(current.spec())
                 .unwrap_or_else(|_| current.spec().clone());
             if mode != &effective.network {
-                self.ensure_network_supported(mode)?;
+                self.ensure_network_supported(current.spec().guest, mode)?;
             }
         }
         if let Some(change) = changes
@@ -1179,20 +1179,37 @@ impl MachineService {
         Ok(machine.acquire_control(holder, now)?.id())
     }
 
-    /// 网络模式必须在引擎支持范围内。提示必须给出可执行的修复路径，而不是
-    /// 让用户重装或重建磁盘。
-    fn ensure_network_supported(&self, mode: &NetworkMode) -> Result<(), ServiceError> {
-        let scope = self.engine.network_scope();
+    /// 当前引擎对指定来宾家族的网络范围。建机、编辑与界面向导都从这里取，
+    /// 而不是全局 `network_scope`。
+    pub fn network_scope_for(&self, guest: GuestProfile) -> crate::NetworkScope {
+        self.engine.network_scope_for(guest)
+    }
+
+    /// 网络模式必须在**该来宾家族**的引擎支持范围内。提示必须给出可执行的修复
+    /// 路径，而不是让用户重装或重建磁盘。
+    fn ensure_network_supported(
+        &self,
+        guest: GuestProfile,
+        mode: &NetworkMode,
+    ) -> Result<(), ServiceError> {
+        let scope = self.engine.network_scope_for(guest);
         if scope.supports(mode) {
             return Ok(());
         }
+        let preferred = scope.preferred_mode();
         Err(ServiceError::new(
             ServiceErrorCode::NetworkUnsupported,
-            format!("当前运行引擎不支持「{}」网络", network_label(mode)),
+            format!(
+                "{} 不支持「{}」网络",
+                guest.family.label(),
+                network_label(mode)
+            ),
         )
-        .with_hint(
-            "把网络改为 NAT 后保存；已保存的其它模式可以在配置页直接改回 NAT，不需要重新安装或重建磁盘",
-        ))
+        .with_hint(format!(
+            "把网络改为「{}」后保存；已保存的其它模式可以在配置页直接改回「{}」，不需要重新安装或重建磁盘",
+            network_label(&preferred),
+            network_label(&preferred)
+        )))
     }
 
     /// 名称唯一性在应用层先检查，数据库仍做最终约束。

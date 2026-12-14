@@ -429,7 +429,16 @@ impl MachineSpec {
             cpu_count: 4,
             memory_mib: 8_192,
             disk_gib: 64,
-            network: NetworkMode::Nat,
+            // Ubuntu x64 的 QEMU 路径固定 `-nic none`：Linux x86_64 默认断开，
+            // 其它系统（含未接入安装链的 Linux ARM64）保持原有 NAT 默认。默认值
+            // 必须与后端家族能力一致，否则建机第一步就会被自己的能力门禁拒绝。
+            network: if guest.family == crate::guest::GuestFamily::Linux
+                && guest.arch == crate::guest::GuestArch::X86_64
+            {
+                NetworkMode::Disconnected
+            } else {
+                NetworkMode::Nat
+            },
             port_forwards: Vec::new(),
             clipboard: ClipboardPolicy::Bidirectional,
             display: DisplayMode::Auto,
@@ -1252,5 +1261,20 @@ mod tests {
             .apply_to(&legacy)
             .expect("apply");
         assert_eq!(changed.port_forwards, vec![forward]);
+    }
+
+    /// Linux 的默认网络必须是断开：Ubuntu 路径固定 `-nic none`，默认 NAT 会在
+    /// 建机时被家族范围拒绝。macOS/Windows 的默认保持 NAT。
+    #[test]
+    fn default_network_follows_the_family_engine() {
+        assert_eq!(spec(GuestFamily::Linux).network, NetworkMode::Disconnected);
+        // Linux ARM64 仍是未接入安装链的路径，默认值保持 NAT。
+        let arm = MachineSpec::new(
+            MachineName::parse("Linux ARM64").unwrap(),
+            GuestProfile::new(GuestFamily::Linux, GuestArch::Aarch64),
+        );
+        assert_eq!(arm.network, NetworkMode::Nat);
+        assert_eq!(spec(GuestFamily::Windows).network, NetworkMode::Nat);
+        assert_eq!(spec(GuestFamily::Macos).network, NetworkMode::Nat);
     }
 }

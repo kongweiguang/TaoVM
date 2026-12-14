@@ -560,10 +560,9 @@ impl Workbench {
             }
             FieldId::Network => {
                 let mut controls = v_flex().items_end().gap_2();
-                // 能力闸门来自后端返回的网络能力，不在界面里自建“哪些模式能用”
-                // 的判断：不支持的按钮置灰并给出一句回改指引，避免用户在保存后
-                // 才从启动失败里发现该模式不可用。
-                let network_scope = self.backend.network_scope();
+                // 能力闸门来自后端按来宾家族返回的网络能力，不在界面里自建
+                // “哪些模式能用”的判断：Ubuntu 只支持断开，macOS 只支持 NAT。
+                let network_scope = self.backend.network_scope_for(editor.base_spec.guest);
                 let choices = [
                     (NetworkMode::Nat, "NAT"),
                     (
@@ -587,15 +586,16 @@ impl Workbench {
                 }
                 controls = controls.child(segments);
                 if !network_scope.supports(&editor.network) {
+                    let preferred = network_scope.preferred_mode().label();
                     controls = controls.child(
                         div()
                             .text_size(px(11.))
                             .line_height(px(16.))
                             .text_color(cx.theme().danger)
-                            .child(
-                                "当前网络模式不被运行引擎支持；启动前请改回 NAT。\
-                                 其它字段仍可保存，已有磁盘/安装无需重建。",
-                            ),
+                            .child(format!(
+                                "当前网络模式不被该系统的运行引擎支持；请改为「{preferred}」。\
+                                 其它字段仍可保存，已有磁盘/安装无需重建。"
+                            )),
                     );
                 }
                 if matches!(editor.network, NetworkMode::Bridged { .. }) {

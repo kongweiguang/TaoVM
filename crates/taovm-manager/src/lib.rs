@@ -922,6 +922,17 @@ impl WorkbenchBackend for ManagerBackend {
         self.network_scope
     }
 
+    /// 按来宾家族解释的网络范围。Ubuntu x64 只支持「断开」，其它家族沿用引擎范围。
+    ///
+    /// 这是建机、配置页与向导的共同门禁；不能用全局范围代替，否则 Ubuntu 的
+    /// 断开不会被允许、macOS 的 NAT 也会被 Ubuntu 的限定误伤。
+    fn network_scope_for(
+        &self,
+        guest: taovm_domain::GuestProfile,
+    ) -> taovm_application::NetworkScope {
+        self.service.network_scope_for(guest)
+    }
+
     /// Display-only path. The UI never appends machine ids or writes here.
     fn data_root_display(&self) -> String {
         self.data_root.display().to_string()

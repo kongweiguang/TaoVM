@@ -11,8 +11,8 @@ use crate::cancel::CancelToken;
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 use taovm_domain::{
-    CapabilityReport, EngineObservation, Machine, MachineId, MachineSpec, NetworkMode,
-    RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeLock, Timestamp,
+    CapabilityReport, EngineObservation, GuestProfile, Machine, MachineId, MachineSpec,
+    NetworkMode, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeLock, Timestamp,
 };
 
 /// Storage failure categories. `transient` is set only when a retry can
@@ -258,6 +258,34 @@ impl NetworkScope {
         }
     }
 
+    /// 只支持断开网络的引擎（Ubuntu x64 的 `-nic none` 路径）。
+    ///
+    /// 为什么不能把 NAT 也标成可用：Ubuntu 引擎没有实现用户态网络，真实的
+    /// argv 是 `-nic none`；允许保存 NAT 会让界面显示一个有地址的网卡，而
+    /// 来宾实际完全断网。
+    pub const fn disconnected_only() -> Self {
+        Self {
+            nat: false,
+            bridged: false,
+            host_only: false,
+            disconnected: true,
+        }
+    }
+
+    /// 当前范围内最安全、最容易成功的默认模式：NAT 优先（如需地址），否则
+    /// 断开。只用于“用户没有显式选择”时的建机默认值。
+    pub const fn preferred_mode(&self) -> NetworkMode {
+        if self.nat {
+            NetworkMode::Nat
+        } else if self.disconnected {
+            NetworkMode::Disconnected
+        } else if self.host_only {
+            NetworkMode::HostOnly
+        } else {
+            NetworkMode::Disconnected
+        }
+    }
+
     /// 不对网络做限制。没有可归属引擎（如 `NoEngine`）时使用：不凭一个占位
     /// 适配器缩小用户可保存的配置范围；真正的引擎接入后再声明范围。
     pub const fn unrestricted() -> Self {
@@ -325,6 +353,15 @@ pub struct ProbeRequest {
 pub trait EngineGateway: Send + Sync {
     /// 引擎支持的网络范围；配置保存会用它在写入前阻断未支持的网络模式。
     fn network_scope(&self) -> NetworkScope;
+
+    /// 按来宾家族解释的网络范围。默认沿用引擎级范围；能区分家族的适配器（例如
+    /// Windows 上同时承载 macOS 与 Ubuntu 路径的引擎）应覆盖它。
+    ///
+    /// 为什么必须按家族：同一引擎为 macOS 提供 NAT，为 Ubuntu 只提供 `-nic none`。
+    /// 一个全局范围会让其中一条路径被错误拒绝或错误放行。
+    fn network_scope_for(&self, _guest: GuestProfile) -> NetworkScope {
+        self.network_scope()
+    }
 
     /// Build-level availability of this adapter, as shown by CLI/MCP discovery.
     ///

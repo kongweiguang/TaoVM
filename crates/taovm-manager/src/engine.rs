@@ -32,8 +32,8 @@ use taovm_application::{
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
-    EngineObservation, EngineState, FirmwareSelection, GuestArch, GuestFamily, HostPlatform,
-    MachineId, MachineSpec, NetworkMode, RuntimeLock,
+    EngineObservation, EngineState, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
+    HostPlatform, MachineId, MachineSpec, NetworkMode, RuntimeLock,
 };
 use taovm_install::runtime::{
     ControlHandle, RunObservation, RunRequest, RunStartFailure, RunState, RunTerminalObserver,
@@ -453,6 +453,18 @@ impl EngineGateway for WorkbenchEngine {
     /// NAT；桥接/仅主机/断开在后续阶段实现前必须保存阶段就阻断。
     fn network_scope(&self) -> NetworkScope {
         self.supported_networks()
+    }
+
+    /// 同一引擎承载两条链路时的家族范围：
+    /// - macOS ARM64：preview.3 固定用户态网络，只支持 NAT；
+    /// - Linux x86_64：Ubuntu 路径固定 `-nic none`，只支持断开；
+    /// - 其它家族：保持引擎级范围（当前为 NAT），不让不能启动的机器扩大选项。
+    fn network_scope_for(&self, guest: GuestProfile) -> NetworkScope {
+        if guest.family == GuestFamily::Linux && guest.arch == GuestArch::X86_64 {
+            NetworkScope::disconnected_only()
+        } else {
+            self.supported_networks()
+        }
     }
 
     /// 构建层面已接入真实引擎；但不等于“任何机器都能启动”。

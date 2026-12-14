@@ -26,11 +26,12 @@ use std::{
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
-    ClientHolder, ClientKind, ConfigChange, ConfigField, EngineObservation, EngineState,
-    FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile, HostPlatform,
-    LifecycleState, Machine, MachineId, MachineName, MachineSpec, NetworkMode, OperationKind,
-    OperationStage, OperationStatus, RuntimeApiVersion, RuntimeCatalog, RuntimeChannel,
-    RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
+    ClientHolder, ClientKind, ClipboardPolicy, ConfigChange, ConfigField, EngineObservation,
+    EngineState, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
+    HostPlatform, LifecycleState, Machine, MachineId, MachineName, MachineSpec, NetworkMode,
+    OperationKind, OperationStage, OperationStatus, RuntimeApiVersion, RuntimeCatalog,
+    RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex,
+    Timestamp,
 };
 
 /// Strictly increasing timestamps keep persisted `since`/`updated_at` values
@@ -1189,6 +1190,80 @@ fn legacy_unsupported_network_can_be_edited_back_to_nat() {
         )
         .unwrap();
     assert_eq!(fixed.machine.spec().network, NetworkMode::Nat);
+}
+
+/// Ubuntu x64 的家族网络范围只允许断开：真实验收的建机配置（2 核 4 GiB 20 GiB、
+/// 断开、无共享、Tools 关闭、剪贴板关闭）必须全部被接受；NAT 在建机阶段被拒；
+/// 旧 NAT 记录保留原值并允许改为断开。
+#[test]
+fn ubuntu_family_scope_accepts_disconnected_and_migrates_legacy_nat() {
+    let h = harness(FakeEngine::capable().with_network_scope(NetworkScope::disconnected_only()));
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    assert_eq!(
+        h.service.network_scope_for(guest),
+        NetworkScope::disconnected_only()
+    );
+
+    let acceptance = MachineSpec::new(MachineName::parse("Ubuntu 验收").unwrap(), guest)
+        .with_cpu_count(2)
+        .with_memory_mib(4_096)
+        .with_disk_gib(20)
+        .with_network(NetworkMode::Disconnected)
+        .with_shares(Vec::new())
+        .with_guest_tools(false)
+        .with_clipboard(ClipboardPolicy::Disabled);
+    let machine = h
+        .service
+        .create_machine(CreateMachineRequest::new(acceptance), &CancelToken::new())
+        .unwrap();
+    assert_eq!(machine.spec().network, NetworkMode::Disconnected);
+    assert!(machine.spec().shares.is_empty());
+    assert!(!machine.spec().guest_tools);
+    assert_eq!(machine.spec().clipboard, ClipboardPolicy::Disabled);
+
+    let nat = MachineSpec::new(MachineName::parse("Ubuntu NAT").unwrap(), guest)
+        .with_memory_mib(4_096)
+        .with_network(NetworkMode::Nat);
+    let error = h
+        .service
+        .create_machine(CreateMachineRequest::new(nat.clone()), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::NetworkUnsupported);
+    assert!(
+        error.hint().unwrap_or_default().contains("断开"),
+        "hint must point at disconnected: {:?}",
+        error.hint()
+    );
+
+    // 旧记录：绕过保存门禁写入仓库；其它字段仍可编辑，改成断开后通过。
+    let legacy = Machine::create(
+        MachineId::new_v4(),
+        nat,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    h.store.insert(&legacy, &CancelToken::new()).unwrap();
+    let updated = h
+        .service
+        .update_config(
+            legacy.id(),
+            legacy.revision(),
+            vec![ConfigChange::memory_mib(6_144)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(updated.machine.spec().network, NetworkMode::Nat);
+    let fixed = h
+        .service
+        .update_config(
+            legacy.id(),
+            updated.machine.revision(),
+            vec![ConfigChange::network(NetworkMode::Disconnected)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(fixed.machine.spec().network, NetworkMode::Disconnected);
 }
 
 /// 旧版本可能已把一个不支持的桥接网络写进“下次启动生效”的待生效值。

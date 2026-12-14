@@ -523,6 +523,152 @@ fn unsupported_network_is_rejected_at_save_and_can_be_reverted() {
     assert_eq!(fixed.machine.spec().network, NetworkMode::Nat);
 }
 
+/// 真实验收条件：Linux x86_64、2 核 4 GiB 20 GiB、断开网络、无共享、Tools 关闭、
+/// 剪贴板关闭。建机必须全部接受；网络默认与选项对齐后端（Ubuntu 只支持断开）。
+#[test]
+fn ubuntu_acceptance_spec_creates_with_disconnected_network() {
+    let root = TempRoot::new("ubuntu-acceptance-network");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let scope = backend.network_scope_for(guest);
+    assert!(!scope.nat && scope.disconnected);
+    assert!(!scope.bridged && !scope.host_only);
+    // 向导与 CLI/MCP 未显式选网络时都落到这个默认值。
+    assert_eq!(scope.preferred_mode(), NetworkMode::Disconnected);
+
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 只读试用验收").unwrap(), guest)
+                .with_cpu_count(2)
+                .with_memory_mib(4_096)
+                .with_disk_gib(20)
+                .with_network(NetworkMode::Disconnected)
+                .with_shares(Vec::new())
+                .with_guest_tools(false)
+                .with_clipboard(taovm_domain::ClipboardPolicy::Disabled),
+        )
+        .unwrap();
+    let spec = machine.spec();
+    assert_eq!(spec.network, NetworkMode::Disconnected);
+    assert!(spec.shares.is_empty());
+    assert!(!spec.guest_tools);
+    assert_eq!(spec.clipboard, taovm_domain::ClipboardPolicy::Disabled);
+    // 默认值也必须对齐：同类机器的 MachineSpec::new 就是断开，且能直接建机
+    // （CLI/MCP 的创建路径同样只调用这个构造器）。
+    let default = MachineSpec::new(MachineName::parse("Ubuntu 默认网络").unwrap(), guest);
+    assert_eq!(default.network, NetworkMode::Disconnected);
+    let default_machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 默认建机").unwrap(), guest)
+                .with_cpu_count(2)
+                .with_memory_mib(4_096)
+                .with_disk_gib(20),
+        )
+        .unwrap();
+    assert_eq!(default_machine.spec().network, NetworkMode::Disconnected);
+}
+
+/// 旧试用记录可能存的是 NAT（当时没被拦住），而 Ubuntu 实际是 `-nic none`。
+/// 必须非破坏性降级：原记录不改、状态明确说明、其它字段仍可编辑，改为断开即
+/// 可继续；新建 NAT 则在保存阶段拒绝。
+#[test]
+fn ubuntu_nat_is_rejected_and_legacy_nat_degrades_then_migrates() {
+    let root = TempRoot::new("ubuntu-legacy-nat");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let nat_spec = MachineSpec::new(MachineName::parse("Ubuntu 旧 NAT").unwrap(), guest)
+        .with_memory_mib(4_096)
+        .with_network(NetworkMode::Nat);
+    let error = backend.create_machine(nat_spec.clone()).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::NetworkUnsupported);
+    assert!(
+        error.hint().unwrap_or_default().contains("断开"),
+        "hint: {:?}",
+        error.hint()
+    );
+    assert!(backend.list_machines().unwrap().machines.is_empty());
+
+    // 直接写入权威仓库，模拟旧客户端留下的 NAT 记录。
+    let legacy = Machine::create(
+        MachineId::new_v4(),
+        nat_spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    backend
+        .service
+        .machines()
+        .insert(&legacy, &CancelToken::new())
+        .unwrap();
+
+    let status = backend.ubuntu_install_status(legacy.id()).unwrap();
+    assert!(
+        status
+            .blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("只支持「断开」") && text.contains("NAT")),
+        "blocker: {:?}",
+        status.blocker
+    );
+    assert!(!status.can_trial && !status.can_install && !status.can_continue);
+    // 记录没有被改写。
+    let stored = backend.service.get_machine(legacy.id()).unwrap();
+    assert_eq!(stored.spec().network, NetworkMode::Nat);
+
+    // 启动前也会再校验一次，错误必须指向配置页而不是让用户重建机器。
+    let blocked = backend
+        .start_ubuntu_session(taovm_application::UbuntuStartRequest {
+            machine_id: legacy.id(),
+            mode: taovm_application::UbuntuMode::Trial,
+            expected_revision: stored.revision(),
+            disk_gib: 20,
+        })
+        .unwrap_err();
+    assert_eq!(blocked.code(), ServiceErrorCode::InvalidState);
+    assert!(
+        blocked.message().contains("只支持「断开」"),
+        "message: {}",
+        blocked.message()
+    );
+    assert!(
+        blocked.hint().unwrap_or_default().contains("网络配置"),
+        "hint: {:?}",
+        blocked.hint()
+    );
+
+    // 编辑其它字段仍允许（旧记录不会把配置页锁死）。
+    let edited = backend
+        .update_config(
+            legacy.id(),
+            stored.revision(),
+            vec![ConfigChange::memory_mib(6_144)],
+        )
+        .unwrap();
+    assert_eq!(edited.machine.spec().network, NetworkMode::Nat);
+
+    // 改为断开：保存成功，阻断消失。
+    let fixed = backend
+        .update_config(
+            legacy.id(),
+            edited.machine.revision(),
+            vec![ConfigChange::network(NetworkMode::Disconnected)],
+        )
+        .unwrap();
+    assert_eq!(fixed.machine.spec().network, NetworkMode::Disconnected);
+    let status = backend.ubuntu_install_status(legacy.id()).unwrap();
+    assert!(
+        !status
+            .blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("只支持「断开」")),
+        "network blocker must clear: {:?}",
+        status.blocker
+    );
+}
+
 /// 重开后一个仍存活的进程只能观察：能力报告不得宣称可暂停/可关机，控制命令
 /// 必须明确说“没有控制句柄”，且不按 PID 操作。
 #[test]

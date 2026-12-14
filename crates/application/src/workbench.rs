@@ -59,8 +59,8 @@ use crate::ubuntu::{UbuntuInstallStatus, UbuntuStartRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use taovm_domain::{
-    ClientHolder, ClientKind, HostPlatform, Machine, MachineId, MachineName, MachineSpec,
-    OperationId, RuntimeId, SnapshotId,
+    ClientHolder, ClientKind, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
+    MachineSpec, OperationId, RuntimeId, SnapshotId,
 };
 
 /// Defaults from the reviewed interaction spec. They live here so the wizard,
@@ -465,6 +465,14 @@ pub trait WorkbenchBackend: Send + Sync {
     /// 当前运行引擎支持的网络范围。配置保存与向导选项都按此解释：未支持的模式
     /// 不得先保存、再在启动时才失败；已有配置必须能改回可用模式。
     fn network_scope(&self) -> crate::NetworkScope;
+
+    /// 按来宾家族解释的网络范围。默认等于引擎级范围；适配器可以覆盖。
+    ///
+    /// 契约：建机、编辑与向导选项必须调用这个方法，而不是全局 `network_scope`，
+    /// 否则同一引擎为不同系统提供的网络能力会互相污染。
+    fn network_scope_for(&self, _guest: GuestProfile) -> crate::NetworkScope {
+        self.network_scope()
+    }
 
     /// A display-only data root label. The UI never joins paths itself.
     fn data_root_display(&self) -> String;

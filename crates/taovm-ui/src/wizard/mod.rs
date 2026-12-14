@@ -166,6 +166,10 @@ impl WizardView {
         let memory_gb = text_input(window, cx, "GB", "8");
         let disk_gb = text_input(window, cx, "GB", "64");
         let bridge = text_input(window, cx, "网卡名称", "");
+        // 默认网络必须按后端能力取：Linux 只支持断开，不能先生成 NAT 再被拒绝。
+        let network = backend
+            .network_scope_for(GuestProfile::new(family, arch))
+            .preferred_mode();
         let local_path = text_input(window, cx, "本地 IPSW 或 ISO 的绝对路径", "");
         let focus_handle = cx.focus_handle();
 
@@ -208,7 +212,7 @@ impl WizardView {
             memory_gb,
             disk_gb,
             bridge,
-            network: NetworkMode::Nat,
+            network,
             clipboard: ClipboardPolicy::Bidirectional,
             guest_tools: true,
             advanced_open: false,
@@ -345,6 +349,7 @@ impl WizardView {
             self.name
                 .update(cx, |state, cx| state.set_value(suggested, window, cx));
         }
+        self.reconcile_network_scope();
         self.reconcile_image_selection();
         self.error = None;
         cx.notify();
@@ -354,9 +359,22 @@ impl WizardView {
     fn set_arch(&mut self, arch: GuestArch, cx: &mut Context<Self>) {
         if self.family != GuestFamily::Macos {
             self.arch = arch;
+            self.reconcile_network_scope();
             self.reconcile_image_selection();
             self.error = None;
             cx.notify();
+        }
+    }
+
+    /// 家族/架构变化后，把“当前网络”收敛到该家族实际支持的模式。
+    ///
+    /// 只在不支持时才切换，用户显式选过的合法模式保持不变。
+    fn reconcile_network_scope(&mut self) {
+        let scope = self
+            .backend
+            .network_scope_for(GuestProfile::new(self.family, self.arch));
+        if !scope.supports(&self.network) {
+            self.network = scope.preferred_mode();
         }
     }
 

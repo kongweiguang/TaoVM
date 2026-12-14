@@ -349,10 +349,27 @@ impl ManagerBackend {
             }
         }
         let active = status.session.is_some();
+        // 保存的网络模式必须属于这台机器（Linux x64）的实际能力。旧试用记录可能
+        // 存的是 NAT，而 Ubuntu 路径固定 `-nic none`：非破坏性降级为清楚的阻断，
+        // 保留原记录，配置页改成「断开」即可继续。
+        let network_scope = self.service.network_scope_for(machine.spec().guest);
+        if !network_scope.supports(&machine.spec().network) {
+            let message = format!(
+                "Ubuntu 只支持「{}」网络；这台机器保存的是「{}」。在配置页改为「{}」即可，不需要重建磁盘。",
+                network_scope.preferred_mode().label(),
+                machine.spec().network.label(),
+                network_scope.preferred_mode().label()
+            );
+            status.blocker = Some(match status.blocker.take() {
+                Some(existing) => format!("{message}（另有：{existing}）"),
+                None => message,
+            });
+        }
         let verified = status.runtime_ready
             && status.image_verified
             && !active
-            && !status.needs_reconciliation;
+            && !status.needs_reconciliation
+            && status.blocker.is_none();
         status.can_trial = verified;
         // 有盘时只有“可证明未使用”才允许安装（无损重试）；否则拒绝，不覆盖。
         status.can_install =
@@ -437,7 +454,7 @@ impl ManagerBackend {
                 ServiceErrorCode::InvalidState,
                 format!("现在不能开始：{blocker}"),
             )
-            .with_hint("先在镜像库与运行环境中处理阻断项"));
+            .with_hint("按阻断原因修正镜像、运行环境或网络配置后重试"));
         }
         if status.session.is_some() {
             return Err(ServiceError::new(
@@ -472,7 +489,7 @@ impl ManagerBackend {
                     ServiceErrorCode::InvalidState,
                     "现在不能开始只读试用",
                 )
-                .with_hint("检查镜像与运行环境的状态后重试"));
+                .with_hint("检查镜像、运行环境与网络配置后重试"));
             }
             _ => {}
         }
