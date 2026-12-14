@@ -30,6 +30,9 @@ taovm-infrastructure.workspace = true
 taovm-stambha.workspace = true
 taovm-restore.workspace = true
 taovm-install.workspace = true
+# 引擎终态回调要按机器 id 废止授权；这里只需要 uuid 作为公开 id 类型，
+# 不引入任何加密/存储能力。
+uuid.workspace = true
 # 来宾配对适配器：唯一会绑定回环监听的组件，只由装配层引入。
 taovm-guest-host.workspace = true
 

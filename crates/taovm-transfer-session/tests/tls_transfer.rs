@@ -199,10 +199,10 @@ impl GuestFixture {
             identity,
             Box::new(MemorySecureStore::new()),
             addr,
-            secret,
             p12_policy(),
         )
-        .unwrap();
+        .unwrap()
+        .with_run_secret(secret);
         client.set_capabilities(caps).unwrap();
         client.pair(token).unwrap();
         Self { client, service }

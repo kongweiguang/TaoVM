@@ -1,9 +1,9 @@
 // @author kongweiguang
 //! 安全存储端口与仅限测试的受保护临时实现。
 //!
-//! 产品路径由 `taovm-secure-store` 的平台适配器（Windows DPAPI）实现，
-//! 不提供任何明文或仅靠文件权限的实现：没有平台安全存储时，宿主配对服务与
-//! 来宾工具都返回"未就绪"，不会退化成把私钥写进普通文件。本 crate 只提供：
+//! 产品路径由 `taovm-secure-store` 的平台适配器（Windows DPAPI、macOS 登录
+//! Keychain）实现，不提供任何明文或仅靠文件权限的实现：没有平台安全存储时，
+//! 宿主配对服务与来宾工具都返回"未就绪"，不会退化成把私钥写进普通文件。本 crate 只提供：
 //! - [`MemorySecureStore`]：进程内，密钥只在内存（测试与不要求持久化的场景）；
 //! - [`ProtectedFileStore`]：**只在 `test-store` feature 或本 crate 自身测试中编译**，
 //!   还要求环境变量显式开启、目录位于系统临时目录之内；它不会进入发布构建。

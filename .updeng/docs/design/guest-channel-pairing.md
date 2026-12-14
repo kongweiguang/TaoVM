@@ -1,6 +1,12 @@
 <!-- @author kongweiguang -->
 
-# P12 来宾协作通道：配对与连接状态设计（协议 3.0）
+# P12 来宾协作通道：配对与连接状态设计（协议 3.2）
+
+> P12e 更新：首次配对不再要求来宾预先拿到运行秘密。`Pair` 的 Hello 可以省略
+> 运行证明；一次性凭证证明通过后，宿主先发带密封运行秘密的 `PairingGrant`，
+> 来宾解出后回 `PairingReceipt`，宿主才登记并回 `PairingCommitted`（两阶段）。
+> `Connect` 仍无条件要求运行证明；完整取舍见
+> [P12e 设计](P12e-首次配对与凭据交接.md)。
 
 对应计划：第五章（宿主与虚拟机互通，§5.1 通信优先级）、第六章（独立应用后续复用同一认证连接）、
 第八章（分层、端口、生命周期）、第九章（可靠性）、第十章 P12、第十一至十三章（验收与委派约束）。
@@ -31,15 +37,16 @@
 | 目标机器 UUID | **宿主启动配置** | 是（注册表校验） | 配对令牌/通道只对这台机器有效 |
 | 持久身份密钥 | 来宾/宿主身份证书 | 是（安全存储） | TLS 双向认证与指纹固定 |
 | 一次性配对凭证 | 宿主生成，用户确认 | 否 | 首次配对授权 |
-| 本次运行秘密 `run_secret` | **宿主本次启动**，经受保护启动路径交给来宾 | 否 | 拒绝旧快照/旧进程 |
+| 本次运行秘密 `run_secret` | **宿主本次启动**；首次配对时在配对确认帧内密封交付（P12e），来宾只存内存 | 否 | 拒绝旧快照/旧进程 |
 | 宿主运行代次 `host_generation` | **宿主启动配置**，挑战/接受下发 | 否（来宾记录下界） | 拒绝宿主回滚 |
 | 来宾上报代次 | 无此字段 | — | 不允许客户端抬高任何持久状态 |
 
 规则：
 
 1. 来宾没有“运行代次”输入面。旧客户端若发送 `generation` 字段会被未知字段拒绝。
-2. 每个 `Hello` 必须携带 `run_proof = HMAC-SHA256(run_secret, TLS exporter || 转录)`；
-   宿主用本次运行秘密校验。旧快照即使修改任何配置数字，也没有当前秘密。
+2. 每个已持有运行秘密的 `Hello` 必须携带 `run_proof = HMAC-SHA256(run_secret, TLS exporter || 转录)`；
+   宿主用本次运行秘密校验。首次配对（来宾还没有秘密）可以用一次性凭证的通道绑定
+   证明代替本阶段授权，但配对不打开会话；`Connect` 不接受缺失的证明。
 3. 来宾 `machine_uuid` 必须等于宿主配置的目标；否则在配对/会话前拒绝，不登记 peer。
 4. 配对凭证不携带“任意机器”语义：宿主只接受目标 UUID 的配对请求。
 5. 宿主不保存客户端声明的代次下界，因此不存在 `u64::MAX` 抬高持久下界的路径。
@@ -54,12 +61,12 @@ sequenceDiagram
     participant G as 来宾 TaoVM Tools
     U->>H: 确认配对，宿主生成一次性凭证并开启窗口
     G->>H: TCP + TLS1.3（来宾证书）
-    G->>H: Hello{intent, 版本, 能力, machine_uuid, 指纹, nonce, run_proof}
-    Note over H: 校验目标 UUID + 本次运行秘密 + 证书事实
+    G->>H: Hello{intent=pair, 版本, 能力, machine_uuid, 指纹, nonce, run_proof?}
+    Note over H: 校验目标 UUID + 证书事实（首次配对无需运行秘密）
     H->>G: PairingChallenge{pairing_id, host 身份, host_generation, nonce, 版本, 能力}
     G->>H: PairingProof{HMAC(token, 通道绑定转录)}
     Note over H: 校验证明、注册目标机器、旧指纹撤销（落盘后提交）
-    H->>G: PairingGrant{host_proof, host_generation}
+    H->>G: PairingGrant{host_proof, host_generation, run_credential（密封运行秘密）}
     G->>H: Close
 ```
 
@@ -124,7 +131,8 @@ host_mac  = 同上，domain 换成 host-proof
 - 注册表变更先序列化候选 → `put` 成功 → 替换内存；失败不改变内存。
 - 存储写入使用同卷 `rename` 原子替换，失败清理临时文件。
 - `run_secret`、凭证、私钥、存储密钥不持久化；配置与身份记录 Debug 脱敏。
-- 旧 P12a 1.0/2.0 数据不迁移；协议 3.0 字段与 ALPN 不兼容。
+- 旧 P12a 1.0/2.0 数据不迁移；协议 3.2 的两阶段配对帧与 3.1/3.0 不兼容，
+  最低版本已提升，旧端在协商阶段得到 `version_unsupported`；TLS ALPN 主版本仍为 `taovm-guest/3`。
 
 ## 7. 状态与错误
 

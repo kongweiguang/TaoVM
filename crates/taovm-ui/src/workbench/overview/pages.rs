@@ -298,7 +298,17 @@ impl Workbench {
             ))
             .child(components::info_row(cx, "监听地址", address, true))
             .child(components::info_row(cx, "运行代次", generation, true))
-            .child(components::info_row(cx, "通道身份", host_identity, true));
+            .child(components::info_row(cx, "通道身份", host_identity, true))
+            .child(components::info_row(
+                cx,
+                "宿主指纹",
+                channel
+                    .host_fingerprint
+                    .as_deref()
+                    .map(short_fingerprint)
+                    .unwrap_or_else(|| "—".to_owned()),
+                true,
+            ));
         // 离线读取注册表失败时必须说明“列表可能不完整”，不能默默显示 0 条。
         if let Some(error) = &channel.registry_error {
             status_card = status_card.child(
@@ -357,6 +367,30 @@ impl Workbench {
             .p_4()
             .gap_2()
             .child(components::card_header(cx, "首次配对"));
+        // 完整指纹供用户与来宾 Tools 的 `host_fingerprint` 核对：配对码只证明
+        // “用户授权了这次配对”，预先固定指纹才能排除“看错机器”的路径。
+        if let Some(fingerprint) = &channel.host_fingerprint {
+            pairing = pairing
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("宿主指纹（在来宾 Tools 配置里预先固定同名值，可防看错机器）"),
+                )
+                .child(
+                    div()
+                        .id("interop-host-fingerprint")
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted)
+                        .font_family("Cascadia Mono")
+                        .text_size(px(11.))
+                        .text_color(cx.theme().foreground)
+                        .aria_label(fingerprint.clone())
+                        .child(fingerprint.clone()),
+                );
+        }
         match (&code_state, &channel.pairing) {
             (PairingCodeState::Active { code, seconds_left }, _) => {
                 pairing = pairing

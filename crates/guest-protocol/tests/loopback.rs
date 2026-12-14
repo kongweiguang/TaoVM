@@ -56,6 +56,16 @@ impl SharedStore {
     fn remove_slot(&self, slot: &str) {
         self.inner.lock().unwrap().remove(slot).unwrap();
     }
+
+    /// 读取槽位原始字节；用于断言运行秘密没有被持久化到配对记录里。
+    fn slot_bytes(&self, slot: &str) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(slot)
+            .unwrap()
+            .map(|bytes| bytes.to_vec())
+    }
 }
 
 impl SecureStore for SharedStore {
@@ -313,7 +323,9 @@ fn guest_from_store(
 ) -> GuestClient {
     let mut loader = store.clone();
     let identity = load_or_create_identity(&mut loader, IdentityRole::Guest, machine_uuid).unwrap();
-    GuestClient::new(identity, Box::new(store.clone()), addr, run_secret, policy).unwrap()
+    GuestClient::new(identity, Box::new(store.clone()), addr, policy)
+        .unwrap()
+        .with_run_secret(run_secret)
 }
 
 fn new_guest(
@@ -325,6 +337,29 @@ fn new_guest(
     let store = SharedStore::new();
     let client = guest_from_store(&store, target, addr, run_secret, policy);
     (store, client)
+}
+
+/// 首次配对前的来宾：没有任何运行秘密，也没有配对记录。
+fn new_unpaired_guest(
+    target: Uuid,
+    addr: SocketAddr,
+    policy: ChannelPolicy,
+) -> (SharedStore, GuestClient) {
+    let store = SharedStore::new();
+    let client = guest_from_store_without_secret(&store, target, addr, policy);
+    (store, client)
+}
+
+/// 用同一持久存储新建客户端，但不注入运行秘密（模拟进程重启/新的一次配对）。
+fn guest_from_store_without_secret(
+    store: &SharedStore,
+    machine_uuid: Uuid,
+    addr: SocketAddr,
+    policy: ChannelPolicy,
+) -> GuestClient {
+    let mut loader = store.clone();
+    let identity = load_or_create_identity(&mut loader, IdentityRole::Guest, machine_uuid).unwrap();
+    GuestClient::new(identity, Box::new(store.clone()), addr, policy).unwrap()
 }
 
 fn record_for(host: PeerIdentity, host_generation: u64) -> PairedHostRecord {
@@ -350,7 +385,9 @@ fn guest_with_record(
         .put(GUEST_PAIRING_SLOT, &serde_json::to_vec(&record).unwrap())
         .unwrap();
     let identity = Identity::generate(IdentityRole::Guest, target).unwrap();
-    GuestClient::new(identity, Box::new(store), addr, run_secret, policy).unwrap()
+    GuestClient::new(identity, Box::new(store), addr, policy)
+        .unwrap()
+        .with_run_secret(run_secret)
 }
 
 fn expect_denied(result: &ProtocolResult<ServeReport>, code: &str) {
@@ -572,6 +609,36 @@ fn version_mismatch_is_rejected() {
         client.pair(&token).unwrap_err().code(),
         "version_unsupported"
     );
+}
+
+/// 回归：3.1 端在协商阶段被拒，不进入任何配对帧。
+///
+/// 3.1 的来宾不认识 `pairing_receipt` / `pairing_committed`：若允许协商，它会
+/// 按旧时序在收到 grant 后自己保存记录，而 3.2 宿主等回执超时后不登记，形成
+/// “单侧已配对”。最低版本必须让它在这里失败。
+#[test]
+fn previous_protocol_3_1_is_rejected_before_pairing() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let (store, mut client) = new_unpaired_guest(target, harness.addr, policy());
+    client
+        .set_protocol_range(guest_protocol::version::ProtocolRange {
+            min: guest_protocol::version::ProtocolVersion::new(3, 1),
+            max: guest_protocol::version::ProtocolVersion::new(3, 1),
+        })
+        .unwrap();
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+
+    assert_eq!(
+        client.pair(&token).unwrap_err().code(),
+        "version_unsupported"
+    );
+    // 未登记、未保存、未拿到凭据；窗口仍在（拒绝发生在配对帧之前）。
+    assert!(harness.authority.paired_guests().is_empty());
+    assert!(store.slot_bytes(GUEST_PAIRING_SLOT).is_none());
+    assert!(!client.has_run_credential());
+    assert!(harness.authority.pairing_open());
 }
 
 #[test]
@@ -864,4 +931,208 @@ fn registry_loss_during_pairing_window_reports_identity_unknown() {
         policy(),
     );
     assert_eq!(guest.open_session().unwrap_err().code(), "identity_unknown");
+}
+
+/// 首次配对在没有任何运行秘密的来宾上完成：运行凭据由配对通道交付。
+///
+/// 这是 P12e 的核心路径：来宾此时还没有运行秘密（无 SSH、无共享剪贴板），
+/// 凭据只能在主人为它验证过的那台宿主上、用一次性码换取；换到之后立即能
+/// 建立会话，并能在同一次运行内重连。
+#[test]
+fn first_pairing_hands_off_the_run_credential() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let (store, mut client) = new_unpaired_guest(target, harness.addr, policy());
+    assert!(!client.has_run_credential());
+    assert!(client.run_credential_generation().is_none());
+
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    let report = client.pair(&token).unwrap();
+    assert_eq!(report.host_generation, 1);
+    assert!(client.has_run_credential());
+    assert_eq!(client.run_credential_generation(), Some(1));
+
+    // 凭据只留在内存：配对记录里不能出现运行秘密或它的任何字节。
+    let record = store.slot_bytes(GUEST_PAIRING_SLOT).unwrap();
+    let secret_pattern = b"run_secret";
+    assert!(
+        !record
+            .windows(secret_pattern.len())
+            .any(|window| window == secret_pattern)
+    );
+    let secret_bytes = harness.run_secret.as_bytes();
+    assert!(
+        !record
+            .windows(secret_bytes.len())
+            .any(|window| window == secret_bytes),
+        "the pairing record must never contain the run secret"
+    );
+
+    let mut session = client.open_session().unwrap();
+    session.run_heartbeats(2).unwrap();
+    drop(session);
+
+    // 同一次运行内的重连使用同一份内存凭据。
+    let mut again = client.open_session().unwrap();
+    again.run_heartbeats(1).unwrap();
+    drop(again);
+
+    // 新进程没有凭据：必须在使用前明确告知需要重新配对，而不是先连再失败。
+    let mut restarted = guest_from_store_without_secret(&store, target, harness.addr, policy());
+    assert!(!restarted.has_run_credential());
+    let error = restarted.open_session().unwrap_err();
+    assert_eq!(error.code(), "run_credential_missing");
+    assert!(error.user_action().contains("配对码"));
+}
+
+/// 过期与用户取消都不能换来运行凭据；本地也不能留下“已配对”的假状态。
+#[test]
+fn expired_or_cancelled_pairing_never_yields_a_credential() {
+    let short_policy = ChannelPolicy {
+        pairing: guest_protocol::pairing::PairingPolicy {
+            ttl: Duration::from_millis(80),
+            max_attempts: 3,
+        },
+        ..policy()
+    };
+    let harness = Harness::with_secret(short_policy, RunSecret::generate().unwrap());
+    let target = harness.target_machine_uuid;
+    let (store, mut client) = new_unpaired_guest(target, harness.addr, short_policy);
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    thread::sleep(Duration::from_millis(120));
+
+    let error = client.pair(&token).unwrap_err();
+    assert_eq!(error.code(), "pairing_expired");
+    assert!(!client.has_run_credential());
+    assert!(store.slot_bytes(GUEST_PAIRING_SLOT).is_none());
+    assert!(harness.authority.paired_guests().is_empty());
+
+    // 用户拒绝（宿主主动取消窗口）后，未知证书在 TLS 阶段就不再被接受。
+    // 这比“握手后返回原因”更严格：没有窗口就没有连接面。
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    harness.authority.disarm_pairing();
+    let error = client.pair(&token).unwrap_err();
+    assert_eq!(error.code(), "peer_rejected_channel");
+    assert!(!client.has_run_credential());
+    assert!(harness.authority.paired_guests().is_empty());
+}
+
+/// 宿主换代（新运行秘密）后，旧凭据必须被丢弃，不能拿去反复试探。
+#[test]
+fn old_run_credential_is_dropped_after_host_restart() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let (store, mut client) = new_unpaired_guest(target, harness.addr, policy());
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    client.pair(&token).unwrap();
+    assert_eq!(client.run_credential_generation(), Some(1));
+
+    // 新一次运行：同机、同身份，但代次与秘密都换了；监听端口也重新分配。
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+    client.set_peer_addr(harness.addr);
+    let error = client.open_session().unwrap_err();
+    assert_eq!(error.code(), "run_binding_mismatch");
+    assert!(
+        !client.has_run_credential(),
+        "a rejected run credential must be dropped immediately"
+    );
+
+    // 第二次调用不会再打开套接字：本地就知道需要新的配对码。
+    let error = client.open_session().unwrap_err();
+    assert_eq!(error.code(), "run_credential_missing");
+
+    // 用新的配对码重新配对后，凭据绑定到新代次。
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    let mut renewed = guest_from_store_without_secret(&store, target, harness.addr, policy());
+    renewed.pair(&token).unwrap();
+    assert_eq!(renewed.run_credential_generation(), Some(2));
+    let mut session = renewed.open_session().unwrap();
+    session.run_heartbeats(1).unwrap();
+}
+
+/// 来宾在配对前固定了宿主指纹时，指纹不符必须在提交凭证之前停止。
+#[test]
+fn pairing_stops_before_the_proof_when_the_pinned_fingerprint_differs() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let (_store, mut client) = new_unpaired_guest(target, harness.addr, policy());
+    client.expect_host_fingerprint(Fingerprint::from_hex(&"cd".repeat(32)).unwrap());
+
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    let error = client.pair(&token).unwrap_err();
+    assert_eq!(error.code(), "host_identity_mismatch");
+    assert!(!client.has_run_credential());
+    assert!(harness.authority.paired_guests().is_empty());
+    // 证明没有提交：窗口仍然可用，用户可以在核对指纹后用同一码重试。
+    assert!(harness.authority.pairing_open());
+
+    let mut correct = new_unpaired_guest(target, harness.addr, policy()).1;
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    correct.pair(&token).unwrap();
+    assert!(correct.has_run_credential());
+}
+
+/// 没有运行凭据的来宾即使已经配对，也不能靠 Connect 绕过凭据交换。
+#[test]
+fn connect_without_a_run_credential_never_reaches_the_host() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let (store, mut client) = new_unpaired_guest(target, harness.addr, policy());
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    client.pair(&token).unwrap();
+
+    // 新进程只有配对记录、没有凭据。
+    let mut restarted = guest_from_store_without_secret(&store, target, harness.addr, policy());
+    // 宿主侧没有收到新连接：凭据缺失是本地前置条件，不是认证结果。
+    let reports_after_pairing = harness.reports.lock().unwrap().len();
+    assert_eq!(reports_after_pairing, 1);
+    assert_eq!(
+        restarted.open_session().unwrap_err().code(),
+        "run_credential_missing"
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        harness.reports.lock().unwrap().len(),
+        reports_after_pairing,
+        "a missing local credential must not open a new connection"
+    );
+}
+
+/// 宿主重启后，同一来宾进程仍可用新的配对码重新配对。
+///
+/// 配对 Hello 不提交运行证明，因此旧秘密不会在授权之前把新的配对码挡掉；
+/// 授权来自新的一次性码，配对确认再把内存里的旧凭据替换成当前凭据。
+#[test]
+fn re_pairing_after_a_host_restart_uses_the_new_code() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let (store, mut client) = new_unpaired_guest(target, harness.addr, policy());
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    client.pair(&token).unwrap();
+    assert_eq!(client.run_credential_generation(), Some(1));
+
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+    client.set_peer_addr(harness.addr);
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    let report = client.pair(&token).unwrap();
+    assert_eq!(report.host_generation, 2);
+    assert_eq!(client.run_credential_generation(), Some(2));
+    let mut session = client.open_session().unwrap();
+    session.run_heartbeats(1).unwrap();
+
+    // 同一份持久存储的新进程仍需要新码（凭据只在内存中）。
+    let mut restarted = guest_from_store_without_secret(&store, target, harness.addr, policy());
+    assert_eq!(
+        restarted.open_session().unwrap_err().code(),
+        "run_credential_missing"
+    );
 }

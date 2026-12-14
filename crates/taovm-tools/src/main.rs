@@ -1,14 +1,16 @@
 // @author kongweiguang
-//! TaoVM 来宾工具（P12）：默认只做配对与连接状态；显式配置 `transfer` 后
-//! 在同一认证连接上执行固定、有界的剪贴板/文件操作计划。
+//! TaoVM 来宾工具（P12e）：首次配对、本次运行内的会话与可选隔离数据面。
 //!
-//! 从标准输入读取一份 JSON 配置，敏感值（一次性配对凭证、本次运行秘密、
-//! 测试存储主密钥）只经匿名管道注入，不出现在命令行参数中；标准输出只发
-//! 结构化事件，不含凭证、密钥或剪贴板等用户内容。本程序不提供任意命令执行；
-//! 未配置 `transfer` 时不打开文件或剪贴板接口。
+//! 秘密的传递路径是刻意收窄的：
+//! - 一次性配对码只从**控制终端**的无回显输入读取（`rpassword` 直接打开 tty，
+//!   不经过 stdin/stdout 管道），不接受命令行参数、环境变量或配置文件里的秘密；
+//! - 本次运行秘密由宿主在配对确认帧里密封交付，解出后只留在内存，并且只用于
+//!   同一个宿主代次的重连；进程重启或宿主换代后必须重新生成配对码；
+//! - 标准输入只承载**不含秘密**的 JSON 配置，标准输出只发结构化事件；
+//! - 本程序不提供任意命令执行；未配置 `transfer` 时不打开文件或剪贴板接口。
 //!
-//! 持久身份跨进程复用；运行秘密由宿主本次启动提供，不持久化，也不接受
-//! 客户端上报运行代次。
+//! 启动形态只有两种：无参数（交互式配对）与 `--agent`（LaunchAgent 占位入口，
+//! 见安装包说明）。其他参数一律拒绝，避免把秘密传到命令行。
 
 #![forbid(unsafe_code)]
 
@@ -22,10 +24,11 @@ use std::thread;
 use std::time::Duration;
 
 use guest_protocol::capability::{Capability, CapabilityOffer};
-use guest_protocol::crypto::RunSecret;
 use guest_protocol::error::{ProtocolError, ProtocolResult};
 use guest_protocol::guest::{GuestClient, GuestSession};
-use guest_protocol::identity::{IdentityRole, load_or_create_identity, renew_identity_certificate};
+use guest_protocol::identity::{
+    Fingerprint, IdentityRole, load_or_create_identity, renew_identity_certificate,
+};
 use guest_protocol::pairing::PairingToken;
 use guest_protocol::secure_store::{MemorySecureStore, SecureStore};
 #[cfg(feature = "test-store")]
@@ -40,16 +43,34 @@ use taovm_transfer::{
 };
 use taovm_transfer_session::{GuestTransferSession, IntegrationError};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Mode {
-    Pair,
-    Connect,
+/// 同一次运行内两次会话之间的退避。
+///
+/// 会话已被认证过，重连失败只可能是对端暂时不可用；短退避避免把宿主
+/// 忙碌变成 CPU 忙等，又不让用户感到“卡住”。
+const RECONNECT_DELAY: Duration = Duration::from_millis(200);
+
+/// Stambha 用户态 NAT 中固定映射到宿主的来宾侧别名。
+///
+/// 只允许这一个非回环地址：其他 10.0.2.x / 局域网地址一律拒绝，
+/// 不提供扫描或自动发现。该别名能否到达宿主回环端口属于平台事实，
+/// 必须由 P10d 用真实 NAT 转发验证，本工具不据此宣称可用。
+const STAMBHA_HOST_ALIAS: [u8; 4] = [10, 0, 2, 2];
+
+/// 工具进程的启动形态。
+///
+/// 不再是配置字段：是否允许一次性配对码输入由运行环境决定（终端 / LaunchAgent），
+/// 不能让配置文件把工具切到一条没有任何受保护输入的路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolMode {
+    /// 用户在自己会话的终端里运行：从无回显终端读配对码。
+    Interactive,
+    /// LaunchAgent 入口（本版本只报阻断原因，不伪造受保护输入）。
+    Agent,
 }
 
 /// 来宾持久身份与配对记录的存储选择。
@@ -71,6 +92,22 @@ enum StoreConfig {
         path: PathBuf,
         key_hex: String,
     },
+}
+
+/// 来宾到宿主的传输方式。
+///
+/// 默认（也是产品主线）只允许回环。`stambha_nat` 是为“宿主 127.0.0.1 +
+/// Stambha 用户态 NAT 固定端口转发”准备的唯一例外：只接受 `10.0.2.2`
+/// 这个固定别名，不扫描、不探测其他网段，也不接受用户自填的任意地址。
+/// 这个例外必须由配置显式选择，因为“能连上”不等于“应该信任”。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PeerTransport {
+    /// 只接受 `127.0.0.0/8` 与 `::1`。
+    #[default]
+    Loopback,
+    /// 回环或 Stambha NAT 固定别名 `10.0.2.2`。
+    StambhaNat,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -146,18 +183,29 @@ enum TransferOp {
     CancelRecovered,
 }
 
-/// 标准输入配置。没有 `generation` 字段：来宾不上报代次。
+/// 标准输入配置。
+///
+/// **不含任何秘密**：既没有运行秘密，也没有一次性配对码。两者一旦进入配置，
+/// 就会被进程参数、环境、日志或复制粘贴带出受保护范围；配对码只从终端读取，
+/// 运行秘密只从配对通道交付。没有 `generation` 字段：来宾不上报代次。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct CommandConfig {
-    mode: Mode,
     peer: String,
+    #[serde(default)]
+    peer_transport: PeerTransport,
     machine_uuid: Uuid,
     heartbeat_interval_ms: u64,
     heartbeat_timeout_ms: u64,
     heartbeat_count: u32,
     #[serde(default)]
     idle_ms: u64,
+    /// 同一进程内在同一次运行里重建会话的次数上限（0 表示不重连）。
+    ///
+    /// 每次重连都用内存中的运行凭据；凭据被宿主拒绝时立即停止，
+    /// 不会用旧秘密反复试探。
+    #[serde(default)]
+    reconnect_attempts: u32,
     #[serde(default)]
     renew_identity_days: Option<u64>,
     /// 丢弃本机来宾身份与配对记录后重新配对（显式用户动作）。
@@ -167,10 +215,14 @@ struct CommandConfig {
     /// 宿主的一次性码。默认关闭。
     #[serde(default)]
     reset_guest_identity: bool,
-    /// 宿主本次运行秘密，必须与宿主启动配置一致；不持久化。
-    run_secret: String,
+    /// 可选的宿主证书指纹（64 位小写十六进制）。
+    ///
+    /// 给出后配对时会先比对证书事实，不一致就立即停止，连配对证明都不提交。
+    /// 不给出时仍由一次性凭证的宿主证明完成首次认证，并在配对记录里固定指纹。
+    /// 它不是秘密，可以放在配置里；互通页会展示完整指纹，用户可通过
+    /// `host_fingerprint` 预先固定。
     #[serde(default)]
-    token: Option<String>,
+    host_fingerprint: Option<String>,
     /// 只有显式配置才启用隔离数据通道；缺省完全关闭。
     #[serde(default)]
     transfer: Option<TransferConfig>,
@@ -181,45 +233,37 @@ impl fmt::Debug for CommandConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CommandConfig")
-            .field("mode", &self.mode)
             .field("peer", &self.peer)
+            .field("peer_transport", &self.peer_transport)
             .field("machine_uuid", &self.machine_uuid)
             .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
             .field("heartbeat_timeout_ms", &self.heartbeat_timeout_ms)
             .field("heartbeat_count", &self.heartbeat_count)
             .field("idle_ms", &self.idle_ms)
+            .field("reconnect_attempts", &self.reconnect_attempts)
             .field("renew_identity_days", &self.renew_identity_days)
             .field("reset_guest_identity", &self.reset_guest_identity)
-            .field("run_secret", &"«redacted»")
-            .field(
-                "token",
-                &if self.token.is_some() {
-                    "«redacted»"
-                } else {
-                    "none"
-                },
-            )
-            .field("store", &self.store)
+            .field("host_fingerprint", &self.host_fingerprint)
             .field("transfer", &self.transfer)
+            .field("store", &self.store)
             .finish()
     }
 }
 
-impl Drop for CommandConfig {
-    fn drop(&mut self) {
-        self.run_secret.zeroize();
-        if let Some(token) = &mut self.token {
-            token.zeroize();
-        }
-    }
-}
-
-/// 工具错误：协议、数据面和本地 I/O 分层，避免把传输失败误报成认证失败。
+/// 工具错误：协议、数据面、受保护输入与本地 I/O 分层。
+///
+/// 受保护输入不可用（无终端、读取失败）必须在认证之前就返回稳定原因：
+/// 不能退化为“从 stdin 读一行”，也不能提示用户把配对码放进配置。
 enum ToolError {
     Protocol(ProtocolError),
     Transfer(TransferError),
     Integration(IntegrationError),
     Io(std::io::Error),
+    /// 受保护输入不可用；携带稳定码与下一步动作。
+    Input {
+        code: &'static str,
+        action: &'static str,
+    },
 }
 
 impl ToolError {
@@ -230,6 +274,7 @@ impl ToolError {
             Self::Transfer(error) => error.code(),
             Self::Integration(_) => "transfer_session_error",
             Self::Io(_) => "io_error",
+            Self::Input { code, .. } => code,
         }
     }
 
@@ -240,15 +285,16 @@ impl ToolError {
             Self::Transfer(_) => "检查数据通道配置、暂存目录与双方能力",
             Self::Integration(_) => "检查两端能力协商与数据通道状态",
             Self::Io(_) => "检查文件路径与权限",
+            Self::Input { action, .. } => action,
         }
     }
 
-    /// 退出码：认证/授权与传输配置分开，便于自动化区分。
+    /// 退出码：认证/授权、配置与传输配置分开，便于自动化区分。
     fn exit_code(&self) -> u8 {
         match self {
             Self::Protocol(error) => exit_code(error),
             Self::Transfer(_) | Self::Integration(_) => 6,
-            Self::Io(_) => 2,
+            Self::Io(_) | Self::Input { .. } => 2,
         }
     }
 }
@@ -260,6 +306,7 @@ impl fmt::Display for ToolError {
             Self::Transfer(error) => error.fmt(formatter),
             Self::Integration(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
+            Self::Input { code, action } => write!(formatter, "{code}（{action}）"),
         }
     }
 }
@@ -288,7 +335,36 @@ impl From<std::io::Error> for ToolError {
     }
 }
 
+/// 入口：只接受两种启动形态。
+///
+/// 参数一律不允许携带秘密；`--agent` 交给 launchd 入口，其余多余参数直接拒绝。
 fn main() -> ExitCode {
+    match parse_arguments(std::env::args().skip(1)) {
+        Ok(ToolMode::Interactive) => run_interactive(),
+        Ok(ToolMode::Agent) => run_agent(),
+        Err(()) => {
+            emit_error(
+                "arguments_not_accepted",
+                "TaoVM Tools 不接受命令行参数",
+                "配置从标准输入读取；一次性配对码在终端中输入，不要放进命令行",
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// 只接受无参数或单个 `--agent`；其余组合都是配置错误。
+fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<ToolMode, ()> {
+    let mut iter = args.into_iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => Ok(ToolMode::Interactive),
+        (Some(flag), None) if flag == "--agent" => Ok(ToolMode::Agent),
+        _ => Err(()),
+    }
+}
+
+/// 交互式入口：读**不含秘密**的配置，再走受保护的配对输入与会话流程。
+fn run_interactive() -> ExitCode {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         emit_error(
@@ -304,8 +380,8 @@ fn main() -> ExitCode {
             input.zeroize();
             emit_error(
                 "invalid_config",
-                "配置不是合法 JSON 或包含未知字段",
-                "按对接说明提供配置，不要把凭证放在命令行",
+                "配置不是合法 JSON、包含未知字段或携带秘密",
+                "按对接说明提供配置；配对码与运行秘密不得出现在配置里",
             );
             return ExitCode::from(2);
         }
@@ -320,8 +396,37 @@ fn main() -> ExitCode {
     }
 }
 
+/// LaunchAgent 入口。
+///
+/// launchd 没有控制终端，本轮也没有经过验证的来宾用户会话内受保护输入；
+/// 在那种环境里“读一行 stdin”等于把一次性码暴露给文件或日志，所以这里
+/// 只输出一条明确的阻断事件后正常退出（不触发 launchd 重启循环）：
+/// 配对必须由用户在终端窗口里完成。安装包默认不安装这个 LaunchAgent。
+fn run_agent() -> ExitCode {
+    emit(agent_unavailable_event());
+    ExitCode::SUCCESS
+}
+
+/// LaunchAgent 阻断事件；单独成函数以便单元测试断言它不含任何秘密字段。
+fn agent_unavailable_event() -> serde_json::Value {
+    serde_json::json!({
+        "event": "agent_unavailable",
+        "code": "protected_input_required",
+        "message": "后台代理没有控制终端，无法安全输入一次性配对码",
+        "action": "在来宾的终端里运行 TaoVM Tools 完成一次配对；不要把配对码写入文件或环境变量",
+    })
+}
+
 fn run(mut config: CommandConfig) -> Result<(), ToolError> {
-    let peer = parse_loopback_peer(&config.peer)?;
+    let peer = parse_peer(&config.peer, config.peer_transport)?;
+    let expected_host = match &config.host_fingerprint {
+        Some(hex) => Some(
+            Fingerprint::from_hex(hex).map_err(|_| ProtocolError::InvalidInput {
+                reason: "host_fingerprint must be 64 hexadecimal characters",
+            })?,
+        ),
+        None => None,
+    };
     let heartbeat =
         HeartbeatPolicy::from_millis(config.heartbeat_interval_ms, config.heartbeat_timeout_ms)?;
     let policy = ChannelPolicy {
@@ -340,15 +445,6 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     if config.reset_guest_identity {
         reset_guest_state(&mut *store)?;
     }
-    let mut secret_hex = std::mem::take(&mut config.run_secret);
-    let run_secret = match RunSecret::from_hex(&secret_hex) {
-        Ok(secret) => secret,
-        Err(error) => {
-            secret_hex.zeroize();
-            return Err(error.into());
-        }
-    };
-    secret_hex.zeroize();
 
     let identity = load_or_create_identity(&mut *store, IdentityRole::Guest, config.machine_uuid)?;
     let identity = if let Some(days) = config.renew_identity_days {
@@ -363,7 +459,11 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     } else {
         identity
     };
-    let mut client = GuestClient::new(identity, store, peer, run_secret, policy)?;
+    // 构造时不带运行秘密：它只能来自下面这条已认证的配对通道。
+    let mut client = GuestClient::new(identity, store, peer, policy)?;
+    if let Some(expected) = expected_host {
+        client.expect_host_fingerprint(expected);
+    }
     let transfer = config.transfer.take();
     if transfer.is_some() {
         // 只有显式数据面配置才声明可选能力；未配置时仍只报核心能力。
@@ -375,48 +475,99 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
         ]))?;
     }
 
-    match config.mode {
-        Mode::Pair => {
-            let mut token_hex = config.token.take().ok_or(ProtocolError::InvalidInput {
-                reason: "pair mode requires a pairing token on stdin",
-            })?;
-            // 宿主界面按 4 位分组显示配对码，用户手工输入时可能带 `-` 或空白。
-            // 只去掉分隔符，不改变熵也不做模糊匹配；长度与字符集仍由
-            // `PairingToken::from_hex` 严格校验。原地修改保证同一缓冲区最后被清零。
-            token_hex.retain(|ch| !ch.is_whitespace() && ch != '-');
-            let token = PairingToken::from_hex(&token_hex)?;
-            token_hex.zeroize();
-            let report = client.pair(&token)?;
-            drop(token);
-            emit(serde_json::json!({
-                "event": "paired",
-                "host_machine_uuid": report.host.machine_uuid.to_string(),
-                "host_fingerprint": report.host.fingerprint.as_str(),
-                "pairing_id": report.pairing_id.to_string(),
-                "protocol": report.protocol.to_string(),
-                "capabilities": report.capabilities,
-                "host_generation": report.host_generation,
-            }));
-            if let Some(transfer) = transfer {
-                return run_transfer_plan(&mut client, transfer);
-            }
-            let session = client.open_session()?;
-            run_session(session, config.heartbeat_count, config.idle_ms).map_err(ToolError::from)
-        }
-        Mode::Connect => {
-            if config.token.is_some() {
-                return Err(ProtocolError::InvalidInput {
-                    reason: "connect mode must not carry a pairing token",
-                }
-                .into());
-            }
-            if let Some(transfer) = transfer {
-                return run_transfer_plan(&mut client, transfer);
-            }
-            let session = client.open_session()?;
-            run_session(session, config.heartbeat_count, config.idle_ms).map_err(ToolError::from)
-        }
+    // 一次性配对码只从控制终端读取：`rpassword` 直接打开 tty，不经过
+    // stdin/stdout 管道，因此既不污染 JSON 事件流，也不会落进配置管道。
+    let code = read_pairing_code()?;
+    let token = parse_pairing_code(&code)?;
+    let report = client.pair(&token)?;
+    drop(token);
+    emit(serde_json::json!({
+        "event": "paired",
+        "host_machine_uuid": report.host.machine_uuid.to_string(),
+        "host_fingerprint": report.host.fingerprint.as_str(),
+        "pairing_id": report.pairing_id.to_string(),
+        "protocol": report.protocol.to_string(),
+        "capabilities": report.capabilities,
+        "host_generation": report.host_generation,
+        "run_credential": client.run_credential_generation(),
+    }));
+
+    if let Some(transfer) = transfer {
+        return run_transfer_plan(&mut client, transfer);
     }
+    run_sessions(
+        &mut client,
+        config.heartbeat_count,
+        config.idle_ms,
+        config.reconnect_attempts,
+    )
+}
+
+/// 建立会话；在同一次运行内按次数上限重建，超限就用完即停。
+///
+/// 重连只使用内存中的运行凭据：凭据被宿主拒绝时 `open_session` 已经丢弃它，
+/// 这里不会拿着已失效的秘密循环试探。
+fn run_sessions(
+    client: &mut GuestClient,
+    heartbeat_count: u32,
+    idle_ms: u64,
+    reconnect_attempts: u32,
+) -> Result<(), ToolError> {
+    let mut used = 0u32;
+    loop {
+        if let Err(error) = open_and_run(client, heartbeat_count, idle_ms)
+            && (!error.retryable() || used >= reconnect_attempts)
+        {
+            return Err(error.into());
+        }
+        if used >= reconnect_attempts {
+            return Ok(());
+        }
+        used += 1;
+        emit(serde_json::json!({
+            "event": "session_reconnecting",
+            "attempt": used,
+        }));
+        thread::sleep(RECONNECT_DELAY);
+    }
+}
+
+/// 打开一条会话并执行心跳/空闲计划。
+fn open_and_run(
+    client: &mut GuestClient,
+    heartbeat_count: u32,
+    idle_ms: u64,
+) -> ProtocolResult<()> {
+    let session = client.open_session()?;
+    run_session(session, heartbeat_count, idle_ms)
+}
+
+/// 从控制终端读取一次性配对码，输入不回显。
+///
+/// 明确不读 stdin：stdin 承载配置，常被重定向；从环境变量或参数读取会让
+/// 秘密进入进程表与 shell 历史。没有可用终端时返回稳定阻断原因，
+/// 而不是退化成可见输入。
+fn read_pairing_code() -> Result<Zeroizing<String>, ToolError> {
+    let code = rpassword::prompt_password_with_config(
+        "TaoVM 配对码（输入时不回显，回车确认）：",
+        rpassword::ConfigBuilder::new().build(),
+    )
+    .map_err(|_| ToolError::Input {
+        code: "protected_input_required",
+        action: "在来宾的终端会话中直接运行 TaoVM Tools 并手动输入配对码；不接受配置、参数或环境变量里的配对码",
+    })?;
+    Ok(Zeroizing::new(code))
+}
+
+/// 把用户输入归一化为配对凭证。
+///
+/// 宿主界面按 4 位分组显示，用户可能带 `-` 或空白；只去掉分隔符，不改变
+/// 熵、不做模糊匹配，长度与字符集仍由 `PairingToken::from_hex` 严格校验。
+/// 原地处理同一个 `Zeroizing` 缓冲区，避免多一份可打印副本。
+fn parse_pairing_code(code: &str) -> Result<PairingToken, ProtocolError> {
+    let mut normalized = Zeroizing::new(code.to_owned());
+    normalized.retain(|ch| !ch.is_whitespace() && ch != '-');
+    PairingToken::from_hex(&normalized)
 }
 
 /// 顺序执行显式数据面计划；每个操作都在已认证 P12 会话上重新校验。
@@ -658,16 +809,37 @@ fn add_source_mount(
     Ok(service.add_mount(approval)?)
 }
 
-fn parse_loopback_peer(value: &str) -> ProtocolResult<SocketAddr> {
+/// 解析并约束对端地址。
+///
+/// 这是“不默认信任网络”的第一道门：回环模式只接受回环；`stambha_nat`
+/// 只额外开放 `10.0.2.2` 这个固定别名，并且端口必须非 0。任何其他地址
+/// （包括 10.0.2.3、局域网、公网、`0.0.0.0`、组播、IPv6 未指定）都拒绝，
+/// 不做 DNS 解析、不扫描、不回退。
+fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAddr> {
     let peer: SocketAddr = value.parse().map_err(|_| ProtocolError::InvalidInput {
         reason: "peer must be an ip:port address",
     })?;
-    if !peer.ip().is_loopback() {
+    if peer.port() == 0 {
         return Err(ProtocolError::InvalidInput {
-            reason: "peer must be a loopback address",
+            reason: "peer port must not be zero",
         });
     }
-    Ok(peer)
+    if peer.ip().is_loopback() {
+        return Ok(peer);
+    }
+    if transport == PeerTransport::StambhaNat {
+        if let std::net::IpAddr::V4(address) = peer.ip()
+            && address.octets() == STAMBHA_HOST_ALIAS
+        {
+            return Ok(peer);
+        }
+        return Err(ProtocolError::InvalidInput {
+            reason: "stambha_nat only permits the fixed alias 10.0.2.2",
+        });
+    }
+    Err(ProtocolError::InvalidInput {
+        reason: "peer must be a loopback address",
+    })
 }
 
 fn build_store(config: &StoreConfig) -> ProtocolResult<Box<dyn SecureStore>> {
@@ -820,57 +992,136 @@ fn exit_code(error: &ProtocolError) -> u8 {
         | "host_identity_reset_required"
         | "stale_generation"
         | "run_binding_mismatch"
+        | "run_credential_missing"
         | "host_identity_mismatch"
         | "peer_rejected_channel"
         | "not_paired" => 3,
         _ => 5,
     }
 }
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    fn config_with_secrets() -> CommandConfig {
-        let token = "11".repeat(32);
-        let secret = "22".repeat(32);
-        let value = serde_json::json!({
-            "mode": "pair",
+    /// 无秘密的最小配置；新增字段一律走默认值。
+    fn config_json() -> serde_json::Value {
+        serde_json::json!({
             "peer": "127.0.0.1:9",
             "machine_uuid": Uuid::new_v4().to_string(),
             "heartbeat_interval_ms": 100,
             "heartbeat_timeout_ms": 500,
             "heartbeat_count": 1,
             "idle_ms": 0,
-            "run_secret": secret,
-            "token": token,
-            "store": { "kind": "platform" }
-        });
-        serde_json::from_value(value).unwrap()
+            "store": { "kind": "memory" }
+        })
     }
 
+    fn config() -> CommandConfig {
+        serde_json::from_value(config_json()).unwrap()
+    }
+
+    /// 配置里出现运行秘密或一次性配对码必须直接拒绝。
+    ///
+    /// 这两种秘密只能来自受保护终端输入与配对通道；一旦允许写进配置，
+    /// 调用方就会把它塞进文件、管道或命令行，受保护输入随之失效。
     #[test]
-    fn config_debug_redacts_secrets() {
-        let config = config_with_secrets();
-        let rendered = format!("{config:?}");
-        assert!(rendered.contains("redacted"));
-        assert!(!rendered.contains(&"11".repeat(32)));
-        assert!(!rendered.contains(&"22".repeat(32)));
+    fn config_rejects_run_secret_and_pairing_code() {
+        for field in ["run_secret", "token", "pairing_code"] {
+            let mut value = config_json();
+            value[field] = serde_json::Value::String("11".repeat(32));
+            assert!(
+                serde_json::from_value::<CommandConfig>(value).is_err(),
+                "{field} must not be part of the config"
+            );
+        }
+    }
+
+    /// Debug 不得出现任何秘密字段名，也不得把配对码带进日志。
+    #[test]
+    fn config_debug_has_no_secret_fields() {
+        let rendered = format!("{:?}", config());
+        assert!(rendered.contains("peer"));
+        assert!(!rendered.contains("run_secret"));
+        assert!(!rendered.contains("token"));
+    }
+
+    /// 默认传输方式必须是回环：只有显式选择 stambha_nat 才允许固定别名。
+    #[test]
+    fn peer_transport_defaults_to_loopback() {
+        assert_eq!(config().peer_transport, PeerTransport::Loopback);
+        let mut value = config_json();
+        value["peer_transport"] = serde_json::Value::String("stambha_nat".to_owned());
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.peer_transport, PeerTransport::StambhaNat);
+    }
+
+    /// Stambha NAT 只开放 `10.0.2.2`；其他地址一律拒绝，不做探测或回退。
+    #[test]
+    fn stambha_nat_only_permits_the_fixed_alias() {
+        let allowed = parse_peer("10.0.2.2:54321", PeerTransport::StambhaNat).unwrap();
+        assert_eq!(allowed.to_string(), "10.0.2.2:54321");
+        assert!(parse_peer("127.0.0.1:54321", PeerTransport::StambhaNat).is_ok());
+        assert!(parse_peer("[::1]:54321", PeerTransport::StambhaNat).is_ok());
+        for denied in [
+            "10.0.2.3:54321",
+            "10.0.2.2:0",
+            "192.168.1.10:54321",
+            "172.16.0.2:54321",
+            "0.0.0.0:54321",
+            "8.8.8.8:54321",
+            "[::]:54321",
+        ] {
+            assert!(
+                parse_peer(denied, PeerTransport::StambhaNat).is_err(),
+                "{denied} must be rejected"
+            );
+        }
+    }
+
+    /// 回环模式下任何非回环地址都必须拒绝，包括 Stambha 固定别名。
+    #[test]
+    fn loopback_transport_rejects_remote_peers() {
+        assert!(parse_peer("127.0.0.1:54321", PeerTransport::Loopback).is_ok());
+        for denied in ["10.0.2.2:54321", "192.168.1.10:22", "0.0.0.0:1", "[::]:1"] {
+            assert!(
+                parse_peer(denied, PeerTransport::Loopback).is_err(),
+                "{denied} must be rejected"
+            );
+        }
+    }
+
+    /// 命令行只接受 `--agent`；任何其他参数都拒绝，避免秘密进进程表。
+    #[test]
+    fn arguments_accept_only_agent_mode() {
+        assert_eq!(
+            parse_arguments(Vec::<String>::new()),
+            Ok(ToolMode::Interactive)
+        );
+        assert_eq!(
+            parse_arguments(vec!["--agent".to_owned()]),
+            Ok(ToolMode::Agent)
+        );
+        assert!(parse_arguments(vec!["--token".to_owned(), "ab".to_owned()]).is_err());
+        assert!(parse_arguments(vec!["--agent".to_owned(), "extra".to_owned()]).is_err());
+    }
+
+    /// LaunchAgent 入口必须明确说明阻断原因，而不是伪造一次成功配对。
+    #[test]
+    fn agent_event_reports_the_blocker_without_secrets() {
+        let event = agent_unavailable_event();
+        assert_eq!(event["event"], "agent_unavailable");
+        assert_eq!(event["code"], "protected_input_required");
+        assert!(event.to_string().contains("终端"));
     }
 
     /// 平台存储的显式目录必须可配置（测试与本机诊断用）；缺省时不由命令行决定。
     #[test]
     fn platform_store_accepts_an_explicit_directory() {
-        let value = serde_json::json!({
-            "mode": "connect",
-            "peer": "127.0.0.1:9",
-            "machine_uuid": Uuid::new_v4().to_string(),
-            "heartbeat_interval_ms": 100,
-            "heartbeat_timeout_ms": 500,
-            "heartbeat_count": 1,
-            "run_secret": "44".repeat(32),
-            "store": { "kind": "platform", "path": "C:\\Temp\\taovm-tools" }
+        let mut value = config_json();
+        value["store"] = serde_json::json!({
+            "kind": "platform",
+            "path": "C:\\Temp\\taovm-tools"
         });
         let config: CommandConfig = serde_json::from_value(value).unwrap();
         assert!(matches!(
@@ -883,15 +1134,11 @@ mod tests {
     #[cfg(not(feature = "test-store"))]
     #[test]
     fn protected_file_store_is_not_part_of_the_release_config() {
-        let value = serde_json::json!({
-            "mode": "connect",
-            "peer": "127.0.0.1:9",
-            "machine_uuid": Uuid::new_v4().to_string(),
-            "heartbeat_interval_ms": 100,
-            "heartbeat_timeout_ms": 500,
-            "heartbeat_count": 1,
-            "run_secret": "44".repeat(32),
-            "store": { "kind": "protected_file", "path": "C:\\Temp", "key_hex": "00" }
+        let mut value = config_json();
+        value["store"] = serde_json::json!({
+            "kind": "protected_file",
+            "path": "C:\\Temp",
+            "key_hex": "00"
         });
         assert!(serde_json::from_value::<CommandConfig>(value).is_err());
     }
@@ -899,24 +1146,15 @@ mod tests {
     /// 未显式配置 transfer 时保持关闭；这是产品默认安全状态。
     #[test]
     fn transfer_channel_is_off_by_default() {
-        let config = config_with_secrets();
-        assert!(config.transfer.is_none());
+        assert!(config().transfer.is_none());
+        assert_eq!(config().reconnect_attempts, 0);
     }
 
     /// 客户端上报代次（包括 u64::MAX）属于旧协议字段，必须被拒绝。
     #[test]
     fn client_reported_generation_is_rejected() {
-        let value = serde_json::json!({
-            "mode": "connect",
-            "peer": "127.0.0.1:9",
-            "machine_uuid": Uuid::new_v4().to_string(),
-            "generation": u64::MAX,
-            "heartbeat_interval_ms": 100,
-            "heartbeat_timeout_ms": 500,
-            "heartbeat_count": 1,
-            "run_secret": "44".repeat(32),
-            "store": { "kind": "memory" }
-        });
+        let mut value = config_json();
+        value["generation"] = serde_json::json!(u64::MAX);
         assert!(serde_json::from_value::<CommandConfig>(value).is_err());
     }
 
@@ -931,37 +1169,20 @@ mod tests {
             .map(|chunk| std::str::from_utf8(chunk).unwrap())
             .collect::<Vec<_>>()
             .join(" - ");
-        let mut normalized = grouped.clone();
-        normalized.retain(|ch| !ch.is_whitespace() && ch != '-');
-        assert_eq!(normalized, hex);
-        assert!(PairingToken::from_hex(&normalized).is_ok());
-        assert_eq!(grouped.replace(['-', ' '], ""), hex);
-
-        let mut bad = format!("{grouped}zz");
-        bad.retain(|ch| !ch.is_whitespace() && ch != '-');
-        assert!(PairingToken::from_hex(&bad).is_err());
+        assert!(parse_pairing_code(&grouped).is_ok());
+        assert!(parse_pairing_code(&hex).is_ok());
+        assert!(parse_pairing_code(&format!("{grouped}zz")).is_err());
+        assert!(parse_pairing_code("").is_err());
     }
-    /// 重置开关默认关闭，且不把身份/配对槽位的具体内容带进 Debug。
+
+    /// 重置开关默认关闭。
     #[test]
     fn guest_identity_reset_is_opt_in() {
-        let config = config_with_secrets();
-        assert!(!config.reset_guest_identity);
-        assert!(format!("{config:?}").contains("reset_guest_identity"));
-
-        let value = serde_json::json!({
-            "mode": "pair",
-            "peer": "127.0.0.1:9",
-            "machine_uuid": Uuid::new_v4().to_string(),
-            "heartbeat_interval_ms": 100,
-            "heartbeat_timeout_ms": 500,
-            "heartbeat_count": 1,
-            "run_secret": "55".repeat(32),
-            "token": "66".repeat(32),
-            "reset_guest_identity": true,
-            "store": { "kind": "memory" }
-        });
-        let config: CommandConfig = serde_json::from_value(value).unwrap();
-        assert!(config.reset_guest_identity);
+        assert!(!config().reset_guest_identity);
+        let mut value = config_json();
+        value["reset_guest_identity"] = serde_json::json!(true);
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        assert!(parsed.reset_guest_identity);
     }
 
     /// 重置只删除来宾身份与配对记录两个槽位；不清空其他状态。

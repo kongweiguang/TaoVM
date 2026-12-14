@@ -424,6 +424,23 @@ pub enum ControlHandle {
     None,
 }
 
+/// 会话终态的通知端口。
+///
+/// 为什么需要它：来宾自然关机、引擎崩溃与“停止未确认回收”都发生在监督线程里，
+/// 没有任何用户动作，也没有界面刷新。授权（本次运行的 32 字节秘密与绑定该代次
+/// 的回环监听）必须在那一刻就被废止，不能等到下一次快照或观察。
+///
+/// 为什么定义在这里而不是应用层：`taovm-install` 不得依赖 `taovm-application`
+/// （依赖方向由架构门禁锁定），所以这里只暴露原始事实（机器、代次）；把事实
+/// 翻译成 `RunSessionAuthority::terminate` 与关闭监听是装配层的事。
+///
+/// 调用约束：在监督线程里同步调用，每次会话只通知一次；实现必须短、不得阻塞、
+/// 不得 panic 传播，否则会影响会话的终态写回。
+pub trait RunTerminalObserver: Send + Sync {
+    /// 会话到达终态（`Exited`/`Unverified`）；`generation` 是该会话绑定的代次。
+    fn session_terminated(&self, machine_id: Uuid, generation: u64);
+}
+
 /// 正常运行引擎。`sessions` 只保存本进程内的活会话；跨进程事实一律通过
 /// `run-session.json` + 进程身份读取，绝不从内存推断。
 pub struct RuntimeEngine {
@@ -432,6 +449,8 @@ pub struct RuntimeEngine {
     factory: Arc<dyn LaunchFactory>,
     sessions: Mutex<BTreeMap<Uuid, Arc<RunSession>>>,
     stop_grace: Duration,
+    /// 终态观察者；由装配层在构造后注入（引擎本身不知道授权语义）。
+    terminal_observer: Mutex<Option<Arc<dyn RunTerminalObserver>>>,
     /// 系统进程表扫描。
     ///
     /// 为什么要可注入：放弃未确认许可前的“同映像进程”检查必须 fail closed，
@@ -480,9 +499,32 @@ impl RuntimeEngine {
             factory: Arc::new(RealLaunchFactory),
             sessions: Mutex::new(BTreeMap::new()),
             stop_grace: DEFAULT_STOP_GRACE,
+            terminal_observer: Mutex::new(None),
             process_scan: Arc::new(taovm_stambha::process::processes_with_image),
             process_probe: Arc::new(taovm_stambha::process::probe_process),
         }
+    }
+
+    /// 注入会话终态观察者（每个引擎只需一个）。
+    ///
+    /// 为什么是构造后注入而不是构造参数：引擎在 `Manager::open` 里先于互通
+    /// 适配器建立（控制台路由需要它），而终态回调要用适配器关端口；注入式
+    /// 接线允许两者按真实依赖顺序装配，同时保持 `RuntimeEngine` 不知道授权语义。
+    ///
+    /// 只在启动后生效：已经结束的会话不会被回溯通知，装配层必须自己收敛旧事实。
+    pub fn set_terminal_observer(&self, observer: Arc<dyn RunTerminalObserver>) {
+        *self
+            .terminal_observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(observer);
+    }
+
+    /// 当前终态观察者（克隆一份给会话）。
+    fn terminal_observer(&self) -> Option<Arc<dyn RunTerminalObserver>> {
+        self.terminal_observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// 替换适配器工厂。只用于隔离测试与未来已审核引擎；预检、启动计划校验与
@@ -853,7 +895,12 @@ impl RuntimeEngine {
             }
         };
 
-        let session = RunSession::prepare(machine_id, request.generation, self.stop_grace);
+        let session = RunSession::prepare(
+            machine_id,
+            request.generation,
+            self.stop_grace,
+            self.terminal_observer(),
+        );
         let (ready_tx, ready_rx) = sync_channel(1);
         let thread_session = session.clone();
         let thread_record = record.clone();
@@ -2175,11 +2222,20 @@ pub struct RunSession {
     finished: AtomicBool,
     /// 礼貌关机宽限；由引擎配置（测试可缩短），不改变停止顺序。
     stop_grace: Duration,
+    /// 终态观察者；只在第一次 `finish` 时被调用一次。
+    terminal_observer: Option<Arc<dyn RunTerminalObserver>>,
+    /// 终态已通知；防止重复 `finish`（停止与退出同时到达）重复废止授权。
+    terminal_notified: AtomicBool,
 }
 
 impl RunSession {
     /// 新建尚未启动的会话；pid 与状态由监督线程填写。
-    fn prepare(machine_id: Uuid, generation: u64, stop_grace: Duration) -> Arc<Self> {
+    fn prepare(
+        machine_id: Uuid,
+        generation: u64,
+        stop_grace: Duration,
+        terminal_observer: Option<Arc<dyn RunTerminalObserver>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             machine_id,
             generation,
@@ -2195,6 +2251,8 @@ impl RunSession {
             started_at: Instant::now(),
             finished: AtomicBool::new(false),
             stop_grace,
+            terminal_observer,
+            terminal_notified: AtomicBool::new(false),
         })
     }
 
@@ -2229,6 +2287,11 @@ impl RunSession {
     }
 
     /// 记录终态；只写一次，避免退出后被控制命令改写。
+    ///
+    /// 终态同时是“授权必须结束”的事实，因此这里在锁外通知一次观察者：
+    /// - 锁外调用：观察者会去取授权/通道的锁，不能与状态锁嵌套；
+    /// - 只通知一次：停止与自行退出可能先后到达同一 `finish`，重复废止会跨代次误伤，
+    ///   即使实现是幂等的，也不该在语义上依赖它。
     fn finish(&self, exit: RunState) {
         let mut state = self
             .state
@@ -2238,6 +2301,28 @@ impl RunSession {
         self.finished.store(true, Ordering::SeqCst);
         drop(state);
         self.work.notify_all();
+        self.notify_terminated();
+    }
+
+    /// 通知终态观察者（最多一次）。
+    ///
+    /// 为什么吸收 panic：监督线程负责写回退出事实；一个观察者缺陷不应该让
+    /// 许可停在 `Launching`，那会把下一次启动阻断在一个本可解释的状态上。
+    fn notify_terminated(&self) {
+        if self.terminal_notified.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(observer) = &self.terminal_observer else {
+            return;
+        };
+        let machine_id = self.machine_id;
+        let generation = self.generation;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observer.session_terminated(machine_id, generation);
+        }));
+        if result.is_err() {
+            // 观察者失败不改变会话真相；下一次启动/观察会按代次重新收敛。
+        }
     }
 
     /// 当前状态快照。

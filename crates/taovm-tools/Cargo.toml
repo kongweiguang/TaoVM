@@ -1,8 +1,8 @@
 # @author kongweiguang
 #
 # 来宾侧进程。它与会话管理器分开打包、分开启动：来宾崩溃不能带走宿主，
-# 宿主退出也必须让来宾按稳定错误码结束。秘密（配对凭证、运行秘密、测试
-# 存储主密钥）只从 stdin 读取，命令行只放非敏感参数。
+# 宿主退出也必须让来宾按稳定错误码结束。配置只从 stdin 读取且不含秘密；
+# 一次性配对码由控制终端无回显读取，运行秘密由配对通道交付并只留在内存。
 
 [package]
 name = "taovm-tools"
@@ -20,6 +20,7 @@ serde_json.workspace = true
 taovm-secure-store.workspace = true
 taovm-transfer.workspace = true
 taovm-transfer-session.workspace = true
+rpassword.workspace = true
 time.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

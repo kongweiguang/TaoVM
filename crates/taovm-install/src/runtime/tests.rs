@@ -174,6 +174,90 @@ fn wait_exit(engine: &RuntimeEngine, machine_id: Uuid, generation: u64) -> RunEx
     })
 }
 
+/// 记录终态通知的观察者。
+#[derive(Default)]
+struct RecordingObserver {
+    events: Mutex<Vec<(Uuid, u64)>>,
+}
+
+impl RunTerminalObserver for RecordingObserver {
+    fn session_terminated(&self, machine_id: Uuid, generation: u64) {
+        self.events.lock().unwrap().push((machine_id, generation));
+    }
+}
+
+/// 来宾自己跑崩（没有任何用户动作）：终态通知必须先于任何观察发生。
+///
+/// 为什么必须测这条：授权废止不能等界面刷新或重开。监督线程是唯一能在崩溃瞬间
+/// 知道事实的地方；若只在 `observe` 里废止，一条不再受控的运行会继续持有配对能力。
+#[test]
+fn a_natural_crash_notifies_the_terminal_observer_exactly_once() {
+    let fixture = ready_fixture("run-terminal-crash");
+    std::fs::write(
+        fixture
+            .machine_dir
+            .join("recovery")
+            .join("fixture-script.json"),
+        br#"{"crash_after_ms": 200}"#,
+    )
+    .expect("write script");
+    let engine = engine(&fixture);
+    let observer = Arc::new(RecordingObserver::default());
+    engine.set_terminal_observer(observer.clone());
+    engine
+        .start(&request(&fixture, 7), InstallCancelToken::new())
+        .expect("start");
+
+    // 不调用 observe：通知必须由监督线程自己发出。
+    wait_until("terminal notification", || {
+        if observer.events.lock().unwrap().is_empty() {
+            Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "no terminal notification yet",
+                "wait",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        *observer.events.lock().unwrap(),
+        vec![(fixture.machine_id, 7)]
+    );
+
+    // 之后无论观察多少次，都不能再补发一次（重复废止会跨代次误伤）。
+    let _ = engine.observe(fixture.machine_id, Some(7));
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        observer.events.lock().unwrap().len(),
+        1,
+        "the terminal fact must be reported once per session"
+    );
+    fixture.cleanup();
+}
+
+/// 用户停止同样经由终态通知：引擎确认退出后授权立即结束。
+#[test]
+fn a_confirmed_stop_notifies_the_terminal_observer() {
+    let fixture = ready_fixture("run-terminal-stop");
+    let engine = engine(&fixture);
+    let observer = Arc::new(RecordingObserver::default());
+    engine.set_terminal_observer(observer.clone());
+    engine
+        .start(&request(&fixture, 3), InstallCancelToken::new())
+        .expect("start");
+    assert!(
+        observer.events.lock().unwrap().is_empty(),
+        "a running session must not report a terminal fact"
+    );
+    engine.stop(fixture.machine_id, 3).expect("stop");
+    assert_eq!(
+        *observer.events.lock().unwrap(),
+        vec![(fixture.machine_id, 3)]
+    );
+    fixture.cleanup();
+}
+
 /// 一次完整生命周期：启动 → 暂停 → 继续 → 重启 → 停止 → 再启动。
 ///
 /// 每一步都必须由同一 QMP 会话确认；重启不换代次，停止后第二次启动得到新代次。

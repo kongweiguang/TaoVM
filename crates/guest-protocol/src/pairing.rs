@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 pub use crate::crypto::PairingToken;
 use crate::crypto::{
-    GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, TokenHash, pairing_proof, verify_pairing_proof,
+    GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, RunCredentialKey, TokenHash, pairing_proof,
+    verify_pairing_proof,
 };
 use crate::error::{DenialReason, ProtocolError, ProtocolResult};
 use crate::identity::PeerIdentity;
@@ -209,11 +210,33 @@ impl PairingBook {
         }
         window.attempts_left
     }
+}
 
+/// 配对成功后的双向确认与运行凭据包装密钥。
+///
+/// 包装密钥紧接在本窗口内由「凭证 + TLS exporter」派生，宿主只能在同一
+/// 已认证通道上把本次运行秘密交给来宾；配对窗口一旦被消费就再也不能生成它，
+/// 因此运行凭据不会变成一条可反复使用的旁路。
+pub struct PairingConfirmation {
+    /// 宿主方向证明，来宾用它反向确认对端持有同一凭证。
+    pub host_proof: [u8; 32],
+    /// 仅用于本通道密封运行秘密的包装密钥。
+    pub credential_key: RunCredentialKey,
+}
+
+impl std::fmt::Debug for PairingConfirmation {
+    /// 只显示「已确认」，不打印证明或包装密钥。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PairingConfirmation(«confirmed»)")
+    }
+}
+
+impl PairingBook {
     /// 校验来宾证明并生成宿主确认。
     ///
     /// 返回的宿主证明让来宾反向确认「对端确实持有同一凭证」，从而完成
     /// 双向身份校验；失败时按固定原因拒绝，不区分令牌错误与证明错误。
+    /// 运行凭据包装密钥只在成功时返回，保证失败尝试无法拿到任何开启运行密码的钥匙。
     pub fn verify_and_prove(
         &mut self,
         now: Instant,
@@ -221,7 +244,7 @@ impl PairingBook {
         transcript: &[u8],
         machine_uuid: Uuid,
         received_guest_proof: &[u8],
-    ) -> Result<[u8; 32], ProtocolError> {
+    ) -> Result<PairingConfirmation, ProtocolError> {
         let window = self
             .window
             .as_mut()
@@ -255,12 +278,18 @@ impl PairingBook {
         }
 
         let host_proof = pairing_proof(token, exporter, HOST_PROOF_DOMAIN, transcript)?;
+        // 包装密钥必须在清除凭证之前派生：它是一道「仅本窗口、仅本通道」的
+        // 限时钥匙，凭证被丢弃后不再可由宿主重建。
+        let credential_key = RunCredentialKey::derive(token, exporter)?;
         window.token = None;
         window.attempts_left = 0;
         self.consumed = true;
         // 配对成功后立刻关闭未知证书接受面；后续连接只认已固定指纹。
         self.grace_until = None;
-        Ok(host_proof)
+        Ok(PairingConfirmation {
+            host_proof,
+            credential_key,
+        })
     }
 
     /// 校验令牌哈希是否仍与当前窗口一致（用于宿主自检，不参与线上判断）。

@@ -95,6 +95,10 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 # Temporary directories in tests only: the guest data-plane tests must not touch
 # a shared path, and none of this is linked into the shipped desktop binary.
 tempfile = "3"
+# 一次性配对码只在控制终端里无回显读取。rpassword 直接打开 tty
+# （/dev/tty、CONIN$/CONOUT$），不经过 stdin/stdout 管道，因此配对码不会
+# 进入配置注入流，也不会污染结构化的 JSON 事件输出。
+rpassword = "7.5"
 # Sealing guest identities uses the OS keystore. DPAPI is the Windows adapter;
 # there is deliberately no portable fallback that would write a plaintext key.
 windows-dpapi = "0.2"

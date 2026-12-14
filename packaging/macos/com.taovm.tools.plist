@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- @author kongweiguang -->
+<!--
+  TaoVM Tools 用户级 LaunchAgent 模板（macOS）。
+
+  设计取舍：
+  - 用户级（~/Library/LaunchAgents），不要求 root，不写系统目录；
+  - 只传非敏感参数 "agent"；配对码与运行秘密都不出现在程序参数、环境变量或
+    任何文件里；
+  - KeepAlive=false：后台入口在没有受保护终端输入时会输出一条
+    agent_unavailable 后正常退出，若 KeepAlive 为 true 会造成无意义的重启循环；
+  - 安装脚本不自动 bootstrap，由用户显式执行 launchctl。
+
+  占位符由 install-user.sh 替换：
+  __TAOVM_TOOLS_BIN__  安装后的 taovm-tools 绝对路径
+  __TAOVM_LOG_DIR__    用户日志目录（绝对路径，launchd 不展开 ~）
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.taovm.tools</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__TAOVM_TOOLS_BIN__</string>
+        <string>--agent</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>StandardOutPath</key>
+    <string>__TAOVM_LOG_DIR__/tools-agent.log</string>
+    <key>StandardErrorPath</key>
+    <string>__TAOVM_LOG_DIR__/tools-agent.log</string>
+</dict>
+</plist>

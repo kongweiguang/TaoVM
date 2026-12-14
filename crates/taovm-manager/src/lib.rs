@@ -24,7 +24,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
-use crate::engine::{WorkbenchEngine, map_run_error};
+use crate::engine::{RunTerminationListener, WorkbenchEngine, map_run_error};
 use crate::images::{ImageWorkspace, current_binding_in};
 use crate::paths::{VolumeKey, volume_key};
 use crate::preferences::PreferencesFile;
@@ -45,10 +45,10 @@ use taovm_application::{
     ObservationResult, OperationResult, PreservedDownload, RestoreInstallObserver,
     RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
-    RestorePrepareObserver, RestorePrepareResult, RunSessionCredentialLedger,
-    RunSessionCredentialSink, RuntimeImportRequest, RuntimeInspection, RuntimeRegistration,
-    ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult, WorkbenchBackend,
-    WorkbenchPreferences, WorkspaceDiagnostics,
+    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
+    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
+    StartResult, StoreError, UpdateResult, WorkbenchBackend, WorkbenchPreferences,
+    WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
@@ -187,8 +187,8 @@ pub struct Manager {
     data_root: PathBuf,
     /// Held for the whole lifetime of this manager; see [`ManagerInstance`].
     _instance: ManagerInstance,
-    /// 引擎交付运行秘密的账本；与后端共用同一实例，供未来引擎适配器接线。
-    run_credentials: Arc<RunSessionCredentialLedger>,
+    /// 引擎确认的受控存活代次与内存中的运行秘密；与后端共用同一发放器。
+    run_credentials: Arc<RunSecretIssuer>,
 }
 
 impl Manager {
@@ -211,8 +211,10 @@ impl Manager {
 
         // 正常运行引擎总是被构造（控制台路由需要它），但只有已审核宿主才会成为
         // 应用层的引擎端口。其它宿主保持 `NoEngine`：拒绝启动，而不是假装有一个
-        // 未验收的后端。引擎适配器不持有运行秘密账本，因此不会向真实来宾注入
-        // 秘密；互通因此在没有受保护通道时保持未就绪（见 `engine` 模块说明）。
+        // 未验收的后端。引擎适配器不持有秘密账本：运行秘密由宿主在引擎
+        // `confirm_live` 确认过受控存活后按代次签发（见 `guest` 模块与
+        // `RunSessionAuthority`）。因此互通是否就绪取决于“已确认的受控存活代次”，
+        // 不取决于引擎能向真实来宾注入什么。
         let runtime_engine = Arc::new(WorkbenchEngine::new(data_root.clone(), host));
         let engine: Arc<dyn taovm_application::EngineGateway> = if host == HostPlatform::WindowsX64
         {
@@ -233,10 +235,11 @@ impl Manager {
             host,
         ));
 
-        // 运行秘密账本：引擎适配器在会话开始/结束时调用 sink；P10d 的引擎没有受
-        // 保护的注入通道，不会交付任何秘密，所以配对前会因“没有交付的运行秘密”
-        // 而阻断（不会回退到明文 token）。
-        let ledger = Arc::new(RunSessionCredentialLedger::new());
+        // 运行秘密发放器：引擎适配器通过 `RunSessionAuthority` 确认受控存活，
+        // 用户在互通页主动开始配对时才按代次用 CSPRNG 签发。构造本身不生成秘密；
+        // 没被引擎确认的代次一律不签发（fail closed）。
+        let (guest_credentials, run_authority) =
+            crate::guest::system_run_credentials(store.clone());
 
         let recovery = service
             .recover(&CancelToken::new())
@@ -278,7 +281,7 @@ impl Manager {
             notices.push(format!("恢复跳过了损坏或有冲突的记录：{}", issue.message));
         }
 
-        let guest = build_guest_service(&data_root, store.clone(), ledger.clone())?;
+        let guest = build_guest_service(&data_root, store.clone(), Arc::new(guest_credentials))?;
         let backend = Arc::new(ManagerBackend {
             service,
             store,
@@ -292,9 +295,18 @@ impl Manager {
             active_downloads: Arc::new(Mutex::new(Vec::new())),
             coordination: Mutex::new(()),
             guest,
-            runtime_engine,
+            runtime_engine: runtime_engine.clone(),
             network_scope,
         });
+        // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
+        // 废止授权；同一份终态事实同时关闭该代次的旧监听（不依赖界面刷新）。
+        // 必须在 backend 建好之后接：终态回调要用互通适配器关端口。
+        //
+        // 桥里对 backend 只存弱引用：`ManagerBackend → WorkbenchEngine →
+        // RuntimeEngine → TerminalBridge → ManagerBackend` 若用强引用就会成为
+        // Arc 环，`Manager` 析构后通道服务、回环监听与 owner 锁永不释放。
+        let termination: Arc<dyn RunTerminationListener> = backend.clone();
+        runtime_engine.attach_run_session(run_authority.clone(), termination);
         // 恢复期收敛失败不回滚恢复结果：旧监听仍会在互通页显示为阻断，下一次
         // 快照或生命周期动作会再按代次重试。
         for id in stale_guest_machines {
@@ -304,7 +316,7 @@ impl Manager {
             backend,
             data_root,
             _instance: instance,
-            run_credentials: ledger,
+            run_credentials: run_authority,
         })
     }
 
@@ -329,12 +341,13 @@ impl Manager {
         &self.data_root
     }
 
-    /// 引擎交付运行秘密的窄接口。
+    /// 引擎适配器唯一的存活接线点。
     ///
-    /// 只应由引擎适配器在会话开始（`begin`）与结束（`end`）时调用；UI、CLI、
-    /// MCP 不得持有它。P10d 的正常运行引擎没有受保护的来宾注入通道，不会调用
-    /// 它，配对因此保持禁用；这条接口就是将来接入受保护通道的唯一入口。
-    pub fn run_session_credential_sink(&self) -> Arc<dyn RunSessionCredentialSink> {
+    /// 只应由引擎适配器在真实启动/接管成功（`confirm_live`）与会话停止/
+    /// 崩溃/被取代（`terminate`）时调用；UI、CLI、MCP 不得持有它。仓储里的
+    /// 会话记录不是存活证明，当前 `NoEngine` 不会确认任何代次，配对因此保持
+    /// 禁用。
+    pub fn run_session_authority(&self) -> Arc<dyn RunSessionAuthority> {
         self.run_credentials.clone()
     }
 }
@@ -345,7 +358,7 @@ impl Manager {
 fn build_guest_service(
     data_root: &Path,
     store: Arc<SqliteStore>,
-    ledger: Arc<RunSessionCredentialLedger>,
+    credentials: Arc<crate::guest::ManagerRunCredentials>,
 ) -> Result<Arc<GuestInteropService>, ManagerError> {
     let settings = GuestChannelSettings::in_data_root(data_root);
     // 通道根目录同时是每台机器的平台安全存储目录的父目录（`guest/<uuid>/`）。
@@ -355,11 +368,10 @@ fn build_guest_service(
             .map_err(|error| {
                 ManagerError::new(error.to_string(), error.hint().map(str::to_owned))
             })?;
-    let credentials = crate::guest::ManagerRunCredentials::new(store.clone(), ledger);
     Ok(Arc::new(GuestInteropService::new(
         store,
         Arc::new(crate::guest::ManagerGuestHost::new(channels)),
-        Arc::new(credentials),
+        credentials,
     )))
 }
 
@@ -562,6 +574,27 @@ impl ManagerBackend {
             ));
         }
         Ok(())
+    }
+}
+
+impl RunTerminationListener for ManagerBackend {
+    /// 引擎确认的终态 → 关掉绑定该代次的回环监听。
+    ///
+    /// 为什么不以仓储状态作为授权依据：进程退出与状态写回之间有一个窗口，
+    /// `Running` 记录会短暂地仍指向已死会话；引擎给出的代次是唯一权威事实，
+    /// `stop_if_generation` 在适配器同一把锁内比较代次，因此既不用等界面刷新，
+    /// 也不会误关同机新一代。
+    ///
+    /// 为什么仍然会有一次读盘：应用层的凭据端口（`ManagerRunCredentials::state`）
+    /// 会先做一次**只读**的仓储一致性检查，用来回答“这台机器当前会话代次是多少”。
+    /// 这次读不能省（否则只能信任调用方代次，无法识破已换代/已删除的机器），但也
+    /// 不能当成存活证明；本回调不写盘、不获取跨进程锁、不等待界面。
+    ///
+    /// 关不掉时不在这里阻塞监督线程：当前适配器只在“本进程根本没有该代次通道”时
+    /// 返回未关闭，而真正的残留（另一个进程仍持有端口）会在观察结算后、状态不再是
+    /// 运行中时被快照报成 `ChannelBindingStale`。
+    fn run_terminated(&self, id: MachineId, generation: u64) {
+        let _ = self.guest.run_terminated(id, generation);
     }
 }
 

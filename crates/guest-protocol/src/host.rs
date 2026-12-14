@@ -4,11 +4,13 @@
 //! 职责边界：只管理配对窗口、来宾注册表、撤销、宿主权威目标与运行绑定，
 //! 不执行来宾请求，不提供文件、剪贴板或命令接口。
 //!
-//! 授权模型（协议 3.0）：
+//! 授权模型（协议 3.2）：
 //! - 目标机器 UUID 由宿主配置，配对凭证只对这台机器有效；客户端自选 UUID
 //!   不会被登记。
-//! - 每个连接必须证明持有宿主本次运行秘密（Hello.run_proof）；秘密不持久化，
-//!   旧快照即使篡改任何数字字段也无法获得当前权限。
+//! - 已持有运行秘密的连接必须证明它（Hello.run_proof）；首次配对的来宾还没有
+//!   这份秘密，因此配对阶段由一次性凭证的通道绑定证明承担授权，配对成功后
+//!   宿主在**同一条已认证通道**上把运行秘密密封交付给来宾。配对本身不开会话、
+//!   不传数据，仍受目标 UUID、无代次上报与注册表约束。
 //! - 运行代次只由宿主挑战/接受提供，来宾不上报；宿主不保存由客户端声明的
 //!   代次下界，因此不存在“上报 u64::MAX 永久锁死”的路径。
 //! - 持久注册表只保存持久机器身份；同机轮换写撤销表，注册表加载失败关闭。
@@ -17,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -44,8 +46,9 @@ use crate::tls::{self, PeerResolver, ServerPeerPolicy};
 use crate::transport::TlsChannel;
 use crate::version::{ProtocolRange, ProtocolVersion};
 use crate::wire::{
-    Close, DataFrame, GuestFrame, Hello, HostFrame, PairingProof, Pong, RunProofTranscript,
-    SessionAccept, SessionDenied, unix_ms_now, validate_generation,
+    Close, DataFrame, GuestFrame, Hello, HostFrame, Intent, PairingProof, PairingReceipt, Pong,
+    RunCredential, RunProofTranscript, SessionAccept, SessionDenied, unix_ms_now,
+    validate_generation,
 };
 
 /// 宿主注册表在安全存储中的槽位。
@@ -155,6 +158,34 @@ impl HostRegistryFile {
     /// 交给 `HostAuthority` 的注册表值；不对外暴露内部结构。
     pub(crate) fn into_registry(self) -> HostRegistry {
         self.registry
+    }
+}
+
+/// 配对登记前必须保持不变的“撤销证据”。
+///
+/// 不能只比较撤销条目数：撤销一个身份后，若同一身份在交换期间又被重新登记，
+/// 该条撤销会被清除，计数回到原值，但“交换期间确实发生过撤销”这件事不能
+/// 被抹掉。因此同时比较：
+/// - `epoch`：每次真实撤销后递增的内存事件计数（通道独占注册表，离线撤销
+///   与运行中的通道由 owner 锁互斥）；
+/// - `revocations`：按指纹与撤销时间记录的完整快照，捕获其他登记导致的撤销
+///   清除或新增。
+///
+/// 两项都在注册表锁内读取，与撤销/登记使用同一把锁，没有检查与提交之间的
+/// 缝隙。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegistrationEvidence {
+    epoch: u64,
+    revocations: BTreeMap<Fingerprint, u64>,
+}
+
+impl HostRegistry {
+    /// 撤销证据快照：`指纹 -> 撤销时间（Unix 毫秒）`。
+    fn revocation_evidence(&self) -> BTreeMap<Fingerprint, u64> {
+        self.revoked
+            .iter()
+            .map(|record| (record.fingerprint.clone(), record.revoked_at_unix_ms))
+            .collect()
     }
 }
 
@@ -375,6 +406,8 @@ struct HostShared {
     store: Mutex<Box<dyn SecureStore>>,
     policy: ChannelPolicy,
     active_connections: AtomicUsize,
+    /// 真实撤销事件计数；只用于判断“交换期间是否发生过撤销”，与条目数解耦。
+    revocation_epoch: AtomicU64,
     sessions: Mutex<BTreeMap<Uuid, Uuid>>,
 }
 
@@ -517,6 +550,7 @@ impl HostAuthority {
             store: Mutex::new(store),
             policy,
             active_connections: AtomicUsize::new(0),
+            revocation_epoch: AtomicU64::new(0),
             sessions: Mutex::new(BTreeMap::new()),
         });
         Ok(Self {
@@ -596,6 +630,9 @@ impl HostAuthority {
     }
 
     /// 撤销已配对来宾。先落盘候选注册表，成功后才替换内存。
+    ///
+    /// 真正移除记录的撤销会递增撤销事件计数（在注册表锁内），供在途配对
+    /// 判断“交换期间发生过撤销”；重复撤销 no-op 不算。
     pub fn revoke(&self, fingerprint: &Fingerprint) -> ProtocolResult<RevokeReport> {
         let mut guard = lock(&self.shared.registry);
         let Some((candidate, report)) = guard.revoke_candidate(fingerprint) else {
@@ -603,6 +640,9 @@ impl HostAuthority {
         };
         candidate.persist(&mut **lock(&self.shared.store))?;
         *guard = candidate;
+        if report.was_paired {
+            self.shared.revocation_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(report)
     }
 
@@ -636,10 +676,48 @@ impl HostAuthority {
         registry.persist(&mut **lock(&self.shared.store))
     }
 
-    /// 注册或更新目标机器的配对记录。
+    /// 注册或更新目标机器的配对记录（测试夹具入口）。
     ///
-    /// 目标 UUID 必须等于宿主配置；同机新指纹会立即撤销旧指纹。先落盘后提交。
+    /// 生产路径必须走 [`Self::register_guest_confirmed`]：它以“来宾已回执收到
+    /// 运行秘密”为前提，并且在交换期间发生撤销时拒绝登记。
+    #[cfg(test)]
     fn register_guest(&self, record: PairedGuestRecord) -> ProtocolResult<()> {
+        let evidence = self.registration_evidence();
+        self.register_guest_confirmed(record, &evidence)
+    }
+
+    /// 当前撤销证据快照；只在注册表锁外取一次，用于测试与配对开始。
+    fn registration_evidence(&self) -> RegistrationEvidence {
+        let registry = lock(&self.shared.registry);
+        self.registration_evidence_locked(&registry)
+    }
+
+    /// 在注册表锁内读取撤销证据。
+    ///
+    /// 撤销与登记都持同一把注册表锁，所以“读取证据”与“落盘登记”之间没有
+    /// 可插入的窗口；epoch 也在同一把锁内递增。
+    fn registration_evidence_locked(&self, registry: &HostRegistry) -> RegistrationEvidence {
+        RegistrationEvidence {
+            epoch: self.shared.revocation_epoch.load(Ordering::SeqCst),
+            revocations: registry.revocation_evidence(),
+        }
+    }
+
+    /// 回执验证通过后登记或更新目标机器的配对记录。
+    ///
+    /// 失败关闭：
+    /// - 交换期间发生真实撤销（epoch 变化）或撤销表被其他登记改变（按身份快照
+    ///   不等）时拒绝：用户要求撤销，不能靠一条晚到的回执把授权恢复；
+    /// - 两项证据与落盘在同一把锁内比较/提交，没有检查与提交的竞态；
+    /// - 目标 UUID、指纹仍按原规则校验；先落盘后替换内存。
+    ///
+    /// 同一机器的旧指纹在新指纹登记时才被撤销，所以“重配在回执前失败”不会
+    /// 丢掉既有授权：这条路径根本没写入任何状态。
+    fn register_guest_confirmed(
+        &self,
+        record: PairedGuestRecord,
+        expected: &RegistrationEvidence,
+    ) -> ProtocolResult<()> {
         if record.guest.machine_uuid != self.target_machine_uuid {
             return Err(ProtocolError::MachineIdentityMismatch {
                 context: "pairing target",
@@ -651,6 +729,10 @@ impl HostAuthority {
             });
         }
         let mut guard = lock(&self.shared.registry);
+        // 撤销优先：交换期间用户撤销了来宾（或任何相关身份）时，回执不能使其复活。
+        if self.registration_evidence_locked(&guard) != *expected {
+            return Err(ProtocolError::Denied(DenialReason::IdentityRevoked));
+        }
         let mut candidate = guard.clone();
         let machine_uuid = record.guest.machine_uuid;
 
@@ -795,16 +877,24 @@ impl HostAuthority {
             return self.deny(&mut channel, DenialReason::MachineIdentityMismatch);
         }
 
-        // 运行绑定：必须是宿主本次运行秘密，不能由客户端代次或旧快照替代。
+        // 运行绑定：已持有运行秘密的来宾必须证明它；首次配对的来宾还没有
+        // 这份秘密，由一次性凭证的配对证明承担本阶段授权。Connect 永远
+        // 不接受缺失的证明，因此“配对不打开会话”这一约束没有被放宽。
         let exporter = channel.exporter()?;
-        let transcript = RunProofTranscript {
-            intent: hello.intent,
-            machine_uuid: hello.machine_uuid,
-            client_nonce: hello.client_nonce.clone(),
-        };
-        let expected = run_proof(&self.run_secret, &exporter, &transcript.to_bytes()?)?;
-        let received = from_hex(&hello.run_proof)?;
-        if !verify_run_proof(&expected, &received) {
+        if let Some(received) = &hello.run_proof {
+            let transcript = RunProofTranscript {
+                intent: hello.intent,
+                machine_uuid: hello.machine_uuid,
+                client_nonce: hello.client_nonce.clone(),
+            };
+            let expected = run_proof(&self.run_secret, &exporter, &transcript.to_bytes()?)?;
+            let received = from_hex(received)?;
+            if !verify_run_proof(&expected, &received) {
+                return self.deny(&mut channel, DenialReason::RunBindingMismatch);
+            }
+        } else if hello.intent != Intent::Pair {
+            // `Hello::validate` 已拒绝这种组合；保留这道分支，避免将来
+            // 放宽输入校验时静默接受一个没有运行证明的会话。
             return self.deny(&mut channel, DenialReason::RunBindingMismatch);
         }
 
@@ -878,6 +968,9 @@ impl HostAuthority {
         let Some(window) = info else {
             return self.deny(channel, DenialReason::PairingNotArmed);
         };
+        // 在交换开始前快照撤销证据（事件计数 + 按身份的撤销表）：交换期间发生
+        // 的任何真实撤销/撤销清除都必须阻止本次登记，即使来宾随后交回了合法回执。
+        let revocations_before = self.registration_evidence();
 
         let session_id = Uuid::new_v4();
         let pairing_id = Uuid::new_v4();
@@ -929,7 +1022,7 @@ impl HostAuthority {
         };
 
         let exporter = channel.exporter()?;
-        let host_proof = {
+        let confirmation = {
             let mut pairing = lock(&self.shared.pairing);
             match pairing.verify_and_prove(
                 Instant::now(),
@@ -938,11 +1031,24 @@ impl HostAuthority {
                 peer.machine_uuid,
                 &guest_proof,
             ) {
-                Ok(proof) => proof,
+                Ok(confirmation) => confirmation,
                 Err(error) => {
                     let reason = error.denial_reason();
                     return self.deny(channel, reason);
                 }
+            }
+        };
+        let host_proof = confirmation.host_proof;
+        // 运行凭据只能在凭证刚被消费的这条通道上产生：先在内存里密封好，
+        // 等配对登记落盘成功后再随确认帧发出，避免登记失败却已经交出了秘密。
+        let sealed_credential = match confirmation
+            .credential_key
+            .seal(&transcript_bytes, &self.run_secret)
+        {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                let reason = error.denial_reason();
+                return self.deny(channel, reason);
             }
         };
 
@@ -953,17 +1059,58 @@ impl HostAuthority {
             protocol,
             capabilities: capabilities.names(),
         };
-        if let Err(error) = self.register_guest(record) {
-            let reason = error.denial_reason();
-            return self.deny(channel, reason);
-        }
-
+        // 先交付密封凭据，再等来宾回执，**最后**写入注册表：
+        // - 断线/崩溃发生在回执前时，宿主持久层没有任何变更，界面不会误显示
+        //   “已配对”，也不会把我方旧指纹误撤销；
+        // - 来宾只有在收到 `pairing_committed` 后才保存本地记录。
         channel.send(&HostFrame::PairingGrant(crate::wire::PairingGrant {
             pairing_id,
             host_proof: to_hex(&host_proof),
             paired_at_unix_ms: unix_ms_now(),
             host_generation: self.run_generation,
+            run_credential: RunCredential {
+                host_generation: self.run_generation,
+                nonce: sealed_credential.nonce_hex(),
+                ciphertext: sealed_credential.ciphertext_hex(),
+            },
         }))?;
+
+        let receipt: GuestFrame = match channel.recv() {
+            Ok(receipt) => receipt,
+            Err(_) => {
+                // 包括帧超时与对端断开：都不能登记。
+                return self.deny(channel, DenialReason::PairingNotConfirmed);
+            }
+        };
+        let GuestFrame::PairingReceipt(PairingReceipt { receipt_proof }) = receipt else {
+            return self.deny(channel, DenialReason::PairingNotConfirmed);
+        };
+        let received = match from_hex(&receipt_proof) {
+            Ok(proof) if proof.len() == 32 => proof,
+            _ => return self.deny(channel, DenialReason::PairingNotConfirmed),
+        };
+        if !confirmation.credential_key.verify_receipt(
+            &transcript_bytes,
+            &self.run_secret,
+            &received,
+        ) {
+            return self.deny(channel, DenialReason::PairingNotConfirmed);
+        }
+
+        if let Err(error) = self.register_guest_confirmed(record, &revocations_before) {
+            let reason = error.denial_reason();
+            return self.deny(channel, reason);
+        }
+
+        // 登记已落盘：告诉来宾可以保存本地记录。丢失这一帧时来宾会重新配对，
+        // 宿主重复登记同一身份是幂等的，不会丢掉旧授权。
+        channel.send(&HostFrame::PairingCommitted(
+            crate::wire::PairingCommitted {
+                pairing_id,
+                host_generation: self.run_generation,
+                committed_at_unix_ms: unix_ms_now(),
+            },
+        ))?;
         tracker.transition(Phase::Closing)?;
         tracker.transition(Phase::Closed)?;
         channel.shutdown();
@@ -1227,8 +1374,18 @@ fn close_gracefully(channel: &mut TlsChannel, reason: CloseReason) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::crypto::{
+        GUEST_PROOF_DOMAIN, PairingToken, RunCredentialKey, SealedRunCredential, pairing_proof,
+    };
+    use crate::pairing::{PairingTranscript, PairingTranscriptInput};
     use crate::secure_store::{MemorySecureStore, StoreError};
     use crate::session::HeartbeatPolicy;
+    use crate::tls::{self, ClientPeerPolicy};
+    use crate::transport::TlsChannel;
+    use crate::wire::{PairingGrant, PairingProof, PairingReceipt};
+    use rustls::pki_types::ServerName;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
 
     #[derive(Clone)]
     struct FlakyStore {
@@ -1512,5 +1669,272 @@ mod tests {
             .put(HOST_REGISTRY_SLOT, &serde_json::to_vec(&registry).unwrap())
             .unwrap();
         assert!(HostRegistryFile::open(&mut store, target).is_err());
+    }
+
+    /// 原始配对客户端：只走到「收到 pairing_grant」为止。
+    ///
+    /// 用它模拟来宾在拿到运行秘密后断线、或在交换途中被撤销；GuestClient 的
+    /// 公开路径不会停在中途，所以这里直接用同一套 crate 内 TLS/帧实现。
+    struct RawPairingClient {
+        channel: TlsChannel,
+        token: PairingToken,
+        exporter: [u8; 32],
+        transcript: Vec<u8>,
+        grant: PairingGrant,
+    }
+
+    impl RawPairingClient {
+        /// 按来宾侧规则解开凭据并计算回执；失败直接 panic（测试装置）。
+        fn receipt_proof(&self, secret: &RunSecret) -> String {
+            let key = RunCredentialKey::derive(&self.token, &self.exporter).unwrap();
+            let sealed = SealedRunCredential::from_hex(
+                &self.grant.run_credential.nonce,
+                &self.grant.run_credential.ciphertext,
+            )
+            .unwrap();
+            let decrypted = key.open(&self.transcript, &sealed).unwrap();
+            assert_eq!(decrypted.as_bytes(), secret.as_bytes());
+            to_hex(&key.receipt(&self.transcript, secret).unwrap())
+        }
+
+        /// 解开凭据（用于断言宿主交付的就是本次运行秘密）。
+        fn decrypted_secret(&self) -> RunSecret {
+            let key = RunCredentialKey::derive(&self.token, &self.exporter).unwrap();
+            let sealed = SealedRunCredential::from_hex(
+                &self.grant.run_credential.nonce,
+                &self.grant.run_credential.ciphertext,
+            )
+            .unwrap();
+            key.open(&self.transcript, &sealed).unwrap()
+        }
+    }
+
+    /// 启动一条真实 TLS 连接并完成到 pairing_grant 的握手。
+    fn start_raw_pairing(
+        authority: Arc<HostAuthority>,
+        guest: Identity,
+    ) -> (
+        RawPairingClient,
+        thread::JoinHandle<ProtocolResult<ServeReport>>,
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_authority = Arc::clone(&authority);
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            server_authority.serve(tcp, stop)
+        });
+
+        let token = PairingToken::generate().unwrap();
+        authority.arm_pairing(token.clone()).unwrap();
+
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+        let config = tls::client_config(&guest, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let server_name = ServerName::try_from("taovm-host.invalid").unwrap();
+        let mut channel = TlsChannel::connect(
+            tcp,
+            config,
+            server_name,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let exporter = channel.exporter().unwrap();
+        let client_nonce = to_hex(&random_nonce().unwrap());
+        channel
+            .send(&GuestFrame::Hello(Hello {
+                intent: Intent::Pair,
+                versions: ProtocolRange::CURRENT,
+                capabilities: CapabilityOffer::implemented(),
+                machine_uuid: guest.machine_uuid(),
+                fingerprint: guest.fingerprint().clone(),
+                client_nonce: client_nonce.clone(),
+                run_proof: None,
+            }))
+            .unwrap();
+
+        let challenge = match channel.recv::<HostFrame>().unwrap() {
+            HostFrame::PairingChallenge(challenge) => challenge,
+            other => panic!("expected a pairing challenge, got {other:?}"),
+        };
+        let transcript = PairingTranscript::new(PairingTranscriptInput {
+            protocol: challenge.protocol,
+            pairing_id: challenge.pairing_id,
+            session_id: challenge.session_id,
+            host: &challenge.host,
+            guest: &guest.peer_identity(),
+            host_generation: challenge.host_generation,
+            host_nonce: &challenge.host_nonce,
+            guest_nonce: &client_nonce,
+            capabilities: &challenge.capabilities,
+        })
+        .to_bytes()
+        .unwrap();
+        let proof = pairing_proof(&token, &exporter, GUEST_PROOF_DOMAIN, &transcript).unwrap();
+        channel
+            .send(&GuestFrame::PairingProof(PairingProof {
+                guest_proof: to_hex(&proof),
+            }))
+            .unwrap();
+        let grant = match channel.recv::<HostFrame>().unwrap() {
+            HostFrame::PairingGrant(grant) => grant,
+            other => panic!("expected a pairing grant, got {other:?}"),
+        };
+        (
+            RawPairingClient {
+                channel,
+                token,
+                exporter,
+                transcript,
+                grant,
+            },
+            server,
+        )
+    }
+
+    /// 回归：来宾拿到 grant 后断线（未回执）时，宿主不能登记为已配对。
+    ///
+    /// 旧实现的顺序是先持久化再发 grant；这里模拟“发了 grant 但没收到回执”，
+    /// 宿主持久层必须保持原样。
+    #[test]
+    fn pairing_is_not_registered_when_the_guest_never_confirms() {
+        let target = Uuid::new_v4();
+        let authority = Arc::new(open_authority(
+            FlakyStore::new(),
+            target,
+            RunSecret::generate().unwrap(),
+        ));
+        let guest = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let (client, server) = start_raw_pairing(Arc::clone(&authority), guest);
+
+        // 宿主确实交付了本次运行秘密；但来宾没有回执就离开。
+        let secret = client.decrypted_secret();
+        assert_eq!(secret.as_bytes().len(), 32);
+        drop(client);
+
+        let report = server.join().unwrap();
+        assert!(matches!(
+            report,
+            Err(ProtocolError::Denied(DenialReason::PairingNotConfirmed))
+        ));
+        assert!(
+            authority.paired_guests().is_empty(),
+            "a pairing without the guest receipt must not be persisted"
+        );
+    }
+
+    /// 回归：交换途中被撤销时，即使回执合法也不能重新登记。
+    #[test]
+    fn revoke_during_the_exchange_blocks_registration() {
+        let target = Uuid::new_v4();
+        let authority = Arc::new(open_authority(
+            FlakyStore::new(),
+            target,
+            RunSecret::generate().unwrap(),
+        ));
+        let guest = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let fingerprint = guest.fingerprint().clone();
+        authority.register_guest(record(&guest, target)).unwrap();
+
+        let (mut client, server) = start_raw_pairing(Arc::clone(&authority), guest);
+        // 用户在交换途中撤销：撤销表多了一条记录。
+        let revoked = authority.revoke(&fingerprint).unwrap();
+        assert!(revoked.was_paired);
+
+        let receipt = client.receipt_proof(&client.decrypted_secret());
+        client
+            .channel
+            .send(&GuestFrame::PairingReceipt(PairingReceipt {
+                receipt_proof: receipt,
+            }))
+            .unwrap();
+        let report = server.join().unwrap();
+        assert!(matches!(
+            report,
+            Err(ProtocolError::Denied(DenialReason::IdentityRevoked))
+        ));
+        assert!(authority.paired_guests().is_empty());
+        assert!(
+            authority.is_revoked(&fingerprint),
+            "a late receipt must not undo the revocation"
+        );
+    }
+
+    /// 回归：撤销后又清除条目时，计数会回到原值，但晚到的回执仍必须被拒。
+    ///
+    /// 场景：交换期间用户撤销 F1（条目 0→1），随后另一个已授权动作把 F1 重新
+    /// 登记并清除该条撤销（1→0）。只比较条目数会误判“什么都没发生”，让当前
+    /// 回执把 F2 写进去；按身份撤销证据 + 撤销事件计数则仍然拒绝。
+    #[test]
+    fn cleared_revocation_entries_still_block_a_late_receipt() {
+        let target = Uuid::new_v4();
+        let authority = Arc::new(open_authority(
+            FlakyStore::new(),
+            target,
+            RunSecret::generate().unwrap(),
+        ));
+        let first = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let first_fingerprint = first.fingerprint().clone();
+        authority.register_guest(record(&first, target)).unwrap();
+
+        let second = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let (mut client, server) = start_raw_pairing(Arc::clone(&authority), second);
+
+        // 撤销 F1：条目数 0 → 1，并推进撤销事件计数。
+        assert!(authority.revoke(&first_fingerprint).unwrap().was_paired);
+        // 重新登记 F1：撤销表被清空，条目数回到 0（旧计数比较会误判）。
+        authority.register_guest(record(&first, target)).unwrap();
+
+        let receipt = client.receipt_proof(&client.decrypted_secret());
+        client
+            .channel
+            .send(&GuestFrame::PairingReceipt(PairingReceipt {
+                receipt_proof: receipt,
+            }))
+            .unwrap();
+        let report = server.join().unwrap();
+        assert!(matches!(
+            report,
+            Err(ProtocolError::Denied(DenialReason::IdentityRevoked))
+        ));
+        let guests = authority.paired_guests();
+        assert_eq!(
+            guests.len(),
+            1,
+            "the in-flight identity must not be registered"
+        );
+        assert_eq!(guests[0].fingerprint, first_fingerprint);
+    }
+
+    /// 回归：新身份重配在回执前失败时，旧的已配对记录必须原样保留。
+    #[test]
+    fn failed_re_pairing_keeps_the_existing_authorization() {
+        let target = Uuid::new_v4();
+        let authority = Arc::new(open_authority(
+            FlakyStore::new(),
+            target,
+            RunSecret::generate().unwrap(),
+        ));
+        let first = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let first_fingerprint = first.fingerprint().clone();
+        authority.register_guest(record(&first, target)).unwrap();
+
+        let second = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let second_fingerprint = second.fingerprint().clone();
+        let (client, server) = start_raw_pairing(Arc::clone(&authority), second);
+        // 新身份拿到了 grant，但未回执就断线。
+        drop(client);
+        let _ = server.join().unwrap();
+
+        let guests = authority.paired_guests();
+        assert_eq!(guests.len(), 1, "the old pairing must survive");
+        assert_eq!(guests[0].fingerprint, first_fingerprint);
+        assert!(!authority.is_revoked(&first_fingerprint));
+        assert!(
+            guests
+                .iter()
+                .all(|peer| peer.fingerprint != second_fingerprint)
+        );
     }
 }

@@ -36,10 +36,16 @@ impl fmt::Display for ProtocolVersion {
 }
 
 /// 本实现版本。
-pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion::new(3, 0);
+///
+/// 3.1 让首次配对可以在没有运行秘密的来宾上完成；3.2 把登记改为两阶段
+/// （`pairing_receipt` + `pairing_committed`），宿主只在回执后写入注册表。
+/// 3.1 端不认识这两个帧：它会按旧时序在收到 grant 后自己保存记录，而 3.2
+/// 宿主在等回执超时后不会登记，形成“单侧已配对”。因此最低版本一并提升到
+/// 3.2：无交集时在协商阶段明确返回 `version_unsupported`，不进入任何配对帧。
+pub const CURRENT_VERSION: ProtocolVersion = ProtocolVersion::new(3, 2);
 
 /// 本实现支持的最低版本。
-pub const MIN_SUPPORTED_VERSION: ProtocolVersion = ProtocolVersion::new(3, 0);
+pub const MIN_SUPPORTED_VERSION: ProtocolVersion = ProtocolVersion::new(3, 2);
 
 /// 双方可接受的版本区间（闭区间）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +139,22 @@ mod tests {
         let error = local.negotiate(&peer).unwrap_err();
         assert!(matches!(error, ProtocolError::VersionUnsupported { .. }));
         assert_eq!(error.code(), "version_unsupported");
+    }
+
+    /// 3.1 端必须在协商阶段被拒：它不认识回执/提交帧，会单侧保存已配对。
+    ///
+    /// 这条测试锁定“上一轮协议不兼容”的事实，防止以后为了“兼容”把最低版本
+    /// 悄悄降回 3.1。
+    #[test]
+    fn previous_minor_without_receipt_flow_is_rejected() {
+        let peer = ProtocolRange {
+            min: ProtocolVersion::new(3, 1),
+            max: ProtocolVersion::new(3, 1),
+        };
+        let error = ProtocolRange::CURRENT.negotiate(&peer).unwrap_err();
+        assert!(matches!(error, ProtocolError::VersionUnsupported { .. }));
+        assert_eq!(error.code(), "version_unsupported");
+        assert_eq!(CURRENT_VERSION, ProtocolVersion::new(3, 2));
     }
 
     /// 对端构造反向区间属于非法输入，必须在协商前拒绝。

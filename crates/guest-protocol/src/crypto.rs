@@ -10,6 +10,8 @@
 //! 窃听者可以离线暴力猜测；混入只有两端知道的 TLS exporter 后，猜测必须
 //! 重新握手，且无法伪造通道绑定。
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -244,6 +246,24 @@ impl std::fmt::Debug for RunSecret {
 /// 运行绑定证明前缀。
 const RUN_PROOF_PREFIX: &[u8] = b"taovm-run-proof-v1";
 
+/// 运行凭据包装密钥的 HKDF 用途标签。
+///
+/// 与 guest/host 两个方向的配对证明分开，保证同一份「凭证 + TLS 导出材料」
+/// 不会被复用到另一条协议路径上。
+pub const RUN_CREDENTIAL_KEY_DOMAIN: &[u8] = b"taovm/pairing/v1/run-credential-key";
+
+/// 运行凭据附加认证数据前缀；变更必须同时升级协议次版本。
+const RUN_CREDENTIAL_PREFIX: &[u8] = b"taovm-run-credential-v1";
+
+/// 运行凭据回执的用途前缀，与密封/证明域分开。
+const RUN_CREDENTIAL_RECEIPT_PREFIX: &[u8] = b"taovm-run-credential-receipt-v1";
+
+/// 运行凭据 nonce 长度（XChaCha20-Poly1305）。
+const RUN_CREDENTIAL_NONCE_LEN: usize = 24;
+
+/// 密封运行凭据长度：32 字节秘密 + 16 字节认证标签。
+const RUN_CREDENTIAL_LEN: usize = 48;
+
 /// 计算本次运行绑定证明。
 ///
 /// 密钥是宿主本次运行的高熵秘密，消息包含 TLS exporter 与调用方转录，
@@ -273,6 +293,205 @@ pub fn verify_run_proof(expected: &[u8; 32], received: &[u8]) -> bool {
         return false;
     }
     expected.ct_eq(received).into()
+}
+
+/// 一次性凭证派生的运行凭据包装密钥。
+///
+/// 运行秘密不能长期保存在来宾配置里：首次配对时由宿主在**已认证的 TLS 通道**
+/// 上用这份密钥加密交付，来宾解密后只留在受保护内存。因此密钥必须同时绑定
+/// 「用户输入的一次性凭证」与「本次 TLS 会话导出材料」：只有真正持有凭证、
+/// 且处于同一条已认证通道的对端才能解开，被动窃听者即使看到密文也无法离线
+/// 猜测。`Debug` 打码，离开作用域由 `Zeroizing` 清零。
+pub struct RunCredentialKey(Zeroizing<[u8; 32]>);
+
+impl RunCredentialKey {
+    /// 由一次性凭证与当前 TLS exporter 派生包装密钥。
+    ///
+    /// 参数顺序遵循 HKDF 的标准用法：exporter 作为 salt（每连接唯一），
+    /// 凭证作为输入密钥材料。这样同一凭证在不同连接上得到不同密钥，
+    /// 跨连接重放密文必然解不开。
+    pub fn derive(token: &PairingToken, exporter: &[u8; 32]) -> ProtocolResult<Self> {
+        let hkdf = Hkdf::<Sha256>::new(Some(exporter), token.as_bytes());
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(RUN_CREDENTIAL_KEY_DOMAIN, key.as_mut())
+            .map_err(|_| ProtocolError::Crypto {
+                reason: "run credential key derivation failed",
+            })?;
+        Ok(Self(key))
+    }
+
+    /// 构造 AEAD 实例；密钥只在构造函数内部短暂存在。
+    fn cipher(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(&Key::from(*self.0))
+    }
+
+    /// 构造附加认证数据：固定前缀 + 配对转录。
+    ///
+    /// 转录已包含双方身份、TLS 会话、配对标识、宿主代次与能力，因此密文
+    /// 不能跨会话、跨代次、跨机器搬用。
+    fn aad(transcript: &[u8]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(RUN_CREDENTIAL_PREFIX.len() + transcript.len());
+        aad.extend_from_slice(RUN_CREDENTIAL_PREFIX);
+        aad.extend_from_slice(transcript);
+        aad
+    }
+
+    /// 加密运行秘密；nonce 每次重新随机生成。
+    pub fn seal(
+        &self,
+        transcript: &[u8],
+        secret: &RunSecret,
+    ) -> ProtocolResult<SealedRunCredential> {
+        let nonce_bytes = random_nonce()?;
+        let nonce = XNonce::from({
+            let mut bytes = [0u8; RUN_CREDENTIAL_NONCE_LEN];
+            bytes.copy_from_slice(&nonce_bytes[..RUN_CREDENTIAL_NONCE_LEN]);
+            bytes
+        });
+        let aad = Self::aad(transcript);
+        let ciphertext = self
+            .cipher()
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: secret.as_bytes(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| ProtocolError::Crypto {
+                reason: "run credential sealing failed",
+            })?;
+        let ciphertext: [u8; RUN_CREDENTIAL_LEN] =
+            ciphertext
+                .as_slice()
+                .try_into()
+                .map_err(|_| ProtocolError::Crypto {
+                    reason: "run credential length is unexpected",
+                })?;
+        Ok(SealedRunCredential {
+            nonce: *nonce.as_ref(),
+            ciphertext,
+        })
+    }
+
+    /// 解密运行秘密；凭证错误、通道不同或转录不一致都返回固定原因。
+    pub fn open(
+        &self,
+        transcript: &[u8],
+        sealed: &SealedRunCredential,
+    ) -> ProtocolResult<RunSecret> {
+        let aad = Self::aad(transcript);
+        let plaintext = Zeroizing::new(
+            self.cipher()
+                .decrypt(
+                    &XNonce::from(sealed.nonce),
+                    Payload {
+                        msg: &sealed.ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| ProtocolError::Crypto {
+                    reason: "run credential decryption failed",
+                })?,
+        );
+        let bytes: [u8; 32] =
+            plaintext
+                .as_slice()
+                .try_into()
+                .map_err(|_| ProtocolError::Crypto {
+                    reason: "run credential plaintext length is unexpected",
+                })?;
+        Ok(RunSecret::from_bytes(bytes))
+    }
+
+    /// 计算「已解出本次运行秘密」的回执。
+    ///
+    /// 回执绑定配对转录与**解密后的秘密**：只有真正拿到并解出秘密的来宾才能
+    /// 算出它。宿主据此才把身份写入注册表，避免“宿主已显示已配对、来宾却没拿到
+    /// 凭据”的伪状态；断线、崩溃或撤销都不能靠一条早到的登记绕过它。
+    pub fn receipt(&self, transcript: &[u8], secret: &RunSecret) -> ProtocolResult<[u8; 32]> {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0[..]).map_err(|_| {
+            ProtocolError::Crypto {
+                reason: "run credential receipt MAC initialization failed",
+            }
+        })?;
+        mac.update(RUN_CREDENTIAL_RECEIPT_PREFIX);
+        mac.update(transcript);
+        mac.update(secret.as_bytes());
+        let tag = mac.finalize().into_bytes();
+        let mut output = [0u8; 32];
+        output.copy_from_slice(&tag);
+        Ok(output)
+    }
+
+    /// 常量时间校验回执；长度不符或计算失败一律返回 false。
+    pub fn verify_receipt(&self, transcript: &[u8], secret: &RunSecret, received: &[u8]) -> bool {
+        let Ok(expected) = self.receipt(transcript, secret) else {
+            return false;
+        };
+        received.len() == expected.len() && expected.ct_eq(received).into()
+    }
+}
+
+impl std::fmt::Debug for RunCredentialKey {
+    /// 固定打码，禁止通过 Debug 把包装密钥写进日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RunCredentialKey(«redacted»)")
+    }
+}
+
+/// 已密封的运行凭据。
+///
+/// 只出现在配对确认帧里：网络与日志中都看不到运行秘密本身。`Debug` 只输出
+/// 长度，避免把可离线比对的密文写进普通日志。
+#[derive(Clone, PartialEq, Eq)]
+pub struct SealedRunCredential {
+    nonce: [u8; RUN_CREDENTIAL_NONCE_LEN],
+    ciphertext: [u8; RUN_CREDENTIAL_LEN],
+}
+
+impl SealedRunCredential {
+    /// 从线上十六进制字段恢复；长度不符属于协议违规，不做截断。
+    pub fn from_hex(nonce: &str, ciphertext: &str) -> ProtocolResult<Self> {
+        let nonce = Zeroizing::new(from_hex(nonce)?);
+        let nonce: [u8; RUN_CREDENTIAL_NONCE_LEN] =
+            nonce
+                .as_slice()
+                .try_into()
+                .map_err(|_| ProtocolError::InvalidInput {
+                    reason: "run credential nonce must be 24 bytes",
+                })?;
+        let ciphertext = from_hex(ciphertext)?;
+        let ciphertext: [u8; RUN_CREDENTIAL_LEN] =
+            ciphertext
+                .as_slice()
+                .try_into()
+                .map_err(|_| ProtocolError::InvalidInput {
+                    reason: "run credential must be 48 bytes",
+                })?;
+        Ok(Self { nonce, ciphertext })
+    }
+
+    /// 线上 nonce 字段。
+    pub fn nonce_hex(&self) -> String {
+        to_hex(&self.nonce)
+    }
+
+    /// 线上密文字段（含认证标签）。
+    pub fn ciphertext_hex(&self) -> String {
+        to_hex(&self.ciphertext)
+    }
+}
+
+impl std::fmt::Debug for SealedRunCredential {
+    /// 只输出长度，不输出密文内容。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SealedRunCredential")
+            .field("nonce_len", &RUN_CREDENTIAL_NONCE_LEN)
+            .field("ciphertext_len", &RUN_CREDENTIAL_LEN)
+            .finish()
+    }
 }
 
 /// 生成 32 字节随机数（会话 nonce 等），失败即拒绝继续，不退回弱随机。
@@ -393,6 +612,81 @@ mod tests {
             &proof,
             &run_proof(&secret, &exporter, b"other").unwrap()
         ));
+    }
+
+    /// 回执必须绑定秘密本体：只拿到凭证/转录而没有解出秘密的端算不出来。
+    #[test]
+    fn run_credential_receipt_binds_the_secret() {
+        let token = PairingToken::from_hex(&"51".repeat(32)).unwrap();
+        let exporter = [0x52u8; 32];
+        let secret = RunSecret::from_hex(&"53".repeat(32)).unwrap();
+        let other = RunSecret::from_hex(&"54".repeat(32)).unwrap();
+        let transcript = b"pairing-transcript";
+
+        let key = RunCredentialKey::derive(&token, &exporter).unwrap();
+        let receipt = key.receipt(transcript, &secret).unwrap();
+        assert!(key.verify_receipt(transcript, &secret, &receipt));
+        assert!(!key.verify_receipt(transcript, &other, &receipt));
+        assert!(!key.verify_receipt(b"other", &secret, &receipt));
+        assert!(!key.verify_receipt(transcript, &secret, &receipt[..31]));
+
+        // 另一条通道（exporter 不同）的回执不能在本通道使用。
+        let other_key = RunCredentialKey::derive(&token, &[0x55u8; 32]).unwrap();
+        assert!(!other_key.verify_receipt(transcript, &secret, &receipt));
+    }
+
+    /// 密封运行凭据只能在同一条通道、同一份转录上解开。
+    #[test]
+    fn run_credential_round_trip_binds_token_channel_and_transcript() {
+        let token = PairingToken::from_hex(&"12".repeat(32)).unwrap();
+        let other_token = PairingToken::from_hex(&"13".repeat(32)).unwrap();
+        let exporter = [0x31u8; 32];
+        let other_exporter = [0x32u8; 32];
+        let secret = RunSecret::from_hex(&"34".repeat(32)).unwrap();
+        let transcript = b"pairing-transcript";
+
+        let key = RunCredentialKey::derive(&token, &exporter).unwrap();
+        let sealed = key.seal(transcript, &secret).unwrap();
+        let opened = key.open(transcript, &sealed).unwrap();
+        assert_eq!(opened.as_bytes(), secret.as_bytes());
+
+        // 另一条通道、另一份转录或错误的凭证都必须解不开。
+        let other_channel = RunCredentialKey::derive(&token, &other_exporter).unwrap();
+        assert!(other_channel.open(transcript, &sealed).is_err());
+        assert!(key.open(b"other-transcript", &sealed).is_err());
+        let wrong_token = RunCredentialKey::derive(&other_token, &exporter).unwrap();
+        assert!(wrong_token.open(transcript, &sealed).is_err());
+
+        // 线上往返不改变密文字节，且 Debug 不输出密文。
+        let restored =
+            SealedRunCredential::from_hex(&sealed.nonce_hex(), &sealed.ciphertext_hex()).unwrap();
+        assert_eq!(restored, sealed);
+        assert!(!format!("{sealed:?}").contains(&sealed.ciphertext_hex()));
+    }
+
+    /// 密文被篡改一个字节必须被认证标签拒绝；换一份秘密也不可能得到同一密文。
+    #[test]
+    fn run_credential_rejects_tampering_and_a_different_secret() {
+        let token = PairingToken::from_hex(&"41".repeat(32)).unwrap();
+        let exporter = [0x42u8; 32];
+        let first = RunSecret::from_hex(&"43".repeat(32)).unwrap();
+        let second = RunSecret::from_hex(&"44".repeat(32)).unwrap();
+        let key = RunCredentialKey::derive(&token, &exporter).unwrap();
+        let sealed = key.seal(b"t", &first).unwrap();
+        assert_ne!(
+            key.open(b"t", &sealed).unwrap().as_bytes(),
+            second.as_bytes()
+        );
+
+        let mut ciphertext = from_hex(&sealed.ciphertext_hex()).unwrap();
+        ciphertext[0] ^= 0xff;
+        let tampered =
+            SealedRunCredential::from_hex(&sealed.nonce_hex(), &to_hex(&ciphertext)).unwrap();
+        assert!(key.open(b"t", &tampered).is_err());
+
+        // 线上字段长度错误属于协议违规，不做截断或补零。
+        assert!(SealedRunCredential::from_hex(&"00".repeat(16), &"00".repeat(48)).is_err());
+        assert!(SealedRunCredential::from_hex(&"00".repeat(24), &"00".repeat(32)).is_err());
     }
 
     /// 运行秘密 Debug 必须打码。

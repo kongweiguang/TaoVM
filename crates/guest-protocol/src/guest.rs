@@ -5,9 +5,13 @@
 //! 未配对、宿主身份变化、撤销、运行绑定不符与版本/能力不匹配都返回明确错误。
 //! 会话层只提供心跳与关闭，不向上层暴露任意请求执行入口。
 //!
-//! 代次模型（协议 3.0）：来宾不上报代次；宿主在挑战/接受中提供权威代次。
-//! 来宾只记录宿主代次下界，用于拒绝宿主回滚。每次运行秘密由宿主注入，
-//! 不持久化，旧快照无法靠修改任何数字字段获得当前权限。
+//! 代次模型（协议 3.2）：来宾不上报代次；宿主在挑战/接受中提供权威代次。
+//! 来宾只记录宿主代次下界，用于拒绝宿主回滚。
+//!
+//! 运行秘密不再要求“受保护启动路径”：首次配对时宿主把本次运行秘密密封在
+//! 配对确认帧里，来宾用一次性凭证与当前 TLS exporter 解出，只留在内存中，
+//! 并且只用于**同一个宿主代次**的重连。旧运行秘密在宿主拒绝后立即丢弃，
+//! 不能静默留到下一次连接；新进程 / 新运行仍需要一份新的配对码。
 
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -19,8 +23,9 @@ use uuid::Uuid;
 use crate::application::validate_application_payload;
 use crate::capability::{Capability, CapabilityOffer};
 use crate::crypto::{
-    GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, PairingToken, RunSecret, from_hex, pairing_proof,
-    random_nonce, run_proof, to_hex, verify_pairing_proof,
+    GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, PairingToken, RunCredentialKey, RunSecret,
+    SealedRunCredential, from_hex, pairing_proof, random_nonce, run_proof, to_hex,
+    verify_pairing_proof,
 };
 use crate::error::{CloseReason, DenialReason, ProtocolError, ProtocolResult};
 use crate::identity::{Fingerprint, Identity, IdentityRole, PeerIdentity};
@@ -32,7 +37,7 @@ use crate::transport::TlsChannel;
 use crate::version::{ProtocolRange, ProtocolVersion};
 use crate::wire::{
     Close, DataFrame, GuestFrame, Hello, HostFrame, Intent, PairingChallenge, PairingGrant,
-    PairingProof, Ping, RunProofTranscript, SessionDenied, SessionOpen,
+    PairingProof, PairingReceipt, Ping, RunProofTranscript, SessionDenied, SessionOpen,
 };
 
 /// 来宾配对记录槽位。
@@ -82,7 +87,20 @@ pub struct GuestClient {
     identity: Identity,
     store: Box<dyn SecureStore>,
     peer_addr: SocketAddr,
-    run_secret: RunSecret,
+    /// 本次运行的秘密；由配对通道交付或测试/引擎种子提供。
+    ///
+    /// `None` 表示尚未获得本次运行凭据：此时只能配对，不能建立会话。
+    run_secret: Option<RunSecret>,
+    /// 运行秘密所属的宿主代次。
+    ///
+    /// 只有在配对确认里解出的凭据才带代次；种子路径不写代次，由运行证明
+    /// 自身绑定代次。同代次比较是防御纵深，不是唯一认证手段。
+    credential_generation: Option<u64>,
+    /// 用户在配对前提供的宿主证书指纹（由宿主记录/管理员提供）。
+    ///
+    /// 给出后在 TLS 握手完成后、提交任何凭证之前就比对：不一致则连配对证明
+    /// 都不发，防止用户看着一台机器的记录却把一次性码交给了另一台。
+    expected_host: Option<Fingerprint>,
     policy: ChannelPolicy,
     record: Option<PairedHostRecord>,
     versions: ProtocolRange,
@@ -104,11 +122,14 @@ impl std::fmt::Debug for GuestClient {
 
 impl GuestClient {
     /// 创建客户端并加载已有配对记录。
+    ///
+    /// 不在构造时要求运行秘密：首次配对（无 SSH、无共享通道）时来宾根本
+    /// 还没有它，必须由配对通道交付。没有凭据时 [`Self::open_session`] 返回
+    /// `run_credential_missing`，而不是先开 TCP 再失败。
     pub fn new(
         identity: Identity,
         mut store: Box<dyn SecureStore>,
         peer_addr: SocketAddr,
-        run_secret: RunSecret,
         policy: ChannelPolicy,
     ) -> ProtocolResult<Self> {
         if identity.role() != IdentityRole::Guest {
@@ -143,13 +164,52 @@ impl GuestClient {
             identity,
             store,
             peer_addr,
-            run_secret,
+            run_secret: None,
+            credential_generation: None,
+            expected_host: None,
             policy,
             record,
             versions: ProtocolRange::CURRENT,
             capabilities: CapabilityOffer::implemented(),
             retry: RetryPolicy::DEFAULT,
         })
+    }
+
+    /// 装入由受保护启动路径提供的运行秘密（测试/引擎种子路径）。
+    ///
+    /// 产品里的 TaoVM Tools **不使用**这条路径：它的运行秘密只能由配对通道
+    /// 交付，以免把秘密写进配置、参数、环境或日志。本方法保留给后续经过
+    /// 验证的 Virtio Serial/引擎投递，以及进程内测试。
+    pub fn with_run_secret(mut self, run_secret: RunSecret) -> Self {
+        self.run_secret = Some(run_secret);
+        self
+    }
+
+    /// 固定宿主证书指纹（可选）。
+    ///
+    /// 只在配对路径生效；已配对会话本来就只接受记录里的指纹。它不能替代
+    /// 一次性凭证：指纹只回答“是不是这台机器”，凭证才回答“是否经过用户授权”。
+    pub fn expect_host_fingerprint(&mut self, fingerprint: Fingerprint) {
+        self.expected_host = Some(fingerprint);
+    }
+
+    /// 当前是否持有本次运行凭据（不暴露秘密本体）。
+    pub fn has_run_credential(&self) -> bool {
+        self.run_secret.is_some()
+    }
+
+    /// 当前运行凭据所属的宿主代次；种子路径为 `None`。
+    pub fn run_credential_generation(&self) -> Option<u64> {
+        self.credential_generation
+    }
+
+    /// 丢弃内存中的运行凭据。
+    ///
+    /// 宿主拒绝运行绑定、代次已换或调用方显式重置时使用：旧秘密不能继续
+    /// 用于下一次连接，必须重新配对。
+    pub fn clear_run_credential(&mut self) {
+        self.run_secret = None;
+        self.credential_generation = None;
     }
 
     /// 来宾身份。
@@ -160,6 +220,16 @@ impl GuestClient {
     /// 连接目标。
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
+    }
+
+    /// 更新连接目标。
+    ///
+    /// 宿主每次启动都在回环上随机取端口，重启后地址会变；上层（Tools 或界面）
+    /// 必须显式给出新地址，不能假设“地址不变”。本方法只改目标，不改变信任模型：
+    /// 已配对会话仍只接受记录里的宿主指纹，地址策略由调用方（Tools 的传输模式）
+    /// 在调用前完成。
+    pub fn set_peer_addr(&mut self, peer_addr: SocketAddr) {
+        self.peer_addr = peer_addr;
     }
 
     /// 当前配对记录。
@@ -197,9 +267,28 @@ impl GuestClient {
         Ok(())
     }
 
-    /// 使用一次性凭证完成配对。
+    /// 使用一次性凭证完成配对，并在同一已认证通道上取得本次运行凭据。
+    ///
+    /// 配对 Hello **不**提交运行证明：首次配对时来宾根本没有本次运行的秘密，
+    /// 而它若拿着上一次运行的旧秘密提交证明，只会让宿主在授权前拒绝一次。
+    /// 授权完全来自用户输入的一次性凭证（单次、短时、带预算），配对本身
+    /// 不打开会话；会话仍然必须提交运行证明。
     pub fn pair(&mut self, token: &PairingToken) -> ProtocolResult<PairingReport> {
         map_first_response(self.pair_inner(token))
+    }
+
+    /// 打开已配对会话。
+    ///
+    /// 宿主明确拒绝运行绑定时，旧秘密立即作废；否则下一次调用会拿着已经
+    /// 无效的秘密反复试探同一通道，把“需要重新配对”拖成一场重试风暴。
+    pub fn open_session(&mut self) -> ProtocolResult<GuestSession> {
+        let result = self.open_session_inner();
+        if let Err(error) = &result
+            && revokes_run_credential(error)
+        {
+            self.clear_run_credential();
+        }
+        map_first_response(result)
     }
 
     /// 配对主体。
@@ -219,6 +308,13 @@ impl GuestClient {
             self.policy.frame_timeout,
         )?;
         let facts = channel.peer_facts()?;
+        if let Some(expected) = &self.expected_host
+            && &facts.fingerprint != expected
+        {
+            // 用户给的指纹与证书不一致：不发 Hello、不提交证明。
+            channel.shutdown();
+            return Err(ProtocolError::HostIdentityMismatch);
+        }
         let host = PeerIdentity {
             machine_uuid: facts.machine_uuid,
             fingerprint: facts.fingerprint.clone(),
@@ -226,12 +322,6 @@ impl GuestClient {
         let exporter = channel.exporter()?;
         let client_nonce = random_nonce()?;
         let client_nonce_hex = to_hex(&client_nonce);
-        let run_transcript = RunProofTranscript {
-            intent: Intent::Pair,
-            machine_uuid: self.identity.machine_uuid(),
-            client_nonce: client_nonce_hex.clone(),
-        };
-        let run_binding = run_proof(&self.run_secret, &exporter, &run_transcript.to_bytes()?)?;
         channel.send(&GuestFrame::Hello(Hello {
             intent: Intent::Pair,
             versions: self.versions,
@@ -239,7 +329,9 @@ impl GuestClient {
             machine_uuid: self.identity.machine_uuid(),
             fingerprint: self.identity.fingerprint().clone(),
             client_nonce: client_nonce_hex.clone(),
-            run_proof: to_hex(&run_binding),
+            // 配对不提交运行证明：本次运行的秘密可能还没有（首次配对），
+            // 旧秘密也不该成为授权的先决条件。
+            run_proof: None,
         }))?;
 
         let challenge = self.read_challenge(&mut channel)?;
@@ -298,6 +390,61 @@ impl GuestClient {
             return Err(ProtocolError::PairingConfirmationFailed);
         }
 
+        // 宿主证明通过后才解封运行凭据：凭证错误、通道不同或转录不一致时
+        // 已经返回了固定原因，不会把任何“看起来能用”的秘密写进内存。
+        let credential_key = match RunCredentialKey::derive(token, &exporter) {
+            Ok(key) => key,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        let credential = match open_run_credential(&credential_key, &transcript_bytes, &grant) {
+            Ok(credential) => credential,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+
+        // 回执证明“已解出秘密”；宿主收到它才会登记。宿主登记后回 `pairing_committed`，
+        // 只有收到它才保存本地记录：断线时不会出现“一方已配对、另一方没有”的静默偏差。
+        let receipt = match credential_key.receipt(&transcript_bytes, &credential) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        channel.send(&GuestFrame::PairingReceipt(PairingReceipt {
+            receipt_proof: to_hex(&receipt),
+        }))?;
+        let committed = match channel.recv::<HostFrame>() {
+            Ok(HostFrame::PairingCommitted(committed)) => committed,
+            Ok(HostFrame::SessionDenied(SessionDenied { reason, .. })) => {
+                channel.shutdown();
+                return Err(ProtocolError::Denied(reason));
+            }
+            Ok(_) => {
+                channel.shutdown();
+                return Err(ProtocolError::ProtocolViolation {
+                    reason: "unexpected frame before pairing commit",
+                });
+            }
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        if committed.pairing_id != challenge.pairing_id
+            || committed.host_generation != challenge.host_generation
+        {
+            channel.shutdown();
+            return Err(ProtocolError::ProtocolViolation {
+                reason: "pairing commit does not match challenge",
+            });
+        }
+
         let host_floor = self
             .record
             .as_ref()
@@ -314,6 +461,10 @@ impl GuestClient {
         };
         save_record(&mut *self.store, &record)?;
         self.record = Some(record);
+        // 只在配对记录落盘成功后才把凭据留在内存：否则一个失败的配对
+        // 会让进程看起来“已配对且有运行凭据”，而重启后又什么都没有。
+        self.run_secret = Some(credential);
+        self.credential_generation = Some(challenge.host_generation);
 
         let _ = channel.send(&GuestFrame::Close(Close {
             reason: CloseReason::ClientClosed,
@@ -364,14 +515,15 @@ impl GuestClient {
         }
     }
 
-    /// 打开已配对会话。
-    pub fn open_session(&mut self) -> ProtocolResult<GuestSession> {
-        map_first_response(self.open_session_inner())
-    }
-
     /// 会话建立主体。
     fn open_session_inner(&mut self) -> ProtocolResult<GuestSession> {
         let mut record = self.record.clone().ok_or(ProtocolError::NotPaired)?;
+        // 先看本地凭据，再碰网络：没有凭据时直接给出“需要一次性配对”的
+        // 明确原因，不把失败伪装成宿主拒绝或网络问题。
+        let run_secret = self
+            .run_secret
+            .clone()
+            .ok_or(ProtocolError::RunCredentialMissing)?;
         let tcp = TcpStream::connect_timeout(&self.peer_addr, self.policy.handshake_timeout)?;
         let _ = tcp.set_nodelay(true);
         let config = tls::client_config(
@@ -417,7 +569,7 @@ impl GuestClient {
             machine_uuid: self.identity.machine_uuid(),
             client_nonce: client_nonce_hex.clone(),
         };
-        let run_binding = run_proof(&self.run_secret, &exporter, &run_transcript.to_bytes()?)?;
+        let run_binding = run_proof(&run_secret, &exporter, &run_transcript.to_bytes()?)?;
         channel.send(&GuestFrame::Hello(Hello {
             intent: Intent::Connect,
             versions: self.versions,
@@ -425,7 +577,7 @@ impl GuestClient {
             machine_uuid: self.identity.machine_uuid(),
             fingerprint: self.identity.fingerprint().clone(),
             client_nonce: client_nonce_hex,
-            run_proof: to_hex(&run_binding),
+            run_proof: Some(to_hex(&run_binding)),
         }))?;
         channel.send(&GuestFrame::SessionOpen(SessionOpen {
             pairing_id: record.pairing_id,
@@ -465,6 +617,14 @@ impl GuestClient {
             });
         }
         if accept.host_generation < record.host_generation_floor {
+            channel.shutdown();
+            return Err(ProtocolError::StaleGeneration);
+        }
+        // 配对交付的凭据只对同一代次有效：宿主换代后即使碰巧复用秘密，
+        // 也不能把旧凭据当成新运行的授权。
+        if let Some(expected) = self.credential_generation
+            && accept.host_generation != expected
+        {
             channel.shutdown();
             return Err(ProtocolError::StaleGeneration);
         }
@@ -547,6 +707,44 @@ fn validate_capabilities(offer: &CapabilityOffer, confirmed: &[String]) -> Proto
         return Err(ProtocolError::CapabilityRequiredUnsupported { missing });
     }
     Ok(())
+}
+
+/// 从配对确认中解出本次运行凭据。
+///
+/// 这里做三道检查而不是直接解密：代次一致性（不能拿另一代的密文）、
+/// 字段长度（畸形输入不能进入 AEAD）、以及解密本身（凭证/通道/转录绑定）。
+/// 任何一项失败都返回稳定错误，调用方据此要求用户重新生成配对码。
+fn open_run_credential(
+    key: &RunCredentialKey,
+    transcript: &[u8],
+    grant: &PairingGrant,
+) -> ProtocolResult<RunSecret> {
+    if grant.run_credential.host_generation != grant.host_generation {
+        return Err(ProtocolError::ProtocolViolation {
+            reason: "run credential generation does not match grant",
+        });
+    }
+    grant.run_credential.validate()?;
+    let sealed = SealedRunCredential::from_hex(
+        &grant.run_credential.nonce,
+        &grant.run_credential.ciphertext,
+    )?;
+    key.open(transcript, &sealed)
+}
+
+/// 哪些错误必须立即作废内存中的运行凭据。
+///
+/// 只有“宿主明确表示这次运行不认这份秘密”与“宿主已换代”两类：其余错误
+/// （撤销、身份不符、超时）不改变秘密本身的有效性，保留它可以让用户在修复
+/// 原因后于同一次运行内重连，而不必重新输入配对码。
+fn revokes_run_credential(error: &ProtocolError) -> bool {
+    matches!(
+        error,
+        ProtocolError::Denied(DenialReason::RunBindingMismatch)
+            | ProtocolError::RunBindingMismatch
+            | ProtocolError::Denied(DenialReason::StaleGeneration)
+            | ProtocolError::StaleGeneration
+    )
 }
 
 /// 持久化配对记录。

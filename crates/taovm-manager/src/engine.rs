@@ -14,25 +14,30 @@
 //! 适配器不启动进程、不读磁盘：所有预检与执行都在引擎内完成。它也不保存会话，
 //! 会话由 `WorkbenchEngine` 持有的 `RuntimeEngine` 管理。
 //!
-//! 为什么这里也不交付运行秘密：P12d 的来宾配对要求引擎通过
-//! `RunSessionCredentialSink` 交付“同代次”秘密，而当前没有任何受保护的通道能
-//! 把秘密送进真实来宾。适配器不持有账本、不生成秘密，也不把秘密写进 QEMU argv
-//! 或环境变量；因此互通保持未就绪，而不是退化成明文 token。需要时由装配层在
-//! 会话确认后接上受保护的注入通道，再调用同一窄接口。
+//! 为什么这里也不交付运行秘密：P12e 把“谁能签发运行秘密”与“引擎知道什么”
+//! 分开了——引擎只提供受控存活事实（`RunSessionAuthority::confirm_live` /
+//! `terminate`），宿主在用户主动开始配对时用系统 CSPRNG 签发。适配器不持有账本、
+//! 不生成秘密，也不把秘密写进 QEMU argv 或环境变量。
+//!
+//! 授权失效必须覆盖“非 UI 操作”的退出：来宾自然关机、引擎崩溃、停止未确认回收
+//! 都发生在引擎监督线程里，回调见 [`RunTerminationListener`]。这条路径不依赖界面
+//! 刷新，也不依赖仓储里的持久会话属性。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use taovm_application::{
     CancelToken, ControlRequest, EngineAvailability, EngineError, EngineErrorCode, EngineGateway,
-    NetworkScope, ObserveRequest, ProbeRequest, ServiceError, ServiceErrorCode, StartRequest,
+    NetworkScope, ObserveRequest, ProbeRequest, RunSessionAuthority, ServiceError,
+    ServiceErrorCode, StartRequest,
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
     EngineObservation, EngineState, FirmwareSelection, GuestArch, GuestFamily, HostPlatform,
-    MachineSpec, NetworkMode, RuntimeLock,
+    MachineId, MachineSpec, NetworkMode, RuntimeLock,
 };
 use taovm_install::runtime::{
-    ControlHandle, RunObservation, RunRequest, RunStartFailure, RunState, RuntimeEngine,
+    ControlHandle, RunObservation, RunRequest, RunStartFailure, RunState, RunTerminalObserver,
+    RuntimeEngine,
 };
 
 /// 引擎版本标识；用于能力来源，缺失来源的“可用”会被领域拒绝。
@@ -47,11 +52,83 @@ enum ControlState {
     Unconfirmed,
 }
 
+/// 引擎终态后需要应用层做的事（关闭绑定该代次的回环监听）。
+///
+/// 为什么与 `RunSessionAuthority` 分开：废止授权是引擎事实，必须由本适配器在
+/// 终态时立即完成；关端口需要互通适配器，只能由装配层实现。两者都在引擎
+/// 监督线程里被调用，UI/CLI/MCP 不持有它们。
+pub trait RunTerminationListener: Send + Sync {
+    /// 引擎确认某代次已结束（正常关机/崩溃/失控/被取代）。
+    fn run_terminated(&self, machine: MachineId, generation: u64);
+}
+
+/// 终态桥：把监督线程的退出事实翻译成“废止授权 + 关闭旧监听”。
+///
+/// 顺序是刻意的：先废止秘密，再关端口。即使关端口失败（另一个进程持有），
+/// 本次运行对已配对来宾的在途授权也已经不存在；反过来先关端口会留下一个
+/// 仍能用旧秘密重配的窗口。
+pub(crate) struct TerminalBridge {
+    authority: Arc<dyn RunSessionAuthority>,
+    /// 对装配层的**弱**引用。
+    ///
+    /// 为什么必须是 Weak：`ManagerBackend → WorkbenchEngine → RuntimeEngine →
+    /// TerminalBridge → ManagerBackend` 会形成 Arc 环。环一旦形成，`Manager` 析构后
+    /// 互通适配器永不析构，`Drop for GuestChannelService` 不执行 → 回环监听、监听
+    /// 线程与 `channel.owner.lock` 一直被本进程占着，同根重开被判 `channel_busy`。
+    ///
+    /// 降级不影响安全：废止授权用的是强引用的 `authority`；只有“关端口”这一步
+    /// 需要适配器，而适配器已经析构时端口也已随它释放。
+    listener: Weak<dyn RunTerminationListener>,
+}
+
+impl TerminalBridge {
+    /// 供装配层与回归构造：两个回调端口都必须由调用方提供。
+    ///
+    /// 监听者在这里立即被降为弱引用，调用方不靠“记得用 Weak”来避环。
+    pub(crate) fn new(
+        authority: Arc<dyn RunSessionAuthority>,
+        listener: Arc<dyn RunTerminationListener>,
+    ) -> Self {
+        Self {
+            authority,
+            listener: Arc::downgrade(&listener),
+        }
+    }
+}
+
+impl RunTerminalObserver for TerminalBridge {
+    /// 监督线程回调：只做两件短事，不等待、不写盘、不 panic 传播。
+    ///
+    /// 为什么不能声称“不读磁盘”：`terminate` 之后的 `run_terminated` 会走应用层的
+    /// 互通用例，而产品实现的凭据端口（`ManagerRunCredentials::state`）会先做一次
+    /// **只读**的仓储一致性检查，用来回答“这台机器当前会话代次是多少”。这次读盘
+    /// 不能省：没有它，本方法只能信任调用方给的代次，无法识破已换代/已删除的机器。
+    /// 它也不改变调用者的事实地位：该读只用于判新旧，不作为存活证明，也不写回
+    /// 任何状态；真正的权威仍是引擎给出的终态与 `RunSessionAuthority::terminate`。
+    /// 约束是“短且只读”：这里不得执行安装、扫描目录、等待界面或获取跨进程锁。
+    fn session_terminated(&self, machine_id: uuid::Uuid, generation: u64) {
+        let machine = MachineId::from_uuid(machine_id);
+        self.authority.terminate(machine, generation);
+        // 装配层还在就关端口；已经析构就不必：端口随适配器的析构释放。
+        if let Some(listener) = self.listener.upgrade() {
+            listener.run_terminated(machine, generation);
+        }
+    }
+}
+
+/// 启动/接管成功后一次“引擎已配置”的接线快照。
+struct RunSessionWiring {
+    /// 引擎唯一可写的存活事实端口。
+    authority: Arc<dyn RunSessionAuthority>,
+}
+
 /// 工作台运行引擎。`runtime` 也暴露给 Manager 的控制台路由使用。
 pub struct WorkbenchEngine {
     runtime: Arc<RuntimeEngine>,
     data_root: PathBuf,
     host: HostPlatform,
+    /// 装配层注入的授权端口；未注入时任何代次都不被确认（fail closed）。
+    run_session: Mutex<Option<RunSessionWiring>>,
 }
 
 impl WorkbenchEngine {
@@ -61,7 +138,90 @@ impl WorkbenchEngine {
             runtime: Arc::new(RuntimeEngine::new(data_root.clone())),
             data_root,
             host,
+            run_session: Mutex::new(None),
         }
+    }
+
+    /// 接线：引擎的唯一授权端口 + 终态后的应用层收敛。
+    ///
+    /// 只应由装配层在 `Manager::open` 里调用一次。为什么不是构造参数：引擎先于
+    /// 互通适配器建立（控制台路由需要它），而终态回调要用适配器关端口。
+    ///
+    /// 桥里只存监听者的弱引用（见 [`TerminalBridge`]），因此本调用不会把装配层
+    /// 与引擎绑成 Arc 环，`Manager` 仍可正常析构。
+    pub fn attach_run_session(
+        &self,
+        authority: Arc<dyn RunSessionAuthority>,
+        listener: Arc<dyn RunTerminationListener>,
+    ) {
+        self.runtime
+            .set_terminal_observer(Arc::new(TerminalBridge::new(authority.clone(), listener)));
+        *self
+            .run_session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(RunSessionWiring { authority });
+    }
+
+    /// 当前授权端口（若有）。
+    fn authority(&self) -> Option<Arc<dyn RunSessionAuthority>> {
+        self.run_session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .as_ref()
+            .map(|wiring| wiring.authority.clone())
+    }
+
+    /// 记录“该代次已被引擎确认受控存活”。
+    ///
+    /// 失败只可能是代次 0（引擎不会产生）；这里不回滚已经成功的启动事实，
+    /// 而是保持“未确认”状态：下次观察会重新确认，配对在此之前仍然阻断。
+    fn confirm_live(&self, machine: MachineId, generation: u64) {
+        if let Some(authority) = self.authority() {
+            let _ = authority.confirm_live(machine, generation);
+        }
+    }
+
+    /// `start` 返回后的确认：被拒绝说明这段运行在确认前已经结束。
+    ///
+    /// 为什么不能忽略：监督线程可能在 `runtime.start` 向调用方返回之前就写出终态
+    /// （来宾立刻关机/崩溃），发放器此时已记下终止水位；把启动报成 `Running` 会让
+    /// 仓储写成运行中，并让一个已终止的代次重新获得配对授权。
+    ///
+    /// 返回 `Unverified` 而不是“失败”是准确的：进程可能已走，也可能仍在（停止未
+    /// 确认回收），必须由观察结算，不能宣称成功，也不能假装从未启动。
+    fn confirm_start_live(&self, machine: MachineId, generation: u64) -> Result<(), EngineError> {
+        let Some(authority) = self.authority() else {
+            return Ok(());
+        };
+        authority
+            .confirm_live(machine, generation)
+            .map_err(|error| {
+                engine_error(
+                    EngineErrorCode::Unverified,
+                    format!("运行代次在启动返回前已结束：{}", error.message()),
+                    Some("刷新状态让引擎观察后结算；不要用这个代次开始配对".to_owned()),
+                )
+            })
+    }
+
+    /// 废止某代次的授权；只清同代次，迟到的旧终态不会抹掉新会话。
+    fn terminate(&self, machine: MachineId, generation: u64) {
+        if let Some(authority) = self.authority() {
+            authority.terminate(machine, generation);
+        }
+    }
+
+    /// 观测结果是否仍能证明“受本进程控制”。
+    ///
+    /// 只有本进程持有 QMP 控制句柄，且引擎报告运行/暂停时才算；`Adopted`
+    /// （重开后只能观察）、`Unconfirmed`（许可无法证明）与已退出都不能继续
+    /// 持有配对授权。
+    fn confirmed_survives(&self, machine: MachineId, state: &RunState) -> bool {
+        matches!(state, RunState::Running | RunState::Paused)
+            && matches!(
+                self.runtime.control_handle(machine.as_uuid()),
+                ControlHandle::InProcess
+            )
     }
 
     /// 当前运行引擎的网络范围。与能力报告分开：能力是机器级，网络范围是引擎级，
@@ -364,6 +524,10 @@ impl EngineGateway for WorkbenchEngine {
             .runtime
             .start(&run, taovm_install::InstallCancelToken::new())
             .map_err(map_start_failure)?;
+        // 启动成功 = 进程已 spawn、QMP 已握手、代次已固定，且控制句柄就在本进程里；
+        // 这正是“受控且存活”的定义，因此在这里确认代次，配对此后才能签发秘密。
+        // 但确认可能被拒绝（该代次在返回前已终止），那时不能把 Running 报给上层。
+        self.confirm_start_live(request.machine_id, report.generation)?;
         Ok(EngineObservation::from_engine(
             EngineState::Running,
             report.generation,
@@ -390,6 +554,9 @@ impl EngineGateway for WorkbenchEngine {
                 } else {
                     EngineState::Crashed
                 };
+                // 引擎确认的退出事实（正常关机或崩溃）：本次运行的授权到此结束。
+                // 与异步终态回调重复调用也是幂等的：`terminate` 只清同代次。
+                self.terminate(request.machine_id, request.generation);
                 Ok(
                     EngineObservation::from_engine(state, request.generation, ENGINE_NAME)
                         .with_detail(format!(
@@ -449,6 +616,16 @@ impl EngineGateway for WorkbenchEngine {
             .runtime
             .observe(request.machine_id.as_uuid(), request.generation)
             .map_err(map_observe_failure)?;
+        // 授权跟着“控制事实”走，而不是跟着仓储里的会话记录走：
+        // - 只有本进程仍持有控制句柄、且引擎报告运行/暂停，代次才算受控存活；
+        // - 重开后只能观察（`Adopted`）、许可无法证明（`Unconfirmed`）、已退出
+        //   与停止未确认回收（`Unverified`）都必须废止授权，否则一条不再受控的
+        //   运行会继续持有配对能力。
+        if self.confirmed_survives(request.machine_id, &observed.state) {
+            self.confirm_live(request.machine_id, observed.generation);
+        } else if !matches!(observed.state, RunState::Starting) {
+            self.terminate(request.machine_id, observed.generation);
+        }
         observation_from(observed)
     }
 }
@@ -607,7 +784,169 @@ fn short_hash(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use taovm_install::Error;
+
+    /// 记录调用顺序的授权端口替身。
+    #[derive(Default)]
+    struct RecordingAuthority {
+        terminated: Mutex<Vec<(MachineId, u64)>>,
+        order: Arc<Mutex<Vec<&'static str>>>,
+        /// true 表示发放器已记下该代次的终止水位：`confirm_live` 必须被拒绝。
+        reject: bool,
+    }
+
+    impl RunSessionAuthority for RecordingAuthority {
+        fn confirm_live(&self, _machine: MachineId, generation: u64) -> Result<(), ServiceError> {
+            if self.reject {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    format!("运行代次 {generation} 已终止，不能再声明为受控存活"),
+                )
+                .with_hint("等待新的启动代次"));
+            }
+            Ok(())
+        }
+
+        fn terminate(&self, machine: MachineId, generation: u64) {
+            self.terminated.lock().unwrap().push((machine, generation));
+            self.order.lock().unwrap().push("authority");
+        }
+    }
+
+    /// 记录调用顺序的应用层收敛替身。
+    #[derive(Default)]
+    struct RecordingListener {
+        terminated: Mutex<Vec<(MachineId, u64)>>,
+        order: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RunTerminationListener for RecordingListener {
+        fn run_terminated(&self, machine: MachineId, generation: u64) {
+            self.terminated.lock().unwrap().push((machine, generation));
+            self.order.lock().unwrap().push("listener");
+        }
+    }
+
+    /// 终态桥只持弱引用：装配层被丢弃后必须真的析构，不能被桥的强引用吊住。
+    ///
+    /// 回归点：桥曾持有 `Arc<ManagerBackend>`，与
+    /// `ManagerBackend → WorkbenchEngine → RuntimeEngine → TerminalBridge` 组成
+    /// Arc 环，`Drop for GuestChannelService` 永不执行，端口与 owner 锁随进程存活
+    /// 而永不释放。这里用析构标记证明弱引用确实不延长寿命，同时证明授权依然被
+    /// 废止（安全动作不依赖适配器还活着）。
+    #[test]
+    fn terminal_bridge_does_not_keep_the_listener_alive() {
+        struct DropFlagListener(Arc<AtomicBool>);
+
+        impl RunTerminationListener for DropFlagListener {
+            fn run_terminated(&self, _machine: MachineId, _generation: u64) {}
+        }
+
+        impl Drop for DropFlagListener {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let machine = MachineId::new_v4();
+        let authority = Arc::new(RecordingAuthority::default());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let listener = Arc::new(DropFlagListener(dropped.clone()));
+        let bridge = TerminalBridge::new(authority.clone(), listener.clone());
+        drop(listener);
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the bridge must not keep the application listener alive"
+        );
+        // 装配层已析构：仍必须废止授权，且不能 panic。
+        RunTerminalObserver::session_terminated(&bridge, machine.as_uuid(), 9);
+        assert_eq!(*authority.terminated.lock().unwrap(), vec![(machine, 9)]);
+    }
+
+    /// 启动确认被拒（该代次在返回前已终止）时，不能把启动报成 `Running`。
+    ///
+    /// 回归点：以前 `start` 忽略确认结果，于是一个已终止代次仍被报成运行中，
+    /// 仓储写成 `Running`，配对被重新打开。现在改为如实返回 `Unverified`。
+    #[test]
+    fn a_start_confirmed_after_the_run_ended_is_unverified() {
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        let machine = MachineId::new_v4();
+        let listener = Arc::new(RecordingListener::default());
+
+        // 未接线（例如非 Windows 宿主装配 `NoEngine`）：不假装确认，也不阻断启动。
+        assert!(engine.confirm_start_live(machine, 4).is_ok());
+
+        engine.attach_run_session(
+            Arc::new(RecordingAuthority {
+                reject: true,
+                ..RecordingAuthority::default()
+            }),
+            listener.clone(),
+        );
+        let error = engine
+            .confirm_start_live(machine, 4)
+            .expect_err("a terminated generation must not be reported as running");
+        assert_eq!(error.code(), EngineErrorCode::Unverified);
+        assert!(error.message().contains("已结束"), "{error:?}");
+        assert!(
+            error.hint().is_some_and(|hint| hint.contains("观察")),
+            "the next step must be observation: {error:?}"
+        );
+
+        // 真正存活的代次仍然可以确认。
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        engine.attach_run_session(Arc::new(RecordingAuthority::default()), listener);
+        assert!(engine.confirm_start_live(machine, 4).is_ok());
+    }
+
+    /// 终态桥必须原样传代次，并且先废止授权、再关端口。
+    ///
+    /// 顺序不能用“都一样有效”含糊：反过来先关端口时，旧秘密在两件事之间仍能
+    /// 完成一次配对，而那正是必须废止的在途授权。
+    #[test]
+    fn terminal_bridge_revokes_before_closing_the_listener() {
+        let machine = MachineId::new_v4();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let authority = Arc::new(RecordingAuthority {
+            terminated: Mutex::new(Vec::new()),
+            order: order.clone(),
+            reject: false,
+        });
+        let listener = Arc::new(RecordingListener {
+            terminated: Mutex::new(Vec::new()),
+            order: order.clone(),
+        });
+        let bridge = TerminalBridge::new(authority.clone(), listener.clone());
+
+        RunTerminalObserver::session_terminated(&bridge, machine.as_uuid(), 5);
+
+        assert_eq!(
+            *authority.terminated.lock().unwrap(),
+            vec![(machine, 5)],
+            "the engine generation must be passed through unchanged"
+        );
+        assert_eq!(*listener.terminated.lock().unwrap(), vec![(machine, 5)]);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["authority", "listener"],
+            "revoking the secret must happen before closing the listener"
+        );
+    }
+
+    /// 没有控制句柄就不是“受控存活”：重开后的观察不能确认任何代次。
+    ///
+    /// 这条规则是“不依赖持久会话属性”的关键：仓库存着 `Running`，但本进程没有
+    /// QMP 会话时，引擎不可确认存活，配对必须保持阻断。
+    #[test]
+    fn a_session_without_a_control_handle_is_never_confirmed() {
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        let machine = MachineId::new_v4();
+        assert!(!engine.confirmed_survives(machine, &RunState::Running));
+        assert!(!engine.confirmed_survives(machine, &RunState::Paused));
+    }
 
     /// 资源不足必须在启动前阻断；未测得的 commit 不能当成不足。
     #[test]

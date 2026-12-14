@@ -9,6 +9,14 @@
 //! - 来宾不再上报运行代次；宿主在挑战/接受中提供权威代次；
 //! - 每个 Hello 携带当前运行绑定证明，秘密由宿主本次运行提供且不持久化；
 //! - 机器 UUID 由宿主配置的目标约束，不接受客户端自选身份。
+//!
+//! 协议 3.2 的变化（无 SSH、无共享剪贴板的首次配对）：
+//! - 首次配对的 Hello 可以**不带**运行证明：来宾此时还没有运行秘密；
+//! - 配对确认帧携带一份用「一次性凭证 + TLS exporter」密封的运行秘密，
+//!   来宾解出后只保存在内存，用于同一次运行内的重连；
+//! - 登记是两阶段的：宿主先发确认帧，收到 `pairing_receipt` 并校验后才写入
+//!   注册表并回 `pairing_committed`；3.1 端不认识这两个帧，已在协商阶段拒绝；
+//! - `Connect` 仍然必须提交运行证明，配对本身不打开任何会话或数据面。
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -105,13 +113,19 @@ pub struct Hello {
     /// 来宾随机数（64 位十六进制）。
     pub client_nonce: String,
     /// 当前运行绑定证明（64 位十六进制）。
-    pub run_proof: String,
+    ///
+    /// 首次配对时来宾还没有运行秘密，因此可以为 `None`；宿主只在配对窗口内、
+    /// 用一次性凭证证明代替它。`Connect` 意图必须携带，否则宿主拒绝。
+    #[serde(default)]
+    pub run_proof: Option<String>,
 }
 
 impl Hello {
     /// 校验不可信字段的结构与语义。
     ///
     /// 来宾不上报代次；旧客户端若携带 `generation` 字段会被未知字段拒绝。
+    /// 运行证明只在「已持有运行秘密」时出现，但它是否必需由意图决定，
+    /// 这里只校验格式，避免把“缺字段”与“证明错误”混成一个拒绝原因。
     pub fn validate(&self) -> ProtocolResult<()> {
         self.versions.validate()?;
         if self.machine_uuid.is_nil() {
@@ -125,10 +139,16 @@ impl Hello {
                 reason: "client nonce must be 32 bytes",
             });
         }
-        let proof = from_hex(&self.run_proof)?;
-        if proof.len() != 32 {
+        if let Some(proof) = &self.run_proof {
+            let proof = from_hex(proof)?;
+            if proof.len() != 32 {
+                return Err(ProtocolError::InvalidInput {
+                    reason: "run proof must be 32 bytes",
+                });
+            }
+        } else if self.intent != Intent::Pair {
             return Err(ProtocolError::InvalidInput {
-                reason: "run proof must be 32 bytes",
+                reason: "connect requires a run proof",
             });
         }
         Ok(())
@@ -184,6 +204,30 @@ pub struct PairingProof {
     pub guest_proof: String,
 }
 
+/// 来宾确认「已解出本次运行秘密」的回执。
+///
+/// 只在收到 `pairing_grant` 并成功解封后发送；宿主收到并校验它才会把身份
+/// 写入注册表。断线失败时不会有任何持久变更，也不会把已配对的旧记录撤销。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct PairingReceipt {
+    /// 回执 MAC（64 位十六进制）。
+    pub receipt_proof: String,
+}
+
+impl PairingReceipt {
+    /// 校验长度与字符集；不做隐式截断。
+    pub fn validate(&self) -> ProtocolResult<()> {
+        let proof = from_hex(&self.receipt_proof)?;
+        if proof.len() != 32 {
+            return Err(ProtocolError::InvalidInput {
+                reason: "pairing receipt must be 32 bytes",
+            });
+        }
+        Ok(())
+    }
+}
+
 /// 宿主确认与配对记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -196,6 +240,63 @@ pub struct PairingGrant {
     pub paired_at_unix_ms: u64,
     /// 宿主本次运行代次。
     pub host_generation: u64,
+    /// 用一次性凭证与 TLS exporter 密封的本次运行秘密。
+    ///
+    /// 只在配对成功后出现，且绑定到本通道、本配对转录与宿主代次；
+    /// 它不能被重放到另一条连接，也不能用旧凭证解封。
+    pub run_credential: RunCredential,
+}
+
+/// 密封后的运行凭据字段。
+///
+/// 线上只出现密文与 nonce，不出现运行秘密；长度固定，避免把畸形字段当成
+/// 可解析的认证材料。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RunCredential {
+    /// 密封数据所属的宿主运行代次，必须与 `host_generation` 一致。
+    pub host_generation: u64,
+    /// XChaCha20-Poly1305 nonce（48 位十六进制）。
+    pub nonce: String,
+    /// 密文与认证标签（96 位十六进制）。
+    pub ciphertext: String,
+}
+
+impl std::fmt::Debug for RunCredential {
+    /// 只输出代次与长度：密文本身不能用于授权，但不应该进入日志样本。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RunCredential")
+            .field("host_generation", &self.host_generation)
+            .field("nonce_len", &self.nonce.len())
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish()
+    }
+}
+
+impl RunCredential {
+    /// 校验字段长度与代次；任何不符都拒绝，不做截断。
+    pub fn validate(&self) -> ProtocolResult<()> {
+        validate_generation(self.host_generation)?;
+        crate::crypto::SealedRunCredential::from_hex(&self.nonce, &self.ciphertext)?;
+        Ok(())
+    }
+}
+
+/// 宿主确认「配对已写入持久注册表」。
+///
+/// 来宾只有收到这一帧才保存本地配对记录：它在宿主登记之后才发出，丢失时
+/// 来宾不会有“已配对”的本地状态，可以重新配对；反向（宿主已登记、来宾没
+/// 拿到）则不会发生，因为登记以回执为前提。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct PairingCommitted {
+    /// 与挑战一致的配对标识。
+    pub pairing_id: Uuid,
+    /// 宿主本次运行代次，必须与挑战一致。
+    pub host_generation: u64,
+    /// 登记完成时间（Unix 毫秒），仅用于显示与记录。
+    pub committed_at_unix_ms: u64,
 }
 
 /// 来宾请求建立会话。
@@ -297,6 +398,8 @@ pub enum GuestFrame {
     Hello(Hello),
     /// 配对证明。
     PairingProof(PairingProof),
+    /// 配对回执：已解出运行秘密。
+    PairingReceipt(PairingReceipt),
     /// 会话请求。
     SessionOpen(SessionOpen),
     /// 心跳。
@@ -315,6 +418,8 @@ pub enum HostFrame {
     PairingChallenge(PairingChallenge),
     /// 配对完成。
     PairingGrant(PairingGrant),
+    /// 配对已登记（回执校验通过并落盘后）。
+    PairingCommitted(PairingCommitted),
     /// 会话接受。
     SessionAccept(SessionAccept),
     /// 拒绝。
@@ -340,7 +445,54 @@ pub fn unix_ms_now() -> u64 {
 mod tests {
     use super::*;
 
-    /// 帧的 JSON 形状保持稳定，供对接文档与旧端解析。
+    /// 首次配对可以不带运行证明；已配对会话必须带，否则本地就拒绝。
+    ///
+    /// 该规则是凭据交接的前提：来宾在配对前根本没有运行秘密。它不降低
+    /// 会话门槛，因为 `Connect` 仍然无条件要求证明。
+    #[test]
+    fn first_pairing_hello_may_omit_the_run_proof() {
+        let mut hello = Hello {
+            intent: Intent::Pair,
+            versions: ProtocolRange::CURRENT,
+            capabilities: CapabilityOffer::implemented(),
+            machine_uuid: Uuid::from_u128(1),
+            fingerprint: Fingerprint::from_hex(&"aa".repeat(32)).unwrap(),
+            client_nonce: "bb".repeat(32),
+            run_proof: None,
+        };
+        assert!(hello.validate().is_ok());
+        hello.intent = Intent::Connect;
+        assert!(hello.validate().is_err());
+        hello.run_proof = Some("cc".repeat(32));
+        assert!(hello.validate().is_ok());
+        hello.run_proof = Some("cc".repeat(31));
+        assert!(hello.validate().is_err());
+    }
+
+    /// 配对确认里的运行凭据长度固定，畸形字段在解密前就被拒绝。
+    #[test]
+    fn pairing_grant_validates_the_sealed_credential() {
+        let valid = RunCredential {
+            host_generation: 2,
+            nonce: "00".repeat(24),
+            ciphertext: "11".repeat(48),
+        };
+        assert!(valid.validate().is_ok());
+
+        let short_ciphertext = RunCredential {
+            ciphertext: "11".repeat(32),
+            ..valid.clone()
+        };
+        assert!(short_ciphertext.validate().is_err());
+
+        let zero_generation = RunCredential {
+            host_generation: 0,
+            ..valid
+        };
+        assert!(zero_generation.validate().is_err());
+    }
+
+    /// 心跳帧的 JSON 形状保持稳定，供对接文档与旧端解析。
     #[test]
     fn heartbeat_frame_shape_is_stable() {
         let frame = GuestFrame::Ping(Ping { seq: 7 });

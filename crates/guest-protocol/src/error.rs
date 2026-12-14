@@ -36,6 +36,8 @@ pub enum DenialReason {
     PairingTokenMismatch,
     /// 同一配对窗口内的失败次数已用尽。
     PairingAttemptsExhausted,
+    /// 来宾没有在时限内回执“已收到运行秘密”，宿主因此没有登记本次配对。
+    PairingNotConfirmed,
     /// 对端证书的机器身份未在宿主注册表中。
     IdentityUnknown,
     /// 对端身份已被撤销；长期凭据立即失效。
@@ -68,6 +70,7 @@ impl DenialReason {
             Self::PairingAlreadyUsed => "pairing_already_used",
             Self::PairingTokenMismatch => "pairing_token_mismatch",
             Self::PairingAttemptsExhausted => "pairing_attempts_exhausted",
+            Self::PairingNotConfirmed => "pairing_not_confirmed",
             Self::IdentityUnknown => "identity_unknown",
             Self::IdentityRevoked => "identity_revoked",
             Self::MachineIdentityMismatch => "machine_identity_mismatch",
@@ -98,6 +101,9 @@ impl DenialReason {
             Self::PairingAlreadyUsed => "一次性配对凭证已被使用，请在宿主端重新生成",
             Self::PairingTokenMismatch => "核对宿主显示的配对凭证后重试",
             Self::PairingAttemptsExhausted => "配对尝试次数已用尽，请在宿主端重新生成凭证",
+            Self::PairingNotConfirmed => {
+                "来宾未确认收到运行秘密，本次没有登记；请在来宾完成输入后重试或重新生成配对码"
+            }
             Self::IdentityUnknown => "先在宿主端确认配对，再建立连接",
             Self::IdentityRevoked => "来宾身份已被撤销，需在宿主端重新配对",
             Self::MachineIdentityMismatch => "机器身份与已配对记录不一致，需重新配对",
@@ -240,6 +246,12 @@ pub enum ProtocolError {
     /// 未证明持有宿主本次运行秘密。
     #[error("run binding mismatch")]
     RunBindingMismatch,
+    /// 本地没有本次运行凭据（尚未配对，或配对后旧秘密已作废）。
+    ///
+    /// 单列这个原因，是为了让工具把“需要用户重新生成一次性配对码”与
+    /// “宿主拒绝了这份秘密”分开；两者面对的动作相同，但诊断含义不同。
+    #[error("no run credential for the current host run")]
+    RunCredentialMissing,
     /// 已配对记录的宿主身份与当前对端不一致。
     #[error("host identity does not match paired record")]
     HostIdentityMismatch,
@@ -349,6 +361,7 @@ impl ProtocolError {
             Self::MachineIdentityMismatch { .. } => "machine_identity_mismatch",
             Self::StaleGeneration => "stale_generation",
             Self::RunBindingMismatch => "run_binding_mismatch",
+            Self::RunCredentialMissing => "run_credential_missing",
             Self::HostIdentityMismatch => "host_identity_mismatch",
             Self::PairingConfirmationFailed => "pairing_confirmation_failed",
             Self::PeerRejectedChannel => "peer_rejected_channel",
@@ -406,6 +419,9 @@ impl ProtocolError {
             Self::MachineIdentityMismatch { .. } => "机器身份与记录不一致，检查存储或重新配对",
             Self::StaleGeneration => "旧运行代次已被取代，请使用新的运行实例，不要复用旧快照",
             Self::RunBindingMismatch => "使用宿主本次启动提供的运行绑定；旧快照不能复用当前通道",
+            Self::RunCredentialMissing => {
+                "在宿主互通页生成一次性配对码，并在 TaoVM Tools 的受保护输入中重新输入一次"
+            }
             Self::HostIdentityMismatch => "宿主身份已变化，需在宿主端重新配对",
             Self::PairingConfirmationFailed => "宿主未能证明配对凭证，核对凭证与系统时间后重试",
             Self::PeerRejectedChannel => "确认宿主已保留本机配对记录；必要时重新配对",
@@ -444,6 +460,8 @@ impl ProtocolError {
             Self::MachineIdentityMismatch { .. } => DenialReason::MachineIdentityMismatch,
             Self::StaleGeneration => DenialReason::StaleGeneration,
             Self::RunBindingMismatch => DenialReason::RunBindingMismatch,
+            // 来宾本地缺少凭据不是宿主可判断的状态；不能借拒绝帧把它报给对端。
+            Self::RunCredentialMissing => DenialReason::MalformedRequest,
             Self::NotPaired => DenialReason::MalformedRequest,
             _ => DenialReason::Internal,
         }

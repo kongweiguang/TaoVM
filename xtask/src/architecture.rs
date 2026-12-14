@@ -187,6 +187,9 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
             // free-space reserve; these stay adapter concerns, not layer deps.
             "sha2",
             "fs2",
+            // 引擎终态回调按公开机器 id（uuid）废止授权；只是 id 类型，
+            // 不带来加密、存储或平台能力。
+            "uuid",
         ],
     ),
     // Runtime verification adapter: no UI, storage or platform crate. Process
@@ -284,11 +287,14 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
         ],
     ),
     // Guest tool: no UI, no storage layer; platform keystore is shared with the
-    // host adapter and contains no plaintext fallback.
+    // host adapter and contains no plaintext fallback. `rpassword` is the only
+    // terminal helper: it opens the controlling tty so the one-time pairing code
+    // never travels through stdin/stdout, config, arguments or environment.
     (
         "taovm-tools",
         &[
             "guest-protocol",
+            "rpassword",
             "serde",
             "serde_json",
             "taovm-secure-store",
@@ -314,9 +320,18 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
         ],
     ),
     // Platform keystore adapter; it must never depend on the UI or storage layers.
+    // macOS uses the Security.framework generic-password API (only compiled on
+    // macOS); Windows uses DPAPI. Neither path has a plaintext fallback.
     (
         "taovm-secure-store",
-        &["guest-protocol", "sha2", "windows-dpapi", "zeroize"],
+        &[
+            "guest-protocol",
+            "security-framework",
+            "security-framework-sys",
+            "sha2",
+            "windows-dpapi",
+            "zeroize",
+        ],
     ),
     // P15b control plane: protocol, DPAPI-protected secrets, named pipe and the
     // desktop host thread. It may call the manager/application use cases but has

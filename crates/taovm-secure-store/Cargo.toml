@@ -1,11 +1,12 @@
 # @author kongweiguang
 #
 # 平台安全存储适配器：宿主配对服务与来宾 Tools 共用同一份实现。
-# Windows 使用 DPAPI；其他平台明确不可用，不提供明文或仅 ACL 的回退。
+# Windows 使用 DPAPI，macOS 使用登录 Keychain；其他平台明确不可用，
+# 不提供明文或仅 ACL 的回退。
 
 [package]
 name = "taovm-secure-store"
-description = "TaoVM 平台安全存储适配器（Windows DPAPI）"
+description = "TaoVM 平台安全存储适配器（Windows DPAPI / macOS Keychain）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,6 +24,14 @@ zeroize.workspace = true
 # DPAPI 是计划指定的 Windows 凭据保护方式。用它而不是"文件权限 + 自造密钥"，
 # 是因为后者在一个用户态进程被读取时就等于明文。
 windows-dpapi.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS 来宾的持久身份与配对记录落到登录 Keychain 的 generic password 槽位。
+# 只做安全封装（Security.framework 的公开 SecItem API），不自造文件格式；
+# 该路径只在 macOS 上编译，Windows 构建不会链接它。
+security-framework = { version = "3.7", default-features = false }
+# 只用 `errSecItemNotFound` 常量判断“槽位不存在”，不靠硬编码错误码。
+security-framework-sys = { version = "2.17", default-features = false }
 
 [lints]
 workspace = true

@@ -36,11 +36,23 @@ pub use taovm_secure_store::{HOST_UUID_SLOT, PlatformSecretStore, is_platform_un
 /// 通道数据根的目录名；每台虚拟机在 `<数据根>/guest/<uuid>/` 下拥有独立身份。
 pub const CHANNEL_DIR: &str = "guest";
 
+/// 用系统 CSPRNG 生成 32 字节运行秘密。
+///
+/// 放在适配器里是因为它已经拥有协议库的随机源与 `RunBinding`；应用层只经
+/// `RunSecretSource` 端口取用，不引入加密库。失败即错误，不透化为弱随机；
+/// 调用方（发放器）在失败时保持配对阻断。
+pub fn generate_run_secret() -> Result<[u8; 32], GuestHostError> {
+    guest_protocol::crypto::random_nonce().map_err(|_| {
+        GuestHostError::new("secret_generation_failed", "系统随机源不可用")
+            .with_hint("检查系统熵源后重试；TaoVM 不会生成弱随机运行秘密")
+    })
+}
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -60,6 +72,54 @@ use guest_protocol::session::ChannelPolicy;
 use guest_protocol::wire::unix_ms_now;
 use guest_protocol::{SessionDataContext, SessionObserver};
 use uuid::Uuid;
+
+/// 监听准入：限制 TLS 完成前的并发连接数与线程数。
+///
+/// 设计取舍：
+/// - 只有 accept 线程递增、worker 线程递减，所以“先检查再 accept”不会超限；
+/// - 达到上限时**不 accept**：新连接留在内核 backlog，来宾的 TLS 握手会超时
+///   （`timeout` 可重试），而不是创建无界线程，也不会在未认证阶段返回一个
+///   看上去像身份/授权失败的错误；
+/// - backlog 满后由操作系统拒绝连入，仍然有界。
+struct Admission {
+    limit: usize,
+    in_flight: AtomicUsize,
+}
+
+impl Admission {
+    /// 以上限构造共享准入器；上限来自协议策略，产品里不会另设更大值。
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            in_flight: AtomicUsize::new(0),
+        })
+    }
+
+    /// 尝试占用一个槽位；达到上限时返回 `None`，由 accept 线程稍后重试。
+    fn try_acquire(self: &Arc<Self>) -> Option<AdmissionGuard> {
+        if self.in_flight.load(Ordering::SeqCst) >= self.limit {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        Some(AdmissionGuard(Arc::clone(self)))
+    }
+
+    /// 当前占用数（诊断与回归测试用）。
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+}
+
+/// 槽位守卫：worker 结束（包括线程创建失败、握手超时、会话关闭）时释放。
+struct AdmissionGuard(Arc<Admission>);
+
+impl Drop for AdmissionGuard {
+    /// 递减占用数；这是唯一把槽位归还给 accept 线程的路径。
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// 锁中毒恢复：一个持有者的 panic 不应让整个通道永久不可用。
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -342,6 +402,11 @@ pub struct GuestHostStatus {
     pub listener: ListenerState,
     /// 本通道宿主身份 UUID。
     pub host_uuid: Option<Uuid>,
+    /// 本通道宿主证书指纹（SPKI SHA-256，小写十六进制）。
+    ///
+    /// 只在宿主权威已加载（通道运行中）时存在。互通页用它给用户核对指纹，
+    /// 来宾可在配对前用 `host_fingerprint` 预固定；离线状态不推断。
+    pub host_fingerprint: Option<String>,
     /// 宿主权威运行代次。
     pub run_generation: Option<u64>,
     /// 当前配对窗口。
@@ -363,6 +428,7 @@ impl GuestHostStatus {
         Self {
             listener: ListenerState::Stopped,
             host_uuid: None,
+            host_fingerprint: None,
             run_generation: None,
             pairing: None,
             paired_guests: Vec::new(),
@@ -420,7 +486,7 @@ impl GuestHostError {
             "secure_store_unavailable",
             "当前平台没有可用的系统安全存储适配",
         )
-        .with_hint("Windows 使用 DPAPI；macOS Keychain 适配尚未接入，配对保持未就绪")
+        .with_hint("Windows 使用 DPAPI；macOS 使用登录 Keychain（本构建未在真实 Mac 验证）；Linux 密钥环尚未适配，配对保持未就绪")
     }
 
     /// 安全存储读写出错（文件损坏、权限或解封失败）。
@@ -602,6 +668,8 @@ impl SessionObserver for ChannelObserver {
 /// 一台机器的通道。
 struct Channel {
     host_uuid: Uuid,
+    /// 宿主身份指纹；与宿主证书同一份身份，供界面展示给用户核对。
+    host_fingerprint: String,
     run_generation: u64,
     /// 运行绑定的摘要（`SHA-256(domain || generation || secret)`）。
     ///
@@ -615,6 +683,12 @@ struct Channel {
     stop: Arc<AtomicBool>,
     listener_addr: Option<SocketAddr>,
     listener_error: Arc<Mutex<Option<String>>>,
+    /// 监听准入；只在 TLS 完成前限制线程数，状态快照不暴露内部计数。
+    ///
+    /// 生产路径不需要从 Channel 读它（accept 线程自己持有 `Arc`），只有回归
+    /// 测试通过服务查询占用数，所以这里按测试构建存在。
+    #[cfg(test)]
+    admission: Arc<Admission>,
     accept: Option<JoinHandle<()>>,
     monitor: Arc<Mutex<Monitor>>,
 }
@@ -637,6 +711,7 @@ impl Channel {
         GuestHostStatus {
             listener,
             host_uuid: Some(self.host_uuid),
+            host_fingerprint: Some(self.host_fingerprint.clone()),
             run_generation: Some(self.run_generation),
             pairing: self.authority.pairing_info().map(|info| PairingWindowView {
                 expires_in_ms: info.expires_in_ms,
@@ -981,6 +1056,12 @@ impl GuestChannelService {
         let stop = Arc::new(AtomicBool::new(false));
         let listener_error = Arc::new(Mutex::new(None));
         let monitor = Arc::new(Mutex::new(Monitor::default()));
+        // 准入上限直接取协议策略：与 `serve_inner` 的 busy 判断同源，不在产品里
+        // 另设一个更大的“隐藏上限”。
+        let admission = Admission::new(self.settings.policy.max_concurrent_connections);
+        // 指纹来自即将装入通道的同一份宿主身份；在 `Arc` 包装前提取，避免
+        // 从注册表或界面输入推断“宿主是谁”。
+        let host_fingerprint = authority.identity().fingerprint().as_str().to_owned();
         let authority = Arc::new(authority);
         let accept = spawn_acceptor(
             listener,
@@ -988,9 +1069,11 @@ impl GuestChannelService {
             Arc::clone(&stop),
             Arc::clone(&monitor),
             Arc::clone(&listener_error),
+            Arc::clone(&admission),
         )?;
         let channel = Channel {
             host_uuid,
+            host_fingerprint,
             run_generation: binding.generation(),
             binding_digest,
             _owner: owner,
@@ -998,6 +1081,8 @@ impl GuestChannelService {
             stop,
             listener_addr: Some(addr),
             listener_error,
+            #[cfg(test)]
+            admission,
             accept: Some(accept),
             monitor,
         };
@@ -1196,6 +1281,16 @@ impl GuestChannelService {
     pub fn is_listening(&self, machine: Uuid) -> bool {
         self.status(machine).is_listening()
     }
+
+    /// 当前 TLS 完成前占用的准入槽位数（仅回归测试使用）。
+    ///
+    /// 不进入公开快照：界面关心的是“是否在监听/已连接”，准入计数是实现细节。
+    #[cfg(test)]
+    fn admitted_connections(&self, machine: Uuid) -> Option<usize> {
+        lock(&self.channels)
+            .get(&machine)
+            .map(|channel| channel.admission.in_flight())
+    }
 }
 impl Drop for GuestChannelService {
     /// 析构时尽力关闭监听与线程，避免测试或命令行进程遗留后台套接字。
@@ -1216,12 +1311,20 @@ fn spawn_acceptor(
     stop: Arc<AtomicBool>,
     monitor: Arc<Mutex<Monitor>>,
     listener_error: Arc<Mutex<Option<String>>>,
+    admission: Arc<Admission>,
 ) -> Result<JoinHandle<()>, GuestHostError> {
     thread::Builder::new()
         .name("taovm-guest-accept".to_owned())
         .spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
+                // 先取准入槽位再 accept：达到上限时连接留在 backlog，由内核排队；
+                // 来宾的握手会超时（可重试），不会创建无界线程。
+                let Some(guard) = admission.try_acquire() else {
+                    workers.retain(|handle| !handle.is_finished());
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
                 match listener.accept() {
                     Ok((tcp, _peer)) => {
                         workers.retain(|handle| !handle.is_finished());
@@ -1231,6 +1334,9 @@ fn spawn_acceptor(
                         match thread::Builder::new()
                             .name("taovm-guest-serve".to_owned())
                             .spawn(move || {
+                                // 槽位随 worker 一起释放；线程创建失败时闭包
+                                // 被丢弃，守卫同样会归还槽位。
+                                let _guard = guard;
                                 serve_connection(
                                     worker_authority,
                                     tcp,
@@ -1248,10 +1354,12 @@ fn spawn_acceptor(
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        drop(guard);
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(error) => {
                         *lock(&listener_error) = Some(format!("监听失败：{}", error.kind()));
+                        drop(guard);
                         break;
                     }
                 }
@@ -1449,10 +1557,10 @@ mod tests {
             identity,
             Box::new(MemorySecureStore::new()),
             addr,
-            RunSecret::from_bytes(generation_secret),
             test_policy(),
         )
-        .unwrap();
+        .unwrap()
+        .with_run_secret(RunSecret::from_bytes(generation_secret));
         let offer = CapabilityOffer::implemented().with_optional(optional);
         client.set_capabilities(offer).unwrap();
         client
@@ -1490,14 +1598,30 @@ mod tests {
             target,
         )
         .unwrap();
-        GuestClient::new(
-            identity,
-            Box::new(handle),
-            addr,
-            RunSecret::from_bytes(generation_secret),
-            test_policy(),
+        GuestClient::new(identity, Box::new(handle), addr, test_policy())
+            .unwrap()
+            .with_run_secret(RunSecret::from_bytes(generation_secret))
+    }
+
+    /// 首次配对前的来宾：没有运行秘密，只有持久身份。
+    ///
+    /// 凭据必须由产品通道的配对确认交付；预置秘密会掩盖适配器/协议之间
+    /// 的交接断点。
+    fn guest_from_unseeded(
+        store: &Arc<Mutex<MemorySecureStore>>,
+        target: Uuid,
+        addr: SocketAddr,
+    ) -> GuestClient {
+        let mut handle = MemoryStoreHandle {
+            inner: Arc::clone(store),
+        };
+        let identity = guest_protocol::identity::load_or_create_identity(
+            &mut handle,
+            IdentityRole::Guest,
+            target,
         )
-        .unwrap()
+        .unwrap();
+        GuestClient::new(identity, Box::new(handle), addr, test_policy()).unwrap()
     }
 
     /// 启动通道并取出监听地址；失败直接用 panic 给出明确原因。
@@ -1514,6 +1638,15 @@ mod tests {
         assert_eq!(offer.code_hex.len(), 64);
         assert!(offer.code_hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
         PairingToken::from_hex(&offer.code_hex).unwrap()
+    }
+
+    /// 运行秘密来自系统 CSPRNG：长度正确，两次调用不相同。
+    #[test]
+    fn run_secret_generation_uses_fresh_randomness() {
+        let first = generate_run_secret().unwrap();
+        let second = generate_run_secret().unwrap();
+        assert_eq!(first.len(), 32);
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -1546,6 +1679,12 @@ mod tests {
         assert!(addr.ip().is_loopback(), "listener must stay on loopback");
         assert_eq!(status.run_generation, Some(4));
         assert!(status.host_uuid.is_some());
+        let fingerprint = status
+            .host_fingerprint
+            .clone()
+            .expect("a running channel must expose the host fingerprint");
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert!(status.paired_guests.is_empty());
         assert!(status.pairing.is_none());
         // 未开启窗口时不允许未知证书进入握手。
@@ -1560,6 +1699,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "secure_store_unavailable");
         assert!(service.status(Uuid::new_v4()).paired_guests.is_empty());
+    }
+
+    /// 产品的首次配对路径：来宾没有运行秘密，凭据由适配器的通道交付。
+    ///
+    /// 这是 P12e 的产品级断言：不只是协议库自测，而是经过 `GuestChannelService`
+    /// 的真实回环监听、平台存储抽象与配对窗口。
+    #[test]
+    fn first_pairing_through_the_service_hands_off_the_run_credential() {
+        let service = service_with("handoff", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let addr = listening(&service, machine, RunBinding::new(1, [0x5au8; 32]).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let store = guest_store();
+        let mut client = guest_from_unseeded(&store, machine, addr);
+        assert!(!client.has_run_credential());
+
+        client.pair(&token_from(&offer)).unwrap();
+        assert!(client.has_run_credential());
+        assert_eq!(client.run_credential_generation(), Some(1));
+        let mut session = client.open_session().unwrap();
+        session.run_heartbeats(1).unwrap();
+        assert_eq!(service.status(machine).paired_guests.len(), 1);
+
+        // 新进程只有配对记录，没有凭据；必须重新走一次配对码。
+        let mut restarted = guest_from_unseeded(&store, machine, addr);
+        assert_eq!(
+            restarted.open_session().unwrap_err().code(),
+            "run_credential_missing"
+        );
     }
 
     #[test]
@@ -1601,6 +1769,18 @@ mod tests {
         let paired = service.status(machine);
         assert!(paired.pairing.is_none(), "token must be consumed");
         assert_eq!(paired.paired_guests.len(), 1);
+        // 互通页展示的宿主指纹必须就是来宾配对记录里固定下来的那一枚。
+        assert_eq!(
+            paired.host_fingerprint.as_deref(),
+            Some(
+                unpaired
+                    .paired_host()
+                    .expect("the guest must keep the paired host record")
+                    .host
+                    .fingerprint
+                    .as_str()
+            )
+        );
         assert_eq!(paired.paired_guests[0].machine_uuid, machine);
         assert_eq!(
             paired.paired_guests[0].fingerprint,
@@ -1617,8 +1797,14 @@ mod tests {
                 .is_some_and(|session| session.is_open())
         });
         let live = service.status(machine).session.unwrap();
-        assert_eq!(live.protocol_major, 3);
-        assert_eq!(live.protocol_minor, 0);
+        // 用协议库的当前版本断言，避免每次次版本变化都手改一个数字。
+        assert_eq!(
+            (live.protocol_major, live.protocol_minor),
+            (
+                guest_protocol::version::CURRENT_VERSION.major,
+                guest_protocol::version::CURRENT_VERSION.minor
+            )
+        );
         assert_eq!(
             live.capabilities,
             Capability::CORE
@@ -1678,8 +1864,13 @@ mod tests {
         );
     }
 
+    /// 配对不再要求来宾预先持有本次运行秘密：授权来自一次性凭证。
+    ///
+    /// P12e 之前配对 Hello 必须带当前运行秘密，而无 SSH 的首次配对没有这条
+    /// 投递路径。现在旧秘密的来宾也能完成配对，但确认帧会把它替换成**当前**
+    /// 运行凭据；旧秘密本身仍然不能建立会话（由同代次换秘密的用例覆盖）。
     #[test]
-    fn wrong_run_secret_is_rejected_and_recorded() {
+    fn pairing_replaces_a_stale_run_secret_with_the_current_credential() {
         let service = service_with("runbinding", Arc::new(MemoryStores::default()));
         let machine = Uuid::new_v4();
         let host_secret = [5u8; 32];
@@ -1693,17 +1884,14 @@ mod tests {
         };
         let offer = service.begin_pairing(machine).unwrap();
         let mut stale = guest(machine, addr, [6u8; 32], &[]);
-        let error = stale.pair(&token_from(&offer)).unwrap_err();
-        assert_eq!(error.code(), "run_binding_mismatch");
-        wait_until("failure recorded", || {
-            service
-                .status(machine)
-                .last_failure
-                .as_ref()
-                .is_some_and(|failure| failure.code == "run_binding_mismatch")
-        });
-        // 运行绑定失败不创建配对记录。
-        assert!(service.status(machine).paired_guests.is_empty());
+        stale.pair(&token_from(&offer)).unwrap();
+        assert_eq!(stale.run_credential_generation(), Some(1));
+
+        // 配对之后用的是宿主当前秘密，而不是启动时那个错误值。
+        let mut session = stale.open_session().unwrap();
+        session.run_heartbeats(1).unwrap();
+        assert_eq!(service.status(machine).paired_guests.len(), 1);
+        assert!(service.status(machine).last_failure.is_none());
     }
 
     #[test]
@@ -2208,5 +2396,69 @@ mod tests {
         assert!(service.stop_if_generation(machine, 6));
         assert!(!service.is_listening(machine));
         assert!(!service.stop_if_generation(machine, 6));
+    }
+
+    /// 回归：TLS 完成前的并发/线程有上限；满额时新来宾得到可重试的超时。
+    ///
+    /// 旧实现每 accept 一条连接就创建一个线程并直接进入 TLS 握手；本地进程
+    /// 可以用少量连接撑出无界线程。现在准入槽位取协议策略上限，满额时不再
+    /// accept，连接留在内核 backlog，来宾看到可重试的握手超时。
+    #[test]
+    fn listener_admission_bounds_workers_and_keeps_errors_retryable() {
+        let settings = GuestChannelSettings {
+            channel_root: channel_root("admission"),
+            policy: ChannelPolicy {
+                heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+                handshake_timeout: Duration::from_secs(3),
+                frame_timeout: Duration::from_secs(1),
+                max_concurrent_connections: 1,
+                ..ChannelPolicy::DEFAULT
+            },
+        };
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let addr = listening(&service, machine, RunBinding::new(1, [0x71u8; 32]).unwrap());
+
+        // 一个不完成握手的 TCP 连接占住唯一的准入槽位。
+        let blocker = TcpStream::connect(addr).unwrap();
+        wait_until("admission taken", || {
+            service.admitted_connections(machine) == Some(1)
+        });
+
+        // 来宾握手超时属于可重试错误，不是身份/授权失败。
+        let store = guest_store();
+        let mut handle = MemoryStoreHandle {
+            inner: Arc::clone(&store),
+        };
+        let identity = guest_protocol::identity::load_or_create_identity(
+            &mut handle,
+            IdentityRole::Guest,
+            machine,
+        )
+        .unwrap();
+        let short_policy = ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+            handshake_timeout: Duration::from_secs(1),
+            frame_timeout: Duration::from_secs(2),
+            ..ChannelPolicy::DEFAULT
+        };
+        let mut blocked = GuestClient::new(identity, Box::new(handle), addr, short_policy).unwrap();
+        let error = blocked
+            .pair(&PairingToken::generate().unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "timeout");
+        assert!(error.retryable());
+        assert_eq!(service.admitted_connections(machine), Some(1));
+
+        // 释放槽位后同一来宾可以完成配对与会话。
+        drop(blocker);
+        wait_until("admission released", || {
+            service.admitted_connections(machine) == Some(0)
+        });
+        let offer = service.begin_pairing(machine).unwrap();
+        blocked.pair(&token_from(&offer)).unwrap();
+        let mut session = blocked.open_session().unwrap();
+        session.run_heartbeats(1).unwrap();
+        assert!(service.admitted_connections(machine).unwrap() <= 1);
     }
 }

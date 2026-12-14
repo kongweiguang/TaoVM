@@ -1,14 +1,15 @@
 // @author kongweiguang
 
-//! 来宾互通用例（P12c）：配对前置条件、一次性配对码、连接能力与撤销。
+//! 来宾互通用例（P12c/P12e）：配对前置条件、一次性配对码、运行秘密签发、连接能力与撤销。
 //!
 //! 这个模块只做三件事，刻意不做第四件：
 //!
 //! 1. **把"由用户主动发起"变成代码约束**：首次配对只在虚拟机处于已观测运行
 //!    状态、且运行会话被引擎确认后才允许开始；界面上的一个按钮不能绕过它。
-//! 2. **把运行秘密的来源限定为真实后端会话**：配对需要宿主本次运行秘密，
-//!    它只能来自 [`GuestRunCredentials`] 端口。应用层不生成秘密，也不接受
-//!    调用方传入的秘密，因此不存在"任意调用者伪造一次运行"的入口。
+//! 2. **把运行秘密的来源限定为引擎确认的受控存活代次**：凭据只能通过
+//!    [`GuestRunCredentials`] 端口取得；签发由 [`RunSecretIssuer`] 在用户主动
+//!    开始配对时完成，而“存活”只来自引擎适配器调用的 [`RunSessionAuthority`]。
+//!    仓储里的会话记录、界面点击都不能代替存活证明；没有它就 fail closed。
 //! 3. **把适配器事实整理成界面可渲染的只读快照**：监听状态、配对窗口、
 //!    已配对来宾、当前连接的协商能力与最后错误，都在快照里，界面不推断。
 //!
@@ -29,8 +30,8 @@ use crate::ports::MachineRepository;
 /// 宿主本次运行的绑定参数：权威运行代次与 32 字节运行秘密。
 ///
 /// 不实现 `Clone`，`Debug` 固定打码，离开作用域即清零。它只能由
-/// [`GuestRunCredentials`] 的实现构造，且该实现必须把秘密来源绑定到真实
-/// 运行会话（引擎启动时下发的那份），不能从配置、命令行或缓存里编造。
+/// [`RunSecretIssuer`] 按引擎确认的受控存活代次签发，或由测试夹具构造；
+/// 不接受调用方传入秘密的入口。
 pub struct GuestRunCredential {
     generation: u64,
     secret: [u8; 32],
@@ -76,17 +77,26 @@ impl Drop for GuestRunCredential {
 
 /// 运行凭据的当前可用性。
 ///
-/// 三种状态必须分开，因为界面给出的下一步完全不同：没有会话要去启动，
-/// 会话未被确认要去观察，后端没提供秘密则必须等引擎接入。
+/// 四种状态必须分开，因为界面给出的下一步完全不同：没有会话要去启动；引擎
+/// 还没确认受控存活要检查引擎接线；已确认但尚未签发是正常状态（开始配对时
+/// 才签发）；已签发才是可直接启动通道的凭据。
+///
+/// `ReadyToIssue` 不是阻断：快照只读、不得生成秘密，因此“可以配对但还没有
+/// 秘密”必须在快照里表现为可开始配对，而不是把按钮永久禁用。
 pub enum GuestRunCredentialState {
-    /// 可以配对：来自已确认运行会话的代次与秘密。
+    /// 可以配对：已经签发、来自引擎确认代次的秘密。
     Available(GuestRunCredential),
+    /// 引擎已确认该代次受控存活，但用户还没发起配对；签发发生在用户动作里。
+    ReadyToIssue {
+        /// 引擎确认的运行代次。
+        generation: u64,
+    },
     /// 没有活动运行会话。
     NoSession {
         /// 面向用户的原因。
         reason: String,
     },
-    /// 有会话，但后端尚未提供本次运行秘密。
+    /// 有会话，但引擎尚未确认受控存活、或签发失败。
     Unavailable {
         /// 面向用户的原因。
         reason: String,
@@ -100,6 +110,10 @@ impl fmt::Debug for GuestRunCredentialState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Available(_) => formatter.write_str("Available(«redacted»)"),
+            Self::ReadyToIssue { generation } => formatter
+                .debug_struct("ReadyToIssue")
+                .field("generation", generation)
+                .finish(),
             Self::NoSession { reason } => formatter
                 .debug_struct("NoSession")
                 .field("reason", reason)
@@ -113,178 +127,267 @@ impl fmt::Debug for GuestRunCredentialState {
     }
 }
 
-/// 运行秘密端口。
+/// 运行凭据端口。
 ///
-/// 实现必须按虚拟机读取真实运行会话：只有引擎启动并确认过的会话才可能提供
-/// 本次运行秘密。应用层用它决定"能否配对"，不把任何用户输入当作秘密。
+/// 读与签发分开是刻意的：界面刷新可以高频调用 `state`，但它**不得**生成秘密；
+/// 只有用户主动开始配对/重连时，用例才调用 `issue_for_pairing`。
 pub trait GuestRunCredentials: Send + Sync {
-    /// 查询某台虚拟机的运行凭据。
-    fn credential(&self, id: MachineId) -> GuestRunCredentialState;
+    /// 只读状态；实现不得生成、缓存或持久化秘密。
+    fn state(&self, id: MachineId) -> GuestRunCredentialState;
 
-    /// 只保留 `keep_generation` 的运行秘密，其它代次的记录立即清除。
-    ///
-    /// 为什么不给调用方先读再清：读取与清除之间可能已经交付了新会话的秘密。
-    /// 实现必须在一把锁里比较代次并删除，因此调用方只提供"哪一代仍有效"，
-    /// 不能在旧代次上误删新一代，也不要求先打开互通页才收敛。
-    fn retain_generation(&self, id: MachineId, keep_generation: Option<u64>);
+    /// 用户主动开始配对/重连时调用；只有引擎确认过的受控存活代次才会签发。
+    fn issue_for_pairing(&self, id: MachineId) -> GuestRunCredentialState;
 }
 
-/// 引擎在会话开始/结束时调用的最小接口。
+/// 引擎适配器可写的唯一“受控存活”事实。
 ///
-/// 这是 engine→manager 交付运行秘密的**唯一**窄契约：
-/// - 引擎在会话真正开始（进程已启动、代次已固定）后调用 `begin` 交付代次与 32 字节秘密；
-/// - 会话停止、崩溃或代次被取代时调用 `end`；`end` 只清除**同代次**的记录，
-///   迟到/重复的关闭不能抹掉新会话的秘密；
-/// - 秘密只保存在内存，不落盘、不进日志/命令行；缺少交付时上层保持“未就绪”。
-///
-/// 产品当前的正常运行引擎没有受保护的通道把秘密送进来宾，因此它不调用这个接口；
-/// 互通在“会话已确认但无交付秘密”时保持未就绪（不会回退到明文 token）。接入受
-/// 保护的注入通道后，由装配层在会话确认后调用。调用方不能是 UI/CLI/MCP。
-pub trait RunSessionCredentialSink: Send + Sync {
-    /// 交付本次运行代次与秘密；调用前引擎必须已确认会话代次。
-    fn begin(
-        &self,
-        machine: MachineId,
-        generation: u64,
-        secret: [u8; 32],
-    ) -> Result<(), ServiceError>;
+/// 设计约束（不可放宽）：
+/// - 只有引擎在**真实启动/接管成功且仍受本进程控制**后调用 `confirm_live`；
+/// - 仓储里的 `RunSession`/生命周期记录只是应用层的一致性与展示事实，**不能**
+///   代替这里；UI、CLI、MCP 和普通服务层都不得调用；
+/// - `terminate` 只清除同代次记录，迟到的旧会话关闭不能抹掉新会话；
+/// - 没有这条事实时发放器 fail closed，配对保持未就绪。
+pub trait RunSessionAuthority: Send + Sync {
+    /// 记录某代次已由引擎确认受控存活；重复调用是幂等的，旧代次的迟到确认不会降级。
+    fn confirm_live(&self, machine: MachineId, generation: u64) -> Result<(), ServiceError>;
 
-    /// 结束本次运行；只清除同一代次的记录。
-    fn end(&self, machine: MachineId, generation: u64);
+    /// 会话终止、崩溃或被取代：只清除同代次的存活记录与秘密。
+    fn terminate(&self, machine: MachineId, generation: u64);
 }
 
-/// 只读查询侧：只返回与指定代次完全匹配的凭据。
-pub trait RunSessionCredentialQuery: Send + Sync {
-    /// 本次运行的凭据；代次不匹配或已结束时返回 `None`。
-    fn credential(&self, machine: MachineId, generation: u64) -> Option<GuestRunCredential>;
+/// 32 字节运行秘密的随机源端口。
+///
+/// 应用层不引入加密库：装配层提供系统 CSPRNG（guest-protocol 的 ring 实现），
+/// 失败时发放器 fail closed，绝不退化为时间/PID 派生。
+pub trait RunSecretSource: Send + Sync {
+    /// 生成 32 字节高熵秘密；失败原因不含秘密本身。
+    fn generate(&self) -> Result<[u8; 32], ServiceError>;
 }
 
-/// 进程内的运行秘密账本。
+/// 进程内的运行秘密发放器。
 ///
-/// 实现 [`RunSessionCredentialSink`] 与 [`RunSessionCredentialQuery`]。秘密只在内存，
-/// 每台虚拟机只保留最新一次运行；新代次覆盖旧代次，`end` 只删除匹配代次。
+/// 生命周期：
+/// - `confirm_live` 记录引擎确认的代次（新代次覆盖旧代次并清掉旧秘密）；
+/// - 已终止的代次永远不会被重新声明为存活（代次水位只增不减）；
+/// - `issue_for_pairing` 在同一代次上只签发一次，重发配对码、同代次重连复用
+///   同一秘密；签发后只在内存；
+/// - `terminate` 清除同代次并抬高水位；应用退出时进程内存自然消失；
+/// - 没有存活记录时任何路径都不签发（fail closed）。
+pub struct RunSecretIssuer {
+    source: std::sync::Arc<dyn RunSecretSource>,
+    inner: Mutex<IssuerState>,
+}
+
 #[derive(Default)]
-pub struct RunSessionCredentialLedger {
-    entries: Mutex<BTreeMap<MachineId, GuestRunCredential>>,
+struct IssuerState {
+    live: BTreeMap<MachineId, u64>,
+    secrets: BTreeMap<MachineId, GuestRunCredential>,
+    /// 已终止（或已被取代）的最高代次水位，只增不减。
+    ///
+    /// 为什么必须有这个水位：`terminate` 与 `confirm_live` 的到达顺序不由引擎控制。
+    /// 监督线程会在 `runtime.start` 向调用方返回之前就把“来宾立刻关机/崩溃”写成
+    /// 终态并通知一次终止，于是 `terminate(g)` 合法地先于 `confirm_live(g)` 到达。
+    /// 只看 `live` 会让这条迟到的确认把一个已经结束的代次重新登记为存活，之后
+    /// 仓储写成 Running，`issue_for_pairing` + `channels.start` 就能给一条已死的
+    /// 运行绑上回环监听和配对窗口。水位让“同一代次结束后永不复活”成为单调事实。
+    retired: BTreeMap<MachineId, u64>,
 }
 
-impl RunSessionCredentialLedger {
-    /// 创建空账本。
-    pub fn new() -> Self {
-        Self::default()
+impl RunSecretIssuer {
+    /// 用系统 CSPRNG 端口构造；构造本身不生成任何秘密。
+    pub fn new(source: std::sync::Arc<dyn RunSecretSource>) -> Self {
+        Self {
+            source,
+            inner: Mutex::new(IssuerState::default()),
+        }
     }
 
-    /// 交付一次运行凭据；代次 0 无意义，直接拒绝。
+    /// 引擎确认的受控存活代次；没有时为 `None`。
+    pub fn live_generation(&self, machine: MachineId) -> Option<u64> {
+        lock_issuer(&self.inner).live.get(&machine).copied()
+    }
+
+    /// 是否没有任何已确认存活代次与已签发秘密（诊断用，不暴露秘密）。
     ///
-    /// 同一虚拟机的新交付覆盖旧记录：多一次运行不能同时有效。
-    pub fn issue(
-        &self,
-        machine: MachineId,
-        generation: u64,
-        secret: [u8; 32],
-    ) -> Result<(), ServiceError> {
+    /// 为什么需要：装配层要能断言“打开工作台、启动、失败启动都不会凭空产生
+    /// 授权”，而这正是“配对前必须先有引擎确认”的负向证据。
+    pub fn is_empty(&self) -> bool {
+        let state = lock_issuer(&self.inner);
+        state.live.is_empty() && state.secrets.is_empty()
+    }
+
+    /// 只读状态；不生成秘密。
+    fn state_for(&self, machine: MachineId) -> GuestRunCredentialState {
+        let state = lock_issuer(&self.inner);
+        let Some(generation) = state.live.get(&machine).copied() else {
+            return GuestRunCredentialState::Unavailable {
+                reason: "引擎尚未确认受控存活的运行代次".to_owned(),
+                hint: "引擎适配器必须在真实启动/接管成功后调用 RunSessionAuthority::confirm_live；仓储里的会话记录不能代替存活证明"
+                    .to_owned(),
+            };
+        };
+        match state.secrets.get(&machine) {
+            Some(credential) if credential.generation() == generation => available_copy(credential),
+            _ => GuestRunCredentialState::ReadyToIssue { generation },
+        }
+    }
+
+    /// 签发（或复用）本次运行秘密。
+    ///
+    /// 秘密生成可能失败；生成期间会话也可能被终止。两种情况都不留下秘密，
+    /// 并返回可解释的不可用状态。
+    fn issue_for(&self, machine: MachineId) -> GuestRunCredentialState {
+        let generation = {
+            let state = lock_issuer(&self.inner);
+            let Some(generation) = state.live.get(&machine).copied() else {
+                return GuestRunCredentialState::Unavailable {
+                    reason: "引擎尚未确认受控存活的运行代次".to_owned(),
+                    hint: "引擎适配器必须在真实启动/接管成功后调用 RunSessionAuthority::confirm_live；仓储里的会话记录不能代替存活证明"
+                        .to_owned(),
+                };
+            };
+            if let Some(existing) = state.secrets.get(&machine)
+                && existing.generation() == generation
+            {
+                return available_copy(existing);
+            }
+            generation
+        };
+
+        let secret = match self.source.generate() {
+            Ok(secret) => secret,
+            Err(error) => {
+                return GuestRunCredentialState::Unavailable {
+                    reason: format!("无法生成运行秘密：{}", error.message()),
+                    hint: "系统随机源不可用；TaoVM 不会退化为弱随机或固定值，稍后重试".to_owned(),
+                };
+            }
+        };
+
+        let mut state = lock_issuer(&self.inner);
+        if state.live.get(&machine) != Some(&generation) {
+            // 签发期间会话结束/换代：秘密立即丢弃，不能交给任何调用方。
+            return GuestRunCredentialState::Unavailable {
+                reason: "运行会话在签发过程中结束".to_owned(),
+                hint: "重新启动虚拟机并等待引擎确认后再开始配对".to_owned(),
+            };
+        }
+        if let Some(existing) = state.secrets.get(&machine)
+            && existing.generation() == generation
+        {
+            // 并发签发：保留先写入的那份，让所有调用方拿到同一秘密。
+            return available_copy(existing);
+        }
+        let Some(credential) = GuestRunCredential::new(generation, secret) else {
+            return GuestRunCredentialState::Unavailable {
+                reason: "运行代次不合法，无法签发秘密".to_owned(),
+                hint: "引擎必须使用已确认的会话代次".to_owned(),
+            };
+        };
+        let response = available_copy(&credential);
+        state.secrets.insert(machine, credential);
+        response
+    }
+}
+
+impl GuestRunCredentials for RunSecretIssuer {
+    /// 快照路径：只读，不生成秘密。
+    fn state(&self, id: MachineId) -> GuestRunCredentialState {
+        self.state_for(id)
+    }
+
+    /// 用户动作路径：签发或复用同代次秘密。
+    fn issue_for_pairing(&self, id: MachineId) -> GuestRunCredentialState {
+        self.issue_for(id)
+    }
+}
+
+impl RunSessionAuthority for RunSecretIssuer {
+    /// 记录受控存活代次；代次 0 无意义，直接拒绝。
+    ///
+    /// 迟到的旧代次确认不会把当前代次降级；新代次会立即作废旧秘密。
+    /// 已终止代次的迟到确认（监督线程的终态通知先于 `start` 返回）不但不登记，
+    /// 而且如实返回错误：调用方必须知道“这段运行已经结束”，不能把启动成功当成
+    /// 仍然存活。只有严格更新的代次才能越过水位。
+    fn confirm_live(&self, machine: MachineId, generation: u64) -> Result<(), ServiceError> {
         if generation == 0 {
             return Err(
                 ServiceError::new(ServiceErrorCode::InvalidRequest, "运行代次必须大于 0")
                     .with_hint("引擎必须使用已确认的会话代次"),
             );
         }
-        let credential = GuestRunCredential::new(generation, secret).ok_or_else(|| {
-            ServiceError::new(ServiceErrorCode::InvalidRequest, "运行凭据不合法")
-                .with_hint("引擎必须交付本次运行的代次与秘密")
-        })?;
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.insert(machine, credential);
+        let mut state = lock_issuer(&self.inner);
+        if let Some(retired) = state.retired.get(&machine).copied()
+            && generation <= retired
+        {
+            // 不再插入 live，也不碰 secrets：这一段授权已经被终止，任何“重新确认”
+            // 都只能是落后者，不能把它复活。
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("运行代次 {generation} 已终止，不能再声明为受控存活"),
+            )
+            .with_hint("等待引擎确认新的启动代次；已终止代次不会重新获得配对授权"));
+        }
+        if state
+            .live
+            .get(&machine)
+            .is_some_and(|current| *current >= generation)
+        {
+            return Ok(());
+        }
+        state.live.insert(machine, generation);
+        // 旧代次的秘密不能继续用于新代次；即使引擎漏发 terminate 也一样。
+        if state
+            .secrets
+            .get(&machine)
+            .is_some_and(|credential| credential.generation() != generation)
+        {
+            state.secrets.remove(&machine);
+        }
         Ok(())
     }
 
-    /// 结束一次运行；只有代次匹配才删除，避免旧会话的关闭误删新会话。
-    pub fn close(&self, machine: MachineId, generation: u64) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entries
+    /// 结束某代次；只影响匹配的代次，迟到关闭不能抹掉新会话。
+    ///
+    /// 水位取“已终止的最高代次”：迟到的旧代次终止（`terminate(1)` 在
+    /// `terminate(2)` 之后到达）不会把水位降低，也不会误清新一代。
+    fn terminate(&self, machine: MachineId, generation: u64) {
+        let mut state = lock_issuer(&self.inner);
+        if state
+            .retired
+            .get(&machine)
+            .is_none_or(|retired| *retired < generation)
+        {
+            state.retired.insert(machine, generation);
+        }
+        if state.live.get(&machine) == Some(&generation) {
+            state.live.remove(&machine);
+        }
+        if state
+            .secrets
             .get(&machine)
             .is_some_and(|credential| credential.generation() == generation)
         {
-            entries.remove(&machine);
+            state.secrets.remove(&machine);
         }
-    }
-
-    /// 无条件清空一台虚拟机的凭据（例如应用退出）。
-    pub fn clear(&self, machine: MachineId) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.remove(&machine);
-    }
-
-    /// 只保留 `keep_generation` 的运行秘密；代次不匹配时删除，`None` 表示结束。
-    ///
-    /// 与 [`Self::close`] 的分工：`close` 由引擎在“已知哪一代结束”时调用；这里
-    /// 用于启动/停止/观察/恢复时主动收敛，调用方只需声明“哪一代仍有效”。比较与
-    /// 删除在同一把锁内完成，因此迟到的旧代次清理不会抹掉新一代的秘密。
-    pub fn retain_generation(&self, machine: MachineId, keep_generation: Option<u64>) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let stale = entries
-            .get(&machine)
-            .is_some_and(|credential| Some(credential.generation()) != keep_generation);
-        if stale {
-            entries.remove(&machine);
-        }
-    }
-
-    /// 当前是否有任何已交付凭据（诊断用，不暴露秘密）。
-    pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
-    }
-
-    /// 是否为空。
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
-impl RunSessionCredentialSink for RunSessionCredentialLedger {
-    /// 引擎在会话开始时交付秘密。
-    fn begin(
-        &self,
-        machine: MachineId,
-        generation: u64,
-        secret: [u8; 32],
-    ) -> Result<(), ServiceError> {
-        self.issue(machine, generation, secret)
-    }
-
-    /// 引擎在会话结束时撤销秘密；只影响同一代次。
-    fn end(&self, machine: MachineId, generation: u64) {
-        self.close(machine, generation);
-    }
+/// 发放器互斥锁的中毒恢复：一个 panic 不应让所有机器永久无法配对。
+fn lock_issuer(mutex: &Mutex<IssuerState>) -> std::sync::MutexGuard<'_, IssuerState> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-impl RunSessionCredentialQuery for RunSessionCredentialLedger {
-    /// 只返回代次完全匹配的凭据；不生成、不猜测、不重用旧秘密。
-    fn credential(&self, machine: MachineId, generation: u64) -> Option<GuestRunCredential> {
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let credential = entries.get(&machine)?;
-        if credential.generation() != generation {
-            return None;
-        }
-        GuestRunCredential::new(credential.generation(), credential.expose_secret())
+/// 复制一份凭据给调用方；代次非法时返回不可用而不是 panic。
+fn available_copy(credential: &GuestRunCredential) -> GuestRunCredentialState {
+    match GuestRunCredential::new(credential.generation(), credential.expose_secret()) {
+        Some(copy) => GuestRunCredentialState::Available(copy),
+        None => GuestRunCredentialState::Unavailable {
+            reason: "运行代次不合法".to_owned(),
+            hint: "引擎必须使用已确认的会话代次".to_owned(),
+        },
     }
 }
 
@@ -368,6 +471,11 @@ pub struct GuestChannelStatus {
     pub listener_error: Option<String>,
     /// 本通道宿主身份 UUID。
     pub host_uuid: Option<String>,
+    /// 本通道宿主证书指纹（SPKI SHA-256）。
+    ///
+    /// 只在通道运行中（宿主权威已加载）时提供；互通页用它给用户核对，来宾可
+    /// 在配对前把该值作为 `host_fingerprint` 预固定。离线状态不推断。
+    pub host_fingerprint: Option<String>,
     /// 宿主权威运行代次。
     pub run_generation: Option<u64>,
     /// 当前配对窗口。
@@ -686,13 +794,17 @@ pub struct GuestPairingStarted {
 ///
 /// 为什么单独返回这些事实：清理可能“确实关了旧代次”或“代次已被替换、什么都不
 /// 用做”，也可能“端口被另一个进程持有、无法关闭”。调用方（启动/停止/观察/
-/// 恢复）需要区分它们，才能在不误伤新一代的同时把未关闭的旧监听报给用户。
+/// 恢复/重开）需要区分它们，才能在不误伤新一代的同时把未关闭的旧监听报给用户。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuestRunReconciliation {
     /// 被关闭的旧通道所绑定的代次；没有关闭任何通道时为 `None`。
     pub closed_generation: Option<u64>,
-    /// 清除掉的运行秘密代次（若有）。
-    pub cleared_credential: Option<u64>,
+    /// 本进程仍持有、但已不再对应当前会话的运行秘密代次（若有）。
+    ///
+    /// 秘密的废止由引擎通过 [`RunSessionAuthority::terminate`] 完成；这里只如实
+    /// 报告“这一段授权已经不属于当前运行”，不自行删秘密，避免应用层成为第二条
+    /// 可以撤销/恢复授权的通道。
+    pub stale_generation: Option<u64>,
     /// 清理后仍能证明存在失效绑定（端口被其它进程持有或没有代次可定位）。
     /// true 表示不能把这次收敛当成完成。
     pub unclosed_stale: bool,
@@ -719,23 +831,23 @@ impl GuestInteropService {
         }
     }
 
-    /// 读取快照：不启动通道、不生成秘密、不写盘。唯一的副作用是收敛已经与
-    /// 当前会话代次不符（或机器已不在运行）的旧监听与旧秘密。
+    /// 读取快照：不启动通道、不生成秘密、不写盘。唯一的副作用是关闭已经与
+    /// 当前会话代次不符（或机器已不在运行）的旧通道——那是失效状态，必须清掉。
     ///
     /// 通道状态按真实生命周期呈现：虚拟机不在运行/暂停时，适配器即使还抱着
-    /// 旧监听或旧会话，也不能显示成"已连接"——否则界面会与引擎事实相反。
+    /// 旧监听或旧会话，也不能显示成“已连接”——否则界面会与引擎事实相反。
     /// 已配对来宾与离线注册表错误属于持久事实，继续保留，供离线撤销使用。
     ///
     /// 另一件事也必须在这里做：`stop → start` 后，别的实例可能已经开了新运行，
     /// 而本进程还抱着上一代（g1）的通道。那条通道用的是已失效的运行秘密，
     /// 却仍会接受旧来宾。服务端一旦发现通道绑定的代次与当前会话不符，就通过
     /// `stop_if_generation` 关闭这条旧通道（适配器在同一把锁内比较代次再移除，
-    /// 读与停之间新建的新一代通道不会被误关）；条件要求"代次不同或机器已不在
-    /// 运行"，同机同代次的新通道也不会被误关。旧码、旧会话与旧监听也不得继续
+    /// 读与停之间新建的新一代通道不会被误关）；条件要求“代次不同或机器已不在
+    /// 运行”，同机同代次的新通道也不会被误关。旧码、旧会话与旧监听也不得继续
     /// 出现在快照里。
-    ///
-    /// 同样的收敛也会在启动/停止/观察/恢复时由 [`Self::reconcile_run`] 执行，
-    /// 因此清理不依赖用户先打开互通页。
+    /// 同样的收敛也会在启动/停止/观察/恢复/重开时由 [`Self::reconcile_run`] 执行，
+    /// 而引擎确认代次已终止时由 [`Self::run_terminated`] 直接关闭，因此清理不依赖
+    /// 用户先打开互通页，也不依赖界面刷新。
     pub fn snapshot(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
         let machine = self.machine(id)?;
         let mut channel = self.channels.status(id);
@@ -761,7 +873,7 @@ impl GuestInteropService {
         if !is_running(&machine) {
             suppress_live_channel(&mut channel);
         }
-        let credential_state = self.credentials.credential(id);
+        let credential_state = self.credentials.state(id);
         let (mut blockers, _) =
             self.blockers(&machine, observation_confirmed, &credential_state, &channel);
         if stale_channel_unclosed {
@@ -805,32 +917,33 @@ impl GuestInteropService {
         })
     }
 
-    /// 按机器当前代次收敛互通状态：关闭旧代次的监听、结束旧代次的运行秘密。
+    /// 按机器当前代次收敛互通状态：关闭旧代次的监听与会话。
     ///
     /// 为什么不能只由“打开互通页”触发：用户可能在安装/启动/停止/观察后直接关掉
-    /// 应用，而上一代监听仍用已失效的秘密接受旧来宾。因此启动、停止、观察与恢复
-    /// 都会调用本用例；它不启动通道、不生成秘密、不写盘。
+    /// 应用，而上一代监听仍用已失效的秘密接受旧来宾。因此启动、停止、观察、恢复
+    /// 与重开都会调用本用例；它不启动通道、不生成秘密、不写盘。
     ///
     /// “不误关新一代”的保证来自端口契约：`stop_if_generation` 在适配器内部同一把
     /// 锁里比较代次再移除，因此即使读取与关闭之间重连或重新配对建立了同机新一
     /// 代通道，也不会被当成旧通道关掉。没有代次的活通道无法安全定位，此时不改动
     /// 端口，但如实报告“未关闭”，而不是假称已收敛。
     ///
-    /// 凭据收敛与监听清理共用同一份“代次是否仍有效”事实，但顺序是凭据先行：
-    /// 端口清理失败时，也不能让已失效的旧秘密继续可用。反过来，无法证明绑定
-    /// 已失效（例如会话尚未确认）时也不提前结束它的秘密：适配器已经把秘密带进
-    /// 通道，提前删账本只会让一道可能仍在工作的通道失去授权依据，却仍开着端口。
+    /// 运行秘密的废止不在本用例里做：`terminate` 只由引擎调用（见
+    /// [`RunSessionAuthority`]），应用层不得到第二条撤销/恢复授权的通道。
+    /// 仓储状态只用来判断“哪个代次已经不可能属于当前运行”——这是只往失效方向
+    /// 推导，不会因为记录陈旧而延长一次授权。
     pub fn reconcile_run(&self, id: MachineId) -> Result<GuestRunReconciliation, ServiceError> {
         let machine = self.machine(id)?;
         let channel = self.channels.status(id);
-        // 只有“运行/暂停且会话已被引擎确认”的代次才算有效；其余一律结束秘密。
-        // 无法证明失效的活通道保留它自己绑定过的代次，避免“删秘密、留端口”。
+        // 只有“运行/暂停且会话已被引擎确认”的代次才算当前代次；无法证明失效的
+        // 活通道保留它自己绑定过的代次，避免“只报失效、却还开着端口”。
         let keep = current_generation(&machine).or_else(|| {
             channel
                 .run_generation
                 .filter(|_| !channel_binding_is_stale(&machine, &channel))
         });
-        let cleared_credential = match self.credentials.credential(id) {
+        // 仍然持有、但已不属于当前会话的秘密代次：只报告，不在这里删。
+        let stale_generation = match self.credentials.state(id) {
             GuestRunCredentialState::Available(credential)
                 if Some(credential.generation()) != keep =>
             {
@@ -838,10 +951,9 @@ impl GuestInteropService {
             }
             _ => None,
         };
-        self.credentials.retain_generation(id, keep);
         let mut result = GuestRunReconciliation {
             closed_generation: None,
-            cleared_credential,
+            stale_generation,
             unclosed_stale: false,
         };
         match self.close_stale_channel(&machine, &channel) {
@@ -860,6 +972,58 @@ impl GuestInteropService {
                 }
             }
         }
+    }
+
+    /// 引擎确认某代次已终止：关闭仍绑定该代次的监听与会话，废止在途授权。
+    ///
+    /// 为什么不能等“下一次快照/下一次启动”再收：来宾自然关机或引擎崩溃时
+    /// 没有用户动作，旧监听会带着本次运行的秘密继续接受已配对来宾，而这条授权
+    /// 已经不再对应当前任何受控运行。引擎的终态回调直接给出已终止的代次，因此
+    /// 这里的判定只来自凭据端口：`credentials.state` 先问“这台机器当前会话代次
+    /// 是多少”（产品实现为此做一次**只读**的仓储一致性读取），再问发放器该代次
+    /// 是否仍被授权。两件事都在同一个端口里完成，应用层不自己读仓储、也不写盘；
+    /// 仓储里的 `Running` 同样不能当作授权依据。
+    ///
+    /// 不碰同机其它代次：`stop_if_generation` 在同一把锁里比较代次，若关闭前已经
+    /// 建立了新一代通道（`Ok(false)`），本调用不修改任何东西。
+    ///
+    /// 只接受“已经不被授权”的代次。发放器仍返回该代次可用时，说明调用方跳过了
+    /// 权威的 `terminate`：此时关端口只会掩盖问题——秘密还在，下一次 `begin_pairing`
+    /// 会重新绑定同一代次并拿到同一个秘密。所以这里如实报错，让调用顺序不可颠倒。
+    pub fn run_terminated(
+        &self,
+        id: MachineId,
+        generation: u64,
+    ) -> Result<GuestRunReconciliation, ServiceError> {
+        if matches!(
+            self.credentials.state(id),
+            GuestRunCredentialState::Available(current) if current.generation() == generation
+        ) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("运行代次 {generation} 的授权仍然有效，不能只关闭它的监听"),
+            )
+            .with_hint(
+                "先由引擎调用 RunSessionAuthority::terminate 废止该代次的授权，再关闭它的通道",
+            ));
+        }
+        let mut result = GuestRunReconciliation::default();
+        match self.channels.stop_if_generation(id, generation) {
+            Ok(true) => result.closed_generation = Some(generation),
+            Ok(false) => {}
+            Err(error) => {
+                // 重新读取才能区分“已被换代”与“仍然失效”：只能证明仍绑在该代次时
+                // 才能把失败报上去，否则会给用户一个已经不存在的问题。
+                let latest = self.channels.status(id);
+                let still_stale = latest.run_generation == Some(generation)
+                    && (latest.listening || latest.session.is_some() || latest.pairing.is_some());
+                result.unclosed_stale = still_stale;
+                if still_stale {
+                    return Err(map_channel_error(error));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// 关闭与当前会话代次不符的旧通道。
@@ -913,9 +1077,7 @@ impl GuestInteropService {
         let machine = self.machine(id)?;
         self.require_guest_tools(&machine)?;
         let credential = self.require_credential(id)?;
-        self.channels
-            .start(id, &credential)
-            .map_err(map_channel_error)?;
+        self.start_channel_checked(id, &credential)?;
         let code = self.channels.begin_pairing(id).map_err(map_channel_error)?;
         let snapshot = self.snapshot(id)?;
         Ok(GuestPairingStarted { snapshot, code })
@@ -931,10 +1093,51 @@ impl GuestInteropService {
         let machine = self.machine(id)?;
         self.require_guest_tools(&machine)?;
         let credential = self.require_credential(id)?;
-        self.channels
-            .start(id, &credential)
-            .map_err(map_channel_error)?;
+        self.start_channel_checked(id, &credential)?;
         self.snapshot(id)
+    }
+
+    /// 绑定回环通道，并在绑定后复核“授权仍然属于这一代”。
+    ///
+    /// 为什么不能只依赖终止回调：`require_credential` 复制凭据之后、适配器真正
+    /// 绑端口之前，引擎可能已经判定该代次终止。终止回调关的是“当时存在的通道”，
+    /// 而这条监听是在它之后才建立的，`stop_if_generation` 会落空，于是一条已死的
+    /// 运行拿到了回环监听与 180 秒配对窗口。
+    ///
+    /// 复核读的是发放器同一把锁里的权威状态，因此只有两种顺序：
+    /// - 终止发生在复核前 → 这里自己关掉刚绑的那一代并报错，绝不留端口；
+    /// - 终止发生在复核后 → 通道已存在，回调的 `stop_if_generation` 能命中它。
+    ///
+    /// 复核失败时不伪装成“通道未建立”：端口确实曾经绑上过，所以在关掉它之后
+    /// 返回“授权在建立通道时失效”，让用户看到真实的下一步。复核本身也包括仓储
+    /// 读不到的情况（`state` 返回不可用），两者都不能证明“授权仍属于这一代”，
+    /// 一律按未授权处理，不能带着无法证明的授权留着监听。
+    fn start_channel_checked(
+        &self,
+        id: MachineId,
+        credential: &GuestRunCredential,
+    ) -> Result<(), ServiceError> {
+        let generation = credential.generation();
+        self.channels
+            .start(id, credential)
+            .map_err(map_channel_error)?;
+        let still_authorized = matches!(
+            self.credentials.state(id),
+            GuestRunCredentialState::Available(current) if current.generation() == generation
+        );
+        if still_authorized {
+            return Ok(());
+        }
+        // 先关自己刚绑定的那一代；关不掉（端口被其它进程持有）时把适配器错误
+        // 原样报上去，不能把“端口仍开着”当成已失效。
+        if let Err(error) = self.channels.stop_if_generation(id, generation) {
+            return Err(map_channel_error(error));
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::GuestChannelUnavailable,
+            "运行授权在建立通道时失效",
+        )
+        .with_hint("这次运行的代次已被引擎判定结束；重新启动虚拟机并等待引擎确认后再开始配对"))
     }
 
     /// 关闭配对窗口（用户取消）。未启动时是空操作。
@@ -1056,13 +1259,17 @@ impl GuestInteropService {
 
     /// 取得本次运行秘密；不可用时返回明确分类，绝不生成替代值。
     ///
+    /// 这里调用签发路径（用户主动动作）：只有引擎确认的受控存活代次才会生成
+    /// 32 字节秘密，且同代次复用同一份。快照读取走只读的 `state`，不会因为
+    /// 刷新页面就生成秘密。
+    ///
     /// 代次必须与当前会话一致：端口若返回另一个代次的秘密（旧会话、错配），
     /// 用它绑定出来的通道会被快照立即判为失效并关闭，而用户已经拿到了配对码。
     /// 宁可在启动前拒绝，也不要把一个注定失效的绑定当成可用。
     fn require_credential(&self, id: MachineId) -> Result<GuestRunCredential, ServiceError> {
         let machine = self.machine(id)?;
         let session_generation = machine.session().map(|session| session.generation());
-        match self.credentials.credential(id) {
+        match self.credentials.issue_for_pairing(id) {
             GuestRunCredentialState::Available(credential) => {
                 if session_generation != Some(credential.generation()) {
                     return Err(ServiceError::new(
@@ -1075,6 +1282,13 @@ impl GuestInteropService {
                 }
                 Ok(credential)
             }
+            // 签发路径必须给出凭据；返回“可签发”说明实现没有完成签发，
+            // 按不可用处理，不能拿一个没有秘密的状态去启动通道。
+            GuestRunCredentialState::ReadyToIssue { .. } => Err(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "运行秘密尚未签发",
+            )
+            .with_hint("重试开始配对；若一直失败，检查引擎适配器的存活确认接线")),
             GuestRunCredentialState::NoSession { reason } => Err(ServiceError::new(
                 ServiceErrorCode::GuestChannelUnavailable,
                 format!("没有可用的运行会话：{reason}"),
@@ -1123,7 +1337,10 @@ impl GuestInteropService {
             ));
         }
         match credential {
-            GuestRunCredentialState::Available(_) => {}
+            // 已签发或引擎已确认“可以签发”都不是阻断：后者是首次配对的正常
+            // 状态，真正的签发发生在用户点击后的 `require_credential`。
+            GuestRunCredentialState::Available(_)
+            | GuestRunCredentialState::ReadyToIssue { .. } => {}
             GuestRunCredentialState::NoSession { reason } => blockers.push(GuestBlocker::new(
                 GuestBlockerCode::NoRunSession,
                 reason.clone(),
@@ -1147,6 +1364,23 @@ impl GuestInteropService {
         let can_begin = blockers.is_empty();
         (blockers, can_begin)
     }
+}
+
+/// 旧通道清理的内部结果。
+///
+/// 为什么把“未关闭”与“关闭失败”分开：`Ok(false)` 表示代次已被替换（正常情况，
+/// 不需要报错），而端口持有错误意味着旧监听仍在，必须向上传递；两者都不能与
+/// “确实关闭了旧通道”混为一谈。
+enum StaleChannelOutcome {
+    /// 没有失效绑定，或已在读取后变作当前代次。
+    NotStale,
+    /// 确实关闭了绑定到该代次的旧通道。
+    Closed(u64),
+    /// 未能清理；`still_stale` 为 true 表示重新读取后绑定仍然失效。
+    Unclosed {
+        still_stale: bool,
+        error: Option<ServiceError>,
+    },
 }
 
 /// 虚拟机是否处于可互通的运行状态。
@@ -1204,23 +1438,6 @@ fn current_generation(machine: &Machine) -> Option<u64> {
         .session()
         .filter(|session| session.is_verified())
         .map(|session| session.generation())
-}
-
-/// 旧通道清理的内部结果。
-///
-/// 为什么把“未关闭”与“关闭失败”分开：`Ok(false)` 表示代次已被替换（正常情况，
-/// 不需要报错），而端口持有错误意味着旧监听仍在，必须向上传递；两者都不能与
-/// “确实关闭了旧通道”混为一谈。
-enum StaleChannelOutcome {
-    /// 没有失效绑定，或已在读取后变作当前代次。
-    NotStale,
-    /// 确实关闭了绑定到该代次的旧通道。
-    Closed(u64),
-    /// 未能清理；`still_stale` 为 true 表示重新读取后绑定仍然失效。
-    Unclosed {
-        still_stale: bool,
-        error: Option<ServiceError>,
-    },
 }
 
 /// 适配器错误 → 服务错误。
@@ -1313,7 +1530,7 @@ fn bootstrap_for(family: GuestFamily) -> GuestBootstrap {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use taovm_domain::{
         CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
@@ -1387,6 +1604,12 @@ mod tests {
         replace_before_stop: Mutex<Option<u64>>,
         /// 每次 `stop_if_generation` 收到的预期代次（按调用顺序）。
         stop_if_generation_calls: Mutex<Vec<u64>>,
+        /// 在 `start` 末尾执行的钩子：用于确定性地模拟“端口已绑、终止刚到达”。
+        ///
+        /// 为什么需要钩子而不是起线程定时：并发交错必须可重现。测试在这里同步
+        /// 把发放器置为非授权，就得到“凭据已复制、端口刚绑上、授权已被终止”
+        /// 这一唯一要防的顺序，而不用睡将来赌调度。
+        after_start: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl GuestChannelHost for RecordingHost {
@@ -1408,7 +1631,13 @@ mod tests {
             status.listening = true;
             status.address = Some("127.0.0.1:50000".to_owned());
             status.run_generation = Some(credential.generation());
-            Ok(status.clone())
+            let snapshot = status.clone();
+            drop(status);
+            // 端口已绑定后、返回前：让测试模拟终止回调正好在这一刻到达。
+            if let Some(hook) = self.after_start.lock().unwrap().as_ref() {
+                hook();
+            }
+            Ok(snapshot)
         }
 
         fn begin_pairing(&self, _id: MachineId) -> Result<GuestPairingCode, GuestChannelError> {
@@ -1518,14 +1747,13 @@ mod tests {
     struct FixedCredentials {
         preset: Preset,
         calls: AtomicUsize,
-        /// `retain_generation` 的调用记录；用于验证启动/停止/观察/恢复的收敛
-        /// 不依赖用户先打开互通页，也不会拿旧代次误删新代次。
-        retain_calls: Mutex<Vec<Option<u64>>>,
+        /// 签发路径被调用的次数；快照刷新只能增加 `calls`。
+        issue_calls: AtomicUsize,
     }
 
-    impl GuestRunCredentials for FixedCredentials {
-        fn credential(&self, _id: MachineId) -> GuestRunCredentialState {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+    impl FixedCredentials {
+        /// 把预设折叠成状态；两种路径共用，区别只在调用计数与是否允许签发。
+        fn preset_state(&self) -> GuestRunCredentialState {
             match &self.preset {
                 Preset::Available { generation, secret } => GuestRunCredentialState::Available(
                     GuestRunCredential::new(*generation, *secret).unwrap(),
@@ -1539,11 +1767,18 @@ mod tests {
                 },
             }
         }
+    }
 
-        /// 记录“哪一代仍有效”。真实适配器在同一把锁里比较并删除；测试只验证
-        /// 用例传入的代次，秘密本身的删除由账本测试覆盖。
-        fn retain_generation(&self, _id: MachineId, keep_generation: Option<u64>) {
-            self.retain_calls.lock().unwrap().push(keep_generation);
+    impl GuestRunCredentials for FixedCredentials {
+        fn state(&self, _id: MachineId) -> GuestRunCredentialState {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.preset_state()
+        }
+
+        fn issue_for_pairing(&self, _id: MachineId) -> GuestRunCredentialState {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.issue_calls.fetch_add(1, Ordering::SeqCst);
+            self.preset_state()
         }
     }
 
@@ -1674,10 +1909,18 @@ mod tests {
         let credentials = Arc::new(FixedCredentials {
             preset,
             calls: AtomicUsize::new(0),
-            retain_calls: Mutex::new(Vec::new()),
+            issue_calls: AtomicUsize::new(0),
         });
         let service = GuestInteropService::new(store.clone(), host.clone(), credentials.clone());
         (service, store, host, credentials)
+    }
+
+    /// 已终止（引擎已 `terminate`）的代次：发放器不再返回可用凭据。
+    fn terminated() -> Preset {
+        Preset::Unavailable {
+            reason: "引擎已确认该运行代次结束".to_owned(),
+            hint: "重新启动虚拟机并等待引擎确认".to_owned(),
+        }
     }
 
     /// 可用凭据；代次来自运行会话。
@@ -1882,131 +2125,6 @@ mod tests {
         assert_eq!(snapshot.channel.run_generation, Some(current));
     }
 
-    /// 生命周期收敛：不打开互通页也能按代次关掉旧监听、结束旧秘密。
-    ///
-    /// 为什么需要这条用例：P12d 的清理原本只在 `snapshot` 里做，用户不打开互通页
-    /// 时旧监听会持用已失效的运行秘密继续接受旧来宾。启动/停止/观察/恢复现在调
-    /// 用同一个用例，因此这里验证它自己就能关闭指定代次，且只使用
-    /// `stop_if_generation`。
-    #[test]
-    fn reconcile_run_closes_a_stale_channel_and_ends_its_secret() {
-        let machine = running_machine();
-        let id = machine.id();
-        let current = machine.session().unwrap().generation();
-        let (service, _, host, credentials) = service(
-            machine,
-            Preset::Available {
-                generation: current + 1,
-                secret: [5u8; 32],
-            },
-        );
-        {
-            let mut status = host.status.lock().unwrap();
-            status.listening = true;
-            status.address = Some("127.0.0.1:50000".to_owned());
-            status.run_generation = Some(current + 1);
-            status.pairing = Some(GuestPairingWindow {
-                expires_in_ms: 60_000,
-                attempts_left: 3,
-            });
-        }
-
-        let reconciled = service.reconcile_run(id).unwrap();
-        assert_eq!(
-            *host.stop_if_generation_calls.lock().unwrap(),
-            vec![current + 1],
-            "cleanup must target the generation it read"
-        );
-        assert!(
-            !host.calls.lock().unwrap().contains(&"stop"),
-            "lifecycle cleanup must not use the instance-wide stop"
-        );
-        assert_eq!(reconciled.closed_generation, Some(current + 1));
-        assert_eq!(reconciled.cleared_credential, Some(current + 1));
-        assert!(!reconciled.unclosed_stale);
-        assert_eq!(
-            *credentials.retain_calls.lock().unwrap(),
-            vec![Some(current)],
-            "only the verified running generation may keep its secret"
-        );
-        assert!(!host.status.lock().unwrap().listening);
-    }
-
-    /// 同代次的监听是新的，不能被生命周期收敛误关。
-    #[test]
-    fn reconcile_run_keeps_a_channel_bound_to_the_current_run() {
-        let machine = running_machine();
-        let id = machine.id();
-        let current = machine.session().unwrap().generation();
-        let (service, _, host, credentials) = service(machine, available());
-        {
-            let mut status = host.status.lock().unwrap();
-            status.listening = true;
-            status.address = Some("127.0.0.1:50000".to_owned());
-            status.run_generation = Some(current);
-        }
-
-        let reconciled = service.reconcile_run(id).unwrap();
-        assert!(
-            host.stop_if_generation_calls.lock().unwrap().is_empty(),
-            "a channel bound to the current run must not be closed"
-        );
-        assert!(reconciled.closed_generation.is_none());
-        assert!(reconciled.cleared_credential.is_none());
-        assert_eq!(
-            *credentials.retain_calls.lock().unwrap(),
-            vec![Some(current)]
-        );
-        assert!(host.status.lock().unwrap().listening);
-    }
-
-    /// 停机后旧秘密必须结束；否则下一次启动前仍能拿旧代次发起配对。
-    #[test]
-    fn reconcile_run_ends_the_secret_of_a_stopped_machine() {
-        let machine = stopped_machine();
-        let id = machine.id();
-        let (service, _, host, credentials) = service(machine, available());
-        let reconciled = service.reconcile_run(id).unwrap();
-        assert!(reconciled.closed_generation.is_none());
-        assert_eq!(reconciled.cleared_credential, Some(1));
-        assert_eq!(*credentials.retain_calls.lock().unwrap(), vec![None]);
-        assert!(
-            host.stop_if_generation_calls.lock().unwrap().is_empty(),
-            "no channel means nothing to close"
-        );
-    }
-
-    /// 端口被另一个进程持有：必须返回错误（旧监听仍可能在跑），而不是把
-    /// “虚拟机已停”当作清理完成。
-    #[test]
-    fn reconcile_run_reports_a_listener_it_cannot_close() {
-        let machine = stopped_machine();
-        let id = machine.id();
-        let (service, _, host, credentials) = service(machine, available());
-        {
-            let mut status = host.status.lock().unwrap();
-            status.listening = true;
-            status.address = Some("127.0.0.1:50000".to_owned());
-            status.run_generation = Some(3);
-        }
-        *host.stop_error.lock().unwrap() = Some(GuestChannelError::new(
-            "channel_busy",
-            "another process holds the channel",
-        ));
-
-        let error = service.reconcile_run(id).unwrap_err();
-        assert_eq!(error.code(), ServiceErrorCode::GuestChannelUnavailable);
-        assert!(
-            error.message().contains("channel_busy"),
-            "the port error must not be hidden: {error:?}"
-        );
-        assert_eq!(
-            *credentials.retain_calls.lock().unwrap(),
-            vec![None],
-            "credentials are cleaned even when the listener cannot be closed"
-        );
-    }
-
     /// 端口返回别的代次：启动前就拒绝，不绑定注定失效的通道。
     #[test]
     fn credential_from_another_generation_is_rejected_before_start() {
@@ -2142,6 +2260,306 @@ mod tests {
         assert!(!host.calls.lock().unwrap().contains(&"stop"));
     }
 
+    /// 生命周期收敛：不打开互通页也能按代次关掉旧监听（P10d 能力保留）。
+    ///
+    /// 为什么需要这条用例：快照只在用户打开互通页时被调用；启动/停止/观察/恢复
+    /// 与重开走的是 `reconcile_run`，它必须自己关掉指定代次，且只用
+    /// `stop_if_generation`，不能用实例级 `stop`。
+    #[test]
+    fn reconcile_run_closes_a_stale_channel_without_the_ui() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.run_generation = Some(current + 1);
+        }
+
+        let reconciled = service.reconcile_run(id).unwrap();
+        assert_eq!(reconciled.closed_generation, Some(current + 1));
+        assert!(!reconciled.unclosed_stale);
+        assert_eq!(
+            *host.stop_if_generation_calls.lock().unwrap(),
+            vec![current + 1]
+        );
+        assert!(
+            !host.calls.lock().unwrap().contains(&"stop"),
+            "lifecycle cleanup must not use the instance-wide stop"
+        );
+    }
+
+    /// 同代次的监听是新的，不能被生命周期收敛误关。
+    #[test]
+    fn reconcile_run_keeps_a_channel_bound_to_the_current_run() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.run_generation = Some(current);
+        }
+
+        let reconciled = service.reconcile_run(id).unwrap();
+        assert_eq!(reconciled, GuestRunReconciliation::default());
+        assert!(
+            host.stop_if_generation_calls.lock().unwrap().is_empty(),
+            "the current run's channel must stay open"
+        );
+    }
+
+    /// 停机后的旧秘密不能被当成当前授权：收敛要如实报告它已不属于当前运行。
+    #[test]
+    fn reconcile_run_reports_the_secret_of_a_stopped_run_as_stale() {
+        let machine = stopped_machine();
+        let id = machine.id();
+        let (service, _, host, _) = service(
+            machine,
+            Preset::Available {
+                generation: 3,
+                secret: [9u8; 32],
+            },
+        );
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.run_generation = Some(3);
+        }
+
+        let reconciled = service.reconcile_run(id).unwrap();
+        assert_eq!(reconciled.stale_generation, Some(3));
+        assert_eq!(reconciled.closed_generation, Some(3));
+        assert!(!reconciled.unclosed_stale);
+    }
+
+    /// 引擎确认某代次终止时，直接关闭该代次的监听（异步退出路径）。
+    ///
+    /// 这条路径不能等下一次快照：来宾自然关机或引擎崩溃时没有用户动作，旧监听
+    /// 会带着本次运行的秘密继续接受已配对来宾。前置条件是引擎已经 `terminate`
+    /// 过该代次（喂的端口状态就是“已不可用”），否则本用例拒绝只关端口。
+    #[test]
+    fn run_terminated_closes_only_the_generation_the_engine_confirmed() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, terminated());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.run_generation = Some(current);
+        }
+
+        // 不是这一代：什么都不动（同机新一代不能被旧终态误关）。
+        let other = service.run_terminated(id, current + 5).unwrap();
+        assert_eq!(other, GuestRunReconciliation::default());
+        assert!(host.status.lock().unwrap().listening);
+
+        let terminated = service.run_terminated(id, current).unwrap();
+        assert_eq!(terminated.closed_generation, Some(current));
+        assert!(!terminated.unclosed_stale);
+        assert!(!host.status.lock().unwrap().listening);
+    }
+
+    /// 授权仍然有效时，`run_terminated` 不得只关端口：先终止授权，再关通道。
+    ///
+    /// 回归点：只关监听会让“秘密还在、端口没了”变成假收敛，下一次
+    /// `begin_pairing` 会重新绑同一代次并拿到同一个秘密。
+    #[test]
+    fn run_terminated_refuses_a_generation_that_is_still_authorized() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.run_generation = Some(current);
+        }
+
+        let error = service.run_terminated(id, current).unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+        assert!(
+            error.hint().is_some_and(|hint| hint.contains("terminate")),
+            "the hint must name the authoritative call: {error:?}"
+        );
+        assert!(
+            host.status.lock().unwrap().listening,
+            "a still-authorized channel must not be closed by the terminal path"
+        );
+    }
+
+    /// 终态关闭失败时必须报错：旧监听仍可能接受旧来宾，不能假称已失效。
+    #[test]
+    fn run_terminated_reports_a_listener_it_cannot_close() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, terminated());
+        *host.stop_error.lock().unwrap() = Some(GuestChannelError::new(
+            "channel_busy",
+            "这台虚拟机的通道正被另一个实例占用",
+        ));
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.run_generation = Some(current);
+        }
+
+        let error = service.run_terminated(id, current).unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::GuestChannelUnavailable);
+        assert!(error.message().contains("channel_busy"));
+    }
+
+    /// 同一启动代次结束后不能被重新声明为存活。
+    ///
+    /// 顺序是监督线程的真实顺序：`runtime.start` 还在返回路上，来宾已经关机/崩溃，
+    /// 终态通知先把 `terminate(g)` 送进发放器。迟到的 `confirm_live(g)` 必须被拒绝，
+    /// 否则仓储写成 Running 后又能给已死的运行签发秘密、绑回环监听。
+    #[test]
+    fn a_terminated_generation_cannot_be_declared_live_again() {
+        let source = CountingSource::new();
+        let issuer = RunSecretIssuer::new(source.clone());
+        let machine = MachineId::new_v4();
+
+        issuer.confirm_live(machine, 4).unwrap();
+        let first = secret_of(issuer.issue_for_pairing(machine));
+        issuer.terminate(machine, 4);
+
+        let error = issuer
+            .confirm_live(machine, 4)
+            .expect_err("a terminated generation must not be resurrected");
+        assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            issuer.issue_for_pairing(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        // 复活路径不能生成新秘密（同一代次只签发一次）。
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+        // 真实的新代次仍然可以确认并拿到不同的秘密。
+        issuer.confirm_live(machine, 5).unwrap();
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::ReadyToIssue { generation: 5 }
+        ));
+        assert_ne!(secret_of(issuer.issue_for_pairing(machine)), first);
+    }
+
+    /// 前一轮的死会话通知先到（无需先确认过），同一代次仍然不得进入可用状态。
+    #[test]
+    fn a_dead_session_notification_before_the_start_confirmation_keeps_pairing_blocked() {
+        let source = CountingSource::new();
+        let issuer = RunSecretIssuer::new(source);
+        let machine = MachineId::new_v4();
+
+        // 上一轮的会话在本次启动确认之前就结束了。
+        issuer.terminate(machine, 7);
+        assert!(issuer.confirm_live(machine, 7).is_err());
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        // 迟到的更低代次同样拒绝（水位只增不减）。
+        assert!(issuer.confirm_live(machine, 6).is_err());
+
+        // 真实的新代次：可以确认，并且不会被旧代次的迟到确认降级。
+        issuer.confirm_live(machine, 8).unwrap();
+        let secret = secret_of(issuer.issue_for_pairing(machine));
+        assert!(issuer.confirm_live(machine, 7).is_err());
+        assert_eq!(secret_of(issuer.state(machine)), secret);
+        assert_eq!(issuer.live_generation(machine), Some(8));
+    }
+
+    /// 确定性交错：端口刚绑上、授权已被终止 → 必须自己关掉刚绑的那一代。
+    ///
+    /// 为什么不能只靠终止回调：回调关的是“当时存在的通道”，而这条监听是在
+    /// 回调之后才建立的，`stop_if_generation` 会落空，于是已死的运行拿到了
+    /// 回环监听与配对窗口。这里用宿主钩子把终止排在“绑完端口、返回之前”，
+    /// 不依赖线程调度，因此每次都能复现同一个交错。
+    #[test]
+    fn begin_pairing_closes_a_listener_bound_during_termination() {
+        let machine = running_machine();
+        let id = machine.id();
+        let generation = machine.session().unwrap().generation();
+        let issuer = Arc::new(RunSecretIssuer::new(CountingSource::new()));
+        issuer.confirm_live(id, generation).unwrap();
+        let host = Arc::new(RecordingHost::default());
+        {
+            let issuer = issuer.clone();
+            *host.after_start.lock().unwrap() =
+                Some(Box::new(move || issuer.terminate(id, generation)));
+        }
+        let store = Arc::new(OneMachine {
+            machine: Mutex::new(Some(machine)),
+        });
+        let service = GuestInteropService::new(store, host.clone(), issuer.clone());
+
+        let error = service.begin_pairing(id).unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::GuestChannelUnavailable);
+        assert!(
+            error.hint().is_some_and(|hint| hint.contains("重新启动")),
+            "the user needs the next step: {error:?}"
+        );
+        assert_eq!(
+            *host.stop_if_generation_calls.lock().unwrap(),
+            vec![generation],
+            "the fence must close the generation it just bound"
+        );
+        {
+            let status = host.status.lock().unwrap();
+            assert!(!status.listening, "no listener may survive the fence");
+            assert!(status.pairing.is_none(), "no pairing window may be opened");
+        }
+        let snapshot = service.snapshot(id).unwrap();
+        assert!(!snapshot.can_begin_pairing);
+        assert!(!snapshot.channel.listening);
+        assert!(
+            snapshot
+                .blockers
+                .iter()
+                .any(|blocker| { blocker.code == GuestBlockerCode::RunCredentialUnavailable })
+        );
+    }
+
+    /// 重连路径也必须做同一道绑定后复核（否则重连会绕过配对入口）。
+    #[test]
+    fn reconnect_also_drops_a_channel_that_lost_its_authorisation() {
+        let machine = running_machine();
+        let id = machine.id();
+        let generation = machine.session().unwrap().generation();
+        let issuer = Arc::new(RunSecretIssuer::new(CountingSource::new()));
+        issuer.confirm_live(id, generation).unwrap();
+        let host = Arc::new(RecordingHost::default());
+        {
+            let issuer = issuer.clone();
+            *host.after_start.lock().unwrap() =
+                Some(Box::new(move || issuer.terminate(id, generation)));
+        }
+        let store = Arc::new(OneMachine {
+            machine: Mutex::new(Some(machine)),
+        });
+        let service = GuestInteropService::new(store, host.clone(), issuer);
+
+        let error = service.reconnect(id).unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::GuestChannelUnavailable);
+        assert_eq!(
+            *host.stop_if_generation_calls.lock().unwrap(),
+            vec![generation]
+        );
+        assert!(!host.status.lock().unwrap().listening);
+    }
+
     /// 另一个实例持有通道时，停止必须报错，不得返回“已停止”。
     #[test]
     fn channel_busy_on_stop_is_not_reported_as_stopped() {
@@ -2240,6 +2658,25 @@ mod tests {
         assert!(host.calls.lock().unwrap().is_empty());
     }
 
+    /// 快照只读：刷新页面不得触达签发路径；只有用户动作才签发一次。
+    #[test]
+    fn snapshot_never_issues_a_run_secret() {
+        let machine = running_machine();
+        let id = machine.id();
+        let (service, _, _, credentials) = service(machine, available());
+        let _ = service.snapshot(id).unwrap();
+        let _ = service.snapshot(id).unwrap();
+        assert_eq!(
+            credentials.issue_calls.load(Ordering::SeqCst),
+            0,
+            "reading a snapshot must not generate a run secret"
+        );
+        assert!(credentials.calls.load(Ordering::SeqCst) > 0);
+
+        let _ = service.begin_pairing(id).unwrap();
+        assert_eq!(credentials.issue_calls.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn begin_pairing_starts_channel_and_returns_one_time_code() {
         let machine = running_machine();
@@ -2306,69 +2743,170 @@ mod tests {
         assert!(error.hint().is_some_and(|hint| hint.contains("停止")));
     }
 
-    /// 账本只交付与代次完全匹配的凭据；迟到/旧代次的关闭不能抹掉新会话。
-    #[test]
-    fn run_credential_ledger_is_generation_bound() {
-        let ledger = RunSessionCredentialLedger::new();
-        let machine = MachineId::new_v4();
-        ledger.issue(machine, 7, [0x11u8; 32]).unwrap();
-        assert_eq!(
-            ledger
-                .credential(machine, 7)
-                .expect("matching generation")
-                .expose_secret(),
-            [0x11u8; 32]
-        );
-        assert!(ledger.credential(machine, 6).is_none());
-        assert!(ledger.credential(machine, 8).is_none());
-
-        // 旧代次的关闭不能删除当前凭据。
-        ledger.end(machine, 6);
-        assert!(ledger.credential(machine, 7).is_some());
-        // 新一次运行覆盖旧记录；旧代次查询失效。
-        ledger.issue(machine, 8, [0x22u8; 32]).unwrap();
-        assert!(ledger.credential(machine, 7).is_none());
-        assert_eq!(
-            ledger.credential(machine, 8).unwrap().expose_secret(),
-            [0x22u8; 32]
-        );
-        // 匹配代次的关闭才真正失效。
-        ledger.end(machine, 8);
-        assert!(ledger.is_empty());
+    /// 测试用随机源：计数并支持失败，验证发放器不生成替身秘密。
+    struct CountingSource {
+        calls: AtomicUsize,
+        fail: AtomicBool,
     }
 
-    /// 按代次收敛：只保留有效代次，迟到的旧代次清理不能抹掉新一代。
-    #[test]
-    fn retaining_one_generation_keeps_newer_secrets() {
-        let ledger = RunSessionCredentialLedger::new();
-        let machine = MachineId::new_v4();
-        ledger.issue(machine, 9, [0x44u8; 32]).unwrap();
-        // 声明仍有效的是 9：秘密保留。
-        ledger.retain_generation(machine, Some(9));
-        assert!(ledger.credential(machine, 9).is_some());
-        // 声明有效的是另一个代次（例如已重新启动到 10）：旧秘密失效。
-        ledger.retain_generation(machine, Some(10));
-        assert!(ledger.credential(machine, 9).is_none());
-        assert!(ledger.is_empty());
-        // 没有有效代次（已停机）也清空，不能把"没有会话"当成保留。
-        ledger.issue(machine, 11, [0x55u8; 32]).unwrap();
-        ledger.retain_generation(machine, None);
-        assert!(ledger.is_empty());
+    impl CountingSource {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
     }
 
+    impl RunSecretSource for CountingSource {
+        /// 返回与调用序号相关的可识别秘密，便于断言“同一代次只签发一次”。
+        fn generate(&self) -> Result<[u8; 32], ServiceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::GuestChannelUnavailable,
+                    "随机源不可用",
+                ));
+            }
+            let value = (self.calls.load(Ordering::SeqCst) as u8).max(1);
+            Ok([value; 32])
+        }
+    }
+
+    fn secret_of(state: GuestRunCredentialState) -> [u8; 32] {
+        match state {
+            GuestRunCredentialState::Available(credential) => credential.expose_secret(),
+            other => panic!("expected an available credential, got {other:?}"),
+        }
+    }
+
+    /// 没有引擎存活事实时，读与签发都要 fail closed，且绝不生成秘密。
     #[test]
-    fn run_credential_ledger_rejects_zero_generation_and_redacts() {
-        let ledger = RunSessionCredentialLedger::new();
+    fn run_secret_issuer_fails_closed_without_engine_liveness() {
+        let source = CountingSource::new();
+        let issuer = RunSecretIssuer::new(source.clone());
+        let machine = MachineId::new_v4();
+
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            issuer.issue_for_pairing(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert_eq!(
+            source.calls(),
+            0,
+            "no secret may be generated without liveness"
+        );
+        assert!(issuer.live_generation(machine).is_none());
+    }
+
+    /// 同一受控存活代次只签发一次；新代次换新秘密；终止后失效。
+    #[test]
+    fn run_secret_issuer_issues_lazily_once_per_generation() {
+        let source = CountingSource::new();
+        let issuer = RunSecretIssuer::new(source.clone());
+        let machine = MachineId::new_v4();
+
+        issuer.confirm_live(machine, 7).unwrap();
+        // 快照路径只读：不得生成秘密。
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::ReadyToIssue { generation: 7 }
+        ));
+        assert_eq!(source.calls(), 0);
+
+        let first = secret_of(issuer.issue_for_pairing(machine));
+        assert_eq!(first, [1u8; 32]);
+        assert_eq!(source.calls(), 1);
+        // 重发配对码/同代次重连复用同一秘密。
+        assert_eq!(secret_of(issuer.issue_for_pairing(machine)), first);
+        assert_eq!(source.calls(), 1);
+
+        // 新代次：旧秘密作废，签发新秘密。
+        issuer.confirm_live(machine, 8).unwrap();
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::ReadyToIssue { generation: 8 }
+        ));
+        let second = secret_of(issuer.issue_for_pairing(machine));
+        assert_ne!(second, first);
+        assert_eq!(source.calls(), 2);
+
+        // 终止后不再可用，也不能再签发。
+        issuer.terminate(machine, 8);
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            issuer.issue_for_pairing(machine),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert_eq!(source.calls(), 2);
+    }
+
+    /// 迟到的旧代次确认与关闭不能降级或抹掉新会话。
+    #[test]
+    fn stale_liveness_events_do_not_downgrade_the_current_run() {
+        let source = CountingSource::new();
+        let issuer = RunSecretIssuer::new(source);
+        let machine = MachineId::new_v4();
+
+        issuer.confirm_live(machine, 5).unwrap();
+        let secret = secret_of(issuer.issue_for_pairing(machine));
+        // 旧会话迟到的确认与关闭。
+        issuer.confirm_live(machine, 3).unwrap();
+        issuer.terminate(machine, 4);
+        assert_eq!(issuer.live_generation(machine), Some(5));
+        assert_eq!(secret_of(issuer.state(machine)), secret);
+
+        // 只有匹配代次的终止才清除。
+        issuer.terminate(machine, 5);
+        assert!(issuer.live_generation(machine).is_none());
+    }
+
+    /// 随机源失败时保持阻断（ReadyToIssue），不退化为弱随机或固定秘密。
+    #[test]
+    fn run_secret_source_failure_keeps_pairing_blocked() {
+        let source = CountingSource::new();
+        let issuer = RunSecretIssuer::new(source.clone());
+        let machine = MachineId::new_v4();
+        issuer.confirm_live(machine, 2).unwrap();
+
+        source.fail.store(true, Ordering::SeqCst);
+        let state = issuer.issue_for_pairing(machine);
+        match state {
+            GuestRunCredentialState::Unavailable { reason, .. } => {
+                assert!(reason.contains("随机源"), "{reason}");
+            }
+            other => panic!("expected an unavailable state, got {other:?}"),
+        }
+        assert!(matches!(
+            issuer.state(machine),
+            GuestRunCredentialState::ReadyToIssue { generation: 2 }
+        ));
+
+        source.fail.store(false, Ordering::SeqCst);
+        assert_eq!(secret_of(issuer.issue_for_pairing(machine)).len(), 32);
+    }
+
+    /// 代次 0 无意义：确认必须拒绝，发放器不会记录它。
+    #[test]
+    fn run_secret_issuer_rejects_generation_zero() {
+        let issuer = RunSecretIssuer::new(CountingSource::new());
         let machine = MachineId::new_v4();
         assert_eq!(
-            ledger.issue(machine, 0, [0u8; 32]).unwrap_err().code(),
+            issuer.confirm_live(machine, 0).unwrap_err().code(),
             ServiceErrorCode::InvalidRequest
         );
-        ledger.issue(machine, 3, [0x33u8; 32]).unwrap();
-        let credential = ledger.credential(machine, 3).unwrap();
-        let rendered = format!("{credential:?}");
-        assert!(rendered.contains("redacted"));
-        assert!(!rendered.contains("33"));
+        assert!(issuer.live_generation(machine).is_none());
     }
 
     #[test]

@@ -1,19 +1,17 @@
 // @author kongweiguang
 
-//! 来宾互通装配：把宿主配对适配器与运行凭据端口接到应用用例。
+//! 来宾互通装配：把宿主配对适配器与运行秘密发放器接到应用用例。
 //!
-//! 这一层做的是"证据换算"，不做授权判断：
+//! 这一层做的是“证据换算”，不做授权判断：
 //!
-//! - 宿主适配器只接受运行凭据；它不生成秘密，也不缓存秘密。
-//! - 运行凭据只能来自引擎通过 `RunSessionCredentialSink` 交付的同代次记录。
-//!   P10d 把已安装到 `Ready` 的 macOS ARM64 机器接到正常运行引擎，但该引擎
-//!   没有一条受保护的通道可以给真实来宾注入秘密，所以它**不交付**任何秘密；
-//!   互通因此保持未就绪（`RunCredentialUnavailable`），也不会回退到明文 token
-//!   或本地推算的秘密。接入受保护通道后，由启动流程调用
-//!   `Manager::run_session_credential_sink()` 交付；这样“先有真实会话才可能
-//!   配对”落在代码结构上，而不是靠调用方自觉。
-//! - 持久身份与配对注册表在适配器里经平台安全存储（Windows DPAPI）保存；
-//!   本层不读写任何密钥文件。
+//! - 宿主适配器只接受运行凭据；它不生成、不缓存秘密。
+//! - 运行秘密由 [`RunSecretIssuer`] 在用户主动开始配对时按“引擎确认的受控
+//!   存活代次”用系统 CSPRNG 签发，只存内存。引擎适配器通过
+//!   [`RunSessionAuthority::confirm_live`] / `terminate` 形成唯一存活事实；
+//!   正式库的接线点是 `WorkbenchEngine::start/observe/stop`（见交付说明）。
+//! - 仓储里的 `RunSession`/生命周期只做一致性检查与界面展示，**不能**代替
+//!   存活证明；没有引擎确认时这里返回明确的阻断（fail closed）。
+//! - 持久身份与配对注册表在适配器里经平台安全存储保存；本层不读写密钥文件。
 
 use std::sync::Arc;
 
@@ -21,51 +19,77 @@ use taovm_application::{
     GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
     GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRevokeOutcome,
     GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, MachineRepository,
-    RunSessionCredentialLedger, RunSessionCredentialQuery, ServiceError,
+    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{LifecycleState, MachineId, Timestamp};
 use taovm_guest_host::{
     GuestChannelService, GuestHostError, GuestHostStatus, ListenerState, PairingOffer,
+    generate_run_secret,
 };
 
-/// 运行凭据端口的产品实现。
+/// 系统 CSPRNG 适配器。
 ///
-/// 约束：只有"运行中且会话被引擎确认"的机器才可能拿到凭据；而且秘密必须来自
-/// 引擎交付的同代次记录。**不**生成随机秘密来"让流程跑通"：那会让配对看似
-/// 可用，实际无法与来宾对上。
-pub(crate) struct ManagerRunCredentials {
-    machines: Arc<dyn MachineRepository>,
-    /// 引擎交付的运行秘密账本；与 `Manager::run_session_credential_sink()` 是同一实例。
-    ledger: Arc<RunSessionCredentialLedger>,
-}
+/// 只把协议库的 ring 随机源转发成应用端口；失败即返回错误，绝不用时间/PID
+/// 或固定值兜底。应用层因此不需要依赖加密库（架构门禁也检查这一点）。
+struct SystemRunSecretSource;
 
-impl ManagerRunCredentials {
-    /// 使用与管理器同一个机器仓储与运行秘密账本。
-    pub(crate) fn new(
-        machines: Arc<dyn MachineRepository>,
-        ledger: Arc<RunSessionCredentialLedger>,
-    ) -> Self {
-        Self { machines, ledger }
+impl RunSecretSource for SystemRunSecretSource {
+    /// 生成 32 字节高熵运行秘密；错误文本不含秘密本身。
+    fn generate(&self) -> Result<[u8; 32], ServiceError> {
+        generate_run_secret().map_err(|error| {
+            ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                format!("无法生成运行秘密：{}", error.message()),
+            )
+            .with_hint("系统随机源不可用；TaoVM 不会退化为弱随机运行秘密")
+        })
     }
 }
 
-impl GuestRunCredentials for ManagerRunCredentials {
-    /// 按真实会话状态返回凭据或阻断原因。
+/// 组装产品运行秘密发放器；构造本身不生成秘密。
+pub(crate) fn system_run_credentials(
+    machines: Arc<dyn MachineRepository>,
+) -> (ManagerRunCredentials, Arc<RunSecretIssuer>) {
+    let issuer = Arc::new(RunSecretIssuer::new(Arc::new(SystemRunSecretSource)));
+    (
+        ManagerRunCredentials::new(machines, Arc::clone(&issuer)),
+        issuer,
+    )
+}
+
+/// 运行凭据端口的产品实现。
+///
+/// 约束：只有“运行中、会话被引擎观测确认、且引擎通过 `RunSessionAuthority`
+/// 确认过受控存活”的机器才可能拿到凭据。前两项来自仓储，是**一致性门槛**；
+/// 第三项才是存活证明。任何一项不成立都给出明确分类，不生成替代秘密。
+pub(crate) struct ManagerRunCredentials {
+    machines: Arc<dyn MachineRepository>,
+    /// 引擎确认的存活代次与已签发秘密（同一实例，只存内存）。
+    issuer: Arc<RunSecretIssuer>,
+}
+
+impl ManagerRunCredentials {
+    /// 使用与管理器同一个机器仓储与发放器。
+    pub(crate) fn new(machines: Arc<dyn MachineRepository>, issuer: Arc<RunSecretIssuer>) -> Self {
+        Self { machines, issuer }
+    }
+
+    /// 仓储侧一致性检查：只回答“当前会话代次是多少”，不是存活证明。
     ///
-    /// 运行秘密只能来自引擎交付的同代次记录；占位引擎从不交付，因此这里在
-    /// "运行中且会话已确认"之后仍然返回不可用，而不是伪造一个绑定。
-    fn credential(&self, id: MachineId) -> GuestRunCredentialState {
+    /// 返回 `Err(state)` 表示界面应立即展示的阻断原因（机器不存在/未运行/
+    /// 会话未确认）。
+    fn session_generation(&self, id: MachineId) -> Result<u64, GuestRunCredentialState> {
         let machine = match self.machines.load(id) {
             Ok(Some(machine)) => machine,
             Ok(None) => {
-                return GuestRunCredentialState::NoSession {
+                return Err(GuestRunCredentialState::NoSession {
                     reason: format!("找不到虚拟机 {id} 的记录"),
-                };
+                });
             }
             Err(error) => {
-                return GuestRunCredentialState::NoSession {
+                return Err(GuestRunCredentialState::NoSession {
                     reason: format!("读取虚拟机记录失败：{}", error.message()),
-                };
+                });
             }
         };
         let running = matches!(
@@ -73,37 +97,69 @@ impl GuestRunCredentials for ManagerRunCredentials {
             LifecycleState::Running | LifecycleState::Paused
         );
         if !running {
-            return GuestRunCredentialState::NoSession {
+            return Err(GuestRunCredentialState::NoSession {
                 reason: format!("虚拟机当前是{}", machine.state().label()),
-            };
+            });
         }
         let Some(session) = machine.session() else {
-            return GuestRunCredentialState::NoSession {
+            return Err(GuestRunCredentialState::NoSession {
                 reason: "虚拟机没有活动运行会话".to_owned(),
-            };
+            });
         };
         if !session.is_verified() {
-            return GuestRunCredentialState::Unavailable {
+            return Err(GuestRunCredentialState::Unavailable {
                 reason: "运行会话尚未被引擎观测确认".to_owned(),
                 hint: "在概览页重新观察当前会话；未确认的会话不能作为配对依据".to_owned(),
-            };
+            });
         }
-        match self
-            .ledger
-            .credential(id, session.generation())
-        {
-            Some(credential) => GuestRunCredentialState::Available(credential),
-            None => GuestRunCredentialState::Unavailable {
-                reason: "运行引擎尚未通过受保护的通道交付本次运行秘密".to_owned(),
-                hint: "没有受保护的注入通道时保持未就绪：不会使用明文 token 或本地推算的秘密；等引擎交付同代次秘密后再配对"
-                    .to_owned(),
-            },
-        }
+        Ok(session.generation())
     }
 
-    /// 只保留有效代次的秘密；旧代次在账本内按代次比较后删除。
-    fn retain_generation(&self, id: MachineId, keep_generation: Option<u64>) {
-        self.ledger.retain_generation(id, keep_generation);
+    /// 把发放器状态与仓储会话代次对齐；跨代次的凭据一律拒绝。
+    fn checked(
+        &self,
+        issued: GuestRunCredentialState,
+        session_generation: u64,
+    ) -> GuestRunCredentialState {
+        let mismatch = || GuestRunCredentialState::Unavailable {
+            reason: "引擎确认的运行代次与当前会话不一致".to_owned(),
+            hint: "重新启动虚拟机并等待引擎确认；旧代次的秘密不能用于当前会话".to_owned(),
+        };
+        match issued {
+            GuestRunCredentialState::Available(credential)
+                if credential.generation() == session_generation =>
+            {
+                GuestRunCredentialState::Available(credential)
+            }
+            GuestRunCredentialState::ReadyToIssue { generation }
+                if generation == session_generation =>
+            {
+                GuestRunCredentialState::ReadyToIssue { generation }
+            }
+            GuestRunCredentialState::Available(_)
+            | GuestRunCredentialState::ReadyToIssue { .. } => mismatch(),
+            other => other,
+        }
+    }
+}
+
+impl GuestRunCredentials for ManagerRunCredentials {
+    /// 快照路径：只读；不得因为界面刷新而签发秘密。
+    fn state(&self, id: MachineId) -> GuestRunCredentialState {
+        let generation = match self.session_generation(id) {
+            Ok(generation) => generation,
+            Err(state) => return state,
+        };
+        self.checked(self.issuer.state(id), generation)
+    }
+
+    /// 用户主动开始配对/重连：引擎确认过存活时签发或复用本次运行秘密。
+    fn issue_for_pairing(&self, id: MachineId) -> GuestRunCredentialState {
+        let generation = match self.session_generation(id) {
+            Ok(generation) => generation,
+            Err(state) => return state,
+        };
+        self.checked(self.issuer.issue_for_pairing(id), generation)
     }
 }
 
@@ -225,6 +281,7 @@ fn channel_status(status: GuestHostStatus) -> GuestChannelStatus {
         address,
         listener_error,
         host_uuid: status.host_uuid.map(|uuid| uuid.to_string()),
+        host_fingerprint: status.host_fingerprint,
         run_generation: status.run_generation,
         pairing: status.pairing.map(|window| GuestPairingWindow {
             expires_in_ms: window.expires_in_ms,
@@ -324,6 +381,7 @@ fn unix_ms(millis: u64) -> Timestamp {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use taovm_application::{CancelToken, LoadedMachines, StoreError};
     use taovm_domain::{
         CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
@@ -345,6 +403,7 @@ mod tests {
         let status = GuestHostStatus {
             listener: ListenerState::Listening("127.0.0.1:51234".parse().unwrap()),
             host_uuid: Some(uuid_value().as_uuid()),
+            host_fingerprint: Some("ab".repeat(32)),
             run_generation: Some(9),
             pairing: Some(taovm_guest_host::PairingWindowView {
                 expires_in_ms: 1_000,
@@ -371,6 +430,12 @@ mod tests {
         assert!(converted.listening);
         assert_eq!(converted.address.as_deref(), Some("127.0.0.1:51234"));
         assert_eq!(converted.run_generation, Some(9));
+        // 宿主指纹必须原样透传：它是用户交给来宾预固定的值，不能被截断或改写。
+        let expected_fingerprint = "ab".repeat(32);
+        assert_eq!(
+            converted.host_fingerprint.as_deref(),
+            Some(expected_fingerprint.as_str())
+        );
         assert_eq!(
             converted.pairing,
             Some(GuestPairingWindow {
@@ -541,80 +606,135 @@ mod tests {
         machine
     }
 
-    /// 组装端口：一台机器 + 空账本。
-    fn credentials_for(
-        machine: Machine,
-        ledger: Arc<RunSessionCredentialLedger>,
-    ) -> ManagerRunCredentials {
+    /// 测试用随机源：计数并返回固定秘密，便于断言“只签发一次”。
+    struct TestRunSecretSource {
+        calls: AtomicUsize,
+    }
+
+    impl TestRunSecretSource {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl RunSecretSource for TestRunSecretSource {
+        /// 返回固定秘密；真实实现由 guest-protocol 的 ring 随机源生成。
+        fn generate(&self) -> Result<[u8; 32], ServiceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok([0x5au8; 32])
+        }
+    }
+
+    /// 组装端口：一台机器 + 发放器。
+    fn credentials_for(machine: Machine, issuer: Arc<RunSecretIssuer>) -> ManagerRunCredentials {
         ManagerRunCredentials::new(
             Arc::new(OneMachine {
                 machine: Mutex::new(Some(machine)),
             }),
-            ledger,
+            issuer,
         )
     }
 
-    /// 引擎没有受保护的注入通道时，即使会话已确认也必须保持未就绪，且不得
-    /// 退化成明文 token 或本地推算的秘密。
+    fn issuer_for() -> (Arc<RunSecretIssuer>, Arc<TestRunSecretSource>) {
+        let source = TestRunSecretSource::new();
+        let issuer = Arc::new(RunSecretIssuer::new(source.clone()));
+        (issuer, source)
+    }
+
+    /// 没有引擎存活事实时，即使会话已确认也必须保持不可用，且不生成秘密。
     #[test]
-    fn verified_session_without_delivery_stays_unavailable() {
+    fn verified_session_without_engine_liveness_stays_unavailable() {
         let machine = running_machine();
         let id = machine.id();
-        let ledger = Arc::new(RunSessionCredentialLedger::new());
-        let port = credentials_for(machine, ledger);
-        match port.credential(id) {
+        let (issuer, source) = issuer_for();
+        let port = credentials_for(machine, issuer);
+        match port.state(id) {
             GuestRunCredentialState::Unavailable { reason, hint } => {
-                assert!(reason.contains("受保护的通道"), "{reason}");
-                assert!(
-                    hint.contains("保持未就绪"),
-                    "the hint must state that pairing stays not ready: {hint}"
-                );
-                assert!(
-                    hint.contains("明文 token"),
-                    "the hint must refuse a plaintext token fallback: {hint}"
-                );
+                assert!(reason.contains("引擎尚未确认"), "{reason}");
+                assert!(hint.contains("confirm_live"), "{hint}");
             }
             other => panic!("expected unavailable, got {other:?}"),
         }
+        assert!(matches!(
+            port.issue_for_pairing(id),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
     }
 
-    /// 引擎按同代次交付后，端口才返回可用凭据；关闭后立即失效。
+    /// 引擎确认存活后：快照只报“可签发”，用户动作才签发一次；终止后失效。
     #[test]
-    fn engine_delivery_unlocks_the_port_and_close_invalidates_it() {
+    fn engine_liveness_issues_one_stable_secret_and_terminate_invalidates_it() {
+        use taovm_application::RunSessionAuthority;
         let machine = running_machine();
         let id = machine.id();
         let generation = machine.session().unwrap().generation();
-        let ledger = Arc::new(RunSessionCredentialLedger::new());
-        let port = credentials_for(machine, ledger.clone());
+        let (issuer, source) = issuer_for();
+        let port = credentials_for(machine, issuer.clone());
+        issuer
+            .confirm_live(id, generation)
+            .expect("engine liveness");
 
-        // 账本未交付：不可用。
+        // 快照路径只读：不生成秘密。
         assert!(matches!(
-            port.credential(id),
-            GuestRunCredentialState::Unavailable { .. }
+            port.state(id),
+            GuestRunCredentialState::ReadyToIssue { generation: expected } if expected == generation
         ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
 
-        // 模拟引擎交付（真实引擎在此调用同一个 sink）。
-        use taovm_application::RunSessionCredentialSink;
-        ledger
-            .begin(id, generation, [0x5au8; 32])
-            .expect("engine delivery");
-        match port.credential(id) {
+        match port.issue_for_pairing(id) {
             GuestRunCredentialState::Available(credential) => {
                 assert_eq!(credential.generation(), generation);
                 assert_eq!(credential.expose_secret(), [0x5au8; 32]);
             }
-            other => panic!("expected available after delivery, got {other:?}"),
+            other => panic!("expected available after issuance, got {other:?}"),
         }
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        // 同代次复用同一秘密（重发配对码/同次重连）。
+        match port.issue_for_pairing(id) {
+            GuestRunCredentialState::Available(credential) => {
+                assert_eq!(credential.expose_secret(), [0x5au8; 32]);
+            }
+            other => panic!("expected the same secret, got {other:?}"),
+        }
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
 
-        // 关闭只影响同代次；关闭后端口回到不可用。
-        ledger.end(id, generation);
+        // 会话终止：状态与签发都回到不可用。
+        issuer.terminate(id, generation);
         assert!(matches!(
-            port.credential(id),
+            port.state(id),
+            GuestRunCredentialState::Unavailable { .. }
+        ));
+        assert!(matches!(
+            port.issue_for_pairing(id),
             GuestRunCredentialState::Unavailable { .. }
         ));
     }
 
-    /// 没有活动会话时不产生凭据，也不调用账本。
+    /// 引擎确认的代次与仓储会话不一致时拒绝，不能拿错代次的秘密启动。
+    #[test]
+    fn engine_generation_must_match_the_observed_session() {
+        use taovm_application::RunSessionAuthority;
+        let machine = running_machine();
+        let id = machine.id();
+        let generation = machine.session().unwrap().generation();
+        let (issuer, _source) = issuer_for();
+        let port = credentials_for(machine, issuer.clone());
+        issuer
+            .confirm_live(id, generation + 1)
+            .expect("engine liveness");
+
+        match port.issue_for_pairing(id) {
+            GuestRunCredentialState::Unavailable { reason, .. } => {
+                assert!(reason.contains("代次"), "{reason}");
+            }
+            other => panic!("expected a generation mismatch, got {other:?}"),
+        }
+    }
+
+    /// 没有活动会话时不产生凭据，也不触达发放器。
     #[test]
     fn stopped_machine_reports_no_session() {
         let spec = MachineSpec::new(
@@ -629,15 +749,16 @@ mod tests {
         )
         .unwrap();
         let id = machine.id();
-        let port = credentials_for(machine, Arc::new(RunSessionCredentialLedger::new()));
-        match port.credential(id) {
+        let (issuer, source) = issuer_for();
+        let port = credentials_for(machine, issuer);
+        match port.state(id) {
             GuestRunCredentialState::NoSession { reason } => {
                 assert!(reason.contains("已关机"), "{reason}");
             }
             other => panic!("expected no session, got {other:?}"),
         }
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
     }
-
     /// 通道关不掉时，提示必须同时说清“虚拟机已停止”与“另一个进程还在监听”。
     ///
     /// 回归点：`stop_machine` 曾经直接丢弃 `guest.stop` 的错误（`let _ =`），

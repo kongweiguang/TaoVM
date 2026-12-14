@@ -12,8 +12,8 @@
 //! - 配对凭证是一次性、短时、仅存哈希的高熵令牌，通过 TLS exporter 做通道绑定，
 //!   不在网络、命令行或普通日志中出现；
 //! - 持久身份只经 [`secure_store::SecureStore`] 端口读写。仓库内的产品实现是
-//!   `taovm-secure-store` 的平台适配器（Windows DPAPI）；本 crate 自带的
-//!   [`secure_store::ProtectedFileStore`] 只在 `test-store` feature 或本 crate
+//!   `taovm-secure-store` 的平台适配器（Windows DPAPI / macOS Keychain）；本 crate 自带
+//!   的 [`secure_store::ProtectedFileStore`] 只在 `test-store` feature 或本 crate
 //!   自身测试中编译，且需要环境门禁，绝不作为产品的明文替代路径。
 
 #![forbid(unsafe_code)]

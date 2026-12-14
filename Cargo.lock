@@ -5678,6 +5678,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ac5b223d9738ef56e0b98305410be40fa0941bf6036c56f1506751e43552d64"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7cc970b249fbe527d6e02e0a227762c9108b2f49d81094fe357ffc6d14d7f6f"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6773,6 +6794,7 @@ dependencies = [
  "taovm-install",
  "taovm-restore",
  "taovm-stambha",
+ "uuid",
  "zip",
 ]
 
@@ -6808,6 +6830,8 @@ name = "taovm-secure-store"
 version = "0.1.0"
 dependencies = [
  "guest-protocol",
+ "security-framework",
+ "security-framework-sys",
  "sha2 0.10.9",
  "windows-dpapi",
  "zeroize",
@@ -6828,6 +6852,7 @@ name = "taovm-tools"
 version = "0.1.0"
 dependencies = [
  "guest-protocol",
+ "rpassword",
  "serde",
  "serde_json",
  "taovm-secure-store",

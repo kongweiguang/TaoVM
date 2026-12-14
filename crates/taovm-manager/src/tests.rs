@@ -571,11 +571,11 @@ fn adopted_live_session_is_never_reported_as_controllable() {
         "unexpected error: {error}"
     );
 
-    // 引擎不交付运行秘密：账本保持为空，因此没有受保护的注入通道时互通保持
-    // 未就绪；不会用明文 token 或本地推算值让配对“看起来可用”。
+    // 失败启动没有确认任何存活代次，也没有签发秘密：互通保持未就绪，不会用
+    // 明文 token 或本地推算值让配对“看起来可用”。
     assert!(
         manager.run_credentials.is_empty(),
-        "the start path must not deliver a run secret without a protected channel"
+        "a failed start must not confirm a generation or issue a run secret"
     );
     let snapshot = backend.guest_interop(machine.id()).unwrap();
     assert!(!snapshot.can_begin_pairing);
@@ -3935,4 +3935,59 @@ fn engine_availability_reports_the_wired_adapter() {
             "an unavailable engine needs a hint"
         );
     }
+}
+
+/// 析构回归：`Manager` 析构必须真正释放后端与它的互通适配器。
+///
+/// 回归点：引擎终态回调曾经持久持有 `Arc<ManagerBackend>`，与
+/// `ManagerBackend → WorkbenchEngine → RuntimeEngine → TerminalBridge` 组成 Arc 环，
+/// 于是 `Drop for GuestChannelService` 永不执行，回环监听、监听线程与
+/// `channel.owner.lock` 一直被本进程占着，同根重开被判 `channel_busy`。
+#[test]
+fn dropping_the_manager_releases_the_backend() {
+    let root = TempRoot::new("guest-drop-cycle");
+    let manager = Manager::open(root.0.clone()).expect("open");
+    let backend = manager.backend_handle();
+    let weak = Arc::downgrade(&backend);
+    drop(backend);
+    drop(manager);
+    assert!(
+        weak.upgrade().is_none(),
+        "the engine termination bridge must not keep the assembly alive (Arc cycle)"
+    );
+}
+
+/// 析构回归：通道适配器被丢弃时必须关掉回环监听并释放端口。
+///
+/// 为什么单独测这一层：`Drop for GuestChannelService` 是“管理器销毁后端口一定
+/// 释放”的最后一道保证；它一旦因为所有权问题不执行，同进程重开同一数据根就会
+/// 被 `channel.owner.lock` 判成 `channel_busy`，而界面只会显示“另一个实例在占用”。
+#[test]
+fn dropping_the_channel_host_releases_the_loopback_port() {
+    let root = TempRoot::new("guest-drop-port");
+    let settings = GuestChannelSettings::in_data_root(&root.0);
+    let channel_root = settings.channel_root.clone();
+    let service =
+        GuestChannelService::new(settings, Arc::new(PlatformStoreFactory::new(channel_root)))
+            .expect("channel service");
+    let host = crate::guest::ManagerGuestHost::new(service);
+    let machine = MachineId::new_v4();
+    let credential =
+        taovm_application::GuestRunCredential::new(1, [0x31u8; 32]).expect("credential");
+    let status = taovm_application::GuestChannelHost::start(&host, machine, &credential)
+        .expect("start binds loopback");
+    let address = status.address.clone().expect("a bound address");
+    assert!(status.listening, "the adapter must report the listener");
+    assert!(
+        std::net::TcpListener::bind(&address).is_err(),
+        "while the host is alive the port must be taken: {address}"
+    );
+
+    drop(host);
+
+    let rebound = std::net::TcpListener::bind(&address);
+    assert!(
+        rebound.is_ok(),
+        "dropping the host must close the listener and release its lock: {rebound:?}"
+    );
 }
