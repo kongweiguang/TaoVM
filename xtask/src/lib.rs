@@ -6,6 +6,7 @@
 pub mod architecture;
 pub mod ci;
 mod metadata;
+pub mod windows_package;
 
 use std::{
     env,
@@ -13,10 +14,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Dispatch the two supported tasks.
+/// Dispatch the supported tasks.
 ///
 /// Rejecting unknown or extra arguments keeps the gate predictable: a typo can
 /// never be interpreted as "run everything" or as an arbitrary cargo command.
+/// `windows-package` 把剩余参数原样交给自己解析，因此它的子命令开关不会在
+/// 这里被误当成 xtask 参数。
 pub fn run<I>(arguments: I) -> Result<(), Box<dyn Error>>
 where
     I: IntoIterator<Item = String>,
@@ -27,6 +30,7 @@ where
     match arguments.as_slice() {
         [task] if task == "architecture" => architecture::check(&root),
         [task] if task == "ci" => ci::run(&root),
+        [task, rest @ ..] if task == "windows-package" => windows_package::run(&root, rest),
         [task] if task == "help" || task == "--help" || task == "-h" => {
             print_help();
             Ok(())
@@ -36,7 +40,7 @@ where
             Ok(())
         }
         _ => Err(format!(
-            "未知参数 `{}`；可用命令：architecture、ci、help",
+            "未知参数 `{}`；可用命令：architecture、ci、windows-package、help",
             arguments.join(" ")
         )
         .into()),
@@ -80,5 +84,7 @@ fn print_help() {
     println!("TaoVM xtask");
     println!("  cargo xtask architecture   检查真实 Cargo 依赖图、固定版本、平台与仓库配置");
     println!("  cargo xtask ci             串行运行 fmt、clippy、test、architecture、桌面构建");
+    println!("  cargo xtask windows-package build|pack|verify|help");
+    println!("                             离线生成并校验 Windows x64 本地分发包（P21）");
     println!("  cargo xtask help           显示本说明");
 }

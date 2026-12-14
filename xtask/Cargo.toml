@@ -16,6 +16,10 @@ path = "src/main.rs"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+# Windows 离线包的清单与摘要需要与安装侧独立的 SHA-256 实现。这里复用 workspace
+# 已锁定的 RustCrypto 版本（taovm-images/taovm-host 已在用），不引入第二个摘要栈，
+# 也不手写哈希。
+sha2.workspace = true
 
 [lints]
 workspace = true
