@@ -276,6 +276,66 @@ pub struct SnapshotCancelArgs {
     pub vm_id: String,
 }
 
+/// 列出应用目录、两个启动分组和代理窗口概况。只读：不启动应用、不采集画面。
+///
+/// `refresh` 只刷新本地目录缓存（一次有界的适配器读取），不改变来宾状态、布局或
+/// 窗口；它不是“打开应用”的开关。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppListArgs {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<bool>,
+}
+
+/// 启动或复用应用。`mode` 省略时是快速启动（只在来宾桌面里激活）。
+///
+/// `expect_generation` 是代次守卫：旧代次必须被拒绝，不能把窗口路由进重启后的
+/// 来宾。`wait_ms` 只影响等不等工作台确认展示，不改变是否启动。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppLaunchArgs {
+    pub vm_id: String,
+    pub bundle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// 为已运行的应用附着宿主独立窗口。打开方式固定为单独窗口，调用方不能改。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppAttachArgs {
+    pub vm_id: String,
+    pub bundle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// 列出一个虚拟机的代理窗口与它们的展示状态。只读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowListArgs {
+    pub vm_id: String,
+}
+
+/// 聚焦一个已存在的代理窗口。`window_key` 来自 `window_list`，不给名字或索引。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowFocusArgs {
+    pub vm_id: String,
+    pub window_key: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
 /// Decode an operation argument object, mapping serde's message to the documented
 /// `INVALID_REQUEST` code.
 ///

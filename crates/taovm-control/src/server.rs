@@ -279,19 +279,27 @@ impl Shared {
         }
     }
 
-    /// 策略级停止：取消在途请求**并**停止控制入口受理的后台快照。
+    /// 策略级停止：取消在途请求**并**停止控制入口受理的后台快照与未执行的窗口请求。
     ///
     /// 为什么后台快照不靠请求令牌停下：受理即完成了一次请求，之后连接上的令牌
     /// 已经不再代表那个任务；要停它只能由管理器的登记表来停。反过来，**连接断开**
     /// 不应该收回任务（长任务靠 `snapshot_list` 查询），所以这里只在策略事件里调用。
     ///
-    /// 返回（被置位的请求数，被置位的快照运行数）。
+    /// P19e/P19f：全局停止还要停掉尚未执行的宿主窗口请求（用户接管/关闭入口/全部撤销/
+    /// 关闭宿主）。单个客户端撤销只停它自己创建、且没有其他客户端在等的请求；
+    /// 共享同一条请求的其他客户端仍应看到窗口。
+    ///
+    /// 返回（被置位的请求数，被置位的后台工作数）。
     fn stop_control_work(&self, client: Option<&str>) -> (usize, usize) {
         let cancelled = match client {
             Some(id) => self.cancel_client_inflight(id),
             None => self.cancel_all_inflight(),
         };
-        let stopped = self.backend.snapshot_stop_control_runs(client);
+        let mut stopped = self.backend.snapshot_stop_control_runs(client);
+        match client {
+            Some(id) => stopped += self.backend.apps_stop_host_windows_for(id),
+            None => stopped += self.backend.apps_stop_host_windows(),
+        }
         (cancelled, stopped)
     }
 

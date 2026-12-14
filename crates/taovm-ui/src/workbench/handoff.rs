@@ -27,6 +27,10 @@
 //! A closed receiver (window closed) makes the wake a no-op, and the view also pulls
 //! once at startup and whenever the window is activated, so a wake that was lost to
 //! a moment of sleeping never hides a request.
+//!
+//! P19d/P19e：同一条唤醒也服务于 MCP/CLI 的宿主窗口展示请求。管理器只在**新**请求
+//! 入队时唤醒一次；工作台收到后同时拉取快捷方式队列与窗口请求队列，两个消费器共用
+//! 这一个容量为 1 的通道，因此空闲时没有任何定时器或帧。
 
 use std::sync::Arc;
 

@@ -70,7 +70,247 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::SnapshotList => snapshot_list(data),
         ControlOp::SnapshotCreate => snapshot_create(data),
         ControlOp::SnapshotCancel => snapshot_cancel(data),
+        ControlOp::AppList => app_list(data),
+        ControlOp::AppLaunch | ControlOp::AppAttach | ControlOp::WindowFocus => {
+            app_action(op, data)
+        }
+        ControlOp::WindowList => window_list(data),
     }
+}
+
+/// 应用目录与两个启动分组的摘要。
+///
+/// 先写适配器与“是否实机验证”，再写目录：未接入时用户看到的必须是原因，而不是
+/// 一个看起来为空但似乎可用的列表。不打印图标字节与宿主路径。
+fn app_list(data: &Value) -> String {
+    let running = data
+        .get("running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut text = format!(
+        "虚拟机：{}（{}）\n目录来源：{}（{}）",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        if running { "运行中" } else { "未运行" },
+        data.get("adapter_label")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        if data
+            .get("verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "已实机验证"
+        } else {
+            "未实机验证"
+        }
+    );
+    if let Some(detail) = data.get("adapter_detail").and_then(Value::as_str) {
+        text.push_str(&format!("\n原因：{detail}"));
+    }
+    let groups = data
+        .get("groups")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for group in &groups {
+        let label = group.get("label").and_then(Value::as_str).unwrap_or("?");
+        let entries = group
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        text.push_str(&format!("\n{label}（{}）：", entries.len()));
+        if entries.is_empty() {
+            text.push_str("未添加应用");
+        }
+        for entry in &entries {
+            text.push_str(&format!(
+                "\n  {} {}\n    {}",
+                if entry
+                    .get("running")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "●"
+                } else {
+                    "○"
+                },
+                entry.get("name").and_then(Value::as_str).unwrap_or("?"),
+                entry
+                    .get("bundle_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+            ));
+            if !entry
+                .get("present")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
+                text.push_str(" · 目录中未找到");
+            }
+        }
+    }
+    let entries = data
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let windows = data
+        .get("window_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    text.push_str(&format!(
+        "\n可添加应用：{entries} 个 · 代理窗口：{windows} 个"
+    ));
+    text
+}
+
+/// 一次启动/附着/聚焦的摘要。
+///
+/// 这里必须把“窗口状态”与“来宾事实”分开写：`status=accepted` 不代表应用没启动，
+/// 只是工作台还没确认窗口；`step`/`launched` 才是启动事实。
+fn app_action(op: ControlOp, data: &Value) -> String {
+    let action = match op {
+        ControlOp::AppLaunch => "启动应用",
+        ControlOp::AppAttach => "附着窗口",
+        ControlOp::WindowFocus => "聚焦窗口",
+        _ => "应用操作",
+    };
+    let mut text = format!(
+        "{action}：{}",
+        data.get("status_label")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    );
+    text.push_str(&format!(
+        "\n计划：{} · 启动：{} · 复用：{}",
+        data.get("step").and_then(Value::as_str).unwrap_or("?"),
+        if data
+            .get("launched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "是（适配器报告已启动）"
+        } else {
+            "否"
+        },
+        if data.get("reused").and_then(Value::as_bool).unwrap_or(false) {
+            "是"
+        } else {
+            "否"
+        }
+    ));
+    if let Some(window) = data.get("window") {
+        text.push_str(&format!(
+            "\n窗口：{}（{}）键 {} · 阶段 {}",
+            window.get("name").and_then(Value::as_str).unwrap_or("?"),
+            window
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            window.get("key").and_then(Value::as_u64).unwrap_or(0),
+            window.get("phase").and_then(Value::as_str).unwrap_or("?")
+        ));
+    }
+    if let Some(presentation) = data.get("presentation") {
+        text.push_str(&format!(
+            "\n展示请求 #{}：{} · {} · 请求者 {}",
+            presentation
+                .get("request_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            presentation
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            presentation
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            presentation
+                .get("requested_by")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        ));
+        if let Some(detail) = presentation.get("detail").and_then(Value::as_str) {
+            text.push_str(&format!("\n原因：{detail}"));
+        }
+    }
+    if let Some(notice) = data.get("notice").and_then(Value::as_str) {
+        text.push_str(&format!("\n{notice}"));
+    }
+    if data
+        .get("pending")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        text.push_str("\n工作台尚未确认展示；打开 TaoVM 工作台后用 window list 复查");
+    }
+    text
+}
+
+/// 代理窗口列表。`presentation` 是工作台回报的展示状态，不打印像素或路径。
+fn window_list(data: &Value) -> String {
+    let windows = data
+        .get("windows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if windows.is_empty() {
+        return format!(
+            "没有代理窗口（目录来源：{}）\n先 app open --standalone 或 app attach 创建独立窗口",
+            data.get("adapter_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        );
+    }
+    let mut text = format!(
+        "代理窗口：{} 个（目录来源：{}）",
+        windows.len(),
+        data.get("adapter_label")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    );
+    for window in &windows {
+        let presentation = window
+            .get("presentation")
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("未请求展示");
+        text.push_str(&format!(
+            "\n  键 {} · {}（{}）· {} · {}{}{}",
+            window.get("key").and_then(Value::as_u64).unwrap_or(0),
+            window.get("name").and_then(Value::as_str).unwrap_or("?"),
+            window
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            window.get("phase").and_then(Value::as_str).unwrap_or("?"),
+            presentation,
+            if window
+                .get("focused")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                " · 已聚焦"
+            } else {
+                ""
+            },
+            if window
+                .get("input_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                " · 可输入"
+            } else {
+                ""
+            }
+        ));
+        if let Some(failure) = window.get("failure").and_then(Value::as_str) {
+            text.push_str(&format!(" · 采集失败 {failure}"));
+        }
+    }
+    text
 }
 
 /// 控制台状态。分开写“能看”与“能写”，因为两者在接管/失焦时是真的分开的。

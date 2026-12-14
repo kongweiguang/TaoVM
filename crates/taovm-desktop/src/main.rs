@@ -417,7 +417,7 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
     let (handoff_wake, handoff_events) = handoff_channel();
     manager
         .backend_handle()
-        .set_handoff_notifier(handoff_wake.notifier());
+        .set_request_notifier(handoff_wake.notifier());
     // The Shell Link folder picker needs an owner so it cannot fall behind the main
     // window. The handle is captured once the GPUI window exists; the exporter
     // reads it later, and `0` means "not available yet" (refused, not guessed).

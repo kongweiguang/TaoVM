@@ -44,15 +44,16 @@ use std::{
     sync::{Arc, Mutex},
 };
 use taovm_application::{
-    CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus,
-    ControlResult, CreateMachineRequest, DisklessCheckResult, EngineAvailability,
-    GuestInteropService, GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult,
-    HostShortcut, HostShortcutExport, ImageDownloadObserver, ImageDownloadOutcome,
-    ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver, ImageImportRequest,
-    ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
-    MachineList, MachineRuntimeStatus, MachineService, ObservationResult, OperationGuard,
-    OperationResult, PreservedDownload, RestoreInstallObserver, RestoreInstallRequest,
-    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    AppAttachCommand, AppControlOutcome, AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome,
+    AppWindowRecord, CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame,
+    ConsoleSessionStatus, ControlResult, CreateMachineRequest, DisklessCheckResult,
+    EngineAvailability, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
+    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowPull, ImageDownloadObserver,
+    ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
+    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
+    ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
+    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
+    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
     RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
@@ -1904,6 +1905,82 @@ impl WorkbenchBackend for ManagerBackend {
         self.apps.open(id, generation, bundle, mode)
     }
 
+    /// P19d：启动/复用应用并等待工作台确认宿主窗口。
+    ///
+    /// 授权已由控制通道的配对与连接检查完成；这里只做使用例需要的代次解析与
+    /// 取消传递，不重新解释“谁可以启动应用”。
+    fn apps_launch(&self, command: &AppOpenCommand<'_>) -> Result<AppControlOutcome, ServiceError> {
+        let generation = self.apps_generation(command.machine)?;
+        self.apps.launch(&AppOpenCommand {
+            generation,
+            ..*command
+        })
+    }
+
+    /// P19d：为已运行应用附着宿主窗口（不启动）。
+    fn apps_attach(
+        &self,
+        command: &AppAttachCommand<'_>,
+    ) -> Result<AppControlOutcome, ServiceError> {
+        let generation = self.apps_generation(command.machine)?;
+        self.apps.attach(&AppAttachCommand {
+            generation,
+            ..*command
+        })
+    }
+
+    /// P19d：聚焦已有代理窗口；窗口不存在时返回结构化拒绝。
+    fn apps_window_focus(
+        &self,
+        command: &AppWindowFocusCommand<'_>,
+    ) -> Result<AppControlOutcome, ServiceError> {
+        let generation = self.apps_generation(command.machine)?;
+        self.apps.focus_window(&AppWindowFocusCommand {
+            generation,
+            ..*command
+        })
+    }
+
+    /// P19d：宿主窗口请求记录；只读，供 `window_list` 解释展示状态。
+    fn apps_host_window_records(
+        &self,
+        id: MachineId,
+    ) -> Result<Vec<AppWindowRecord>, ServiceError> {
+        Ok(self.apps.host_window_records(id))
+    }
+
+    /// P19d：工作台取走待处理的宿主窗口请求。
+    ///
+    /// 当前引擎代次由管理器现读：交接复核必须用**现在**的代次读取快照，否则
+    /// 一次停开机会被回绑到旧代次，反而掩盖真正的会话变化。暂时读不到时返回
+    /// 有限重试提示，工作台只安排一次重拉，不会空闲轮询。
+    fn apps_take_host_window_requests(&self) -> Result<HostWindowPull, ServiceError> {
+        Ok(self
+            .apps
+            .take_host_window_requests(|machine| self.apps_generation(machine)))
+    }
+
+    /// P19d：工作台回报一条请求的结果；只唤醒等待者，不触达适配器。
+    fn apps_report_host_window(
+        &self,
+        request_id: u64,
+        outcome: AppWindowOutcome,
+    ) -> Result<(), ServiceError> {
+        self.apps.report_host_window(request_id, outcome);
+        Ok(())
+    }
+
+    /// P19e：用户接管、关闭入口、全部撤销或关闭宿主时，停止尚未执行的窗口请求。
+    fn apps_stop_host_windows(&self) -> usize {
+        self.apps
+            .stop_host_window_requests("用户接管、关闭入口或撤销全部授权")
+    }
+
+    /// P19f：撤销单个客户端时只停止它自己创建、且没有其他客户端在等的请求。
+    fn apps_stop_host_windows_for(&self, client_id: &str) -> usize {
+        self.apps.stop_host_window_requests_for_client(client_id)
+    }
+
     /// P19：显式导出一个固定应用。目录由管理器拥有，已有文件绝不覆盖。
     fn apps_export_shortcut(
         &self,
@@ -2072,14 +2149,15 @@ impl WorkbenchBackend for ManagerBackend {
 }
 
 impl ManagerBackend {
-    /// Install the view wake-up for a queued second-launch request.
+    /// Install the view wake-up for any newly queued app request.
     ///
     /// The desktop entry creates the channel before the control host starts, so a
     /// request that arrives immediately after the window opens still wakes the view.
+    /// P19e：同一个唤醒同时覆盖快捷方式交接与宿主窗口请求，两个消费器都不轮询。
     /// Nothing else in the product calls this: the wake-up is a view concern, and a
     /// headless manager (`taovm-cli host`) simply has none.
-    pub fn set_handoff_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
-        self.apps.set_handoff_notifier(notifier);
+    pub fn set_request_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.apps.set_request_notifier(notifier);
     }
 
     /// 解析应用操作的路由代次。

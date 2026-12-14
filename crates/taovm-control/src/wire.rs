@@ -376,12 +376,19 @@ pub enum ControlOp {
     SnapshotList,
     SnapshotCreate,
     SnapshotCancel,
+    // P19d 应用与代理窗口。列表只读；启动/附着/聚焦必须先经工作台主线程展示，
+    // 所以应答里的“已展示/已聚焦”只能是工作台的回报，不是控制面猜的。
+    AppList,
+    AppLaunch,
+    AppAttach,
+    WindowList,
+    WindowFocus,
 }
 
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 34] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -411,6 +418,11 @@ impl ControlOp {
         Self::SnapshotList,
         Self::SnapshotCreate,
         Self::SnapshotCancel,
+        Self::AppList,
+        Self::AppLaunch,
+        Self::AppAttach,
+        Self::WindowList,
+        Self::WindowFocus,
     ];
 
     /// Wire name. These names are also the MCP tool names and the CLI verbs.
@@ -445,6 +457,11 @@ impl ControlOp {
             Self::SnapshotList => "snapshot_list",
             Self::SnapshotCreate => "snapshot_create",
             Self::SnapshotCancel => "snapshot_cancel",
+            Self::AppList => "app_list",
+            Self::AppLaunch => "app_launch",
+            Self::AppAttach => "app_attach",
+            Self::WindowList => "window_list",
+            Self::WindowFocus => "window_focus",
         }
     }
 
@@ -474,6 +491,10 @@ impl ControlOp {
                 | Self::ScreenState
                 | Self::ScreenCapture
                 | Self::SnapshotList
+                // 应用目录与窗口列表只读：用户接管期间 AI 仍可观察，但启动、
+                // 附着与聚焦会改变宿主窗口，属于写类动作。
+                | Self::AppList
+                | Self::WindowList
         )
     }
 
@@ -575,6 +596,17 @@ impl ControlOp {
             Self::Hotkey => {
                 "发送组合键：修饰键依次按下、目标键、逆序抬起（只支持可打印 ASCII 与方向/确认键）"
             }
+            Self::AppList => {
+                "列出应用目录与两个启动分组（只读；不采集画面、不启动应用；不含宿主路径）"
+            }
+            Self::AppLaunch => {
+                "启动或复用应用；已有窗口时复用（不重复启动、不主动抢焦点）。宿主窗口由工作台主线程展示，未确认时返回 accepted"
+            }
+            Self::AppAttach => "为已在来宾中运行的应用附着宿主独立窗口；不会启动新进程",
+            Self::WindowList => {
+                "列出代理窗口、展示状态与焦点（只读；区分已受理/已展示/已过期/失败）"
+            }
+            Self::WindowFocus => "聚焦一个已存在的代理窗口并交接输入焦点；窗口不存在时拒绝，不新建",
         }
     }
 }
@@ -583,7 +615,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 17] = [
+pub const WITHHELD_OPS: [(&str, &str); 20] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -643,6 +675,18 @@ pub const WITHHELD_OPS: [(&str, &str); 17] = [
         "删除快照属于不可逆的磁盘回收，本阶段没有任何删除入口（含工作台）",
     ),
     ("vm_migrate", "迁移会复制或搬移整块磁盘，按计划属于后续阶段"),
+    (
+        "app_close",
+        "关闭代理窗口会让用户正在看的宿主窗口消失；本轮只提供打开/附着/聚焦，关闭仍由工作台窗口按钮完成",
+    ),
+    (
+        "window_capture",
+        "单窗口采集尚未接入真实 macOS 助手；控制面只提供整帧 screen_capture，不把窗口裁切当已实现",
+    ),
+    (
+        "window_resize",
+        "远程改宿主窗口尺寸需要真实窗口与多 DPI 验收；控制面暂不提供，避免把未验证的坐标当成能力",
+    ),
 ];
 
 /// Maximum length of the descriptor path a launch hand-off may carry.

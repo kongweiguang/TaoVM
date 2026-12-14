@@ -523,6 +523,7 @@ impl Workbench {
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.pull_pending_handoff(cx);
+                this.pull_host_window_requests(cx);
             }
         }));
 
@@ -902,6 +903,9 @@ impl Workbench {
         // wake that arrived while the view was being built); one pull at start is
         // cheap and makes the banner appear on the first frame when that happens.
         self.pull_pending_handoff(cx);
+        // P19e：窗口请求与快捷方式共用同一个唤醒；启动时也各补拉一次，
+        // 避免“窗口创建前已排队”的请求错过第一帧。
+        self.pull_host_window_requests(cx);
     }
 
     /// Wait for a hand-off queued by a second launch and show it.
@@ -924,13 +928,86 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             while events.recv().await {
                 // Stop as soon as the view is gone instead of waking a dead entity.
+                // P19e：一次唤醒同时服务两个消费器（快捷方式确认与窗口展示）。
+                // 两者都只是“把队列里的东西取回主线程”，不传负载、不轮询。
                 if this
-                    .update(cx, |this, cx| this.pull_pending_handoff(cx))
+                    .update(cx, |this, cx| {
+                        this.pull_pending_handoff(cx);
+                        this.pull_host_window_requests(cx);
+                    })
                     .is_err()
                 {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// 取走 MCP/CLI 排队等待展示的宿主窗口请求。
+    ///
+    /// 为什么事件驱动：管理器在入队时唤醒（与快捷方式共用同一个容量为 1 的通道），
+    /// 空闲工作台不跑定时器、不排帧。拉取在后台执行；管理器在交接点已经用当前
+    /// 服务快照核对过会话代次并把权威窗口身份写进请求，所以视图不需要面板缓存，
+    /// 也不会因为缓存里没有新窗口而永久拒绝呈现。
+    ///
+    /// 一次只拉一批；渲染停顿留下未消费的请求时不再拉，让它们在管理器里按 TTL
+    /// 过期，避免视图内存无界增长。
+    ///
+    /// 管理器因机器列表/快照暂时读不到而把请求留在队列时，会返回一个有限的重试
+    /// 提示；这里只安排**一次**延时重拉（`schedule_host_request_retry`），不建立
+    /// 周期定时器。重试用尽后管理器把请求结算为失败，队列不会永久滞留。
+    fn pull_host_window_requests(&mut self, cx: &mut Context<Self>) {
+        if self.apps.host_request_pull_in_flight
+            || self.apps.pending_host_requests.len() >= apps::MAX_PENDING_HOST_WINDOW_REQUESTS
+        {
+            return;
+        }
+        self.apps.host_request_pull_in_flight = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let pull = cx
+                .background_spawn(async move {
+                    backend
+                        .apps_take_host_window_requests()
+                        .unwrap_or_else(|_| taovm_application::HostWindowPull::empty())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apps.host_request_pull_in_flight = false;
+                if !pull.requests.is_empty() {
+                    this.apps.pending_host_requests.extend(pull.requests);
+                    cx.notify();
+                }
+                if let Some(delay) = pull.retry_in_millis {
+                    this.schedule_host_request_retry(delay, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 安排一次有限重试的延时拉取。
+    ///
+    /// 为什么是一个一次性定时器：请求正因机器列表/快照暂时读不到而留在管理器
+    /// 队列里，需要一个确定的时刻再试；连续轮询会在空闲窗口上持续排帧。管理器
+    /// 限定重试次数，超过后请求结算失败，所以这里不会无限续期。
+    fn schedule_host_request_retry(&mut self, delay_millis: u64, cx: &mut Context<Self>) {
+        if self.apps.host_request_retry_scheduled {
+            return;
+        }
+        self.apps.host_request_retry_scheduled = true;
+        // 防御性上下界：管理器给的是 150/400/900 毫秒，这里防止异常值变成
+        // 连续重拉或长时间挂起。
+        let delay = apps::clamp_retry_delay(delay_millis);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apps.host_request_retry_scheduled = false;
+                this.pull_host_window_requests(cx);
+            });
         })
         .detach();
     }

@@ -39,6 +39,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use std::{collections::HashMap, sync::Arc};
 use taovm_application::ServiceError;
 use taovm_application::ServiceErrorCode;
+use taovm_application::app_control::{
+    AppWindowIdentity, AppWindowOutcome, AppWindowRecordStatus, AppWindowRequest,
+    AppWindowRequestKind,
+};
 use taovm_application::app_shortcuts::{
     HostShortcut, HostShortcutExport, HostShortcutLinkOutcome, ShortcutDispatch,
 };
@@ -75,6 +79,57 @@ impl PendingHostShortcut {
     }
 }
 
+/// 工作台视图里最多保留的控制请求条数。
+///
+/// 为什么还需要视图侧上限：管理器队列有界、请求会过期，但如果渲染停顿（窗口最小化、
+/// 长时间阻塞），拉取仍会把请求搬进视图内存。达到上限就不再拉取，让请求在原队列里
+/// 过期，而不是让视图内存无界增长。
+pub(super) const MAX_PENDING_HOST_WINDOW_REQUESTS: usize = 8;
+
+/// 有限重试的 UI 侧区间。管理器给的是 150/400/900 毫秒；这里只做防御性收敛：
+/// 太短会变成连续重拉（忙等），太长会让一次短暂的仓储读失败拖住界面。
+pub(super) const MIN_HOST_RETRY_DELAY_MILLIS: u64 = 50;
+pub(super) const MAX_HOST_RETRY_DELAY_MILLIS: u64 = 2_000;
+
+/// 把管理器给出的重试等待收敛到有界区间。
+pub(super) fn clamp_retry_delay(delay_millis: u64) -> u64 {
+    delay_millis.clamp(MIN_HOST_RETRY_DELAY_MILLIS, MAX_HOST_RETRY_DELAY_MILLIS)
+}
+
+/// 控制请求在主线程的处置方式。纯值，便于离线回归。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostWindowAction {
+    /// 显式 focus：把已有窗口置前。
+    Activate,
+    /// 确保存在：窗口已在，保持原状（不抢焦点）。
+    Keep,
+    /// 创建窗口；`activate` 只对显式 focus 为真（目前 Ensure 恒为 false）。
+    Create { activate: bool },
+    /// 不创建也不置前；调用方负责回报失败或跳过。
+    Skip,
+}
+
+/// 决定一条已取走的控制请求要做什么。
+///
+/// 为什么只看请求种类与窗口是否存在：**机器选择不参与**。受信请求可以为未选中
+/// 的虚拟机建独立窗口，不能因此切换用户的当前机器；焦点也只由显式 `Focus` 主动
+/// 切换——`Ensure` 只保证窗口存在，已存在时保持原状。
+pub(super) fn host_window_action(
+    kind: AppWindowRequestKind,
+    exists: bool,
+    status: AppWindowRecordStatus,
+) -> HostWindowAction {
+    if status != AppWindowRecordStatus::Dispatching {
+        return HostWindowAction::Skip;
+    }
+    match (kind, exists) {
+        (AppWindowRequestKind::Ensure, true) => HostWindowAction::Keep,
+        (AppWindowRequestKind::Ensure, false) => HostWindowAction::Create { activate: false },
+        (AppWindowRequestKind::Focus, true) => HostWindowAction::Activate,
+        (AppWindowRequestKind::Focus, false) => HostWindowAction::Skip,
+    }
+}
+
 impl Default for AppsPanel {
     /// First render shows the quick-launch group, because that is the safe
     /// desktop-style action; "单独打开" is an explicit choice.
@@ -99,6 +154,9 @@ impl Default for AppsPanel {
             fixture_seeded: false,
             last_shortcut: None,
             last_link: None,
+            pending_host_requests: Vec::new(),
+            host_request_pull_in_flight: false,
+            host_request_retry_scheduled: false,
         }
     }
 }
@@ -149,6 +207,16 @@ pub(super) struct AppsPanel {
     /// Last Windows `.lnk` path created for this machine, if the platform
     /// exporter succeeded. The view never guesses this path.
     last_link: Option<String>,
+    /// P19d：MCP/CLI 经控制通道请求的宿主窗口展示/聚焦。
+    ///
+    /// 为什么不直接创建窗口：只有 `Window` 能打开原生窗口，而这些请求来自控制
+    /// 宿主线程。先入这个队列，再由 `render → flush_app_proxy_windows` 在主线程
+    /// 消费；请求已携带管理器在交接点确认过的权威窗口身份，不需要面板快照。
+    pub(super) pending_host_requests: Vec<AppWindowRequest>,
+    /// 一次拉取在途：唤醒只表示“回去看看”，不能让同一批请求被拉两次。
+    pub(super) host_request_pull_in_flight: bool,
+    /// 已有一次有限重试定时器在等；重试提示最多安排一个，不建立周期轮询。
+    pub(super) host_request_retry_scheduled: bool,
 }
 
 impl Workbench {
@@ -809,10 +877,15 @@ impl Workbench {
     /// window creation is deferred to after the frame: opening a native window
     /// while painting is avoidable, and a dialog that arrives in the same
     /// snapshot as its parent still opens on the next scheduler turn.
+    ///
+    /// P19d/P19e 的控制请求在同一处消费：它们来自 MCP/CLI，但“窗口已出现”只能在
+    /// 这里被证明。自己手势排队的窗口先建立，控制请求后处理，避免同一窗口被
+    /// 重复创建两次。
     pub(super) fn flush_app_proxy_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.apps.pending_windows);
         let activate = std::mem::take(&mut self.apps.pending_activate);
-        if pending.is_empty() && activate.is_empty() {
+        let requests = std::mem::take(&mut self.apps.pending_host_requests);
+        if pending.is_empty() && activate.is_empty() && requests.is_empty() {
             return;
         }
         let weak = cx.entity().downgrade();
@@ -834,11 +907,150 @@ impl Workbench {
                         let _ = handle.update(cx, |_, window, _| window.activate_window());
                     }
                 }
+                for request in requests {
+                    this.fulfill_host_window_request(request, window, cx);
+                }
+                // 消费后补拉一次：若上一次因视图队列已满而跳过拉取，队列里可能还
+                // 有已入队但未唤醒的请求；队列空时这次只是一次空读，不会循环。
+                this.pull_host_window_requests(cx);
             });
         });
     }
 
-    /// Open (or raise) one native proxy window for a session record.
+    /// 在主线程完成一条控制请求，并把真实结果回报给管理器。
+    ///
+    /// 权威窗口身份由管理器在交接点写入请求（独立审查的阻断缺陷就是视图拿
+    /// 缓存快照判定新键）；这里只用请求自带的身份创建窗口，不再读面板快照。
+    /// 创建前用管理器的内存记录再核对一次状态，确保用户接管/全部撤销/过期后
+    /// 不会再弹出一个已停止的窗口。
+    fn fulfill_host_window_request(
+        &mut self,
+        request: AppWindowRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = (request.machine, request.key());
+        // 记录状态是管理器的事实：已被停止/过期/失败的请求不得再执行。
+        let record_status = self
+            .backend
+            .apps_host_window_records(request.machine)
+            .ok()
+            .and_then(|records| {
+                records
+                    .into_iter()
+                    .rev()
+                    .find(|record| record.id == request.id)
+            })
+            .map(|record| record.status);
+        let status = match record_status {
+            Some(AppWindowRecordStatus::Dispatching) => AppWindowRecordStatus::Dispatching,
+            Some(AppWindowRecordStatus::Cancelled) | Some(AppWindowRecordStatus::Expired) => {
+                self.show_toast(
+                    "窗口请求已在展示前被停止或过期；不会打开新窗口",
+                    ToastKind::Info,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            Some(_) => {
+                // 已完成/失败：没有可执行的工作，也不能伪造回报。
+                return;
+            }
+            None => {
+                self.report_host_window(
+                    request.id,
+                    AppWindowOutcome::failed("请求记录已不可用；窗口未创建"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let live = self
+            .apps
+            .windows
+            .get(&entry)
+            .copied()
+            .filter(|handle| super::dialogs::window_exists(cx, *handle));
+        match host_window_action(request.kind, live.is_some(), status) {
+            HostWindowAction::Skip => {
+                // 显式 focus 却找不到窗口：回报失败，让控制请求得到明确答案。
+                // 不会为了“聚焦”新建窗口，也不会回退成启动。
+                self.report_host_window(
+                    request.id,
+                    AppWindowOutcome::failed(
+                        "宿主窗口不在工作台会话中；先用 app_attach 或 app_launch 展示窗口",
+                    ),
+                    cx,
+                );
+            }
+            HostWindowAction::Activate => {
+                if let Some(handle) = live {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
+                self.report_host_window(request.id, AppWindowOutcome::Focused, cx);
+            }
+            HostWindowAction::Keep => {
+                // 窗口已在：只确认“已展示”，不把它置前，不抢用户当前焦点。
+                // 需要置前时由调用方显式 `window_focus`。
+                self.report_host_window(request.id, AppWindowOutcome::Presented, cx);
+            }
+            HostWindowAction::Create { activate } => {
+                self.open_app_proxy_with(request.machine, &request.identity, activate, window, cx);
+                let presented = self
+                    .apps
+                    .windows
+                    .get(&entry)
+                    .is_some_and(|handle| super::dialogs::window_exists(cx, *handle));
+                if presented {
+                    // 为未选中的机器建窗是允许的；提示里写明目标机器，但**不改变**
+                    // 工作台的机器选择，也不把窗口置前。
+                    let machine_name = self
+                        .machines
+                        .iter()
+                        .find(|candidate| candidate.id() == request.machine)
+                        .map(|candidate| candidate.name().as_str().to_owned())
+                        .unwrap_or_else(|| "虚拟机".to_owned());
+                    self.show_toast(
+                        format!(
+                            "{} 请求在「{}」显示应用窗口",
+                            request.requested_by, machine_name
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                    self.report_host_window(request.id, AppWindowOutcome::Presented, cx);
+                    self.refresh_apps_snapshot(request.machine, cx);
+                } else {
+                    self.report_host_window(
+                        request.id,
+                        AppWindowOutcome::failed("无法创建宿主窗口；详见工作台提示"),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 回报一条请求的结果。
+    ///
+    /// 纯内存操作（一次加锁 + 唤醒控制等待者），不读写文件、不调用适配器，
+    /// 所以在主线程直接调用是安全的；失败只意味着控制请求会超时停在“已受理”，
+    /// 界面必须说出原因而不是静默。
+    fn report_host_window(
+        &mut self,
+        request_id: u64,
+        outcome: AppWindowOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.backend.apps_report_host_window(request_id, outcome) {
+            self.apps.error = Some(error.into());
+        }
+        cx.notify();
+    }
+
+    /// Open (or raise) one native proxy window for a session record in the panel
+    /// snapshot. Used by the workbench's own gestures and dialog adoption.
     fn open_app_proxy(
         &mut self,
         machine: MachineId,
@@ -860,37 +1072,62 @@ impl Workbench {
             );
             return;
         };
+        let identity = AppWindowIdentity::from_window_info(&info);
+        // 用户点的磁贴：这是本地显式手势，允许建窗并置前。
+        self.open_app_proxy_with(machine, &identity, true, window, cx);
+    }
+
+    /// Open (or raise) one native proxy window from an already-authoritative
+    /// identity. It never consults the panel snapshot, so a control request whose
+    /// window is newer than the last catalog load still presents correctly.
+    ///
+    /// `activate` 是“是否主动切换焦点”的唯一开关：本地手势与显式 `window_focus`
+    /// 为真；MCP/CLI 的 `app_launch`/`app_attach` 为假——可以为未选中的虚拟机建窗，
+    /// 但不抢用户当前焦点，也不改变机器选择。
+    fn open_app_proxy_with(
+        &mut self,
+        machine: MachineId,
+        identity: &AppWindowIdentity,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = identity.key;
         if let Some(handle) = self
             .apps
             .windows
-            .get(&(snapshot.machine, key))
+            .get(&(machine, key))
             .copied()
             .filter(|handle| super::dialogs::window_exists(cx, *handle))
         {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if activate {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
             return;
         }
         let machine_name = self
             .machines
             .iter()
-            .find(|machine| machine.id() == snapshot.machine)
-            .map(|machine| machine.name().as_str().to_owned())
+            .find(|candidate| candidate.id() == machine)
+            .map(|candidate| candidate.name().as_str().to_owned())
             .unwrap_or_default();
-        let title = info
+        let title = identity
             .display_name
             .clone()
-            .unwrap_or_else(|| info.bundle_id.as_str().to_owned());
+            .unwrap_or_else(|| identity.bundle_id.as_str().to_owned());
         let ordinal = self.apps.windows.len();
-        let options = proxy::proxy_window_options(
+        let mut options = proxy::proxy_window_options(
             window,
             ordinal,
             &format!("{title} — {machine_name}"),
-            info.role,
-            info.size,
+            identity.role,
+            identity.size,
         );
+        // WindowOptions.focus 决定创建时是否抢焦点。控制请求只保证窗口出现，
+        // 不替用户切换前台；显式 focus 才会把新窗口（或已有窗口）置前。
+        options.focus = activate;
         let backend = self.backend.clone();
-        let machine = snapshot.machine;
-        let role = info.role;
+        let role = identity.role;
         let title_for_view: SharedString = title.clone().into();
         let machine_for_view: SharedString = machine_name.into();
         match gpui_kit::open_window(options, cx, move |window, cx| {
@@ -910,7 +1147,7 @@ impl Workbench {
             })
         }) {
             Ok((handle, view)) => {
-                self.apps.windows.insert((snapshot.machine, key), handle);
+                self.apps.windows.insert((machine, key), handle);
                 // The proxy notifies after commands that change the session's
                 // window set (dialog adoption, rebind, reattach, close).
                 let subscription = cx.subscribe(
@@ -1905,5 +2142,51 @@ mod tests {
         assert!(matches_query(&entry, "com.apple"));
         assert!(!matches_query(&entry, "terminal"));
         assert!(matches_query(&entry, ""));
+    }
+
+    /// 控制请求的处置只看“种类 + 窗口是否存在”：`Ensure` 不置前也不新建焦点，
+    /// 只有显式 `Focus` 才主动切换焦点；函数不接受机器/选择，因此不会改变机器选择。
+    #[test]
+    fn control_window_action_never_steals_focus_for_ensure() {
+        use AppWindowRecordStatus as Status;
+        assert_eq!(
+            host_window_action(AppWindowRequestKind::Ensure, true, Status::Dispatching),
+            HostWindowAction::Keep
+        );
+        assert_eq!(
+            host_window_action(AppWindowRequestKind::Ensure, false, Status::Dispatching),
+            HostWindowAction::Create { activate: false }
+        );
+        assert_eq!(
+            host_window_action(AppWindowRequestKind::Focus, true, Status::Dispatching),
+            HostWindowAction::Activate
+        );
+        assert_eq!(
+            host_window_action(AppWindowRequestKind::Focus, false, Status::Dispatching),
+            HostWindowAction::Skip
+        );
+        // 终态不再执行任何动作，尤其不会因为旧请求而补建窗口。
+        for status in [
+            Status::Presented,
+            Status::Focused,
+            Status::Failed,
+            Status::Expired,
+            Status::Cancelled,
+        ] {
+            assert_eq!(
+                host_window_action(AppWindowRequestKind::Ensure, false, status),
+                HostWindowAction::Skip,
+                "{status:?}"
+            );
+        }
+    }
+
+    /// 有限重试的等待必须有下界与上界：既不能忙等，也不能无限拖住。
+    #[test]
+    fn retry_delay_is_bounded_and_never_busy_loops() {
+        assert_eq!(clamp_retry_delay(0), MIN_HOST_RETRY_DELAY_MILLIS);
+        assert_eq!(clamp_retry_delay(150), 150);
+        assert_eq!(clamp_retry_delay(400), 400);
+        assert_eq!(clamp_retry_delay(u64::MAX), MAX_HOST_RETRY_DELAY_MILLIS);
     }
 }

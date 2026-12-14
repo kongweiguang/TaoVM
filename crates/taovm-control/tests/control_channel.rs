@@ -105,12 +105,41 @@ async fn start_host_closed(root: &TempRoot) -> Hosted {
     start_host_inner(root, false).await
 }
 
+/// Start the host with the isolated app fixture on a private data root.
+///
+/// Why this mode exists in the test: a production manager reports the app
+/// channel as unavailable (no macOS helper), so the “window was presented” half
+/// of the P19d contract can only be exercised with the synthetic adapter. The
+/// fixture is compiled only for test/debug builds and is never selected by a
+/// normal launch, so this test cannot make a user profile look like it has
+/// working guest apps.
+async fn start_host_with_apps(root: &TempRoot) -> Hosted {
+    start_host_with_mode(
+        root,
+        true,
+        Some(taovm_manager::apps::AppsChannelMode::Fixture),
+    )
+    .await
+}
+
 /// Start the host with the entry in the requested state.
 ///
 /// `enable` is a parameter (not a follow-up assignment) so a test cannot forget
 /// it, and the closed-entry test gets the same startup path as every other test.
 async fn start_host_inner(root: &TempRoot, enable: bool) -> Hosted {
-    let manager = Manager::open(root.data()).expect("open manager");
+    start_host_with_mode(root, enable, None).await
+}
+
+/// Shared startup path: `apps` is `None` for the production manager.
+async fn start_host_with_mode(
+    root: &TempRoot,
+    enable: bool,
+    apps: Option<taovm_manager::apps::AppsChannelMode>,
+) -> Hosted {
+    let manager = match apps {
+        Some(mode) => Manager::open_with_apps(root.data(), mode).expect("open manager"),
+        None => Manager::open(root.data()).expect("open manager"),
+    };
     let options = HostOptions {
         data_root: root.data(),
         notices: manager.startup_notices(),
@@ -3522,4 +3551,591 @@ fn blocking_handoff_helper_queues_without_a_client_identity() {
         "the same route must be queued once"
     );
     runtime.block_on(stop_host(hosted));
+}
+
+// ---------------------------------------------------------------------------
+// P19d/P19e：应用启动/复用在 MCP、CLI、工作台与宿主快捷方式之间打通。
+//
+// 下面的测试全部经真实命名管道与真实管理器装配；唯一替代是应用适配器
+// （`AppsChannelMode::Fixture`，仅测试/调试构建存在）。控制通道看到的
+// “已展示/已聚焦”必须来自工作台侧对同一条请求的回报，测试用
+// `WorkbenchBackend` 的同一组方法模拟那个回报，因此不需要启动 GPUI。
+// ---------------------------------------------------------------------------
+
+/// Create one machine through the real control channel and return its id.
+async fn create_machine(client: &ControlClient, name: &str) -> String {
+    let created = client
+        .call(ControlOp::VmCreate, create_args(name), CancelToken::new())
+        .await
+        .expect("create machine");
+    created["id"].as_str().expect("machine id").to_owned()
+}
+
+/// Take the next host-window request the way the GPUI main thread would.
+///
+/// Polling (instead of sleeping once) keeps the test independent of scheduler
+/// timing; the call itself is one in-memory queue pop followed by the manager’s
+/// authoritative hand-off check.
+async fn next_host_request(
+    backend: &Arc<dyn WorkbenchBackend>,
+) -> taovm_application::AppWindowRequest {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut taken = backend
+            .apps_take_host_window_requests()
+            .expect("take host window requests")
+            .requests;
+        if let Some(request) = taken.pop() {
+            assert!(
+                taken.is_empty(),
+                "these tests expect one request at a time, got {taken:?}"
+            );
+            return request;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no host window request reached the workbench within 5 s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Read `window_list` for one machine.
+async fn window_list(client: &ControlClient, vm_id: &str) -> Value {
+    client
+        .call(
+            ControlOp::WindowList,
+            taovm_control::encode(&taovm_control::args::WindowListArgs {
+                vm_id: vm_id.to_owned(),
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("window_list")
+}
+
+/// Launch (or reuse) one app through the channel.
+async fn launch_app(
+    client: &ControlClient,
+    vm_id: &str,
+    bundle: &str,
+    wait_ms: u64,
+) -> Result<Value, ControlError> {
+    client
+        .call(
+            ControlOp::AppLaunch,
+            taovm_control::encode(&taovm_control::args::AppLaunchArgs {
+                vm_id: vm_id.to_owned(),
+                bundle: bundle.to_owned(),
+                mode: Some("detached_window".to_owned()),
+                expect_generation: None,
+                wait_ms: Some(wait_ms),
+            }),
+            CancelToken::new(),
+        )
+        .await
+}
+
+/// 一次启动只产生一个窗口；重复激活复用同一窗口；附着不会启动；代次过期被拒。
+#[tokio::test]
+async fn app_control_launches_presents_and_reuses_one_window() {
+    let root = TempRoot::new("app-control");
+    let host = start_host_with_apps(&root).await;
+    let client = pair_identity(&root, &host.console, "app-codex", identity::KIND_MCP)
+        .await
+        .expect("pair app client");
+    let vm_id = create_machine(&client, "应用通道").await;
+    let data_root_text = root.data().display().to_string();
+    let backend = host.manager.backend();
+
+    // 1. 目录是只读的，明确标为夹具且未实机验证，不出现宿主路径。
+    let list = client
+        .call(
+            ControlOp::AppList,
+            taovm_control::encode(&taovm_control::args::AppListArgs {
+                vm_id: vm_id.clone(),
+                refresh: Some(true),
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("app_list");
+    assert_eq!(list["adapter"], json!("fixture"));
+    assert_eq!(list["adapter_label"], json!("隔离夹具"));
+    assert_eq!(list["verified"], json!(false));
+    assert_eq!(list["entries"].as_array().map(Vec::len), Some(4));
+    assert_eq!(list["groups"].as_array().map(Vec::len), Some(2));
+    assert!(
+        !list.to_string().contains(&data_root_text),
+        "app_list leaked the data root"
+    );
+
+    // 2. 单独打开：请求被受理，但窗口还没交给工作台，状态只能是 accepted。
+    let launch = launch_app(&client, &vm_id, "com.apple.Safari", 0)
+        .await
+        .expect("app_launch");
+    assert_eq!(launch["status"], json!("accepted"), "{launch}");
+    assert_eq!(launch["pending"], json!(true), "{launch}");
+    assert_eq!(launch["step"], json!("launch_in_guest"), "{launch}");
+    assert_eq!(launch["launched"], json!(true), "{launch}");
+    assert_eq!(
+        launch["presentation"]["status"],
+        json!("queued"),
+        "{launch}"
+    );
+    let key = launch["window"]["key"].as_u64().expect("window key");
+
+    // 3. window_list 读到同一条排队请求，仍未变成 presented。
+    let windows = window_list(&client, &vm_id).await;
+    assert_eq!(windows["windows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(windows["windows"][0]["key"], json!(key));
+    assert_eq!(
+        windows["windows"][0]["presentation"]["status"],
+        json!("queued")
+    );
+
+    // 4. 工作台取走并回报：交接点已经合并权威身份，取走后记录是 dispatching。
+    let request = next_host_request(&backend).await;
+    assert_eq!(request.key(), key);
+    assert_eq!(request.requested_by, "app-codex");
+    assert_eq!(request.identity.bundle_id.as_str(), "com.apple.Safari");
+    let records = backend
+        .apps_host_window_records(vm_id.parse().expect("machine id"))
+        .expect("records");
+    assert_eq!(
+        records.iter().next_back().map(|record| record.status),
+        Some(taovm_application::AppWindowRecordStatus::Dispatching)
+    );
+    backend
+        .apps_report_host_window(request.id, taovm_application::AppWindowOutcome::Presented)
+        .expect("report presented");
+    let windows = window_list(&client, &vm_id).await;
+    assert_eq!(
+        windows["windows"][0]["presentation"]["status"],
+        json!("presented")
+    );
+
+    // 5. 重复激活复用同一窗口，不启动第二个进程。
+    let again = launch_app(&client, &vm_id, "com.apple.Safari", 0)
+        .await
+        .expect("second launch");
+    assert_eq!(again["step"], json!("focus_open_proxy"), "{again}");
+    assert_eq!(again["launched"], json!(false), "{again}");
+    assert_eq!(again["reused"], json!(true), "{again}");
+    let windows = window_list(&client, &vm_id).await;
+    assert_eq!(
+        windows["windows"].as_array().map(Vec::len),
+        Some(1),
+        "重复激活不得创建第二个窗口"
+    );
+    assert_eq!(windows["windows"][0]["key"], json!(key));
+
+    // 6. 附着未运行的应用必须拒绝，并指向 app_launch。
+    let attach = client
+        .call(
+            ControlOp::AppAttach,
+            taovm_control::encode(&taovm_control::args::AppAttachArgs {
+                vm_id: vm_id.clone(),
+                bundle: "com.apple.TextEdit".to_owned(),
+                expect_generation: None,
+                wait_ms: Some(0),
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("attach must refuse a missing app");
+    assert_eq!(attach.code(), "TAOVM_APP_NOT_FOUND", "{attach}");
+    assert!(
+        attach.message().contains("未在来宾中运行"),
+        "attach must explain that nothing is running: {attach}"
+    );
+
+    // 7. 代次守卫：旧代次在触达适配器前就被拒绝。
+    let stale = client
+        .call(
+            ControlOp::AppLaunch,
+            taovm_control::encode(&taovm_control::args::AppLaunchArgs {
+                vm_id: vm_id.clone(),
+                bundle: "com.apple.Safari".to_owned(),
+                mode: None,
+                expect_generation: Some(99),
+                wait_ms: Some(0),
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("stale generation must be refused");
+    assert_eq!(stale.code(), "TAOVM_APP_STALE_GENERATION", "{stale}");
+
+    stop_host(host).await;
+}
+
+/// 聚焦必须在工作台确认之后：首帧前只报“已展示”，首帧后才交接输入焦点。
+#[tokio::test]
+async fn window_focus_waits_for_the_workbench_and_the_first_frame() {
+    let root = TempRoot::new("app-focus");
+    let host = start_host_with_apps(&root).await;
+    let client = pair_identity(&root, &host.console, "app-focus", identity::KIND_MCP)
+        .await
+        .expect("pair app client");
+    let vm_id = create_machine(&client, "应用聚焦").await;
+    let backend = host.manager.backend();
+
+    let launch = launch_app(&client, &vm_id, "com.apple.TextEdit", 0)
+        .await
+        .expect("app_launch");
+    let key = launch["window"]["key"].as_u64().expect("window key");
+    let request = next_host_request(&backend).await;
+    backend
+        .apps_report_host_window(request.id, taovm_application::AppWindowOutcome::Presented)
+        .expect("report presented");
+
+    // 没有首帧：宿主窗口置前不等于交接输入焦点。
+    let focus_client = client_for(&root, "app-focus", identity::KIND_MCP).expect("focus client");
+    let focus_args = taovm_control::args::WindowFocusArgs {
+        vm_id: vm_id.clone(),
+        window_key: key,
+        expect_generation: None,
+        wait_ms: Some(2_000),
+    };
+    let pending = tokio::spawn(async move {
+        focus_client
+            .call(
+                ControlOp::WindowFocus,
+                taovm_control::encode(&focus_args),
+                CancelToken::new(),
+            )
+            .await
+    });
+    let request = next_host_request(&backend).await;
+    assert_eq!(request.kind, taovm_application::AppWindowRequestKind::Focus);
+    backend
+        .apps_report_host_window(request.id, taovm_application::AppWindowOutcome::Focused)
+        .expect("report raised");
+    let focus = pending.await.expect("focus task").expect("window_focus");
+    assert_eq!(focus["status"], json!("presented"), "{focus}");
+    assert_eq!(
+        focus["notice"],
+        json!("宿主窗口已置前；尚未收到首帧，输入焦点暂未交接"),
+        "{focus}"
+    );
+    assert_eq!(window_list(&client, &vm_id).await["focused"], Value::Null);
+
+    // 首帧到达后同一窗口才真正聚焦并交接输入。
+    let frame = backend
+        .apps_next_frame(vm_id.parse().expect("machine id"), key, 0, 200)
+        .expect("frame poll");
+    assert!(
+        matches!(&frame, taovm_application::apps::AppsFramePoll::Frame(_)),
+        "the fixture must answer a frame: {frame:?}"
+    );
+    let focus_client = client_for(&root, "app-focus", identity::KIND_MCP).expect("focus client");
+    let focus_args = taovm_control::args::WindowFocusArgs {
+        vm_id: vm_id.clone(),
+        window_key: key,
+        expect_generation: None,
+        wait_ms: Some(2_000),
+    };
+    let focused = tokio::spawn(async move {
+        focus_client
+            .call(
+                ControlOp::WindowFocus,
+                taovm_control::encode(&focus_args),
+                CancelToken::new(),
+            )
+            .await
+    });
+    let request = next_host_request(&backend).await;
+    backend
+        .apps_report_host_window(request.id, taovm_application::AppWindowOutcome::Focused)
+        .expect("report focused");
+    let focused = focused.await.expect("focus task").expect("window_focus");
+    assert_eq!(focused["status"], json!("focused"), "{focused}");
+    let windows = window_list(&client, &vm_id).await;
+    assert_eq!(windows["focused"], json!(key));
+    assert_eq!(windows["windows"][0]["focused"], json!(true));
+
+    // 用户接管后聚焦被拒，读取仍可用；排队中的窗口请求被停止。
+    host.console.takeover();
+    let client_read = client_for(&root, "app-focus", identity::KIND_MCP).expect("reader");
+    let read = client_read
+        .call(
+            ControlOp::WindowList,
+            taovm_control::encode(&taovm_control::args::WindowListArgs {
+                vm_id: vm_id.clone(),
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("reads stay available during takeover");
+    assert_eq!(read["windows"].as_array().map(Vec::len), Some(1));
+    let refused = launch_app(&client, &vm_id, "com.apple.Safari", 0)
+        .await
+        .expect_err("takeover must stop writes");
+    assert_eq!(refused.code(), codes::AI_CONTROL_STOPPED, "{refused}");
+    host.console.resume_control();
+
+    stop_host(host).await;
+}
+
+/// 两个已配对客户端同时启动同一应用：只产生一个窗口、一条请求。
+#[tokio::test]
+async fn two_clients_share_one_activation_and_one_window() {
+    let root = TempRoot::new("app-concurrent");
+    let host = start_host_with_apps(&root).await;
+    let first = pair_identity(&root, &host.console, "app-one", identity::KIND_MCP)
+        .await
+        .expect("pair first");
+    let second = pair_identity(&root, &host.console, "app-two", identity::KIND_MCP)
+        .await
+        .expect("pair second");
+    let vm_id = create_machine(&first, "并发应用").await;
+    let backend = host.manager.backend();
+
+    let vm_a = vm_id.clone();
+    let vm_b = vm_id.clone();
+    let left = tokio::spawn(async move { launch_app(&first, &vm_a, "com.apple.Safari", 0).await });
+    let right =
+        tokio::spawn(async move { launch_app(&second, &vm_b, "com.apple.Safari", 0).await });
+    let left = left.await.expect("left join").expect("left launch");
+    let right = right.await.expect("right join").expect("right launch");
+    assert_eq!(left["window"]["key"], right["window"]["key"]);
+    assert!(
+        left["step"] == json!("launch_in_guest") || right["step"] == json!("launch_in_guest"),
+        "至少一个请求真正启动应用：{left} / {right}"
+    );
+    let windows = window_list(
+        &client_for(&root, "app-one", identity::KIND_MCP).expect("reader"),
+        &vm_id,
+    )
+    .await;
+    assert_eq!(
+        windows["windows"].as_array().map(Vec::len),
+        Some(1),
+        "两个客户端只能共享一个窗口"
+    );
+
+    // 两条启动请求合并成一条宿主窗口请求。
+    let requests = backend
+        .apps_take_host_window_requests()
+        .expect("take")
+        .requests;
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0].key(),
+        left["window"]["key"].as_u64().expect("key")
+    );
+
+    stop_host(host).await;
+}
+
+/// 撤销授权必须撤回尚未被工作台消费的窗口请求。
+#[tokio::test]
+async fn revoking_a_client_withdraws_its_pending_window_request() {
+    let root = TempRoot::new("app-revoke");
+    let host = start_host_with_apps(&root).await;
+    let identity_value =
+        create_identity(&root, "app-revoked", identity::KIND_MCP).expect("identity");
+    let client_id = identity_value.client_id().to_owned();
+    let client = pair_identity(&root, &host.console, "app-revoked", identity::KIND_MCP)
+        .await
+        .expect("pair");
+    let vm_id = create_machine(&client, "撤销应用").await;
+    let backend = host.manager.backend();
+
+    let vm = vm_id.clone();
+    let waiting =
+        tokio::spawn(async move { launch_app(&client, &vm, "com.apple.Safari", 5_000).await });
+    // 等到请求真的入队后再撤销，否则测到的是另一条分支。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let records = backend
+            .apps_host_window_records(vm_id.parse().expect("machine id"))
+            .expect("records");
+        if !records.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no queued request before revoke");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let feedback = host.console.revoke_feedback(&client_id);
+    assert!(feedback.ok, "{}", feedback.message);
+
+    // 传输可能先关闭再送出取消应答；无论客户端看到哪个错误，排队的窗口请求
+    // 都必须被撤回，否则撤销后仍可能弹出一个窗口。
+    let outcome = tokio::time::timeout(Duration::from_secs(8), waiting)
+        .await
+        .expect("launch finishes after revoke")
+        .expect("join");
+    assert!(
+        outcome.is_err(),
+        "revoked launch must not succeed: {outcome:?}"
+    );
+    let taken = backend
+        .apps_take_host_window_requests()
+        .expect("take")
+        .requests;
+    assert!(
+        taken.is_empty(),
+        "a revoked request must not reach the workbench: {taken:?}"
+    );
+    let records = backend
+        .apps_host_window_records(vm_id.parse().expect("machine id"))
+        .expect("records");
+    assert_eq!(
+        records.iter().next_back().map(|record| record.status),
+        Some(taovm_application::AppWindowRecordStatus::Cancelled)
+    );
+
+    stop_host(host).await;
+}
+
+/// 共同等待者：撤销 A 只能清掉 A 自己的等待，不能撤掉 B 正在等的请求。
+#[tokio::test]
+async fn revoking_one_client_keeps_the_other_clients_shared_request() {
+    let root = TempRoot::new("app-revoke-shared");
+    let host = start_host_with_apps(&root).await;
+    let identity_a = create_identity(&root, "app-a", identity::KIND_MCP).expect("identity a");
+    let client_id_a = identity_a.client_id().to_owned();
+    let a = pair_identity(&root, &host.console, "app-a", identity::KIND_MCP)
+        .await
+        .expect("pair a");
+    let b = pair_identity(&root, &host.console, "app-b", identity::KIND_MCP)
+        .await
+        .expect("pair b");
+    let vm_id = create_machine(&a, "共享窗口").await;
+    let backend = host.manager.backend();
+
+    let vm_a = vm_id.clone();
+    let task_a =
+        tokio::spawn(async move { launch_app(&a, &vm_a, "com.apple.Safari", 5_000).await });
+    // 等 A 的请求入队后，再启动 B，让两者落到同一条去重后的请求上。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while backend
+        .apps_host_window_records(vm_id.parse().expect("machine id"))
+        .expect("records")
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "A's request did not queue");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let vm_b = vm_id.clone();
+    let task_b =
+        tokio::spawn(async move { launch_app(&b, &vm_b, "com.apple.Safari", 5_000).await });
+    // 给 B 一点时间登记为第二个等待者（管理器按请求计数，不按连接）。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let feedback = host.console.revoke_feedback(&client_id_a);
+    assert!(feedback.ok, "{}", feedback.message);
+    let first = task_a.await.expect("join a");
+    assert!(
+        first.is_err(),
+        "the revoked client's own launch must fail: {first:?}"
+    );
+
+    // B 的请求仍在队列里：取走并回报后它必须得到 presented。
+    let requests = backend
+        .apps_take_host_window_requests()
+        .expect("take")
+        .requests;
+    assert!(
+        !requests.is_empty(),
+        "B's shared request must survive A's revoke"
+    );
+    for request in &requests {
+        backend
+            .apps_report_host_window(request.id, taovm_application::AppWindowOutcome::Presented)
+            .expect("report presented");
+    }
+    let second = tokio::time::timeout(Duration::from_secs(5), task_b)
+        .await
+        .expect("B finishes")
+        .expect("join b");
+    let second = second.expect("B's launch must still succeed");
+    assert_eq!(second["status"], json!("presented"), "{second}");
+
+    stop_host(host).await;
+}
+
+/// 撤销单个客户端时，它已经受理（调用方不再等待）的窗口请求也必须停止。
+#[tokio::test]
+async fn revoking_a_client_stops_its_accepted_window_request() {
+    let root = TempRoot::new("app-revoke-accepted");
+    let host = start_host_with_apps(&root).await;
+    let identity_value =
+        create_identity(&root, "app-accepted", identity::KIND_MCP).expect("identity");
+    let client_id = identity_value.client_id().to_owned();
+    let client = pair_identity(&root, &host.console, "app-accepted", identity::KIND_MCP)
+        .await
+        .expect("pair");
+    let vm_id = create_machine(&client, "已受理撤销").await;
+    let backend = host.manager.backend();
+
+    // wait=0：调用方拿到 accepted 就返回，没有在途等待可供撤销取消。
+    let launch = launch_app(&client, &vm_id, "com.apple.Safari", 0)
+        .await
+        .expect("app_launch");
+    assert_eq!(launch["presentation"]["status"], json!("queued"));
+
+    let feedback = host.console.revoke_feedback(&client_id);
+    assert!(feedback.ok, "{}", feedback.message);
+    let taken = backend
+        .apps_take_host_window_requests()
+        .expect("take")
+        .requests;
+    assert!(
+        taken.is_empty(),
+        "a revoked client's accepted request must not reach the workbench: {taken:?}"
+    );
+    let records = backend
+        .apps_host_window_records(vm_id.parse().expect("machine id"))
+        .expect("records");
+    assert_eq!(
+        records.iter().next_back().map(|record| record.status),
+        Some(taovm_application::AppWindowRecordStatus::Cancelled)
+    );
+
+    stop_host(host).await;
+}
+
+/// 用户接管停止尚未执行的窗口请求（排队中与已取走都不能再弹窗）。
+#[tokio::test]
+async fn takeover_stops_pending_window_requests() {
+    let root = TempRoot::new("app-takeover");
+    let host = start_host_with_apps(&root).await;
+    let client = pair_identity(&root, &host.console, "app-takeover", identity::KIND_MCP)
+        .await
+        .expect("pair");
+    let vm_id = create_machine(&client, "接管应用").await;
+    let backend = host.manager.backend();
+
+    let launch = launch_app(&client, &vm_id, "com.apple.Safari", 0)
+        .await
+        .expect("app_launch");
+    assert_eq!(launch["presentation"]["status"], json!("queued"));
+
+    host.console.takeover();
+    let taken = backend
+        .apps_take_host_window_requests()
+        .expect("take")
+        .requests;
+    assert!(
+        taken.is_empty(),
+        "takeover must stop queued window requests: {taken:?}"
+    );
+    let records = backend
+        .apps_host_window_records(vm_id.parse().expect("machine id"))
+        .expect("records");
+    assert_eq!(
+        records.iter().next_back().map(|record| record.status),
+        Some(taovm_application::AppWindowRecordStatus::Cancelled)
+    );
+    let windows = window_list(&client, &vm_id).await;
+    assert_eq!(
+        windows["windows"][0]["presentation"]["status"],
+        json!("cancelled")
+    );
+    host.console.resume_control();
+
+    stop_host(host).await;
 }

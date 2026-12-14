@@ -1401,18 +1401,37 @@ impl AppsService {
     /// checks before reaching the same plan.
     pub fn open(&mut self, bundle: &str, mode: OpenMode) -> Result<AppsOpenResult, ServiceError> {
         let bundle = self.bundle(bundle)?;
-        self.open_inner(bundle, mode, true)
+        self.open_inner(bundle, mode, true, true)
+    }
+
+    /// 附着宿主独立窗口到已在来宾中运行的应用，绝不启动新进程。
+    ///
+    /// 为什么需要独立用例：`app_attach` 是 P19d 控制接口对“为正在运行的应用打开
+    /// 宿主窗口”的承诺。如果它复用 [`Self::open`]，一个拼错的应用名或一个未运行
+    /// 的应用就会被“顺手”启动，MCP 也就获得了计划未授权的隐式启动路径。这里在打开
+    /// 计划落到 `LaunchInGuest` 时明确拒绝，让调用方改用 `app_launch`。
+    ///
+    /// 已存在代理窗口、失败窗口或已关闭代理时仍走同一条复用路径：附着不是重启。
+    pub fn attach(&mut self, bundle: &str) -> Result<AppsOpenResult, ServiceError> {
+        let bundle = self.bundle(bundle)?;
+        self.open_inner(bundle, OpenMode::DetachedWindow, true, false)
     }
 
     /// Shared open plan. `require_catalog` is false only for a validated host
     /// shortcut that is already pinned in the target group; the caller refreshed
     /// the catalog first, so skipping the second membership test cannot launch an
     /// unknown bundle.
+    ///
+    /// `allow_launch` is false for `app_attach`: the plan may focus, reopen or
+    /// attach to an observed window, but a missing app is refused instead of
+    /// started. Both switches are explicit so no caller silently inherits
+    /// "launch whatever the plan says".
     fn open_inner(
         &mut self,
         bundle: BundleId,
         mode: OpenMode,
         require_catalog: bool,
+        allow_launch: bool,
     ) -> Result<AppsOpenResult, ServiceError> {
         let (machine, generation) = self.require_routing()?;
         let capability = match mode {
@@ -1517,7 +1536,9 @@ impl AppsService {
                     AppsOpenStep::Attach {
                         key,
                         window: main,
-                        launched: false,
+                        // 适配器仍可能报告“启动了”：激活请求与观测之间存在竞态，
+                        // 此时必须把真实结果告诉控制通道，而不是固定写成复用。
+                        launched: reply.outcome == OpenOutcome::Launched,
                     }
                 } else {
                     self.mark_used(&bundle);
@@ -1527,6 +1548,17 @@ impl AppsService {
                 }
             }
             LaunchPlan::LaunchInGuest { mode } => {
+                if !allow_launch {
+                    // 附着请求不能变成启动请求：这里在调用适配器之前拒绝，来宾里
+                    // 不会多出一个进程，调用方也能按码改走 app_launch。
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::NotFound,
+                        format!("{} 未在来宾中运行，没有可附着的窗口", bundle.as_str()),
+                    )
+                    .with_hint(
+                        "先用 app_launch 启动应用；app_attach 只附着已运行窗口，不启动新进程",
+                    ));
+                }
                 let reply = self
                     .channel
                     .open(&AppsOpenRequest {
@@ -1641,7 +1673,7 @@ impl AppsService {
                 .with_hint("该应用可能已卸载；移除快捷方式或重新安装后再试"));
             }
         }
-        self.open_inner(bundle, mode, false)
+        self.open_inner(bundle, mode, false, true)
     }
 
     /// Attach one dialog window to its main proxy. A dialog is never a separate
@@ -3115,6 +3147,49 @@ mod tests {
             .open("com.apple.Safari", OpenMode::DetachedWindow)
             .unwrap();
         assert!(matches!(second.step, AppsOpenStep::Focus { .. }));
+        assert_eq!(channel.open_calls(), calls);
+        assert_eq!(service.snapshot().windows.len(), 1);
+    }
+
+    /// `attach` 只附着已运行窗口：应用没运行时必须拒绝，且适配器一次 open 都
+    /// 不应该收到。
+    #[test]
+    fn attach_refuses_to_launch_an_app_that_is_not_running() {
+        let channel = TestChannel::with_catalog(&[("com.apple.Safari", "Safari")]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let error = service.attach("com.apple.Safari").unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::NotFound);
+        assert!(
+            error.message().contains("未在来宾中运行"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(channel.open_calls(), 0);
+        assert!(service.snapshot().windows.is_empty());
+    }
+
+    /// 来宾里已有窗口时，`attach` 绑定代理窗口但不会启动；真实 mac 助手接入后
+    /// 这就是“只开宿主窗口”的路径。
+    #[test]
+    fn attach_binds_a_running_window_without_a_launch() {
+        let channel = TestChannel::with_catalog(&[("com.apple.Safari", "Safari")]);
+        channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let attached = service.attach("com.apple.Safari").unwrap();
+        match &attached.step {
+            AppsOpenStep::Attach { launched, .. } => {
+                // 适配器报告的是“激活已有窗口”，不是启动。
+                assert!(!launched, "已有窗口时 attach 不得报告启动");
+            }
+            other => panic!("attach 必须附着已有窗口，实际 {other:?}"),
+        }
+        // 一次激活请求是允许的（把窗口带到前台），但它不是启动。
+        assert_eq!(channel.open_calls(), 1);
+        let calls = channel.open_calls();
+        let again = service.attach("com.apple.Safari").unwrap();
+        assert!(matches!(again.step, AppsOpenStep::Focus { .. }));
         assert_eq!(channel.open_calls(), calls);
         assert_eq!(service.snapshot().windows.len(), 1);
     }

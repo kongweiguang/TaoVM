@@ -31,6 +31,8 @@ use taovm_application::{
     CancelToken, EngineAvailability, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
     MachineList, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry,
     SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus, WorkbenchBackend,
+    app_control::{self, AppControlOutcome, AppWindowRecord, AppWindowRequestView},
+    apps::{AppsSnapshot, OpenMode},
 };
 use taovm_domain::{
     ClientHolder, ClientKind, ConfigChange, FirmwareSelection, GuestArch, GuestFamily,
@@ -490,6 +492,76 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 "task": snapshot_task_json(machine.id(), &status),
                 "next": "取消在下一个块边界生效；已写入的未完成内容保留，可由用户显式重试",
             }))
+        }
+        ControlOp::AppList => {
+            let request: args::AppListArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let id = machine.id();
+            // Refresh 只重新读一次目录（有界的适配器读取），不启动、不采集、
+            // 不改布局；它不改变“只读操作”的性质。
+            let snapshot = if request.refresh.unwrap_or(false) {
+                ctx.backend.apps_refresh(id)?
+            } else {
+                ctx.backend.apps_snapshot(id)?
+            };
+            Ok(app_list_json(&machine, &snapshot))
+        }
+        ControlOp::AppLaunch => {
+            let request: args::AppLaunchArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let mode = parse_open_mode(request.mode.as_deref())?;
+            let outcome = ctx.backend.apps_launch(&app_control::AppOpenCommand {
+                machine: machine.id(),
+                // 代次由管理器现读；调用方声明的代次只做守卫。
+                generation: None,
+                bundle: &request.bundle,
+                mode,
+                expect_generation: request.expect_generation,
+                wait_millis: app_control::clamp_wait_millis(request.wait_ms),
+                requested_by: &ctx.caller.label,
+                client_id: &ctx.caller.client_id,
+                cancel: &ctx.cancel,
+            })?;
+            Ok(app_action_json(&outcome))
+        }
+        ControlOp::AppAttach => {
+            let request: args::AppAttachArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let outcome = ctx.backend.apps_attach(&app_control::AppAttachCommand {
+                machine: machine.id(),
+                generation: None,
+                bundle: &request.bundle,
+                expect_generation: request.expect_generation,
+                wait_millis: app_control::clamp_wait_millis(request.wait_ms),
+                requested_by: &ctx.caller.label,
+                client_id: &ctx.caller.client_id,
+                cancel: &ctx.cancel,
+            })?;
+            Ok(app_action_json(&outcome))
+        }
+        ControlOp::WindowList => {
+            let request: args::WindowListArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let snapshot = ctx.backend.apps_snapshot(machine.id())?;
+            let records = ctx.backend.apps_host_window_records(machine.id())?;
+            Ok(window_list_json(&snapshot, &records))
+        }
+        ControlOp::WindowFocus => {
+            let request: args::WindowFocusArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let outcome = ctx
+                .backend
+                .apps_window_focus(&app_control::AppWindowFocusCommand {
+                    machine: machine.id(),
+                    generation: None,
+                    key: request.window_key,
+                    expect_generation: request.expect_generation,
+                    wait_millis: app_control::clamp_wait_millis(request.wait_ms),
+                    requested_by: &ctx.caller.label,
+                    client_id: &ctx.caller.client_id,
+                    cancel: &ctx.cancel,
+                })?;
+            Ok(app_action_json(&outcome))
         }
     }
 }
@@ -1435,4 +1507,203 @@ fn withheld_json() -> Value {
             .map(|(op, reason)| json!({"op": op, "reason": reason}))
             .collect(),
     )
+}
+
+/// 解析应用打开方式。未知写法直接拒绝，不能猜成“单独打开”或“快速启动”。
+fn parse_open_mode(raw: Option<&str>) -> Result<OpenMode, ControlError> {
+    match raw.unwrap_or("quick_launch") {
+        "quick_launch" => Ok(OpenMode::QuickLaunch),
+        "detached_window" => Ok(OpenMode::DetachedWindow),
+        other => Err(
+            ControlError::invalid(format!("未知的打开方式 `{other}`")).with_hint(
+                "mode 只能是 quick_launch（来宾桌面激活）或 detached_window（宿主独立窗口）",
+            ),
+        ),
+    }
+}
+
+/// 适配器类别的稳定文本。它是调用方判断“这是真实来宾还是夹具”的唯一依据。
+fn adapter_str(adapter: taovm_application::apps::AppsAdapterKind) -> &'static str {
+    match adapter {
+        taovm_application::apps::AppsAdapterKind::Unavailable => "unavailable",
+        taovm_application::apps::AppsAdapterKind::HostHelper => "host_helper",
+        taovm_application::apps::AppsAdapterKind::Fixture => "fixture",
+    }
+}
+
+/// `app_list` 的只读视图。
+///
+/// 为什么不含图标字节：MCP 结果会进入 AI 会话，一张图标就是几 MB 的 PNG；调用方
+/// 需要的是 bundle、名称、运行状态与分组归属。也不含宿主路径：适配器细节文本由
+/// 管理器自己生成，`machine_view` 的路径裁剪规则在这里继续成立。
+fn app_list_json(machine: &taovm_domain::Machine, snapshot: &AppsSnapshot) -> Value {
+    let entries = snapshot
+        .entries
+        .iter()
+        .map(|entry| {
+            let pinned: Vec<&str> = snapshot
+                .groups
+                .iter()
+                .filter(|group| {
+                    group
+                        .slots
+                        .iter()
+                        .any(|slot| slot.bundle_id.matches(entry.bundle_id()))
+                })
+                .map(|group| group.kind.as_str())
+                .collect();
+            json!({
+                "bundle_id": entry.bundle_id().as_str(),
+                "name": entry.display_name().as_str(),
+                "running": entry.is_running(),
+                "window_count": entry.window_count(),
+                "pinned_in": pinned,
+                "has_icon": entry.icon().is_some(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let groups = snapshot
+        .groups
+        .iter()
+        .map(|group| {
+            json!({
+                "kind": group.kind.as_str(),
+                "label": group.label,
+                "entries": group
+                    .slots
+                    .iter()
+                    .map(|slot| json!({
+                        "bundle_id": slot.bundle_id.as_str(),
+                        "name": slot.display_name,
+                        "running": slot.running,
+                        "window_count": slot.window_count,
+                        "present": slot.present,
+                        "last_used_micros": slot.last_used_micros,
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "vm_id": machine.id().to_string(),
+        "vm_name": machine.name().as_str(),
+        "running": snapshot.machine_generation.is_some(),
+        "machine_generation": snapshot.machine_generation,
+        "session_generation": snapshot.session_generation,
+        "session_state": snapshot.session_state.as_str(),
+        "adapter": adapter_str(snapshot.adapter),
+        "adapter_label": snapshot.adapter_label,
+        "adapter_detail": snapshot.adapter_detail,
+        // “未验证”必须能从应答本身读出来，不能靠调用方猜 adapter 的含义。
+        "verified": snapshot.is_verified(),
+        "readiness": snapshot.readiness.label(),
+        "notice": snapshot.notice,
+        "rejected_rows": snapshot.rejected_rows,
+        "sort_label": snapshot.sort.label(),
+        "groups": groups,
+        "entries": entries,
+        "window_count": snapshot.windows.len(),
+    })
+}
+
+/// `window_list` 的只读视图：窗口事实 + 每个窗口最近的展示状态。
+fn window_list_json(snapshot: &AppsSnapshot, records: &[AppWindowRecord]) -> Value {
+    let now = app_control_now_millis();
+    let windows = snapshot
+        .windows
+        .iter()
+        .map(|window| {
+            // 记录按创建顺序保存，倒序取第一个即“最近一条”。
+            let record = records.iter().rev().find(|record| record.key == window.key);
+            json!({
+                "key": window.key,
+                "bundle_id": window.bundle_id.as_str(),
+                "name": window.display_name,
+                "role": window.role.label(),
+                "phase": window.phase.as_str(),
+                "first_frame_seen": window.first_frame_seen,
+                "focused": window.focused,
+                "input_ready": window.input_ready,
+                "size": window.size.map(|size| json!({
+                    "width": size.width(),
+                    "height": size.height(),
+                })),
+                "failure": window.failure.map(|failure| failure.as_str()),
+                "presentation": record.map(|record| presentation_json(&record.view(now))),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "vm_id": snapshot.machine.to_string(),
+        "running": snapshot.machine_generation.is_some(),
+        "machine_generation": snapshot.machine_generation,
+        "session_generation": snapshot.session_generation,
+        "session_state": snapshot.session_state.as_str(),
+        "focused": snapshot.focused,
+        "adapter": adapter_str(snapshot.adapter),
+        "adapter_label": snapshot.adapter_label,
+        "verified": snapshot.is_verified(),
+        "windows": windows,
+    })
+}
+
+/// 一次启动/附着/聚焦的结果。`status` 只描述宿主窗口；`step`/`launched` 描述
+/// 来宾侧事实。两者分开，调用方不会把“窗口没出现”误读成“应用没启动”。
+fn app_action_json(outcome: &AppControlOutcome) -> Value {
+    let window = outcome.window.and_then(|key| {
+        outcome.snapshot.window(key).map(|info| {
+            json!({
+                "key": key,
+                "bundle_id": info.bundle_id.as_str(),
+                "name": info.display_name,
+                "role": info.role.label(),
+                "phase": info.phase.as_str(),
+                "focused": info.focused,
+                "input_ready": info.input_ready,
+            })
+        })
+    });
+    json!({
+        "vm_id": outcome.snapshot.machine.to_string(),
+        "status": outcome.status.as_str(),
+        "status_label": outcome.status.label(),
+        "pending": outcome
+            .request
+            .as_ref()
+            .is_some_and(|view| !view.is_confirmed()),
+        "step": outcome.step.as_str(),
+        "reused": outcome.step.reuses_existing(),
+        "launched": outcome.launched,
+        "deduplicated": outcome.deduplicated,
+        "machine_generation": outcome.snapshot.machine_generation,
+        "session_generation": outcome.snapshot.session_generation,
+        "window": window,
+        "presentation": outcome.request.as_ref().map(presentation_json),
+        "notice": outcome.notice,
+        "adapter": adapter_str(outcome.snapshot.adapter),
+        "adapter_label": outcome.snapshot.adapter_label,
+        "verified": outcome.snapshot.is_verified(),
+    })
+}
+
+/// 一条展示请求的公开视图。`confirmed` 是调用方判断“工作台已确认”而不需要
+/// 自己解释状态字符串的布尔值。
+fn presentation_json(view: &AppWindowRequestView) -> Value {
+    json!({
+        "request_id": view.id,
+        "kind": view.kind.as_str(),
+        "status": view.status.as_str(),
+        "requested_by": view.requested_by,
+        "expires_in_ms": view.expires_in_millis,
+        "detail": view.detail,
+        "confirmed": view.is_confirmed(),
+    })
+}
+
+/// 控制层自己的墙钟毫秒，用来计算展示请求的剩余生存期。
+fn app_control_now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }

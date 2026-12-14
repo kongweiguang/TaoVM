@@ -414,6 +414,21 @@ fn tool_description(op: ControlOp) -> String {
         ControlOp::SnapshotCancel => {
             "。只取消**同一客户端受理、且调用方刚观察到的那一次**任务，且只设置取消意图：复制在下一个块边界停下，已写入的未完成内容保留供用户重试。另一客户端受理或工作台发起的任务返回 NOT_PERMITTED；观察之后运行已换代（旧 `task_id`）返回可重试的 `TAOVM_APP_INVALID_STATE`，不会取消下一次任务。它是唯一的停止类动作，在用户接管期间仍然允许。"
         }
+        ControlOp::AppList => {
+            "。只读；返回 bundle、名称、运行状态、分组归属与展示情况，不返回图标字节、可执行路径、命令或宿主目录。`adapter=fixture` 表示隔离测试夹具，`verified=false` 表示没有真实助手证据。"
+        }
+        ControlOp::AppLaunch => {
+            "。`status=accepted/presented/focused` 只描述宿主窗口：`accepted` 表示请求已受理（快速启动只在来宾桌面激活时也停在 `accepted`，此时没有 `presentation`）；有宿主窗口请求时 `presentation.status` 说明工作台是否已确认展示（`queued`/`dispatching`/`presented`/`focused`/`expired`/`failed`），`step`/`launched` 说明来宾里是否真的启动了应用。已有窗口时复用，不会重复启动，也不会主动抢焦点（最多返回 `presented`）；需要置前请显式 `window_focus`。请求可为工作台未选中的虚拟机在后台建窗，不改变机器选择。宿主快捷方式的用户在 .lnk 上仍需点击确认，与本工具无关。参数不接受路径、命令或启动参数。"
+        }
+        ControlOp::AppAttach => {
+            "。只附着已在来宾中运行的应用窗口；应用未运行时返回 `TAOVM_APP_NOT_FOUND` 并提示改用 `app_launch`，不会为了附着而启动新进程。`status` 语义与 `app_launch` 相同。"
+        }
+        ControlOp::WindowList => {
+            "。只读；每个窗口带 `presentation`（queued/dispatching/presented/focused/failed/expired/cancelled），它是工作台主线程的真实回报而不是控制面推测。`focused`/`input_ready` 才是输入焦点状态。"
+        }
+        ControlOp::WindowFocus => {
+            "。只聚焦已存在的宿主窗口并交接输入焦点；宿主窗口不在工作台会话中时返回 `TAOVM_APP_INVALID_STATE`，不会为了“聚焦”新建窗口。首帧到达前返回 `presented`（窗口已置前但输入未交接）。用户接管期间该工具被拒绝，读取仍可用。"
+        }
         _ => "",
     };
     format!("{}{boundary}", op.summary())
@@ -622,6 +637,46 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
             json!(["vm_id"]),
         ),
         ControlOp::SnapshotCancel => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::AppList => object(
+            json!({
+                "vm_id": vm_id,
+                "refresh": {"type": "boolean", "description": "true 时重新读取一次应用目录（有界读取；不改布局、不启动应用）"},
+            }),
+            json!(["vm_id"]),
+        ),
+        ControlOp::AppLaunch => object(
+            json!({
+                "vm_id": vm_id,
+                "bundle": {"type": "string", "description": "反向域名形式的 bundle id，例如 com.apple.Safari"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["quick_launch", "detached_window"],
+                    "description": "省略时 quick_launch（只在来宾桌面激活）；detached_window 需要工作台创建宿主窗口"
+                },
+                "expect_generation": {"type": "integer", "minimum": 0, "description": "省略时使用当前启动代次；不一致会被拒绝"},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "等待工作台确认展示的上限，默认 2500；超时返回 accepted"},
+            }),
+            json!(["vm_id", "bundle"]),
+        ),
+        ControlOp::AppAttach => object(
+            json!({
+                "vm_id": vm_id,
+                "bundle": {"type": "string", "description": "已在来宾中运行的应用 bundle id"},
+                "expect_generation": {"type": "integer", "minimum": 0},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
+            }),
+            json!(["vm_id", "bundle"]),
+        ),
+        ControlOp::WindowList => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::WindowFocus => object(
+            json!({
+                "vm_id": vm_id,
+                "window_key": {"type": "integer", "minimum": 1, "description": "window_list 输出的窗口键"},
+                "expect_generation": {"type": "integer", "minimum": 0},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
+            }),
+            json!(["vm_id", "window_key"]),
+        ),
     }
 }
 
@@ -879,6 +934,15 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         }
         ControlOp::SnapshotCreate => {
             args::decode::<args::SnapshotCreateArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::AppList => args::decode::<args::AppListArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::AppLaunch => args::decode::<args::AppLaunchArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::AppAttach => args::decode::<args::AppAttachArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::WindowList => {
+            args::decode::<args::WindowListArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::WindowFocus => {
+            args::decode::<args::WindowFocusArgs>(arguments.clone()).map(|_| ())
         }
         ControlOp::InstallStatus => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
         ControlOp::ScreenState => {

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_control;
 pub mod app_shortcuts;
 pub mod apps;
 pub mod cancel;
@@ -33,6 +34,15 @@ pub mod workbench;
 #[cfg(test)]
 mod tests;
 
+pub use app_control::{
+    AppAttachCommand, AppControlOutcome, AppControlStatus, AppOpenCommand, AppOpenStepKind,
+    AppWindowFocusCommand, AppWindowIdentity, AppWindowOutcome, AppWindowRecord,
+    AppWindowRecordStatus, AppWindowRequest, AppWindowRequestKind, AppWindowRequestView,
+    DEFAULT_HOST_WAIT_MILLIS, HOST_WINDOW_REPORT_TTL_MILLIS, HOST_WINDOW_RETRY_DELAYS_MILLIS,
+    HOST_WINDOW_TTL_MILLIS, HostWindowPull, MAX_HOST_WAIT_MILLIS, MAX_HOST_WINDOW_RECORDS,
+    MAX_HOST_WINDOW_REQUESTS, MAX_HOST_WINDOW_RETRIES, bounded_requested_by,
+    check_expected_generation, clamp_wait_millis,
+};
 pub use app_shortcuts::{
     HOST_SHORTCUT_SCHEMA, HOST_SHORTCUT_VERSION, HostShortcut, HostShortcutExport,
     HostShortcutLinkCallback, HostShortcutLinkExporter, HostShortcutLinkOutcome,

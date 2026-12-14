@@ -59,7 +59,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// 启动无界面管理器并承载本地控制通道（同一数据目录只允许一个）
-    Host,
+    Host {
+        /// 仅限测试/调试构建：用隔离夹具代替 macOS 应用助手；必须与 --data-root 同用，
+        /// 默认关闭，发布构建没有这个能力。
+        #[arg(long)]
+        apps_fixture: bool,
+    },
     /// 请求一次性配对：配对码显示在本窗口，由用户在 TaoVM 设置或 host 窗口批准
     Pair {
         /// 要配对的入口类型：cli（默认）或 mcp。两种类型使用不同的身份规则：
@@ -97,6 +102,16 @@ enum Command {
     Snapshot {
         #[command(subcommand)]
         command: SnapshotCommand,
+    },
+    /// 应用目录、启动与宿主独立窗口
+    App {
+        #[command(subcommand)]
+        command: AppCommand,
+    },
+    /// 代理窗口（只读列表与聚焦）
+    Window {
+        #[command(subcommand)]
+        command: WindowCommand,
     },
 }
 
@@ -263,6 +278,70 @@ enum SnapshotCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum AppCommand {
+    /// 列出应用目录与两个启动分组（只读；不含图标字节与宿主路径）
+    List {
+        /// 虚拟机标识
+        vm: String,
+        /// 重新读取一次应用目录（有界读取；不改布局、不启动应用）
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// 启动或复用应用；已有窗口时复用，不重复启动，也不主动抢焦点
+    /// （置前请用 window focus）
+    Open {
+        /// 虚拟机标识
+        vm: String,
+        /// bundle id，例如 com.apple.Safari
+        bundle: String,
+        /// 在宿主显示为独立窗口（默认只在来宾桌面里激活）
+        #[arg(long)]
+        standalone: bool,
+        /// 期望启动代次；省略时使用当前代次
+        #[arg(long)]
+        generation: Option<u64>,
+        /// 等待工作台确认展示的上限（毫秒，默认 2500，上限 10000）
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
+    },
+    /// 为已运行的应用附着宿主独立窗口；不会启动新进程
+    Attach {
+        /// 虚拟机标识
+        vm: String,
+        /// bundle id，例如 com.apple.Safari
+        bundle: String,
+        /// 期望启动代次；省略时使用当前代次
+        #[arg(long)]
+        generation: Option<u64>,
+        /// 等待工作台确认展示的上限（毫秒，默认 2500，上限 10000）
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WindowCommand {
+    /// 列出代理窗口、展示状态与焦点（只读）
+    List {
+        /// 虚拟机标识
+        vm: String,
+    },
+    /// 聚焦一个已存在的代理窗口；窗口不存在时拒绝，不新建
+    Focus {
+        /// 虚拟机标识
+        vm: String,
+        /// 窗口键（window list 输出）
+        window_key: u64,
+        /// 期望启动代次；省略时使用当前代次
+        #[arg(long)]
+        generation: Option<u64>,
+        /// 等待工作台确认聚焦的上限（毫秒，默认 2500，上限 10000）
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
+    },
+}
+
 /// Binary entry point. The body lives in [`main_entry`] so the test-only example
 /// in `taovm-mcp` can drive exactly this CLI without a second implementation.
 #[allow(dead_code)] // Used as the binary entry; unused when compiled as a module.
@@ -301,7 +380,7 @@ pub fn main_entry() -> ExitCode {
 /// stable result even when the manager is missing or the request is refused.
 async fn run(cli: Cli) -> ExitCode {
     match &cli.command {
-        Command::Host => run_host(&cli).await,
+        Command::Host { apps_fixture } => run_host(&cli, *apps_fixture).await,
         Command::Pair { kind, client_label } => run_pair(&cli, kind, client_label.as_deref()).await,
         Command::Status => {
             run_client(&cli, ControlOp::ControlStatus, serde_json::Value::Null).await
@@ -320,6 +399,47 @@ async fn run(cli: Cli) -> ExitCode {
             }
         },
         Command::Snapshot { command } => run_snapshot(&cli, command).await,
+        Command::App { command } => run_app(&cli, command).await,
+        Command::Window { command } => run_window(&cli, command).await,
+    }
+}
+
+/// Open the manager the host will serve.
+///
+/// `--apps-fixture` is a developer-only switch: it needs an explicit data root, is
+/// rejected by release builds, and never turns into a fallback when the normal
+/// manager fails to open.
+///
+/// Why a separate function: the debug build constructs the isolated fixture while
+/// the release build refuses the flag. Keeping `cfg` inside one function that
+/// returns a `Result` avoids a type error that would only appear in a release
+/// build (one branch returning `()` and the other a `Result`).
+fn open_host_manager(
+    data_root: std::path::PathBuf,
+    apps_fixture: bool,
+    explicit_root: bool,
+) -> Result<Manager, taovm_control::ControlError> {
+    if !apps_fixture {
+        return Manager::open(data_root).map_err(taovm_control::ControlError::from);
+    }
+    if !explicit_root {
+        return Err(taovm_control::ControlError::new(
+            codes::INVALID_REQUEST,
+            "--apps-fixture 只能与 --data-root 一起使用",
+        ));
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        Manager::open_with_apps(data_root, taovm_manager::apps::AppsChannelMode::Fixture)
+            .map_err(taovm_control::ControlError::from)
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        let _ = data_root;
+        Err(taovm_control::ControlError::new(
+            codes::INVALID_REQUEST,
+            "--apps-fixture 仅在测试构建中可用；发布构建没有合成应用数据",
+        ))
     }
 }
 
@@ -328,17 +448,18 @@ async fn run(cli: Cli) -> ExitCode {
 /// The `Manager` value is held for the whole call: it owns the data-root instance
 /// lock, which is what stops a second manager from serving the same root. The
 /// lock is released last, after the channel has closed.
-async fn run_host(cli: &Cli) -> ExitCode {
+async fn run_host(cli: &Cli, apps_fixture: bool) -> ExitCode {
     let data_root = match resolve_data_root(cli) {
         Ok(path) => path,
         Err(error) => return report_error(cli, &error),
     };
-    let manager = match Manager::open(data_root.clone()) {
+    // 为什么单独成函数：调试构建要构造隔离夹具，发布构建要拒绝参数；把 cfg 封在
+    // 一个返回 `Result` 的函数里，避免 `run_host` 出现“一个分支返回 ()、另一个
+    // 返回 Result”这类只在发布构建才暴露的类型错。
+    let manager = match open_host_manager(data_root.clone(), apps_fixture, cli.data_root.is_some())
+    {
         Ok(manager) => manager,
-        Err(error) => {
-            let error = taovm_control::ControlError::from(error);
-            return report_error(cli, &error);
-        }
+        Err(error) => return report_error(cli, &error),
     };
     let options = HostOptions::to_stdout(data_root, manager.startup_notices());
     let host = match ManagerHost::open(options, manager.backend()) {
@@ -955,6 +1076,86 @@ async fn run_snapshot(cli: &Cli, command: &SnapshotCommand) -> ExitCode {
         SnapshotCommand::Cancel { vm } => {
             let args = args::encode(&args::SnapshotCancelArgs { vm_id: vm.clone() });
             run_client(cli, ControlOp::SnapshotCancel, args).await
+        }
+    }
+}
+
+/// Run one app subcommand.
+///
+/// `--standalone` only selects the detached-window group; it never adds a path,
+/// launch argument or command. `generation`/`wait_ms` are the same generation
+/// guard and bounded wait the MCP tools expose, so both surfaces refuse a stale
+/// session and report “accepted” instead of inventing “presented”.
+async fn run_app(cli: &Cli, command: &AppCommand) -> ExitCode {
+    match command {
+        AppCommand::List { vm, refresh } => {
+            let args = args::encode(&args::AppListArgs {
+                vm_id: vm.clone(),
+                refresh: refresh.then_some(true),
+            });
+            run_client(cli, ControlOp::AppList, args).await
+        }
+        AppCommand::Open {
+            vm,
+            bundle,
+            standalone,
+            generation,
+            wait_ms,
+        } => {
+            let args = args::encode(&args::AppLaunchArgs {
+                vm_id: vm.clone(),
+                bundle: bundle.clone(),
+                mode: Some(
+                    if *standalone {
+                        "detached_window"
+                    } else {
+                        "quick_launch"
+                    }
+                    .to_owned(),
+                ),
+                expect_generation: *generation,
+                wait_ms: *wait_ms,
+            });
+            run_client(cli, ControlOp::AppLaunch, args).await
+        }
+        AppCommand::Attach {
+            vm,
+            bundle,
+            generation,
+            wait_ms,
+        } => {
+            let args = args::encode(&args::AppAttachArgs {
+                vm_id: vm.clone(),
+                bundle: bundle.clone(),
+                expect_generation: *generation,
+                wait_ms: *wait_ms,
+            });
+            run_client(cli, ControlOp::AppAttach, args).await
+        }
+    }
+}
+
+/// Run one window subcommand. Focusing takes the exact key from `window list`;
+/// there is no name or index that could select a different window.
+async fn run_window(cli: &Cli, command: &WindowCommand) -> ExitCode {
+    match command {
+        WindowCommand::List { vm } => {
+            let args = args::encode(&args::WindowListArgs { vm_id: vm.clone() });
+            run_client(cli, ControlOp::WindowList, args).await
+        }
+        WindowCommand::Focus {
+            vm,
+            window_key,
+            generation,
+            wait_ms,
+        } => {
+            let args = args::encode(&args::WindowFocusArgs {
+                vm_id: vm.clone(),
+                window_key: *window_key,
+                expect_generation: *generation,
+                wait_ms: *wait_ms,
+            });
+            run_client(cli, ControlOp::WindowFocus, args).await
         }
     }
 }

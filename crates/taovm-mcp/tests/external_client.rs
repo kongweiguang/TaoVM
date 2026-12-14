@@ -1055,9 +1055,10 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 29 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照。这个数字是
-    // 外部客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 29, "{names:?}");
+    // 34 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
+    // P19d 的 5 项应用/窗口。这个数字是外部客户端实际看到的目录长度，必须与
+    // `ControlOp::ALL`、CLI 与文档同步。
+    assert_eq!(names.len(), 34, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1090,6 +1091,12 @@ fn external_cli_and_mcp_flow() {
         "snapshot_list",
         "snapshot_create",
         "snapshot_cancel",
+        // P19d：应用目录、启动、独立窗口与聚焦。
+        "app_list",
+        "app_launch",
+        "app_attach",
+        "window_list",
+        "window_focus",
     ] {
         assert!(
             names.contains(&expected),
@@ -1109,6 +1116,10 @@ fn external_cli_and_mcp_flow() {
         "console_stop",
         "screen_region",
         "text_type",
+        // P19d 不把应用控制扩成关窗、窗口截取或远程改尺寸。
+        "app_close",
+        "window_capture",
+        "window_resize",
     ] {
         assert!(!names.contains(&withheld), "{withheld} must not be listed");
     }
@@ -1454,4 +1465,261 @@ fn external_cli_and_mcp_flow() {
     restarted.send("quit");
     let status = restarted.finish(Duration::from_secs(20));
     assert!(status.success(), "the restarted host must exit cleanly");
+}
+
+/// Parse the JSON envelope out of one MCP tool result's text block.
+///
+/// The text block and `structuredContent` carry the same envelope; parsing the
+/// text keeps this harness independent of the rmcp field spelling while still
+/// asserting the exact JSON an AI client reads.
+fn mcp_envelope(answer: &Value) -> Value {
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let envelope: Value = serde_json::from_str(text).unwrap_or_else(|error| {
+        panic!("non-JSON tool text ({error}): {}", redact_ids(text));
+    });
+    envelope
+}
+
+/// Start the headless manager with the isolated app fixture.
+///
+/// Why a separate host function: the production manager reports the app channel
+/// as unavailable (no macOS helper). P19d's cross-process half — a real MCP stdio
+/// process calling the app tools through the real named pipe — can only be
+/// exercised with the fixture adapter, which is compiled for test/debug builds
+/// and refuses to start without an explicit `--data-root`.
+fn start_host_with_apps(root: &VerifyRoot) -> Session {
+    let exe = cli_exe();
+    let mut host = Session::spawn(
+        "host-apps",
+        &exe,
+        &[
+            "host".to_owned(),
+            "--data-root".to_owned(),
+            root.data().display().to_string(),
+            "--apps-fixture".to_owned(),
+        ],
+    );
+    host.wait_for("本地控制通道已就绪", Duration::from_secs(30));
+    host
+}
+
+/// P19d：真实 MCP stdio 进程 + 隔离假助手走完应用控制路径。
+///
+/// 没有工作台在运行时，`app_launch` 必须停在 `accepted`，`window_list` 必须继续
+/// 显示 `queued`。如果这里看到 `presented`，说明管理器伪造了窗口事实，而不是
+/// 等工作台主线程回报。应用操作也不得接触宿主路径或执行宿主命令。
+#[test]
+fn mcp_app_control_reports_accepted_without_a_workbench() {
+    let root = VerifyRoot::new();
+    let data_arg = root.data().display().to_string();
+    let mcp_home = root.home("mcp-apps-home");
+    let mcp_home_arg = mcp_home.display().to_string();
+    let mut host = start_host_with_apps(&root);
+    host.send("enable");
+    host.wait_for("已启用 AI 控制入口", Duration::from_secs(10));
+    pair_identity(&mut host, &root, &mcp_home, "mcp", Some("apps"));
+    host.wait_for("已批准客户端 apps", Duration::from_secs(10));
+    println!("[evidence] 应用控制：MCP 身份已配对（标识已隐去）");
+
+    let mut mcp = Session::spawn(
+        "mcp-apps",
+        Path::new(env!("CARGO_BIN_EXE_taovm-mcp")),
+        &[
+            "--data-root".to_owned(),
+            data_arg.clone(),
+            "--client-home".to_owned(),
+            mcp_home_arg.clone(),
+            "--client-label".to_owned(),
+            "apps".to_owned(),
+        ],
+    );
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "p19d-app-verifier", "version": "1"}
+        }
+    });
+    mcp.send(&init.to_string());
+    let answer = mcp.wait_json(1, Duration::from_secs(20));
+    assert_eq!(
+        answer["result"]["serverInfo"]["name"],
+        json!("taovm"),
+        "{answer}"
+    );
+    mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+
+    let call = |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+
+    mcp.send(
+        &call(
+            2,
+            "vm_create",
+            json!({"name": "MCP 应用通道", "guest_family": "linux"}),
+        )
+        .to_string(),
+    );
+    let created = mcp.wait_json(2, Duration::from_secs(20));
+    let created = mcp_envelope(&created);
+    assert_eq!(created["ok"], json!(true), "{created}");
+    let vm_id = created["data"]["id"]
+        .as_str()
+        .expect("machine id")
+        .to_owned();
+    assert_eq!(created["data"]["name"], json!("MCP 应用通道"));
+
+    // 目录：夹具被明确标出，不带宿主路径。
+    mcp.send(&call(3, "app_list", json!({"vm_id": vm_id, "refresh": true})).to_string());
+    let list = mcp.wait_json(3, Duration::from_secs(20));
+    let list_text = list["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        list["result"]["isError"],
+        json!(false),
+        "{}",
+        redact_ids(&list_text)
+    );
+    let list = mcp_envelope(&list);
+    assert_eq!(list["data"]["adapter"], json!("fixture"), "{list}");
+    assert_eq!(list["data"]["adapter_label"], json!("隔离夹具"), "{list}");
+    assert_eq!(list["data"]["verified"], json!(false), "{list}");
+    assert_eq!(
+        list["data"]["entries"].as_array().map(Vec::len),
+        Some(4),
+        "{list}"
+    );
+    assert!(
+        !list_text.contains(&data_arg),
+        "app_list leaked the data root: {}",
+        redact_ids(&list_text)
+    );
+    assert!(
+        !list_text.contains(&mcp_home_arg),
+        "app_list leaked the client home: {}",
+        redact_ids(&list_text)
+    );
+    println!("[evidence] MCP app_list 返回隔离夹具目录（未实机验证）");
+
+    // 启动：没有工作台就不能声称已展示。
+    mcp.send(
+        &call(
+            4,
+            "app_launch",
+            json!({
+                "vm_id": vm_id,
+                "bundle": "com.apple.Safari",
+                "mode": "detached_window",
+                "wait_ms": 100,
+            }),
+        )
+        .to_string(),
+    );
+    let launch = mcp.wait_json(4, Duration::from_secs(20));
+    let launch_text = launch["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        launch["result"]["isError"],
+        json!(false),
+        "{}",
+        redact_ids(&launch_text)
+    );
+    let launch = mcp_envelope(&launch);
+    assert_eq!(launch["data"]["status"], json!("accepted"), "{launch}");
+    assert_eq!(launch["data"]["pending"], json!(true), "{launch}");
+    assert_eq!(launch["data"]["step"], json!("launch_in_guest"), "{launch}");
+    assert_eq!(launch["data"]["launched"], json!(true), "{launch}");
+    assert_eq!(
+        launch["data"]["presentation"]["status"],
+        json!("queued"),
+        "{launch}"
+    );
+    let window_key = launch["data"]["window"]["key"]
+        .as_u64()
+        .expect("window key");
+
+    // 窗口列表：仍停在 queued，没有伪造 presented。
+    mcp.send(&call(5, "window_list", json!({"vm_id": vm_id})).to_string());
+    let windows = mcp.wait_json(5, Duration::from_secs(20));
+    let windows = mcp_envelope(&windows);
+    assert_eq!(
+        windows["data"]["windows"].as_array().map(Vec::len),
+        Some(1),
+        "{windows}"
+    );
+    assert_eq!(windows["data"]["windows"][0]["key"], json!(window_key));
+    assert_eq!(
+        windows["data"]["windows"][0]["presentation"]["status"],
+        json!("queued"),
+        "{windows}"
+    );
+    println!("[evidence] MCP window_list 显示 queued（工作台未参与，未伪造已展示）");
+
+    // 附着未运行的应用：拒绝，不改动已启动的窗口。
+    mcp.send(
+        &call(
+            6,
+            "app_attach",
+            json!({"vm_id": vm_id, "bundle": "com.apple.TextEdit", "wait_ms": 0}),
+        )
+        .to_string(),
+    );
+    let attach = mcp.wait_json(6, Duration::from_secs(20));
+    assert_eq!(attach["result"]["isError"], json!(true), "{attach}");
+    let attach_text = attach["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        attach_text.contains("TAOVM_APP_NOT_FOUND"),
+        "{}",
+        redact_ids(attach_text)
+    );
+    assert!(
+        attach_text.contains("app_launch"),
+        "the refusal must name the next step: {}",
+        redact_ids(attach_text)
+    );
+
+    // 聚焦：工作台没有处理请求时必须明确失败，不能假装已聚焦。
+    mcp.send(
+        &call(
+            7,
+            "window_focus",
+            json!({"vm_id": vm_id, "window_key": window_key, "wait_ms": 100}),
+        )
+        .to_string(),
+    );
+    let focus = mcp.wait_json(7, Duration::from_secs(20));
+    assert_eq!(focus["result"]["isError"], json!(true), "{focus}");
+    let focus_text = focus["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        focus_text.contains("TAOVM_APP_OPERATION_IN_PROGRESS")
+            || focus_text.contains("TAOVM_APP_INVALID_STATE"),
+        "{}",
+        redact_ids(focus_text)
+    );
+
+    // 关闭 MCP 与宿主：EOF 是真实的退出路径，两个进程都必须干净退出。
+    mcp.stdin = None;
+    let status = mcp.finish(Duration::from_secs(15));
+    assert!(
+        status.success(),
+        "the MCP server must exit cleanly on EOF: {status:?}"
+    );
+    host.stdin = None;
+    let status = host.finish(Duration::from_secs(15));
+    assert!(
+        status.success(),
+        "the host must exit cleanly on EOF: {status:?}"
+    );
 }

@@ -75,10 +75,10 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 29 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照。清单长度是
-    // 刻意断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露
-    // 一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 29);
+    // 34 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
+    // P19d 的 5 项应用/窗口。清单长度是刻意断言的：新增一个操作必须同时改文档、
+    // CLI、MCP 目录与测试，不能让“顺手多暴露一个”静默通过。
+    assert_eq!(ControlOp::ALL.len(), 34);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -102,6 +102,10 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "snapshot_restore",
         "snapshot_delete",
         "vm_migrate",
+        // P19d 不把应用控制扩成关窗、窗口截取或远程改尺寸。
+        "app_close",
+        "window_capture",
+        "window_resize",
     ] {
         assert!(
             ControlOp::parse(withheld).is_none(),
@@ -114,6 +118,42 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         assert!(!reason.is_empty(), "{name} must explain why it is withheld");
         assert!(!reason.contains('\n'), "{name} reason must be one line");
     }
+}
+
+/// 应用工具的参数形状里没有路径/命令，未知字段（包括拼错的 `path`）一律拒绝。
+///
+/// 这条回归直接锁住“拒绝外来路径”：不是靠提示文本禁止，而是结构上不存在可发送的
+/// 路径字段；手工构造一个 `path` 也只能得到 `INVALID_REQUEST`。
+#[test]
+fn app_arguments_have_no_path_or_command_field() {
+    let with_path = serde_json::json!({
+        "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+        "bundle": "com.apple.Safari",
+        "path": "C:\\Windows\\notepad.exe",
+    });
+    let error = args::decode::<args::AppLaunchArgs>(with_path).unwrap_err();
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
+    assert!(
+        error.message().contains("path"),
+        "the refusal must name the unknown field: {error}"
+    );
+
+    let minimal = args::decode::<args::AppLaunchArgs>(serde_json::json!({
+        "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+        "bundle": "com.apple.Safari",
+    }))
+    .unwrap();
+    assert_eq!(minimal.mode, None);
+    assert_eq!(minimal.wait_ms, None);
+    // 附着/聚焦命令也只能携带标识与等待设置。
+    assert!(
+        args::decode::<args::AppAttachArgs>(serde_json::json!({
+            "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+            "bundle": "com.apple.Safari",
+            "command": "calc.exe",
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -137,6 +177,9 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::ScreenState
                         | ControlOp::ScreenCapture
                         | ControlOp::SnapshotList
+                        // 应用目录与窗口列表只读（用户接管期间仍可观察）。
+                        | ControlOp::AppList
+                        | ControlOp::WindowList
                 ),
                 "{op:?} unexpectedly read-only"
             );
@@ -146,8 +189,9 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 12 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举。
-    assert_eq!(read_only, 12);
+    // 14 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举 +
+    // P19d 的应用目录与窗口列表。
+    assert_eq!(read_only, 14);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {

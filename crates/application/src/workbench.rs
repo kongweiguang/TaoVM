@@ -13,6 +13,10 @@
 //! background executor, so making every method async would force a runtime into
 //! the CLI and MCP entry points without adding a capability.
 
+use crate::app_control::{
+    AppAttachCommand, AppControlOutcome, AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome,
+    AppWindowRecord, HostWindowPull,
+};
 use crate::app_shortcuts::{HostShortcut, HostShortcutExport, ShortcutDispatch};
 use crate::apps::{
     AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
@@ -1335,6 +1339,101 @@ pub trait WorkbenchBackend: Send + Sync {
         _mode: OpenMode,
     ) -> Result<AppsOpenResult, ServiceError> {
         Err(apps_not_supported())
+    }
+
+    /// P19d：启动或复用应用，并等待工作台确认宿主窗口。
+    ///
+    /// 合同：先按 `expect_generation` 校验当前启动代次（不一致就返回
+    /// `TAOVM_APP_STALE_GENERATION`，不触达适配器）；随后走与界面磁贴相同的
+    /// [`Self::apps_open`] 用例；只有需要宿主窗口时才排队一条可过期请求。返回的
+    /// `status` 只能是“已受理/已展示/已聚焦”，由工作台回报决定，`cancel` 在等待
+    /// 期间被设置时只移除本调用方的等待者，仍有其他客户端等待时请求保留并继续。
+    /// `requested_by` 是已配对客户端的名称，只用于界面提示“谁请求打开了窗口”，
+    /// 不参与授权。
+    ///
+    /// 默认实现拒绝：没有工作台消费路径的后端不能假装“已展示”。
+    fn apps_launch(
+        &self,
+        _command: &AppOpenCommand<'_>,
+    ) -> Result<AppControlOutcome, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// P19d：为已运行的应用附着宿主独立窗口，绝不启动新进程。
+    ///
+    /// 合同与 [`Self::apps_launch`] 相同，但打开计划落到“来宾中没有该应用”时
+    /// 必须拒绝。
+    fn apps_attach(
+        &self,
+        _command: &AppAttachCommand<'_>,
+    ) -> Result<AppControlOutcome, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// P19d：聚焦一个已存在的代理窗口并交接输入焦点。
+    ///
+    /// 合同：窗口键必须属于当前会话（否则返回 `TAOVM_APP_NOT_FOUND`）；宿主窗口
+    /// 不存在时返回 `TAOVM_APP_INVALID_STATE`，不得为了“聚焦”创建一个新窗口。
+    fn apps_window_focus(
+        &self,
+        _command: &AppWindowFocusCommand<'_>,
+    ) -> Result<AppControlOutcome, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// P19d：一台虚拟机的宿主窗口请求记录（最近若干个）。
+    ///
+    /// 合同：只读、只来自内存；`window_list` 用它区分“排队中/已取走/已展示/
+    /// 已过期/失败”。工作台在创建窗口前也用它核对请求是否仍有效，避免在用户接管
+    /// 或撤销之后才弹出一个已停止的窗口。
+    fn apps_host_window_records(
+        &self,
+        _id: MachineId,
+    ) -> Result<Vec<AppWindowRecord>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    /// P19d：工作台取走待处理的宿主窗口请求。
+    ///
+    /// 合同：取走语义；实现必须在交接时用**当前服务快照**复核会话代次与窗口记录，
+    /// 把权威身份合并进请求，并把记录置为“已取走（有回报期限）”；过期或会话已
+    /// 变化的请求必须结算为终态而不是交给工作台。不打开窗口、不调用适配器。
+    ///
+    /// 如果机器列表/快照暂时读不到，实现不得把请求丢掉或无限期留在队列里：
+    /// 在有限次数内返回 `retry_in_millis`（工作台只安排一次重拉），重试用尽后结算
+    /// 为失败。默认实现返回空批次。
+    fn apps_take_host_window_requests(&self) -> Result<HostWindowPull, ServiceError> {
+        Ok(HostWindowPull::empty())
+    }
+
+    /// P19d：工作台回报一条请求的结果。
+    ///
+    /// 合同：只更新内存记录并唤醒等待中的控制请求；不读写文件、不触碰适配器。
+    /// 默认无操作，因为默认后端不会发出请求。
+    fn apps_report_host_window(
+        &self,
+        _request_id: u64,
+        _outcome: AppWindowOutcome,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// P19e：停止尚未执行的宿主窗口请求（用户接管、关闭入口、全部撤销、关闭宿主）。
+    ///
+    /// 合同：把仍可执行的记录（排队中/已取走）结算为 `Cancelled`，清空队列并唤醒
+    /// 等待者；返回被停止的条数。已展示/已聚焦的窗口不属于“未执行”，不得关闭。
+    /// 单个客户端撤销**不**调用它：那条只能移除自己的等待者，不能破坏其他客户端
+    /// 共享的同一条请求。
+    fn apps_stop_host_windows(&self) -> usize {
+        0
+    }
+
+    /// P19f：只停止某个客户端自己创建、且没有其他客户端在等的未执行请求。
+    ///
+    /// 单个客户端撤销时调用。合同：共享请求（仍有其他客户端等待）保留；已展示/
+    /// 已聚焦的窗口不关闭；返回停止数。没有工作台消费路径的后端默认 0。
+    fn apps_stop_host_windows_for(&self, _client_id: &str) -> usize {
+        0
     }
 
     /// 显式把一个固定应用导出为宿主快捷方式描述文件。
