@@ -41,15 +41,15 @@ use taovm_application::ServiceError;
 use taovm_application::ServiceErrorCode;
 use taovm_application::app_control::{
     AppWindowIdentity, AppWindowOutcome, AppWindowRecordStatus, AppWindowRequest,
-    AppWindowRequestKind,
+    AppWindowRequestKind, HostWindowObservation,
 };
 use taovm_application::app_shortcuts::{
     HostShortcut, HostShortcutExport, HostShortcutLinkOutcome, ShortcutDispatch,
 };
 use taovm_application::apps::{
     AppCapability, AppsMutation, AppsOpenResult, AppsOpenStep, AppsSnapshot, AppsSort,
-    AppsWindowKey, BundleId, CapabilityStatus, GroupKind, MAX_LAYOUT_ENTRIES, OpenMode,
-    StreamPhase, WindowRole,
+    AppsWindowInfo, AppsWindowKey, BundleId, CapabilityStatus, GroupKind, MAX_LAYOUT_ENTRIES,
+    OpenMode, StreamPhase, WindowRole,
 };
 use taovm_domain::{Machine, MachineId};
 
@@ -77,6 +77,91 @@ impl PendingHostShortcut {
             error: None,
         }
     }
+}
+
+/// 工作台观察一次宿主窗口时携带的会话戳。
+///
+/// 为什么不让管理器在收到观察时“猜当前会话”：异步打开回调可能在断线或重启后
+/// 才回到主线程，只有带上窗口创建/激活当时读到的代次，管理器才能拒绝迟到回报，
+/// 避免把旧窗口状态贴到新会话复用的窗口键上。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HostWindowStamp {
+    pub(super) machine_generation: Option<u64>,
+    pub(super) session_generation: u64,
+    pub(super) requested_by: &'static str,
+    /// 由某条宿主窗口请求触发时为该请求号；本地磁贴/快捷方式/对话框为 None。
+    pub(super) request_id: Option<u64>,
+}
+
+/// 一个真实存活的宿主代理窗口，连同创建时的会话戳与完整来宾窗口身份。
+///
+/// 为什么不再只存 `AnyWindowHandle`：窗口键只是来宾 `window_id`，重启后会复用；
+/// 只按键保留宿主机句柄，会把旧窗口当成新会话的窗口并补报新状态。保存创建时的
+/// 引擎代次、拥有者 pid、bundle 与角色后，幸存判断必须身份与代次同时匹配。
+#[derive(Clone)]
+struct HostWindowEntry {
+    handle: AnyWindowHandle,
+    machine_generation: Option<u64>,
+    session_generation: u64,
+    bundle_id: BundleId,
+    owner_pid: u32,
+    role: WindowRole,
+}
+
+impl HostWindowEntry {
+    /// 判断这条宿主窗口是否仍对应快照里的同一条来宾窗口记录。
+    fn matches_snapshot(&self, machine_generation: Option<u64>, info: &AppsWindowInfo) -> bool {
+        host_window_survives_snapshot(
+            self.machine_generation,
+            self.owner_pid,
+            &self.bundle_id,
+            self.role,
+            machine_generation,
+            info,
+        )
+    }
+
+    /// 本地打开身份比对：同一引擎代次、同一窗口号键之外的 pid/bundle/角色也必须一致。
+    fn matches_identity(
+        &self,
+        machine_generation: Option<u64>,
+        identity: &AppWindowIdentity,
+    ) -> bool {
+        self.machine_generation == machine_generation
+            && self.owner_pid == identity.owner_pid
+            && self.bundle_id.matches(&identity.bundle_id)
+            && self.role == identity.role
+    }
+}
+
+/// 存活宿主窗口是否需要用快照会话戳重新观察。
+///
+/// 为什么只看条目自身旧戳：首次选中某台机器时没有任何该机器的历史快照，
+/// 若把“历史已知会话变化”作为开关，会跳过 MCP/CLI 后台建窗后重连的存活窗口，
+/// 让 window_list 在新会话下只剩 null；条目自己记录的会话戳就是唯一事实源。
+fn survivor_needs_session_refresh(
+    entry_session_generation: u64,
+    snapshot_session_generation: u64,
+) -> bool {
+    entry_session_generation != snapshot_session_generation
+}
+
+/// 纯规则：旧宿主窗口能否继续代表当前快照中的同一条来宾窗口。
+///
+/// 引擎代次变化（机器重启）时窗口键即使相同也绝不能复用；同代次下还要核对
+/// 拥有者 pid、bundle 与角色，覆盖窗口号被复用但进程不同的情况。
+fn host_window_survives_snapshot(
+    created_machine_generation: Option<u64>,
+    created_owner_pid: u32,
+    created_bundle: &BundleId,
+    created_role: WindowRole,
+    snapshot_machine_generation: Option<u64>,
+    info: &AppsWindowInfo,
+) -> bool {
+    created_machine_generation == snapshot_machine_generation
+        && created_owner_pid == info.owner_pid
+        && created_bundle.matches(&info.bundle_id)
+        && created_role == info.role
 }
 
 /// 工作台视图里最多保留的控制请求条数。
@@ -107,6 +192,47 @@ pub(super) enum HostWindowAction {
     Create { activate: bool },
     /// 不创建也不置前；调用方负责回报失败或跳过。
     Skip,
+}
+
+/// 工作台本地打开（磁贴/快捷方式）是否允许触碰宿主窗口。
+///
+/// 为什么必须显式列出而不是只看 `AppsOpenStep`：快速启动即使命中既有
+/// live/closed/failed 代理而返回 `Focus`/`Attach`，其语义仍是在来宾桌面激活，
+/// 不能在 UI 层重新打开或置前宿主窗口；只有“单独打开”才允许宿主窗口动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalOpenHostAction {
+    None,
+    Activate,
+    Reattach,
+    CreateWindow,
+}
+
+/// 根据打开方式与步骤判定 UI 宿主动作（纯规则，便于跨模式回归）。
+pub(super) fn local_open_host_action(
+    mode: OpenMode,
+    step: &AppsOpenStep,
+    live_window: bool,
+) -> LocalOpenHostAction {
+    if mode == OpenMode::QuickLaunch {
+        return LocalOpenHostAction::None;
+    }
+    match step {
+        AppsOpenStep::Activated { .. } => LocalOpenHostAction::None,
+        AppsOpenStep::Focus { .. } => {
+            if live_window {
+                LocalOpenHostAction::Activate
+            } else {
+                LocalOpenHostAction::Reattach
+            }
+        }
+        AppsOpenStep::Attach { .. } => {
+            if live_window {
+                LocalOpenHostAction::Activate
+            } else {
+                LocalOpenHostAction::CreateWindow
+            }
+        }
+    }
 }
 
 /// 决定一条已取走的控制请求要做什么。
@@ -183,8 +309,8 @@ pub(super) struct AppsPanel {
     attempted: Option<(MachineId, Option<u64>)>,
     /// Proxy windows keyed by machine *and* session window key. The window key is
     /// unique only inside one guest session, so a bare key would collide between
-    /// two machines.
-    windows: HashMap<(MachineId, AppsWindowKey), AnyWindowHandle>,
+    /// two machines; each entry also keeps the creation session and guest identity.
+    windows: HashMap<(MachineId, AppsWindowKey), HostWindowEntry>,
     /// Main/dialog proxies that must be created on the next render, because a
     /// background callback has no `Window` to open one with.
     pending_windows: Vec<(MachineId, AppsWindowKey)>,
@@ -232,8 +358,8 @@ impl Workbench {
         self.apps.add_open = false;
         self.apps.manage_open = false;
         self.apps.selected.clear();
-        self.apps.pending_windows.clear();
-        self.apps.pending_activate.clear();
+        // pending_windows/pending_activate 均按 (machine, key) 划分；切机时保留
+        // 其他机器的待建/待置前意图，不能因重置面板把它们一起丢掉。
         self.apps.last_shortcut = None;
         self.apps.last_link = None;
         self.apps.request_generation = self.apps.request_generation.wrapping_add(1);
@@ -322,8 +448,25 @@ impl Workbench {
         result: Result<AppsSnapshot, ServiceError>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_apps_result_mode(result, true, cx);
+    }
+
+    /// 同上，但允许快速启动的应用快照更新禁止自动排入对话框宿主窗口。
+    fn apply_apps_result_mode(
+        &mut self,
+        result: Result<AppsSnapshot, ServiceError>,
+        auto_open_dialogs: bool,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(snapshot) => {
+                let snapshot_machine = snapshot.machine;
+                let snapshot_stamp = HostWindowStamp {
+                    machine_generation: snapshot.machine_generation,
+                    session_generation: snapshot.session_generation,
+                    requested_by: "工作台",
+                    request_id: None,
+                };
                 self.apps.machine = Some(snapshot.machine);
                 self.apps.icons.clear();
                 // Only pinned entries need a decoded icon. This bounds the work
@@ -349,35 +492,72 @@ impl Workbench {
                             .insert((snapshot.machine, entry.bundle_id().clone()), render);
                     }
                 }
-                let live: Vec<AppsWindowKey> =
-                    snapshot.windows.iter().map(|window| window.key).collect();
-                // Close host windows of *this machine* whose proxy record vanished.
-                // This happens on a machine restart; the notice already explains
-                // why. Windows of another machine are untouched.
-                let stale: Vec<(MachineId, AppsWindowKey)> = self
+                // 清理本机不再对应真实来宾窗口的宿主窗口：代理记录消失、句柄已死、
+                // 引擎代次改变（重启）或 pid/bundle/角色不一致都必须关闭；不能只看
+                // 窗口键是否仍在快照里，因为重启后同号窗口会被复用。
+                let stale: Vec<((MachineId, AppsWindowKey), HostWindowEntry)> = self
                     .apps
                     .windows
-                    .keys()
-                    .copied()
-                    .filter(|(machine, key)| *machine == snapshot.machine && !live.contains(key))
+                    .iter()
+                    .filter(|((machine, key), entry)| {
+                        *machine == snapshot_machine
+                            && (!super::dialogs::window_exists(cx, entry.handle)
+                                || !snapshot.window(*key).is_some_and(|info| {
+                                    entry.matches_snapshot(snapshot.machine_generation, info)
+                                }))
+                    })
+                    .map(|(key, entry)| (*key, entry.clone()))
                     .collect();
-                for key in stale {
-                    if let Some(handle) = self.apps.windows.remove(&key) {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                for (key, entry) in stale {
+                    self.apps.windows.remove(&key);
+                    let _ = entry
+                        .handle
+                        .update(cx, |_, window, _| window.remove_window());
+                    self.clear_host_window_record(
+                        key.0,
+                        entry.machine_generation,
+                        entry.session_generation,
+                        key.1,
+                    );
+                }
+                // 助手重连保留真实宿主窗口但推高会话代次：以每个存活条目自身的
+                // 旧会话戳对比当前快照（单一事实源），不依赖是否曾见过这台机器。
+                // 因此即使某台机器由 MCP/CLI 首次在后台建窗、用户从未选中过它，
+                // 第一次看到新会话快照时也会更新条目并按新会话戳补报真实 Presented；
+                // 机器重启导致的旧窗口已在上一步关闭，不会进入此列表。
+                let mut survivors: Vec<(MachineId, AppsWindowKey)> = Vec::new();
+                for ((machine, key), entry) in self.apps.windows.iter_mut() {
+                    if *machine == snapshot_machine
+                        && super::dialogs::window_exists(cx, entry.handle)
+                        && snapshot.window(*key).is_some_and(|info| {
+                            entry.matches_snapshot(snapshot.machine_generation, info)
+                        })
+                        && survivor_needs_session_refresh(
+                            entry.session_generation,
+                            snapshot.session_generation,
+                        )
+                    {
+                        entry.session_generation = snapshot.session_generation;
+                        survivors.push((*machine, *key));
                     }
                 }
                 // Dialog proxies are opened from adapter records only. Main
                 // windows are opened by the explicit gesture.
                 for window in &snapshot.windows {
                     let entry = (snapshot.machine, window.key);
+                    let existing_live = self.apps.windows.get(&entry).is_some_and(|host| {
+                        super::dialogs::window_exists(cx, host.handle)
+                            && host.matches_snapshot(snapshot.machine_generation, window)
+                    });
                     // Only a live dialog is opened automatically. A dialog the user
                     // closed stays closed, and a failed one keeps its reason.
-                    if window.role == WindowRole::Dialog
+                    if auto_open_dialogs
+                        && window.role == WindowRole::Dialog
                         && matches!(
                             window.phase,
                             StreamPhase::AwaitingFirstFrame | StreamPhase::Streaming
                         )
-                        && !self.apps.windows.contains_key(&entry)
+                        && !existing_live
                         && !self.apps.pending_windows.contains(&entry)
                     {
                         self.apps.pending_windows.push(entry);
@@ -394,6 +574,15 @@ impl Workbench {
                     && !self.apps.loading;
                 self.apps.snapshot = Some(snapshot);
                 self.apps.error = None;
+                for (machine, key) in survivors {
+                    let _ = self.report_observed_host_window(
+                        machine,
+                        snapshot_stamp,
+                        key,
+                        AppWindowOutcome::Presented,
+                        cx,
+                    );
+                }
                 if seed {
                     self.apps.fixture_seeded = true;
                     self.refresh_apps(seed_machine, seed_generation, cx);
@@ -450,7 +639,7 @@ impl Workbench {
                     return;
                 }
                 match result {
-                    Ok(outcome) => this.apply_apps_open(outcome, cx),
+                    Ok(outcome) => this.apply_apps_open(outcome, mode, cx),
                     Err(error) => {
                         this.apps.error = Some(error.into());
                     }
@@ -501,6 +690,7 @@ impl Workbench {
         self.apps.loading = true;
         self.apps.error = None;
         let backend = self.backend.clone();
+        let mode = pending.shortcut.mode();
         let shortcut = pending.shortcut.clone();
         let restore = pending.shortcut;
         cx.spawn(async move |this, cx| {
@@ -534,7 +724,7 @@ impl Workbench {
                     Ok(outcome) => {
                         this.apps.loading = false;
                         this.apps.error = None;
-                        this.apply_apps_open(outcome, cx);
+                        this.apply_apps_open(outcome, mode, cx);
                         // The banner slot is free again: show the next queued request
                         // (if any) without waiting for another wake. A failed
                         // activation kept the banner, so `should_pull` refuses.
@@ -761,53 +951,86 @@ impl Workbench {
     /// Apply one open result: the window step is queued, the snapshot update is
     /// immediate. Every branch states what happened in the guest; no branch claims
     /// that a frame or a capture started.
-    fn apply_apps_open(&mut self, outcome: AppsOpenResult, cx: &mut Context<Self>) {
-        let notice = outcome
-            .notice
-            .clone()
-            .unwrap_or_else(|| match &outcome.step {
-                AppsOpenStep::Focus { .. } => "已聚焦现有应用窗口".to_owned(),
-                AppsOpenStep::Attach { launched, .. } => {
-                    if *launched {
-                        "已在来宾中启动应用并附着窗口".to_owned()
-                    } else {
-                        "已复用来宾中已有的应用窗口".to_owned()
+    fn apply_apps_open(&mut self, outcome: AppsOpenResult, mode: OpenMode, cx: &mut Context<Self>) {
+        let notice = if mode == OpenMode::QuickLaunch {
+            // 快速启动即使后端返回 Focus/Attach，也不声称已置前/附着宿主窗口。
+            "已在虚拟机桌面中打开应用；快速启动不会打开或置前独立窗口".to_owned()
+        } else {
+            outcome
+                .notice
+                .clone()
+                .unwrap_or_else(|| match &outcome.step {
+                    AppsOpenStep::Focus { .. } => "已聚焦现有应用窗口".to_owned(),
+                    AppsOpenStep::Attach { launched, .. } => {
+                        if *launched {
+                            "已在来宾中启动应用并附着窗口".to_owned()
+                        } else {
+                            "已复用来宾中已有的应用窗口".to_owned()
+                        }
                     }
-                }
-                AppsOpenStep::Activated { .. } => {
-                    "已在虚拟机桌面中打开应用；独立窗口需要选择“单独打开”".to_owned()
-                }
-            });
-        let mut reattach = None;
-        match &outcome.step {
-            AppsOpenStep::Focus { key } => {
-                let entry = (outcome.snapshot.machine, *key);
-                let live = self
-                    .apps
+                    AppsOpenStep::Activated { .. } => {
+                        "已在虚拟机桌面中打开应用；独立窗口需要选择“单独打开”".to_owned()
+                    }
+                })
+        };
+        let stamp = HostWindowStamp {
+            machine_generation: outcome.snapshot.machine_generation,
+            session_generation: outcome.snapshot.session_generation,
+            requested_by: "工作台",
+            request_id: None,
+        };
+        let snapshot = &outcome.snapshot;
+        let live_window = |this: &Self, key: AppsWindowKey| {
+            snapshot.window(key).is_some_and(|info| {
+                this.apps
                     .windows
-                    .get(&entry)
-                    .is_some_and(|handle| super::dialogs::window_exists(cx, *handle));
-                if live {
+                    .get(&(snapshot.machine, key))
+                    .is_some_and(|host| {
+                        super::dialogs::window_exists(cx, host.handle)
+                            && host.matches_snapshot(snapshot.machine_generation, info)
+                    })
+            })
+        };
+        let mut reattach = None;
+        let mut observed_existing = Vec::new();
+        let step_key = match &outcome.step {
+            AppsOpenStep::Focus { key } | AppsOpenStep::Attach { key, .. } => Some(*key),
+            AppsOpenStep::Activated { .. } => None,
+        };
+        if let Some(key) = step_key {
+            let entry = (outcome.snapshot.machine, key);
+            let live = live_window(self, key);
+            match local_open_host_action(mode, &outcome.step, live) {
+                LocalOpenHostAction::None => {}
+                LocalOpenHostAction::Activate => {
                     self.apps.pending_activate.push(entry);
-                } else {
-                    // The session still reports a live proxy but the host window
-                    // is gone (for example the OS closed it before `Close`
-                    // landed). Reattach instead of claiming to focus a window the
-                    // user cannot see.
+                    observed_existing.push(entry);
+                }
+                LocalOpenHostAction::Reattach => {
+                    // 仅独立窗口模式：会话记录仍在但宿主窗口已消失时重新附着。
                     reattach = Some(entry);
                 }
-            }
-            AppsOpenStep::Attach { key, .. } => {
-                let entry = (outcome.snapshot.machine, *key);
-                if self.apps.windows.contains_key(&entry) {
-                    self.apps.pending_activate.push(entry);
-                } else if !self.apps.pending_windows.contains(&entry) {
-                    self.apps.pending_windows.push(entry);
+                LocalOpenHostAction::CreateWindow => {
+                    if !self.apps.pending_windows.contains(&entry) {
+                        // 死句柄或身份不匹配的旧条目不能阻断重开：仍排队新建。
+                        self.apps.pending_windows.push(entry);
+                    }
                 }
             }
-            AppsOpenStep::Activated { .. } => {}
         }
-        self.apply_apps_result(Ok(outcome.snapshot), cx);
+        let snapshot = outcome.snapshot;
+        self.apply_apps_result_mode(Ok(snapshot), mode == OpenMode::DetachedWindow, cx);
+        // 本地手势复用已有窗口时没有新的 GPUI 创建回调，但窗口句柄确实存在；
+        // 用同一次权威快照的会话戳补报真实状态，让展示请求不必靠猜测结算。
+        for (machine, key) in observed_existing {
+            let _ = self.report_observed_host_window(
+                machine,
+                stamp,
+                key,
+                AppWindowOutcome::Presented,
+                cx,
+            );
+        }
         self.show_toast(notice, ToastKind::Info, cx);
         if let Some((machine, key)) = reattach {
             self.dispatch_apps_command(
@@ -882,10 +1105,23 @@ impl Workbench {
     /// 这里被证明。自己手势排队的窗口先建立，控制请求后处理，避免同一窗口被
     /// 重复创建两次。
     pub(super) fn flush_app_proxy_windows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 清理死亡句柄不再依赖“正好有 pending/activate/request”：窗口被系统关闭
+        // 或实体回收后下一次渲染也要释放映射，否则对话框/重开会因死键被阻断。
+        self.prune_dead_host_windows(cx);
         let pending = std::mem::take(&mut self.apps.pending_windows);
+        let current_machine = self.apps.snapshot.as_ref().map(|snapshot| snapshot.machine);
+        let mut ready = Vec::new();
+        for entry in pending {
+            if current_machine == Some(entry.0) {
+                ready.push(entry);
+            } else {
+                // 切机时保留其他机器的待建窗口，切回该机器后再由真实快照打开。
+                self.apps.pending_windows.push(entry);
+            }
+        }
         let activate = std::mem::take(&mut self.apps.pending_activate);
         let requests = std::mem::take(&mut self.apps.pending_host_requests);
-        if pending.is_empty() && activate.is_empty() && requests.is_empty() {
+        if ready.is_empty() && activate.is_empty() && requests.is_empty() {
             return;
         }
         let weak = cx.entity().downgrade();
@@ -894,17 +1130,17 @@ impl Workbench {
                 return;
             };
             entity.update(cx, |this, cx| {
-                this.apps.windows.retain(|_, handle| {
-                    cx.windows()
-                        .iter()
-                        .any(|candidate| candidate.window_id() == handle.window_id())
-                });
-                for (machine, key) in pending {
+                this.prune_dead_host_windows(cx);
+                for (machine, key) in ready {
                     this.open_app_proxy(machine, key, window, cx);
                 }
                 for entry in activate {
-                    if let Some(handle) = this.apps.windows.get(&entry).copied() {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    if let Some(host) = this.apps.windows.get(&entry)
+                        && super::dialogs::window_exists(cx, host.handle)
+                    {
+                        let _ = host
+                            .handle
+                            .update(cx, |_, window, _| window.activate_window());
                     }
                 }
                 for request in requests {
@@ -917,12 +1153,67 @@ impl Workbench {
         });
     }
 
+    /// 移除已经不在 GPUI 窗口表中的宿主代理条目，并同步清除其当前会话展示记录。
+    ///
+    /// 为什么必须有独立清理入口：`on_window_should_close` 与按钮关闭只是部分路径，
+    /// 实体回收/系统销毁可能在没有任何待处理请求时发生；不清理会让 `window_list`
+    /// 保留旧的 presented，也会让对话框自动打开误以为宿主窗口仍在。
+    fn prune_dead_host_windows(&mut self, cx: &Context<Self>) {
+        let dead: Vec<((MachineId, AppsWindowKey), HostWindowEntry)> = self
+            .apps
+            .windows
+            .iter()
+            .filter(|(_, entry)| !super::dialogs::window_exists(cx, entry.handle))
+            .map(|(key, entry)| (*key, entry.clone()))
+            .collect();
+        for (key, entry) in dead {
+            self.apps.windows.remove(&key);
+            self.clear_host_window_record(
+                key.0,
+                entry.machine_generation,
+                entry.session_generation,
+                key.1,
+            );
+        }
+    }
+
+    /// 清除管理器里某条真实宿主窗口的展示记录；窗口销毁后旧 presented 不应残留。
+    fn clear_host_window_record(
+        &mut self,
+        machine: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        key: AppsWindowKey,
+    ) {
+        if let Err(error) = self.backend.apps_forget_host_window(
+            machine,
+            machine_generation,
+            session_generation,
+            key,
+        ) {
+            self.apps.error = Some(error.into());
+        }
+    }
+
     /// 在主线程完成一条控制请求，并把真实结果回报给管理器。
     ///
     /// 权威窗口身份由管理器在交接点写入请求（独立审查的阻断缺陷就是视图拿
     /// 缓存快照判定新键）；这里只用请求自带的身份创建窗口，不再读面板快照。
     /// 创建前用管理器的内存记录再核对一次状态，确保用户接管/全部撤销/过期后
     /// 不会再弹出一个已停止的窗口。
+    fn host_request_status(
+        &self,
+        machine: MachineId,
+        request_id: u64,
+    ) -> Option<AppWindowRecordStatus> {
+        self.backend
+            .apps_host_window_records(machine)
+            .ok()?
+            .into_iter()
+            .find(|record| record.id == request_id)
+            .map(|record| record.status)
+    }
+
     fn fulfill_host_window_request(
         &mut self,
         request: AppWindowRequest,
@@ -931,18 +1222,7 @@ impl Workbench {
     ) {
         let entry = (request.machine, request.key());
         // 记录状态是管理器的事实：已被停止/过期/失败的请求不得再执行。
-        let record_status = self
-            .backend
-            .apps_host_window_records(request.machine)
-            .ok()
-            .and_then(|records| {
-                records
-                    .into_iter()
-                    .rev()
-                    .find(|record| record.id == request.id)
-            })
-            .map(|record| record.status);
-        let status = match record_status {
+        let status = match self.host_request_status(request.machine, request.id) {
             Some(AppWindowRecordStatus::Dispatching) => AppWindowRecordStatus::Dispatching,
             Some(AppWindowRecordStatus::Cancelled) | Some(AppWindowRecordStatus::Expired) => {
                 self.show_toast(
@@ -970,8 +1250,18 @@ impl Workbench {
             .apps
             .windows
             .get(&entry)
-            .copied()
-            .filter(|handle| super::dialogs::window_exists(cx, *handle));
+            .filter(|host| {
+                super::dialogs::window_exists(cx, host.handle)
+                    && host.matches_identity(request.machine_generation, &request.identity)
+            })
+            .map(|host| host.handle);
+        if live.is_some()
+            && let Some(host) = self.apps.windows.get_mut(&entry)
+        {
+            // Keep/Activate 复用了真实已有窗口：条目也要跟上请求的当前会话戳，
+            // 否则后续关闭或死句柄清理仍拿旧会话戳，管理器会拒绝清除新会话记录。
+            host.session_generation = request.session_generation;
+        }
         match host_window_action(request.kind, live.is_some(), status) {
             HostWindowAction::Skip => {
                 // 显式 focus 却找不到窗口：回报失败，让控制请求得到明确答案。
@@ -985,6 +1275,13 @@ impl Workbench {
                 );
             }
             HostWindowAction::Activate => {
+                // 真正置前之前再核对一次请求仍有效；即使接管恰好在核对后发生，
+                // Focus 记录也会被接管结算为 cancelled，迟到的 Focused 不会覆盖。
+                if self.host_request_status(request.machine, request.id)
+                    != Some(AppWindowRecordStatus::Dispatching)
+                {
+                    return;
+                }
                 if let Some(handle) = live {
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
                 }
@@ -996,12 +1293,29 @@ impl Workbench {
                 self.report_host_window(request.id, AppWindowOutcome::Presented, cx);
             }
             HostWindowAction::Create { activate } => {
-                self.open_app_proxy_with(request.machine, &request.identity, activate, window, cx);
-                let presented = self
-                    .apps
-                    .windows
-                    .get(&entry)
-                    .is_some_and(|handle| super::dialogs::window_exists(cx, *handle));
+                if self.host_request_status(request.machine, request.id)
+                    != Some(AppWindowRecordStatus::Dispatching)
+                {
+                    return;
+                }
+                let stamp = HostWindowStamp {
+                    machine_generation: request.machine_generation,
+                    session_generation: request.session_generation,
+                    requested_by: "工作台",
+                    request_id: Some(request.id),
+                };
+                self.open_app_proxy_with(
+                    request.machine,
+                    &request.identity,
+                    stamp,
+                    activate,
+                    window,
+                    cx,
+                );
+                let presented = self.apps.windows.get(&entry).is_some_and(|host| {
+                    super::dialogs::window_exists(cx, host.handle)
+                        && host.matches_identity(request.machine_generation, &request.identity)
+                });
                 if presented {
                     // 为未选中的机器建窗是允许的；提示里写明目标机器，但**不改变**
                     // 工作台的机器选择，也不把窗口置前。
@@ -1032,6 +1346,60 @@ impl Workbench {
         }
     }
 
+    /// 代理窗口报告当前真实会话戳与相位后，同步工作台里的宿主窗口条目。
+    ///
+    /// 为什么不让条目只随面板快照更新：未选中机器的后台窗口（MCP/CLI 支持）
+    /// 不会应用面板快照；若条目的会话戳仍停在旧会话，重连后关闭窗口的清除请求
+    /// 会被管理器按“旧会话”拒绝，`window_list` 就残留 presented/focused。
+    /// 引擎代次不匹配说明旧宿主窗口属于重启前代次，直接关闭并清除旧记录，
+    /// 绝不把新会话戳贴到旧窗口上。
+    fn apply_proxy_session_event(
+        &mut self,
+        machine: MachineId,
+        key: AppsWindowKey,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        window_live: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.apps.windows.get(&(machine, key)) else {
+            return;
+        };
+        if entry.machine_generation != machine_generation {
+            if let Some(stale) = self.apps.windows.remove(&(machine, key)) {
+                let _ = stale
+                    .handle
+                    .update(cx, |_, window, _| window.remove_window());
+                self.clear_host_window_record(
+                    machine,
+                    stale.machine_generation,
+                    stale.session_generation,
+                    key,
+                );
+            }
+            return;
+        }
+        let changed = entry.session_generation != session_generation;
+        if let Some(entry) = self.apps.windows.get_mut(&(machine, key)) {
+            entry.session_generation = session_generation;
+        }
+        if changed && window_live {
+            let stamp = HostWindowStamp {
+                machine_generation,
+                session_generation,
+                requested_by: "工作台",
+                request_id: None,
+            };
+            let _ = self.report_observed_host_window(
+                machine,
+                stamp,
+                key,
+                AppWindowOutcome::Presented,
+                cx,
+            );
+        }
+    }
+
     /// 回报一条请求的结果。
     ///
     /// 纯内存操作（一次加锁 + 唤醒控制等待者），不读写文件、不调用适配器，
@@ -1047,6 +1415,40 @@ impl Workbench {
             self.apps.error = Some(error.into());
         }
         cx.notify();
+    }
+
+    /// 回报一次真实宿主窗口观察（本地磁贴、快捷方式或对话框）。
+    ///
+    /// 只在调用方已经确认 GPUI 窗口句柄存在或创建失败后调用，不根据计划推测结果；
+    /// 管理器会按带上的会话戳拒绝迟到观察，并把对应请求结算为真实状态。
+    fn report_observed_host_window(
+        &mut self,
+        machine: MachineId,
+        stamp: HostWindowStamp,
+        key: AppsWindowKey,
+        outcome: AppWindowOutcome,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut observation = HostWindowObservation::new(
+            machine,
+            stamp.machine_generation,
+            stamp.session_generation,
+            key,
+            outcome,
+            stamp.requested_by,
+        );
+        if let Some(request_id) = stamp.request_id {
+            observation = observation.with_request_id(request_id);
+        }
+        let accepted = match self.backend.apps_observe_host_window(observation) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                self.apps.error = Some(error.into());
+                false
+            }
+        };
+        cx.notify();
+        accepted
     }
 
     /// Open (or raise) one native proxy window for a session record in the panel
@@ -1073,8 +1475,14 @@ impl Workbench {
             return;
         };
         let identity = AppWindowIdentity::from_window_info(&info);
+        let stamp = HostWindowStamp {
+            machine_generation: snapshot.machine_generation,
+            session_generation: snapshot.session_generation,
+            requested_by: "工作台",
+            request_id: None,
+        };
         // 用户点的磁贴：这是本地显式手势，允许建窗并置前。
-        self.open_app_proxy_with(machine, &identity, true, window, cx);
+        self.open_app_proxy_with(machine, &identity, stamp, true, window, cx);
     }
 
     /// Open (or raise) one native proxy window from an already-authoritative
@@ -1088,22 +1496,38 @@ impl Workbench {
         &mut self,
         machine: MachineId,
         identity: &AppWindowIdentity,
+        stamp: HostWindowStamp,
         activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = identity.key;
-        if let Some(handle) = self
-            .apps
-            .windows
-            .get(&(machine, key))
-            .copied()
-            .filter(|handle| super::dialogs::window_exists(cx, *handle))
-        {
-            if activate {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+        if let Some(existing) = self.apps.windows.get(&(machine, key)).cloned() {
+            if super::dialogs::window_exists(cx, existing.handle)
+                && existing.matches_identity(stamp.machine_generation, identity)
+            {
+                if let Some(entry) = self.apps.windows.get_mut(&(machine, key)) {
+                    entry.session_generation = stamp.session_generation;
+                }
+                if activate {
+                    let _ = existing
+                        .handle
+                        .update(cx, |_, window, _| window.activate_window());
+                }
+                return;
             }
-            return;
+            self.apps.windows.remove(&(machine, key));
+            if super::dialogs::window_exists(cx, existing.handle) {
+                let _ = existing
+                    .handle
+                    .update(cx, |_, window, _| window.remove_window());
+            }
+            self.clear_host_window_record(
+                machine,
+                existing.machine_generation,
+                existing.session_generation,
+                key,
+            );
         }
         let machine_name = self
             .machines
@@ -1138,6 +1562,8 @@ impl Workbench {
                     proxy::ProxyRequest {
                         backend,
                         machine,
+                        machine_generation: stamp.machine_generation,
+                        session_generation: stamp.session_generation,
                         machine_name: machine_for_view,
                         key,
                         title: title_for_view,
@@ -1147,12 +1573,56 @@ impl Workbench {
             })
         }) {
             Ok((handle, view)) => {
-                self.apps.windows.insert((machine, key), handle);
+                self.apps.windows.insert(
+                    (machine, key),
+                    HostWindowEntry {
+                        handle,
+                        machine_generation: stamp.machine_generation,
+                        session_generation: stamp.session_generation,
+                        bundle_id: identity.bundle_id.clone(),
+                        owner_pid: identity.owner_pid,
+                        role: identity.role,
+                    },
+                );
+                // 窗口创建成功只是 GPUI 事实；请求若在打开前/中已被接管或撤销，
+                // 管理器拒绝这次观察，必须立即销毁刚建出的窗口，不能留下无主窗口
+                // 或覆盖 cancelled 终态。
+                let accepted = self.report_observed_host_window(
+                    machine,
+                    stamp,
+                    key,
+                    AppWindowOutcome::Presented,
+                    cx,
+                );
+                if !accepted {
+                    self.apps.windows.remove(&(machine, key));
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return;
+                }
                 // The proxy notifies after commands that change the session's
-                // window set (dialog adoption, rebind, reattach, close).
+                // window set or generation (reconnect, dialog adoption, rebind,
+                // reattach, close). Even for an unselected machine we first update
+                // the host entry's session stamp and clear any stale identity, so a
+                // later close uses the current session instead of being rejected.
                 let subscription = cx.subscribe(
                     &view,
-                    move |this, _source, _event: &proxy::AppsWindowEvent, cx| {
+                    move |this, _source, event: &proxy::AppsWindowEvent, cx| {
+                        match event {
+                            proxy::AppsWindowEvent::SessionChanged {
+                                machine_generation,
+                                session_generation,
+                                window_live,
+                            } => {
+                                this.apply_proxy_session_event(
+                                    machine,
+                                    key,
+                                    *machine_generation,
+                                    *session_generation,
+                                    *window_live,
+                                    cx,
+                                );
+                            }
+                        }
                         this.refresh_apps_snapshot(machine, cx);
                     },
                 );
@@ -1160,7 +1630,15 @@ impl Workbench {
                 view.update(cx, |view, cx| view.start(cx));
             }
             Err(error) => {
-                self.show_toast(format!("无法打开应用窗口：{error}"), ToastKind::Info, cx);
+                let reason = format!("无法打开应用窗口：{error}");
+                self.show_toast(reason.clone(), ToastKind::Info, cx);
+                let _ = self.report_observed_host_window(
+                    machine,
+                    stamp,
+                    key,
+                    AppWindowOutcome::failed(reason),
+                    cx,
+                );
             }
         }
     }
@@ -2183,6 +2661,61 @@ mod tests {
         }
     }
 
+    /// 跨模式回归：快速启动在任何打开步骤（含已有 live/closed/failed 代理的
+    /// Focus/Attach）都不得产生本地宿主动作；只有单独打开才激活/新建/重附着。
+    #[test]
+    fn local_quick_launch_never_requests_host_window_actions() {
+        let focus = AppsOpenStep::Focus { key: 7 };
+        let attach = AppsOpenStep::Attach {
+            key: 7,
+            window: taovm_application::apps::WindowRef::new(
+                7,
+                4000,
+                BundleId::parse("com.apple.Safari").unwrap(),
+            )
+            .unwrap(),
+            launched: false,
+        };
+        let activated = AppsOpenStep::Activated { window: None };
+        for step in [&focus, &attach, &activated] {
+            for live in [true, false] {
+                assert_eq!(
+                    local_open_host_action(OpenMode::QuickLaunch, step, live),
+                    LocalOpenHostAction::None,
+                    "quick_launch 不得触发宿主动作：{step:?} live={live}"
+                );
+            }
+        }
+        assert_eq!(
+            local_open_host_action(OpenMode::DetachedWindow, &focus, true),
+            LocalOpenHostAction::Activate
+        );
+        assert_eq!(
+            local_open_host_action(OpenMode::DetachedWindow, &focus, false),
+            LocalOpenHostAction::Reattach
+        );
+        assert_eq!(
+            local_open_host_action(OpenMode::DetachedWindow, &attach, true),
+            LocalOpenHostAction::Activate
+        );
+        assert_eq!(
+            local_open_host_action(OpenMode::DetachedWindow, &attach, false),
+            LocalOpenHostAction::CreateWindow
+        );
+        assert_eq!(
+            local_open_host_action(OpenMode::DetachedWindow, &activated, false),
+            LocalOpenHostAction::None
+        );
+    }
+
+    /// 首次看到某台机器的旧宿主条目时，仅凭条目自身会话戳与快照不同就必须
+    /// 补报新会话 Presented；同会话重复快照则不需要。
+    #[test]
+    fn survivor_refresh_uses_entry_stamp_not_known_machine_history() {
+        assert!(survivor_needs_session_refresh(1, 2));
+        assert!(!survivor_needs_session_refresh(2, 2));
+    }
+
     /// 有限重试的等待必须有下界与上界：既不能忙等，也不能无限拖住。
     #[test]
     fn retry_delay_is_bounded_and_never_busy_loops() {
@@ -2190,5 +2723,65 @@ mod tests {
         assert_eq!(clamp_retry_delay(150), 150);
         assert_eq!(clamp_retry_delay(400), 400);
         assert_eq!(clamp_retry_delay(u64::MAX), MAX_HOST_RETRY_DELAY_MILLIS);
+    }
+
+    /// 幸存窗口必须同时匹配引擎代次与完整来宾身份（窗口号/pid/bundle/角色）；
+    /// 机器重启后同号新窗口或窗口号被不同进程复用都不能沿用旧宿主句柄。
+    #[test]
+    fn survivor_identity_matches_generation_pid_bundle_and_role() {
+        let bundle = BundleId::parse("com.apple.Safari").unwrap();
+        let info = AppsWindowInfo {
+            key: 42,
+            owner_pid: 900,
+            bundle_id: bundle.clone(),
+            display_name: Some("Safari".to_owned()),
+            role: WindowRole::Main,
+            phase: StreamPhase::Streaming,
+            failure: None,
+            first_frame_seen: true,
+            size: None,
+            focused: false,
+            input_ready: false,
+        };
+        assert!(host_window_survives_snapshot(
+            Some(3),
+            900,
+            &bundle,
+            WindowRole::Main,
+            Some(3),
+            &info
+        ));
+        assert!(!host_window_survives_snapshot(
+            Some(2),
+            900,
+            &bundle,
+            WindowRole::Main,
+            Some(3),
+            &info
+        ));
+        assert!(!host_window_survives_snapshot(
+            Some(3),
+            901,
+            &bundle,
+            WindowRole::Main,
+            Some(3),
+            &info
+        ));
+        assert!(!host_window_survives_snapshot(
+            Some(3),
+            900,
+            &BundleId::parse("com.apple.Terminal").unwrap(),
+            WindowRole::Main,
+            Some(3),
+            &info
+        ));
+        assert!(!host_window_survives_snapshot(
+            Some(3),
+            900,
+            &bundle,
+            WindowRole::Dialog,
+            Some(3),
+            &info
+        ));
     }
 }

@@ -952,6 +952,9 @@ pub struct AppsGroupView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppsWindowInfo {
     pub key: WindowKey,
+    /// 来宾窗口拥有者进程号：与 key/bundle 一起构成完整窗口身份，窗口号复用
+    /// 但进程不同的“同号新窗口”不能被当成旧宿主窗口的延续。
+    pub owner_pid: u32,
     pub bundle_id: BundleId,
     pub display_name: Option<String>,
     pub role: WindowRole,
@@ -1308,6 +1311,7 @@ impl AppsService {
                     });
                 AppsWindowInfo {
                     key,
+                    owner_pid: stream.window().owner_pid,
                     bundle_id: stream.window().bundle_id.clone(),
                     display_name: self
                         .catalog

@@ -23,7 +23,7 @@
 
 use crate::apps_helper::HostHelperAppsChannel;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -35,8 +35,9 @@ use taovm_application::app_control::{
     AppWindowFocusCommand, AppWindowIdentity, AppWindowOutcome, AppWindowRecord,
     AppWindowRecordStatus, AppWindowRequest, AppWindowRequestKind, AppWindowRequestView,
     HOST_WINDOW_REPORT_TTL_MILLIS, HOST_WINDOW_RETRY_DELAYS_MILLIS, HOST_WINDOW_TTL_MILLIS,
-    HostWindowPull, MAX_HOST_WAIT_MILLIS, MAX_HOST_WINDOW_RECORDS, MAX_HOST_WINDOW_REQUESTS,
-    MAX_HOST_WINDOW_RETRIES, bounded_requested_by, stale_window,
+    HostWindowObservation, HostWindowPull, MAX_HOST_WAIT_MILLIS, MAX_HOST_WINDOW_RECORDS,
+    MAX_HOST_WINDOW_REQUESTS, MAX_HOST_WINDOW_RETRIES, bounded_requested_by,
+    check_expected_generation, stale_window,
 };
 use taovm_application::app_shortcuts::{
     HOST_SHORTCUT_SCHEMA, HOST_SHORTCUT_VERSION, HostShortcut, HostShortcutExport,
@@ -723,6 +724,9 @@ struct ActivationKey {
     /// Engine generation is part of the key: a request from a restarted guest
     /// must never reuse an activation result recorded for the previous process.
     generation: Option<u64>,
+    /// `app_attach` 只附着、绝不启动，与允许启动的 `app_launch`/磁贴共享同一
+    /// flight 会让结果互相污染（反向会拒绝 launch，正向会令 attach 声称启动）。
+    attach_only: bool,
 }
 
 impl ActivationKey {
@@ -737,14 +741,33 @@ impl ActivationKey {
                 OpenMode::DetachedWindow => 2,
             },
             generation,
+            attach_only: false,
         }
     }
+
+    /// 仅附着的请求使用独立 flight key：既不吞掉并发 launch 的启动语义，
+    /// 也不把 launch 的 `launched=true` 结果广播给 attach。
+    fn new_attach(machine: MachineId, bundle: &str, generation: Option<u64>) -> Self {
+        Self {
+            attach_only: true,
+            ..Self::new(machine, bundle, OpenMode::DetachedWindow, generation)
+        }
+    }
+}
+
+/// 一次激活的完整结果：打开计划快照 + 若需要宿主窗口时在同一服务锁内
+/// 登记的请求号。请求号随 leader 结果一起广播，跟随者才能共享同一条请求并
+/// 各自登记等待者，而不会在锁外再次入队撞上会话换代。
+#[derive(Clone)]
+struct ActivationOutcome {
+    open: AppsOpenResult,
+    request_id: Option<u64>,
 }
 
 /// One in-flight request other callers wait on. The result is cloned so a
 /// follower receives the exact window step and snapshot the leader observed.
 struct ActivationFlight {
-    result: Mutex<Option<Result<AppsOpenResult, ServiceError>>>,
+    result: Mutex<Option<Result<ActivationOutcome, ServiceError>>>,
     completed: Condvar,
     /// Test-only observation of a follower that has entered the wait. It makes
     /// the coalescing regression deterministic instead of timing-based.
@@ -768,7 +791,7 @@ impl ActivationFlight {
     /// follower from waiting forever on a poisoned mutex.
     fn lock_result(
         &self,
-    ) -> std::sync::MutexGuard<'_, Option<Result<AppsOpenResult, ServiceError>>> {
+    ) -> std::sync::MutexGuard<'_, Option<Result<ActivationOutcome, ServiceError>>> {
         self.result
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -799,6 +822,25 @@ pub const MAX_PENDING_HANDOFFS: usize = 4;
 /// 删除，而展示结果要保留到 `window_list` 能读到它，并供等待中的控制请求唤醒。
 struct HostWindowState {
     next_id: u64,
+    /// 已预留但尚未提交/释放的队列槽位（打开副作用前先占位，避免副作用已完成
+    /// 才发现队列满）；提交时转为一条 queued 请求，失败/快速启动时释放。
+    reserved: HashSet<u64>,
+    next_reservation: u64,
+    /// 每台机器最近一次由应用服务确认的 (引擎代次, 助手会话代次)。
+    ///
+    /// 为什么需要单独记住：窗口键只是来宾 `window_id`，重开会复用数字，
+    /// 所以记录与迟到观察都必须按会话戳核对；会话变化时旧的未完成请求要立刻
+    /// 结算，而不能等 30 秒 TTL 或下一个回报。
+    sessions: HashMap<MachineId, HostSessionStamp>,
+    /// 帧轮询专用的最近权威代次缓存。
+    ///
+    /// 为什么独立于 `sessions`：每帧都去仓储读全部机器会抢占 SQLite 锁；缓存由
+    /// 非帧操作同步会话戳时写入，并在机器生命周期动作（启动/停止/观察/恢复/
+    /// 终态）时主动失效，使帧循环只读内存且不会把旧代次当成当前会话。
+    frame_generations: HashMap<MachineId, Option<u64>>,
+    /// 每台机器已见过的最大引擎启动代次；防止较早读到旧仓储代次的线程在
+    /// 新代次已经绑定后又把服务退回旧代次。
+    generation_floor: HashMap<MachineId, u64>,
     /// 仍可被工作台取走的请求。顺序即受理顺序。
     queued: VecDeque<AppWindowRequest>,
     /// 最近的结果记录。`Queued`/`Dispatching` 是仅有的两个还会变化的状态。
@@ -821,6 +863,35 @@ struct DeferredRetry {
     next_at_millis: u64,
 }
 
+/// 每台机器当前引擎代次的解析器。
+///
+/// 由管理器装配时安装：代次必须在应用服务锁内现读，不能在锁外先读再传入，
+/// 否则停机时读到的 `None` 可能晚于机器启动的 `Some(N)` 到锁，把服务回退到
+/// 停机并把后续当前代次调用全部判成旧代次。
+pub type GenerationResolver =
+    Arc<dyn Fn(MachineId) -> Result<Option<u64>, ServiceError> + Send + Sync>;
+
+/// 一个已确认的应用会话戳。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostSessionStamp {
+    machine_generation: Option<u64>,
+    session_generation: u64,
+}
+
+/// 把工作台回报映射为记录状态与可选失败原因，供请求回报和本地窗口观察共用。
+///
+/// 为什么集中在一个函数：两条路径最终写入的是同一种记录，若各自解释状态，
+/// `window_list` 可能看到同一个结果在不同入口下被写成不同文本。
+fn outcome_status_detail(outcome: &AppWindowOutcome) -> (AppWindowRecordStatus, Option<String>) {
+    match outcome {
+        AppWindowOutcome::Presented => (AppWindowRecordStatus::Presented, None),
+        AppWindowOutcome::Focused => (AppWindowRecordStatus::Focused, None),
+        AppWindowOutcome::Failed { reason } => {
+            (AppWindowRecordStatus::Failed, Some(reason.clone()))
+        }
+    }
+}
+
 /// 宿主窗口请求的路由事实。
 ///
 /// 为什么要打包：`machine`/`generation` 与“谁请求的”（名称/客户端标识）总是一起
@@ -834,11 +905,61 @@ struct HostWindowRoute<'a> {
     client_id: &'a str,
 }
 
+/// 一次打开动作附带的宿主窗口展示登记参数。
+#[derive(Clone, Copy)]
+struct HostWindowPresentation<'a> {
+    route: HostWindowRoute<'a>,
+    kind: AppWindowRequestKind,
+    /// 是否允许为本次打开登记宿主窗口请求。快速启动始终为 false：即使应用已有
+    /// 代理而打开计划落到 Focus/Reopen，也不能错误占用宿主窗口队列槽位或等待展示。
+    present_host_window: bool,
+    require_request: bool,
+    reserve_slot: bool,
+    expect_generation: Option<u64>,
+    cancel: Option<&'a CancelToken>,
+}
+
+/// 打开副作用前预留的宿主请求槽位守卫。
+///
+/// 构造即占位，只有成功转换成 queued 请求时才 `commit` 解除守卫；任何错误、
+/// 取消、快速启动或 panic 路径都由 Drop 释放，保证预留与释放严格一一对应。
+struct HostWindowReservation<'a> {
+    runtime: &'a AppsRuntime,
+    id: u64,
+    armed: bool,
+}
+
+impl HostWindowReservation<'_> {
+    /// 取得预留编号，供 `enqueue_host_window` 把占位转为实际请求。
+    const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// 提交成功后解除自动释放（槽位已转成 queued 请求）。
+    fn commit(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HostWindowReservation<'_> {
+    /// 未提交的预留必须归还，包括 operation 返回错误或后续取消。
+    fn drop(&mut self) {
+        if self.armed {
+            self.runtime.release_host_window_slot(self.id);
+        }
+    }
+}
+
 impl HostWindowState {
     /// 空队列与从 1 开始的请求号。
     fn new() -> Self {
         Self {
             next_id: 1,
+            reserved: HashSet::new(),
+            next_reservation: 1,
+            sessions: HashMap::new(),
+            frame_generations: HashMap::new(),
+            generation_floor: HashMap::new(),
             queued: VecDeque::new(),
             records: VecDeque::new(),
             waiters: HashMap::new(),
@@ -846,24 +967,159 @@ impl HostWindowState {
         }
     }
 
-    /// 找到一条请求的记录。
-    fn record(&mut self, id: u64) -> Option<&mut AppWindowRecord> {
-        self.records.iter_mut().find(|record| record.id == id)
-    }
-
-    /// 把一条仍可变化的记录结算为结束状态。
+    /// 把一条仍可变化的记录结算为结束状态，并把它移到记录末尾表示“最近更新”。
+    ///
+    /// 为什么不能只改状态原地不动：同一窗口可能先后存在不同请求记录（例如较早的
+    /// Ensure 取走后，又排入一条 Focus）。`window_list` 按记录最近更新取最新状态；
+    /// 若较早记录后来才结算却仍留在前面，倒序查找会取到较晚创建但仍未完成的旧状态，
+    /// 把真实发生的聚焦/展示结果丢掉。每次状态变化都移到末尾就是唯一的事件顺序。
     fn settle(&mut self, id: u64, status: AppWindowRecordStatus, detail: Option<String>) -> bool {
-        let Some(record) = self.record(id) else {
+        let Some(position) = self.records.iter().position(|record| record.id == id) else {
             return false;
         };
-        if record.status.is_final() {
+        if self.records[position].status.is_final() {
             return false;
         }
-        record.status = status;
+        self.records[position].status = status;
         if detail.is_some() {
-            record.detail = detail;
+            self.records[position].detail = detail;
+        }
+        if let Some(record) = self.records.remove(position) {
+            self.records.push_back(record);
         }
         true
+    }
+
+    /// 把一个仍存在的记录移到末尾；用于“取走/升级”这类同样改变最新事实的转换。
+    fn touch_record(&mut self, id: u64) {
+        if let Some(position) = self.records.iter().position(|record| record.id == id)
+            && let Some(record) = self.records.remove(position)
+        {
+            self.records.push_back(record);
+        }
+    }
+
+    /// 记录当前应用会话戳；若同一台机器换了代次或助手会话，立刻结算旧代次的
+    /// 未完成请求并移出队列。
+    ///
+    /// 为什么在这里结算而不是只在 `take` 里：断线重连会保留窗口身份并换会话代次，
+    /// 旧请求若仍停在 dispatching，工作台的迟到回报就可能把“已展示”写进新会话；
+    /// 而旧会话的排队请求也必须立刻从队列消失，不能在新会话里被取走。
+    fn note_session(&mut self, machine: MachineId, stamp: HostSessionStamp, now: u64) -> bool {
+        self.frame_generations
+            .insert(machine, stamp.machine_generation);
+        let changed_stamp = self
+            .sessions
+            .insert(machine, stamp)
+            .is_some_and(|previous| previous != stamp);
+        if !changed_stamp {
+            return false;
+        }
+        let stale: Vec<u64> = self
+            .records
+            .iter()
+            .filter(|record| {
+                record.machine == machine
+                    && !record.status.is_final()
+                    && (record.machine_generation != stamp.machine_generation
+                        || record.session_generation != stamp.session_generation)
+            })
+            .map(|record| record.id)
+            .collect();
+        let mut changed = false;
+        for id in &stale {
+            changed |= self.settle(
+                *id,
+                AppWindowRecordStatus::Expired,
+                Some("应用会话已更新；旧展示请求已过期（未展示）".to_owned()),
+            );
+            self.retries.remove(id);
+        }
+        let before = self.queued.len();
+        self.queued.retain(|request| {
+            request.machine != machine
+                || (request.machine_generation == stamp.machine_generation
+                    && request.session_generation == stamp.session_generation)
+        });
+        changed |= before != self.queued.len();
+        changed |= self.sweep(now);
+        changed
+    }
+
+    /// 接纳一个调用方传入的引擎代次。
+    ///
+    /// 为什么需要代次下限：`ManagerBackend` 先从仓储读当前代次再进入应用服务，
+    /// 两步之间机器可能已重启到更高代次。旧线程拿着较低代次晚到时，若直接
+    /// `bind` 会把应用服务回退到已结束的会话，并用旧戳覆盖新代次。机器代次只增
+    /// 不减，因此拒绝低于已见代次/停机前最高代次的旧值，只允许同一当前代次重入
+    /// 或更高的新启动代次。
+    fn admit_generation(
+        &mut self,
+        machine: MachineId,
+        generation: Option<u64>,
+        fresh_resolution: bool,
+    ) -> Result<(), ServiceError> {
+        let floor = self.generation_floor.get(&machine).copied().unwrap_or(0);
+        let current = self.sessions.get(&machine).copied();
+        let stale = match (generation, current) {
+            (Some(generation), Some(stamp)) => match stamp.machine_generation {
+                Some(current) => generation < current,
+                None => floor > 0 && generation <= floor,
+            },
+            // 当前已知在运行 `Some(cur)` 时，没有管理器在服务锁内现场解析的
+            // 裸 `None` 是停机前的旧快照，绝不能 bind(None) 把运行会话复位；
+            // 只有管理器在同一把锁内现读确认机器确实停机才允许停机。
+            (None, Some(stamp)) => stamp.machine_generation.is_some() && !fresh_resolution,
+            (Some(generation), None) => floor > 0 && generation <= floor,
+            (None, None) => false,
+        };
+        if stale {
+            let message = match generation {
+                Some(generation) => format!("启动代次 {generation} 已落后于当前机器代次"),
+                None => "停机快照已过期；当前机器仍处于运行代次".to_owned(),
+            };
+            return Err(
+                ServiceError::new(ServiceErrorCode::StaleGeneration, message)
+                    .with_hint("重新读取机器或应用列表后重试")
+                    .retryable(true),
+            );
+        }
+        if let Some(generation) = generation {
+            self.generation_floor.insert(machine, floor.max(generation));
+        }
+        Ok(())
+    }
+
+    /// 在打开副作用之前预留一个队列槽位；满队列在触达适配器前拒绝。
+    ///
+    /// 为什么需要预留而不是打开后检查：队列上限是全局的，先检查后打开仍有
+    /// 多机器并发填满的窗口；只有持锁占位并在失败路径释放，才能做到“要么
+    /// 不产生副作用，要么一定登记请求”。
+    fn reserve_slot(&mut self, now: u64) -> (Result<u64, ServiceError>, bool) {
+        // 先清扫到期排队请求：控制调用不一定会经过 take/window_list，若满队列
+        // 直接按 len 拒绝，已过期请求会永久占槽直到别处替它清扫，与提示矛盾。
+        // 即使清扫后仍满而返回 Err，也把 changed 上交以唤醒等待者。
+        let changed = self.sweep(now);
+        if self.queued.len() + self.reserved.len() >= MAX_HOST_WINDOW_REQUESTS {
+            return (
+                Err(ServiceError::new(
+                    ServiceErrorCode::OperationInProgress,
+                    format!("已有 {MAX_HOST_WINDOW_REQUESTS} 条窗口请求等待工作台处理"),
+                )
+                .with_hint("在工作台里处理现有窗口，或等这些请求过期后再试")
+                .retryable(true)),
+                changed,
+            );
+        }
+        let id = self.next_reservation;
+        self.next_reservation = self.next_reservation.saturating_add(1);
+        self.reserved.insert(id);
+        (Ok(id), changed)
+    }
+
+    /// 释放一个未被提交的预留槽位；重复释放是无操作。
+    fn release_slot(&mut self, id: u64) -> bool {
+        self.reserved.remove(&id)
     }
 
     /// 清扫两条等待链：排队超时的请求与已取走但未回报的请求。
@@ -953,6 +1209,8 @@ pub struct AppsRuntime {
     /// Set once at startup; a runtime without a notifier still queues correctly
     /// (the view pulls at start and on window activation).
     request_notifier: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// 由管理器装配时安装；测试直接构造运行时则使用调用方显式传入的代次。
+    generation_resolver: std::sync::OnceLock<GenerationResolver>,
 }
 
 impl AppsRuntime {
@@ -1013,7 +1271,101 @@ impl AppsRuntime {
             host_windows: Mutex::new(HostWindowState::new()),
             host_window_done: Condvar::new(),
             request_notifier: std::sync::OnceLock::new(),
+            generation_resolver: std::sync::OnceLock::new(),
         }
+    }
+
+    /// 安装机器代次的锁内解析器；只由管理器装配层调用一次。
+    pub fn set_generation_resolver(&self, resolver: GenerationResolver) {
+        let _ = self.generation_resolver.set(resolver);
+    }
+
+    /// 在应用服务锁内取得当前代次；无解析器时沿用调用方显式传入值（测试）。
+    fn resolve_generation(
+        &self,
+        machine: MachineId,
+        fallback: Option<u64>,
+    ) -> Result<(Option<u64>, bool), ServiceError> {
+        match self.generation_resolver.get() {
+            Some(resolver) => Ok((resolver(machine)?, true)),
+            None => Ok((fallback, false)),
+        }
+    }
+
+    /// 高频路径代次解析：有权威缓存时零读库命中，缓存缺失才解析一次。
+    /// 必须在应用服务锁内调用，使生命周期失效与该读取/回写串行化。
+    fn resolve_hot_generation(
+        &self,
+        machine: MachineId,
+        fallback: Option<u64>,
+    ) -> Result<(Option<u64>, bool), ServiceError> {
+        if self.generation_resolver.get().is_some() {
+            match self.cached_frame_generation(machine) {
+                Some(cached) => Ok((cached, true)),
+                None => self.resolve_generation(machine, fallback),
+            }
+        } else {
+            self.resolve_generation(machine, fallback)
+        }
+    }
+
+    /// 在打开副作用前预留一个宿主请求槽位；满队列时在调用适配器前拒绝。
+    fn reserve_host_window_slot(&self) -> Result<HostWindowReservation<'_>, ServiceError> {
+        let now = now_millis();
+        let (result, changed) = {
+            let mut state = self
+                .host_windows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reserve_slot(now)
+        };
+        if changed {
+            self.host_window_done.notify_all();
+        }
+        let id = result?;
+        Ok(HostWindowReservation {
+            runtime: self,
+            id,
+            armed: true,
+        })
+    }
+
+    /// 归还一个未提交的预留槽位；Drop 与显式失败路径共用这一处。
+    fn release_host_window_slot(&self, id: u64) {
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.release_slot(id);
+    }
+
+    /// 机器生命周期动作后使高频路径代次缓存失效，下一次轮询/热路径最多重新解析一次。
+    ///
+    /// 为什么必须先取得应用服务锁再删除缓存：`next_frame` 与热路径都在服务锁内
+    /// “读缓存 → resolve/admit → note_session 回写”。若失效只锁 host_windows，
+    /// 一个已读到旧缓存的高频请求可能在失效之后又把旧代次插回缓存；持有同一把
+    /// 服务锁（锁序 service → host_windows）保证旧结果无法回填，后续请求看不到旧值。
+    pub fn invalidate_frame_generation(&self, machine: MachineId) {
+        let Ok(service) = self.service(machine) else {
+            return;
+        };
+        let _guard = service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.frame_generations.remove(&machine);
+    }
+
+    /// 读取高频路径缓存的最近权威代次；`None` 表示缓存缺失需要解析一次。
+    fn cached_frame_generation(&self, machine: MachineId) -> Option<Option<u64>> {
+        let state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.frame_generations.get(&machine).copied()
     }
 
     /// Install the view wake-up used after a request is queued.
@@ -1106,28 +1458,462 @@ impl AppsRuntime {
         mutate: bool,
         operation: impl FnOnce(&mut AppsService) -> Result<R, ServiceError>,
     ) -> Result<R, ServiceError> {
+        self.with_service_mode(machine, generation, mutate, false, |service, _| {
+            operation(service)
+        })
+    }
+
+    /// 高频路径（输入/焦点/尺寸）：使用与帧缓存相同的权威代次缓存避免逐事件读库。
+    /// 缓存由生命周期动作在服务锁内失效，旧结果无法回填。
+    fn with_service_hot<R>(
+        &self,
+        machine: MachineId,
+        generation: Option<u64>,
+        mutate: bool,
+        operation: impl FnOnce(&mut AppsService) -> Result<R, ServiceError>,
+    ) -> Result<R, ServiceError> {
+        self.with_service_mode(machine, generation, mutate, true, |service, _| {
+            operation(service)
+        })
+    }
+
+    fn with_service_mode<R>(
+        &self,
+        machine: MachineId,
+        generation: Option<u64>,
+        mutate: bool,
+        hot: bool,
+        operation: impl FnOnce(&mut AppsService, Option<u64>) -> Result<R, ServiceError>,
+    ) -> Result<R, ServiceError> {
         let service = self.service(machine)?;
         let (result, layout) = {
             let mut guard = Self::lock_service(&service)?;
-            guard.bind(generation)?;
-            let result = operation(&mut guard)?;
-            let layout = mutate.then(|| guard.layout().clone());
+            let (generation, fresh_resolution) = if hot {
+                self.resolve_hot_generation(machine, generation)?
+            } else {
+                self.resolve_generation(machine, generation)?
+            };
+            self.admit_generation(machine, generation, fresh_resolution)?;
+            let bound = guard.bind(generation);
+            let result = bound.and_then(|()| operation(&mut guard, generation));
+            // 先在服务锁内取实际会话戳并同步到宿主窗口状态，再释放服务锁。
+            // 若把同步放到锁外，旧线程可能在重连线程写入新戳后又回写旧戳，
+            // 把新会话的请求错误过期、让合法观察被拒；同一把服务锁串行化
+            // “会话变化 + 戳同步”，锁序固定为 service → host_windows。
+            let stamp = HostSessionStamp {
+                machine_generation: generation,
+                session_generation: guard.session_generation(),
+            };
+            self.note_session(machine, stamp);
+            let layout = if result.is_ok() && mutate {
+                Some(guard.layout().clone())
+            } else {
+                None
+            };
             (result, layout)
         };
         if let Some(layout) = layout {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| ServiceError::new(ServiceErrorCode::Internal, "应用状态锁不可用"))?;
-            state.layouts.insert(machine, layout);
-            self.store.save(&state.layouts).map_err(|error| {
-                let mut mapped = ServiceError::from(error);
-                mapped = mapped
-                    .with_hint("更改在本次运行中已生效，但布局文件未能写入；重启后会恢复旧布局");
-                mapped
-            })?;
+            self.save_layout(machine, layout)?;
         }
-        Ok(result)
+        result
+    }
+
+    /// 把打开副作用与宿主窗口请求登记放在同一服务锁临界区。
+    ///
+    /// 为什么不能在打开返回后再入队：助手重连会递增会话代次并同步宿主会话戳，
+    /// 锁外的 present/enqueue 会拿旧 session_generation 被 StaleGeneration 拒绝，
+    /// 但来宾应用已经真实启动。这里在仍持有服务锁时先 note_session 再入队，
+    /// 中途不可能夹入 reconnect/重启，返回的请求号也会广播给单飞跟随者。
+    fn with_service_open(
+        &self,
+        machine: MachineId,
+        generation: Option<u64>,
+        mutate: bool,
+        presentation: HostWindowPresentation<'_>,
+        operation: impl FnOnce(&mut AppsService, Option<u64>) -> Result<AppsOpenResult, ServiceError>,
+    ) -> Result<ActivationOutcome, ServiceError> {
+        let service = self.service(machine)?;
+        let (result, layout) = {
+            let mut guard = Self::lock_service(&service)?;
+            let (generation, fresh_resolution) = self.resolve_generation(machine, generation)?;
+            self.admit_generation(machine, generation, fresh_resolution)?;
+            // 代次与取消守卫优先于队列满：旧代次/已取消调用必须返回各自的稳定
+            // 错误，而不是先被 OperationInProgress 掩盖。
+            check_expected_generation(presentation.expect_generation, generation)?;
+            if let Some(cancel) = presentation.cancel {
+                cancel.check()?;
+            }
+            // 队列满必须在任何适配器副作用前拒绝：先占位，成功入队后 commit；
+            // 任何错误/快速启动/取消路径都由守卫 Drop 归还槽位。
+            let reservation = if presentation.reserve_slot {
+                Some(self.reserve_host_window_slot()?)
+            } else {
+                None
+            };
+            let bound = guard.bind(generation);
+            let open_result = bound.and_then(|()| operation(&mut guard, generation));
+            let stamp = HostSessionStamp {
+                machine_generation: generation,
+                session_generation: guard.session_generation(),
+            };
+            self.note_session(machine, stamp);
+            let layout = if open_result.is_ok() && mutate {
+                Some(guard.layout().clone())
+            } else {
+                None
+            };
+            let mut reservation = reservation;
+            let outcome = match open_result {
+                Ok(open) if presentation.present_host_window => self.enqueue_activation_outcome(
+                    stamp,
+                    presentation.route,
+                    presentation.kind,
+                    presentation.require_request,
+                    reservation.as_ref().map(HostWindowReservation::id),
+                    open,
+                ),
+                Ok(open) => Ok(ActivationOutcome {
+                    open,
+                    request_id: None,
+                }),
+                Err(error) => Err(error),
+            };
+            if let Ok(outcome) = &outcome
+                && outcome.request_id.is_some()
+                && let Some(reservation) = reservation.as_mut()
+            {
+                reservation.commit();
+            }
+            (outcome, layout)
+        };
+        if let Some(layout) = layout {
+            self.save_layout(machine, layout)?;
+        }
+        result
+    }
+
+    /// 把已打开的宿主窗口步骤转成宿主请求（仍可持有服务锁调用）；快速启动
+    /// 不产生请求，入队失败是否上抛由调用方决定。
+    fn enqueue_activation_outcome(
+        &self,
+        stamp: HostSessionStamp,
+        route: HostWindowRoute<'_>,
+        kind: AppWindowRequestKind,
+        require_request: bool,
+        reserved_slot: Option<u64>,
+        open: AppsOpenResult,
+    ) -> Result<ActivationOutcome, ServiceError> {
+        let key = match &open.step {
+            AppsOpenStep::Focus { key } | AppsOpenStep::Attach { key, .. } => *key,
+            AppsOpenStep::Activated { .. } => {
+                return Ok(ActivationOutcome {
+                    open,
+                    request_id: None,
+                });
+            }
+        };
+        let Some(identity) = open
+            .snapshot
+            .window(key)
+            .map(AppWindowIdentity::from_window_info)
+        else {
+            let error = stale_window(key);
+            return if require_request {
+                Err(error)
+            } else {
+                Ok(ActivationOutcome {
+                    open,
+                    request_id: None,
+                })
+            };
+        };
+        let route = HostWindowRoute {
+            generation: stamp.machine_generation,
+            ..route
+        };
+        match self.enqueue_host_window(
+            route,
+            stamp.session_generation,
+            identity,
+            kind,
+            false,
+            reserved_slot,
+        ) {
+            Ok(request_id) => Ok(ActivationOutcome {
+                open,
+                request_id: Some(request_id),
+            }),
+            Err(error) if require_request => Err(error),
+            Err(_) => Ok(ActivationOutcome {
+                open,
+                request_id: None,
+            }),
+        }
+    }
+
+    /// 单飞跟随者可能复用了不走展示登记的 leader（如直调 `open`）；若打开步骤
+    /// 需要宿主窗口但结果没有请求号，则在服务锁内用当前权威快照补登记一次。
+    fn ensure_presentation_for_open(
+        &self,
+        machine: MachineId,
+        generation: Option<u64>,
+        route: HostWindowRoute<'_>,
+        kind: AppWindowRequestKind,
+        require_request: bool,
+        outcome: ActivationOutcome,
+    ) -> Result<ActivationOutcome, ServiceError> {
+        if outcome.request_id.is_some() {
+            return Ok(outcome);
+        }
+        let key = match &outcome.open.step {
+            AppsOpenStep::Focus { key } | AppsOpenStep::Attach { key, .. } => *key,
+            AppsOpenStep::Activated { .. } => return Ok(outcome),
+        };
+        let request_id =
+            self.with_service_mode(machine, generation, false, false, |service, resolved| {
+                let snapshot = service.snapshot();
+                let stamp = HostSessionStamp {
+                    machine_generation: resolved,
+                    session_generation: service.session_generation(),
+                };
+                self.note_session(machine, stamp);
+                let Some(identity) = snapshot
+                    .window(key)
+                    .map(AppWindowIdentity::from_window_info)
+                else {
+                    return if require_request {
+                        Err(stale_window(key))
+                    } else {
+                        Ok(None)
+                    };
+                };
+                let route = HostWindowRoute {
+                    generation: stamp.machine_generation,
+                    ..route
+                };
+                match self.enqueue_host_window(
+                    route,
+                    stamp.session_generation,
+                    identity,
+                    kind,
+                    false,
+                    None,
+                ) {
+                    Ok(request_id) => Ok(Some(request_id)),
+                    Err(error) if require_request => Err(error),
+                    Err(_) => Ok(None),
+                }
+            })?;
+        Ok(ActivationOutcome {
+            open: outcome.open,
+            request_id,
+        })
+    }
+
+    /// 保存布局文件；服务锁已释放，只做短状态锁 + 原子写。
+    fn save_layout(&self, machine: MachineId, layout: AppsLayout) -> Result<(), ServiceError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ServiceError::new(ServiceErrorCode::Internal, "应用状态锁不可用"))?;
+        state.layouts.insert(machine, layout);
+        self.store.save(&state.layouts).map_err(|error| {
+            let mut mapped = ServiceError::from(error);
+            mapped =
+                mapped.with_hint("更改在本次运行中已生效，但布局文件未能写入；重启后会恢复旧布局");
+            mapped
+        })
+    }
+
+    /// 在进入应用服务前核对引擎代次不回退；锁序仍为 service → host_windows。
+    fn admit_generation(
+        &self,
+        machine: MachineId,
+        generation: Option<u64>,
+        fresh_resolution: bool,
+    ) -> Result<(), ServiceError> {
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.admit_generation(machine, generation, fresh_resolution)
+    }
+
+    /// 把应用服务当前会话戳同步给宿主窗口记录；会话一旦变化，旧代次的未完成
+    /// 请求立即过期并唤醒等待者，而不是依赖下一次 `window_list` 或 TTL 清扫。
+    fn note_session(&self, machine: MachineId, stamp: HostSessionStamp) {
+        let now = now_millis();
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = state.note_session(machine, stamp, now);
+        drop(state);
+        if changed {
+            self.host_window_done.notify_all();
+        }
+    }
+
+    /// 工作台对真实宿主窗口的一次观察回报。
+    ///
+    /// 规则按单一事实源收敛：
+    /// * 旧会话/错误引擎代次直接拒绝（`false`），不产生任何记录；
+    /// * 带请求号的观察只能结算该请求，且只允许未完成的 `Ensure` 结算为真实结果；
+    ///   已 `cancelled`/`expired`/`failed` 或其他终态一律拒绝，不能覆盖终态；
+    ///   `Focus` 请求只能由工作台显式置前后回报 `Focused`，观测到窗口存在不能
+    ///   把未置前的 Focus 提前结算为 `Presented`；
+    /// * 不带请求号的观察只为本地窗口/对话框补充状态：优先结算同窗口仍未完成的
+    ///   `Ensure`；若还有未完成的 `Focus` 则不改写当前状态（避免盖掉焦点请求）；
+    ///   最近一条终态若是 `cancelled`/`expired` 则拒绝，防止迟到观察复活已终止
+    ///   请求；去重只看该窗口最近一条记录，不扫描旧历史，否则“成功→失败→成功”
+    ///   会因历史上出现过成功而保留旧失败。
+    pub fn observe_host_window(&self, observation: HostWindowObservation) -> bool {
+        let now = now_millis();
+        let stamp = HostSessionStamp {
+            machine_generation: observation.machine_generation,
+            session_generation: observation.session_generation,
+        };
+        let (status, detail) = outcome_status_detail(&observation.outcome);
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sessions.get(&observation.machine).copied() != Some(stamp) {
+            return false;
+        }
+        let matches_window = |record: &AppWindowRecord| {
+            record.machine == observation.machine
+                && record.machine_generation == observation.machine_generation
+                && record.session_generation == observation.session_generation
+                && record.key == observation.key
+        };
+        let mut changed = state.sweep(now);
+        if let Some(request_id) = observation.request_id {
+            let Some(position) = state
+                .records
+                .iter()
+                .position(|record| record.id == request_id)
+            else {
+                return false;
+            };
+            if !matches_window(&state.records[position]) {
+                return false;
+            }
+            let record = &state.records[position];
+            if record.status.is_final() {
+                return record.status == status;
+            }
+            if record.kind != AppWindowRequestKind::Ensure {
+                return false;
+            }
+            changed |= state.settle(request_id, status, detail);
+            state.queued.retain(|request| request.id != request_id);
+            state.retries.remove(&request_id);
+            drop(state);
+            if changed {
+                self.host_window_done.notify_all();
+            }
+            return true;
+        }
+        let pending_ensure = state.records.iter().rposition(|record| {
+            matches_window(record)
+                && !record.status.is_final()
+                && record.kind == AppWindowRequestKind::Ensure
+        });
+        if let Some(index) = pending_ensure {
+            let id = state.records[index].id;
+            changed |= state.settle(id, status, detail);
+            state.queued.retain(|request| request.id != id);
+            state.retries.remove(&id);
+        } else {
+            let has_pending_focus = state.records.iter().any(|record| {
+                matches_window(record)
+                    && !record.status.is_final()
+                    && record.kind == AppWindowRequestKind::Focus
+            });
+            if has_pending_focus {
+                return true;
+            }
+            let latest = state
+                .records
+                .iter()
+                .rev()
+                .find(|record| matches_window(record));
+            if let Some(latest) = latest {
+                if matches!(
+                    latest.status,
+                    AppWindowRecordStatus::Cancelled | AppWindowRecordStatus::Expired
+                ) {
+                    return false;
+                }
+                if latest.status == status && latest.detail == detail {
+                    return true;
+                }
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.saturating_add(1);
+            state.records.push_back(AppWindowRecord {
+                id,
+                machine: observation.machine,
+                machine_generation: observation.machine_generation,
+                session_generation: observation.session_generation,
+                key: observation.key,
+                kind: AppWindowRequestKind::Ensure,
+                status,
+                requested_by: bounded_requested_by(&observation.requested_by),
+                client_id: "workbench".to_owned(),
+                expires_at_millis: now.saturating_add(HOST_WINDOW_REPORT_TTL_MILLIS),
+                detail,
+            });
+            while state.records.len() > MAX_HOST_WINDOW_RECORDS {
+                state.records.pop_front();
+            }
+            changed = true;
+        }
+        drop(state);
+        if changed {
+            self.host_window_done.notify_all();
+        }
+        true
+    }
+
+    /// 宿主窗口真实销毁后清除该窗口在当前会话下的终态展示记录。
+    ///
+    /// 只清除已经结束的记录，未完成请求仍由接管/过期规则处理；旧会话的销毁
+    /// 通知因会话戳不匹配被忽略，避免误删重连后复用同一键的新窗口记录。
+    /// 返回是否清掉了任何记录。
+    pub fn forget_host_window(
+        &self,
+        machine: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        key: WindowKey,
+    ) -> bool {
+        let stamp = HostSessionStamp {
+            machine_generation,
+            session_generation,
+        };
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sessions.get(&machine).copied() != Some(stamp) {
+            return false;
+        }
+        let before = state.records.len();
+        state.records.retain(|record| {
+            !(record.machine == machine
+                && record.machine_generation == machine_generation
+                && record.session_generation == session_generation
+                && record.key == key
+                && record.status.is_final())
+        });
+        let removed = before != state.records.len();
+        if removed {
+            drop(state);
+            self.host_window_done.notify_all();
+        }
+        removed
     }
 
     /// Read the snapshot for one machine. A stopped machine keeps its launcher
@@ -1309,11 +2095,50 @@ impl AppsRuntime {
             shortcut.mode(),
             generation,
         );
-        self.run_activation(key, || {
-            self.with_service(shortcut.machine(), generation, true, |service| {
-                service.activate_shortcut(shortcut, dispatch)
-            })
-        })
+        // 快捷方式确认的打开与宿主展示请求在同一服务锁内完成，重连/重启不能
+        // 夹在“来宾应用已打开”与“展示请求登记”之间制造假失败；快速启动模式
+        // 即使在已有代理时也不登记宿主请求；独立窗口模式才登记。
+        let host_window = shortcut.mode() == OpenMode::DetachedWindow;
+        let outcome = self.run_activation_outcome(key, || {
+            self.with_service_open(
+                shortcut.machine(),
+                generation,
+                true,
+                HostWindowPresentation {
+                    route: HostWindowRoute {
+                        machine: shortcut.machine(),
+                        generation,
+                        requested_by: "宿主快捷方式",
+                        client_id: "workbench:shortcut",
+                    },
+                    kind: AppWindowRequestKind::Ensure,
+                    present_host_window: host_window,
+                    require_request: false,
+                    reserve_slot: false,
+                    expect_generation: None,
+                    cancel: None,
+                },
+                |service, _| service.activate_shortcut(shortcut, dispatch),
+            )
+        })?;
+        let outcome = if host_window {
+            self.ensure_presentation_for_open(
+                shortcut.machine(),
+                generation,
+                HostWindowRoute {
+                    machine: shortcut.machine(),
+                    generation,
+                    requested_by: "宿主快捷方式",
+                    client_id: "workbench:shortcut",
+                },
+                AppWindowRequestKind::Ensure,
+                false,
+                outcome,
+            )?
+        } else {
+            outcome
+        };
+        Ok(outcome.open)
     }
 
     /// 启动或复用应用，并在必要时等待工作台主线程展示宿主窗口。
@@ -1325,27 +2150,59 @@ impl AppsRuntime {
     /// 返回值只可能声称“已受理/已展示/已聚焦”：`status` 来自工作台回报，快速
     /// 启动（只在来宾桌面激活）则永远是 `Accepted` 且没有窗口。
     pub fn launch(&self, command: &AppOpenCommand<'_>) -> Result<AppControlOutcome, ServiceError> {
-        command.check()?;
-        self.refresh_catalog_if_missing(command.machine, command.generation, command.bundle)?;
-        let open = self.open(
+        command.cancel.check()?;
+        self.refresh_catalog_if_missing(
             command.machine,
             command.generation,
-            command.bundle.to_owned(),
-            command.mode,
+            command.bundle,
+            command.expect_generation,
         )?;
-        // 取消可能发生在适配器返回之后、入队之前：不能再为一次已放弃的请求弹窗。
-        command.cancel.check()?;
-        self.present_open(
-            HostWindowRoute {
-                machine: command.machine,
-                generation: command.generation,
-                requested_by: command.requested_by,
-                client_id: command.client_id,
-            },
-            open,
-            command.wait_millis,
-            command.cancel,
-        )
+        let route = HostWindowRoute {
+            machine: command.machine,
+            generation: command.generation,
+            requested_by: command.requested_by,
+            client_id: command.client_id,
+        };
+        let key = ActivationKey::new(
+            command.machine,
+            command.bundle,
+            command.mode,
+            command.generation,
+        );
+        let bundle = command.bundle.to_owned();
+        // 快速启动通常落到 Activated（没有宿主窗口），不应占用或受限于宿主队列；
+        // 仅独立窗口模式需要把满队列视为副作用前的硬门禁。
+        let needs_host_request = command.mode == OpenMode::DetachedWindow;
+        let outcome = self.run_activation_outcome(key, || {
+            self.with_service_open(
+                command.machine,
+                command.generation,
+                true,
+                HostWindowPresentation {
+                    route,
+                    kind: AppWindowRequestKind::Ensure,
+                    present_host_window: needs_host_request,
+                    require_request: needs_host_request,
+                    reserve_slot: needs_host_request,
+                    expect_generation: command.expect_generation,
+                    cancel: Some(command.cancel),
+                },
+                |service, _| service.open(&bundle, command.mode),
+            )
+        })?;
+        let outcome = if needs_host_request {
+            self.ensure_presentation_for_open(
+                command.machine,
+                command.generation,
+                route,
+                AppWindowRequestKind::Ensure,
+                true,
+                outcome,
+            )?
+        } else {
+            outcome
+        };
+        self.wait_presented_activation(route, outcome, command.wait_millis, command.cancel)
     }
 
     /// 为已运行的应用附着宿主独立窗口；绝不启动新进程。
@@ -1356,31 +2213,47 @@ impl AppsRuntime {
         &self,
         command: &AppAttachCommand<'_>,
     ) -> Result<AppControlOutcome, ServiceError> {
-        command.check()?;
-        self.refresh_catalog_if_missing(command.machine, command.generation, command.bundle)?;
-        let key = ActivationKey::new(
-            command.machine,
-            command.bundle,
-            OpenMode::DetachedWindow,
-            command.generation,
-        );
-        let open = self.run_activation(key, || {
-            self.with_service(command.machine, command.generation, true, |service| {
-                service.attach(command.bundle)
-            })
-        })?;
         command.cancel.check()?;
-        self.present_open(
-            HostWindowRoute {
-                machine: command.machine,
-                generation: command.generation,
-                requested_by: command.requested_by,
-                client_id: command.client_id,
-            },
-            open,
-            command.wait_millis,
-            command.cancel,
-        )
+        self.refresh_catalog_if_missing(
+            command.machine,
+            command.generation,
+            command.bundle,
+            command.expect_generation,
+        )?;
+        let route = HostWindowRoute {
+            machine: command.machine,
+            generation: command.generation,
+            requested_by: command.requested_by,
+            client_id: command.client_id,
+        };
+        let key = ActivationKey::new_attach(command.machine, command.bundle, command.generation);
+        let bundle = command.bundle;
+        let outcome = self.run_activation_outcome(key, || {
+            self.with_service_open(
+                command.machine,
+                command.generation,
+                true,
+                HostWindowPresentation {
+                    route,
+                    kind: AppWindowRequestKind::Ensure,
+                    present_host_window: true,
+                    require_request: true,
+                    reserve_slot: true,
+                    expect_generation: command.expect_generation,
+                    cancel: Some(command.cancel),
+                },
+                |service, _| service.attach(bundle),
+            )
+        })?;
+        let outcome = self.ensure_presentation_for_open(
+            command.machine,
+            command.generation,
+            route,
+            AppWindowRequestKind::Ensure,
+            true,
+            outcome,
+        )?;
+        self.wait_presented_activation(route, outcome, command.wait_millis, command.cancel)
     }
 
     /// 聚焦一个已存在的代理窗口。
@@ -1391,9 +2264,10 @@ impl AppsRuntime {
         &self,
         command: &AppWindowFocusCommand<'_>,
     ) -> Result<AppControlOutcome, ServiceError> {
-        command.check()?;
+        command.cancel.check()?;
         // 窗口键只在当前会话内有意义：先读快照，避免把上一代的键交给工作台。
         let before = self.snapshot(command.machine, command.generation)?;
+        check_expected_generation(command.expect_generation, before.machine_generation)?;
         let Some(info) = before.window(command.key) else {
             return Err(stale_window(command.key));
         };
@@ -1401,13 +2275,15 @@ impl AppsRuntime {
         let request_id = self.enqueue_host_window(
             HostWindowRoute {
                 machine: command.machine,
-                generation: command.generation,
+                generation: before.machine_generation,
                 requested_by: command.requested_by,
                 client_id: command.client_id,
             },
             before.session_generation,
             identity,
             AppWindowRequestKind::Focus,
+            true,
+            None,
         )?;
         match self.wait_host_window(
             request_id,
@@ -1415,7 +2291,17 @@ impl AppsRuntime {
             command.wait_millis,
             command.cancel,
         )? {
-            Some(AppWindowOutcome::Focused) | Some(AppWindowOutcome::Presented) => {}
+            Some(AppWindowOutcome::Focused) => {}
+            // Focus 请求只有工作台真正置前后回报 Focused 才算成功；Presented
+            // 或 Failed 都说明窗口未被置前，不能继续进入“已聚焦”的响应分支。
+            Some(AppWindowOutcome::Presented) => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    "宿主窗口未被置前；不能声称已聚焦",
+                )
+                .with_hint("确认工作台窗口可用后重新调用 window_focus")
+                .retryable(true));
+            }
             Some(AppWindowOutcome::Failed { reason }) => {
                 return Err(ServiceError::new(
                     ServiceErrorCode::InvalidState,
@@ -1612,6 +2498,14 @@ impl AppsRuntime {
             };
             // 读到快照后清掉重试状态：下一次失败会重新计数。
             state.retries.remove(&request.id);
+            if snapshot.machine_generation != request.machine_generation {
+                changed |= state.settle(
+                    request.id,
+                    AppWindowRecordStatus::Expired,
+                    Some("虚拟机启动代次已变化；旧窗口请求不会再展示".to_owned()),
+                );
+                continue;
+            }
             if snapshot.session_generation != request.session_generation {
                 changed |= state.settle(
                     request.id,
@@ -1631,7 +2525,11 @@ impl AppsRuntime {
             // 交接点的权威身份：用快照覆盖入队时的副本（标题/角色/尺寸可能已变）。
             request.identity = AppWindowIdentity::from_window_info(info);
             request.expires_at_millis = now.saturating_add(HOST_WINDOW_REPORT_TTL_MILLIS);
-            let Some(record) = state.record(request.id) else {
+            let Some(position) = state
+                .records
+                .iter()
+                .position(|record| record.id == request.id)
+            else {
                 changed |= state.settle(
                     request.id,
                     AppWindowRecordStatus::Failed,
@@ -1639,13 +2537,16 @@ impl AppsRuntime {
                 );
                 continue;
             };
-            if record.status.is_final() {
+            if state.records[position].status.is_final() {
                 // 已被停止/过期：不能再交给工作台。
                 continue;
             }
-            record.status = AppWindowRecordStatus::Dispatching;
-            record.expires_at_millis = request.expires_at_millis;
-            record.detail = None;
+            state.records[position].status = AppWindowRecordStatus::Dispatching;
+            state.records[position].expires_at_millis = request.expires_at_millis;
+            state.records[position].detail = None;
+            if let Some(record) = state.records.remove(position) {
+                state.records.push_back(record);
+            }
             taken.push(request);
         }
         // 待重试或未到重试时间的请求按原顺序放回队首。
@@ -1667,12 +2568,7 @@ impl AppsRuntime {
     /// 只更新内存记录并唤醒等待者；已完成或已过期的记录不会被晚到的回报改写，
     /// 避免“取消后仍然成功”这种自相矛盾的展示状态。
     pub fn report_host_window(&self, request_id: u64, outcome: AppWindowOutcome) {
-        let status = outcome.status();
-        let detail = match &outcome {
-            AppWindowOutcome::Presented => None,
-            AppWindowOutcome::Focused => None,
-            AppWindowOutcome::Failed { reason } => Some(reason.clone()),
-        };
+        let (status, detail) = outcome_status_detail(&outcome);
         let mut state = self
             .host_windows
             .lock()
@@ -1770,42 +2666,29 @@ impl AppsRuntime {
         stopped
     }
 
-    /// 把一次打开结果变成“是否已展示/已聚焦”的结论。
+    /// 把锁内已登记的打开结果变成“是否已展示/已聚焦”的结论。
     ///
     /// P19f：`Ensure` 类请求（启动/附着）只保证窗口存在，不主动切换焦点，所以
     /// 最多得到 `Presented`；只有显式 `window_focus` 才会返回 `Focused`。工作台在
     /// 未选中该机器时同样建窗，不改变机器选择。
-    fn present_open(
+    fn wait_presented_activation(
         &self,
         route: HostWindowRoute<'_>,
-        open: AppsOpenResult,
+        outcome: ActivationOutcome,
         wait_millis: u64,
         cancel: &CancelToken,
     ) -> Result<AppControlOutcome, ServiceError> {
-        let key = match &open.step {
-            AppsOpenStep::Focus { key } | AppsOpenStep::Attach { key, .. } => *key,
-            // 快速启动只在来宾桌面里激活，没有宿主窗口可展示；如实返回“已受理”。
-            AppsOpenStep::Activated { .. } => {
-                return Ok(AppControlOutcome::from_open(
-                    open,
-                    AppControlStatus::Accepted,
-                    None,
-                ));
-            }
+        let ActivationOutcome { open, request_id } = outcome;
+        let Some(request_id) = request_id else {
+            // 快速启动只在来宾桌面里激活，没有宿主窗口可展示；取消仍需如实返回。
+            cancel.check()?;
+            return Ok(AppControlOutcome::from_open(
+                open,
+                AppControlStatus::Accepted,
+                None,
+            ));
         };
-        // 入队时的权威身份：打开计划刚绑定/复用的窗口记录。缺记录时宁可拒绝，
-        // 也不让视图凭猜测创建窗口。
-        let identity = open
-            .snapshot
-            .window(key)
-            .map(AppWindowIdentity::from_window_info)
-            .ok_or_else(|| stale_window(key))?;
-        let request_id = self.enqueue_host_window(
-            route,
-            open.snapshot.session_generation,
-            identity,
-            AppWindowRequestKind::Ensure,
-        )?;
+        self.register_host_waiter(request_id, route.client_id);
         let status =
             match self.wait_host_window(request_id, route.client_id, wait_millis, cancel)? {
                 Some(AppWindowOutcome::Presented) => AppControlStatus::Presented,
@@ -1821,6 +2704,20 @@ impl AppsRuntime {
         ))
     }
 
+    /// 为一个已经在锁内登记好的请求补记调用方等待者（含单飞跟随者）。
+    fn register_host_waiter(&self, request_id: u64, client_id: &str) {
+        let mut state = self
+            .host_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state
+            .waiters
+            .entry(request_id)
+            .or_default()
+            .entry(client_id.to_owned())
+            .or_insert(0) += 1;
+    }
+
     /// 入队一条宿主窗口请求，按“同一机器 + 同一窗口 + 同一会话”去重并保持有界。
     ///
     /// 去重的意义：两次点击或两个客户端请求同一个应用时，只应有一次窗口呈现；
@@ -1833,39 +2730,90 @@ impl AppsRuntime {
         session_generation: u64,
         identity: AppWindowIdentity,
         kind: AppWindowRequestKind,
+        register_waiter: bool,
+        reserved_slot: Option<u64>,
     ) -> Result<u64, ServiceError> {
         let now = now_millis();
         let expires_at = now.saturating_add(HOST_WINDOW_TTL_MILLIS);
         let key = identity.key;
+        let stamp = HostSessionStamp {
+            machine_generation: route.generation,
+            session_generation,
+        };
         let mut state = self
             .host_windows
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.sweep(now);
-        let existing = state.queued.iter().position(|request| {
-            request.machine == route.machine
-                && request.key() == key
-                && request.session_generation == session_generation
+        // 入队前必须核对当前会话戳：open 返回到入队之间可能发生重连/重启，
+        // 旧结果不能在新会话里生成一条 Queued 记录再等 TTL。
+        if state.sessions.get(&route.machine).copied() != Some(stamp) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleGeneration,
+                "应用会话已更新；旧窗口展示请求未入队",
+            )
+            .with_hint("重新读取应用目录或窗口列表后重试")
+            .retryable(true));
+        }
+        let existing = state.records.iter().rposition(|record| {
+            if record.machine != route.machine
+                || record.machine_generation != route.generation
+                || record.session_generation != session_generation
+                || record.key != key
+                || record.status.is_final()
+            {
+                return false;
+            }
+            match (record.kind, kind) {
+                (AppWindowRequestKind::Ensure, AppWindowRequestKind::Ensure) => true,
+                // 排队的 Focus 可以被 Ensure 升级；已取走的 Focus 正在置前，
+                // 不能让新的 Ensure 把它改成“确保存在”而跳过聚焦。
+                (AppWindowRequestKind::Focus, AppWindowRequestKind::Ensure) => {
+                    record.status == AppWindowRecordStatus::Queued
+                }
+                (AppWindowRequestKind::Focus, AppWindowRequestKind::Focus) => true,
+                (AppWindowRequestKind::Ensure, AppWindowRequestKind::Focus) => false,
+            }
         });
         let mut newly_queued = false;
+        let mut touched = false;
         let id = match existing {
             Some(position) => {
-                let id = state.queued[position].id;
-                let upgraded = state.queued[position].kind == AppWindowRequestKind::Focus
-                    && kind == AppWindowRequestKind::Ensure;
-                state.queued[position].identity = identity;
-                if upgraded {
-                    state.queued[position].kind = AppWindowRequestKind::Ensure;
+                let id = state.records[position].id;
+                if let Some(reserved) = reserved_slot {
+                    state.release_slot(reserved);
                 }
-                if let Some(record) = state.record(id)
-                    && upgraded
-                {
-                    record.kind = AppWindowRequestKind::Ensure;
+                let upgraded = state.records[position].kind == AppWindowRequestKind::Focus
+                    && kind == AppWindowRequestKind::Ensure;
+                if upgraded {
+                    state.records[position].kind = AppWindowRequestKind::Ensure;
+                }
+                if let Some(request) = state.queued.iter_mut().find(|request| request.id == id) {
+                    request.identity = identity;
+                    if upgraded {
+                        request.kind = AppWindowRequestKind::Ensure;
+                    }
+                    touched = true;
+                }
+                if upgraded || touched {
+                    state.touch_record(id);
                 }
                 id
             }
             None => {
-                if state.queued.len() >= MAX_HOST_WINDOW_REQUESTS {
+                if let Some(reserved) = reserved_slot {
+                    // 预留已占住容量，转成实际请求不会使总占用增长。
+                    if !state.release_slot(reserved)
+                        && state.queued.len() + state.reserved.len() >= MAX_HOST_WINDOW_REQUESTS
+                    {
+                        return Err(ServiceError::new(
+                            ServiceErrorCode::OperationInProgress,
+                            format!("已有 {MAX_HOST_WINDOW_REQUESTS} 条窗口请求等待工作台处理"),
+                        )
+                        .with_hint("在工作台里处理现有窗口，或等这些请求过期后再试")
+                        .retryable(true));
+                    }
+                } else if state.queued.len() + state.reserved.len() >= MAX_HOST_WINDOW_REQUESTS {
                     return Err(ServiceError::new(
                         ServiceErrorCode::OperationInProgress,
                         format!("已有 {MAX_HOST_WINDOW_REQUESTS} 条窗口请求等待工作台处理"),
@@ -1907,17 +2855,74 @@ impl AppsRuntime {
                 id
             }
         };
-        *state
-            .waiters
-            .entry(id)
-            .or_default()
-            .entry(route.client_id.to_owned())
-            .or_insert(0) += 1;
+        if register_waiter {
+            *state
+                .waiters
+                .entry(id)
+                .or_default()
+                .entry(route.client_id.to_owned())
+                .or_insert(0) += 1;
+        }
         drop(state);
         if newly_queued {
             self.notify_view();
         }
         Ok(id)
+    }
+
+    /// 工作台磁贴/本地打开手势：打开与展示请求在同一服务锁内完成，
+    /// 不再在锁外用旧快照戳入队。入队失败（队列已满）不反悔已经成功的来宾侧
+    /// 打开，界面仍会用真实窗口观察补记状态。
+    pub fn open_local(
+        &self,
+        machine: MachineId,
+        generation: Option<u64>,
+        bundle: String,
+        mode: OpenMode,
+    ) -> Result<AppsOpenResult, ServiceError> {
+        let key = ActivationKey::new(machine, &bundle, mode, generation);
+        let bundle_for_operation = bundle.clone();
+        let outcome = self.run_activation_outcome(key, || {
+            self.with_service_open(
+                machine,
+                generation,
+                true,
+                HostWindowPresentation {
+                    route: HostWindowRoute {
+                        machine,
+                        generation,
+                        requested_by: "工作台",
+                        client_id: "workbench:local",
+                    },
+                    kind: AppWindowRequestKind::Ensure,
+                    present_host_window: mode == OpenMode::DetachedWindow,
+                    require_request: false,
+                    reserve_slot: false,
+                    expect_generation: None,
+                    cancel: None,
+                },
+                |service, _| service.open(&bundle_for_operation, mode),
+            )
+        })?;
+        let outcome = if mode == OpenMode::DetachedWindow {
+            let route = HostWindowRoute {
+                machine,
+                generation,
+                requested_by: "工作台",
+                client_id: "workbench:local",
+            };
+            self.ensure_presentation_for_open(
+                machine,
+                generation,
+                route,
+                AppWindowRequestKind::Ensure,
+                false,
+                outcome,
+            )?
+        } else {
+            outcome
+        };
+        Ok(outcome.open)
     }
 
     /// 有限等待工作台的回报；超时返回 `Ok(None)`（仍然已受理）。
@@ -2063,12 +3068,17 @@ impl AppsRuntime {
         machine: MachineId,
         generation: Option<u64>,
         bundle: &str,
+        expect_generation: Option<u64>,
     ) -> Result<(), ServiceError> {
         let Ok(bundle_id) = BundleId::parse(bundle) else {
             return Ok(());
         };
-        let known = self
-            .snapshot(machine, generation)?
+        // 先读权威快照（锁内解析代次）并校验调用方声明的代次，再决定是否
+        // 触发目录刷新；过期请求不能触达适配器。随后的 with_service_open 会在
+        // 同一服务锁内再次校验，覆盖快照与打开之间的换代。
+        let snapshot = self.snapshot(machine, generation)?;
+        check_expected_generation(expect_generation, snapshot.machine_generation)?;
+        let known = snapshot
             .entries
             .iter()
             .any(|entry| entry.bundle_id().matches(&bundle_id));
@@ -2136,6 +3146,22 @@ impl AppsRuntime {
         key: ActivationKey,
         operation: impl FnOnce() -> Result<AppsOpenResult, ServiceError>,
     ) -> Result<AppsOpenResult, ServiceError> {
+        self.run_activation_outcome(key, || {
+            operation().map(|open| ActivationOutcome {
+                open,
+                request_id: None,
+            })
+        })
+        .map(|outcome| outcome.open)
+    }
+
+    /// 与 `run_activation` 相同，但保留 leader 在服务锁内登记的宿主请求号；
+    /// 打开副作用与宿主请求登记因此在同一临界区完成，跟随者复用同一结果与请求号。
+    fn run_activation_outcome(
+        &self,
+        key: ActivationKey,
+        operation: impl FnOnce() -> Result<ActivationOutcome, ServiceError>,
+    ) -> Result<ActivationOutcome, ServiceError> {
         let (flight, leader) = {
             let mut flights = self
                 .activations
@@ -2161,9 +3187,9 @@ impl AppsRuntime {
                 if let Some(value) = guard.as_ref() {
                     let mut value = value.clone();
                     if let Ok(result) = value.as_mut() {
-                        result.deduplicated = true;
+                        result.open.deduplicated = true;
                         let reuse = "同一应用已有激活请求；已复用现有窗口，不会再次启动";
-                        result.notice = Some(match result.notice.take() {
+                        result.open.notice = Some(match result.open.notice.take() {
                             Some(notice) => format!("{notice}；{reuse}"),
                             None => reuse.to_owned(),
                         });
@@ -2206,7 +3232,7 @@ impl AppsRuntime {
         &self,
         key: &ActivationKey,
         flight: &ActivationFlight,
-        result: Result<AppsOpenResult, ServiceError>,
+        result: Result<ActivationOutcome, ServiceError>,
     ) {
         *flight.lock_result() = Some(result);
         flight.completed.notify_all();
@@ -2223,7 +3249,7 @@ impl AppsRuntime {
         key: WindowKey,
         command: AppsWindowCommand,
     ) -> Result<AppsSnapshot, ServiceError> {
-        self.with_service(machine, generation, false, |service| {
+        self.with_service_hot(machine, generation, false, |service| {
             service.window_command(key, command)
         })
     }
@@ -2251,7 +3277,7 @@ impl AppsRuntime {
         width: u32,
         height: u32,
     ) -> Result<AppsSnapshot, ServiceError> {
-        self.with_service(machine, generation, false, |service| {
+        self.with_service_hot(machine, generation, false, |service| {
             service.request_size(key, width, height)
         })
     }
@@ -2269,9 +3295,24 @@ impl AppsRuntime {
         let service = self.service(machine)?;
         let request = {
             let mut guard = Self::lock_service(&service)?;
-            guard.bind(generation)?;
-            guard.frame_poll_request(key, after_sequence, timeout_millis)?
+            // 帧路径是高频热路径：生产者已同步过权威会话戳时直接用内存缓存，
+            // 不读 SQLite、不调用锁内解析器；缓存由生命周期动作在服务锁内失效，
+            // 失效后的第一帧最多解析一次。
+            let (generation, fresh_resolution) =
+                self.resolve_hot_generation(machine, generation)?;
+            self.admit_generation(machine, generation, fresh_resolution)?;
+            let request = guard
+                .bind(generation)
+                .and_then(|()| guard.frame_poll_request(key, after_sequence, timeout_millis));
+            let stamp = HostSessionStamp {
+                machine_generation: generation,
+                session_generation: guard.session_generation(),
+            };
+            // 与 with_service 相同：在服务锁内同步会话戳，避免旧线程覆盖新会话。
+            self.note_session(machine, stamp);
+            request
         };
+        let request = request?;
         let Some(request) = request else {
             return Ok(AppsFramePoll::NotStreaming);
         };
@@ -2294,7 +3335,7 @@ impl AppsRuntime {
         key: WindowKey,
         event: AppsInputEvent,
     ) -> Result<(), ServiceError> {
-        self.with_service(machine, generation, false, |service| {
+        self.with_service_hot(machine, generation, false, |service| {
             service.send_input(key, event)
         })
     }
@@ -2318,6 +3359,13 @@ pub struct FixtureAppsChannel {
     /// state lock so the fixture mutex itself is not poisoned and the recovery
     /// path can still serve a snapshot.
     panic_next_open: std::sync::atomic::AtomicBool,
+    /// 测试专用一次性 open 阻塞钩子，用于确定性地构造“打开副作用进行中，重连在
+    /// 服务锁外等待”的时序；只在测试构建存在。
+    #[cfg(test)]
+    open_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 测试专用一次性 list_windows 阻塞钩子，用于构造 attach 先入 flight 的时序。
+    #[cfg(test)]
+    list_windows_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -2363,7 +3411,29 @@ impl FixtureAppsChannel {
         Self {
             state: Mutex::new(FixtureState::default()),
             panic_next_open: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            open_hook: Mutex::new(None),
+            #[cfg(test)]
+            list_windows_hook: Mutex::new(None),
         }
+    }
+
+    /// 安装一个一次性 open 钩子（仅测试）；钩子在服务锁内适配器 open 中被调用。
+    #[cfg(test)]
+    pub fn set_open_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .open_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// 安装一个一次性 list_windows 钩子（仅测试）；钩子在服务锁内适配器查询中被调用。
+    #[cfg(test)]
+    pub fn set_list_windows_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .list_windows_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Make the next `open` panic after the host has already committed to an
@@ -2538,6 +3608,17 @@ impl GuestAppsChannel for FixtureAppsChannel {
         _machine_generation: u64,
         bundle: &BundleId,
     ) -> Result<Vec<WindowRef>, AppsChannelError> {
+        #[cfg(test)]
+        {
+            let hook = self
+                .list_windows_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let mut state = self
             .state
             .lock()
@@ -2572,6 +3653,17 @@ impl GuestAppsChannel for FixtureAppsChannel {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             panic!("夹具：模拟 open 异常终止");
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .open_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         let mut state = self
             .state
@@ -4721,13 +5813,1689 @@ mod tests {
         assert_eq!(channel.launch_count(), 1, "快捷方式与磁贴只能启动一次");
         assert_eq!(shortcut.snapshot.windows.len(), 1);
         assert_eq!(tile.snapshot.windows.len(), 1);
-        // 这两条入口都已在工作台主线程里，窗口由视图直接创建/置前，所以不需要
-        // 再排一条跨线程的宿主窗口请求（那是 MCP/CLI 才需要的通道）。
+        // 已确认的快捷方式是真实宿主入口：只登记一条等待工作台回报的展示请求，
+        // 不在这里伪造 presented；并发磁贴复用同一窗口，不会产生第二条请求。
+        let records = runtime.host_window_records(id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].status, AppWindowRecordStatus::Queued);
+        assert_eq!(records[0].requested_by, "宿主快捷方式");
+        let taken = runtime.take_host_window_requests(|_| Ok(None)).requests;
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0].kind, AppWindowRequestKind::Ensure);
+        runtime.report_host_window(taken[0].id, AppWindowOutcome::Presented);
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Presented
+        );
+    }
+
+    /// 快捷方式确认只排队真实展示记录：确认前没有记录，确认后在回报前也不会
+    /// 被写成 presented；工作台观察到真实窗口后才由观察结算同一请求。
+    #[test]
+    fn confirmed_shortcut_waits_for_real_workbench_observation() {
+        let (temp, channel, runtime) = fixture_runtime("shortcut-presentation");
+        let id = machine();
+        runtime.refresh(id, None).unwrap();
+        runtime
+            .add(
+                id,
+                None,
+                GroupKind::DetachedWindow,
+                vec!["com.apple.Safari".to_owned()],
+            )
+            .unwrap();
+        let path = export_descriptor(&temp.0, id, "com.apple.Safari", "Safari");
+        runtime.accept_handoff(&path).unwrap();
+        let shortcut = runtime.take_pending_shortcut().unwrap();
+        let refused = runtime
+            .activate_shortcut(&shortcut, ShortcutDispatch::PendingUserConfirmation, None)
+            .unwrap_err();
+        assert_eq!(refused.code(), ServiceErrorCode::InvalidState);
+        assert!(runtime.host_window_records(id).is_empty());
+        assert_eq!(channel.launch_count(), 0);
+
+        let opened = runtime
+            .activate_shortcut(&shortcut, ShortcutDispatch::Confirmed, None)
+            .unwrap();
+        let key = match opened.step {
+            AppsOpenStep::Attach { key, .. } => key,
+            other => panic!("expected attach, got {other:?}"),
+        };
+        assert_eq!(channel.launch_count(), 1);
+        let records = runtime.host_window_records(id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key, key);
+        assert_eq!(records[0].status, AppWindowRecordStatus::Queued);
+        assert_eq!(records[0].requested_by, "宿主快捷方式");
+
+        // 真实窗口创建后的观察直接结算同一条请求并移出待取队列，不再重复记录。
+        let session_generation = opened.snapshot.session_generation;
+        let request_id = records[0].id;
+        assert!(
+            runtime.observe_host_window(
+                HostWindowObservation::new(
+                    id,
+                    None,
+                    session_generation,
+                    key,
+                    AppWindowOutcome::Presented,
+                    "工作台",
+                )
+                .with_request_id(request_id)
+            )
+        );
+        let records = runtime.host_window_records(id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, AppWindowRecordStatus::Presented);
+        assert_eq!(records[0].requested_by, "宿主快捷方式");
         assert!(
             runtime
                 .take_host_window_requests(|_| Ok(None))
                 .requests
                 .is_empty()
         );
+    }
+
+    /// 多个窗口（主窗口与对话框）按窗口键各自保留真实观察；重复同一状态不
+    /// 堆记录，旧会话戳或错误键的迟到观察不会污染其他窗口。
+    #[test]
+    fn host_window_observations_are_per_window_and_session_scoped() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-observations");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let safari = runtime
+            .open(
+                id,
+                Some(1),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let textedit = runtime
+            .open(
+                id,
+                Some(1),
+                "com.apple.TextEdit".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let (AppsOpenStep::Attach { key: first, .. }, AppsOpenStep::Attach { key: second, .. }) =
+            (safari.step, textedit.step)
+        else {
+            panic!("expected two attached windows");
+        };
+        assert_ne!(first, second);
+        let snapshot = runtime.snapshot(id, Some(1)).unwrap();
+        for key in [first, second] {
+            assert!(runtime.observe_host_window(HostWindowObservation::new(
+                id,
+                Some(1),
+                snapshot.session_generation,
+                key,
+                AppWindowOutcome::Presented,
+                "工作台",
+            )));
+        }
+        // 重复同一观察不追加历史。
+        assert!(runtime.observe_host_window(HostWindowObservation::new(
+            id,
+            Some(1),
+            snapshot.session_generation,
+            first,
+            AppWindowOutcome::Presented,
+            "工作台",
+        )));
+        let records = runtime.host_window_records(id);
+        assert_eq!(records.len(), 2, "{records:?}");
+        for record in &records {
+            assert_eq!(record.status, AppWindowRecordStatus::Presented);
+            assert_eq!(record.session_generation, snapshot.session_generation);
+        }
+        assert!(records.iter().any(|record| record.key == first));
+        assert!(records.iter().any(|record| record.key == second));
+
+        // 旧会话或错误的引擎代次是迟到回调：必须被拒绝，不能改写记录。
+        assert!(!runtime.observe_host_window(HostWindowObservation::new(
+            id,
+            Some(1),
+            snapshot.session_generation + 1,
+            first,
+            AppWindowOutcome::Focused,
+            "工作台",
+        )));
+        assert!(!runtime.observe_host_window(HostWindowObservation::new(
+            id,
+            Some(2),
+            snapshot.session_generation,
+            first,
+            AppWindowOutcome::Focused,
+            "工作台",
+        )));
+        let after = runtime.host_window_records(id);
+        assert_eq!(after.len(), 2);
+        assert!(
+            after
+                .iter()
+                .all(|record| record.status == AppWindowRecordStatus::Presented)
+        );
+    }
+
+    /// 断线/重连换代时，已取走但未回报的展示请求立刻过期；迟到回报只能看到
+    /// 终态，不能把上一代会话的请求写成 presented。
+    #[test]
+    fn session_change_expires_dispatching_request_and_ignores_late_report() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-late-report");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let launch = runtime
+            .launch(&AppOpenCommand {
+                machine: id,
+                generation: Some(1),
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        assert_eq!(launch.status, AppControlStatus::Accepted);
+        let taken = runtime.take_host_window_requests(|_| Ok(Some(1))).requests;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Dispatching
+        );
+        runtime.reconnect(id, Some(1)).unwrap();
+        // 不需要等 TTL 或下一次读取：会话戳同步时就已结算。
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Expired
+        );
+        runtime.report_host_window(taken[0].id, AppWindowOutcome::Presented);
+        let records = runtime.host_window_records(id);
+        assert_eq!(records[0].status, AppWindowRecordStatus::Expired);
+        assert!(records[0].status.is_final());
+    }
+
+    /// 接管/全部撤销停止尚未执行的展示请求；迟到的 presented 回报不得复活它。
+    #[test]
+    fn takeover_keeps_cancelled_shortcut_presentation_terminal() {
+        let (_temp, _channel, runtime) = fixture_runtime("shortcut-takeover");
+        let id = machine();
+        runtime.refresh(id, None).unwrap();
+        runtime
+            .add(
+                id,
+                None,
+                GroupKind::DetachedWindow,
+                vec!["com.apple.Safari".to_owned()],
+            )
+            .unwrap();
+        let shortcut = runtime
+            .with_service(id, None, false, |service| {
+                service.export_shortcut("com.apple.Safari", OpenMode::DetachedWindow)
+            })
+            .unwrap();
+        runtime
+            .activate_shortcut(&shortcut, ShortcutDispatch::Confirmed, None)
+            .unwrap();
+        let taken = runtime.take_host_window_requests(|_| Ok(None)).requests;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(runtime.stop_host_window_requests("测试接管"), 1);
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Cancelled
+        );
+        runtime.report_host_window(taken[0].id, AppWindowOutcome::Presented);
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Cancelled
+        );
+    }
+
+    /// 阻断 1：失败后恢复的真实观察必须成为最新状态，不能因历史上出现过
+    /// presented 而把最新 failed 留在窗口列表。
+    #[test]
+    fn recovered_host_window_overrides_latest_failure() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-recovery");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                Some(1),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let session_generation = opened.snapshot.session_generation;
+        let observe = |outcome| {
+            HostWindowObservation::new(id, Some(1), session_generation, key, outcome, "工作台")
+        };
+        assert!(runtime.observe_host_window(observe(AppWindowOutcome::Presented)));
+        assert!(runtime.observe_host_window(observe(AppWindowOutcome::failed("测试：重建失败"))));
+        assert!(runtime.observe_host_window(observe(AppWindowOutcome::Presented)));
+        let records = runtime.host_window_records(id);
+        let latest = records
+            .iter()
+            .rev()
+            .find(|record| record.key == key)
+            .expect("presentation record");
+        assert_eq!(latest.status, AppWindowRecordStatus::Presented);
+        assert!(
+            records.iter().any(|record| {
+                record.key == key && record.status == AppWindowRecordStatus::Failed
+            })
+        );
+    }
+
+    /// 阻断 2：观察到的 Presented 不能结算尚未置前的 Focus 请求，
+    /// 且 Focus 请求收到 Presented 时必须拒绝，不能继续声称已聚焦。
+    #[test]
+    fn presented_observation_cannot_settle_or_fake_focus() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-focus-observe");
+        let id = machine();
+        runtime.refresh(id, None).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                None,
+                "com.apple.TextEdit".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let session_generation = opened.snapshot.session_generation;
+        let runtime = std::sync::Arc::new(runtime);
+        let worker = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                runtime.focus_window(&AppWindowFocusCommand {
+                    machine: id,
+                    generation: None,
+                    key,
+                    expect_generation: None,
+                    wait_millis: 2_000,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+            })
+        };
+        let request = take_request_for(&runtime, key);
+        assert_eq!(request.kind, AppWindowRequestKind::Focus);
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Dispatching
+        );
+        let observation = HostWindowObservation::new(
+            id,
+            None,
+            session_generation,
+            key,
+            AppWindowOutcome::Presented,
+            "工作台",
+        );
+        // 带不带请求号都不能把 Focus 结算为 Presented。
+        assert!(!runtime.observe_host_window(observation.clone().with_request_id(request.id)));
+        assert!(runtime.observe_host_window(observation));
+        let records = runtime.host_window_records(id);
+        let focus_record = records
+            .iter()
+            .find(|record| record.id == request.id)
+            .unwrap();
+        assert_eq!(focus_record.status, AppWindowRecordStatus::Dispatching);
+        // 即使工作台错误地上报 Presented，Focus 也不能继续返回成功。
+        runtime.report_host_window(request.id, AppWindowOutcome::Presented);
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+    }
+
+    /// 阻断 3：较早请求后来才结算时，它的新状态必须成为窗口列表的最近状态，
+    /// 不能被较晚创建但尚未完成的记录盖住。
+    #[test]
+    fn later_settlement_of_older_request_is_latest_presentation() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-order");
+        let id = machine();
+        runtime.refresh(id, None).unwrap();
+        runtime
+            .launch(&AppOpenCommand {
+                machine: id,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        let first = runtime.take_host_window_requests(|_| Ok(None)).requests;
+        assert_eq!(first.len(), 1);
+        let first_id = first[0].id;
+        let key = first[0].key();
+        // Focus 请求与未完成的 Ensure 不同种，会生成较晚的第二条记录。
+        let focus_error = runtime
+            .focus_window(&AppWindowFocusCommand {
+                machine: id,
+                generation: None,
+                key,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "cli",
+                client_id: "cli",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap_err();
+        assert_eq!(focus_error.code(), ServiceErrorCode::OperationInProgress);
+        let records = runtime.host_window_records(id);
+        let second_id = records
+            .iter()
+            .filter(|record| record.key == key)
+            .map(|record| record.id)
+            .max()
+            .unwrap();
+        assert!(second_id > first_id);
+        runtime.report_host_window(first_id, AppWindowOutcome::Presented);
+        let latest = runtime
+            .host_window_records(id)
+            .into_iter()
+            .rev()
+            .find(|record| record.key == key)
+            .unwrap();
+        assert_eq!(latest.id, first_id);
+        assert_eq!(latest.status, AppWindowRecordStatus::Presented);
+        runtime.report_host_window(second_id, AppWindowOutcome::Focused);
+        let latest = runtime
+            .host_window_records(id)
+            .into_iter()
+            .rev()
+            .find(|record| record.key == key)
+            .unwrap();
+        assert_eq!(latest.id, second_id);
+        assert_eq!(latest.status, AppWindowRecordStatus::Focused);
+    }
+
+    /// 阻断 4/5：并发快照/重连不能让旧线程回写旧会话戳；旧会话打开结果
+    /// 在会话换代后不得再入队成功。
+    #[test]
+    fn concurrent_session_updates_keep_newest_stamp_and_reject_stale_enqueue() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-session-race");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                Some(1),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step.clone() else {
+            panic!("expected attach");
+        };
+        let stale_open_snapshot = opened.snapshot.session_generation;
+        let runtime = std::sync::Arc::new(runtime);
+        let reconnecting = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                for _ in 0..80 {
+                    runtime.reconnect(id, Some(1)).unwrap();
+                }
+            })
+        };
+        let snapshotting = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                for _ in 0..80 {
+                    let _ = runtime.snapshot(id, Some(1)).unwrap();
+                }
+            })
+        };
+        reconnecting.join().unwrap();
+        snapshotting.join().unwrap();
+        let current = runtime.snapshot(id, Some(1)).unwrap();
+        let latest_session = current.session_generation;
+        assert!(latest_session > stale_open_snapshot);
+        assert!(runtime.observe_host_window(HostWindowObservation::new(
+            id,
+            Some(1),
+            latest_session,
+            key,
+            AppWindowOutcome::Presented,
+            "工作台",
+        )));
+        assert!(!runtime.observe_host_window(HostWindowObservation::new(
+            id,
+            Some(1),
+            stale_open_snapshot,
+            key,
+            AppWindowOutcome::Presented,
+            "工作台",
+        )));
+        let before = runtime.host_window_records(id).len();
+        let identity = AppWindowIdentity::from_window_info(current.window(key).unwrap());
+        let error = runtime
+            .enqueue_host_window(
+                HostWindowRoute {
+                    machine: id,
+                    generation: Some(1),
+                    requested_by: "工作台",
+                    client_id: "workbench:local",
+                },
+                stale_open_snapshot,
+                identity,
+                AppWindowRequestKind::Ensure,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::StaleGeneration);
+        assert_eq!(runtime.host_window_records(id).len(), before);
+        assert!(
+            runtime
+                .take_host_window_requests(|_| Ok(Some(1)))
+                .requests
+                .is_empty()
+        );
+    }
+
+    /// 阻断 6：宿主窗口关闭后清除展示记录，窗口列表不再保留旧 presented；
+    /// 旧会话的迟到关闭通知不删除新会话同键记录。
+    #[test]
+    fn forgetting_closed_host_window_clears_presentation_scoped_to_session() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-forget");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                Some(1),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let session_generation = opened.snapshot.session_generation;
+        assert!(runtime.observe_host_window(HostWindowObservation::new(
+            id,
+            Some(1),
+            session_generation,
+            key,
+            AppWindowOutcome::Presented,
+            "工作台",
+        )));
+        assert!(
+            runtime
+                .host_window_records(id)
+                .iter()
+                .any(|record| record.key == key)
+        );
+        assert!(!runtime.forget_host_window(id, Some(1), session_generation + 1, key));
+        assert!(runtime.forget_host_window(id, Some(1), session_generation, key));
+        assert!(runtime.host_window_records(id).is_empty());
+    }
+
+    /// 阻断 8：接管取消后的终态不能被迟到观察覆盖，也不能让带请求号的
+    /// 旧观察重新追加 presented。
+    #[test]
+    fn cancelled_request_rejects_late_observation_without_revival() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-cancel-observe");
+        let id = machine();
+        runtime.refresh(id, None).unwrap();
+        runtime
+            .add(
+                id,
+                None,
+                GroupKind::DetachedWindow,
+                vec!["com.apple.Safari".to_owned()],
+            )
+            .unwrap();
+        let shortcut = runtime
+            .with_service(id, None, false, |service| {
+                service.export_shortcut("com.apple.Safari", OpenMode::DetachedWindow)
+            })
+            .unwrap();
+        let opened = runtime
+            .activate_shortcut(&shortcut, ShortcutDispatch::Confirmed, None)
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let session_generation = opened.snapshot.session_generation;
+        let taken = runtime.take_host_window_requests(|_| Ok(None)).requests;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(runtime.stop_host_window_requests("测试接管"), 1);
+        let before = runtime.host_window_records(id).len();
+        let observation = HostWindowObservation::new(
+            id,
+            None,
+            session_generation,
+            key,
+            AppWindowOutcome::Presented,
+            "工作台",
+        );
+        assert!(!runtime.observe_host_window(observation.clone()));
+        assert!(!runtime.observe_host_window(observation.with_request_id(taken[0].id)));
+        let after = runtime.host_window_records(id);
+        assert_eq!(after.len(), before);
+        assert_eq!(after[0].status, AppWindowRecordStatus::Cancelled);
+    }
+
+    /// 阻断 3/5：同窗口已取走的 Ensure 请求仍可被新的 Ensure 合并，不会
+    /// 产生第二条记录；较低引擎代次迟到时被拒绝，不能把服务回退旧代次。
+    #[test]
+    fn dispatching_ensure_dedups_and_stale_generation_cannot_regress() {
+        let (_temp, _channel, runtime) = fixture_runtime("host-window-dedup-stale-gen");
+        let id = machine();
+        runtime.refresh(id, Some(2)).unwrap();
+        let launch = || {
+            runtime
+                .launch(&AppOpenCommand {
+                    machine: id,
+                    generation: Some(2),
+                    bundle: "com.apple.Safari",
+                    mode: OpenMode::DetachedWindow,
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap()
+        };
+        let first = launch();
+        let first_id = first.request.as_ref().expect("request view").id;
+        let taken = runtime.take_host_window_requests(|_| Ok(Some(2))).requests;
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            runtime.host_window_records(id)[0].status,
+            AppWindowRecordStatus::Dispatching
+        );
+        let duplicate = launch();
+        assert_eq!(
+            duplicate.request.as_ref().expect("request view").id,
+            first_id
+        );
+        assert_eq!(runtime.host_window_records(id).len(), 1);
+        let stale = runtime.snapshot(id, Some(1)).unwrap_err();
+        assert_eq!(stale.code(), ServiceErrorCode::StaleGeneration);
+        assert_eq!(
+            runtime.snapshot(id, Some(2)).unwrap().machine_generation,
+            Some(2)
+        );
+    }
+
+    /// 阻断 3：裸 `None` 停机快照不能把运行中的服务复位；管理器锁内现场解析
+    /// 确认真正停机时才允许 None，重启到更高代次后仍可正常绑定。
+    #[test]
+    fn stale_stopped_generation_cannot_reset_running_service() {
+        let (_temp, _channel, runtime) = fixture_runtime("stale-stopped-generation");
+        let id = machine();
+        runtime.refresh(id, Some(7)).unwrap();
+        let error = runtime.snapshot(id, None).unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::StaleGeneration);
+        assert_eq!(
+            runtime.snapshot(id, Some(7)).unwrap().machine_generation,
+            Some(7)
+        );
+
+        // 模拟管理器装配的锁内解析器：仓储代次在锁内被读取，停机后的 None
+        // 是新鲜结果可以复位；旧线程拿旧 None 时解析器读到当前 Some(7)。
+        let (_temp2, _channel2, managed) = fixture_runtime("managed-generation-resolver");
+        let id2 = machine();
+        let repo_generation = Arc::new(Mutex::new(Some(7u64)));
+        let observed = repo_generation.clone();
+        managed.set_generation_resolver(Arc::new(move |_machine| Ok(*observed.lock().unwrap())));
+        managed.snapshot(id2, Some(7)).unwrap();
+        // 传入旧 None，但锁内解析仍为当前 Some(7)：按当前代次绑定，不回退。
+        let current = managed.snapshot(id2, None).unwrap();
+        assert_eq!(current.machine_generation, Some(7));
+        // 现场解析确认停机：允许 None；再启动到更高代次仍被接受。
+        *repo_generation.lock().unwrap() = None;
+        let stopped = managed.snapshot(id2, Some(7)).unwrap();
+        assert_eq!(stopped.machine_generation, None);
+        *repo_generation.lock().unwrap() = Some(8);
+        let restarted = managed.snapshot(id2, None).unwrap();
+        assert_eq!(restarted.machine_generation, Some(8));
+    }
+
+    /// 阻断 1：锁外预读的旧 None 被锁内 resolver 覆盖为 Some(5) 后，
+    /// 启动与后续入队必须使用同一个真实代次，不能启动已发生却因旧 route 报旧代次。
+    #[test]
+    fn lock_resolved_generation_is_used_for_route_and_enqueue() {
+        let (_temp, _channel, runtime) = fixture_runtime("route-generation-consistency");
+        let id = machine();
+        runtime.refresh(id, None).unwrap();
+        runtime
+            .add(
+                id,
+                None,
+                GroupKind::DetachedWindow,
+                vec!["com.apple.Safari".to_owned()],
+            )
+            .unwrap();
+        runtime.set_generation_resolver(Arc::new(|_machine| Ok(Some(5))));
+        let outcome = runtime
+            .launch(&AppOpenCommand {
+                machine: id,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        assert_eq!(outcome.status, AppControlStatus::Accepted);
+        assert_eq!(outcome.snapshot.machine_generation, Some(5));
+        assert_eq!(
+            outcome.request.as_ref().map(|request| request.status),
+            Some(AppWindowRecordStatus::Queued)
+        );
+        let records = runtime.host_window_records(id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].machine_generation, Some(5));
+        assert_eq!(records[0].status, AppWindowRecordStatus::Queued);
+
+        // Focus 入队同样使用锁内解析后的实际代次，而不是调用方旧 None。
+        let key = records[0].key;
+        let focus_error = runtime
+            .focus_window(&AppWindowFocusCommand {
+                machine: id,
+                generation: None,
+                key,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "cli",
+                client_id: "cli",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap_err();
+        assert_eq!(focus_error.code(), ServiceErrorCode::OperationInProgress);
+        assert!(runtime.host_window_records(id).iter().any(|record| {
+            record.kind == AppWindowRequestKind::Focus && record.machine_generation == Some(5)
+        }));
+    }
+
+    /// 阻断 2：帧轮询不读库/不调用代次解析器；仅在生命周期动作使缓存失效后
+    /// 解析一次，后续帧继续命中内存缓存。
+    #[test]
+    fn frame_poll_uses_cached_generation_without_rereading_each_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_temp, _channel, runtime) = fixture_runtime("frame-generation-cache");
+        let id = machine();
+        runtime.refresh(id, Some(3)).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                Some(3),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        runtime.set_generation_resolver(Arc::new(move |_machine| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(3))
+        }));
+        // 连续帧可能因夹具帧预算返回 Idle，但都必须走到同一流且不触发解析器。
+        for index in 0..4 {
+            let poll = runtime.next_frame(id, None, key, 0, 10).unwrap();
+            assert!(
+                matches!(poll, AppsFramePoll::Frame(_) | AppsFramePoll::Idle),
+                "{poll:?}"
+            );
+            if index == 0 {
+                // 夹具首帧仍应真实通过校验，证明走的是帧路径而非 NotStreaming。
+                assert!(matches!(poll, AppsFramePoll::Frame(_)), "{poll:?}");
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        runtime.invalidate_frame_generation(id);
+        let poll = runtime.next_frame(id, None, key, 0, 10).unwrap();
+        assert!(
+            matches!(poll, AppsFramePoll::Frame(_) | AppsFramePoll::Idle),
+            "{poll:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for _ in 0..3 {
+            let poll = runtime.next_frame(id, None, key, 0, 10).unwrap();
+            assert!(
+                matches!(poll, AppsFramePoll::Frame(_) | AppsFramePoll::Idle),
+                "{poll:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// 修阻断 1：open 副作用与宿主请求入队必须在同一服务锁内；重连在 open
+    /// 阻塞期间只能等待服务锁，不能夹在副作用和入队之间让 launch 报旧代次。
+    #[test]
+    fn open_side_effect_and_enqueue_are_atomic_against_reconnect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_temp, channel, runtime) = fixture_runtime("open-enqueue-atomic");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let entered = entered.clone();
+            let gate = gate.clone();
+            channel.set_open_hook(Arc::new(move || {
+                let mut started = entered.0.lock().unwrap();
+                *started = true;
+                entered.1.notify_all();
+                drop(started);
+                let mut released = gate.0.lock().unwrap();
+                while !*released {
+                    released = gate.1.wait(released).unwrap();
+                }
+            }));
+        }
+        let runtime = Arc::new(runtime);
+        let launch_runtime = runtime.clone();
+        let launch = std::thread::spawn(move || {
+            let cancel = CancelToken::new();
+            launch_runtime.launch(&AppOpenCommand {
+                machine: id,
+                generation: Some(1),
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 100,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &cancel,
+            })
+        });
+        {
+            let mut started = entered.0.lock().unwrap();
+            while !*started {
+                started = entered.1.wait(started).unwrap();
+            }
+        }
+        let reconnect_done = Arc::new(AtomicBool::new(false));
+        let (reconnect_started_tx, reconnect_started_rx) = std::sync::mpsc::channel();
+        let reconnect = {
+            let runtime = runtime.clone();
+            let done = reconnect_done.clone();
+            std::thread::spawn(move || {
+                let _ = reconnect_started_tx.send(());
+                let result = runtime.reconnect(id, Some(1));
+                done.store(true, Ordering::SeqCst);
+                result
+            })
+        };
+        reconnect_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reconnect 线程应已启动");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !reconnect_done.load(Ordering::SeqCst),
+            "reconnect 不能在 open+入队临界区中途完成"
+        );
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        let outcome = launch.join().unwrap().expect("launch 不能先启动再报旧代次");
+        assert_eq!(channel.launch_count(), 1);
+        assert_eq!(outcome.snapshot.machine_generation, Some(1));
+        reconnect.join().unwrap().unwrap();
+        let records = runtime.host_window_records(id);
+        let request = records
+            .iter()
+            .find(|record| record.requested_by == "codex")
+            .expect("打开时必须已在同一锁内登记宿主请求");
+        assert_eq!(request.session_generation, 1);
+        assert_eq!(request.status, AppWindowRecordStatus::Expired);
+        assert!(records.iter().all(|record| record.requested_by != "codex"
+            || record.status != AppWindowRecordStatus::Queued));
+    }
+
+    /// 修阻断 2：失效等待服务锁，旧帧解析结果无法在失效后回填缓存。
+    #[test]
+    fn invalidation_cannot_be_backfilled_by_inflight_generation_resolution() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (_temp, _channel, runtime) = fixture_runtime("cache-invalidation-race");
+        let id = machine();
+        runtime.refresh(id, Some(3)).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                Some(3),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let calls = calls.clone();
+            let entered = entered.clone();
+            let gate = gate.clone();
+            runtime.set_generation_resolver(Arc::new(move |_machine| {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    let mut in_resolver = entered.0.lock().unwrap();
+                    *in_resolver = true;
+                    entered.1.notify_all();
+                    drop(in_resolver);
+                    let mut released = gate.0.lock().unwrap();
+                    while !*released {
+                        released = gate.1.wait(released).unwrap();
+                    }
+                }
+                Ok(Some(3))
+            }));
+        }
+        runtime.invalidate_frame_generation(id);
+        let runtime = Arc::new(runtime);
+        let frame_runtime = runtime.clone();
+        let frame = std::thread::spawn(move || frame_runtime.next_frame(id, None, key, 0, 10));
+        {
+            let mut in_resolver = entered.0.lock().unwrap();
+            while !*in_resolver {
+                in_resolver = entered.1.wait(in_resolver).unwrap();
+            }
+        }
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidate = {
+            let runtime = runtime.clone();
+            let invalidated = invalidated.clone();
+            std::thread::spawn(move || {
+                runtime.invalidate_frame_generation(id);
+                invalidated.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !invalidated.load(Ordering::SeqCst),
+            "失效必须等待正在解析并回写缓存的帧路径释放服务锁"
+        );
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        let poll = frame.join().unwrap().unwrap();
+        assert!(
+            matches!(poll, AppsFramePoll::Frame(_) | AppsFramePoll::Idle),
+            "{poll:?}"
+        );
+        invalidate.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // 失效在旧结果回写之后执行：下一帧必须重新解析，证明旧结果没回填缓存。
+        let poll = runtime.next_frame(id, None, key, 0, 10).unwrap();
+        assert!(
+            matches!(poll, AppsFramePoll::Frame(_) | AppsFramePoll::Idle),
+            "{poll:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// 修阻断 3：输入/焦点/尺寸热路径使用代次缓存，稳定状态零解析，失效后只解析一次。
+    #[test]
+    fn hot_input_focus_size_paths_use_generation_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_temp, _channel, runtime) = fixture_runtime("hot-paths-generation-cache");
+        let id = machine();
+        runtime.refresh(id, Some(3)).unwrap();
+        let opened = runtime
+            .open(
+                id,
+                Some(3),
+                "com.apple.Safari".to_owned(),
+                OpenMode::DetachedWindow,
+            )
+            .unwrap();
+        let AppsOpenStep::Attach { key, .. } = opened.step else {
+            panic!("expected attach");
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        runtime.set_generation_resolver(Arc::new(move |_machine| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(3))
+        }));
+        runtime
+            .window_command(id, None, key, AppsWindowCommand::FocusLost)
+            .unwrap();
+        runtime.request_size(id, None, key, 800, 600).unwrap();
+        let _ = runtime.send_input(
+            id,
+            None,
+            key,
+            AppsInputEvent::Key {
+                key: "a".to_owned(),
+                modifiers: AppsKeyModifiers::default(),
+                pressed: true,
+            },
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        runtime.invalidate_frame_generation(id);
+        runtime.request_size(id, None, key, 801, 601).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        runtime.request_size(id, None, key, 802, 602).unwrap();
+        runtime
+            .window_command(id, None, key, AppsWindowCommand::FocusLost)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// 修队列满：第 9 条 launch/attach 在预留阶段就被拒绝，不能先调用适配器或
+    /// 绑定窗口；失败的 attach 与成功入队的操作都必须正确释放/提交预留槽位。
+    #[test]
+    fn full_queue_rejects_before_side_effect_and_reservations_balance() {
+        let (_temp, channel, runtime) = fixture_runtime("queue-full-reservation");
+        let first = machine();
+        let second = machine();
+        let third = machine();
+        for id in [first, second, third] {
+            runtime.refresh(id, None).unwrap();
+        }
+        let bundles = [
+            "com.apple.finder",
+            "com.apple.Safari",
+            "com.apple.TextEdit",
+            "com.apple.Terminal",
+        ];
+        for bundle in bundles {
+            let outcome = runtime
+                .launch(&AppOpenCommand {
+                    machine: first,
+                    generation: None,
+                    bundle,
+                    mode: OpenMode::DetachedWindow,
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap();
+            assert_eq!(outcome.status, AppControlStatus::Accepted);
+        }
+        for bundle in &bundles[..3] {
+            runtime
+                .launch(&AppOpenCommand {
+                    machine: second,
+                    generation: None,
+                    bundle,
+                    mode: OpenMode::DetachedWindow,
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap();
+        }
+        let queued_before =
+            runtime.host_window_records(first).len() + runtime.host_window_records(second).len();
+        assert_eq!(queued_before, 7);
+        // 队列只剩 1 个槽位：多次失败的 attach 必须每次释放预留，不能泄漏槽位。
+        for _ in 0..5 {
+            let error = runtime
+                .attach(&AppAttachCommand {
+                    machine: third,
+                    generation: None,
+                    bundle: "not-a-bundle",
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap_err();
+            assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+        }
+        assert_eq!(
+            runtime.host_window_records(first).len() + runtime.host_window_records(second).len(),
+            queued_before
+        );
+        assert!(runtime.snapshot(third, None).unwrap().windows.is_empty());
+
+        // 第 8 条落位成功，预留被提交为实际请求。
+        runtime
+            .launch(&AppOpenCommand {
+                machine: third,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        assert_eq!(runtime.host_window_records(third).len(), 1);
+        let windows_after_eighth = runtime.snapshot(third, None).unwrap();
+        assert_eq!(windows_after_eighth.windows.len(), 1);
+        let launch_count_after_eighth = channel.launch_count();
+
+        // 队列已满：launch 与 attach 都必须在触达适配器前拒绝，窗口与记录不变。
+        let launch_error = runtime
+            .launch(&AppOpenCommand {
+                machine: third,
+                generation: None,
+                bundle: "com.apple.Terminal",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap_err();
+        assert_eq!(launch_error.code(), ServiceErrorCode::OperationInProgress);
+        let attach_error = runtime
+            .attach(&AppAttachCommand {
+                machine: third,
+                generation: None,
+                bundle: "com.apple.Terminal",
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap_err();
+        assert_eq!(attach_error.code(), ServiceErrorCode::OperationInProgress);
+        assert_eq!(channel.launch_count(), launch_count_after_eighth);
+        assert_eq!(runtime.host_window_records(third).len(), 1);
+        assert_eq!(
+            runtime.snapshot(third, None).unwrap().windows.len(),
+            windows_after_eighth.windows.len()
+        );
+    }
+
+    /// 修 launch/attach 结果合并：app_launch 阻塞在 open 时并发 app_attach 不能
+    /// 复用 launched=true 结果；反向 app_attach 先失败也不能吞掉并发 app_launch。
+    #[test]
+    fn launch_and_attach_do_not_share_single_flight_results() {
+        // launch 是 leader：open 阻塞期间 attach 只能等待服务锁，随后按仅附着语义返回。
+        let (_temp, channel, runtime) = fixture_runtime("launch-attach-forward");
+        let id = machine();
+        runtime.refresh(id, Some(1)).unwrap();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let entered = entered.clone();
+            let gate = gate.clone();
+            channel.set_open_hook(Arc::new(move || {
+                let mut started = entered.0.lock().unwrap();
+                *started = true;
+                entered.1.notify_all();
+                drop(started);
+                let mut released = gate.0.lock().unwrap();
+                while !*released {
+                    released = gate.1.wait(released).unwrap();
+                }
+            }));
+        }
+        let runtime = Arc::new(runtime);
+        let launch_runtime = runtime.clone();
+        let launch = std::thread::spawn(move || {
+            launch_runtime.launch(&AppOpenCommand {
+                machine: id,
+                generation: Some(1),
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 20,
+                requested_by: "launch-client",
+                client_id: "launch-client",
+                cancel: &CancelToken::new(),
+            })
+        });
+        {
+            let mut started = entered.0.lock().unwrap();
+            while !*started {
+                started = entered.1.wait(started).unwrap();
+            }
+        }
+        let attach_runtime = runtime.clone();
+        let attach = std::thread::spawn(move || {
+            attach_runtime.attach(&AppAttachCommand {
+                machine: id,
+                generation: Some(1),
+                bundle: "com.apple.Safari",
+                expect_generation: None,
+                wait_millis: 20,
+                requested_by: "attach-client",
+                client_id: "attach-client",
+                cancel: &CancelToken::new(),
+            })
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        let launch_outcome = launch.join().unwrap().unwrap();
+        let attach_outcome = attach.join().unwrap().unwrap();
+        assert!(launch_outcome.launched);
+        assert!(!attach_outcome.launched);
+        assert_ne!(attach_outcome.step, AppOpenStepKind::LaunchInGuest);
+        assert!(attach_outcome.step.reuses_existing());
+        assert_eq!(channel.launch_count(), 1);
+
+        // attach 是 leader：list_windows 阻塞期间 launch 等待服务锁；attach 因未启动
+        // 失败后，launch 必须独立启动一次，不能被 attach 的错误吞掉。
+        let (_temp2, channel2, runtime2) = fixture_runtime("launch-attach-reverse");
+        let id2 = machine();
+        runtime2.refresh(id2, Some(1)).unwrap();
+        let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let entered2 = entered2.clone();
+            let gate2 = gate2.clone();
+            channel2.set_list_windows_hook(Arc::new(move || {
+                let mut started = entered2.0.lock().unwrap();
+                *started = true;
+                entered2.1.notify_all();
+                drop(started);
+                let mut released = gate2.0.lock().unwrap();
+                while !*released {
+                    released = gate2.1.wait(released).unwrap();
+                }
+            }));
+        }
+        let runtime2 = Arc::new(runtime2);
+        let attach_runtime = runtime2.clone();
+        let attach = std::thread::spawn(move || {
+            attach_runtime.attach(&AppAttachCommand {
+                machine: id2,
+                generation: Some(1),
+                bundle: "com.apple.Safari",
+                expect_generation: None,
+                wait_millis: 20,
+                requested_by: "attach-client",
+                client_id: "attach-client",
+                cancel: &CancelToken::new(),
+            })
+        });
+        {
+            let mut started = entered2.0.lock().unwrap();
+            while !*started {
+                started = entered2.1.wait(started).unwrap();
+            }
+        }
+        let launch_runtime = runtime2.clone();
+        let launch = std::thread::spawn(move || {
+            launch_runtime.launch(&AppOpenCommand {
+                machine: id2,
+                generation: Some(1),
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 20,
+                requested_by: "launch-client",
+                client_id: "launch-client",
+                cancel: &CancelToken::new(),
+            })
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let mut released = gate2.0.lock().unwrap();
+            *released = true;
+            gate2.1.notify_all();
+        }
+        let attach_error = attach.join().unwrap().unwrap_err();
+        assert_eq!(attach_error.code(), ServiceErrorCode::NotFound);
+        let launch_outcome = launch.join().unwrap().unwrap();
+        assert!(launch_outcome.launched);
+        assert_eq!(channel2.launch_count(), 1);
+    }
+
+    /// 修到期队列：预留前先清扫 TTL 已过的排队请求，不能因旧请求占满而
+    /// 永远拒绝下一次控制打开。
+    #[test]
+    fn expired_queued_requests_are_swept_before_reservation() {
+        let (_temp, _channel, runtime) = fixture_runtime("queue-expiry-sweep");
+        let first = machine();
+        let second = machine();
+        let third = machine();
+        let fresh = machine();
+        for id in [first, second, third, fresh] {
+            runtime.refresh(id, None).unwrap();
+        }
+        let bundles = [
+            "com.apple.finder",
+            "com.apple.Safari",
+            "com.apple.TextEdit",
+            "com.apple.Terminal",
+        ];
+        let launch = |id: MachineId, bundle: &str| {
+            runtime
+                .launch(&AppOpenCommand {
+                    machine: id,
+                    generation: None,
+                    bundle,
+                    mode: OpenMode::DetachedWindow,
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap()
+        };
+        for bundle in bundles {
+            launch(first, bundle);
+        }
+        for id in [second, third] {
+            launch(id, "com.apple.finder");
+            launch(id, "com.apple.Safari");
+        }
+        assert_eq!(
+            runtime.host_window_records(first).len()
+                + runtime.host_window_records(second).len()
+                + runtime.host_window_records(third).len(),
+            8
+        );
+        // 不清扫任何其他路径，直接把 8 条排队请求推到过期后再次控制打开。
+        runtime.force_host_window_expiry_for_test();
+        let outcome = runtime
+            .launch(&AppOpenCommand {
+                machine: fresh,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .expect("过期排队请求应被预留前清扫");
+        assert_eq!(outcome.status, AppControlStatus::Accepted);
+        assert_eq!(runtime.host_window_records(fresh).len(), 1);
+        assert_eq!(
+            runtime.host_window_records(fresh)[0].status,
+            AppWindowRecordStatus::Queued
+        );
+        assert!(
+            runtime
+                .host_window_records(first)
+                .iter()
+                .all(|record| record.status.is_final())
+        );
+        assert!(
+            runtime
+                .host_window_records(second)
+                .iter()
+                .all(|record| record.status.is_final())
+        );
+    }
+
+    /// 修快速启动预留：quick_launch 不预留队列槽位，也不受满队列阻断；同时
+    /// 队列满时 expected_generation 校验必须先于队列满返回 StaleGeneration。
+    #[test]
+    fn quick_launch_does_not_reserve_and_pre_error_checks_win_over_full_queue() {
+        let (_temp, _channel, runtime) = fixture_runtime("quick-launch-no-reserve");
+        let first = machine();
+        let second = machine();
+        let third_fill = machine();
+        let quick_machine = machine();
+        for id in [first, second, third_fill, quick_machine] {
+            runtime.refresh(id, None).unwrap();
+        }
+        let bundles = [
+            "com.apple.finder",
+            "com.apple.Safari",
+            "com.apple.TextEdit",
+            "com.apple.Terminal",
+        ];
+        let launch_detached = |id: MachineId, bundle: &str| {
+            runtime
+                .launch(&AppOpenCommand {
+                    machine: id,
+                    generation: None,
+                    bundle,
+                    mode: OpenMode::DetachedWindow,
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap()
+        };
+        for bundle in bundles {
+            launch_detached(first, bundle);
+        }
+        for id in [second, third_fill] {
+            launch_detached(id, "com.apple.finder");
+            launch_detached(id, "com.apple.Safari");
+        }
+        assert_eq!(
+            runtime.host_window_records(first).len()
+                + runtime.host_window_records(second).len()
+                + runtime.host_window_records(third_fill).len(),
+            8
+        );
+        // 满队列下快速启动仍然能在来宾桌面执行，不产生宿主窗口请求。
+        let quick = runtime
+            .launch(&AppOpenCommand {
+                machine: quick_machine,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::QuickLaunch,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .expect("快速启动不需要宿主队列槽位");
+        assert_eq!(quick.status, AppControlStatus::Accepted);
+        assert!(runtime.host_window_records(quick_machine).is_empty());
+
+        // 满队列下，错误优先级不能被队列满掩盖。
+        let stale = runtime
+            .attach(&AppAttachCommand {
+                machine: quick_machine,
+                generation: None,
+                bundle: "not-a-bundle",
+                expect_generation: Some(99),
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap_err();
+        assert_eq!(stale.code(), ServiceErrorCode::StaleGeneration);
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        let cancel_error = runtime
+            .attach(&AppAttachCommand {
+                machine: quick_machine,
+                generation: None,
+                bundle: "com.apple.Safari",
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &cancelled,
+            })
+            .unwrap_err();
+        assert_eq!(cancel_error.code(), ServiceErrorCode::Cancelled);
+
+        // 队列 7 条时，阻塞中的快速启动 open 不占第 8 槽；另一台机器可并发
+        // 成功预留并登记独立窗口请求。
+        let (_temp2, channel2, runtime2) = fixture_runtime("quick-launch-slot-free");
+        let left = machine();
+        let right = machine();
+        let quick_machine = machine();
+        let blocked = machine();
+        for id in [left, right, quick_machine, blocked] {
+            runtime2.refresh(id, None).unwrap();
+        }
+        for id in [left, right] {
+            for (index, bundle) in bundles.iter().enumerate() {
+                if id == right && index == 3 {
+                    continue;
+                }
+                runtime2
+                    .launch(&AppOpenCommand {
+                        machine: id,
+                        generation: None,
+                        bundle,
+                        mode: OpenMode::DetachedWindow,
+                        expect_generation: None,
+                        wait_millis: 0,
+                        requested_by: "codex",
+                        client_id: "codex",
+                        cancel: &CancelToken::new(),
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            runtime2.host_window_records(left).len() + runtime2.host_window_records(right).len(),
+            7
+        );
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let entered = entered.clone();
+            let gate = gate.clone();
+            channel2.set_open_hook(Arc::new(move || {
+                let mut started = entered.0.lock().unwrap();
+                *started = true;
+                entered.1.notify_all();
+                drop(started);
+                let mut released = gate.0.lock().unwrap();
+                while !*released {
+                    released = gate.1.wait(released).unwrap();
+                }
+            }));
+        }
+        let runtime2 = Arc::new(runtime2);
+        let quick_runtime = runtime2.clone();
+        let quick_launch = std::thread::spawn(move || {
+            quick_runtime.launch(&AppOpenCommand {
+                machine: quick_machine,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::QuickLaunch,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+        });
+        {
+            let mut started = entered.0.lock().unwrap();
+            while !*started {
+                started = entered.1.wait(started).unwrap();
+            }
+        }
+        let detached = runtime2
+            .launch(&AppOpenCommand {
+                machine: blocked,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .expect("快速启动阻塞期间不应占用队列第 8 槽");
+        assert_eq!(detached.status, AppControlStatus::Accepted);
+        assert_eq!(runtime2.host_window_records(blocked).len(), 1);
+        {
+            let mut released = gate.0.lock().unwrap();
+            *released = true;
+            gate.1.notify_all();
+        }
+        let quick_outcome = quick_launch.join().unwrap().unwrap();
+        assert_eq!(quick_outcome.status, AppControlStatus::Accepted);
+        assert!(runtime2.host_window_records(quick_machine).is_empty());
+    }
+
+    /// 修快速启动语义：已有代理时 quick_launch 落到 Focus/Attach 也不得登记
+    /// 宿主请求或占用队列槽位，不应等待展示；独立窗口模式仍占用并展示。
+    #[test]
+    fn quick_launch_with_existing_proxy_never_enqueues_or_waits() {
+        let (_temp, _channel, runtime) = fixture_runtime("quick-launch-existing-proxy");
+        let proxy = machine();
+        runtime.refresh(proxy, None).unwrap();
+        runtime
+            .launch(&AppOpenCommand {
+                machine: proxy,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::DetachedWindow,
+                expect_generation: None,
+                wait_millis: 0,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        let taken = runtime.take_host_window_requests(|_| Ok(None)).requests;
+        assert_eq!(taken.len(), 1);
+        runtime.report_host_window(taken[0].id, AppWindowOutcome::Presented);
+        let records = runtime.host_window_records(proxy);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, AppWindowRecordStatus::Presented);
+
+        // 队列空且已有代理：quick_launch 直接 Accepted、presentation 为 None。
+        let started = Instant::now();
+        let quick = runtime
+            .launch(&AppOpenCommand {
+                machine: proxy,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::QuickLaunch,
+                expect_generation: None,
+                wait_millis: 1_000,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(quick.status, AppControlStatus::Accepted);
+        assert!(quick.request.is_none());
+        assert_eq!(runtime.host_window_records(proxy).len(), 1);
+        assert!(
+            runtime
+                .take_host_window_requests(|_| Ok(None))
+                .requests
+                .is_empty()
+        );
+
+        // 本地磁贴的快速启动同样不产生宿主请求。
+        let local = runtime
+            .open_local(
+                proxy,
+                None,
+                "com.apple.Safari".to_owned(),
+                OpenMode::QuickLaunch,
+            )
+            .unwrap();
+        assert!(matches!(local.step, AppsOpenStep::Focus { .. }));
+        assert_eq!(runtime.host_window_records(proxy).len(), 1);
+        assert!(
+            runtime
+                .take_host_window_requests(|_| Ok(None))
+                .requests
+                .is_empty()
+        );
+
+        // 预置 7 条其他机器的排队请求；已有代理的 quick_launch 不得占用第 8 槽。
+        let fillers = [machine(), machine(), machine()];
+        for id in fillers {
+            runtime.refresh(id, None).unwrap();
+        }
+        let launch_detached = |id: MachineId, bundle: &str| {
+            runtime
+                .launch(&AppOpenCommand {
+                    machine: id,
+                    generation: None,
+                    bundle,
+                    mode: OpenMode::DetachedWindow,
+                    expect_generation: None,
+                    wait_millis: 0,
+                    requested_by: "codex",
+                    client_id: "codex",
+                    cancel: &CancelToken::new(),
+                })
+                .unwrap()
+        };
+        for id in [fillers[0], fillers[1]] {
+            launch_detached(id, "com.apple.finder");
+            launch_detached(id, "com.apple.Safari");
+            launch_detached(id, "com.apple.Terminal");
+        }
+        launch_detached(fillers[2], "com.apple.finder");
+        assert_eq!(
+            fillers
+                .iter()
+                .map(|id| runtime.host_window_records(*id).len())
+                .sum::<usize>(),
+            7
+        );
+        let started = Instant::now();
+        let quick_full = runtime
+            .launch(&AppOpenCommand {
+                machine: proxy,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::QuickLaunch,
+                expect_generation: None,
+                wait_millis: 1_000,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(quick_full.status, AppControlStatus::Accepted);
+        assert!(quick_full.request.is_none());
+        assert_eq!(runtime.host_window_records(proxy).len(), 1);
+        assert_eq!(
+            fillers
+                .iter()
+                .map(|id| runtime.host_window_records(*id).len())
+                .sum::<usize>(),
+            7
+        );
+        // 第 8 槽仍可被独立窗口请求占用。
+        let fresh = machine();
+        runtime.refresh(fresh, None).unwrap();
+        let detached = launch_detached(fresh, "com.apple.Safari");
+        assert_eq!(detached.status, AppControlStatus::Accepted);
+        assert_eq!(runtime.host_window_records(fresh).len(), 1);
+
+        // 队列已满 8 条时，已有代理的 quick_launch 仍不登记请求也不报满队列。
+        let quick_when_full = runtime
+            .launch(&AppOpenCommand {
+                machine: proxy,
+                generation: None,
+                bundle: "com.apple.Safari",
+                mode: OpenMode::QuickLaunch,
+                expect_generation: None,
+                wait_millis: 1_000,
+                requested_by: "codex",
+                client_id: "codex",
+                cancel: &CancelToken::new(),
+            })
+            .unwrap();
+        assert_eq!(quick_when_full.status, AppControlStatus::Accepted);
+        assert!(quick_when_full.request.is_none());
+        assert_eq!(runtime.host_window_records(proxy).len(), 1);
+        assert_eq!(runtime.host_window_records(fresh).len(), 1);
     }
 }

@@ -2576,8 +2576,13 @@ fn window_list_json(snapshot: &AppsSnapshot, records: &[AppWindowRecord]) -> Val
         .windows
         .iter()
         .map(|window| {
-            // 记录按创建顺序保存，倒序取第一个即“最近一条”。
-            let record = records.iter().rev().find(|record| record.key == window.key);
+            let record = latest_presentation_record(
+                records,
+                snapshot.machine,
+                snapshot.machine_generation,
+                snapshot.session_generation,
+                window.key,
+            );
             json!({
                 "key": window.key,
                 "bundle_id": window.bundle_id.as_str(),
@@ -2649,6 +2654,26 @@ fn app_action_json(outcome: &AppControlOutcome) -> Value {
     })
 }
 
+/// 找到当前会话里某个窗口最近一条展示记录。
+///
+/// 为什么不能只按 `key` 匹配：窗口键只是来宾 `window_id`，机器重启或助手重连后
+/// 会被新窗口复用。必须同时匹配机器、引擎代次与助手会话代次，否则上一代的
+/// “已展示”或“已聚焦”会被错误贴到当前窗口上，控制面就变成了虚假状态。
+fn latest_presentation_record(
+    records: &[AppWindowRecord],
+    machine: MachineId,
+    machine_generation: Option<u64>,
+    session_generation: u64,
+    key: u64,
+) -> Option<&AppWindowRecord> {
+    records.iter().rev().find(|record| {
+        record.machine == machine
+            && record.machine_generation == machine_generation
+            && record.session_generation == session_generation
+            && record.key == key
+    })
+}
+
 /// 一条展示请求的公开视图。`confirmed` 是调用方判断“工作台已确认”而不需要
 /// 自己解释状态字符串的布尔值。
 fn presentation_json(view: &AppWindowRequestView) -> Value {
@@ -2669,4 +2694,49 @@ fn app_control_now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taovm_application::{AppWindowRecordStatus, AppWindowRequestKind};
+
+    /// 展示记录只能匹配同一台机器、同一引擎代次与同一助手会话；旧代次的终态
+    /// 不能贴到复用窗口键的新窗口上。
+    #[test]
+    fn presentation_lookup_is_scoped_to_machine_and_session() {
+        let machine = MachineId::new_v4();
+        let other_machine = MachineId::new_v4();
+        let make = |id: u64, machine_id: MachineId, machine_gen: Option<u64>, session: u64| {
+            AppWindowRecord {
+                id,
+                machine: machine_id,
+                machine_generation: machine_gen,
+                session_generation: session,
+                key: 42,
+                kind: AppWindowRequestKind::Ensure,
+                status: AppWindowRecordStatus::Presented,
+                requested_by: "codex".to_owned(),
+                client_id: "codex".to_owned(),
+                expires_at_millis: 1,
+                detail: None,
+            }
+        };
+        let records = vec![
+            make(1, machine, Some(1), 1),
+            make(2, machine, Some(1), 2),
+            make(3, machine, Some(2), 2),
+            make(4, other_machine, Some(2), 2),
+        ];
+        assert_eq!(
+            latest_presentation_record(&records, machine, Some(1), 2, 42).map(|record| record.id),
+            Some(2)
+        );
+        assert_eq!(
+            latest_presentation_record(&records, machine, Some(2), 2, 42).map(|record| record.id),
+            Some(3)
+        );
+        assert!(latest_presentation_record(&records, machine, Some(3), 2, 42).is_none());
+        assert!(latest_presentation_record(&records, machine, Some(1), 2, 7).is_none());
+    }
 }

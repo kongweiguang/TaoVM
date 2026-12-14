@@ -136,6 +136,8 @@ impl AppWindowRequestKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppWindowIdentity {
     pub key: AppsWindowKey,
+    /// 来宾窗口拥有者进程号；与 key/bundle 共同防止旧宿主窗口被贴到复用窗口号上。
+    pub owner_pid: u32,
     pub bundle_id: BundleId,
     pub display_name: Option<String>,
     pub role: WindowRole,
@@ -149,6 +151,7 @@ impl AppWindowIdentity {
     pub fn from_window_info(info: &AppsWindowInfo) -> Self {
         Self {
             key: info.key,
+            owner_pid: info.owner_pid,
             bundle_id: info.bundle_id.clone(),
             display_name: info.display_name.clone(),
             role: info.role,
@@ -401,6 +404,60 @@ impl AppWindowRequestView {
     }
 }
 
+/// 工作台对真实宿主窗口状态的一次观察回报。
+///
+/// 与 [`AppWindowRequest`] 不同：本地磁贴、快捷方式确认与适配器新发现的对话框
+/// 没有控制请求号，仍必须在 GPUI 主线程确认宿主窗口真的存在或失败后才记录。
+/// `machine_generation`/`session_generation` 是观察发生时的会话戳；管理器必须用
+/// 当前会话核对，拒绝迟到的旧会话回报，避免把上一代窗口的“已展示”贴到新会话
+/// 复用的窗口键上。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWindowObservation {
+    pub machine: MachineId,
+    pub machine_generation: Option<u64>,
+    pub session_generation: u64,
+    pub key: AppsWindowKey,
+    pub outcome: AppWindowOutcome,
+    /// 若这次真实建窗/置前来自某条宿主窗口请求，则携带请求号。
+    ///
+    /// 为什么要带：工作台读完请求状态到真正调用 GPUI 建窗之间可能发生接管或
+    /// 撤销；不带请求号的旧观察只能在窗口仍属于当前会话时记录，无法判断它是否
+    /// 来自已取消的请求。带请求号后，管理器能对已终态（尤其 cancelled/expired）
+    /// 的请求拒绝这次观察，工作台据此销毁刚建出的窗口，终态不会被覆盖。
+    pub request_id: Option<u64>,
+    /// 只用于展示记录里的来源说明，不参与权限判断。
+    pub requested_by: String,
+}
+
+impl HostWindowObservation {
+    /// 构造一次有界来源标签的观察回报。标签只用于解释“谁展示了这个窗口”，
+    /// 因此复用与请求相同的单行裁剪，避免平台错误或长文本撑破记录。
+    pub fn new(
+        machine: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        key: AppsWindowKey,
+        outcome: AppWindowOutcome,
+        requested_by: &str,
+    ) -> Self {
+        Self {
+            machine,
+            machine_generation,
+            session_generation,
+            key,
+            outcome,
+            request_id: None,
+            requested_by: bounded_requested_by(requested_by),
+        }
+    }
+
+    /// 绑定到触发这次窗口创建/激活的请求号；仅用于管理器校验请求终态。
+    pub const fn with_request_id(mut self, request_id: u64) -> Self {
+        self.request_id = Some(request_id);
+        self
+    }
+}
+
 /// 一次应用控制操作的结果。
 ///
 /// `status` 只描述宿主窗口；`launched` 与 `step` 描述来宾侧发生了什么。控制通道
@@ -605,6 +662,7 @@ mod tests {
             kind: AppWindowRequestKind::Ensure,
             identity: AppWindowIdentity {
                 key: 9,
+                owner_pid: 4000,
                 bundle_id: BundleId::parse("com.apple.Safari").unwrap(),
                 display_name: Some("Safari".to_owned()),
                 role: WindowRole::Main,
@@ -650,6 +708,26 @@ mod tests {
         assert_eq!(bounded_requested_by("  "), "已配对客户端");
         assert_eq!(bounded_requested_by("co\nde\x0cx"), "co de x");
         assert_eq!(bounded_requested_by(&"名".repeat(200)).chars().count(), 96);
+    }
+
+    /// 本地窗口观察也带同样的有界来源标签；旧会话的拒绝由管理器按会话戳判定，
+    /// 结构本身只表达事实，不携带可执行路径或命令。
+    #[test]
+    fn window_observation_bounds_requester_text() {
+        let observation = HostWindowObservation::new(
+            MachineId::new_v4(),
+            Some(2),
+            3,
+            9,
+            AppWindowOutcome::Presented,
+            " 工作台\n",
+        );
+        assert_eq!(observation.requested_by, "工作台");
+        assert_eq!(observation.session_generation, 3);
+        assert_eq!(observation.key, 9);
+        assert_eq!(observation.outcome, AppWindowOutcome::Presented);
+        assert_eq!(observation.request_id, None);
+        assert_eq!(observation.with_request_id(77).request_id, Some(77));
     }
 
     /// 失败原因去控制字符并截断，避免一行平台错误撑破界面。

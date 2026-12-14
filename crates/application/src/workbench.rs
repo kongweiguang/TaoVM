@@ -16,7 +16,7 @@
 use crate::activity::ActivityRecord;
 use crate::app_control::{
     AppAttachCommand, AppControlOutcome, AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome,
-    AppWindowRecord, HostWindowPull,
+    AppWindowRecord, HostWindowObservation, HostWindowPull,
 };
 use crate::app_shortcuts::{HostShortcut, HostShortcutExport, ShortcutDispatch};
 use crate::apps::{
@@ -1878,6 +1878,32 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         _request_id: u64,
         _outcome: AppWindowOutcome,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// 工作台回报一次**真实宿主窗口**观察（本地磁贴、快捷方式确认或对话框）。
+    ///
+    /// 合同：只在 GPUI 主线程确认窗口句柄存在（或创建失败）后调用；实现必须用
+    /// 当前会话戳拒绝旧会话的迟到观察，并让同一窗口的非终态展示请求按真实结果
+    /// 结算。默认无操作，因为默认后端不会创建宿主窗口。
+    fn apps_observe_host_window(
+        &self,
+        _observation: HostWindowObservation,
+    ) -> Result<bool, ServiceError> {
+        Ok(true)
+    }
+
+    /// 工作台确认某个宿主窗口已销毁，清除该窗口在当前会话下的展示记录。
+    ///
+    /// 合同：只在真实窗口关闭后调用；过期会话的销毁通知被忽略，不得删除新会话
+    /// 同名窗口键的记录。默认无操作。
+    fn apps_forget_host_window(
+        &self,
+        _id: MachineId,
+        _machine_generation: Option<u64>,
+        _session_generation: u64,
+        _key: AppsWindowKey,
     ) -> Result<(), ServiceError> {
         Ok(())
     }

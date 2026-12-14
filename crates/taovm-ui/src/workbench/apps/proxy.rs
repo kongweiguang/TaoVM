@@ -129,6 +129,8 @@ pub(super) fn proxy_window_options(
 pub(super) struct ProxyRequest {
     pub backend: Arc<dyn WorkbenchBackend>,
     pub machine: MachineId,
+    pub machine_generation: Option<u64>,
+    pub session_generation: u64,
     pub machine_name: SharedString,
     pub key: AppsWindowKey,
     pub title: SharedString,
@@ -176,12 +178,30 @@ impl FocusQueue {
     }
 }
 
+/// 快照是否带来了新的会话/引擎代次。
+///
+/// 代理窗口每次应用权威快照都更新自己的会话戳；这个纯判定用于决定是否
+/// 通知工作台更新宿主窗口条目的戳，确保重连后的关闭清除不会被旧戳拒绝。
+fn snapshot_updates_session_stamp(
+    current_machine_generation: Option<u64>,
+    current_session_generation: u64,
+    snapshot_machine_generation: Option<u64>,
+    snapshot_session_generation: u64,
+) -> bool {
+    current_machine_generation != snapshot_machine_generation
+        || current_session_generation != snapshot_session_generation
+}
+
 /// Event emitted by a proxy window after a command changed the session's window
 /// set or state. The workbench listens so a dialog adopted from the proxy's
 /// "查找对话框" action actually gets a host window instead of staying invisible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AppsWindowEvent {
-    SessionChanged,
+    SessionChanged {
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        window_live: bool,
+    },
 }
 
 impl ::gpui::EventEmitter<AppsWindowEvent> for AppsWindowView {}
@@ -190,6 +210,8 @@ impl ::gpui::EventEmitter<AppsWindowEvent> for AppsWindowView {}
 pub(super) struct AppsWindowView {
     backend: Arc<dyn WorkbenchBackend>,
     machine: MachineId,
+    machine_generation: Option<u64>,
+    session_generation: u64,
     machine_name: SharedString,
     key: AppsWindowKey,
     title: SharedString,
@@ -240,6 +262,8 @@ impl AppsWindowView {
         let ProxyRequest {
             backend,
             machine,
+            machine_generation,
+            session_generation,
             machine_name,
             key,
             title,
@@ -280,6 +304,8 @@ impl AppsWindowView {
         Self {
             backend,
             machine,
+            machine_generation,
+            session_generation,
             machine_name,
             key,
             title,
@@ -331,7 +357,10 @@ impl AppsWindowView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                this.apply_snapshot(result);
+                let changed = this.apply_snapshot(result);
+                if changed {
+                    this.emit_session_event(cx);
+                }
                 cx.notify();
             });
         })
@@ -348,18 +377,51 @@ impl AppsWindowView {
                 .background_spawn(async move { backend.apps_snapshot(id) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_snapshot(result);
+                let changed = this.apply_snapshot(result);
+                if changed {
+                    this.emit_session_event(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
+    /// 通知工作台当前真实会话戳与窗口存活相位；未选中机器的后台代理也靠它更新
+    /// 宿主窗口条目，否则重连后的关闭仍会用旧会话戳而被管理器拒绝。
+    fn emit_session_event(&self, cx: &mut Context<Self>) {
+        let window_live = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.window(self.key))
+            .is_some_and(|window| {
+                matches!(
+                    window.phase,
+                    StreamPhase::AwaitingFirstFrame | StreamPhase::Streaming
+                )
+            });
+        cx.emit(AppsWindowEvent::SessionChanged {
+            machine_generation: self.machine_generation,
+            session_generation: self.session_generation,
+            window_live,
+        });
+    }
+
     /// Keep this window's record; a missing record means the session was reset
     /// (for example a machine restart) and the window cannot pretend to be live.
-    fn apply_snapshot(&mut self, result: Result<AppsSnapshot, ServiceError>) {
+    ///
+    /// 返回会话/引擎代次是否变化：调用方据此通知工作台更新宿主窗口条目的会话戳。
+    fn apply_snapshot(&mut self, result: Result<AppsSnapshot, ServiceError>) -> bool {
         match result {
             Ok(snapshot) => {
+                let stamp_changed = snapshot_updates_session_stamp(
+                    self.machine_generation,
+                    self.session_generation,
+                    snapshot.machine_generation,
+                    snapshot.session_generation,
+                );
+                self.machine_generation = snapshot.machine_generation;
+                self.session_generation = snapshot.session_generation;
                 // A new helper session generation invalidates every pixel. Keeping
                 // the old picture would show a frame from a previous guest process.
                 if snapshot.session_generation != self.frame_generation {
@@ -398,8 +460,12 @@ impl AppsWindowView {
                     }
                 }
                 self.snapshot = Some(snapshot);
+                stamp_changed
             }
-            Err(error) => self.error = Some(error.into()),
+            Err(error) => {
+                self.error = Some(error.into());
+                false
+            }
         }
     }
 
@@ -430,7 +496,10 @@ impl AppsWindowView {
                 let next = this.focus.complete();
                 match result {
                     Ok(snapshot) => {
-                        this.apply_snapshot(Ok(snapshot));
+                        let changed = this.apply_snapshot(Ok(snapshot));
+                        if changed {
+                            this.emit_session_event(cx);
+                        }
                     }
                     Err(error) => {
                         // A focus failure before the first frame is a normal
@@ -490,7 +559,7 @@ impl AppsWindowView {
                             this.notice = Some(SharedString::from(notice));
                         }
                         this.apply_snapshot(Ok(snapshot));
-                        cx.emit(AppsWindowEvent::SessionChanged);
+                        this.emit_session_event(cx);
                     }
                     Err(error) => {
                         this.apply_snapshot(Err(error));
@@ -508,7 +577,13 @@ impl AppsWindowView {
     fn close_retaining(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         let id = self.machine;
+        let machine_generation = self.machine_generation;
+        let session_generation = self.session_generation;
         let key = self.key;
+        // 宿主管家清除展示记录是纯内存短临界区，先同步执行，确保窗口关闭事件
+        // 返回前 `window_list` 不再看到旧 presented；旧会话戳由管理器忽略，
+        // 不误删新会话同键窗口。来宾代理 detach 仍放到后台，不阻塞主线程。
+        let _ = backend.apps_forget_host_window(id, machine_generation, session_generation, key);
         cx.background_spawn(async move {
             let _ = backend.apps_window_command(id, key, AppsWindowCommand::Close);
         })
@@ -575,7 +650,7 @@ impl AppsWindowView {
                     }
                 }
                 this.apply_snapshot(result);
-                cx.emit(AppsWindowEvent::SessionChanged);
+                this.emit_session_event(cx);
                 cx.notify();
             });
             if refused && alive.is_ok() {
@@ -1605,6 +1680,7 @@ mod tests {
     fn record(phase: StreamPhase, failure: Option<CaptureFailure>) -> AppsWindowInfo {
         AppsWindowInfo {
             key: 7,
+            owner_pid: 4000,
             bundle_id: BundleId::parse("com.apple.Safari").unwrap(),
             display_name: Some("Safari".to_owned()),
             role: WindowRole::Main,
@@ -1615,6 +1691,14 @@ mod tests {
             focused: false,
             input_ready: false,
         }
+    }
+
+    /// 代理快照更新会话戳的判定：同戳不重复通知，换会话/换引擎代次必须通知。
+    #[test]
+    fn proxy_snapshot_updates_session_stamp() {
+        assert!(!snapshot_updates_session_stamp(Some(1), 3, Some(1), 3));
+        assert!(snapshot_updates_session_stamp(Some(1), 3, Some(1), 4));
+        assert!(snapshot_updates_session_stamp(Some(1), 3, Some(2), 3));
     }
 
     /// A missing record must not claim the window is live.

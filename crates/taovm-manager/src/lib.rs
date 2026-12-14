@@ -60,10 +60,10 @@ use taovm_application::{
     GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
     GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileUploadResult,
     GuestFileWriteResult, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
-    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowPull, ImageDownloadObserver,
-    ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
-    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
-    ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
+    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowObservation, HostWindowPull,
+    ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
+    ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
+    ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
     ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
     RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
@@ -535,6 +535,13 @@ impl Manager {
             metrics: metrics::MetricsRuntime::new(Arc::new(SystemClock)),
             management_plans: management::empty_management_plans(),
         });
+        // 应用代次在服务锁内现读：装配进去的解析器捕获同一份 MachineService；
+        // 避免先读仓储再调用应用服务的竞态（例如停机前读到的 None 晚于启动
+        // 代次 Some(N) 到达，把应用会话回退/永久拒绝）。
+        let generation_service = backend.service.clone();
+        backend.apps.set_generation_resolver(Arc::new(move |id| {
+            read_apps_generation(&generation_service, id)
+        }));
         // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
         // 废止授权；同一份终态事实同时关闭该代次的旧监听（不依赖界面刷新）。
         // 必须在 backend 建好之后接：终态回调要用互通适配器关端口。
@@ -1085,6 +1092,7 @@ impl RunTerminationListener for ManagerBackend {
     /// 返回未关闭，而真正的残留（另一个进程仍持有端口）会在观察结算后、状态不再是
     /// 运行中时被快照报成 `ChannelBindingStale`。
     fn run_terminated(&self, id: MachineId, generation: u64) {
+        self.apps.invalidate_frame_generation(id);
         let _ = self.guest.run_terminated(id, generation);
     }
 }
@@ -1359,6 +1367,9 @@ impl WorkbenchBackend for ManagerBackend {
             let result = self
                 .service
                 .start_machine(id, expected_revision, holder, cancel);
+            // 启动（无论成败）都可能改变了机器代次/状态：使帧代次缓存失效，
+            // 下一次帧轮询重新解析一次，不允许旧会话继续沿用缓存代次。
+            self.apps.invalidate_frame_generation(id);
             self.reconcile_guest_generation(id);
             result
         })();
@@ -1395,10 +1406,12 @@ impl WorkbenchBackend for ManagerBackend {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<ControlResult, ServiceError> {
-        match self
+        let result = self
             .service
-            .stop_machine(id, expected_generation, holder, cancel)
-        {
+            .stop_machine(id, expected_generation, holder, cancel);
+        // 停机后旧窗口帧不存在，缓存失效让下一帧读到新鲜停机/换代状态。
+        self.apps.invalidate_frame_generation(id);
+        match result {
             Ok(result) => {
                 // 虚拟机已真实停止：先记电源终态，再收敛来宾通道。通道收敛失败
                 // 是互通异常，不把它误写成“电源操作失败”。
@@ -1487,6 +1500,7 @@ impl WorkbenchBackend for ManagerBackend {
     /// 代次的通道不能动。收敛失败不改变观测结果——状态事实已经由引擎确认。
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError> {
         let result = self.service.observe_machine(id, &Self::cancel());
+        self.apps.invalidate_frame_generation(id);
         self.reconcile_guest_generation(id);
         match &result {
             Ok(observed) if observed.state == LifecycleState::Crashed => {
@@ -1536,6 +1550,7 @@ impl WorkbenchBackend for ManagerBackend {
                 .with_hint("等当前操作确认或超时后再刷新；正在执行的会话不会因为恢复而被释放"));
             }
             self.service.recover_machine(id, &Self::cancel())?;
+            self.apps.invalidate_frame_generation(id);
             let observed = self.service.observe_machine(id, &Self::cancel());
             self.reconcile_guest_generation(id);
             match observed {
@@ -1600,6 +1615,7 @@ impl WorkbenchBackend for ManagerBackend {
                 .map_err(map_run_error)?;
             // 释放意图/租约，让权威观测能写入终态。
             self.service.recover_machine(id, &Self::cancel())?;
+            self.apps.invalidate_frame_generation(id);
             let observed = self.service.observe_machine(id, &Self::cancel())?.machine;
             // 放弃是“确认进程已不在”的写回，同样要清掉该代次的旧监听与秘密。
             self.reconcile_guest_generation(id);
@@ -2647,7 +2663,9 @@ impl WorkbenchBackend for ManagerBackend {
         mode: OpenMode,
     ) -> Result<AppsOpenResult, ServiceError> {
         let generation = self.apps_generation(id)?;
-        self.apps.open(id, generation, bundle, mode)
+        // 工作台磁贴是本地用户手势：成功后登记一条等待主线程真实回报的展示
+        // 记录，不在这里猜“已展示”，也不改变控制通道的 app_launch 路径。
+        self.apps.open_local(id, generation, bundle, mode)
     }
 
     /// P19d：启动/复用应用并等待工作台确认宿主窗口。
@@ -2715,6 +2733,29 @@ impl WorkbenchBackend for ManagerBackend {
         Ok(())
     }
 
+    /// 工作台回报真实宿主窗口观察；是否被接受由管理器按当前会话戳与请求终态
+    /// 判断并返回。调用方据此拒绝迟到观察，并在请求已取消时销毁刚建出的窗口。
+    fn apps_observe_host_window(
+        &self,
+        observation: HostWindowObservation,
+    ) -> Result<bool, ServiceError> {
+        Ok(self.apps.observe_host_window(observation))
+    }
+
+    /// 工作台确认宿主窗口已销毁，清除当前会话下该窗口的展示记录。
+    fn apps_forget_host_window(
+        &self,
+        id: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        key: AppsWindowKey,
+    ) -> Result<(), ServiceError> {
+        let _ = self
+            .apps
+            .forget_host_window(id, machine_generation, session_generation, key);
+        Ok(())
+    }
+
     /// P19e：用户接管、关闭入口、全部撤销或关闭宿主时，停止尚未执行的窗口请求。
     fn apps_stop_host_windows(&self) -> usize {
         self.apps
@@ -2774,8 +2815,9 @@ impl WorkbenchBackend for ManagerBackend {
         key: AppsWindowKey,
         command: AppsWindowCommand,
     ) -> Result<AppsSnapshot, ServiceError> {
-        let generation = self.apps_generation(id)?;
-        self.apps.window_command(id, generation, key, command)
+        // 输入/焦点/尺寸热路径不逐事件预读仓储；AppsRuntime 在服务锁内使用
+        // 权威内存代次缓存，生命周期动作会同步失效该缓存。
+        self.apps.window_command(id, None, key, command)
     }
 
     /// P17b：开始通道重连；窗口与来宾应用都保留。只有适配器握手成功才返回 `Ok`。
@@ -2792,8 +2834,7 @@ impl WorkbenchBackend for ManagerBackend {
         width: u32,
         height: u32,
     ) -> Result<AppsSnapshot, ServiceError> {
-        let generation = self.apps_generation(id)?;
-        self.apps.request_size(id, generation, key, width, height)
+        self.apps.request_size(id, None, key, width, height)
     }
 
     /// P18：一次已校验的帧轮询。运行时在适配器等待期间释放该机器的服务锁，
@@ -2805,9 +2846,10 @@ impl WorkbenchBackend for ManagerBackend {
         after_sequence: u64,
         timeout_millis: u64,
     ) -> Result<AppsFramePoll, ServiceError> {
-        let generation = self.apps_generation(id)?;
+        // 帧热路径不预读仓储；AppsRuntime 使用非帧操作同步的权威代次缓存，
+        // 仅在机器生命周期动作使缓存失效后的第一帧解析一次。
         self.apps
-            .next_frame(id, generation, key, after_sequence, timeout_millis)
+            .next_frame(id, None, key, after_sequence, timeout_millis)
     }
 
     /// P18：经绑定的助教通道转发一次输入事件。
@@ -2817,8 +2859,7 @@ impl WorkbenchBackend for ManagerBackend {
         key: AppsWindowKey,
         event: AppsInputEvent,
     ) -> Result<(), ServiceError> {
-        let generation = self.apps_generation(id)?;
-        self.apps.send_input(id, generation, key, event)
+        self.apps.send_input(id, None, key, event)
     }
 
     /// 焦点转移：先取消旧机器的文本，再只允许当前机器自动读取剪贴板。
@@ -3193,17 +3234,28 @@ impl ManagerBackend {
     /// 但每个来宾操作都会以能力错误拒绝；不在仓储中的机器报告“找不到”，不编造
     /// 一个代次。
     fn apps_generation(&self, id: MachineId) -> Result<Option<u64>, ServiceError> {
-        let list = self.list_machines()?;
-        let machine = list
-            .machines
-            .into_iter()
-            .find(|machine| machine.id() == id)
-            .ok_or_else(|| {
-                ServiceError::new(ServiceErrorCode::NotFound, "找不到这台虚拟机")
-                    .with_hint("重新载入列表后再打开应用")
-            })?;
-        Ok(machine.session_generation())
+        read_apps_generation(&self.service, id)
     }
+}
+
+/// 从机器记录读取应用路由代次。
+///
+/// 同时被 ManagerBackend 的锁外预读与安装进 AppsRuntime 的锁内解析器使用；
+/// 后者保证真正 bind 时看到的是服务锁内最新代次，防止旧停机快照回写。
+fn read_apps_generation(
+    service: &MachineService,
+    id: MachineId,
+) -> Result<Option<u64>, ServiceError> {
+    let list = service.list_machines_report()?;
+    let machine = list
+        .machines
+        .into_iter()
+        .find(|machine| machine.id() == id)
+        .ok_or_else(|| {
+            ServiceError::new(ServiceErrorCode::NotFound, "找不到这台虚拟机")
+                .with_hint("重新载入列表后再打开应用")
+        })?;
+    Ok(machine.session_generation())
 }
 /// Turn an explicit probe request into adapter options.
 ///
