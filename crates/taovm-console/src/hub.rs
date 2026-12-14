@@ -14,7 +14,7 @@
 //! - 关闭窗口只调用 `detach`，不会发送 `quit`，也不会请求停止安装任务。
 
 use crate::channel::Channel;
-use crate::core::{ConsoleCore, ConsoleOptions, Control, ControlReport};
+use crate::core::{AiInput, ConsoleCore, ConsoleOptions, Control, ControlReport, TextCancelState};
 use crate::error::{ConsoleError, HubFail, Result};
 use crate::frame::{Frame, FrameMarker};
 use std::collections::VecDeque;
@@ -147,6 +147,69 @@ struct Pending {
     control: Control,
     reply: SyncSender<Result<ControlReport>>,
     cancelled: Arc<AtomicBool>,
+    /// 文本入队时捕获的取消世代；执行时用它判断入队后是否有本地输入。
+    text_epoch: Option<u64>,
+}
+
+/// 本地输入/接管/停止类命令会打断正在分批发送的长文本；指针掠过、
+/// 视口与截图不打断。AI 自己的下一个输入不打断，保持队列顺序。
+fn cancels_in_progress_text(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::Takeover
+            | Control::ReleaseAll
+            | Control::PowerDown
+            | Control::Reset
+            | Control::AiRelease { .. }
+            | Control::PointerPress { .. }
+            | Control::Wheel { .. }
+            | Control::Text { .. }
+            | Control::NamedKey { .. }
+            | Control::Combo { .. }
+    )
+}
+
+/// 文本控制需要在入队时捕获 epoch；其它控制只关心是否取消当前文本。
+fn is_text_control(control: &Control) -> bool {
+    matches!(
+        control,
+        Control::Text { .. } | Control::Ai(AiInput::Text { .. })
+    )
+}
+
+/// 在短锁内校验 session/旧 AiRelease，并决定新文本的捕获 epoch。
+///
+/// 关键顺序：先校验 session 和 grant，再递增 epoch；文本控制在自己的取消
+/// 递增之后捕获 epoch，因此不会被自己的提交取消。旧 session/旧 grant
+/// 直接返回或跳过递增，不会误伤新文本。
+fn plan_text_cancel(
+    state: &TextCancelState,
+    session: u64,
+    control: &Control,
+) -> Result<(Option<u64>, bool)> {
+    if session == 0 || state.session.load(Ordering::Relaxed) != session {
+        return Err(ConsoleError::hub(
+            HubFail::StaleSession,
+            "console session generation is stale",
+        ));
+    }
+    let current_grant = state.ai_grant.load(Ordering::Relaxed);
+    let allowed = match control {
+        // grant=0 不是有效授权，core 会忽略；Hub 也不能据此取消文本。
+        Control::AiRelease { grant } => *grant != 0 && *grant == current_grant,
+        _ => true,
+    };
+    let cancels = cancels_in_progress_text(control) && allowed;
+    if cancels {
+        state.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+    let text = is_text_control(control);
+    // 超时只有在本控制本来就会取消文本，或它本身就是待执行文本时才取消；
+    // 旧 AiRelease 超时不能反过来取消新文本。
+    Ok((
+        text.then(|| state.epoch.load(Ordering::Relaxed)),
+        cancels || text,
+    ))
 }
 
 struct HubState {
@@ -174,6 +237,15 @@ pub struct ConsoleHub {
     /// `state` 锁（取帧/写盘期间可能长达 QMP 命令超时）。
     detach_requested: AtomicBool,
     detach_session: AtomicU64,
+    /// 长文本取消/AI 授权快照。提交时用短锁校验 session/grant 并捕获
+    /// epoch；长文本持锁时本地输入仍可及时打断它。
+    text_cancel: Arc<TextCancelState>,
+    /// 串行化 submit 的校验/epoch 递增与入队；保证本地输入的取消与排队
+    /// 顺序一致，AI 文本不能拿新 epoch 抢先入队。
+    text_cancel_admission: Mutex<()>,
+    /// 只保护 session/epoch 身份切换与 detach 的短锁；不跨越 state/QMP，
+    /// 关窗和迟到回调不必等待入队门禁或慢取帧。
+    text_session: Mutex<()>,
 }
 
 impl Default for ConsoleHub {
@@ -206,7 +278,52 @@ impl ConsoleHub {
             work: Condvar::new(),
             detach_requested: AtomicBool::new(false),
             detach_session: AtomicU64::new(0),
+            text_cancel: Arc::new(TextCancelState {
+                session: AtomicU64::new(0),
+                epoch: AtomicU64::new(0),
+                ai_grant: AtomicU64::new(0),
+            }),
+            text_cancel_admission: Mutex::new(()),
+            text_session: Mutex::new(()),
         }
+    }
+
+    /// 串行化 submit 的校验、epoch 递增/捕获与入队的短锁；不跨越 QMP 请求。
+    fn text_admission(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.text_cancel_admission
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// 只保护 session/epoch 身份切换与 detach 的短锁；不等待 state/QMP。
+    fn text_session(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.text_session
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// 只取消指定会话的长文本；旧 session 的迟到回调不会影响新会话。
+    fn bump_text_cancel(&self, session: u64) {
+        let _session = self.text_session();
+        if self.text_cancel.session.load(Ordering::Relaxed) == session {
+            self.text_cancel.epoch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 停止请求属于当前会话；没有会话时不做任何事。
+    fn bump_text_cancel_current(&self) {
+        let _session = self.text_session();
+        if self.text_cancel.session.load(Ordering::Relaxed) != 0 {
+            self.text_cancel.epoch.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 会话结束时清空取消/AI 授权身份；之后旧 submit 一律 stale。
+    /// 只取 session 短锁，不等待入队门禁或 state。
+    fn clear_text_cancel_session(&self) {
+        let _session = self.text_session();
+        self.text_cancel.session.store(0, Ordering::Relaxed);
+        self.text_cancel.ai_grant.store(0, Ordering::Relaxed);
     }
 
     /// 建立新会话。会话代次递增；旧帧、旧坐标与旧输入账本不会跨代次复用。
@@ -231,6 +348,7 @@ impl ConsoleHub {
             NEXT_SESSION.fetch_add(1, Ordering::Relaxed).max(1)
         };
         let mut core = ConsoleCore::attach(next_session, options)?;
+        core.set_text_cancel_state(self.text_cancel.clone());
         let pointer = core.query_pointer(channel);
         let (pointer_error, pointer_note) = match pointer {
             Ok(mice) if mice.absolute => (None, None),
@@ -246,9 +364,18 @@ impl ConsoleHub {
                 Some("未能确认绝对指针能力；界面按仅键盘处理".to_owned()),
             ),
         };
+        let _admission = self.text_admission();
         let mut state = self.lock();
         state.core = Some(core);
         state.session = next_session;
+        {
+            let _session = self.text_session();
+            self.text_cancel
+                .session
+                .store(next_session, Ordering::Relaxed);
+            self.text_cancel.epoch.store(0, Ordering::Relaxed);
+            self.text_cancel.ai_grant.store(0, Ordering::Relaxed);
+        }
         state.phase = phase.to_owned();
         state.frame = None;
         state.capture_wanted = false;
@@ -273,7 +400,9 @@ impl ConsoleHub {
 
     /// 结束当前会话。保留最近一帧供界面显示“最后的画面”，但不允许再用它输入。
     pub fn end_session(&self, reason: &str) {
+        let _admission = self.text_admission();
         let mut state = self.lock();
+        self.clear_text_cancel_session();
         state.core = None;
         state.frame = None;
         state.watching = false;
@@ -340,6 +469,13 @@ impl ConsoleHub {
     /// 5 s，窗口关闭不能因此卡住。真正的清队列与释放由监督线程下一次 `serve`
     /// 完成；即使窗口先销毁，这些动作也只影响控制台，不发送 `quit`。
     pub fn detach(&self, session: u64) {
+        {
+            let _session = self.text_session();
+            if self.text_cancel.session.load(Ordering::Relaxed) != session {
+                return;
+            }
+            self.text_cancel.epoch.fetch_add(1, Ordering::Relaxed);
+        }
         self.detach_session.store(session, Ordering::Relaxed);
         self.detach_requested.store(true, Ordering::Relaxed);
         self.work.notify_all();
@@ -470,45 +606,61 @@ impl ConsoleHub {
         control: Control,
         timeout: Duration,
     ) -> Result<ControlReport> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (reply, receiver) = sync_channel(1);
-        {
-            let mut state = self.lock();
-            require_session(&state, session)?;
-            if state.core.is_none() {
-                return Err(ConsoleError::hub(
-                    HubFail::Ended,
-                    state
-                        .ended
-                        .clone()
-                        .unwrap_or_else(|| "console session has ended".to_owned()),
-                ));
+        // 取消校验、epoch 递增/捕获与入队在同一 admission 短锁内：否则
+        // 本地输入递增后尚未入队时，AI 文本可能用新 epoch 抢先入队，导致
+        // 本地输入排在其后、文本不被取消。长文本只持 state 锁并原子读 epoch，
+        // 不会等待 admission，因此这里等待 state 锁不会死锁。
+        let (timeout_cancels, cancelled, receiver) = {
+            let _admission = self.text_admission();
+            let (text_epoch, timeout_cancels) =
+                plan_text_cancel(&self.text_cancel, session, &control)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (reply, receiver) = sync_channel(1);
+            {
+                let mut state = self.lock();
+                require_session(&state, session)?;
+                if state.core.is_none() {
+                    return Err(ConsoleError::hub(
+                        HubFail::Ended,
+                        state
+                            .ended
+                            .clone()
+                            .unwrap_or_else(|| "console session has ended".to_owned()),
+                    ));
+                }
+                if state.pending.len() >= MAX_PENDING_CONTROLS {
+                    return Err(ConsoleError::hub(
+                        HubFail::Busy,
+                        "console control queue is full; coalesce pointer moves and retry",
+                    ));
+                }
+                // 没有观察者时不允许积压控制：窗口刚关闭或尚未取第一帧时，
+                // 排队输入没有合法帧可绑定，也只会在后续造成误投。
+                if !state.watching {
+                    return Err(ConsoleError::hub(
+                        HubFail::NotAttached,
+                        "console is not being observed; request a frame before sending input",
+                    ));
+                }
+                state.pending.push_back(Pending {
+                    control,
+                    reply,
+                    cancelled: cancelled.clone(),
+                    text_epoch,
+                });
+                self.work.notify_all();
             }
-            if state.pending.len() >= MAX_PENDING_CONTROLS {
-                return Err(ConsoleError::hub(
-                    HubFail::Busy,
-                    "console control queue is full; coalesce pointer moves and retry",
-                ));
-            }
-            // 没有观察者时不允许积压控制：窗口刚关闭或尚未取第一帧时，
-            // 排队输入没有合法帧可绑定，也只会在后续造成误投。
-            if !state.watching {
-                return Err(ConsoleError::hub(
-                    HubFail::NotAttached,
-                    "console is not being observed; request a frame before sending input",
-                ));
-            }
-            state.pending.push_back(Pending {
-                control,
-                reply,
-                cancelled: cancelled.clone(),
-            });
-            self.work.notify_all();
-        }
+            (timeout_cancels, cancelled, receiver)
+        };
         match receiver.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
                 cancelled.store(true, Ordering::Relaxed);
+                // 调用方超时也可能正卡在长文本上；只取消同一会话，且旧
+                // AiRelease 的超时不能反过来取消新文本。
+                if timeout_cancels {
+                    self.bump_text_cancel(session);
+                }
                 Err(ConsoleError::hub(
                     HubFail::Busy,
                     "console did not acknowledge within the deadline; the command may have been sent",
@@ -519,6 +671,7 @@ impl ConsoleHub {
 
     /// 用户显式请求停止安装任务时记录状态（真正的取消令牌由 Manager 触发）。
     pub fn note_stop_requested(&self) {
+        self.bump_text_cancel_current();
         let mut state = self.lock();
         state.stop_requested = true;
         push_note(
@@ -567,6 +720,7 @@ impl ConsoleHub {
                 Err(error) => {
                     state.last_error = Some(ErrorInfo::from_error(&error));
                     if error.is_session_dead() {
+                        self.clear_text_cancel_session();
                         state.core = None;
                         state.frame = None;
                         state.ended = Some("QMP 通道已断开；控制台不能再发送输入".to_owned());
@@ -595,10 +749,20 @@ impl ConsoleHub {
                 )));
                 continue;
             }
-            let result = {
+            let (result, ai_grant_after) = {
                 let core = state.core.as_mut().expect("core checked");
-                core.apply(channel, pending.control.clone())
+                let result = core.apply_with_text_epoch(
+                    channel,
+                    pending.control.clone(),
+                    pending.text_epoch,
+                );
+                (result, core.ai_grant())
             };
+            // 无论 Ok/Err 都同步核心实际授权世代：本地输入在旧帧失败前
+            // 已清除 core grant 时，快照也不能继续保留旧值。
+            self.text_cancel
+                .ai_grant
+                .store(ai_grant_after, Ordering::Relaxed);
             match result {
                 Ok(report) => {
                     if report.power_down_sent {
@@ -611,6 +775,7 @@ impl ConsoleHub {
                 }
                 Err(error) => {
                     if error.is_session_dead() {
+                        self.clear_text_cancel_session();
                         state.core = None;
                         state.frame = None;
                         state.ended = Some("QMP 通道已断开；控制台不能再发送输入".to_owned());
@@ -1067,16 +1232,245 @@ mod tests {
             started_rx
                 .recv_timeout(Duration::from_secs(1))
                 .expect("slow capture started");
+            // 并发 submit 会持有入队门禁并阻塞在 state 上；detach 不能等这把门禁。
+            let submit =
+                scope.spawn(|| hub.submit(session, Control::Takeover, Duration::from_secs(2)));
+            while hub.text_cancel_admission.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
             let started = Instant::now();
             hub.detach(session);
             let elapsed = started.elapsed();
             assert!(
                 elapsed < Duration::from_millis(100),
-                "detach blocked behind capture for {elapsed:?}"
+                "detach blocked behind capture/admission for {elapsed:?}"
             );
             assert!(serve.join().expect("serve thread"));
+            assert!(!hub.status().watching);
+            assert!(hub.status().attached, "detach must not stop the VM");
+            hub.end_session("测试结束");
+            assert!(submit.join().expect("submit thread").is_err());
         });
         assert!(!hub.status().watching);
-        assert!(hub.status().attached, "detach must not stop the VM");
+        assert!(!hub.status().attached);
+    }
+
+    /// 本地输入/接管/停止类命令会打断长文本；视口/截图/指针掠过不会。
+    #[test]
+    fn local_intent_cancels_paced_text() {
+        let frame = crate::frame::FrameId { session: 1, seq: 1 };
+        assert!(cancels_in_progress_text(&Control::Takeover));
+        assert!(cancels_in_progress_text(&Control::ReleaseAll));
+        assert!(cancels_in_progress_text(&Control::AiRelease { grant: 1 }));
+        assert!(cancels_in_progress_text(&Control::Text {
+            frame,
+            text: "x".to_owned(),
+        }));
+        assert!(cancels_in_progress_text(&Control::NamedKey {
+            frame,
+            key: crate::keys::NamedKey::Return,
+        }));
+        assert!(!cancels_in_progress_text(&Control::SetViewport {
+            width: 1.0,
+            height: 1.0,
+        }));
+        assert!(!cancels_in_progress_text(&Control::Screenshot));
+        assert!(!cancels_in_progress_text(&Control::PointerMove {
+            frame,
+            at: crate::geometry::ViewportPoint { x: 1.0, y: 1.0 },
+        }));
+    }
+
+    /// 文本在入队时捕获 epoch；旧 session/旧 grant/0 grant 不取消新文本。
+    #[test]
+    fn text_cancel_is_scoped_to_session_and_current_grant() {
+        let frame = crate::frame::FrameId { session: 7, seq: 1 };
+        let state = TextCancelState {
+            session: AtomicU64::new(7),
+            epoch: AtomicU64::new(10),
+            ai_grant: AtomicU64::new(2),
+        };
+        let text = Control::Ai(crate::core::AiInput::Text {
+            frame,
+            text: "x".to_owned(),
+        });
+        assert_eq!(
+            plan_text_cancel(&state, 7, &text).unwrap(),
+            (Some(10), true)
+        );
+
+        let takeover = Control::Takeover;
+        assert_eq!(
+            plan_text_cancel(&state, 7, &takeover).unwrap(),
+            (None, true)
+        );
+        assert_eq!(state.epoch.load(Ordering::Relaxed), 11);
+
+        let before = state.epoch.load(Ordering::Relaxed);
+        assert!(plan_text_cancel(&state, 6, &takeover).is_err());
+        assert_eq!(state.epoch.load(Ordering::Relaxed), before);
+
+        let old_release = Control::AiRelease { grant: 1 };
+        assert_eq!(
+            plan_text_cancel(&state, 7, &old_release).unwrap(),
+            (None, false)
+        );
+        let zero_release = Control::AiRelease { grant: 0 };
+        assert_eq!(
+            plan_text_cancel(&state, 7, &zero_release).unwrap(),
+            (None, false)
+        );
+        assert_eq!(state.epoch.load(Ordering::Relaxed), before);
+    }
+
+    /// 旧 session 的 submit/detach 不递增新会话的取消世代。
+    #[test]
+    fn stale_submit_and_detach_do_not_cancel_new_text() {
+        let hub = ConsoleHub::new();
+        hub.text_cancel.session.store(7, Ordering::Relaxed);
+        hub.text_cancel.epoch.store(10, Ordering::Relaxed);
+        hub.text_cancel.ai_grant.store(2, Ordering::Relaxed);
+        let error = hub
+            .submit(6, Control::Takeover, Duration::from_millis(1))
+            .expect_err("stale submit");
+        assert_eq!(error.code(), "console_stale_session");
+        assert_eq!(hub.text_cancel.epoch.load(Ordering::Relaxed), 10);
+
+        hub.detach(6);
+        assert_eq!(hub.text_cancel.epoch.load(Ordering::Relaxed), 10);
+        hub.detach(7);
+        assert_eq!(hub.text_cancel.epoch.load(Ordering::Relaxed), 11);
+    }
+
+    /// 本地输入的 epoch 递增与入队必须原子；它阻塞在 state 锁时，AI 文本
+    /// 不能拿新 epoch 抢先入队。
+    #[test]
+    fn local_input_enqueue_is_atomic_with_cancel_epoch() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-admit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(32, 24);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+
+        let state_guard = hub.lock();
+        std::thread::scope(|scope| {
+            let local =
+                scope.spawn(|| hub.submit(session, Control::Takeover, Duration::from_secs(2)));
+            while hub.text_cancel.epoch.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            assert!(
+                hub.text_cancel_admission.try_lock().is_err(),
+                "local input must hold admission until enqueued"
+            );
+            let text = scope.spawn(|| {
+                hub.submit(
+                    session,
+                    Control::Ai(crate::core::AiInput::Text {
+                        frame: crate::frame::FrameId { session, seq: 1 },
+                        text: "A".to_owned(),
+                    }),
+                    Duration::from_secs(2),
+                )
+            });
+            assert!(
+                hub.text_cancel_admission.try_lock().is_err(),
+                "AI text must not pass local input's admission"
+            );
+            drop(state_guard);
+            loop {
+                let state = hub.lock();
+                if state.pending.len() == 2 {
+                    break;
+                }
+                drop(state);
+                std::thread::yield_now();
+            }
+            {
+                let state = hub.lock();
+                let pending: Vec<_> = state.pending.iter().collect();
+                assert!(matches!(pending[0].control, Control::Takeover));
+                assert!(matches!(
+                    pending[1].control,
+                    Control::Ai(crate::core::AiInput::Text { .. })
+                ));
+                assert_eq!(pending[1].text_epoch, Some(1));
+            }
+            hub.end_session("测试结束");
+            assert!(local.join().expect("local join").is_err());
+            assert!(text.join().expect("text join").is_err());
+        });
+    }
+
+    /// 控制失败也必须同步核心实际授权世代：本地 PointerPress 在旧帧拒绝前
+    /// 已清 grant，随后 grant=2 的迟到释放不能再取消文本。
+    #[test]
+    fn failed_local_pointer_syncs_cleared_ai_grant() {
+        fn apply(
+            hub: &ConsoleHub,
+            channel: &mut TestChannel,
+            session: u64,
+            control: Control,
+        ) -> Result<ControlReport> {
+            std::thread::scope(|scope| {
+                let submit = scope.spawn(|| hub.submit(session, control, Duration::from_secs(2)));
+                while !submit.is_finished() {
+                    hub.serve(channel, Instant::now());
+                    std::thread::yield_now();
+                }
+                submit.join().expect("submit thread")
+            })
+        }
+
+        let root = std::env::temp_dir().join(format!("taovm-hub-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(32, 24);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        apply(&hub, &mut channel, session, Control::FocusGained).expect("focus");
+        let _ = hub.wait_frame(session, 0, Duration::from_millis(10));
+        hub.serve(&mut channel, Instant::now());
+        let frame = hub.status().frame.expect("captured frame");
+        apply(&hub, &mut channel, session, Control::AiClaim).expect("claim");
+        assert_eq!(hub.text_cancel.ai_grant.load(Ordering::Relaxed), 1);
+
+        let error = apply(
+            &hub,
+            &mut channel,
+            session,
+            Control::PointerPress {
+                frame: crate::frame::FrameId {
+                    session,
+                    seq: frame.seq + 100,
+                },
+                at: ViewportPoint { x: 1.0, y: 1.0 },
+                button: crate::input::MouseButton::Left,
+            },
+        )
+        .expect_err("stale local pointer must fail gate");
+        assert_eq!(error.code(), "input_frame_mismatch");
+        assert_eq!(
+            hub.text_cancel.ai_grant.load(Ordering::Relaxed),
+            0,
+            "failed local pointer already cleared core grant"
+        );
+
+        let before = hub.text_cancel.epoch.load(Ordering::Relaxed);
+        assert_eq!(
+            plan_text_cancel(&hub.text_cancel, session, &Control::AiRelease { grant: 1 }).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            plan_text_cancel(&hub.text_cancel, session, &Control::AiRelease { grant: 0 }).unwrap(),
+            (None, false)
+        );
+        assert_eq!(hub.text_cancel.epoch.load(Ordering::Relaxed), before);
+        hub.end_session("测试结束");
     }
 }

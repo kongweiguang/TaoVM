@@ -127,6 +127,8 @@ pub enum InputFail {
     NoWriteAuthority,
     /// 用户已接管键鼠。
     TakenOver,
+    /// 分批文本被更新的本地输入、接管或调用方超时取消；已发送部分不可重放。
+    Cancelled,
     /// 传输已断开，必须先重新绑定。
     SessionDead,
     /// 引擎明确拒绝了输入事件（例如缺输入设备）。与坐标问题分开，避免把设备缺失
@@ -151,6 +153,7 @@ impl InputFail {
             InputFail::FocusLost => "focus_lost",
             InputFail::NoWriteAuthority => "no_write_authority",
             InputFail::TakenOver => "taken_over",
+            InputFail::Cancelled => "cancelled",
             InputFail::SessionDead => "session_dead",
             InputFail::EngineRejected => "engine_rejected",
         }
@@ -331,6 +334,7 @@ impl ConsoleError {
                 InputFail::FocusLost => "input_focus_lost",
                 InputFail::NoWriteAuthority => "input_no_write_authority",
                 InputFail::TakenOver => "input_taken_over",
+                InputFail::Cancelled => "input_cancelled",
                 InputFail::SessionDead => "input_session_dead",
                 InputFail::EngineRejected => "input_engine_rejected",
             },
@@ -344,7 +348,7 @@ impl ConsoleError {
             ConsoleError::Qmp {
                 kind: QmpFail::SentUnacknowledged,
                 ..
-            }
+            } | ConsoleError::Input { sent: true, .. }
         )
     }
 
@@ -378,6 +382,9 @@ impl ConsoleError {
             self,
             ConsoleError::Qmp {
                 kind: QmpFail::NotSent | QmpFail::SentUnacknowledged | QmpFail::Transport,
+                ..
+            } | ConsoleError::Input {
+                kind: InputFail::SessionDead,
                 ..
             }
         )
@@ -467,6 +474,14 @@ mod tests {
         let gate = ConsoleError::input(InputFail::StaleFrame, false, "age 900 ms");
         assert_eq!(gate.code(), "input_stale_frame");
         assert!(!gate.is_session_dead());
+
+        let cancelled = ConsoleError::input(InputFail::Cancelled, true, "local input");
+        assert_eq!(cancelled.code(), "input_cancelled");
+        assert!(cancelled.is_ambiguous());
+        assert!(!cancelled.is_session_dead());
+
+        let dead_input = ConsoleError::input(InputFail::SessionDead, true, "gone");
+        assert!(dead_input.is_session_dead());
     }
 
     /// 截图错误码必须逐个可读，避免出现"所有截图失败都长一样"。

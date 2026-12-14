@@ -255,14 +255,33 @@ impl PressLedger {
         self.set(source).buttons.contains(&button)
     }
 
+    /// 这个来源是否正按着这个键。
+    ///
+    /// 释放前用它检查另一方是否仍按住同一物理键；共享键不能由一方提前抬起。
+    pub fn holds_key(&self, source: InputSource, qcode: &str) -> bool {
+        self.set(source).keys.contains(&qcode)
+    }
+
     /// 把**一个来源**的账本清空并生成释放计划。
     ///
     /// 顺序理由：先抬起鼠标键（结束可能正在进行的拖拽），再按"按下顺序的逆序"抬起
     /// 键盘（组合键先松普通键、后松修饰键）。逆序能保证修饰键不会作用到其它按键上。
+    ///
+    /// 同一物理键仍被另一方按住时，不生成抬起事件：本来源的记录会被移除，
+    /// 但键保持按下，等另一方释放时再抬。这样 AI 的延迟释放不会越权抬起
+    /// 用户仍按着的 Shift/鼠标键。
     pub fn take_release_plan(&mut self, source: InputSource) -> ReleasePlan {
+        let other = match source {
+            InputSource::Local => InputSource::Ai,
+            InputSource::Ai => InputSource::Local,
+        };
+        let other_keys = self.set(other).keys.clone();
+        let other_buttons = self.set(other).buttons.clone();
         let set = self.set_mut(source);
-        let buttons = std::mem::take(&mut set.buttons);
+        let mut buttons = std::mem::take(&mut set.buttons);
         let mut keys = std::mem::take(&mut set.keys);
+        keys.retain(|key| !other_keys.contains(key));
+        buttons.retain(|button| !other_buttons.contains(button));
         keys.reverse();
         ReleasePlan { buttons, keys }
     }
@@ -503,6 +522,27 @@ mod tests {
         assert!(ledger.is_empty());
         assert_eq!(all.keys(), ["shift"]);
         assert_eq!(all.buttons(), [MouseButton::Left]);
+    }
+
+    /// 两个来源同时按住同一物理键时，先释放的一方不能把键抬起；后释放的
+    /// 一方才产生抬起事件。鼠标键同理。
+    #[test]
+    fn release_does_not_lift_a_key_held_by_the_other_source() {
+        let mut ledger = PressLedger::new();
+        ledger.press_key(InputSource::Local, "shift");
+        ledger.press_key(InputSource::Ai, "shift");
+        ledger.press_button(InputSource::Local, MouseButton::Left);
+        ledger.press_button(InputSource::Ai, MouseButton::Left);
+
+        let ai = ledger.take_release_plan(InputSource::Ai);
+        assert!(ai.is_empty(), "shared keys must stay down");
+        assert!(ledger.holds_key(InputSource::Local, "shift"));
+        assert!(ledger.holds_button(InputSource::Local, MouseButton::Left));
+
+        let local = ledger.take_release_plan(InputSource::Local);
+        assert_eq!(local.keys(), ["shift"]);
+        assert_eq!(local.buttons(), [MouseButton::Left]);
+        assert!(ledger.is_empty());
     }
 
     /// 事件必须按上限分批，且顺序保持：分批不能打乱按键顺序。

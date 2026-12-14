@@ -22,12 +22,14 @@ use crate::gate::{FrameBinding, InputGate, InputSource};
 use crate::geometry::{GuestPoint, Viewport, ViewportFit, ViewportPoint};
 use crate::input::{
     Axis, MAX_EVENTS_PER_REQUEST, MAX_WHEEL_NOTCHES, MouseButton, PressLedger, ReleasePlan,
-    ReleaseReport, absolute_event, batch_arguments, button_event, combo_events, stroke_events,
-    wheel_events,
+    ReleaseReport, absolute_event, batch_arguments, button_event, combo_events, key_event,
+    stroke_events, wheel_events,
 };
 use crate::keys::{Modifier, NamedKey, StrokeKey, TypingPlan, plan_text};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 帧新鲜度窗口默认值：画面超过 1.5 s 就不再接受坐标。
@@ -35,6 +37,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// 为什么是 1.5 s：本地输入到画面反馈的目标是 P95 ≤ 50 ms，正常排队远小于
 /// 1.5 s；再放宽就等于允许“对着旧画面点”。AI 或高频操作可由调用方调小。
 pub const DEFAULT_FRAME_MAX_AGE: Duration = Duration::from_millis(1500);
+
+/// 模拟键入每批最多包含的完整字符数。大写字符一个占 4 个事件；
+/// 2 个字符最多 8 个事件，给来宾输入队列留出消费时间。
+const TEXT_STROKES_PER_REQUEST: usize = 2;
+/// 文本批间节奏。只在控制台执行线程 sleep；本地输入/接管/调用方超时
+/// 通过 Hub 的取消世代在下一批前中止，不要求 UI 线程轮询。
+const TEXT_BATCH_INTERVAL: Duration = Duration::from_millis(8);
 
 /// 控制台参数。全部显式给出，避免隐式默认值在生产路径被绕过。
 #[derive(Debug, Clone)]
@@ -89,14 +98,15 @@ pub struct PointerReport {
     pub requests: usize,
 }
 
-/// 模拟键入的结果。`strokes` 是实际发出去的字符数，`events` 是 QMP 事件数。
+/// 模拟键入的结果。计数只表示已提交给 QMP 的字符/事件/请求，不代表
+/// 来宾已消费或表单已收到；本轮不上报任何“来宾确认输入”的证明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedReport {
-    /// 实际发出去的字符数（分批失败时小于请求的字符数）。
+    /// 已提交给 QMP 的字符数（分批失败/取消时小于请求的字符数）。
     pub strokes: usize,
-    /// 实际发出的事件数。
+    /// 已发出的 QMP 事件数（含末尾合成修饰键安全释放）。
     pub events: usize,
-    /// 请求数（受事件上限分批影响）。
+    /// 已发出的 QMP 请求数（含分批与末尾合成修饰键安全释放）。
     pub requests: usize,
 }
 
@@ -293,6 +303,16 @@ pub struct CoreSnapshot {
     pub notes: Vec<String>,
 }
 
+/// 长文本取消与 AI 授权快照。Hub 在提交控制时锁定一次并记录 epoch；
+/// 核心只在批间读取。独立小锁避免长文本持有 Hub 状态锁时本地输入
+/// 无法及时取消。
+#[derive(Debug)]
+pub(crate) struct TextCancelState {
+    pub(crate) session: AtomicU64,
+    pub(crate) epoch: AtomicU64,
+    pub(crate) ai_grant: AtomicU64,
+}
+
 /// 控制台核心。由一个执行线程独占；界面通过门面排队，不直接持有它。
 pub struct ConsoleCore {
     options: ConsoleOptions,
@@ -302,6 +322,8 @@ pub struct ConsoleCore {
     gate: InputGate,
     budget: FrameBudget,
     ledger: PressLedger,
+    /// 长文本取消与 AI 授权快照；Hub 提交时捕获 epoch。
+    text_cancel: Arc<TextCancelState>,
     /// 本地窗口视口。只由窗口的 `SetViewport` 修改。
     viewport: Option<Viewport>,
     /// AI 视口。只由控制面的 `SetAiViewport` 修改；与本地缩放互不影响。
@@ -349,6 +371,11 @@ impl ConsoleCore {
             gate: InputGate::new(session, frame_max_age),
             budget: FrameBudget::new(),
             ledger: PressLedger::new(),
+            text_cancel: Arc::new(TextCancelState {
+                session: AtomicU64::new(session),
+                epoch: AtomicU64::new(0),
+                ai_grant: AtomicU64::new(0),
+            }),
             viewport: None,
             ai_viewport: None,
             ai_grant: 0,
@@ -364,6 +391,22 @@ impl ConsoleCore {
     /// 当前会话代次。
     pub fn session(&self) -> u64 {
         self.session
+    }
+
+    /// 绑定 Hub 的取消/授权快照。只在 Hub 建立会话时调用；测试直接构造
+    /// 核心时使用私有默认快照，不影响现有构造契约。
+    pub(crate) fn set_text_cancel_state(&mut self, state: Arc<TextCancelState>) {
+        self.text_cancel = state;
+    }
+
+    /// 当前取消世代；原子读取不取锁，因此长文本持锁期间本地输入仍能取消。
+    fn current_text_epoch(&self) -> u64 {
+        self.text_cancel.epoch.load(Ordering::Relaxed)
+    }
+
+    /// 当前 AI 授权世代；即使控制因旧帧失败，Hub 也用它同步快照。
+    pub(crate) fn ai_grant(&self) -> u64 {
+        self.ai_grant
     }
 
     /// 探测绝对指针能力。失败不销毁会话；界面应明确显示“仅键盘/未验证”，
@@ -649,6 +692,15 @@ impl ConsoleCore {
             // 这个来源没按下过：不发事件，也不影响另一方的状态。
             return Ok(());
         }
+        let other = match source {
+            InputSource::Local => InputSource::Ai,
+            InputSource::Ai => InputSource::Local,
+        };
+        if self.ledger.holds_button(other, button) {
+            // 另一方仍按住同一物理键：移除本来源记录，但绝不发 up。
+            self.ledger.release_button(source, button);
+            return Ok(());
+        }
         self.require_usable(channel, "input-send-event")?;
         let events = vec![button_event(false, button)];
         self.send_events(channel, &events, "pointer-release")?;
@@ -688,9 +740,23 @@ impl ConsoleCore {
         frame: FrameId,
         text: &str,
     ) -> Result<TypedReport> {
+        let cancel_epoch = self.current_text_epoch();
+        self.type_text_with_epoch(channel, source, frame, text, cancel_epoch)
+    }
+
+    /// Hub 在提交长文本时捕获 epoch；即使文本尚未执行，之后到来的本地
+    /// 输入也会让这里在首批前取消，而不是读到新 epoch 后继续执行。
+    fn type_text_with_epoch(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        frame: FrameId,
+        text: &str,
+        cancel_epoch: u64,
+    ) -> Result<TypedReport> {
         self.check_gate(channel, source, frame)?;
         let plan = plan_text(text)?;
-        self.send_plan(channel, source, &plan)
+        self.send_plan(channel, source, &plan, cancel_epoch)
     }
 
     fn send_plan(
@@ -698,50 +764,100 @@ impl ConsoleCore {
         channel: &mut dyn Channel,
         source: InputSource,
         plan: &TypingPlan,
+        cancel_epoch: u64,
+    ) -> Result<TypedReport> {
+        let needs_shift = plan.strokes().iter().any(|stroke| stroke.shift);
+        if needs_shift {
+            // 合成 Shift 按字符成组发出；先登记为“可能仍按住”，结束/取消/
+            // 失败时再按来源释放。只登记修饰键，不把普通字符长期记成按住。
+            self.ledger.press_key(source, "shift");
+        }
+        let mut sent_shift = false;
+        let mut result = self.send_plan_paced(channel, source, plan, cancel_epoch, &mut sent_shift);
+        if needs_shift {
+            if !sent_shift {
+                // 首批前取消/被拒：没有对应的 Shift down，不能发裸 up。
+                self.ledger.release_key(source, "shift");
+            } else {
+                if result.is_ok() {
+                    // 给来宾消费最后一批 Shift up 的时间，再发独立兜底 up。
+                    std::thread::sleep(TEXT_BATCH_INTERVAL);
+                }
+                let release = self.release_synthetic_modifier(channel, source, "shift");
+                match (&mut result, release) {
+                    (Ok(report), Ok(true)) => {
+                        report.events = report.events.saturating_add(1);
+                        report.requests = report.requests.saturating_add(1);
+                    }
+                    (Ok(_), Ok(false)) => {}
+                    (Ok(_), Err(error)) => return Err(error),
+                    (Err(_), _) => {
+                        // 保留原始发送/取消错误；释放失败时账本已在 helper 内恢复，
+                        // 留给 AiRelease 或下一次会话收尾。
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// 分批发送完整字符组。批界只在字符之间，绝不拆开 Shift/键/抬键组。
+    fn send_plan_paced(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        plan: &TypingPlan,
+        cancel_epoch: u64,
+        sent_shift: &mut bool,
     ) -> Result<TypedReport> {
         let mut pending: Vec<Value> = Vec::new();
         let mut pending_strokes = 0usize;
+        let mut pending_shifted = false;
         let mut sent_strokes = 0usize;
         let mut sent_events = 0usize;
         let mut requests = 0usize;
 
         for stroke in plan.strokes() {
+            self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes)?;
             let events = stroke_events(*stroke);
-            if !pending.is_empty() && pending.len() + events.len() > MAX_EVENTS_PER_REQUEST {
-                let batch = std::mem::take(&mut pending);
-                match self.send_command(
+            let stroke_shifted = stroke.shift;
+            let batch_full = pending_strokes >= TEXT_STROKES_PER_REQUEST
+                || (!pending.is_empty() && pending.len() + events.len() > MAX_EVENTS_PER_REQUEST);
+            if batch_full {
+                self.flush_text_batch(
                     channel,
-                    "input-send-event",
-                    Some(serde_json::json!({ "events": batch })),
-                    "type",
-                ) {
-                    Ok(()) => {
-                        requests += 1;
-                        sent_events += batch.len();
-                        sent_strokes += pending_strokes;
-                        pending_strokes = 0;
-                    }
-                    Err(err) => return Err(self.type_failure(source, err, plan, sent_strokes)),
-                }
+                    source,
+                    plan,
+                    &mut pending,
+                    &mut pending_strokes,
+                    pending_shifted,
+                    sent_shift,
+                    &mut sent_strokes,
+                    &mut sent_events,
+                    &mut requests,
+                )?;
+                pending_shifted = false;
+                self.pause_text_batch(channel, cancel_epoch, sent_strokes)?;
+            }
+            if stroke_shifted {
+                pending_shifted = true;
             }
             pending.extend(events);
             pending_strokes += 1;
         }
         if !pending.is_empty() {
-            let events_len = pending.len();
-            match self.send_command(
+            self.flush_text_batch(
                 channel,
-                "input-send-event",
-                Some(serde_json::json!({ "events": pending })),
-                "type",
-            ) {
-                Ok(()) => {
-                    requests += 1;
-                    sent_events += events_len;
-                    sent_strokes += pending_strokes;
-                }
-                Err(err) => return Err(self.type_failure(source, err, plan, sent_strokes)),
-            }
+                source,
+                plan,
+                &mut pending,
+                &mut pending_strokes,
+                pending_shifted,
+                sent_shift,
+                &mut sent_strokes,
+                &mut sent_events,
+                &mut requests,
+            )?;
         }
         Ok(TypedReport {
             strokes: sent_strokes,
@@ -750,7 +866,157 @@ impl ConsoleCore {
         })
     }
 
-    /// 键入失败的处理：会话失效时把整段计划的键位登记为“可能按住”，由释放补偿。
+    /// 发送一个已完整组装的字符批；失败时只把已确认批与当前可能写出的批
+    /// 登记为“可能按住”，不把未尝试的后续字符一起标记。QMP 明确拒绝或
+    /// 未写出时，当前批不计入 sent。
+    #[allow(clippy::too_many_arguments)]
+    fn flush_text_batch(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        plan: &TypingPlan,
+        pending: &mut Vec<Value>,
+        pending_strokes: &mut usize,
+        pending_shifted: bool,
+        sent_shift: &mut bool,
+        sent_strokes: &mut usize,
+        sent_events: &mut usize,
+        requests: &mut usize,
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(pending);
+        let events = batch.len();
+        let strokes = *pending_strokes;
+        match self.send_command(
+            channel,
+            "input-send-event",
+            Some(serde_json::json!({ "events": batch })),
+            "type",
+        ) {
+            Ok(()) => {
+                if pending_shifted {
+                    *sent_shift = true;
+                }
+                *sent_strokes = (*sent_strokes).saturating_add(strokes);
+                *sent_events = (*sent_events).saturating_add(events);
+                *requests = (*requests).saturating_add(1);
+                *pending_strokes = 0;
+                Ok(())
+            }
+            Err(err) => {
+                let current_possible = !Self::command_definitely_not_sent(&err);
+                if current_possible && pending_shifted {
+                    *sent_shift = true;
+                }
+                let mark = if current_possible {
+                    (*sent_strokes).saturating_add(strokes)
+                } else {
+                    *sent_strokes
+                };
+                Err(self.type_failure(source, err, plan, mark))
+            }
+        }
+    }
+
+    /// 批间检查通道与取消世代；取消来自本地输入、接管、释放或调用方超时。
+    fn ensure_text_can_continue(
+        &self,
+        channel: &dyn Channel,
+        cancel_epoch: u64,
+        sent_strokes: usize,
+    ) -> Result<()> {
+        if !channel.is_usable() {
+            return Err(ConsoleError::input(
+                InputFail::SessionDead,
+                sent_strokes > 0,
+                "transport disconnected during paced typing",
+            ));
+        }
+        if self.current_text_epoch() != cancel_epoch {
+            return Err(ConsoleError::input(
+                InputFail::Cancelled,
+                sent_strokes > 0,
+                "paced typing cancelled by newer local input, takeover, or caller timeout",
+            ));
+        }
+        Ok(())
+    }
+
+    /// QMP 明确拒绝或未写出时，当前批不能算“可能已收到”。
+    fn command_definitely_not_sent(err: &ConsoleError) -> bool {
+        matches!(
+            err,
+            ConsoleError::Qmp {
+                kind: QmpFail::NotSent | QmpFail::CommandRejected,
+                ..
+            }
+        )
+    }
+
+    /// 批间节奏。sleep 发生在控制台执行线程，不在 UI 线程；最长延迟
+    /// TEXT_BATCH_INTERVAL 后就会重新检查取消世代/通道。
+    fn pause_text_batch(
+        &self,
+        channel: &dyn Channel,
+        cancel_epoch: u64,
+        sent_strokes: usize,
+    ) -> Result<()> {
+        self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes)?;
+        std::thread::sleep(TEXT_BATCH_INTERVAL);
+        self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes)
+    }
+
+    /// 安全释放文本键入产生的合成修饰键。只在账本记录存在、且另一方没有
+    /// 按住同一物理键时发 up；共享键由另一方释放，不能越权抬起用户按键。
+    fn release_synthetic_modifier(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        qcode: &'static str,
+    ) -> Result<bool> {
+        if !self.ledger.release_key(source, qcode) {
+            return Ok(false);
+        }
+        let other = match source {
+            InputSource::Local => InputSource::Ai,
+            InputSource::Ai => InputSource::Local,
+        };
+        if self.ledger.holds_key(other, qcode) {
+            return Ok(false);
+        }
+        if !channel.is_usable() {
+            self.ledger.press_key(source, qcode);
+            return Err(ConsoleError::input(
+                InputFail::SessionDead,
+                true,
+                "synthetic modifier release deferred: transport disconnected",
+            ));
+        }
+        match self.send_events(channel, &[key_event(false, qcode)], "release") {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                self.ledger.press_key(source, qcode);
+                if error.is_session_dead() {
+                    Err(ConsoleError::input(
+                        InputFail::SessionDead,
+                        true,
+                        "synthetic modifier release failed: session dead",
+                    ))
+                } else {
+                    Err(ConsoleError::input(
+                        InputFail::EngineRejected,
+                        true,
+                        "synthetic modifier release failed",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// 键入失败的处理：会话失效时只把已经确认发送或当前可能已写出的字符
+    /// 登记为“可能按住”，由释放补偿；未尝试的后续字符绝不提前标记。
     fn type_failure(
         &mut self,
         source: InputSource,
@@ -759,7 +1025,8 @@ impl ConsoleCore {
         sent_strokes: usize,
     ) -> ConsoleError {
         if err.is_session_dead() {
-            for stroke in plan.strokes() {
+            let mark = sent_strokes.min(plan.len());
+            for stroke in plan.strokes().iter().take(mark) {
                 self.ledger.press_key(source, stroke.qcode);
                 if stroke.shift {
                     self.ledger.press_key(source, "shift");
@@ -938,6 +1205,17 @@ impl ConsoleCore {
 
     /// 应用一条控制命令。执行线程是唯一调用方，因此 QMP 请求严格串行。
     pub fn apply(&mut self, channel: &mut dyn Channel, control: Control) -> Result<ControlReport> {
+        self.apply_with_text_epoch(channel, control, None)
+    }
+
+    /// 执行一条控制；text_epoch 是 Hub 在提交文本时捕获的值。排队文本
+    /// 即使尚未执行，之后到来的本地输入也会让它首批前取消。
+    pub(crate) fn apply_with_text_epoch(
+        &mut self,
+        channel: &mut dyn Channel,
+        control: Control,
+        text_epoch: Option<u64>,
+    ) -> Result<ControlReport> {
         let mut report = ControlReport::empty(self);
         match control {
             Control::SetViewport { width, height } => {
@@ -998,7 +1276,14 @@ impl ConsoleCore {
                     self.wheel(channel, InputSource::Ai, frame, notches)?;
                 }
                 AiInput::Text { frame, text } => {
-                    report.typed = Some(self.type_text(channel, InputSource::Ai, frame, &text)?);
+                    let epoch = text_epoch.unwrap_or_else(|| self.current_text_epoch());
+                    report.typed = Some(self.type_text_with_epoch(
+                        channel,
+                        InputSource::Ai,
+                        frame,
+                        &text,
+                        epoch,
+                    )?);
                 }
                 AiInput::NamedKey { frame, key } => {
                     self.press_key(channel, InputSource::Ai, frame, key)?;
@@ -1032,7 +1317,14 @@ impl ConsoleCore {
             }
             Control::Text { frame, text } => {
                 let _ = self.begin_local_input(channel);
-                report.typed = Some(self.type_text(channel, InputSource::Local, frame, &text)?);
+                let epoch = text_epoch.unwrap_or_else(|| self.current_text_epoch());
+                report.typed = Some(self.type_text_with_epoch(
+                    channel,
+                    InputSource::Local,
+                    frame,
+                    &text,
+                    epoch,
+                )?);
             }
             Control::NamedKey { frame, key } => {
                 let _ = self.begin_local_input(channel);
@@ -1261,6 +1553,10 @@ mod tests {
         reject_device: bool,
         ppm: Vec<u8>,
         events: Vec<Value>,
+        requests: Vec<Vec<Value>>,
+        input_requests: usize,
+        cancel_after_request: Option<(std::sync::Arc<TextCancelState>, usize)>,
+        reject_input_once: bool,
     }
 
     impl ScriptedChannel {
@@ -1276,6 +1572,10 @@ mod tests {
                 reject_device: false,
                 ppm,
                 events: Vec::new(),
+                requests: Vec::new(),
+                input_requests: 0,
+                cancel_after_request: None,
+                reject_input_once: false,
             }
         }
     }
@@ -1328,11 +1628,30 @@ mod tests {
                     Ok(json!({}))
                 }
                 "input-send-event" => {
+                    if self.reject_input_once {
+                        self.reject_input_once = false;
+                        return Err(ConsoleError::qmp(
+                            "input-send-event",
+                            QmpFail::CommandRejected,
+                            Some("input-send-event"),
+                            Some("1"),
+                            "rejected by script",
+                        ));
+                    }
                     let events = arguments
                         .and_then(|value| value.get("events").cloned())
                         .and_then(|value| value.as_array().cloned())
                         .unwrap_or_default();
+                    self.input_requests += 1;
+                    self.requests.push(events.clone());
                     self.events.extend(events);
+                    if let Some((state, at)) = &self.cancel_after_request
+                        && self.input_requests == *at
+                    {
+                        state
+                            .epoch
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Ok(json!({}))
                 }
                 "system_powerdown" | "system_reset" => Ok(json!({})),
@@ -2134,5 +2453,195 @@ mod tests {
                 }),
             )
             .expect("AI input does not need window focus");
+    }
+
+    /// 文本必须按完整字符组分批：大写字符的 Shift down/键 down/键 up/
+    /// Shift up 在同一请求内，批界不拆组；末尾还有独立 Shift up 兜底。
+    #[test]
+    fn paced_typing_keeps_shift_groups_and_batches() {
+        let root = std::env::temp_dir().join(format!("taovm-core-paced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(1280, 800);
+        let mut console = core(&root);
+        console.focus_gained();
+        let marker = console.capture(&mut channel).expect("capture").id();
+        let typed = console
+            .type_text(&mut channel, InputSource::Local, marker, "aA1")
+            .expect("type");
+        assert_eq!(typed.strokes, 3);
+        assert_eq!(typed.events, 9);
+        assert_eq!(typed.requests, 3);
+        assert_eq!(channel.requests.len(), 3);
+
+        let qcodes = |events: &[Value]| -> Vec<String> {
+            events
+                .iter()
+                .map(|event| {
+                    event["data"]["key"]["data"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(channel.requests[0].len(), 6);
+        assert_eq!(
+            qcodes(&channel.requests[0]),
+            ["a", "a", "shift", "a", "a", "shift"]
+        );
+        assert_eq!(qcodes(&channel.requests[1]), ["1", "1"]);
+        assert_eq!(qcodes(&channel.requests[2]), ["shift"]);
+    }
+
+    /// 本地输入/接管/超时通过取消世代在下一批前结束长文本；已发送部分
+    /// 返回 input_cancelled 且 ambiguous=true，不虚报完整输入。
+    #[test]
+    fn paced_typing_cancels_before_next_batch() {
+        let root = std::env::temp_dir().join(format!("taovm-core-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cancel = std::sync::Arc::new(TextCancelState {
+            session: std::sync::atomic::AtomicU64::new(1),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            ai_grant: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut console = core(&root);
+        console.set_text_cancel_state(cancel.clone());
+        console.focus_gained();
+        let mut channel = ScriptedChannel::new(1280, 800);
+        channel.cancel_after_request = Some((cancel.clone(), 1));
+        let marker = console.capture(&mut channel).expect("capture").id();
+        let error = console
+            .type_text(&mut channel, InputSource::Local, marker, "abcdef")
+            .expect_err("cancel");
+        assert_eq!(error.code(), "input_cancelled");
+        assert!(error.is_ambiguous());
+        assert_eq!(channel.requests.len(), 1);
+        assert!(console.ledger.held_keys().is_empty());
+    }
+
+    /// 首批 QMP 明确拒绝时，当前批从未被接受；不能报 sent/ambiguous，
+    /// 也不能发一条没有对应 down 的独立 Shift up。
+    #[test]
+    fn rejected_first_batch_is_not_reported_as_sent() {
+        let root = std::env::temp_dir().join(format!("taovm-core-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut console = core(&root);
+        console.focus_gained();
+        let mut channel = ScriptedChannel::new(1280, 800);
+        channel.reject_input_once = true;
+        let marker = console.capture(&mut channel).expect("capture").id();
+        let error = console
+            .type_text(&mut channel, InputSource::Local, marker, "A")
+            .expect_err("rejected");
+        assert_eq!(error.code(), "input_engine_rejected");
+        assert!(!error.is_ambiguous());
+        assert!(
+            error.to_string().contains("after 0 character"),
+            "rejected first batch must not claim accepted characters: {error}"
+        );
+        assert!(channel.requests.is_empty(), "no accepted input request");
+        assert!(
+            console.ledger.held_keys().is_empty(),
+            "no synthetic modifier may remain"
+        );
+    }
+
+    /// 排队文本使用入队时捕获的 epoch；执行前本地输入已推进 epoch 时，
+    /// 首批前取消，绝不发裸 Shift up。
+    #[test]
+    fn queued_text_uses_enqueue_epoch_and_sends_no_bare_shift() {
+        let root = std::env::temp_dir().join(format!("taovm-core-enqueue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cancel = std::sync::Arc::new(TextCancelState {
+            session: std::sync::atomic::AtomicU64::new(1),
+            epoch: std::sync::atomic::AtomicU64::new(5),
+            ai_grant: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut console = core(&root);
+        console.set_text_cancel_state(cancel.clone());
+        console.focus_gained();
+        let mut channel = ScriptedChannel::new(1280, 800);
+        let marker = console.capture(&mut channel).expect("capture").id();
+        cancel.epoch.store(6, std::sync::atomic::Ordering::Relaxed);
+        let error = console
+            .type_text_with_epoch(&mut channel, InputSource::Local, marker, "A", 5)
+            .expect_err("queued text cancelled before first batch");
+        assert_eq!(error.code(), "input_cancelled");
+        assert!(!error.is_ambiguous());
+        assert!(channel.requests.is_empty());
+        assert!(console.ledger.held_keys().is_empty());
+    }
+
+    /// 共享鼠标键：本地先按、AI 后按，本地抬手不能抬 AI 仍按住的键。
+    #[test]
+    fn shared_pointer_button_is_not_released_by_other_source() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-core-shared-button-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut console = core(&root);
+        let mut channel = ScriptedChannel::new(16, 16);
+        console
+            .ledger
+            .press_button(InputSource::Local, MouseButton::Left);
+        console
+            .ledger
+            .press_button(InputSource::Ai, MouseButton::Left);
+
+        console
+            .pointer_release(&mut channel, InputSource::Local, MouseButton::Left)
+            .expect("local release");
+        assert!(channel.events.is_empty(), "must not lift the shared button");
+        assert!(
+            console
+                .ledger
+                .holds_button(InputSource::Ai, MouseButton::Left)
+        );
+        assert!(
+            !console
+                .ledger
+                .holds_button(InputSource::Local, MouseButton::Left)
+        );
+
+        console
+            .pointer_release(&mut channel, InputSource::Ai, MouseButton::Left)
+            .expect("ai release");
+        assert!(
+            channel.events.iter().any(|event| {
+                event["type"] == "btn"
+                    && event["data"]["button"] == "left"
+                    && event["data"]["down"] == false
+            }),
+            "the last owner emits the btn up"
+        );
+    }
+
+    /// 合成 Shift 释放只能抬起本来源的键；另一方仍按住同一物理键时
+    /// 不能越权发 up，等另一方释放时再抬。
+    #[test]
+    fn synthetic_shift_release_never_lifts_other_sources_key() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-core-shared-shift-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut console = core(&root);
+        let mut channel = ScriptedChannel::new(1280, 800);
+        console.ledger.press_key(InputSource::Local, "shift");
+        console.ledger.press_key(InputSource::Ai, "shift");
+
+        assert!(
+            !console
+                .release_synthetic_modifier(&mut channel, InputSource::Local, "shift")
+                .expect("release")
+        );
+        assert!(channel.requests.is_empty());
+        assert!(console.ledger.holds_key(InputSource::Ai, "shift"));
+        assert!(!console.ledger.holds_key(InputSource::Local, "shift"));
+
+        assert!(
+            console
+                .release_synthetic_modifier(&mut channel, InputSource::Ai, "shift")
+                .expect("release")
+        );
+        assert_eq!(channel.requests.len(), 1);
+        assert_eq!(channel.requests[0][0]["data"]["key"]["data"], "shift");
     }
 }

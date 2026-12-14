@@ -39,6 +39,20 @@ use taovm_install::console::{
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
 /// 截图要落盘并 sync，给同一上限即可；它不是高频路径。
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 文本输入等待上限。4000 字按当前 2 字/8ms 分组约 16s，另有 QMP 往返；
+/// 普通控制仍 8s，长文本给 30s 有界上限，本地输入仍可在下一批前取消。
+const TEXT_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 按控制类型选择等待上限；文本是长任务，不能用普通 8s。
+fn control_timeout(control: &ConsoleControl) -> Duration {
+    match control {
+        ConsoleControl::Screenshot => SCREENSHOT_TIMEOUT,
+        ConsoleControl::Text { .. } | ConsoleControl::Ai(ConsoleAiInput::Text { .. }) => {
+            TEXT_CONTROL_TIMEOUT
+        }
+        _ => CONTROL_TIMEOUT,
+    }
+}
 
 impl ManagerBackend {
     /// 当前控制台归属：安装会话优先，否则是正常运行会话。
@@ -141,13 +155,8 @@ impl ManagerBackend {
                 screenshot: None,
             });
         }
-        let screenshot = matches!(control, ConsoleControl::Screenshot);
+        let timeout = control_timeout(&control);
         let command = to_console_command(expected_session, control);
-        let timeout = if screenshot {
-            SCREENSHOT_TIMEOUT
-        } else {
-            CONTROL_TIMEOUT
-        };
         let report = hub
             .submit(expected_session, command, timeout)
             .map_err(map_control_error)?;
@@ -662,6 +671,33 @@ mod tests {
     }
 
     /// 会话过期是“不可用”，输入超时是“可能已发送”；二者都不能自动重放。
+    /// 文本有独立有界等待上限，普通控制仍 8s，截图仍 10s。
+    #[test]
+    fn text_controls_get_bounded_long_timeout() {
+        let ai_text = ConsoleControl::Ai(ConsoleAiInput::Text {
+            frame_seq: 1,
+            text: "x".to_owned(),
+        });
+        let local_text = ConsoleControl::Text {
+            frame_seq: 1,
+            text: "x".to_owned(),
+        };
+        assert_eq!(control_timeout(&ai_text), TEXT_CONTROL_TIMEOUT);
+        assert_eq!(control_timeout(&local_text), TEXT_CONTROL_TIMEOUT);
+        assert_eq!(
+            control_timeout(&ConsoleControl::Screenshot),
+            SCREENSHOT_TIMEOUT
+        );
+        assert_eq!(
+            control_timeout(&ConsoleControl::SetViewport {
+                width: 1.0,
+                height: 1.0
+            }),
+            CONTROL_TIMEOUT
+        );
+        assert!(TEXT_CONTROL_TIMEOUT > CONTROL_TIMEOUT);
+    }
+
     #[test]
     fn error_mapping_separates_unavailable_from_ambiguous_input() {
         let stale = map_capture_error(ConsoleError::hub(HubFail::StaleSession, "old generation"));
