@@ -250,6 +250,31 @@ enum VmCommand {
         #[arg(long, value_name = "MS")]
         wait_ms: Option<u64>,
     },
+    /// 取原图中的矩形区域；只接受完整落在画面内的区域，PNG 只含所选区域
+    Region {
+        vm_id: String,
+        /// 区域左上角在原图中的 X 坐标（像素）
+        #[arg(long)]
+        x: u32,
+        /// 区域左上角在原图中的 Y 坐标（像素）
+        #[arg(long)]
+        y: u32,
+        /// 区域宽度（像素，必须大于 0）
+        #[arg(long)]
+        width: u32,
+        /// 区域高度（像素，必须大于 0）
+        #[arg(long)]
+        height: u32,
+        /// 写入 PNG 的本地文件路径；不给就只显示区域与帧标记
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+        /// 只接受序号大于该值的帧（省略时取一张比现在新的图）
+        #[arg(long, value_name = "FRAME")]
+        after_frame: Option<u64>,
+        /// 等待新帧的上限（毫秒，上限 5000）
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
+    },
     /// 一次性键鼠操作：先截图取权，发送后立即交回写入权
     Input {
         vm_id: String,
@@ -784,6 +809,29 @@ async fn run_vm(cli: &Cli, command: &VmCommand) -> ExitCode {
             after_frame,
             wait_ms,
         } => run_capture(cli, vm_id, out.as_deref(), *after_frame, *wait_ms).await,
+        VmCommand::Region {
+            vm_id,
+            x,
+            y,
+            width,
+            height,
+            out,
+            after_frame,
+            wait_ms,
+        } => {
+            let args = args::ScreenRegionArgs {
+                vm_id: vm_id.clone(),
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+                expect_session: None,
+                expect_generation: None,
+                after_frame: *after_frame,
+                timeout_ms: *wait_ms,
+            };
+            run_region(cli, args, out.as_deref()).await
+        }
         VmCommand::Input {
             vm_id,
             r#move,
@@ -894,6 +942,36 @@ async fn run_capture(
     after_frame: Option<u64>,
     wait_ms: Option<u64>,
 ) -> ExitCode {
+    let args = args::encode(&args::ScreenCaptureArgs {
+        vm_id: vm_id.to_owned(),
+        expect_session: None,
+        expect_generation: None,
+        after_frame,
+        timeout_ms: wait_ms,
+    });
+    run_screenshot(cli, ControlOp::ScreenCapture, args, out).await
+}
+
+/// 取原图局部区域并可选写入 PNG。
+///
+/// 区域坐标是原图像素；管理器会校验越界与溢出，CLI 只负责把同一份参数结构
+/// 编码到控制面，不在本地先裁切或夹取。JSON 输出同样省略 base64，与整帧截图一致。
+async fn run_region(cli: &Cli, request: args::ScreenRegionArgs, out: Option<&str>) -> ExitCode {
+    let encoded = args::encode(&request);
+    run_screenshot(cli, ControlOp::ScreenRegion, encoded, out).await
+}
+
+/// 整帧与区域截图共用的 CLI 输出路径。
+///
+/// 为什么不各自拷贝一份：`--json` 必须始终剔除 `image.base64`（不能因为命令不同
+/// 就把画面写进终端记录），`--out` 失败时也必须保留已取到图片的事实；一个出口
+/// 保证两种截图行为一致，`summarize` 只负责人类可读文案。
+async fn run_screenshot(
+    cli: &Cli,
+    op: ControlOp,
+    args: serde_json::Value,
+    out: Option<&str>,
+) -> ExitCode {
     let data_root = match resolve_data_root(cli) {
         Ok(path) => path,
         Err(error) => return report_error(cli, &error),
@@ -902,17 +980,7 @@ async fn run_capture(
         Ok(client) => client,
         Err(error) => return report_error(cli, &error),
     };
-    let args = args::encode(&args::ScreenCaptureArgs {
-        vm_id: vm_id.to_owned(),
-        expect_session: None,
-        expect_generation: None,
-        after_frame,
-        timeout_ms: wait_ms,
-    });
-    let data = match client
-        .call(ControlOp::ScreenCapture, args, CancelToken::new())
-        .await
-    {
+    let data = match client.call(op, args, CancelToken::new()).await {
         Ok(data) => data,
         Err(error) => return report_error(cli, &error),
     };
@@ -928,7 +996,7 @@ async fn run_capture(
         println!("{}", output::json_success(&redacted));
         return ExitCode::SUCCESS;
     }
-    let mut text = output::summarize(ControlOp::ScreenCapture, &data);
+    let mut text = output::summarize(op, &data);
     if let Some(path) = out {
         let encoded = data
             .get("image")
@@ -944,7 +1012,7 @@ async fn run_capture(
             }
         }
     } else {
-        text.push_str("\n未给 --out：只显示帧标记，图片不写入终端");
+        text.push_str("\n未给 --out：只显示标记，图片不写入终端");
     }
     println!("{text}");
     ExitCode::SUCCESS
@@ -1572,6 +1640,63 @@ mod tests {
         assert!(
             single_input_action(&Some(vec![1]), &None, &None, &None, &None, &None).is_err(),
             "an incomplete coordinate pair must be refused"
+        );
+    }
+
+    /// `vm region` 必须完整给出原图坐标与尺寸，并且可带输出路径/帧下界参数。
+    #[test]
+    fn region_command_requires_complete_geometry() {
+        let cli = Cli::try_parse_from([
+            "taovm",
+            "vm",
+            "region",
+            "11111111-1111-4111-8111-111111111111",
+            "--x",
+            "10",
+            "--y",
+            "20",
+            "--width",
+            "30",
+            "--height",
+            "40",
+            "--out",
+            "region.png",
+            "--after-frame",
+            "7",
+        ])
+        .expect("parse region");
+        match cli.command {
+            Command::Vm {
+                command:
+                    VmCommand::Region {
+                        vm_id,
+                        x,
+                        y,
+                        width,
+                        height,
+                        out,
+                        after_frame,
+                        ..
+                    },
+            } => {
+                assert_eq!(vm_id, "11111111-1111-4111-8111-111111111111");
+                assert_eq!((x, y, width, height), (10, 20, 30, 40));
+                assert_eq!(out.as_deref(), Some("region.png"));
+                assert_eq!(after_frame, Some(7));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "taovm",
+                "vm",
+                "region",
+                "11111111-1111-4111-8111-111111111111",
+                "--x",
+                "1",
+            ])
+            .is_err(),
+            "x/y/width/height 都必须给出"
         );
     }
 

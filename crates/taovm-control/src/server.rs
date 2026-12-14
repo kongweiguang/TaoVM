@@ -2195,15 +2195,14 @@ where
         .await;
         match reply {
             RequestReply::Done(outcome) => {
-                // 帧上限来自操作目录，不来自负载：`screen_capture` 是唯一允许
-                // 超过协议帧上限的应答（一张静止画面），其余应答仍受 128 KiB 约束。
-                // 响应先经统一脱敏层，再按该操作的上限写帧。
-                write_frame_with_limit(
-                    writer,
-                    &response_frame(n, outcome),
-                    operation.response_limit(),
-                )
-                .await?;
+                // 帧上限来自操作目录，不来自负载：截图类操作（`screen_capture` /
+                // `screen_region`）是唯一允许超过协议帧上限的应答（一张静止画面或
+                // 它的一块区域），其余应答仍受 128 KiB 约束。
+                // 响应先经统一脱敏层，再按该操作的上限写帧；截图类应答若最终 JSON
+                // 帧仍超限，由写入助手换成结构化错误而不是关闭连接。
+                let limit = operation.response_limit();
+                let frame = response_frame(n, outcome);
+                write_response_with_limit(writer, operation, n, frame, limit).await?;
             }
             RequestReply::InDoubt(error) => {
                 // The use case is still finishing after we stopped waiting. Report
@@ -2232,7 +2231,10 @@ enum RequestReply {
 /// 为什么放在这里而不是逐个操作：`dispatch` 里每个字段都可能承载来自磁盘的文本
 /// （不可信的进度/清单/安装记录），只要有一个漏掉，宿主目录就会跟着 AI 对话离开
 /// 这台机器。出口只有一个，规则也就只有一条。
-fn response_frame(n: u64, outcome: Result<serde_json::Value, ControlError>) -> ServerFrame {
+pub(crate) fn response_frame(
+    n: u64,
+    outcome: Result<serde_json::Value, ControlError>,
+) -> ServerFrame {
     match outcome {
         Ok(mut data) => {
             redact_response(&mut data);
@@ -2252,12 +2254,48 @@ fn response_frame(n: u64, outcome: Result<serde_json::Value, ControlError>) -> S
     }
 }
 
+/// 按操作目录的最终 JSON 帧上限写出一个应答，并在截图超限时保持连接可用。
+///
+/// 为什么在序列化之后判断：`MAX_CAPTURE_FRAME_BYTES` 约束的是整条 `ServerFrame`
+/// JSON（含 `t/n/ok/data` 外层、元数据与换行），不是单独的 base64 长度。截图
+/// 编码阶段按像素流提前拦截超过预算的图，但 base64 落在预算内、加上 JSON 信封
+/// 后越界的窄边界只能在最终序列化时准确判定。此时若把 `FRAME_TOO_LARGE` 原样
+/// 抛给连接循环，客户端只会看到断线；这里释放大图载荷并写一个小的结构化
+/// `SCREEN_CAPTURE_TOO_LARGE` 错误应答，调用方可在同一连接继续下一次请求。
+/// 非截图操作与错误路径不变：
+/// - 只有 `operation.is_screenshot()` 且 `FRAME_TOO_LARGE` 走回退；
+/// - 回退前 `write_frame_with_limit` 尚未写出任何字节（先序列化检查再写入）；
+/// - 回退应答本身同样受上限校验，不会再次越界或输出半帧。
+pub(crate) async fn write_response_with_limit<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    operation: ControlOp,
+    n: u64,
+    frame: ServerFrame,
+    limit: usize,
+) -> Result<(), ControlError> {
+    match write_frame_with_limit(writer, &frame, limit).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == codes::FRAME_TOO_LARGE && operation.is_screenshot() => {
+            // 先释放超限帧里的图像载荷，再写小错误帧，避免下一次调用前仍占着大缓冲。
+            drop(frame);
+            let error = crate::screen::capture_too_large_error(
+                operation == ControlOp::ScreenRegion,
+                None,
+                limit,
+            );
+            let fallback = response_frame(n, Err(error));
+            write_frame_with_limit(writer, &fallback, limit).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// 对一份响应做统一脱敏，但跳过不透明二进制载荷。
 ///
-/// 为什么需要例外：`screen_capture` 的 `image.base64` 是一张 PNG 的编码字节，
-/// 不是文本。路径规则会把 base64 里恰好出现的 `/` 序列当成 Unix 路径整段替换，
-/// 于是图像在传输中静默损坏（画面能被解码成什么就没人知道了）。这类字段从未
-/// 承载宿主路径，跳过它不降低脱敏覆盖面。
+/// 为什么需要例外：截图类操作（`screen_capture` / `screen_region`）的
+/// `image.base64` 是一张 PNG 的编码字节，不是文本。路径规则会把 base64 里恰好
+/// 出现的 `/` 序列当成 Unix 路径整段替换，于是图像在传输中静默损坏（画面能被
+/// 解码成什么就没人知道了）。这类字段从未承载宿主路径，跳过它不降低脱敏覆盖面。
 pub(crate) fn redact_response(data: &mut serde_json::Value) {
     // 先换出 payload 再递归：保持键顺序不变，也避免为“只跳过某个键”复制整棵树。
     let payload = data

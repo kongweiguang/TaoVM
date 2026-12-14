@@ -22,7 +22,7 @@ use crate::{
     registry::{ClientRegistry, PublicClient},
     screen::{
         InputRequest, MAX_CAPTURE_WAIT_MS, ScreenCaller, ScreenCommand, ScreenCoordinator,
-        ScreenNamedKey, ScreenPointerButton, ScreenStrokeKey,
+        ScreenNamedKey, ScreenPointerButton, ScreenRegion, ScreenStrokeKey,
     },
     wire::{ControlError, ControlOp, WITHHELD_OPS},
 };
@@ -402,6 +402,35 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                     "mime": "image/png",
                     "bytes": outcome.image_bytes,
                     // 这里出现一次、也只出现一次：工具结果/终端输出不得再写日志。
+                    "base64": outcome.image_base64,
+                },
+            }))
+        }
+        // 局部截图：权限/会话/过期/限流与 screen_capture 完全一致；frame 仍是
+        // 原图标记（供 input_claim 使用），region 给出裁剪原点与尺寸，图片只含
+        // 所选区域。输入坐标始终是原图像素，不从局部图 0,0 直接发送。
+        ControlOp::ScreenRegion => {
+            let request: args::ScreenRegionArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let outcome = ctx.screen.capture_region(
+                id,
+                ScreenRegion {
+                    x: request.x,
+                    y: request.y,
+                    width: request.width,
+                    height: request.height,
+                },
+                request.expect_session,
+                request.expect_generation,
+                request.after_frame,
+                request.timeout_ms,
+            )?;
+            Ok(json!({
+                "frame": outcome.frame,
+                "region": outcome.region,
+                "image": {
+                    "mime": "image/png",
+                    "bytes": outcome.image_bytes,
                     "base64": outcome.image_base64,
                 },
             }))
@@ -1042,7 +1071,7 @@ fn build_input_command(
 fn required_coordinate(value: Option<u32>, field: &str) -> Result<u32, ControlError> {
     value.ok_or_else(|| {
         ControlError::invalid(format!("缺少坐标字段 {field}"))
-            .with_hint("坐标是 screen_capture 返回帧的像素位置，原点在左上角")
+            .with_hint("坐标是 screen_capture/screen_region 返回的原图帧像素位置，原点在左上角")
     })
 }
 
@@ -1484,6 +1513,7 @@ fn screen_json(ctx: &DispatchContext) -> Value {
         "writer": ctx.screen.holder_line(),
         "notes": [
             "截图来自正在工作的唯一 QMP 会话（screendump 单帧 → PNG），不另开第二条通道",
+            "screen_region 与 screen_capture 共用同一取帧限流与权限；PNG 只含所选区域，frame 仍是原图标记，输入坐标仍为原图像素",
             "多客户端可同时观察，键鼠写入同一时间只允许一个客户端；用户本机操作优先",
             "输入前会重新采一帧：画面没变则把命令重绑到新帧序号，画面变了则拒绝并撤销写入权",
             "关闭连接/撤销授权/接管/超时都会主动释放写入权并释放按住的键",

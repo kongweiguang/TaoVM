@@ -284,7 +284,7 @@ impl TaovmMcp {
             })
             .ok_or_else(|| {
                 ControlError::new(codes::WRITER_LEASE_REQUIRED, "当前没有持有写入权")
-                    .with_hint("先 screen_capture 并 input_claim；本服务不保留其他实例的令牌")
+                    .with_hint("先 screen_capture 或 screen_region 取帧并 input_claim；本服务不保留其他实例的令牌")
             })?;
         let result = self
             .call(
@@ -397,6 +397,9 @@ fn tool_description(op: ControlOp) -> String {
         ControlOp::ScreenCapture => {
             "。返回一张 PNG 与它的帧标记（会话/序号/尺寸/年龄）。不另开 QMP，不推流；拿不到新帧时返回 `SCREEN_STALE`（可重试）。像素进入工具结果一次，不写入文本或日志；下一步必须用该 `frame_seq` 取权后才能输入。"
         }
+        ControlOp::ScreenRegion => {
+            "。按原图像素坐标取矩形区域（x/y/width/height），权限、会话、帧下界、过期与取帧限流和 `screen_capture` 相同。宽高为 0、坐标相加溢出或超出原图时明确拒绝（INVALID_REQUEST），不裁切、不缩放。PNG 只含所选区域（尺寸等于 region.width x region.height）；应答 `frame` 仍是完整原图标记，用它的 `frame_seq` 取权；`mouse_*` 等输入坐标仍是原图像素，局部图 (rx, ry) 对应原图 (region.x+rx, region.y+ry)。"
+        }
         ControlOp::InputClaim => {
             "。同一台机器同一时间只允许一个客户端写入；多个客户端可同时观察。租约绑定会话/启动代次/屏幕/尺寸/帧序号，发送前会重新校验。令牌由本服务保存，不写入工具结果；进程退出或连接断开时管理器立即释放按住的键。"
         }
@@ -409,7 +412,7 @@ fn tool_description(op: ControlOp) -> String {
         | ControlOp::Scroll
         | ControlOp::KeyPress
         | ControlOp::Hotkey => {
-            "。必须先用 `screen_capture` 取帧并用该帧 `input_claim` 取权；坐标是帧的像素位置。发送前控制面会重采一帧并比对像素校验和：画面未变时命令会被重绑到新帧序号，画面变了则返回 `SCREEN_STALE`。失败不会被自动重试：一次点击重放会变成双击。被拒绝、接管或超时会撤销写入权并释放按键，届时需重新截图取权。"
+            "。必须先用 `screen_capture` 或 `screen_region` 取帧并用该原图帧的 `frame_seq` 调 `input_claim` 取权；坐标是原图像素（局部图 (rx, ry) 对应原图 (region.x+rx, region.y+ry)）。发送前控制面会重采一帧并比对像素校验和：画面未变时命令会被重绑到新帧序号，画面变了则返回 `SCREEN_STALE`。失败不会被自动重试：一次点击重放会变成双击。被拒绝、接管或超时会撤销写入权并释放按键，届时需重新截图取权。"
         }
         ControlOp::SnapshotList => {
             "。只读；返回可创建性、阻断项与下一步、磁盘上的清单（含未完成/损坏）、当前复制阶段与 `last_run` 终态。`running` 与 `last_run` 由同一次登记表读取成对返回；`entries[].warnings` 是“已发布但辅助步骤失败”的告警，条目仍可用，建议用 `snapshot_verify` 复核。`last_run` 是本进程事实（`persisted=false`）：一致性/安装/锁/数量门禁拒绝时磁盘上没有记录，只能由它回答。不含宿主路径；恢复、删除、克隆与迁移不在接口范围内。"
@@ -474,7 +477,7 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
     let frame_seq = json!({
         "type": "integer",
         "minimum": 1,
-        "description": "刚截图的帧序号（screen_capture 的 frame.seq）；旧帧会被拒绝"
+        "description": "刚截图的帧序号（screen_capture/screen_region 的 frame.seq，均为完整原图）；旧帧会被拒绝"
     });
     let coordinate = json!({
         "type": "integer",
@@ -575,6 +578,20 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
                 "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "等待新帧的上限，默认 1500"},
             }),
             json!(["vm_id"]),
+        ),
+        ControlOp::ScreenRegion => object(
+            json!({
+                "vm_id": vm_id,
+                "x": coordinate,
+                "y": coordinate,
+                "width": {"type": "integer", "minimum": 1, "description": "区域宽度（原图像素，必须 > 0 且完整落在原图内）"},
+                "height": {"type": "integer", "minimum": 1, "description": "区域高度（原图像素，必须 > 0 且完整落在原图内）"},
+                "expect_session": {"type": "integer", "minimum": 1, "description": "省略时使用当前会话；不一致会被拒绝"},
+                "expect_generation": {"type": "integer", "minimum": 0, "description": "省略时使用机器记录里的启动代次"},
+                "after_frame": {"type": "integer", "minimum": 0, "description": "只接受序号大于该值的帧；省略时以当前帧为下界"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "等待新帧的上限，默认 1500"},
+            }),
+            json!(["vm_id", "x", "y", "width", "height"]),
         ),
         ControlOp::InputClaim => object(
             json!({
@@ -796,15 +813,18 @@ impl ServerHandler for TaovmMcp {
                  AI 控制入口默认关闭；未启用时调用返回 AI_CONTROL_STOPPED，用户需在 TaoVM 设置 → AI 与 MCP 中启用。\
                  本服务不自配对：未配对时返回 PAIRING_REQUIRED，用户需运行 {pair_hint} 并在设置页输入配对码批准。\
                  本实例的客户端名称是 \"{label}\"；名称只用于用户区分与撤销该客户端，不参与授权，授权由用户批准的配对码与密钥决定。\
-                 屏幕：先 screen_state 看会话/尺寸/接管状态，再 screen_capture 取一帧；画面来自虚拟机正在工作的唯一 QMP 会话，\
-                 是单帧截图而不是实时流，且尚未与真实桌面（托管 vGPU）一致性验收。\
+                 屏幕：先 screen_state 看会话/尺寸/接管状态，再 screen_capture 取一帧，或用 screen_region 只取原图中的一块区域；\
+                 两者共用同一权限、帧标记、过期/会话语义、6 MiB 上限与 200ms 取帧限流，局部图只含所选区域；\
+                 画面来自虚拟机正在工作的唯一 QMP 会话，是单帧截图而不是实时流，且尚未与真实桌面（托管 vGPU）一致性验收。\
+                 局部截图的 x/y/width/height 与键鼠输入都使用原图像素坐标；frame 仍是完整原图标记，输入必须引用这个 frame_seq，\
+                 局部图 (rx, ry) 对应输入坐标 (region.x+rx, region.y+ry)，不要直接发局部图坐标。\
                  输入：必须先用该帧的 frame_seq 调 input_claim 取得唯一写入权；同一台机器同时只允许一个客户端写入，\
                  多个客户端可以同时观察。写入权令牌只保存在本进程，不会出现在工具结果里，所以不要向调用方索要它。\
                  写入权会因为用户接管、授权撤销、连接断开、画面过期或空闲超时而自动撤销并释放按住的键；\
                  被拒绝的输入不会自动重试，必须重新截图取权。\
                  电源请求由用例的真实预检决定：未绑定运行时、未完成安装或宿主不支持时返回结构化拒绝，不会伪造运行状态；\
                  用 host_info 或 control_status 的 engine 字段确认本构建接入了哪个运行引擎。\
-                 安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘、任意宿主命令、停机与局部截图不在接口范围内，需要用户单独确认。\
+                 安装、破坏性重试、永久删除、共享目录、缩小磁盘、任意宿主命令、停机与任意文本输入不在接口范围内，需要用户单独确认。\
                  停机一致性快照只提供列出、受理（后台复制）、取消与从已核验快照克隆成新机器：snapshot_create 返回只代表已受理，\
                  必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；就地恢复、快照删除与整机迁移不在接口范围内。",
                 label = self.client_label,
@@ -875,7 +895,7 @@ impl ServerHandler for TaovmMcp {
 impl TaovmMcp {
     /// 把一次工具调用路由到控制通道，并处理两个需要本地状态的例外。
     ///
-    /// * `screen_capture` 的应答包含像素，必须变成 MCP 的 image 内容块，而不是
+    /// * `screen_capture` / `screen_region` 的应答包含像素，必须变成 MCP 的 image 内容块，而不是
     ///   一大段 JSON 文本；否则客户端不会把它当图渲染，日志也会变胖。
     /// * 写入权令牌由本进程保存：取权时存下、输入时自动填入、释放时清除。
     ///   AI 看不到令牌，也就不可能把它写进会话记录、交给另一个客户端。
@@ -886,7 +906,9 @@ impl TaovmMcp {
         cancel: CancelToken,
     ) -> Result<CallToolResult, ControlError> {
         match op {
-            ControlOp::ScreenCapture => Ok(capture_result(self.call(op, arguments, cancel).await?)),
+            ControlOp::ScreenCapture | ControlOp::ScreenRegion => {
+                Ok(capture_result(self.call(op, arguments, cancel).await?))
+            }
             ControlOp::InputClaim => {
                 let data = self.claim_lease(arguments, cancel).await?;
                 Ok(claimed_result(data))
@@ -903,7 +925,7 @@ impl TaovmMcp {
                         codes::WRITER_LEASE_REQUIRED,
                         "本服务当前没有该机器的键鼠写入权",
                     )
-                    .with_hint("先 screen_capture 取帧，再 input_claim；令牌只保存在本进程，不能借用其他实例的")
+                    .with_hint("先 screen_capture 或 screen_region 取帧，再 input_claim；令牌只保存在本进程，不能借用其他实例的")
                 })?;
                 let mut arguments = arguments;
                 if let Some(object) = arguments.as_object_mut() {
@@ -964,7 +986,7 @@ fn claimed_result(data: Value) -> CallToolResult {
         object.insert(
             "next".to_owned(),
             Value::String(
-                "用 screen_capture 返回的 frame_seq 发送 mouse_*/key_press/hotkey；结束时调用 input_release"
+                "用 screen_capture/screen_region 返回的 frame_seq 发送 mouse_*/key_press/hotkey；坐标用原图像素，结束时调用 input_release"
                     .to_owned(),
             ),
         );
@@ -1035,6 +1057,9 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         }
         ControlOp::ScreenCapture => {
             args::decode::<args::ScreenCaptureArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::ScreenRegion => {
+            args::decode::<args::ScreenRegionArgs>(arguments.clone()).map(|_| ())
         }
         ControlOp::InputClaim => {
             args::decode::<args::InputClaimArgs>(arguments.clone()).map(|_| ())
@@ -1361,6 +1386,7 @@ mod tests {
         for (op, read_only) in [
             (ControlOp::ScreenState, true),
             (ControlOp::ScreenCapture, true),
+            (ControlOp::ScreenRegion, true),
             (ControlOp::InputClaim, false),
             (ControlOp::InputRelease, false),
         ] {
@@ -1375,6 +1401,39 @@ mod tests {
                 op.wire()
             );
         }
+    }
+
+    /// 局部截图工具的参数必须带区域矩形，并复用截图结果的 image 块路由。
+    #[test]
+    fn screen_region_requires_geometry_and_returns_region_identity() {
+        assert!(validate_arguments(ControlOp::ScreenRegion, &json!({"vm_id": "x"})).is_err());
+        assert!(
+            validate_arguments(
+                ControlOp::ScreenRegion,
+                &json!({"vm_id": "x", "x": 10, "y": 20, "width": 30, "height": 40})
+            )
+            .is_ok()
+        );
+        let schema = tool_schema(ControlOp::ScreenRegion);
+        assert_eq!(
+            schema.get("required"),
+            Some(&json!(["vm_id", "x", "y", "width", "height"]))
+        );
+        // 区域图只作为 image 块出现一次；文本与 structuredContent 保留原图 frame 与 region。
+        let data = json!({
+            "frame": {"session": 3, "seq": 9, "width": 800, "height": 600, "age_ms": 4},
+            "region": {"x": 10, "y": 20, "width": 30, "height": 40},
+            "image": {"mime": "image/png", "bytes": 1234, "base64": "QUJD"},
+        });
+        let result = capture_result(data);
+        assert_eq!(result.content.len(), 2);
+        let text = result.content[0].as_text().expect("text").text.clone();
+        assert!(
+            !text.contains("QUJD"),
+            "base64 must not be repeated: {text}"
+        );
+        assert!(text.contains("\"region\""), "{text}");
+        assert_eq!(result.content[1].as_image().expect("image").data, "QUJD");
     }
 
     /// Known host paths in a client error are replaced before the error becomes a

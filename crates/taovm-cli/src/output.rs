@@ -60,6 +60,7 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::InstallStatus => install_status(data),
         ControlOp::ScreenState => screen_state(data),
         ControlOp::ScreenCapture => screen_capture(data),
+        ControlOp::ScreenRegion => screen_region(data),
         ControlOp::InputClaim => input_claim(data),
         ControlOp::InputRelease => input_release(data),
         ControlOp::MouseMove
@@ -598,6 +599,60 @@ fn screen_capture(data: &Value) -> String {
         .unwrap_or(0);
     format!(
         "已取到 {width}x{height} 画面（会话 {session} · 帧 {seq} · {age} 毫秒前）\nPNG：{bytes} 字节，画面来源 QMP screendump 单帧"
+    )
+}
+
+/// 局部截图回执：写明原图尺寸、区域原点/尺寸与输入坐标关系，绝不打印 base64。
+///
+/// 为什么要把换算写进人类输出：局部图看起来是一张完整小图，不说明原点很容易让
+/// 人把局部坐标直接当成 `vm input` 坐标。这里固定给出 frame_seq 与
+/// `(region.x + rx, region.y + ry)` 关系，终端输出就能独立自解释。
+fn screen_region(data: &Value) -> String {
+    let frame = data.get("frame");
+    let frame_width = frame
+        .and_then(|frame| frame.get("width"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let frame_height = frame
+        .and_then(|frame| frame.get("height"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let seq = frame
+        .and_then(|frame| frame.get("seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let session = frame
+        .and_then(|frame| frame.get("session"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let age = frame
+        .and_then(|frame| frame.get("age_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let region = data.get("region");
+    let x = region
+        .and_then(|region| region.get("x"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let y = region
+        .and_then(|region| region.get("y"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let width = region
+        .and_then(|region| region.get("width"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let height = region
+        .and_then(|region| region.get("height"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bytes = data
+        .get("image")
+        .and_then(|image| image.get("bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    format!(
+        "已取到区域 {width}x{height}（原图 {frame_width}x{frame_height}，原点 ({x}, {y})；会话 {session} · 帧 {seq} · {age} 毫秒前）\nPNG：{bytes} 字节，只含所选区域；帧标记与原图坐标仍用于输入（局部图 ({x}+rx, {y}+ry) 对应输入坐标）"
     )
 }
 
@@ -1805,6 +1860,31 @@ mod tests {
         );
         assert!(info.contains("尚未接入运行引擎"));
         assert!(info.contains("已关闭"));
+    }
+
+    /// 局部截图的人类输出必须写明原图尺寸、区域矩形与输入坐标关系，且不含 base64。
+    #[test]
+    fn region_summary_explains_original_coordinates() {
+        let text = summarize(
+            ControlOp::ScreenRegion,
+            &json!({
+                "frame": {
+                    "session": 3,
+                    "seq": 9,
+                    "width": 800,
+                    "height": 600,
+                    "age_ms": 4
+                },
+                "region": {"x": 10, "y": 20, "width": 30, "height": 40},
+                "image": {"mime": "image/png", "bytes": 1234, "base64": "QUJD"}
+            }),
+        );
+        assert!(text.contains("30x40"), "{text}");
+        assert!(text.contains("800x600"), "{text}");
+        assert!(text.contains("10, 20"), "{text}");
+        assert!(text.contains("只含所选区域"), "{text}");
+        assert!(text.contains("10+rx"), "{text}");
+        assert!(!text.contains("QUJD"), "{text}");
     }
 
     /// CLI 摘要必须把“已受理”与“执行成功”分开：没有 result 时不得写成功。

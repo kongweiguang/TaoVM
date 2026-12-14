@@ -39,12 +39,13 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// memory one line at a time.
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
 
-/// Largest accepted *response* frame for `screen_capture` only.
+/// Largest accepted *response* frame for screenshot operations only.
 ///
 /// 一张 2560×1600 桌面的 PNG 通常 1–3 MiB，base64 再加三分之一。这个上限是
-/// 一次性的，只对截图应答生效，其它应答仍然受 [`MAX_FRAME_BYTES`] 约束：控制
-/// 通道不传输连续视频，一张静止画面是唯一允许的大负载。上限在写入端强制，
-/// 超限的图片整张拒绝，不截断也不静默降采样。
+/// 一次性的，只对截图应答（`screen_capture` 与只输出区域的 `screen_region`）
+/// 生效，其它应答仍然受 [`MAX_FRAME_BYTES`] 约束：控制通道不传输连续视频，
+/// 一张静止画面是唯一允许的大负载。上限在写入端强制，超限的图片整张拒绝，
+/// 不截断也不静默降采样。
 pub const MAX_CAPTURE_FRAME_BYTES: usize = 6 * 1024 * 1024;
 
 /// Maximum display label length the manager will store or echo.
@@ -365,9 +366,10 @@ pub enum ControlOp {
     TaskCancel,
     ImageList,
     InstallStatus,
-    // P16b 屏幕与输入。观察两项只读，其余都必须先取得唯一写入权。
+    // P16b 屏幕与输入。观察三项（状态/整帧/局部）只读，其余都必须先取得唯一写入权。
     ScreenState,
     ScreenCapture,
+    ScreenRegion,
     InputClaim,
     InputRelease,
     MouseMove,
@@ -400,7 +402,7 @@ pub enum ControlOp {
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -420,6 +422,7 @@ impl ControlOp {
         Self::InstallStatus,
         Self::ScreenState,
         Self::ScreenCapture,
+        Self::ScreenRegion,
         Self::InputClaim,
         Self::InputRelease,
         Self::MouseMove,
@@ -466,6 +469,7 @@ impl ControlOp {
             Self::InstallStatus => "install_status",
             Self::ScreenState => "screen_state",
             Self::ScreenCapture => "screen_capture",
+            Self::ScreenRegion => "screen_region",
             Self::InputClaim => "input_claim",
             Self::InputRelease => "input_release",
             Self::MouseMove => "mouse_move",
@@ -517,6 +521,7 @@ impl ControlOp {
                 | Self::InstallStatus
                 | Self::ScreenState
                 | Self::ScreenCapture
+                | Self::ScreenRegion
                 | Self::SnapshotList
                 // 应用目录与窗口列表只读：用户接管期间 AI 仍可观察，但启动、
                 // 附着与聚焦会改变宿主窗口，属于写类动作。
@@ -541,15 +546,25 @@ impl ControlOp {
         self.is_read_only() || matches!(self, Self::InputRelease | Self::SnapshotCancel)
     }
 
+    /// 是否为截图类操作（整帧 `screen_capture` 或只输出区域的 `screen_region`）。
+    ///
+    /// 统一判定让应答帧上限、服务端超限回退错误与文档口径只用一处规则，
+    /// 避免新增截图入口时漏掉其中一条路径。
+    pub const fn is_screenshot(self) -> bool {
+        matches!(self, Self::ScreenCapture | Self::ScreenRegion)
+    }
+
     /// 该操作的应答帧上限。
     ///
-    /// 只有 `screen_capture` 允许超过 [`MAX_FRAME_BYTES`]：一张静止画面是控制通道
-    /// 唯一允许的大负载，而且它是一次性的（不是流）。其余应答一律沿用协议帧上限，
-    /// 避免一个普通查询把内存预算放大五十倍。
+    /// 只有截图类操作（`screen_capture` 与只输出区域的 `screen_region`）允许
+    /// 超过 [`MAX_FRAME_BYTES`]：一张静止画面是控制通道唯一允许的大负载，而且
+    /// 它是一次性的（不是流）。其余应答一律沿用协议帧上限，避免一个普通查询
+    /// 把内存预算放大五十倍。
     pub const fn response_limit(self) -> usize {
-        match self {
-            Self::ScreenCapture => MAX_CAPTURE_FRAME_BYTES,
-            _ => MAX_FRAME_BYTES,
+        if self.is_screenshot() {
+            MAX_CAPTURE_FRAME_BYTES
+        } else {
+            MAX_FRAME_BYTES
         }
     }
 
@@ -620,6 +635,9 @@ impl ControlOp {
             Self::ScreenCapture => {
                 "取一帧新的控制台画面（QMP screendump 单帧 → PNG）；像素来源与未验收范围写在应答里"
             }
+            Self::ScreenRegion => {
+                "取一帧新画面的局部区域（原图像素坐标，越界/溢出明确拒绝）；PNG 只含所选区域，frame 仍是原图标记，输入沿用原图坐标"
+            }
             Self::InputClaim => {
                 "取得该机器唯一键鼠写入权，绑定会话/启动代次/屏幕/尺寸/帧序号；同一时间只能有一个客户端写入"
             }
@@ -666,7 +684,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 18] = [
+pub const WITHHELD_OPS: [(&str, &str); 17] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -701,10 +719,6 @@ pub const WITHHELD_OPS: [(&str, &str); 18] = [
         "放弃未确认运行需要用户显式确认进程已不在；控制接口不提供这类声明",
     ),
     (
-        "screen_region",
-        "局部截图需要后端提供区域裁切与独立帧标记；当前只提供整帧 screen_capture，不把裁切当成已实现",
-    ),
-    (
         "text_type",
         "任意文本键入需要 P13 的来宾文字通道（中文、输入法与布局尚未验证）；控制面只发送具名键与可打印 ASCII 组合键",
     ),
@@ -727,7 +741,7 @@ pub const WITHHELD_OPS: [(&str, &str); 18] = [
     ),
     (
         "window_capture",
-        "单窗口采集尚未接入真实 macOS 助手；控制面只提供整帧 screen_capture，不把窗口裁切当已实现",
+        "单窗口采集尚未接入真实 macOS 助手；控制面只提供整帧 screen_capture 与区域 screen_region，不把窗口裁切当已实现",
     ),
     (
         "window_resize",
@@ -937,10 +951,10 @@ where
 
 /// Read one frame with an explicit size bound.
 ///
-/// 为什么需要独立的界限：`screen_capture` 的应答允许超过协议帧上限（见
-/// [`ControlOp::response_limit`]），但界限必须来自操作目录而不是负载本身——否则
-/// 一个客户端就能用一条消息把对端的内存预算抬高到任意值。请求方向永远使用
-/// [`MAX_FRAME_BYTES`]。
+/// 为什么需要独立的界限：截图类应答（`screen_capture` / `screen_region`）允许
+/// 超过协议帧上限（见 [`ControlOp::response_limit`]），但界限必须来自操作目录
+/// 而不是负载本身——否则一个客户端就能用一条消息把对端的内存预算抬高到任意值。
+/// 请求方向永远使用 [`MAX_FRAME_BYTES`]。
 pub async fn read_frame_into_with_limit<T, R>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
@@ -1005,7 +1019,8 @@ where
 
 /// Write one frame under an explicit bound.
 ///
-/// 只在 `screen_capture` 的应答上用更宽的上限；超限的图片整张拒绝，不截断。
+/// 只在截图类操作的应答上用更宽的上限（`screen_capture` / `screen_region`）；
+/// 超限的图片整张拒绝，不截断。
 pub async fn write_frame_with_limit<T, W>(
     writer: &mut W,
     frame: &T,

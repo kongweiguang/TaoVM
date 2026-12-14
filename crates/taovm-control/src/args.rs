@@ -151,6 +151,29 @@ pub struct ScreenCaptureArgs {
     pub timeout_ms: Option<u64>,
 }
 
+/// 取原图中的一个矩形区域。
+///
+/// `x`/`y`/`width`/`height` 都使用原图像素坐标、原点在左上角；区域必须完整落在
+/// 原图内，越界或坐标相加溢出由控制面明确拒绝，不裁切也不缩放。会话、帧下界、
+/// 时限与权限沿用 `screen_capture`，因此两个接口共享同一帧标记与取帧限流。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRegionArgs {
+    pub vm_id: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frame: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
 /// 取得唯一键鼠写入权。
 ///
 /// `frame_seq` 必填：没有哪张具体画面就不能算“要操作这个屏幕”。`hold=true` 把

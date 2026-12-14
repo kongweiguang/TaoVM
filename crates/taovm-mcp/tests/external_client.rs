@@ -1147,10 +1147,10 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 41 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 42 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
     // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。这个数字是外部
     // 客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 41, "{names:?}");
+    assert_eq!(names.len(), 42, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1173,6 +1173,7 @@ fn external_cli_and_mcp_flow() {
         // P16b：屏幕与唯一写入权。
         "screen_state",
         "screen_capture",
+        "screen_region",
         "input_claim",
         "input_release",
         "mouse_move",
@@ -1213,9 +1214,8 @@ fn external_cli_and_mcp_flow() {
         "install_start",
         "install_retry",
         "install_cancel",
-        // P16b 同样不提供“停止控制台”与局部截图/文本逃逸口。
+        // P16b 同样不提供“停止控制台”与文本逃逸口（局部截图已由受控的 screen_region 提供）。
         "console_stop",
-        "screen_region",
         "text_type",
         // P19d 不把应用控制扩成关窗、窗口截取或远程改尺寸。
         "app_close",

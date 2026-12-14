@@ -68,8 +68,9 @@ pub use identity::{
 };
 pub use registry::{ClientRegistry, PublicClient};
 pub use screen::{
-    CaptureOutcome, ClaimRequest, ConsolePort, InputRequest, MachineTarget, ScreenCaller,
-    ScreenCommand, ScreenCoordinator, ScreenFrame, ScreenPort, ScreenSnapshot, WriterLeaseView,
+    CaptureOutcome, ClaimRequest, ConsolePort, InputRequest, MachineTarget, RegionCaptureOutcome,
+    ScreenCaller, ScreenCommand, ScreenCoordinator, ScreenFrame, ScreenPort, ScreenRegion,
+    ScreenSnapshot, WriterLeaseView,
 };
 pub use server::{HostConsole, HostOptions, HostReportSummary, ManagerHost};
 pub use service::{ControlService, UnavailableControlHost};

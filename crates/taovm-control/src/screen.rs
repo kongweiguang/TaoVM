@@ -4,8 +4,9 @@
 //!
 //! 控制面把“观察”和“写入”分成两件事：
 //!
-//! * **观察**（`screen_state` / `screen_capture`）任意已配对客户端都可并发使用，
-//!   用户接管期间仍然可用——那是 AI 唯一能看到人类操作结果的途径。
+//! * **观察**（`screen_state` / `screen_capture` / `screen_region`）任意已配对客户端都可并发使用，
+//!   用户接管期间仍然可用——那是 AI 唯一能看到人类操作结果的途径；三者共用同一条
+//!   只读认证门、同一帧标记、同一会话/过期语义与同一 200ms 取帧限流。
 //! * **写入**（鼠标/键盘）必须先取得唯一租约。租约绑定
 //!   `客户端 + 持有连接 + 机器 + 启动代次 + 控制台会话 + 屏幕 + 显示尺寸 + 帧序号`，
 //!   并发放一次性 `lease_token`。只凭配对 `client_id` 无法写入：令牌只回给取权
@@ -37,10 +38,12 @@
 //!    `focus_owned`、当前持有者与租约剩余时限，界面与 AI 都不需要猜。
 
 use crate::{codes, registry::now_ms, wire::ControlError};
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::HashMap,
+    io::Write as _,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -88,6 +91,10 @@ pub const INPUT_LEASE_TTL: Duration = Duration::from_secs(15);
 /// 单帧允许的像素字节上限（RGB24）。2560×1600 约 12.3 MB；再大就不是“桌面单帧”，
 /// 而是需要显式支持的显示模式，宁可拒绝也不分配任意大的缓冲区。
 pub const MAX_CAPTURE_PIXELS: u64 = 32 * 1024 * 1024;
+
+/// 区域越界/溢出错误共用提示：固定说明坐标系与输入关系，避免调用方把局部图
+/// 的左上角当成原图原点去点击。
+const REGION_COORDINATE_HINT: &str = "区域与原图/键鼠都使用原图像素坐标、原点在左上角；x+width 与 y+height 必须不超过画面尺寸，输出只含所选区域；点击局部图 (rx, ry) 时输入坐标应为 (region.x+rx, region.y+ry)";
 
 /// 客户端停止轮次表的上限。超过后清空：清空只会让后续取权看到“轮次变化”而
 /// 重新校验，安全方向始终是拒绝，不会留下旧租约。
@@ -472,6 +479,83 @@ pub struct CaptureOutcome {
     /// PNG 的 base64 文本；MCP 直接作为 image 内容的 `data`。
     pub image_base64: String,
     /// PNG 原始字节数（不含 base64 膨胀）。
+    pub image_bytes: usize,
+}
+
+/// 一次局部截图的区域，坐标始终是**原始整帧像素**（原点左上角）。
+///
+/// 为什么不在局部图里使用 0 基坐标：`screen_region` 返回的帧标记与 `input_claim`
+/// 绑定的是同一张原始帧；后续键鼠输入也按原始帧坐标发送。若把裁剪后的坐标当成
+/// 输入坐标，点击会整体偏移 `(x, y)`。因此调用方从区域图像像素 `(rx, ry)` 换算到
+/// 输入坐标时必须加回 `(region.x, region.y)`；这个关系写在应答与文档里，不靠猜。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenRegion {
+    /// 区域左上角在原图中的 x 坐标（像素）。
+    pub x: u32,
+    /// 区域左上角在原图中的 y 坐标（像素）。
+    pub y: u32,
+    /// 区域宽度（像素），必须大于 0。
+    pub width: u32,
+    /// 区域高度（像素），必须大于 0。
+    pub height: u32,
+}
+
+impl ScreenRegion {
+    /// 校验与画面无关的形状：宽高非零，且坐标与尺寸相加不溢出 `u32`。
+    ///
+    /// 为什么先用 `checked_add`：`x + width` 在 `u32` 上回绕后会落进画面内，
+    /// 若只做边界比较，`x = u32::MAX, width = 1` 会被误当成 0 而绕过拒绝。
+    /// 这里先明确拒绝溢出，再由 [`Self::validate_for_frame`] 核对真实画面。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(format!(
+                "区域宽高必须大于 0（收到 {}x{}）",
+                self.width, self.height
+            ));
+        }
+        if self.x.checked_add(self.width).is_none() || self.y.checked_add(self.height).is_none() {
+            return Err(format!(
+                "区域坐标与尺寸相加溢出（x={} + width={}，y={} + height={}）",
+                self.x, self.width, self.y, self.height
+            ));
+        }
+        Ok(())
+    }
+
+    /// 校验区域完整落在给定原始帧内；越界明确拒绝，绝不裁切、缩放或回绕。
+    ///
+    /// 约束来自“输出只含该区域”的承诺：部分落在画面外的请求若被静默夹取，
+    /// 调用方会以为拿到的尺寸就是请求尺寸，据此推算的输入坐标会错位。
+    pub fn validate_for_frame(&self, frame_width: u32, frame_height: u32) -> Result<(), String> {
+        self.validate()?;
+        let right = self.x + self.width;
+        let bottom = self.y + self.height;
+        if right > frame_width || bottom > frame_height {
+            return Err(format!(
+                "区域越界：({}, {}) 大小 {}x{} 超出原图 {}x{}；不会裁切或缩放",
+                self.x, self.y, self.width, self.height, frame_width, frame_height
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 一次局部截图的结果。
+///
+/// `frame` 是**原始整帧**的完整标记（会话、帧序号、尺寸、校验和），与
+/// `screen_capture` 返回的同名字段同义；`region` 说明图像在原图中的矩形位置；
+/// `image_base64` 只编码该区域的像素。这样调用方既能用 `frame.seq` 取权，
+/// 也能把局部图坐标换算回原图坐标，又不会收到区域外的像素。
+#[derive(Debug, Clone)]
+pub struct RegionCaptureOutcome {
+    /// 原始整帧的标记；输入接口仍引用这个帧序号与完整画面尺寸。
+    pub frame: ScreenFrame,
+    /// 本次裁剪的原图区域；PNG 尺寸等于这里的 `width` x `height`。
+    pub region: ScreenRegion,
+    /// 区域 PNG 的 base64 文本；只包含所选区域像素。
+    pub image_base64: String,
+    /// 区域 PNG 原始字节数（不含 base64 膨胀）。
     pub image_bytes: usize,
 }
 
@@ -1066,6 +1150,77 @@ impl ScreenCoordinator {
         after_frame: Option<u64>,
         timeout_ms: Option<u64>,
     ) -> Result<CaptureOutcome, ControlError> {
+        let (frame, pixels) = self.capture_frame(
+            machine,
+            None,
+            expect_session,
+            expect_generation,
+            after_frame,
+            timeout_ms,
+        )?;
+        let rows = CaptureRows::full(frame.width, frame.height, &pixels)?;
+        let (image_base64, image_bytes) = encode_png_base64(&rows)?;
+        Ok(CaptureOutcome {
+            frame,
+            image_base64,
+            image_bytes,
+        })
+    }
+
+    /// 取一帧新画面的局部区域。
+    ///
+    /// 权限、认证、`expect_session`/`expect_generation`、`after_frame`/时限、帧年龄、
+    /// 会话与显示尺寸复核全部复用 [`Self::capture_frame`]，与 `screen_capture` 走
+    /// 同一条 `ScreenPort::capture` 路径：P10 `ConsoleHub` 的 200ms 采帧间隔
+    /// （约 5 帧/秒）与“只保留最新一帧”因此自动生效，不另开采集循环或第二条
+    /// QMP。区域边界在取帧前按当前状态已知尺寸先拒一次、取帧后再按真实返回帧
+    /// 复核一次，防止等待期间分辨率变化绕过检查。
+    ///
+    /// 返回的 `frame` 是原始整帧标记；`image` 只编码区域像素。调用方拿 `frame.seq`
+    /// 去 `input_claim`，输入坐标仍用原始整帧像素，不从局部图坐标直接发送。
+    pub fn capture_region(
+        &self,
+        machine: MachineId,
+        region: ScreenRegion,
+        expect_session: Option<u64>,
+        expect_generation: Option<u64>,
+        after_frame: Option<u64>,
+        timeout_ms: Option<u64>,
+    ) -> Result<RegionCaptureOutcome, ControlError> {
+        // 先做与画面无关的形状/溢出检查：越界或零宽高不触发任何取帧。
+        region.validate().map_err(invalid_region)?;
+        let (frame, pixels) = self.capture_frame(
+            machine,
+            Some(&region),
+            expect_session,
+            expect_generation,
+            after_frame,
+            timeout_ms,
+        )?;
+        let rows = CaptureRows::region(frame.width, frame.height, region, &pixels)?;
+        let (image_base64, image_bytes) = encode_png_base64(&rows)?;
+        Ok(RegionCaptureOutcome {
+            frame,
+            region,
+            image_base64,
+            image_bytes,
+        })
+    }
+
+    /// 整帧截图与局部截图共用的取帧流程。
+    ///
+    /// 顺序固定为“先观察 → 复核调用方声明 → 取帧 → 复核帧”：过期会话、显示
+    /// 尺寸变化和旧帧都在图片离开管理器前被拒绝，不会返回“图属于另一台机器/
+    /// 另一个会话”。可选的 `region` 只增加边界复核，不改变取帧、限流或台账。
+    fn capture_frame(
+        &self,
+        machine: MachineId,
+        region: Option<&ScreenRegion>,
+        expect_session: Option<u64>,
+        expect_generation: Option<u64>,
+        after_frame: Option<u64>,
+        timeout_ms: Option<u64>,
+    ) -> Result<(ScreenFrame, Arc<[u8]>), ControlError> {
         self.reap();
         let target = self.port.target(machine).map_err(ControlError::from)?;
         let status = self
@@ -1078,6 +1233,17 @@ impl ScreenCoordinator {
         let session = expect_session.unwrap_or(status.session);
         if session != status.session {
             return Err(stale_session(status.session, session));
+        }
+        // 已知当前帧尺寸时先拒越界：避免为注定失败的请求触发一次 QMP 截屏，
+        // 也保证合成/真实控制台都不会把区域外像素先算进来。取帧后仍按返回帧
+        // 再校验一次，捕获等待期间可能发生的分辨率变化。
+        if let (Some(region), Some(info)) = (region, status.frame.as_ref())
+            && info.width > 0
+            && info.height > 0
+        {
+            region
+                .validate_for_frame(info.width, info.height)
+                .map_err(invalid_region)?;
         }
         let after_seq =
             after_frame.unwrap_or_else(|| status.frame.as_ref().map_or(0, |frame| frame.seq));
@@ -1093,7 +1259,7 @@ impl ScreenCoordinator {
                     codes::SCREEN_STALE,
                     format!("{wait} 毫秒内没有拿到新的画面"),
                 )
-                .with_hint("重新调用 screen_capture；不要用旧画面计算坐标")
+                .with_hint("重新调用 screen_capture 或 screen_region；不要用旧画面计算坐标")
                 .retryable(true)
             })?;
         if frame.info.session != session {
@@ -1139,12 +1305,12 @@ impl ScreenCoordinator {
             )
             .with_hint("控制台适配器的帧数据不完整；不要使用该帧"));
         }
-        let (image_base64, image_bytes) = encode_png_base64(&marker, &frame.pixels)?;
-        Ok(CaptureOutcome {
-            frame: marker,
-            image_base64,
-            image_bytes,
-        })
+        if let Some(region) = region {
+            region
+                .validate_for_frame(marker.width, marker.height)
+                .map_err(invalid_region)?;
+        }
+        Ok((marker, frame.pixels))
     }
 
     /// 取得唯一写入权。
@@ -2111,6 +2277,14 @@ fn display_changed(expected: (u32, u32), actual: (u32, u32)) -> ControlError {
     .with_hint("重新截图取权；旧坐标属于另一套布局")
 }
 
+/// 构造一致的区域拒绝（`INVALID_REQUEST`）并附坐标系/输入关系提示。
+///
+/// 零宽高、坐标溢出与越界都是请求参数不允许，不是“暂时拿不到画面”，因此
+/// 不复用 `SCREEN_STALE`；提示保持不变，避免调用方把局部图坐标直接当输入坐标。
+fn invalid_region(message: impl Into<String>) -> ControlError {
+    ControlError::invalid(message).with_hint(REGION_COORDINATE_HINT)
+}
+
 /// 别人正持有写入权。
 fn lease_held(lease: &WriterLease, now: Instant) -> ControlError {
     ControlError::new(
@@ -2148,51 +2322,301 @@ fn push_note(notes: &mut Vec<String>, note: &str) {
     }
 }
 
-/// RGB24 → PNG + base64。
+/// 按行借用截图源像素的视图：整帧直接使用原帧切片，区域直接跳过原图行前缀/后缀。
+///
+/// 为什么不先复制一份区域 Vec：区域可达 `MAX_CAPTURE_PIXELS` 上界，额外 32 MiB 副本
+/// 会在多个连接并发截图时显著推高内存峰值。行视图让 PNG 编码器逐行读取原图中的
+/// 区域切片，既保证不夹带区域外像素，也不新增整块像素分配。
+struct CaptureRows<'a> {
+    width: u32,
+    height: u32,
+    pixels: &'a [u8],
+    stride: usize,
+    x_offset: usize,
+    y_start: usize,
+    row_bytes: usize,
+    rows: usize,
+    region: bool,
+}
+
+impl<'a> CaptureRows<'a> {
+    /// 整帧视图：所有行都来自原始帧，输出尺寸等于原图尺寸。
+    fn full(width: u32, height: u32, pixels: &'a [u8]) -> Result<Self, ControlError> {
+        let width_usize = usize::try_from(width)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "画面宽度无法换算"))?;
+        let height_usize = usize::try_from(height)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "画面高度无法换算"))?;
+        let stride = width_usize
+            .checked_mul(3)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "画面行跨度溢出"))?;
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            stride,
+            x_offset: 0,
+            y_start: 0,
+            row_bytes: stride,
+            rows: height_usize,
+            region: false,
+        })
+    }
+
+    /// 区域视图：先复核边界与索引，再记录每个区域行在原图里的起点和长度。
+    fn region(
+        frame_width: u32,
+        frame_height: u32,
+        region: ScreenRegion,
+        pixels: &'a [u8],
+    ) -> Result<Self, ControlError> {
+        region
+            .validate_for_frame(frame_width, frame_height)
+            .map_err(invalid_region)?;
+        let frame_width = usize::try_from(frame_width)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "画面宽度无法换算"))?;
+        let frame_height = usize::try_from(frame_height)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "画面高度无法换算"))?;
+        let x = usize::try_from(region.x)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "区域 x 无法换算"))?;
+        let y = usize::try_from(region.y)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "区域 y 无法换算"))?;
+        let width = usize::try_from(region.width)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "区域宽度无法换算"))?;
+        let height = usize::try_from(region.height)
+            .map_err(|_| ControlError::new(codes::INTERNAL, "区域高度无法换算"))?;
+        let stride = frame_width
+            .checked_mul(3)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "画面行跨度溢出"))?;
+        let x_offset = x
+            .checked_mul(3)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "区域列偏移溢出"))?;
+        let row_bytes = width
+            .checked_mul(3)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "区域行跨度溢出"))?;
+        if y.checked_add(height)
+            .is_none_or(|bottom| bottom > frame_height)
+        {
+            return Err(invalid_region("区域纵坐标超出画面"));
+        }
+        Ok(Self {
+            width: region.width,
+            height: region.height,
+            pixels,
+            stride,
+            x_offset,
+            y_start: y,
+            row_bytes,
+            rows: height,
+            region: true,
+        })
+    }
+
+    /// 取原图中的第 `row` 行区域像素。所有索引都先经过 checked 运算和有界切片。
+    fn row(&self, row: usize) -> Result<&'a [u8], ControlError> {
+        let source_row = self
+            .y_start
+            .checked_add(row)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "区域行号溢出"))?;
+        let start = source_row
+            .checked_mul(self.stride)
+            .and_then(|offset| offset.checked_add(self.x_offset))
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "区域像素偏移溢出"))?;
+        let end = start
+            .checked_add(self.row_bytes)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "区域像素结束位置溢出"))?;
+        self.pixels.get(start..end).ok_or_else(|| {
+            ControlError::new(
+                ServiceErrorCode::ConsoleCaptureFailed.as_str(),
+                "原始帧像素不足以覆盖请求区域",
+            )
+        })
+    }
+}
+
+/// 超过最终 JSON 帧/镜像预算时使用的统一拒绝。
+///
+/// 整帧与区域截图共用同一错误码与预算口径；`actual_frame_bytes` 是已经量到的
+/// 最终帧长度，编码阶段提前截流时则为 `None`，不把半张图或未成形长度当成结果。
+pub(crate) fn capture_too_large_error(
+    region: bool,
+    actual_frame_bytes: Option<usize>,
+    limit: usize,
+) -> ControlError {
+    let hint = if region {
+        "缩小 screen_region 的请求区域；图片不会被截断、降采样或拆包"
+    } else {
+        "降低来宾分辨率，或用 screen_region 取较小区域；图片不会被截断、降采样或拆包"
+    };
+    let message = match actual_frame_bytes {
+        Some(bytes) => {
+            format!("截图应答 {bytes} 字节，超过 {limit} 字节的最终 JSON 帧上限；整张拒绝")
+        }
+        None => format!("截图应答超过 {limit} 字节的最终 JSON 帧上限；整张拒绝"),
+    };
+    ControlError::new(codes::SCREEN_CAPTURE_TOO_LARGE, message).with_hint(hint)
+}
+
+/// 统计写入 PNG 的原始字节数，供应答的 `image.bytes` 使用；编码流中不保存第二份 PNG 字节。
+struct CountingWriter<W: std::io::Write> {
+    inner: W,
+    bytes: usize,
+}
+
+impl<W: std::io::Write> CountingWriter<W> {
+    /// 包装下游写入器并从 0 开始计数。
+    fn new(inner: W) -> Self {
+        Self { inner, bytes: 0 }
+    }
+
+    /// 取回下游写入器；计数保留在 `bytes` 字段。
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
+    /// 只统计下游真正接受的字节，失败写入不计入 PNG 长度。
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(data)?;
+        self.bytes = self.bytes.saturating_add(written);
+        Ok(written)
+    }
+
+    /// 刷新下游写入器。
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 带硬上限的 base64 输出缓冲：超过预算立即置位并返回写入错误，
+/// 防止把不可压缩的大图先完整展开成 6 MiB 以上的中间副本。
+struct BoundedCaptureBuffer {
+    inner: Vec<u8>,
+    limit: usize,
+    exceeded: Rc<Cell<bool>>,
+}
+
+impl BoundedCaptureBuffer {
+    /// 绑定最终帧预算与共享超限标志。
+    fn new(limit: usize, exceeded: Rc<Cell<bool>>) -> Self {
+        Self {
+            inner: Vec::with_capacity(64 * 1024),
+            limit,
+            exceeded,
+        }
+    }
+
+    /// 取出已写入的 base64 字节；仅在未超限时调用。
+    fn into_inner(self) -> Vec<u8> {
+        self.inner
+    }
+}
+
+impl std::io::Write for BoundedCaptureBuffer {
+    /// 一次写入会跨过预算时整块拒绝并记录超限，不留下被截断的图片。
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self
+            .inner
+            .len()
+            .checked_add(data.len())
+            .is_none_or(|length| length > self.limit)
+        {
+            self.exceeded.set(true);
+            return Err(std::io::Error::other("截图编码超过单帧上限"));
+        }
+        self.inner.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    /// 内存缓冲无需刷新。
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 保持阶段信息并把写入器错误映射为结构化截图错误；超限优先返回统一错误码。
+fn encode_failure<E: std::fmt::Display>(
+    stage: &str,
+    error: E,
+    exceeded: &Rc<Cell<bool>>,
+    region: bool,
+) -> ControlError {
+    if exceeded.get() {
+        capture_too_large_error(region, None, crate::wire::MAX_CAPTURE_FRAME_BYTES)
+    } else {
+        ControlError::new(
+            ServiceErrorCode::ConsoleCaptureFailed.as_str(),
+            format!("{stage}：{error}"),
+        )
+    }
+}
+
+/// RGB24（整帧或区域行视图）→ PNG → base64，一次流式编码不落中间大缓冲。
 ///
 /// 为什么在管理器里编码：像素只有一份（`Arc<[u8]>`），一旦离开进程就必须是
-/// 某种自描述格式；PNG 是 MCP `image` 内容唯一被普遍支持的格式，也是唯一能让
-/// 一张 1280x800 桌面落进一次性 6 MiB 帧预算的格式。编码失败按
-/// `CONSOLE_CAPTURE_FAILED` 返回，绝不返回半张图。
-fn encode_png_base64(marker: &ScreenFrame, pixels: &[u8]) -> Result<(String, usize), ControlError> {
-    let mut png_bytes = Vec::with_capacity(64 * 1024);
-    {
-        let mut encoder = png::Encoder::new(&mut png_bytes, marker.width, marker.height);
+/// 某种自描述格式；PNG 是 MCP `image` 内容唯一被普遍支持的格式。
+///
+/// 为什么用流式链路 `PNG 行 → 压缩 → base64 → 有界缓冲`：`write_image_data` 会
+/// 先在内存里压出完整 PNG，再完整编码 base64，最后才检查长度；区域截图还会再多
+/// 一份裁剪 Vec。现在三者串成流水线，既不复制区域像素/PNG 字节，也在 base64
+/// 超过 6 MiB 时尽早中止。最终 JSON 帧（含外层信封与换行）在服务端出口再按精确
+/// 序列化长度复核，确保不会用错误响应之外的方式断开连接。
+fn encode_png_base64(rows: &CaptureRows<'_>) -> Result<(String, usize), ControlError> {
+    let limit = crate::wire::MAX_CAPTURE_FRAME_BYTES;
+    let exceeded = Rc::new(Cell::new(false));
+    let bounded = BoundedCaptureBuffer::new(limit, Rc::clone(&exceeded));
+    let encoder_writer =
+        base64::write::EncoderWriter::new(bounded, &base64::engine::general_purpose::STANDARD);
+    let mut sink = CountingWriter::new(encoder_writer);
+    let encode_result = (|| -> Result<(), ControlError> {
+        let mut encoder = png::Encoder::new(&mut sink, rows.width, rows.height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|error| {
-            ControlError::new(
-                ServiceErrorCode::ConsoleCaptureFailed.as_str(),
-                format!("无法生成截图：{error}"),
-            )
-        })?;
-        writer.write_image_data(pixels).map_err(|error| {
-            ControlError::new(
-                ServiceErrorCode::ConsoleCaptureFailed.as_str(),
-                format!("无法写入截图像素：{error}"),
-            )
-        })?;
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| encode_failure("无法生成截图", error, &exceeded, rows.region))?;
+        let mut stream = writer
+            .stream_writer()
+            .map_err(|error| encode_failure("无法生成截图", error, &exceeded, rows.region))?;
+        for row in 0..rows.rows {
+            let line = rows.row(row)?;
+            stream.write_all(line).map_err(|error| {
+                encode_failure("无法写入截图像素", error, &exceeded, rows.region)
+            })?;
+        }
+        stream
+            .finish()
+            .map_err(|error| encode_failure("无法完成截图编码", error, &exceeded, rows.region))
+    })();
+    if let Err(error) = encode_result {
+        return Err(if exceeded.get() {
+            capture_too_large_error(rows.region, None, limit)
+        } else {
+            error
+        });
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    let limit = crate::wire::MAX_CAPTURE_FRAME_BYTES;
-    if encoded.len() > limit {
-        return Err(ControlError::new(
-            codes::SCREEN_CAPTURE_TOO_LARGE,
-            format!(
-                "截图编码后 {} 字节，超过 {} 字节的单帧上限",
-                encoded.len(),
-                limit
-            ),
+    let png_bytes = sink.bytes;
+    let mut encoder_writer = sink.into_inner();
+    let bounded = encoder_writer
+        .finish()
+        .map_err(|error| encode_failure("无法完成截图编码", error, &exceeded, rows.region))?;
+    if exceeded.get() {
+        return Err(capture_too_large_error(rows.region, None, limit));
+    }
+    let encoded = String::from_utf8(bounded.into_inner()).map_err(|error| {
+        ControlError::new(
+            ServiceErrorCode::ConsoleCaptureFailed.as_str(),
+            format!("截图编码不是有效文本：{error}"),
         )
-        .with_hint("降低来宾分辨率，或等后续阶段提供局部截图 screen_region"));
-    }
-    Ok((encoded, png_bytes.len()))
+    })?;
+    Ok((encoded, png_bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use std::sync::Mutex as StdMutex;
 
     /// 合成控制台：用内存里的状态代替真实 QMP，让“取权/闸门/释放”的每个分支都能
@@ -2425,7 +2849,7 @@ mod tests {
                 captured_unix_ms: state.captured_unix_ms,
             };
             drop(state);
-            let pixels = vec![0x40u8; (width as usize) * (height as usize) * 3];
+            let pixels = synthetic_pixels(width, height);
             let _ = machine;
             Ok(Some(ConsoleFrame {
                 info,
@@ -2463,6 +2887,37 @@ mod tests {
             label: "codex".to_owned(),
             kind: "mcp".to_owned(),
         }
+    }
+
+    /// 合成帧的每个像素按原图坐标生成唯一 RGB，便于验证裁剪没有错位或夹带区域外像素。
+    fn synthetic_pixels(width: u32, height: u32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push((x % 256) as u8);
+                pixels.push((y % 256) as u8);
+                pixels.push(((x * 3 + y * 5) % 256) as u8);
+            }
+        }
+        pixels
+    }
+
+    /// 解码应答里的 PNG 字节，返回 (宽, 高, RGB24 像素, PNG 原始字节数)。
+    fn decode_png(encoded: &str) -> (u32, u32, Vec<u8>, usize) {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("base64");
+        let png_len = bytes.len();
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().expect("png info");
+        let mut buffer = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buffer).expect("png frame");
+        (
+            info.width,
+            info.height,
+            buffer[..info.buffer_size()].to_vec(),
+            png_len,
+        )
     }
 
     fn other_caller() -> ScreenCaller {
@@ -2514,16 +2969,143 @@ mod tests {
         assert_eq!(outcome.frame.display(), (8, 6));
         assert!(outcome.frame.is_usable());
         assert!(outcome.frame.age_ms <= 5, "age {} ms", outcome.frame.age_ms);
-        let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&outcome.image_base64)
-            .expect("base64");
-        assert_eq!(png_bytes.len(), outcome.image_bytes);
-        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
-        let width =
-            u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
-        let height =
-            u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+        let (width, height, pixels, png_len) = decode_png(&outcome.image_base64);
         assert_eq!((width, height), (8, 6));
+        assert_eq!(pixels, synthetic_pixels(8, 6));
+        assert_eq!(outcome.image_bytes, png_len);
+    }
+
+    /// 局部截图只编码所选区域像素，同时保留原图帧标记与区域矩形供输入换算。
+    #[test]
+    fn region_capture_contains_only_the_requested_pixels() {
+        let port = SyntheticPort::new();
+        let coordinator = ScreenCoordinator::new(port);
+        let machine = MachineId::new_v4();
+        let region = ScreenRegion {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 3,
+        };
+        let outcome = coordinator
+            .capture_region(machine, region, None, None, None, Some(10))
+            .expect("region capture");
+        // 帧标记仍是完整原图（会话/尺寸/序号），后续 input_claim 引用的就是它。
+        assert_eq!(outcome.frame.session, 7);
+        assert_eq!(outcome.frame.display(), (8, 6));
+        assert_eq!(outcome.frame.screen, SCREEN_PRIMARY);
+        assert_eq!(outcome.region, region);
+        let (width, height, pixels, png_len) = decode_png(&outcome.image_base64);
+        assert_eq!((width, height), (4, 3), "PNG 必须只含区域尺寸");
+        let full = synthetic_pixels(8, 6);
+        let mut expected = Vec::new();
+        for y in region.y..region.y + region.height {
+            let start = ((y * 8 + region.x) * 3) as usize;
+            expected.extend_from_slice(&full[start..start + (region.width * 3) as usize]);
+        }
+        assert_eq!(pixels, expected, "输出像素必须逐字节等于原图中的该区域");
+        assert_eq!(outcome.image_bytes, png_len);
+    }
+
+    /// 零宽高、越界与坐标相加溢出都必须明确拒绝，且不触发取帧或夹取。
+    #[test]
+    fn region_bounds_and_overflow_are_refused_explicitly() {
+        let cases = [
+            (
+                ScreenRegion {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 1,
+                },
+                "宽高必须大于 0",
+            ),
+            (
+                ScreenRegion {
+                    x: 7,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+                "越界",
+            ),
+            (
+                ScreenRegion {
+                    x: 0,
+                    y: 5,
+                    width: 1,
+                    height: 2,
+                },
+                "越界",
+            ),
+            (
+                ScreenRegion {
+                    x: u32::MAX,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+                "溢出",
+            ),
+            (
+                ScreenRegion {
+                    x: 0,
+                    y: 5,
+                    width: 1,
+                    height: u32::MAX,
+                },
+                "溢出",
+            ),
+        ];
+        for (region, needle) in cases {
+            let port = SyntheticPort::new();
+            let coordinator = ScreenCoordinator::new(port.clone());
+            let machine = MachineId::new_v4();
+            let error = coordinator
+                .capture_region(machine, region, None, None, None, Some(10))
+                .expect_err("invalid region must be refused");
+            assert_eq!(error.code(), codes::INVALID_REQUEST, "{region:?}");
+            assert!(
+                error.message().contains(needle),
+                "{region:?}: {}",
+                error.message()
+            );
+            assert!(
+                error.hint().unwrap_or_default().contains("原图像素坐标"),
+                "hint must explain original-frame coordinates"
+            );
+            // 已知当前帧尺寸时越界/溢出在取帧前就拒绝，不改帧序号。
+            let snapshot = coordinator.observe(machine, "caller").expect("observe");
+            assert_eq!(snapshot.frame.expect("frame").seq, 1);
+        }
+    }
+
+    /// 区域截图复用 screen_capture 的会话与启动代次校验：声明不符必须拒绝。
+    #[test]
+    fn region_capture_keeps_session_and_generation_semantics() {
+        let port = SyntheticPort::new();
+        let coordinator = ScreenCoordinator::new(port);
+        let machine = MachineId::new_v4();
+        let region = ScreenRegion {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let stale = coordinator
+            .capture_region(machine, region, Some(99), None, None, Some(10))
+            .expect_err("wrong session");
+        assert_eq!(stale.code(), codes::SCREEN_STALE);
+        let mismatch = coordinator
+            .capture_region(machine, region, None, Some(99), None, Some(10))
+            .expect_err("wrong generation");
+        assert_eq!(mismatch.code(), codes::SCREEN_MISMATCH);
+        // 正常路径仍按时间下界取到比当前更新的帧，且标记与被裁剪区域一致。
+        let outcome = coordinator
+            .capture_region(machine, region, Some(7), Some(3), None, Some(10))
+            .expect("region capture");
+        assert_eq!(outcome.frame.session, 7);
+        assert!(outcome.frame.seq > 0);
     }
 
     /// 没有会话时观察返回带原因的状态，截图则明确拒绝，不伪造画面。

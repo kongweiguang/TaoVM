@@ -75,11 +75,11 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 41 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
-    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。清单长度是刻意
-    // 断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”
-    // 静默通过。
-    assert_eq!(ControlOp::ALL.len(), 41);
+    // 42 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
+    // + P19d 的 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。
+    // 清单长度是刻意断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能
+    // 让“顺手多暴露一个”静默通过。
+    assert_eq!(ControlOp::ALL.len(), 42);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -93,9 +93,8 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "share_mount",
         "file_read",
         "host_command",
-        // P16b 同样不提供“停止控制台”与本地截图/文本逃逸口。
+        // P16b 同样不提供“停止控制台”与文本逃逸口（局部截图已由受控的 screen_region 提供）。
         "console_stop",
-        "screen_region",
         "text_type",
         // P21c：快照只开放列举/受理/取消；恢复、删除与迁移永远需要用户单独确认。
         "snapshot_restore",
@@ -115,6 +114,7 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
     // P16：命令与终端属于受控操作，不再是 withheld；它们仍然只在已配对客户端、
     // 已启用入口与未接管时可用。
     for exposed in [
+        "screen_region",
         "guest_exec",
         "terminal_create",
         "terminal_write",
@@ -198,6 +198,7 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::InstallStatus
                         | ControlOp::ScreenState
                         | ControlOp::ScreenCapture
+                        | ControlOp::ScreenRegion
                         | ControlOp::SnapshotList
                         // 应用目录与窗口列表只读（用户接管期间仍可观察）。
                         | ControlOp::AppList
@@ -213,9 +214,9 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 16 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举 +
+    // 17 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
     // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读。
-    assert_eq!(read_only, 16);
+    assert_eq!(read_only, 17);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {
@@ -229,10 +230,10 @@ fn read_only_set_matches_the_takeover_rule() {
     assert!(!ControlOp::MouseClick.allowed_while_paused());
     assert!(ControlOp::InputRelease.allowed_while_paused());
     assert!(ControlOp::SnapshotCancel.allowed_while_paused());
-    // 只有截图允许超出协议帧上限：其余应答一律受 128 KiB 约束。
+    // 只有截图类操作（整帧与局部）允许超出协议帧上限：其余应答一律受 128 KiB 约束。
     for op in ControlOp::ALL {
         let limit = op.response_limit();
-        if op == ControlOp::ScreenCapture {
+        if matches!(op, ControlOp::ScreenCapture | ControlOp::ScreenRegion) {
             assert_eq!(limit, wire::MAX_CAPTURE_FRAME_BYTES);
         } else {
             assert_eq!(limit, wire::MAX_FRAME_BYTES, "{} limit", op.wire());
@@ -1222,6 +1223,131 @@ fn redaction_skips_the_frame_payload_but_not_the_metadata() {
     assert!(!data["issue"].as_str().unwrap_or("").contains("C:\\data"));
 }
 
+/// 截图应答按最终 JSON 帧计量：恰好在边界可成功，超出 1 字节返回结构化错误且
+/// 同一连接还能继续下一次请求；整帧与区域截图走同一规则。
+#[tokio::test]
+async fn screenshot_final_json_limit_returns_error_and_keeps_connection() {
+    use crate::wire::ServerFrame;
+
+    let limit = 4096usize;
+    let data_for = |op: ControlOp, payload: &str| -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "frame": {
+                "schema": 1,
+                "session": 1,
+                "seq": 2,
+                "screen": 0,
+                "width": 800,
+                "height": 600,
+                "bytes": 1_440_000,
+                "checksum": 7,
+                "captured_unix_ms": 1,
+                "age_ms": 1
+            },
+            "image": {"mime": "image/png", "bytes": 1234, "base64": payload},
+        });
+        if op == ControlOp::ScreenRegion {
+            data["region"] = serde_json::json!({"x": 0, "y": 0, "width": 2, "height": 2});
+        }
+        data
+    };
+    for op in [ControlOp::ScreenCapture, ControlOp::ScreenRegion] {
+        // 以空 base64 的序列化长度为基准，base64 字符不触发 JSON 转义，
+        // 因此补足到 limit-1 字节（加换行后正好等于 limit）可精确压线。
+        let empty = crate::server::response_frame(1, Ok(data_for(op, "")));
+        let empty_len = serde_json::to_vec(&empty).expect("empty frame json").len();
+        let payload_len = limit - 1 - empty_len;
+        let exact_payload = "A".repeat(payload_len);
+        let exact = crate::server::response_frame(1, Ok(data_for(op, &exact_payload)));
+        assert_eq!(
+            serde_json::to_vec(&exact).expect("exact json").len() + 1,
+            limit,
+            "{op:?} exact boundary"
+        );
+        let (mut writer, stream) = tokio::io::duplex(64 * 1024);
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut read_buffer = Vec::new();
+        crate::server::write_response_with_limit(&mut writer, op, 1, exact, limit)
+            .await
+            .expect("exact boundary fits");
+        let parsed: ServerFrame = crate::wire::read_frame_into(&mut reader, &mut read_buffer)
+            .await
+            .expect("read exact")
+            .expect("frame");
+        match parsed {
+            ServerFrame::Response { n, ok, data, error } => {
+                assert_eq!((n, ok, error), (1, true, None));
+                assert_eq!(
+                    data["image"]["base64"].as_str().map(str::len),
+                    Some(payload_len)
+                );
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // 再多 1 字节 base64 使最终 JSON 帧超限：必须得到结构化错误而不是断线。
+        let over_payload = "A".repeat(payload_len + 1);
+        let over = crate::server::response_frame(2, Ok(data_for(op, &over_payload)));
+        assert_eq!(
+            serde_json::to_vec(&over).expect("over json").len() + 1,
+            limit + 1,
+            "{op:?} one byte over"
+        );
+        crate::server::write_response_with_limit(&mut writer, op, 2, over, limit)
+            .await
+            .expect("oversize becomes a structured error frame");
+        let parsed: ServerFrame = crate::wire::read_frame_into(&mut reader, &mut read_buffer)
+            .await
+            .expect("read error")
+            .expect("frame");
+        match parsed {
+            ServerFrame::Response { n, ok, error, .. } => {
+                assert_eq!((n, ok), (2, false));
+                let error = error.expect("structured error");
+                assert_eq!(error.code(), codes::SCREEN_CAPTURE_TOO_LARGE);
+                assert!(
+                    error.message().contains("最终 JSON 帧上限"),
+                    "{}",
+                    error.message()
+                );
+                let hint = error.hint().unwrap_or_default();
+                if op == ControlOp::ScreenRegion {
+                    assert!(hint.contains("screen_region"), "{hint}");
+                } else {
+                    assert!(hint.contains("分辨率"), "{hint}");
+                }
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // 出错之后同一连接的下一次请求仍走正常应答（连接没有被关闭）。
+        let next = crate::server::response_frame(3, Ok(serde_json::json!({"next": true})));
+        crate::server::write_response_with_limit(&mut writer, op, 3, next, limit)
+            .await
+            .expect("next call after error");
+        let parsed: ServerFrame = crate::wire::read_frame_into(&mut reader, &mut read_buffer)
+            .await
+            .expect("read next")
+            .expect("frame");
+        match parsed {
+            ServerFrame::Response { n, ok, data, error } => {
+                assert_eq!((n, ok, error), (3, true, None));
+                assert_eq!(data["next"], serde_json::json!(true));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    // 非截图操作仍保持原有帧上限错误，不把结构化截图回退扩散到普通响应。
+    let (mut writer, _stream) = tokio::io::duplex(16 * 1024);
+    let big = crate::server::response_frame(1, Ok(serde_json::json!({"text": "A".repeat(limit)})));
+    let error =
+        crate::server::write_response_with_limit(&mut writer, ControlOp::VmList, 1, big, limit)
+            .await
+            .expect_err("non-screenshot stays FRAME_TOO_LARGE");
+    assert_eq!(error.code(), codes::FRAME_TOO_LARGE);
+}
+
 /// 资源查询的应答形状：没有会话时字段缺席，而不是 0；真实采样保留新鲜度与历史。
 ///
 /// 这条回归直接锁住“无有效会话不造值”：调用方（AI）只能通过 `available` 与
@@ -1362,6 +1488,47 @@ fn metrics_view_does_not_turn_missing_sessions_into_zero() {
     assert_eq!(linux_view["available"], false);
     assert_eq!(linux_view["reason_code"], "no_sample");
     assert!(linux_view["state_note"].is_null());
+}
+
+/// 局部截图参数必须带完整几何字段；未知字段与缺字段都拒绝，坐标使用 u32。
+#[test]
+fn screen_region_args_require_geometry_and_reject_unknown_fields() {
+    let decoded = args::decode::<args::ScreenRegionArgs>(serde_json::json!({
+        "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+        "x": 1,
+        "y": 2,
+        "width": 3,
+        "height": 4,
+        "after_frame": 5,
+        "timeout_ms": 50,
+    }))
+    .expect("valid region");
+    assert_eq!(
+        (decoded.x, decoded.y, decoded.width, decoded.height),
+        (1, 2, 3, 4)
+    );
+    for missing in ["x", "y", "width", "height"] {
+        let mut value = serde_json::json!({
+            "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+            "x": 1,
+            "y": 2,
+            "width": 3,
+            "height": 4,
+        });
+        value.as_object_mut().expect("object").remove(missing);
+        let error = args::decode::<args::ScreenRegionArgs>(value).expect_err(missing);
+        assert_eq!(error.code(), codes::INVALID_REQUEST, "{missing}");
+    }
+    let error = args::decode::<args::ScreenRegionArgs>(serde_json::json!({
+        "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+        "x": 1,
+        "y": 2,
+        "width": 3,
+        "height": 4,
+        "scale": 2,
+    }))
+    .expect_err("unknown field");
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
 }
 
 /// 资源查询是只读操作，参数只有机器标识；未知字段被拒绝。

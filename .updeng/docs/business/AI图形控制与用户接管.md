@@ -22,11 +22,21 @@
 |---|---|---|
 | `screen_state` | 是 | 会话代次、启动代次、阶段、画面尺寸、帧年龄、`absolute_pointer`、`taken_over`、当前写入权持有者 |
 | `screen_capture` | 是 | 等一帧比当前更新的画面，编码成 PNG 后以 base64 放到应答里 |
+| `screen_region` | 是 | 等一帧比当前更新的画面，按原图像素矩形裁剪，只把所选区域编码成 PNG 放到应答里 |
 
 - 默认取“比当前状态更新”的一帧：调用方不给 `after_frame` 时，以当前帧序号为下界。这样“截图”不会反复返回缓存里那张越来越旧的图。
-- 像素只保留最新一份（`Arc<[u8]>`），不排队、不推流。一帧 2560×1600 的 PNG 通常 1–3 MiB；`screen_capture` 的应答上限是 **6 MiB**（`MAX_CAPTURE_FRAME_BYTES`），其他应答仍是 128 KiB。超限的图片整张拒绝（`SCREEN_CAPTURE_TOO_LARGE`），不截断、不静默降采样。
+- 像素只保留最新一份（`Arc<[u8]>`），不排队、不推流。一帧 2560×1600 的 PNG 通常 1–3 MiB；`screen_capture` 与 `screen_region` 都按**最终 JSON 应答帧**（含外层 `t/n/ok/data`、元数据与换行）共用 **6 MiB** 上限（`MAX_CAPTURE_FRAME_BYTES`），其他应答仍是 128 KiB。编码阶段按同一图像预算流式截流，服务端写帧前再按完整序列化长度精确复核；超限整张拒绝（`SCREEN_CAPTURE_TOO_LARGE`），不截断、不静默降采样，也不会以断线收场——返回结构化错误后连接仍可继续下一次调用。
 - 帧标记包含 `screen`（当前恒为 0）、`width`、`height`、`seq`、`session`、`age_ms`。没有可用帧时不返回合成图，只返回 `SCREEN_STALE` 或带原因的不可用状态。
 - 观察不要求焦点或写入权：用户接管期间多个客户端仍可以截图，这是 AI 看到人类操作结果的唯一途径。
+
+### 2.1 局部截图 `screen_region`
+
+`screen_region` 不是第二条采集路径，也不是另一套权限：它与 `screen_capture` 共用同一次观察、同一个 `ScreenPort::capture`、同一个 P10 唯一 QMP 会话与 `taovm-console` 的 **200ms 采帧间隔**（约 5 帧/秒，只保留最新一帧），并同样受 6 MiB 最终 JSON 帧上限约束；默认取比当前更新的一帧，`expect_session`/`expect_generation`/`after_frame`/`timeout_ms` 与帧年龄语义完全相同。
+
+- 请求 `x`/`y`/`width`/`height` 都是**原图像素**，原点在左上角；宽高必须大于 0，`x+width` 与 `y+height` 都要用不溢出的加法核对并不超过原图宽高。越界、坐标相加溢出与零宽高明确返回 `INVALID_REQUEST`，不夹取到画面内、不缩放、不回绕。
+- 应答 `frame` 仍是**完整原图**的帧标记（与 `screen_capture` 同义，可直接用 `frame.seq` 调 `input_claim`）；`region` 是本次裁剪的原图矩形；`image` 是只含所选区域的 PNG，PNG 尺寸等于 `region.width x region.height`，不会夹带区域外像素。区域图从原图按行流式编码为 PNG/base64，不先复制整块区域像素或整份 PNG 字节；超过预算立即中止。
+- 键鼠输入继续使用原图坐标系：局部图像素 `(rx, ry)` 对应原图坐标 `(region.x + rx, region.y + ry)`，不要直接把局部图坐标发给 `mouse_*`。这个换算写进应答提示、CLI 输出与 MCP 工具说明。
+- 权限与 `screen_capture` 相同：已配对、入口启用即可调用，用户接管期间仍可用；它不需要写入权，也不会改变租约。
 
 ## 3. 唯一键鼠写入权
 
@@ -142,7 +152,7 @@
 
 ## 7. 不进入日志或会话记录的内容
 
-- 截图只进入 `screen_capture` 的一次性应答；`screen_state`、`control_status`、CLI 的人类输出与 MCP 的文本块都不含 base64。CLI 只在用户显式 `--out` 时把 PNG 写到用户指定路径。
+- 截图只进入 `screen_capture`/`screen_region` 的一次性应答；`screen_state`、`control_status`、CLI 的人类输出与 MCP 的文本块都不含 base64。CLI 只在用户显式 `--out` 时把 PNG 写到用户指定路径。
 - `lease_token` 不出现在状态、错误、审计行或 MCP 工具结果里。
 - 宿主绝对路径与内网/网卡信息仍按 P15b 的规则裁剪，不因屏幕功能而放宽。
 
@@ -155,6 +165,7 @@
 
 已运行（隔离临时根，合成控制台，无真实虚拟机）：
 
+- P16 `screen_region`（本轮，隔离/合成控制台）：`taovm-control` 库内测试覆盖区域像素逐字节等于原图裁剪、零宽高/越界/`u32` 溢出返回 `INVALID_REQUEST` 且不触发取帧、会话/启动代次语义与 `screen_capture` 一致，以及整帧/区域共享最终 JSON 帧上限（边界成功、超限返回结构化错误且连接可继续）；真实管道端到端覆盖区域 PNG 尺寸、原图帧标记、输入关系、越界/溢出拒绝与用户接管期间只读可用。`taovm-mcp` 与 `taovm-cli` 单元测试覆盖工具参数/区域摘要与原图坐标关系；具体项数见交付记录。
 - `taovm-console` 75 项单测通过，覆盖这套所有权/接管规则：本地输入立即接管、AI 与窗口视口互不干扰、接管期间 AI 不能取权、窗口失焦不影响 AI、**过期世代的释放被忽略**、**延迟的 AI 释放不抬用户按住的键**、**指针掠过窗口不接管也不打断 AI 拖拽**、**本地抬手不抬 AI 的键**、**共享鼠标键由最后仍按住的一方释放**、**入队与取消 epoch 原子顺序**、**失败控制后授权世代同步**、账本来源分离。
 - `taovm-application` 95 项、`taovm-manager` 110 项（含状态映射与本机优先说明断言）、`taovm-install` 106 项通过。
 - `taovm-ui` 87 项通过；`cargo check -p taovm-ui -p taovm-desktop` 通过（GPUI 窗口的共用输入路径：按下/滚动/按键先走 `take_over_if_ai_writes` 再计算坐标；AI 持权时指针掠过不再下发移动）。
@@ -171,7 +182,7 @@
 
 ## 9. 代码与测试入口
 
-- 控制面：`crates/taovm-control/src/screen.rs`（租约、截图、释放）、`dispatch.rs`（操作映射）、`server.rs`（连接与释放钩子）、`client.rs`（`claim_and_hold`）。
+- 控制面：`crates/taovm-control/src/screen.rs`（租约、整帧/区域截图、释放）、`dispatch.rs`（操作映射）、`server.rs`（连接与释放钩子）、`client.rs`（`claim_and_hold`）。
 - 应用契约：`crates/application/src/workbench.rs` 的 `console_*` 与 `crates/application/src/console.rs`。
 - 真实适配器：`crates/taovm-manager/src/console.rs`。
 - 端到端：`crates/taovm-control/tests/screen_channel.rs`。

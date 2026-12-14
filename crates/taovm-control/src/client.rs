@@ -554,8 +554,8 @@ where
 /// Same reason as the server's buffered read: this future is raced in
 /// `await_response`, and a dropped `read_until` would lose the bytes it already
 /// copied into a local buffer. `frame_limit` comes from the operation catalogue
-/// (never from the payload), so only `screen_capture` may exceed the protocol
-/// frame bound.
+/// (never from the payload), so only screenshot operations (`screen_capture` /
+/// `screen_region`) may exceed the protocol frame bound.
 async fn read_bounded_into<R>(
     reader: &mut R,
     limit: Duration,

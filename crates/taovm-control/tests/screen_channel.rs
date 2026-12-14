@@ -534,6 +534,107 @@ async fn capture_carries_a_large_png_while_state_stays_small() {
     stop_host(host).await;
 }
 
+/// 局部截图经过真实管道：只返回区域尺寸的 PNG，帧标记仍是原图（可用于取权），
+/// 越界与坐标溢出明确拒绝，且用户接管期间仍可用（与 screen_capture 同为只读）。
+#[tokio::test]
+async fn region_capture_returns_only_the_region_and_keeps_original_frame_identity() {
+    use base64::Engine as _;
+
+    let root = TempRoot::new("region");
+    let port = SyntheticConsole::new(64, 48, false);
+    let host = start_host(root, port).await;
+    let client = pair(&host.root, &host.console, "codex").await;
+    let vm = vm_id();
+
+    let data = client
+        .call(
+            ControlOp::ScreenRegion,
+            serde_json::json!({
+                "vm_id": vm,
+                "x": 10,
+                "y": 5,
+                "width": 20,
+                "height": 15,
+                "timeout_ms": 200,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("region capture");
+    // 原图标记仍是完整画面：会话/序号/尺寸/校验和与 screen_capture 同义。
+    assert_eq!(data["frame"]["session"].as_u64(), Some(11));
+    assert_eq!(data["frame"]["width"].as_u64(), Some(64));
+    assert_eq!(data["frame"]["height"].as_u64(), Some(48));
+    assert_eq!(data["frame"]["screen"].as_u64(), Some(0));
+    assert!(data["frame"]["seq"].as_u64().unwrap_or(0) > 0);
+    // 区域矩形与输出 PNG 尺寸一致，PNG 只含该区域。
+    assert_eq!(data["region"]["x"].as_u64(), Some(10));
+    assert_eq!(data["region"]["y"].as_u64(), Some(5));
+    assert_eq!(data["region"]["width"].as_u64(), Some(20));
+    assert_eq!(data["region"]["height"].as_u64(), Some(15));
+    assert_eq!(data["image"]["mime"].as_str(), Some("image/png"));
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data["image"]["base64"].as_str().expect("base64"))
+        .expect("valid base64");
+    assert_eq!(data["image"]["bytes"].as_u64(), Some(png.len() as u64));
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    assert_eq!((width, height), (20, 15));
+
+    // 越界与 u32 相加溢出：明确 INVALID_REQUEST，不夹取、不缩放。
+    let out_of_bounds = client
+        .call(
+            ControlOp::ScreenRegion,
+            serde_json::json!({
+                "vm_id": vm,
+                "x": 60,
+                "y": 0,
+                "width": 5,
+                "height": 1,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("out of bounds must be refused");
+    assert_eq!(out_of_bounds.code(), codes::INVALID_REQUEST);
+    assert!(out_of_bounds.message().contains("越界"), "{out_of_bounds}");
+    let overflow = client
+        .call(
+            ControlOp::ScreenRegion,
+            serde_json::json!({
+                "vm_id": vm,
+                "x": u32::MAX,
+                "y": 0,
+                "width": 1,
+                "height": 1,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("overflow must be refused");
+    assert_eq!(overflow.code(), codes::INVALID_REQUEST);
+    assert!(overflow.message().contains("溢出"), "{overflow}");
+
+    // 用户接管期间截图类只读操作仍可用，区域截图同样不被停掉。
+    host.console.takeover();
+    client
+        .call(
+            ControlOp::ScreenRegion,
+            serde_json::json!({
+                "vm_id": vm,
+                "x": 0,
+                "y": 0,
+                "width": 8,
+                "height": 8,
+                "timeout_ms": 200,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("region capture while paused");
+    stop_host(host).await;
+}
+
 /// 唯一写入权：第二个客户端只能观察；持有连接断开后写入权立即释放。
 #[tokio::test]
 async fn only_one_client_writes_and_disconnecting_releases_the_lease() {
