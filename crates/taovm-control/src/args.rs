@@ -452,6 +452,107 @@ pub struct TerminalCloseArgs {
     pub terminal: String,
 }
 
+/// 列出来宾显式授权根内的目录一层（只读）。
+///
+/// `root` 是来宾 Tools 配置里的短标识，不是宿主路径；`path` 是根内相对目录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileListArgs {
+    pub vm_id: String,
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 读取来宾受控根内文件的有界分块（只读）。
+///
+/// 输入只有根标识与相对路径；`max_bytes` 上限由规则层固定为 16 KiB。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileReadArgs {
+    pub vm_id: String,
+    pub root: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 一次性原子写入来宾受控根内一个小文件。
+///
+/// `data_base64` 是有界分块（编码前≤16 KiB）；结构里没有宿主路径字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileWriteArgs {
+    pub vm_id: String,
+    pub root: String,
+    pub path: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 上传一个来宾文件分块；首块省略 `upload_id` 时由管理器分配。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUploadArgs {
+    pub vm_id: String,
+    pub root: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    pub data_base64: String,
+    /// 是否结束并提交；省略时首块（无 upload_id）自动提交，续块由调用方显式指定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<bool>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 下载来宾受控根内文件的有界分块（只读）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileDownloadArgs {
+    pub vm_id: String,
+    pub root: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 同一来宾授权根内移动文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileMoveArgs {
+    pub vm_id: String,
+    pub root: String,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
 /// Decode an operation argument object, mapping serde's message to the documented
 /// `INVALID_REQUEST` code.
 ///

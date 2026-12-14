@@ -17,6 +17,7 @@ members = [
     # from the desktop app and must not link GPUI or the storage layer.
     "crates/guest-protocol",
     "crates/taovm-guest-exec",
+    "crates/taovm-guest-files",
     "crates/taovm-transfer",
     "crates/taovm-transfer-session",
     # 平台文本剪贴板只暴露窄适配端口；系统 API 不进入 UI/应用层。
@@ -87,6 +88,9 @@ guest-protocol = { path = "crates/guest-protocol" }
 # 来宾命令与终端生命周期的规则层。只依赖 serde/uuid：它不打开套接字、不派生
 # 进程，宿主适配器与来宾工具各自注入执行器端口。
 taovm-guest-exec = { path = "crates/taovm-guest-exec" }
+# 来宾端显式授权根内的受控文件操作：规则、安全路径与宿主排队面。真实文件 I/O
+# 只在来宾工具进程；宿主侧只排队动作与收敛结果，不读写来宾文件系统。
+taovm-guest-files = { path = "crates/taovm-guest-files" }
 taovm-transfer = { path = "crates/taovm-transfer" }
 taovm-transfer-session = { path = "crates/taovm-transfer-session" }
 serde = { version = "1", features = ["derive"] }
@@ -163,6 +167,9 @@ rmcp = { version = "=3.12.0", default-features = false, features = ["server", "t
 # above for the P12 guest channel; the control plane reuses those lines instead
 # of pinning a second implementation.
 getrandom = "0.3"
+# 来宾文件句柄相对操作在 Unix 上需要 openat/linkat/renameat/unlinkat 等窄系统调用；
+# 仅在 taovm-transfer 的 Unix 目标编译，Windows 不引入额外运行时依赖。
+libc = "0.2"
 # IPSW inspection reads only the ZIP central directory and one manifest entry.
 # The pure-Rust zlib backend avoids a second native compression library, and the
 # plist reader never writes a plist back. Both are pinned at the versions

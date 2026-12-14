@@ -23,6 +23,8 @@ path = "src/main.rs"
 base64.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+# 上传完整摘要与下载分块校验都需要 SHA-256；不在 CLI 重写摘要算法。
+sha2.workspace = true
 taovm-application.workspace = true
 taovm-control.workspace = true
 taovm-manager.workspace = true

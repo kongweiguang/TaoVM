@@ -6720,6 +6720,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "serde_json",
+ "sha2 0.10.9",
  "taovm-application",
  "taovm-control",
  "taovm-manager",
@@ -6803,6 +6804,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "taovm-guest-files"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "taovm-transfer",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "taovm-guest-host"
 version = "0.1.0"
 dependencies = [
@@ -6811,6 +6826,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "taovm-guest-exec",
+ "taovm-guest-files",
  "taovm-secure-store",
  "taovm-transfer",
  "taovm-transfer-session",
@@ -6971,6 +6987,7 @@ dependencies = [
  "serde",
  "serde_json",
  "taovm-guest-exec",
+ "taovm-guest-files",
  "taovm-platform-clipboard",
  "taovm-secure-store",
  "taovm-transfer",
@@ -6986,6 +7003,7 @@ name = "taovm-transfer"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

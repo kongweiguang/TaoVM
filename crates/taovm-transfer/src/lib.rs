@@ -12,6 +12,8 @@
 //!   按挂载标识列举与传输，不向通道传宿主路径。
 //!
 //! 不包含：命令执行、SSH、终端、真实系统剪贴板、OS 挂载、虚拟机启动或 UI。
+//! 来宾端受控根文件服务在独立 crate `taovm-guest-files` 中实现，仅复用这里的
+//! 相对路径与文件身份/链接拒绝原语。
 //! 也不实现网络传输：调用方把 [`TransferService`] 的公开 DTO 编成帧，经 P12
 //! 已认证通道发送，再把对端帧交回对应方法。
 //!
@@ -45,10 +47,12 @@ mod mount;
 mod path;
 mod policy;
 mod recovery;
+mod secure_fs;
 mod session;
 mod share;
 mod transfer;
-#[cfg(windows)]
+// 平台句柄适配同时包含 Windows 与 Unix 的窄 FFI；具体 `unsafe` 仍只在这个
+// 架构门禁批准的单文件模块里。
 mod win_file_identity;
 
 /// 通道单帧上限；P12 传输层为 64 KiB，这里留 4 KiB 余量。
@@ -71,9 +75,10 @@ pub use mount::{
     ApprovalRequestId, MountAccess, MountGrant, MountId, MountRequest, UserApproval,
     UserConfirmation,
 };
-pub use path::{FileName, PathIdentity, RelativePath};
+pub use path::{FileName, PathIdentity, RelativePath, is_link_or_reparse, reject_hard_linked_file};
 pub use policy::{ClipboardDirection, ClipboardKind, ClipboardPolicy};
 pub use recovery::{RecoverableSummary, RecoveryDirection};
+pub use secure_fs::{SecureDir, SecureEntry, SecureEntryKind, SecureFsError};
 pub use session::{CleanupReport, ServiceConfig, SessionOptions, TransferService};
 pub use share::{
     MAX_DIRECTORY_ENTRIES, RevokedShare, SHARE_SCHEMA_VERSION, ShareApprovalPreview,

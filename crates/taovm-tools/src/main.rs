@@ -45,8 +45,14 @@ use guest_protocol::secure_store::{ProtectedFileStore, SecureStoreKey};
 use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
 use guest_protocol::wire::unix_ms_now;
 use serde::Deserialize;
+#[cfg(test)]
+use taovm_guest_exec::ExecPoll;
 use taovm_guest_exec::{
-    ExecDirective, ExecError, ExecFence, ExecPolicy, ExecPoll, GuestExecHost, encode_poll,
+    ExecDirective, ExecError, ExecFence, ExecPolicy, GuestExecHost, encode_poll,
+};
+use taovm_guest_files::{
+    FileDirective, FileError, FileFence, GuestFileHost, GuestFileRoot,
+    encode_poll as encode_file_poll,
 };
 use taovm_platform_clipboard::shared_platform_text_clipboard;
 use taovm_transfer::MemoryClipboard;
@@ -290,6 +296,64 @@ impl fmt::Debug for ExecConfig {
     }
 }
 
+/// 来宾文件访问配置。只有显式给出本对象才启用来宾端受控根；默认完全关闭。
+///
+/// 根路径只在来宾本地授权；协议永远只看到 `id` 与相对路径。`access` 省略时
+/// 为只读，写权限必须显式选择 `read_write`。
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+struct FilesConfig {
+    /// 显式授权的根列表；空列表表示能力已启用但没有任何根可访问。
+    roots: Vec<FileRootConfig>,
+    /// 无动作时的轮询间隔毫秒。
+    #[serde(default = "default_exec_idle_ms")]
+    idle_ms: u64,
+    /// 轮询上限；省略或 0 表示不设上限（只用于有界验收）。
+    #[serde(default)]
+    max_polls: Option<u32>,
+}
+
+/// 单个来宾授权根配置；`path` 从不进入任何线上帧。
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+struct FileRootConfig {
+    /// 协议中使用的稳定短标识。
+    id: String,
+    /// 来宾本地真实目录路径。
+    path: PathBuf,
+    /// 权限；缺省只读。
+    #[serde(default)]
+    access: taovm_guest_files::FileRootAccess,
+}
+
+impl FilesConfig {
+    /// 校验并绑定每个根的真实目录身份；任何一个根无效都拒绝启动，不静默跳过。
+    fn roots(&self) -> Result<Vec<GuestFileRoot>, FileError> {
+        let mut roots = Vec::with_capacity(self.roots.len());
+        for root in &self.roots {
+            roots.push(GuestFileRoot::authorize(
+                root.id.clone(),
+                &root.path,
+                root.access,
+            )?);
+        }
+        taovm_guest_files::validate_root_set(&roots)?;
+        Ok(roots)
+    }
+}
+
+impl fmt::Debug for FilesConfig {
+    /// 只报根数量与轮询参数，不打印任何来宾本地路径。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FilesConfig")
+            .field("roots", &self.roots.len())
+            .field("max_polls", &self.max_polls)
+            .field("idle_ms", &self.idle_ms)
+            .finish()
+    }
+}
+
 /// 固定数据面操作；不支持任意命令、真实剪贴板或目录递归。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "op")]
@@ -380,6 +444,9 @@ struct CommandConfig {
     /// 只有显式配置才启用来宾命令；缺省完全关闭（不声明 `guest_exec`）。
     #[serde(default)]
     exec: Option<ExecConfig>,
+    /// 只有显式配置才启用来宾文件接口；缺省完全关闭（不声明 `guest_files`）。
+    #[serde(default)]
+    files: Option<FilesConfig>,
     /// 后台代理参数；只在 `--agent` 形态生效，交互式配对忽略它。
     ///
     /// 仍然严格反序列化：一个配置文件不应该因为启动形态不同而接受不同字段。
@@ -405,6 +472,7 @@ impl fmt::Debug for CommandConfig {
             .field("host_fingerprint", &self.host_fingerprint)
             .field("transfer", &self.transfer)
             .field("exec", &self.exec)
+            .field("files", &self.files)
             .field("agent", &self.agent)
             .field("store", &self.store)
             .finish()
@@ -593,6 +661,8 @@ enum ToolError {
     TextSync(TextSyncError),
     /// 来宾命令规则层错误（策略、限额、状态机）。
     Exec(ExecError),
+    /// 来宾文件规则层错误（受控根、路径、限额与提交）。
+    File(FileError),
     Io(std::io::Error),
     /// 受保护输入不可用；携带稳定码与下一步动作。
     Input {
@@ -616,6 +686,7 @@ impl ToolError {
             Self::Integration(error) => error.code(),
             Self::TextSync(error) => error.code(),
             Self::Exec(error) => error.code(),
+            Self::File(error) => error.code(),
             Self::Io(_) => "io_error",
             Self::Input { code, .. } => code,
             Self::Mode { code, .. } => code,
@@ -630,6 +701,7 @@ impl ToolError {
             Self::Integration(_) => "检查两端能力协商与数据通道状态",
             Self::TextSync(_) => "检查焦点、锁屏、系统剪贴板权限与文本方向",
             Self::Exec(error) => error.user_action(),
+            Self::File(error) => error.user_action(),
             Self::Io(_) => "检查文件路径与权限",
             Self::Input { action, .. } => action,
             Self::Mode { action, .. } => action,
@@ -642,7 +714,7 @@ impl ToolError {
             Self::Protocol(error) => exit_code(error),
             Self::Transfer(_) | Self::Integration(_) => 6,
             Self::TextSync(_) => 6,
-            Self::Exec(_) => 6,
+            Self::Exec(_) | Self::File(_) => 6,
             Self::Io(_) | Self::Input { .. } => 2,
             Self::Mode { .. } => 2,
         }
@@ -667,6 +739,7 @@ impl fmt::Display for ToolError {
             Self::Integration(error) => error.fmt(formatter),
             Self::TextSync(error) => error.fmt(formatter),
             Self::Exec(error) => error.fmt(formatter),
+            Self::File(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
             Self::Input { code, action } => write!(formatter, "{code}（{action}）"),
             Self::Mode {
@@ -706,6 +779,13 @@ impl From<ExecError> for ToolError {
     /// 命令规则层错误直接透传稳定码：宿主与来宾看到同一个原因。
     fn from(error: ExecError) -> Self {
         Self::Exec(error)
+    }
+}
+
+impl From<FileError> for ToolError {
+    /// 文件规则层错误与命令一样透传稳定码，不拼接本地路径。
+    fn from(error: FileError) -> Self {
+        Self::File(error)
     }
 }
 
@@ -852,6 +932,7 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     }
     let transfer = config.transfer.take();
     let exec = config.exec.take();
+    let files = config.files.take();
     // 可选能力集中声明一次：两次 `with_optional` 不会累加，只会被后者覆盖。
     let mut optional: Vec<Capability> = Vec::new();
     if transfer.is_some() {
@@ -866,6 +947,10 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     if exec.is_some() {
         // 命令能力是可选能力：不配置就绝不声明，宿主也不会声明，两边没有交集。
         optional.push(Capability::GuestExec);
+    }
+    if files.is_some() {
+        // 文件面同样只在显式配置根时声明；根来自来宾本地配置，不来自宿主。
+        optional.push(Capability::GuestFiles);
     }
     if !optional.is_empty() {
         client.set_capabilities(CapabilityOffer::implemented().with_optional(&optional))?;
@@ -905,10 +990,10 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     }));
 
     if let Some(transfer) = transfer {
-        return run_transfer_plan(&mut client, transfer, exec);
+        return run_transfer_plan(&mut client, transfer, exec, files);
     }
-    if let Some(exec) = exec {
-        return run_exec_plan(&mut client, exec, config.reconnect_attempts);
+    if exec.is_some() || files.is_some() {
+        return run_guest_ops_plan(&mut client, exec, files, config.reconnect_attempts);
     }
     run_sessions(
         &mut client,
@@ -975,7 +1060,8 @@ fn open_and_run(
     run_session(session, heartbeat_count, idle_ms)
 }
 
-/// 执行循环的结束原因。
+/// 执行循环的结束原因（只用于合成应答单测）。
+#[cfg(test)]
 enum ExecLoopEnd {
     /// 到达配置的轮询上限（只用于有界验收）。
     PollLimit,
@@ -986,6 +1072,7 @@ enum ExecLoopEnd {
 /// 把“收发一轮”抽成 `exchange` 参数，是为了在单元测试里用合成应答验证生命周期
 /// 与清理，而不需要真实 TLS 会话或真实进程。清理先显式 `shutdown`，`GuestExecHost`
 /// 的 `Drop` 再兜一层底：两条路径都不依赖调用方记得收尾。
+#[cfg(test)]
 fn run_exec_loop(
     host: &mut GuestExecHost,
     max_polls: Option<u32>,
@@ -1063,89 +1150,188 @@ fn build_exec_host(fence: ExecFence, config: &ExecConfig) -> Result<GuestExecHos
         .map_err(ToolError::from)
 }
 
-/// 打开一条执行会话并在其中跑循环。
+/// 在同一条已认证 P12 会话上推进一轮来宾文件轮询。
 ///
-/// 重连时复用同一个 `GuestExecHost` 并只换围栏（`rebind`）：旧围栏下的本地进程
-/// 在换围栏前被杀掉，不需要重建整个宿主。`session` 的不可变借用在进入循环前
-/// 就结束，闭包只捕获 `session` 本身。
-fn run_exec_session(
-    client: &mut GuestClient,
-    config: &ExecConfig,
-    host: &mut Option<GuestExecHost>,
-    idle: Duration,
-) -> Result<(), ToolError> {
-    let mut session = client.open_session()?;
-    if !session
-        .capabilities()
-        .iter()
-        .any(|name| name == "guest_exec")
-    {
-        // 能力缺失是明确的“不可用”，重试不会改变结果。
-        return Err(ToolError::Input {
-            code: "exec_capability_missing",
-            action: "在宿主上为这台虚拟机启用命令执行并列出允许的程序，然后重新连接",
-        });
+/// 文件面帧以 `guest_file_` 前缀路由，和文本/共享/命令帧共用同一条 TLS 连接；
+/// 任何交互式计划与后台代理都不能为它另开 `open_session()`。
+fn pump_file_round(host: &mut GuestFileHost, session: &mut GuestSession) -> Result<(), ToolError> {
+    let poll = host.poll(unix_ms_now());
+    let reply = session.request_data(&encode_file_poll(&poll))?;
+    let directive: FileDirective =
+        serde_json::from_value(reply).map_err(|_| FileError::InvalidState {
+            reason: "file directive is unreadable",
+        })?;
+    match directive {
+        FileDirective::FileAction { action } => host.apply(&action, unix_ms_now()),
+        FileDirective::FileIdle => {}
+        FileDirective::FileError { code } => return Err(file_rejected_error(&code)),
     }
-    let fence = ExecFence::new(session.session_id(), session.host_generation())?;
-    match host.as_mut() {
-        Some(existing) => existing.rebind(fence),
-        None => {
-            *host = Some(build_exec_host(fence, config)?);
-        }
-    }
-    emit(serde_json::json!({
-        "event": "exec_ready",
-        "host_generation": session.host_generation(),
-        "protocol": session.protocol().to_string(),
-        "allowed_programs": config.allowed_programs.len(),
-        "allow_shell_interpreters": config.allow_shell_interpreters,
-    }));
-    let mut exchange = |poll: ExecPoll| -> Result<ExecDirective, ToolError> {
-        let reply = session.request_data(&encode_poll(&poll))?;
-        serde_json::from_value(reply).map_err(|_| {
-            ToolError::Exec(ExecError::InvalidState {
-                reason: "exec directive is unreadable",
-            })
-        })
-    };
-    let Some(host) = host.as_mut() else {
-        return Err(ToolError::Exec(ExecError::InvalidState {
-            reason: "exec host missing",
-        }));
-    };
-    run_exec_loop(host, config.max_polls, idle, &mut exchange)?;
     Ok(())
 }
 
-/// 来宾侧执行计划：轮询宿主动作、执行、上报确认与事件，直到会话结束。
+/// 上层协议拒绝文件轮询时的稳定错误。
 ///
-/// 默认**没有**轮询上限（`max_polls` 只用于有界验收）：命令超时上限是 600 秒，
-/// 代理不能在此之前自己退出。可重试的会话错误（心跳超时/对端断开）在
-/// `reconnect_attempts` 次内重建会话；每次尝试都会在退出路径上停掉本地进程。
-fn run_exec_plan(
+/// 旧会话/旧代次用明确的 `SessionSuperseded`/`StaleGeneration` 表达，便于调用方
+/// 判断该重连而不是把它当成一次普通文件失败；能力缺失优先提示配置。
+fn file_rejected_error(code: &str) -> ToolError {
+    match code {
+        "file_capability_missing" => ToolError::Input {
+            code: "file_capability_missing",
+            action: "在宿主上启用来宾文件能力，并在来宾 Tools 配置 files 授权根后重新连接",
+        },
+        "file_session_superseded" => FileError::SessionSuperseded.into(),
+        "file_stale_generation" => FileError::StaleGeneration.into(),
+        "file_not_connected" => FileError::NotConnected.into(),
+        _ => FileError::InvalidState {
+            reason: "host rejected the guest file poll",
+        }
+        .into(),
+    }
+}
+
+/// 打开一条会话并在其中轮询命令/文件动作；两者共用同一条 P12 会话。
+#[allow(clippy::too_many_arguments)]
+fn run_guest_ops_session(
     client: &mut GuestClient,
-    config: ExecConfig,
+    exec: Option<&ExecConfig>,
+    files: Option<&FilesConfig>,
+    file_roots: Option<&[GuestFileRoot]>,
+    exec_host: &mut Option<GuestExecHost>,
+    file_host: &mut Option<GuestFileHost>,
+    idle: Duration,
+    max_polls: Option<u32>,
+) -> Result<(), ToolError> {
+    let mut session = client.open_session()?;
+    if let Some(exec) = exec {
+        if !session
+            .capabilities()
+            .iter()
+            .any(|name| name == "guest_exec")
+        {
+            return Err(ToolError::Input {
+                code: "exec_capability_missing",
+                action: "在宿主上为这台虚拟机启用命令执行并列出允许的程序，然后重新连接",
+            });
+        }
+        let fence = ExecFence::new(session.session_id(), session.host_generation())?;
+        match exec_host.as_mut() {
+            Some(existing) => existing.rebind(fence),
+            None => {
+                *exec_host = Some(build_exec_host(fence, exec)?);
+            }
+        }
+        emit(serde_json::json!({
+            "event": "exec_ready",
+            "host_generation": session.host_generation(),
+            "protocol": session.protocol().to_string(),
+            "allowed_programs": exec.allowed_programs.len(),
+            "allow_shell_interpreters": exec.allow_shell_interpreters,
+        }));
+    }
+    if let Some(files) = files {
+        if !session
+            .capabilities()
+            .iter()
+            .any(|name| name == "guest_files")
+        {
+            return Err(ToolError::Input {
+                code: "file_capability_missing",
+                action: "在宿主上启用来宾文件能力，并在来宾 Tools 配置 files 授权根后重新连接",
+            });
+        }
+        let roots = file_roots.ok_or(FileError::InvalidState {
+            reason: "file roots missing",
+        })?;
+        let fence = FileFence::new(session.session_id(), session.host_generation())?;
+        match file_host.as_mut() {
+            Some(existing) => existing.rebind(fence),
+            None => *file_host = Some(GuestFileHost::new(fence, roots.to_vec())?),
+        }
+        emit(serde_json::json!({
+            "event": "file_ready",
+            "host_generation": session.host_generation(),
+            "protocol": session.protocol().to_string(),
+            "shared_session": true,
+            "roots": files.roots.len(),
+        }));
+    }
+    let mut polls = 0u32;
+    loop {
+        if let Some(limit) = max_polls
+            && polls >= limit
+        {
+            return Ok(());
+        }
+        if let Some(host) = exec_host.as_mut() {
+            pump_exec_round(host, &mut session)?;
+        }
+        if let Some(host) = file_host.as_mut() {
+            pump_file_round(host, &mut session)?;
+        }
+        polls = polls.saturating_add(1);
+        thread::sleep(idle);
+    }
+}
+
+/// 来宾侧命令/文件交互计划：共用一条已认证会话，默认无轮询上限。
+///
+/// 可重试协议错误在 `reconnect_attempts` 内重建；每次退出都显式停掉本地命令
+/// 进程并删除未提交上传临时文件，`Drop` 再兜底。
+fn run_guest_ops_plan(
+    client: &mut GuestClient,
+    exec: Option<ExecConfig>,
+    files: Option<FilesConfig>,
     reconnect_attempts: u32,
 ) -> Result<(), ToolError> {
-    let policy = config.policy();
-    policy.validate()?;
-    let idle = Duration::from_millis(config.idle_ms.clamp(10, 1_000));
-    let mut host: Option<GuestExecHost> = None;
+    let exec_policy = exec.as_ref().map(|config| config.policy());
+    if let Some(policy) = &exec_policy {
+        policy.validate()?;
+    }
+    let file_roots = files.as_ref().map(FilesConfig::roots).transpose()?;
+    let idle = Duration::from_millis(
+        exec.as_ref()
+            .map(|config| config.idle_ms)
+            .or(files.as_ref().map(|config| config.idle_ms))
+            .unwrap_or(100)
+            .clamp(10, 1_000),
+    );
+    let limits: Vec<u32> = [
+        exec.as_ref().and_then(|config| config.max_polls),
+        files.as_ref().and_then(|config| config.max_polls),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let max_polls = limits.iter().copied().min();
+    let mut exec_host: Option<GuestExecHost> = None;
+    let mut file_host: Option<GuestFileHost> = None;
     let mut used = 0u32;
     loop {
-        let outcome = run_exec_session(client, &config, &mut host, idle);
-        if let Some(host) = host.as_mut() {
+        let outcome = run_guest_ops_session(
+            client,
+            exec.as_ref(),
+            files.as_ref(),
+            file_roots.as_deref(),
+            &mut exec_host,
+            &mut file_host,
+            idle,
+            max_polls,
+        );
+        if let Some(host) = exec_host.as_mut() {
+            host.shutdown();
+        }
+        if let Some(host) = file_host.as_mut() {
             host.shutdown();
         }
         match outcome {
             Ok(()) => {
-                emit(serde_json::json!({ "event": "exec_plan_finished" }));
+                emit(serde_json::json!({ "event": "guest_ops_plan_finished" }));
                 return Ok(());
             }
             Err(ToolError::Protocol(error)) if error.retryable() && used < reconnect_attempts => {
                 used += 1;
                 emit(serde_json::json!({
-                    "event": "exec_session_reconnecting",
+                    "event": "guest_ops_session_reconnecting",
                     "attempt": used,
                 }));
                 thread::sleep(RECONNECT_DELAY);
@@ -1223,6 +1409,7 @@ fn run_transfer_plan(
     client: &mut GuestClient,
     transfer: TransferConfig,
     exec: Option<ExecConfig>,
+    files: Option<FilesConfig>,
 ) -> Result<(), ToolError> {
     let TransferConfig {
         staging_root,
@@ -1264,6 +1451,9 @@ fn run_transfer_plan(
     let mut current: Option<GuestTransferSession> = None;
     // 执行面与文本/共享数据面共用同一条已认证 P12 会话，不另开会话。
     let mut exec_host: Option<GuestExecHost> = None;
+    // 文件面同样并入该会话；根只在来宾本地配置并绑定真实目录身份。
+    let file_roots = files.as_ref().map(FilesConfig::roots).transpose()?;
+    let mut file_host: Option<GuestFileHost> = None;
     let mut source_mount: Option<MountId> = None;
     let mut download_mount: Option<MountId> = None;
 
@@ -1378,6 +1568,27 @@ fn run_transfer_plan(
                     }));
                     exec_host = Some(host);
                 }
+                if let (Some(files_config), Some(roots)) = (files.as_ref(), file_roots.as_ref()) {
+                    if !session
+                        .capabilities()
+                        .iter()
+                        .any(|name| name == "guest_files")
+                    {
+                        return Err(ToolError::Input {
+                            code: "file_capability_missing",
+                            action: "在宿主上启用来宾文件能力，并在来宾 Tools 配置 files 授权根后重新连接",
+                        });
+                    }
+                    let fence = FileFence::new(session.session_id(), session.host_generation())?;
+                    let host = GuestFileHost::new(fence, roots.clone())?;
+                    emit(serde_json::json!({
+                        "event": "file_ready",
+                        "host_generation": session.host_generation(),
+                        "shared_session": true,
+                        "roots": files_config.roots.len(),
+                    }));
+                    file_host = Some(host);
+                }
                 current = Some(session);
             }
             TransferOp::CloseData => {
@@ -1393,6 +1604,10 @@ fn run_transfer_plan(
                     host.shutdown();
                 }
                 exec_host = None;
+                if let Some(host) = file_host.as_mut() {
+                    host.shutdown();
+                }
+                file_host = None;
                 if let Some(sync) = text_sync.as_mut() {
                     sync.unbind();
                 }
@@ -1429,9 +1644,12 @@ fn run_transfer_plan(
                     }));
                     handled
                 };
-                // 同一条会话再推进一轮命令轮询：文本/共享数据面与执行面共享 P12 会话。
+                // 同一条会话再推进一轮命令与文件轮询：文本/共享数据面与它们共享 P12 会话。
                 if let (Some(host), Some(_)) = (exec_host.as_mut(), exec.as_ref()) {
                     pump_exec_round(host, session.p12_mut())?;
+                }
+                if let (Some(host), Some(_)) = (file_host.as_mut(), files.as_ref()) {
+                    pump_file_round(host, session.p12_mut())?;
                 }
             }
             TransferOp::ListShare { mount_index, path } => {
@@ -1570,6 +1788,9 @@ fn run_transfer_plan(
                     }
                     if let (Some(host), Some(_)) = (exec_host.as_mut(), exec.as_ref()) {
                         pump_exec_round(host, session.p12_mut())?;
+                    }
+                    if let (Some(host), Some(_)) = (file_host.as_mut(), files.as_ref()) {
+                        pump_file_round(host, session.p12_mut())?;
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -2579,5 +2800,53 @@ mod tests {
         value["exec"]["max_polls"] = serde_json::json!(5);
         let parsed: CommandConfig = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.exec.unwrap().max_polls, Some(5));
+    }
+
+    /// 来宾文件配置必须显式给出根；路径只在来宾本地，Debug 不输出路径。
+    #[test]
+    fn files_config_is_explicit_strict_and_redacts_paths() {
+        let temp = tempfile::Builder::new()
+            .prefix("taovm-tools-files-")
+            .tempdir()
+            .unwrap();
+        let mut value = config_json();
+        value["files"] = serde_json::json!({
+            "roots": [
+                {"id": "work", "path": temp.path(), "access": "read_write"},
+            ]
+        });
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let files = parsed.files.as_ref().expect("files config");
+        assert_eq!(files.roots.len(), 1);
+        assert_eq!(
+            files.roots[0].access,
+            taovm_guest_files::FileRootAccess::ReadWrite
+        );
+        let roots = files.roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id(), "work");
+        let debug = format!("{parsed:?}");
+        assert!(
+            !debug.contains(&temp.path().display().to_string()),
+            "{debug}"
+        );
+
+        // 缺省 access 为只读；未知字段与重复根标识拒绝。
+        value["files"]["roots"] = serde_json::json!([
+            {"id": "work", "path": temp.path()},
+        ]);
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            parsed.files.as_ref().unwrap().roots[0].access,
+            taovm_guest_files::FileRootAccess::ReadOnly
+        );
+        value["files"]["roots"] = serde_json::json!([
+            {"id": "work", "path": temp.path()},
+            {"id": "work", "path": temp.path()},
+        ]);
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(parsed.files.as_ref().unwrap().roots().is_err());
+        value["files"]["host_path"] = serde_json::json!("/etc");
+        assert!(serde_json::from_value::<CommandConfig>(value).is_err());
     }
 }

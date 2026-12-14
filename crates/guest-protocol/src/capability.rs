@@ -40,11 +40,16 @@ pub enum Capability {
     SharedFolders,
     /// 来宾命令与终端生命周期数据面。
     GuestExec,
+    /// 来宾端显式授权根内的受控文件操作数据面。
+    ///
+    /// 与共享目录不同：根由**来宾**配置显式授权，宿主只能按根标识与相对路径
+    /// 访问；协商成功也不代表宿主能访问任意路径。
+    GuestFiles,
 }
 
 impl Capability {
     /// 本版本实现的能力全集。新增能力必须同时有实现与验收，不能先声明。
-    pub const SUPPORTED: [Self; 10] = [
+    pub const SUPPORTED: [Self; 11] = [
         Self::Pairing,
         Self::ConnectionState,
         Self::Heartbeat,
@@ -55,6 +60,7 @@ impl Capability {
         Self::FileTransfer,
         Self::SharedFolders,
         Self::GuestExec,
+        Self::GuestFiles,
     ];
 
     /// 默认会话必需的基础能力；传输与命令能力必须显式启用并双方协商。
@@ -78,6 +84,7 @@ impl Capability {
             Self::FileTransfer => "file_transfer",
             Self::SharedFolders => "shared_folders",
             Self::GuestExec => "guest_exec",
+            Self::GuestFiles => "guest_files",
         }
     }
 
@@ -282,6 +289,32 @@ mod tests {
         assert!(
             !negotiated.names().iter().any(|name| name == "guest_exec"),
             "guest exec must stay optional and default-off"
+        );
+        assert!(
+            !negotiated.names().iter().any(|name| name == "guest_files"),
+            "guest files must stay optional and default-off"
+        );
+    }
+
+    /// 来宾受控根文件能力同样是可选能力：只有两端显式声明才有交集。
+    #[test]
+    fn guest_files_is_optional_and_negotiates_explicitly() {
+        let base = CapabilityOffer::implemented();
+        let enabled = base.clone().with_optional(&[Capability::GuestFiles]);
+        assert!(!base.advertised.iter().any(|name| name == "guest_files"));
+        assert!(!enabled.required.iter().any(|name| name == "guest_files"));
+        assert!(
+            enabled
+                .negotiate(&enabled)
+                .unwrap()
+                .contains(Capability::GuestFiles)
+        );
+        assert!(
+            !enabled
+                .negotiate(&base)
+                .unwrap()
+                .contains(Capability::GuestFiles),
+            "one side alone must not enable guest file access"
         );
     }
 

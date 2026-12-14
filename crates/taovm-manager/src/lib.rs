@@ -56,24 +56,26 @@ use taovm_application::{
     AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome, AppWindowRecord, CancelToken,
     ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus, ControlResult,
     CreateMachineRequest, DisklessCheckResult, EngineAvailability, GuestExecAuditEntry,
-    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestInteropService,
-    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, HostShortcut, HostShortcutExport,
-    HostWindowPull, ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest,
-    ImageDownloadStatus, ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary,
-    ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus,
-    MachineService, ObservationResult, OperationGuard, OperationResult, PreservedDownload,
-    RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
-    RestoreLaunchAbandonRequest, RestorePreflightRequest, RestorePreflightResult,
-    RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer,
-    RunSessionAuthority, RuntimeImportRequest, RuntimeInspection, RuntimeRegistration,
-    ServiceError, ServiceErrorCode, SharedFolderApprovalView, SharedFolderChange,
-    SharedFolderService, SharedFolderView, ShortcutDispatch, SnapshotCloneObserver,
-    SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest, SnapshotCloneStatus,
-    SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
-    SnapshotOrigin, SnapshotReadiness, SnapshotRunId, SnapshotService, SnapshotTaskStatus,
-    SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError, UbuntuInstallStatus,
-    UbuntuStartRequest, UpdateResult, WindowsInstallRequest, WindowsPreflightResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
+    GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileUploadResult,
+    GuestFileWriteResult, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
+    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowPull, ImageDownloadObserver,
+    ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
+    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
+    ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
+    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
+    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
+    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
+    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
+    SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
+    ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
+    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotReadiness,
+    SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
+    StartResult, StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult,
+    WindowsInstallRequest, WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences,
+    WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -85,7 +87,7 @@ use taovm_domain::{
     Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId, SnapshotId,
 };
 use taovm_guest_host::{
-    ExecSettings, GuestChannelService, GuestChannelSettings, PlatformStoreFactory,
+    ExecSettings, FileSettings, GuestChannelService, GuestChannelSettings, PlatformStoreFactory,
     ShareServiceSettings, TextSyncSettings,
 };
 use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
@@ -614,6 +616,8 @@ fn build_guest_service(
     // 来宾命令执行面：由装配层显式给出允许列表（只读诊断命令），未配置即不
     // 声明 `guest_exec`，控制面与 MCP 也拿不到执行能力。
     settings = settings.with_exec(ExecSettings::new(crate::guest::product_exec_policy()));
+    // 来宾文件面：宿主只排队，不持有任何根路径；根由来宾 Tools 配置显式授权。
+    settings = settings.with_files(FileSettings::new());
     // 通道根目录同时是每台机器的平台安全存储目录的父目录（`guest/<uuid>/`）。
     let channel_root = settings.channel_root.clone();
     let channels =
@@ -2937,6 +2941,207 @@ impl WorkbenchBackend for ManagerBackend {
     /// 恢复控制时清掉所有机器上的接管阻断。
     fn guest_exec_resume_all(&self) -> usize {
         self.guest.exec_resume_all()
+    }
+
+    /// 列出来宾显式授权根目录一层。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_list(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: Option<&str>,
+        timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileListing, ServiceError> {
+        self.guest
+            .file_list(id, root, path, timeout_ms, owner, cancel)
+    }
+
+    /// 读取来宾受控文件分块。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_read(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        offset: u64,
+        max_bytes: u32,
+        timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileRead, ServiceError> {
+        self.guest
+            .file_read(id, root, path, offset, max_bytes, timeout_ms, owner, cancel)
+    }
+
+    /// 原子写入来宾受控文件。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_write(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        data: Vec<u8>,
+        overwrite: bool,
+        sha256: Option<String>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileWriteResult, ServiceError> {
+        self.guest.file_write(
+            id,
+            root,
+            path,
+            &data,
+            overwrite,
+            sha256.as_deref(),
+            owner,
+            timeout_ms,
+            cancel,
+        )
+    }
+
+    /// 上传来宾文件分块。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_upload(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        upload_id: Option<String>,
+        offset: u64,
+        data: Vec<u8>,
+        finish: bool,
+        overwrite: bool,
+        sha256: Option<String>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileUploadResult, ServiceError> {
+        self.guest.file_upload(
+            id,
+            root,
+            path,
+            upload_id.as_deref(),
+            offset,
+            &data,
+            finish,
+            overwrite,
+            sha256.as_deref(),
+            owner,
+            timeout_ms,
+            cancel,
+        )
+    }
+
+    /// 同一来宾授权根内移动文件。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_move(
+        &self,
+        id: MachineId,
+        root: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileMoveResult, ServiceError> {
+        self.guest
+            .file_move(id, root, from, to, overwrite, owner, timeout_ms, cancel)
+    }
+
+    /// 短提交来宾文件写入并返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_write_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        data: Vec<u8>,
+        overwrite: bool,
+        sha256: Option<String>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        self.guest.file_write_submit(
+            id,
+            root,
+            path,
+            &data,
+            overwrite,
+            sha256.as_deref(),
+            owner,
+            timeout_ms,
+            cancel,
+        )
+    }
+
+    /// 短提交来宾上传分块并返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_upload_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        upload_id: Option<String>,
+        offset: u64,
+        data: Vec<u8>,
+        finish: bool,
+        overwrite: bool,
+        sha256: Option<String>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        self.guest.file_upload_submit(
+            id,
+            root,
+            path,
+            upload_id.as_deref(),
+            offset,
+            &data,
+            finish,
+            overwrite,
+            sha256.as_deref(),
+            owner,
+            timeout_ms,
+            cancel,
+        )
+    }
+
+    /// 短提交来宾文件移动并返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_move_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        self.guest
+            .file_move_submit(id, root, from, to, overwrite, owner, timeout_ms, cancel)
+    }
+
+    /// 在策略闸门外等待已提交文件操作完成。
+    fn guest_file_wait(
+        &self,
+        id: MachineId,
+        pending: GuestFilePending,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileCompletion, ServiceError> {
+        self.guest.file_wait(id, pending, cancel)
+    }
+
+    /// 停止某客户端（或全部）的活跃文件操作。
+    fn guest_file_stop_client(&self, owner: Option<&str>) -> usize {
+        self.guest.file_stop_client(owner)
     }
 
     /// 独立的系统锁屏探测：与窗口焦点无关，Unknown 也按锁屏停止。

@@ -138,8 +138,15 @@ pub use taovm_guest_exec::{
 };
 
 mod exec;
+mod files;
 
 pub use exec::{ExecFailureView, ExecSettings, ExecStatusView, HostExecPlane, is_exec_payload};
+pub use files::{FileFailureView, FileSettings, FileStatusView, HostFilePlane, is_file_payload};
+pub use taovm_guest_files::{
+    FileAck, FileAction, FileActionKind, FileDirective, FileEntry, FileEntryKind, FileEvent,
+    FileFence, FileOperationState, FileOperationView, FilePoll, FileRequest,
+    FileResult as FileOutcome,
+};
 
 /// 监听准入：限制 TLS 完成前的并发连接数与线程数。
 ///
@@ -272,6 +279,10 @@ pub struct GuestChannelSettings {
     pub shares: Option<ShareServiceSettings>,
     /// 可选的来宾命令配置；缺省表示宿主不声明 `guest_exec`，也不接受执行帧。
     pub exec: Option<ExecSettings>,
+    /// 可选的来宾文件配置；缺省表示不声明 `guest_files`，也不接受文件帧。
+    ///
+    /// 这里没有任何来宾根路径：根由来宾显式授权，宿主仅按根标识与相对路径请求。
+    pub files: Option<FileSettings>,
 }
 
 /// 共享目录数据面的本地设置。
@@ -339,6 +350,7 @@ impl GuestChannelSettings {
             text_sync: None,
             shares: None,
             exec: None,
+            files: None,
         }
     }
 
@@ -363,6 +375,14 @@ impl GuestChannelSettings {
     /// [`ShareRecord`]。未启用时既不协商能力，也不创建共享数据面。
     pub fn with_shares(mut self, shares: ShareServiceSettings) -> Self {
         self.shares = Some(shares);
+        self
+    }
+
+    /// 显式启用来宾端受控根文件数据面。
+    ///
+    /// 不提供默认根，也不接受宿主路径；来宾必须在自己的 Tools 配置里授权根。
+    pub fn with_files(mut self, files: FileSettings) -> Self {
+        self.files = Some(files);
         self
     }
 }
@@ -684,6 +704,26 @@ impl GuestHostError {
             .with_hint("等 Tools 连接完成后再试；配对本身不建立执行面")
     }
 
+    /// 来宾文件面拒绝或失败；消息保留 `file_*` 稳定码。
+    pub fn file_rejected(code: &str) -> Self {
+        Self::new("file_rejected", format!("来宾文件操作被拒绝：{code}"))
+    }
+
+    /// 文件面未启用。
+    pub fn file_not_enabled() -> Self {
+        Self::new("file_not_enabled", "来宾文件接口未启用")
+            .with_hint("在互通通道配置里启用 guest_files，并由来宾 Tools 显式授权根")
+    }
+
+    /// 文件面存在但没有已认证会话绑定。
+    pub fn file_not_connected() -> Self {
+        Self::new(
+            "file_not_connected",
+            "来宾文件操作需要一条已建立的 Tools 会话",
+        )
+        .with_hint("等 Tools 连接完成后再发起文件操作")
+    }
+
     /// 文本数据面初始化失败（暂存目录、配额或适配器配置）。
     /// 共享目录数据面失败：身份失效、暂存不可写或授权集合冲突。
     pub fn share_service_failed(code: &'static str) -> Self {
@@ -940,6 +980,7 @@ struct ChannelHandler<'a> {
     observer: &'a mut ChannelObserver,
     data: Option<HostDataHandler>,
     exec: Option<exec::HostExecHandler>,
+    files: Option<files::HostFileHandler>,
 }
 
 impl DataHandler for ChannelHandler<'_> {
@@ -953,6 +994,9 @@ impl DataHandler for ChannelHandler<'_> {
         }
         if let Some(exec) = self.exec.as_mut() {
             exec.on_open(context)?;
+        }
+        if let Some(files) = self.files.as_mut() {
+            files.on_open(context)?;
         }
         self.observer.on_open(context);
         Ok(())
@@ -975,6 +1019,14 @@ impl DataHandler for ChannelHandler<'_> {
                 }),
             };
         }
+        if is_file_payload(payload) {
+            return match self.files.as_mut() {
+                Some(files) => files.on_data(payload),
+                None => Err(ProtocolError::ProtocolViolation {
+                    reason: "guest files are not enabled on this channel",
+                }),
+            };
+        }
         match self.data.as_mut() {
             Some(data) => data.on_data(payload),
             None => Err(ProtocolError::ProtocolViolation {
@@ -991,6 +1043,9 @@ impl DataHandler for ChannelHandler<'_> {
         if let Some(exec) = self.exec.as_mut() {
             exec.on_close();
         }
+        if let Some(files) = self.files.as_mut() {
+            files.on_close();
+        }
         self.observer.on_close();
     }
 }
@@ -1005,6 +1060,8 @@ struct DataPlanes {
     text: Option<Arc<Mutex<HostTransferState>>>,
     /// 命令与终端数据面。
     exec: Option<HostExecPlane>,
+    /// 来宾端受控根文件数据面。
+    files: Option<HostFilePlane>,
 }
 
 /// 一台机器的通道。
@@ -1039,6 +1096,10 @@ struct Channel {
     exec_policy: Option<ExecPolicy>,
     /// 来宾命令执行面；只有显式配置时才存在。
     exec: Option<HostExecPlane>,
+    /// 来宾文件操作面；只有显式配置时才存在。
+    files: Option<HostFilePlane>,
+    /// 该通道的文件面设置；变化需要重建通道。
+    files_settings: Option<FileSettings>,
     /// 文本数据面；只有启动时系统适配器已就绪才会创建。
     data: Option<Arc<Mutex<HostTransferState>>>,
     /// 本次通道使用的文本方向策略；变化需要重建通道。
@@ -1185,6 +1246,7 @@ fn serve_connection(
         observer: &mut observer,
         data: planes.text.clone().map(HostDataHandler::new),
         exec: planes.exec.clone().map(exec::HostExecHandler::new),
+        files: planes.files.clone().map(files::HostFileHandler::new),
     };
     let result = authority.serve_with_data(tcp, stop, &mut handler);
     match result {
@@ -1779,6 +1841,123 @@ impl GuestChannelService {
         }
     }
 
+    /// 文件面状态；未配置/未启动时返回 enabled/connected 事实。
+    pub fn file_status(&self, machine: Uuid) -> FileStatusView {
+        let plane = lock(&self.channels)
+            .get(&machine)
+            .and_then(|channel| channel.files.clone());
+        match plane {
+            Some(plane) => plane.status(),
+            None => FileStatusView {
+                enabled: self.settings.files.is_some(),
+                connected: false,
+                fence: None,
+                queued: 0,
+                live: 0,
+                last_error: None,
+            },
+        }
+    }
+
+    /// 取文件面；未配置/未连接给出可区分阻断。
+    fn file_plane(&self, machine: Uuid) -> Result<HostFilePlane, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels.get(&machine).ok_or_else(|| {
+            if self.settings.files.is_some() {
+                GuestHostError::file_not_connected()
+            } else {
+                GuestHostError::file_not_enabled()
+            }
+        })?;
+        channel
+            .files
+            .clone()
+            .ok_or_else(GuestHostError::file_not_enabled)
+    }
+
+    /// 提交一个来宾文件操作（不等待执行）；只用于底层测试与控制面异步测试。
+    pub fn file_submit(
+        &self,
+        machine: Uuid,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<FileOperationView, GuestHostError> {
+        self.file_plane(machine)?.submit(owner, request, timeout_ms)
+    }
+
+    /// 同步执行一个来宾文件操作；超时/撤销/拒绝返回稳定错误码。
+    pub fn file_execute(
+        &self,
+        machine: Uuid,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<FileOutcome, GuestHostError> {
+        self.file_plane(machine)?
+            .execute(owner, request, timeout_ms)
+    }
+
+    /// 同步执行一个可被请求取消/撤销令牌中止的文件操作。
+    pub fn file_execute_with_cancel(
+        &self,
+        machine: Uuid,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FileOutcome, GuestHostError> {
+        self.file_plane(machine)?
+            .execute_with_cancel(owner, request, timeout_ms, cancel)
+    }
+
+    /// 提交一个文件操作并立即返回操作句柄；不等待来宾轮询。
+    ///
+    /// 控制面策略闸门只在调用本方法的短提交阶段持有；等待由调用方用
+    /// [`Self::file_wait`] 在闸门外完成，避免慢来宾轮询阻塞禁用/撤销/接管。
+    pub fn file_submit_with_cancel(
+        &self,
+        machine: Uuid,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FileOperationView, GuestHostError> {
+        self.file_plane(machine)?
+            .submit_with_cancel(owner, request, timeout_ms, cancel)
+    }
+
+    /// 等待已提交文件操作的终态；在策略闸门外阻塞，保留规则层的超时/取消语义。
+    pub fn file_wait(
+        &self,
+        machine: Uuid,
+        operation: Uuid,
+        timeout_ms: Option<u64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FileOutcome, GuestHostError> {
+        self.file_plane(machine)?
+            .wait_for_cancel(operation, timeout_ms, cancel)
+    }
+
+    /// 读取单个文件操作视图；不存在返回 `file_invalid_state`。
+    pub fn file_operation(
+        &self,
+        machine: Uuid,
+        operation: Uuid,
+    ) -> Result<FileOperationView, GuestHostError> {
+        self.file_plane(machine)?
+            .operation(operation)
+            .ok_or_else(|| GuestHostError::file_rejected("file_invalid_state"))
+    }
+
+    /// 停掉指定客户端（`None` 全部）的活跃文件操作；返回被停止数。
+    pub fn file_stop_client(&self, machine: Uuid, client: Option<&str>) -> usize {
+        match self.file_plane(machine) {
+            Ok(plane) => plane.stop_client(client),
+            Err(_) => 0,
+        }
+    }
+
     /// 离线状态：只读注册表，不绑定端口、不打开宿主权威。
     fn offline_status(&self, machine: Uuid) -> GuestHostStatus {
         let mut status = GuestHostStatus::stopped();
@@ -1875,6 +2054,7 @@ impl GuestChannelService {
             .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
         let shares_enabled = self.settings.shares.is_some();
         let expected_exec_policy = self.settings.exec.as_ref().map(|exec| exec.policy.clone());
+        let files_settings = self.settings.files;
         let mut channels = lock(&self.channels);
         if let Some(existing) = channels.get(&machine) {
             let healthy = lock(&existing.listener_error).is_none()
@@ -1885,6 +2065,7 @@ impl GuestChannelService {
                 // 执行策略变化（允许列表/限额）必须重建通道：不能让界面显示新的
                 // 允许列表、实际仍在用旧的。
                 && existing.exec_policy == expected_exec_policy
+                && existing.files_settings == files_settings
                 // 启动时未授权、现在刚授权：旧的“无数据面”通道不能复用，
                 // 否则界面永远停在 permission_required。
                 && (expected_text_policy.is_none()
@@ -2006,6 +2187,11 @@ impl GuestChannelService {
             // 同一份协商声明（只能调一次 `with_capabilities`）。
             optional.push(Capability::GuestExec);
         }
+        if self.settings.files.is_some() {
+            // 来宾文件能力同样只在宿主显式启用时声明；具体可访问根仍由来宾
+            // Tools 配置决定，宿主不持有任何根路径。
+            optional.push(Capability::GuestFiles);
+        }
         let authority = if optional.is_empty() {
             authority
         } else {
@@ -2024,6 +2210,7 @@ impl GuestChannelService {
             Some(settings) => Some(HostExecPlane::new(settings.policy.clone())?),
             None => None,
         };
+        let files = self.settings.files.map(HostFilePlane::new);
 
         let stop = Arc::new(AtomicBool::new(false));
         let listener_error = Arc::new(Mutex::new(None));
@@ -2045,6 +2232,7 @@ impl GuestChannelService {
             DataPlanes {
                 text: data.clone(),
                 exec: exec.clone(),
+                files: files.clone(),
             },
         )?;
         let channel = Channel {
@@ -2067,6 +2255,8 @@ impl GuestChannelService {
             }),
             exec_policy: expected_exec_policy,
             exec,
+            files,
+            files_settings,
             data,
             text_policy: expected_text_policy,
         };
@@ -2488,10 +2678,16 @@ mod tests {
     };
     use tempfile::TempDir;
     // P16：来宾命令的执行器是脚本化固定夹具，绝不在宿主上派生真实进程。
+    use super::FileOutcome as GuestFileOutcome;
     use taovm_guest_exec::scripted::{ScriptedRunner, ScriptedScript};
     use taovm_guest_exec::{
         ExecDirective, ExecFence, ExecMode, ExecPolicy, ExecRequest, GuestExecHost, TerminalPhase,
         TerminalView, encode_poll,
+    };
+    use taovm_guest_files::{
+        FileDirective as GuestFileDirective, FileFence as GuestFileFence,
+        FileRequest as GuestFileRequest, FileRootAccess as GuestFileRootAccess, GuestFileHost,
+        GuestFileRoot, encode_poll as encode_file_poll,
     };
 
     /// 对端指纹文本；只用于断言配对记录与连接行指向同一身份。
@@ -2624,6 +2820,7 @@ mod tests {
             text_sync: None,
             shares: None,
             exec: None,
+            files: None,
         }
     }
 
@@ -3519,6 +3716,7 @@ mod tests {
             text_sync: None,
             shares: None,
             exec: None,
+            files: None,
         };
         let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
         let machine = Uuid::new_v4();
@@ -4447,6 +4645,73 @@ mod tests {
             .expect("terminal must be present in the snapshot")
     }
 
+    /// 驱动一次来宾文件轮询：上报确认/事件并取回、执行下一个动作。
+    fn file_cycle(
+        host: &mut GuestFileHost,
+        session: &mut GuestSession,
+    ) -> Result<GuestFileDirective, String> {
+        let poll = host.poll(unix_ms_now());
+        let reply = session
+            .request_data(&encode_file_poll(&poll))
+            .map_err(|error| error.code().to_owned())?;
+        let directive: GuestFileDirective =
+            serde_json::from_value(reply).map_err(|_| "decode_failed".to_owned())?;
+        if let GuestFileDirective::FileAction { action } = &directive {
+            host.apply(action, unix_ms_now());
+        }
+        Ok(directive)
+    }
+
+    /// 在合成根回环里执行一个文件操作：提交后由来宾轮询完成，返回稳定结果。
+    fn file_complete(
+        service: &GuestChannelService,
+        machine: Uuid,
+        request: GuestFileRequest,
+        owner: &str,
+        guest: &mut GuestFileHost,
+        session: &mut GuestSession,
+    ) -> Result<GuestFileOutcome, GuestHostError> {
+        let view = service
+            .file_submit(machine, request, owner, Some(5_000))
+            .map_err(|_| GuestHostError::file_rejected("file_invalid_request"))?;
+        for _ in 0..6 {
+            let _ = file_cycle(guest, session);
+            let current = service
+                .file_operation(machine, view.operation)
+                .map_err(|_| GuestHostError::file_rejected("file_invalid_state"))?;
+            if current.state == FileOperationState::Completed {
+                return current
+                    .result
+                    .ok_or_else(|| GuestHostError::file_rejected("file_invalid_state"));
+            }
+            if current.state.is_terminal() {
+                return Err(GuestHostError::file_rejected(
+                    current.code.as_deref().unwrap_or("file_invalid_state"),
+                ));
+            }
+        }
+        Err(GuestHostError::file_rejected("file_timeout"))
+    }
+
+    /// 启动一台配置了文件面的通道并完成配对，返回（服务、机器、来宾客户、根临时目录）。
+    fn paired_files_channel(
+        label: &str,
+        optional: &[Capability],
+    ) -> (GuestChannelService, Uuid, GuestClient, TempDir) {
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir_all(temp.path().join("docs")).unwrap();
+        std::fs::create_dir_all(temp.path().join("ro")).unwrap();
+        let settings = settings(label).with_files(FileSettings::new());
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x64u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, optional);
+        client.pair(&token_from(&offer)).unwrap();
+        (service, machine, client, temp)
+    }
+
     /// 启动一台配置了执行面的通道并完成配对，返回（服务、机器、来宾客户端）。
     fn paired_exec_channel(
         label: &str,
@@ -4796,7 +5061,8 @@ mod tests {
                 lock_probe: None,
                 caller_lock_evidence: true,
             })
-            .with_exec(ExecSettings::new(exec_policy()));
+            .with_exec(ExecSettings::new(exec_policy()))
+            .with_files(FileSettings::new());
         let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
         let machine = Uuid::new_v4();
         let secret = [0x63u8; 32];
@@ -4807,7 +5073,11 @@ mod tests {
             machine,
             addr,
             secret,
-            &[Capability::ClipboardText, Capability::GuestExec],
+            &[
+                Capability::ClipboardText,
+                Capability::GuestExec,
+                Capability::GuestFiles,
+            ],
         );
         client.pair(&token_from(&offer)).unwrap();
         let p12 = client.open_session().unwrap();
@@ -4818,6 +5088,7 @@ mod tests {
                 .any(|name| name == "clipboard_text")
         );
         assert!(p12.capabilities().iter().any(|name| name == "guest_exec"));
+        assert!(p12.capabilities().iter().any(|name| name == "guest_files"));
         assert_eq!(
             service.status(machine).session.map(|s| s.session_id),
             Some(session_id)
@@ -4887,6 +5158,55 @@ mod tests {
         );
         assert_eq!(host.local_terminals(), 0);
 
+        // 2b) 文件面：同一条会话上完成一次合成根写入与读取。
+        let files_temp = TempDir::new().unwrap();
+        std::fs::create_dir(files_temp.path().join("docs")).unwrap();
+        let files_fence = GuestFileFence::new(data.session_id(), data.host_generation()).unwrap();
+        let mut files_host = GuestFileHost::new(
+            files_fence,
+            vec![
+                GuestFileRoot::authorize("work", files_temp.path(), GuestFileRootAccess::ReadWrite)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let wrote = service
+            .file_submit(
+                machine,
+                GuestFileRequest::Write {
+                    root: "work".to_owned(),
+                    path: "docs/shared.txt".to_owned(),
+                    data: b"same session".to_vec(),
+                    overwrite: false,
+                    sha256: None,
+                },
+                "client-a",
+                Some(5_000),
+            )
+            .unwrap();
+        for _ in 0..4 {
+            let _ = file_cycle(&mut files_host, data.p12_mut()).unwrap();
+            if service
+                .file_operation(machine, wrote.operation)
+                .unwrap()
+                .state
+                == FileOperationState::Completed
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            service
+                .file_operation(machine, wrote.operation)
+                .unwrap()
+                .state,
+            FileOperationState::Completed
+        );
+        assert_eq!(
+            std::fs::read(files_temp.path().join("docs/shared.txt")).unwrap(),
+            b"same session"
+        );
+
         // 3) 命令执行后同一条会话仍然可用：会话标识未变，文本同步继续成功。
         assert_eq!(data.session_id(), session_id);
         assert_eq!(data.p12_mut().session_id(), session_id);
@@ -4907,5 +5227,529 @@ mod tests {
                 .is_some_and(|s| s.is_open() && s.session_id == session_id),
             "两条数据面必须共用同一条仍然活跃的 P12 会话"
         );
+    }
+
+    /// 合成根完整回环：列举/写入/读取/分块上传/移动、默认不覆盖与只读根拒绝。
+    ///
+    /// 只使用临时目录作为“来宾根”，经真实回环 TLS 与文件数据帧驱动；验证
+    /// 宿主不接触路径、来宾按根授权与相对路径访问，以及摘要校验与原子提交。
+    #[test]
+    fn guest_files_round_trip_over_the_trusted_channel() {
+        let (service, machine, mut client, temp) =
+            paired_files_channel("files-e2e", &[Capability::GuestFiles]);
+        let mut session = client.open_session().unwrap();
+        assert!(
+            session
+                .capabilities()
+                .iter()
+                .any(|name| name == "guest_files"),
+            "files capability must be negotiated"
+        );
+        assert!(service.file_status(machine).connected);
+        let fence = GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+        let roots = vec![
+            GuestFileRoot::authorize("work", temp.path(), GuestFileRootAccess::ReadWrite).unwrap(),
+            GuestFileRoot::authorize("ro", temp.path().join("ro"), GuestFileRootAccess::ReadOnly)
+                .unwrap(),
+        ];
+        let mut guest = GuestFileHost::new(fence, roots).unwrap();
+
+        // 写入 + 摘要校验。
+        let written = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Write {
+                root: "work".to_owned(),
+                path: "docs/note.txt".to_owned(),
+                data: b"hello guest".to_vec(),
+                overwrite: false,
+                sha256: Some(taovm_guest_files::sha256_hex(b"hello guest")),
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap();
+        assert!(matches!(
+            written,
+            GuestFileOutcome::Written {
+                bytes: 11,
+                overwritten: false,
+                ..
+            }
+        ));
+        // 默认不覆盖。
+        let conflict = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Write {
+                root: "work".to_owned(),
+                path: "docs/note.txt".to_owned(),
+                data: b"other".to_vec(),
+                overwrite: false,
+                sha256: None,
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap_err();
+        assert!(
+            conflict.message().contains("file_already_exists"),
+            "{}",
+            conflict.message()
+        );
+
+        // 读取分块。
+        let read = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Read {
+                root: "work".to_owned(),
+                path: "docs/note.txt".to_owned(),
+                offset: 0,
+                max_bytes: 16,
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap();
+        match read {
+            GuestFileOutcome::Read {
+                next_offset,
+                eof,
+                chunk_sha256,
+                data_base64,
+                ..
+            } => {
+                assert_eq!(next_offset, 11);
+                assert!(eof);
+                assert_eq!(chunk_sha256, taovm_guest_files::sha256_hex(b"hello guest"));
+                assert_eq!(
+                    taovm_guest_files::decode_chunk(&data_base64, 16).unwrap(),
+                    b"hello guest"
+                );
+            }
+            other => panic!("unexpected read result: {other:?}"),
+        }
+
+        // 分块上传：首块不提交、第二块摘要校验后原子提交。
+        let upload_id = Uuid::new_v4();
+        let first = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Upload {
+                upload_id,
+                root: "work".to_owned(),
+                path: "docs/big.bin".to_owned(),
+                offset: 0,
+                data: b"abc".to_vec(),
+                finish: false,
+                overwrite: false,
+                sha256: None,
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap();
+        assert!(matches!(
+            first,
+            GuestFileOutcome::Uploaded {
+                committed: false,
+                next_offset: 3,
+                ..
+            }
+        ));
+        let second = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Upload {
+                upload_id,
+                root: "work".to_owned(),
+                path: "docs/big.bin".to_owned(),
+                offset: 3,
+                data: b"def".to_vec(),
+                finish: true,
+                overwrite: false,
+                sha256: Some(taovm_guest_files::sha256_hex(b"abcdef")),
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap();
+        assert!(matches!(
+            second,
+            GuestFileOutcome::Uploaded {
+                committed: true,
+                bytes: 6,
+                ..
+            }
+        ));
+        assert_eq!(
+            std::fs::read(temp.path().join("docs/big.bin")).unwrap(),
+            b"abcdef"
+        );
+
+        // 同根移动与目录列举。
+        let moved = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Move {
+                root: "work".to_owned(),
+                from: "docs/note.txt".to_owned(),
+                to: "docs/moved.txt".to_owned(),
+                overwrite: false,
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap();
+        assert_eq!(moved, GuestFileOutcome::Moved { overwritten: false });
+        let listing = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::List {
+                root: "work".to_owned(),
+                path: Some("docs".to_owned()),
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap();
+        match listing {
+            GuestFileOutcome::Listing { entries, .. } => {
+                let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+                assert!(names.contains(&"big.bin"), "{names:?}");
+                assert!(names.contains(&"moved.txt"), "{names:?}");
+            }
+            other => panic!("unexpected listing: {other:?}"),
+        }
+
+        // 只读根拒绝写入。
+        let readonly = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Write {
+                root: "ro".to_owned(),
+                path: "x.txt".to_owned(),
+                data: b"x".to_vec(),
+                overwrite: false,
+                sha256: None,
+            },
+            "client-a",
+            &mut guest,
+            &mut session,
+        )
+        .unwrap_err();
+        assert!(
+            readonly.message().contains("file_root_read_only"),
+            "{}",
+            readonly.message()
+        );
+    }
+
+    /// 文件面超时、撤销清理与能力闸门。
+    #[test]
+    fn guest_files_timeout_revoke_and_capability_gates() {
+        let (service, machine, mut client, temp) =
+            paired_files_channel("files-timeout", &[Capability::GuestFiles]);
+        let mut session = client.open_session().unwrap();
+        let fence = GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+        let mut guest_host = GuestFileHost::new(
+            fence,
+            vec![
+                GuestFileRoot::authorize("work", temp.path(), GuestFileRootAccess::ReadWrite)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // 未轮询时操作按超时收敛，不返回假成功。
+        let view = service
+            .file_submit(
+                machine,
+                GuestFileRequest::List {
+                    root: "work".to_owned(),
+                    path: None,
+                },
+                "client-a",
+                Some(80),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let timed = service.file_operation(machine, view.operation).unwrap();
+        assert_eq!(timed.state, FileOperationState::TimedOut);
+        assert_eq!(timed.code.as_deref(), Some("file_timeout"));
+
+        // 未提交上传在撤销时取消操作并由来宾清理临时文件。
+        let upload_id = Uuid::new_v4();
+        let partial = file_complete(
+            &service,
+            machine,
+            GuestFileRequest::Upload {
+                upload_id,
+                root: "work".to_owned(),
+                path: "pending.bin".to_owned(),
+                offset: 0,
+                data: b"part".to_vec(),
+                finish: false,
+                overwrite: false,
+                sha256: None,
+            },
+            "client-a",
+            &mut guest_host,
+            &mut session,
+        )
+        .unwrap();
+        assert!(matches!(
+            partial,
+            GuestFileOutcome::Uploaded {
+                committed: false,
+                ..
+            }
+        ));
+        let temp_files = || -> Vec<PathBuf> {
+            std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(".taovm-upload-"))
+                })
+                .collect()
+        };
+        assert_eq!(temp_files().len(), 1);
+        let stopped = service.file_stop_client(machine, Some("client-a"));
+        assert_eq!(stopped, 0, "no in-flight op, but upload session must abort");
+        for _ in 0..4 {
+            let _ = file_cycle(&mut guest_host, &mut session);
+        }
+        assert!(
+            temp_files().is_empty(),
+            "revocation must remove upload temp files"
+        );
+
+        // 在途操作被撤销后不再报成功。
+        let queued = service
+            .file_submit(
+                machine,
+                GuestFileRequest::List {
+                    root: "work".to_owned(),
+                    path: None,
+                },
+                "client-b",
+                Some(5_000),
+            )
+            .unwrap();
+        assert_eq!(service.file_stop_client(machine, Some("client-b")), 1);
+        assert_eq!(
+            service
+                .file_operation(machine, queued.operation)
+                .unwrap()
+                .state,
+            FileOperationState::Cancelled
+        );
+
+        // 能力未协商：文件面不绑定，但会话不关闭；状态报告能力缺失。
+        let (service2, machine2, mut client2, _) =
+            paired_files_channel("files-cap-missing", &[Capability::FileTransfer]);
+        let mut session2 = client2.open_session().unwrap();
+        assert!(
+            !session2
+                .capabilities()
+                .iter()
+                .any(|name| name == "guest_files")
+        );
+        let status = service2.file_status(machine2);
+        assert!(status.enabled);
+        assert!(!status.connected);
+        assert_eq!(
+            status.last_error.as_ref().map(|error| error.code.as_str()),
+            Some("file_capability_missing")
+        );
+        let error = service2
+            .file_submit(
+                machine2,
+                GuestFileRequest::List {
+                    root: "work".to_owned(),
+                    path: None,
+                },
+                "client-a",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "file_not_connected");
+        session2.close().unwrap();
+
+        // 未配置文件面：不声明能力，提交返回未启用。
+        let service3 = service_with("files-disabled", Arc::new(MemoryStores::default()));
+        let machine3 = Uuid::new_v4();
+        let secret = [0x65u8; 32];
+        let addr = listening(&service3, machine3, RunBinding::new(1, secret).unwrap());
+        let offer = service3.begin_pairing(machine3).unwrap();
+        let mut client3 = guest(machine3, addr, secret, &[Capability::GuestFiles]);
+        client3.pair(&token_from(&offer)).unwrap();
+        let mut session3 = client3.open_session().unwrap();
+        assert!(
+            !session3
+                .capabilities()
+                .iter()
+                .any(|name| name == "guest_files")
+        );
+        let error = service3
+            .file_submit(
+                machine3,
+                GuestFileRequest::List {
+                    root: "work".to_owned(),
+                    path: None,
+                },
+                "client-a",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "file_not_enabled");
+        session3.close().unwrap();
+    }
+
+    /// 真实回环 TLS 通道的慢轮询回归：写入动作已派发到来宾但未完成时，
+    /// 策略停止不能在等待层阻塞或伪装成未发生；等待方必须得到 `file_outcome_unknown`。
+    /// 用线程启动握手与回环会话本身同步，不靠固定 sleep 猜测时序。
+    #[test]
+    fn slow_file_poll_stop_reports_outcome_unknown_over_the_real_channel() {
+        let (service, machine, mut client, temp) =
+            paired_files_channel("files-slow-poll", &[Capability::GuestFiles]);
+        let mut session = client.open_session().unwrap();
+        let fence = GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+        let mut guest = GuestFileHost::new(
+            fence,
+            vec![
+                GuestFileRoot::authorize("work", temp.path(), GuestFileRootAccess::ReadWrite)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let view = service
+            .file_submit_with_cancel(
+                machine,
+                GuestFileRequest::Write {
+                    root: "work".to_owned(),
+                    path: "slow.txt".to_owned(),
+                    data: b"slow".to_vec(),
+                    overwrite: false,
+                    sha256: None,
+                },
+                "client-a",
+                Some(5_000),
+                None,
+            )
+            .unwrap();
+        // 来宾只取走动作、不确认也不执行：宿主观测到操作已派发但尚未终局。
+        let poll = guest.poll(unix_ms_now());
+        let reply = session
+            .request_data(&encode_file_poll(&poll))
+            .expect("dispatched file action");
+        let directive: GuestFileDirective = serde_json::from_value(reply).expect("file directive");
+        assert!(
+            matches!(directive, GuestFileDirective::FileAction { .. }),
+            "write must have been dispatched to the slow guest: {directive:?}"
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                entered_tx.send(()).expect("waiter handshake");
+                service.file_wait(machine, view.operation, Some(5_000), None)
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("waiter thread starts before policy stop");
+            let stopped = service.file_stop_client(machine, Some("client-a"));
+            assert_eq!(stopped, 1, "the dispatched write must be stopped");
+            let error = waiter
+                .join()
+                .expect("waiter thread joins")
+                .expect_err("dispatched mutation must not report success after stop");
+            assert!(
+                error.message().contains("file_outcome_unknown"),
+                "outcome unknown must be preserved: {}",
+                error.message()
+            );
+        });
+        let current = service.file_operation(machine, view.operation).unwrap();
+        assert_eq!(current.state, FileOperationState::Uncertain);
+        assert_eq!(current.code.as_deref(), Some("file_outcome_unknown"));
+        session.close().unwrap();
+    }
+
+    /// 请求级取消在真实等待循环中不等来宾轮询返回：取消标志置位后，已派发写入
+    /// 必须立即收敛为 `file_outcome_unknown`，等待线程无需来宾动作或硬等超时。
+    #[test]
+    fn slow_file_poll_request_cancel_reports_outcome_unknown_over_the_real_channel() {
+        let (service, machine, mut client, temp) =
+            paired_files_channel("files-slow-cancel", &[Capability::GuestFiles]);
+        let mut session = client.open_session().unwrap();
+        let fence = GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+        let mut guest = GuestFileHost::new(
+            fence,
+            vec![
+                GuestFileRoot::authorize("work", temp.path(), GuestFileRootAccess::ReadWrite)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let view = service
+            .file_submit_with_cancel(
+                machine,
+                GuestFileRequest::Move {
+                    root: "work".to_owned(),
+                    from: "from.txt".to_owned(),
+                    to: "to.txt".to_owned(),
+                    overwrite: false,
+                },
+                "client-a",
+                Some(5_000),
+                None,
+            )
+            .unwrap();
+        let poll = guest.poll(unix_ms_now());
+        let reply = session
+            .request_data(&encode_file_poll(&poll))
+            .expect("dispatched move action");
+        let directive: GuestFileDirective = serde_json::from_value(reply).expect("file directive");
+        assert!(
+            matches!(directive, GuestFileDirective::FileAction { .. }),
+            "move must have been dispatched before request cancel: {directive:?}"
+        );
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                entered_tx.send(()).expect("waiter handshake");
+                service.file_wait(machine, view.operation, Some(5_000), Some(&cancelled))
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("waiter thread starts before request cancel");
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            let error = waiter
+                .join()
+                .expect("waiter thread joins")
+                .expect_err("dispatched move must not report success after cancel");
+            assert!(
+                error.message().contains("file_outcome_unknown"),
+                "request cancel must preserve outcome-unknown semantics: {}",
+                error.message()
+            );
+        });
+        let current = service.file_operation(machine, view.operation).unwrap();
+        assert_eq!(current.state, FileOperationState::Uncertain);
+        assert_eq!(current.code.as_deref(), Some("file_outcome_unknown"));
+        session.close().unwrap();
     }
 }

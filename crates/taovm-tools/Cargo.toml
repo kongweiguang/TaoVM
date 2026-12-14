@@ -17,6 +17,8 @@ publish.workspace = true
 guest-protocol.workspace = true
 # 来宾命令/终端生命周期的规则层；真实执行器就在本包里，宿主没有实现。
 taovm-guest-exec.workspace = true
+# 来宾端授权根内受控文件操作：真实文件 I/O 只在Tools 进程，宿主只排队。
+taovm-guest-files.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 taovm-secure-store.workspace = true

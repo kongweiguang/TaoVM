@@ -30,6 +30,7 @@ use guest_protocol::guest::{GuestClient, GuestSession, StoredRunCredentialState}
 use guest_protocol::identity::{IdentityRole, identity_slot, load_or_create_identity};
 use guest_protocol::secure_store::SecureStore;
 use taovm_guest_exec::{ExecFence, GuestExecHost};
+use taovm_guest_files::{FileFence, GuestFileHost};
 use taovm_transfer::{
     ClipboardDirection, SendOutcome, ServiceConfig, TransferLimits, TransferService,
 };
@@ -39,8 +40,8 @@ use taovm_transfer_session::{
 use uuid::Uuid;
 
 use crate::{
-    AgentConfig, CommandConfig, ExecConfig, TextAdapter, TextSyncConfig, ToolError, build_store,
-    build_text_sync, channel_policy, emit, exit_code, parse_peer,
+    AgentConfig, CommandConfig, ExecConfig, FilesConfig, TextAdapter, TextSyncConfig, ToolError,
+    build_store, build_text_sync, channel_policy, emit, exit_code, parse_peer,
 };
 
 /// 退避上限：单次失败后最多等 5 秒。
@@ -177,6 +178,8 @@ struct AgentPlane {
     reported_blocker: Option<&'static str>,
     /// 可选的来宾命令配置：与文本数据面共用同一条 P12 会话，跨重连保留配置。
     exec_config: Option<ExecConfig>,
+    /// 可选的来宾文件配置；根在来宾本地授权，与文本/命令共用同一条会话。
+    files_config: Option<FilesConfig>,
 }
 
 impl AgentPlane {
@@ -188,6 +191,7 @@ impl AgentPlane {
         config: &TextSyncConfig,
         staging_root: &std::path::Path,
         exec_config: Option<ExecConfig>,
+        files_config: Option<FilesConfig>,
     ) -> Result<Self, ToolError> {
         std::fs::create_dir_all(staging_root)?;
         let service = TransferService::new(ServiceConfig {
@@ -209,6 +213,7 @@ impl AgentPlane {
             focused: config.focused,
             reported_blocker: None,
             exec_config,
+            files_config,
         })
     }
 }
@@ -362,6 +367,9 @@ fn run_with_parts_and_sink(
     if config.exec.is_some() {
         optional.push(Capability::GuestExec);
     }
+    if config.files.is_some() {
+        optional.push(Capability::GuestFiles);
+    }
     client.set_capabilities(CapabilityOffer::implemented().with_optional(&optional))?;
 
     // 有可用凭据就直接用；缺失或不再适用于当前配对时，先尝试一次设备刷新。
@@ -393,7 +401,12 @@ fn run_with_parts_and_sink(
         ));
     }
 
-    let mut plane = AgentPlane::new(&text_config, &transfer.staging_root, config.exec.clone())?;
+    let mut plane = AgentPlane::new(
+        &text_config,
+        &transfer.staging_root,
+        config.exec.clone(),
+        config.files.clone(),
+    )?;
     run_loop(
         &mut client,
         &mut plane,
@@ -698,10 +711,9 @@ fn cancelled() -> AgentStop {
 /// 用"先跑内部函数、再收尾"的写法，是为了让设置阶段的 `?` 也能走到关闭路径：
 /// 否则一个配置错误会留下半开的 P13 会话，宿主侧要多等一次心跳超时。
 ///
-/// P16：若配置了 `exec` 且会话协商到 `guest_exec`，命令执行宿主与文本/共享
-/// 数据面**复用同一条 P12 会话**（`data.p12_mut()`）；不另开连接，否则两个
-/// 功能会以“同机新会话”互相取代。能力未协商时不发执行帧（否则宿主按协议违规
-/// 关闭会话），只报告 `agent_exec_blocked` 并让文本互通继续工作。
+/// P16：若配置了 `exec` 或 `files` 且会话协商到对应能力，命令/文件宿主与文本/
+/// 共享数据面**复用同一条 P12 会话**（`data.p12_mut()`）；不另开连接。能力未
+/// 协商时不发对应帧，只报告 `agent_*_blocked` 并让文本互通继续工作。
 fn run_attached(
     session: GuestSession,
     plane: &mut AgentPlane,
@@ -709,6 +721,7 @@ fn run_attached(
     stop: &AtomicBool,
 ) -> Result<SessionEnd, ToolError> {
     let mut exec_host: Option<GuestExecHost> = None;
+    let mut file_host: Option<GuestFileHost> = None;
     if let Some(exec_config) = plane.exec_config.as_ref() {
         if session
             .capabilities()
@@ -734,6 +747,29 @@ fn run_attached(
             }));
         }
     }
+    if let Some(files_config) = plane.files_config.as_ref() {
+        if session
+            .capabilities()
+            .iter()
+            .any(|name| name == "guest_files")
+        {
+            let roots = files_config.roots()?;
+            let fence = FileFence::new(session.session_id(), session.host_generation())?;
+            let host = GuestFileHost::new(fence, roots)?;
+            emit(serde_json::json!({
+                "event": "agent_file_ready",
+                "host_generation": session.host_generation(),
+                "shared_session": true,
+                "roots": files_config.roots.len(),
+            }));
+            file_host = Some(host);
+        } else {
+            emit(serde_json::json!({
+                "event": "agent_file_blocked",
+                "blocker": "capability_missing",
+            }));
+        }
+    }
     let mut data = match GuestTransferSession::open(session, &mut plane.service) {
         Ok(data) => data,
         Err(error) => match error {
@@ -743,9 +779,19 @@ fn run_attached(
             other => return Err(ToolError::Integration(other)),
         },
     };
-    let outcome = run_attached_inner(&mut data, plane, config, stop, exec_host.as_mut());
-    // 会话结束：先杀掉归属这条会话的本地命令进程（析构也会做，这里显式收尾）。
+    let outcome = run_attached_inner(
+        &mut data,
+        plane,
+        config,
+        stop,
+        exec_host.as_mut(),
+        file_host.as_mut(),
+    );
+    // 会话结束：先杀掉归属这条会话的本地命令进程并删除未提交上传临时文件。
     if let Some(host) = exec_host.as_mut() {
+        host.shutdown();
+    }
+    if let Some(host) = file_host.as_mut() {
         host.shutdown();
     }
     plane.sync.unbind();
@@ -760,6 +806,7 @@ fn run_attached_inner(
     config: &AgentConfig,
     stop: &AtomicBool,
     mut exec_host: Option<&mut GuestExecHost>,
+    mut file_host: Option<&mut GuestFileHost>,
 ) -> Result<SessionEnd, ToolError> {
     let grant = data.grant()?;
     match plane.sync.bind(&grant) {
@@ -836,6 +883,23 @@ fn run_attached_inner(
                 Ok(()) => {}
                 Err(ToolError::Protocol(error)) => {
                     return Ok(session_end_from_protocol(&error, healthy));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        // 文件面轮询与命令一样放在锁屏判断之前：授权根访问不依赖剪贴板状态。
+        if let Some(host) = file_host.as_deref_mut() {
+            match crate::pump_file_round(host, data.p12_mut()) {
+                Ok(()) => {}
+                Err(ToolError::Protocol(error)) => {
+                    return Ok(session_end_from_protocol(&error, healthy));
+                }
+                Err(ToolError::File(taovm_guest_files::FileError::SessionSuperseded))
+                | Err(ToolError::File(taovm_guest_files::FileError::StaleGeneration)) => {
+                    return Ok(SessionEnd::HostGone {
+                        reason: "superseded",
+                    });
                 }
                 Err(error) => return Err(error),
             }

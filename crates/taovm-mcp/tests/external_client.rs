@@ -1147,10 +1147,10 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 42 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
-    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。这个数字是外部
-    // 客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 42, "{names:?}");
+    // 48 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件。
+    // 这个数字是外部客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
+    assert_eq!(names.len(), 48, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1200,6 +1200,13 @@ fn external_cli_and_mcp_flow() {
         "terminal_write",
         "terminal_read",
         "terminal_close",
+        // P16：来宾显式授权根内的受控文件操作（不接受任意宿主路径）。
+        "file_list",
+        "file_read",
+        "file_write",
+        "file_upload",
+        "file_download",
+        "file_move",
     ] {
         assert!(
             names.contains(&expected),
@@ -1328,6 +1335,71 @@ fn external_cli_and_mcp_flow() {
         read_missing_text.contains("TAOVM_APP_NOT_FOUND"),
         "terminal_read must reach the application layer: {}",
         redact_ids(read_missing_text)
+    );
+
+    // P16 来宾文件操作：工具目录可达应用层，但不接受任意宿主路径字段。
+    mcp.send(
+        &call(
+            44,
+            "file_list",
+            json!({"vm_id": missing_vm, "root": "work"}),
+        )
+        .to_string(),
+    );
+    let file_missing = mcp.wait_json(44, Duration::from_secs(20));
+    let file_missing_text = file_missing["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        file_missing_text.contains("TAOVM_APP_NOT_FOUND"),
+        "file_list must reach the application layer: {}",
+        redact_ids(file_missing_text)
+    );
+    mcp.send(
+        &call(
+            45,
+            "file_write",
+            json!({
+                "vm_id": missing_vm,
+                "root": "work",
+                "path": "a.txt",
+                "data_base64": "YQ==",
+                "host_path": "/etc/passwd"
+            }),
+        )
+        .to_string(),
+    );
+    let host_path = mcp.wait_json(45, Duration::from_secs(20));
+    let host_path_text = host_path["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        host_path_text.contains("INVALID_REQUEST"),
+        "host_path must be rejected by closed args: {}",
+        redact_ids(host_path_text)
+    );
+    mcp.send(
+        &call(
+            46,
+            "file_upload",
+            json!({
+                "vm_id": missing_vm,
+                "root": "work",
+                "path": "a.bin",
+                "data_base64": "YQ==",
+                "source_path": "/tmp/source.bin"
+            }),
+        )
+        .to_string(),
+    );
+    let source_path = mcp.wait_json(46, Duration::from_secs(20));
+    let source_path_text = source_path["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        source_path_text.contains("INVALID_REQUEST"),
+        "source_path must be rejected by closed args: {}",
+        redact_ids(source_path_text)
     );
 
     // A second host started from the same configuration must not run: one

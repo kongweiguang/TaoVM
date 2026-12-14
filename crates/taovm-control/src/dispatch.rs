@@ -26,16 +26,18 @@ use crate::{
     },
     wire::{ControlError, ControlOp, WITHHELD_OPS},
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taovm_application::{
     CancelToken, EngineAvailability, GuestExecMode, GuestExecOutput, GuestExecRequest,
-    GuestExecStatus, GuestExecTerminal, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
-    METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS, MachineList, MachineMetrics,
-    MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCloneRequest,
-    SnapshotCreateRequest, SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus,
-    WorkbenchBackend,
+    GuestExecStatus, GuestExecTerminal, GuestFileCompletion, MAX_CONCURRENT_SNAPSHOT_TASKS,
+    MAX_SNAPSHOTS_PER_MACHINE, METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS,
+    MachineList, MachineMetrics, MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode,
+    SnapshotCloneRequest, SnapshotCreateRequest, SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome,
+    SnapshotTaskStatus, WorkbenchBackend,
     app_control::{self, AppControlOutcome, AppWindowRecord, AppWindowRequestView},
     apps::{AppsSnapshot, OpenMode},
 };
@@ -108,11 +110,13 @@ impl DispatchContext {
         Ok(())
     }
 
-    /// 在策略闸门内复核活策略/授权并执行来宾命令提交或写入。
+    /// 在策略闸门内复核活策略/授权并执行短提交（入队/受理），不执行阻塞等待。
     ///
-    /// 约束：闭包内调用后端时必须仍持有闸门；不能把“检查”和“调用”拆到锁外。
-    /// 这样撤销/禁用/接管要么先取得闸门并改完状态、扫描完终端后才轮到本次调用
-    /// （本次直接被拒，不触达后端），要么让本次调用先完成，再由扫描把新终端收走。
+    /// 约束：闭包内调用后端时仍持有闸门，但只能做非阻塞的短提交；任何等待来宾
+    /// 完成的调用（文件 `guest_file_wait`、exec 的等待循环）必须在返回后于闸门外
+    /// 进行。否则慢来宾轮询会把禁用/撤销/接管以及其它机器的写操作一起拖在锁上。
+    /// 这样策略事件要么先取得闸门并改完状态、扫描完终态后才轮到本次提交（本次
+    /// 直接被拒，不触达后端），要么等本次短提交完成后由随后扫描收敛已入队操作。
     /// 取消令牌、入口开关、撤销登记和接管标志都在闸门内读取，避免旧快照放行。
     fn admit_exec_write<T>(
         &self,
@@ -703,7 +707,335 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
         ControlOp::TerminalWrite => terminal_write(ctx, args),
         ControlOp::TerminalRead => terminal_read(ctx, args),
         ControlOp::TerminalClose => terminal_close(ctx, args),
+        ControlOp::FileList => file_list(ctx, args),
+        ControlOp::FileRead => file_read(ctx, args, false),
+        ControlOp::FileWrite => file_write(ctx, args),
+        ControlOp::FileUpload => file_upload(ctx, args),
+        ControlOp::FileDownload => file_read(ctx, args, true),
+        ControlOp::FileMove => file_move(ctx, args),
     }
+}
+
+/// 单块原始字节上限：与来宾文件规则层一致，保证 base64 后的帧远低于 128 KiB。
+const MAX_FILE_CHUNK_BYTES: usize = 16 * 1024;
+
+/// 校验根标识形状（与来宾侧一致）；具体根是否授权由来宾裁决。
+fn validate_file_root(root: &str) -> Result<(), ControlError> {
+    let valid = !root.is_empty()
+        && root.len() <= 32
+        && root
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if !valid {
+        return Err(ControlError::invalid(
+            "root 必须是 1..=32 位 ASCII 字母、数字、下划线或连字符；它由来宾配置授权，不是宿主路径",
+        ));
+    }
+    Ok(())
+}
+
+/// 校验相对路径的早期形状；完整逐段解析仍在来宾侧执行。
+///
+/// 这里拒绝绝对路径、反斜杠、点段与控制字符，使 MCP/CLI 的畸形请求不触达
+/// 适配器；绝不接受调用方传入的宿主路径。
+fn validate_file_path(path: &str) -> Result<(), ControlError> {
+    let valid = !path.is_empty()
+        && path.len() <= 4096
+        && !path.starts_with('/')
+        && !path.starts_with('\\')
+        && !path.contains('\\')
+        && !path.contains(':')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.len() <= 255
+                && !part.ends_with('.')
+                && !part.ends_with(' ')
+        });
+    if !valid {
+        return Err(ControlError::invalid(
+            "path 必须是以 / 分隔的根内相对路径；绝对路径、..、反斜杠与控制字符一律拒绝",
+        ));
+    }
+    Ok(())
+}
+
+/// 解码有界内容分块；超过 16 KiB 或非法 base64 在控制面就拒绝。
+fn decode_file_chunk(data_base64: &str) -> Result<Vec<u8>, ControlError> {
+    let max_encoded = MAX_FILE_CHUNK_BYTES.div_ceil(3) * 4;
+    if data_base64.len() > max_encoded {
+        return Err(ControlError::invalid(format!(
+            "data_base64 超过单块上限（编码前最多 {MAX_FILE_CHUNK_BYTES} 字节）"
+        )));
+    }
+    let bytes = BASE64.decode(data_base64).map_err(|_| {
+        ControlError::invalid("data_base64 不是合法 base64")
+            .with_hint("按标准 base64 提供有界分块内容")
+    })?;
+    if bytes.len() > MAX_FILE_CHUNK_BYTES {
+        return Err(ControlError::invalid(format!(
+            "内容分块超过上限（编码前最多 {MAX_FILE_CHUNK_BYTES} 字节）"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// 校验可选摘要为 64 位十六进制并归一化小写，避免畸形摘要触达来宾。
+fn validate_file_sha256(raw: Option<&str>) -> Result<Option<String>, ControlError> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.len() != 64 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ControlError::invalid("sha256 必须是 64 位十六进制字符串"));
+            }
+            Ok(Some(trimmed.to_ascii_lowercase()))
+        }
+    }
+}
+
+/// 校验可选超时范围（0 或超上限在控制面拒绝，与来宾规则一致）。
+fn validate_file_timeout(timeout_ms: Option<u64>) -> Result<Option<u64>, ControlError> {
+    if let Some(timeout) = timeout_ms
+        && (timeout == 0 || timeout > 60_000)
+    {
+        return Err(ControlError::invalid("timeout_ms 必须在 1..=60000 范围内"));
+    }
+    Ok(timeout_ms)
+}
+
+/// 列出来宾受控根目录一层；只返回名称/类型/大小，不返回宿主路径。
+fn file_list(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::FileListArgs = args::decode(args)?;
+    validate_file_root(&request.root)?;
+    if let Some(path) = request.path.as_deref() {
+        validate_file_path(path)?;
+    }
+    let timeout_ms = validate_file_timeout(request.timeout_ms)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    ctx.cancel.check()?;
+    let listing = ctx.backend.guest_file_list(
+        id,
+        &request.root,
+        request.path.as_deref(),
+        timeout_ms,
+        &ctx.caller.client_id,
+        &ctx.cancel,
+    )?;
+    Ok(json!({
+        "root": listing.root,
+        "path": listing.path,
+        "entries": listing.entries.iter().map(|entry| json!({
+            "name": entry.name,
+            "kind": entry.kind,
+            "size": entry.size,
+        })).collect::<Vec<_>>(),
+        "truncated": listing.truncated,
+        "skipped": listing.skipped,
+    }))
+}
+
+/// 读取或下载一片有界内容；两个操作共用同一分块语义，仅入口名称不同。
+fn file_read(ctx: &DispatchContext, args: Value, download: bool) -> Result<Value, ControlError> {
+    let (vm_id, root, path, offset, max_bytes, timeout_ms) = if download {
+        let request: args::FileDownloadArgs = args::decode(args)?;
+        (
+            request.vm_id,
+            request.root,
+            request.path,
+            request.offset,
+            request.max_bytes,
+            request.timeout_ms,
+        )
+    } else {
+        let request: args::FileReadArgs = args::decode(args)?;
+        (
+            request.vm_id,
+            request.root,
+            request.path,
+            request.offset,
+            request.max_bytes,
+            request.timeout_ms,
+        )
+    };
+    validate_file_root(&root)?;
+    validate_file_path(&path)?;
+    let timeout_ms = validate_file_timeout(timeout_ms)?;
+    let offset = offset.unwrap_or(0);
+    let max_bytes = max_bytes.unwrap_or(MAX_FILE_CHUNK_BYTES as u32);
+    if max_bytes == 0 || max_bytes as usize > MAX_FILE_CHUNK_BYTES {
+        return Err(ControlError::invalid(format!(
+            "max_bytes 必须在 1..={MAX_FILE_CHUNK_BYTES} 范围内"
+        )));
+    }
+    let id = parse_machine_id(&vm_id)?;
+    ctx.cancel.check()?;
+    let page = ctx.backend.guest_file_read(
+        id,
+        &root,
+        &path,
+        offset,
+        max_bytes,
+        timeout_ms,
+        &ctx.caller.client_id,
+        &ctx.cancel,
+    )?;
+    Ok(json!({
+        "root": page.root,
+        "path": page.path,
+        "offset": page.offset,
+        "next_offset": page.next_offset,
+        "eof": page.eof,
+        "size": page.size,
+        "chunk_sha256": page.chunk_sha256,
+        "data_base64": page.data_base64,
+        "operation": if download { "file_download" } else { "file_read" },
+    }))
+}
+
+/// 一次性原子写入一个有界内容块；默认不覆盖，摘要不符由来宾拒绝提交。
+fn file_write(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::FileWriteArgs = args::decode(args)?;
+    validate_file_root(&request.root)?;
+    validate_file_path(&request.path)?;
+    let timeout_ms = validate_file_timeout(request.timeout_ms)?;
+    let data = decode_file_chunk(&request.data_base64)?;
+    let sha256 = validate_file_sha256(request.sha256.as_deref())?;
+    let id = parse_machine_id(&request.vm_id)?;
+    ctx.cancel.check()?;
+    // 闸门只覆盖复核与短提交（入队）；等待来宾轮询可能长达几十秒，必须在
+    // 闸门外进行，否则禁用/撤销/接管和全局其它写入都会被慢文件操作拖住。
+    let pending = ctx.admit_exec_write(ControlOp::FileWrite, || {
+        Ok(ctx.backend.guest_file_write_submit(
+            id,
+            &request.root,
+            &request.path,
+            data,
+            request.overwrite,
+            sha256,
+            &ctx.caller.client_id,
+            timeout_ms,
+            &ctx.cancel,
+        )?)
+    })?;
+    let written = match ctx.backend.guest_file_wait(id, pending, &ctx.cancel)? {
+        GuestFileCompletion::Written(written) => written,
+        _ => {
+            return Err(ControlError::new(
+                codes::INTERNAL,
+                "文件写入返回了不匹配的操作结果",
+            ));
+        }
+    };
+    Ok(json!({
+        "operation": "file_write",
+        "root": written.root,
+        "path": written.path,
+        "bytes": written.bytes,
+        "sha256": written.sha256,
+        "overwritten": written.overwritten,
+    }))
+}
+
+/// 上传一个分块；未指定 upload_id 时由管理器创建会话并返回标识。
+fn file_upload(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::FileUploadArgs = args::decode(args)?;
+    validate_file_root(&request.root)?;
+    validate_file_path(&request.path)?;
+    let timeout_ms = validate_file_timeout(request.timeout_ms)?;
+    let data = decode_file_chunk(&request.data_base64)?;
+    let sha256 = validate_file_sha256(request.sha256.as_deref())?;
+    let upload_id = match request.upload_id.as_deref() {
+        Some(raw) => {
+            let parsed = uuid::Uuid::parse_str(raw.trim())
+                .map_err(|_| ControlError::invalid("upload_id 必须是 UUID"))?;
+            Some(parsed.to_string())
+        }
+        None => None,
+    };
+    let finish = request.finish.unwrap_or(upload_id.is_none());
+    let offset = request.offset.unwrap_or(0);
+    let id = parse_machine_id(&request.vm_id)?;
+    ctx.cancel.check()?;
+    // 上传分块会修改来宾临时文件或提交目标；闸门只做复核与入队，等待在锁外。
+    let pending = ctx.admit_exec_write(ControlOp::FileUpload, || {
+        Ok(ctx.backend.guest_file_upload_submit(
+            id,
+            &request.root,
+            &request.path,
+            upload_id,
+            offset,
+            data,
+            finish,
+            request.overwrite,
+            sha256,
+            &ctx.caller.client_id,
+            timeout_ms,
+            &ctx.cancel,
+        )?)
+    })?;
+    let uploaded = match ctx.backend.guest_file_wait(id, pending, &ctx.cancel)? {
+        GuestFileCompletion::Uploaded(uploaded) => uploaded,
+        _ => {
+            return Err(ControlError::new(
+                codes::INTERNAL,
+                "文件上传返回了不匹配的操作结果",
+            ));
+        }
+    };
+    Ok(json!({
+        "operation": "file_upload",
+        "root": uploaded.root,
+        "path": uploaded.path,
+        "upload_id": uploaded.upload_id,
+        "next_offset": uploaded.next_offset,
+        "committed": uploaded.committed,
+        "bytes": uploaded.bytes,
+        "sha256": uploaded.sha256,
+        "overwritten": uploaded.overwritten,
+    }))
+}
+
+/// 同一来宾授权根内移动文件；不跨根，不接收宿主路径。
+fn file_move(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::FileMoveArgs = args::decode(args)?;
+    validate_file_root(&request.root)?;
+    validate_file_path(&request.from)?;
+    validate_file_path(&request.to)?;
+    let timeout_ms = validate_file_timeout(request.timeout_ms)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    ctx.cancel.check()?;
+    // 移动会替换或移走目标；闸门只复核并短提交，等待来宾结果期间不持锁。
+    let pending = ctx.admit_exec_write(ControlOp::FileMove, || {
+        Ok(ctx.backend.guest_file_move_submit(
+            id,
+            &request.root,
+            &request.from,
+            &request.to,
+            request.overwrite,
+            &ctx.caller.client_id,
+            timeout_ms,
+            &ctx.cancel,
+        )?)
+    })?;
+    let moved = match ctx.backend.guest_file_wait(id, pending, &ctx.cancel)? {
+        GuestFileCompletion::Moved(moved) => moved,
+        _ => {
+            return Err(ControlError::new(
+                codes::INTERNAL,
+                "文件移动返回了不匹配的操作结果",
+            ));
+        }
+    };
+    Ok(json!({
+        "operation": "file_move",
+        "root": moved.root,
+        "from": moved.from,
+        "to": moved.to,
+        "overwritten": moved.overwritten,
+    }))
 }
 
 /// `guest_exec` 默认等待执行结果的上限（毫秒）。

@@ -397,12 +397,20 @@ pub enum ControlOp {
     TerminalWrite,
     TerminalRead,
     TerminalClose,
+    // P16 来宾端受控根文件操作。只接受来宾显式授权根与相对路径；宿主侧输入
+    // 输出都是有限分块，不暴露任意宿主路径。
+    FileList,
+    FileRead,
+    FileWrite,
+    FileUpload,
+    FileDownload,
+    FileMove,
 }
 
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 48] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -445,6 +453,12 @@ impl ControlOp {
         Self::TerminalWrite,
         Self::TerminalRead,
         Self::TerminalClose,
+        Self::FileList,
+        Self::FileRead,
+        Self::FileWrite,
+        Self::FileUpload,
+        Self::FileDownload,
+        Self::FileMove,
     ];
 
     /// Wire name. These names are also the MCP tool names and the CLI verbs.
@@ -492,6 +506,12 @@ impl ControlOp {
             Self::TerminalWrite => "terminal_write",
             Self::TerminalRead => "terminal_read",
             Self::TerminalClose => "terminal_close",
+            Self::FileList => "file_list",
+            Self::FileRead => "file_read",
+            Self::FileWrite => "file_write",
+            Self::FileUpload => "file_upload",
+            Self::FileDownload => "file_download",
+            Self::FileMove => "file_move",
         }
     }
 
@@ -530,6 +550,10 @@ impl ControlOp {
                 // 终端列表与输出只读：用户接管后 AI 仍可以看已经发生了什么，
                 // 但不能提交、写入或关闭终端。
                 | Self::TerminalRead
+                // 目录列举、读取与下载分块只读；写入/上传/移动是写动作。
+                | Self::FileList
+                | Self::FileRead
+                | Self::FileDownload
         )
     }
 
@@ -676,6 +700,24 @@ impl ControlOp {
             Self::TerminalClose => {
                 "关闭/取消自己创建的终端并让来宾停掉对应进程；其他客户端的终端不能关闭"
             }
+            Self::FileList => {
+                "只读：列出来宾显式授权根内的目录一层；只接受根标识与相对路径，不返回任何宿主路径"
+            }
+            Self::FileRead => {
+                "只读：按偏移读取来宾受控根内文件的有界分块（≤16 KiB），返回分块摘要与下次游标"
+            }
+            Self::FileWrite => {
+                "原子写入来宾受控根内一个小文件（单块≤16 KiB）；默认不覆盖，写权限必须由来宾授权，摘要不匹配时不提交"
+            }
+            Self::FileUpload => {
+                "分块上传到来宾受控根：每次提交≤16 KiB 内容与偏移，最后一块 finish=true 时校验摘要并原子提交；不提供宿主路径"
+            }
+            Self::FileDownload => {
+                "只读：按偏移下载来宾受控根内文件的有界分块（≤16 KiB）；用 next_offset 继续，不接收宿主路径"
+            }
+            Self::FileMove => {
+                "在同一来宾授权根内原子移动文件；不能跨根、不跟随链接、默认不覆盖目标"
+            }
         }
     }
 }
@@ -684,7 +726,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 17] = [
+pub const WITHHELD_OPS: [(&str, &str); 16] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -705,7 +747,6 @@ pub const WITHHELD_OPS: [(&str, &str); 17] = [
         "share_mount",
         "新增宿主共享目录必须由用户单独确认，控制通道不提供",
     ),
-    ("file_read", "任意宿主或来宾文件读写不开放，当前不提供"),
     (
         "host_command",
         "任意宿主命令执行永不提供，无论客户端是否已配对",

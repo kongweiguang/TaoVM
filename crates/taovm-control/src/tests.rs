@@ -75,11 +75,11 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 42 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
-    // + P19d 的 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。
+    // 48 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
+    // + P19d 的 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件。
     // 清单长度是刻意断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能
     // 让“顺手多暴露一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 42);
+    assert_eq!(ControlOp::ALL.len(), 48);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -91,7 +91,6 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "install_retry",
         "install_cancel",
         "share_mount",
-        "file_read",
         "host_command",
         // P16b 同样不提供“停止控制台”与文本逃逸口（局部截图已由受控的 screen_region 提供）。
         "console_stop",
@@ -120,6 +119,12 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "terminal_write",
         "terminal_read",
         "terminal_close",
+        "file_list",
+        "file_read",
+        "file_write",
+        "file_upload",
+        "file_download",
+        "file_move",
     ] {
         assert!(
             ControlOp::parse(exposed).is_some(),
@@ -205,6 +210,10 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::WindowList
                         // P16：终端状态与输出只读；提交/写入/关闭是写类动作。
                         | ControlOp::TerminalRead
+                        // P16：来宾目录列举与分块读取只读；写入/上传/移动是写类动作。
+                        | ControlOp::FileList
+                        | ControlOp::FileRead
+                        | ControlOp::FileDownload
                 ),
                 "{op:?} unexpectedly read-only"
             );
@@ -214,9 +223,9 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 17 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
-    // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读。
-    assert_eq!(read_only, 17);
+    // 20 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
+    // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读 + 3 项文件只读。
+    assert_eq!(read_only, 20);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {
@@ -1210,19 +1219,25 @@ async fn a_cancelled_read_keeps_partial_bytes_in_the_caller_buffer() {
 #[test]
 fn redaction_skips_the_frame_payload_but_not_the_metadata() {
     let payload = "iVBORw0KGgo=/var/fake/path+//server/share==";
-    let mut data = serde_json::json!({
-        "frame": {"width": 800, "height": 600},
-        "image": {"mime": "image/png", "bytes": 4096, "base64": payload},
-        "issue": "读不到 C:\\data\\x.json",
-    });
-    crate::server::redact_response(&mut data);
-    assert_eq!(
-        data["image"]["base64"].as_str(),
-        Some(payload),
-        "binary payload must be byte-identical"
-    );
-    assert_eq!(data["image"]["mime"].as_str(), Some("image/png"));
-    assert!(!data["issue"].as_str().unwrap_or("").contains("C:\\data"));
+    // region2 的受控局部截图走同一出口，整帧与区域图的 base64 都必须逐字节保持。
+    for op in [ControlOp::ScreenCapture, ControlOp::ScreenRegion] {
+        let mut data = serde_json::json!({
+            "frame": {"width": 800, "height": 600},
+            "image": {"mime": "image/png", "bytes": 4096, "base64": payload},
+            "issue": "读不到 C:\\data\\x.json",
+        });
+        if op == ControlOp::ScreenRegion {
+            data["region"] = serde_json::json!({"x": 0, "y": 0, "width": 2, "height": 2});
+        }
+        crate::server::redact_response(Some(op), &mut data);
+        assert_eq!(
+            data["image"]["base64"].as_str(),
+            Some(payload),
+            "binary payload must be byte-identical for {op:?}"
+        );
+        assert_eq!(data["image"]["mime"].as_str(), Some("image/png"));
+        assert!(!data["issue"].as_str().unwrap_or("").contains("C:\\data"));
+    }
 }
 
 /// 截图应答按最终 JSON 帧计量：恰好在边界可成功，超出 1 字节返回结构化错误且
@@ -1256,11 +1271,11 @@ async fn screenshot_final_json_limit_returns_error_and_keeps_connection() {
     for op in [ControlOp::ScreenCapture, ControlOp::ScreenRegion] {
         // 以空 base64 的序列化长度为基准，base64 字符不触发 JSON 转义，
         // 因此补足到 limit-1 字节（加换行后正好等于 limit）可精确压线。
-        let empty = crate::server::response_frame(1, Ok(data_for(op, "")));
+        let empty = crate::server::response_frame(1, Some(op), Ok(data_for(op, "")));
         let empty_len = serde_json::to_vec(&empty).expect("empty frame json").len();
         let payload_len = limit - 1 - empty_len;
         let exact_payload = "A".repeat(payload_len);
-        let exact = crate::server::response_frame(1, Ok(data_for(op, &exact_payload)));
+        let exact = crate::server::response_frame(1, Some(op), Ok(data_for(op, &exact_payload)));
         assert_eq!(
             serde_json::to_vec(&exact).expect("exact json").len() + 1,
             limit,
@@ -1289,7 +1304,7 @@ async fn screenshot_final_json_limit_returns_error_and_keeps_connection() {
 
         // 再多 1 字节 base64 使最终 JSON 帧超限：必须得到结构化错误而不是断线。
         let over_payload = "A".repeat(payload_len + 1);
-        let over = crate::server::response_frame(2, Ok(data_for(op, &over_payload)));
+        let over = crate::server::response_frame(2, Some(op), Ok(data_for(op, &over_payload)));
         assert_eq!(
             serde_json::to_vec(&over).expect("over json").len() + 1,
             limit + 1,
@@ -1323,7 +1338,8 @@ async fn screenshot_final_json_limit_returns_error_and_keeps_connection() {
         }
 
         // 出错之后同一连接的下一次请求仍走正常应答（连接没有被关闭）。
-        let next = crate::server::response_frame(3, Ok(serde_json::json!({"next": true})));
+        let next =
+            crate::server::response_frame(3, Some(op), Ok(serde_json::json!({"next": true})));
         crate::server::write_response_with_limit(&mut writer, op, 3, next, limit)
             .await
             .expect("next call after error");
@@ -1342,12 +1358,57 @@ async fn screenshot_final_json_limit_returns_error_and_keeps_connection() {
 
     // 非截图操作仍保持原有帧上限错误，不把结构化截图回退扩散到普通响应。
     let (mut writer, _stream) = tokio::io::duplex(16 * 1024);
-    let big = crate::server::response_frame(1, Ok(serde_json::json!({"text": "A".repeat(limit)})));
+    let big = crate::server::response_frame(
+        1,
+        Some(ControlOp::VmList),
+        Ok(serde_json::json!({"text": "A".repeat(limit)})),
+    );
     let error =
         crate::server::write_response_with_limit(&mut writer, ControlOp::VmList, 1, big, limit)
             .await
             .expect_err("non-screenshot stays FRAME_TOO_LARGE");
     assert_eq!(error.code(), codes::FRAME_TOO_LARGE);
+}
+
+/// 文件分块内容也必须跳过脱敏：`/w==`、`/9j/...` 不能被当作 Unix 路径改写；
+/// 但只对声明的 file_read/file_download 顶层合法有界 base64 生效，其余字段与
+/// 其他操作仍统一脱敏，避免任意字段借 base64 之名绕过。
+#[test]
+fn redaction_preserves_only_file_content_base64_for_file_operations() {
+    for (op, payload) in [
+        (ControlOp::FileRead, "/w=="),
+        (ControlOp::FileDownload, "/9j/4AAQSkZJRg=="),
+    ] {
+        let mut data = serde_json::json!({
+            "root": "work",
+            "path": "a.bin",
+            "data_base64": payload,
+            "issue": "读不到 /etc/passwd 与 C:\\data\\x.json",
+        });
+        crate::server::redact_response(Some(op), &mut data);
+        assert_eq!(
+            data["data_base64"].as_str(),
+            Some(payload),
+            "content chunk must be byte-identical for {op:?}"
+        );
+        let issue = data["issue"].as_str().unwrap_or_default();
+        assert!(!issue.contains("/etc/passwd"), "{issue}");
+        assert!(!issue.contains("C:\\data"), "{issue}");
+    }
+    // 其他操作即便带有 data_base64 字段也不能绕过脱敏。
+    let mut other = serde_json::json!({"data_base64": "/w=="});
+    crate::server::redact_response(Some(ControlOp::VmGet), &mut other);
+    assert_ne!(other["data_base64"].as_str(), Some("/w=="));
+    // 非合法 base64 / 超限内容在 file_read 里仍被当成文本脱敏。
+    let mut invalid = serde_json::json!({"data_base64": "/etc/passwd"});
+    crate::server::redact_response(Some(ControlOp::FileRead), &mut invalid);
+    assert_ne!(invalid["data_base64"].as_str(), Some("/etc/passwd"));
+    assert!(
+        invalid["data_base64"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<路径>")
+    );
 }
 
 /// 资源查询的应答形状：没有会话时字段缺席，而不是 0；真实采样保留新鲜度与历史。

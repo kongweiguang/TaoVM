@@ -306,6 +306,8 @@ impl Shared {
         // 这里只取消终端、不置“用户接管”：disable→enable 或 revoke all→重新配对后，
         // AI 必须能继续提交命令；真正的用户接管走 `guest_exec_takeover`。
         stopped += self.backend.guest_exec_stop_client(client);
+        // 文件操作同样按调用方归属停止在途请求，并由来宾队列清理未提交上传。
+        stopped += self.backend.guest_file_stop_client(client);
         (cancelled, stopped)
     }
 
@@ -2169,6 +2171,7 @@ where
                 writer,
                 &response_frame(
                     n,
+                    None,
                     Err(ControlError::new(
                         codes::UNKNOWN_OPERATION,
                         format!("不支持的操作 `{op}`"),
@@ -2201,7 +2204,7 @@ where
                 // 响应先经统一脱敏层，再按该操作的上限写帧；截图类应答若最终 JSON
                 // 帧仍超限，由写入助手换成结构化错误而不是关闭连接。
                 let limit = operation.response_limit();
-                let frame = response_frame(n, outcome);
+                let frame = response_frame(n, Some(operation), outcome);
                 write_response_with_limit(writer, operation, n, frame, limit).await?;
             }
             RequestReply::InDoubt(error) => {
@@ -2209,7 +2212,11 @@ where
                 // the timeout/cancel, then close the connection: allowing another
                 // write here would permit two commits in unknown order, and the
                 // request stays tracked so revoke/takeover can still stop it.
-                let _ = write_frame(writer, &response_frame(n, Err(error.clone()))).await;
+                let _ = write_frame(
+                    writer,
+                    &response_frame(n, Some(operation), Err(error.clone())),
+                )
+                .await;
                 return Err(error);
             }
         }
@@ -2233,11 +2240,12 @@ enum RequestReply {
 /// 这台机器。出口只有一个，规则也就只有一条。
 pub(crate) fn response_frame(
     n: u64,
+    operation: Option<ControlOp>,
     outcome: Result<serde_json::Value, ControlError>,
 ) -> ServerFrame {
     match outcome {
         Ok(mut data) => {
-            redact_response(&mut data);
+            redact_response(operation, &mut data);
             ServerFrame::Response {
                 n,
                 ok: true,
@@ -2283,36 +2291,76 @@ pub(crate) async fn write_response_with_limit<W: AsyncWrite + Unpin>(
                 None,
                 limit,
             );
-            let fallback = response_frame(n, Err(error));
+            let fallback = response_frame(n, Some(operation), Err(error));
             write_frame_with_limit(writer, &fallback, limit).await
         }
         Err(error) => Err(error),
     }
 }
 
-/// 对一份响应做统一脱敏，但跳过不透明二进制载荷。
+/// 判断分块字段是否是合法且有界 base64；只有符合协议内容形状的字段才能跳过脱敏。
+fn bounded_content_base64(value: &serde_json::Value) -> bool {
+    use base64::Engine as _;
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    const MAX_ENCODED: usize = 21_848;
+    if text.len() > MAX_ENCODED {
+        return false;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+}
+
+/// 对一份响应做统一脱敏，但按操作白名单跳过不透明二进制/文件内容载荷。
 ///
-/// 为什么需要例外：截图类操作（`screen_capture` / `screen_region`）的
-/// `image.base64` 是一张 PNG 的编码字节，不是文本。路径规则会把 base64 里恰好
-/// 出现的 `/` 序列当成 Unix 路径整段替换，于是图像在传输中静默损坏（画面能被
-/// 解码成什么就没人知道了）。这类字段从未承载宿主路径，跳过它不降低脱敏覆盖面。
-pub(crate) fn redact_response(data: &mut serde_json::Value) {
-    // 先换出 payload 再递归：保持键顺序不变，也避免为“只跳过某个键”复制整棵树。
-    let payload = data
-        .get_mut("image")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|image| {
-            image
-                .get_mut("base64")
-                .map(|value| std::mem::replace(value, serde_json::Value::Null))
-        });
+/// 为什么需要例外：`screen_capture`/`screen_region` 的 `image.base64` 是 PNG 字节，
+/// `file_read`/`file_download` 的顶层 `data_base64` 是文件分块（例如 `0xFF`
+/// 编码为 `/w==`、JPEG 分块以 `/9j/` 开头）。路径规则会把其中的 `/…` 当成
+/// Unix 路径替换，静默破坏分块并使摘要不匹配。例外必须同时满足：
+/// - 操作名精确匹配且字段位置精确（顶层 `data_base64` 或 `image.base64`）；
+/// - 文件分块必须是合法且有界的 base64，不能借同名字段让任意文本绕过脱敏。
+///
+/// 其余字段与所有其它操作继续走统一脱敏。
+pub(crate) fn redact_response(operation: Option<ControlOp>, data: &mut serde_json::Value) {
+    let mut saved_file_chunk = None;
+    if matches!(
+        operation,
+        Some(ControlOp::FileRead | ControlOp::FileDownload)
+    ) && data.get("data_base64").is_some_and(bounded_content_base64)
+    {
+        saved_file_chunk = data
+            .as_object_mut()
+            .and_then(|object| object.remove("data_base64"));
+    }
+    let saved_image = if matches!(
+        operation,
+        Some(ControlOp::ScreenCapture | ControlOp::ScreenRegion)
+    ) {
+        data.get_mut("image")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|image| {
+                image
+                    .get_mut("base64")
+                    .filter(|value| value.is_string())
+                    .map(|value| std::mem::replace(value, serde_json::Value::Null))
+            })
+    } else {
+        None
+    };
     crate::redact::redact_value(data);
-    if let Some(payload) = payload
+    if let Some(payload) = saved_image
         && let Some(image) = data
             .get_mut("image")
             .and_then(serde_json::Value::as_object_mut)
     {
         image.insert("base64".to_owned(), payload);
+    }
+    if let Some(payload) = saved_file_chunk
+        && let Some(object) = data.as_object_mut()
+    {
+        object.insert("data_base64".to_owned(), payload);
     }
 }
 

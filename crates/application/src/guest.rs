@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use taovm_domain::{ClipboardPolicy, GuestFamily, LifecycleState, Machine, MachineId, Timestamp};
 
+use crate::cancel::CancelToken;
 use crate::error::{ServiceError, ServiceErrorCode};
 use crate::ports::MachineRepository;
 
@@ -906,6 +907,171 @@ pub struct GuestExecOutput {
     pub truncated: bool,
 }
 
+/// 一个来宾受控根目录条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileEntry {
+    /// 单段名称。
+    pub name: String,
+    /// 类型：file/directory/link/other。
+    pub kind: String,
+    /// 普通文件大小。
+    pub size: u64,
+}
+
+/// 目录一层列举结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileListing {
+    /// 来宾授权根标识。
+    pub root: String,
+    /// 根内相对目录（省略表示根）。
+    pub path: Option<String>,
+    /// 条目（目录在前、名称排序）。
+    pub entries: Vec<GuestFileEntry>,
+    /// 是否因上限截断。
+    pub truncated: bool,
+    /// 被跳过的非法名称条数。
+    pub skipped: usize,
+}
+
+/// 有界读取分块结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileRead {
+    /// 根标识。
+    pub root: String,
+    /// 相对路径。
+    pub path: String,
+    /// 本次起始偏移。
+    pub offset: u64,
+    /// 下次读取游标。
+    pub next_offset: u64,
+    /// 是否到达文件尾。
+    pub eof: bool,
+    /// 文件总字节数。
+    pub size: u64,
+    /// 分块 SHA-256。
+    pub chunk_sha256: String,
+    /// base64 内容。
+    pub data_base64: String,
+}
+
+/// 一次性原子写入结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileWriteResult {
+    /// 根标识。
+    pub root: String,
+    /// 相对路径。
+    pub path: String,
+    /// 写入字节数。
+    pub bytes: u64,
+    /// 完整内容 SHA-256。
+    pub sha256: String,
+    /// 是否覆盖了既有文件。
+    pub overwritten: bool,
+}
+
+/// 上传分块结果（未提交时 `committed=false`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileUploadResult {
+    /// 根标识。
+    pub root: String,
+    /// 相对路径。
+    pub path: String,
+    /// 上传会话标识（后续分块复用）。
+    pub upload_id: String,
+    /// 下次应发送的偏移。
+    pub next_offset: u64,
+    /// 是否已提交。
+    pub committed: bool,
+    /// 已接收字节数。
+    pub bytes: u64,
+    /// 提交后的完整 SHA-256。
+    pub sha256: Option<String>,
+    /// 是否覆盖了既有文件。
+    pub overwritten: bool,
+}
+
+/// 同根移动结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFileMoveResult {
+    /// 根标识。
+    pub root: String,
+    /// 源相对路径。
+    pub from: String,
+    /// 目标相对路径。
+    pub to: String,
+    /// 是否覆盖了既有目标。
+    pub overwritten: bool,
+}
+
+/// 已短提交到宿主队列的写类文件操作票面。
+///
+/// 为什么需要票面：控制面策略闸门只能在“活策略复核 + 入队”短临界区内持有，
+/// 等待来宾轮询可能持续到请求超时（默认 15 秒、最大 60 秒）。票面只在本机
+/// 控制/应用/装配层间传递操作 id、请求超时与结果换算上下文，不序列化给控制
+/// 面客户端，也不包含任何宿主路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFilePending {
+    operation: String,
+    timeout_ms: Option<u64>,
+    context: GuestFilePendingContext,
+}
+
+/// 票面对应的请求类型与协议相对路径；只用于等待完成后还原既有结果 DTO。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestFilePendingContext {
+    /// 原子写入。
+    Write { root: String, path: String },
+    /// 分块上传。
+    Upload { root: String, path: String },
+    /// 同根移动。
+    Move {
+        root: String,
+        from: String,
+        to: String,
+    },
+}
+
+impl GuestFilePending {
+    /// 构造票面；调用方必须已完成请求校验与短提交。
+    pub fn new(
+        operation: String,
+        timeout_ms: Option<u64>,
+        context: GuestFilePendingContext,
+    ) -> Self {
+        Self {
+            operation,
+            timeout_ms,
+            context,
+        }
+    }
+
+    /// 宿主文件面操作 id；只用于同一进程内等待，不属于线上协议。
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    /// 原请求的相对超时，等待阶段据此维持与规则层一致的等待上界。
+    pub fn timeout_ms(&self) -> Option<u64> {
+        self.timeout_ms
+    }
+
+    /// 结果换算上下文。
+    pub fn context(&self) -> &GuestFilePendingContext {
+        &self.context
+    }
+}
+
+/// 写类文件操作等待完成后的类型化结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestFileCompletion {
+    /// 写入结果。
+    Written(GuestFileWriteResult),
+    /// 上传分块结果。
+    Uploaded(GuestFileUploadResult),
+    /// 移动结果。
+    Moved(GuestFileMoveResult),
+}
+
 /// 一条执行审计记录（已脱敏）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestExecAuditEntry {
@@ -1168,11 +1334,167 @@ pub trait GuestChannelHost: Send + Sync {
     fn exec_resume(&self, _id: MachineId) -> bool {
         false
     }
+
+    /// 列举来宾授权根内的目录一层。
+    #[allow(clippy::too_many_arguments)]
+    fn file_list(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: Option<&str>,
+        _timeout_ms: Option<u64>,
+        _owner: &str,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileListing, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 读取来宾受控文件的有界分块。
+    #[allow(clippy::too_many_arguments)]
+    fn file_read(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _offset: u64,
+        _max_bytes: u32,
+        _timeout_ms: Option<u64>,
+        _owner: &str,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileRead, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 一次性原子写入手宾文件。
+    #[allow(clippy::too_many_arguments)]
+    fn file_write(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _data: &[u8],
+        _overwrite: bool,
+        _sha256: Option<&str>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileWriteResult, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 上传一个分块；`upload_id` 为空时创建新会话。
+    #[allow(clippy::too_many_arguments)]
+    fn file_upload(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _upload_id: Option<&str>,
+        _offset: u64,
+        _data: &[u8],
+        _finish: bool,
+        _overwrite: bool,
+        _sha256: Option<&str>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileUploadResult, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 同一来宾授权根内移动文件。
+    #[allow(clippy::too_many_arguments)]
+    fn file_move(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _from: &str,
+        _to: &str,
+        _overwrite: bool,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileMoveResult, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 短提交一次来宾文件写入，返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn file_write_submit(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _data: &[u8],
+        _overwrite: bool,
+        _sha256: Option<&str>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 短提交一个来宾上传分块，返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn file_upload_submit(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _upload_id: Option<&str>,
+        _offset: u64,
+        _data: &[u8],
+        _finish: bool,
+        _overwrite: bool,
+        _sha256: Option<&str>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 短提交一次来宾文件移动，返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn file_move_submit(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _from: &str,
+        _to: &str,
+        _overwrite: bool,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 在策略闸门外等待已提交文件操作完成；取消/撤销/禁用/接管由等待层收敛。
+    fn file_wait(
+        &self,
+        _id: MachineId,
+        _pending: GuestFilePending,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileCompletion, GuestChannelError> {
+        Err(file_port_unavailable())
+    }
+
+    /// 停止某客户端的活跃文件操作（撤销/禁用/关停）；不置接管态。
+    fn file_stop_client(&self, _id: MachineId, _client: Option<&str>) -> usize {
+        0
+    }
 }
 
 /// 适配器没有执行面时的统一拒绝；应用层映射成 `exec_not_enabled`。
 fn exec_port_unavailable() -> GuestChannelError {
     GuestChannelError::new("exec_not_enabled", "该宿主适配器没有启用来宾命令")
+}
+
+/// 适配器没有文件面时的统一拒绝；应用层映射成 `file_not_enabled`。
+fn file_port_unavailable() -> GuestChannelError {
+    GuestChannelError::new("file_not_enabled", "该宿主适配器没有启用来宾文件接口")
 }
 
 /// 一次性配对码。
@@ -2140,6 +2462,237 @@ impl GuestInteropService {
             .count()
     }
 
+    /// 列举来宾授权根内目录；只读。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_list(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: Option<&str>,
+        timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileListing, ServiceError> {
+        self.require_file_machine(id)?;
+        self.channels
+            .file_list(id, root, path, timeout_ms, owner, cancel)
+            .map_err(map_channel_error)
+    }
+
+    /// 读取来宾受控文件分块；只读。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_read(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        offset: u64,
+        max_bytes: u32,
+        timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileRead, ServiceError> {
+        self.require_file_machine(id)?;
+        self.channels
+            .file_read(id, root, path, offset, max_bytes, timeout_ms, owner, cancel)
+            .map_err(map_channel_error)
+    }
+
+    /// 原子写入来宾受控文件；只有写权限根与已配对调用方可用。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_write(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        data: &[u8],
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileWriteResult, ServiceError> {
+        self.require_file_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾文件写入需要已配对的调用方标识",
+            ));
+        }
+        self.channels
+            .file_write(
+                id, root, path, data, overwrite, sha256, owner, timeout_ms, cancel,
+            )
+            .map_err(map_channel_error)
+    }
+
+    /// 上传一个分块；未提交内容留在来宾侧临时文件，结束时原子提交。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_upload(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        upload_id: Option<&str>,
+        offset: u64,
+        data: &[u8],
+        finish: bool,
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileUploadResult, ServiceError> {
+        self.require_file_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾文件上传需要已配对的调用方标识",
+            ));
+        }
+        self.channels
+            .file_upload(
+                id, root, path, upload_id, offset, data, finish, overwrite, sha256, owner,
+                timeout_ms, cancel,
+            )
+            .map_err(map_channel_error)
+    }
+
+    /// 同一来宾授权根内移动文件；只有写权限根可用。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_move(
+        &self,
+        id: MachineId,
+        root: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileMoveResult, ServiceError> {
+        self.require_file_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾文件移动需要已配对的调用方标识",
+            ));
+        }
+        self.channels
+            .file_move(id, root, from, to, overwrite, owner, timeout_ms, cancel)
+            .map_err(map_channel_error)
+    }
+
+    /// 短提交一次来宾文件写入；要求与 [`Self::file_write`] 相同，但不等待完成。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_write_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        data: &[u8],
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        self.require_file_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾文件写入需要已配对的调用方标识",
+            ));
+        }
+        self.channels
+            .file_write_submit(
+                id, root, path, data, overwrite, sha256, owner, timeout_ms, cancel,
+            )
+            .map_err(map_channel_error)
+    }
+
+    /// 短提交一个来宾上传分块；不等待来宾轮询，也不在策略闸门内阻塞。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_upload_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        upload_id: Option<&str>,
+        offset: u64,
+        data: &[u8],
+        finish: bool,
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        self.require_file_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾文件上传需要已配对的调用方标识",
+            ));
+        }
+        self.channels
+            .file_upload_submit(
+                id, root, path, upload_id, offset, data, finish, overwrite, sha256, owner,
+                timeout_ms, cancel,
+            )
+            .map_err(map_channel_error)
+    }
+
+    /// 短提交一次来宾文件移动；不等待来宾轮询，也不在策略闸门内阻塞。
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_move_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        self.require_file_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾文件移动需要已配对的调用方标识",
+            ));
+        }
+        self.channels
+            .file_move_submit(id, root, from, to, overwrite, owner, timeout_ms, cancel)
+            .map_err(map_channel_error)
+    }
+
+    /// 等待已提交文件操作完成；不持有控制面策略闸门。
+    pub fn file_wait(
+        &self,
+        id: MachineId,
+        pending: GuestFilePending,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileCompletion, ServiceError> {
+        self.channels
+            .file_wait(id, pending, cancel)
+            .map_err(map_channel_error)
+    }
+
+    /// 停止某客户端（或全部）的活跃文件操作；不置接管态。
+    pub fn file_stop_client(&self, owner: Option<&str>) -> usize {
+        let Ok(loaded) = self.machines.load_all() else {
+            return 0;
+        };
+        loaded
+            .machines
+            .iter()
+            .filter(|machine| machine.spec().guest_tools)
+            .map(|machine| self.channels.file_stop_client(machine.id(), owner))
+            .sum()
+    }
+
     /// 来宾命令类用例的共同前置：Tools 启用、虚拟机在运行/暂停且会话已确认。
     ///
     /// 与文本发送同一套门槛；不复用 `require_credential`（那是配对/运行秘密
@@ -2169,6 +2722,33 @@ impl GuestInteropService {
         }
         Ok(machine)
     }
+    /// 来宾文件类用例的共同前置：Tools 启用、虚拟机在运行/暂停且会话已确认。
+    fn require_file_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        if !is_running(&machine) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestNotRunning,
+                format!(
+                    "「{}」当前不在运行，不能访问来宾文件",
+                    machine.name().as_str()
+                ),
+            )
+            .with_hint("先启动虚拟机并等待引擎确认；来宾文件只通过已认证 Tools 会话访问"));
+        }
+        if !machine
+            .session()
+            .is_some_and(taovm_domain::RunSession::is_verified)
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "运行会话尚未被引擎观测确认",
+            )
+            .with_hint("重新观察当前会话后再访问来宾文件"));
+        }
+        Ok(machine)
+    }
+
     /// 拒绝在关闭了 Tools 的机器上开始配对/重连。
     ///
     /// 配置里的 `guest_tools=false` 是用户明确关掉的能力；它不能因为本次运行
@@ -2443,9 +3023,19 @@ fn map_channel_error(error: GuestChannelError) -> ServiceError {
         | "host_uuid_corrupt"
         | "host_identity_missing"
         | "exec_not_enabled"
-        | "exec_not_connected" => ServiceErrorCode::GuestChannelUnavailable,
-        // 执行面的拒绝保持“请求被拒”的语义：消息里带着具体 exec_* 原因码。
-        "exec_rejected" => ServiceErrorCode::InvalidRequest,
+        | "exec_not_connected"
+        | "file_not_enabled"
+        | "file_not_connected" => ServiceErrorCode::GuestChannelUnavailable,
+        // 文件请求级取消/撤销保持 CANCELLED；已派发目标变更结果不确定映射为
+        // 不可盲目重试的状态错误，消息仍保留具体 file_* 原因码。
+        "file_rejected" if error.message().contains("file_cancelled") => {
+            ServiceErrorCode::Cancelled
+        }
+        "file_rejected" if error.message().contains("file_outcome_unknown") => {
+            ServiceErrorCode::InvalidState
+        }
+        // 执行面/文件面的拒绝保持“请求被拒”的语义：消息里带着具体原因码。
+        "exec_rejected" | "file_rejected" => ServiceErrorCode::InvalidRequest,
         _ => ServiceErrorCode::GuestPairingFailed,
     };
     let mut mapped = ServiceError::new(code, format!("{}（{}）", error.message(), error.code()));
@@ -4270,5 +4860,32 @@ mod tests {
         assert!(rendered.contains("redacted"));
         assert!(!rendered.contains("42"));
         assert!(GuestRunCredential::new(0, [0u8; 32]).is_none());
+    }
+
+    /// 文件端口默认拒绝明确返回 `file_not_enabled`，匿名写请求在应用层拒绝。
+    #[test]
+    fn file_port_default_rejects_and_requires_owner_for_writes() {
+        let machine = running_machine();
+        let id = machine.id();
+        let (service, _, _host, _) = service(machine, available());
+        let cancel = CancelToken::new();
+        let denied = service
+            .file_list(id, "work", None, None, "client-a", &cancel)
+            .unwrap_err();
+        assert_eq!(denied.code(), ServiceErrorCode::GuestChannelUnavailable);
+        assert!(
+            denied.message().contains("file_not_enabled"),
+            "{}",
+            denied.message()
+        );
+        let anonymous = service
+            .file_write(id, "work", "a.txt", b"x", false, None, "", None, &cancel)
+            .unwrap_err();
+        assert_eq!(anonymous.code(), ServiceErrorCode::InvalidRequest);
+        let moved = service
+            .file_move(id, "work", "a", "b", false, "", None, &cancel)
+            .unwrap_err();
+        assert_eq!(moved.code(), ServiceErrorCode::InvalidRequest);
+        assert_eq!(service.file_stop_client(Some("client-a")), 0);
     }
 }

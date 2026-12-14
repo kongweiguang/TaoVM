@@ -81,7 +81,95 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::GuestExec | ControlOp::TerminalCreate => exec_accepted(data),
         ControlOp::TerminalWrite | ControlOp::TerminalClose => exec_action(data),
         ControlOp::TerminalRead => terminal_read(data),
+        ControlOp::FileList => file_list(data),
+        ControlOp::FileRead | ControlOp::FileDownload => file_read_summary(data),
+        ControlOp::FileWrite => file_write_summary(data),
+        ControlOp::FileUpload => file_upload_summary(data),
+        ControlOp::FileMove => file_move_summary(data),
     }
+}
+
+/// 目录列举摘要：只打印根标识、相对路径与条目名称/类型/大小，不包含宿主路径。
+fn file_list(data: &Value) -> String {
+    let root = data["root"].as_str().unwrap_or("?");
+    let path = data["path"].as_str().unwrap_or("");
+    let entries = data["entries"].as_array().cloned().unwrap_or_default();
+    let mut text = format!(
+        "来宾根 {root}{}：{} 项（truncated={}，skipped={}）",
+        if path.is_empty() {
+            String::new()
+        } else {
+            format!("/{path}")
+        },
+        entries.len(),
+        data["truncated"].as_bool().unwrap_or(false),
+        data["skipped"].as_u64().unwrap_or(0)
+    );
+    for entry in &entries {
+        text.push_str(&format!(
+            "\n  {} {} {}",
+            entry["kind"].as_str().unwrap_or("?"),
+            entry["name"].as_str().unwrap_or("?"),
+            entry["size"].as_u64().unwrap_or(0)
+        ));
+    }
+    text
+}
+
+/// 读取/下载分块摘要：只展示游标、大小与摘要，不把内容再次写进日志。
+fn file_read_summary(data: &Value) -> String {
+    format!(
+        "来宾文件 {}/{}：offset={}，next_offset={}，eof={}，size={}，chunk_sha256={}",
+        data["root"].as_str().unwrap_or("?"),
+        data["path"].as_str().unwrap_or("?"),
+        data["offset"].as_u64().unwrap_or(0),
+        data["next_offset"].as_u64().unwrap_or(0),
+        data["eof"].as_bool().unwrap_or(false),
+        data["size"].as_u64().unwrap_or(0),
+        data["chunk_sha256"].as_str().unwrap_or("-")
+    )
+}
+
+/// 原子写入回执摘要。
+fn file_write_summary(data: &Value) -> String {
+    format!(
+        "已写来宾文件 {}/{}：{} 字节，overwritten={}，sha256={}",
+        data["root"].as_str().unwrap_or("?"),
+        data["path"].as_str().unwrap_or("?"),
+        data["bytes"].as_u64().unwrap_or(0),
+        data["overwritten"].as_bool().unwrap_or(false),
+        data["sha256"].as_str().unwrap_or("-")
+    )
+}
+
+/// 上传分块/提交回执摘要。
+fn file_upload_summary(data: &Value) -> String {
+    let committed = data["committed"].as_bool().unwrap_or(false);
+    format!(
+        "上传来宾文件 {}/{}：{}（已接收 {} 字节，next_offset={}，overwritten={}，sha256={}）",
+        data["root"].as_str().unwrap_or("?"),
+        data["path"].as_str().unwrap_or("?"),
+        if committed {
+            "已提交"
+        } else {
+            "已接收分块"
+        },
+        data["bytes"].as_u64().unwrap_or(0),
+        data["next_offset"].as_u64().unwrap_or(0),
+        data["overwritten"].as_bool().unwrap_or(false),
+        data["sha256"].as_str().unwrap_or("-")
+    )
+}
+
+/// 同根移动回执摘要。
+fn file_move_summary(data: &Value) -> String {
+    format!(
+        "已移动来宾文件 {}/{} -> {}：overwritten={}",
+        data["root"].as_str().unwrap_or("?"),
+        data["from"].as_str().unwrap_or("?"),
+        data["to"].as_str().unwrap_or("?"),
+        data["overwritten"].as_bool().unwrap_or(false)
+    )
 }
 
 /// 命令/终端创建摘要：把“已受理”“状态”与“执行结果”分三行说清楚。
@@ -2033,5 +2121,56 @@ mod tests {
             !unknown.contains("0 B"),
             "unknown counters must not print 0 B: {unknown}"
         );
+    }
+
+    /// 文件摘要只输出根标识、相对路径与校验信息，不回显任何宿主路径。
+    #[test]
+    fn file_summaries_are_path_free_and_show_commit_state() {
+        let list = summarize(
+            ControlOp::FileList,
+            &json!({
+                "root": "work",
+                "path": "docs",
+                "entries": [{"name": "a.txt", "kind": "file", "size": 3}],
+                "truncated": false,
+                "skipped": 0
+            }),
+        );
+        assert!(list.contains("work/docs"), "{list}");
+        assert!(list.contains("a.txt"), "{list}");
+        let read = summarize(
+            ControlOp::FileRead,
+            &json!({
+                "root": "work",
+                "path": "docs/a.txt",
+                "offset": 0,
+                "next_offset": 3,
+                "eof": true,
+                "size": 3,
+                "chunk_sha256": "abc",
+                "data_base64": "YWJj"
+            }),
+        );
+        assert!(read.contains("next_offset=3"), "{read}");
+        assert!(!read.contains("YWJj"), "summary must not dump content");
+        let uploaded = summarize(
+            ControlOp::FileUpload,
+            &json!({
+                "root": "work",
+                "path": "docs/a.bin",
+                "upload_id": "11111111-1111-4111-8111-111111111111",
+                "next_offset": 6,
+                "committed": true,
+                "bytes": 6,
+                "sha256": "abc",
+                "overwritten": false
+            }),
+        );
+        assert!(uploaded.contains("已提交"), "{uploaded}");
+        let moved = summarize(
+            ControlOp::FileMove,
+            &json!({"root": "work", "from": "a", "to": "b", "overwritten": false}),
+        );
+        assert!(moved.contains("a -> b"), "{moved}");
     }
 }

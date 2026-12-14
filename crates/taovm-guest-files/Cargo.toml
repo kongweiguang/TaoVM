@@ -1,0 +1,33 @@
+# @author kongweiguang
+#
+# 来宾端显式授权根内的受控文件操作规则与来宾侧文件宿主。它只依赖线值、
+# 路径/文件身份原语与摘要库；宿主适配器只排队与收敛状态，不读写来宾文件系统。
+# 因此真实文件 I/O 只在来宾工具进程，合成根回环测试可以直接驱动同一份规则。
+
+[package]
+name = "taovm-guest-files"
+description = "TaoVM 来宾端授权根内受控文件操作的规则、安全路径与宿主排队面"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 分块内容使用 base64 进入有界 JSON 数据帧，避免字节数组膨胀。
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# 提交前核对完整内容摘要，保证 chunked upload/一次写入的覆盖校验。
+sha2.workspace = true
+# 复用共享目录已审核的相对路径语义与文件身份/链接拒绝原语，避免两套跨平台判断。
+taovm-transfer.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# 单元测试只在合成临时根内运行，不接触真实用户目录或虚拟机。
+tempfile.workspace = true
+
+[lints]
+workspace = true

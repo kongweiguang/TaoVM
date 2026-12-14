@@ -22,6 +22,8 @@ taovm-transfer.workspace = true
 taovm-transfer-session.workspace = true
 # 来宾命令/终端生命周期的规则层：宿主只排队与收敛状态，不派生任何进程。
 taovm-guest-exec.workspace = true
+# 来宾端授权根内受控文件操作的规则层：宿主只排队与收敛状态，不读写文件系统。
+taovm-guest-files.workspace = true
 # DataHandler 的载荷类型来自 serde_json；这里只转发，不解析业务字段。
 serde_json.workspace = true
 # 每台机器的 owner 锁使用操作系统文件锁；进程崩溃时由 OS 释放，不依赖超时。

@@ -122,8 +122,16 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `terminal_write` | 否 | `vm_id`、`terminal`、`data`（≤ 8192 字节） | `accepted`、`operation`、`terminal`、`next` |
 | `terminal_read` | 是 | `vm_id`、可选 `terminal`/`after_seq`/`max_chunks`（1–2） | 带 `terminal`：`terminal`、`output`；不带：`exec`、`terminals[]`、`audit[]`（最近 16 条，已脱敏） |
 | `terminal_close` | 否 | `vm_id`、`terminal` | `accepted`、`operation`、`terminal` |
+| `file_list` | 是 | `vm_id`、`root`、可选 `path`/`timeout_ms` | `root`/`path`/`entries[{name,kind,size}]`/`truncated`/`skipped` |
+| `file_read` | 是 | `vm_id`、`root`、`path`、可选 `offset`/`max_bytes`(≤16384)/`timeout_ms` | `root`/`path`/`offset`/`next_offset`/`eof`/`size`/`chunk_sha256`/`data_base64`/`operation` |
+| `file_write` | 否 | `vm_id`、`root`、`path`、`data_base64`(≤16 KiB 原始)、可选 `overwrite`/`sha256`/`timeout_ms` | `operation`/`root`/`path`/`bytes`/`sha256`/`overwritten` |
+| `file_upload` | 否 | `vm_id`、`root`、`path`、`data_base64`(≤16 KiB 原始)、可选 `upload_id`/`offset`/`finish`/`overwrite`/`sha256`/`timeout_ms` | `operation`/`root`/`path`/`upload_id`/`next_offset`/`committed`/`bytes`/`sha256`/`overwritten` |
+| `file_download` | 是 | `vm_id`、`root`、`path`、可选 `offset`/`max_bytes`(≤16384)/`timeout_ms` | 同 `file_read` 分块字段，`operation=file_download` |
+| `file_move` | 否 | `vm_id`、`root`、`from`、`to`、可选 `overwrite`/`timeout_ms` | `operation`/`root`/`from`/`to`/`overwritten` |
 
 P16 命令与终端的完整语义、错误码、受理/结果分层与归属规则见 [guest-exec 通道](guest-exec-channel.md)。要点：`accepted` 只表示已受理，`result.succeeded` 才是执行成功；只有创建终端的客户端（配对 `client_id`，不取请求自报值）能写入/关闭/取消；用户接管后写类操作返回 `AI_CONTROL_STOPPED`，`terminal_read` 仍可用；用户级 `takeover` 会停掉全部在跑终端并置 `taken_over`，`resume-control` 解除阻断。控制面以同一把 FIFO 策略闸门把撤销/禁用/接管/恢复（状态变更 + 停止扫描）与 `guest_exec`/`terminal_create`/`terminal_write`/`terminal_close`（活策略/授权复核 + 后端调用）线性化：策略先完成则后续写操作不触达后端，写操作先进入后端则完成后必被扫描停止，不存在扫描后投递命令的空窗；撤销/禁用/接管后不再受理新提交/写入，未派发启动/写入被丢弃，已派发未确认启动在迟到确认后补取消，已随轮询应答发到网关的启动存在一个 RTT 窗口并由紧随其后的取消收敛，控制面不留下存活终端。发现清单按至少一台机器已连接且协商 `guest_exec` 的执行面计算 `available_now`（无机器/无会话/未协商/接管时相应为 false）。续接批准卡按本次握手协商能力明确披露是否含 `guest_exec` 与对应风险，未协商时不误导为可执行命令。
+
+P16 来宾文件接口的完整语义、安全校验、分块与错误码见 [guest-files 通道](guest-files-channel.md)。要点：只允许**来宾 Tools 显式授权根**（`root` 标识）与根内相对路径；宿主侧与 MCP 均不接受任意宿主路径，也不把宿主共享目录当来宾文件系统；单块内容原始字节 ≤ 16 KiB；`file_list`/`file_read`/`file_download` 只读且幂等，`file_write`/`file_upload`/`file_move` 在用户接管期间返回 `AI_CONTROL_STOPPED`；默认不覆盖，摘要不符不提交；写入/上传/移动的 `overwrite=true` 也需来宾根具有 `read_write` 权限。响应脱敏按操作白名单保留合法的文件 `data_base64` 分块（防止 `/w==` 被当路径改写），读类文件操作保留真实 owner 并接入请求级取消；已派发写入/移动/上传结束块超时或撤销返回 `file_outcome_unknown`（可能已提交，不可盲重试）。
 
 屏幕与键鼠的语义、释放路径与多客户端规则见[AI 图形控制与用户接管](../business/AI图形控制与用户接管.md)；本文只写接入面。应用与窗口的完整行为见[常用应用与独立窗口](../business/常用应用与独立窗口.md)。
 
@@ -178,7 +186,7 @@ P16 命令与终端的完整语义、错误码、受理/结果分层与归属规
 
 `install_status` 的**恢复阶段只适用于 macOS ARM64**：P09 的恢复布局会拒绝其他系统，控制通道原样返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`，消息给出实际系统（例如 `P09 only adopts macOS ARM64 machines, got linux x86_64`）；不会伪造“尚未准备”。macOS ARM64 且无 recovery 时才是 `recovery_exists=false`。
 
-明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`share_mount`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。`vm_clone` 已提供，但语义是从快照建**新机器**；就地恢复/覆盖、删除与整机迁移仍不提供。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送具名键与可打印 ASCII 组合键。局部截图已由受控的只读操作 `screen_region` 提供（只输出所选区域并与 `screen_capture` 共用权限、帧标记、过期/会话语义、6 MiB 上限与取帧限流）。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，必须由用户在后续阶段的单独入口确认。P05/P21 的“从列表移除/已移除列表恢复/永久删除”同样只存在于工作台本机界面：无损移除/恢复和删除预检/执行都不在控制操作目录内，控制通道既不能隐藏/恢复机器，也不能替用户输入目标名称或确认永久删除；`vm_delete` 继续明确拒绝。`vm_list`/`vm_get` 与镜像占用只按工作台活动列表暴露，已移除但仍保留配置的机器不出现在控制面，且镜像库仍把它们计为占用直到在工作台恢复或永久删除。
+明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`share_mount`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。受限的 `file_read` 等六项来宾文件操作已入目录：只访问来宾显式授权根与根内相对路径，不接受宿主管径；新增宿主共享与任意宿主文件路径仍不提供。`vm_clone` 已提供，但语义是从快照建**新机器**；就地恢复/覆盖、删除与整机迁移仍不提供。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送具名键与可打印 ASCII 组合键。局部截图已由受控的只读操作 `screen_region` 提供（只输出所选区域并与 `screen_capture` 共用权限、帧标记、过期/会话语义、6 MiB 上限与取帧限流）。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，必须由用户在后续阶段的单独入口确认。P05/P21 的“从列表移除/已移除列表恢复/永久删除”同样只存在于工作台本机界面：无损移除/恢复和删除预检/执行都不在控制操作目录内，控制通道既不能隐藏/恢复机器，也不能替用户输入目标名称或确认永久删除；`vm_delete` 继续明确拒绝。`vm_list`/`vm_get` 与镜像占用只按工作台活动列表暴露，已移除但仍保留配置的机器不出现在控制面，且镜像库仍把它们计为占用直到在工作台恢复或永久删除。
 
 ## 6. 响应与错误
 
@@ -245,6 +253,17 @@ vm terminal-write <id> <terminal> <data>
 vm terminal-read <id> [--terminal U] [--after-seq N] [--max-chunks N]
                                       读取终端状态与增量输出；省略 --terminal 列出终端与审计
 vm terminal-close <id> <terminal>     关闭/取消自己创建的终端
+vm file-list <vm> <root> [--path P]   列出来宾显式授权根内目录一层（只读）
+vm file-read <vm> <root> <path> [--offset N] [--max-bytes N]
+                                      读取有界分块（非 --json 时写到标准输出）
+vm file-write <vm> <root> <path> <text> [--overwrite]
+                                      原子写入小文本（单块≤16 KiB）
+vm file-upload <vm> <root> <path> --from FILE [--overwrite]
+                                      分块上传本地文件（本地路径不进请求）
+vm file-download <vm> <root> <path> --to FILE [--overwrite]
+                                      分块下载并校验落盘（本地路径不进请求）
+vm file-move <vm> <root> <from> <to> [--overwrite]
+                                      同一授权根内移动文件
 snapshot list <vm>                    快照清单、阻断项与当前复制进度（只读）
 app list <vm> [--refresh]             应用目录与两个启动分组（只读，不含图标字节与宿主路径）
 app open <vm> <bundle> [--standalone] [--generation N] [--wait-ms MS]
@@ -348,7 +367,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 - **MCP 不回传宿主绝对路径**：工具结果与 `initialize` 的 instructions 中的配对提示只给 `--client-label "<名称>"`（显式目录时为 `--client-home <该客户端配置中的身份目录>`）与“`--data-root` 使用本 MCP 配置中的同一目录”，不打印真实数据根/身份目录；服务端把其余文本中的已知路径也替换为占位符，错误码保留。CLI 终端是人类界面，仍显示可复制的完整路径。
 
 - stdio 只承载 MCP 帧，诊断写 stderr。
-- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 42 个工具（P16b 的 11 项屏幕/键鼠，含 `screen_region` + P21 的 4 项快照/克隆 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics` + P16 的 5 项来宾命令/终端），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`screen_capture`/`screen_region` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
+- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 48 个工具（P16b 的 11 项屏幕/键鼠，含 `screen_region` + P21 的 4 项快照/克隆 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics` + P16 的 5 项来宾命令/终端 + 6 项来宾文件），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`file_list`/`file_read`/`file_download` 只读且幂等，`file_write`/`file_upload`/`file_move` 不是；文件工具参数不包含任何宿主路径字段。`screen_capture`/`screen_region` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
 - **截图返回为 MCP `image` 内容块**：`screen_capture`/`screen_region` 的工具结果里有两块内容——文本块是元数据（帧标记 + `image.mime`/`image.bytes`，**不含** base64）+ `screen_region` 的区域矩形，图像块是 `image/png` 的 base64。`structuredContent` 同样不含 base64。客户端不需要解析自然语言就能拿到帧序号。`screen_region` 的图像块只含所选区域；帧标记与后续键鼠输入仍使用原图坐标。
 - **写入权令牌不进工具结果**：`input_claim` 的结果把 `lease_token` 换成 `lease_token_held: true`，并提示下一步。后续 `mouse_*`/`key_press`/`hotkey` 由服务自动带入本进程保存的令牌；调用方不需要也不应该索要它。服务只保留自己取到的令牌，不会借用其他实例的。
 - `screen_capture`/`screen_region` 的应答可以超过 128 KiB（最多 6 MiB），其余工具应答仍受协议帧上限约束；两道界限都来自操作目录，不来自负载。
@@ -388,7 +407,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 4. 第二个管理器（`host --data-root <同一目录>`）→ 立即失败，stderr 含“已有 TaoVM 管理器”。
 5. `taovm-cli pair --data-root "<规范绝对路径>"`（CLI 身份）→ 客户端打印 `配对码：XXXX-XXXX`；在设置页输入该码 → 客户端输出“配对已批准”，授权数 +1。再次 `pair` → “此前已配对”。设置页与客户端提示中的 `--data-root` 使用同一规范绝对路径（可含空格/中文）。
 6. `vm create`/`vm list`/`vm get`/`vm update` 成功；`vm update --disk-gib <更小值>` → `NOT_PERMITTED`；`vm start` 在未绑定运行时/未完成安装时返回 `TAOVM_APP_RUNTIME_UNAVAILABLE` 且状态仍为 `STOPPED`（引擎在构建层不可用时为 `TAOVM_APP_ENGINE_UNAVAILABLE` 并附带原因）；`vm pause`/`vm stop` 返回 `TAOVM_APP_INVALID_STATE`；`task list` 为 0；`image list` 返回镜像库（无引用时为 0）。`install status` 对 macOS ARM64 无恢复机器返回 `recovery_exists=false`，对 Linux/Windows 返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`（P09 仅接受 macOS ARM64）且不启动任何东西。
-7. 启动 `taovm-mcp --client-label codex`（或再加 `--client-home <隔离目录>`），`initialize` → `tools/list`（42 个，含 `screen_region`、`vm_metrics`、`snapshot_list`/`snapshot_create`/`snapshot_cancel`/`vm_clone`、`app_list`/`app_launch`/`app_attach`/`window_list`/`window_focus` 与 `guest_exec`/`terminal_create`/`terminal_write`/`terminal_read`/`terminal_close`）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`，且文本不含数据根/身份目录（只给 `--client-label "codex"` 与“`--data-root` 使用本 MCP 配置中的同一目录”）；用 `taovm-cli pair --kind mcp --client-label codex`（显式目录时加 `--client-home <同一目录>`）单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用；未给 `--client-label`/`--client-home` 的 MCP 服务拒绝启动。
+7. 启动 `taovm-mcp --client-label codex`（或再加 `--client-home <隔离目录>`），`initialize` → `tools/list`（48 个，含 `screen_region`、`vm_metrics`、`snapshot_list`/`snapshot_create`/`snapshot_cancel`/`vm_clone`、`app_list`/`app_launch`/`app_attach`/`window_list`/`window_focus` 与 `guest_exec`/`terminal_create`/`terminal_write`/`terminal_read`/`terminal_close` 与 `file_list`/`file_read`/`file_write`/`file_upload`/`file_download`/`file_move`）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`，且文本不含数据根/身份目录（只给 `--client-label "codex"` 与“`--data-root` 使用本 MCP 配置中的同一目录”）；用 `taovm-cli pair --kind mcp --client-label codex`（显式目录时加 `--client-home <同一目录>`）单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用；未给 `--client-label`/`--client-home` 的 MCP 服务拒绝启动。
 8. `tools/call host_capabilities` 后立刻发 `notifications/cancelled` → 管理器输出 `已收到取消请求：host_capabilities`；随后任意读取请求正常返回。
 9. 关闭并重开工作台 → 入口重新关闭（需再次启用），两个客户端仍可调用（授权持久化），机器记录保留。
 10. 设置页“一键停止 AI 控制” → 写入返回 `AI_CONTROL_STOPPED`、读取仍成功；恢复后写入恢复。关闭入口后连读取也拒绝，重新启用后恢复。
@@ -490,7 +509,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 
 - **P10（桌面、图形与生命周期）**：屏幕帧、键鼠与显示窗口接入后，按工具组新增操作并沿用同一授权/接管门；控制通道禁止传输连续高帧率视频，画面走本地共享内存或纹理路径。会话代次变化、画面过期或用户接管时，服务端必须释放已按下的按键与鼠标并拒绝旧输入。
 - **P12（TaoVM Tools 配对）**：来宾通道是独立授权域。可复用“一次性配对码 + 用户批准 + 长期信任 + 撤销标记”的规则与界面文案，但密钥存储与传输独立，来宾侧不得留下明文长期凭据；本机控制通道的授权不能替代来宾配对。
-- **P16（来宾命令/文件/截图）**：屏幕与键鼠已按 P16b 入目录（`screen_state`/`screen_capture`/`screen_region`/`input_claim`/`input_release` 与六个键鼠操作），每个单独标注只读/破坏性，写入额外要求一次性写入权。`screen_region` 只输出请求区域并与 `screen_capture` 共用权限、帧标记、过期/会话语义、6 MiB 上限与 200ms 取帧限流。未实现的仍不在目录内：`text_type`（任意文本）、`console_stop`（停止安装）。来宾命令与文件仍属于后续阶段，不通过通用“调用用例”的逃生口暴露。
+- **P16（来宾命令/文件/截图）**：屏幕与键鼠已按 P16b 入目录（`screen_state`/`screen_capture`/`screen_region`/`input_claim`/`input_release` 与六个键鼠操作），每个单独标注只读/破坏性，写入额外要求一次性写入权。`screen_region` 只输出请求区域并与 `screen_capture` 共用权限、帧标记、过期/会话语义、6 MiB 上限与 200ms 取帧限流。来宾命令与终端、受限来宾文件操作（`file_list`/`file_read`/`file_write`/`file_upload`/`file_download`/`file_move`）已入目录；文件只访问来宾显式授权根与相对路径，宿主侧仅传有界分块且不持有根路径。未实现的仍不在目录内：`text_type`（任意文本）、`console_stop`（停止安装）；任意宿主路径、删除与新增宿主共享仍不提供。
 - **P21（打包）**：`client_config` 从运行目录推导 `taovm-mcp` 路径；安装器调整目录后必须同步推导并做真实路径验收。
 
 ## 13. 外部客户端回归（已在隔离临时根执行，主控可复跑）

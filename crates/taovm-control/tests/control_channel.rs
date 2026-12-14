@@ -21,7 +21,8 @@ use std::{
 };
 use taovm_application::{
     CancelToken, ControlResult, GuestExecFailure, GuestExecPhase, GuestExecRequest,
-    GuestExecStatus, GuestExecTerminal, MachineList, ObservationResult, OperationResult,
+    GuestExecStatus, GuestExecTerminal, GuestFileCompletion, GuestFileListing, GuestFilePending,
+    GuestFilePendingContext, GuestFileRead, MachineList, ObservationResult, OperationResult,
     ServiceError, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary,
     SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotReadiness,
     SnapshotRunOutcome, SnapshotTaskStatus, SnapshotVerifyReport, StartResult, StoreError,
@@ -1044,6 +1045,8 @@ struct SnapshotProbe {
     machines: Mutex<Vec<Machine>>,
     /// 每次受理收到的客户端标识（`None` = 无声明）。
     started_clients: Mutex<Vec<Option<String>>>,
+    /// 文件操作收到的（操作名, 调用方标识）；验证读操作也保留真实 owner。
+    file_callers: Mutex<Vec<(String, String)>>,
     /// 克隆受理收到的请求，用于确认控制入口没有改写来源/确认字段。
     clone_requests: Mutex<Vec<taovm_application::SnapshotCloneRequest>>,
     /// 本进程内的运行序号（与真登记表一样接受时分配）。
@@ -1074,6 +1077,12 @@ struct SnapshotProbe {
     /// 可控阻塞闸：分别用于让提交/写入停在后端临界区内。
     guest_submit_gate: Mutex<Option<ProbeGate>>,
     guest_write_gate: Mutex<Option<ProbeGate>>,
+    /// 文件写入闸门与事件序列：验证慢来宾轮询下策略变更不再等待文件等待阶段。
+    file_write_gate: Mutex<Option<ProbeGate>>,
+    file_events: Mutex<Vec<String>>,
+    file_write_calls: std::sync::atomic::AtomicU64,
+    /// 模拟策略事件已将已派发的文件操作标为终态（结果不确定）。
+    file_stopped: std::sync::atomic::AtomicBool,
     /// 发现清单回归：伪执行面是否断连（默认连接，保持旧用例语义）。
     guest_disconnected: std::sync::atomic::AtomicBool,
     /// 发现清单回归：伪执行面是否演示“来宾未协商 guest_exec”。
@@ -1194,6 +1203,34 @@ impl SnapshotProbe {
         handle
     }
 
+    /// 安装文件写入闸门；下一次写入在后端内部阻塞到释放。
+    fn arm_file_write_gate(&self) -> GateHandle {
+        let (gate, handle) = probe_gate();
+        *self.file_write_gate.lock().expect("file write gate") = Some(gate);
+        handle
+    }
+
+    /// 取出并进入已安装的文件写入闸门（一次性）。
+    fn pass_file_write_gate(&self) {
+        let gate = self.file_write_gate.lock().expect("file write gate").take();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+    }
+
+    /// 记录一条伪文件面事件。
+    fn file_event(&self, event: &str) {
+        self.file_events
+            .lock()
+            .expect("file events")
+            .push(event.to_owned());
+    }
+
+    /// 当前伪文件面事件序列。
+    fn file_events(&self) -> Vec<String> {
+        self.file_events.lock().expect("file events").clone()
+    }
+
     /// 取出并进入已安装的提交闸门（一次性）。
     fn pass_guest_submit_gate(&self) {
         let gate = self.guest_submit_gate.lock().expect("submit gate").take();
@@ -1304,6 +1341,11 @@ impl SnapshotProbe {
     /// 克隆受理收到的请求。
     fn clone_requests(&self) -> Vec<taovm_application::SnapshotCloneRequest> {
         self.clone_requests.lock().expect("clone requests").clone()
+    }
+
+    /// 文件操作收到的调用方记录。
+    fn file_callers(&self) -> Vec<(String, String)> {
+        self.file_callers.lock().expect("file callers").clone()
     }
 
     /// 分配一个运行序号。
@@ -2349,6 +2391,145 @@ impl WorkbenchBackend for SlowWriteBackend {
             .finish_live_guest_terminals(GuestExecPhase::TakenOver);
         self.snap.guest_event("takeover_exit");
         count
+    }
+
+    /// 伪文件面：列举记录真实 owner 并返回空目录。
+    fn guest_file_list(
+        &self,
+        _id: MachineId,
+        root: &str,
+        path: Option<&str>,
+        _timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileListing, ServiceError> {
+        cancel.check()?;
+        self.snap
+            .file_callers
+            .lock()
+            .expect("file callers")
+            .push(("file_list".to_owned(), owner.to_owned()));
+        Ok(GuestFileListing {
+            root: root.to_owned(),
+            path: path.map(str::to_owned),
+            entries: Vec::new(),
+            truncated: false,
+            skipped: 0,
+        })
+    }
+
+    /// 伪文件面：读取阻塞到测试释放，再检查取消令牌并返回分块。
+    fn guest_file_read(
+        &self,
+        _id: MachineId,
+        root: &str,
+        path: &str,
+        _offset: u64,
+        _max_bytes: u32,
+        _timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileRead, ServiceError> {
+        self.snap
+            .file_callers
+            .lock()
+            .expect("file callers")
+            .push(("file_read".to_owned(), owner.to_owned()));
+        self.finish_write(cancel)?;
+        Ok(GuestFileRead {
+            root: root.to_owned(),
+            path: path.to_owned(),
+            offset: 0,
+            next_offset: 1,
+            eof: true,
+            size: 1,
+            chunk_sha256: "dummy".to_owned(),
+            // 合法 base64 且以 `/` 开头，验证响应出口不会把它当路径改写。
+            data_base64: "/w==".to_owned(),
+        })
+    }
+
+    /// 伪文件面：短提交立即返回票面，不在此阶段等待来宾轮询。
+    fn guest_file_write_submit(
+        &self,
+        _id: MachineId,
+        root: &str,
+        path: &str,
+        _data: Vec<u8>,
+        _overwrite: bool,
+        _sha256: Option<String>,
+        _owner: &str,
+        timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        let calls = self
+            .snap
+            .file_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.snap.file_event("file_submit");
+        Ok(GuestFilePending::new(
+            format!("slow-file-{calls}"),
+            timeout_ms,
+            GuestFilePendingContext::Write {
+                root: root.to_owned(),
+                path: path.to_owned(),
+            },
+        ))
+    }
+
+    /// 伪文件面：等待阶段在策略闸门之外阻塞，模拟慢来宾轮询；
+    /// 策略停止把已派发写入收敛为结果不确定，等待方随后返回 file_outcome_unknown。
+    fn guest_file_wait(
+        &self,
+        _id: MachineId,
+        pending: GuestFilePending,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileCompletion, ServiceError> {
+        let (root, path) = match pending.context() {
+            GuestFilePendingContext::Write { root, path } => (root.clone(), path.clone()),
+            _ => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::Internal,
+                    "unexpected pending file operation kind",
+                ));
+            }
+        };
+        self.snap.file_event("file_wait_enter");
+        self.snap.pass_file_write_gate();
+        let stopped = self
+            .snap
+            .file_stopped
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if cancel.is_cancelled() {
+            self.snap.file_event("file_wait_cancelled");
+        }
+        if stopped || cancel.is_cancelled() {
+            self.snap.file_event("file_wait_outcome_unknown");
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "file_outcome_unknown: dispatched write may have committed before policy stop",
+            ));
+        }
+        self.snap.file_event("file_wait_complete");
+        Ok(GuestFileCompletion::Written(
+            taovm_application::GuestFileWriteResult {
+                root,
+                path,
+                bytes: 1,
+                sha256: "0".repeat(64),
+                overwritten: false,
+            },
+        ))
+    }
+
+    /// 伪文件面：策略停止记录扫描事件并把已派发操作标为终态，但不等待等待线程。
+    fn guest_file_stop_client(&self, _owner: Option<&str>) -> usize {
+        self.snap.file_event("file_stop_enter");
+        self.snap
+            .file_stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        0
     }
 
     /// 伪执行面：恢复控制时解除接管态。
@@ -5407,5 +5588,365 @@ async fn revoke_and_disable_wait_for_inflight_exec_submit_and_write() {
 async fn takeover_waits_for_inflight_exec_submit_and_write() {
     for kind in [ExecWriteKind::Submit, ExecWriteKind::TerminalWrite] {
         run_exec_policy_race(ExecPolicyEvent::Takeover, kind).await;
+    }
+}
+
+/// P16 来宾文件接口：操作目录可达真实控制链路，参数拒绝任意宿主路径，
+/// 用户接管期间写类文件操作被拒而只读列举仍可达（链路不会伪造成功）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_files_are_reachable_over_the_control_channel() {
+    let root = TempRoot::new("guest-files");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-files", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    let capabilities = status["capabilities"].as_array().expect("capabilities");
+    let ops: Vec<&str> = capabilities
+        .iter()
+        .filter_map(|entry| entry["op"].as_str())
+        .collect();
+    for expected in [
+        "file_list",
+        "file_read",
+        "file_write",
+        "file_upload",
+        "file_download",
+        "file_move",
+    ] {
+        assert!(ops.contains(&expected), "{expected} missing: {ops:?}");
+    }
+    let withheld = status["withheld"].as_array().expect("withheld");
+    for blocked in ["file_read", "share_mount", "host_command"] {
+        if blocked == "file_read" {
+            assert!(!withheld.iter().any(|entry| entry["op"] == json!(blocked)));
+        } else {
+            assert!(withheld.iter().any(|entry| entry["op"] == json!(blocked)));
+        }
+    }
+
+    let created = client
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "Files 验证", "guest_family": "linux"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("create machine");
+    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+
+    let refused = client
+        .call(
+            ControlOp::FileList,
+            json!({"vm_id": vm_id, "root": "work"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("stopped machine must refuse guest files");
+    assert_eq!(refused.code(), "TAOVM_APP_GUEST_NOT_RUNNING", "{refused:?}");
+
+    // 任意宿主路径与越界路径在控制面即被拒绝。
+    for (op, args) in [
+        (
+            ControlOp::FileWrite,
+            json!({
+                "vm_id": vm_id,
+                "root": "work",
+                "path": "a.txt",
+                "data_base64": "YQ==",
+                "host_path": "/etc/passwd"
+            }),
+        ),
+        (
+            ControlOp::FileUpload,
+            json!({
+                "vm_id": vm_id,
+                "root": "work",
+                "path": "a.bin",
+                "data_base64": "YQ==",
+                "source_path": "C:/secret.bin"
+            }),
+        ),
+        (
+            ControlOp::FileRead,
+            json!({
+                "vm_id": vm_id,
+                "root": "work",
+                "path": "../escape.txt"
+            }),
+        ),
+        (
+            ControlOp::FileWrite,
+            json!({
+                "vm_id": vm_id,
+                "root": "work",
+                "path": "a.txt",
+                "data_base64": "YQ=="
+            }),
+        ),
+    ] {
+        let error = client
+            .call(op, args, CancelToken::new())
+            .await
+            .expect_err("invalid shape or path must be refused");
+        if error.code() == codes::INVALID_REQUEST {
+            continue;
+        }
+        assert_eq!(error.code(), "TAOVM_APP_GUEST_NOT_RUNNING", "{error:?}");
+    }
+
+    // 用户接管：写类文件操作被控制面拒绝，只读列举仍可达应用层。
+    assert!(host.console.takeover().contains("已接管"));
+    let paused_write = client
+        .call(
+            ControlOp::FileWrite,
+            json!({
+                "vm_id": vm_id,
+                "root": "work",
+                "path": "a.txt",
+                "data_base64": "YQ=="
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("takeover must refuse file writes");
+    assert_eq!(
+        paused_write.code(),
+        codes::AI_CONTROL_STOPPED,
+        "{paused_write:?}"
+    );
+    let paused_read = client
+        .call(
+            ControlOp::FileList,
+            json!({"vm_id": vm_id, "root": "work"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("read-only listing is still rejected by stopped machine");
+    assert_eq!(
+        paused_read.code(),
+        "TAOVM_APP_GUEST_NOT_RUNNING",
+        "{paused_read:?}"
+    );
+    assert!(host.console.resume_control().contains("已恢复"));
+
+    stop_host(host).await;
+}
+
+/// 读类文件操作保留真实调用方归属；请求级 Cancel 中断文件读取并返回 CANCELLED。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_read_keeps_owner_and_request_cancel_interrupts_it() {
+    let root = TempRoot::new("file-cancel");
+    let (backend, mut control) = slow_write_backend();
+    let (console, task, lines) = start_backend_host(&root, backend.clone()).await;
+    let client = pair_identity(&root, &console, "file-cancel", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let client_id = client.identity().client_id().to_owned();
+    let vm_id = uuid::Uuid::new_v4().to_string();
+
+    let listed = client
+        .call(
+            ControlOp::FileList,
+            json!({"vm_id": vm_id, "root": "work"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("file_list");
+    assert_eq!(listed["entries"], json!([]));
+    assert!(
+        backend
+            .snap
+            .file_callers()
+            .iter()
+            .any(|(op, owner)| op == "file_list" && owner == &client_id),
+        "file_list must carry the paired client id as owner"
+    );
+
+    let paired = ClientIdentity::load(&root.home("file-cancel"))
+        .expect("load identity")
+        .expect("identity");
+    let mut raw = RawConnection::connect(&root).await;
+    let (nonce, answer) = raw.hello(&paired).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Challenge { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    raw.authenticate(&paired, &nonce, &server_nonce).await;
+    raw.send(&wire::ClientFrame::Request {
+        n: 1,
+        op: "file_read".to_owned(),
+        args: json!({
+            "vm_id": vm_id,
+            "root": "work",
+            "path": "a.bin"
+        }),
+    })
+    .await;
+    control.wait_started().await;
+    raw.send(&wire::ClientFrame::Cancel { n: 1 }).await;
+    wait_for_line(&lines, "已收到取消请求：file_read", Duration::from_secs(10)).await;
+    control.release();
+    match raw.recv().await.expect("cancel response") {
+        wire::ServerFrame::Response { ok, error, .. } => {
+            assert!(!ok, "cancelled read must not report success");
+            assert_eq!(error.expect("cancelled error").code(), codes::CANCELLED);
+        }
+        other => panic!("unexpected cancel response: {other:?}"),
+    }
+    assert!(
+        backend
+            .snap
+            .file_callers()
+            .iter()
+            .any(|(op, owner)| op == "file_read" && owner == &client_id),
+        "file_read must carry the paired client id as owner"
+    );
+
+    // 成功的 file_read 响应经统一脱敏出口后，base64 分块必须逐字节保持。
+    raw.send(&wire::ClientFrame::Request {
+        n: 2,
+        op: "file_read".to_owned(),
+        args: json!({
+            "vm_id": vm_id,
+            "root": "work",
+            "path": "a.bin"
+        }),
+    })
+    .await;
+    control.wait_started().await;
+    control.release();
+    match raw.recv().await.expect("read response") {
+        wire::ServerFrame::Response {
+            ok, data, error, ..
+        } => {
+            assert!(ok, "unexpected error: {error:?}");
+            assert_eq!(data["data_base64"], json!("/w=="));
+        }
+        other => panic!("unexpected read response: {other:?}"),
+    }
+
+    stop_backend_host(task, &console).await;
+}
+
+/// 真实本地控制通道慢轮询回归：文件写入提交入队后，等待来宾完成在策略闸门之外；
+/// 撤销/禁用/接管必须及时完成并取消请求，而不是等待慢轮询或可手动释放的假闸门。
+/// 已派发目标变更被策略事件停止时，调用方得到结果不确定语义，不能伪装成可重试失败。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_channel_slow_file_poll_policy_is_timely_and_reports_outcome_unknown() {
+    for event in 0..3 {
+        let root = TempRoot::new("file-policy-slow-poll");
+        let (backend, probe, _control) = snapshot_backend();
+        let (console, task, _lines) = start_backend_host(&root, backend).await;
+        let client = Arc::new(
+            pair_identity(&root, &console, "file-race", identity::KIND_MCP)
+                .await
+                .expect("pairing"),
+        );
+        let client_id = client.identity().client_id().to_owned();
+        let vm = "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d";
+        let args = json!({
+            "vm_id": vm,
+            "root": "work",
+            "path": "race.txt",
+            "data_base64": "YQ=="
+        });
+        let mut wait_gate = probe.arm_file_write_gate();
+        let caller = Arc::clone(&client);
+        let in_flight_args = args.clone();
+        let in_flight = tokio::spawn(async move {
+            caller
+                .call(ControlOp::FileWrite, in_flight_args, CancelToken::new())
+                .await
+        });
+        // 进入等待闸门即证明短提交已返回、ticket 已交给等待阶段；此时不释放闸门，
+        // 模拟来宾轮询很慢、写入已派发但尚未返回结果。
+        wait_gate.wait_entered().await;
+        let calls_after_submit = probe
+            .file_write_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(calls_after_submit, 1, "submit must happen exactly once");
+
+        let transition_console = console.clone();
+        let transition = tokio::task::spawn_blocking(move || match event {
+            0 => transition_console.revoke(&client_id),
+            1 => transition_console.disable(),
+            _ => transition_console.takeover(),
+        });
+        // 不释放 wait_gate：策略事件必须在等待阶段仍被阻塞时完成。若闸门仍跨等待
+        // 持有，这里会超时失败，而不是靠放松断言或硬等掩盖。
+        let report = tokio::time::timeout(Duration::from_secs(2), transition)
+            .await
+            .expect("policy transition must complete while slow file wait is in progress")
+            .expect("transition task joined");
+        match event {
+            0 => assert!(report.contains("已撤销"), "{report}"),
+            1 => assert!(report.contains("已关闭"), "{report}"),
+            _ => assert!(report.contains("已接管"), "{report}"),
+        }
+        let events_before_release = probe.file_events();
+        assert!(
+            events_before_release
+                .iter()
+                .any(|entry| entry == "file_stop_enter"),
+            "policy scan must have run while wait was still blocked: {events_before_release:?}"
+        );
+        assert!(
+            !events_before_release
+                .iter()
+                .any(|entry| entry == "file_wait_outcome_unknown"),
+            "wait must still be blocked until the test releases the slow-poll gate: {events_before_release:?}"
+        );
+
+        let late = client
+            .call(ControlOp::FileWrite, args, CancelToken::new())
+            .await
+            .expect_err("post-policy file write must be refused before reaching backend");
+        let expected = if event == 0 {
+            codes::AUTHORIZATION_REVOKED
+        } else {
+            codes::AI_CONTROL_STOPPED
+        };
+        assert_eq!(late.code(), expected, "late write: {late:?}");
+        assert_eq!(
+            probe
+                .file_write_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls_after_submit,
+            "late write must not submit another backend operation"
+        );
+
+        wait_gate.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), in_flight)
+            .await
+            .expect("in-flight write wait returns after release")
+            .expect("in-flight task joined");
+        let error =
+            outcome.expect_err("dispatched write must not report success after policy stop");
+        assert_eq!(error.code(), "TAOVM_APP_INVALID_STATE", "{error:?}");
+        assert!(
+            error.message().contains("file_outcome_unknown"),
+            "dispatched mutation must keep outcome-unknown semantics: {error:?}"
+        );
+        let events = probe.file_events();
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|entry| entry == name)
+                .unwrap_or_else(|| panic!("missing event {name}: {events:?}"))
+        };
+        assert!(
+            position("file_submit") < position("file_wait_enter")
+                && position("file_wait_enter") < position("file_stop_enter")
+                && position("file_stop_enter") < position("file_wait_cancelled")
+                && position("file_wait_cancelled") < position("file_wait_outcome_unknown"),
+            "unexpected policy/wait event order: {events:?}"
+        );
+        drop(client);
+        stop_backend_host(task, &console).await;
     }
 }

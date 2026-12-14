@@ -357,6 +357,10 @@ fn tool_catalog() -> Vec<Tool> {
                     | ControlOp::SnapshotList
                     // P16：终端状态与输出只读，可重复读取；提交/写入/关闭不可重复。
                     | ControlOp::TerminalRead
+                    // 来宾受控根目录列举与分块读取只读可重复；写入/上传/移动不可重复。
+                    | ControlOp::FileList
+                    | ControlOp::FileRead
+                    | ControlOp::FileDownload
             ))
             .open_world(false);
         let tool = Tool::new(op.wire(), tool_description(op), tool_schema(op))
@@ -455,6 +459,21 @@ fn tool_description(op: ControlOp) -> String {
         }
         ControlOp::TerminalClose => {
             "。只能关闭/取消自己创建的终端；取消动作入队由来宾停掉进程，需用 `terminal_read` 确认终态。"
+        }
+        ControlOp::FileList => {
+            "。只读；输入只有来宾配置里的根标识与根内相对路径，绝不接受宿主路径；不返回任何宿主绝对路径。来宾未显式授权的根返回 `file_root_denied`。"
+        }
+        ControlOp::FileRead | ControlOp::FileDownload => {
+            "。只读；每次最多读取 16 KiB，返回 `data_base64`、`chunk_sha256`、`next_offset` 与 `eof`；按 `next_offset` 继续。不接收宿主路径，也不把宿主共享目录当来宾文件系统。"
+        }
+        ControlOp::FileWrite => {
+            "。单块原子写入（编码前最多 16 KiB），默认不覆盖既有文件；根必须由来宾显式授予 `read_write`。`sha256` 不符时来宾拒绝提交。"
+        }
+        ControlOp::FileUpload => {
+            "。分块上传：每块编码前最多 16 KiB，按 `offset` 顺序发送，最后一块 `finish=true` 并带 `sha256` 时校验并原子提交；省略 `upload_id` 创建会话，后续块必须复用同一 `upload_id`。不接受宿主源路径。"
+        }
+        ControlOp::FileMove => {
+            "。只在同一个来宾授权根内移动普通文件，不能跨根、不能跟随链接或硬链接；默认不覆盖目标（显式 `overwrite=true` 才替换）。"
         }
         _ => "",
     };
@@ -766,6 +785,64 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
             }),
             json!(["vm_id", "terminal"]),
         ),
+        ControlOp::FileList => object(
+            json!({
+                "vm_id": vm_id,
+                "root": {"type": "string", "maxLength": 32, "description": "来宾 Tools 显式授权的根标识（非宿主路径）"},
+                "path": {"type": "string", "maxLength": 4096, "description": "根内相对目录；省略表示根本身"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+            }),
+            json!(["vm_id", "root"]),
+        ),
+        ControlOp::FileRead | ControlOp::FileDownload => object(
+            json!({
+                "vm_id": vm_id,
+                "root": {"type": "string", "maxLength": 32, "description": "来宾显式授权根标识"},
+                "path": {"type": "string", "maxLength": 4096, "description": "根内相对路径"},
+                "offset": {"type": "integer", "minimum": 0, "description": "起始字节偏移；省略为 0"},
+                "max_bytes": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "单次最多返回字节数，上限 16 KiB"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+            }),
+            json!(["vm_id", "root", "path"]),
+        ),
+        ControlOp::FileWrite => object(
+            json!({
+                "vm_id": vm_id,
+                "root": {"type": "string", "maxLength": 32, "description": "来宾显式授权且可写的根标识"},
+                "path": {"type": "string", "maxLength": 4096, "description": "根内相对路径"},
+                "data_base64": {"type": "string", "maxLength": 21848, "description": "标准 base64 内容，编码前最多 16 KiB"},
+                "overwrite": {"type": "boolean", "description": "省略 false；仅在显式为 true 时替换既有文件"},
+                "sha256": {"type": "string", "description": "可选完整内容 SHA-256（64 位十六进制）；不符时拒绝提交"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+            }),
+            json!(["vm_id", "root", "path", "data_base64"]),
+        ),
+        ControlOp::FileUpload => object(
+            json!({
+                "vm_id": vm_id,
+                "root": {"type": "string", "maxLength": 32, "description": "来宾显式授权且可写的根标识"},
+                "path": {"type": "string", "maxLength": 4096, "description": "根内相对路径"},
+                "upload_id": {"type": "string", "description": "首块省略；后续块复用应答返回的 upload_id"},
+                "offset": {"type": "integer", "minimum": 0, "description": "期望已接收字节数；首块为 0"},
+                "data_base64": {"type": "string", "maxLength": 21848, "description": "标准 base64 分块，编码前最多 16 KiB"},
+                "finish": {"type": "boolean", "description": "本块是否结束并提交；省略时首块自动提交"},
+                "overwrite": {"type": "boolean", "description": "省略 false"},
+                "sha256": {"type": "string", "description": "结束块可带完整内容 SHA-256"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+            }),
+            json!(["vm_id", "root", "path", "data_base64"]),
+        ),
+        ControlOp::FileMove => object(
+            json!({
+                "vm_id": vm_id,
+                "root": {"type": "string", "maxLength": 32, "description": "来宾显式授权且可写的根标识"},
+                "from": {"type": "string", "maxLength": 4096, "description": "源相对路径"},
+                "to": {"type": "string", "maxLength": 4096, "description": "目标相对路径"},
+                "overwrite": {"type": "boolean", "description": "省略 false"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000},
+            }),
+            json!(["vm_id", "root", "from", "to"]),
+        ),
     }
 }
 
@@ -824,6 +901,7 @@ impl ServerHandler for TaovmMcp {
                  被拒绝的输入不会自动重试，必须重新截图取权。\
                  电源请求由用例的真实预检决定：未绑定运行时、未完成安装或宿主不支持时返回结构化拒绝，不会伪造运行状态；\
                  用 host_info 或 control_status 的 engine 字段确认本构建接入了哪个运行引擎。\
+                 来宾文件接口只访问来宾 Tools 显式授权的根与根内相对路径，不接收任意宿主路径、不新增宿主共享，也不把宿主共享目录当来宾文件系统。\
                  安装、破坏性重试、永久删除、共享目录、缩小磁盘、任意宿主命令、停机与任意文本输入不在接口范围内，需要用户单独确认。\
                  停机一致性快照只提供列出、受理（后台复制）、取消与从已核验快照克隆成新机器：snapshot_create 返回只代表已受理，\
                  必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；就地恢复、快照删除与整机迁移不在接口范围内。",
@@ -861,7 +939,7 @@ impl ServerHandler for TaovmMcp {
                 format!("未知工具 `{name}`；可用工具见 tools/list"),
                 Some(json!({
                     "available": ControlOp::ALL.iter().map(|op| op.wire()).collect::<Vec<_>>(),
-                    "withheld_reason": "破坏性动作、共享目录、来宾命令、任意宿主命令与恢复/放弃待确认状态不在控制接口范围内",
+                    "withheld_reason": "破坏性动作、新增宿主共享、任意宿主路径/命令与恢复/放弃待确认状态不在控制接口范围内；来宾文件只访问来宾显式授权的根",
                 })),
             ));
         };
@@ -1051,6 +1129,16 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         ControlOp::TerminalClose => {
             args::decode::<args::TerminalCloseArgs>(arguments.clone()).map(|_| ())
         }
+        ControlOp::FileList => args::decode::<args::FileListArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::FileRead => args::decode::<args::FileReadArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::FileWrite => args::decode::<args::FileWriteArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::FileUpload => {
+            args::decode::<args::FileUploadArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::FileDownload => {
+            args::decode::<args::FileDownloadArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::FileMove => args::decode::<args::FileMoveArgs>(arguments.clone()).map(|_| ()),
         ControlOp::InstallStatus => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
         ControlOp::ScreenState => {
             args::decode::<args::ScreenStateArgs>(arguments.clone()).map(|_| ())

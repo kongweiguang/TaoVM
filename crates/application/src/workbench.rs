@@ -27,7 +27,9 @@ use crate::cancel::CancelToken;
 use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
 use crate::guest::{
     GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal,
-    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult,
+    GuestFileCompletion, GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead,
+    GuestFileUploadResult, GuestFileWriteResult, GuestInteropSnapshot, GuestPairingStarted,
+    GuestRevokeResult,
 };
 use crate::host::{HostProbeRequest, HostReport};
 use crate::image::{
@@ -2116,6 +2118,160 @@ pub trait WorkbenchBackend: Send + Sync {
         0
     }
 
+    /// 列出来宾显式授权根内目录一层（只读）。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_list(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: Option<&str>,
+        _timeout_ms: Option<u64>,
+        _owner: &str,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileListing, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 读取来宾受控文件的有界分块（只读）。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_read(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _offset: u64,
+        _max_bytes: u32,
+        _timeout_ms: Option<u64>,
+        _owner: &str,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileRead, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 原子写入来宾受控文件（单块上限内）。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_write(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _data: Vec<u8>,
+        _overwrite: bool,
+        _sha256: Option<String>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileWriteResult, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 上传一个来宾文件分块；`upload_id` 为空时创建新会话。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_upload(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _upload_id: Option<String>,
+        _offset: u64,
+        _data: Vec<u8>,
+        _finish: bool,
+        _overwrite: bool,
+        _sha256: Option<String>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileUploadResult, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 同一来宾授权根内移动文件。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_move(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _from: &str,
+        _to: &str,
+        _overwrite: bool,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileMoveResult, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 短提交一次来宾文件写入并返回等待票面；不等待来宾轮询。
+    ///
+    /// 控制面只在“活策略复核 + 短提交”期间持有策略闸门；真正的阻塞等待走
+    /// [`Self::guest_file_wait`]，放在闸门外，避免慢来宾拖住撤销/禁用/接管。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_write_submit(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _data: Vec<u8>,
+        _overwrite: bool,
+        _sha256: Option<String>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 短提交一个来宾上传分块并返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_upload_submit(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _path: &str,
+        _upload_id: Option<String>,
+        _offset: u64,
+        _data: Vec<u8>,
+        _finish: bool,
+        _overwrite: bool,
+        _sha256: Option<String>,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 短提交一次来宾文件移动并返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn guest_file_move_submit(
+        &self,
+        _id: MachineId,
+        _root: &str,
+        _from: &str,
+        _to: &str,
+        _overwrite: bool,
+        _owner: &str,
+        _timeout_ms: Option<u64>,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFilePending, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 在策略闸门外等待已提交文件操作完成，并还原类型化结果。
+    fn guest_file_wait(
+        &self,
+        _id: MachineId,
+        _pending: GuestFilePending,
+        _cancel: &CancelToken,
+    ) -> Result<GuestFileCompletion, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 停止某客户端（或全部）的活跃文件操作；不置接管态。
+    fn guest_file_stop_client(&self, _owner: Option<&str>) -> usize {
+        0
+    }
+
     /// 独立的系统锁屏/解锁探测；返回状态是否变化，供界面刷新快照。
     fn guest_text_session_tick(&self) -> Result<bool, ServiceError> {
         Ok(false)
@@ -2148,6 +2304,15 @@ fn exec_backend_unavailable() -> ServiceError {
         "当前后端没有启用来宾命令执行面",
     )
     .with_hint("来宾命令需要 TaoVM Tools 已配对并建立已认证会话")
+}
+
+/// 后端没有实现文件面时的统一拒绝。
+fn file_backend_unavailable() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::GuestChannelUnavailable,
+        "当前后端没有启用来宾文件接口（file_not_enabled）",
+    )
+    .with_hint("来宾文件只访问来宾显式授权的根，需要 TaoVM Tools 已配对并建立已认证会话")
 }
 #[cfg(test)]
 mod tests {

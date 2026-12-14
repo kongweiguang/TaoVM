@@ -266,7 +266,7 @@ impl PathIdentity {
     /// 为什么 Windows 走句柄而不是 `symlink_metadata`：std 的稳定 API 不提供
     /// 卷序列号与文件索引，而路径比较无法识别“同名但已被替换的目录”。
     /// 平台没有稳定身份时返回拒绝，而不是退回路径比较。
-    pub(crate) fn of_path(path: &Path) -> Result<Self, TransferError> {
+    pub fn of_path(path: &Path) -> Result<Self, TransferError> {
         #[cfg(windows)]
         {
             let file = crate::win_file_identity::open_no_follow(path).map_err(TransferError::io)?;
@@ -293,7 +293,7 @@ impl PathIdentity {
     }
 
     /// 从已打开句柄读取身份；打开后的文件不会因路径替换而变成另一个对象。
-    pub(crate) fn of_file(file: &std::fs::File) -> Result<Self, TransferError> {
+    pub fn of_file(file: &std::fs::File) -> Result<Self, TransferError> {
         #[cfg(windows)]
         {
             let info =
@@ -491,7 +491,7 @@ pub(crate) fn verify_directory_identity(
 ///
 /// 共享目录内出现硬链接时，路径检查无法证明目标文件没有同时出现在目录外；
 /// 因此对文件访问采取保守拒绝。目录的连接数包含子目录，不能用于同样判断。
-pub(crate) fn reject_hard_linked_file(file: &std::fs::File) -> Result<(), TransferError> {
+pub fn reject_hard_linked_file(file: &std::fs::File) -> Result<(), TransferError> {
     #[cfg(windows)]
     {
         let info = crate::win_file_identity::file_information(file).map_err(TransferError::io)?;
@@ -592,7 +592,7 @@ fn remove_tree_inner(path: &Path) -> usize {
 ///
 /// Windows 上目录联接的 `FileType::is_symlink` 不一定为真，因此还要检查
 /// `FILE_ATTRIBUTE_REPARSE_POINT`；两者任一命中都拒绝。
-pub(crate) fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+pub fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

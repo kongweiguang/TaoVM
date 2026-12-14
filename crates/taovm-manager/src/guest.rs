@@ -18,20 +18,23 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use taovm_application::{
-    GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
-    GuestExecAuditEntry, GuestExecMode, GuestExecOutput, GuestExecOutputChunk, GuestExecPhase,
-    GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestPairedIdentity, GuestPairingCode,
-    GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome, GuestRunCredential,
-    GuestRunCredentialState, GuestRunCredentials, GuestTextStatus, MachineRepository,
-    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
+    CancelToken, GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus,
+    GuestConnection, GuestExecAuditEntry, GuestExecMode, GuestExecOutput, GuestExecOutputChunk,
+    GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
+    GuestFileEntry, GuestFileListing, GuestFileMoveResult, GuestFilePending,
+    GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWriteResult,
+    GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRefreshRequest,
+    GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
+    GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError,
+    ServiceErrorCode,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
 };
 use taovm_guest_host::{
-    AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, GuestChannelService,
-    GuestHostError, GuestHostStatus, ListenerState, OutputPage, OutputStream, PairingOffer,
-    TerminalPhase, TerminalView, generate_run_secret,
+    AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, FileOperationView, FileOutcome,
+    FileRequest, GuestChannelService, GuestHostError, GuestHostStatus, ListenerState, OutputPage,
+    OutputStream, PairingOffer, TerminalPhase, TerminalView, generate_run_secret,
 };
 use taovm_transfer::ClipboardDirection;
 use taovm_transfer_session::TextSyncStatus;
@@ -199,6 +202,73 @@ impl ManagerGuestHost {
                 error.wire_code(),
             ))
         })
+    }
+}
+
+impl ManagerGuestHost {
+    /// 把应用层取消令牌转成宿主等待循环可读的原子标志，并把错误换算为端口错误。
+    fn file_execute_cancellable(
+        &self,
+        id: MachineId,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<FileOutcome, GuestChannelError> {
+        let flag = cancel.shared_flag();
+        self.service
+            .file_execute_with_cancel(
+                id.as_uuid(),
+                request,
+                owner,
+                timeout_ms,
+                Some(flag.as_ref()),
+            )
+            .map_err(channel_error)
+    }
+
+    /// 只把文件请求入队并返回票面；不阻塞等待来宾轮询。
+    ///
+    /// 该函数在控制面策略闸门内被调用，必须只做校验与短暂加锁入队；任何
+    /// 等待/超时轮询都留给 [`Self::file_wait_cancellable`] 在闸门外完成。
+    fn file_submit_cancellable(
+        &self,
+        id: MachineId,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<FileOperationView, GuestChannelError> {
+        let flag = cancel.shared_flag();
+        self.service
+            .file_submit_with_cancel(
+                id.as_uuid(),
+                request,
+                owner,
+                timeout_ms,
+                Some(flag.as_ref()),
+            )
+            .map_err(channel_error)
+    }
+
+    /// 在策略闸门外等待已提交操作完成；规则层的已派发不确定语义原样返回。
+    fn file_wait_cancellable(
+        &self,
+        id: MachineId,
+        pending: &GuestFilePending,
+        cancel: &CancelToken,
+    ) -> Result<FileOutcome, GuestChannelError> {
+        let operation = Uuid::parse_str(pending.operation())
+            .map_err(|_| channel_error(GuestHostError::file_rejected("file_invalid_state")))?;
+        let flag = cancel.shared_flag();
+        self.service
+            .file_wait(
+                id.as_uuid(),
+                operation,
+                pending.timeout_ms(),
+                Some(flag.as_ref()),
+            )
+            .map_err(channel_error)
     }
 }
 
@@ -546,6 +616,430 @@ impl GuestChannelHost for ManagerGuestHost {
     /// 结束用户接管。
     fn exec_resume(&self, id: MachineId) -> bool {
         self.service.exec_resume(id.as_uuid()).unwrap_or(false)
+    }
+
+    /// 列举来宾授权根目录一层；读操作也记录真实调用方归属。
+    #[allow(clippy::too_many_arguments)]
+    fn file_list(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: Option<&str>,
+        timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileListing, GuestChannelError> {
+        let outcome = self.file_execute_cancellable(
+            id,
+            FileRequest::List {
+                root: root.to_owned(),
+                path: path.map(str::to_owned),
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        match outcome {
+            FileOutcome::Listing {
+                entries,
+                truncated,
+                skipped,
+            } => Ok(GuestFileListing {
+                root: root.to_owned(),
+                path: path.map(str::to_owned),
+                entries: entries
+                    .into_iter()
+                    .map(|entry| GuestFileEntry {
+                        name: entry.name,
+                        kind: entry.kind.as_str().to_owned(),
+                        size: entry.size,
+                    })
+                    .collect(),
+                truncated,
+                skipped,
+            }),
+            _ => Err(channel_error(GuestHostError::file_rejected(
+                "file_invalid_state",
+            ))),
+        }
+    }
+
+    /// 读取来宾受控文件分块；读操作也记录真实调用方归属。
+    #[allow(clippy::too_many_arguments)]
+    fn file_read(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        offset: u64,
+        max_bytes: u32,
+        timeout_ms: Option<u64>,
+        owner: &str,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileRead, GuestChannelError> {
+        let outcome = self.file_execute_cancellable(
+            id,
+            FileRequest::Read {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                offset,
+                max_bytes,
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        match outcome {
+            FileOutcome::Read {
+                offset,
+                next_offset,
+                eof,
+                size,
+                chunk_sha256,
+                data_base64,
+            } => Ok(GuestFileRead {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                offset,
+                next_offset,
+                eof,
+                size,
+                chunk_sha256,
+                data_base64,
+            }),
+            _ => Err(channel_error(GuestHostError::file_rejected(
+                "file_invalid_state",
+            ))),
+        }
+    }
+
+    /// 原子写入来宾受控文件。
+    #[allow(clippy::too_many_arguments)]
+    fn file_write(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        data: &[u8],
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileWriteResult, GuestChannelError> {
+        let outcome = self.file_execute_cancellable(
+            id,
+            FileRequest::Write {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                data: data.to_vec(),
+                overwrite,
+                sha256: sha256.map(str::to_owned),
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        match outcome {
+            FileOutcome::Written {
+                bytes,
+                sha256,
+                overwritten,
+            } => Ok(GuestFileWriteResult {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                bytes,
+                sha256,
+                overwritten,
+            }),
+            _ => Err(channel_error(GuestHostError::file_rejected(
+                "file_invalid_state",
+            ))),
+        }
+    }
+
+    /// 上传一个分块；未提供标识时生成新会话 UUID。
+    #[allow(clippy::too_many_arguments)]
+    fn file_upload(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        upload_id: Option<&str>,
+        offset: u64,
+        data: &[u8],
+        finish: bool,
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileUploadResult, GuestChannelError> {
+        let upload_id = match upload_id {
+            Some(raw) => Uuid::parse_str(raw.trim())
+                .map_err(|_| GuestChannelError::new("invalid_input", "upload_id 必须是 UUID"))?,
+            None => Uuid::new_v4(),
+        };
+        let outcome = self.file_execute_cancellable(
+            id,
+            FileRequest::Upload {
+                upload_id,
+                root: root.to_owned(),
+                path: path.to_owned(),
+                offset,
+                data: data.to_vec(),
+                finish,
+                overwrite,
+                sha256: sha256.map(str::to_owned),
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        match outcome {
+            FileOutcome::Uploaded {
+                upload_id,
+                next_offset,
+                committed,
+                bytes,
+                sha256,
+                overwritten,
+            } => Ok(GuestFileUploadResult {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                upload_id: upload_id.to_string(),
+                next_offset,
+                committed,
+                bytes,
+                sha256,
+                overwritten,
+            }),
+            _ => Err(channel_error(GuestHostError::file_rejected(
+                "file_invalid_state",
+            ))),
+        }
+    }
+
+    /// 同一来宾授权根内移动文件。
+    fn file_move(
+        &self,
+        id: MachineId,
+        root: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileMoveResult, GuestChannelError> {
+        let outcome = self.file_execute_cancellable(
+            id,
+            FileRequest::Move {
+                root: root.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                overwrite,
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        match outcome {
+            FileOutcome::Moved { overwritten } => Ok(GuestFileMoveResult {
+                root: root.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                overwritten,
+            }),
+            _ => Err(channel_error(GuestHostError::file_rejected(
+                "file_invalid_state",
+            ))),
+        }
+    }
+
+    /// 短提交来宾文件写入，返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn file_write_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        data: &[u8],
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, GuestChannelError> {
+        let view = self.file_submit_cancellable(
+            id,
+            FileRequest::Write {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                data: data.to_vec(),
+                overwrite,
+                sha256: sha256.map(str::to_owned),
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        Ok(GuestFilePending::new(
+            view.operation.to_string(),
+            timeout_ms,
+            GuestFilePendingContext::Write {
+                root: root.to_owned(),
+                path: path.to_owned(),
+            },
+        ))
+    }
+
+    /// 短提交来宾上传分块，返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn file_upload_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        path: &str,
+        upload_id: Option<&str>,
+        offset: u64,
+        data: &[u8],
+        finish: bool,
+        overwrite: bool,
+        sha256: Option<&str>,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, GuestChannelError> {
+        let upload_id = match upload_id {
+            Some(raw) => Uuid::parse_str(raw.trim())
+                .map_err(|_| GuestChannelError::new("invalid_input", "upload_id 必须是 UUID"))?,
+            None => Uuid::new_v4(),
+        };
+        let view = self.file_submit_cancellable(
+            id,
+            FileRequest::Upload {
+                upload_id,
+                root: root.to_owned(),
+                path: path.to_owned(),
+                offset,
+                data: data.to_vec(),
+                finish,
+                overwrite,
+                sha256: sha256.map(str::to_owned),
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        Ok(GuestFilePending::new(
+            view.operation.to_string(),
+            timeout_ms,
+            GuestFilePendingContext::Upload {
+                root: root.to_owned(),
+                path: path.to_owned(),
+            },
+        ))
+    }
+
+    /// 短提交来宾文件移动，返回等待票面；不等待来宾轮询。
+    #[allow(clippy::too_many_arguments)]
+    fn file_move_submit(
+        &self,
+        id: MachineId,
+        root: &str,
+        from: &str,
+        to: &str,
+        overwrite: bool,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<GuestFilePending, GuestChannelError> {
+        let view = self.file_submit_cancellable(
+            id,
+            FileRequest::Move {
+                root: root.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+                overwrite,
+            },
+            owner,
+            timeout_ms,
+            cancel,
+        )?;
+        Ok(GuestFilePending::new(
+            view.operation.to_string(),
+            timeout_ms,
+            GuestFilePendingContext::Move {
+                root: root.to_owned(),
+                from: from.to_owned(),
+                to: to.to_owned(),
+            },
+        ))
+    }
+
+    /// 在策略闸门外等待已提交文件操作完成并还原类型化结果。
+    fn file_wait(
+        &self,
+        id: MachineId,
+        pending: GuestFilePending,
+        cancel: &CancelToken,
+    ) -> Result<GuestFileCompletion, GuestChannelError> {
+        let context = pending.context().clone();
+        let outcome = self.file_wait_cancellable(id, &pending, cancel)?;
+        match (context, outcome) {
+            (
+                GuestFilePendingContext::Write { root, path },
+                FileOutcome::Written {
+                    bytes,
+                    sha256,
+                    overwritten,
+                },
+            ) => Ok(GuestFileCompletion::Written(GuestFileWriteResult {
+                root,
+                path,
+                bytes,
+                sha256,
+                overwritten,
+            })),
+            (
+                GuestFilePendingContext::Upload { root, path },
+                FileOutcome::Uploaded {
+                    upload_id,
+                    next_offset,
+                    committed,
+                    bytes,
+                    sha256,
+                    overwritten,
+                },
+            ) => Ok(GuestFileCompletion::Uploaded(GuestFileUploadResult {
+                root,
+                path,
+                upload_id: upload_id.to_string(),
+                next_offset,
+                committed,
+                bytes,
+                sha256,
+                overwritten,
+            })),
+            (
+                GuestFilePendingContext::Move { root, from, to },
+                FileOutcome::Moved { overwritten },
+            ) => Ok(GuestFileCompletion::Moved(GuestFileMoveResult {
+                root,
+                from,
+                to,
+                overwritten,
+            })),
+            _ => Err(channel_error(GuestHostError::file_rejected(
+                "file_invalid_state",
+            ))),
+        }
+    }
+
+    /// 停掉某客户端（或全部）的活跃文件操作；不置接管态。
+    fn file_stop_client(&self, id: MachineId, client: Option<&str>) -> usize {
+        self.service.file_stop_client(id.as_uuid(), client)
     }
 }
 

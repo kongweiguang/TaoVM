@@ -265,7 +265,8 @@ queued ──(来宾 applied)──> running ──> exited（退出码可能非
   文本/共享目录数据面 `superseded`）。P12l 的单次活跃会话确认与续接批准、
   P12i 的固定回环端点与撤销、P14g 的共享目录授权均沿用既有流程，不需要也不
   提供任何旁路。协议最低/当前版本为 3.3；可选能力 `guest_exec` 与
-  `shared_folders` 等并列，不进入必需集合，未声明时不得发送执行帧。
+  `shared_folders`、`guest_files` 等并列，不进入必需集合，未声明时不得发送执行帧；
+  来宾文件通道见 [guest-files 通道](guest-files-channel.md)。
 - 停止与接管是两件事：会话结束时宿主把在跑终端置 `superseded`，来宾换围栏时杀掉
   本地所有进程（“断线后仍有一个没人观察的进程”不会发生）。用户显式接管
   （`exec_takeover` / 控制台 `takeover`）才置 `taken_over` 并阻止新提交，`resume`

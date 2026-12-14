@@ -52,8 +52,10 @@
   完全沿用既有流程，执行面不新增监听、不绕过批准。
 - **协议版本与能力**：基线协议为 3.3（最低 3.3）；可选能力集合合并为
   `clipboard_text`、`clipboard_image`、`clipboard_files`、`file_transfer`、
-  `shared_folders`、`guest_exec`（不进入必需集合）。未配置 `exec` 时宿主与
-  来宾工具都不声明 `guest_exec`，也不接受执行帧；文本/共享数据面不受影响。
+  `shared_folders`、`guest_exec`、`guest_files`（均不进入必需集合）。未配置 `exec` 时宿主与
+  来宾工具都不声明 `guest_exec`，也不接受执行帧；文本/共享/文件数据面不受影响。
+  来宾文件接口（`guest_files`）的根由来宾本地授权，与执行面共用同一条会话轮询，
+  详见 [来宾文件接口](guest-files.md)。
 
 未实现 / 未验证：
 
@@ -251,7 +253,7 @@
   无控制面存活终端遗留）。
 - `taovm-cli`：11 + 4 个单元测试（新增 `vm exec` 参数保持结构化、摘要区分
   已受理与成功/未成功、CLI 退出码规则；保留 P11 `vm metrics` 用例）。
-- `taovm-mcp`：11 个单元测试 + 2 个真实进程外部客户端测试；工具目录 41 项（保留 `vm_metrics`/`vm_clone` 等基线工具，共 36 项基线 + 5 项来宾命令/终端），
+- `taovm-mcp`：11 个单元测试 + 2 个真实进程外部客户端测试；工具目录 47 项（保留 `vm_metrics`/`vm_clone` 等基线工具，含 5 项来宾命令/终端与 6 项来宾文件），
   `guest_exec`/`terminal_*` 不再是 withheld；外部测试用真实 MCP 进程调用
   `guest_exec` 并看到应用层 `TAOVM_APP_NOT_FOUND`（证明链路可达、未执行任何命令），
   同时验证整行命令字段被拒绝为 `INVALID_REQUEST`。

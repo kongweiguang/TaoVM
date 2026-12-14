@@ -233,6 +233,73 @@ enum VmCommand {
     },
     /// 关闭/取消自己创建的终端
     TerminalClose { vm_id: String, terminal: String },
+    /// 列出来宾显式授权根内目录一层（只读；只接受根标识与相对路径）
+    FileList {
+        vm_id: String,
+        root: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
+    /// 读取来宾受控根内文件的有界分块（只读；非 --json 时把内容写到标准输出）
+    FileRead {
+        vm_id: String,
+        root: String,
+        path: String,
+        #[arg(long, value_name = "BYTES")]
+        offset: Option<u64>,
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u32>,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
+    /// 原子写入一个小文本到受控根内（单块≤16 KiB；默认不覆盖）
+    FileWrite {
+        vm_id: String,
+        root: String,
+        path: String,
+        text: String,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
+    /// 分块上传本地文件到来宾受控根（内容分块经控制通道，路径不发送）
+    FileUpload {
+        vm_id: String,
+        root: String,
+        path: String,
+        #[arg(long, value_name = "FILE")]
+        from: String,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
+    /// 分块下载来宾受控根内文件到本地路径（只接受来宾根与相对路径）
+    FileDownload {
+        vm_id: String,
+        root: String,
+        path: String,
+        #[arg(long, value_name = "FILE")]
+        to: String,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
+    /// 在同一来宾授权根内原子移动文件
+    FileMove {
+        vm_id: String,
+        root: String,
+        from: String,
+        to: String,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+    },
     /// 读取引擎进程的 CPU/内存/磁盘 I/O（只读；数据来自工作台后台真实采样）
     Metrics { vm_id: String },
     /// 读取控制台状态（只读）：会话、启动代次、画面尺寸、帧年龄、用户接管与写入权持有者
@@ -450,6 +517,29 @@ fn main() -> ExitCode {
 /// must stay behaviourally identical to the product binary: the example is the
 /// external test's CLI, not a reimplementation.
 pub fn main_entry() -> ExitCode {
+    // P16 集成后 CLI 子命令（exec7 的终端/撤销、region2 的局部截图、文件六项）
+    // 与既有控制命令一起由 clap 在启动时构造完整命令树；debug 构建下该帧超过
+    // Windows 主线程默认 1 MiB 栈，直接解析会栈溢出。改为显式大栈工作线程，
+    // 保持解析、运行时与退出码语义不变，并让所有入口（产品二进制与测试示例）
+    // 走同一条路径。
+    let worker = std::thread::Builder::new()
+        .name("taovm-cli".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_main_entry);
+    match worker {
+        Ok(handle) => handle.join().unwrap_or_else(|_| ExitCode::from(1)),
+        Err(error) => {
+            eprintln!("无法启动 CLI 工作线程：{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 在大栈工作线程内执行原有 CLI 解析、异步运行时与分发。
+///
+/// 拆出来是为了让 [`main_entry`] 统一约束线程栈大小，而不是在 clap 生成代码中
+/// 拼接易漂移的手工栈调整；退出时仍由调用方保证不等待后台阻塞任务。
+fn run_main_entry() -> ExitCode {
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -802,6 +892,92 @@ async fn run_vm(cli: &Cli, command: &VmCommand) -> ExitCode {
                 terminal: terminal.clone(),
             });
             run_client(cli, ControlOp::TerminalClose, args).await
+        }
+        VmCommand::FileList {
+            vm_id,
+            root,
+            path,
+            timeout_ms,
+        } => {
+            let args = args::encode(&args::FileListArgs {
+                vm_id: vm_id.clone(),
+                root: root.clone(),
+                path: path.clone(),
+                timeout_ms: *timeout_ms,
+            });
+            run_client(cli, ControlOp::FileList, args).await
+        }
+        VmCommand::FileRead {
+            vm_id,
+            root,
+            path,
+            offset,
+            max_bytes,
+            timeout_ms,
+        } => {
+            let args = args::encode(&args::FileReadArgs {
+                vm_id: vm_id.clone(),
+                root: root.clone(),
+                path: path.clone(),
+                offset: *offset,
+                max_bytes: *max_bytes,
+                timeout_ms: *timeout_ms,
+            });
+            run_file_read(cli, args).await
+        }
+        VmCommand::FileWrite {
+            vm_id,
+            root,
+            path,
+            text,
+            overwrite,
+            timeout_ms,
+        } => {
+            use base64::Engine as _;
+            let args = args::encode(&args::FileWriteArgs {
+                vm_id: vm_id.clone(),
+                root: root.clone(),
+                path: path.clone(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(text.as_bytes()),
+                overwrite: *overwrite,
+                sha256: None,
+                timeout_ms: *timeout_ms,
+            });
+            run_client(cli, ControlOp::FileWrite, args).await
+        }
+        VmCommand::FileUpload {
+            vm_id,
+            root,
+            path,
+            from,
+            overwrite,
+            timeout_ms,
+        } => run_file_upload(cli, vm_id, root, path, from, *overwrite, *timeout_ms).await,
+        VmCommand::FileDownload {
+            vm_id,
+            root,
+            path,
+            to,
+            overwrite,
+            timeout_ms,
+        } => run_file_download(cli, vm_id, root, path, to, *overwrite, *timeout_ms).await,
+        VmCommand::FileMove {
+            vm_id,
+            root,
+            from,
+            to,
+            overwrite,
+            timeout_ms,
+        } => {
+            let args = args::encode(&args::FileMoveArgs {
+                vm_id: vm_id.clone(),
+                root: root.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                overwrite: *overwrite,
+                timeout_ms: *timeout_ms,
+            });
+            run_client(cli, ControlOp::FileMove, args).await
         }
         VmCommand::Capture {
             vm_id,
@@ -1412,6 +1588,447 @@ fn split_program(command: &[String]) -> (String, Vec<String>) {
     (program, iter.cloned().collect())
 }
 
+/// 以一个小 helper 绑定客户端并执行一次文件读取。
+///
+/// 非 `--json` 模式直接将解码后的字节写到标准输出（不做 UTF-8 假设）；
+/// `--json` 模式保留控制面结构，包含 base64 与分块摘要。
+async fn run_file_read(cli: &Cli, arguments: serde_json::Value) -> ExitCode {
+    let data_root = match resolve_data_root(cli) {
+        Ok(path) => path,
+        Err(error) => return report_error(cli, &error),
+    };
+    let client = match build_client(cli, &data_root) {
+        Ok(client) => client,
+        Err(error) => return report_error(cli, &error),
+    };
+    let cancel = CancelToken::new();
+    let watcher_cancel = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            watcher_cancel.cancel();
+        }
+    });
+    let data = match client.call(ControlOp::FileRead, arguments, cancel).await {
+        Ok(data) => data,
+        Err(error) => {
+            watcher.abort();
+            return report_error(cli, &error);
+        }
+    };
+    watcher.abort();
+    if cli.json {
+        println!("{}", output::json_success(&data));
+        return ExitCode::SUCCESS;
+    }
+    use base64::Engine as _;
+    let encoded = data["data_base64"].as_str().unwrap_or_default();
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+        let error =
+            taovm_control::ControlError::new(codes::INTERNAL, "文件读取回执不是合法 base64");
+        return report_error(cli, &error);
+    };
+    use std::io::Write as _;
+    if std::io::stdout().write_all(&bytes).is_err() {
+        let error = taovm_control::ControlError::new(codes::INTERNAL, "无法写出标准输出");
+        return report_error(cli, &error);
+    }
+    ExitCode::SUCCESS
+}
+
+/// 计算字节的 SHA-256 十六进制摘要（CLI 下载分块校验用）。
+fn cli_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// 流式计算本地文件完整摘要，保持固定 16 KiB 缓冲而不把大文件读进内存。
+fn cli_sha256_file(path: &std::path::Path) -> Result<String, ()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|_| ())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| ())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(out)
+}
+
+/// 分块上传本地文件；只把有界内容块与来宾相对路径送到控制通道。
+///
+/// 本地路径在 CLI 进程中读取，从不进入控制请求；每轮最多 16 KiB 原始字节，
+/// 最后一块携带完整内容摘要供来宾提交前校验。
+async fn run_file_upload(
+    cli: &Cli,
+    vm_id: &str,
+    root: &str,
+    path: &str,
+    from: &str,
+    overwrite: bool,
+    timeout_ms: Option<u64>,
+) -> ExitCode {
+    const CHUNK: usize = 16 * 1024;
+    let data_root = match resolve_data_root(cli) {
+        Ok(path) => path,
+        Err(error) => return report_error(cli, &error),
+    };
+    let client = match build_client(cli, &data_root) {
+        Ok(client) => client,
+        Err(error) => return report_error(cli, &error),
+    };
+    let local_error =
+        |message: &'static str| taovm_control::ControlError::new(codes::INVALID_REQUEST, message);
+    let metadata = match std::fs::metadata(from) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return report_error(cli, &local_error("本地源路径不是普通文件")),
+    };
+    let total = metadata.len();
+    // 先流式计算完整摘要，避免把整个文件读进内存；上传时再按块重新读取。
+    let Ok(expected_sha) = cli_sha256_file(std::path::Path::new(from)) else {
+        return report_error(cli, &local_error("读取本地源文件失败"));
+    };
+    let mut file = match std::fs::File::open(from) {
+        Ok(file) => file,
+        Err(_) => return report_error(cli, &local_error("无法重新打开本地源文件")),
+    };
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let mut offset = 0u64;
+    let mut upload_id: Option<String> = None;
+    let mut last;
+    loop {
+        let mut buffer = vec![0u8; CHUNK];
+        let read = match file.read(&mut buffer) {
+            Ok(read) => read,
+            Err(_) => return report_error(cli, &local_error("读取本地源文件失败")),
+        };
+        buffer.truncate(read);
+        let finish = offset.saturating_add(read as u64) >= total;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&buffer);
+        let arguments = args::encode(&args::FileUploadArgs {
+            vm_id: vm_id.to_owned(),
+            root: root.to_owned(),
+            path: path.to_owned(),
+            upload_id: upload_id.clone(),
+            offset: Some(offset),
+            data_base64: encoded,
+            finish: Some(finish),
+            overwrite,
+            sha256: if finish {
+                Some(expected_sha.clone())
+            } else {
+                None
+            },
+            timeout_ms,
+        });
+        let cancel = CancelToken::new();
+        let watcher_cancel = cancel.clone();
+        let watcher = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                watcher_cancel.cancel();
+            }
+        });
+        let response = match client.call(ControlOp::FileUpload, arguments, cancel).await {
+            Ok(response) => response,
+            Err(error) => {
+                watcher.abort();
+                return report_error(cli, &error);
+            }
+        };
+        watcher.abort();
+        if let Some(id) = response["upload_id"].as_str() {
+            upload_id = Some(id.to_owned());
+        }
+        offset = offset.saturating_add(read as u64);
+        last = response;
+        if finish {
+            break;
+        }
+        if read == 0 {
+            return report_error(cli, &local_error("本地源文件在读取中意外结束"));
+        }
+    }
+    let valid_receipt = last["committed"].as_bool() == Some(true)
+        && last["bytes"].as_u64() == Some(total)
+        && last["sha256"].as_str() == Some(expected_sha.as_str());
+    if !valid_receipt {
+        let error = taovm_control::ControlError::new(
+            codes::INTERNAL,
+            "来宾上传提交回执与本地摘要/字节数不一致",
+        );
+        return report_error(cli, &error);
+    }
+    if cli.json {
+        println!("{}", output::json_success(&last));
+    } else {
+        println!("{}", output::summarize(ControlOp::FileUpload, &last));
+    }
+    ExitCode::SUCCESS
+}
+
+/// 把已写好的本地临时文件发布到目标路径，保持默认不覆盖与失败保留旧文件。
+///
+/// 默认使用硬链接或排他复制（原子不替换）；显式覆盖在 Unix 直接用 `rename`
+/// 原子替换，在 Windows 先同目录备份旧目标，再替换并在失败时恢复，绝不在
+/// rename 前删除旧文件。临时文件在成功发布后删除，失败由调用方守卫清理。
+fn publish_local_download(
+    temp: &std::path::Path,
+    target: &std::path::Path,
+    overwrite: bool,
+) -> Result<(), &'static str> {
+    if !overwrite {
+        match std::fs::hard_link(temp, target) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp);
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err("本地目标已存在；需要替换时显式加 --overwrite");
+            }
+            Err(_) => {
+                let mut source =
+                    std::fs::File::open(temp).map_err(|_| "无法读取本地下载临时文件")?;
+                let mut destination = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(target)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err("本地目标已存在；需要替换时显式加 --overwrite");
+                    }
+                    Err(_) => return Err("无法创建本地目标文件"),
+                };
+                let copied = std::io::copy(&mut source, &mut destination)
+                    .and_then(|_| destination.sync_all());
+                if copied.is_err() {
+                    drop(destination);
+                    let _ = std::fs::remove_file(target);
+                    return Err("无法写入本地目标文件");
+                }
+                drop(destination);
+                let _ = std::fs::remove_file(temp);
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::fs::rename(temp, target).map_err(|_| "无法发布本地下载文件")
+    }
+    #[cfg(not(unix))]
+    {
+        let target_exists = target.exists();
+        if !target_exists {
+            return std::fs::rename(temp, target).map_err(|_| "无法发布本地下载文件");
+        }
+        let backup = target.with_file_name(format!(
+            ".taovm-replace-{}-{}.bak",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::rename(target, &backup).map_err(|_| "无法备份本地旧目标文件")?;
+        if std::fs::rename(temp, target).is_err() {
+            let _ = std::fs::rename(&backup, target);
+            return Err("无法发布本地下载文件");
+        }
+        let _ = std::fs::remove_file(&backup);
+        Ok(())
+    }
+}
+
+/// 删除失败遗留的本地临时文件；只在成功重命名后取消清理。
+struct LocalTempGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl LocalTempGuard {
+    /// 记录待清理临时文件。
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// 成功发布后取消清理。
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for LocalTempGuard {
+    /// 失败/中断时删除半成品，不破坏目标旧文件。
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// 分块下载到来宾根外本地路径；CLI 本地路径不发送给控制面。
+async fn run_file_download(
+    cli: &Cli,
+    vm_id: &str,
+    root: &str,
+    path: &str,
+    to: &str,
+    overwrite: bool,
+    timeout_ms: Option<u64>,
+) -> ExitCode {
+    const CHUNK: u32 = 16 * 1024;
+    let data_root = match resolve_data_root(cli) {
+        Ok(path) => path,
+        Err(error) => return report_error(cli, &error),
+    };
+    let client = match build_client(cli, &data_root) {
+        Ok(client) => client,
+        Err(error) => return report_error(cli, &error),
+    };
+    let local_error =
+        |message: &'static str| taovm_control::ControlError::new(codes::INVALID_REQUEST, message);
+    let target = std::path::PathBuf::from(to);
+    if target.exists() && !overwrite {
+        return report_error(
+            cli,
+            &local_error("本地目标已存在；需要替换时显式加 --overwrite"),
+        );
+    }
+    let parent = match target.parent() {
+        Some(parent) if parent.as_os_str().is_empty() || parent.is_dir() => {
+            if parent.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            }
+        }
+        _ => return report_error(cli, &local_error("本地目标父目录不存在")),
+    };
+    let temp_path = parent.join(format!(
+        ".taovm-download-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut temp = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    {
+        Ok(file) => file,
+        Err(_) => return report_error(cli, &local_error("无法创建本地临时文件")),
+    };
+    let mut guard = LocalTempGuard::new(temp_path.clone());
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let mut offset = 0u64;
+    let mut total_written = 0u64;
+    let mut last;
+    loop {
+        let arguments = args::encode(&args::FileDownloadArgs {
+            vm_id: vm_id.to_owned(),
+            root: root.to_owned(),
+            path: path.to_owned(),
+            offset: Some(offset),
+            max_bytes: Some(CHUNK),
+            timeout_ms,
+        });
+        let cancel = CancelToken::new();
+        let watcher_cancel = cancel.clone();
+        let watcher = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                watcher_cancel.cancel();
+            }
+        });
+        let response = match client
+            .call(ControlOp::FileDownload, arguments, cancel)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                watcher.abort();
+                return report_error(cli, &error);
+            }
+        };
+        watcher.abort();
+        let encoded = response["data_base64"].as_str().unwrap_or_default();
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return report_error(cli, &local_error("下载分块不是合法 base64"));
+        };
+        let expected_chunk = response["chunk_sha256"].as_str().unwrap_or_default();
+        if cli_sha256_hex(&bytes) != expected_chunk {
+            return report_error(cli, &local_error("下载分块摘要不匹配"));
+        }
+        if temp.write_all(&bytes).is_err() {
+            return report_error(cli, &local_error("写入本地临时文件失败"));
+        }
+        total_written = total_written.saturating_add(bytes.len() as u64);
+        let next_offset = response["next_offset"].as_u64().unwrap_or(offset);
+        let eof = response["eof"].as_bool().unwrap_or(false);
+        let size = response["size"].as_u64().unwrap_or(total_written);
+        last = serde_json::json!({
+            "operation": "file_download",
+            "root": root,
+            "path": path,
+            "bytes": total_written,
+            "size": size,
+            "sha256": cli_sha256_hex(&bytes),
+            "eof": eof,
+        });
+        if eof {
+            if total_written != size {
+                return report_error(cli, &local_error("下载完成但字节数与文件大小不一致"));
+            }
+            break;
+        }
+        if next_offset <= offset {
+            return report_error(cli, &local_error("下载游标未前进"));
+        }
+        offset = next_offset;
+    }
+    if temp.sync_all().is_err() {
+        return report_error(cli, &local_error("刷新本地临时文件失败"));
+    }
+    drop(temp);
+    if let Err(message) = publish_local_download(&temp_path, &target, overwrite) {
+        return report_error(cli, &local_error(message));
+    }
+    guard.disarm();
+    // 完整内容摘要从落盘文件重新流式计算，输出只包含元数据，不回传本地路径。
+    let Ok(digest) = cli_sha256_file(&target) else {
+        return report_error(cli, &local_error("无法重新读取下载落盘文件"));
+    };
+    if let Some(object) = last.as_object_mut() {
+        object.insert("sha256".to_owned(), serde_json::Value::String(digest));
+    }
+    if cli.json {
+        println!("{}", output::json_success(&last));
+    } else {
+        println!("{}", output::summarize(ControlOp::FileDownload, &last));
+    }
+    ExitCode::SUCCESS
+}
+
 /// 执行/创建终端命令的 CLI 入口：退出码严格区分“已受理”与“执行成功”。
 ///
 /// - `0`：确有终局结果且成功（正常退出、退出码 0、未截断）；
@@ -1713,5 +2330,115 @@ mod tests {
         let (program, args) = split_program(&["echo".to_owned(), "a; rm -rf /".to_owned()]);
         assert_eq!(program, "echo");
         assert_eq!(args, vec!["a; rm -rf /".to_owned()]);
+    }
+
+    /// 本地下载发布：默认不覆盖、显式覆盖不先删除旧文件，失败保留旧目标。
+    #[test]
+    fn local_publish_is_atomic_and_preserves_existing_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "taovm-cli-publish-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("target.bin");
+        let temp = base.join("temp.bin");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&temp, b"new").unwrap();
+        assert!(publish_local_download(&temp, &target, false).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(temp.exists());
+        // 显式覆盖成功替换。
+        assert!(publish_local_download(&temp, &target, true).is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!temp.exists());
+        // 覆盖时源临时文件缺失：必须保留旧目标并清理备份。
+        let missing = base.join("missing.bin");
+        assert!(publish_local_download(&missing, &target, true).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".taovm-replace-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover backups: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 文件子命令只接收来宾根与相对路径；本地 --from/--to 是 CLI 本地参数，
+    /// 不进入控制参数结构。
+    #[test]
+    fn file_commands_parse_root_and_relative_paths() {
+        let cli = Cli::try_parse_from([
+            "taovm",
+            "vm",
+            "file-list",
+            "11111111-1111-4111-8111-111111111111",
+            "work",
+            "--path",
+            "docs",
+        ])
+        .expect("parse file-list");
+        assert!(matches!(
+            cli.command,
+            Command::Vm {
+                command: VmCommand::FileList { .. }
+            }
+        ));
+        let upload = Cli::try_parse_from([
+            "taovm",
+            "vm",
+            "file-upload",
+            "11111111-1111-4111-8111-111111111111",
+            "work",
+            "docs/a.bin",
+            "--from",
+            "local.bin",
+            "--overwrite",
+        ])
+        .expect("parse file-upload");
+        assert!(matches!(
+            upload.command,
+            Command::Vm {
+                command: VmCommand::FileUpload { .. }
+            }
+        ));
+        let download = Cli::try_parse_from([
+            "taovm",
+            "vm",
+            "file-download",
+            "11111111-1111-4111-8111-111111111111",
+            "work",
+            "docs/a.bin",
+            "--to",
+            "local.bin",
+        ])
+        .expect("parse file-download");
+        assert!(matches!(
+            download.command,
+            Command::Vm {
+                command: VmCommand::FileDownload { .. }
+            }
+        ));
+        let written = Cli::try_parse_from([
+            "taovm",
+            "vm",
+            "file-write",
+            "11111111-1111-4111-8111-111111111111",
+            "work",
+            "docs/a.txt",
+            "hello",
+        ])
+        .expect("parse file-write");
+        assert!(matches!(
+            written.command,
+            Command::Vm {
+                command: VmCommand::FileWrite { .. }
+            }
+        ));
     }
 }

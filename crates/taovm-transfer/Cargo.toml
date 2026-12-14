@@ -27,6 +27,11 @@ uuid.workspace = true
 # 单独模块并受架构门禁白名单约束，Unix 使用标准元数据。
 windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
+[target.'cfg(unix)'.dependencies]
+# 来宾文件操作必须用句柄相对系统调用（openat/linkat/renameat/unlinkat）拒绝目录
+# 替换与越界；只在 Unix 目标编译，不进入 Windows 二进制。
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
