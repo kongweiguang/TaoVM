@@ -140,6 +140,7 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `snapshot_list` | 是 | `vm_id` | `ready`、`blockers[]`（`code`/`message`/`hint`）、`evidence[]`、`entries[]`（含 `issue_kind`/`warnings`）、`issues[]`、`running`、`last_run`、`limits` |
 | `snapshot_create` | 否 | `vm_id`、可选 `label`（≤ 60 字符）、可选 `retry_of` | `accepted`、`completed`（恒为 `false`）、`vm_id`、`task`、`next` |
 | `snapshot_cancel` | 否 | `vm_id` | `cancel_requested`、`vm_id`、`task`、`next` |
+| `vm_clone` | 否 | `vm_id`、`snapshot_id`、`confirm=true`、可选 `name`（≤ 60 字符） | `accepted`、`completed`（恒为 `false`）、`vm_id`、`snapshot_id`、`task`、`next` |
 
 字段语义：
 
@@ -154,12 +155,12 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 - `task_cancel` 只记录取消意图；执行器在安全检查点停止，不返回“已取消完成”。
 - 未知字段一律拒绝（`INVALID_REQUEST`），不会被忽略。
 - **`vm_metrics` 不造值**：只返回最近一次真实采样，不会为查询临时采样。`available=false` 时 `metrics` 不包含 CPU/内存/I/O 字段，`reason_code` 取 `not_running`（非 Linux 且已关机/崩溃）、`no_sample`（尚未采样、启动/停止意图态、待观测或工作台窗口未打开）、`engine_not_running`（引擎进程已退出）、`pid_reused`（PID 已被其他进程复用）、`process_unreadable`（本机进程表读不到，或采样适配器 panic/锁恢复后旧值已作废）。首个 CPU 采样点没有可比区间时 `cpu_percent=null`，不要把它当成 0%；第二个采样点的 0.0% 是真实值。内存与磁盘 I/O 是 0 或 null：`null` 表示系统没有提供可读的计数（不会用 0 B 冒充），此时 `metrics.counter_note` 解释原因。`metrics.paused` 是引擎报告的暂停状态（Ubuntu 不写领域生命周期时取自引擎观察）。`age_ms` 是采样年龄；`sampling` 说明采样只在工作台窗口打开时进行（前台 1 秒、后台 5 秒，关窗停止），因此关闭工作台后查询会停在最后一次真实值或 `no_sample`。默认 `sampling.source=workbench_sampler`。
-- `snapshot_list` 只报事实：`ready=false` 时 `blockers[]` 给出原因与下一步，**未安装/未就绪时只有一条安装阻断**，不会叠加“恢复目录被占用”；`blockers[].code` 区分 `TAOVM_SNAPSHOT_NOT_INSTALLED`（从未开始/未完成）、`TAOVM_SNAPSHOT_INSTALL_DISK_MISSING`（已安装缺盘）、`TAOVM_SNAPSHOT_INSTALL_UNREADABLE`（权限/损坏/身份不符）、`TAOVM_SNAPSHOT_RECOVERY_BUSY`（真的持有锁）、`TAOVM_SNAPSHOT_RECOVERY_UNREADABLE`（锁缺失/不可读/无权限）与 `TAOVM_SNAPSHOT_MACHINE_LOCK_UNREADABLE`（操作锁取不到）。消息与提示只含可执行下一步，不含 `stat`、`os error` 或宿主绝对路径。`entries[].state` 取 `creating|complete|failed|cancelled`，`usable` 才表示可用于后续阶段；`issues[]` 是不构成快照的目录/文件（**不会被删除**）；`running.origin` 区分 `desktop`（工作台正在复制）与 `control`（控制通道受理）。`running` 与 `last_run` 由登记表的**一次**读取成对返回（`SnapshotObservation`），不是两次查询后拼装，因此不会混搭前后两次运行。不返回宿主管径。
-- `last_run` 是**本进程**的终态：`task_id`、`state`（`succeeded|failed`）、`snapshot_id`（成功时）、`code`/`message`/`hint`、`phase`、`cancel_requested` 与 `persisted: false`。一致性/安装/锁/数量门禁的拒绝发生在写任何字节之前，磁盘上没有可读记录，只能由它回答；复制阶段的失败则同时体现在 `entries[].state/issue`（磁盘事实）。
-- **`task_id` 是运行标识**：`snapshot_create` 返回的 `task.task_id` 与 `last_run.task_id` 相同即说明终态属于那次受理。开始新一次受理会清掉上一条终态（同一次读取里不会既有 `running` 又有旧 `last_run`）；号从 1 开始、不跨重启。
+- `snapshot_list` 只报事实：`ready=false` 时 `blockers[]` 给出原因与下一步，**未安装/未就绪时只有一条安装阻断**，不会叠加“恢复目录被占用”；`blockers[].code` 区分 `TAOVM_SNAPSHOT_NOT_INSTALLED`（从未开始/未完成）、`TAOVM_SNAPSHOT_INSTALL_DISK_MISSING`（已安装缺盘）、`TAOVM_SNAPSHOT_INSTALL_UNREADABLE`（权限/损坏/身份不符）、`TAOVM_SNAPSHOT_RECOVERY_BUSY`（真的持有锁）、`TAOVM_SNAPSHOT_RECOVERY_UNREADABLE`（锁缺失/不可读/无权限）与 `TAOVM_SNAPSHOT_MACHINE_LOCK_UNREADABLE`（操作锁取不到）。消息与提示只含可执行下一步，不含 `stat`、`os error` 或宿主绝对路径。`entries[].state` 取 `creating|complete|failed|cancelled`，`usable` 才表示可用于后续阶段；`entries[].clone_ready` 才表示可克隆，不能克隆时 `clone_blocker` 给出稳定原因（旧 v1 快照、未显式校验、缺引导卷/运行时绑定）；`issues[]` 是不构成快照的目录/文件（**不会被删除**）；`running.origin` 区分 `desktop`（工作台正在复制）与 `control`（控制通道受理）。`running` 与 `last_run` 由登记表的**一次**读取成对返回（`SnapshotObservation`），不是两次查询后拼装，因此不会混搭前后两次运行。不返回宿主管径。
+- `last_run` 是**本进程**的终态：`task_id`、`task_kind`（`create|clone`）、`state`（`succeeded|failed`）、`snapshot_id`（成功时）、克隆成功时的 `target_machine_id`/`target_name`、`code`/`message`/`hint`、`phase`、`cancel_requested` 与 `persisted: false`。一致性/安装/锁/数量门禁的拒绝发生在写任何字节之前，磁盘上没有可读记录，只能由它回答；复制阶段的失败则同时体现在 `entries[].state/issue`（磁盘事实）。- **`task_id` 是运行标识**：`snapshot_create` 返回的 `task.task_id` 与 `last_run.task_id` 相同即说明终态属于那次受理。开始新一次受理会清掉上一条终态（同一次读取里不会既有 `running` 又有旧 `last_run`）；号从 1 开始、不跨重启。
 - 条目问题优先给**结构化类别**：`entries[].issue_kind` 取 `TAOVM_SNAPSHOT_COPY_MISSING|COPY_LINKED|COPY_SHARED|COPY_LENGTH|COPY_UNREADABLE|ATTEMPT_CANCELLED|ATTEMPT_FAILED|ATTEMPT_CREATING`，由已校验的状态/文件检查推出；`entries[].issue` 是限长（200 字符）的说明文本，名称也限长（60 字符）并去掉控制字符，可能来自不可信的清单/进度记录，客户端应优先按 `issue_kind` 分支。`issues[].code` 里 `TAOVM_SNAPSHOT_MANIFEST_INCOMPLETE|MANIFEST_INVALID` 表示清单存在但不完整/不可信：这不是可重试条目，现场会保留，只能创建一个新快照（不要手工编辑或删除清单）。`entries[].warnings[]` 是“已发布但辅助步骤失败”的告警（例如进度记录未写回、清单回读校验未通过）：条目的 `usable` 仍为 true，但应提示用户用 `snapshot_verify` 复核，不要把成功当成失败重试。
 - `snapshot_create` **只代表已受理**：`completed` 恒为 `false`，需用 `snapshot_list` 轮询阶段、`running` 与最终 `last_run`/`entries[]`。`retry_of` 只能指向**没有清单**的未完成条目（`can_retry=true`）：已发布的快照不会被覆盖；清单已存在（包括不完整/无法解析）时返回 `TAOVM_APP_SNAPSHOT_BLOCKED`，提示保留现场并创建一个新快照，不提供覆盖、修复或删除。
 - `snapshot_cancel` 只取消**同一客户端受理、且调用方刚观察到的那一次**任务，且只设置取消意图：复制在下一个块边界停下，已写入的未完成内容保留供用户重试。管理器在同一把登记表锁内核对来源、客户端与 `task_id`：工作台发起或另一客户端受理返回 `NOT_PERMITTED`；观察后运行已换代（旧 `task_id`）返回可重试的 `TAOVM_APP_INVALID_STATE`，绝不会取消下一次任务。它是唯一的“停止类动作”——用户接管后仍可用（否则用户只能等整盘复制自己结束）。
+- `vm_clone` **只代表已受理**：必须传 `snapshot_id` 与 `confirm=true`；只接受已显式校验通过且含引导卷、固件模板、真实 NVRAM 与运行时身份的 v2 快照。新机器使用新 UUID 与独立文件，不继承宿主授权/凭据/端口/共享目录；原机与原快照不被修改。终态用 `snapshot_list.last_run` 查；成功时 `target_machine_id` 指向新机器，若目标机器已建立后失败/取消，`last_run.target_machine_id` 同样带出该机器供定位（现场保留，不自动删除）。目标机器的启动门禁只接受 `clone/clone.json` 的 `complete`；`running/failed/cancelled` 或损坏现场都拒绝启动。就地恢复/覆盖不在接口范围。
 - 长任务与连接生命周期分开：`snapshot_create` 返回后断开连接**不会**停掉复制；重新连上（同数据根、已授权）用 `snapshot_list` 继续查询。反过来说，一次普通请求超时/断连语义不变，仍按 `TIMEOUT`/`CANCELLED` 处理。
 - 用户接管 / 禁用入口 / 撤销授权会停掉控制入口受理的后台快照（撤销单个客户端只停它自己的），返回文本会写明停了几条。
 - 响应统一脱敏：成功数据与错误文本中的盘符路径（含中文紧贴，如“复制C:\data\…”；含空格，如 `C:\My VMs\a.json`）、UNC（`\\server\share` 与 `//server/share`）、混合斜杠以及文本边界上的 `/…` 统一换成 `<路径>`；两侧都是汉字的斜杠（`安装/恢复`）不当作路径，路径后的普通中文/英文散文也不会被吞掉。这覆盖阻断项、证据、条目问题、`last_run` 文案与磁盘上不可信的进度记录；字段语义不变，只是不再携带本机目录。
@@ -168,7 +169,7 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 
 `install_status` 的**恢复阶段只适用于 macOS ARM64**：P09 的恢复布局会拒绝其他系统，控制通道原样返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`，消息给出实际系统（例如 `P09 only adopts macOS ARM64 machines, got linux x86_64`）；不会伪造“尚未准备”。macOS ARM64 且无 recovery 时才是 `recovery_exists=false`。
 
-明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`vm_clone`、`share_mount`、`guest_exec`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`screen_region`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`screen_region`（局部截图）与 `text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送整帧截图与可打印 ASCII 组合键。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，必须由用户在后续阶段的单独入口确认。
+明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`share_mount`、`guest_exec`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`screen_region`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。`vm_clone` 已提供，但语义是从快照建**新机器**；就地恢复/覆盖、删除与整机迁移仍不提供。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`screen_region`（局部截图）与 `text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送整帧截图与可打印 ASCII 组合键。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，必须由用户在后续阶段的单独入口确认。
 
 ## 6. 响应与错误
 
@@ -235,6 +236,7 @@ window focus <vm> <key> [--generation N] [--wait-ms MS]
                                       聚焦已有宿主窗口；不存在时拒绝，不新建
 snapshot create <vm> [--label …] [--retry <snapshot_id>]  受理一次停机一致性快照复制
 snapshot cancel <vm>                  取消控制入口受理的复制（已写入内容保留）
+snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆成新机器（受理后查 snapshot list）
 ```
 
 `vm input` 每次只接受一个动作，且都会先取一张新图（命令行没有“刚看过的那一张”）：
@@ -326,7 +328,7 @@ snapshot cancel <vm>                  取消控制入口受理的复制（已写
 - **MCP 不回传宿主绝对路径**：工具结果与 `initialize` 的 instructions 中的配对提示只给 `--client-label "<名称>"`（显式目录时为 `--client-home <该客户端配置中的身份目录>`）与“`--data-root` 使用本 MCP 配置中的同一目录”，不打印真实数据根/身份目录；服务端把其余文本中的已知路径也替换为占位符，错误码保留。CLI 终端是人类界面，仍显示可复制的完整路径。
 
 - stdio 只承载 MCP 帧，诊断写 stderr。
-- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 35 个工具（P16b 的 10 项屏幕/键鼠 + P21d 的 3 项快照 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics`），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`screen_capture` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
+- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 36 个工具（P16b 的 10 项屏幕/键鼠 + P21 的 4 项快照/克隆 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics`），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`screen_capture` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
 - **截图返回为 MCP `image` 内容块**：工具结果里有两块内容——文本块是元数据（帧标记 + `image.mime`/`image.bytes`，**不含** base64），图像块是 `image/png` 的 base64。`structuredContent` 同样不含 base64。客户端不需要解析自然语言就能拿到帧序号。
 - **写入权令牌不进工具结果**：`input_claim` 的结果把 `lease_token` 换成 `lease_token_held: true`，并提示下一步。后续 `mouse_*`/`key_press`/`hotkey` 由服务自动带入本进程保存的令牌；调用方不需要也不应该索要它。服务只保留自己取到的令牌，不会借用其他实例的。
 - `screen_capture` 的应答可以超过 128 KiB（最多 6 MiB），其余工具应答仍受协议帧上限约束；两道界限都来自操作目录，不来自负载。
@@ -407,7 +409,7 @@ snapshot cancel <vm>                  取消控制入口受理的复制（已写
 - `cargo test --offline -p taovm-application`：210 项通过（含 2 项 `attach` 与 `app_control` 契约用例）。
 - `cargo test --offline -p taovm-manager`：227 项通过、1 项 ignored；应用用例 42 项（新增 14 项：身份交接、dispatching 到期、会话换代、共同等待者、全局停止、事件唤醒、取消/超时等）。
 - `cargo test --offline -p taovm-control`：64 项库内 + 45 项控制通道端到端 + 2 项桌面宿主启动 + 6 项屏幕端到端，全部通过；新增 6 项应用端到端（含“撤销 A 不影响 B 的共享请求”与“接管停止排队请求”）。
-- `cargo test --offline -p taovm-cli -p taovm-mcp`：7+2 与 11 项纯逻辑 + 2 项外部流程（`tools/list` 34 个工具；真实 MCP stdio + `taovm-cli host --apps-fixture`）。
+- `cargo test --offline -p taovm-cli -p taovm-mcp`：9+3 与 11 项纯逻辑 + 2 项外部流程（`tools/list` 36 个工具；真实 MCP stdio + `taovm-cli host --apps-fixture`）。
 - `cargo test --offline -p taovm-ui`：146 项通过；`cargo check -p taovm-desktop` 通过；`cargo fmt --all -- --check` 与定向 `cargo clippy` 无警告。
 - 仍未执行：GUI 会话里“MCP 发起 → 窗口出现”的视觉/焦点、真实 macOS 助手与 TCC 授权、Explorer 双击 `.lnk`、真实 Codex/Claude 接入后的应用控制。
 
@@ -427,14 +429,14 @@ snapshot cancel <vm>                  取消控制入口受理的复制（已写
 本轮（P11 资源监控，整合到 candidate12：主仓 c6a19f7 + P12l）已执行（隔离临时根；无真实虚拟机、无 GUI、无网络）：
 
 - 基线：work = `../candidate12` + 监控改动；相对 candidate12 只有 23 个 P11 文件（新增 5、修改 18），上游 P12/P12l、共享目录、打包、文本同步、Ubuntu、应用与架构门禁保持不变；`Cargo.toml`/`Cargo.lock` 未改。
-- 操作目录 35 项 = P15b 的 16 + P16b 的 10 屏幕/输入 + P21c 的 3 快照 + P19d 的 5 应用/窗口 + `vm_metrics`；`read_only` 由 14 增至 15，`vm_metrics` 参数只有 `vm_id`。
+- 操作目录 36 项 = P15b 的 16 + P16b 的 10 屏幕/输入 + P21 的 4 快照/克隆 + P19d 的 5 应用/窗口 + `vm_metrics`；`read_only` 为 15（`vm_metrics` 只读，`vm_clone` 为写），`vm_metrics` 参数只有 `vm_id`。
 - `cargo test --offline -p taovm-stambha --lib metrics`：5 项通过（身份不可证、PID 复用、真实两次采样、进程不存在、不可读计数映射为 `None`）。
 - `cargo test --offline -p taovm-application --lib`：250 项通过（含 16 项资源采样用例：首点未知、前后台节流、交错代次、PID 复用、退出、目标消失、时钟回拨、历史上限、重复目标、暂停不重置历史、计数未知保持 `None`、`invalidate_all` 清值但保留节流，以及折叠偏好区分未设置与显式选择的 workbench 偏好回归）。
 - `cargo test --offline -p taovm-manager --lib`：271 项通过、1 项 ignored（含 10 项资源用例：Running 记录 + 可证身份、Ubuntu 许可阶段、状态过滤、真实 sysinfo 采样与退出/PID 复用、阻塞适配器时缓存查询不等待心跳，以及适配器 panic、心跳锁中毒、适配器锁中毒、缓存锁中毒四种故障恢复）。
 - `cargo test --offline -p taovm-control --lib`：66 项通过；`-p taovm-control --test control_channel`：46 项通过。新增 `metrics_view` 形状（缺会话/退出不出现 0 值、计数 `null` 不写成 0、暂停状态、Ubuntu 领域状态说明）与只读参数回归。
 - `cargo test --offline -p taovm-ui --lib`：171 项通过（资源卡单位/比例/“未知”文案、乱序拉取合并、显式折叠选择优先、暂停状态、未知计数、Linux 样本可见性不依赖一次性 UI 状态，以及关窗/“放弃并退出”后拒绝在途样本且禁止再采样的闸门回归）。
 - `cargo test --offline -p taovm-cli --lib`：8 项通过（含“无采样不打印 0%、计数不可读打印破折号”摘要）。
-- `cargo test --offline -p taovm-mcp`：11 项纯逻辑 + 2 项外部流程（`tools/list` 35 个工具）通过。
+- `cargo test --offline -p taovm-mcp`：11 项纯逻辑 + 2 项外部流程（`tools/list` 36 个工具）通过。
 - `cargo check --offline -p taovm-cli -p taovm-mcp -p taovm-desktop` 通过；定向 `cargo clippy --offline --all-targets -- -D warnings`（stambha/application/control/manager/ui/cli/mcp）与 `cargo fmt --all -- --check`、`cargo xtask architecture` 通过。
 - 仍未执行：真实 macOS/Ubuntu 来宾上的长期采样、真实 GUI 窗口与计划 §9.2 整机性能基线（需要在真实宿主机上按固定硬件/缓存测量），100 台运行机器的许可读取/采样耗时；未跑全量 workspace 测试与 release 构建。
 

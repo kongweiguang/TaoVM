@@ -62,11 +62,12 @@ use taovm_application::{
     RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
     RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
     SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
-    ShortcutDispatch, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation,
-    SnapshotObserver, SnapshotOrigin, SnapshotReadiness, SnapshotRunId, SnapshotService,
-    SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError,
-    UbuntuInstallStatus, UbuntuStartRequest, UpdateResult, WorkbenchBackend, WorkbenchPreferences,
-    WorkspaceDiagnostics,
+    ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
+    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotReadiness,
+    SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
+    StartResult, StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -371,6 +372,31 @@ impl Manager {
             .map(|entry| entry.machine_id)
             .collect();
         let mut notices = Vec::new();
+        // 克隆现场是持久事实：上次进程在克隆中退出时，后台线程已经不在了。
+        // 在打开工作台时把仍为 running 的现场收敛为 failed，否则目标机器的启动
+        // 门禁会永远把它当成“正在克隆”。只改状态，不删除任何磁盘或机器。
+        for machine in service.list_machines().map_err(ManagerError::from)? {
+            match snapshot::reconcile_interrupted(
+                store.data_root(),
+                machine.id(),
+                taovm_domain::Timestamp::from_millis(
+                    taovm_application::Clock::now(&SystemClock).millis(),
+                ),
+            ) {
+                Ok(true) => notices.push(format!(
+                    "「{}」上次从快照克隆时被中断；目标机器与已写出的内容已保留，可检查后重新克隆",
+                    machine.name().as_str()
+                )),
+                Ok(false) => {}
+                // 收敛失败不能把整个工作台堵在启动阶段：保留原现场并在启动通知里
+                // 说明；目标机器的启动门禁仍会按 running 现场拒绝启动。
+                Err(error) => notices.push(format!(
+                    "「{}」的克隆现场未能收敛：{}",
+                    machine.name().as_str(),
+                    error.message()
+                )),
+            }
+        }
         for repair in &projection_report.repairs {
             notices.push(format!(
                 "已修复虚拟机 {} 的派生文件（{}）",
@@ -673,6 +699,20 @@ impl SnapshotObserver for TeeSnapshotObserver {
     }
 }
 
+/// 克隆进度的同帧转发器；与快照复制同样的理由。
+struct TeeCloneObserver {
+    first: Arc<dyn SnapshotCloneObserver>,
+    second: Arc<dyn SnapshotCloneObserver>,
+}
+
+impl SnapshotCloneObserver for TeeCloneObserver {
+    /// 两个实现都只存最后一帧（无 I/O），因此这里直接顺序转发。
+    fn observe(&self, progress: taovm_application::SnapshotCloneProgress) {
+        self.first.observe(progress);
+        self.second.observe(progress);
+    }
+}
+
 impl ManagerBackend {
     /// Desktop actions all use the desktop holder. A future second window can
     /// pass a distinct label without changing the lease rule.
@@ -832,6 +872,22 @@ impl ManagerBackend {
             )
             .retryable(true)
             .with_hint("等快照结束或先在快照页取消它；复制系统盘期间不会同时启动或安装"));
+        }
+        Ok(())
+    }
+
+    /// 启动前的克隆门禁：目标机器仍在复制/发布时不得启动。
+    ///
+    /// 安装记录只在发布阶段最后写入；如果只依赖“记录不存在”会允许用户在复制完成前
+    /// 启动目标，QEMU 可能读到半份磁盘。这里读取目标机器的持久 `clone/clone.json`，
+    /// 只有 `complete` 或没有克隆现场才放行。失败/取消的现场也不会被当成可启动。
+    fn ensure_clone_complete(&self, id: MachineId, action: &str) -> Result<(), ServiceError> {
+        if let Some(reason) = snapshot::clone_start_blocker(self.store.data_root(), id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("不能{action}：{reason}"),
+            )
+            .with_hint("保留克隆现场并重新克隆；半成品不会作为启动来源"));
         }
         Ok(())
     }
@@ -1157,6 +1213,7 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError> {
         self.ensure_no_snapshot_run(id, "启动虚拟机")?;
+        self.ensure_clone_complete(id, "启动虚拟机")?;
         self.ensure_no_install_session(id, "启动虚拟机")?;
         let result = self
             .service
@@ -1971,6 +2028,62 @@ impl WorkbenchBackend for ManagerBackend {
             .verify(id, snapshot, cancel, observer.as_ref())
     }
 
+    /// 只读克隆判定：不创建机器、不写快照。
+    fn snapshot_clone_readiness(
+        &self,
+        source: MachineId,
+        snapshot: SnapshotId,
+    ) -> Result<SnapshotCloneReadiness, ServiceError> {
+        self.snapshots.clone_readiness(source, snapshot)
+    }
+
+    /// 从已核验快照克隆成新机器；工作台在后台执行器上调用。
+    ///
+    /// 与 `snapshot_create` 一样登记到同一张运行表：控制通道能看到工作台正在克隆，
+    /// 来源机器上的启动/安装也会按“正在复制”得到提示性拒绝。
+    fn snapshot_clone(
+        &self,
+        request: SnapshotCloneRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotCloneObserver>,
+    ) -> Result<SnapshotCloneReport, ServiceError> {
+        let source = request.source_machine_id;
+        let progress = Arc::new(snapshot::tasks::ProgressCell::default());
+        let (mut reservation, _status) = {
+            let _gate = self
+                .coordination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.ensure_snapshot_source_quiet(source)?;
+            self.snapshot_runs.begin_run(
+                source,
+                taovm_application::SnapshotTaskKind::Clone,
+                SnapshotOrigin::Desktop,
+                None,
+                request.name.as_deref(),
+                cancel,
+                progress.clone(),
+            )?
+        };
+        let tee = Arc::new(TeeCloneObserver {
+            first: observer,
+            second: progress as Arc<dyn SnapshotCloneObserver>,
+        });
+        let result = self
+            .snapshots
+            .clone_from_snapshot(&request, cancel, tee.as_ref());
+        reservation.complete_clone(result.clone());
+        result
+    }
+
+    /// 目标机器上的持久克隆现场；用于重开后显示“克隆中/失败/完成”。
+    fn snapshot_clone_status(
+        &self,
+        target: MachineId,
+    ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        self.snapshots.clone_status(target)
+    }
+
     /// 同一瞬间的后台快照事实：当前运行 + 最近一次终态。
     ///
     /// 为什么不在 trait 里拆成两个方法：`running` 与 `last_run` 是同一张登记表的两个
@@ -2001,6 +2114,24 @@ impl WorkbenchBackend for ManagerBackend {
         self.ensure_snapshot_source_quiet(request.machine_id)?;
         self.snapshot_runs
             .start(self.snapshots.clone(), request, client)
+    }
+
+    /// 控制通道受理从已核验快照克隆成新机器。
+    ///
+    /// 与快照创建共用登记表与协调锁：来源机器正在拍快照/克隆时不会并行开始第二个
+    /// 复制；取消与策略停止也走同一套所有权检查。
+    fn snapshot_start_clone(
+        &self,
+        request: SnapshotCloneRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let _gate = self
+            .coordination
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_snapshot_source_quiet(request.source_machine_id)?;
+        self.snapshot_runs
+            .start_clone(self.snapshots.clone(), request, client)
     }
 
     /// 控制入口取消：只取消同一客户端受理、且调用方刚观察到的那一条运行。

@@ -1055,10 +1055,10 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 35 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
+    // 36 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 +
     // P19d 的 5 项应用/窗口 + P11 的 1 项资源查询。这个数字是外部客户端实际看到
     // 的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 35, "{names:?}");
+    assert_eq!(names.len(), 36, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1093,6 +1093,8 @@ fn external_cli_and_mcp_flow() {
         "snapshot_list",
         "snapshot_create",
         "snapshot_cancel",
+        // P21：从已核验快照克隆成新机器。
+        "vm_clone",
         // P19d：应用目录、启动、独立窗口与聚焦。
         "app_list",
         "app_launch",
@@ -1108,7 +1110,6 @@ fn external_cli_and_mcp_flow() {
     // Destructive and consent-bound tools are absent by construction.
     for withheld in [
         "vm_delete",
-        "vm_clone",
         "share_mount",
         "guest_exec",
         "install_start",

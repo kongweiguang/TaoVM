@@ -138,14 +138,16 @@ pub use shares::{
 };
 pub use snapshot::{
     InstallProcessFact, InstallStateFact, InstallUnreadableReason, MAX_CONCURRENT_SNAPSHOT_TASKS,
-    MAX_SNAPSHOTS_PER_MACHINE, NoopSnapshotObserver, QuiescenceFacts, RecoveryLockFact,
-    RunPermitFact, SNAPSHOT_ISSUE_TEXT_MAX_CHARS, SNAPSHOT_LABEL_MAX_CHARS,
-    SNAPSHOT_SCHEMA_VERSION, SnapshotBlocker, SnapshotBlockerCode, SnapshotCreateRequest,
+    MAX_SNAPSHOTS_PER_MACHINE, NoopSnapshotCloneObserver, NoopSnapshotObserver, QuiescenceFacts,
+    RecoveryLockFact, RunPermitFact, SNAPSHOT_ISSUE_TEXT_MAX_CHARS, SNAPSHOT_LABEL_MAX_CHARS,
+    SNAPSHOT_MIN_CLONE_SCHEMA, SNAPSHOT_SCHEMA_VERSION, SnapshotBlocker, SnapshotBlockerCode,
+    SnapshotCloneObserver, SnapshotCloneProgress, SnapshotCloneReadiness, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCloneState, SnapshotCloneStatus, SnapshotCreateRequest,
     SnapshotEntry, SnapshotEntryIssue, SnapshotIssue, SnapshotLibrary, SnapshotObservation,
     SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotReadiness,
     SnapshotRunId, SnapshotRunOutcome, SnapshotRunState, SnapshotService, SnapshotState,
-    SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, default_snapshot_label,
-    evaluate_quiescence, normalize_snapshot_label,
+    SnapshotTaskKind, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
+    default_clone_name, default_snapshot_label, evaluate_quiescence, normalize_snapshot_label,
 };
 /// Re-exported so callers that construct typed routing values (for example a
 /// desktop test or a future CLI) do not need a direct domain dependency.

@@ -30,8 +30,9 @@ use std::sync::{Arc, Mutex};
 use taovm_application::{
     CancelToken, EngineAvailability, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
     METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS, MachineList, MachineMetrics,
-    MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCreateRequest,
-    SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus, WorkbenchBackend,
+    MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCloneRequest,
+    SnapshotCreateRequest, SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus,
+    WorkbenchBackend,
     app_control::{self, AppControlOutcome, AppWindowRecord, AppWindowRequestView},
     apps::{AppsSnapshot, OpenMode},
 };
@@ -502,6 +503,46 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 "vm_id": machine.id().canonical(),
                 "task": snapshot_task_json(machine.id(), &status),
                 "next": "取消在下一个块边界生效；已写入的未完成内容保留，可由用户显式重试",
+            }))
+        }
+        // 从已核验快照克隆成新机器。和创建快照一样只受理：整盘复制远超一次请求
+        // 时限；真实结果由 snapshot_list 的 running/last_run 与目标机器的
+        // clone/clone.json 回答。
+        ControlOp::VmClone => {
+            let request: args::CloneVmArgs = args::decode(args)?;
+            if !request.confirm {
+                return Err(ControlError::invalid(
+                    "克隆需要显式 confirm=true：会写入新磁盘并创建一台新虚拟机",
+                )
+                .with_hint("确认来源快照、目标名称与磁盘占用后重试；原机与原快照不会被修改"));
+            }
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let snapshot = parse_snapshot_id(&request.snapshot_id)?;
+            let name = request
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if let Some(name) = name
+                && name.chars().count() > SNAPSHOT_LABEL_MAX_CHARS
+            {
+                return Err(ControlError::invalid(format!(
+                    "新机器名称最多 {SNAPSHOT_LABEL_MAX_CHARS} 个字符"
+                ))
+                .with_hint("缩短名称后重试；名称只用于展示，不进入磁盘目录"));
+            }
+            let clone_request =
+                SnapshotCloneRequest::confirmed_as(machine.id(), snapshot, name.map(str::to_owned));
+            let status = ctx
+                .backend
+                .snapshot_start_clone(clone_request, Some(ctx.caller.client_id.clone()))?;
+            Ok(json!({
+                "accepted": true,
+                "completed": false,
+                "vm_id": machine.id().canonical(),
+                "snapshot_id": snapshot.canonical(),
+                "task": snapshot_task_json(machine.id(), &status),
+                "next": "克隆在后台进行；用 snapshot_list 查看阶段与 last_run。成功时 last_run.target_machine_id 是新机器；原机与原快照未被修改",
             }))
         }
         ControlOp::AppList => {
@@ -1353,6 +1394,9 @@ fn snapshot_entry_json(entry: &SnapshotEntry) -> Value {
         "disk_name": entry.disk_name,
         "verified_at_ms": entry.verified_at.map(|time| time.millis()),
         "verify_ok": entry.verify_ok,
+        "boot_volume_bytes": entry.boot_volume_bytes,
+        "clone_ready": entry.clone_ready,
+        "clone_blocker": entry.clone_blocker,
         "usable": entry.is_usable(),
         "can_retry": entry.can_retry(),
         // 结构化类别优先：文本可能来自磁盘上不可信的进度记录，调用方按码分支。
@@ -1368,6 +1412,8 @@ fn snapshot_task_json(id: MachineId, status: &SnapshotTaskStatus) -> Value {
     json!({
         "task_id": status.task_id.get(),
         "vm_id": id.canonical(),
+        "task_kind": status.task_kind.as_str(),
+        "task_kind_label": status.task_kind.label(),
         "origin": status.origin.as_str(),
         "label": status.label,
         "phase": status.phase.as_str(),
@@ -1389,6 +1435,10 @@ fn snapshot_last_run_json(outcome: &SnapshotRunOutcome) -> Value {
         "task_id": outcome.task_id.get(),
         "vm_id": outcome.machine_id.canonical(),
         "origin": outcome.origin.as_str(),
+        "task_kind": outcome.task_kind.as_str(),
+        "task_kind_label": outcome.task_kind.label(),
+        "target_machine_id": outcome.target_machine_id.map(|id| id.canonical()),
+        "target_name": outcome.target_name,
         "label": outcome.label,
         "state": outcome.state.as_str(),
         "state_label": outcome.state.label(),

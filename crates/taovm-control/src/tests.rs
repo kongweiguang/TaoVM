@@ -75,11 +75,10 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 35 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
-    // P19d 的 5 项应用/窗口 + P11 的 1 项资源查询。清单长度是刻意断言的：
-    // 新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”
-    // 静默通过。
-    assert_eq!(ControlOp::ALL.len(), 35);
+    // 36 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 5 项应用/窗口 + P11 的 1 项资源查询。清单长度是刻意断言的：新增一个操作
+    // 必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”静默通过。
+    assert_eq!(ControlOp::ALL.len(), 36);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -90,7 +89,6 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "install_start",
         "install_retry",
         "install_cancel",
-        "vm_clone",
         "share_mount",
         "guest_exec",
         "file_read",

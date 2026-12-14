@@ -34,9 +34,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use taovm_application::{
-    CancelToken, Clock, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry, SnapshotObserver,
-    SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotRunId, SnapshotRunOutcome,
-    SnapshotService, SnapshotTaskStatus, normalize_snapshot_label,
+    CancelToken, Clock, ServiceErrorCode, SnapshotCloneReport, SnapshotCloneRequest,
+    SnapshotCreateRequest, SnapshotEntry, SnapshotObserver, SnapshotOrigin, SnapshotPhase,
+    SnapshotProgress, SnapshotRunId, SnapshotRunOutcome, SnapshotService, SnapshotTaskKind,
+    SnapshotTaskStatus, normalize_snapshot_label,
 };
 use taovm_domain::{MachineId, Timestamp};
 
@@ -58,6 +59,21 @@ impl SnapshotObserver for ProgressCell {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *last = Some(progress);
+    }
+}
+
+impl taovm_application::SnapshotCloneObserver for ProgressCell {
+    /// 克隆进度复用同一张阶段/字节表；界面和控制通道只需要一套进度事实。
+    fn observe(&self, progress: taovm_application::SnapshotCloneProgress) {
+        <Self as SnapshotObserver>::observe(
+            self,
+            SnapshotProgress {
+                phase: progress.phase,
+                bytes_done: progress.bytes_done,
+                bytes_total: progress.bytes_total,
+                written_bytes: progress.written_bytes,
+            },
+        );
     }
 }
 
@@ -83,6 +99,8 @@ struct Running {
     task_id: SnapshotRunId,
     machine_id: MachineId,
     origin: SnapshotOrigin,
+    /// 这次运行是复制快照还是克隆新机器。终态必须按同一种类型构造。
+    kind: SnapshotTaskKind,
     /// 受理这条运行的控制客户端；工作台受理时为 `None`。只用于精确撤销，不是凭据。
     client: Option<String>,
     label: Option<String>,
@@ -94,9 +112,10 @@ struct Running {
 impl Running {
     /// 当前事实。`cancel_requested` 只在取消入口置位，进度更新不会清掉它。
     fn status(&self) -> SnapshotTaskStatus {
-        let base = SnapshotTaskStatus::accepted(
+        let base = SnapshotTaskStatus::accepted_with_kind(
             self.task_id,
             self.machine_id,
+            self.kind,
             self.origin,
             self.label.clone(),
             self.started_at,
@@ -120,6 +139,18 @@ impl Running {
 struct Registry {
     runs: BTreeMap<MachineId, Running>,
     last: BTreeMap<MachineId, SnapshotRunOutcome>,
+}
+
+/// 一次完成事件的结果类型。用来让同一张登记表收尾两种长任务，而不把克隆结果
+/// 伪装成快照条目。
+enum RunProduct<'a> {
+    Snapshot(Result<&'a SnapshotEntry, &'a ServiceError>),
+    Clone(Result<&'a SnapshotCloneReport, &'a ServiceError>),
+}
+
+/// 完成事件的归属：只有当前登记的同一个 `task_id` 才能写终态。
+struct Owner {
+    task_id: SnapshotRunId,
 }
 
 /// 运行登记表。所有方法都在调用线程上快速返回，不复制磁盘。
@@ -192,6 +223,32 @@ impl SnapshotRuns {
         cancel: &CancelToken,
         progress: Arc<ProgressCell>,
     ) -> Result<(RunReservation, SnapshotTaskStatus), ServiceError> {
+        self.begin_run(
+            machine_id,
+            SnapshotTaskKind::Create,
+            origin,
+            client,
+            request.label.as_deref(),
+            cancel,
+            progress,
+        )
+    }
+
+    /// 登记一次运行（创建快照或克隆）。返回的守卫在离开作用域时撤销登记。
+    ///
+    /// 调用方必须已经在同一临界区内确认“没有安装会话、没有别的运行”，否则两个
+    /// 检查各自通过后仍会同时开始。守卫与运行同寿命，所以这里不接受“登记后忘记清理”。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_run(
+        self: &Arc<Self>,
+        machine_id: MachineId,
+        kind: SnapshotTaskKind,
+        origin: SnapshotOrigin,
+        client: Option<String>,
+        raw_label: Option<&str>,
+        cancel: &CancelToken,
+        progress: Arc<ProgressCell>,
+    ) -> Result<(RunReservation, SnapshotTaskStatus), ServiceError> {
         let mut registry = self
             .registry
             .lock()
@@ -199,18 +256,19 @@ impl SnapshotRuns {
         if registry.runs.contains_key(&machine_id) {
             return Err(ServiceError::new(
                 ServiceErrorCode::OperationInProgress,
-                "这台机器已有一个快照任务在进行",
+                "这台机器已有一个快照或克隆任务在进行",
             )
             .retryable(true)
-            .with_hint("用 snapshot_list 查看进度，或先取消该任务；同一台机器不会并行复制系统盘"));
+            .with_hint("用 snapshot_list 查看进度，或先取消该任务；同一台机器不会并行复制磁盘"));
         }
         let task_id = SnapshotRunId::from_counter(self.next_id.fetch_add(1, Ordering::SeqCst));
         let running = Running {
             task_id,
             machine_id,
             origin,
+            kind,
             client,
-            label: request.label.as_deref().and_then(normalize_snapshot_label),
+            label: raw_label.and_then(normalize_snapshot_label),
             started_at: self.clock.now(),
             cancel: cancel.clone(),
             progress,
@@ -241,12 +299,7 @@ impl SnapshotRuns {
     /// `task_id` 是迟到事件的判断依据：只有当前登记的那条运行才能把自己的终态写进去。
     /// 如果一个旧守卫（或一个晚到的完成）带着已不存在的 `task_id` 进来，它既不会
     /// 移除新运行，也不会用旧结局覆盖新状态。
-    fn finish(
-        &self,
-        task_id: SnapshotRunId,
-        machine_id: MachineId,
-        result: Result<&SnapshotEntry, &ServiceError>,
-    ) {
+    fn finish_product(&self, product: RunProduct<'_>, machine_id: MachineId, owner: Owner) {
         let mut registry = self
             .registry
             .lock()
@@ -254,7 +307,7 @@ impl SnapshotRuns {
         let owns_machine = registry
             .runs
             .get(&machine_id)
-            .is_some_and(|running| running.task_id == task_id);
+            .is_some_and(|running| running.task_id == owner.task_id);
         if !owns_machine {
             // 迟到的完成（已被新运行取代、或这台机器没在跑）：丢弃，不改任何状态。
             return;
@@ -263,26 +316,63 @@ impl SnapshotRuns {
             return;
         };
         let finished_at = self.clock.now();
-        let outcome = match result {
-            Ok(entry) => SnapshotRunOutcome::succeeded(
+        let outcome = match product {
+            RunProduct::Snapshot(Ok(entry)) => SnapshotRunOutcome::succeeded(
                 running.task_id,
                 entry,
                 running.origin,
                 running.started_at,
                 finished_at,
             ),
-            Err(error) => SnapshotRunOutcome::failed(
+            RunProduct::Snapshot(Err(error)) => SnapshotRunOutcome::failed(
                 running.task_id,
                 running.machine_id,
                 running.origin,
+                running.kind,
                 running.label.clone(),
                 running.progress.phase(),
                 error,
                 running.started_at,
                 finished_at,
             ),
+            RunProduct::Clone(Ok(report)) => SnapshotRunOutcome::clone_succeeded(
+                running.task_id,
+                running.machine_id,
+                report,
+                running.origin,
+                running.started_at,
+                finished_at,
+            ),
+            RunProduct::Clone(Err(error)) => {
+                let mut outcome = SnapshotRunOutcome::failed(
+                    running.task_id,
+                    running.machine_id,
+                    running.origin,
+                    running.kind,
+                    running.label.clone(),
+                    running.progress.phase(),
+                    error,
+                    running.started_at,
+                    finished_at,
+                );
+                // 目标机器已经创建时，失败终态也必须带出它的标识；否则控制端只能
+                // 看到失败，不能定位需要用户检查/保留的目标机器。
+                outcome.target_machine_id = error.target_machine();
+                outcome
+            }
         };
         registry.last.insert(machine_id, outcome);
+    }
+
+    /// 测试与旧调用使用的快照完成入口；保留原来的形状，内部转成产品事件。
+    #[cfg(test)]
+    fn finish(
+        &self,
+        task_id: SnapshotRunId,
+        machine_id: MachineId,
+        result: Result<&SnapshotEntry, &ServiceError>,
+    ) {
+        self.finish_product(RunProduct::Snapshot(result), machine_id, Owner { task_id });
     }
 
     /// 工作台取消：用户拥有这台机器，可以停止任何来源的运行。
@@ -440,6 +530,53 @@ impl SnapshotRuns {
             .with_hint("确认系统资源充足后重试；没有启动任何复制")),
         }
     }
+
+    /// 在后台线程上受理并开始一次由控制入口发起的克隆。
+    ///
+    /// 与 `start` 共用同一张登记表：同一台来源机器不会同时拍快照又克隆；取消/接管/撤销
+    /// 也走同一套所有权检查。克隆结果不是 `SnapshotEntry`，所以终态单独构造。
+    pub(crate) fn start_clone(
+        self: &Arc<Self>,
+        service: Arc<SnapshotService>,
+        request: SnapshotCloneRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let machine_id = request.source_machine_id;
+        let cancel = CancelToken::new();
+        let progress = Arc::new(ProgressCell::default());
+        let (reservation, status) = self.begin_run(
+            machine_id,
+            SnapshotTaskKind::Clone,
+            SnapshotOrigin::Control,
+            client,
+            request.name.as_deref(),
+            &cancel,
+            progress.clone(),
+        )?;
+        let worker_progress: Arc<dyn taovm_application::SnapshotCloneObserver> = progress;
+        let worker_cancel = cancel;
+        let worker_request = request;
+        let spawned = std::thread::Builder::new()
+            .name("taovm-clone".to_owned())
+            .spawn(move || {
+                let mut reservation = reservation;
+                let result = service.clone_from_snapshot(
+                    &worker_request,
+                    &worker_cancel,
+                    worker_progress.as_ref(),
+                );
+                reservation.complete_clone(result);
+            });
+        match spawned {
+            Ok(_) => Ok(status),
+            Err(error) => Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("无法启动克隆工作线程：{error}"),
+            )
+            .retryable(true)
+            .with_hint("确认系统资源充足后重试；没有创建新机器")),
+        }
+    }
 }
 
 impl Drop for SnapshotRuns {
@@ -475,12 +612,29 @@ impl RunReservation {
     /// 终态只写一次：`complete` 把本守卫的 `task_id` 交给登记表，登记表按它判断
     /// 这条运行是否仍然是这台机器的当前运行。
     pub(crate) fn complete(&mut self, result: Result<SnapshotEntry, ServiceError>) {
-        self.runs.finish(
-            self.task_id,
-            self.machine_id,
-            match &result {
+        self.runs.finish_product(
+            RunProduct::Snapshot(match &result {
                 Ok(entry) => Ok(entry),
                 Err(error) => Err(error),
+            }),
+            self.machine_id,
+            Owner {
+                task_id: self.task_id,
+            },
+        );
+        self.finished = true;
+    }
+
+    /// 克隆运行的终态。目标机器标识随结果返回，调用方不需要再猜。
+    pub(crate) fn complete_clone(&mut self, result: Result<SnapshotCloneReport, ServiceError>) {
+        self.runs.finish_product(
+            RunProduct::Clone(match &result {
+                Ok(report) => Ok(report),
+                Err(error) => Err(error),
+            }),
+            self.machine_id,
+            Owner {
+                task_id: self.task_id,
             },
         );
         self.finished = true;
@@ -596,6 +750,7 @@ mod tests {
                 ok: true,
                 checked_bytes: 0,
                 checksum_sha256: None,
+                manifest_sha256: None,
                 verified_at: Timestamp::from_millis(1),
                 issues: Vec::new(),
             })
@@ -774,6 +929,143 @@ mod tests {
                 .unwrap()
                 .cancel_requested
         );
+    }
+
+    /// 克隆受理走同一张登记表：终态必须指向新机器，而不是伪造一个快照条目。
+    #[test]
+    fn clone_run_records_the_target_machine_in_its_outcome() {
+        struct CloneWorkspace;
+        impl SnapshotWorkspace for CloneWorkspace {
+            fn readiness(&self, _id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+                Ok(SnapshotReadiness::default())
+            }
+            fn library(&self, _id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+                Ok(SnapshotLibrary::default())
+            }
+            fn create(
+                &self,
+                _request: &SnapshotCreateRequest,
+                _cancel: &CancelToken,
+                _observer: &dyn SnapshotObserver,
+            ) -> Result<SnapshotEntry, ServiceError> {
+                Err(ServiceError::new(ServiceErrorCode::SnapshotFailed, "不用"))
+            }
+            fn verify(
+                &self,
+                _machine_id: MachineId,
+                _id: SnapshotId,
+                _cancel: &CancelToken,
+                _observer: &dyn SnapshotObserver,
+            ) -> Result<SnapshotVerifyReport, ServiceError> {
+                Err(ServiceError::new(ServiceErrorCode::SnapshotFailed, "不用"))
+            }
+            fn clone_from_snapshot(
+                &self,
+                request: &taovm_application::SnapshotCloneRequest,
+                _cancel: &CancelToken,
+                _observer: &dyn taovm_application::SnapshotCloneObserver,
+            ) -> Result<taovm_application::SnapshotCloneReport, ServiceError> {
+                let target = MachineId::new_v4();
+                Ok(taovm_application::SnapshotCloneReport {
+                    source_machine_id: request.source_machine_id,
+                    snapshot_id: request.snapshot_id,
+                    target_machine_id: target,
+                    target_name: "副本".to_owned(),
+                    target_revision: 3,
+                    disk_bytes: 1,
+                    copied_bytes: 1,
+                    disk_sha256: "a".repeat(64),
+                    boot_volume_bytes: 0,
+                    completed_at: Timestamp::from_millis(2),
+                    warnings: Vec::new(),
+                })
+            }
+        }
+        let service = Arc::new(SnapshotService::new(
+            Arc::new(CloneWorkspace),
+            Arc::new(FixedClock),
+        ));
+        let runs = Arc::new(SnapshotRuns::new(Arc::new(FixedClock)));
+        let source = MachineId::new_v4();
+        let snapshot = SnapshotId::new_v4();
+        let status = runs
+            .start_clone(
+                service,
+                taovm_application::SnapshotCloneRequest::confirmed_as(source, snapshot, None),
+                Some("client-a".to_owned()),
+            )
+            .expect("clone accepted");
+        assert_eq!(status.machine_id, source);
+        let outcome = wait_finished(&runs, source);
+        assert_eq!(outcome.task_id, status.task_id);
+        assert_eq!(outcome.task_kind, SnapshotTaskKind::Clone);
+        assert!(outcome.target_machine_id.is_some());
+        assert_eq!(outcome.target_name.as_deref(), Some("副本"));
+        assert_eq!(outcome.snapshot_id, Some(snapshot));
+    }
+
+    /// 失败克隆已创建目标机器时，终态必须带出目标标识供控制端定位。
+    #[test]
+    fn failed_clone_outcome_keeps_the_created_target_machine_id() {
+        struct FailCloneWorkspace {
+            target: MachineId,
+        }
+        impl SnapshotWorkspace for FailCloneWorkspace {
+            fn readiness(&self, _id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+                Ok(SnapshotReadiness::default())
+            }
+            fn library(&self, _id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+                Ok(SnapshotLibrary::default())
+            }
+            fn create(
+                &self,
+                _request: &SnapshotCreateRequest,
+                _cancel: &CancelToken,
+                _observer: &dyn SnapshotObserver,
+            ) -> Result<SnapshotEntry, ServiceError> {
+                Err(ServiceError::new(ServiceErrorCode::SnapshotFailed, "不用"))
+            }
+            fn verify(
+                &self,
+                _machine_id: MachineId,
+                _id: SnapshotId,
+                _cancel: &CancelToken,
+                _observer: &dyn SnapshotObserver,
+            ) -> Result<SnapshotVerifyReport, ServiceError> {
+                Err(ServiceError::new(ServiceErrorCode::SnapshotFailed, "不用"))
+            }
+            fn clone_from_snapshot(
+                &self,
+                _request: &taovm_application::SnapshotCloneRequest,
+                _cancel: &CancelToken,
+                _observer: &dyn taovm_application::SnapshotCloneObserver,
+            ) -> Result<taovm_application::SnapshotCloneReport, ServiceError> {
+                Err(
+                    ServiceError::new(ServiceErrorCode::SnapshotFailed, "复制失败")
+                        .with_target_machine(self.target),
+                )
+            }
+        }
+        let target = MachineId::new_v4();
+        let service = Arc::new(SnapshotService::new(
+            Arc::new(FailCloneWorkspace { target }),
+            Arc::new(FixedClock),
+        ));
+        let runs = Arc::new(SnapshotRuns::new(Arc::new(FixedClock)));
+        let source = MachineId::new_v4();
+        runs.start_clone(
+            service,
+            taovm_application::SnapshotCloneRequest::confirmed_as(
+                source,
+                SnapshotId::new_v4(),
+                None,
+            ),
+            None,
+        )
+        .expect("clone accepted");
+        let outcome = wait_finished(&runs, source);
+        assert_eq!(outcome.state, taovm_application::SnapshotRunState::Failed);
+        assert_eq!(outcome.target_machine_id, Some(target));
     }
 
     /// 门禁失败也必须留下可查的终态：客户端受理后不能“什么也查不到”。

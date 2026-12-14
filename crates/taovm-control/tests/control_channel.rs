@@ -1043,6 +1043,8 @@ struct SnapshotProbe {
     machines: Mutex<Vec<Machine>>,
     /// 每次受理收到的客户端标识（`None` = 无声明）。
     started_clients: Mutex<Vec<Option<String>>>,
+    /// 克隆受理收到的请求，用于确认控制入口没有改写来源/确认字段。
+    clone_requests: Mutex<Vec<taovm_application::SnapshotCloneRequest>>,
     /// 本进程内的运行序号（与真登记表一样接受时分配）。
     next_task: std::sync::atomic::AtomicU64,
     /// 受理时记录的客户端（模拟登记表的归属；`running` 本身不带客户端）。
@@ -1106,6 +1108,11 @@ impl SnapshotProbe {
             .lock()
             .expect("started clients")
             .clone()
+    }
+
+    /// 克隆受理收到的请求。
+    fn clone_requests(&self) -> Vec<taovm_application::SnapshotCloneRequest> {
+        self.clone_requests.lock().expect("clone requests").clone()
     }
 
     /// 分配一个运行序号。
@@ -1811,6 +1818,30 @@ impl WorkbenchBackend for SlowWriteBackend {
             .push(client);
         // 受理不写盘；阶段停在“核对来源”，字节数为零。
         status.cancel_requested = false;
+        Ok(status)
+    }
+
+    /// 控制入口受理克隆：记录原样请求并返回一个 clone 任务。
+    fn snapshot_start_clone(
+        &self,
+        request: taovm_application::SnapshotCloneRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        self.snap
+            .clone_requests
+            .lock()
+            .expect("clone requests")
+            .push(request.clone());
+        let status = SnapshotTaskStatus::accepted_with_kind(
+            self.snap.next_task_id(),
+            request.source_machine_id,
+            taovm_application::SnapshotTaskKind::Clone,
+            SnapshotOrigin::Control,
+            request.name.clone(),
+            Timestamp::from_millis(7),
+        );
+        *self.snap.running.lock().expect("running") = Some(status.clone());
+        *self.snap.running_client.lock().expect("running client") = client;
         Ok(status)
     }
 
@@ -2900,6 +2931,9 @@ async fn snapshot_list_redacts_host_paths_from_untrusted_text() {
             disk_name: Some("system.raw".to_owned()),
             verified_at: None,
             verify_ok: None,
+            boot_volume_bytes: 0,
+            clone_ready: false,
+            clone_blocker: Some("未完成的快照不能克隆".to_owned()),
             issue_kind: Some(taovm_application::SnapshotEntryIssue::AttemptCancelled),
             // 中文紧贴盘符：审查复现的形态，旧规则会漏掉。
             issue: Some(format!("复制{data_root}\\snapshots\\a 不可读")),
@@ -2915,6 +2949,7 @@ async fn snapshot_list_redacts_host_paths_from_untrusted_text() {
         taovm_application::SnapshotRunId::from_counter(99),
         machine_id,
         SnapshotOrigin::Control,
+        taovm_application::SnapshotTaskKind::Create,
         None,
         SnapshotPhase::Preparing,
         &ServiceError::new(
@@ -2959,6 +2994,61 @@ async fn snapshot_list_redacts_host_paths_from_untrusted_text() {
     stop_backend_host(task, &console).await;
 }
 
+/// `vm_clone` 控制入口：没确认必须拒绝，确认后只受理并原样传下来源与目标名。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_clone_requires_confirmation_and_accepts_a_background_task() {
+    let root = TempRoot::new("clone-control");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("克隆源");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "clone-client", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let snapshot = SnapshotId::new_v4();
+
+    let refused = client
+        .call(
+            ControlOp::VmClone,
+            json!({
+                "vm_id": machine_id.canonical(),
+                "snapshot_id": snapshot.canonical(),
+                "confirm": false,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("confirm=false must be refused");
+    assert_eq!(refused.code(), codes::INVALID_REQUEST);
+    assert!(probe.clone_requests().is_empty());
+
+    let accepted = client
+        .call(
+            ControlOp::VmClone,
+            json!({
+                "vm_id": machine_id.canonical(),
+                "snapshot_id": snapshot.canonical(),
+                "name": "副本",
+                "confirm": true,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_clone");
+    assert_eq!(accepted["accepted"], json!(true));
+    assert_eq!(accepted["completed"], json!(false));
+    assert_eq!(accepted["task"]["task_kind"], json!("clone"));
+    let requests = probe.clone_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].confirmed);
+    assert_eq!(requests[0].source_machine_id, machine_id);
+    assert_eq!(requests[0].snapshot_id, snapshot);
+    assert_eq!(requests[0].name.as_deref(), Some("副本"));
+
+    stop_backend_host(task, &console).await;
+}
+
 /// `snapshot_list` 必须一次读取 running 与 last_run。
 ///
 /// 两次读取会在“上一条结束、下一条受理”的窗口里把两次不同的运行拼进同一个响应，
@@ -2985,6 +3075,7 @@ async fn snapshot_list_reads_running_and_last_in_one_observation() {
         taovm_application::SnapshotRunId::from_counter(20),
         machine_id,
         SnapshotOrigin::Control,
+        taovm_application::SnapshotTaskKind::Create,
         None,
         SnapshotPhase::Preparing,
         &ServiceError::new(ServiceErrorCode::SnapshotBlocked, "上一条被阻断"),

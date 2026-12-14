@@ -253,8 +253,7 @@ pub fn foreign_input_fields(op: crate::ControlOp, args: &ScreenInputArgs) -> Vec
 
 /// 受理一个停机一致性快照的复制任务。
 ///
-/// 为什么没有“恢复/删除/克隆”字段：这些动作在本阶段没有任何入口，因此请求里也
-/// 没有可以传入的形状；拒绝是结构性的，而不是靠一句运行时检查。
+/// 克隆有独立的 `vm_clone` 形状（必须带快照标识与确认），不会借用本结构。
 /// `retry_of` 只能指向**未完成**条目：适配器先确认该目录没有清单，再由清单的
 /// `create_new` 保证已发布的快照永远不会被覆盖。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +266,24 @@ pub struct SnapshotCreateArgs {
     /// 重试一个未完成快照的标识（snapshot_list 输出）；已完成的条目会被拒绝。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_of: Option<String>,
+}
+
+/// 从已核验快照克隆成新机器。
+///
+/// `confirm` 必须为 `true`：克隆会写入一张新的整盘副本并创建新 UUID；控制客户端
+/// 不能把“发一个请求”当成用户已确认磁盘占用。原机/原快照永远只读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloneVmArgs {
+    /// 快照所属的原虚拟机。
+    pub vm_id: String,
+    /// 要克隆的快照标识（snapshot_list 输出）。
+    pub snapshot_id: String,
+    /// 新机器名称；省略时按“<原名称> 副本”自动生成唯一名称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 用户已确认目标与磁盘影响；必须显式为 true。
+    pub confirm: bool,
 }
 
 /// 取消本进程内由控制入口受理的快照任务。

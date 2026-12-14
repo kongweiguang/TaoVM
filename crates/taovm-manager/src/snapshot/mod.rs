@@ -17,10 +17,14 @@
 //! - 不提供恢复/覆盖/删除/克隆入口；失败与取消只保留现场，由用户显式重试。
 //! - 空间不足、来源变化、校验不一致一律中止并保留现场，绝不做“清理后继续”。
 
+mod boot;
+mod clone;
 mod copy;
 mod manifest;
 mod source;
 pub(crate) mod tasks;
+
+pub(crate) use clone::{clone_start_blocker, reconcile_interrupted};
 
 #[cfg(test)]
 mod tests;
@@ -28,19 +32,20 @@ mod tests;
 use crate::ServiceError;
 use copy::CopyLimits;
 use manifest::{
-    MAX_DOCUMENT_BYTES, SnapshotAttempt, SnapshotLayout, SnapshotManifest, VerifyRecord,
-    verify_record,
+    DirectoryCopy, ImageFacts, MAX_DOCUMENT_BYTES, SnapshotAttempt, SnapshotLayout,
+    SnapshotManifest, VerifyRecord, verify_record,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use taovm_application::{
     CancelToken, Clock, InstallProcessFact, MAX_SNAPSHOTS_PER_MACHINE, MachineOperationLock,
     QuiescenceFacts, RecoveryLockFact, RunPermitFact, SNAPSHOT_ISSUE_TEXT_MAX_CHARS,
-    SNAPSHOT_SCHEMA_VERSION, ServiceErrorCode, SnapshotBlocker, SnapshotBlockerCode,
-    SnapshotCreateRequest, SnapshotEntry, SnapshotEntryIssue, SnapshotIssue, SnapshotLibrary,
-    SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotReadiness, SnapshotState,
-    SnapshotVerifyReport, SnapshotWorkspace, default_snapshot_label, evaluate_quiescence,
-    normalize_snapshot_label,
+    SNAPSHOT_MIN_CLONE_SCHEMA, SNAPSHOT_SCHEMA_VERSION, ServiceErrorCode, SnapshotBlocker,
+    SnapshotBlockerCode, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
+    SnapshotEntryIssue, SnapshotIssue, SnapshotLibrary, SnapshotObserver, SnapshotPhase,
+    SnapshotProgress, SnapshotReadiness, SnapshotState, SnapshotVerifyReport, SnapshotWorkspace,
+    default_snapshot_label, evaluate_quiescence, normalize_snapshot_label,
 };
 use taovm_domain::{GuestFamily, MachineId, SnapshotId};
 use taovm_infrastructure::FileOperationLock;
@@ -52,13 +57,15 @@ use taovm_stambha::process::{ProcessProbe, probe_process};
 ///
 /// 为什么写进清单而不是只写在文档里：恢复阶段与安全审查需要能逐条核对“这台机器的
 /// 密钥/共享目录确实没被带进快照”，而不是依赖读代码。
-const EXCLUDED_ITEMS: [&str; 6] = [
-    "guest_pairing_identity",  // 来宾配对身份与证书
-    "run_session_credentials", // 本次运行的秘密与租户令牌
-    "active_sessions",         // 活动会话、租约与控制台状态
-    "user_shared_folders",     // 用户共享目录及其宿主路径
-    "logs_and_diagnostics",    // 串口/QEMU 日志与诊断包
-    "install_media",           // 安装器介质（只记录回执事实，不复制）
+const EXCLUDED_ITEMS: [&str; 8] = [
+    "guest_pairing_identity",     // 来宾配对身份与证书
+    "run_session_credentials",    // 本次运行的秘密与租户令牌
+    "active_sessions",            // 活动会话、租约与控制台状态
+    "host_control_authorization", // 控制通道授权、客户端身份与撤销记录
+    "port_forwards",              // 宿主回环端口转发规则
+    "user_shared_folders",        // 用户共享目录及其宿主路径
+    "logs_and_diagnostics",       // 串口/QEMU 日志与诊断包
+    "install_media",              // 安装器介质（只记录回执事实，不复制）
 ];
 
 /// 单 PID 身份探测函数；生产固定使用真实进程表，测试注入确定事实。
@@ -346,6 +353,71 @@ impl SnapshotStore {
                         issue = Some(format!("无法读取副本信息：{error}"));
                     }
                 }
+                let mut boot_issue_kind = None;
+                let mut boot_issue = None;
+                let mut boot_volume_bytes = 0_u64;
+                if let Some(boot) = manifest.boot_volume.as_ref() {
+                    boot_volume_bytes = boot.bytes;
+                    match std::fs::symlink_metadata(layout.boot_root(id)) {
+                        Ok(metadata)
+                            if !taovm_restore::fsx::is_link_like(&metadata)
+                                && metadata.is_dir() => {}
+                        Ok(_) => {
+                            boot_issue_kind = Some(SnapshotEntryIssue::BootInvalid);
+                            boot_issue = Some("引导卷副本不是真实目录".to_owned());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            boot_issue_kind = Some(SnapshotEntryIssue::BootMissing);
+                            boot_issue = Some("引导卷副本缺失".to_owned());
+                        }
+                        Err(error) => {
+                            boot_issue_kind = Some(SnapshotEntryIssue::BootInvalid);
+                            boot_issue = Some(format!("无法读取引导卷副本信息：{error}"));
+                        }
+                    }
+                } else if manifest.schema >= 2 {
+                    boot_issue_kind = Some(SnapshotEntryIssue::BootMissing);
+                    boot_issue = Some("清单没有引导卷副本，无法克隆".to_owned());
+                }
+                let verified = verification.as_ref().is_some_and(|record| {
+                    record.ok
+                        && record.schema == SNAPSHOT_SCHEMA_VERSION
+                        && record.checksum_sha256.as_deref() == Some(manifest.disk.sha256.as_str())
+                        && record.checked_bytes == manifest.disk.bytes
+                        && manifest.digest().ok().as_deref() == record.manifest_sha256.as_deref()
+                });
+                let clone_ready = manifest.schema >= SNAPSHOT_MIN_CLONE_SCHEMA
+                    && manifest.boot_volume.is_some()
+                    && manifest.firmware_vars.is_some()
+                    && manifest.nvram.is_some()
+                    && manifest.runtime_lock.is_some()
+                    && manifest.runtime.is_some()
+                    && manifest.spec.is_some()
+                    && verified
+                    && issue_kind.is_none()
+                    && boot_issue_kind.is_none();
+                let clone_blocker = if clone_ready {
+                    None
+                } else if manifest.schema < SNAPSHOT_MIN_CLONE_SCHEMA {
+                    Some("快照由旧版本创建，未包含引导卷与运行时身份；请重新创建快照".to_owned())
+                } else if manifest.boot_volume.is_none() {
+                    Some("快照没有引导卷副本；无法安全重建启动链，请重新创建快照".to_owned())
+                } else if manifest.firmware_vars.is_none() {
+                    Some("快照没有固件变量模板；无法安全重建启动链，请重新创建快照".to_owned())
+                } else if manifest.nvram.is_none() {
+                    Some("快照没有真实 NVRAM；无法证明克隆能按原固件变量启动".to_owned())
+                } else if manifest.runtime_lock.is_none() || manifest.runtime.is_none() {
+                    Some(
+                        "快照没有记录运行时绑定；请先在安装设置中绑定运行时再重新创建快照"
+                            .to_owned(),
+                    )
+                } else if !verified {
+                    Some("快照尚未通过显式校验；请先在列表中执行“校验”".to_owned())
+                } else if boot_issue.is_some() || issue.is_some() {
+                    Some("快照内容不完整；保留现场并创建一个新快照".to_owned())
+                } else {
+                    Some("快照不能作为克隆来源".to_owned())
+                };
                 Ok(SnapshotEntry {
                     id,
                     machine_id,
@@ -363,8 +435,11 @@ impl SnapshotStore {
                     disk_name: Some(manifest.disk.name.clone()),
                     verified_at: verification.as_ref().map(|record| record.verified_at),
                     verify_ok: verification.as_ref().map(|record| record.ok),
-                    issue_kind,
-                    issue,
+                    boot_volume_bytes,
+                    clone_ready,
+                    clone_blocker,
+                    issue_kind: issue_kind.or(boot_issue_kind),
+                    issue: issue.or(boot_issue),
                     warnings: Vec::new(),
                 })
             }
@@ -409,6 +484,9 @@ impl SnapshotStore {
                             disk_name: Some(attempt.disk_name.clone()),
                             verified_at: None,
                             verify_ok: None,
+                            boot_volume_bytes: 0,
+                            clone_ready: false,
+                            clone_blocker: Some("未完成的快照不能克隆".to_owned()),
                             issue_kind: Some(SnapshotEntryIssue::from_attempt_state(attempt.state)),
                             issue: Some(reason),
                             warnings: Vec::new(),
@@ -978,12 +1056,46 @@ impl SnapshotWorkspace for SnapshotStore {
                 );
             }
         }
+        if let Some(boot) = manifest.boot_volume.as_ref() {
+            let (ok, _boot_checked, boot_issues) =
+                boot::verify_directory(&layout.boot_root(id), boot, cancel)?;
+            if !ok {
+                issues.extend(boot_issues);
+            }
+        } else {
+            issues.push("快照没有引导卷副本；无法用于克隆".to_owned());
+        }
+        if let Some(nvram) = manifest.nvram.as_ref() {
+            let (ok, _, nvram_issues) = copy::verify_existing(
+                &layout.nvram_path(id),
+                nvram.bytes,
+                &nvram.sha256,
+                None,
+                cancel,
+                |_, _| {},
+            )?;
+            if !ok {
+                issues.extend(
+                    nvram_issues
+                        .into_iter()
+                        .map(|issue| format!("NVRAM：{issue}")),
+                );
+            }
+        }
+        let manifest_sha256 = manifest.digest().map_err(|reason| {
+            ServiceError::new(
+                ServiceErrorCode::SnapshotVerifyFailed,
+                format!("无法计算快照清单摘要：{reason}"),
+            )
+            .with_hint("保留现场并创建一个新快照；不要手工编辑清单")
+        })?;
         let report = SnapshotVerifyReport {
             machine_id,
             id,
             ok: disk_ok && issues.is_empty(),
             checked_bytes: checked,
             checksum_sha256: Some(manifest.disk.sha256.clone()),
+            manifest_sha256: Some(manifest_sha256),
             verified_at: self.clock.now(),
             issues,
         };
@@ -993,6 +1105,34 @@ impl SnapshotWorkspace for SnapshotStore {
             let _ = taovm_restore::fsx::write_json_new(&path, &verify_record(&report));
         }
         Ok(report)
+    }
+
+    /// 只读克隆判定；所有阻断都在创建任何目标机器之前给出。
+    fn clone_readiness(
+        &self,
+        machine_id: MachineId,
+        id: SnapshotId,
+    ) -> Result<SnapshotCloneReadiness, ServiceError> {
+        self.clone_readiness_inner(machine_id, id)
+    }
+
+    /// 从已核验快照克隆成新机器。
+    fn clone_from_snapshot(
+        &self,
+        request: &SnapshotCloneRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotCloneObserver,
+    ) -> Result<SnapshotCloneReport, ServiceError> {
+        self.clone_inner(request, cancel, observer)
+    }
+
+    /// 目标机器上的持久克隆现场。
+    fn clone_status(
+        &self,
+        target_machine_id: MachineId,
+    ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        self.service.get_machine(target_machine_id)?;
+        self.read_journal(target_machine_id)
     }
 }
 
@@ -1016,6 +1156,8 @@ impl SnapshotStore {
         let id = attempt.snapshot_id;
         let disk = self.materialize_disk(layout, source, plan, attempt, cancel, observer)?;
         let firmware_vars = self.materialize_firmware(layout, source, attempt, cancel)?;
+        let nvram = self.materialize_nvram(layout, source, attempt, cancel)?;
+        let boot_volume = self.materialize_boot(layout, source, attempt, cancel, observer)?;
 
         attempt.phase = SnapshotPhase::Publishing;
         attempt.updated_at = self.clock.now();
@@ -1034,6 +1176,8 @@ impl SnapshotStore {
             updated_at: self.clock.now(),
             disk,
             firmware_vars,
+            nvram,
+            boot_volume,
             source: manifest::SourceFacts {
                 system_disk_relative: source.disk_relative.clone(),
                 system_disk_bytes: plan.logical_bytes,
@@ -1050,6 +1194,11 @@ impl SnapshotStore {
                 boot_volume_stela_cfg_sha256: source.boot_volume_stela_cfg_sha256.clone(),
             },
             configuration: source.configuration.clone(),
+            spec: Some(source.spec.clone()),
+            runtime_lock: source.runtime_lock.clone(),
+            runtime: Some(source.runtime.clone()),
+            resources: Some(source.resources.clone()),
+            image: Some(image_facts(&source.image)),
             excluded: EXCLUDED_ITEMS
                 .iter()
                 .map(|item| (*item).to_owned())
@@ -1125,10 +1274,67 @@ impl SnapshotStore {
             disk_name: Some(manifest.disk.name.clone()),
             verified_at: None,
             verify_ok: None,
+            boot_volume_bytes: 0,
+            clone_ready: false,
+            clone_blocker: Some("快照刚刚发布，尚未通过显式校验".to_owned()),
             issue_kind: None,
             issue: None,
             warnings,
         })
+    }
+
+    /// 把已安装引导卷复制进快照。
+    ///
+    /// 引导卷是 QEMU 启动链的一部分，但通常只有几十到几百 MiB；它和系统盘一样
+    /// 必须成为**独立副本**，否则克隆会通过源目录的后续变化拿到另一份引导内容。
+    fn materialize_boot(
+        &self,
+        layout: &SnapshotLayout,
+        source: &source::SnapshotSource,
+        attempt: &mut SnapshotAttempt,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<Option<DirectoryCopy>, ServiceError> {
+        if !source.boot_volume_path.is_dir() {
+            // 安装记录就绪但引导卷缺失：不把快照标成可克隆。快照本身仍可创建，
+            // 由 clone_readiness 给出“缺少引导卷”的明确阻断。
+            return Ok(None);
+        }
+        attempt.phase = SnapshotPhase::Copying;
+        attempt.updated_at = self.clock.now();
+        append_attempt(layout, attempt)?;
+        let plan = boot::plan_directory(
+            &source.boot_volume_path,
+            cancel,
+            self.limits,
+            |done, total| {
+                observer.observe(SnapshotProgress {
+                    phase: SnapshotPhase::Copying,
+                    bytes_done: done,
+                    bytes_total: total,
+                    written_bytes: done,
+                })
+            },
+        )?;
+        let id = attempt.snapshot_id;
+        ensure_real_dir(&layout.snapshot_dir(id))?;
+        let destination = layout.boot_root(id);
+        boot::copy_directory(
+            &source.boot_volume_path,
+            &destination,
+            &plan,
+            cancel,
+            self.limits,
+            |done, total, written| {
+                observer.observe(SnapshotProgress {
+                    phase: SnapshotPhase::Copying,
+                    bytes_done: done,
+                    bytes_total: total,
+                    written_bytes: written,
+                })
+            },
+        )?;
+        Ok(Some(plan.to_manifest("installed-boot")))
     }
 
     /// 把系统盘落成发布就绪的正式副本。
@@ -1215,6 +1421,66 @@ impl SnapshotStore {
         })
     }
 
+    /// 把真实 NVRAM 复制进快照。模板 `edk2-vars.fd` 只在首次初始化时使用；
+    /// 已运行过的机器 NVRAM 可能包含启动项与固件变量，必须作为独立副本保存。
+    fn materialize_nvram(
+        &self,
+        layout: &SnapshotLayout,
+        source: &source::SnapshotSource,
+        attempt: &mut SnapshotAttempt,
+        cancel: &CancelToken,
+    ) -> Result<Option<manifest::FileCopy>, ServiceError> {
+        let Some((path, name)) = source.nvram.as_ref() else {
+            return Ok(None);
+        };
+        let id = attempt.snapshot_id;
+        ensure_real_dir(&layout.snapshot_dir(id))?;
+        let target = layout.nvram_path(id);
+        let plan = copy::plan_source(path, cancel, self.limits, &mut |_, _, _| {})?;
+        if target.exists() {
+            return adopt_existing(&target, Some(path), &plan, name, cancel).map(Some);
+        }
+        let staging = layout.snapshot_dir(id).join(format!(
+            "{}{}.part",
+            manifest::STAGING_PREFIX,
+            manifest::new_token()
+        ));
+        let staged = copy::copy_planned(
+            path,
+            &staging,
+            &plan,
+            cancel,
+            CopyLimits {
+                reserve_bytes: 0,
+                ..self.limits
+            },
+            &mut |_, _, _| {},
+        )?;
+        let (verified, _checked, issues) = copy::verify_existing(
+            &staging,
+            plan.logical_bytes,
+            &plan.sha256,
+            Some(path),
+            cancel,
+            |_, _| {},
+        )?;
+        if !verified || !issues.is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotVerifyFailed,
+                format!("NVRAM 副本自检未通过：{}", issues.join("；")),
+            )
+            .with_hint("保留该未完成快照并重试；若重复失败请检查磁盘健康状态"));
+        }
+        let report = staged.report().clone();
+        staged.publish(&target)?;
+        Ok(Some(manifest::FileCopy {
+            name: name.clone(),
+            bytes: report.logical_bytes,
+            stored_bytes: report.stored_bytes,
+            sha256: report.sha256,
+        }))
+    }
+
     /// 把每机固件变量副本落成发布就绪的正式文件（规则与系统盘一致）。
     fn materialize_firmware(
         &self,
@@ -1230,9 +1496,18 @@ impl SnapshotStore {
         ensure_real_dir(&layout.snapshot_dir(id).join(manifest::FIRMWARE_DIR))?;
         let target = layout.firmware_path(id, name);
 
-        // 先用同一套“规划 → 写入 → 自检”路径：固件变量很小，但仍不允许出现第二种
-        // 复制语义。
+        // 先核对固件模板与安装记录里的已批准 edk2-vars 摘要：源机模板被替换后
+        // 不能快照/克隆，否则启动时 `ensure_uefi_vars_for` 会因模板哈希不符拒绝。
         let plan = copy::plan_source(path, cancel, self.limits, &mut |_, _, _| {})?;
+        if let Some(expected) = source.runtime.file(taovm_restore::runtime::FIRMWARE_VARS)
+            && !taovm_restore::fsx::sha256_eq(&plan.sha256, &expected.sha256)
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "固件变量模板与安装记录批准的运行时副本不一致",
+            )
+            .with_hint("恢复受信运行时或重新准备恢复目录；不要用被替换的 edk2-vars 模板创建快照"));
+        }
         if target.exists() {
             return adopt_existing(&target, Some(path), &plan, name, cancel).map(Some);
         }
@@ -1489,6 +1764,26 @@ fn busy_hint(message: &str) -> ServiceError {
     ServiceError::new(ServiceErrorCode::SnapshotBlocked, message)
         .retryable(true)
         .with_hint("等当前操作结束；有活动会话时不会复制系统盘")
+}
+
+/// 把安装记录里的镜像身份转成不含宿主路径的清单事实。
+fn image_facts(image: &taovm_restore::image::IpswIdentity) -> ImageFacts {
+    ImageFacts {
+        bytes: image.bytes,
+        modified_unix_ms: image.modified_unix_ms,
+        platform: image.platform.clone(),
+        product_version: image.product_version.clone(),
+        product_build: image.product_build.clone(),
+        display_name: image.display_name.clone(),
+        models: image.models.clone(),
+        architectures: image.architectures.clone(),
+        manifest_entry: image.manifest_entry.clone(),
+        manifest_sha256: image.manifest_sha256.clone(),
+        manifest_bytes: image.manifest_bytes,
+        archive_entries: image.archive_entries,
+        warnings: image.warnings.clone(),
+        verified_content_sha256: image.verified_content_sha256.clone(),
+    }
 }
 
 /// 把一致性判定转成带首条原因与码列表的阻断错误。

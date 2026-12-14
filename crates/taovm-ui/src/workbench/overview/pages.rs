@@ -35,11 +35,71 @@ impl Workbench {
         let task_kind = panel.task_kind();
         let progress = panel.progress();
         let external_task = panel.external_task().cloned();
+        let clone_status = panel.clone_status.clone();
         let busy = panel.busy();
         let label_input = panel.label.clone();
         let offer_create = snapshots::can_offer_create(readiness.as_ref());
 
         let mut body = v_flex().w_full().gap_3();
+
+        // 目标机器上的持久克隆现场：重开后仍要看到“克隆中/失败/完成”，而不是
+        // 一个没有解释的普通机器。状态来自 `clone/clone.json`，不是本进程内存。
+        if let Some(status) = clone_status {
+            let tone = if status.state == taovm_application::SnapshotCloneState::Complete {
+                cx.theme().success
+            } else if status.state.is_terminal() {
+                cx.theme().warning
+            } else {
+                cx.theme().muted_foreground
+            };
+            let mut line = v_flex()
+                .w_full()
+                .gap_1()
+                .p_3()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .text_color(tone)
+                        .child(format!(
+                            "{} · 来源快照「{}」",
+                            status.state.label(),
+                            status.snapshot_label
+                        )),
+                );
+            if let Some(message) = status.message.clone() {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                );
+            }
+            if let Some(hint) = status.hint.clone() {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint),
+                );
+            }
+            for warning in &status.warnings {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().warning)
+                        .child(warning.clone()),
+                );
+            }
+            body = body.child(line);
+        }
 
         // 1) 无法创建时把阻断项逐条列出：用户需要知道下一步做什么。
         if let Some(readiness) = readiness.as_ref()
@@ -205,7 +265,8 @@ impl Workbench {
                 .justify_between()
                 .gap_2()
                 .child(div().flex_1().text_size(px(12.)).child(format!(
-                    "后台快照（AI 受理）· {}",
+                    "后台{}（AI 受理）· {}",
+                    external.task_kind.label(),
                     snapshots::progress_text(progress)
                 )));
             if !external.cancel_requested {
@@ -455,6 +516,34 @@ impl Workbench {
                         };
                         this.start_snapshot_verify(&machine, id, cx);
                     })),
+            );
+        }
+        if entry.can_clone() {
+            let clone_entry = entry.clone();
+            actions = actions.child(
+                Button::new(format!("snapshot-clone-{}", entry.id.canonical()))
+                    .small()
+                    .secondary()
+                    .label("克隆…")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(machine) = this.selected_machine() else {
+                            return;
+                        };
+                        this.confirm_snapshot_clone(&machine, clone_entry.clone(), window, cx);
+                    })),
+            );
+        } else if entry.is_usable()
+            && let Some(reason) = entry.clone_blocker.clone()
+        {
+            // 校验通过但缺少引导卷/运行时绑定的旧快照：给出唯一、可执行的下一步，
+            // 而不是渲染一个点了也没有用的克隆按钮。
+            actions = actions.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(reason),
             );
         }
         row.child(actions).into_any_element()

@@ -379,6 +379,8 @@ pub enum ControlOp {
     SnapshotList,
     SnapshotCreate,
     SnapshotCancel,
+    /// 从已核验快照克隆成新机器；控制入口只受理，返回 task 后由 snapshot_list 查终态。
+    VmClone,
     // P19d 应用与代理窗口。列表只读；启动/附着/聚焦必须先经工作台主线程展示，
     // 所以应答里的“已展示/已聚焦”只能是工作台的回报，不是控制面猜的。
     AppList,
@@ -391,7 +393,7 @@ pub enum ControlOp {
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -422,6 +424,7 @@ impl ControlOp {
         Self::SnapshotList,
         Self::SnapshotCreate,
         Self::SnapshotCancel,
+        Self::VmClone,
         Self::AppList,
         Self::AppLaunch,
         Self::AppAttach,
@@ -462,6 +465,7 @@ impl ControlOp {
             Self::SnapshotList => "snapshot_list",
             Self::SnapshotCreate => "snapshot_create",
             Self::SnapshotCancel => "snapshot_cancel",
+            Self::VmClone => "vm_clone",
             Self::AppList => "app_list",
             Self::AppLaunch => "app_launch",
             Self::AppAttach => "app_attach",
@@ -584,6 +588,9 @@ impl ControlOp {
             Self::SnapshotCancel => {
                 "请求取消本客户端受理、且刚观察到的那一次快照复制；已写入的未完成内容保留"
             }
+            Self::VmClone => {
+                "从已核验快照克隆成一台新 UUID 的虚拟机；受理后返回 task，必须用 snapshot_list 查终态。不会覆盖原机/原快照"
+            }
             Self::InstallStatus => {
                 "读取安装/恢复阶段、重开对账结果与安全下一步（只读；仅 macOS ARM64 有 P09 阶段，其他系统返回稳定拒绝）"
             }
@@ -624,7 +631,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 20] = [
+pub const WITHHELD_OPS: [(&str, &str); 19] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -641,7 +648,6 @@ pub const WITHHELD_OPS: [(&str, &str); 20] = [
         "install_cancel",
         "安装任务的取消只在机器页面提供：管理器尚未向控制面暴露安装会话的取消句柄",
     ),
-    ("vm_clone", "克隆会新增磁盘占用，按计划属于后续阶段"),
     (
         "share_mount",
         "新增宿主共享目录必须由用户单独确认，控制通道不提供",

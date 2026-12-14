@@ -204,6 +204,57 @@ impl StagedFile {
     }
 }
 
+/// 把权限标记为“可写”，但只恢复所有者写位。
+///
+/// 为什么不用 `set_readonly(false)` 一把梭：在 Unix 上它会把文件变成 world-writable。
+/// 这里只加 `0o200`，保持原有的读/执行位；Windows 仍走只读属性。
+#[allow(clippy::permissions_set_readonly_false)]
+fn writable_permissions(mut permissions: std::fs::Permissions) -> std::fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        permissions.set_readonly(false);
+    }
+    permissions
+}
+
+/// 把已发布的克隆文件恢复为可写。
+///
+/// 快照副本按设计是只读的；克隆出来的系统盘/固件变量必须由 QEMU 写入。这里只对
+/// **刚刚由本进程发布到目标机器目录**的文件调用，路径来自目标布局，不接受调用方
+/// 传入任意路径；打开句柄后设置属性，避免路径在两步之间被替换。
+pub(crate) fn publish_writable(staged: StagedFile, final_path: &Path) -> Result<(), ServiceError> {
+    staged.publish(final_path)?;
+    // Windows 拒绝以写方式打开只读文件；必须先按路径清除只读属性，再打开句柄
+    // 复核。该路径刚刚由本进程发布到目标机器目录，且目标机器锁仍被持有。
+    let metadata = std::fs::metadata(final_path)
+        .map_err(|error| io_failure("读取克隆目标文件属性", &error))?;
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        permissions = writable_permissions(permissions);
+        std::fs::set_permissions(final_path, permissions)
+            .map_err(|error| io_failure("设置克隆目标文件可写", &error))?;
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(final_path)
+        .map_err(|error| io_failure("打开克隆目标文件", &error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| io_failure("读取克隆目标文件属性", &error))?;
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        permissions = writable_permissions(permissions);
+        file.set_permissions(permissions)
+            .map_err(|error| io_failure("设置克隆目标文件可写", &error))?;
+    }
+    Ok(())
+}
+
 /// 把来源复制成一个**刚刚建立的新文件**，全程只通过自有句柄操作。
 ///
 /// `destination` 必须尚不存在（由调用方用不可预测的名字保证）；这里用 `create_new`
@@ -215,6 +266,36 @@ pub(crate) fn copy_planned(
     cancel: &CancelToken,
     limits: CopyLimits,
     progress: CopyProgress<'_>,
+) -> Result<StagedFile, ServiceError> {
+    copy_planned_inner(source, destination, plan, cancel, limits, progress, true)
+}
+
+/// 按清单复制一个已发布副本，但**不要求实际写入量等于清单记录的 stored_bytes**。
+///
+/// 为什么需要：`stored_bytes` 依赖复制时的块大小（整块全零才跳过）。快照用 4
+/// MiB 块、测试或未来版本可能用别的块；同一份内容会得到不同的“实际写入量”。
+/// 克隆仍核对逻辑长度与整份 SHA-256，因此内容一致性没有放松，只是不再把块
+/// 大小衍生的计数当成来源变化。
+pub(crate) fn copy_planned_manifest(
+    source: &Path,
+    destination: &Path,
+    plan: &CopyPlan,
+    cancel: &CancelToken,
+    limits: CopyLimits,
+    progress: CopyProgress<'_>,
+) -> Result<StagedFile, ServiceError> {
+    copy_planned_inner(source, destination, plan, cancel, limits, progress, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_planned_inner(
+    source: &Path,
+    destination: &Path,
+    plan: &CopyPlan,
+    cancel: &CancelToken,
+    limits: CopyLimits,
+    progress: CopyProgress<'_>,
+    check_payload: bool,
 ) -> Result<StagedFile, ServiceError> {
     let mut input =
         File::open(source).map_err(|error| io_failure("无法只读打开快照来源", &error))?;
@@ -309,7 +390,7 @@ pub(crate) fn copy_planned(
     {
         return Err(source_changed("来源在复制期间被修改过"));
     }
-    if stored != plan.payload_bytes {
+    if check_payload && stored != plan.payload_bytes {
         return Err(source_changed("来源在规划后发生了变化（写入量与估算不符）"));
     }
     let sha256 = hex_lower(&hasher.finalize());

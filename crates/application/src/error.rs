@@ -11,7 +11,7 @@
 use crate::ports::{EngineError, StoreError};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
-use taovm_domain::{DomainError, ErrorCode as DomainCode};
+use taovm_domain::{DomainError, ErrorCode as DomainCode, MachineId};
 
 /// Stable service-level classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -192,6 +192,10 @@ pub struct ServiceError {
     hint: Option<String>,
     #[serde(default)]
     retryable: bool,
+    /// 克隆在目标机器已建立后失败时，携带目标机器标识，供 UI/控制端定位
+    /// 失败现场（不把它藏在只有磁盘才能读到的 journal 里）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_machine_id: Option<MachineId>,
 }
 
 impl ServiceError {
@@ -202,6 +206,7 @@ impl ServiceError {
             message: message.into(),
             hint: None,
             retryable: false,
+            target_machine_id: None,
         }
     }
 
@@ -215,6 +220,17 @@ impl ServiceError {
     pub fn retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
         self
+    }
+
+    /// 附加失败克隆已经创建出来的目标机器；调用方据此刷新并定位现场。
+    pub fn with_target_machine(mut self, target: MachineId) -> Self {
+        self.target_machine_id = Some(target);
+        self
+    }
+
+    /// 失败克隆的目标机器；非克隆或尚未创建目标时为 `None`。
+    pub fn target_machine(&self) -> Option<MachineId> {
+        self.target_machine_id
     }
 
     /// 稳定错误码，调用方按码分支而不是解析消息。
@@ -325,6 +341,7 @@ impl From<DomainError> for ServiceError {
             message: error.message().to_owned(),
             hint: error.hint().map(str::to_owned),
             retryable,
+            target_machine_id: None,
         }
     }
 }
@@ -360,6 +377,7 @@ impl From<StoreError> for ServiceError {
                     code,
                     ServiceErrorCode::StaleRevision | ServiceErrorCode::StorageBusy
                 ),
+            target_machine_id: None,
         }
     }
 }
@@ -382,6 +400,7 @@ impl From<EngineError> for ServiceError {
             message: error.message().to_owned(),
             hint: error.hint().map(str::to_owned),
             retryable: matches!(code, ServiceErrorCode::EngineUnavailable),
+            target_machine_id: None,
         }
     }
 }

@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use taovm_application::{
-    CancelToken, MachineOperationLock, SnapshotCreateRequest, SnapshotObserver, SnapshotPhase,
-    SnapshotProgress, SnapshotState, SnapshotWorkspace, WorkbenchBackend,
+    CancelToken, MachineOperationLock, SnapshotCloneObserver, SnapshotCloneProgress,
+    SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest, SnapshotObserver,
+    SnapshotPhase, SnapshotProgress, SnapshotState, SnapshotWorkspace, WorkbenchBackend,
 };
 use taovm_domain::{
     GuestArch, GuestFamily, GuestProfile, Machine, MachineId, MachineName, MachineSpec, SnapshotId,
@@ -103,6 +104,20 @@ impl SnapshotObserver for CancelOnCopy {
     }
 }
 
+/// 进入复制阶段后立刻取消克隆，用来稳定造出“已创建目标机器但未完成”的现场。
+struct CancelOnCloneCopy {
+    token: CancelToken,
+}
+
+impl SnapshotCloneObserver for CancelOnCloneCopy {
+    /// 第一次看到克隆复制进度就取消：目标机器此时已经建立并写入了 journal。
+    fn observe(&self, progress: SnapshotCloneProgress) {
+        if progress.phase == SnapshotPhase::Copying && progress.bytes_done > 0 {
+            self.token.cancel();
+        }
+    }
+}
+
 /// 合成的机器 + 恢复目录 + 安装记录。字段都是测试构造的路径，不是产品状态。
 struct Fixture {
     /// 拥有隔离临时根：`Drop` 时只删除本测试创建的目录，因此从不直接读。
@@ -150,6 +165,8 @@ impl Fixture {
         let machine = backend
             .create_machine(spec("快照夹具机器"))
             .expect("machine record");
+        // 绑定同一份测试运行时，使 v2 快照记录完整的克隆所需身份。
+        crate::tests::bind_test_runtime(&backend, &machine);
         let machine_dir = backend
             .store
             .data_root()
@@ -269,6 +286,8 @@ fn write_recovery(machine_dir: &Path, machine: &Machine, disk_bytes: &[u8]) -> P
         vec![0x11_u8; 65536],
     )
     .unwrap();
+    // 真实可写 NVRAM：克隆必须复制它，而不是只复制上面的模板。
+    std::fs::write(recovery.join("uefi-vars.fd"), vec![0x22_u8; 65536]).unwrap();
     // 空锁文件；产品只对它加排它锁，不写内容。
     std::fs::write(recovery.join("restore.lock"), []).unwrap();
 
@@ -322,18 +341,28 @@ fn write_recovery(machine_dir: &Path, machine: &Machine, disk_bytes: &[u8]) -> P
         installer_retired: true,
         validated_at: RestoreTimestamp::from_unix_ms(1),
     };
+    let firmware_template_sha =
+        taovm_restore::fsx::sha256_file(&recovery.join("firmware").join("edk2-vars.fd"), None)
+            .unwrap()
+            .sha256;
     let mut runtime_files = BTreeMap::new();
     for (relative, seed) in [
+        (taovm_restore::runtime::FIRMWARE_EFI, "0"),
         (taovm_restore::runtime::FIRMWARE_CODE, "1"),
         (taovm_restore::runtime::FIRMWARE_VARS, "2"),
         (taovm_restore::runtime::STAMBHA_ENGINE, "3"),
     ] {
+        let (bytes, sha256) = if relative == taovm_restore::runtime::FIRMWARE_VARS {
+            (65536, firmware_template_sha.clone())
+        } else {
+            (1024, seed.repeat(64))
+        };
         runtime_files.insert(
             relative.to_owned(),
             taovm_restore::runtime::FileIdentity {
                 relative: relative.to_owned(),
-                bytes: 1024,
-                sha256: seed.repeat(64),
+                bytes,
+                sha256,
             },
         );
     }
@@ -2387,4 +2416,675 @@ fn recovery_busy_is_reported_only_when_the_lock_is_actually_held() {
         .readiness(fixture.machine.id())
         .expect("readiness after release");
     assert!(readiness.ready, "{:?}", readiness.blockers);
+}
+
+/// 建立一份“创建并显式校验通过”的快照，供克隆用例复用。
+fn verified_snapshot(fixture: &Fixture) -> SnapshotId {
+    let entry = fixture
+        .create(
+            SnapshotCreateRequest::with_label(fixture.machine.id(), "克隆基线"),
+            &CancelToken::new(),
+        )
+        .expect("snapshot create");
+    let report = fixture
+        .store
+        .verify(
+            fixture.machine.id(),
+            entry.id,
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("snapshot verify");
+    assert!(report.ok, "{:?}", report.issues);
+    entry.id
+}
+
+/// 克隆必须创建新 UUID、复制独立且可写的系统盘/引导卷，并发布可读的 Ready 记录。
+#[test]
+fn clone_from_verified_snapshot_creates_a_new_machine_with_independent_files() {
+    let fixture = Fixture::new("clone-ok");
+    let snapshot = verified_snapshot(&fixture);
+    let source_hash = taovm_restore::fsx::sha256_file(&fixture.disk_path, None)
+        .unwrap()
+        .sha256;
+
+    let readiness = fixture
+        .store
+        .clone_readiness(fixture.machine.id(), snapshot)
+        .expect("clone readiness");
+    assert!(readiness.ready, "{:?}", readiness.blockers);
+    assert!(readiness.disk_bytes > 0);
+    assert!(readiness.boot_volume_bytes > 0);
+
+    let report = fixture
+        .store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+            &CancelToken::new(),
+            &taovm_application::NoopSnapshotCloneObserver,
+        )
+        .expect("clone");
+    assert_ne!(
+        report.target_machine_id,
+        fixture.machine.id(),
+        "必须是新 UUID"
+    );
+    let target_machine = fixture
+        .backend
+        .service
+        .get_machine(report.target_machine_id)
+        .expect("target machine");
+    assert!(
+        !target_machine.spec().guest_tools,
+        "克隆不得自动继承来宾授权"
+    );
+    assert!(target_machine.spec().shares.is_empty(), "不得继承共享目录");
+    assert!(
+        target_machine.spec().port_forwards.is_empty(),
+        "不得继承端口转发"
+    );
+    assert!(target_machine.spec().image.is_none(), "不得继承镜像绑定");
+    assert_eq!(
+        target_machine.spec().network,
+        taovm_domain::NetworkMode::Nat
+    );
+    assert!(target_machine.session().is_none(), "新机器不得继承运行会话");
+    assert!(target_machine.lease().is_none(), "新机器不得继承控制租约");
+    assert!(
+        report.target_name.contains("副本"),
+        "{}",
+        report.target_name
+    );
+
+    let target_dir = fixture
+        .backend
+        .store
+        .data_root()
+        .machine_dir(report.target_machine_id)
+        .expect("target dir");
+    let target_disk = target_dir
+        .join("recovery")
+        .join("install")
+        .join("system.raw");
+    let target_boot = target_dir
+        .join("recovery")
+        .join("install")
+        .join("installed-boot")
+        .join("EFI")
+        .join("stela")
+        .join("stela.cfg");
+    let target_nvram = target_dir.join("recovery").join("uefi-vars.fd");
+    let target_nvram_identity = target_dir.join("recovery").join("uefi-vars.fd.taovm-id");
+    assert_eq!(std::fs::read(&target_disk).unwrap(), fixture.disk_bytes);
+    assert_eq!(std::fs::read(&target_boot).unwrap(), b"build=26B131\n");
+    assert_eq!(std::fs::read(&target_nvram).unwrap(), vec![0x22_u8; 65536]);
+    let nvram_file = std::fs::File::open(&target_nvram).unwrap();
+    let nvram_link = std::fs::File::open(&target_nvram_identity).unwrap();
+    assert!(
+        taovm_restore::fsx::same_file_handles(&nvram_file, &nvram_link).unwrap(),
+        "克隆 NVRAM 必须带同一文件对象的身份链接"
+    );
+    let metadata = std::fs::metadata(&target_disk).unwrap();
+    assert!(!metadata.permissions().readonly(), "目标系统盘必须可写");
+    let source_file = std::fs::File::open(&fixture.disk_path).unwrap();
+    let target_file = std::fs::File::open(&target_disk).unwrap();
+    assert!(
+        !taovm_restore::fsx::same_file_handles(&source_file, &target_file).unwrap(),
+        "克隆磁盘不得与快照/源盘共用文件对象"
+    );
+    assert_eq!(std::fs::read(&target_boot).unwrap(), b"build=26B131\n");
+
+    let prepared = taovm_restore::store::read_prepared_state(&target_dir)
+        .expect("read prepared state")
+        .expect("target has recovery state");
+    assert_eq!(prepared.record.stage, Stage::Ready);
+    assert_eq!(
+        prepared.record.machine_id,
+        report.target_machine_id.as_uuid()
+    );
+    assert!(prepared.record.system_disk_exposed);
+    assert!(prepared.record.media.is_some());
+    let status = fixture
+        .store
+        .clone_status(report.target_machine_id)
+        .expect("clone status")
+        .expect("clone journal");
+    assert_eq!(status.state, SnapshotCloneState::Complete);
+    assert_eq!(status.target_name, report.target_name);
+    assert!(
+        super::clone::clone_start_blocker(
+            fixture.backend.store.data_root(),
+            report.target_machine_id
+        )
+        .unwrap()
+        .is_none(),
+        "完成的克隆现场应允许正常启动门禁继续检查安装记录"
+    );
+
+    // 原机与快照均未被修改：源盘摘要不变，快照仍可列出并校验。
+    assert_eq!(
+        taovm_restore::fsx::sha256_file(&fixture.disk_path, None)
+            .unwrap()
+            .sha256,
+        source_hash
+    );
+    let library = fixture.store.library(fixture.machine.id()).unwrap();
+    assert_eq!(library.entries.len(), 1);
+    assert!(library.entries[0].is_usable());
+}
+
+/// 崩溃/重开：仍为 running 的克隆现场必须收敛为 failed，且不删除目标机器。
+#[test]
+fn interrupted_clone_is_marked_failed_on_reopen_without_deleting_target() {
+    let fixture = Fixture::new("clone-interrupted");
+    let snapshot = verified_snapshot(&fixture);
+    let report = fixture
+        .store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+            &CancelToken::new(),
+            &taovm_application::NoopSnapshotCloneObserver,
+        )
+        .expect("clone");
+    let target_dir = fixture
+        .backend
+        .store
+        .data_root()
+        .machine_dir(report.target_machine_id)
+        .unwrap();
+    let journal = target_dir.join("clone").join("clone.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    value["status"]["state"] = serde_json::json!("running");
+    std::fs::write(&journal, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    assert!(
+        fixture
+            .store
+            .clone_status(report.target_machine_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        super::clone::reconcile_interrupted(
+            fixture.backend.store.data_root(),
+            report.target_machine_id,
+            taovm_domain::Timestamp::from_millis(9),
+        )
+        .unwrap()
+    );
+    let status = fixture
+        .store
+        .clone_status(report.target_machine_id)
+        .unwrap()
+        .expect("journal");
+    assert_eq!(status.state, SnapshotCloneState::Failed);
+    assert_eq!(
+        status.code.as_deref(),
+        Some("TAOVM_SNAPSHOT_CLONE_INTERRUPTED")
+    );
+    assert!(
+        super::clone::clone_start_blocker(
+            fixture.backend.store.data_root(),
+            report.target_machine_id
+        )
+        .unwrap()
+        .is_some(),
+        "failed 克隆现场不得被启动门禁放行"
+    );
+    assert!(target_dir.exists(), "收敛状态不得删除目标机器目录");
+    assert!(
+        fixture
+            .backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .iter()
+            .any(|machine| machine.id() == report.target_machine_id)
+    );
+}
+
+/// 缺固件模板时列表/UI 不能显示可克隆，必须在后端预检之前就给出阻断。
+#[test]
+fn snapshot_without_firmware_template_is_not_reported_as_clone_ready() {
+    let fixture = Fixture::new("clone-no-firmware");
+    let template = fixture
+        .machine_dir
+        .join("recovery")
+        .join("firmware")
+        .join("edk2-vars.fd");
+    std::fs::remove_file(&template).unwrap();
+    let entry = fixture
+        .create(
+            SnapshotCreateRequest::with_label(fixture.machine.id(), "缺模板"),
+            &CancelToken::new(),
+        )
+        .expect("snapshot without firmware may be created for inspection");
+    let report = fixture
+        .store
+        .verify(
+            fixture.machine.id(),
+            entry.id,
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("verify");
+    assert!(report.ok, "{:?}", report.issues);
+    let library = fixture.store.library(fixture.machine.id()).unwrap();
+    let listed = &library.entries[0];
+    assert!(!listed.clone_ready, "缺固件模板不能 clone_ready");
+    assert!(!listed.can_clone(), "缺固件模板不能显示克隆入口");
+    assert!(
+        listed
+            .clone_blocker
+            .as_deref()
+            .is_some_and(|reason| reason.contains("固件")),
+        "{:?}",
+        listed.clone_blocker
+    );
+}
+
+/// 源机固件模板被替换后，快照创建必须阻断，不能把未批准模板带进克隆。
+#[test]
+fn snapshot_creation_rejects_a_replaced_firmware_template() {
+    let fixture = Fixture::new("firmware-template-replaced");
+    std::fs::write(
+        fixture
+            .machine_dir
+            .join("recovery")
+            .join("firmware")
+            .join("edk2-vars.fd"),
+        vec![0x99_u8; 65536],
+    )
+    .unwrap();
+    let readiness = fixture
+        .store
+        .readiness(fixture.machine.id())
+        .expect("readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness.blockers.iter().any(|blocker| {
+            blocker.code == taovm_application::SnapshotBlockerCode::FirmwareTemplateMismatch
+        }),
+        "{:?}",
+        readiness.blockers
+    );
+    let error = fixture
+        .create(
+            SnapshotCreateRequest::with_label(fixture.machine.id(), "坏模板"),
+            &CancelToken::new(),
+        )
+        .expect_err("replaced firmware template must not snapshot");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(error.message().contains("固件"), "{}", error.message());
+    assert!(
+        !fixture.snapshots_root().exists(),
+        "模板前置阻断不得先复制整盘或创建快照目录"
+    );
+}
+
+/// 清单不能带宿主路径：共享目录与镜像绑定必须先从投影里移除。
+#[test]
+fn manifest_never_contains_shared_folder_or_image_host_paths() {
+    let root = TempRoot::new("manifest-paths");
+    let manager = Manager::open(root.path().join("data")).unwrap();
+    let backend = manager.backend_handle();
+    let mut machine_spec = spec("路径投影");
+    machine_spec.shares =
+        vec![taovm_domain::SharedFolder::new("data", "D:\\secret\\share", true).unwrap()];
+    let machine = backend.create_machine(machine_spec).expect("machine");
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    write_recovery(&machine_dir, &machine, &default_disk());
+    let store = SnapshotStore::new(
+        backend.store.data_root().clone(),
+        backend.service.clone(),
+        Arc::new(SystemClock),
+    );
+    let entry = store
+        .create(
+            &SnapshotCreateRequest::with_label(machine.id(), "路径基线"),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("snapshot");
+    let manifest_path = machine_dir
+        .join(manifest::SNAPSHOTS_DIR)
+        .join(entry.id.canonical())
+        .join(manifest::MANIFEST_FILE);
+    let raw = std::fs::read_to_string(&manifest_path).unwrap();
+    assert!(!raw.contains("secret"), "{raw}");
+    assert!(!raw.contains("host_path"), "{raw}");
+    assert!(!raw.contains("reference_id"), "{raw}");
+}
+
+/// 克隆投影必须清掉共享目录、镜像路径、端口与桥接网卡名。
+#[test]
+fn clone_safe_spec_removes_host_paths_and_ports() {
+    let mut machine_spec = spec("投影");
+    machine_spec.description = "D:\\secret\\description".to_owned();
+    machine_spec.shares =
+        vec![taovm_domain::SharedFolder::new("data", "D:\\secret\\share", true).unwrap()];
+    machine_spec.image = Some(taovm_domain::ImageBinding {
+        reference_id: 7,
+        content_sha256: "a".repeat(64),
+        path: "D:\\secret\\image.ipsw".to_owned(),
+        display_name: "image.ipsw".to_owned(),
+        family: GuestFamily::Macos,
+        platform: "macOS".to_owned(),
+        product_version: "27.2.1".to_owned(),
+        product_build: "26B131".to_owned(),
+        architectures: vec![taovm_domain::ImageArch::Arm64],
+        size_bytes: 1024,
+        trust: taovm_domain::ImageTrust::Unverified,
+    });
+    machine_spec.network = taovm_domain::NetworkMode::Bridged {
+        interface: "Ethernet Secret".to_owned(),
+    };
+    let safe = super::source::clone_safe_spec(&machine_spec);
+    assert!(safe.shares.is_empty());
+    assert!(safe.port_forwards.is_empty());
+    assert!(safe.image.is_none());
+    assert!(safe.description.is_empty());
+    assert_eq!(safe.network, taovm_domain::NetworkMode::Nat);
+    assert!(!safe.guest_tools);
+    let raw = serde_json::to_string(&safe).unwrap();
+    assert!(!raw.contains("secret"), "{raw}");
+    assert!(!raw.contains("host_path"), "{raw}");
+    assert!(!raw.contains("reference_id"), "{raw}");
+}
+
+/// 校验必须绑定整份清单：校验后改 boot 摘要（并同步改清单）不能让旧校验继续放行。
+#[test]
+fn clone_readiness_rejects_a_manifest_changed_after_verification() {
+    let fixture = Fixture::new("clone-manifest-drift");
+    let snapshot = verified_snapshot(&fixture);
+    let layout = fixture.layout();
+    let manifest_path = layout.manifest_path(snapshot);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    value["boot_volume"]["files"][0]["sha256"] = serde_json::json!("b".repeat(64));
+    std::fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let readiness = fixture
+        .store
+        .clone_readiness(fixture.machine.id(), snapshot)
+        .expect("readiness");
+    assert!(
+        !readiness.ready,
+        "校验后改清单仍 ready：{:?}",
+        readiness.blockers
+    );
+    assert!(readiness.blockers.iter().any(|blocker| {
+        matches!(
+            blocker.code,
+            taovm_application::SnapshotBlockerCode::SnapshotNotVerified
+                | taovm_application::SnapshotBlockerCode::SnapshotDamaged
+        )
+    }));
+    let _ = fixture
+        .store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+            &CancelToken::new(),
+            &taovm_application::NoopSnapshotCloneObserver,
+        )
+        .expect_err("drifted manifest must be refused");
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before
+    );
+}
+
+/// 空间门禁必须把 NVRAM 字节算进去，空间恰好只够旧公式时不能在创建目标后才失败。
+#[test]
+fn clone_space_gate_includes_nvram_before_creating_a_target_machine() {
+    let fixture = Fixture::new("clone-space-nvram");
+    let snapshot = verified_snapshot(&fixture);
+    let manifest_path = fixture.layout().manifest_path(snapshot);
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    let disk = value["disk"]["bytes"].as_u64().unwrap();
+    let boot = value["boot_volume"]["bytes"].as_u64().unwrap();
+    let firmware = value["firmware_vars"]["bytes"].as_u64().unwrap();
+    let nvram = value["nvram"]["bytes"].as_u64().unwrap();
+    assert!(nvram > 0);
+    // 旧公式 = disk + boot + firmware + reserve；恰好够旧公式，但不够加 NVRAM。
+    let free_without_nvram = disk + boot + firmware;
+    let limits = CopyLimits {
+        reserve_bytes: 0,
+        chunk_bytes: 256 * 1024,
+        free_override: Some(free_without_nvram),
+    };
+    let store = SnapshotStore::new(
+        fixture.backend.store.data_root().clone(),
+        fixture.backend.service.clone(),
+        Arc::new(SystemClock),
+    )
+    .with_probe(Arc::new(|_| ProcessProbe::NotRunning), limits);
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let error = store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+            &CancelToken::new(),
+            &taovm_application::NoopSnapshotCloneObserver,
+        )
+        .expect_err("nvram bytes must be included in the space gate");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(error.message().contains("空间不足"), "{}", error.message());
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before,
+        "空间门禁拒绝不得创建目标机器"
+    );
+}
+
+/// 预检缺文件必须在创建目标机器之前阻断，不能留下失败机器。
+#[test]
+fn clone_preflight_blocks_missing_boot_firmware_or_nvram_without_creating_a_machine() {
+    for rel in ["boot", "firmware", "nvram"] {
+        let fixture = Fixture::new(&format!("clone-missing-{rel}"));
+        let snapshot = verified_snapshot(&fixture);
+        let layout = fixture.layout();
+        let path = match rel {
+            "boot" => layout
+                .boot_root(snapshot)
+                .join("EFI")
+                .join("stela")
+                .join("stela.cfg"),
+            "firmware" => layout.firmware_path(snapshot, "edk2-vars.fd"),
+            _ => layout.nvram_path(snapshot),
+        };
+        std::fs::remove_file(&path).unwrap();
+        let before = fixture.backend.list_machines().unwrap().machines.len();
+        let readiness = fixture
+            .store
+            .clone_readiness(fixture.machine.id(), snapshot)
+            .expect("readiness");
+        assert!(
+            !readiness.ready,
+            "{rel} 缺失仍被放行：{:?}",
+            readiness.blockers
+        );
+        let error = fixture
+            .store
+            .clone_from_snapshot(
+                &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+                &CancelToken::new(),
+                &taovm_application::NoopSnapshotCloneObserver,
+            )
+            .expect_err("missing file must block");
+        assert_eq!(
+            error.code(),
+            taovm_application::ServiceErrorCode::SnapshotBlocked
+        );
+        assert_eq!(
+            fixture.backend.list_machines().unwrap().machines.len(),
+            before,
+            "{rel} 缺失时不得创建目标机器"
+        );
+    }
+}
+
+/// 克隆在目标机器建立后取消：错误必须带目标标识，目标机器与现场保留可定位。
+#[test]
+fn cancelled_clone_after_target_creation_reports_the_target_machine() {
+    let fixture = Fixture::new("clone-cancel-target");
+    let snapshot = verified_snapshot(&fixture);
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let error = fixture
+        .store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+            &cancel,
+            &CancelOnCloneCopy { token },
+        )
+        .expect_err("cancelled clone must fail");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+    let target = error
+        .target_machine()
+        .expect("failed clone after target creation must carry target id");
+    assert_ne!(target, fixture.machine.id());
+    assert!(
+        fixture
+            .backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .iter()
+            .any(|machine| machine.id() == target),
+        "目标机器必须保留并可见"
+    );
+    let status = fixture
+        .store
+        .clone_status(target)
+        .unwrap()
+        .expect("target journal");
+    assert_eq!(status.state, SnapshotCloneState::Cancelled);
+}
+
+/// 后台 `snapshot_start_clone`（控制入口共用）必须真正跑完并回报目标机器。
+#[test]
+fn snapshot_start_clone_runs_in_the_background_and_reports_the_target() {
+    let fixture = Fixture::new("clone-background");
+    let snapshot = verified_snapshot(&fixture);
+    let accepted = fixture
+        .backend
+        .snapshot_start_clone(
+            SnapshotCloneRequest::confirmed_as(fixture.machine.id(), snapshot, None),
+            Some("test-client".to_owned()),
+        )
+        .expect("accepted clone");
+    assert_eq!(accepted.machine_id, fixture.machine.id());
+    let mut outcome = None;
+    for _ in 0..500 {
+        if let Some(last) = fixture
+            .backend
+            .snapshot_observation(fixture.machine.id())
+            .unwrap()
+            .last
+        {
+            outcome = Some(last);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let outcome = outcome.expect("clone must finish");
+    assert_eq!(
+        outcome.state,
+        taovm_application::SnapshotRunState::Succeeded,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.task_id, accepted.task_id);
+    assert_eq!(
+        outcome.task_kind,
+        taovm_application::SnapshotTaskKind::Clone
+    );
+    let target = outcome.target_machine_id.expect("target machine id");
+    assert_ne!(target, fixture.machine.id());
+    assert!(
+        fixture
+            .backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .iter()
+            .any(|machine| machine.id() == target),
+        "目标机器必须出现在列表里"
+    );
+}
+
+#[test]
+fn clone_is_blocked_before_explicit_verification_and_creates_no_machine() {
+    let fixture = Fixture::new("clone-unverified");
+    let entry = fixture
+        .create(
+            SnapshotCreateRequest::with_label(fixture.machine.id(), "未校验"),
+            &CancelToken::new(),
+        )
+        .expect("snapshot create");
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let readiness = fixture
+        .store
+        .clone_readiness(fixture.machine.id(), entry.id)
+        .expect("readiness");
+    assert!(!readiness.ready);
+    let error = fixture
+        .store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::confirmed_as(fixture.machine.id(), entry.id, None),
+            &CancelToken::new(),
+            &taovm_application::NoopSnapshotCloneObserver,
+        )
+        .expect_err("unverified snapshot must be refused");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before
+    );
+}
+
+/// 未确认的请求不写任何东西；确认是结构性的，不靠界面记得。
+#[test]
+fn clone_requires_explicit_confirmation() {
+    let fixture = Fixture::new("clone-confirm");
+    let snapshot = verified_snapshot(&fixture);
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let error = fixture
+        .store
+        .clone_from_snapshot(
+            &SnapshotCloneRequest::new(fixture.machine.id(), snapshot),
+            &CancelToken::new(),
+            &taovm_application::NoopSnapshotCloneObserver,
+        )
+        .expect_err("unconfirmed clone must be refused");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before
+    );
+}
+
+/// 清单/引导卷里的路径片段必须被拒绝，不能借克隆写出机器目录。
+#[test]
+fn clone_path_and_link_guards_reject_escape_forms() {
+    for name in ["../system.raw", "C:/system.raw", "a\\b", "a/../b", "a//b"] {
+        assert!(super::clone::clone_disk_name(name).is_err(), "{name}");
+        assert!(super::clone::clone_relative_name(name).is_err(), "{name}");
+    }
+    assert!(super::clone::clone_disk_name("system.raw").is_ok());
+    assert!(super::clone::clone_relative_name("EFI/stela/stela.cfg").is_ok());
+    assert!(super::clone::clone_relative_name("EFI/../x").is_err());
 }

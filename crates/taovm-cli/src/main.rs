@@ -278,6 +278,19 @@ enum SnapshotCommand {
         /// 虚拟机标识
         vm: String,
     },
+    /// 从已核验快照克隆成新机器（受理后返回 task；原机/原快照只读）
+    Clone {
+        /// 快照所属的原虚拟机标识
+        vm: String,
+        /// 快照标识（snapshot list 输出）
+        snapshot: String,
+        /// 新机器名称；省略时自动生成并保证唯一
+        #[arg(long)]
+        name: Option<String>,
+        /// 显式确认会写入新磁盘并创建新虚拟机
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1085,6 +1098,24 @@ async fn run_snapshot(cli: &Cli, command: &SnapshotCommand) -> ExitCode {
             let args = args::encode(&args::SnapshotCancelArgs { vm_id: vm.clone() });
             run_client(cli, ControlOp::SnapshotCancel, args).await
         }
+        SnapshotCommand::Clone {
+            vm,
+            snapshot,
+            name,
+            yes,
+        } => {
+            if !yes {
+                eprintln!("克隆会写入一张新的整盘副本并创建一台新虚拟机；确认后加 --yes 重试。");
+                return ExitCode::from(2);
+            }
+            let args = args::encode(&args::CloneVmArgs {
+                vm_id: vm.clone(),
+                snapshot_id: snapshot.clone(),
+                name: name.clone(),
+                confirm: true,
+            });
+            run_client(cli, ControlOp::VmClone, args).await
+        }
     }
 }
 
@@ -1288,6 +1319,46 @@ mod tests {
         assert_eq!(key, "+");
         assert!(split_combo("ctrl").is_err(), "no separator");
         assert!(split_combo("+t").is_err(), "no modifier");
+    }
+
+    /// 克隆子命令必须要求显式快照与 `--yes`，不能靠省略参数变成“猜一个来源”。
+    #[test]
+    fn snapshot_clone_requires_snapshot_and_confirmation() {
+        let cli = Cli::try_parse_from([
+            "taovm",
+            "snapshot",
+            "clone",
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+            "--name",
+            "副本",
+            "--yes",
+        ])
+        .expect("parse clone");
+        match cli.command {
+            Command::Snapshot {
+                command:
+                    SnapshotCommand::Clone {
+                        vm,
+                        snapshot,
+                        name,
+                        yes,
+                    },
+            } => {
+                assert_eq!(vm, "11111111-1111-4111-8111-111111111111");
+                assert_eq!(snapshot, "22222222-2222-4222-8222-222222222222");
+                assert_eq!(name.as_deref(), Some("副本"));
+                assert!(yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let missing = Cli::try_parse_from([
+            "taovm",
+            "snapshot",
+            "clone",
+            "11111111-1111-4111-8111-111111111111",
+        ]);
+        assert!(missing.is_err(), "快照标识与 --yes 不能省略");
     }
 
     /// 一次只接受一个动作：两个都给或都不给都是错误，避免“先移动再点击”

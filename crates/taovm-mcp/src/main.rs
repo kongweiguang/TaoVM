@@ -418,6 +418,9 @@ fn tool_description(op: ControlOp) -> String {
         ControlOp::SnapshotCancel => {
             "。只取消**同一客户端受理、且调用方刚观察到的那一次**任务，且只设置取消意图：复制在下一个块边界停下，已写入的未完成内容保留供用户重试。另一客户端受理或工作台发起的任务返回 NOT_PERMITTED；观察之后运行已换代（旧 `task_id`）返回可重试的 `TAOVM_APP_INVALID_STATE`，不会取消下一次任务。它是唯一的停止类动作，在用户接管期间仍然允许。"
         }
+        ControlOp::VmClone => {
+            "。必须显式传 `confirm=true`。只从已通过显式校验的快照克隆；新机器使用新 UUID 与独立复制的新文件，不继承宿主授权/凭据/端口/共享目录。原机与原快照不会被修改；就地恢复与覆盖不在接口范围。受理后返回 `task`，必须用 snapshot_list 查 `last_run`（成功时 `target_machine_id` 指向新机器）。"
+        }
         ControlOp::AppList => {
             "。只读；返回 bundle、名称、运行状态、分组归属与展示情况，不返回图标字节、可执行路径、命令或宿主目录。`adapter=fixture` 表示隔离测试夹具，`verified=false` 表示没有真实助手证据。"
         }
@@ -641,6 +644,15 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
             json!(["vm_id"]),
         ),
         ControlOp::SnapshotCancel => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::VmClone => object(
+            json!({
+                "vm_id": vm_id,
+                "snapshot_id": {"type": "string", "description": "要克隆的快照标识（snapshot_list 输出的 snapshot_id）；必须已通过显式校验"},
+                "name": {"type": "string", "maxLength": 60, "description": "新机器名称；省略时按“<原名称> 副本”生成唯一名称"},
+                "confirm": {"type": "boolean", "description": "必须为 true：会写入一张新的整盘副本并创建一台新虚拟机"},
+            }),
+            json!(["vm_id", "snapshot_id", "confirm"]),
+        ),
         ControlOp::AppList => object(
             json!({
                 "vm_id": vm_id,
@@ -737,8 +749,8 @@ impl ServerHandler for TaovmMcp {
                  电源请求由用例的真实预检决定：未绑定运行时、未完成安装或宿主不支持时返回结构化拒绝，不会伪造运行状态；\
                  用 host_info 或 control_status 的 engine 字段确认本构建接入了哪个运行引擎。\
                  安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘、任意宿主命令、停机与局部截图不在接口范围内，需要用户单独确认。\
-                 停机一致性快照只提供列出、受理（后台复制）与取消：snapshot_create 返回只代表已受理，\
-                 必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；快照恢复、快照删除与整机迁移不在接口范围内。",
+                 停机一致性快照只提供列出、受理（后台复制）、取消与从已核验快照克隆成新机器：snapshot_create 返回只代表已受理，\
+                 必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；就地恢复、快照删除与整机迁移不在接口范围内。",
                 label = self.client_label,
             ))
     }
@@ -939,6 +951,7 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         ControlOp::SnapshotCreate => {
             args::decode::<args::SnapshotCreateArgs>(arguments.clone()).map(|_| ())
         }
+        ControlOp::VmClone => args::decode::<args::CloneVmArgs>(arguments.clone()).map(|_| ()),
         ControlOp::AppList => args::decode::<args::AppListArgs>(arguments.clone()).map(|_| ()),
         ControlOp::AppLaunch => args::decode::<args::AppLaunchArgs>(arguments.clone()).map(|_| ()),
         ControlOp::AppAttach => args::decode::<args::AppAttachArgs>(arguments.clone()).map(|_| ()),

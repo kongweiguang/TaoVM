@@ -15,10 +15,12 @@
 use super::manifest::ConfigurationFacts;
 use std::path::{Path, PathBuf};
 use taovm_application::{InstallStateFact, InstallUnreadableReason};
-use taovm_domain::{DisplayMode, Machine, NetworkMode};
+use taovm_domain::{DisplayMode, Machine, NetworkMode, RuntimeLock};
 use taovm_restore::ErrorCode;
+use taovm_restore::image::IpswIdentity;
 use taovm_restore::layout::RecoveryLayout;
-use taovm_restore::state::{InstallRecord, MediaReceipt};
+use taovm_restore::runtime::RuntimeIdentity;
+use taovm_restore::state::{InstallRecord, MediaReceipt, ResourcePlan};
 
 /// 安装记录里的镜像与运行时绑定事实。只保留摘要与阶段，不含绝对路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +62,8 @@ enum SourceProblem {
     Corrupt,
     /// 系统盘身份与安装记录不符。
     IdentityMismatch,
+    /// 固件模板与安装记录里运行时批准的 edk2-vars 摘要不符。
+    FirmwareTemplateMismatch,
 }
 
 impl SourceProblem {
@@ -76,6 +80,7 @@ impl SourceProblem {
             Self::IdentityMismatch => InstallStateFact::Unreadable {
                 reason: InstallUnreadableReason::IdentityMismatch,
             },
+            Self::FirmwareTemplateMismatch => InstallStateFact::FirmwareTemplateMismatch,
         }
     }
 }
@@ -91,8 +96,20 @@ pub(crate) struct SnapshotSource {
     pub disk_name: String,
     /// 每机固件变量副本；缺失时为空（不影响快照本身，但会写进清单）。
     pub firmware_vars: Option<(PathBuf, String)>,
+    /// 真实可写 NVRAM `recovery/uefi-vars.fd`；模板不能替代。
+    pub nvram: Option<(PathBuf, String)>,
+    /// 已安装的引导卷目录；v2 快照会把它复制进快照，克隆据此重建启动链。
+    pub boot_volume_path: PathBuf,
     pub boot_volume_relative: Option<String>,
     pub boot_volume_stela_cfg_sha256: Option<String>,
+    /// 快照时机器锁定的运行时/固件；缺失时快照仍可创建，但不能克隆。
+    pub runtime_lock: Option<RuntimeLock>,
+    /// 安装记录的完整运行时身份；克隆用它构造新的安装记录。
+    pub runtime: RuntimeIdentity,
+    pub resources: ResourcePlan,
+    pub image: IpswIdentity,
+    /// 克隆要继承的机器配置（不含授权/端口/共享目录，克隆时再清洗）。
+    pub spec: taovm_domain::MachineSpec,
 }
 
 /// 探测安装与介质事实。任何读取失败都变成 `InstallStateFact` 的具名分类，不会
@@ -262,15 +279,45 @@ fn source_from_record(
         .map(|file| file.sha256.clone());
 
     let firmware_vars_path = layout.firmware_vars();
-    let firmware_vars = if firmware_vars_path.is_file() {
-        let name = firmware_vars_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned)
-            .ok_or(SourceProblem::Corrupt)?;
-        Some((firmware_vars_path, name))
-    } else {
-        None
+    let firmware_vars = match std::fs::symlink_metadata(&firmware_vars_path) {
+        Ok(metadata) if !taovm_restore::fsx::is_link_like(&metadata) && metadata.is_file() => {
+            // 前置核验：源机模板若已被替换，必须在复制整盘之前就阻断；不能等
+            // `materialize_firmware` 在整盘副本写完之后才失败。
+            let expected = edk2_vars
+                .as_deref()
+                .ok_or(SourceProblem::FirmwareTemplateMismatch)?;
+            let digest = taovm_restore::fsx::sha256_file(&firmware_vars_path, None)
+                .map_err(|_| SourceProblem::Corrupt)?;
+            if !taovm_restore::fsx::sha256_eq(&digest.sha256, expected) {
+                return Err(SourceProblem::FirmwareTemplateMismatch);
+            }
+            let name = firmware_vars_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .ok_or(SourceProblem::Corrupt)?;
+            Some((firmware_vars_path, name))
+        }
+        Ok(_) => return Err(SourceProblem::Corrupt),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(SourceProblem::Corrupt),
+    };
+
+    // 真实 NVRAM 由 supervise 从模板初始化；模板不能替代它。缺失时快照仍可
+    // 创建，但 clone_readiness 会阻断（不能证明新机器能按原 NVRAM 启动）。
+    let nvram_path = layout.recovery_dir().join("uefi-vars.fd");
+    let nvram = match std::fs::symlink_metadata(&nvram_path) {
+        Ok(metadata) if !taovm_restore::fsx::is_link_like(&metadata) && metadata.is_file() => {
+            let name = nvram_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .ok_or(SourceProblem::Corrupt)?;
+            Some((nvram_path, name))
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => None,
     };
 
     let boot_volume_relative = relative_to(machine_dir, &receipt.boot_volume_path).ok();
@@ -315,9 +362,33 @@ fn source_from_record(
         disk_relative,
         disk_name,
         firmware_vars,
+        nvram,
+        boot_volume_path: receipt.boot_volume_path.clone(),
         boot_volume_relative,
         boot_volume_stela_cfg_sha256,
+        runtime_lock: machine.runtime().cloned(),
+        runtime: record.runtime.clone(),
+        resources: record.resources.clone(),
+        image: record.image.clone(),
+        spec: clone_safe_spec(machine.spec()),
     })
+}
+
+/// 清单里的机器配置投影。
+///
+/// 绝不能直接写 `MachineSpec`：它包含 `shares[].host_path`、`image.path`、桥接
+/// 网卡名与端口转发。清单要求不含宿主路径/共享目录/端口；克隆也会在创建目标时
+/// 重新清洗这些字段，但清单本身必须先从源头移除。
+pub(super) fn clone_safe_spec(spec: &taovm_domain::MachineSpec) -> taovm_domain::MachineSpec {
+    let mut safe = spec.clone();
+    safe.description.clear();
+    safe.port_forwards.clear();
+    safe.shares.clear();
+    safe.image = None;
+    safe.network = NetworkMode::Nat;
+    safe.guest_tools = false;
+    safe.firmware = taovm_domain::FirmwareSelection::RuntimeDefault;
+    safe
 }
 
 /// 配置投影：只保留重建机器所需的项，绝不含宿主路径。

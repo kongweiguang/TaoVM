@@ -71,6 +71,7 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::SnapshotList => snapshot_list(data),
         ControlOp::SnapshotCreate => snapshot_create(data),
         ControlOp::SnapshotCancel => snapshot_cancel(data),
+        ControlOp::VmClone => snapshot_clone(data),
         ControlOp::AppList => app_list(data),
         ControlOp::AppLaunch | ControlOp::AppAttach | ControlOp::WindowFocus => {
             app_action(op, data)
@@ -1430,6 +1431,18 @@ fn snapshot_cancel(data: &Value) -> String {
     text
 }
 
+/// 克隆受理回执：明确“受理不等于完成”，并指出终态字段。
+fn snapshot_clone(data: &Value) -> String {
+    let mut text = "已受理克隆".to_owned();
+    if let Some(task) = data.get("task") {
+        text.push_str(&format!("：{}", snapshot_task_line(task)));
+    }
+    if let Some(next) = data.get("next").and_then(Value::as_str) {
+        text.push_str(&format!("\n{next}"));
+    }
+    text
+}
+
 /// 一行任务描述：入口 + 阶段 + 已写入量。`bytes_total` 为 0 时只说阶段，不编造百分比。
 fn snapshot_task_line(task: &Value) -> String {
     let origin = match task.get("origin").and_then(Value::as_str) {
@@ -1440,6 +1453,10 @@ fn snapshot_task_line(task: &Value) -> String {
         .get("phase_label")
         .and_then(Value::as_str)
         .unwrap_or("?");
+    let kind = task
+        .get("task_kind_label")
+        .and_then(Value::as_str)
+        .unwrap_or("快照任务");
     let task_id = task
         .get("task_id")
         .and_then(Value::as_u64)
@@ -1453,12 +1470,12 @@ fn snapshot_task_line(task: &Value) -> String {
         .unwrap_or(0);
     let mut text = if total > 0 {
         format!(
-            "{task_id}{origin} · {phase} · {:.0}% · 已写入 {:.1} GiB",
+            "{task_id}{kind} · {origin} · {phase} · {:.0}% · 已写入 {:.1} GiB",
             (done as f64 / total as f64) * 100.,
             bytes_gib(written)
         )
     } else {
-        format!("{task_id}{origin} · {phase}")
+        format!("{task_id}{kind} · {origin} · {phase}")
     };
     if task.get("cancel_requested").and_then(Value::as_bool) == Some(true) {
         text.push_str(" · 已请求取消");

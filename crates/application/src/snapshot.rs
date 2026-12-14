@@ -26,8 +26,14 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use taovm_domain::{LifecycleState, MachineId, SnapshotId, Timestamp};
 
-/// 快照清单的 schema 版本；字段含义变化必须递增，旧版本按不兼容处理。
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// 快照清单的 schema 版本；字段含义变化必须递增。
+///
+/// v2 追加了克隆必需的机器配置、运行时绑定、运行时身份与引导卷目录清单。
+/// 旧 v1 清单仍可列举与校验（因此不会让已有快照突然“消失”），但**不能克隆**：
+/// v1 没有引导卷内容，无法安全重建一台可启动的新机器。
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+/// 支持克隆所需的最低清单版本。低于它的快照只能查看/校验。
+pub const SNAPSHOT_MIN_CLONE_SCHEMA: u32 = 2;
 /// 用户可输入的快照名称上限（Unicode 标量）。目录名与清单都受它约束。
 pub const SNAPSHOT_LABEL_MAX_CHARS: usize = 60;
 
@@ -232,6 +238,10 @@ pub enum SnapshotEntryIssue {
     CopyLength,
     /// 副本属性读不出来。
     CopyUnreadable,
+    /// 引导卷目录缺失。
+    BootMissing,
+    /// 引导卷目录是链接/重解析点或不是目录。
+    BootInvalid,
     /// 未完成条目：上一次尝试已取消。
     AttemptCancelled,
     /// 未完成条目：上一次尝试失败。
@@ -249,6 +259,8 @@ impl SnapshotEntryIssue {
             Self::CopyShared => "TAOVM_SNAPSHOT_COPY_SHARED",
             Self::CopyLength => "TAOVM_SNAPSHOT_COPY_LENGTH",
             Self::CopyUnreadable => "TAOVM_SNAPSHOT_COPY_UNREADABLE",
+            Self::BootMissing => "TAOVM_SNAPSHOT_BOOT_MISSING",
+            Self::BootInvalid => "TAOVM_SNAPSHOT_BOOT_INVALID",
             Self::AttemptCancelled => "TAOVM_SNAPSHOT_ATTEMPT_CANCELLED",
             Self::AttemptFailed => "TAOVM_SNAPSHOT_ATTEMPT_FAILED",
             Self::AttemptCreating => "TAOVM_SNAPSHOT_ATTEMPT_CREATING",
@@ -290,6 +302,17 @@ pub struct SnapshotEntry {
     /// 最近一次显式校验结果；`None` 表示创建后还没再次校验。
     pub verified_at: Option<Timestamp>,
     pub verify_ok: Option<bool>,
+    /// 引导卷副本的总字节数；v1 快照没有该内容，为 0。
+    #[serde(default)]
+    pub boot_volume_bytes: u64,
+    /// 是否具备“克隆成新机器”的完整证据：v2 清单、引导卷、运行时绑定，
+    /// 且最近一次显式校验通过。只用于界面是否显示克隆入口；适配器在克隆时
+    /// 仍会重新核对全部摘要，不把这个布尔值当作安全证明。
+    #[serde(default)]
+    pub clone_ready: bool,
+    /// 不能克隆时的稳定原因（已脱敏、限长）；能克隆时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_blocker: Option<String>,
     /// 结构化的问题类别：由已校验的类型事实推出，可直接分支。
     pub issue_kind: Option<SnapshotEntryIssue>,
     /// 未完成/损坏原因；完整且已校验的快照为 `None`。
@@ -313,6 +336,12 @@ impl SnapshotEntry {
     /// 界面是否应提供“重试”：未完成的目录可以显式重来，已发布的不可覆盖。
     pub fn can_retry(&self) -> bool {
         self.state.is_retriable()
+    }
+
+    /// 是否提供克隆入口。`verify_ok` 必须是显式的 `Some(true)`：创建时的
+    /// 自检不等于用户可见的校验记录，克隆要求一份可复核的独立校验。
+    pub fn can_clone(&self) -> bool {
+        self.clone_ready && self.is_usable() && self.verify_ok == Some(true)
     }
 }
 
@@ -417,6 +446,8 @@ pub enum InstallStateFact {
     Incomplete,
     /// 安装记录已就绪，但系统盘文件缺失（被删除或不在原路径）。
     InstalledDiskMissing,
+    /// 每机固件模板 `edk2-vars.fd` 与安装记录里运行时批准副本的摘要不一致。
+    FirmwareTemplateMismatch,
     /// 安装记录无法核对；`reason` 是稳定分类，不含底层错误文本或路径。
     Unreadable { reason: InstallUnreadableReason },
 }
@@ -499,6 +530,8 @@ pub enum SnapshotBlockerCode {
     NotInstalled,
     /// 安装记录已就绪，但系统盘文件缺失。
     InstallDiskMissing,
+    /// 固件模板 `edk2-vars.fd` 与安装记录里运行时批准副本的摘要不一致。
+    FirmwareTemplateMismatch,
     /// 安装记录存在但无法核对（权限/损坏/身份不符）。
     InstallUnreadable,
     /// recovery 锁无法取得（权限/缺失/损坏），不是“被占用”。
@@ -514,6 +547,20 @@ pub enum SnapshotBlockerCode {
     InstallProcessActive,
     /// 运行许可无法证明进程已退出。
     RunSessionUnconfirmed,
+    /// 快照没有通过显式校验；克隆前必须有一份可复核的通过记录。
+    SnapshotNotVerified,
+    /// 快照清单是旧版本，缺少克隆所需的引导卷/运行时身份。
+    CloneSchemaUnsupported,
+    /// 快照内容损坏（清单、副本或引导卷摘要不一致）。
+    SnapshotDamaged,
+    /// 快照记录的运行时版本当前不可用或与已验证副本不一致。
+    RuntimeUnavailable,
+    /// 目标机器名称与已有机器冲突（自动命名无法解决时）。
+    CloneNameConflict,
+    /// 克隆目标卷空间不足。
+    CloneSpaceInsufficient,
+    /// 克隆请求未带桌面确认。
+    CloneConfirmationRequired,
 }
 
 impl SnapshotBlockerCode {
@@ -526,12 +573,20 @@ impl SnapshotBlockerCode {
             Self::MachineUnconfirmed => "TAOVM_SNAPSHOT_MACHINE_UNCONFIRMED",
             Self::NotInstalled => "TAOVM_SNAPSHOT_NOT_INSTALLED",
             Self::InstallDiskMissing => "TAOVM_SNAPSHOT_INSTALL_DISK_MISSING",
+            Self::FirmwareTemplateMismatch => "TAOVM_SNAPSHOT_FIRMWARE_TEMPLATE_MISMATCH",
             Self::InstallUnreadable => "TAOVM_SNAPSHOT_INSTALL_UNREADABLE",
             Self::RecoveryUnreadable => "TAOVM_SNAPSHOT_RECOVERY_UNREADABLE",
             Self::MachineLockUnreadable => "TAOVM_SNAPSHOT_MACHINE_LOCK_UNREADABLE",
             Self::UnsupportedFamily => "TAOVM_SNAPSHOT_UNSUPPORTED_FAMILY",
             Self::InstallProcessActive => "TAOVM_SNAPSHOT_INSTALL_PROCESS_ACTIVE",
             Self::RunSessionUnconfirmed => "TAOVM_SNAPSHOT_RUN_UNCONFIRMED",
+            Self::SnapshotNotVerified => "TAOVM_SNAPSHOT_CLONE_NOT_VERIFIED",
+            Self::CloneSchemaUnsupported => "TAOVM_SNAPSHOT_CLONE_SCHEMA_UNSUPPORTED",
+            Self::SnapshotDamaged => "TAOVM_SNAPSHOT_CLONE_DAMAGED",
+            Self::RuntimeUnavailable => "TAOVM_SNAPSHOT_CLONE_RUNTIME_UNAVAILABLE",
+            Self::CloneNameConflict => "TAOVM_SNAPSHOT_CLONE_NAME_CONFLICT",
+            Self::CloneSpaceInsufficient => "TAOVM_SNAPSHOT_CLONE_SPACE_INSUFFICIENT",
+            Self::CloneConfirmationRequired => "TAOVM_SNAPSHOT_CLONE_CONFIRMATION_REQUIRED",
         }
     }
 }
@@ -604,6 +659,11 @@ pub fn evaluate_quiescence(facts: &QuiescenceFacts) -> SnapshotReadiness {
                 SnapshotBlockerCode::InstallDiskMissing,
                 "安装记录已就绪，但系统盘文件缺失",
                 "先重新准备或恢复系统盘；TaoVM 不会从缺失的磁盘创建快照",
+            ),
+            InstallStateFact::FirmwareTemplateMismatch => SnapshotBlocker::new(
+                SnapshotBlockerCode::FirmwareTemplateMismatch,
+                "固件变量模板与安装记录批准的运行时副本不一致",
+                "恢复受信运行时或重新准备恢复目录；不要用被替换的 edk2-vars 模板创建快照",
             ),
             InstallStateFact::Unreadable { reason } => {
                 let (message, hint) = match reason {
@@ -782,6 +842,11 @@ pub struct SnapshotVerifyReport {
     pub ok: bool,
     pub checked_bytes: u64,
     pub checksum_sha256: Option<String>,
+    /// 查看/校验时看到的整份规范清单摘要。
+    ///
+    /// `None` 表示旧版本记录；克隆必须要求 `Some` 且与当前清单一致。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     pub verified_at: Timestamp,
     /// 不一致/无法读取的具体项；`ok=true` 时为空。
     pub issues: Vec<String>,
@@ -851,6 +916,13 @@ pub struct SnapshotRunOutcome {
     pub task_id: SnapshotRunId,
     pub machine_id: MachineId,
     pub origin: SnapshotOrigin,
+    /// 这次运行是复制快照还是克隆新机器。
+    pub task_kind: SnapshotTaskKind,
+    /// 克隆成功时的新机器；创建快照时为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_machine_id: Option<MachineId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
     pub label: Option<String>,
     pub state: SnapshotRunState,
     /// 成功时是发布出来的快照标识。
@@ -881,9 +953,41 @@ impl SnapshotRunOutcome {
             task_id,
             machine_id: entry.machine_id,
             origin,
+            task_kind: SnapshotTaskKind::Create,
+            target_machine_id: None,
+            target_name: None,
             label: Some(entry.label.clone()),
             state: SnapshotRunState::Succeeded,
             snapshot_id: Some(entry.id),
+            phase: SnapshotPhase::Publishing,
+            code: None,
+            message: None,
+            hint: None,
+            cancel_requested: false,
+            started_at,
+            finished_at,
+        }
+    }
+
+    /// 克隆成功：终态指向**来源机器**，同时带出目标机器标识与名称。
+    pub fn clone_succeeded(
+        task_id: SnapshotRunId,
+        machine_id: MachineId,
+        report: &SnapshotCloneReport,
+        origin: SnapshotOrigin,
+        started_at: Timestamp,
+        finished_at: Timestamp,
+    ) -> Self {
+        Self {
+            task_id,
+            machine_id,
+            origin,
+            task_kind: SnapshotTaskKind::Clone,
+            target_machine_id: Some(report.target_machine_id),
+            target_name: Some(report.target_name.clone()),
+            label: Some(report.target_name.clone()),
+            state: SnapshotRunState::Succeeded,
+            snapshot_id: Some(report.snapshot_id),
             phase: SnapshotPhase::Publishing,
             code: None,
             message: None,
@@ -900,6 +1004,7 @@ impl SnapshotRunOutcome {
         task_id: SnapshotRunId,
         machine_id: MachineId,
         origin: SnapshotOrigin,
+        task_kind: SnapshotTaskKind,
         label: Option<String>,
         phase: SnapshotPhase,
         error: &ServiceError,
@@ -910,6 +1015,9 @@ impl SnapshotRunOutcome {
             task_id,
             machine_id,
             origin,
+            task_kind,
+            target_machine_id: None,
+            target_name: None,
             label,
             state: SnapshotRunState::Failed,
             snapshot_id: None,
@@ -950,6 +1058,36 @@ impl SnapshotRunId {
     }
 }
 
+/// 后台任务类型。工作台/控制通道共用同一张登记表，因此必须能区分“复制快照”
+/// 与“从快照克隆新机器”；两者的取消与终态形状相同，但成功结果不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotTaskKind {
+    /// 创建/重试一份停机一致性快照。
+    #[default]
+    Create,
+    /// 从已核验快照克隆成新机器。
+    Clone,
+}
+
+impl SnapshotTaskKind {
+    /// 稳定文本，用于控制通道与诊断。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Clone => "clone",
+        }
+    }
+
+    /// 界面文案。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Create => "创建快照",
+            Self::Clone => "克隆虚拟机",
+        }
+    }
+}
+
 /// 一个后台快照任务的当前事实。
 ///
 /// 为什么单独定义而不是复用进度：CLI/MCP 需要把“请求已受理”与“快照已完成”分开。
@@ -961,6 +1099,9 @@ pub struct SnapshotTaskStatus {
     /// 本次运行的标识：`last_run.task_id` 与它相同才说明终态属于这次受理。
     pub task_id: SnapshotRunId,
     pub machine_id: MachineId,
+    /// 这次运行是复制快照还是克隆新机器。
+    #[serde(default)]
+    pub task_kind: SnapshotTaskKind,
     /// 发起入口：工作台还是控制通道。
     pub origin: SnapshotOrigin,
     /// 任务开始时用的名称；`None` 表示由适配器按已有条目数生成默认名称。
@@ -985,9 +1126,29 @@ impl SnapshotTaskStatus {
         label: Option<String>,
         started_at: Timestamp,
     ) -> Self {
+        Self::accepted_with_kind(
+            task_id,
+            machine_id,
+            SnapshotTaskKind::Create,
+            origin,
+            label,
+            started_at,
+        )
+    }
+
+    /// 受理第一帧（带任务类型）；克隆使用该入口。
+    pub fn accepted_with_kind(
+        task_id: SnapshotRunId,
+        machine_id: MachineId,
+        task_kind: SnapshotTaskKind,
+        origin: SnapshotOrigin,
+        label: Option<String>,
+        started_at: Timestamp,
+    ) -> Self {
         Self {
             task_id,
             machine_id,
+            task_kind,
             origin,
             label,
             phase: SnapshotPhase::Preparing,
@@ -1024,6 +1185,207 @@ pub struct SnapshotObservation {
     pub running: Option<SnapshotTaskStatus>,
     /// 同一瞬间的最近一次终态；本次运行开始后、结束前为 `None`。
     pub last: Option<SnapshotRunOutcome>,
+}
+
+/// 一个从已核验快照克隆成新机器的请求。
+///
+/// 为什么必须带 `confirmed`：克隆会写入一张新的整盘副本并创建一台新虚拟机，
+/// 属于有磁盘占用的显式动作。桌面在用户读完来源、目标名称与“不继承授权/凭据/
+/// 端口”的说明后传 `true`；CLI/MCP 也必须由调用方显式给出 `confirm=true`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCloneRequest {
+    /// 快照所属的原机器；适配器只读它的快照目录。
+    pub source_machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    /// 新机器名称；`None` 表示按“<原名称> 副本”自动生成并保证唯一。
+    pub name: Option<String>,
+    /// 用户已确认这次克隆的目标与影响。
+    pub confirmed: bool,
+}
+
+impl SnapshotCloneRequest {
+    /// 构造一个未确认的请求；调用方必须显式调用 [`Self::confirm`]。
+    pub fn new(source_machine_id: MachineId, snapshot_id: SnapshotId) -> Self {
+        Self {
+            source_machine_id,
+            snapshot_id,
+            name: None,
+            confirmed: false,
+        }
+    }
+
+    /// 指定新机器名称并标记为已确认。名称仍会在适配器里做规范化与唯一性检查。
+    pub fn confirmed_as(
+        source_machine_id: MachineId,
+        snapshot_id: SnapshotId,
+        name: Option<String>,
+    ) -> Self {
+        Self {
+            source_machine_id,
+            snapshot_id,
+            name,
+            confirmed: true,
+        }
+    }
+}
+
+/// 克隆前的一次只读判定。字段与快照页的阻断展示共用同一组 [`SnapshotBlocker`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCloneReadiness {
+    pub ready: bool,
+    pub source_name: String,
+    pub snapshot_label: String,
+    /// 预计新机器磁盘逻辑大小（含稀疏洞）。
+    pub disk_bytes: u64,
+    /// 快照内引导卷的实际字节数。
+    pub boot_volume_bytes: u64,
+    pub blockers: Vec<SnapshotBlocker>,
+    /// 已核对通过的证据（运行时版本、校验摘要等），供确认对话框展示。
+    pub evidence: Vec<String>,
+}
+
+impl SnapshotCloneReadiness {
+    /// 第一条阻断；与快照页“只显示一条可执行说明”的规则一致。
+    pub fn summary(&self) -> Option<&SnapshotBlocker> {
+        self.blockers.first()
+    }
+}
+
+/// 克隆过程的一次进度帧。
+///
+/// 复用 [`SnapshotPhase`] 而不是另造阶段：界面与控制通道只需要“正在核对/复制/
+/// 校验/发布”，两套阶段会让同一条进度条出现不同的中文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCloneProgress {
+    pub phase: SnapshotPhase,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// 已写入新副本的字节；用于说明稀疏洞没有实际占用。
+    pub written_bytes: u64,
+}
+
+impl SnapshotCloneProgress {
+    /// 只含阶段的初始帧。
+    pub const fn starting(phase: SnapshotPhase) -> Self {
+        Self {
+            phase,
+            bytes_done: 0,
+            bytes_total: 0,
+            written_bytes: 0,
+        }
+    }
+
+    /// 比例；总量未知时为 0，绝不产生除零。
+    pub fn fraction(self) -> f32 {
+        if self.bytes_total == 0 {
+            return 0.;
+        }
+        (self.bytes_done as f64 / self.bytes_total as f64).clamp(0., 1.) as f32
+    }
+}
+
+/// 克隆进度观察者；实现必须快速返回，不能做 I/O。
+pub trait SnapshotCloneObserver: Send + Sync {
+    fn observe(&self, progress: SnapshotCloneProgress);
+}
+
+/// 不渲染进度的调用方（测试/控制）使用的空实现。
+pub struct NoopSnapshotCloneObserver;
+
+impl SnapshotCloneObserver for NoopSnapshotCloneObserver {
+    /// 空实现：不保存状态，也不产生 I/O。
+    fn observe(&self, _progress: SnapshotCloneProgress) {}
+}
+
+/// 克隆的持久状态。写在**目标机器目录**的 `clone/clone.json`，重启后可读。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotCloneState {
+    /// 已创建目标记录，正在复制/校验。
+    Running,
+    /// 副本、引导卷、运行时绑定与安装记录都已发布。
+    Complete,
+    /// 失败；目标机器与已写出的内容保留，供诊断或人工处理。
+    Failed,
+    /// 用户取消；目标机器与已写出的内容保留。
+    Cancelled,
+}
+
+impl SnapshotCloneState {
+    /// 稳定持久化文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// 界面文案。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "克隆中",
+            Self::Complete => "克隆完成",
+            Self::Failed => "克隆未完成",
+            Self::Cancelled => "克隆已取消",
+        }
+    }
+
+    /// 是否已到终态。
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// 目标机器上的克隆现场。只含身份、状态与摘要，不含宿主路径或凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCloneStatus {
+    pub source_machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_label: String,
+    pub target_machine_id: MachineId,
+    pub target_name: String,
+    pub state: SnapshotCloneState,
+    pub phase: SnapshotPhase,
+    pub disk_bytes: u64,
+    pub copied_bytes: u64,
+    pub disk_sha256: Option<String>,
+    pub boot_volume_bytes: u64,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// 失败/取消原因；成功时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// 发布成功后的提示（例如来宾账户/磁盘数据随磁盘复制，需要来宾内重设）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// 一次成功克隆的结果。目标机器记录已经存在，调用方应重新读取机器列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCloneReport {
+    pub source_machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub target_machine_id: MachineId,
+    pub target_name: String,
+    pub target_revision: u64,
+    pub disk_bytes: u64,
+    pub copied_bytes: u64,
+    pub disk_sha256: String,
+    pub boot_volume_bytes: u64,
+    pub completed_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// 生成默认的克隆目标名称；适配器在冲突时追加序号，本函数只给起点。
+pub fn default_clone_name(source_name: &str) -> String {
+    format!("{} 副本", source_name.trim())
 }
 
 /// 生成默认快照名称：按已有条目数递增，避免出现空名称或重复的空字符串。
@@ -1073,6 +1435,44 @@ pub trait SnapshotWorkspace: Send + Sync {
         cancel: &CancelToken,
         observer: &dyn SnapshotObserver,
     ) -> Result<SnapshotVerifyReport, ServiceError>;
+
+    /// 克隆前的只读判定。默认实现明确拒绝：新增适配器不会被误认为已实现克隆。
+    fn clone_readiness(
+        &self,
+        _machine_id: MachineId,
+        _id: SnapshotId,
+    ) -> Result<SnapshotCloneReadiness, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前实现不支持从快照克隆",
+        )
+        .with_hint("升级到包含克隆适配器的版本；本操作没有写入任何内容"))
+    }
+
+    /// 从已核验快照克隆成一台**新 UUID** 的机器。只读快照，绝不写回源盘。
+    ///
+    /// 默认实现明确拒绝，避免只实现创建/校验的适配器在新增入口后静默变成
+    /// “看起来支持克隆”。
+    fn clone_from_snapshot(
+        &self,
+        _request: &SnapshotCloneRequest,
+        _cancel: &CancelToken,
+        _observer: &dyn SnapshotCloneObserver,
+    ) -> Result<SnapshotCloneReport, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前实现不支持从快照克隆",
+        )
+        .with_hint("升级到包含克隆适配器的版本；本操作没有创建新机器"))
+    }
+
+    /// 读取目标机器上的持久克隆现场；没有克隆记录时返回 `None`。
+    fn clone_status(
+        &self,
+        _target_machine_id: MachineId,
+    ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        Ok(None)
+    }
 }
 
 /// 一台机器上的快照任务租约。
@@ -1205,6 +1605,47 @@ impl SnapshotService {
         cancel.check()?;
         let _lease = SnapshotLease::acquire(&self.active, machine_id)?;
         self.workspace.verify(machine_id, id, cancel, observer)
+    }
+
+    /// 克隆前的只读判定；不登记租约，因此只打开确认对话框不会挡住其它操作。
+    pub fn clone_readiness(
+        &self,
+        machine_id: MachineId,
+        id: SnapshotId,
+    ) -> Result<SnapshotCloneReadiness, ServiceError> {
+        self.workspace.clone_readiness(machine_id, id)
+    }
+
+    /// 从已核验快照克隆成新机器。
+    ///
+    /// 租约按**来源机器**登记：同一台机器同时只能有一个快照/克隆任务，避免两路
+    /// 同时读同一份快照并争抢目标卷空间。真正的跨进程互斥仍由目标机器的 OS 锁
+    /// 与快照只读打开保证。
+    pub fn clone_from_snapshot(
+        &self,
+        request: &SnapshotCloneRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotCloneObserver,
+    ) -> Result<SnapshotCloneReport, ServiceError> {
+        cancel.check()?;
+        if !request.confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "克隆需要用户确认目标与磁盘影响",
+            )
+            .with_hint("在工作台确认对话框中确认，或在 CLI/MCP 显式传 confirm=true"));
+        }
+        let _lease = SnapshotLease::acquire(&self.active, request.source_machine_id)?;
+        self.workspace
+            .clone_from_snapshot(request, cancel, observer)
+    }
+
+    /// 目标机器上的持久克隆现场；没有时返回 `None`。
+    pub fn clone_status(
+        &self,
+        target_machine_id: MachineId,
+    ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        self.workspace.clone_status(target_machine_id)
     }
 
     /// 是否已有任务在这台机器上运行；界面用它禁用重复入口。
@@ -1510,6 +1951,71 @@ mod tests {
         assert_eq!(default_snapshot_label(4), "快照 5");
     }
 
+    /// 克隆入口只对“显式校验通过 + 具备完整证据”的条目开放。
+    #[test]
+    fn clone_entry_requires_explicit_verification_and_full_evidence() {
+        let mut entry = SnapshotEntry {
+            id: SnapshotId::new_v4(),
+            machine_id: MachineId::new_v4(),
+            label: "基线".to_owned(),
+            state: SnapshotState::Complete,
+            attempt: 1,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            created_at: Timestamp::from_millis(1),
+            updated_at: Timestamp::from_millis(2),
+            disk_bytes: 1,
+            stored_bytes: 1,
+            checksum_sha256: Some("a".repeat(64)),
+            disk_name: Some("system.raw".to_owned()),
+            verified_at: Some(Timestamp::from_millis(3)),
+            verify_ok: Some(true),
+            boot_volume_bytes: 1024,
+            clone_ready: true,
+            clone_blocker: None,
+            issue_kind: None,
+            issue: None,
+            warnings: Vec::new(),
+        };
+        assert!(entry.can_clone());
+        entry.verify_ok = None;
+        assert!(!entry.can_clone(), "没有显式校验记录不能克隆");
+        entry.verify_ok = Some(false);
+        assert!(!entry.can_clone(), "校验失败不能克隆");
+        entry.verify_ok = Some(true);
+        entry.clone_ready = false;
+        assert!(!entry.can_clone(), "缺少引导卷/运行时证据不能克隆");
+        assert_eq!(default_clone_name("macOS 开发"), "macOS 开发 副本");
+    }
+
+    /// 旧版本条目仍可列举/校验，但不会提供克隆入口。
+    #[test]
+    fn old_schema_entry_is_not_cloneable() {
+        let entry = SnapshotEntry {
+            id: SnapshotId::new_v4(),
+            machine_id: MachineId::new_v4(),
+            label: "旧".to_owned(),
+            state: SnapshotState::Complete,
+            attempt: 1,
+            schema_version: 1,
+            created_at: Timestamp::from_millis(1),
+            updated_at: Timestamp::from_millis(2),
+            disk_bytes: 1,
+            stored_bytes: 1,
+            checksum_sha256: Some("a".repeat(64)),
+            disk_name: Some("system.raw".to_owned()),
+            verified_at: Some(Timestamp::from_millis(3)),
+            verify_ok: Some(true),
+            boot_volume_bytes: 0,
+            clone_ready: false,
+            clone_blocker: Some("旧版本".to_owned()),
+            issue_kind: None,
+            issue: None,
+            warnings: Vec::new(),
+        };
+        assert!(entry.is_usable());
+        assert!(!entry.can_clone());
+    }
+
     /// 状态与进度的稳定文本必须与持久化字符串一致，避免重启后误读。
     #[test]
     fn states_round_trip_through_serde() {
@@ -1547,6 +2053,9 @@ mod tests {
             disk_name: None,
             verified_at: None,
             verify_ok: None,
+            boot_volume_bytes: 0,
+            clone_ready: false,
+            clone_blocker: Some("未完成".to_owned()),
             issue_kind: None,
             issue: None,
             warnings: Vec::new(),
@@ -1569,6 +2078,7 @@ mod tests {
             SnapshotRunId::from_counter(8),
             machine,
             SnapshotOrigin::Control,
+            SnapshotTaskKind::Create,
             None,
             SnapshotPhase::Preparing,
             &blocked,
@@ -1583,6 +2093,7 @@ mod tests {
             SnapshotRunId::from_counter(9),
             machine,
             SnapshotOrigin::Control,
+            SnapshotTaskKind::Create,
             None,
             SnapshotPhase::Copying,
             &ServiceError::cancelled(),
@@ -1649,6 +2160,9 @@ mod tests {
                 disk_name: None,
                 verified_at: None,
                 verify_ok: None,
+                boot_volume_bytes: 0,
+                clone_ready: false,
+                clone_blocker: Some("未完成".to_owned()),
                 issue_kind: None,
                 issue: None,
                 warnings: Vec::new(),
@@ -1668,6 +2182,7 @@ mod tests {
                 ok: true,
                 checked_bytes: 1,
                 checksum_sha256: None,
+                manifest_sha256: None,
                 verified_at: Timestamp::from_millis(3),
                 issues: Vec::new(),
             })

@@ -132,7 +132,7 @@ fn digest(seed: &str) -> Sha256Hex {
 
 /// Register and bind a verified test runtime so the no-engine test reaches the
 /// capability gate instead of failing earlier on a missing runtime lock.
-fn bind_test_runtime(backend: &ManagerBackend, machine: &Machine) {
+pub(crate) fn bind_test_runtime(backend: &ManagerBackend, machine: &Machine) {
     let descriptor = RuntimeDescriptor {
         id: RuntimeId::new_v4(),
         kind: RuntimeKind::Stambha,
@@ -140,7 +140,7 @@ fn bind_test_runtime(backend: &ManagerBackend, machine: &Machine) {
         build: "c3f40085".to_owned(),
         api: RuntimeApiVersion::parse("0.1.0").unwrap(),
         channel: RuntimeChannel::Alpha,
-        manifest_sha256: digest("manifest"),
+        manifest_sha256: Sha256Hex::parse(&"4".repeat(64)).unwrap(),
         install_rel: "stambha/preview.3".to_owned(),
         verified: true,
         registered_at: Timestamp::from_millis(1),

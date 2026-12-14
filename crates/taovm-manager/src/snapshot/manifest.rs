@@ -17,11 +17,14 @@
 //! 所有文件都不含绝对路径、密钥、来宾配对身份或共享目录。
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use taovm_application::{
     SNAPSHOT_SCHEMA_VERSION, SnapshotPhase, SnapshotState, SnapshotVerifyReport,
 };
-use taovm_domain::{MachineId, SnapshotId, Timestamp};
+use taovm_domain::{MachineId, MachineSpec, RuntimeLock, SnapshotId, Timestamp};
+use taovm_restore::runtime::RuntimeIdentity;
+use taovm_restore::state::ResourcePlan;
 
 /// 快照根目录名，位于 `machines/<uuid>/` 下。
 pub const SNAPSHOTS_DIR: &str = "snapshots";
@@ -35,10 +38,21 @@ pub const VERIFICATIONS_DIR: &str = "verifications";
 pub const FIRMWARE_DIR: &str = "firmware";
 /// 复制中的暂存文件名前缀（不可预测的 token 跟在后面）。
 pub const STAGING_PREFIX: &str = ".staging-";
-/// 清单/进度文件大小上限；它们只存事实与摘要，不该增长。
-pub const MAX_DOCUMENT_BYTES: u64 = 512 * 1024;
+/// 引导卷副本目录名；位于快照目录的 `boot/` 下。
+pub const BOOT_VOLUME_DIR: &str = "boot";
+
+/// 清单/进度文件大小上限。
+///
+/// v2 会列出引导卷的每个文件；macOS 安装引导卷可能有上千个小文件。512 KiB 会在
+/// 大型引导卷上把一份合法清单误判成超大文件，因此放宽到 8 MiB，仍足以阻止把清单
+/// 当作任意数据传输通道。
+pub const MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// 清单类型标识；防止把别的 JSON 当成快照清单。
 pub const MANIFEST_KIND: &str = "taovm.snapshot";
+/// 单份引导卷允许的文件数上限；目录遍历与清单都必须有界。
+pub const MAX_BOOT_FILES: usize = 4096;
+/// 单份引导卷允许的总字节数上限（2 GiB）；防止把整块用户数据放进引导卷目录。
+pub const MAX_BOOT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 生成一个不可预测的文件名 token（UUIDv4 的规范形式，只含安全字符）。
 ///
@@ -56,6 +70,44 @@ pub(crate) struct FileCopy {
     pub bytes: u64,
     pub stored_bytes: u64,
     pub sha256: String,
+}
+
+/// 引导卷目录副本：逐文件清单 + 一个覆盖“路径/大小/摘要”的目录摘要。
+///
+/// 为什么不打成一个归档：QEMU 需要真实目录；克隆时逐文件复制即可得到独立文件。
+/// 目录摘要让“目录里少了一个文件”与“多了一个未知文件”都能被发现。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DirectoryCopy {
+    /// 目录名（相对安装目录，固定为 `installed-boot`）。
+    pub name: String,
+    /// 所有文件的总字节数。
+    pub bytes: u64,
+    /// 目录摘要：排序后的 `path\0bytes\0sha256` 的 SHA-256。
+    pub sha256: String,
+    /// 逐文件清单，按路径排序。
+    pub files: Vec<FileCopy>,
+    /// 目录清单（含空目录），按路径排序。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<String>,
+}
+
+/// 清单里的镜像事实；刻意不含原始 IPSW 的宿主绝对路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImageFacts {
+    pub bytes: u64,
+    pub modified_unix_ms: Option<i64>,
+    pub platform: String,
+    pub product_version: String,
+    pub product_build: String,
+    pub display_name: String,
+    pub models: Vec<String>,
+    pub architectures: Vec<String>,
+    pub manifest_entry: String,
+    pub manifest_sha256: String,
+    pub manifest_bytes: u64,
+    pub archive_entries: u32,
+    pub warnings: Vec<String>,
+    pub verified_content_sha256: Option<String>,
 }
 
 /// 源系统盘的绑定事实。
@@ -111,8 +163,28 @@ pub(crate) struct SnapshotManifest {
     pub updated_at: Timestamp,
     pub disk: FileCopy,
     pub firmware_vars: Option<FileCopy>,
+    /// v2：真实可写 NVRAM `recovery/uefi-vars.fd`；模板 `edk2-vars.fd` 不能替代它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvram: Option<FileCopy>,
+    /// v2：引导卷副本；v1 清单没有，因此不能克隆。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_volume: Option<DirectoryCopy>,
     pub source: SourceFacts,
     pub configuration: ConfigurationFacts,
+    /// v2：克隆所需的机器配置；v1 为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<MachineSpec>,
+    /// v2：快照时机器锁定的运行时与固件；克隆必须保留同一引导链。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_lock: Option<RuntimeLock>,
+    /// v2：安装记录中的完整运行时文件身份；克隆用它构造新的安装记录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeIdentity>,
+    /// v2：资源计划与镜像事实；克隆只复制身份与版本，不复制宿主路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourcePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageFacts>,
     /// 明确没有克隆的内容。写进清单是为了让“为什么没有密钥/共享目录”可核对，
     /// 而不是靠读代码猜。
     pub excluded: Vec<String>,
@@ -120,6 +192,22 @@ pub(crate) struct SnapshotManifest {
 }
 
 impl SnapshotManifest {
+    /// 清单内容的规范摘要；校验记录用它绑定“这一次校验看到的是哪一份清单”。
+    ///
+    /// 为什么不能只记磁盘/boot 摘要：这些字段本身就在清单里；手改清单并同步改
+    /// 字段摘要时，旧校验仍会“匹配”。把整份规范 JSON 纳入校验记录后，任何清单
+    /// 变动都会让旧校验失效，克隆必须重新校验。
+    pub(crate) fn digest(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|error| format!("无法序列化快照清单用于摘要：{error}"))?;
+        let digest = Sha256::digest(&bytes);
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        Ok(out)
+    }
+
     /// 严格校验身份与版本。
     ///
     /// 为什么单独校验而不是靠 serde 默认值：一份被手工改写或来自其他版本的清单
@@ -129,9 +217,9 @@ impl SnapshotManifest {
         expected: SnapshotId,
         machine_id: MachineId,
     ) -> Result<(), String> {
-        if self.schema != SNAPSHOT_SCHEMA_VERSION {
+        if self.schema != SNAPSHOT_SCHEMA_VERSION && self.schema != 1 {
             return Err(format!(
-                "清单 schema 为 {}，当前版本只支持 {SNAPSHOT_SCHEMA_VERSION}",
+                "清单 schema 为 {}，当前版本只支持 1 或 {SNAPSHOT_SCHEMA_VERSION}",
                 self.schema
             ));
         }
@@ -161,6 +249,60 @@ impl SnapshotManifest {
         if let Some(firmware) = self.firmware_vars.as_ref() {
             safe_disk_name(Path::new(&firmware.name))
                 .map_err(|reason| format!("清单里的固件变量文件名不可用：{reason}"))?;
+        }
+        if let Some(nvram) = self.nvram.as_ref() {
+            safe_disk_name(Path::new(&nvram.name))
+                .map_err(|reason| format!("清单里的 NVRAM 文件名不可用：{reason}"))?;
+        }
+        if self.schema >= 2 {
+            if let Some(boot) = self.boot_volume.as_ref() {
+                if boot.files.len() > MAX_BOOT_FILES || boot.bytes > MAX_BOOT_BYTES {
+                    return Err("清单里的引导卷超出文件数或字节上限".to_owned());
+                }
+                if boot.name != "installed-boot"
+                    || safe_relative_name(Path::new(&boot.name)).is_err()
+                {
+                    return Err("清单里的引导卷目录名不可用".to_owned());
+                }
+                let mut last: Option<String> = None;
+                for file in &boot.files {
+                    let name = safe_relative_name(Path::new(&file.name))
+                        .map_err(|reason| format!("引导卷文件路径不可用：{reason}"))?;
+                    if last
+                        .as_deref()
+                        .is_some_and(|previous| previous >= name.as_str())
+                    {
+                        return Err("引导卷文件清单未按唯一路径排序".to_owned());
+                    }
+                    last = Some(name);
+                    if file.sha256.len() != 64
+                        || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return Err("引导卷文件摘要不是 64 位十六进制".to_owned());
+                    }
+                }
+                for directory in &boot.directories {
+                    safe_relative_name(Path::new(directory))
+                        .map_err(|reason| format!("引导卷目录路径不可用：{reason}"))?;
+                }
+            }
+            if self.spec.is_none() || self.runtime.is_none() {
+                return Err("v2 清单缺少克隆所需的机器/运行时身份".to_owned());
+            }
+            if let (Some(firmware), Some(runtime)) =
+                (self.firmware_vars.as_ref(), self.runtime.as_ref())
+            {
+                let expected = runtime
+                    .file(taovm_restore::runtime::FIRMWARE_VARS)
+                    .map(|file| file.sha256.as_str());
+                if expected != Some(firmware.sha256.as_str()) {
+                    return Err("清单里的固件变量模板与安装记录批准的运行时副本不一致".to_owned());
+                }
+            }
+            if let Some(lock) = &self.runtime_lock {
+                lock.validate()
+                    .map_err(|error| format!("清单里的运行时锁无效：{error}"))?;
+            }
         }
         Ok(())
     }
@@ -286,6 +428,16 @@ impl SnapshotLayout {
         self.snapshot_dir(id).join(FIRMWARE_DIR).join(name)
     }
 
+    /// 引导卷副本根目录。
+    pub(crate) fn boot_root(&self, id: SnapshotId) -> PathBuf {
+        self.snapshot_dir(id).join(BOOT_VOLUME_DIR)
+    }
+
+    /// 真实 NVRAM 副本路径；固定单文件，不使用清单里的名字拼路径。
+    pub(crate) fn nvram_path(&self, id: SnapshotId) -> PathBuf {
+        self.snapshot_dir(id).join("nvram.fd")
+    }
+
     /// 机器目录（供相对路径计算）。
     pub(crate) fn machine_dir(&self) -> &Path {
         &self.machine_dir
@@ -328,6 +480,38 @@ pub(crate) fn safe_disk_name(source: &Path) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
+/// 单段文件名或 `a/b` 形式的相对路径；只接受安全字符，拒绝 `..`、绝对路径、
+/// 反斜杠与控制字符。
+///
+/// 为什么不用 `std::path::Path::components` 直接判断：Windows 上 `a\b` 是一个
+/// 组件，但清单是跨平台文本，必须把反斜杠也当成路径分隔符拒绝，否则同一个名字
+/// 在两个平台上会指向不同层级。
+pub(crate) fn safe_relative_name(source: &Path) -> Result<String, String> {
+    let text = source
+        .to_str()
+        .ok_or_else(|| "路径不是有效 UTF-8".to_owned())?;
+    if text.is_empty() || text.len() > 512 || text.starts_with('/') || text.contains('\\') {
+        return Err(format!("`{text}` 不是安全的相对路径"));
+    }
+    let mut components = text.split('/');
+    let mut normalized = Vec::new();
+    for component in components.by_ref() {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.chars().any(char::is_control)
+            || component.contains(':')
+        {
+            return Err(format!("`{text}` 含不安全的路径片段"));
+        }
+        normalized.push(component);
+    }
+    if normalized.is_empty() {
+        return Err(format!("`{text}` 不是安全的相对路径"));
+    }
+    Ok(normalized.join("/"))
+}
+
 /// 把最近一次校验结果转成落盘的记录。
 pub(crate) fn verify_record(report: &SnapshotVerifyReport) -> VerifyRecord {
     VerifyRecord {
@@ -336,6 +520,7 @@ pub(crate) fn verify_record(report: &SnapshotVerifyReport) -> VerifyRecord {
         ok: report.ok,
         checked_bytes: report.checked_bytes,
         checksum_sha256: report.checksum_sha256.clone(),
+        manifest_sha256: report.manifest_sha256.clone(),
         verified_at: report.verified_at,
         issues: report.issues.clone(),
     }
@@ -349,6 +534,9 @@ pub(crate) struct VerifyRecord {
     pub ok: bool,
     pub checked_bytes: u64,
     pub checksum_sha256: Option<String>,
+    /// 校验时的整份清单摘要；旧记录为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
     pub verified_at: Timestamp,
     pub issues: Vec<String>,
 }

@@ -47,8 +47,10 @@ use crate::runtime::{
     RuntimeRegistration,
 };
 use crate::snapshot::{
-    SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
-    SnapshotReadiness, SnapshotRunId, SnapshotTaskStatus, SnapshotVerifyReport,
+    SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest,
+    SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary,
+    SnapshotObservation, SnapshotObserver, SnapshotReadiness, SnapshotRunId, SnapshotTaskStatus,
+    SnapshotVerifyReport,
 };
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, ServiceErrorCode,
@@ -1332,6 +1334,59 @@ pub trait WorkbenchBackend: Send + Sync {
         cancel: &CancelToken,
         observer: Arc<dyn SnapshotObserver>,
     ) -> Result<SnapshotVerifyReport, ServiceError>;
+
+    /// 克隆前的只读判定：运行时版本、显式校验、引导卷与空间事实。
+    fn snapshot_clone_readiness(
+        &self,
+        source: MachineId,
+        snapshot: SnapshotId,
+    ) -> Result<SnapshotCloneReadiness, ServiceError> {
+        let _ = (source, snapshot);
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前后端不支持从快照克隆",
+        )
+        .with_hint("升级到包含克隆适配器的版本；本操作没有创建新机器"))
+    }
+
+    /// 从已核验快照克隆成新机器。实现必须在新 UUID 下复制独立文件，
+    /// 不继承宿主授权/凭据/端口，并在失败/取消后留下可读现场。
+    fn snapshot_clone(
+        &self,
+        request: SnapshotCloneRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotCloneObserver>,
+    ) -> Result<SnapshotCloneReport, ServiceError> {
+        let _ = (request, cancel, observer);
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前后端不支持从快照克隆",
+        )
+        .with_hint("升级到包含克隆适配器的版本；本操作没有创建新机器"))
+    }
+
+    /// 目标机器上的持久克隆现场；没有克隆记录时返回 `None`。
+    fn snapshot_clone_status(
+        &self,
+        target: MachineId,
+    ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        let _ = target;
+        Ok(None)
+    }
+
+    /// 控制通道受理一个后台克隆任务；默认拒绝。
+    fn snapshot_start_clone(
+        &self,
+        request: SnapshotCloneRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let _ = (request, client);
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前后端不支持后台克隆任务",
+        )
+        .with_hint("请在工作台的快照页克隆"))
+    }
 
     // ---- P21b 后台快照任务（CLI/MCP 控制通道用）--------------------------------
     //

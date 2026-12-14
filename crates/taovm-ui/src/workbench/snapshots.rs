@@ -22,9 +22,10 @@ use std::sync::{
 };
 use std::time::Duration;
 use taovm_application::{
-    CancelToken, ServiceError, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary,
-    SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotProgress,
-    SnapshotReadiness, SnapshotTaskStatus, SnapshotVerifyReport,
+    CancelToken, ServiceError, SnapshotCloneObserver, SnapshotCloneProgress, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
+    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase,
+    SnapshotProgress, SnapshotReadiness, SnapshotTaskStatus, SnapshotVerifyReport,
 };
 use taovm_domain::{MachineId, SnapshotId};
 
@@ -77,6 +78,21 @@ impl SnapshotObserver for SnapshotProgressCell {
     }
 }
 
+impl SnapshotCloneObserver for SnapshotProgressCell {
+    /// 克隆进度复用同一组原子量；界面只显示一套阶段/字节。
+    fn observe(&self, progress: SnapshotCloneProgress) {
+        <Self as SnapshotObserver>::observe(
+            self,
+            SnapshotProgress {
+                phase: progress.phase,
+                bytes_done: progress.bytes_done,
+                bytes_total: progress.bytes_total,
+                written_bytes: progress.written_bytes,
+            },
+        );
+    }
+}
+
 impl SnapshotProgressCell {
     /// 当前进度；界面只在有任务时调用。
     fn snapshot(&self) -> SnapshotProgress {
@@ -96,6 +112,8 @@ pub(super) enum SnapshotTaskKind {
     Create,
     /// 重新校验一个已完成快照。
     Verify,
+    /// 从已核验快照克隆成新机器。
+    Clone,
 }
 
 impl SnapshotTaskKind {
@@ -104,6 +122,7 @@ impl SnapshotTaskKind {
         match self {
             Self::Create => "创建快照",
             Self::Verify => "校验快照",
+            Self::Clone => "克隆虚拟机",
         }
     }
 }
@@ -136,6 +155,8 @@ pub(super) struct SnapshotsPanel {
     external: Option<SnapshotTaskStatus>,
     /// 最近一次显式校验的失败原因；成功后清空。
     pub(super) verify_error: Option<UiError>,
+    /// 目标机器上的持久克隆现场；没有克隆记录时为 `None`。
+    pub(super) clone_status: Option<SnapshotCloneStatus>,
     /// 名称输入框；为空时使用自动名称。
     pub(super) label: Option<Entity<InputState>>,
 }
@@ -164,6 +185,7 @@ impl SnapshotsPanel {
         self.loading = false;
         self.error = None;
         self.verify_error = None;
+        self.clone_status = None;
         self.external = None;
         self.generation = self.generation.wrapping_add(1);
         // 任务属于上一台机器：切换后不再显示它的进度（它仍会自己结束并写回磁盘）。
@@ -196,6 +218,7 @@ impl SnapshotsPanel {
         readiness: Result<SnapshotReadiness, ServiceError>,
         library: Result<SnapshotLibrary, ServiceError>,
         observation: Result<SnapshotObservation, ServiceError>,
+        clone_status: Result<Option<SnapshotCloneStatus>, ServiceError>,
     ) -> bool {
         if !self.accepts(generation) {
             return false;
@@ -207,6 +230,9 @@ impl SnapshotsPanel {
                 .running
                 .clone()
                 .filter(|status| status.origin == SnapshotOrigin::Control);
+        }
+        if let Ok(status) = clone_status {
+            self.clone_status = status;
         }
         match (readiness, library) {
             (Ok(readiness), Ok(library)) => {
@@ -276,18 +302,19 @@ impl Workbench {
         let generation = self.snapshots.begin();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let (readiness, library, observation) = cx
+            let (readiness, library, observation, clone_status) = cx
                 .background_spawn(async move {
                     (
                         backend.snapshot_readiness(id),
                         backend.snapshot_library(id),
                         backend.snapshot_observation(id),
+                        backend.snapshot_clone_status(id),
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.snapshots
-                    .apply(generation, readiness, library, observation);
+                    .apply(generation, readiness, library, observation, clone_status);
                 cx.notify();
             });
         })
@@ -408,6 +435,69 @@ impl Workbench {
         );
     }
 
+    /// 克隆前的桌面确认。
+    ///
+    /// 为什么需要专用确认：克隆不是“复制一个文件”，它会创建一台新 VM 并写入
+    /// 一张整盘副本；用户必须看到来源、目标自动名称与“不继承授权/凭据/端口”的
+    /// 边界。默认按钮仍是“取消”，确认只发起一次请求。
+    pub(super) fn confirm_snapshot_clone(
+        &mut self,
+        machine: &taovm_domain::Machine,
+        entry: SnapshotEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.can_clone() {
+            self.snapshots.verify_error = Some(UiError::new(
+                "TAOVM_UI_SNAPSHOT_CLONE_NOT_READY",
+                "这个快照还不能克隆",
+                Some("先在列表中执行“校验”；旧版本快照需要重新创建"),
+            ));
+            cx.notify();
+            return;
+        }
+        let source = machine.name().as_str().to_owned();
+        let label = entry.label.clone();
+        let id = entry.id;
+        let body = format!(
+            "从「{source}」的快照「{label}」克隆一台新虚拟机。\n\n\
+             新机器使用新的 UUID 与独立复制的新磁盘；不会继承宿主控制授权、授权凭据、\
+             端口转发或共享目录，并保留快照记录的运行时与固件版本。原机与原快照不会被修改。\n\n\
+             磁盘内的来宾账户、密钥与应用数据会随磁盘复制；克隆完成后请在新来宾中重设敏感身份。\n\n\
+             目标名称将自动生成并保证唯一，完成后可在配置页重命名。"
+        );
+        let machine_id = machine.id();
+        self.open_confirmation(
+            "克隆为新的虚拟机？",
+            body,
+            "确认克隆",
+            move |this, _window, cx| {
+                this.start_snapshot_clone(machine_id, id, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 在后台执行克隆；成功后重新读取机器列表并选中新机器。
+    fn start_snapshot_clone(
+        &mut self,
+        source: MachineId,
+        snapshot: SnapshotId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        self.spawn_snapshot_action(
+            source,
+            SnapshotTaskKind::Clone,
+            Action::Clone(SnapshotCloneRequest::confirmed_as(source, snapshot, None)),
+            cx,
+        );
+    }
+
     /// 取消当前任务。只设置共享令牌：适配器会在块边界停下并保留现场。
     pub(super) fn cancel_snapshot_task(&mut self, cx: &mut Context<Self>) {
         if let Some(task) = self.snapshots.task.as_ref() {
@@ -443,6 +533,7 @@ impl Workbench {
         let worker_slot = slot.clone();
         cx.spawn(async move |this, cx| {
             let observer: Arc<dyn SnapshotObserver> = progress.clone();
+            let clone_observer: Arc<dyn SnapshotCloneObserver> = progress.clone();
             cx.background_spawn(async move {
                 let result = match action {
                     Action::Create(request) => backend
@@ -451,6 +542,9 @@ impl Workbench {
                     Action::Verify(snapshot) => backend
                         .snapshot_verify(id, snapshot, &cancel, observer)
                         .map(Outcome::Verified),
+                    Action::Clone(request) => backend
+                        .snapshot_clone(request, &cancel, clone_observer)
+                        .map(Outcome::Cloned),
                 };
                 *worker_slot
                     .lock()
@@ -493,6 +587,7 @@ impl Workbench {
         result: Result<Outcome, ServiceError>,
         cx: &mut Context<Self>,
     ) {
+        let task_kind = self.snapshots.task_kind();
         self.snapshots.task = None;
         match result {
             Ok(outcome) => {
@@ -532,14 +627,44 @@ impl Workbench {
                             ));
                         }
                     }
+                    Outcome::Cloned(report) => {
+                        self.show_toast(
+                            format!(
+                                "已克隆为「{}」；新机器不继承授权/凭据/端口，请在新来宾中重设敏感身份",
+                                report.target_name
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        // 目标机器是这次操作的真实产物：重新读取列表并选中它。
+                        self.reload_machines(cx, Some(report.target_machine_id));
+                    }
                 }
             }
             Err(error) => {
+                let target = error.target_machine();
                 // 取消不是失败：不弹错误，只提示现场已保留。
                 if error.code() == taovm_application::ServiceErrorCode::Cancelled {
-                    self.show_toast("已取消；未完成快照保留在列表里可重试", ToastKind::Info, cx);
+                    if target.is_some() {
+                        self.show_toast(
+                            "已取消；已创建的目标机器与未完成内容保留在列表里，本版本不自动删除",
+                            ToastKind::Info,
+                            cx,
+                        );
+                    } else {
+                        self.show_toast(
+                            "已取消；未完成快照保留在列表里可重试",
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
                 } else {
                     self.snapshots.error = Some(UiError::from(error));
+                }
+                // 克隆在目标机器创建后失败/取消时，机器列表必须刷新并定位到目标：
+                // 否则用户只能在列表里看到一个没有上下文的残留机器，甚至看不到它。
+                if should_refresh_machines_after(task_kind) {
+                    self.reload_machines(cx, target);
                 }
             }
         }
@@ -556,12 +681,20 @@ impl Workbench {
 enum Action {
     Create(SnapshotCreateRequest),
     Verify(SnapshotId),
+    Clone(SnapshotCloneRequest),
 }
 
 /// 后台结果。
 enum Outcome {
     Created(SnapshotEntry),
     Verified(SnapshotVerifyReport),
+    Cloned(SnapshotCloneReport),
+}
+
+/// 克隆任务结束（无论成功、失败、取消）都必须刷新机器列表：目标机器可能已经
+/// 创建，失败现场不能被留在一个看不见的列表里。创建/校验任务仍只刷新快照页。
+pub(super) fn should_refresh_machines_after(kind: Option<SnapshotTaskKind>) -> bool {
+    kind == Some(SnapshotTaskKind::Clone)
 }
 
 /// 单行进度摘要：包含阶段与写入量，避免只显示一个百分比。
@@ -628,14 +761,16 @@ mod tests {
             first,
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
-            Ok(SnapshotObservation::default())
+            Ok(SnapshotObservation::default()),
+            Ok(None)
         ));
         assert!(panel.library.is_none(), "旧响应不得写入取景器");
         assert!(panel.apply(
             second,
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
-            Ok(SnapshotObservation::default())
+            Ok(SnapshotObservation::default()),
+            Ok(None)
         ));
         assert!(panel.library.is_some());
     }
@@ -649,7 +784,8 @@ mod tests {
             generation,
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
-            Ok(SnapshotObservation::default())
+            Ok(SnapshotObservation::default()),
+            Ok(None)
         ));
         let generation = panel.begin();
         assert!(!panel.apply(
@@ -659,7 +795,8 @@ mod tests {
                 "读不到",
             )),
             Ok(SnapshotLibrary::default()),
-            Ok(SnapshotObservation::default())
+            Ok(SnapshotObservation::default()),
+            Ok(None)
         ));
         assert!(panel.library.is_some(), "旧清单必须保留");
         assert!(panel.error.is_some(), "错误必须可见");
@@ -675,6 +812,7 @@ mod tests {
         let external = SnapshotTaskStatus {
             task_id: taovm_application::SnapshotRunId::from_counter(5),
             machine_id: machine,
+            task_kind: taovm_application::SnapshotTaskKind::Create,
             origin: SnapshotOrigin::Control,
             label: None,
             phase: SnapshotPhase::Copying,
@@ -691,7 +829,8 @@ mod tests {
             Ok(SnapshotObservation {
                 running: Some(external),
                 last: None,
-            })
+            }),
+            Ok(None)
         ));
         let shown = panel.external_task().expect("外部任务必须可见");
         assert_eq!(shown.origin, SnapshotOrigin::Control);
@@ -703,7 +842,8 @@ mod tests {
             generation,
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
-            Ok(SnapshotObservation::default())
+            Ok(SnapshotObservation::default()),
+            Ok(None)
         ));
         assert!(panel.external_task().is_none());
     }
@@ -733,6 +873,19 @@ mod tests {
             ..SnapshotReadiness::default()
         };
         assert!(can_offer_create(Some(&ready)));
+    }
+
+    /// 克隆失败/取消必须刷新机器列表；普通快照任务不改变机器列表。
+    #[test]
+    fn clone_task_refreshes_the_machine_list_on_any_terminal_result() {
+        assert!(should_refresh_machines_after(Some(SnapshotTaskKind::Clone)));
+        assert!(!should_refresh_machines_after(Some(
+            SnapshotTaskKind::Create
+        )));
+        assert!(!should_refresh_machines_after(Some(
+            SnapshotTaskKind::Verify
+        )));
+        assert!(!should_refresh_machines_after(None));
     }
 
     /// 空状态提示必须区分“可以创建”与“被阻断”，不笼统地写“暂无快照”。
