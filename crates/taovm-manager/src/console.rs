@@ -22,15 +22,16 @@ use crate::install::ActiveInstall;
 use std::sync::Arc;
 use std::time::Duration;
 use taovm_application::{
-    ConsoleControl, ConsoleControlResult, ConsoleErrorInfo, ConsoleFrame, ConsoleFrameInfo,
-    ConsoleModifier, ConsoleNamedKey, ConsolePointerButton, ConsoleScreenshot,
+    ConsoleAiInput, ConsoleControl, ConsoleControlResult, ConsoleErrorInfo, ConsoleFrame,
+    ConsoleFrameInfo, ConsoleModifier, ConsoleNamedKey, ConsolePointerButton, ConsoleScreenshot,
     ConsoleSessionStatus, ConsoleStrokeKey, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::MachineId;
 use taovm_install::console::{
-    ConsoleError, Control as ConsoleCommand, FrameId as ConsoleFrameId, FrameMarker, HubStatus,
-    Modifier as ConsoleModifierKey, MouseButton as ConsoleMouseButton,
-    NamedKey as ConsoleNamedKeyCode, StrokeKey as ConsoleStroke, ViewportPoint,
+    AiInput as ConsoleAiCommand, ConsoleError, Control as ConsoleCommand,
+    FrameId as ConsoleFrameId, FrameMarker, HubStatus, Modifier as ConsoleModifierKey,
+    MouseButton as ConsoleMouseButton, NamedKey as ConsoleNamedKeyCode, StrokeKey as ConsoleStroke,
+    ViewportPoint,
 };
 
 /// 控制请求等待上限。QMP 单命令超时是 5 s；留 3 s 给队列与文件写入，
@@ -125,6 +126,7 @@ impl ManagerBackend {
             hub.detach(expected_session);
             return Ok(ConsoleControlResult {
                 status: status_from_hub(id, &hub.status(), owner.kind()),
+                ai_grant: 0,
                 pointer_guest: None,
                 typed_strokes: None,
                 screenshot: None,
@@ -143,6 +145,8 @@ impl ManagerBackend {
         let status = status_from_hub(id, &hub.status(), owner.kind());
         Ok(ConsoleControlResult {
             status,
+            // 取权时把世代号带回给控制面：它必须带着它才能释放这一次授权。
+            ai_grant: report.ai_grant,
             pointer_guest: report
                 .pointer
                 .map(|pointer| (pointer.guest.x, pointer.guest.y)),
@@ -258,6 +262,8 @@ fn status_from_hub(
         "画面来自 QMP screendump 单帧（PPM）；不是原生桌面采集，也不保证与托管 vGPU 画面一致"
             .to_owned(),
         "关闭桌面窗口不会停止虚拟机".to_owned(),
+        "本机键鼠操作优先：AI 正在写入时，窗口里的一次按键/点击会立即收回 AI 写入权并释放它按住的键"
+            .to_owned(),
     ];
     required.push(match kind {
         ConsoleKind::Install => "停止任务才走 P09 的 QMP quit/Child 句柄停止与状态写回".to_owned(),
@@ -280,7 +286,12 @@ fn status_from_hub(
         pointer_device: status.pointer_device.clone(),
         watching: status.watching,
         viewport: status.viewport,
+        ai_viewport: status.ai_viewport,
         focus_owned: status.focus_owned,
+        local_window: status.local_window,
+        ai_authority: status.ai_authority,
+        ai_grant: status.ai_grant,
+        ai_write_allowed: status.ai_write_allowed,
         taken_over: status.taken_over,
         stop_requested: status.stop_requested,
         power_down_sent: status.power_down_sent,
@@ -319,10 +330,56 @@ fn to_console_command(session: u64, control: ConsoleControl) -> ConsoleCommand {
         ConsoleControl::SetViewport { width, height } => {
             ConsoleCommand::SetViewport { width, height }
         }
+        // AI 视口与窗口视口是两个字段：控制器设帧像素，窗口设逻辑像素，互不覆盖。
+        ConsoleControl::SetAiViewport { width, height } => {
+            ConsoleCommand::SetAiViewport { width, height }
+        }
         ConsoleControl::FocusGained => ConsoleCommand::FocusGained,
         ConsoleControl::FocusLost => ConsoleCommand::FocusLost,
         ConsoleControl::Takeover => ConsoleCommand::Takeover,
         ConsoleControl::Resume => ConsoleCommand::Resume,
+        ConsoleControl::AiClaim => ConsoleCommand::AiClaim,
+        ConsoleControl::AiRelease { grant } => ConsoleCommand::AiRelease { grant },
+        ConsoleControl::Ai(input) => ConsoleCommand::Ai(match input {
+            ConsoleAiInput::PointerMove { frame_seq, x, y } => ConsoleAiCommand::PointerMove {
+                frame: frame(frame_seq),
+                at: ViewportPoint { x, y },
+            },
+            ConsoleAiInput::PointerPress {
+                frame_seq,
+                x,
+                y,
+                button,
+            } => ConsoleAiCommand::PointerPress {
+                frame: frame(frame_seq),
+                at: ViewportPoint { x, y },
+                button: mouse_button(button),
+            },
+            ConsoleAiInput::PointerRelease { button } => ConsoleAiCommand::PointerRelease {
+                button: mouse_button(button),
+            },
+            ConsoleAiInput::Wheel { frame_seq, notches } => ConsoleAiCommand::Wheel {
+                frame: frame(frame_seq),
+                notches,
+            },
+            ConsoleAiInput::Text { frame_seq, text } => ConsoleAiCommand::Text {
+                frame: frame(frame_seq),
+                text,
+            },
+            ConsoleAiInput::NamedKey { frame_seq, key } => ConsoleAiCommand::NamedKey {
+                frame: frame(frame_seq),
+                key: named_key(key),
+            },
+            ConsoleAiInput::Combo {
+                frame_seq,
+                modifiers,
+                key,
+            } => ConsoleAiCommand::Combo {
+                frame: frame(frame_seq),
+                modifiers: modifiers.into_iter().map(modifier).collect(),
+                key: stroke_key(key),
+            },
+        }),
         ConsoleControl::PointerMove { frame_seq, x, y } => ConsoleCommand::PointerMove {
             frame: frame(frame_seq),
             at: ViewportPoint { x, y },
@@ -513,7 +570,12 @@ mod tests {
             pointer_device: None,
             watching: true,
             viewport: None,
+            ai_viewport: None,
             focus_owned: true,
+            local_window: true,
+            ai_authority: false,
+            ai_grant: 0,
+            ai_write_allowed: false,
             taken_over: false,
             stop_requested: false,
             power_down_sent: false,
@@ -542,6 +604,14 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("关闭桌面窗口不会停止虚拟机")),
             "notes must state the close/window boundary: {:?}",
+            mapped.notes
+        );
+        assert!(
+            mapped
+                .notes
+                .iter()
+                .any(|note| note.contains("本机键鼠操作优先")),
+            "notes must state the local-priority rule: {:?}",
             mapped.notes
         );
     }

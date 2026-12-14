@@ -1,6 +1,6 @@
 <!-- @author kongweiguang -->
 
-# 本地 CLI 与 MCP 控制接口（P15b）
+# 本地 CLI 与 MCP 控制接口（P15b · P16b）
 
 面向外部接入方：只读本文件即可编写调用方，不需要读内部代码。文中区分**已在本次隔离副本内以合成单进程用例验证**与**未覆盖**（见第 11 节）。产品行为与授权规则见[本地控制与配对](../business/本地控制与配对.md)。
 
@@ -28,7 +28,7 @@
 
 ## 3. 连接与消息约束
 
-- 每行一个 JSON 对象（UTF-8，`\n` 结尾）。单条消息上限 **131072 字节**；超限由服务端在解析前拒绝并返回 `FRAME_TOO_LARGE` 后关闭连接。
+- 每行一个 JSON 对象（UTF-8，`\n` 结尾）。普通消息上限 **131072 字节**；超限由服务端在解析前拒绝并返回 `FRAME_TOO_LARGE` 后关闭连接。唯一的例外是 `screen_capture` 的应答：一张 PNG 允许到 **6 MiB**（`MAX_CAPTURE_FRAME_BYTES`），请求方向与其它应答仍用 128 KiB。两个界限都来自操作目录，不来自负载。
 - 握手阶段每步限时 **10 秒**；认证后连接空闲 **300 秒** 关闭；单个请求服务端上限 **90 秒**；取消后的应答宽限 **2 秒**。
 - 同时连接上限 **8**；长期配对客户端上限 **16**；等待用户批准的配对请求同一时间只有 **1 个**（第二个返回 `PAIRING_BUSY`）。
 - 一连接同时只有一个请求。请求序号 `n` 从 1 开始逐次递增；重复或回退的序号返回 `BAD_FRAME` 并关闭连接（防重放）。
@@ -101,6 +101,23 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `task_cancel` | 否 | `vm_id`、`task_id`、可选 `expected_revision` | `machine`、`operation` |
 | `image_list` | 是 | 无 | `count`、`images[]`（`reference_id`/`display_name`/`format`/`trust`/`presence`/`in_use`/`used_by`/`host_path_hidden`）、`issues[]` |
 | `install_status` | 是 | `vm_id` | `vm_id`、`vm_name`、`status`（阶段、介质回执、`reconciliation`、`may_launch`、`retry`、`active`、`next_action`） |
+| `screen_state` | 是 | `vm_id` | 会话/启动代次、阶段、`attached`、`absolute_pointer`、`taken_over`、`local_window`、`ai_authority`、`can_send_input`（AI 能不能写）、`frame`（含 `age_ms`）、`writer`、`pixel_source`、`verified_guest_pixels=false` |
+| `screen_capture` | 是 | `vm_id`、可选 `expect_session`/`expect_generation`/`after_frame`/`timeout_ms` | `frame`、`image.mime/bytes/base64` |
+| `input_claim` | 否 | `vm_id`、`frame_seq`、可选 `expect_session`/`expect_generation`/`hold` | `lease`、`lease_token`、`frame`、`released_previous`、`release_warning` |
+| `input_release` | 否（接管期间仍允许） | `vm_id`、可选 `lease_token` | `released`、`release_acknowledged`、`release_error` |
+| `mouse_move` / `mouse_click` / `mouse_drag` / `scroll` / `key_press` / `hotkey` | 否 | `vm_id`、`lease_token`、`session`、`frame_seq`，以及各自几何/按键字段 | `action`、`session`、`frame_seq`、`pointer_guest`、`lease` |
+
+屏幕与键鼠的语义、释放路径与多客户端规则见[AI 图形控制与用户接管](../business/AI图形控制与用户接管.md)；本文只写接入面。
+
+要点（接入方无需读内部代码即可判断下一步）：
+
+- `screen_capture` 的应答上限是 **6 MiB**（一张 PNG），其余应答仍是 128 KiB。像素只出现一次；不要把 base64 转存到日志或会话记录。
+- **AI 用自己的视口**：`input_claim` 设置 AI 视口（捕获帧像素），与桌面窗口的缩放完全独立——用户缩放/移动窗口不会让 AI 的坐标错位，AI 取权也不会改变用户的缩放。
+- **AI 的写入权不是窗口焦点**：`input_claim` 发放显式写入权，判定不看窗口是否在前台；**不需要任何本地窗口存在**即可写入（这是已授权的正常形态）。用户在窗口里真的按下/滚动/键入会让控制台立即收回写入权并释放 AI 按住的键（粘性接管，`AI_CONTROL_STOPPED`）；仅打开窗口观察、或指针掠过窗口都**不会**打断 AI。
+- **键鼠所有权**：AI 的释放（包括延迟到达的、带旧世代号的）只抬 AI 自己的键，不会抬起用户正按住的键或打断本地拖拽；本地抬手也不会抬 AI 的键。输入失败后控制面不会自动重试。
+- 截图的帧标记必须先取回，再拿 `frame_seq` 去 `input_claim`；取权后每个键鼠请求都必须引用这个 `frame_seq`。控制面在发送前会重新采一帧并比对像素校验和：画面没变 → 命今重绑到新帧序号（回执里的 `frame_seq` 可能大于请求值，那是**同一张画面**的新身份）；画面变了 → `SCREEN_STALE` 并撤销写入权。因此“想了很久才点击”不会因为时间被拒，但“看着旧画面点”一定被拒。
+- `input_claim` 发放的 `lease_token` 是一次性写入能力：CLI 在一次命令内用完即弃，MCP 留在本进程并自动带入后续键鼠请求，**不会**出现在工具结果里。
+- 多客户端可同时观察，写入同一时间只允许一个客户端；被拒绝、用户接管、撤销、连接断开、画面过期或空闲超时都会撤销写入权并释放按住的键。
 
 字段语义：
 
@@ -117,7 +134,7 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 
 `install_status` 的**恢复阶段只适用于 macOS ARM64**：P09 的恢复布局会拒绝其他系统，控制通道原样返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`，消息给出实际系统（例如 `P09 only adopts macOS ARM64 machines, got linux x86_64`）；不会伪造“尚未准备”。macOS ARM64 且无 recovery 时才是 `recovery_exists=false`。
 
-明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`vm_clone`、`share_mount`、`guest_exec`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。
+明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`vm_clone`、`share_mount`、`guest_exec`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`screen_region`、`text_type`。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`screen_region`（局部截图）与 `text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送整帧截图与可打印 ASCII 组合键。
 
 ## 6. 响应与错误
 
@@ -144,6 +161,13 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `TIMEOUT` / `CANCELLED` | 超过时限或已取消 | 用读取类操作复核状态；不要盲目重放写操作 |
 | `MANAGER_UNAVAILABLE` | 没有该数据根的管理器 | 先打开桌面工作台或启动 `taovm-cli host` |
 | `BUSY` | 已有一次宿主探测在跑 | 稍后重试（`retryable: true`） |
+| `SCREEN_STALE` | 画面内容自截图后已变化（像素校验和不同）、会话已切换，或时限内没有新帧 | 重新 `screen_state` + `screen_capture` + `input_claim`；**不要**用旧坐标重试 |
+| `SCREEN_MISMATCH` | 启动代次、屏幕编号或画面尺寸与声明不一致 | 重新读取状态；旧代次与旧布局的输入不会发送 |
+| `SCREEN_CAPTURE_TOO_LARGE` | 一张截图编码后超过 6 MiB 单帧上限 | 降低来宾分辨率；图片不会被截断或降采样 |
+| `WRITER_LEASE_REQUIRED` | 发送键鼠前没有取得唯一写入权（或写入权已被本机键鼠操作收回） | 先 `screen_capture`，再 `input_claim`；若是用户接管，需用户交回控制权 |
+| `WRITER_LEASE_HELD` | 另一个客户端正持有键鼠写入权 | 继续观察；等持有者 `input_release` 或用户接管后重新取权 |
+| `LEASE_TOKEN_INVALID` | 出示的 `lease_token` 与当前写入权不匹配（旧实例/旧租约/猜的值） | 重新 `input_claim`；不要复用其他实例的令牌 |
+| `TAOVM_APP_CONSOLE_*` | 控制台层面拒绝（`console_not_attached`、`console_busy`、`input_stale_frame`、`input_focus_lost`、`pointer_not_absolute`…） | 错误文本的 hint 会带控制台的精确码；按码区分“重截图”与“不要重发” |
 | `TAOVM_APP_*` | 应用用例的稳定错误码 | 例如 `TAOVM_APP_ENGINE_UNAVAILABLE`、`TAOVM_APP_RUNTIME_UNAVAILABLE`、`TAOVM_APP_INVALID_STATE`、`TAOVM_APP_NOT_FOUND`、`TAOVM_APP_STALE_REVISION`、`TAOVM_APP_IMAGE_STALE` |
 
 引擎边界：`host_info`/`control_status`/`host_capabilities` 的 `engine` 对象报告本构建接了什么适配器。Windows x64 自 P10d 起装配真实运行引擎，因此 `available=true`、`message` 说明“仍需通过每台机器的运行时/介质/安装证据检查”；其他宿主或未接适配器时为 `false` 并给出原因。`available=true` **不代表**任何一台机器现在能启动：`vm_start` 仍由用例的机器级预检决定；未绑定运行时时先拒绝为 `TAOVM_APP_RUNTIME_UNAVAILABLE`。只有引擎在构建层不可用时，拒绝的 `hint` 才会追加“运行引擎不可用：…”。所有情况都不会把机器改成运行中。
@@ -160,7 +184,21 @@ vm list | get <id> | create | update | start | stop | pause | resume
 task list [--vm <id>] | get <vm> <task> | cancel <vm> <task>
 image list                            镜像库引用、可信状态与占用（不含宿主路径）
 install status <vm>                   安装/恢复阶段与重开对账结果（只读）
+vm screen <id>                        控制台状态（只读：会话、尺寸、帧年龄、接管、写入权持有者）
+vm capture <id> [--out FILE]          取一帧；给 --out 时写入 PNG 文件
+vm input <id> <动作>                   一次性键鼠：先截图取权、发送、再交回写入权
 ```
+
+`vm input` 每次只接受一个动作，且都会先取一张新图（命令行没有“刚看过的那一张”）：
+
+```text
+--move X Y | --click X Y | --drag X1 Y1 X2 Y2 | --scroll N | --key return | --hotkey ctrl+shift+t
+```
+
+- 坐标是截取帧的像素位置，原点在左上角；越界在发送前就被拒绝。
+- `--button left|middle|right` 省略时是左键。`--key` 只接受 `return/escape/tab/backspace/arrow_*`；`--hotkey` 用 `+` 分隔，末端目标是单个可打印 ASCII 字符或同名具名键，最多三个修饰键；要发送 `+` 本身写 `ctrl++`（分隔符取“不是最后一个字符”的最后一个 `+`）。
+- 无论输入成功还是被拒绝，命令结束前都会调用 `input_release`；失败时额外提示“不要重发本次输入”。
+- `vm capture` 不会把 base64 打到终端：不给 `--out` 就只显示帧标记。`--json` 的信封里同样省略 `image.base64`。
 
 - `vm create --name <名称> --guest <macos|windows|linux> [--arch …] [--cpu N] [--memory-mib N] [--disk-gib N]`。
 - `vm update <id> [--name …] [--description …] [--cpu N] [--memory-mib N] [--disk-gib N] [--revision N]`；`--disk-gib` 只能增大，缩小返回 `NOT_PERMITTED`。
@@ -215,11 +253,16 @@ install status <vm>                   安装/恢复阶段与重开对账结果�
 - **MCP 不回传宿主绝对路径**：工具结果与 `initialize` 的 instructions 中的配对提示只给 `--client-label "<名称>"`（显式目录时为 `--client-home <该客户端配置中的身份目录>`）与“`--data-root` 使用本 MCP 配置中的同一目录”，不打印真实数据根/身份目录；服务端把其余文本中的已知路径也替换为占位符，错误码保留。CLI 终端是人类界面，仍显示可复制的完整路径。
 
 - stdio 只承载 MCP 帧，诊断写 stderr。
-- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 16 个工具（名称与操作名一致），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。
+- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 26 个工具（10 个 P15b 之外的是 P16b 的屏幕与键鼠），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`screen_capture` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`。
+- **截图返回为 MCP `image` 内容块**：工具结果里有两块内容——文本块是元数据（帧标记 + `image.mime`/`image.bytes`，**不含** base64），图像块是 `image/png` 的 base64。`structuredContent` 同样不含 base64。客户端不需要解析自然语言就能拿到帧序号。
+- **写入权令牌不进工具结果**：`input_claim` 的结果把 `lease_token` 换成 `lease_token_held: true`，并提示下一步。后续 `mouse_*`/`key_press`/`hotkey` 由服务自动带入本进程保存的令牌；调用方不需要也不应该索要它。服务只保留自己取到的令牌，不会借用其他实例的。
+- `screen_capture` 的应答可以超过 128 KiB（最多 6 MiB），其余工具应答仍受协议帧上限约束；两道界限都来自操作目录，不来自负载。
+- 未取权就发键鼠返回 `WRITER_LEASE_REQUIRED`；另一个客户端持有写入权时取权返回 `WRITER_LEASE_HELD`；被拒绝的输入不会重试。
 - `tools/list` 不要求已配对（不暴露机器数据）；`tools/call` 才校验入口与授权。入口关闭时工具结果 `isError=true`，文本以 `AI_CONTROL_STOPPED:` 开头并提示用户在设置页启用；未配对时以 `PAIRING_REQUIRED:` 开头并给出用户操作步骤。
 - 工具返回的机器数据是裁剪视图（不含共享宿主路径、网卡名、待生效值、镜像路径）；磁盘缩小会被 `NOT_PERMITTED` 拒绝。
+- 未配对、已撤销、用户接管、入口关闭的分支与 P15b 一致：分别以 `PAIRING_REQUIRED:` / `AUTHORIZATION_REVOKED:` / `AI_CONTROL_STOPPED:` 开头；接管期间 `screen_state`/`screen_capture`/`input_release` 仍可用。
 - 工具结果统一为 `{"ok":true,"data":…}` / `{"ok":false,"error":{…}}`，同时放在文本块与 `structuredContent`，调用方无需解析自然语言。
-- 未知工具（含 `vm_delete`、`install_start` 等）返回 JSON-RPC 错误 `-32601` 并列出可用工具。
+- 未知工具（含 `vm_delete`、`install_start`、`console_stop`、`screen_region`、`text_type` 等）返回 JSON-RPC 错误 `-32601` 并列出可用工具。
 - 取消：发送 `notifications/cancelled`（`requestId` 为对应请求 id）。MCP SDK 按规范丢弃被取消请求的响应；设置页/管理器窗口会打印 `已收到取消请求：<操作>`，可用后续读取请求确认服务仍在运行。
 - 单次调用默认时限 60 秒（`--timeout-ms` 可调）。`host_capabilities` 运行一次真实只读宿主探测（固定脚本、不接受调用方提供的路径），通常数秒，可能返回 `BUSY`；该工具会启动 PowerShell。
 
@@ -255,6 +298,7 @@ install status <vm>                   安装/恢复阶段与重开对账结果�
 9. 关闭并重开工作台 → 入口重新关闭（需再次启用），两个客户端仍可调用（授权持久化），机器记录保留。
 10. 设置页“一键停止 AI 控制” → 写入返回 `AI_CONTROL_STOPPED`、读取仍成功；恢复后写入恢复。关闭入口后连读取也拒绝，重新启用后恢复。
 11. 设置页只撤销一个 MCP 客户端（例如 `codex`）→ 该客户端下一次调用返回 `AUTHORIZATION_REVOKED`，另一个名称的 MCP 客户端与 CLI 不受影响；“撤销全部授权”才同时失效。被撤销身份再次 `pair` 并经用户批准后恢复调用。
+12. 屏幕与键鼠（需要一台已启动并有控制台画面的机器；无虚拟机时以下步骤会得到 `TAOVM_APP_CONSOLE_UNAVAILABLE`，那本身也是可预期的拒绝）：`vm screen <id>` 看会话与尺寸 → `vm capture <id> --out <文件>` 得到 PNG 与帧标记 → `taovm-cli vm input <id> --click 100 200` 完成“截图→取权→点击→交回”；`vm screen` 的“键鼠写入权”应回到“无人持有”。MCP 侧：`screen_capture` 返回 image 块 → `input_claim` 返回 `lease_token_held=true` → `mouse_click` 成功 → `input_release`。在两次点击之间再开另一个 MCP 客户端取权，应得到 `WRITER_LEASE_HELD`；在设置页“一键停止 AI 控制”后写操作得到 `AI_CONTROL_STOPPED`，而 `screen_state`/`screen_capture` 仍可用，`host status` 的“键鼠写入权”显示“无人持有”。
 
 ## 11. 已验证范围与待确认
 
@@ -266,11 +310,21 @@ install status <vm>                   安装/恢复阶段与重开对账结果�
 
 本轮（P15c 返工）新增、尚未执行（由主控代验）：名称→目录映射与无共享默认、OS 文件锁串行首次身份生成、一个身份只允许一个活 MCP 实例（含外部进程重复启动被拒）、被取消读保留半帧、服务端“半帧跨请求完成”连接继续可用、自报名称不改写授权归属、MCP 未命名拒绝启动、配对提示/工具错误无数据根与身份目录、标签→身份选择器的复制配置断言、外部用例的命名配对/独立撤销与路径断言，`HostReport::control_view` 对 `host_capabilities` 的路径脱敏（含外部工具文本断言），以及**非 Tokio 线程（真实桌面主线程形状）上的 `ControlService::start`、默认关闭、本地 IPC、安全关停与同根重启**（修复 `named_pipe.rs` 的 “there is no reactor running” 启动 panic）。外部测试的 CLI 入口改为 Cargo 构建的 `taovm-cli-for-test` example，不再依赖旧的 `target/debug/taovm-cli.exe`。
 
-以下已写入测试且本次已执行：
+本轮（P16b）已执行（隔离临时根，合成控制台，无真实虚拟机）：
+
+- `cargo test --offline -p taovm-control`：50 项库内用例 + 27 项控制通道端到端 + 2 项桌面宿主启动 + 6 项屏幕端到端，全部通过。其中新增的端到端用例锁住“本机用户操作后 AI 写入被拒（`AI_CONTROL_STOPPED`）、租约撤销、`screen_state.taken_over=true` 且 `can_send_input=false`”。
+- `cargo test --offline -p taovm-console`：58 项，其中 4 项锁住本轮修复：本地输入立即接管并先释放 AI 按住的键（事件顺序断言）、AI 与窗口视口互不干扰、接管期间 AI 不能再取权且无写入权时即使窗口有焦点也被拒、窗口失焦不影响 AI 输入。
+- `cargo test --offline -p taovm-application`（95）、`-p taovm-manager`（110，含状态映射与本机优先说明断言）、`-p taovm-install`（106）、`-p taovm-ui`（87）通过；`cargo check -p taovm-ui -p taovm-desktop` 通过。
+- `cargo test --offline -p taovm-mcp`（11 纯逻辑 + 1 外部流程，`tools/list` 26 个工具）、`-p taovm-cli`（6+2）通过；`cargo clippy -p taovm-application -p taovm-console -p taovm-manager -p taovm-control -p taovm-ui --all-targets -- -D warnings` 与 `cargo xtask architecture` 通过。
+- `cargo test --offline -p taovm-mcp`：11 项纯逻辑用例（含图片只出现一次、工具结果不含 `lease_token`、六个键鼠工具必须带会话与帧序号）+ 1 项外部流程（`tools/list` 26 个工具、真实 CLI 与 stdio），全部通过。
+- `cargo test --offline -p taovm-cli`（4 项）、`cargo test --offline -p xtask`（38 项）、`cargo xtask architecture` 通过；`cargo clippy -p taovm-control -p taovm-cli -p taovm-mcp -p xtask --all-targets -- -D warnings` 与 `cargo fmt --all` 通过。
+
+以下为上一轮（P15b/P15c）已执行记录：
 
 - `long_capability_probe_is_cancellable_and_leaves_the_host_usable`：经产品宿主探测真实启动 PowerShell，取消在 1 秒内到达。
 - `crates/taovm-mcp/tests/external_client.rs`（1 项，Windows-only，真实 CLI 流程 + `taovm-mcp` stdio）：`cargo test --offline -p taovm-mcp`，外部链路 1 项通过，约 11 秒；CLI 入口是 Cargo 在同一次测试中构建的 `taovm-cli-for-test` example（调用真实 `taovm_cli::main_entry`），不再依赖 `target/debug/taovm-cli.exe`；只使用测试自建临时数据根与两个临时 client home，输出已隐去码和标识。
 - 仍未执行：桌面设置页的真实窗口视觉、键盘焦点、DPI 与浅深色；需要实机截图验收。
+- 屏幕与键鼠：真实 Stambha 托管 vGPU 下的 `screendump` 一致性、点击落点精度、输入延迟（P95 ≤ 50 ms 目标）、非 US 布局与输入法、多显示器均未验收；`verified_guest_pixels` 仍为 `false`，不得写成已验收的真实桌面。
 
 未覆盖（不在本次验收，不得视为可用）：
 
@@ -284,7 +338,7 @@ install status <vm>                   安装/恢复阶段与重开对账结果�
 
 - **P10（桌面、图形与生命周期）**：屏幕帧、键鼠与显示窗口接入后，按工具组新增操作并沿用同一授权/接管门；控制通道禁止传输连续高帧率视频，画面走本地共享内存或纹理路径。会话代次变化、画面过期或用户接管时，服务端必须释放已按下的按键与鼠标并拒绝旧输入。
 - **P12（TaoVM Tools 配对）**：来宾通道是独立授权域。可复用“一次性配对码 + 用户批准 + 长期信任 + 撤销标记”的规则与界面文案，但密钥存储与传输独立，来宾侧不得留下明文长期凭据；本机控制通道的授权不能替代来宾配对。
-- **P16（来宾命令/文件/截图）**：每个能力单独入目录、单独标注只读/破坏性与确认要求；不得用一个通用“调用用例”的逃生口。
+- **P16（来宾命令/文件/截图）**：屏幕与键鼠已按 P16b 入目录（`screen_state`/`screen_capture`/`input_claim`/`input_release` 与六个键鼠操作），每个单独标注只读/破坏性，写入额外要求一次性写入权。未实现的仍不在目录内：`screen_region`（局部截图）、`text_type`（任意文本）、`console_stop`（停止安装）。来宾命令与文件仍属于后续阶段，不通过通用“调用用例”的逃生口暴露。
 - **P21（打包）**：`client_config` 从运行目录推导 `taovm-mcp` 路径；安装器调整目录后必须同步推导并做真实路径验收。
 
 ## 13. 外部客户端回归（已在隔离临时根执行，主控可复跑）
@@ -295,7 +349,7 @@ install status <vm>                   安装/恢复阶段与重开对账结果�
 2. CLI 首次配对（临时 `--client-home`）；重复配对幂等。
 3. CLI 创建/查询/修改/启动/暂停、任务列表；`vm start` 返回机器自身的前置条件拒绝（未绑定运行时/未完成安装，不声称引擎不可用）。
 4. CLI `image list`（空库）与 `install status`：Linux 机器得到 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`（P09 仅接受 macOS ARM64）；再创建 macOS ARM64 机器（12 GiB 内存），其 `install status` 成功返回 `recovery_exists=false`、`stage_label=尚未准备`。
-5. `taovm-mcp.exe --data-root <临时根> --client-home <另一临时目录> --client-label codex`：未给身份选择器的 MCP 进程先验证被拒绝启动；同身份再启动第二个 MCP 进程也被拒绝（实例锁），提示换名称；再验证 `initialize` 的 instructions 带 `--client-label` 与 `codex`、不含临时根/身份目录；stdio `tools/list`（16 个）→ 未配对 `tools/call` 被拒且文本不含数据根/身份目录 → 用 `taovm-cli pair --kind mcp --client-home <同一目录> --client-label codex` 配对（管理器输出“已批准客户端 codex”）→ `host_info`/`vm_list`/`image_list`/`install_status`/`vm_start` 真实结果 → 未知/破坏性工具被拒。MCP 的 `install_status` 对 Linux 返回同样的 P09 限制，对 macOS 返回成功的未准备状态。
+5. `taovm-mcp.exe --data-root <临时根> --client-home <另一临时目录> --client-label codex`：未给身份选择器的 MCP 进程先验证被拒绝启动；同身份再启动第二个 MCP 进程也被拒绝（实例锁），提示换名称；再验证 `initialize` 的 instructions 带 `--client-label` 与 `codex`、不含临时根/身份目录；stdio `tools/list`（26 个）→ 未配对 `tools/call` 被拒且文本不含数据根/身份目录 → 用 `taovm-cli pair --kind mcp --client-home <同一目录> --client-label codex` 配对（管理器输出“已批准客户端 codex”）→ `host_info`/`vm_list`/`image_list`/`install_status`/`vm_start` 真实结果 → 未知/破坏性工具被拒。MCP 的 `install_status` 对 Linux 返回同样的 P09 限制，对 macOS 返回成功的未准备状态。
 6. MCP `notifications/cancelled` 取消长探测，随后再次探测（对 BUSY 有有限重试）。
 7. 用户接管（写拒绝、读可用）、`revoke all`（CLI `AUTHORIZATION_REVOKED`、MCP `isError`）、管理器重启后授权仍在、最终退出并再次启动以证明实例锁与管道已释放。
 

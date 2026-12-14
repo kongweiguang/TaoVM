@@ -158,6 +158,46 @@ enum VmCommand {
     Pause { vm_id: String },
     /// 请求继续
     Resume { vm_id: String },
+    /// 读取控制台状态（只读）：会话、启动代次、画面尺寸、帧年龄、用户接管与写入权持有者
+    Screen { vm_id: String },
+    /// 取一帧控制台画面；给 --out 时写入 PNG 文件
+    Capture {
+        vm_id: String,
+        /// 写入 PNG 的本地文件路径；不给就只显示帧标记
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+        /// 只接受序号大于该值的帧（省略时取一张比现在新的图）
+        #[arg(long, value_name = "FRAME")]
+        after_frame: Option<u64>,
+        /// 等待新帧的上限（毫秒，上限 5000）
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
+    },
+    /// 一次性键鼠操作：先截图取权，发送后立即交回写入权
+    Input {
+        vm_id: String,
+        /// 把绝对指针移到 X Y
+        #[arg(long, num_args = 2, value_names = ["X", "Y"])]
+        r#move: Option<Vec<u32>>,
+        /// 在 X Y 点击一次
+        #[arg(long, num_args = 2, value_names = ["X", "Y"])]
+        click: Option<Vec<u32>>,
+        /// 从 X1 Y1 拖到 X2 Y2
+        #[arg(long, num_args = 4, value_names = ["X1", "Y1", "X2", "Y2"])]
+        drag: Option<Vec<u32>>,
+        /// 在当前指针位置滚动 ±档数（上限 ±10）
+        #[arg(long)]
+        scroll: Option<i32>,
+        /// 具名键：return/escape/tab/backspace/arrow_*
+        #[arg(long, value_name = "KEY")]
+        key: Option<String>,
+        /// 组合键，如 ctrl+shift+t
+        #[arg(long, value_name = "COMBO")]
+        hotkey: Option<String>,
+        /// 鼠标按键（left/middle/right）
+        #[arg(long, default_value = "left")]
+        button: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -424,7 +464,418 @@ async fn run_vm(cli: &Cli, command: &VmCommand) -> ExitCode {
             });
             run_client(cli, ControlOp::VmResume, args).await
         }
+        VmCommand::Screen { vm_id } => {
+            let args = args::encode(&args::ScreenStateArgs {
+                vm_id: vm_id.clone(),
+            });
+            run_client(cli, ControlOp::ScreenState, args).await
+        }
+        VmCommand::Capture {
+            vm_id,
+            out,
+            after_frame,
+            wait_ms,
+        } => run_capture(cli, vm_id, out.as_deref(), *after_frame, *wait_ms).await,
+        VmCommand::Input {
+            vm_id,
+            r#move,
+            click,
+            drag,
+            scroll,
+            key,
+            hotkey,
+            button,
+        } => match single_input_action(r#move, click, drag, scroll, key, hotkey) {
+            Ok(action) => run_vm_input(cli, vm_id, action, button).await,
+            Err(message) => {
+                let error = taovm_control::ControlError::new(codes::INVALID_REQUEST, message);
+                report_error(cli, &error)
+            }
+        },
     }
+}
+
+/// CLI 一次能表达的键鼠动作。一次调用只做一件事：把多个动作写成一条命令
+/// 会让“哪一步失败”变得含糊，而这里每个动作都会单独取权。
+enum InputAction {
+    Move(u32, u32),
+    Click(u32, u32),
+    Drag(u32, u32, u32, u32),
+    Scroll(i32),
+    Key(String),
+    Hotkey(String),
+}
+
+/// 要求恰好给出一个动作。两个都不给或都给都拒绝，不猜测用户意图。
+fn single_input_action(
+    movement: &Option<Vec<u32>>,
+    click: &Option<Vec<u32>>,
+    drag: &Option<Vec<u32>>,
+    scroll: &Option<i32>,
+    key: &Option<String>,
+    hotkey: &Option<String>,
+) -> Result<InputAction, String> {
+    let provided: Vec<&'static str> = [
+        movement.is_some().then_some("--move"),
+        click.is_some().then_some("--click"),
+        drag.is_some().then_some("--drag"),
+        scroll.is_some().then_some("--scroll"),
+        key.is_some().then_some("--key"),
+        hotkey.is_some().then_some("--hotkey"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    match provided.as_slice() {
+        [] => Err("需要恰好一个动作：--move/--click/--drag/--scroll/--key/--hotkey".to_owned()),
+        [_, extra, ..] => Err(format!(
+            "一次只能发送一个动作，收到 {provided:?}（多余的 {extra}）"
+        )),
+        [_] => {
+            if let Some(points) = movement {
+                return Ok(InputAction::Move(
+                    coordinate(points, 0)?,
+                    coordinate(points, 1)?,
+                ));
+            }
+            if let Some(points) = click {
+                return Ok(InputAction::Click(
+                    coordinate(points, 0)?,
+                    coordinate(points, 1)?,
+                ));
+            }
+            if let Some(points) = drag {
+                return Ok(InputAction::Drag(
+                    coordinate(points, 0)?,
+                    coordinate(points, 1)?,
+                    coordinate(points, 2)?,
+                    coordinate(points, 3)?,
+                ));
+            }
+            if let Some(notches) = scroll {
+                return Ok(InputAction::Scroll(*notches));
+            }
+            if let Some(key) = key {
+                return Ok(InputAction::Key(key.clone()));
+            }
+            match hotkey {
+                Some(combo) => Ok(InputAction::Hotkey(combo.clone())),
+                None => Err("没有可发送的动作".to_owned()),
+            }
+        }
+    }
+}
+
+/// 取出坐标数组的第 `index` 项。clap 已经保证数量，这里是防御性的。
+fn coordinate(points: &[u32], index: usize) -> Result<u32, String> {
+    points
+        .get(index)
+        .copied()
+        .ok_or_else(|| format!("坐标参数不足（缺少第 {} 个值）", index + 1))
+}
+
+/// 截图并可选写入文件。
+///
+/// 终端是人类界面，所以这里允许用户指定一个本地 PNG 路径；路径只出现在本次
+/// 输出里，不进日志，也不成为控制面参数。不给 `--out` 时只显示帧标记——
+/// 把 base64 打印到终端既没用，也等于把画面写进终端记录。
+async fn run_capture(
+    cli: &Cli,
+    vm_id: &str,
+    out: Option<&str>,
+    after_frame: Option<u64>,
+    wait_ms: Option<u64>,
+) -> ExitCode {
+    let data_root = match resolve_data_root(cli) {
+        Ok(path) => path,
+        Err(error) => return report_error(cli, &error),
+    };
+    let client = match build_client(cli, &data_root) {
+        Ok(client) => client,
+        Err(error) => return report_error(cli, &error),
+    };
+    let args = args::encode(&args::ScreenCaptureArgs {
+        vm_id: vm_id.to_owned(),
+        expect_session: None,
+        expect_generation: None,
+        after_frame,
+        timeout_ms: wait_ms,
+    });
+    let data = match client
+        .call(ControlOp::ScreenCapture, args, CancelToken::new())
+        .await
+    {
+        Ok(data) => data,
+        Err(error) => return report_error(cli, &error),
+    };
+    if cli.json {
+        // JSON 信封里去掉 base64：即使 --json 也不把图片写进管道或日志。
+        let mut redacted = data.clone();
+        if let Some(image) = redacted
+            .get_mut("image")
+            .and_then(|value| value.as_object_mut())
+        {
+            image.remove("base64");
+        }
+        println!("{}", output::json_success(&redacted));
+        return ExitCode::SUCCESS;
+    }
+    let mut text = output::summarize(ControlOp::ScreenCapture, &data);
+    if let Some(path) = out {
+        let encoded = data
+            .get("image")
+            .and_then(|image| image.get("base64"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        match write_png(path, encoded) {
+            Ok(bytes) => text.push_str(&format!("\n已写入 {path}（{bytes} 字节 PNG）")),
+            Err(message) => {
+                text.push_str(&format!("\n截图取到了，但写入 {path} 失败：{message}"));
+                println!("{text}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        text.push_str("\n未给 --out：只显示帧标记，图片不写入终端");
+    }
+    println!("{text}");
+    ExitCode::SUCCESS
+}
+
+/// 把 base64 的 PNG 写到用户指定路径。
+fn write_png(path: &str, encoded: &str) -> Result<usize, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("截图数据无法解码：{error}"))?;
+    std::fs::write(path, &bytes).map_err(|error| format!("{error}"))?;
+    Ok(bytes.len())
+}
+
+/// 一次性键鼠操作：截图 → 取权 → 发送 → 交回写入权。
+///
+/// 为什么 CLI 每次都重新截图：命令行没有“刚刚看过的那张图”，拿一个几秒前的
+/// 帧序号去点击会被闸门拒绝（那是正确行为）。这里用刚取到的帧，坐标就是当前
+/// 画面上的像素位置。无论输入成败都走到 `input_release`，不让一次失败把写入权
+/// 留在后台。
+async fn run_vm_input(cli: &Cli, vm_id: &str, action: InputAction, button: &str) -> ExitCode {
+    let data_root = match resolve_data_root(cli) {
+        Ok(path) => path,
+        Err(error) => return report_error(cli, &error),
+    };
+    let client = match build_client(cli, &data_root) {
+        Ok(client) => client,
+        Err(error) => return report_error(cli, &error),
+    };
+    let capture = match client
+        .call(
+            ControlOp::ScreenCapture,
+            args::encode(&args::ScreenCaptureArgs {
+                vm_id: vm_id.to_owned(),
+                expect_session: None,
+                expect_generation: None,
+                after_frame: None,
+                timeout_ms: None,
+            }),
+            CancelToken::new(),
+        )
+        .await
+    {
+        Ok(data) => data,
+        Err(error) => return report_error(cli, &error),
+    };
+    let session = capture
+        .get("frame")
+        .and_then(|frame| frame.get("session"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or_default();
+    let frame_seq = capture
+        .get("frame")
+        .and_then(|frame| frame.get("seq"))
+        .and_then(|value| value.as_u64())
+        .unwrap_or_default();
+    if session == 0 || frame_seq == 0 {
+        let error = taovm_control::ControlError::new(
+            codes::SCREEN_STALE,
+            "截图回执里没有可用的会话或帧序号",
+        );
+        return report_error(cli, &error);
+    }
+    let claim = match client
+        .call(
+            ControlOp::InputClaim,
+            args::encode(&args::InputClaimArgs {
+                vm_id: vm_id.to_owned(),
+                frame_seq,
+                expect_session: Some(session),
+                expect_generation: None,
+                hold: None,
+            }),
+            CancelToken::new(),
+        )
+        .await
+    {
+        Ok(data) => data,
+        Err(error) => return report_error(cli, &error),
+    };
+    let token = match claim.get("lease_token").and_then(|value| value.as_str()) {
+        Some(token) => token.to_owned(),
+        None => {
+            let error = taovm_control::ControlError::new(
+                codes::WRITER_LEASE_REQUIRED,
+                "取权回执没有包含写入能力",
+            );
+            return report_error(cli, &error);
+        }
+    };
+    let (op, arguments) = match input_arguments(vm_id, &action, session, frame_seq, &token, button)
+    {
+        Ok(pair) => pair,
+        Err(message) => {
+            let error = taovm_control::ControlError::new(codes::INVALID_REQUEST, message);
+            return report_error(cli, &error);
+        }
+    };
+    let outcome = client.call(op, arguments, CancelToken::new()).await;
+    // 不论成败都交回写入权：失败时这步是清理，成功时这是“一次操作结束”。
+    let release = client
+        .call(
+            ControlOp::InputRelease,
+            args::encode(&args::InputReleaseArgs {
+                vm_id: vm_id.to_owned(),
+                lease_token: Some(token),
+            }),
+            CancelToken::new(),
+        )
+        .await;
+    match outcome {
+        Ok(data) => {
+            let mut text = output::summarize(op, &data);
+            match release {
+                Ok(released) => {
+                    let acknowledged = released
+                        .get("release_acknowledged")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    text.push_str(if acknowledged {
+                        "\n已交回键鼠写入权并释放按住的键"
+                    } else {
+                        "\n已交回键鼠写入权；释放回执未确认，请用 vm screen 核对"
+                    });
+                }
+                Err(error) => {
+                    text.push_str(&format!(
+                        "\n警告：交回写入权失败（{}）：{}",
+                        error.code(),
+                        error.message()
+                    ));
+                }
+            }
+            if cli.json {
+                println!("{}", output::json_success(&data));
+            } else {
+                println!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            if !cli.json {
+                let mut text = output::human_error(&error);
+                text.push_str("\n写入权已尽力交回；重新截图取权后再操作，不要重发本次输入");
+                println!("{text}");
+            }
+            report_error(cli, &error)
+        }
+    }
+}
+
+/// 把 CLI 动作翻译成控制面操作与参数。`ctrl+shift+t` 拆成修饰键与目标键。
+fn input_arguments(
+    vm_id: &str,
+    action: &InputAction,
+    session: u64,
+    frame_seq: u64,
+    token: &str,
+    button: &str,
+) -> Result<(ControlOp, serde_json::Value), String> {
+    let base = || -> serde_json::Value {
+        serde_json::json!({
+            "vm_id": vm_id,
+            "lease_token": token,
+            "session": session,
+            "frame_seq": frame_seq,
+        })
+    };
+    let mut value = base();
+    let op = match action {
+        InputAction::Move(x, y) => {
+            value["x"] = serde_json::json!(x);
+            value["y"] = serde_json::json!(y);
+            ControlOp::MouseMove
+        }
+        InputAction::Click(x, y) => {
+            value["x"] = serde_json::json!(x);
+            value["y"] = serde_json::json!(y);
+            value["button"] = serde_json::json!(button);
+            ControlOp::MouseClick
+        }
+        InputAction::Drag(from_x, from_y, to_x, to_y) => {
+            value["from_x"] = serde_json::json!(from_x);
+            value["from_y"] = serde_json::json!(from_y);
+            value["to_x"] = serde_json::json!(to_x);
+            value["to_y"] = serde_json::json!(to_y);
+            value["button"] = serde_json::json!(button);
+            ControlOp::MouseDrag
+        }
+        InputAction::Scroll(notches) => {
+            value["notches"] = serde_json::json!(notches);
+            ControlOp::Scroll
+        }
+        InputAction::Key(key) => {
+            value["key"] = serde_json::json!(key);
+            ControlOp::KeyPress
+        }
+        InputAction::Hotkey(combo) => {
+            let (modifiers, key) = split_combo(combo)?;
+            value["modifiers"] = serde_json::json!(modifiers);
+            value["key"] = serde_json::json!(key);
+            ControlOp::Hotkey
+        }
+    };
+    Ok((op, value))
+}
+
+/// 拆分 `ctrl+shift+t` 这类组合键。
+///
+/// 分隔符取“不是最后一个字符”的最后一个 `+`：这样 `ctrl++` 能表达“Ctrl 加 `+`”，
+/// 而 `ctrl+` 因为后面没有目标键而被拒绝。修饰键按顺序保留，空修饰键或空目标键
+/// 一律拒绝，不做“猜一个默认键”的补救。
+fn split_combo(combo: &str) -> Result<(Vec<String>, String), String> {
+    let bytes = combo.as_bytes();
+    let Some(position) = bytes
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(index, byte)| **byte == b'+' && *index + 1 < bytes.len())
+        .map(|(index, _)| index)
+    else {
+        return Err(format!("组合键 {combo} 需要形如 ctrl+t 或 ctrl++ 的写法"));
+    };
+    // `position` 是一个 ASCII `+` 的下标，所以两侧都是字符边界。
+    let modifiers = &combo[..position];
+    let key = &combo[position + 1..];
+    let modifiers: Vec<String> = modifiers
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    if modifiers.is_empty() {
+        return Err(format!("组合键 {combo} 缺少修饰键；普通按键请用 --key"));
+    }
+    if key.is_empty() {
+        return Err(format!("组合键 {combo} 缺少目标键"));
+    }
+    Ok((modifiers, key.to_owned()))
 }
 
 /// Run one task subcommand.
@@ -553,5 +1004,51 @@ fn report_error(cli: &Cli, error: &taovm_control::ControlError) -> ExitCode {
         ExitCode::from(2)
     } else {
         ExitCode::from(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 组合键拆分必须把最后一个 `+` 当作分隔符，这样 `ctrl++`（Shift 加号）
+    /// 也能表达；缺修饰键或缺目标键一律拒绝，不猜用户意图。
+    #[test]
+    fn combos_split_on_the_last_plus() {
+        let (modifiers, key) = split_combo("ctrl+shift+t").expect("split");
+        assert_eq!(modifiers, vec!["ctrl".to_owned(), "shift".to_owned()]);
+        assert_eq!(key, "t");
+        let (modifiers, key) = split_combo("Ctrl++").expect("split");
+        assert_eq!(modifiers, vec!["ctrl".to_owned()]);
+        assert_eq!(key, "+");
+        assert!(split_combo("ctrl").is_err(), "no separator");
+        assert!(split_combo("+t").is_err(), "no modifier");
+    }
+
+    /// 一次只接受一个动作：两个都给或都不给都是错误，避免“先移动再点击”
+    /// 这类含糊请求被静默拆成两个不同语义的操作。
+    #[test]
+    fn only_one_input_action_is_accepted() {
+        assert!(single_input_action(&Some(vec![1, 2]), &None, &None, &None, &None, &None).is_ok());
+        assert!(
+            single_input_action(
+                &Some(vec![1, 2]),
+                &Some(vec![3, 4]),
+                &None,
+                &None,
+                &None,
+                &None
+            )
+            .is_err(),
+            "two actions must be refused"
+        );
+        assert!(
+            single_input_action(&None, &None, &None, &None, &None, &None).is_err(),
+            "no action must be refused"
+        );
+        assert!(
+            single_input_action(&Some(vec![1]), &None, &None, &None, &None, &None).is_err(),
+            "an incomplete coordinate pair must be refused"
+        );
     }
 }

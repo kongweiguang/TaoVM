@@ -126,6 +126,131 @@ pub struct TaskCancelArgs {
     pub expected_revision: Option<u64>,
 }
 
+/// 读取机器控制台状态。只读：不创建 QMP，不改变任何观察/写入状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenStateArgs {
+    pub vm_id: String,
+}
+
+/// 取一帧新画面。
+///
+/// `after_frame` 省略时管理器用当前状态的帧序号作为下界，所以“不传参数”就是
+/// “给我一张比现在更新的图”，不会反复返回同一张越来越旧的缓存帧。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenCaptureArgs {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frame: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// 取得唯一键鼠写入权。
+///
+/// `frame_seq` 必填：没有哪张具体画面就不能算“要操作这个屏幕”。`hold=true` 把
+/// 本次连接当作租约的存活信号（MCP 用），`false`/省略则是空闲超时型租约
+/// （CLI 的一次性操作）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputClaimArgs {
+    pub vm_id: String,
+    pub frame_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<bool>,
+}
+
+/// 主动交回键鼠写入权。没有持有写入权时返回“没有可撤销的租约”，不算失败。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputReleaseArgs {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+}
+
+/// 六个键鼠操作共用的请求形状。
+///
+/// 为什么用一个结构而不是六份：字段集完全重叠（只是每个操作只使用其中一部分），
+/// 共享形状能让 CLI 与 MCP 用同一个解码器和同一个错误文本。代价是必须显式检查
+/// “这个操作不允许那个字段“——`reject_foreign_fields` 就是那道门，防止一个
+/// 错拼的 `notches` 被静默忽略。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenInputArgs {
+    pub vm_id: String,
+    /// `input_claim` 发放的一次性能力。配对标识本身不能代替它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+    /// 目标控制台会话代次。
+    pub session: u64,
+    /// 目标帧序号（必须与当前帧一致）。
+    pub frame_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_x: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_y: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_x: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_y: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notches: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modifiers: Option<Vec<String>>,
+}
+
+/// 每种键鼠操作允许出现的字段。用于拒绝“看起来这个操作支持那个参数”的请求。
+///
+/// 返回被拒绝的字段名，调用方把它写进 `INVALID_REQUEST`，而不是默默丢掉。
+pub fn foreign_input_fields(op: crate::ControlOp, args: &ScreenInputArgs) -> Vec<&'static str> {
+    use crate::ControlOp as Op;
+    let mut foreign = Vec::new();
+    let mut check = |present: bool, allowed: bool, name: &'static str| {
+        if present && !allowed {
+            foreign.push(name);
+        }
+    };
+    let pointer = matches!(op, Op::MouseMove | Op::MouseClick);
+    let drag = matches!(op, Op::MouseDrag);
+    check(args.x.is_some(), pointer, "x");
+    check(args.y.is_some(), pointer, "y");
+    check(args.from_x.is_some(), drag, "from_x");
+    check(args.from_y.is_some(), drag, "from_y");
+    check(args.to_x.is_some(), drag, "to_x");
+    check(args.to_y.is_some(), drag, "to_y");
+    check(args.button.is_some(), pointer || drag, "button");
+    check(args.notches.is_some(), matches!(op, Op::Scroll), "notches");
+    check(
+        args.key.is_some(),
+        matches!(op, Op::KeyPress | Op::Hotkey),
+        "key",
+    );
+    check(
+        args.modifiers.is_some(),
+        matches!(op, Op::Hotkey),
+        "modifiers",
+    );
+    foreign
+}
+
 /// Decode an operation argument object, mapping serde's message to the documented
 /// `INVALID_REQUEST` code.
 ///

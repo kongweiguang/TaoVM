@@ -566,6 +566,17 @@ impl DesktopView {
         self.flush_input(cx);
     }
 
+    /// AI 正在写入时，用户的第一下操作先接管。
+    ///
+    /// 控制台自己也会在本地输入上做这件事（`begin_local_input`）：收回 AI 写入权、
+    /// 释放它按住的键、置位粘性接管。这里再显式先发一次 `Takeover`，是为了让窗口
+    /// 立刻显示“已接管”，并把队列里还没发出去的旧输入丢掉，不等一次往返。
+    fn take_over_if_ai_writes(&mut self, cx: &mut Context<Self>) {
+        if self.status.ai_authority {
+            self.queue_control(ConsoleControl::Takeover, cx);
+        }
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &::gpui::MouseDownEvent,
@@ -581,6 +592,8 @@ impl DesktopView {
             self.show_notice("当前引擎未提供绝对指针；只能使用键盘", cx);
             return;
         }
+        // 用户动手 = 立即接管：必须在计算坐标前就发出，避免把旧缩放下的坐标带上去。
+        self.take_over_if_ai_writes(cx);
         let Some((x, y)) = self.viewport_point(window, event.position) else {
             return;
         };
@@ -621,6 +634,10 @@ impl DesktopView {
         if self.render.is_none() || !self.status.absolute_pointer {
             return;
         }
+        // AI 正在写时指针归 AI：掠过的移动既不改画面也不夺权（后端也同样忽略）。
+        if self.status.ai_authority {
+            return;
+        }
         let Some((x, y)) = self.viewport_point(window, event.position) else {
             return;
         };
@@ -634,6 +651,7 @@ impl DesktopView {
         if self.render.is_none() || self.frame_seq == 0 {
             return;
         }
+        self.take_over_if_ai_writes(cx);
         let notches = match event.delta {
             ScrollDelta::Lines(delta) => delta.y.round() as i32,
             ScrollDelta::Pixels(delta) => (delta.y.as_f32() / 50.).round() as i32,
@@ -672,6 +690,8 @@ impl DesktopView {
         if is_modifier_only(key) {
             return;
         }
+        // 用户在窗口里真的按键了：先把 AI 停下（如果它在写），再下发这一下。
+        self.take_over_if_ai_writes(cx);
         // 有命令修饰键时走组合键；普通输入走文本，后端按 US 布局映射并拒绝
         // 不可确定的字符（中文/输入法不会留下半条命令）。
         let modifiers = combo_modifiers(event.keystroke.modifiers);
@@ -1142,7 +1162,15 @@ impl DesktopView {
                     div()
                         .text_size(px(11.5))
                         .text_color(cx.theme().warning)
-                        .child("用户已接管键鼠；从“更多”交回控制权并重新截图后才能继续输入"),
+                        .child("用户已接管键鼠；AI 输入已停止。从“更多”交回控制权后 AI 才能重新取权"),
+                )
+            })
+            .when(self.status.ai_authority, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child("AI 正在写入：在这里按键或点击会立即接管，并释放 AI 按住的键"),
                 )
             })
             .when(

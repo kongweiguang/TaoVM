@@ -123,6 +123,8 @@ pub enum InputFail {
     StaleFrame,
     /// 控制台不再持有焦点（用户切走或窗口失焦）。
     FocusLost,
+    /// 当前来源没有写入权（AI 未申请，或写入权已被本地操作收回）。
+    NoWriteAuthority,
     /// 用户已接管键鼠。
     TakenOver,
     /// 传输已断开，必须先重新绑定。
@@ -147,6 +149,7 @@ impl InputFail {
             InputFail::FrameMismatch => "frame_mismatch",
             InputFail::StaleFrame => "stale_frame",
             InputFail::FocusLost => "focus_lost",
+            InputFail::NoWriteAuthority => "no_write_authority",
             InputFail::TakenOver => "taken_over",
             InputFail::SessionDead => "session_dead",
             InputFail::EngineRejected => "engine_rejected",
@@ -326,6 +329,7 @@ impl ConsoleError {
                 InputFail::FrameMismatch => "input_frame_mismatch",
                 InputFail::StaleFrame => "input_stale_frame",
                 InputFail::FocusLost => "input_focus_lost",
+                InputFail::NoWriteAuthority => "input_no_write_authority",
                 InputFail::TakenOver => "input_taken_over",
                 InputFail::SessionDead => "input_session_dead",
                 InputFail::EngineRejected => "input_engine_rejected",

@@ -25,12 +25,12 @@ pub mod keys;
 
 pub use channel::Channel;
 pub use core::{
-    ConsoleCore, ConsoleOptions, Control, ControlReport, CoreSnapshot, DEFAULT_FRAME_MAX_AGE,
-    MiceReport, PointerReport, ScreenshotReceipt, TypedReport,
+    AiInput, ConsoleCore, ConsoleOptions, Control, ControlReport, CoreSnapshot,
+    DEFAULT_FRAME_MAX_AGE, MiceReport, PointerReport, ScreenshotReceipt, TypedReport,
 };
 pub use error::{ConsoleError, FrameFail, HubFail, InputFail, QmpFail, Result};
 pub use frame::{FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, ScreendumpLimits};
-pub use gate::{FrameBinding, InputGate};
+pub use gate::{FrameBinding, InputGate, InputSource};
 pub use geometry::{GuestPoint, Viewport, ViewportFit, ViewportPoint};
 pub use hub::{
     CAPTURE_INTERVAL, ConsoleHub, ErrorInfo, HubStatus, MAX_CONTROLS_PER_TICK, MAX_PENDING_CONTROLS,

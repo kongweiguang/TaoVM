@@ -19,6 +19,10 @@
 use crate::{
     args, codes,
     registry::{ClientRegistry, PublicClient},
+    screen::{
+        InputRequest, MAX_CAPTURE_WAIT_MS, ScreenCaller, ScreenCommand, ScreenCoordinator,
+        ScreenNamedKey, ScreenPointerButton, ScreenStrokeKey,
+    },
     wire::{ControlError, ControlOp, WITHHELD_OPS},
 };
 use serde_json::{Value, json};
@@ -47,6 +51,10 @@ pub struct Caller {
 pub struct DispatchContext {
     pub backend: Arc<dyn WorkbenchBackend>,
     pub registry: Arc<Mutex<ClientRegistry>>,
+    /// 控制台观察与唯一写入权。与桌面窗口共用 P10 的唯一 QMP 会话。
+    pub screen: Arc<ScreenCoordinator>,
+    /// 本次请求所在的连接编号。持有型写入权绑定它，连接结束即释放。
+    pub connection: u64,
     pub caller: Caller,
     pub cancel: CancelToken,
     /// Whether the user enabled the control entry. Dispatch refuses everything
@@ -70,7 +78,7 @@ impl DispatchContext {
                     .with_hint("请本机用户在 TaoVM 设置 → AI 与 MCP 中启用控制通道"),
             );
         }
-        if self.paused && !op.is_read_only() {
+        if self.paused && !op.allowed_while_paused() {
             return Err(ControlError::new(
                 codes::AI_CONTROL_STOPPED,
                 "用户已接管控制，AI 写入动作暂时停止",
@@ -85,6 +93,20 @@ impl DispatchContext {
     fn holder(&self) -> Result<ClientHolder, ControlError> {
         ClientHolder::new(self.caller.kind, self.caller.label.clone())
             .map_err(|error| ControlError::invalid(error.message().to_owned()))
+    }
+
+    /// 屏幕写入的调用方：名称与类型来自配对记录，不是本次请求自报的值。
+    fn screen_caller(&self) -> ScreenCaller {
+        ScreenCaller {
+            client_id: self.caller.client_id.clone(),
+            label: self.caller.label.clone(),
+            kind: match self.caller.kind {
+                ClientKind::Cli => "cli".to_owned(),
+                ClientKind::Mcp => "mcp".to_owned(),
+                ClientKind::Desktop => "desktop".to_owned(),
+                ClientKind::Manager => "manager".to_owned(),
+            },
+        }
     }
 
     /// Public snapshot of paired clients for `control_status`.
@@ -285,7 +307,237 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 "status": status,
             }))
         }
+        // P16b 观察：控制台会话、帧、尺寸、接管与当前写入权。观察到的一切都
+        // 来自 P10 已持有的唯一 QMP 会话；控制面不开第二条通道。
+        ControlOp::ScreenState => {
+            let request: args::ScreenStateArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let snapshot = ctx.screen.observe(id, &ctx.caller.client_id)?;
+            Ok(serde_json::to_value(snapshot)
+                .map_err(|error| ControlError::new(codes::INTERNAL, error.to_string()))?)
+        }
+        ControlOp::ScreenCapture => {
+            let request: args::ScreenCaptureArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let outcome = ctx.screen.capture(
+                id,
+                request.expect_session,
+                request.expect_generation,
+                request.after_frame,
+                request.timeout_ms,
+            )?;
+            Ok(json!({
+                "frame": outcome.frame,
+                "image": {
+                    "mime": "image/png",
+                    "bytes": outcome.image_bytes,
+                    // 这里出现一次、也只出现一次：工具结果/终端输出不得再写日志。
+                    "base64": outcome.image_base64,
+                },
+            }))
+        }
+        ControlOp::InputClaim => {
+            let request: args::InputClaimArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let outcome = ctx.screen.claim(&crate::screen::ClaimRequest {
+                caller: ctx.screen_caller(),
+                machine: id,
+                connection: ctx.connection,
+                hold: request.hold.unwrap_or(false),
+                expect_session: request.expect_session,
+                expect_generation: request.expect_generation,
+                frame_seq: request.frame_seq,
+            })?;
+            Ok(json!({
+                "lease": outcome.lease,
+                // 一次性能力：只回给取权连接。MCP 会把它留在本地，不写进 AI 会话。
+                "lease_token": outcome.lease_token,
+                "frame": outcome.frame,
+                "released_previous": outcome.released_previous,
+                "release_warning": outcome.release_warning,
+            }))
+        }
+        ControlOp::InputRelease => {
+            let request: args::InputReleaseArgs = args::decode(args)?;
+            let _ = parse_machine_id(&request.vm_id)?;
+            let outcome = ctx
+                .screen
+                .release(&ctx.caller.client_id, request.lease_token.as_deref())?;
+            Ok(json!({
+                "released": outcome.released,
+                "release_acknowledged": outcome.release_acknowledged,
+                "release_error": outcome.release_error,
+            }))
+        }
+        ControlOp::MouseMove
+        | ControlOp::MouseClick
+        | ControlOp::MouseDrag
+        | ControlOp::Scroll
+        | ControlOp::KeyPress
+        | ControlOp::Hotkey => {
+            let request: args::ScreenInputArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let command = build_input_command(op, &request)?;
+            let receipt = ctx.screen.input(&InputRequest {
+                client_id: ctx.caller.client_id.clone(),
+                machine: id,
+                lease_token: request.lease_token.clone(),
+                command,
+            })?;
+            Ok(json!({
+                "action": receipt.action,
+                "session": receipt.session,
+                "frame_seq": receipt.frame_seq,
+                "screen": receipt.screen,
+                "pointer_guest": receipt.pointer_guest,
+                "lease": receipt.lease,
+            }))
+        }
     }
+}
+
+/// 把五个键鼠请求字段变成一条结构化命令。
+///
+/// 字段缺失与多余都逐项报错：一个拼错的 `notches` 被静默忽略，调用方就会以为
+/// 已经滚动了。所有枚举值都拒绝未知写法，没有“默认成左键/控制键”的情况。
+fn build_input_command(
+    op: ControlOp,
+    request: &args::ScreenInputArgs,
+) -> Result<ScreenCommand, ControlError> {
+    let foreign = args::foreign_input_fields(op, request);
+    if !foreign.is_empty() {
+        return Err(ControlError::invalid(format!(
+            "{} 不接受字段：{}",
+            op.wire(),
+            foreign.join(", ")
+        ))
+        .with_hint("用 control_status 的能力清单确认每个操作的参数"));
+    }
+    let session = request.session;
+    let frame_seq = request.frame_seq;
+    match op {
+        ControlOp::MouseMove => Ok(ScreenCommand::PointerMove {
+            session,
+            frame_seq,
+            x: required_coordinate(request.x, "x")?,
+            y: required_coordinate(request.y, "y")?,
+        }),
+        ControlOp::MouseClick => Ok(ScreenCommand::PointerClick {
+            session,
+            frame_seq,
+            x: required_coordinate(request.x, "x")?,
+            y: required_coordinate(request.y, "y")?,
+            button: parse_button(request.button.as_deref())?,
+        }),
+        ControlOp::MouseDrag => Ok(ScreenCommand::PointerDrag {
+            session,
+            frame_seq,
+            from_x: required_coordinate(request.from_x, "from_x")?,
+            from_y: required_coordinate(request.from_y, "from_y")?,
+            to_x: required_coordinate(request.to_x, "to_x")?,
+            to_y: required_coordinate(request.to_y, "to_y")?,
+            button: parse_button(request.button.as_deref())?,
+        }),
+        ControlOp::Scroll => Ok(ScreenCommand::Scroll {
+            session,
+            frame_seq,
+            notches: request.notches.ok_or_else(|| {
+                ControlError::invalid("scroll 需要 notches（±1 至 ±10，不能为 0）")
+            })?,
+        }),
+        ControlOp::KeyPress => Ok(ScreenCommand::Key {
+            session,
+            frame_seq,
+            key: parse_named_key(request.key.as_deref())?,
+        }),
+        ControlOp::Hotkey => Ok(ScreenCommand::Hotkey {
+            session,
+            frame_seq,
+            modifiers: parse_modifiers(request.modifiers.as_deref())?,
+            key: parse_stroke_key(request.key.as_deref())?,
+        }),
+        other => Err(ControlError::invalid(format!(
+            "{} 不是键鼠操作",
+            other.wire()
+        ))),
+    }
+}
+
+/// 必填坐标。缺字段时直接拒绝，不默认成 0（那会点左上角）。
+fn required_coordinate(value: Option<u32>, field: &str) -> Result<u32, ControlError> {
+    value.ok_or_else(|| {
+        ControlError::invalid(format!("缺少坐标字段 {field}"))
+            .with_hint("坐标是 screen_capture 返回帧的像素位置，原点在左上角")
+    })
+}
+
+/// 鼠标按键；省略时默认左键（单击的默认语义），但未知写法一律拒绝。
+fn parse_button(raw: Option<&str>) -> Result<ScreenPointerButton, ControlError> {
+    match raw {
+        None => Ok(ScreenPointerButton::Left),
+        Some(raw) => ScreenPointerButton::parse(raw).ok_or_else(|| {
+            ControlError::invalid(format!("不支持的鼠标按键 `{raw}`"))
+                .with_hint("使用 left、middle 或 right")
+        }),
+    }
+}
+
+/// 具名键；未知值拒绝，并按可用集合给出提示。
+fn parse_named_key(raw: Option<&str>) -> Result<ScreenNamedKey, ControlError> {
+    let Some(raw) = raw else {
+        return Err(ControlError::invalid("key_press 需要 key"));
+    };
+    ScreenNamedKey::parse(raw).ok_or_else(|| {
+        ControlError::invalid(format!("不支持的按键 `{raw}`"))
+            .with_hint("支持 return、escape、tab、backspace、arrow_up/down/left/right")
+    })
+}
+
+/// 组合键目标：单个可打印 ASCII 字符或一个具名键。多字符值是调用方搞错了 API。
+fn parse_stroke_key(raw: Option<&str>) -> Result<ScreenStrokeKey, ControlError> {
+    let Some(raw) = raw else {
+        return Err(ControlError::invalid("hotkey 需要 key"));
+    };
+    let mut characters = raw.chars();
+    if let (Some(character), None) = (characters.next(), characters.next()) {
+        let key = ScreenStrokeKey::Char(character);
+        if key.is_supported() {
+            return Ok(key);
+        }
+        return Err(
+            ControlError::invalid(format!("组合键不支持字符 `{character}`"))
+                .with_hint("只支持可打印 ASCII；中文与输入法需要在来宾里用 P13 的文字通道"),
+        );
+    }
+    ScreenNamedKey::parse(raw)
+        .map(ScreenStrokeKey::Named)
+        .ok_or_else(|| {
+            ControlError::invalid(format!("不支持的组合键目标 `{raw}`"))
+                .with_hint("使用单个可打印 ASCII 字符或 return/escape/tab/backspace/方向键")
+        })
+}
+
+/// 修饰键列表。空列表、重复项与未知写法都在应用层拒绝：发出一个错位组合键
+/// 比拒绝更糟。
+fn parse_modifiers(
+    raw: Option<&[String]>,
+) -> Result<Vec<crate::screen::ScreenModifier>, ControlError> {
+    let Some(raw) = raw else {
+        return Err(ControlError::invalid("hotkey 需要 modifiers"));
+    };
+    if raw.is_empty() {
+        return Err(
+            ControlError::invalid("hotkey 至少需要一个修饰键").with_hint("普通按键请用 key_press")
+        );
+    }
+    raw.iter()
+        .map(|modifier| {
+            crate::screen::ScreenModifier::parse(modifier).ok_or_else(|| {
+                ControlError::invalid(format!("不支持的修饰键 `{modifier}`"))
+                    .with_hint("使用 ctrl、alt、shift、meta")
+            })
+        })
+        .collect()
 }
 
 /// Redacted machine view returned by every machine-returning operation.
@@ -476,6 +728,7 @@ fn host_capabilities(ctx: &DispatchContext) -> Result<Value, ControlError> {
     Ok(json!({
         "engine": engine_json(&engine),
         "host": report.control_view(),
+        "screen": screen_json(ctx),
         "authorization": authorization_json(ctx),
         "capabilities": capability_json(ctx),
         "withheld": withheld_json(),
@@ -496,9 +749,37 @@ fn control_status(ctx: &DispatchContext) -> Result<Value, ControlError> {
         "caller": caller_json(ctx),
         "authorization": authorization_json(ctx),
         "clients": ctx.clients(),
+        "screen": screen_json(ctx),
         "capabilities": capability_json(ctx),
         "withheld": withheld_json(),
     }))
+}
+
+/// 屏幕与输入能力的发现块。
+///
+/// 能力声明必须诚实：`pixel_source` 写死 QMP 单帧，`verified_guest_pixels` 恒为
+/// false（与托管 vGPU 桌面的一致性尚未真机验收），并明确“同一时间只有一个
+/// 客户端可写”。AI 靠这份报告就能判断下一步该做什么，不用先失败一次再猜。
+fn screen_json(ctx: &DispatchContext) -> Value {
+    json!({
+        "pixel_source": taovm_application::CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP,
+        "verified_guest_pixels": false,
+        "observe": true,
+        "input": true,
+        "single_writer": true,
+        "max_capture_bytes": crate::wire::MAX_CAPTURE_FRAME_BYTES,
+        "max_input_frame_age_ms": crate::screen::MAX_INPUT_FRAME_AGE_MS,
+        "max_capture_wait_ms": MAX_CAPTURE_WAIT_MS,
+        // 输入是否“过时”看的是画面身份：发送前重采一帧并比对像素校验和。
+        "frame_identity": "pixel_checksum",
+        "writer": ctx.screen.holder_line(),
+        "notes": [
+            "截图来自正在工作的唯一 QMP 会话（screendump 单帧 → PNG），不另开第二条通道",
+            "多客户端可同时观察，键鼠写入同一时间只允许一个客户端；用户本机操作优先",
+            "输入前会重新采一帧：画面没变则把命令重绑到新帧序号，画面变了则拒绝并撤销写入权",
+            "关闭连接/撤销授权/接管/超时都会主动释放写入权并释放按住的键",
+        ],
+    })
 }
 
 /// Per-machine summary used by `vm_list`.
@@ -903,8 +1184,8 @@ fn capability_json(ctx: &DispatchContext) -> Value {
                     "read_only": op.is_read_only(),
                     "needs_user_confirmation": op.needs_user_confirmation(),
                     // The entry must be enabled and, while the user holds control,
-                    // only reads are available.
-                    "available_now": enabled && (!paused || op.is_read_only()),
+                    // only reads (plus an explicit release) are available.
+                    "available_now": enabled && (!paused || op.allowed_while_paused()),
                 })
             })
             .collect(),

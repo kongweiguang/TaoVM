@@ -78,6 +78,11 @@ serde_json = "1"
 # handshake, rcgen only for the self-signed machine certificate, and RustCrypto
 # primitives for HKDF/HMAC/XChaCha20-Poly1305. No hand-rolled cipher is allowed.
 base64 = "0.22"
+# P16b 控制面截图：把 QMP 单帧 RGB24 编码成一个 PNG 再放进一次性的
+# `screen_capture` 应答。为什么不用无损但更简单的原始像素：控制通道是
+# 每行一个 JSON 的有界消息，306 万字节的 1280x800 帧无法进入任何一条帧预算，
+# 而 PNG 是 MCP `image` 内容唯一被普遍支持的格式。编码器只在控制面链接，
+# 应用层仍传纯像素，所以 P10 控制台不需要第二套图像栈。
 chacha20poly1305 = { version = "0.11", features = ["alloc", "zeroize"] }
 hkdf = "0.12"
 hmac = "0.12"
@@ -146,6 +151,7 @@ getrandom = "0.3"
 # validated by the isolated P07a library.
 zip = { version = "7.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 plist = { version = "1.10", default-features = false }
+png = "0.17"
 thiserror = "2"
 # Process identity for the diskless QMP diagnostic. Only the safe `system`
 # feature is enabled: TaoVM never inspects disks, networks or GPUs through it and

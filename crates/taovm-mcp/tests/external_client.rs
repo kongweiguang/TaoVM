@@ -1055,7 +1055,9 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(names.len(), 16, "{names:?}");
+    // 26 = P15b 的 16 项 + P16b 的 10 项屏幕/输入。这个数字是外部客户端实际看到的
+    // 目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
+    assert_eq!(names.len(), 26, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1073,6 +1075,17 @@ fn external_cli_and_mcp_flow() {
         "image_list",
         "install_status",
         "control_status",
+        // P16b：屏幕与唯一写入权。
+        "screen_state",
+        "screen_capture",
+        "input_claim",
+        "input_release",
+        "mouse_move",
+        "mouse_click",
+        "mouse_drag",
+        "scroll",
+        "key_press",
+        "hotkey",
     ] {
         assert!(
             names.contains(&expected),
@@ -1088,6 +1101,10 @@ fn external_cli_and_mcp_flow() {
         "install_start",
         "install_retry",
         "install_cancel",
+        // P16b 同样不提供“停止控制台”与局部截图/文本逃逸口。
+        "console_stop",
+        "screen_region",
+        "text_type",
     ] {
         assert!(!names.contains(&withheld), "{withheld} must not be listed");
     }

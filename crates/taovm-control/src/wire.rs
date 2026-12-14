@@ -32,12 +32,20 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// constraint independent of the pipe DACL.
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// Largest accepted frame including the trailing newline.
+/// Largest accepted request frame including the trailing newline.
 ///
 /// 128 KiB holds a machine list with dozens of machines and their task records
 /// while staying far below anything that would let a client exhaust the host's
 /// memory one line at a time.
 pub const MAX_FRAME_BYTES: usize = 128 * 1024;
+
+/// Largest accepted *response* frame for `screen_capture` only.
+///
+/// 一张 2560×1600 桌面的 PNG 通常 1–3 MiB，base64 再加三分之一。这个上限是
+/// 一次性的，只对截图应答生效，其它应答仍然受 [`MAX_FRAME_BYTES`] 约束：控制
+/// 通道不传输连续视频，一张静止画面是唯一允许的大负载。上限在写入端强制，
+/// 超限的图片整张拒绝，不截断也不静默降采样。
+pub const MAX_CAPTURE_FRAME_BYTES: usize = 6 * 1024 * 1024;
 
 /// Maximum display label length the manager will store or echo.
 pub const MAX_LABEL_CHARS: usize = 96;
@@ -122,6 +130,20 @@ pub mod codes {
     /// Another Windows account (or a client pointed at a different user's data
     /// root) is refused here, before the entry state is revealed.
     pub const CHANNEL_USER_MISMATCH: &str = "CHANNEL_USER_MISMATCH";
+    /// 引用的会话、帧序号或显示尺寸已经不是当前目标。必须重新读取
+    /// `screen_state` 并重新截图，旧坐标不会发送。
+    pub const SCREEN_STALE: &str = "SCREEN_STALE";
+    /// 观察到的目标与调用方声明（启动代次、屏幕、画面尺寸）不一致。
+    pub const SCREEN_MISMATCH: &str = "SCREEN_MISMATCH";
+    /// 一张截图的编码结果超过 [`super::MAX_CAPTURE_FRAME_BYTES`]。调用方必须
+    /// 降低分辨率；图片不会被截断或静默降采样。
+    pub const SCREEN_CAPTURE_TOO_LARGE: &str = "SCREEN_CAPTURE_TOO_LARGE";
+    /// 发送键鼠前必须先取得唯一写入权。
+    pub const WRITER_LEASE_REQUIRED: &str = "WRITER_LEASE_REQUIRED";
+    /// 另一个客户端正持有键鼠写入权；可以继续观察，但不能写入。
+    pub const WRITER_LEASE_HELD: &str = "WRITER_LEASE_HELD";
+    /// 出示的 `lease_token` 与当前写入权不匹配（旧实例、旧租约或猜的值）。
+    pub const LEASE_TOKEN_INVALID: &str = "LEASE_TOKEN_INVALID";
 }
 
 /// One structured failure crossing the control channel.
@@ -322,12 +344,23 @@ pub enum ControlOp {
     TaskCancel,
     ImageList,
     InstallStatus,
+    // P16b 屏幕与输入。观察两项只读，其余都必须先取得唯一写入权。
+    ScreenState,
+    ScreenCapture,
+    InputClaim,
+    InputRelease,
+    MouseMove,
+    MouseClick,
+    MouseDrag,
+    Scroll,
+    KeyPress,
+    Hotkey,
 }
 
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 26] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -344,6 +377,16 @@ impl ControlOp {
         Self::TaskCancel,
         Self::ImageList,
         Self::InstallStatus,
+        Self::ScreenState,
+        Self::ScreenCapture,
+        Self::InputClaim,
+        Self::InputRelease,
+        Self::MouseMove,
+        Self::MouseClick,
+        Self::MouseDrag,
+        Self::Scroll,
+        Self::KeyPress,
+        Self::Hotkey,
     ];
 
     /// Wire name. These names are also the MCP tool names and the CLI verbs.
@@ -365,6 +408,16 @@ impl ControlOp {
             Self::TaskCancel => "task_cancel",
             Self::ImageList => "image_list",
             Self::InstallStatus => "install_status",
+            Self::ScreenState => "screen_state",
+            Self::ScreenCapture => "screen_capture",
+            Self::InputClaim => "input_claim",
+            Self::InputRelease => "input_release",
+            Self::MouseMove => "mouse_move",
+            Self::MouseClick => "mouse_click",
+            Self::MouseDrag => "mouse_drag",
+            Self::Scroll => "scroll",
+            Self::KeyPress => "key_press",
+            Self::Hotkey => "hotkey",
         }
     }
 
@@ -376,6 +429,9 @@ impl ControlOp {
 
     /// Read-only operations stay available while the user has taken over, so an
     /// AI can still observe but not change anything.
+    ///
+    /// 截图也是只读：它不改来宾状态，而且用户接管期间 AI 仍必须能看到人类刚才
+    /// 操作出了什么结果。
     pub const fn is_read_only(self) -> bool {
         matches!(
             self,
@@ -388,7 +444,30 @@ impl ControlOp {
                 | Self::TaskGet
                 | Self::ImageList
                 | Self::InstallStatus
+                | Self::ScreenState
+                | Self::ScreenCapture
         )
+    }
+
+    /// 用户已经接管控制时仍然允许的操作。
+    ///
+    /// `input_release` 是唯一的写类例外：接管发生时用户已经停掉 AI 写入，但客户端
+    /// 仍必须能主动交回剩余的控制状态并释放按键。不允许它，就只能靠空闲超时缓慢
+    /// 回收，这与“用户接管立即生效”矛盾。
+    pub const fn allowed_while_paused(self) -> bool {
+        self.is_read_only() || matches!(self, Self::InputRelease)
+    }
+
+    /// 该操作的应答帧上限。
+    ///
+    /// 只有 `screen_capture` 允许超过 [`MAX_FRAME_BYTES`]：一张静止画面是控制通道
+    /// 唯一允许的大负载，而且它是一次性的（不是流）。其余应答一律沿用协议帧上限，
+    /// 避免一个普通查询把内存预算放大五十倍。
+    pub const fn response_limit(self) -> usize {
+        match self {
+            Self::ScreenCapture => MAX_CAPTURE_FRAME_BYTES,
+            _ => MAX_FRAME_BYTES,
+        }
     }
 
     /// Operations that spawn a long read-only measurement and therefore take a
@@ -428,6 +507,24 @@ impl ControlOp {
             Self::InstallStatus => {
                 "读取安装/恢复阶段、重开对账结果与安全下一步（只读；仅 macOS ARM64 有 P09 阶段，其他系统返回稳定拒绝）"
             }
+            Self::ScreenState => {
+                "只读控制台状态：会话代次、启动代次、画面尺寸、帧年龄、指针能力、用户接管与当前写入权持有者"
+            }
+            Self::ScreenCapture => {
+                "取一帧新的控制台画面（QMP screendump 单帧 → PNG）；像素来源与未验收范围写在应答里"
+            }
+            Self::InputClaim => {
+                "取得该机器唯一键鼠写入权，绑定会话/启动代次/屏幕/尺寸/帧序号；同一时间只能有一个客户端写入"
+            }
+            Self::InputRelease => "主动交回键鼠写入权并释放按住的键（用户接管后也允许）",
+            Self::MouseMove => "把绝对指针移到指定画面坐标（需要写入权）",
+            Self::MouseClick => "在指定画面坐标点击一次（按下+抬起，不重试）",
+            Self::MouseDrag => "从起点拖到终点的完整按下/移动/抬起（不重试）",
+            Self::Scroll => "在当前指针位置滚动 ±档数（上限 ±10）",
+            Self::KeyPress => "发送一个具名键：回车/Esc/Tab/Backspace/方向键（需要写入权）",
+            Self::Hotkey => {
+                "发送组合键：修饰键依次按下、目标键、逆序抬起（只支持可打印 ASCII 与方向/确认键）"
+            }
         }
     }
 }
@@ -436,7 +533,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 11] = [
+pub const WITHHELD_OPS: [(&str, &str); 14] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -474,6 +571,18 @@ pub const WITHHELD_OPS: [(&str, &str); 11] = [
     (
         "vm_abandon",
         "放弃未确认运行需要用户显式确认进程已不在；控制接口不提供这类声明",
+    ),
+    (
+        "screen_region",
+        "局部截图需要后端提供区域裁切与独立帧标记；当前只提供整帧 screen_capture，不把裁切当成已实现",
+    ),
+    (
+        "text_type",
+        "任意文本键入需要 P13 的来宾文字通道（中文、输入法与布局尚未验证）；控制面只发送具名键与可打印 ASCII 组合键",
+    ),
+    (
+        "console_stop",
+        "停止安装任务会取消 P09 令牌并导致进程退出，必须在机器页面由用户确认；控制面不提供该副作用",
     ),
 ];
 
@@ -639,6 +748,24 @@ where
     T: serde::de::DeserializeOwned,
     R: AsyncBufRead + Unpin,
 {
+    read_frame_into_with_limit(reader, buffer, MAX_FRAME_BYTES).await
+}
+
+/// Read one frame with an explicit size bound.
+///
+/// 为什么需要独立的界限：`screen_capture` 的应答允许超过协议帧上限（见
+/// [`ControlOp::response_limit`]），但界限必须来自操作目录而不是负载本身——否则
+/// 一个客户端就能用一条消息把对端的内存预算抬高到任意值。请求方向永远使用
+/// [`MAX_FRAME_BYTES`]。
+pub async fn read_frame_into_with_limit<T, R>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+) -> Result<Option<T>, ControlError>
+where
+    T: serde::de::DeserializeOwned,
+    R: AsyncBufRead + Unpin,
+{
     loop {
         let read = reader.read_until(b'\n', buffer).await.map_err(|error| {
             ControlError::new(codes::BAD_FRAME, format!("读取控制通道失败：{error}"))
@@ -656,11 +783,11 @@ where
                 "消息在换行前结束，连接已关闭",
             ));
         }
-        if buffer.len() > MAX_FRAME_BYTES {
+        if buffer.len() > limit {
             buffer.clear();
             return Err(ControlError::new(
                 codes::FRAME_TOO_LARGE,
-                format!("单条消息超过 {MAX_FRAME_BYTES} 字节上限"),
+                format!("单条消息超过 {limit} 字节上限"),
             )
             .with_hint("缩小请求内容；控制通道不传输大文件"));
         }
@@ -689,12 +816,27 @@ where
     T: Serialize,
     W: AsyncWrite + Unpin,
 {
+    write_frame_with_limit(writer, frame, MAX_FRAME_BYTES).await
+}
+
+/// Write one frame under an explicit bound.
+///
+/// 只在 `screen_capture` 的应答上用更宽的上限；超限的图片整张拒绝，不截断。
+pub async fn write_frame_with_limit<T, W>(
+    writer: &mut W,
+    frame: &T,
+    limit: usize,
+) -> Result<(), ControlError>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
     let mut bytes = serde_json::to_vec(frame)
         .map_err(|error| ControlError::new(codes::INTERNAL, format!("序列化消息失败：{error}")))?;
-    if bytes.len() + 1 > MAX_FRAME_BYTES {
+    if bytes.len() + 1 > limit {
         return Err(
             ControlError::new(codes::FRAME_TOO_LARGE, "响应超过控制通道的消息上限")
-                .with_hint("用 vm_get 逐个读取，或减少列表中的记录数量"),
+                .with_hint("用 vm_get 逐个读取，或降低截图分辨率"),
         );
     }
     bytes.push(b'\n');

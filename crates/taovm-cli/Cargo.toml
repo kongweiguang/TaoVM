@@ -18,6 +18,9 @@ name = "taovm-cli"
 path = "src/main.rs"
 
 [dependencies]
+# CLI 的 `vm capture --out` 需要解开截图回执里的 base64 PNG；控制面已经用同一个
+# base64 版本，这里不再引入第二个编码库。
+base64.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 taovm-application.workspace = true

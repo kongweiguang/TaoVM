@@ -75,7 +75,9 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    assert_eq!(ControlOp::ALL.len(), 16);
+    // 26 = P15b 的 16 项 + P16b 的 10 项屏幕/输入。清单长度是刻意断言的：新增
+    // 一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”静默通过。
+    assert_eq!(ControlOp::ALL.len(), 26);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -91,6 +93,10 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "guest_exec",
         "file_read",
         "host_command",
+        // P16b 同样不提供“停止控制台”与本地截图/文本逃逸口。
+        "console_stop",
+        "screen_region",
+        "text_type",
     ] {
         assert!(
             ControlOp::parse(withheld).is_none(),
@@ -98,6 +104,11 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         );
     }
     assert_eq!(ControlOp::parse("VM_LIST"), None);
+    // 每个 withheld 名字只在发现清单里出现一次：文档与实现用同一份规则。
+    for (name, reason) in wire::WITHHELD_OPS {
+        assert!(!reason.is_empty(), "{name} must explain why it is withheld");
+        assert!(!reason.contains('\n'), "{name} reason must be one line");
+    }
 }
 
 #[test]
@@ -118,12 +129,31 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::TaskGet
                         | ControlOp::ImageList
                         | ControlOp::InstallStatus
+                        | ControlOp::ScreenState
+                        | ControlOp::ScreenCapture
                 ),
                 "{op:?} unexpectedly read-only"
             );
         }
     }
-    assert_eq!(read_only, 9);
+    assert_eq!(read_only, 11);
+    // 接管期间唯一允许的写类操作是“交回写入权”：不能让接管把释放路径也锁死。
+    for op in ControlOp::ALL {
+        if op.allowed_while_paused() && !op.is_read_only() {
+            assert_eq!(op, ControlOp::InputRelease);
+        }
+    }
+    assert!(!ControlOp::MouseClick.allowed_while_paused());
+    assert!(ControlOp::InputRelease.allowed_while_paused());
+    // 只有截图允许超出协议帧上限：其余应答一律受 128 KiB 约束。
+    for op in ControlOp::ALL {
+        let limit = op.response_limit();
+        if op == ControlOp::ScreenCapture {
+            assert_eq!(limit, wire::MAX_CAPTURE_FRAME_BYTES);
+        } else {
+            assert_eq!(limit, wire::MAX_FRAME_BYTES, "{} limit", op.wire());
+        }
+    }
 }
 
 #[test]

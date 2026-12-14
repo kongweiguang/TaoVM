@@ -18,7 +18,7 @@ use crate::frame::{
     FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, ScreendumpDir, ScreendumpLimits,
     parse_ppm, read_screendump, screendump_arguments, write_screenshot,
 };
-use crate::gate::{FrameBinding, InputGate};
+use crate::gate::{FrameBinding, InputGate, InputSource};
 use crate::geometry::{GuestPoint, Viewport, ViewportFit, ViewportPoint};
 use crate::input::{
     Axis, MAX_EVENTS_PER_REQUEST, MAX_WHEEL_NOTCHES, MouseButton, PressLedger, ReleasePlan,
@@ -117,16 +117,27 @@ pub struct ScreenshotReceipt {
 /// 可以在有界队列里排队、取消，并由同一个执行线程串行发送。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Control {
-    /// 设置用于换算的视口（逻辑像素即可，只要与指针坐标使用同一单位）。
+    /// 设置**本地窗口**的换算视口（逻辑像素即可，只要与指针坐标同一单位）。
+    /// 这个视口属于窗口，与 AI 视口完全独立：缩放窗口不会改 AI 的换算，
+    /// AI 取权也不会改窗口的缩放。
     SetViewport { width: f64, height: f64 },
+    /// 设置 **AI** 的换算视口。控制面用捕获帧的像素尺寸，与窗口缩放无关。
+    SetAiViewport { width: f64, height: f64 },
     /// 窗口获得控制台焦点。
     FocusGained,
-    /// 窗口失焦：停止输入并释放仍按住的键。
+    /// 窗口失焦：停止本地输入并释放仍按住的键。
     FocusLost,
-    /// 用户接管键鼠（粘性，直到显式 `Resume`）。
+    /// 用户接管键鼠（粘性，直到显式 `Resume`）。同时收回 AI 写入权。
     Takeover,
     /// 用户交回控制权；必须重新截图后才能输入。
     Resume,
+    /// AI 申请写入权。用户已接管时拒绝；不涉及窗口焦点。
+    AiClaim,
+    /// AI 交回写入权。`grant` 是 `AiClaim` 发放的世代号：只有它仍然等于当前授权
+    /// 才会生效，因此延迟/重复的释放不会清掉之后的新授权。
+    AiRelease { grant: u64 },
+    /// AI 输入。走独立的视口与独立的权限判定。
+    Ai(AiInput),
     /// 绝对指针移动。
     PointerMove { frame: FrameId, at: ViewportPoint },
     /// 按下鼠标键并保持（拖拽起点）。
@@ -159,6 +170,34 @@ pub enum Control {
     Reset,
 }
 
+/// AI 输入。为什么单独一套：本地窗口的坐标是“窗口逻辑像素”，AI 的坐标是“捕获帧
+/// 像素”，两者不能共用一个视口；而权限侧 AI 只能靠显式写入权，不能靠窗口焦点。
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiInput {
+    /// 绝对指针移动。
+    PointerMove { frame: FrameId, at: ViewportPoint },
+    /// 按下鼠标键并保持。
+    PointerPress {
+        frame: FrameId,
+        at: ViewportPoint,
+        button: MouseButton,
+    },
+    /// 抬起鼠标键；停止动作不要求帧与权限。
+    PointerRelease { button: MouseButton },
+    /// 滚轮档数。
+    Wheel { frame: FrameId, notches: i32 },
+    /// 模拟键入；**永不追加回车**。
+    Text { frame: FrameId, text: String },
+    /// 显式具名键。
+    NamedKey { frame: FrameId, key: NamedKey },
+    /// 组合键。
+    Combo {
+        frame: FrameId,
+        modifiers: Vec<Modifier>,
+        key: StrokeKey,
+    },
+}
+
 /// 一次控制的结果。未使用的字段为 `None`，避免伪造“已经发生”的动作。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlReport {
@@ -170,8 +209,14 @@ pub struct ControlReport {
     pub release: Option<ReleaseReport>,
     /// 截图结果。
     pub screenshot: Option<ScreenshotReceipt>,
-    /// 当前视口（设置后回填）。
+    /// 当前本地窗口视口（设置后回填）。
     pub viewport: Option<Viewport>,
+    /// 当前 AI 视口（设置后回填）。
+    pub ai_viewport: Option<Viewport>,
+    /// 命令执行后 AI 是否持有写入权。
+    pub ai_authority: bool,
+    /// 命令执行后的 AI 授权世代；0 表示不持权。
+    pub ai_grant: u64,
     /// 引擎是否支持绝对指针；`None` 表示尚未探测。
     pub absolute_pointer: bool,
     /// 当前仍按下的键位（诊断）。
@@ -193,9 +238,12 @@ impl ControlReport {
             release: None,
             screenshot: None,
             viewport: core.viewport,
+            ai_viewport: core.ai_viewport,
+            ai_authority: core.gate.ai_authority(),
+            ai_grant: core.ai_grant,
             absolute_pointer: core.absolute_pointer(),
-            held_keys: core.ledger.held_keys().to_vec(),
-            held_buttons: core.ledger.held_buttons().to_vec(),
+            held_keys: core.ledger.held_keys(),
+            held_buttons: core.ledger.held_buttons(),
             power_down_sent: false,
             reset_sent: false,
         }
@@ -217,12 +265,22 @@ pub struct CoreSnapshot {
     pub budget_bytes: usize,
     /// `query-mice` 结论。
     pub mice: Option<MiceReport>,
-    /// 当前视口。
+    /// 当前本地窗口视口。
     pub viewport: Option<Viewport>,
+    /// 当前 AI 视口。
+    pub ai_viewport: Option<Viewport>,
     /// 当前布局换算结果。
     pub fit: Option<ViewportFit>,
-    /// 控制台是否持有焦点。
+    /// 控制台窗口是否持有焦点（只影响本地输入）。
     pub focus_owned: bool,
+    /// AI 是否持有写入权。
+    pub ai_authority: bool,
+    /// 当前 AI 授权世代；0 表示不持权。
+    pub ai_grant: u64,
+    /// AI 当前是否真的可以写入：持权且用户未接管。
+    pub ai_write_allowed: bool,
+    /// 是否有本地控制台窗口在观察（已授权的无窗口 AI 控制与它有明确区分）。
+    pub local_window: bool,
     /// 用户是否已接管。
     pub taken_over: bool,
     /// 当前绑定的帧。
@@ -244,7 +302,19 @@ pub struct ConsoleCore {
     gate: InputGate,
     budget: FrameBudget,
     ledger: PressLedger,
+    /// 本地窗口视口。只由窗口的 `SetViewport` 修改。
     viewport: Option<Viewport>,
+    /// AI 视口。只由控制面的 `SetAiViewport` 修改；与本地缩放互不影响。
+    ai_viewport: Option<Viewport>,
+    /// 当前 AI 写入权的授权世代；0 表示没有。每次 `AiClaim` 递增。
+    ///
+    /// 为什么需要它：`AiRelease` 可能比新授权更晚到达（连接断开、状态刷新、空闲收割
+    /// 都是异步路径）。带世代号的释放只能作废它自己那一次授权，不会把新的清掉。
+    ai_grant: u64,
+    /// 授权世代计数器，只增不减。释放只把 `ai_grant` 归 0，不重置这个计数器。
+    ai_grant_seq: u64,
+    /// 是否有本地窗口在观察/操作。仅由窗口侧控制命令置位，`Detach` 清除。
+    local_window: bool,
     mice: Option<MiceReport>,
     notes: Vec<String>,
     device_fallback_used: bool,
@@ -280,6 +350,10 @@ impl ConsoleCore {
             budget: FrameBudget::new(),
             ledger: PressLedger::new(),
             viewport: None,
+            ai_viewport: None,
+            ai_grant: 0,
+            ai_grant_seq: 0,
+            local_window: false,
             mice: None,
             notes: Vec::new(),
             device_fallback_used: false,
@@ -355,12 +429,17 @@ impl ConsoleCore {
             budget_bytes: self.budget.bytes(),
             mice: self.mice.clone(),
             viewport: self.viewport,
+            ai_viewport: self.ai_viewport,
             fit: self.fit().ok(),
             focus_owned: self.gate.focus_owned(),
+            ai_authority: self.gate.ai_authority(),
+            ai_grant: self.ai_grant,
+            ai_write_allowed: self.gate.ai_authority() && !self.gate.is_taken_over(),
+            local_window: self.local_window,
             taken_over: self.gate.is_taken_over(),
             bound_frame: self.gate.binding().copied(),
-            held_keys: self.ledger.held_keys().to_vec(),
-            held_buttons: self.ledger.held_buttons().to_vec(),
+            held_keys: self.ledger.held_keys(),
+            held_buttons: self.ledger.held_buttons(),
             notes: self.notes.clone(),
         }
     }
@@ -427,17 +506,42 @@ impl ConsoleCore {
         Ok(marker)
     }
 
-    /// 设置视口。单位必须与后续指针坐标一致；界面通常传逻辑像素。
+    /// 设置本地窗口视口。单位必须与窗口指针坐标一致；只影响本地输入。
     pub fn set_viewport(&mut self, width: f64, height: f64) -> Result<Viewport> {
         let viewport = Viewport::new(width, height)?;
         self.viewport = Some(viewport);
+        // 只有窗口会发这个命令：它也是“本地窗口存在”的事实来源。
+        self.local_window = true;
         Ok(viewport)
     }
 
-    /// 当前布局换算结果；需要视口与已采集帧同时存在。
+    /// 设置 AI 视口。与控制面捕获帧的像素尺寸一致；与窗口缩放完全独立。
+    pub fn set_ai_viewport(&mut self, width: f64, height: f64) -> Result<Viewport> {
+        let viewport = Viewport::new(width, height)?;
+        self.ai_viewport = Some(viewport);
+        Ok(viewport)
+    }
+
+    /// 本地窗口视口的布局换算结果。
     pub fn fit(&self) -> Result<ViewportFit> {
-        let viewport = self.viewport.ok_or_else(|| {
-            ConsoleError::input(InputFail::NoViewport, false, "viewport is not set")
+        self.fit_for(InputSource::Local)
+    }
+
+    /// 指定来源的布局换算结果；需要对应视口与已采集帧同时存在。
+    pub fn fit_for(&self, source: InputSource) -> Result<ViewportFit> {
+        let viewport = match source {
+            InputSource::Local => self.viewport,
+            InputSource::Ai => self.ai_viewport,
+        }
+        .ok_or_else(|| {
+            ConsoleError::input(
+                InputFail::NoViewport,
+                false,
+                match source {
+                    InputSource::Local => "the console window has not reported a viewport",
+                    InputSource::Ai => "the control plane has not reported an AI viewport",
+                },
+            )
         })?;
         let frame = self.budget.latest().ok_or_else(|| {
             ConsoleError::input(InputFail::NoFrame, false, "no frame has been captured")
@@ -451,11 +555,13 @@ impl ConsoleCore {
     pub fn pointer_move(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         frame: FrameId,
         at: ViewportPoint,
     ) -> Result<PointerReport> {
         self.require_absolute_pointer()?;
-        let fit = self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
+        let fit = self.fit_for(source)?;
         let guest = fit.to_guest(at)?;
         let (absolute_x, absolute_y) = fit.to_absolute(at)?;
         let events = vec![
@@ -475,12 +581,14 @@ impl ConsoleCore {
     pub fn pointer_click(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         frame: FrameId,
         at: ViewportPoint,
         button: MouseButton,
     ) -> Result<PointerReport> {
         self.require_absolute_pointer()?;
-        let fit = self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
+        let fit = self.fit_for(source)?;
         let guest = fit.to_guest(at)?;
         let (absolute_x, absolute_y) = fit.to_absolute(at)?;
         let events = vec![
@@ -502,12 +610,14 @@ impl ConsoleCore {
     pub fn pointer_press(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         frame: FrameId,
         at: ViewportPoint,
         button: MouseButton,
     ) -> Result<PointerReport> {
         self.require_absolute_pointer()?;
-        let fit = self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
+        let fit = self.fit_for(source)?;
         let guest = fit.to_guest(at)?;
         let (absolute_x, absolute_y) = fit.to_absolute(at)?;
         let events = vec![
@@ -515,7 +625,7 @@ impl ConsoleCore {
             absolute_event(Axis::Y, absolute_y),
             button_event(true, button),
         ];
-        self.ledger.press_button(button);
+        self.ledger.press_button(source, button);
         let requests = self.send_events(channel, &events, "pointer")?;
         Ok(PointerReport {
             guest,
@@ -526,21 +636,34 @@ impl ConsoleCore {
     }
 
     /// 抬起鼠标键。**不过闸门**：停止按住是安全动作，延迟它只会让来宾卡住拖拽。
+    ///
+    /// 但必须**只抬自己按下的那个键**：一个没有对应按下的抬起（例如用户松开一个
+    /// 本来由 AI 按住的键）不能把另一方的拖拽掐断。
     pub fn pointer_release(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         button: MouseButton,
     ) -> Result<()> {
+        if !self.ledger.holds_button(source, button) {
+            // 这个来源没按下过：不发事件，也不影响另一方的状态。
+            return Ok(());
+        }
         self.require_usable(channel, "input-send-event")?;
-        self.ledger.press_button(button);
         let events = vec![button_event(false, button)];
         self.send_events(channel, &events, "pointer-release")?;
-        self.ledger.release_button(button);
+        self.ledger.release_button(source, button);
         Ok(())
     }
 
     /// 滚轮。`notches` 为档数，正数向下来宾页面。
-    pub fn wheel(&mut self, channel: &mut dyn Channel, frame: FrameId, notches: i32) -> Result<()> {
+    pub fn wheel(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        frame: FrameId,
+        notches: i32,
+    ) -> Result<()> {
         if notches.unsigned_abs() > MAX_WHEEL_NOTCHES as u32 {
             return Err(ConsoleError::input(
                 InputFail::TooLarge,
@@ -548,7 +671,7 @@ impl ConsoleCore {
                 format!("wheel delta {notches} exceeds ±{MAX_WHEEL_NOTCHES} notches"),
             ));
         }
-        self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
         let events = wheel_events(notches)?;
         if events.is_empty() {
             return Ok(());
@@ -561,15 +684,21 @@ impl ConsoleCore {
     pub fn type_text(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         frame: FrameId,
         text: &str,
     ) -> Result<TypedReport> {
-        self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
         let plan = plan_text(text)?;
-        self.send_plan(channel, &plan)
+        self.send_plan(channel, source, &plan)
     }
 
-    fn send_plan(&mut self, channel: &mut dyn Channel, plan: &TypingPlan) -> Result<TypedReport> {
+    fn send_plan(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        plan: &TypingPlan,
+    ) -> Result<TypedReport> {
         let mut pending: Vec<Value> = Vec::new();
         let mut pending_strokes = 0usize;
         let mut sent_strokes = 0usize;
@@ -592,7 +721,7 @@ impl ConsoleCore {
                         sent_strokes += pending_strokes;
                         pending_strokes = 0;
                     }
-                    Err(err) => return Err(self.type_failure(err, plan, sent_strokes)),
+                    Err(err) => return Err(self.type_failure(source, err, plan, sent_strokes)),
                 }
             }
             pending.extend(events);
@@ -611,7 +740,7 @@ impl ConsoleCore {
                     sent_events += events_len;
                     sent_strokes += pending_strokes;
                 }
-                Err(err) => return Err(self.type_failure(err, plan, sent_strokes)),
+                Err(err) => return Err(self.type_failure(source, err, plan, sent_strokes)),
             }
         }
         Ok(TypedReport {
@@ -624,15 +753,16 @@ impl ConsoleCore {
     /// 键入失败的处理：会话失效时把整段计划的键位登记为“可能按住”，由释放补偿。
     fn type_failure(
         &mut self,
+        source: InputSource,
         err: ConsoleError,
         plan: &TypingPlan,
         sent_strokes: usize,
     ) -> ConsoleError {
         if err.is_session_dead() {
             for stroke in plan.strokes() {
-                self.ledger.press_key(stroke.qcode);
+                self.ledger.press_key(source, stroke.qcode);
                 if stroke.shift {
-                    self.ledger.press_key("shift");
+                    self.ledger.press_key(source, "shift");
                 }
             }
             return err;
@@ -648,10 +778,11 @@ impl ConsoleCore {
     pub fn press_key(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         frame: FrameId,
         key: NamedKey,
     ) -> Result<()> {
-        self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
         let stroke = StrokeKey::Named(key).resolve().ok_or_else(|| {
             ConsoleError::input(
                 InputFail::Unsupported,
@@ -668,11 +799,12 @@ impl ConsoleCore {
     pub fn combo(
         &mut self,
         channel: &mut dyn Channel,
+        source: InputSource,
         frame: FrameId,
         modifiers: &[Modifier],
         key: StrokeKey,
     ) -> Result<()> {
-        self.check_input(channel, frame)?;
+        self.check_gate(channel, source, frame)?;
         let stroke = key.resolve().ok_or_else(|| {
             ConsoleError::input(
                 InputFail::Unsupported,
@@ -686,28 +818,64 @@ impl ConsoleCore {
             Err(err) => {
                 if err.is_session_dead() {
                     for modifier in modifiers {
-                        self.ledger.press_key(modifier.qcode());
+                        self.ledger.press_key(source, modifier.qcode());
                     }
                     if stroke.shift {
-                        self.ledger.press_key("shift");
+                        self.ledger.press_key(source, "shift");
                     }
-                    self.ledger.press_key(stroke.qcode);
+                    self.ledger.press_key(source, stroke.qcode);
                 }
                 Err(err)
             }
         }
     }
 
-    /// 抬起当前按下的全部键与鼠标键。**不过闸门**：这是停止动作。
+    /// 抬起某个来源按下的全部键与鼠标键。**不过闸门**：这是停止动作。
+    pub fn release_owned_by(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+    ) -> ReleaseReport {
+        let plan = self.ledger.take_release_plan(source);
+        self.dispatch_release(channel, plan, source)
+    }
+
+    /// 抬起**所有来源**的键。只给“不再有任何发送方”的场景用（窗口关闭、会话结束）。
     pub fn release_all(&mut self, channel: &mut dyn Channel) -> ReleaseReport {
-        let plan = self.ledger.take_release_plan();
-        self.dispatch_release(channel, plan)
+        let plan = self.ledger.take_all_release_plan();
+        // 发送失败时把键登记回本地账本：此时会话已断，只能等下个会话的收尾再抬；
+        // 归到本地可以保证“AI 释放”不会去动它们。
+        self.dispatch_release(channel, plan, InputSource::Local)
     }
 
     /// 用户接管键鼠：立即停止输入、释放按键，并保持停止直到显式交回控制权。
+    ///
+    /// 同时收回 AI 写入权（`InputGate::takeover` 里做），所以 AI 即使重新申请
+    /// 也拿不到——接管是用户做出的粘性决定，不能靠自报状态绕过。
     pub fn user_takeover(&mut self, channel: &mut dyn Channel) -> ReleaseReport {
         self.gate.takeover();
-        self.release_all(channel)
+        // 只抬 AI 的键：用户自己按住的东西是他的，主动接管不该打断他手上的动作。
+        self.ai_grant = 0;
+        self.release_owned_by(channel, InputSource::Ai)
+    }
+
+    /// 本地**有意输入**之前的交接：AI 正持权时立即收回，并只释放 AI 自己的键。
+    ///
+    /// 为什么放在控制台而不是调用方：这是“用户优先”的唯一强制点。任何本地输入
+    /// （按下/滚轮/键入）都会先经过这里，因此窗口、插件或测试用同一路径都绕不过去。
+    /// 释放放在下发本地命令之前：先把 AI 按住的键清干净，用户的下一下才是全新状态。
+    ///
+    /// `PointerMove`/`PointerRelease` **不**走这里：指针掠过窗口不是意图，不能因此
+    /// 打断 AI 正在做的拖拽。
+    fn begin_local_input(&mut self, channel: &mut dyn Channel) -> Option<ReleaseReport> {
+        if !self.gate.ai_authority() {
+            return None;
+        }
+        self.gate.takeover();
+        // 授权世代作废：旧的 `AiRelease` 回调从此不再匹配，不能清掉这次接管。
+        self.ai_grant = 0;
+        self.push_note("本机窗口开始操作：已收回 AI 写入权，并释放它按住的键");
+        Some(self.release_owned_by(channel, InputSource::Ai))
     }
 
     /// 交回控制权。帧绑定已被丢弃，必须重新截图后才能输入。
@@ -715,15 +883,32 @@ impl ConsoleCore {
         self.gate.release_takeover();
     }
 
-    /// 窗口失焦：停止输入并释放按键，避免用户回到窗口时第一个键变成组合键。
+    /// 窗口失焦：停止**本地**输入并释放按键，避免用户回到窗口时第一个键变成组合键。
+    ///
+    /// AI 持有写入权时不释放、也不丢帧绑定：窗口失焦是窗口事件，与 AI 无关；
+    /// 旧实现把两者混在一起，导致“AI 取权后用户不点鼠标就打字”会收到 `input_focus_lost`。
     pub fn focus_lost(&mut self, channel: &mut dyn Channel) -> ReleaseReport {
         self.gate.focus_lost();
-        self.release_all(channel)
+        if self.gate.ai_authority() {
+            return ReleaseReport::empty();
+        }
+        // 只抬本地的键：AI 持权时的早退已经处理，剩下情况里 AI 的键也不该被窗口事件抬高。
+        self.release_owned_by(channel, InputSource::Local)
     }
 
     /// 窗口重新获得焦点；仍需重新截图才能输入。
     pub fn focus_gained(&mut self) {
         self.gate.focus_gained();
+        // 只有窗口会发这个命令：它也是“本地窗口存在”的事实来源。
+        self.local_window = true;
+    }
+
+    /// 本地窗口关闭/销毁：清掉本地窗口标记。
+    ///
+    /// 写入权**不**在这里收回：AI 的写入权与窗口存在无关，窗口关掉不等于用户叫停 AI。
+    /// 用户要停 AI 用 `Takeover` 或关闭入口，那条路径有明确提示。
+    pub fn close_local_window(&mut self) {
+        self.local_window = false;
     }
 
     /// 保存最新帧为 PPM 截图。
@@ -758,6 +943,9 @@ impl ConsoleCore {
             Control::SetViewport { width, height } => {
                 report.viewport = Some(self.set_viewport(width, height)?);
             }
+            Control::SetAiViewport { width, height } => {
+                report.ai_viewport = Some(self.set_ai_viewport(width, height)?);
+            }
             Control::FocusGained => self.focus_gained(),
             Control::FocusLost => {
                 let release = self.focus_lost(channel);
@@ -768,32 +956,98 @@ impl ConsoleCore {
                 report.release = Some(release);
             }
             Control::Resume => self.resume_after_takeover(),
+            Control::AiClaim => {
+                if !self.gate.grant_ai_authority() {
+                    return Err(ConsoleError::input(
+                        InputFail::TakenOver,
+                        false,
+                        "the user holds control; AI cannot take write authority",
+                    ));
+                }
+                // 新授权拿一个更大的世代；此后任何旧世代的释放都不再生效。
+                self.ai_grant_seq = self.ai_grant_seq.saturating_add(1);
+                self.ai_grant = self.ai_grant_seq;
+                self.push_note("AI 已取得写入权；本机键鼠操作会立即收回");
+            }
+            Control::AiRelease { grant } => {
+                // 过期释放（旧租约的连接断开、状态刷新、空闲收割）不得清掉新授权。
+                // 0 也视为无效：调用方必须说出它当初拿到的世代。
+                if grant != 0 && grant == self.ai_grant {
+                    let held = self.gate.revoke_ai_authority();
+                    self.ai_grant = 0;
+                    // 只抬 AI 自己的键：用户的 Shift/拖拽不归 AI 管。
+                    report.release = Some(self.release_owned_by(channel, InputSource::Ai));
+                    if held {
+                        self.push_note("AI 已交回写入权；它按住的键已释放");
+                    }
+                }
+            }
+            Control::Ai(input) => match input {
+                AiInput::PointerMove { frame, at } => {
+                    report.pointer =
+                        Some(self.pointer_move(channel, InputSource::Ai, frame, at)?);
+                }
+                AiInput::PointerPress { frame, at, button } => {
+                    report.pointer =
+                        Some(self.pointer_press(channel, InputSource::Ai, frame, at, button)?);
+                }
+                AiInput::PointerRelease { button } => {
+                    self.pointer_release(channel, InputSource::Ai, button)?;
+                }
+                AiInput::Wheel { frame, notches } => {
+                    self.wheel(channel, InputSource::Ai, frame, notches)?;
+                }
+                AiInput::Text { frame, text } => {
+                    report.typed = Some(self.type_text(channel, InputSource::Ai, frame, &text)?);
+                }
+                AiInput::NamedKey { frame, key } => {
+                    self.press_key(channel, InputSource::Ai, frame, key)?;
+                }
+                AiInput::Combo {
+                    frame,
+                    modifiers,
+                    key,
+                } => {
+                    self.combo(channel, InputSource::Ai, frame, &modifiers, key)?;
+                }
+            },
             Control::PointerMove { frame, at } => {
-                report.pointer = Some(self.pointer_move(channel, frame, at)?);
+                // 指针有唯一所有者：AI 正在写时，掠过的移动不争夺指针，也不触发接管。
+                if !self.gate.ai_authority() {
+                    report.pointer =
+                        Some(self.pointer_move(channel, InputSource::Local, frame, at)?);
+                }
             }
             Control::PointerPress { frame, at, button } => {
-                report.pointer = Some(self.pointer_press(channel, frame, at, button)?);
+                let _ = self.begin_local_input(channel);
+                report.pointer =
+                    Some(self.pointer_press(channel, InputSource::Local, frame, at, button)?);
             }
             Control::PointerRelease { button } => {
-                self.pointer_release(channel, button)?;
+                self.pointer_release(channel, InputSource::Local, button)?;
             }
             Control::Wheel { frame, notches } => {
-                self.wheel(channel, frame, notches)?;
+                let _ = self.begin_local_input(channel);
+                self.wheel(channel, InputSource::Local, frame, notches)?;
             }
             Control::Text { frame, text } => {
-                report.typed = Some(self.type_text(channel, frame, &text)?);
+                let _ = self.begin_local_input(channel);
+                report.typed = Some(self.type_text(channel, InputSource::Local, frame, &text)?);
             }
             Control::NamedKey { frame, key } => {
-                self.press_key(channel, frame, key)?;
+                let _ = self.begin_local_input(channel);
+                self.press_key(channel, InputSource::Local, frame, key)?;
             }
             Control::Combo {
                 frame,
                 modifiers,
                 key,
             } => {
-                self.combo(channel, frame, &modifiers, key)?;
+                let _ = self.begin_local_input(channel);
+                self.combo(channel, InputSource::Local, frame, &modifiers, key)?;
             }
             Control::ReleaseAll => {
+                // 显式“全部抬起”是停止动作，两来源都清（窗口关闭/异常收尾用）。
                 report.release = Some(self.release_all(channel));
             }
             Control::Screenshot => {
@@ -812,13 +1066,24 @@ impl ConsoleCore {
                 self.push_note("已发送复位请求；是否回到设置助理由 P09 串口/阶段证据决定");
             }
         }
-        report.held_keys = self.ledger.held_keys().to_vec();
-        report.held_buttons = self.ledger.held_buttons().to_vec();
+        report.held_keys = self.ledger.held_keys();
+        report.held_buttons = self.ledger.held_buttons();
         report.absolute_pointer = self.absolute_pointer();
+        // 命令可能改了视口或写入权（例如本地输入触发接管），报告必须反映执行后的
+        // 事实，否则调用方会拿一个已经过期的权威状态去做下一步决定。
+        report.viewport = self.viewport;
+        report.ai_viewport = self.ai_viewport;
+        report.ai_authority = self.gate.ai_authority();
+        report.ai_grant = self.ai_grant;
         Ok(report)
     }
 
-    fn dispatch_release(&mut self, channel: &mut dyn Channel, plan: ReleasePlan) -> ReleaseReport {
+    fn dispatch_release(
+        &mut self,
+        channel: &mut dyn Channel,
+        plan: ReleasePlan,
+        source: InputSource,
+    ) -> ReleaseReport {
         if plan.is_empty() {
             return ReleaseReport::empty();
         }
@@ -831,7 +1096,7 @@ impl ConsoleCore {
             detail: String::new(),
         };
         if !channel.is_usable() {
-            self.restore_ledger(&keys, &buttons);
+            self.restore_ledger(source, &keys, &buttons);
             return ReleaseReport {
                 sent: false,
                 detail: "transport is disconnected; release is deferred to the next session"
@@ -850,7 +1115,7 @@ impl ConsoleCore {
                 ..unsent
             },
             Err(_) => {
-                self.restore_ledger(&keys, &buttons);
+                self.restore_ledger(source, &keys, &buttons);
                 ReleaseReport {
                     sent: false,
                     detail: format!(
@@ -864,17 +1129,30 @@ impl ConsoleCore {
         }
     }
 
-    fn restore_ledger(&mut self, keys: &[&'static str], buttons: &[MouseButton]) {
+    fn restore_ledger(
+        &mut self,
+        source: InputSource,
+        keys: &[&'static str],
+        buttons: &[MouseButton],
+    ) {
         for qcode in keys.iter().copied() {
-            self.ledger.press_key(qcode);
+            self.ledger.press_key(source, qcode);
         }
         for button in buttons.iter().copied() {
-            self.ledger.press_button(button);
+            self.ledger.press_button(source, button);
         }
     }
 
-    /// 闸门 + 视口换算的统一入口：先确认帧可用，再算布局。
-    fn check_input(&mut self, channel: &mut dyn Channel, frame: FrameId) -> Result<ViewportFit> {
+    /// 闸门统一入口：来源决定“谁有权写”，帧与新鲜度两条来源共用。
+    ///
+    /// 视口换算不在这里做：文本/按键/组合键不需要视口，只有指针需要，
+    /// 把它们拆开才能让“没设视口”不会莫名其妙地挡住键盘。
+    fn check_gate(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        frame: FrameId,
+    ) -> Result<()> {
         if !channel.is_usable() {
             self.gate.session_lost();
             return Err(ConsoleError::input(
@@ -883,8 +1161,8 @@ impl ConsoleCore {
                 "console session is disconnected; reopen after a new QMP session",
             ));
         }
-        self.gate.check(frame, Instant::now())?;
-        self.fit()
+        self.gate.check(source, frame, Instant::now())?;
+        Ok(())
     }
 
     fn require_usable(&self, channel: &mut dyn Channel, command: &str) -> Result<()> {
@@ -1107,6 +1385,7 @@ mod tests {
         let click = console
             .pointer_click(
                 &mut channel,
+                InputSource::Local,
                 marker.id(),
                 ViewportPoint { x: 600.0, y: 400.0 },
                 MouseButton::Left,
@@ -1114,7 +1393,7 @@ mod tests {
             .expect("click");
         assert_eq!(click.guest, GuestPoint { x: 640, y: 400 });
         let typed = console
-            .type_text(&mut channel, marker.id(), "uname -a")
+            .type_text(&mut channel, InputSource::Local, marker.id(), "uname -a")
             .expect("type");
         assert_eq!(typed.strokes, 8);
         assert!(
@@ -1162,6 +1441,7 @@ mod tests {
         let err = console
             .pointer_click(
                 &mut channel,
+                InputSource::Local,
                 marker.id(),
                 ViewportPoint { x: 10.0, y: 10.0 },
                 MouseButton::Left,
@@ -1175,6 +1455,7 @@ mod tests {
         let err = console
             .pointer_click(
                 &mut channel,
+                InputSource::Local,
                 marker.id(),
                 ViewportPoint { x: 10.0, y: 10.0 },
                 MouseButton::Left,
@@ -1184,40 +1465,348 @@ mod tests {
         assert!(channel.events.is_empty());
     }
 
-    /// 用户接管先释放按住的鼠标键，再拒绝输入；截图仍可用。
+    /// 用户主动接管：先抬起 **AI 按住**的键，然后挡住 AI；用户自己的键鼠照常可用。
+    ///
+    /// 为什么不抬用户自己的键：接管是“让 AI 停手”，不是“把用户的拖拽拍断”。
     #[test]
-    fn takeover_releases_and_blocks_input_but_not_screenshots() {
+    fn takeover_releases_and_blocks_ai_but_not_local_input() {
         let root = std::env::temp_dir().join(format!("taovm-core-takeover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut channel = ScriptedChannel::new(64, 48);
         let mut console = core(&root);
-        console.query_pointer(&mut channel).expect("mice");
-        console.set_viewport(64.0, 48.0).expect("viewport");
-        console.focus_gained();
-        let marker = console.capture(&mut channel).expect("capture");
+        let marker = ready_console(&mut console, &mut channel, VIEWPORT);
         console
-            .pointer_press(
+            .apply(
                 &mut channel,
-                marker.id(),
-                ViewportPoint { x: 20.0, y: 20.0 },
-                MouseButton::Left,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
             )
-            .expect("press");
+            .expect("ai viewport");
+        console
+            .apply(&mut channel, Control::AiClaim)
+            .expect("ai claim");
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerPress {
+                    frame: marker,
+                    at: ViewportPoint { x: 20.0, y: 20.0 },
+                    button: MouseButton::Left,
+                }),
+            )
+            .expect("ai press");
+        assert_eq!(console.snapshot().held_buttons, vec![MouseButton::Left]);
+
         let report = console.user_takeover(&mut channel);
         assert!(report.sent);
         assert_eq!(report.buttons, vec![MouseButton::Left]);
-        let err = console
+        // 接管是“AI 停手”，不是“用户键鼠失效”：窗口里的下一次点击必须照常下发。
+        let taken = console.snapshot();
+        assert!(taken.taken_over);
+        assert!(!taken.ai_authority);
+        assert!(taken.held_buttons.is_empty(), "the AI button was released");
+        let local = console
             .pointer_click(
                 &mut channel,
-                marker.id(),
+                InputSource::Local,
+                marker,
                 ViewportPoint { x: 20.0, y: 20.0 },
                 MouseButton::Left,
             )
-            .expect_err("taken over");
-        assert_eq!(err.code(), "input_taken_over");
+            .expect("the local window keeps working after taking over");
+        assert_eq!(local.guest, GuestPoint { x: 20, y: 20 });
         let shot = console.screenshot().expect("screenshot");
         assert!(shot.path.exists());
         assert!(shot.bytes > 0);
+    }
+
+    /// 统计某个鼠标键的“抬起”事件数，用来断言“谁抬了谁”。
+    fn button_ups(events: &[Value], button: &str) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                event["type"] == json!("btn")
+                    && event["data"]["down"] == json!(false)
+                    && event["data"]["button"] == json!(button)
+            })
+            .count()
+    }
+
+    /// 取权并返回世代号。
+    fn claim_ai(console: &mut ConsoleCore, channel: &mut ScriptedChannel) -> u64 {
+        let report = console.apply(channel, Control::AiClaim).expect("ai claim");
+        assert!(report.ai_grant > 0, "claim must hand out a grant");
+        report.ai_grant
+    }
+
+    /// 过期的释放不能清掉新授权，也不能抬起新授权按下的键。
+    ///
+    /// 这是“延迟回调不能清新授权”的确定性交错：先取权 g1、放掉 g1、再取权 g2，
+    /// 然后让 g1 的释放晚到。控制台必须整条忽略它。
+    #[test]
+    fn a_delayed_release_of_an_old_grant_is_ignored() {
+        let root = std::env::temp_dir().join(format!("taovm-core-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
+            )
+            .expect("ai viewport");
+
+        let first = claim_ai(&mut console, &mut channel);
+        console
+            .apply(&mut channel, Control::AiRelease { grant: first })
+            .expect("release first");
+        assert!(!console.snapshot().ai_authority);
+
+        let second = claim_ai(&mut console, &mut channel);
+        assert_ne!(first, second, "each claim gets a fresh grant");
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 5.0, y: 5.0 },
+                    button: MouseButton::Left,
+                }),
+            )
+            .expect("ai press");
+        let before = channel.events.len();
+
+        // 旧世代的释放晚到：必须无效。
+        console
+            .apply(&mut channel, Control::AiRelease { grant: first })
+            .expect("stale release is a no-op");
+        let after = console.snapshot();
+        assert!(
+            after.ai_authority,
+            "a stale release must not clear a newer grant"
+        );
+        assert_eq!(after.ai_grant, second);
+        assert_eq!(
+            after.held_buttons,
+            vec![MouseButton::Left],
+            "it must not lift the key the current grant holds"
+        );
+        assert_eq!(button_ups(&channel.events[before..], "left"), 0);
+
+        // 当前世代的释放才生效。
+        console
+            .apply(&mut channel, Control::AiRelease { grant: second })
+            .expect("release current");
+        let after = console.snapshot();
+        assert!(!after.ai_authority);
+        assert!(after.held_buttons.is_empty());
+        assert_eq!(button_ups(&channel.events[before..], "left"), 1);
+    }
+
+    /// 延迟的 AI 释放不能抬起用户正按着的键（本例：鼠标键）。
+    ///
+    /// 两造断言：释放只清 AI 自己的账本；用户按住的左键在 AI 收尾前后都在。
+    #[test]
+    fn a_delayed_ai_release_never_lifts_the_users_button() {
+        let root = std::env::temp_dir().join(format!("taovm-core-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
+            )
+            .expect("ai viewport");
+
+        // 用户先在本机按下左键（本地拖拽开始，于此时 AI 尚未取权）。
+        console
+            .apply(
+                &mut channel,
+                Control::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 10.0, y: 10.0 },
+                    button: MouseButton::Left,
+                },
+            )
+            .expect("local press");
+        assert_eq!(console.snapshot().held_buttons, vec![MouseButton::Left]);
+
+        // AI 取权并按右键（不同键，便于分辨）。
+        let grant = claim_ai(&mut console, &mut channel);
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 20.0, y: 20.0 },
+                    button: MouseButton::Right,
+                }),
+            )
+            .expect("ai press");
+        let before = channel.events.len();
+
+        console
+            .apply(&mut channel, Control::AiRelease { grant })
+            .expect("ai release");
+
+        let after = console.snapshot();
+        assert!(!after.ai_authority);
+        assert_eq!(
+            after.held_buttons,
+            vec![MouseButton::Left],
+            "the user's left button must survive the AI release"
+        );
+        assert_eq!(
+            button_ups(&channel.events[before..], "left"),
+            0,
+            "the AI release must not lift the user's left button"
+        );
+        assert_eq!(button_ups(&channel.events[before..], "right"), 1);
+    }
+
+    /// 指针掠过窗口既不能接管，也不能打断 AI 正在做的拖拽。
+    #[test]
+    fn passing_over_the_window_does_not_take_over_or_break_an_ai_drag() {
+        let root = std::env::temp_dir().join(format!("taovm-core-hover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
+            )
+            .expect("ai viewport");
+        let grant = claim_ai(&mut console, &mut channel);
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 10.0, y: 10.0 },
+                    button: MouseButton::Left,
+                }),
+            )
+            .expect("ai drag start");
+        let before = channel.events.len();
+
+        // 用户的指针仅仅掠过窗口：不发事件、不接管。
+        console
+            .apply(
+                &mut channel,
+                Control::PointerMove {
+                    frame,
+                    at: ViewportPoint { x: 50.0, y: 40.0 },
+                },
+            )
+            .expect("hover must be ignored, not an error");
+        let after = console.snapshot();
+        assert!(after.ai_authority, "hover must not revoke AI authority");
+        assert!(!after.taken_over, "hover is not a takeover");
+        assert_eq!(after.ai_grant, grant);
+        assert_eq!(after.held_buttons, vec![MouseButton::Left]);
+        assert_eq!(
+            channel.events.len(),
+            before,
+            "hover must not move the guest pointer"
+        );
+
+        // AI 的拖拽继续完成。
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerMove {
+                    frame,
+                    at: ViewportPoint { x: 40.0, y: 30.0 },
+                }),
+            )
+            .expect("ai drag move");
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerRelease {
+                    button: MouseButton::Left,
+                }),
+            )
+            .expect("ai drag end");
+        assert!(console.snapshot().held_buttons.is_empty());
+
+        // 真正的点击仍然优先。
+        console
+            .apply(
+                &mut channel,
+                Control::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 30.0, y: 30.0 },
+                    button: MouseButton::Left,
+                },
+            )
+            .expect("local press");
+        let after = console.snapshot();
+        assert!(after.taken_over, "an intentional click takes over");
+        assert!(!after.ai_authority);
+    }
+
+    /// 本地抬手不会抬起 AI 按住的同一个键。
+    #[test]
+    fn a_local_release_does_not_lift_an_ai_button() {
+        let root = std::env::temp_dir().join(format!("taovm-core-lrel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
+            )
+            .expect("ai viewport");
+        let _grant = claim_ai(&mut console, &mut channel);
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 10.0, y: 10.0 },
+                    button: MouseButton::Left,
+                }),
+            )
+            .expect("ai press");
+        let before = channel.events.len();
+
+        console
+            .apply(
+                &mut channel,
+                Control::PointerRelease {
+                    button: MouseButton::Left,
+                },
+            )
+            .expect("a stray local release is harmless");
+
+        assert_eq!(console.snapshot().held_buttons, vec![MouseButton::Left]);
+        assert_eq!(
+            button_ups(&channel.events[before..], "left"),
+            0,
+            "local release must not lift the AI's button"
+        );
     }
 
     /// 截图目录必须是绝对路径，且不覆盖同名文件。
@@ -1239,5 +1828,311 @@ mod tests {
         let second = console.screenshot().expect("second");
         assert_ne!(first.path, second.path);
         assert!(first.path.exists() && second.path.exists());
+    }
+
+    /// AI 测试用的本地窗口视口：与帧尺寸一致，坐标 1:1，避免留白干扰。
+    const VIEWPORT: (f64, f64) = (64.0, 48.0);
+
+    /// 搭好“窗口在观察 + 已有帧 + AI 取权”的状态，返回帧身份与通道。
+    fn ready_console(
+        console: &mut ConsoleCore,
+        channel: &mut ScriptedChannel,
+        viewport: (f64, f64),
+    ) -> FrameId {
+        console.query_pointer(channel).expect("mice");
+        console
+            .set_viewport(viewport.0, viewport.1)
+            .expect("viewport");
+        console.focus_gained();
+        console.capture(channel).expect("capture").id()
+    }
+
+    /// 用户真实操作立即接管：收回 AI 写入权、先释放 AI 按住的键，再下发本地输入。
+    ///
+    /// 这条用例覆盖的正是 GPUI 窗口与 AI 共用的那条路径：窗口的按键最终就是一条
+    /// `Control::Text`，所以“用户优先”在控制台里就是强制的，不依赖窗口自己记得询问。
+    #[test]
+    fn local_input_takes_over_from_ai_and_releases_held_keys() {
+        let root = std::env::temp_dir().join(format!("taovm-core-priority-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(1280, 800);
+        let mut console = core(&root);
+        let frame = ready_console(&mut console, &mut channel, (1280.0, 800.0));
+
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 1280.0,
+                    height: 800.0,
+                },
+            )
+            .expect("ai viewport");
+        console
+            .apply(&mut channel, Control::AiClaim)
+            .expect("ai claim");
+        assert!(console.snapshot().ai_write_allowed);
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerPress {
+                    frame,
+                    at: ViewportPoint { x: 100.0, y: 100.0 },
+                    button: MouseButton::Left,
+                }),
+            )
+            .expect("ai press");
+        assert_eq!(console.snapshot().held_buttons, vec![MouseButton::Left]);
+
+        let before = channel.events.len();
+        console
+            .apply(
+                &mut channel,
+                Control::Text {
+                    frame,
+                    text: "a".to_owned(),
+                },
+            )
+            .expect("local text");
+        let after = console.snapshot();
+        assert!(!after.ai_authority, "local input must revoke AI authority");
+        assert!(after.taken_over, "local input is a sticky takeover");
+        assert!(
+            after.held_buttons.is_empty(),
+            "the AI-held button must be released before the local key is delivered"
+        );
+        // 顺序：先抬起 AI 按住的键，再发本地按键。
+        let local_events = &channel.events[before..];
+        assert_eq!(local_events[0]["type"], json!("btn"));
+        assert_eq!(local_events[0]["data"]["down"], json!(false));
+        assert!(
+            local_events
+                .iter()
+                .any(|event| event["type"] == json!("key")),
+            "the user's own keystroke must still be delivered: {local_events:?}"
+        );
+
+        // 旧写入权不能复活：AI 的下一次输入直接被拒。
+        let error = console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerMove {
+                    frame,
+                    at: ViewportPoint { x: 10.0, y: 10.0 },
+                }),
+            )
+            .expect_err("taken over");
+        assert_eq!(error.code(), "input_taken_over");
+
+        // 用户交回控制权 + 重新截图取权后，AI 才能继续。
+        console
+            .apply(&mut channel, Control::Resume)
+            .expect("resume");
+        let fresh = console.capture(&mut channel).expect("re-capture").id();
+        console
+            .apply(&mut channel, Control::AiClaim)
+            .expect("claim again");
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerMove {
+                    frame: fresh,
+                    at: ViewportPoint { x: 10.0, y: 10.0 },
+                }),
+            )
+            .expect("ai input after resume");
+    }
+
+    /// AI 与窗口各用独立视口：同一个数字坐标在两边的来宾像素位置不同，
+    /// 一边设视口不会改另一边（缩放窗口与 AI 取权互不干扰）。
+    #[test]
+    fn ai_and_window_viewports_are_independent() {
+        let root = std::env::temp_dir().join(format!("taovm-core-views-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(1280, 800);
+        let mut console = core(&root);
+        let frame = ready_console(&mut console, &mut channel, (1200.0, 800.0));
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 1280.0,
+                    height: 800.0,
+                },
+            )
+            .expect("ai viewport");
+        console
+            .apply(&mut channel, Control::AiClaim)
+            .expect("ai claim");
+
+        let snapshot = console.snapshot();
+        assert_eq!(
+            snapshot.viewport.map(|v| (v.width, v.height)),
+            Some((1200.0, 800.0))
+        );
+        assert_eq!(
+            snapshot.ai_viewport.map(|v| (v.width, v.height)),
+            Some((1280.0, 800.0))
+        );
+
+        let ai = console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::PointerMove {
+                    frame,
+                    at: ViewportPoint { x: 700.0, y: 400.0 },
+                }),
+            )
+            .expect("ai move")
+            .pointer
+            .expect("ai pointer");
+        assert_eq!(ai.guest, GuestPoint { x: 700, y: 400 });
+
+        // AI 持权时指针归 AI：本地掠过的移动被忽略（不改画面、不夺权）。
+        let ignored = console
+            .apply(
+                &mut channel,
+                Control::PointerMove {
+                    frame,
+                    at: ViewportPoint { x: 700.0, y: 400.0 },
+                },
+            )
+            .expect("hover is not an error");
+        assert!(ignored.pointer.is_none(), "the AI owns the pointer");
+
+        // 用户接管后指针归本地：同一个数字坐标映到不同的来宾像素。
+        console
+            .apply(&mut channel, Control::Takeover)
+            .expect("takeover");
+        let local = console
+            .apply(
+                &mut channel,
+                Control::PointerMove {
+                    frame,
+                    at: ViewportPoint { x: 700.0, y: 400.0 },
+                },
+            )
+            .expect("local move")
+            .pointer
+            .expect("local pointer");
+        assert!(
+            local.guest != ai.guest && local.guest.x > ai.guest.x,
+            "the local viewport is scaled: {} vs {}",
+            local.guest.x,
+            ai.guest.x
+        );
+
+        // 本地输入取走写入权后，AI 视口仍是它自己的，窗口视口也没变。
+        console
+            .apply(
+                &mut channel,
+                Control::Text {
+                    frame,
+                    text: "b".to_owned(),
+                },
+            )
+            .expect("local text");
+        let snapshot = console.snapshot();
+        assert_eq!(
+            snapshot.viewport.map(|v| (v.width, v.height)),
+            Some((1200.0, 800.0))
+        );
+        assert_eq!(
+            snapshot.ai_viewport.map(|v| (v.width, v.height)),
+            Some((1280.0, 800.0))
+        );
+    }
+
+    /// AI 不能靠“申请”绕过接管，也不能把焦点当作写入权。
+    #[test]
+    fn ai_cannot_claim_while_the_user_holds_control() {
+        let root = std::env::temp_dir().join(format!("taovm-core-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let _frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
+            )
+            .expect("ai viewport");
+        console
+            .apply(&mut channel, Control::Takeover)
+            .expect("takeover");
+        let error = console
+            .apply(&mut channel, Control::AiClaim)
+            .expect_err("taken over");
+        assert_eq!(error.code(), "input_taken_over");
+        assert!(!console.snapshot().ai_write_allowed);
+
+        // 没取权的 AI 输入被拒，即使窗口有焦点。
+        console
+            .apply(&mut channel, Control::Resume)
+            .expect("resume");
+        console.focus_gained();
+        let frame = console.capture(&mut channel).expect("capture").id();
+        let error = console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::NamedKey {
+                    frame,
+                    key: NamedKey::Return,
+                }),
+            )
+            .expect_err("no authority");
+        assert_eq!(error.code(), "input_no_write_authority");
+    }
+
+    /// 窗口失焦不影响 AI：AI 没有窗口，焦点是窗口的属性。
+    ///
+    /// 旧实现把两者混在一起，导致“AI 取权后不点鼠标只打字”会立即收到
+    /// `input_focus_lost`；这条回退用例锁住那个修复。
+    #[test]
+    fn window_focus_loss_does_not_break_ai_input() {
+        let root = std::env::temp_dir().join(format!("taovm-core-focus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(64, 48);
+        let mut console = core(&root);
+        let _frame = ready_console(&mut console, &mut channel, VIEWPORT);
+        console
+            .apply(
+                &mut channel,
+                Control::SetAiViewport {
+                    width: 64.0,
+                    height: 48.0,
+                },
+            )
+            .expect("ai viewport");
+        console
+            .apply(&mut channel, Control::AiClaim)
+            .expect("ai claim");
+
+        let report = console
+            .apply(&mut channel, Control::FocusLost)
+            .expect("focus lost");
+        assert!(
+            report
+                .release
+                .as_ref()
+                .is_none_or(|release| release.is_empty()),
+            "focus loss must not release keys the AI is holding"
+        );
+        assert!(console.snapshot().ai_authority, "AI keeps its authority");
+        assert!(!console.snapshot().focus_owned);
+
+        let frame = console.capture(&mut channel).expect("capture").id();
+        console
+            .apply(
+                &mut channel,
+                Control::Ai(AiInput::NamedKey {
+                    frame,
+                    key: NamedKey::Return,
+                }),
+            )
+            .expect("AI input does not need window focus");
     }
 }

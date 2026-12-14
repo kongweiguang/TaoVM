@@ -22,6 +22,7 @@
 //! * [`registry`] – the manager's paired-client records and revocation markers;
 //! * [`pipe`] – deterministic pipe naming for one data root;
 //! * [`dispatch`] – operation → use case mapping (shared by CLI and MCP);
+//! * [`screen`] – 控制台观察与唯一键鼠写入权（经 P10 的唯一 QMP 会话）;
 //! * [`server`] – the manager host (accept, handshake, pairing, limits);
 //! * [`console`] – the user channel: approve pairing, revoke, take over, quit;
 //! * [`client`] – the CLI/MCP client side of the same protocol;
@@ -41,6 +42,7 @@ pub mod dispatch;
 pub mod identity;
 pub mod pipe;
 pub mod registry;
+pub mod screen;
 pub mod secret;
 pub mod server;
 pub mod service;
@@ -50,7 +52,7 @@ pub mod wire;
 mod tests;
 
 pub use args::*;
-pub use client::{ControlClient, HandshakeOutcome, PairOutcome};
+pub use client::{ControlClient, HandshakeOutcome, LeaseHold, PairOutcome};
 pub use console::ConsoleCommand;
 pub use dispatch::DispatchContext;
 pub use identity::{
@@ -58,9 +60,13 @@ pub use identity::{
     client_home_for_label, normalize_client_label, resolve_identity_home,
 };
 pub use registry::{ClientRegistry, PublicClient};
+pub use screen::{
+    CaptureOutcome, ClaimRequest, ConsolePort, InputRequest, MachineTarget, ScreenCaller,
+    ScreenCommand, ScreenCoordinator, ScreenFrame, ScreenPort, ScreenSnapshot, WriterLeaseView,
+};
 pub use server::{HostConsole, HostOptions, HostReportSummary, ManagerHost};
 pub use service::{ControlService, UnavailableControlHost};
 pub use wire::{
-    ControlError, ControlOp, DEFAULT_REQUEST_TIMEOUT, MAX_FRAME_BYTES, PAIRING_TTL,
-    PROTOCOL_VERSION, PairState, codes,
+    ControlError, ControlOp, DEFAULT_REQUEST_TIMEOUT, MAX_CAPTURE_FRAME_BYTES, MAX_FRAME_BYTES,
+    PAIRING_TTL, PROTOCOL_VERSION, PairState, codes,
 };

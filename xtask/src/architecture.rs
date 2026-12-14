@@ -339,6 +339,11 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
     (
         "taovm-control",
         &[
+            // P16b 截图：一帧 RGB24 在管理器内编码成 PNG 并以 base64 放进
+            // `screen_capture` 的应答。两个 crate 都只用于这个一次性的大负载，
+            // 其它应答仍受 128 KiB 帧上限约束。
+            "base64",
+            "png",
             "getrandom",
             "hmac",
             "serde",
@@ -356,9 +361,11 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
     ),
     // The CLI is an adapter: clap for the surface, tokio for the channel and the
     // manager only to host the headless entry. It never touches SQLite directly.
+    // `base64` 只用于 `vm capture --out` 解开截图回执里的 PNG。
     (
         "taovm-cli",
         &[
+            "base64",
             "clap",
             "serde_json",
             "taovm-application",
@@ -1626,8 +1633,10 @@ mod tests {
             workspace_package(
                 "taovm-control",
                 vec![
+                    dependency("base64", "base64"),
                     dependency("getrandom", "getrandom"),
                     dependency("hmac", "hmac"),
+                    dependency("png", "png"),
                     dependency("serde", "serde"),
                     dependency("serde_json", "json"),
                     dependency("sha2", "sha2"),
@@ -1648,6 +1657,7 @@ mod tests {
             workspace_package(
                 "taovm-cli",
                 vec![
+                    dependency("base64", "base64"),
                     dependency("clap", "clap"),
                     dependency("serde_json", "json"),
                     dependency("taovm-application", "application"),

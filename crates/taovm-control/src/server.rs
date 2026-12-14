@@ -22,12 +22,13 @@ use crate::{
     dispatch::{Caller, DispatchContext, dispatch},
     pipe::{self, PipeServer},
     registry::{ClientRecord, ClientRegistry, now_ms},
+    screen::{ConsolePort, ReleaseOutcome, ScreenCoordinator},
     secret,
     wire::{
         ClientFrame, ControlError, ControlOp, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_CONNECTIONS,
         MAX_REQUEST_TIMEOUT, PAIRING_MAX_ATTEMPTS, PAIRING_POLL, PAIRING_TTL, PROTOCOL_VERSION,
         PairState, ServerFrame, auth_proof, fresh_nonce, is_nonce, normalize_label,
-        parse_client_kind, proof_matches, read_frame_into, write_frame,
+        parse_client_kind, proof_matches, read_frame_into, write_frame, write_frame_with_limit,
     },
 };
 use serde_json::json;
@@ -35,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -174,6 +175,10 @@ struct Shared {
     enabled: Mutex<bool>,
     inflight: Mutex<Vec<InFlight>>,
     probe_gate: Arc<Semaphore>,
+    /// 控制台观察与唯一键鼠写入权。与桌面窗口共用 P10 的唯一 QMP 会话。
+    screen: Arc<ScreenCoordinator>,
+    /// 连接编号分配器。持有型写入权绑定它，连接结束时按编号释放。
+    next_connection: AtomicU64,
     shutdown: watch::Sender<bool>,
     connections: AtomicUsize,
     data_root: PathBuf,
@@ -236,7 +241,26 @@ impl Shared {
         }
     }
 
-    /// Track a running request so a later revocation or takeover can cancel it.
+    /// 释放一条租约并在用户通道上留一行可读的结果。
+    ///
+    /// 为什么必须写出来：用户点“接管”或“撤销”时，需要确认 AI 的按键确实被
+    /// 放开了；只改内存标志而不提示，等于让用户盲信一个看不到的状态。
+    fn report_release(&self, reason: &str, outcome: &ReleaseOutcome) {
+        if let Some(lease) = &outcome.released {
+            let mut line = format!(
+                "{reason}：已撤销 {}（{}）在会话 {} 的键鼠写入权（租约 {}）",
+                lease.label, lease.kind, lease.session, lease.lease_id
+            );
+            if outcome.release_acknowledged {
+                line.push_str("，已释放按住的键");
+            } else if let Some(error) = &outcome.release_error {
+                line.push_str(&format!("，释放未确认：{error}"));
+            }
+            self.say(line);
+        }
+    }
+
+    /// 跟踪一个正在运行的请求的取消令牌。
     fn register_inflight(&self, client_id: &str, sequence: u64, cancel: &CancelToken) {
         if let Ok(mut guard) = self.inflight.lock() {
             guard.push(InFlight {
@@ -392,6 +416,23 @@ impl ManagerHost {
         options: HostOptions,
         backend: Arc<dyn WorkbenchBackend>,
     ) -> Result<Self, ControlError> {
+        // 生产路径：屏幕端口就是应用层已有的 P10 控制台端口，不另开 QMP。
+        let screen = Arc::new(ScreenCoordinator::new(Arc::new(ConsolePort::new(
+            backend.clone(),
+        ))));
+        Self::open_with_screen(options, backend, screen)
+    }
+
+    /// 同 [`Self::open`]，但允许注入另一个观察端口。
+    ///
+    /// 用途只有一个：隔离验证用合成控制台跑完整的管道、配对、写入权与释放链路，
+    /// 而不需要任何虚拟机、QEMU、真实来宾或桌面。生产入口永远用 [`Self::open`]，
+    /// 因此不会出现“某个构建忘了接真实控制台”的默认值。
+    pub fn open_with_screen(
+        options: HostOptions,
+        backend: Arc<dyn WorkbenchBackend>,
+        screen: Arc<ScreenCoordinator>,
+    ) -> Result<Self, ControlError> {
         // The token is created (or read) before the pipe is claimed: it is part of
         // the name, and a token owned by another Windows user must stop startup
         // instead of producing a name that account might share.
@@ -409,6 +450,8 @@ impl ManagerHost {
             enabled: Mutex::new(false),
             inflight: Mutex::new(Vec::new()),
             probe_gate: Arc::new(Semaphore::new(1)),
+            screen,
+            next_connection: AtomicU64::new(0),
             shutdown: watch::channel(false).0,
             connections: AtomicUsize::new(0),
             data_root: canonical.clone(),
@@ -523,6 +566,24 @@ impl ManagerHost {
             .ok_or_else(|| ControlError::new(codes::INTERNAL, "控制通道已经启动"))?;
         let shared = self.shared.clone();
         let accept = tokio::spawn(accept_loop(shared.clone(), listener, self.pipe.clone()));
+        // 租约收割器：非持有型写入权（CLI 一次性操作）空闲超时后必须被主动释放，
+        // 而不是等下一次屏幕请求回来才结算。持有型租约不受这个任务影响。
+        let reaper = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    if !shared.is_enabled() {
+                        continue;
+                    }
+                    if let Some(outcome) = shared.screen.reap_expired() {
+                        shared.report_release("写入权空闲超时", &outcome);
+                    }
+                }
+            }
+        });
         let mut shutdown = shared.shutdown.subscribe();
         loop {
             if *shutdown.borrow() {
@@ -538,6 +599,8 @@ impl ManagerHost {
         // the instances is the documented order.
         accept.abort();
         let _ = accept.await;
+        reaper.abort();
+        let _ = reaper.await;
         // Cancel in-flight requests so a write stops before it commits. Their
         // tasks may still be finishing; they are not awaited here.
         let cancelled = shared.cancel_all_inflight();
@@ -546,6 +609,10 @@ impl ManagerHost {
                 "已请求取消 {cancelled} 个在途请求（写入在提交前停止）"
             ));
         }
+        // 通道关闭后不可能再有人带着合法令牌输入，所以把键鼠写入权交回给用户。
+        shared.screen.begin_stop();
+        let released = shared.screen.release_every();
+        shared.report_release("关闭控制通道", &released);
         if shared.connections.load(Ordering::SeqCst) > 0 {
             shared.say("仍有连接未结束：立即关闭通道，客户端会看到通道已关闭");
         }
@@ -612,6 +679,12 @@ impl HostConsole {
         ));
         text.push_str(&format!("当前连接：{}\n", summary.connections));
         text.push_str(&format!("在途请求：{}\n", self.inflight_count()));
+        // 本地用户必须能一眼看出“现在是 AI 在按键”，否则接管就是盲操作。
+        // 这里只写用户批准过的名称与空闲时间，不写令牌、坐标或画面内容。
+        match self.shared.screen.holder_line() {
+            Some(line) => text.push_str(&format!("键鼠写入权：{line}\n")),
+            None => text.push_str("键鼠写入权：无人持有（只有用户可以写入）\n"),
+        }
         match summary.pending_pairing {
             Some(label) => text.push_str(&format!("等待批准的配对：{label}\n")),
             None => text.push_str("等待批准的配对：无\n"),
@@ -806,12 +879,17 @@ impl HostConsole {
     pub fn disable(&self) -> String {
         let was_enabled = self.shared.set_enabled(false);
         let cancelled = self.shared.cancel_all_inflight();
+        // 入口关闭等同于用户收回 AI 控制：先作废进行中的取权轮次，再交回键鼠，
+        // 不能只关入口而把按住的键留在来宾里。
+        self.shared.screen.begin_stop();
+        let released = self.shared.screen.release_every();
         let text = if was_enabled {
             format!("AI 控制入口已关闭；已请求取消 {cancelled} 个在途请求（写入在提交前停止）")
         } else {
             "AI 控制入口本就关闭".to_owned()
         };
         self.shared.say(&text);
+        self.shared.report_release("关闭 AI 控制入口", &released);
         text
     }
 
@@ -877,14 +955,27 @@ impl HostConsole {
         (true, self.after_revoke(Some(&removed_ids), 1))
     }
 
-    /// Shared post-revoke step: cancel the affected requests and report it.
+    /// Shared post-revoke step: cancel the affected requests, hand back the
+    /// keyboard/mouse writer lease, and report it.
     fn after_revoke(&self, removed_ids: Option<&[String]>, removed: usize) -> String {
         let cancelled = match removed_ids {
             Some(ids) => ids
                 .iter()
-                .map(|id| self.shared.cancel_client_inflight(id))
+                .map(|id| {
+                    // 撤销是长期授权的撤销：先让该客户端的进行中取权失效，再交回
+                    // 它持有的键鼠，不误伤其他客户端。
+                    self.shared.screen.begin_stop_client(id);
+                    let released = self.shared.screen.release_client(id);
+                    self.shared.report_release("撤销授权", &released);
+                    self.shared.cancel_client_inflight(id)
+                })
                 .sum(),
-            None => self.shared.cancel_all_inflight(),
+            None => {
+                self.shared.screen.begin_stop();
+                let released = self.shared.screen.release_every();
+                self.shared.report_release("撤销全部授权", &released);
+                self.shared.cancel_all_inflight()
+            }
         };
         let text = format!(
             "已撤销 {removed} 个客户端的授权；已请求取消 {cancelled} 个在途请求。重新配对需要用户再次确认"
@@ -893,16 +984,22 @@ impl HostConsole {
         text
     }
 
-    /// Pause AI writes and cancel in-flight requests (the user takes over).
+    /// Pause AI writes, hand back the keyboard/mouse writer lease and cancel
+    /// in-flight requests (the user takes over).
     pub fn takeover(&self) -> String {
         if let Ok(mut paused) = self.shared.paused.lock() {
             *paused = true;
         }
         let cancelled = self.shared.cancel_all_inflight();
+        // 接管必须立即交回键鼠：用户接下来要自己操作，来宾里残留的按下状态会
+        // 直接干扰他。所以先作废进行中的取权轮次，再做释放。
+        self.shared.screen.begin_stop();
+        let released = self.shared.screen.release_every();
         let text = format!(
-            "已接管控制：AI 写入动作暂停，已请求取消 {cancelled} 个在途请求（写入在提交前停止）；读取仍可用"
+            "已接管控制：AI 写入动作暂停，已请求取消 {cancelled} 个在途请求（写入在提交前停止）；读取与截图仍可用"
         );
         self.shared.say(&text);
+        self.shared.report_release("用户接管", &released);
         text
     }
 
@@ -1268,7 +1365,11 @@ async fn handle_connection(stream: PipeServer, shared: Arc<Shared>) {
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let mut writer = write_half;
-    match session(&mut reader, &mut writer, shared.clone()).await {
+    // 连接编号是写入权的存活信号：持有型租约绑定它，本连接结束时按编号释放。
+    // 编号从 1 开始单调递增，不复用，因此旧连接的“释放”不会误伤新连接。
+    let connection = shared.next_connection.fetch_add(1, Ordering::SeqCst) + 1;
+    let result = session(&mut reader, &mut writer, shared.clone(), connection).await;
+    match result {
         Ok(()) => {}
         Err(error) => {
             // Client-facing failures are expected (unauthorized, malformed, closed
@@ -1279,6 +1380,10 @@ async fn handle_connection(stream: PipeServer, shared: Arc<Shared>) {
             }
         }
     }
+    // 纯客户端断开（EOF/管道错误/进程被杀）也走这里：立刻交回键鼠写入权，
+    // 不等空闲超时。这是“连接断开不续期”的落地点。
+    let released = shared.screen.release_connection(connection);
+    shared.report_release("客户端连接结束", &released);
     shared.connections.fetch_sub(1, Ordering::SeqCst);
 }
 
@@ -1341,6 +1446,7 @@ async fn session<R, W>(
     reader: &mut R,
     writer: &mut W,
     shared: Arc<Shared>,
+    connection: u64,
 ) -> Result<(), ControlError>
 where
     R: AsyncBufRead + Unpin,
@@ -1482,7 +1588,7 @@ where
                     .ok_or_else(|| ControlError::new(codes::INTERNAL, "客户端类型无效"))?,
                 paired_at_ms,
             };
-            request_loop(reader, writer, &shared, session).await
+            request_loop(reader, writer, &shared, session, connection).await
         }
         // A revoked client is not dead-ended: it can ask for pairing again, and a
         // new user approval clears the marker. The `revoked` flag lets a plain
@@ -1501,6 +1607,7 @@ where
                 reader,
                 writer,
                 &shared,
+                connection,
                 &client_id,
                 &label,
                 &kind,
@@ -1522,6 +1629,7 @@ where
                 reader,
                 writer,
                 &shared,
+                connection,
                 &client_id,
                 &label,
                 &kind,
@@ -1543,6 +1651,7 @@ async fn pairing_phase<R, W>(
     reader: &mut R,
     writer: &mut W,
     shared: &Arc<Shared>,
+    connection: u64,
     client_id: &str,
     label: &str,
     kind: &str,
@@ -1689,7 +1798,7 @@ where
                         .await);
                     }
                 };
-                return request_loop(reader, writer, shared, session).await;
+                return request_loop(reader, writer, shared, session, connection).await;
             }
             PairingVerdict::Denied { code, message } => {
                 let _ = write_frame(
@@ -1768,6 +1877,7 @@ async fn request_loop<R, W>(
     writer: &mut W,
     shared: &Arc<Shared>,
     session: Session,
+    connection: u64,
 ) -> Result<(), ControlError>
 where
     R: AsyncBufRead + Unpin,
@@ -1875,6 +1985,7 @@ where
             &mut read_buffer,
             shared,
             &session,
+            connection,
             n,
             operation,
             args,
@@ -1886,7 +1997,14 @@ where
                     Ok(value) => (true, value, None),
                     Err(error) => (false, json!(null), Some(error)),
                 };
-                write_frame(writer, &ServerFrame::Response { n, ok, data, error }).await?;
+                // 帧上限来自操作目录，不来自负载：`screen_capture` 是唯一允许
+                // 超过协议帧上限的应答（一张静止画面），其余应答仍受 128 KiB 约束。
+                write_frame_with_limit(
+                    writer,
+                    &ServerFrame::Response { n, ok, data, error },
+                    operation.response_limit(),
+                )
+                .await?;
             }
             RequestReply::InDoubt(error) => {
                 // The use case is still finishing after we stopped waiting. Report
@@ -1926,11 +2044,16 @@ enum RequestReply {
 /// `cancel` frame, a disconnect or the deadline sets the shared token, which the
 /// use case checks at its next safe point (the host probe checks between scripts
 /// and hashing chunks).
+///
+/// 八个参数是连接上下文（reader/缓冲区/shared/session/连接号/序号/操作/参数）各一项，
+/// 包成结构体只会把同一组值搬一次家。
+#[allow(clippy::too_many_arguments)]
 async fn run_request<R>(
     reader: &mut R,
     read_buffer: &mut Vec<u8>,
     shared: &Arc<Shared>,
     session: &Session,
+    connection: u64,
     sequence: u64,
     operation: ControlOp,
     args: serde_json::Value,
@@ -1943,6 +2066,8 @@ where
     let context = DispatchContext {
         backend: shared.backend.clone(),
         registry: shared.registry.clone(),
+        screen: shared.screen.clone(),
+        connection,
         caller: Caller {
             client_id: session.client_id.clone(),
             label: session.label.clone(),

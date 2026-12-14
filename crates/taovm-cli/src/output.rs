@@ -57,7 +57,224 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::ControlStatus => control_status(data),
         ControlOp::ImageList => image_list(data),
         ControlOp::InstallStatus => install_status(data),
+        ControlOp::ScreenState => screen_state(data),
+        ControlOp::ScreenCapture => screen_capture(data),
+        ControlOp::InputClaim => input_claim(data),
+        ControlOp::InputRelease => input_release(data),
+        ControlOp::MouseMove
+        | ControlOp::MouseClick
+        | ControlOp::MouseDrag
+        | ControlOp::Scroll
+        | ControlOp::KeyPress
+        | ControlOp::Hotkey => input_receipt(op, data),
     }
+}
+
+/// 控制台状态。分开写“能看”与“能写”，因为两者在接管/失焦时是真的分开的。
+fn screen_state(data: &Value) -> String {
+    let mut text = format!(
+        "虚拟机：{}（{}）\n",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("state_label")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    );
+    text.push_str(&format!(
+        "控制台：{}（会话 {}，启动代次 {}）\n",
+        if data
+            .get("attached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "已连接唯一 QMP"
+        } else {
+            "未连接"
+        },
+        data.get("session").and_then(Value::as_u64).unwrap_or(0),
+        data.get("generation").and_then(Value::as_u64).unwrap_or(0)
+    ));
+    text.push_str(&format!(
+        "阶段：{}\n",
+        data.get("phase").and_then(Value::as_str).unwrap_or("?")
+    ));
+    match data.get("frame") {
+        Some(frame) => text.push_str(&format!(
+            "最新帧：{}x{} · 序号 {} · {} 毫秒前\n",
+            frame.get("width").and_then(Value::as_u64).unwrap_or(0),
+            frame.get("height").and_then(Value::as_u64).unwrap_or(0),
+            frame.get("seq").and_then(Value::as_u64).unwrap_or(0),
+            frame.get("age_ms").and_then(Value::as_u64).unwrap_or(0)
+        )),
+        None => text.push_str("最新帧：暂无（先确认阶段已进入图形控制台）\n"),
+    }
+    text.push_str(&format!(
+        "绝对指针：{}\n观察：{}\n键鼠写入：{}",
+        if data
+            .get("absolute_pointer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "支持"
+        } else {
+            "不支持（只能键盘）"
+        },
+        if data
+            .get("can_observe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "可用"
+        } else {
+            "不可用"
+        },
+        if data
+            .get("taken_over")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "已被用户接管（AI 不能写入）".to_owned()
+        } else {
+            match data.get("writer") {
+                Some(writer) => format!(
+                    "{}（{}）持有，租约 {}，空闲 {} 毫秒{}",
+                    writer.get("label").and_then(Value::as_str).unwrap_or("?"),
+                    writer.get("kind").and_then(Value::as_str).unwrap_or("?"),
+                    writer
+                        .get("lease_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    writer.get("idle_ms").and_then(Value::as_u64).unwrap_or(0),
+                    if writer
+                        .get("holding")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "，连接保持中"
+                    } else {
+                        ""
+                    }
+                ),
+                None => "无人持有（只有用户可以写入）".to_owned(),
+            }
+        }
+    ));
+    if let Some(ended) = data.get("ended").and_then(Value::as_str) {
+        text.push_str(&format!("\n结束原因：{ended}"));
+    }
+    if let Some(error) = data.get("last_error") {
+        text.push_str(&format!(
+            "\n最近错误：{}（{}）",
+            error.get("code").and_then(Value::as_str).unwrap_or("?"),
+            error.get("message").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    text.push_str(&format!(
+        "\n画面来源：{}（已验证真实桌面：否）",
+        data.get("pixel_source")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+    ));
+    text
+}
+
+/// 截图回执。绝不打印 base64：终端记录与日志不应出现画面内容。
+fn screen_capture(data: &Value) -> String {
+    let frame = data.get("frame");
+    let width = frame
+        .and_then(|frame| frame.get("width"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let height = frame
+        .and_then(|frame| frame.get("height"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let seq = frame
+        .and_then(|frame| frame.get("seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let session = frame
+        .and_then(|frame| frame.get("session"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let age = frame
+        .and_then(|frame| frame.get("age_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bytes = data
+        .get("image")
+        .and_then(|image| image.get("bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    format!(
+        "已取到 {width}x{height} 画面（会话 {session} · 帧 {seq} · {age} 毫秒前）\nPNG：{bytes} 字节，画面来源 QMP screendump 单帧"
+    )
+}
+
+/// 取权回执：只说明“已持有”，不暴露令牌。
+fn input_claim(data: &Value) -> String {
+    let lease = data.get("lease");
+    let mut text = format!(
+        "已取得键鼠写入权：租约 {} · 会话 {} · 帧 {}",
+        lease
+            .and_then(|lease| lease.get("lease_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        lease
+            .and_then(|lease| lease.get("session"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        lease
+            .and_then(|lease| lease.get("frame_seq"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    );
+    if data.get("release_warning").is_some() {
+        text.push_str("\n上一个目标的按键释放未获确认，见 release_warning");
+    }
+    text
+}
+
+/// 释放回执：区分“已释放”与“释放未确认”。
+fn input_release(data: &Value) -> String {
+    if data.get("released").is_none() {
+        return "当前没有持有键鼠写入权，无需释放".to_owned();
+    }
+    let mut text = "已交回键鼠写入权".to_owned();
+    text.push_str(
+        if data
+            .get("release_acknowledged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "，并释放按住的键"
+        } else {
+            "；释放回执未确认，请用 vm screen 核对"
+        },
+    );
+    text
+}
+
+/// 单条键鼠回执。只有真实发生的动作才写出来，不把“尝试”写成“完成”。
+fn input_receipt(op: ControlOp, data: &Value) -> String {
+    let mut text = format!(
+        "已发送 {}（会话 {} · 帧 {}）",
+        match op {
+            ControlOp::MouseMove => "指针移动",
+            ControlOp::MouseClick => "单击",
+            ControlOp::MouseDrag => "拖拽",
+            ControlOp::Scroll => "滚轮",
+            ControlOp::KeyPress => "按键",
+            _ => "组合键",
+        },
+        data.get("session").and_then(Value::as_u64).unwrap_or(0),
+        data.get("frame_seq").and_then(Value::as_u64).unwrap_or(0)
+    );
+    if let Some(point) = data.get("pointer_guest").and_then(Value::as_array) {
+        let x = point.first().and_then(Value::as_u64).unwrap_or(0);
+        let y = point.get(1).and_then(Value::as_u64).unwrap_or(0);
+        text.push_str(&format!("\n来宾像素位置：({x}, {y})"));
+    }
+    text
 }
 
 /// Table of machines. Uses the full id on its own line so a copy-paste target

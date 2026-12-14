@@ -37,9 +37,9 @@ pub use connection::{
     SshServicePersistence, SshStatus, SshStatusView, sanitize_peer_text,
 };
 pub use console::{
-    CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP, ConsoleControl, ConsoleControlResult, ConsoleErrorInfo,
-    ConsoleFrame, ConsoleFrameInfo, ConsoleModifier, ConsoleNamedKey, ConsolePointerButton,
-    ConsoleScreenshot, ConsoleSessionStatus, ConsoleStrokeKey,
+    CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP, ConsoleAiInput, ConsoleControl, ConsoleControlResult,
+    ConsoleErrorInfo, ConsoleFrame, ConsoleFrameInfo, ConsoleModifier, ConsoleNamedKey,
+    ConsolePointerButton, ConsoleScreenshot, ConsoleSessionStatus, ConsoleStrokeKey,
 };
 pub use control::{
     ControlChannelState, ControlClientConfig, ControlFeedback, ControlHostSnapshot,

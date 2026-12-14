@@ -12,6 +12,7 @@
 //! - 增量轴：`{"type":"rel","data":{"axis":"y","value":n}}`（滚轮）
 
 use crate::error::{ConsoleError, InputFail, Result};
+use crate::gate::InputSource;
 use crate::keys::{KeyStroke, Modifier};
 use serde_json::{Value, json};
 
@@ -173,6 +174,13 @@ impl ReleaseReport {
 /// 按键账本：记录"当前仍被按下"的键位与鼠标键，顺序即按下顺序。
 #[derive(Debug, Default)]
 pub struct PressLedger {
+    local: HeldSet,
+    ai: HeldSet,
+}
+
+/// 单一来源按住的键与鼠标键。
+#[derive(Debug, Default, Clone)]
+struct HeldSet {
     keys: Vec<&'static str>,
     buttons: Vec<MouseButton>,
 }
@@ -183,65 +191,116 @@ impl PressLedger {
         PressLedger::default()
     }
 
+    /// 取出来源的账本。
+    ///
+    /// 为什么要按来源分开：键鼠设备只有一个，但**所有权必须明确**。AI 的延迟
+    /// 释放（旧租约断开、状态刷新、空闲收割）只能抬起它自己按下的键，否则会把
+    /// 用户正按住的 Shift 或正在拖拽的左键打断。
+    fn set_mut(&mut self, source: InputSource) -> &mut HeldSet {
+        match source {
+            InputSource::Local => &mut self.local,
+            InputSource::Ai => &mut self.ai,
+        }
+    }
+
+    /// 只读取出来源的账本。
+    fn set(&self, source: InputSource) -> &HeldSet {
+        match source {
+            InputSource::Local => &self.local,
+            InputSource::Ai => &self.ai,
+        }
+    }
+
     /// 记录一次按下。重复按下同一键位只保留一条，避免释放时重复发送。
-    pub fn press_key(&mut self, qcode: &'static str) {
-        if !self.keys.contains(&qcode) {
-            self.keys.push(qcode);
+    pub fn press_key(&mut self, source: InputSource, qcode: &'static str) {
+        let set = self.set_mut(source);
+        if !set.keys.contains(&qcode) {
+            set.keys.push(qcode);
         }
     }
 
     /// 记录一次抬起。返回是否真的移除了记录。
-    pub fn release_key(&mut self, qcode: &str) -> bool {
-        if let Some(index) = self.keys.iter().position(|held| *held == qcode) {
-            self.keys.remove(index);
+    pub fn release_key(&mut self, source: InputSource, qcode: &str) -> bool {
+        let set = self.set_mut(source);
+        if let Some(index) = set.keys.iter().position(|held| *held == qcode) {
+            set.keys.remove(index);
             return true;
         }
         false
     }
 
     /// 记录鼠标键按下（去重）。
-    pub fn press_button(&mut self, button: MouseButton) {
-        if !self.buttons.contains(&button) {
-            self.buttons.push(button);
+    pub fn press_button(&mut self, source: InputSource, button: MouseButton) {
+        let set = self.set_mut(source);
+        if !set.buttons.contains(&button) {
+            set.buttons.push(button);
         }
     }
 
     /// 记录鼠标键抬起。返回是否真的移除了记录。
-    pub fn release_button(&mut self, button: MouseButton) -> bool {
-        if let Some(index) = self.buttons.iter().position(|held| *held == button) {
-            self.buttons.remove(index);
+    pub fn release_button(&mut self, source: InputSource, button: MouseButton) -> bool {
+        let set = self.set_mut(source);
+        if let Some(index) = set.buttons.iter().position(|held| *held == button) {
+            set.buttons.remove(index);
             return true;
         }
         false
     }
 
-    /// 把账本清空并生成释放计划。
+    /// 这个来源是否正按着这个鼠标键。
+    ///
+    /// 抬手前必须先问这一句：一个没有对应按下的抬起事件（例如用户松开一个
+    /// 本来就由 AI 按住的键）不能把另一方的按键状态搞乱。
+    pub fn holds_button(&self, source: InputSource, button: MouseButton) -> bool {
+        self.set(source).buttons.contains(&button)
+    }
+
+    /// 把**一个来源**的账本清空并生成释放计划。
     ///
     /// 顺序理由：先抬起鼠标键（结束可能正在进行的拖拽），再按"按下顺序的逆序"抬起
     /// 键盘（组合键先松普通键、后松修饰键）。逆序能保证修饰键不会作用到其它按键上。
-    pub fn take_release_plan(&mut self) -> ReleasePlan {
-        let buttons = std::mem::take(&mut self.buttons);
-        let mut keys = std::mem::take(&mut self.keys);
+    pub fn take_release_plan(&mut self, source: InputSource) -> ReleasePlan {
+        let set = self.set_mut(source);
+        let buttons = std::mem::take(&mut set.buttons);
+        let mut keys = std::mem::take(&mut set.keys);
         keys.reverse();
         ReleasePlan { buttons, keys }
     }
 
-    /// 当前仍按下的键。诊断与测试用，不参与控制流。
-    pub fn held_keys(&self) -> &[&'static str] {
-        &self.keys
+    /// 把**两个来源**的账本全部清空。
+    ///
+    /// 只给“不再有任何发送方”的场景用：窗口关闭、会话结束。普通释放一律走
+    /// [`Self::take_release_plan`]，否则 AI 的收尾会连用户的按键一起抬。
+    pub fn take_all_release_plan(&mut self) -> ReleasePlan {
+        let mut plan = self.take_release_plan(InputSource::Local);
+        let ai = self.take_release_plan(InputSource::Ai);
+        plan.buttons.extend(ai.buttons);
+        plan.keys.extend(ai.keys);
+        plan
     }
 
-    /// 当前仍按下的鼠标键。诊断与测试用，不参与控制流。
-    pub fn held_buttons(&self) -> &[MouseButton] {
-        &self.buttons
+    /// 当前仍按下的键（两来源合并，诊断与测试用，不参与控制流）。
+    pub fn held_keys(&self) -> Vec<&'static str> {
+        let mut keys = self.local.keys.clone();
+        keys.extend(self.ai.keys.iter().copied());
+        keys
+    }
+
+    /// 当前仍按下的鼠标键（两来源合并，诊断与测试用）。
+    pub fn held_buttons(&self) -> Vec<MouseButton> {
+        let mut buttons = self.local.buttons.clone();
+        buttons.extend(self.ai.buttons.iter().copied());
+        buttons
     }
 
     /// 是否没有任何键或鼠标键被按住。
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.buttons.is_empty()
+        self.local.keys.is_empty()
+            && self.local.buttons.is_empty()
+            && self.ai.keys.is_empty()
+            && self.ai.buttons.is_empty()
     }
 }
-
 /// 释放计划。可能只含一部分（会话已断时无法发送，见 `ConsoleError::Input`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReleasePlan {
@@ -382,13 +441,13 @@ mod tests {
     #[test]
     fn release_plan_releases_buttons_first_then_keys_in_reverse() {
         let mut ledger = PressLedger::new();
-        ledger.press_key("ctrl");
-        ledger.press_key("shift");
-        ledger.press_button(MouseButton::Left);
+        ledger.press_key(InputSource::Local, "ctrl");
+        ledger.press_key(InputSource::Local, "shift");
+        ledger.press_button(InputSource::Local, MouseButton::Left);
         assert_eq!(ledger.held_keys(), ["ctrl", "shift"]);
         assert!(!ledger.is_empty());
 
-        let plan = ledger.take_release_plan();
+        let plan = ledger.take_release_plan(InputSource::Local);
         assert!(ledger.is_empty(), "taking the plan must clear the ledger");
         assert_eq!(plan.buttons(), [MouseButton::Left]);
         assert_eq!(plan.keys(), ["shift", "ctrl"]);
@@ -402,15 +461,48 @@ mod tests {
     #[test]
     fn ledger_is_idempotent() {
         let mut ledger = PressLedger::new();
-        ledger.press_key("ctrl");
-        ledger.press_key("ctrl");
-        ledger.press_button(MouseButton::Left);
-        ledger.press_button(MouseButton::Left);
+        ledger.press_key(InputSource::Local, "ctrl");
+        ledger.press_key(InputSource::Local, "ctrl");
+        ledger.press_button(InputSource::Local, MouseButton::Left);
+        ledger.press_button(InputSource::Local, MouseButton::Left);
         assert_eq!(ledger.held_keys(), ["ctrl"]);
         assert_eq!(ledger.held_buttons(), [MouseButton::Left]);
-        assert!(ledger.release_key("ctrl"));
-        assert!(!ledger.release_key("ctrl"));
-        assert!(ledger.release_button(MouseButton::Left));
+        assert!(ledger.release_key(InputSource::Local, "ctrl"));
+        assert!(!ledger.release_key(InputSource::Local, "ctrl"));
+        assert!(ledger.release_button(InputSource::Local, MouseButton::Left));
+    }
+
+    /// 两个来源的账本互不影响：抬一方不会抬另一方。
+    ///
+    /// 这是“延迟的 AI 释放不能抬起用户的键”在账本层的确定性断言。
+    #[test]
+    fn ledger_keeps_sources_apart() {
+        let mut ledger = PressLedger::new();
+        ledger.press_key(InputSource::Local, "shift");
+        ledger.press_button(InputSource::Local, MouseButton::Left);
+        ledger.press_key(InputSource::Ai, "ctrl");
+        ledger.press_button(InputSource::Ai, MouseButton::Right);
+        // 两边诊断视图都能看到（不丢信息）。
+        assert_eq!(ledger.held_keys().len(), 2);
+        assert_eq!(ledger.held_buttons().len(), 2);
+        assert!(ledger.holds_button(InputSource::Ai, MouseButton::Right));
+        assert!(!ledger.holds_button(InputSource::Local, MouseButton::Right));
+
+        let ai = ledger.take_release_plan(InputSource::Ai);
+        assert_eq!(ai.keys(), ["ctrl"]);
+        assert_eq!(ai.buttons(), [MouseButton::Right]);
+        assert_eq!(
+            ledger.held_keys(),
+            ["shift"],
+            "the user's key must survive an AI release"
+        );
+        assert_eq!(ledger.held_buttons(), [MouseButton::Left]);
+
+        // 两边全清只用于“不再有任何发送方”（窗口关闭/会话结束）。
+        let all = ledger.take_all_release_plan();
+        assert!(ledger.is_empty());
+        assert_eq!(all.keys(), ["shift"]);
+        assert_eq!(all.buttons(), [MouseButton::Left]);
     }
 
     /// 事件必须按上限分批，且顺序保持：分批不能打乱按键顺序。

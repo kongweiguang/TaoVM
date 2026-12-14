@@ -7,6 +7,10 @@
 //! identity, and a revocation applies to the next call without any push channel.
 //! The cost is one local handshake (a few pipe round trips) per operation.
 //!
+//! 唯一的例外是一次已取得的键鼠写入权：[`ControlClient::claim_and_hold`] 返回的
+//! [`LeaseHold`] 会保留那条连接。管理器把连接当作租约的存活信号，所以 MCP 进程
+//! 被杀时租约与按住的键会立即释放，而不是等空闲超时。
+//!
 //! Cancellation is cooperative. A caller token or the request deadline sends a
 //! `cancel` frame and then waits a short, bounded grace period for the manager's
 //! answer, so the client reports what actually happened instead of guessing.
@@ -47,6 +51,28 @@ pub enum PairOutcome {
     AlreadyPaired,
     /// The user approved this attempt; the grant is now stored.
     Paired,
+}
+
+/// 已取得的键鼠写入权所依赖的连接。
+///
+/// 为什么要保留整条连接而不只是租约令牌：管理器用“连接还在”作为租约的存活信号，
+/// 所以进程崩溃、管道断开或客户端放弃都会立即释放按键，而不是等空闲超时。
+/// 丢弃这个值就是释放；`Drop` 关闭管道后服务端会走同一条释放路径。
+///
+/// 它故意不提供请求 API：这条连接只用来维持租约，拿它发其它请求会跳过一个
+/// 请求一个连接且序号连续的协议约束。
+pub struct LeaseHold {
+    /// 保留读半部只为了不让连接被关闭；不再从中读取任何帧。
+    _reader: BufReader<tokio::io::ReadHalf<pipe::PipeClient>>,
+    /// 保留写半部同理：释放靠 `Drop` 关连接，不靠发请求。
+    _writer: tokio::io::WriteHalf<pipe::PipeClient>,
+}
+
+impl std::fmt::Debug for LeaseHold {
+    /// 只说明“持有中”，不打印管道细节：令牌与管道名都不应该进日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LeaseHold")
+    }
 }
 
 /// A client bound to one data root and one identity.
@@ -199,7 +225,88 @@ impl ControlClient {
         )
         .await?;
 
-        self.await_response(&mut reader, &mut writer, cancel).await
+        self.await_response(&mut reader, &mut writer, cancel, op.response_limit())
+            .await
+    }
+
+    /// 取得唯一键鼠写入权，并把这次连接当作租约的存活信号。
+    ///
+    /// 返回的 [`LeaseHold`] 必须活到用完写入权为止：丢掉它（或进程被杀）就关闭
+    /// 连接，管理器立即释放租约与按住的键。这就是“客户端持有连接”的具现——没有
+    /// 长连接就没有“进程死了键还在上面”的窗口。
+    ///
+    /// 本连接不用于其他请求：协议是“一连接一个请求 + 持有”，复用它发其它操作会
+    /// 让租约的存活信号与实际控制面状态脱节。
+    pub async fn claim_and_hold(
+        &self,
+        args: Value,
+        cancel: CancelToken,
+    ) -> Result<(Value, LeaseHold), ControlError> {
+        // 强制 `hold`：持有连接与租约存活信号必须一致。如果调用方传了
+        // `hold=false` 却保留了连接，租约就会靠空闲超时才回收，白白多出一个
+        // “进程已经不在但按键还在”的窗口。
+        let mut args = args;
+        if let Some(object) = args.as_object_mut() {
+            object.insert("hold".to_owned(), Value::Bool(true));
+        }
+        let stream = pipe::connect_client_pipe(&self.pipe)
+            .await
+            .map_err(|error| self.with_manager_hint(error))?;
+        let (read_half, write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let mut writer = write_half;
+        self.ensure_ready(&mut reader, &mut writer).await?;
+        write_frame(
+            &mut writer,
+            &ClientFrame::Request {
+                n: 1,
+                op: ControlOp::InputClaim.wire().to_owned(),
+                args,
+            },
+        )
+        .await?;
+        let data = self
+            .await_response(
+                &mut reader,
+                &mut writer,
+                cancel,
+                ControlOp::InputClaim.response_limit(),
+            )
+            .await?;
+        Ok((
+            data,
+            LeaseHold {
+                _reader: reader,
+                _writer: writer,
+            },
+        ))
+    }
+
+    /// 完成握手，或者用结构化错误说明为什么还不能调用。
+    async fn ensure_ready<R, W>(&self, reader: &mut R, writer: &mut W) -> Result<(), ControlError>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        match self.handshake(reader, writer).await? {
+            HandshakeOutcome::Ready { .. } => Ok(()),
+            HandshakeOutcome::Unpaired { revoked, .. } => {
+                let error = if revoked {
+                    ControlError::new(codes::AUTHORIZATION_REVOKED, "该客户端的授权已被用户撤销")
+                        .with_hint(format!(
+                            "需要用户重新批准：运行 {}，由用户在 TaoVM 设置 → AI 与 MCP（或 host 窗口）输入配对码",
+                            self.pair_hint()
+                        ))
+                } else {
+                    ControlError::new(codes::PAIRING_REQUIRED, "该客户端尚未与管理器配对")
+                        .with_hint(format!(
+                            "由用户确认一次：先运行 {}，再把客户端显示的配对码输入 TaoVM 设置 → AI 与 MCP（或 host 窗口）",
+                            self.pair_hint()
+                        ))
+                };
+                Err(error)
+            }
+        }
     }
 
     /// Request pairing and wait for the local user's decision.
@@ -369,6 +476,7 @@ impl ControlClient {
         reader: &mut R,
         writer: &mut W,
         cancel: CancelToken,
+        frame_limit: usize,
     ) -> Result<Value, ControlError>
     where
         R: AsyncBufRead + Unpin,
@@ -382,7 +490,7 @@ impl ControlClient {
         let mut buffer = Vec::new();
         loop {
             tokio::select! {
-                frame = read_bounded_into(reader, MAX_REQUEST_TIMEOUT, &mut buffer) => {
+                frame = read_bounded_into(reader, MAX_REQUEST_TIMEOUT, &mut buffer, frame_limit) => {
                     match frame? {
                         Some(ServerFrame::Response { ok: true, data, .. }) => return Ok(data),
                         Some(ServerFrame::Response { ok: false, error, .. }) => {
@@ -438,23 +546,31 @@ where
     R: AsyncBufRead + Unpin,
 {
     let mut buffer = Vec::new();
-    read_bounded_into(reader, limit, &mut buffer).await
+    read_bounded_into(reader, limit, &mut buffer, crate::wire::MAX_FRAME_BYTES).await
 }
 
 /// Read one server frame with a deadline, keeping partial bytes in `buffer`.
 ///
 /// Same reason as the server's buffered read: this future is raced in
 /// `await_response`, and a dropped `read_until` would lose the bytes it already
-/// copied into a local buffer.
+/// copied into a local buffer. `frame_limit` comes from the operation catalogue
+/// (never from the payload), so only `screen_capture` may exceed the protocol
+/// frame bound.
 async fn read_bounded_into<R>(
     reader: &mut R,
     limit: Duration,
     buffer: &mut Vec<u8>,
+    frame_limit: usize,
 ) -> Result<Option<ServerFrame>, ControlError>
 where
     R: AsyncBufRead + Unpin,
 {
-    match timeout(limit, crate::wire::read_frame_into(reader, buffer)).await {
+    match timeout(
+        limit,
+        crate::wire::read_frame_into_with_limit(reader, buffer, frame_limit),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(
             ControlError::new(codes::MANAGER_UNAVAILABLE, "等待管理器应答超时")

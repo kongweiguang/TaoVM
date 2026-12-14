@@ -33,10 +33,15 @@ use rmcp::{
     transport::io::stdio,
 };
 use serde_json::{Map, Value, json};
-use std::{path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    path::PathBuf,
+    process::ExitCode,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use taovm_application::CancelToken;
 use taovm_control::{
-    ClientIdentity, ControlClient, ControlError, ControlOp, args, codes, identity, pipe,
+    ClientIdentity, ControlClient, ControlError, ControlOp, LeaseHold, args, codes, identity, pipe,
 };
 
 /// Command line flags. `--data-root` and `--client-home` exist so an automated
@@ -85,6 +90,22 @@ struct TaovmMcp {
     /// directory are replaced with placeholders (see `with_paths_redacted`).
     private_paths: Vec<(String, &'static str)>,
     timeout: Duration,
+    /// 当前持有的键鼠写入权。
+    ///
+    /// 为什么放在服务对象里：`input_claim` 发放的 `lease_token` 是一次性能力，
+    /// 一旦写进工具结果就会进到 AI 会话记录里，等于把写入能力永久地写到了日志里。
+    /// 所以令牌只保存在本地，后续鼠标/键盘工具自动带上它，调用方看不到也不需要
+    /// 传递它。`LeaseHold` 同时把取权连接活住，进程结束时管理器立即释放。
+    lease: Arc<Mutex<Option<HeldLease>>>,
+}
+
+/// 一次已取得的写入权。丢弃它（或进程退出）就关闭取权连接，管理器随即释放
+/// 租约与按住的键。
+struct HeldLease {
+    token: String,
+    machine_id: String,
+    /// 字段只用于维持连接存活，从不读取。
+    _hold: LeaseHold,
 }
 
 impl Clone for TaovmMcp {
@@ -98,6 +119,7 @@ impl Clone for TaovmMcp {
             identity_selector: self.identity_selector.clone(),
             private_paths: self.private_paths.clone(),
             timeout: self.timeout,
+            lease: self.lease.clone(),
         }
     }
 }
@@ -146,6 +168,7 @@ impl TaovmMcp {
             identity_selector,
             private_paths,
             timeout: Duration::from_millis(args.timeout_ms.clamp(1, 90_000)),
+            lease: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -162,11 +185,23 @@ impl TaovmMcp {
         arguments: Value,
         cancel: CancelToken,
     ) -> Result<Value, ControlError> {
+        let client = self.client().await?;
+        client
+            .call(op, arguments, cancel)
+            .await
+            .map_err(|error| self.redact(error))
+    }
+
+    /// Build one per-request client from the local identity.
+    ///
+    /// Identity loading and path canonicalization touch the filesystem, so they
+    /// run on the blocking pool. A failure is redacted before it becomes tool text.
+    async fn client(&self) -> Result<ControlClient, ControlError> {
         let home = self.client_home.clone();
         let data_root = self.data_root.clone();
         let label = self.client_label.clone();
         let timeout = self.timeout;
-        let prepared = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let identity = ClientIdentity::load_or_create(&identity::IdentityOptions::new(
                 home,
                 identity::KIND_MCP,
@@ -180,12 +215,88 @@ impl TaovmMcp {
                 codes::INTERNAL,
                 format!("客户端初始化失败：{error}"),
             ))
-        })?;
-        let client = prepared.map_err(|error| self.redact(error))?;
-        client
-            .call(op, arguments, cancel)
+        })?
+        .map_err(|error| self.redact(error))
+    }
+
+    /// 取得键鼠写入权，并把一次性令牌留在本进程。
+    ///
+    /// `hold` 被强制打开：MCP 用取权连接作为租约存活信号，进程崩溃/stdio 结束
+    /// 时管理器会立即释放按键。返回的数据里会移除 `lease_token`——它是一次性
+    /// 能力，绝不能进入 AI 会话记录。
+    async fn claim_lease(
+        &self,
+        arguments: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ControlError> {
+        let machine = arguments
+            .get("vm_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let client = self.client().await?;
+        // `hold` 由 `claim_and_hold` 强制打开：租约的存活信号就是这条连接。
+        let (data, hold) = client
+            .claim_and_hold(arguments, cancel)
             .await
-            .map_err(|error| self.redact(error))
+            .map_err(|error| self.redact(error))?;
+        let token = data
+            .get("lease_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "管理器没有返回写入权令牌"))?
+            .to_owned();
+        // 同一时间只持有一份写入权：新的取权取代旧的，丢掉旧的连接即释放。
+        if let Ok(mut slot) = self.lease.lock() {
+            *slot = Some(HeldLease {
+                token,
+                machine_id: machine,
+                _hold: hold,
+            });
+        }
+        Ok(data)
+    }
+
+    /// 当前持有的写入权令牌与目标机器。不跨 await 持锁。
+    fn held_token(&self, machine_id: &str) -> Option<String> {
+        self.lease.lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|lease| {
+                if lease.machine_id == machine_id {
+                    Some(lease.token.clone())
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    /// 交回写入权：先尽力在管理器侧显式释放，再丢掉持有连接。
+    ///
+    /// 顺序不能反：先丢掉连接就只能靠服务端感知断开，用户看到的是“已释放”
+    /// 但没有任何安装路径的确认。两者都做，任一失败都仍会回到安全状态。
+    async fn release_lease(&self) -> Result<Value, ControlError> {
+        let (token, machine) = self
+            .lease
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .map(|lease| (lease.token.clone(), lease.machine_id.clone()))
+            })
+            .ok_or_else(|| {
+                ControlError::new(codes::WRITER_LEASE_REQUIRED, "当前没有持有写入权")
+                    .with_hint("先 screen_capture 并 input_claim；本服务不保留其他实例的令牌")
+            })?;
+        let result = self
+            .call(
+                ControlOp::InputRelease,
+                json!({"vm_id": machine, "lease_token": token}),
+                CancelToken::new(),
+            )
+            .await;
+        if let Ok(mut slot) = self.lease.lock() {
+            *slot = None;
+        }
+        result
     }
 
     /// Remove this process's absolute host paths from a tool result.
@@ -239,6 +350,9 @@ fn tool_catalog() -> Vec<Tool> {
                     | ControlOp::TaskGet
                     | ControlOp::ImageList
                     | ControlOp::InstallStatus
+                    // 状态读取可重复；截图不可：每次调用都可能返回新的一帧，
+                    // 把旧帧序号当成“同一次调用”会让 AI 拿过期坐标去点击。
+                    | ControlOp::ScreenState
             ))
             .open_world(false);
         let tool = Tool::new(op.wire(), tool_description(op), tool_schema(op))
@@ -270,6 +384,26 @@ fn tool_description(op: ControlOp) -> String {
         ControlOp::InstallStatus => {
             "。只读；仅 macOS ARM64 进入 P09 恢复阶段，其他系统返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED` 并给出实际系统，不伪造“尚未准备”。控制接口不提供 install_start：安装必须先由用户在机器页面逐项确认授权。"
         }
+        ControlOp::ScreenState => {
+            "。只读：会话代次、启动代次、画面尺寸、帧年龄、`absolute_pointer`、`taken_over`（用户接管）与当前写入权持有者。画面来自正在工作的唯一 QMP `screendump` 单帧；`verified_guest_pixels` 在有真机证据前恒为 false。"
+        }
+        ControlOp::ScreenCapture => {
+            "。返回一张 PNG 与它的帧标记（会话/序号/尺寸/年龄）。不另开 QMP，不推流；拿不到新帧时返回 `SCREEN_STALE`（可重试）。像素进入工具结果一次，不写入文本或日志；下一步必须用该 `frame_seq` 取权后才能输入。"
+        }
+        ControlOp::InputClaim => {
+            "。同一台机器同一时间只允许一个客户端写入；多个客户端可同时观察。租约绑定会话/启动代次/屏幕/尺寸/帧序号，发送前会重新校验。令牌由本服务保存，不写入工具结果；进程退出或连接断开时管理器立即释放按住的键。"
+        }
+        ControlOp::InputRelease => {
+            "。主动交回写入权并释放按住的键；用户接管后仍然允许。没有持有写入权时返回“无可撤销租约”，不算失败。"
+        }
+        ControlOp::MouseMove
+        | ControlOp::MouseClick
+        | ControlOp::MouseDrag
+        | ControlOp::Scroll
+        | ControlOp::KeyPress
+        | ControlOp::Hotkey => {
+            "。必须先用 `screen_capture` 取帧并用该帧 `input_claim` 取权；坐标是帧的像素位置。发送前控制面会重采一帧并比对像素校验和：画面未变时命令会被重绑到新帧序号，画面变了则返回 `SCREEN_STALE`。失败不会被自动重试：一次点击重放会变成双击。被拒绝、接管或超时会撤销写入权并释放按键，届时需重新截图取权。"
+        }
         _ => "",
     };
     format!("{}{boundary}", op.summary())
@@ -281,6 +415,34 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
     let vm_id = json!({
         "type": "string",
         "description": "虚拟机标识（vm_list 输出的 UUID）"
+    });
+    // 键鼠共用的字段定义：会话与帧序号都是必填，因为一组坐标只对特定的一帧有意义。
+    let session = json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": "控制台会话代次（screen_state 的 session）"
+    });
+    let frame_seq = json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": "刚截图的帧序号（screen_capture 的 frame.seq）；旧帧会被拒绝"
+    });
+    let coordinate = json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "帧的像素坐标，原点在左上角"
+    });
+    let button = json!({
+        "type": "string",
+        "enum": ["left", "middle", "right"],
+        "description": "省略时是左键"
+    });
+    let named_key = json!({
+        "type": "string",
+        "enum": [
+            "return", "escape", "tab", "backspace",
+            "arrow_up", "arrow_down", "arrow_left", "arrow_right"
+        ]
     });
     let object = |properties: Value, required: Value| -> Map<String, Value> {
         let mut schema = Map::new();
@@ -354,6 +516,92 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
         ),
         ControlOp::ImageList => object(json!({}), json!([])),
         ControlOp::InstallStatus => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::ScreenState => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::ScreenCapture => object(
+            json!({
+                "vm_id": vm_id,
+                "expect_session": {"type": "integer", "minimum": 1, "description": "省略时使用当前会话；不一致会被拒绝"},
+                "expect_generation": {"type": "integer", "minimum": 0, "description": "省略时使用机器记录里的启动代次"},
+                "after_frame": {"type": "integer", "minimum": 0, "description": "只接受序号大于该值的帧；省略时以当前帧为下界，即“给我一张比现在新的图”"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "等待新帧的上限，默认 1500"},
+            }),
+            json!(["vm_id"]),
+        ),
+        ControlOp::InputClaim => object(
+            json!({
+                "vm_id": vm_id,
+                "frame_seq": frame_seq,
+                "expect_session": {"type": "integer", "minimum": 1},
+                "expect_generation": {"type": "integer", "minimum": 0},
+            }),
+            json!(["vm_id", "frame_seq"]),
+        ),
+        ControlOp::InputRelease => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::MouseMove => object(
+            json!({"vm_id": vm_id, "session": session, "frame_seq": frame_seq, "x": coordinate, "y": coordinate}),
+            json!(["vm_id", "session", "frame_seq", "x", "y"]),
+        ),
+        ControlOp::MouseClick => object(
+            json!({
+                "vm_id": vm_id,
+                "session": session,
+                "frame_seq": frame_seq,
+                "x": coordinate,
+                "y": coordinate,
+                "button": button,
+            }),
+            json!(["vm_id", "session", "frame_seq", "x", "y"]),
+        ),
+        ControlOp::MouseDrag => object(
+            json!({
+                "vm_id": vm_id,
+                "session": session,
+                "frame_seq": frame_seq,
+                "from_x": coordinate,
+                "from_y": coordinate,
+                "to_x": coordinate,
+                "to_y": coordinate,
+                "button": button,
+            }),
+            json!([
+                "vm_id",
+                "session",
+                "frame_seq",
+                "from_x",
+                "from_y",
+                "to_x",
+                "to_y"
+            ]),
+        ),
+        ControlOp::Scroll => object(
+            json!({
+                "vm_id": vm_id,
+                "session": session,
+                "frame_seq": frame_seq,
+                "notches": {"type": "integer", "minimum": -10, "maximum": 10, "description": "正值向下/向后，不允许 0"},
+            }),
+            json!(["vm_id", "session", "frame_seq", "notches"]),
+        ),
+        ControlOp::KeyPress => object(
+            json!({"vm_id": vm_id, "session": session, "frame_seq": frame_seq, "key": named_key}),
+            json!(["vm_id", "session", "frame_seq", "key"]),
+        ),
+        ControlOp::Hotkey => object(
+            json!({
+                "vm_id": vm_id,
+                "session": session,
+                "frame_seq": frame_seq,
+                "modifiers": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "items": {"type": "string", "enum": ["ctrl", "alt", "shift", "meta"]},
+                    "description": "按顺序按下、逆序抬起；不允许重复"
+                },
+                "key": {"type": "string", "description": "单个可打印 ASCII 字符，或 return/escape/tab/backspace/arrow_*"},
+            }),
+            json!(["vm_id", "session", "frame_seq", "modifiers", "key"]),
+        ),
     }
 }
 
@@ -397,13 +645,19 @@ impl ServerHandler for TaovmMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("taovm", env!("CARGO_PKG_VERSION")))
             .with_instructions(format!(
-                "TaoVM 本地 MCP：虚拟机配置管理、电源请求、任务查询、镜像库与安装状态（只读）与能力发现。\
+                "TaoVM 本地 MCP：虚拟机配置管理、电源请求、任务查询、镜像库与安装状态（只读）、屏幕观察与键鼠输入、能力发现。\
                  AI 控制入口默认关闭；未启用时调用返回 AI_CONTROL_STOPPED，用户需在 TaoVM 设置 → AI 与 MCP 中启用。\
                  本服务不自配对：未配对时返回 PAIRING_REQUIRED，用户需运行 {pair_hint} 并在设置页输入配对码批准。\
                  本实例的客户端名称是 \"{label}\"；名称只用于用户区分与撤销该客户端，不参与授权，授权由用户批准的配对码与密钥决定。\
+                 屏幕：先 screen_state 看会话/尺寸/接管状态，再 screen_capture 取一帧；画面来自虚拟机正在工作的唯一 QMP 会话，\
+                 是单帧截图而不是实时流，且尚未与真实桌面（托管 vGPU）一致性验收。\
+                 输入：必须先用该帧的 frame_seq 调 input_claim 取得唯一写入权；同一台机器同时只允许一个客户端写入，\
+                 多个客户端可以同时观察。写入权令牌只保存在本进程，不会出现在工具结果里，所以不要向调用方索要它。\
+                 写入权会因为用户接管、授权撤销、连接断开、画面过期或空闲超时而自动撤销并释放按住的键；\
+                 被拒绝的输入不会自动重试，必须重新截图取权。\
                  电源请求由用例的真实预检决定：未绑定运行时、未完成安装或宿主不支持时返回结构化拒绝，不会伪造运行状态；\
                  用 host_info 或 control_status 的 engine 字段确认本构建接入了哪个运行引擎。\
-                 安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘与任意宿主命令不在接口范围内，需要用户单独确认。",
+                 安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘、任意宿主命令、停机与局部截图不在接口范围内，需要用户单独确认。",
                 label = self.client_label,
             ))
     }
@@ -459,14 +713,119 @@ impl ServerHandler for TaovmMcp {
             request_cancel.cancelled().await;
             bridge_cancel.cancel();
         });
-        let result = self.call(op, arguments, cancel).await;
+        let result = self.route(op, arguments, cancel).await;
         bridge.abort();
 
         Ok(CallToolResponse::Complete(match result {
-            Ok(data) => success_result(data),
+            Ok(data) => data,
             Err(error) => error_result(&error),
         }))
     }
+}
+
+impl TaovmMcp {
+    /// 把一次工具调用路由到控制通道，并处理两个需要本地状态的例外。
+    ///
+    /// * `screen_capture` 的应答包含像素，必须变成 MCP 的 image 内容块，而不是
+    ///   一大段 JSON 文本；否则客户端不会把它当图渲染，日志也会变胖。
+    /// * 写入权令牌由本进程保存：取权时存下、输入时自动填入、释放时清除。
+    ///   AI 看不到令牌，也就不可能把它写进会话记录、交给另一个客户端。
+    async fn route(
+        &self,
+        op: ControlOp,
+        arguments: Value,
+        cancel: CancelToken,
+    ) -> Result<CallToolResult, ControlError> {
+        match op {
+            ControlOp::ScreenCapture => Ok(capture_result(self.call(op, arguments, cancel).await?)),
+            ControlOp::InputClaim => {
+                let data = self.claim_lease(arguments, cancel).await?;
+                Ok(claimed_result(data))
+            }
+            ControlOp::InputRelease => Ok(released_result(self.release_lease().await?)),
+            _ if is_screen_input(op) => {
+                let machine = arguments
+                    .get("vm_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let token = self.held_token(&machine).ok_or_else(|| {
+                    ControlError::new(
+                        codes::WRITER_LEASE_REQUIRED,
+                        "本服务当前没有该机器的键鼠写入权",
+                    )
+                    .with_hint("先 screen_capture 取帧，再 input_claim；令牌只保存在本进程，不能借用其他实例的")
+                })?;
+                let mut arguments = arguments;
+                if let Some(object) = arguments.as_object_mut() {
+                    object.insert("lease_token".to_owned(), Value::String(token));
+                }
+                Ok(success_result(self.call(op, arguments, cancel).await?))
+            }
+            _ => Ok(success_result(self.call(op, arguments, cancel).await?)),
+        }
+    }
+}
+
+/// 是否是六个需要写入权的键鼠操作。
+fn is_screen_input(op: ControlOp) -> bool {
+    matches!(
+        op,
+        ControlOp::MouseMove
+            | ControlOp::MouseClick
+            | ControlOp::MouseDrag
+            | ControlOp::Scroll
+            | ControlOp::KeyPress
+            | ControlOp::Hotkey
+    )
+}
+
+/// 截图结果：元数据走文本与 `structuredContent`，像素只以 image 块出现一次。
+///
+/// 为什么要删掉 base64 再序列化元数据：把图片既放图又放文本，等于把同样的
+/// 几兆字节写两遍，还会让“不往日志/会话记录发图”的约束被自己的返回顺带破掉。
+fn capture_result(data: Value) -> CallToolResult {
+    let base64 = data
+        .get("image")
+        .and_then(|image| image.get("base64"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut metadata = data;
+    if let Some(image) = metadata.get_mut("image").and_then(Value::as_object_mut) {
+        image.remove("base64");
+    }
+    let envelope = json!({"ok": true, "data": metadata});
+    let text =
+        serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "{\"ok\":true}".to_owned());
+    let mut result = CallToolResult::success(vec![
+        ContentBlock::text(text),
+        ContentBlock::image(base64, "image/png"),
+    ]);
+    result.structured_content = Some(envelope);
+    result
+}
+
+/// 取权结果：令牌留在本地，回复只说“已持有”。
+fn claimed_result(data: Value) -> CallToolResult {
+    let mut data = data;
+    if let Some(object) = data.as_object_mut() {
+        object.remove("lease_token");
+        object.insert("lease_token_held".to_owned(), Value::Bool(true));
+        object.insert(
+            "next".to_owned(),
+            Value::String(
+                "用 screen_capture 返回的 frame_seq 发送 mouse_*/key_press/hotkey；结束时调用 input_release"
+                    .to_owned(),
+            ),
+        );
+    }
+    success_result(data)
+}
+
+/// 释放回执：没有可撤销的租约也算成功，但把“未确认”的区别保留下来。
+fn released_result(data: Value) -> CallToolResult {
+    success_result(data)
 }
 
 /// Validate one tool's arguments against the same structs the CLI serializes.
@@ -494,6 +853,28 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         }
         ControlOp::ImageList => args::decode_empty(arguments.clone()),
         ControlOp::InstallStatus => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::ScreenState => {
+            args::decode::<args::ScreenStateArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::ScreenCapture => {
+            args::decode::<args::ScreenCaptureArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::InputClaim => {
+            args::decode::<args::InputClaimArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::InputRelease => {
+            args::decode::<args::InputReleaseArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::MouseMove
+        | ControlOp::MouseClick
+        | ControlOp::MouseDrag
+        | ControlOp::Scroll
+        | ControlOp::KeyPress
+        | ControlOp::Hotkey => {
+            // 字段是否属于该操作由管理器判定（同一个 `foreign_input_fields`），
+            // 这里只把形状错误提前成具体的字段问题。
+            args::decode::<args::ScreenInputArgs>(arguments.clone()).map(|_| ())
+        }
     }
 }
 
@@ -713,6 +1094,110 @@ mod tests {
         .err()
         .expect("a default MCP identity must not exist");
         assert!(error.contains("--client-label"), "{error}");
+    }
+
+    /// 截图结果：像素只以 image 块出现一次，元数据里不能再带 base64。
+    ///
+    /// 这条断言是“不往日志/会话记录发图”的落地点：同样几兆字节的图片如果同时
+    /// 出现在文本块和 image 块里，客户端会把两份都存进对话历史。
+    #[test]
+    fn a_capture_result_carries_the_image_exactly_once() {
+        let data = json!({
+            "frame": {"session": 3, "seq": 9, "width": 800, "height": 600, "age_ms": 4},
+            "image": {"mime": "image/png", "bytes": 1234, "base64": "QUJD"},
+        });
+        let result = capture_result(data);
+        assert_eq!(result.is_error, Some(false));
+        let blocks = result.content;
+        assert_eq!(blocks.len(), 2, "metadata + image");
+        let image = blocks[1].as_image().expect("second block is an image");
+        assert_eq!(image.data, "QUJD");
+        assert_eq!(image.mime_type, "image/png");
+        let text = blocks[0]
+            .as_text()
+            .expect("first block is text")
+            .text
+            .clone();
+        assert!(
+            !text.contains("QUJD"),
+            "base64 must not be repeated: {text}"
+        );
+        assert!(text.contains("800"));
+        let structured = result.structured_content.expect("structured content");
+        assert!(
+            !structured.to_string().contains("QUJD"),
+            "structured content must not repeat the image"
+        );
+    }
+
+    /// 取权结果不能把一次性令牌写进工具结果：那是写入能力，不是状态。
+    #[test]
+    fn a_claim_result_hides_the_lease_token() {
+        let data = json!({
+            "lease": {"lease_id": "0011aabb", "session": 3, "holding": true},
+            "lease_token": "5ec2e7",
+            "frame": {"session": 3, "seq": 9},
+        });
+        let result = claimed_result(data);
+        let structured = result.structured_content.expect("structured content");
+        assert!(!structured.to_string().contains("5ec2e7"));
+        assert_eq!(structured["data"]["lease_token_held"], json!(true));
+        assert_eq!(structured["data"]["lease"]["lease_id"], json!("0011aabb"));
+        for block in &result.content {
+            if let Some(text) = block.as_text() {
+                assert!(!text.text.contains("5ec2e7"), "{}", text.text);
+            }
+        }
+    }
+
+    /// 键鼠工具的参数必须带会话与帧序号：缺任意一个就在开连接前被拒绝。
+    #[test]
+    fn screen_input_tools_require_a_session_and_a_frame() {
+        for op in [
+            ControlOp::MouseMove,
+            ControlOp::MouseClick,
+            ControlOp::MouseDrag,
+            ControlOp::Scroll,
+            ControlOp::KeyPress,
+            ControlOp::Hotkey,
+        ] {
+            assert!(
+                validate_arguments(op, &json!({"vm_id": "x"})).is_err(),
+                "{} must require session/frame_seq",
+                op.wire()
+            );
+            let schema = tool_schema(op);
+            let required = schema["required"].as_array().expect("required");
+            assert!(
+                required.iter().any(|field| field == "session"),
+                "{}",
+                op.wire()
+            );
+            assert!(
+                required.iter().any(|field| field == "frame_seq"),
+                "{}",
+                op.wire()
+            );
+        }
+        // 截图与状态是只读的，取权/释放不是。
+        let tools = tool_catalog();
+        for (op, read_only) in [
+            (ControlOp::ScreenState, true),
+            (ControlOp::ScreenCapture, true),
+            (ControlOp::InputClaim, false),
+            (ControlOp::InputRelease, false),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == op.wire())
+                .expect("tool");
+            assert_eq!(
+                tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+                Some(read_only),
+                "{} read_only_hint",
+                op.wire()
+            );
+        }
     }
 
     /// Known host paths in a client error are replaced before the error becomes a

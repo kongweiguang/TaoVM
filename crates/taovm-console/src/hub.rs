@@ -84,10 +84,20 @@ pub struct HubStatus {
     pub pointer_device: Option<String>,
     /// 是否有窗口在观察。
     pub watching: bool,
-    /// 当前视口。
+    /// 本地窗口的视口（窗口逻辑像素）。
     pub viewport: Option<(f64, f64)>,
-    /// 控制台是否持有焦点。
+    /// AI 的视口（捕获帧像素）。与 `viewport` 各自独立。
+    pub ai_viewport: Option<(f64, f64)>,
+    /// 控制台窗口是否持有焦点（只影响本地输入）。
     pub focus_owned: bool,
+    /// 是否有本地窗口在观察/操作（与无窗口 AI 控制明确区分）。
+    pub local_window: bool,
+    /// AI 是否持有写入权。
+    pub ai_authority: bool,
+    /// 当前 AI 授权世代；0 表示不持权。过期的释放带旧世代，不会生效。
+    pub ai_grant: u64,
+    /// AI 现在是否真的可以写入（持权且用户未接管）。
+    pub ai_write_allowed: bool,
     /// 用户是否已接管。
     pub taken_over: bool,
     /// 是否已请求停止安装任务（P09 取消路径）。
@@ -116,7 +126,12 @@ impl HubStatus {
             pointer_device: None,
             watching: false,
             viewport: None,
+            ai_viewport: None,
             focus_owned: false,
+            local_window: false,
+            ai_authority: false,
+            ai_grant: 0,
+            ai_write_allowed: false,
             taken_over: false,
             stop_requested: false,
             power_down_sent: false,
@@ -360,9 +375,23 @@ impl ConsoleHub {
                 .as_ref()
                 .and_then(|snapshot| snapshot.viewport)
                 .map(|viewport| (viewport.width, viewport.height)),
+            ai_viewport: snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.ai_viewport)
+                .map(|viewport| (viewport.width, viewport.height)),
             focus_owned: snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.focus_owned),
+            local_window: snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.local_window),
+            ai_authority: snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.ai_authority),
+            ai_grant: snapshot.as_ref().map_or(0, |snapshot| snapshot.ai_grant),
+            ai_write_allowed: snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.ai_write_allowed),
             taken_over: snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.taken_over),
@@ -651,6 +680,7 @@ impl ConsoleHub {
         }
         if let Some(core) = state.core.as_mut() {
             let _ = core.release_all(channel);
+            core.close_local_window();
         }
         push_note(&mut state.notes, "窗口已关闭观察；未停止虚拟机");
         true
