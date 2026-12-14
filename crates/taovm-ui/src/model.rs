@@ -8,7 +8,29 @@
 
 use ::gpui::{Pixels, Size, px};
 use taovm_application::{MachineSort, WorkbenchPreferences};
-use taovm_domain::{Machine, MachineId, Timestamp};
+use taovm_domain::{
+    ChangeEffect, ConfigChange, ConfigField, ConfigValue, DisplayMode, Machine, MachineId,
+    MachineSpec, NetworkMode, Timestamp,
+};
+
+/// 网络模式的唯一文案来源。总览与配置对照必须用同一种说法，否则同一台机器
+/// 会在两个页面显示不同的网络名称。
+pub fn network_label(network: &NetworkMode) -> String {
+    match network {
+        NetworkMode::Nat => "NAT".to_owned(),
+        NetworkMode::Bridged { interface } => format!("桥接 · {interface}"),
+        NetworkMode::HostOnly => "仅主机".to_owned(),
+        NetworkMode::Disconnected => "断开".to_owned(),
+    }
+}
+
+/// 显示模式文案。“自动适配”不附带具体尺寸，避免把期望值说成当前分辨率。
+pub fn display_label(display: DisplayMode) -> String {
+    match display {
+        DisplayMode::Auto => "自动适配".to_owned(),
+        DisplayMode::Fixed { width, height } => format!("{width}×{height}"),
+    }
+}
 
 /// Layout breakpoints from the reviewed interaction spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +135,91 @@ pub fn favorite_machines<'a>(
         .collect()
 }
 
+/// 侧栏分组。拖放落点与收藏规则都按分组区分：设计稿规定拖到收藏组即收藏，
+/// 从收藏组拖回主列表即取消收藏，所以“第几行”不能代替分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarGroup {
+    Favorites,
+    Machines,
+}
+
+/// 拖放后的收藏状态。
+///
+/// “拖回我的虚拟机即取消收藏”只适用于从收藏组拖回的机器：收藏行同时出现在两个
+/// 分组里，如果主列表内的普通重排也取消收藏，用户只是换个顺序就会丢掉收藏。
+pub fn drop_favorite_state(target: SidebarGroup, from: SidebarGroup, was_favorite: bool) -> bool {
+    match (target, from) {
+        (SidebarGroup::Favorites, _) => true,
+        (SidebarGroup::Machines, SidebarGroup::Favorites) => false,
+        (SidebarGroup::Machines, SidebarGroup::Machines) => was_favorite,
+    }
+}
+
+/// 让持久化的手动顺序覆盖全部可见机器。隐藏（被搜索过滤掉的）机器的相对位置保留，
+/// 新机器按可见顺序补在后面。拖拽与键盘移动都先走这一步，否则第一条命令会让
+/// 未列出的机器全部落到末尾。
+pub fn materialized_manual_order(
+    manual_order: &[MachineId],
+    visible: &[MachineId],
+) -> Vec<MachineId> {
+    let mut order: Vec<MachineId> = Vec::with_capacity(manual_order.len() + visible.len());
+    for id in manual_order {
+        if !order.contains(id) {
+            order.push(*id);
+        }
+    }
+    for id in visible {
+        if !order.contains(id) {
+            order.push(*id);
+        }
+    }
+    order
+}
+
+/// 把一次拖放投射到手动顺序上，返回新顺序；不可能有变化时返回 `None`。
+///
+/// `insert_before` 是**含拖动项的当前可见列表**里的下标，语义是“放到这一项之前”；
+/// 大于等于列表长度表示放到末尾。用含拖动项的坐柙是故意的：调用方（拖拽落点、
+/// 键盘移动）只需回答“放在哪一项前面”，不必先自己减掉拖动项，也就不会因为
+/// 减错一位而把一项搬到相邻位置的错误一侧。
+///
+/// 先把手动顺序补全为完整顺序，再把拖动项移到新的可见邻居旁边：这样被过滤掉的
+/// 机器不会因为一次拖拽而整体换位，落点也与拖动时看到的 1px 插入线一致。
+pub fn reorder_for_drop(
+    manual_order: &[MachineId],
+    visible: &[MachineId],
+    dragged: MachineId,
+    insert_before: usize,
+) -> Option<Vec<MachineId>> {
+    if visible.len() < 2 || !visible.contains(&dragged) {
+        return None;
+    }
+    let before = materialized_manual_order(manual_order, visible);
+    let mut ordered: Vec<MachineId> = before.iter().copied().filter(|id| *id != dragged).collect();
+    match visible
+        .get(insert_before)
+        .copied()
+        .filter(|id| *id != dragged)
+    {
+        Some(anchor) => {
+            let position = ordered.iter().position(|id| *id == anchor)?;
+            ordered.insert(position, dragged);
+        }
+        // 越过列表/组末尾：放到最后。
+        None if insert_before >= visible.len() => ordered.push(dragged),
+        // 锚点就是被拖动项自身：落到原位，回填后由下面的相等判断归为无变化。
+        None => {
+            let position = before.iter().position(|id| *id == dragged)?;
+            ordered.insert(position, dragged);
+        }
+    }
+    if ordered == before {
+        None
+    } else {
+        Some(ordered)
+    }
+}
+
 /// Move the selection in the navigation order. `delta` is -1/1 for arrow keys;
 /// `None` means nothing is selected and the first row should be chosen.
 pub fn move_selection(
@@ -171,6 +278,275 @@ pub fn selection_after_create(
     } else {
         current
     }
+}
+
+/// 键盘/菜单移动的插入下标（含被移动项的可见坐标，“放到哪一项之前”）。
+///
+/// 返回 `None` 表示已在可见首尾或该机器不在可见列表中：键盘移动不得把焦点
+/// 送出列表，也不能让过滤后的列表把隐藏机器当作邻居。拖拽与键盘共用同一套
+/// 插入语义，两者才不会给出不同的排序结果。
+pub fn move_insertion(visible: &[MachineId], id: MachineId, delta: isize) -> Option<usize> {
+    if delta == 0 {
+        return None;
+    }
+    let position = visible.iter().position(|candidate| *candidate == id)?;
+    if delta > 0 {
+        // 下移一位 = 放到“再下一项”之前；已经是最后一项则无法移动。
+        (position + 1 < visible.len()).then(|| (position + 2).min(visible.len()))
+    } else {
+        // 上移一位 = 放到上一项之前；已经在最前则无法移动。
+        (position > 0).then(|| position - 1)
+    }
+}
+
+/// 边缘自动滚动的下一拍偏移。
+///
+/// GPUI 的滚动偏移向下更负，合法区间是 `[-max_y, 0]`；`direction` 为 1 表示向
+/// 底部滚、-1 表示向顶部滚。返回 `None` 表示已经到边界：调用方必须据此停止，
+/// 否则拖拽停在尽头时定时任务会一直空转。
+pub fn edge_scroll_next(current_y: f32, max_y: f32, direction: i32, step: f32) -> Option<f32> {
+    if max_y <= 0. || direction == 0 {
+        return None;
+    }
+    let next = (current_y - step * direction as f32).clamp(-max_y, 0.);
+    if (next - current_y).abs() < f32::EPSILON {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// 配置页“热更新限制”的一行摘要。
+///
+/// 首屏只讲数量与当前状态，逐项字段名放在可展开的详情里：一整块分组说明长期
+/// 占着首屏，会把用户正要改的控件挤到折叠线以下。数字全部由 `effect_groups()`
+/// 推出，不另维护一张表。
+pub fn effect_summary(active: bool) -> String {
+    let groups = effect_groups();
+    let count = |effect: ChangeEffect| {
+        groups
+            .iter()
+            .find(|(candidate, _)| *candidate == effect)
+            .map(|(_, labels)| labels.len())
+            .unwrap_or(0)
+    };
+    let immediate = count(ChangeEffect::Immediate);
+    let next_start = count(ChangeEffect::NextStart);
+    let requires_stopped = count(ChangeEffect::RequiresStopped);
+    let immutable = count(ChangeEffect::Immutable);
+    if active {
+        format!(
+            "运行中：立即生效 {immediate} 项，{next_start} 项下次启动生效；{requires_stopped} 项需关机后改，{immutable} 项不可改"
+        )
+    } else {
+        format!(
+            "已关机：保存后即写入当前配置；{requires_stopped} 项需关机后改，{immutable} 项不可改"
+        )
+    }
+}
+
+/// 一个待生效字段的“当前值 / 待应用值”对照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRow {
+    pub field: ConfigField,
+    pub current: String,
+    pub pending: String,
+}
+
+/// 从机器投影生成待应用对照。
+///
+/// 当前值只取已提交的 `MachineSpec`，待应用值只取 `PendingChanges`：两者都是 P04
+/// 已持久化的状态，视图不自行推断“启动后大概会变成什么”。顺序跟随待生效列表
+/// （同字段去重后保留最后一次写入），所以界面与重启后的真实结果一致。
+pub fn pending_rows(machine: &Machine) -> Vec<PendingRow> {
+    machine
+        .pending()
+        .changes()
+        .iter()
+        .map(|change| PendingRow {
+            field: change.field,
+            current: spec_value(machine.spec(), change.field),
+            pending: change_value(change),
+        })
+        .collect()
+}
+
+/// 已提交配置字段的展示值。未建模或不可比较的字段给占位符，避免表格出现空行。
+fn spec_value(spec: &MachineSpec, field: ConfigField) -> String {
+    match field {
+        ConfigField::Name => spec.name.as_str().to_owned(),
+        ConfigField::Description => text_or_placeholder(&spec.description),
+        ConfigField::Guest => spec.guest.to_string(),
+        ConfigField::CpuCount => format!("{} 核", spec.cpu_count),
+        ConfigField::MemoryMib => memory_gib_label(spec.memory_mib),
+        ConfigField::DiskGib => format!("{} GB", spec.disk_gib),
+        ConfigField::Network => network_label(&spec.network),
+        ConfigField::Clipboard => spec.clipboard.label().to_owned(),
+        ConfigField::Display => display_label(spec.display),
+        ConfigField::Shares => shares_label(&spec.shares),
+        ConfigField::GuestTools => tools_label(spec.guest_tools),
+        ConfigField::Firmware => "由运行环境管理".to_owned(),
+        ConfigField::Image => spec
+            .image
+            .as_ref()
+            .map(|image| image.display_name.clone())
+            .unwrap_or_else(|| "未绑定".to_owned()),
+    }
+}
+
+/// 待应用条目的展示值。单位由字段决定，不靠猜测；类型不符时给占位符，
+/// 因为损坏的待生效记录会在保存/启动时被领域拒绝，界面不应自行修正它。
+fn change_value(change: &ConfigChange) -> String {
+    match (&change.value, change.field) {
+        (ConfigValue::Text(text), _) => text_or_placeholder(text),
+        (ConfigValue::Count(value), ConfigField::MemoryMib) => memory_gib_label(*value),
+        (ConfigValue::Count(value), ConfigField::CpuCount) => format!("{value} 核"),
+        (ConfigValue::Count(value), ConfigField::DiskGib) => format!("{value} GB"),
+        (ConfigValue::Count(value), _) => value.to_string(),
+        (ConfigValue::Network(mode), _) => network_label(mode),
+        (ConfigValue::Clipboard(policy), _) => policy.label().to_owned(),
+        (ConfigValue::Display(mode), _) => display_label(*mode),
+        (ConfigValue::Shares(shares), _) => shares_label(shares),
+        (ConfigValue::Toggle(enabled), _) => tools_label(*enabled),
+        (ConfigValue::Firmware(_), _) => "由运行环境管理".to_owned(),
+        (ConfigValue::Guest(guest), _) => guest.to_string(),
+        (ConfigValue::Image(image), _) => image
+            .as_ref()
+            .map(|image| image.display_name.clone())
+            .unwrap_or_else(|| "未绑定".to_owned()),
+    }
+}
+
+/// 空描述显示为占位符，而不是让对照表出现看不出差别的空行。
+fn text_or_placeholder(text: &str) -> String {
+    if text.trim().is_empty() {
+        "（空）".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// 共享目录对照只列挂载名：路径过长会挤掉“当前/待应用”两列的比较意义。
+fn shares_label(shares: &[taovm_domain::SharedFolder]) -> String {
+    if shares.is_empty() {
+        return "未配置共享目录".to_owned();
+    }
+    shares
+        .iter()
+        .map(|share| share.guest_name.clone())
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// Tools 的存储值是“意图”，不能显示成已安装。
+fn tools_label(enabled: bool) -> String {
+    if enabled {
+        "启用引导（未安装）".to_owned()
+    } else {
+        "未启用".to_owned()
+    }
+}
+
+/// 配置字段按生效时机分组，直接由 `ConfigField::effect()` 推导。
+///
+/// “哪些项能热更新”只能来自领域契约：视图若自建第二张表，就会在某个字段改效果
+/// 时静默说错话。空分组不返回，界面只展示实际存在的分类。
+pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
+    const EDITABLE: [ConfigField; 13] = [
+        ConfigField::Name,
+        ConfigField::Description,
+        ConfigField::Guest,
+        ConfigField::CpuCount,
+        ConfigField::MemoryMib,
+        ConfigField::DiskGib,
+        ConfigField::Network,
+        ConfigField::Clipboard,
+        ConfigField::Display,
+        ConfigField::Shares,
+        ConfigField::GuestTools,
+        ConfigField::Firmware,
+        ConfigField::Image,
+    ];
+    let mut groups = Vec::new();
+    for effect in [
+        ChangeEffect::Immediate,
+        ChangeEffect::NextStart,
+        ChangeEffect::RequiresStopped,
+        ChangeEffect::Immutable,
+    ] {
+        let labels: Vec<&'static str> = EDITABLE
+            .iter()
+            .filter(|field| field.effect() == effect)
+            .map(|field| field.label())
+            .collect();
+        if !labels.is_empty() {
+            groups.push((effect, labels));
+        }
+    }
+    groups
+}
+
+/// 当前窗口里可能吃掉输入、但不在工作台元素树内的弹层状态。
+///
+/// 模态对话框、菜单/下拉浮层与拖拽各自拥有输入：前两者是不同机制——对话框是
+/// `WindowState` 的模态层，菜单是 deferred popover，按 dialog 判定会让菜单期间的
+/// 快捷键穿透到底层。拖拽不是弹层，但它独占 Esc。把这些判断集中到一个值里，
+/// 适配器不必各写一份条件，也能在不建窗口的前提下单测。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OverlayState {
+    pub modal_open: bool,
+    /// 菜单、下拉等 deferred 浮层。由库自己的登记判定，不逐个菜单记账。
+    pub popup_open: bool,
+    /// 工作台自己持有实体的右键菜单（侧栏行与 58px 图标栏共用）。
+    ///
+    /// 它单独一项，而不是并进 `popup_open`：库的 raw deferred 层不一定能把焦点
+    /// 交给菜单，而工作台手上有菜单实体，可以不等焦点就直接关掉。
+    pub context_menu_open: bool,
+    pub dragging: bool,
+}
+
+/// Esc 应当先交给谁。顺序本身就是产品规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscOwner {
+    /// 正在拖拽行：先取消拖拽，不关闭任何层。
+    Drag,
+    /// 工作台自己的右键菜单：直接关，不依赖菜单是否持焦。
+    ContextMenu,
+    /// 库渲染的对话框/下拉：把 `Cancel` 转交焦点路径，由库关闭并还焦点。
+    LibraryLayer,
+    /// 没有弹层：按重命名 → 抽屉 → 搜索 → 提示的顺序关闭最内层。
+    Workbench,
+}
+
+impl OverlayState {
+    /// 弹层打开时根级快捷键整体让路，避免同一次按键同时作用于弹层与底层页面。
+    pub fn blocks_shortcuts(self) -> bool {
+        self.modal_open || self.popup_open || self.context_menu_open
+    }
+
+    /// Esc 的所有权判定。拖拽优先于弹层：拖拽期间的 Esc 不应关掉浮层。
+    ///
+    /// 右键菜单排在库弹层之前：它是工作台自己打开的，实体在手，能在菜单没有
+    /// 拿到键盘焦点时也可靠关闭（否则那次 Esc 会穿到底层的搜索/抽屉）。
+    pub fn esc_owner(self) -> EscOwner {
+        if self.dragging {
+            EscOwner::Drag
+        } else if self.context_menu_open {
+            EscOwner::ContextMenu
+        } else if self.modal_open || self.popup_open {
+            EscOwner::LibraryLayer
+        } else {
+            EscOwner::Workbench
+        }
+    }
+}
+
+/// 列表自身的导航键是否生效：只有列表容器自己持焦、且没有弹层时。
+///
+/// 内联重命名输入框是列表的子元素，键事件会冒泡到列表容器；不判断持焦者就会把
+/// “在输入框内移动光标”变成“切换选中并丢弃已输入内容”。搜索框、配置输入框同理。
+pub fn list_shortcuts_allowed(list_focused: bool, overlay: OverlayState) -> bool {
+    list_focused && !overlay.blocks_shortcuts()
 }
 
 /// Decision for closing the main window. Busy mutations and an open wizard are
@@ -542,6 +918,278 @@ mod tests {
         assert!(minimum.tight);
         assert!(minimum.compact_height);
         assert!(minimum.very_compact_height);
+    }
+
+    /// 待应用对照必须从两个已持久化来源取值，并按字段单位格式化：
+    /// 原始数字冒充 GB/核会让用户在保存前就做出错误的判断。
+    #[test]
+    fn pending_values_are_formatted_per_field() {
+        use taovm_domain::{ClipboardPolicy, ConfigChange, DisplayMode, NetworkMode, SharedFolder};
+
+        assert_eq!(change_value(&ConfigChange::memory_mib(32_768)), "32 GB");
+        assert_eq!(change_value(&ConfigChange::cpu_count(6)), "6 核");
+        assert_eq!(change_value(&ConfigChange::disk_gib(128)), "128 GB");
+        assert_eq!(
+            change_value(&ConfigChange::network(NetworkMode::bridged("en0").unwrap())),
+            "桥接 · en0"
+        );
+        assert_eq!(
+            change_value(&ConfigChange::clipboard(ClipboardPolicy::GuestToHost)),
+            ClipboardPolicy::GuestToHost.label()
+        );
+        assert_eq!(
+            change_value(&ConfigChange::display(
+                DisplayMode::fixed(2560, 1440).unwrap()
+            )),
+            "2560×1440"
+        );
+        assert_eq!(change_value(&ConfigChange::description("")), "（空）");
+        assert_eq!(
+            change_value(&ConfigChange::guest_tools(true)),
+            "启用引导（未安装）"
+        );
+        assert_eq!(
+            change_value(&ConfigChange::shares(vec![
+                SharedFolder::new("共享盘", "D:\\share", true).unwrap()
+            ])),
+            "共享盘"
+        );
+
+        // 没有待生效项时对照表为空：界面不得凭空造出“待应用”行。
+        let stopped = machine("暂存", GuestFamily::Linux, 10);
+        assert!(pending_rows(&stopped).is_empty());
+    }
+
+    /// 热更新说明只能由领域生效时机推导，且四个分类都要真实存在。
+    #[test]
+    fn effect_groups_follow_the_domain_table() {
+        let groups = effect_groups();
+        let labels = |effect: ChangeEffect| {
+            groups
+                .iter()
+                .find(|(candidate, _)| *candidate == effect)
+                .map(|(_, labels)| labels.clone())
+                .unwrap_or_default()
+        };
+        assert!(labels(ChangeEffect::Immediate).contains(&"名称"));
+        assert!(labels(ChangeEffect::Immediate).contains(&"剪贴板"));
+        assert!(labels(ChangeEffect::NextStart).contains(&"内存"));
+        assert!(labels(ChangeEffect::NextStart).contains(&"处理器"));
+        assert!(labels(ChangeEffect::RequiresStopped).contains(&"固件"));
+        assert!(labels(ChangeEffect::RequiresStopped).contains(&"安装镜像"));
+        assert!(labels(ChangeEffect::Immutable).contains(&"系统与架构"));
+        // 分类顺序固定：说明文字先讲“立即生效”，再讲限制。
+        assert_eq!(
+            groups.first().map(|(effect, _)| *effect),
+            Some(ChangeEffect::Immediate)
+        );
+    }
+
+    /// 拖放投射：过滤后的列表只能重排可见邻居，隐藏机器保持相对位置。
+    #[test]
+    fn drop_projection_keeps_hidden_machines_in_place() {
+        let a = MachineId::new_v4();
+        let b = MachineId::new_v4();
+        let c = MachineId::new_v4();
+        let all = [a, b, c];
+
+        // 未持久化手动顺序时先补全，再做移动（首条命令不应跳到末尾）。
+        // insert_before=2 表示放到 C 之前，所以结果是 [B, A, C]。
+        let order = reorder_for_drop(&[], &all, a, 2).expect("moving is a change");
+        assert_eq!(order, vec![b, a, c]);
+
+        // 搜索过滤掉 B：把 C 拖到最前，B 仍留在 A 之后。
+        let visible = [a, c];
+        let order = reorder_for_drop(&all, &visible, c, 0).expect("moving is a change");
+        assert_eq!(order, vec![c, a, b]);
+
+        // 拖到自己上方与放到末尾（已在末尾）都是空操作：不得写入相同顺序。
+        assert_eq!(reorder_for_drop(&all, &all, a, 0), None);
+        assert_eq!(reorder_for_drop(&all, &all, c, 3), None);
+        // 从收藏组拖回主列表末尾仍然有效（C 不在末尾时）。
+        assert_eq!(
+            reorder_for_drop(&all, &all, b, 3),
+            Some(vec![a, c, b]),
+            "dropping after the last row appends"
+        );
+        // 拖动项不在可见列表里（例如已被删除）时什么都不做。
+        assert_eq!(reorder_for_drop(&all, &visible, b, 0), None);
+    }
+
+    /// 拖放后的收藏状态：拖到收藏组即收藏；只有从收藏组拖回主列表才取消收藏；
+    /// 主列表内的普通重排保持现状。
+    #[test]
+    fn drop_into_favorites_only_toggles_from_the_favorites_group() {
+        use SidebarGroup::{Favorites, Machines};
+        assert!(drop_favorite_state(Favorites, Machines, false));
+        assert!(drop_favorite_state(Favorites, Favorites, true));
+        assert!(!drop_favorite_state(Machines, Favorites, true));
+        // 非收藏行在主列表内重排：保持“非收藏”，不能被顺手收藏。
+        assert!(!drop_favorite_state(Machines, Machines, false));
+        // 收藏行在主列表内重排：保留收藏。
+        assert!(drop_favorite_state(Machines, Machines, true));
+    }
+
+    /// 键盘替代与拖放共用插入语义，并在首尾拒绝移动。
+    #[test]
+    fn keyboard_move_insertion_matches_the_drag_rules() {
+        let a = MachineId::new_v4();
+        let b = MachineId::new_v4();
+        let c = MachineId::new_v4();
+        let all = [a, b, c];
+
+        // 插入下标是“放到哪一项之前”，越过末尾即追加。
+        assert_eq!(move_insertion(&all, b, -1), Some(0));
+        assert_eq!(move_insertion(&all, b, 1), Some(3));
+        // 首尾与零位移都是无操作，不能把选中送出列表。
+        assert_eq!(move_insertion(&all, a, -1), None);
+        assert_eq!(move_insertion(&all, c, 1), None);
+        assert_eq!(move_insertion(&all, b, 0), None);
+        // 过滤后只剩一台时无法移动。
+        assert_eq!(move_insertion(&[b], b, 1), None);
+
+        let down = move_insertion(&all, b, 1).expect("B can move down");
+        assert_eq!(
+            reorder_for_drop(&all, &all, b, down),
+            Some(vec![a, c, b]),
+            "one visible step down swaps with the next row only"
+        );
+        let up = move_insertion(&all, c, -1).expect("C can move up");
+        assert_eq!(
+            reorder_for_drop(&all, &all, c, up),
+            Some(vec![a, c, b]),
+            "one visible step up swaps with the previous row only"
+        );
+    }
+
+    /// 边缘自动滚动的方向与边界：向下偏移更负，滚到尽头必须返回 None 以停任务。
+    #[test]
+    fn edge_scroll_moves_toward_the_requested_edge_and_stops_there() {
+        // 向下：偏移从 0 变负。
+        assert_eq!(edge_scroll_next(0., 100., 1, 14.), Some(-14.));
+        assert_eq!(edge_scroll_next(-14., 100., 1, 14.), Some(-28.));
+        // 向上：偏移向 0 回。
+        assert_eq!(edge_scroll_next(-28., 100., -1, 14.), Some(-14.));
+        // 已在两端：停止，不产生空转的一拍。
+        assert_eq!(edge_scroll_next(0., 100., -1, 14.), None);
+        assert_eq!(edge_scroll_next(-100., 100., 1, 14.), None);
+        // 内容不足一屏（max=0）或方向非法：没有可滚动空间。
+        assert_eq!(edge_scroll_next(0., 0., 1, 14.), None);
+        assert_eq!(edge_scroll_next(-8., 100., 0, 14.), None);
+        // 最后一拍夹在边界上，不越过无效区间。
+        assert_eq!(edge_scroll_next(-95., 100., 1, 14.), Some(-100.));
+    }
+
+    /// 热更新限制摘要随状态变化，且数字必须与分组一致；逐项名称只在详情里。
+    #[test]
+    fn effect_summary_reflects_the_machine_state() {
+        let running = effect_summary(true);
+        assert!(running.starts_with("运行中："));
+        assert!(running.contains("立即生效 3 项"));
+        assert!(running.contains("下次启动生效"));
+        assert!(running.contains("需关机后改"));
+        assert!(running.contains("不可改"));
+        // 摘要不列具体字段名：那是详情的内容，列出来又会把首屏撑高。
+        assert!(!running.contains("处理器"));
+
+        let stopped = effect_summary(false);
+        assert!(stopped.starts_with("已关机："));
+        assert!(stopped.contains("保存后即写入当前配置"));
+        // 同一份分组数据：两个状态的不可改项数量一致。
+        let immutable = effect_groups()
+            .iter()
+            .find(|(effect, _)| *effect == ChangeEffect::Immutable)
+            .map(|(_, labels)| labels.len())
+            .unwrap_or(0);
+        assert!(stopped.contains(&format!("{immutable} 项不可改")));
+    }
+
+    /// 弹层打开时根级快捷键让路；Esc 总是先取消拖拽，再交给弹层自己处理。
+    #[test]
+    fn overlays_block_shortcuts_and_own_escape_first() {
+        let idle = OverlayState::default();
+        assert!(!idle.blocks_shortcuts());
+        assert_eq!(idle.esc_owner(), EscOwner::Workbench);
+
+        let dragging = OverlayState {
+            dragging: true,
+            ..OverlayState::default()
+        };
+        assert!(!dragging.blocks_shortcuts());
+        assert_eq!(dragging.esc_owner(), EscOwner::Drag);
+
+        let modal = OverlayState {
+            modal_open: true,
+            ..OverlayState::default()
+        };
+        assert!(modal.blocks_shortcuts());
+        assert_eq!(modal.esc_owner(), EscOwner::LibraryLayer);
+
+        // 菜单/下拉是 deferred popover，不是 dialog；它也必须让快捷键让路，
+        // 否则同样的组合键会同时命中菜单与底层侧栏。
+        let popup = OverlayState {
+            popup_open: true,
+            ..OverlayState::default()
+        };
+        assert!(popup.blocks_shortcuts());
+        assert_eq!(popup.esc_owner(), EscOwner::LibraryLayer);
+
+        // 工作台自己的右键菜单优先于其它库弹层：它手上持有菜单实体，即使菜单
+        // 没拿到键盘焦点也能关闭，所以不能只当作“库自己会处理”。
+        let context_menu = OverlayState {
+            context_menu_open: true,
+            ..OverlayState::default()
+        };
+        assert!(context_menu.blocks_shortcuts());
+        assert_eq!(context_menu.esc_owner(), EscOwner::ContextMenu);
+
+        // 拖拽优先：在拖拽中打开不了对话框，但顺序仍是产品规则。
+        let both = OverlayState {
+            modal_open: true,
+            dragging: true,
+            ..OverlayState::default()
+        };
+        assert!(both.blocks_shortcuts());
+        assert_eq!(both.esc_owner(), EscOwner::Drag);
+
+        // 拖拽中的 Esc 也不能先关右键菜单。
+        let drag_over_menu = OverlayState {
+            context_menu_open: true,
+            dragging: true,
+            ..OverlayState::default()
+        };
+        assert_eq!(drag_over_menu.esc_owner(), EscOwner::Drag);
+    }
+
+    /// 列表导航只在列表容器自己持焦时生效：内联重命名/搜索框是列表后代，
+    /// 键事件会冒泡上来，不判断持焦者就会把编辑中的方向键变成切换选中。
+    #[test]
+    fn list_navigation_requires_the_list_itself_to_hold_focus() {
+        let idle = OverlayState::default();
+        assert!(list_shortcuts_allowed(true, idle));
+        assert!(!list_shortcuts_allowed(false, idle));
+        // 弹层打开时即使列表还持有旧焦点也不得响应。
+        let popup = OverlayState {
+            popup_open: true,
+            ..OverlayState::default()
+        };
+        assert!(!list_shortcuts_allowed(true, popup));
+        let context_menu = OverlayState {
+            context_menu_open: true,
+            ..OverlayState::default()
+        };
+        assert!(!list_shortcuts_allowed(true, context_menu));
+        let modal = OverlayState {
+            modal_open: true,
+            ..OverlayState::default()
+        };
+        assert!(!list_shortcuts_allowed(true, modal));
+        // 拖拽不算弹层，列表仍需自己持焦；取消拖拽由 Esc 单独处理。
+        let dragging = OverlayState {
+            dragging: true,
+            ..OverlayState::default()
+        };
+        assert!(list_shortcuts_allowed(true, dragging));
     }
 
     /// Formatting is shared by overview and config; the labels must not imply

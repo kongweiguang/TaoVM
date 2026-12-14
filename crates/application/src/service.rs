@@ -289,8 +289,45 @@ impl MachineService {
         Ok(UpdateResult { machine, outcomes })
     }
 
-    /// Start one machine.
+    /// 撤销全部待生效更改，返回被移除的字段作为结果。
     ///
+    /// 运行中的延迟字段无法通过“再次提交当前值”撤销：那会重新记录一条待生效项，
+    /// 用户也就永远清不掉它。因此提供一个原子用例，只删待生效列表、不改已提交的
+    /// spec。没有待生效项时直接返回当前记录，不写库也不推进修订，避免界面上的过时
+    /// 按钮制造一次空写入。
+    pub fn discard_pending(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        cancel: &CancelToken,
+    ) -> Result<UpdateResult, ServiceError> {
+        cancel.check()?;
+        let machine = self.load_required(id)?;
+        if machine.revision() != expected_revision {
+            return Err(ServiceError::stale_revision(machine.revision()));
+        }
+        let fields = machine.pending().fields();
+        if fields.is_empty() {
+            return Ok(UpdateResult {
+                machine,
+                outcomes: Vec::new(),
+            });
+        }
+        let (machine, removed) = self.mutate(id, expected_revision, cancel, |machine, now| {
+            Ok(machine.discard_pending(&fields, now)?)
+        })?;
+        let outcomes = removed
+            .into_iter()
+            .map(|field| ChangeOutcome {
+                field,
+                effect: field.effect(),
+                applied: false,
+            })
+            .collect();
+        Ok(UpdateResult { machine, outcomes })
+    }
+
+    /// Start one machine.    ///
     /// The intent is persisted first. An engine error that proves nothing started
     /// (no backend / explicit rejection) rolls back to `Stopped`; an uncertain
     /// failure or an inconsistent observation leaves the intent in place for a

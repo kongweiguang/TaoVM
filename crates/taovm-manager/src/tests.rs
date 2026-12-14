@@ -21,7 +21,7 @@ use taovm_application::install::{
 };
 use taovm_application::{
     AppearanceMode, BindRuntimeRequest, DownloadReuseReason, ImageDownloadOutcome,
-    ImageDownloadRequest, NoopDownloadObserver, ServiceErrorCode,
+    ImageDownloadRequest, MachineSort, NoopDownloadObserver, ServiceErrorCode,
 };
 use taovm_domain::{
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
@@ -243,6 +243,10 @@ fn creates_saves_switches_and_reopens_real_state() {
         appearance: AppearanceMode::Dark,
         sidebar_width: 280.,
         last_selected: Some(macos.id()),
+        // 手动排序必须跟随偏好文件重启保留：工作台的拖拽/上下移只写这份视图状态，
+        // 机器记录不保存列表顺序。
+        sort: MachineSort::Manual,
+        manual_order: vec![macos.id(), windows.id()],
         favorites: vec![windows.id()],
         window: Some(taovm_application::WindowGeometry {
             x: 40.,
@@ -272,6 +276,8 @@ fn creates_saves_switches_and_reopens_real_state() {
     assert_eq!(loaded.appearance, AppearanceMode::Dark);
     assert_eq!(loaded.sidebar_width, 280.);
     assert_eq!(loaded.last_selected, Some(macos.id()));
+    assert_eq!(loaded.sort, MachineSort::Manual);
+    assert_eq!(loaded.manual_order, vec![macos.id(), windows.id()]);
     assert!(loaded.is_favorite(windows.id()));
     assert_eq!(
         loaded.window,
@@ -295,6 +301,31 @@ fn creates_saves_switches_and_reopens_real_state() {
         Some(16_384),
         "projection must be rebuilt from the authoritative row"
     );
+}
+
+/// 没有待生效项时“放弃待应用更改”不写库、不推进修订；旧修订仍被拒绝。
+///
+/// 管理器层无法把机器跑起来（本轮没有引擎），所以这里固定的是接线与 CAS：
+/// 真正的待生效投影与撤销语义在 domain/application 的用例里覆盖。
+#[test]
+fn discard_pending_without_pending_changes_writes_nothing() {
+    let root = TempRoot::new("discard-pending");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "无待生效"))
+        .unwrap();
+
+    let result = backend
+        .discard_pending(machine.id(), machine.revision())
+        .unwrap();
+    assert!(result.outcomes.is_empty());
+    assert_eq!(result.machine.revision(), machine.revision());
+
+    let stale = backend
+        .discard_pending(machine.id(), machine.revision() + 9)
+        .unwrap_err();
+    assert_eq!(stale.code(), ServiceErrorCode::StaleRevision);
 }
 
 /// Invalid domain values and duplicate names must be refused before a row is

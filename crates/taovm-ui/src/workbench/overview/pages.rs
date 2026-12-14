@@ -40,14 +40,17 @@ impl Workbench {
     }
 
     /// Activity page: no persisted event reader exists in the UI API, so the page
-    /// says exactly that rather than inventing a timeline.
+    /// says exactly that rather than inventing a timeline. The previous copy
+    /// claimed records would appear once the system ran, which was not true:
+    /// nothing in this build writes or reads a machine event stream.
     pub(super) fn render_activity(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
         components::empty_state(
             cx,
             IconName::Inbox,
             "还没有活动记录",
             format!(
-                "「{}」的电源、配置和任务记录会在系统安装并运行后显示在这里。",
+                "「{}」的电源、配置与任务变更目前不会在这里汇总：本版本还没有事件读取用例，\
+                 记录只在机器快照里保留最新状态。",
                 machine.name().as_str()
             ),
             None,

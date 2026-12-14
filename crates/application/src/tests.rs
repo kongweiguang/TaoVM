@@ -684,6 +684,62 @@ fn lifecycle_applies_pending_only_after_a_successful_start() {
     );
 }
 
+/// 撤销待生效更改只影响待生效投影：spec 不变，旧修订仍被拒绝，空撤销不写入。
+///
+/// 这是工作台“放弃待应用更改”的回归保护：在运行中重复提交当前值只会再记一条
+/// 待生效项，所以必须有一条专门的用例路径。
+#[test]
+fn discard_pending_changes_undoes_only_the_deferred_projection() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768), ConfigChange::cpu_count(6)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(updated.machine.pending().len(), 2);
+
+    // 旧修订被拒绝，避免界面上过时的按钮覆盖已生效的记录。
+    let stale = h
+        .service
+        .discard_pending(
+            machine.id(),
+            started.machine.revision(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(stale.code(), ServiceErrorCode::StaleRevision);
+
+    let discarded = h
+        .service
+        .discard_pending(
+            machine.id(),
+            updated.machine.revision(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(discarded.machine.pending().is_empty());
+    assert_eq!(discarded.machine.spec().memory_mib, 16_384);
+    assert_eq!(discarded.machine.spec().cpu_count, 8);
+    assert_eq!(discarded.machine.state(), LifecycleState::Running);
+    assert_eq!(discarded.outcomes.len(), 2);
+    assert!(discarded.outcomes.iter().all(|outcome| !outcome.applied));
+
+    // 再次撤销是无操作：不推进修订，也不产生新的结果。
+    let revision = discarded.machine.revision();
+    let again = h
+        .service
+        .discard_pending(machine.id(), revision, &CancelToken::new())
+        .unwrap();
+    assert!(again.outcomes.is_empty());
+    assert_eq!(again.machine.revision(), revision);
+}
+
 /// An inconsistent engine answer must not be turned into "stopped"; the intent
 /// stays persisted and recovery reconciles it from a later observation.
 #[test]

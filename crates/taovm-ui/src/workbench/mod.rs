@@ -32,7 +32,7 @@ use crate::{
 };
 use ::gpui::{
     AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement as _,
-    Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    Pixels, Render, ScrollHandle, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
@@ -143,8 +143,13 @@ pub(super) enum BusyKind {
 
 /// Inline rename input plus its event subscription. Dropping the value cancels
 /// the input and unregisters the callback.
+///
+/// The group is stored because a favorite appears in both sidebar groups: without
+/// it both copies of the row would render the same `Input` entity (one machine,
+/// two editors, duplicate element ids).
 struct RenameState {
     machine_id: MachineId,
+    group: crate::model::SidebarGroup,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -214,6 +219,11 @@ pub struct Workbench {
     startup_notices: Vec<String>,
     focus_handle: FocusHandle,
     list_focus: FocusHandle,
+    /// 侧栏开关自己的焦点句柄：抽屉/侧栏收起后焦点要回到开关（设计稿 6.3），
+    /// 不能只是把焦点丢回根元素。
+    sidebar_toggle_focus: FocusHandle,
+    /// 收起侧栏前列表是否有焦点。重新展开时恢复它，而不是每次都跳到搜索框。
+    sidebar_restore_list_focus: bool,
     search: Entity<InputState>,
     /// Image library toolbar inputs. They live with the view so switching pages or
     /// opening the wizard never loses a path the user was about to import.
@@ -253,6 +263,13 @@ pub struct Workbench {
     rename: Option<RenameState>,
     rename_error: Option<UiError>,
     config: Option<ConfigEditor>,
+    /// 配置页“热更新限制”详情是否展开。只影响首屏高度，不持久化。
+    config_limits_open: bool,
+    /// 保存或放弃待应用更改后，下一帧把焦点放回配置搜索框。
+    ///
+    /// 被点击的按钮会因结果变化而被移除或变灰，焦点留在已卸载的控件上会让
+    /// 下一次 Tab 从窗口根重新开始，失去“保存后接着改”的键盘路径。
+    config_focus_pending: bool,
     installation: installation::InstallationPanel,
     /// 互通页取景器：只在用户打开互通页或执行互通动作时使用。
     interop: interop::InteropPanel,
@@ -268,6 +285,21 @@ pub struct Workbench {
     /// P10 每台机器最多一个桌面观察窗口；关闭窗口不停止虚拟机。
     desktop_windows: HashMap<MachineId, AnyWindowHandle>,
     sidebar_drag: Option<SidebarDragStart>,
+    /// 行拖拽的当前可视落点；为空表示没有正在预览的落点。
+    sidebar_drop: Option<sidebar::SidebarDropTarget>,
+    /// 右键菜单（侧栏行与图标栏共用）的浮层登记与关闭入口。
+    ///
+    /// gpui-kit 的 `ContextMenu` 用 raw deferred 层渲染，不会登记到库的“打开的
+    /// 浮层”表；菜单期间根级动作可能落到上次持焦的列表上。这里补一份同表登记，
+    /// 同时留下菜单实体，让 Esc 在菜单没拿到键盘焦点时也能关掉它。
+    context_menu: sidebar::ContextMenuSlot,
+
+    /// 侧栏列表的滚动句柄。拖到上下边缘时按此句柄滚动视口。
+    list_scroll: ScrollHandle,
+    /// 边缘自动滚动的代次。启动、停止与换方向都会递增，旧任务看到代差即退出。
+    edge_scroll_generation: u64,
+    /// 当前自动滚动方向：-1 向上、1 向下；`None` 表示没在滚。
+    edge_scroll_direction: Option<i32>,
     _subscriptions: Vec<Subscription>,
     _appearance_subscription: Subscription,
 }
@@ -291,6 +323,7 @@ impl Workbench {
 
         let focus_handle = cx.focus_handle();
         let list_focus = cx.focus_handle();
+        let sidebar_toggle_focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索虚拟机"));
         let image_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索镜像"));
         let image_path = cx.new(|cx| {
@@ -426,6 +459,8 @@ impl Workbench {
             startup_notices,
             focus_handle,
             list_focus,
+            sidebar_toggle_focus,
+            sidebar_restore_list_focus: false,
             search,
             image_search,
             image_path,
@@ -454,6 +489,8 @@ impl Workbench {
             rename: None,
             rename_error: None,
             config: None,
+            config_limits_open: false,
+            config_focus_pending: false,
             installation: installation::InstallationPanel::default(),
             interop: interop::InteropPanel::default(),
             toast: None,
@@ -467,6 +504,11 @@ impl Workbench {
             settings_entity: None,
             desktop_windows: HashMap::new(),
             sidebar_drag: None,
+            sidebar_drop: None,
+            context_menu: sidebar::ContextMenuSlot::default(),
+            list_scroll: ScrollHandle::new(),
+            edge_scroll_generation: 0,
+            edge_scroll_direction: None,
             _subscriptions: subscriptions,
             _appearance_subscription: appearance_subscription,
         }
@@ -572,6 +614,13 @@ impl Workbench {
     /// Bindings are registered by the desktop entry before opening the window.
     /// Input-context duplicates keep TaoVM's search and Esc authoritative while
     /// the text field is focused.
+    ///
+    /// Esc 故意保持一个无 context 的绑定（再加一个输入框变体）。GPUI 把“无 context”
+    /// 与“最深 context”视为同一深度、同深度后注册者胜出，所以它确实会赢过
+    /// gpui-kit 在 `Dialog`/`Popover`/`PopupMenu` 上注册的 `Cancel`。因此 Esc 的
+    /// 流转不能依赖库自己收到按键：`CloseOverlay` 必须按 `EscOwner` 把弹层那一层
+    /// 重新派发成 `Cancel`（见 `close_overlay`）。反过来，如果改成带上下文谓词的
+    /// 写法，焦点落在根元素（context 栈为空）时谓词无法匹配，Esc 会完全失效。
     pub fn key_bindings() -> Vec<KeyBinding> {
         let input_context = Some(shortcuts::INPUT_CONTEXT);
         vec![
@@ -661,7 +710,12 @@ impl Workbench {
             return false;
         }
         if self.selected == Some(id) {
-            window.focus(&self.list_focus, cx);
+            // 只把焦点交给真实渲染中的列表：侧栏收起成图标栏或窄窗抽屉关闭时，
+            // 列表不在渲染树里，聚焦一个渲染树外的句柄会让窗口失去焦点，
+            // 之后 Esc 无处可去（右键图标栏最常用的是已选中那台）。
+            if self.list_focus.is_rendered(window) {
+                window.focus(&self.list_focus, cx);
+            }
             return true;
         }
         self.selected = Some(id);
@@ -672,9 +726,14 @@ impl Workbench {
         self.image_rebind_open = false;
         if window.bounds().size.width < px(900.) {
             self.preferences.sidebar_collapsed = true;
-            window.focus(&self.focus_handle, cx);
-        } else {
+            self.sidebar_restore_list_focus = false;
+            self.focus_sidebar_toggle(window, cx);
+        } else if self.list_focus.is_rendered(window) {
             window.focus(&self.list_focus, cx);
+        } else {
+            // 侧栏收起成图标栏时列表不在渲染树里：把焦点交给根元素，
+            // 而不是一个看不见的列表句柄。
+            window.focus(&self.focus_handle, cx);
         }
         self.persist_preferences(cx);
         cx.notify();
@@ -853,14 +912,36 @@ impl Workbench {
 
     /// Toggle the sidebar. In the narrow layout this opens/closes the drawer; in
     /// the wide layout it switches between the full list and the 58px rail.
+    ///
+    /// 收起后焦点必须落到侧栏开关（设计稿 6.1/6.3），否则焦点留在刚被隐藏的
+    /// 控件上，下一次 Tab 会从看不见的位置开始；展开则恢复到收起前的列表焦点，
+    /// 没有列表焦点时下一个可交互元素是搜索框。
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preferences.sidebar_collapsed = !self.preferences.sidebar_collapsed;
         if self.preferences.sidebar_collapsed {
             self.search_focus_pending = false;
+            self.sidebar_restore_list_focus = self.list_focus.is_focused(window);
+            self.focus_sidebar_toggle(window, cx);
+        } else {
+            if std::mem::take(&mut self.sidebar_restore_list_focus) {
+                self.focus_list_pending = true;
+            } else {
+                self.search_focus_pending = true;
+            }
+            window.focus(&self.focus_handle, cx);
         }
-        window.focus(&self.focus_handle, cx);
         self.persist_preferences(cx);
         cx.notify();
+    }
+
+    /// 把焦点交给侧栏开关。开关始终在标题栏里，抽屉关闭后是唯一可用的
+    /// “重新展开”入口。
+    fn focus_sidebar_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_toggle_focus.is_rendered(window) {
+            window.focus(&self.sidebar_toggle_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     /// Focus the search field. When the sidebar is collapsed or the search field
@@ -903,9 +984,37 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Esc closes the innermost state the workbench owns: an inline rename, then
-    /// a search query, then a transient toast. It never quits the application.
+    /// Esc closes the innermost state the workbench owns: a context menu, an
+    /// inline rename, a drawer, a search query, then a transient toast. It never
+    /// quits the application.
+    ///
+    /// 弹层分支不“假设库自己会处理”：右键菜单由工作台持有实体，直接关；库渲染的
+    /// 对话框/下拉则把 `Cancel` 重新派发回焦点路径，让库的关闭与焦点恢复逻辑生效。
+    /// 两者都不允许掉到底层去清搜索或收抽屉，那会让一次 Esc 同时做两件事。
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.overlay_state(window, cx).esc_owner() {
+            crate::model::EscOwner::Drag => {
+                // 拖拽中 Esc 只取消拖拽：不改变顺序，也不关闭背后的任何层。
+                cx.stop_active_drag(window);
+                self.sidebar_drop = None;
+                self.stop_edge_autoscroll();
+                cx.notify();
+                return;
+            }
+            crate::model::EscOwner::ContextMenu => {
+                // 菜单若在判定与关闭之间已被库自己关掉，就当作没有弹层，继续关下层。
+                if self.dismiss_context_menu(window, cx) {
+                    return;
+                }
+            }
+            crate::model::EscOwner::LibraryLayer => {
+                // 对话框/下拉的关闭、子菜单链与焦点回位都是库的职责。这里只把
+                // `Cancel` 重新派发给焦点路径，不自己去猜哪一层该关。
+                window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+                return;
+            }
+            crate::model::EscOwner::Workbench => {}
+        }
         if self.rename.is_some() {
             self.cancel_rename(window, cx);
             return;
@@ -915,7 +1024,8 @@ impl Workbench {
         if window.bounds().size.width < px(900.) && !self.preferences.sidebar_collapsed {
             self.preferences.sidebar_collapsed = true;
             self.search_focus_pending = false;
-            window.focus(&self.focus_handle, cx);
+            self.sidebar_restore_list_focus = false;
+            self.focus_sidebar_toggle(window, cx);
             self.persist_preferences(cx);
             cx.notify();
             return;
@@ -942,8 +1052,35 @@ impl Workbench {
         }
     }
 
-    /// Start an inline rename for the selected row.
+    /// Start an inline rename for the selected row from a path without a rendered
+    /// group (F2, row menu).
+    ///
+    /// 分组决定编辑器渲染在哪里：优先“我的虚拟机”；该组被折叠而机器又在收藏
+    /// 组时改到收藏组，否则编辑器会落在用户看不到的那一份行上。
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let group = if self.preferences.machines_collapsed
+            && self
+                .selected
+                .is_some_and(|id| self.preferences.is_favorite(id))
+        {
+            crate::model::SidebarGroup::Favorites
+        } else {
+            crate::model::SidebarGroup::Machines
+        };
+        self.begin_rename_in(group, window, cx);
+    }
+
+    /// Start the inline rename inside the group the user actually clicked.
+    ///
+    /// The group is recorded so only one of the two copies of a favorite row
+    /// renders the editor; rendering it in both would mount the same input entity
+    /// twice and show two synchronised editors for one machine.
+    fn begin_rename_in(
+        &mut self,
+        group: crate::model::SidebarGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy.is_some() || self.rename.is_some() {
             return;
         }
@@ -972,6 +1109,7 @@ impl Workbench {
         );
         self.rename = Some(RenameState {
             machine_id,
+            group,
             input: input.clone(),
             _subscription: subscription,
         });
@@ -1410,6 +1548,7 @@ impl Workbench {
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let weak = weak.clone();
+            let keep_weak = weak.clone();
             dialog.title("退出 TaoVM？").width(width).child(
                 v_flex()
                     .gap_3()
@@ -1428,7 +1567,11 @@ impl Workbench {
                                 Button::new("exit-keep-editing")
                                     .secondary()
                                     .label("继续编辑")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    .on_click(move |_, window, cx| {
+                                        Workbench::close_dialog_with_focus(
+                                            &keep_weak, window, cx,
+                                        )
+                                    }),
                             )
                             .child(
                                 Button::new("exit-discard")
@@ -1505,24 +1648,108 @@ impl Workbench {
         }
     }
 
+    /// 弹层关闭后的焦点落点。
+    ///
+    /// GPUI Kit 会把焦点还给“打开弹层时的焦点持有者”；如果那个控件已经卸载
+    /// （例如从下拉菜单打开对话框后菜单已关闭），或当时根本没有焦点，关闭后就
+    /// 没有落点，Tab 会从列表之外重新开始。这里只在“焦点不在任何已渲染控件上”
+    /// 时补一个合理目标，不抢库已经还好的焦点。
+    fn focus_after_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let restored = window
+            .focused(cx)
+            .is_some_and(|handle| handle.is_rendered(window));
+        if restored {
+            return;
+        }
+        if self.list_focus.is_rendered(window) {
+            window.focus(&self.list_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
+    /// 关闭当前对话框，并在需要时补上焦点落点。对话框的关闭按钮统一走这里，
+    /// 避免每个按钮各写一份“关完就没焦点”的路径。
+    pub(super) fn close_dialog_with_focus(
+        weak: &::gpui::WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.close_dialog(cx);
+        if let Some(this) = weak.upgrade() {
+            this.update(cx, |this, cx| this.focus_after_overlay(window, cx));
+        }
+    }
+
     /// Action adapters. Every keyboard path lands in the same method as the
     /// button path, so the two cannot drift.
+    ///
+    /// 每个适配器先问一遍弹层状态：模态对话框打开时同一次按键不得再操作底层
+    /// 页面（例如在“退出确认”上按 Ctrl+B 不应收起背后的侧栏）。
+    fn overlay_state(&self, window: &mut Window, cx: &mut App) -> crate::model::OverlayState {
+        // 排序、外观、更多等下拉菜单由 gpui-kit 的 `Popover` 渲染，打开时向库的
+        // deferred 浮层登记表登记、关闭时注销；右键菜单由 `ContextMenu` 用 raw
+        // deferred 层渲染，库不登记它，所以工作台在菜单实体建好时自己往同一张表里
+        // 登记（见 `ContextMenuSlot::attach`）。这里只查表，不逐个菜单记账：漏记一个
+        // 就留一条快捷键穿透路径。
+        let popup_open = cx.has_global::<gpui_kit::base::GlobalState>()
+            && gpui_kit::base::GlobalState::is_in_deferred_context(cx);
+        // 自己的右键菜单单独一类：它可能没拿到键盘焦点，库的 `Cancel` 就到不了它，
+        // 所以 Esc 必须由工作台用实体直接关。
+        let context_menu_open = self.context_menu.is_open(cx);
+        crate::model::OverlayState {
+            modal_open: window.has_active_dialog(cx),
+            popup_open,
+            context_menu_open,
+            dragging: cx.has_active_drag(),
+        }
+    }
+
+    /// 关闭工作台自己的右键菜单，并把焦点送回可见的列表或侧栏开关。
+    ///
+    /// 菜单没持焦时库记录的“关闭后恢复目标”可能是已不存在的控件，所以这里只给一个
+    /// 确定存在的落点（列表渲染中优先，否则根元素）；菜单自己 emit 关闭事件，层与
+    /// 子菜单的收尾仍由 gpui-kit 负责。
+    fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.context_menu.dismiss(cx) {
+            return false;
+        }
+        if self.list_focus.is_rendered(window) {
+            window.focus(&self.list_focus, cx);
+        } else if self.sidebar_toggle_focus.is_rendered(window) {
+            window.focus(&self.sidebar_toggle_focus, cx);
+        } else {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn on_toggle_sidebar(
         &mut self,
         _: &ToggleSidebar,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay_state(window, cx).blocks_shortcuts() {
+            return;
+        }
         self.toggle_sidebar(window, cx);
     }
 
     /// Action adapter for Ctrl/Cmd+F.
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_state(window, cx).blocks_shortcuts() {
+            return;
+        }
         self.focus_search(window, cx);
     }
 
     /// Action adapter for Ctrl/Cmd+N.
     fn on_new_machine(&mut self, _: &NewMachine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_state(window, cx).blocks_shortcuts() {
+            return;
+        }
         self.open_wizard(window, cx);
     }
 
@@ -1534,6 +1761,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay_state(window, cx).blocks_shortcuts() {
+            return;
+        }
         if self.search.read(cx).focus_handle(cx).is_focused(window) || self.rename.is_some() {
             return;
         }
@@ -1548,18 +1778,42 @@ impl Workbench {
     /// F1 opens the in-app reference. It is the only place besides menus where
     /// shortcuts appear.
     fn on_show_about(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_state(window, cx).blocks_shortcuts() {
+            return;
+        }
         self.open_about(window, cx);
     }
 
     /// List keyboard navigation. The list owns focus after a row click, so Up,
     /// Down, Home and End cannot steal keys from the search field.
+    ///
+    /// Alt+↑/↓ 是无鼠标排序替代，和菜单项共用同一个投射函数；它只在本列表
+    /// 持有焦点时生效，不会在搜索框或配置输入框里劫持上下键。
     fn on_list_key_down(
         &mut self,
         event: &::gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers != ::gpui::Modifiers::default() {
+        // 只有列表容器自己持焦时才响应：内联重命名输入框是列表的子元素，
+        // 键事件会冒泡上来；不判断持焦者会把输入框内的 ↑/↓/Home/End 变成
+        // 切换选中，并连带把重命名草稿丢掉。弹层打开时同理不得响应。
+        if !crate::model::list_shortcuts_allowed(
+            self.list_focus.is_focused(window),
+            self.overlay_state(window, cx),
+        ) {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers == ::gpui::Modifiers::alt() {
+            match event.keystroke.key.as_str() {
+                "up" => self.move_selected_manual(-1, cx),
+                "down" => self.move_selected_manual(1, cx),
+                _ => {}
+            }
+            return;
+        }
+        if modifiers != ::gpui::Modifiers::default() {
             return;
         }
         let ordered = crate::model::ordered_machines(
@@ -1715,6 +1969,58 @@ mod tests {
         let context = [KeyContext::parse(shortcuts::INPUT_CONTEXT).expect("valid context")];
         let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
         let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
+        assert_eq!(
+            bindings.first().map(|binding| binding.action().name()),
+            Some("taovm::CloseOverlay")
+        );
+    }
+
+    /// 按启动顺序复现真实键位表：gpui-kit 的弹层绑定先注册，工作台绑定后注册。
+    fn keymap_with_library_layers() -> Keymap {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("escape", gpui_kit::base::actions::Cancel, Some("PopupMenu")),
+            KeyBinding::new("escape", gpui_kit::base::actions::Cancel, Some("Popover")),
+            KeyBinding::new(
+                "escape",
+                gpui_kit::base::actions::Cancel,
+                Some("PopoverContent"),
+            ),
+            KeyBinding::new("escape", gpui_kit::base::actions::Cancel, Some("Dialog")),
+        ]);
+        keymap.add_bindings(Workbench::key_bindings());
+        keymap
+    }
+
+    /// Esc 优先落到 `CloseOverlay`，即使是右键菜单/下拉/对话框正在前台。
+    ///
+    /// 这条固定的就是真实 GPUI 行为：无 context 的绑定与最深 context 的绑定同深度，
+    /// 同深度后注册者胜出，所以库自己注册在 `PopupMenu`/`Popover`/`Dialog` 上的
+    /// `Cancel` 拿不到这次按键。因此「Esc 关闭右键菜单」不能靠库，`close_overlay`
+    /// 必须在弹层分支里重新派发 `Cancel`，否则菜单会开着而 Esc 看起来没反应。
+    #[test]
+    fn escape_reaches_the_workbench_even_when_a_library_layer_is_focused() {
+        let keymap = keymap_with_library_layers();
+        for layer in ["PopupMenu", "Popover", "PopoverContent", "Dialog"] {
+            let context = [KeyContext::parse(layer).expect("valid context")];
+            let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
+            let (bindings, _) = keymap.bindings_for_input(&keystrokes, &context);
+            assert_eq!(
+                bindings.first().map(|binding| binding.action().name()),
+                Some("taovm::CloseOverlay"),
+                "Esc inside {layer} must still dispatch the workbench action"
+            );
+        }
+    }
+
+    /// 焦点落在根元素（没有任何 key context）时 Esc 仍然有绑定。
+    ///
+    /// 这是不能把 Esc 改成带上下文谓词的绑定的原因：谓词在空 context 栈上无法匹配，
+    /// 侧栏收起、抽屉关闭或右键图标栏后焦点回到根元素时，Esc 会彻底失效。
+    #[test]
+    fn escape_still_matches_with_an_empty_context_stack() {
+        let keymap = keymap_with_library_layers();
+        let keystrokes = [Keystroke::parse("escape").expect("valid shortcut")];
+        let (bindings, _) = keymap.bindings_for_input(&keystrokes, &[]);
         assert_eq!(
             bindings.first().map(|binding| binding.action().name()),
             Some("taovm::CloseOverlay")

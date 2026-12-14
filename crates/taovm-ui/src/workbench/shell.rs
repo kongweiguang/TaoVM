@@ -67,6 +67,9 @@ impl Workbench {
                                 toggle_label,
                                 toggle_label,
                             )
+                            // 自己持有焦点句柄：收起侧栏/关闭抽屉后焦点回到开关，
+                            // 否则焦点停在已被隐藏的控件上。
+                            .track_focus(&self.sidebar_toggle_focus)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
                             ),
@@ -330,6 +333,13 @@ impl Workbench {
             });
         }
 
+        // 拖拽结束（放下或取消）后不能再残留插入线或边缘滚动：事件不会为
+        // “拖到窗口外松手”送 drop，所以每帧按实际拖拽状态清理一次，无需额外通知。
+        if !cx.has_active_drag() {
+            self.sidebar_drop = None;
+            self.stop_edge_autoscroll();
+        }
+
         let metrics = LayoutMetrics::for_size(window.bounds().size);
 
         // 选中机器的安装状态与侧栏/详情页的启动入口共用：未安装时入口显示
@@ -366,7 +376,8 @@ impl Workbench {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             this.preferences.sidebar_collapsed = true;
-                            window.focus(&this.focus_handle, cx);
+                            this.sidebar_restore_list_focus = false;
+                            this.focus_sidebar_toggle(window, cx);
                             this.persist_preferences(cx);
                             cx.notify();
                         }),

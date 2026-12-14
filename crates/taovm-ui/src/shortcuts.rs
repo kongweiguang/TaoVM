@@ -48,6 +48,18 @@ pub const NEW_MACHINE_LABEL: &str = "Ctrl+N";
 
 pub const RENAME_SELECTED_LABEL: &str = "F2";
 
+/// 列表获得焦点时移动所选机器在手动顺序中的位置。macOS 的 Alt 写作 Option，
+/// 与工具栏提示保持一致；不另设全局绑定，以免在输入框里劫持上下键。
+#[cfg(target_os = "macos")]
+pub const MOVE_MACHINE_UP_LABEL: &str = "⌥↑";
+#[cfg(not(target_os = "macos"))]
+pub const MOVE_MACHINE_UP_LABEL: &str = "Alt+↑";
+
+#[cfg(target_os = "macos")]
+pub const MOVE_MACHINE_DOWN_LABEL: &str = "⌥↓";
+#[cfg(not(target_os = "macos"))]
+pub const MOVE_MACHINE_DOWN_LABEL: &str = "Alt+↓";
+
 pub const SHOW_ABOUT_LABEL: &str = "F1";
 pub const CLOSE_OVERLAY_LABEL: &str = "Esc";
 
@@ -62,14 +74,16 @@ pub const INPUT_CONTEXT: &str = "Input";
 /// future host port cannot accidentally document a different key.
 pub fn summary() -> String {
     format!(
-        "新建 {} · 重命名 {} · 侧栏 {} · 搜索 {} · 外观 {} · 关于 {} · 关闭 {}",
+        "新建 {} · 重命名 {} · 侧栏 {} · 搜索 {} · 外观 {} · 关于 {} · 关闭 {} · 手动排序 {} / {}",
         NEW_MACHINE_LABEL,
         RENAME_SELECTED_LABEL,
         TOGGLE_SIDEBAR_LABEL,
         FOCUS_SEARCH_LABEL,
         CYCLE_APPEARANCE_LABEL,
         SHOW_ABOUT_LABEL,
-        CLOSE_OVERLAY_LABEL
+        CLOSE_OVERLAY_LABEL,
+        MOVE_MACHINE_UP_LABEL,
+        MOVE_MACHINE_DOWN_LABEL
     )
 }
 
@@ -87,6 +101,13 @@ mod tests {
         assert!(summary.contains(RENAME_SELECTED_LABEL));
         assert!(summary.contains(FOCUS_SEARCH_LABEL));
         assert!(summary.contains(CYCLE_APPEARANCE_LABEL));
+        // 键盘排序提示必须与真正生效的修饰键一致：列表只接受 Alt（macOS 为 Option）。
+        assert!(summary.contains(MOVE_MACHINE_UP_LABEL));
+        assert!(summary.contains(MOVE_MACHINE_DOWN_LABEL));
+        #[cfg(target_os = "macos")]
+        assert!(MOVE_MACHINE_UP_LABEL.starts_with('⌥'));
+        #[cfg(not(target_os = "macos"))]
+        assert!(MOVE_MACHINE_UP_LABEL.starts_with("Alt+"));
         #[cfg(target_os = "macos")]
         assert!(TOGGLE_SIDEBAR_LABEL.starts_with('⌘'));
         #[cfg(not(target_os = "macos"))]

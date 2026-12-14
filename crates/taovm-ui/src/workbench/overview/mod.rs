@@ -26,7 +26,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use taovm_domain::{DisplayMode, Machine, NetworkMode, Timestamp};
+use taovm_domain::{Machine, Timestamp};
 
 mod installation;
 mod pages;
@@ -43,6 +43,22 @@ impl Workbench {
     ) -> impl IntoElement {
         if self.page == WorkspacePage::Machines && self.tab == DetailTab::Config {
             self.ensure_config_editor(window, cx);
+            // 保存/放弃待应用后，被点的按钮可能已被移除；把焦点交还给配置搜索框，
+            // 让键盘用户能继续编辑而不必重新 Tab 到页面顶部。延迟到本帧结束后
+            // 执行，因为新建的输入框要等这一帧布局完成才可接收焦点。
+            if std::mem::take(&mut self.config_focus_pending)
+                && let Some(editor) = self.config.as_ref()
+            {
+                let handle = editor.search_focus(cx);
+                let weak = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |_, cx| {
+                        if handle.is_rendered(window) {
+                            window.focus(&handle, cx);
+                        }
+                    });
+                });
+            }
         }
         // Installation status is loaded from the mutable render path, not from a
         // pure view function; it only reads and is generation-guarded.
@@ -720,13 +736,13 @@ impl Workbench {
                     .child(components::info_row(
                         cx,
                         "网络",
-                        network_label(&spec.network),
+                        model::network_label(&spec.network),
                         false,
                     ))
                     .child(components::info_row(
                         cx,
                         "显示",
-                        display_label(spec.display),
+                        model::display_label(spec.display),
                         false,
                     ))
                     .child(components::info_row(
@@ -1004,23 +1020,6 @@ impl Workbench {
                 .child(info)
                 .into_any_element()
         }
-    }
-}
-
-fn network_label(network: &NetworkMode) -> String {
-    match network {
-        NetworkMode::Nat => "NAT".to_owned(),
-        NetworkMode::Bridged { interface } => format!("桥接 · {interface}"),
-        NetworkMode::HostOnly => "仅主机".to_owned(),
-        NetworkMode::Disconnected => "断开".to_owned(),
-    }
-}
-
-/// Display a fixed resolution without implying the guest is currently using it.
-fn display_label(display: DisplayMode) -> String {
-    match display {
-        DisplayMode::Auto => "自动适配".to_owned(),
-        DisplayMode::Fixed { width, height } => format!("{width}×{height}"),
     }
 }
 

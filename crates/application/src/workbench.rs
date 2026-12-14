@@ -437,6 +437,18 @@ pub trait WorkbenchBackend: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<UpdateResult, ServiceError>;
 
+    /// Drop every deferred edit without touching the committed spec.
+    ///
+    /// The workbench needs this as a separate use case because a deferred field
+    /// cannot be undone by re-submitting its committed value: while the machine is
+    /// active that value is recorded as pending again. Implementations must be
+    /// revision-checked and must not write when nothing is pending.
+    fn discard_pending(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<UpdateResult, ServiceError>;
+
     /// Start a saved machine. The manager wires the reviewed normal-run engine on
     /// supported hosts and `NoEngine` elsewhere; either way a capability error
     /// must never surface a running state.

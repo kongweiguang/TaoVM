@@ -9,15 +9,16 @@
 //! machine aggregate.
 
 use super::installation::TaskStatus;
-use super::{DetailTab, LifecycleAction, Workbench, WorkspacePage, disabled_menu_item};
+use super::{DetailTab, LifecycleAction, ToastKind, Workbench, WorkspacePage, disabled_menu_item};
 use crate::model::LayoutMetrics;
 use crate::{
     components,
     model::{favorite_machines, ordered_machines},
+    shortcuts,
 };
 use ::gpui::{
-    AnyElement, ClickEvent, Context, DragMoveEvent, IntoElement, MouseButton, ParentElement as _,
-    Pixels, Render, Styled as _, Window, div, px,
+    AnyElement, App, ClickEvent, Context, DismissEvent, DragMoveEvent, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
@@ -44,6 +45,146 @@ impl Render for SidebarDragGhost {
     /// An empty rect keeps the drag alive without covering the interface.
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size(px(1.))
+    }
+}
+
+/// 侧栏分组直接取自 model：拖拽落点与收藏规则必须和可单测的规则用同一个类型。
+use crate::model::SidebarGroup;
+
+/// 当前拖拽的可视落点：分组内插入下标（0..=该组行数）。
+///
+/// 只记录“插到第几行之前”而不是目标机器 id：靠后落点（最后一行之后）没有下一台
+/// 机器可引用，用下标才能同时表达“最前”与“最后”。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SidebarDropTarget {
+    pub group: SidebarGroup,
+    pub index: usize,
+}
+
+/// 被拖动的行。名称只用于跟随指针的 ghost：拖拽过程中不得回查列表，
+/// 否则列表刷新时 ghost 会变成另一台机器的名称。`from` 记住拖动从哪个分组开始，
+/// 因为“拖回我的虚拟机即取消收藏”只适用于从收藏组拖回的机器，
+/// 主列表内的普通重排不能静默取消收藏。
+#[derive(Clone)]
+struct SidebarRowDrag {
+    id: MachineId,
+    name: SharedString,
+    from: SidebarGroup,
+}
+
+/// 拖动行时跟随指针的签，证明拖的是哪一台机器。
+struct SidebarRowGhost {
+    name: SharedString,
+}
+
+impl Render for SidebarRowGhost {
+    /// 签使用浮层表面与卡片阴影，不包含状态点或按钮：拖拽时只需确认“哪一行”。
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px_3()
+            .py_1p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(cx.theme().foreground)
+                    .child(self.name.clone()),
+            )
+    }
+}
+
+/// 右键菜单的浮层登记槽：菜单实体 + 令牌 + 关闭监听 + 代次。
+///
+/// 右键菜单由 gpui-kit 的 `ContextMenu` 用 raw deferred 层渲染，库不把它登记进
+/// “打开的浮层”表，按键可能沿旧焦点路径回到列表。工作台在菜单实体建好后立即补登记
+/// （不等下一帧、也不要求菜单已拿到焦点），关闭事件一到就释放。
+///
+/// 菜单实体存在不等于“菜单开着”：重开另一行会丢掉旧实体而不发关闭事件。所以判定
+/// 一律经过 `is_open`，它按实体存活与菜单是否为空回收过期登记，避免把快捷键永久卡在
+/// “有浮层打开”的状态。
+#[derive(Clone, Default)]
+pub(super) struct ContextMenuSlot {
+    shared: std::rc::Rc<std::cell::RefCell<ContextMenuSession>>,
+}
+
+#[derive(Default)]
+struct ContextMenuSession {
+    /// 当前菜单实体。工作台借此直接关闭，不依赖菜单是否持焦。
+    menu: Option<::gpui::WeakEntity<PopupMenu>>,
+    /// 库认的“有 deferred 浮层打开”令牌，只在菜单存续期间存在。
+    token: Option<gpui_kit::base::DeferredPopover>,
+    /// 关闭监听。必须被持有：GPUI 会在订阅被丢弃时注销回调，令牌随之滞留。
+    watch: Option<Subscription>,
+    /// 登记代次：旧菜单迟到的关闭事件不得清掉新菜单的登记。
+    generation: u64,
+}
+
+impl ContextMenuSlot {
+    /// 菜单实体刚建好时登记。
+    ///
+    /// 在 `ContextMenu` 的构造回调里同步登记，而不是延后一帧：延后会把“菜单已经
+    /// 画出来、但还没登记”的窗口留给根级快捷键，并且一旦焦点判定失败就干脆不登记，
+    /// 结果是菜单开着而快捷键照旧穿透。登记与关闭监听成对建立，所以任何关闭路径
+    /// （Esc、点外、选中项、菜单被替换）都会释放令牌。
+    pub(super) fn attach(&self, menu: ::gpui::WeakEntity<PopupMenu>, cx: &mut Context<PopupMenu>) {
+        gpui_kit::base::GlobalState::init(cx);
+        let token = gpui_kit::base::GlobalState::register_deferred_popover(cx);
+        let generation = {
+            let mut session = self.shared.borrow_mut();
+            session.generation = session.generation.wrapping_add(1);
+            session.generation
+        };
+        let shared = self.shared.clone();
+        let subscription = cx.subscribe_self(move |_, _: &DismissEvent, _cx| {
+            let mut session = shared.borrow_mut();
+            if session.generation == generation {
+                session.token = None;
+                session.menu = None;
+            }
+        });
+        let mut session = self.shared.borrow_mut();
+        session.menu = Some(menu);
+        session.token = Some(token);
+        // 订阅只替换、不在回调里丢弃自己：代次判定已经保证旧监听影响不到新菜单。
+        session.watch = Some(subscription);
+    }
+
+    /// 菜单是否真的开着：实体存活且菜单非空。
+    ///
+    /// `ContextMenu` 重开另一台机器时直接丢掉旧实体而不 emit `DismissEvent`，空菜单
+    /// 也不会被绘制；只看令牌会把“有浮层”永久留在视图里，让所有快捷键失效。
+    pub(super) fn is_open(&self, cx: &App) -> bool {
+        let registered = self.shared.borrow().menu.clone();
+        let Some(menu) = registered else {
+            return false;
+        };
+        let live = menu.upgrade().is_some_and(|menu| !menu.read(cx).is_empty());
+        if !live {
+            let mut session = self.shared.borrow_mut();
+            session.token = None;
+            session.menu = None;
+        }
+        live
+    }
+
+    /// 关闭菜单：让菜单实体自己 emit 关闭事件，`ContextMenu` 订阅到就撤掉这一层。
+    ///
+    /// 不复制库的关闭流程：库的 Esc、点外与选中项走的是同一个事件，工作台只需触发它，
+    /// 菜单与子菜单的收尾仍由库负责。焦点回位由调用方决定，因为菜单没持焦时库记录的
+    /// “关闭后恢复目标”可能就是那个已经不在渲染树里的控件。
+    pub(super) fn dismiss(&self, cx: &mut App) -> bool {
+        let menu = self.shared.borrow().menu.clone();
+        let Some(menu) = menu.and_then(|menu| menu.upgrade()) else {
+            return false;
+        };
+        menu.update(cx, |_, cx| cx.emit(DismissEvent));
+        true
     }
 }
 
@@ -79,31 +220,52 @@ impl Workbench {
             .gap_1();
 
         if !favorites.is_empty() {
+            let count = favorites.len();
             list = list.child(self.render_group_header(
                 "favorites",
                 "收藏",
-                favorites.len(),
+                count,
                 self.preferences.favorites_collapsed,
                 cx,
             ));
             if !self.preferences.favorites_collapsed {
-                list = list.children(favorites.iter().map(|machine| {
-                    self.render_machine_row(cx, machine, self.preferences.is_favorite(machine.id()))
+                list = list.children(favorites.iter().enumerate().map(|(index, machine)| {
+                    self.render_machine_row(
+                        cx,
+                        machine,
+                        self.preferences.is_favorite(machine.id()),
+                        SidebarGroup::Favorites,
+                        index,
+                    )
                 }));
+                // 最后一行之后的落点也要有插入线，否则「拖到组末尾」看不见预览。
+                if let Some(line) = self.drop_line(SidebarGroup::Favorites, count, cx) {
+                    list = list.child(line);
+                }
             }
         }
 
+        let machine_count = ordered.len();
         list = list.child(self.render_group_header(
             "machines",
             "我的虚拟机",
-            ordered.len(),
+            machine_count,
             self.preferences.machines_collapsed,
             cx,
         ));
         if !self.preferences.machines_collapsed {
-            list = list.children(ordered.iter().map(|machine| {
-                self.render_machine_row(cx, machine, self.preferences.is_favorite(machine.id()))
+            list = list.children(ordered.iter().enumerate().map(|(index, machine)| {
+                self.render_machine_row(
+                    cx,
+                    machine,
+                    self.preferences.is_favorite(machine.id()),
+                    SidebarGroup::Machines,
+                    index,
+                )
             }));
+            if let Some(line) = self.drop_line(SidebarGroup::Machines, machine_count, cx) {
+                list = list.child(line);
+            }
         }
 
         if ordered.is_empty() && !query.is_empty() {
@@ -112,7 +274,13 @@ impl Workbench {
 
         list = list
             .track_focus(&self.list_focus)
-            .on_key_down(cx.listener(Self::on_list_key_down));
+            // 行拖动时按这个句柄滚动视口（边缘自动滚动），也供“滚到可见”使用。
+            .track_scroll(&self.list_scroll)
+            .on_key_down(cx.listener(Self::on_list_key_down))
+            // 容器级 drop 是空区域与组头的兜底；行内 drop 已处理真实落点。
+            .on_drop::<SidebarRowDrag>(cx.listener(|this, drag: &SidebarRowDrag, _window, cx| {
+                this.sidebar_row_dropped(drag.clone(), cx)
+            }));
 
         v_flex()
             .w(width)
@@ -144,6 +312,7 @@ impl Workbench {
                                     .compact()
                                     .icon(IconName::SortAscending)
                                     .label(current_sort.label())
+                                    .tooltip("排序方式；手动排序可拖动行，或用 Alt+↑ / Alt+↓ 调整")
                                     .dropdown_menu(move |menu, _, _| {
                                         sort_menu(menu, weak.clone(), current_sort)
                                     }),
@@ -180,6 +349,17 @@ impl Workbench {
         for machine in &ordered {
             let id = machine.id();
             let selected = self.selected == Some(id);
+            let state = machine.state();
+            let favorite = self.preferences.is_favorite(id);
+            let sort = self.preferences.sort;
+            let console_active = self.console_active(id);
+            let install_ready = self.install_ready(id);
+            // `for machine in &ordered` 给出 `&&Machine`；直接 `.clone()` 会把
+            // 引用克隆一份并借出 `self`，菜单闭包需要 `'static` 的拥有值。
+            let context_machine = (*machine).clone();
+            let menu_weak = cx.entity().downgrade();
+            // 图标栏与行共用同一份菜单与同一套浮层登记。
+            let menu_slot = self.context_menu.clone();
             tiles = tiles.child(
                 Button::new(format!("rail-machine-{}", id.canonical()))
                     .ghost()
@@ -202,9 +382,35 @@ impl Workbench {
                         px(22.),
                         cx,
                     ))
+                    // 图标栏没有行内名称，右键必须能打开与完整侧栏一致的操作菜单：
+                    // 只有 tooltip 时用户只能看到提示，拿不到“编辑配置/重命名”等入口。
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_machine(id, window, cx);
-                    })),
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            this.select_machine(id, window, cx);
+                        }),
+                    )
+                    .context_menu(move |menu, _window, cx| {
+                        let menu = machine_menu(
+                            menu,
+                            menu_weak.clone(),
+                            &context_machine,
+                            MachineMenuContext {
+                                favorite,
+                                sort,
+                                state,
+                                console_active,
+                                install_ready,
+                            },
+                        );
+                        // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
+                        // 登记不等焦点：菜单没拿到键盘焦点时，Esc 仍得由工作台关掉它。
+                        menu_slot.attach(cx.entity().downgrade(), cx);
+                        menu
+                    }),
             );
         }
 
@@ -386,28 +592,39 @@ impl Workbench {
             }))
     }
 
-    /// One machine row, or the inline rename editor when this row is being
-    /// renamed. Status is shown as dot plus text, never color alone.
-    fn render_machine_row(
-        &self,
-        cx: &mut Context<Self>,
-        machine: &Machine,
-        favorite: bool,
-    ) -> AnyElement {
-        let id = machine.id();
-        let selected = self.selected == Some(id);
-        let console_active = self.installation.view(id).is_some_and(|view| {
+    /// 这台机器是否有活动桌面/安装会话。
+    ///
+    /// 侧栏行、图标栏与页头都要据此决定“打开桌面”是否可用；集中一处避免三份
+    /// 表达式各自漂移（已有实现里就出现过只看安装任务、漏掉桌面会话的写法）。
+    pub(super) fn console_active(&self, id: MachineId) -> bool {
+        self.installation.view(id).is_some_and(|view| {
             view.status
                 .value
                 .as_ref()
                 .is_some_and(|status| status.active)
                 || view.install.status == TaskStatus::Running
-        });
+        })
+    }
+
+    /// One machine row, or the inline rename editor when this row is being
+    /// renamed. `group`/`index` describe the rendered position so a drag shows its
+    /// 1px insertion line in exactly the group the pointer is over.
+    fn render_machine_row(
+        &self,
+        cx: &mut Context<Self>,
+        machine: &Machine,
+        favorite: bool,
+        group: SidebarGroup,
+        index: usize,
+    ) -> AnyElement {
+        let id = machine.id();
+        let selected = self.selected == Some(id);
+        let console_active = self.console_active(id);
         let install_ready = self.install_ready(id);
         let renaming = self
             .rename
             .as_ref()
-            .is_some_and(|rename| rename.machine_id == id);
+            .is_some_and(|rename| rename.machine_id == id && rename.group == group);
 
         if renaming {
             let input = self.rename.as_ref().expect("checked above").input.clone();
@@ -433,6 +650,9 @@ impl Workbench {
 
         let weak = cx.entity().downgrade();
         let menu_weak = weak.clone();
+        // 右键菜单是 raw deferred 层，gpui-kit 不会把它登记成“打开的浮层”；
+        // 菜单实体创建时由这份槽位同步补登记，关闭事件到达即释放。
+        let menu_slot = self.context_menu.clone();
         let state = machine.state();
         let context_machine = machine.clone();
         let sort = self.preferences.sort;
@@ -468,10 +688,52 @@ impl Workbench {
                 this.hover(|this| this.bg(cx.theme().list_hover))
             })
             .cursor_pointer()
+            // A row drag reorders the manual order. The payload carries the name so
+            // the ghost never has to look the machine up again mid-drag.
+            .on_drag(
+                SidebarRowDrag {
+                    id,
+                    name: SharedString::from(name.clone()),
+                    from: group,
+                },
+                |drag: &SidebarRowDrag, _offset, _window, cx| {
+                    cx.new(|_| SidebarRowGhost {
+                        name: drag.name.clone(),
+                    })
+                },
+            )
+            .on_drag_move::<SidebarRowDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<SidebarRowDrag>, _window, cx| {
+                    let position = event.event.position;
+                    // 边缘自动滚动先于落点判定：指针在组头或行间缝隙时也应能滚动。
+                    this.update_edge_autoscroll(position, cx);
+                    // `on_drag_move` 对同类型的每次移动都会回调到所有注册行，并不仅限
+                    // 悬停行；不先确认指针真在这一行内，落点会被最后一行覆盖。
+                    if !event.bounds.contains(&position) {
+                        return;
+                    }
+                    // 指针在行的下半部分时插到该行之后，这样上下两行之间的缝隙
+                    // 也能被命中，落点判断不依赖像素级的精度。
+                    let middle = event.bounds.origin.y + event.bounds.size.height / 2.;
+                    let after = position.y > middle;
+                    this.update_sidebar_drop(
+                        SidebarDropTarget {
+                            group,
+                            index: index + usize::from(after),
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .on_drop::<SidebarRowDrag>(cx.listener(|this, drag: &SidebarRowDrag, _window, cx| {
+                this.sidebar_row_dropped(drag.clone(), cx)
+            }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let double = matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2);
                 if this.select_machine(id, window, cx) && double {
-                    this.begin_rename(window, cx);
+                    // 记住双击发生在哪个分组：收藏行会在两组各渲染一份，
+                    // 不记住就会出现两个同步输入框。
+                    this.begin_rename_in(group, window, cx);
                 }
             }))
             .on_mouse_down(
@@ -480,8 +742,8 @@ impl Workbench {
                     this.select_machine(id, window, cx);
                 }),
             )
-            .context_menu(move |menu, _, _| {
-                machine_menu(
+            .context_menu(move |menu, _window, cx| {
+                let menu = machine_menu(
                     menu,
                     menu_weak.clone(),
                     &context_machine,
@@ -492,7 +754,10 @@ impl Workbench {
                         console_active,
                         install_ready,
                     },
-                )
+                );
+                // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
+                menu_slot.attach(cx.entity().downgrade(), cx);
+                menu
             })
             .child(
                 h_flex()
@@ -556,7 +821,15 @@ impl Workbench {
                     ),
             );
 
-        row.into_any_element()
+        v_flex()
+            .w_full()
+            .when_some(self.drop_line(group, index, cx), |this, line| {
+                // 插入线只画在目标行上方；组末尾由列表尾部的同一函数补上，
+                // 避免相邻两行同时画线看起来很粗。
+                this.child(line)
+            })
+            .child(row)
+            .into_any_element()
     }
 
     /// Empty sidebar state. Search-empty gets its own clear action; a truly empty
@@ -686,26 +959,240 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Move a machine in manual order and persist. Selecting manual sort is an
-    /// explicit menu action; without it a move would not change the display.
-    fn move_manual(&mut self, id: MachineId, delta: isize, cx: &mut Context<Self>) {
-        // Materialize the currently displayed order before moving so the first
-        // "up" on a machine that was never dragged has a real previous neighbor
-        // instead of falling back to name order or jumping to the top.
+    /// 1px 插入线。落点等于这一行的下标时返回线，否则 `None`；
+    /// 普通渲染不产生额外节点，拖动时也只重绘受影响的行。
+    fn drop_line(&self, group: SidebarGroup, index: usize, cx: &App) -> Option<AnyElement> {
+        (self.sidebar_drop == Some(SidebarDropTarget { group, index })).then(|| {
+            div()
+                .h(px(1.))
+                .w_full()
+                .flex_shrink_0()
+                .bg(cx.theme().ring)
+                .into_any_element()
+        })
+    }
+
+    /// 记录新的拖拽落点。指针每次移动都会回调，只有落点真正变化时才请求重绘，
+    /// 否则 60Hz 的拖动会把整列行重新布局。
+    fn update_sidebar_drop(&mut self, target: SidebarDropTarget, cx: &mut Context<Self>) {
+        if self.sidebar_drop != Some(target) {
+            self.sidebar_drop = Some(target);
+            cx.notify();
+        }
+    }
+
+    /// 完成一次行拖放。落点缺失（拖到窗口外松手）时什么都不做，
+    /// 不能把“取消拖拽”当成“移到末尾”。
+    fn sidebar_row_dropped(&mut self, drag: SidebarRowDrag, cx: &mut Context<Self>) {
+        // 放下即停滚：否则视口会在已经结束的拖拽上继续移动。
+        self.stop_edge_autoscroll();
+        let Some(target) = self.sidebar_drop.take() else {
+            return;
+        };
+        cx.notify();
+        self.apply_sidebar_drop(drag, target, cx);
+    }
+
+    /// 拖到列表上下边缘时滚动视口。
+    ///
+    /// 只按 `ScrollHandle` 的视口边界判定，不依赖行坐标：指针在组头、行间缝隙或
+    /// 列表底部空白处都能触发。向下滚动时偏移更负，合法区间是 `[-max.y, 0]`，
+    /// 走到边界立即停止，避免拖动结束前空转。
+    pub(super) fn update_edge_autoscroll(
+        &mut self,
+        pointer: ::gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !cx.has_active_drag() {
+            self.stop_edge_autoscroll();
+            return;
+        }
+        let bounds = self.list_scroll.bounds();
+        let edge = px(28.);
+        let direction = if bounds.size.height <= px(0.) {
+            None
+        } else if pointer.y < bounds.origin.y + edge {
+            Some(-1)
+        } else if pointer.y > bounds.bottom() - edge {
+            Some(1)
+        } else {
+            None
+        };
+        match direction {
+            Some(direction) => {
+                if self.edge_scroll_direction != Some(direction) {
+                    self.start_edge_autoscroll(direction, cx);
+                }
+            }
+            None => self.stop_edge_autoscroll(),
+        }
+    }
+
+    /// 启动一个 32ms 的边缘滚动任务。
+    ///
+    /// 任务每拍自带三重安全停止：代次不符（已停止/换方向）、拖拽已结束、或偏移
+    /// 已达边界。任务因此不会在拖拽结束后继续存在，也不会在边界上空转。
+    fn start_edge_autoscroll(&mut self, direction: i32, cx: &mut Context<Self>) {
+        self.edge_scroll_generation = self.edge_scroll_generation.wrapping_add(1);
+        let generation = self.edge_scroll_generation;
+        self.edge_scroll_direction = Some(direction);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(32))
+                    .await;
+                let keep = this.update(cx, |this, cx| {
+                    if this.edge_scroll_generation != generation || !cx.has_active_drag() {
+                        return false;
+                    }
+                    let current = this.list_scroll.offset();
+                    let max = this.list_scroll.max_offset();
+                    // 偏移向下更负；边界或不可滚动时返回 None，任务立即结束。
+                    let Some(next_y) = crate::model::edge_scroll_next(
+                        current.y.as_f32(),
+                        max.y.as_f32(),
+                        direction,
+                        14.,
+                    ) else {
+                        // 已到边：清掉方向并推进代次，下一拍不会再进来。
+                        this.edge_scroll_direction = None;
+                        this.edge_scroll_generation = this.edge_scroll_generation.wrapping_add(1);
+                        return false;
+                    };
+                    this.list_scroll
+                        .set_offset(::gpui::point(current.x, px(next_y)));
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 停止边缘滚动。只在实际有方向时推进代次，避免每次鼠标移动都递增。
+    pub(super) fn stop_edge_autoscroll(&mut self) {
+        if self.edge_scroll_direction.take().is_some() {
+            self.edge_scroll_generation = self.edge_scroll_generation.wrapping_add(1);
+        }
+    }
+
+    /// 把一次拖放写入手动顺序并持久化。
+    ///
+    /// 任意排序方式下都允许拖动，拖完自动切到“手动”：否则列表顺序不变，
+    /// 用户会以为拖动失败。落点按当前可见（搜索/收藏过滤后）的顺序解释，
+    /// 被隐藏的机器保持原有相对位置。“拖到收藏组即收藏”与“从收藏组拖回主
+    /// 列表即取消收藏”只在这里实现，收藏本身仍是视图状态，不改机器记录。
+    fn apply_sidebar_drop(
+        &mut self,
+        drag: SidebarRowDrag,
+        target: SidebarDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.query(cx);
         let ordered = ordered_machines(
             &self.machines,
-            "",
+            &query,
             self.preferences.sort,
             &self.preferences.manual_order,
         );
-        for machine in ordered {
-            if !self.preferences.manual_order.contains(&machine.id()) {
-                self.preferences.manual_order.push(machine.id());
+        let visible: Vec<MachineId> = ordered.iter().map(|machine| machine.id()).collect();
+        let group_ids: Vec<MachineId> = match target.group {
+            SidebarGroup::Favorites => favorite_machines(&ordered, &self.preferences)
+                .iter()
+                .map(|machine| machine.id())
+                .collect(),
+            SidebarGroup::Machines => visible.clone(),
+        };
+        // 落点下标换算成完整可见顺序里的插入位置：组内第 N 行之前；
+        // 越过组末尾时放在该组最后一项之后，而不是整份列表末尾——
+        // 收藏组末尾拖进去应该落在最后一个收藏旁边。
+        let insert_before = match group_ids.get(target.index) {
+            Some(anchor) => visible
+                .iter()
+                .position(|id| id == anchor)
+                .unwrap_or(visible.len()),
+            None => group_ids
+                .last()
+                .and_then(|last| visible.iter().position(|id| id == last))
+                .map(|position| position + 1)
+                .unwrap_or(visible.len()),
+        };
+        let Some(order) = crate::model::reorder_for_drop(
+            &self.preferences.manual_order,
+            &visible,
+            drag.id,
+            insert_before,
+        ) else {
+            return;
+        };
+        let switched = self.preferences.sort != MachineSort::Manual;
+        let was_favorite = self.preferences.is_favorite(drag.id);
+        let favorite = crate::model::drop_favorite_state(target.group, drag.from, was_favorite);
+        self.preferences.manual_order = order;
+        self.preferences.sort = MachineSort::Manual;
+        if was_favorite != favorite {
+            self.preferences.favorites.retain(|id| *id != drag.id);
+            if favorite {
+                self.preferences.favorites.push(drag.id);
             }
         }
-        self.preferences.move_manual(id, delta);
         self.persist_preferences(cx);
         cx.notify();
+        if was_favorite != favorite {
+            self.show_toast(
+                if favorite {
+                    "已加入收藏并更新手动顺序"
+                } else {
+                    "已取消收藏并更新手动顺序"
+                },
+                ToastKind::Success,
+                cx,
+            );
+        } else if switched {
+            self.show_toast("已切换为手动排序", ToastKind::Info, cx);
+        }
+    }
+
+    /// 用键盘或右键菜单移动一台机器。
+    ///
+    /// 与拖放共用同一套投射规则：按可见顺序找新邻居，隐藏机器保持相对位置，
+    /// 并自动切到手动排序。这样 Alt+↑/↓ 在没有手动顺序的首次使用中也有真实
+    /// 的前后邻居，而不是按名称跳到最后一行。
+    fn move_machine_manual(&mut self, id: MachineId, delta: isize, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        let ordered = ordered_machines(
+            &self.machines,
+            &query,
+            self.preferences.sort,
+            &self.preferences.manual_order,
+        );
+        let visible: Vec<MachineId> = ordered.iter().map(|machine| machine.id()).collect();
+        let Some(insert_at) = crate::model::move_insertion(&visible, id, delta) else {
+            return;
+        };
+        let Some(order) =
+            crate::model::reorder_for_drop(&self.preferences.manual_order, &visible, id, insert_at)
+        else {
+            return;
+        };
+        let switched = self.preferences.sort != MachineSort::Manual;
+        self.preferences.manual_order = order;
+        self.preferences.sort = MachineSort::Manual;
+        self.persist_preferences(cx);
+        cx.notify();
+        if switched {
+            self.show_toast("已切换为手动排序", ToastKind::Info, cx);
+        }
+    }
+
+    /// Alt+↑/↓：列表获得焦点时的无鼠标排序替代，避免必须用指针拖拽。
+    pub(super) fn move_selected_manual(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected {
+            self.move_machine_manual(id, delta, cx);
+        }
     }
 
     /// Select and open the config tab for a row from a menu.
@@ -973,16 +1460,39 @@ pub(super) fn machine_menu(
 
     if sort == MachineSort::Manual {
         menu = menu
-            .item(PopupMenuItem::new("上移").on_click(move |_, _window, cx| {
-                let _ = up_weak.update(cx, |this, cx| this.move_manual(id, -1, cx));
-            }))
-            .item(PopupMenuItem::new("下移").on_click(move |_, _window, cx| {
-                let _ = down_weak.update(cx, |this, cx| this.move_manual(id, 1, cx));
-            }));
+            .item(
+                PopupMenuItem::new(format!("上移（{}）", shortcuts::MOVE_MACHINE_UP_LABEL))
+                    .on_click(move |_, _window, cx| {
+                        let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(format!("下移（{}）", shortcuts::MOVE_MACHINE_DOWN_LABEL))
+                    .on_click(move |_, _window, cx| {
+                        let _ =
+                            down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
+                    }),
+            );
     } else {
         menu = menu
-            .item(disabled_menu_item("上移", "先切换到手动排序"))
-            .item(disabled_menu_item("下移", "先切换到手动排序"));
+            .item(
+                PopupMenuItem::new(format!(
+                    "上移（{}，将切换为手动）",
+                    shortcuts::MOVE_MACHINE_UP_LABEL
+                ))
+                .on_click(move |_, _window, cx| {
+                    let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new(format!(
+                    "下移（{}，将切换为手动）",
+                    shortcuts::MOVE_MACHINE_DOWN_LABEL
+                ))
+                .on_click(move |_, _window, cx| {
+                    let _ = down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
+                }),
+            );
     }
 
     menu.separator()

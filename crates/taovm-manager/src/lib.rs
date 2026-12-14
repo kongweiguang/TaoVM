@@ -750,6 +750,19 @@ impl WorkbenchBackend for ManagerBackend {
         })
     }
 
+    /// 丢弃待生效更改。与修改配置共用同一道安装会话门禁：安装/恢复正在写这台机器
+    /// 时不允许同时改写它记录里的待生效投影，否则界面会把一条已过时的“下次启动
+    /// 生效”当真。
+    fn discard_pending(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<UpdateResult, ServiceError> {
+        self.ensure_no_install_session(id, "放弃待应用更改")?;
+        self.service
+            .discard_pending(id, expected_revision, &Self::cancel())
+    }
+
     /// Start is refused by the machine-scoped capability gate before any process
     /// call when the installation/media/runtime evidence is incomplete; the
     /// returned error is a truthful "not available", not a failed simulation.

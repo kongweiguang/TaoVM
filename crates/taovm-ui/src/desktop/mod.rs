@@ -913,6 +913,10 @@ impl DesktopView {
                     .secondary()
                     .small()
                     .icon(IconName::Ellipsis)
+                    // 图标按钮没有可见文字，可访问名称与提示必须自带中文，
+                    // 否则读屏与悬停都得不到“更多操作”以外的信息。
+                    .tooltip("更多操作")
+                    .accessibility_label("更多操作")
                     .dropdown_menu(move |menu, _, _| {
                         let toggle = weak.clone();
                         let screenshot = weak.clone();

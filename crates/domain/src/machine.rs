@@ -11,7 +11,10 @@
 
 use crate::{
     capability::{CapabilityId, CapabilityReport},
-    config::{ChangeEffect, ChangeOutcome, ConfigChange, MachineName, MachineSpec, PendingChanges},
+    config::{
+        ChangeEffect, ChangeOutcome, ConfigChange, ConfigField, MachineName, MachineSpec,
+        PendingChanges,
+    },
     error::{DomainError, DomainResult, ErrorCode},
     guest::HostPlatform,
     ids::{MachineId, OperationId},
@@ -273,6 +276,44 @@ impl Machine {
         self.revision += 1;
         self.touch(now);
         Ok(outcome)
+    }
+
+    /// Discard deferred edits, returning the fields whose pending value was
+    /// actually removed.
+    ///
+    /// This is the only real undo for a pending change. Submitting the committed
+    /// value through [`Self::apply_changes`] would record it *again* as a deferred
+    /// edit while the machine is active, so a user could never drop a deferred
+    /// value that way. The committed spec is untouched: pending changes are a
+    /// next-start projection, not a second configuration. Entries are removed
+    /// under the same clone-then-commit discipline as [`Self::apply_changes`], and
+    /// the remaining projection is re-validated because a damaged record must be
+    /// reported instead of silently kept. Nothing is written when no listed field
+    /// was pending, so a stale UI button cannot bump the revision.
+    pub fn discard_pending(
+        &mut self,
+        fields: &[ConfigField],
+        now: Timestamp,
+    ) -> DomainResult<Vec<ConfigField>> {
+        if self.pending.is_empty() || fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut working = self.clone();
+        let mut removed = Vec::new();
+        for field in fields {
+            if working.pending.remove(*field) {
+                removed.push(*field);
+            }
+        }
+        if removed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let projected = working.pending.apply_to(&working.spec)?;
+        projected.validate(working.host)?;
+        working.revision += 1;
+        working.touch(now);
+        *self = working;
+        Ok(removed)
     }
 
     /// Acquire exclusive lifecycle control without starting. Needed after a
@@ -1492,6 +1533,52 @@ mod tests {
         assert_eq!(machine.spec().memory_mib, 16_384);
         assert_eq!(machine.pending().len(), 1);
         assert_eq!(machine.state(), LifecycleState::Stopped);
+    }
+
+    /// A deferred edit must be removable without touching the committed spec, and
+    /// a stale request must not bump the revision. This is the regression guard
+    /// for "撤销待应用更改": re-submitting the current value cannot undo it.
+    #[test]
+    fn pending_changes_can_be_discarded_without_touching_the_spec() {
+        let mut machine = ready_machine();
+        let revision = machine.revision();
+        machine.begin_start(holder(), revision, now(20)).unwrap();
+        let generation = machine.session_generation().unwrap();
+        machine
+            .confirm_running(&running_observation(generation), now(21))
+            .unwrap();
+        machine
+            .apply_changes(
+                vec![ConfigChange::memory_mib(32_768), ConfigChange::cpu_count(6)],
+                now(22),
+            )
+            .unwrap();
+        assert_eq!(machine.pending().len(), 2);
+        let pending_revision = machine.revision();
+
+        // Only listed fields are removed; the rest of the projection survives.
+        let removed = machine
+            .discard_pending(&[ConfigField::MemoryMib], now(23))
+            .unwrap();
+        assert_eq!(removed, vec![ConfigField::MemoryMib]);
+        assert_eq!(machine.pending().fields(), vec![ConfigField::CpuCount]);
+        assert_eq!(machine.spec().memory_mib, 16_384);
+        assert!(machine.revision() > pending_revision);
+        assert_eq!(machine.state(), LifecycleState::Running);
+
+        // A second request for the same field writes nothing at all.
+        let after_first = machine.revision();
+        let removed = machine
+            .discard_pending(&[ConfigField::MemoryMib], now(24))
+            .unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(machine.revision(), after_first);
+
+        let remaining = machine.pending().fields();
+        let removed = machine.discard_pending(&remaining, now(25)).unwrap();
+        assert_eq!(removed, vec![ConfigField::CpuCount]);
+        assert!(machine.pending().is_empty());
+        assert_eq!(machine.spec().cpu_count, 8);
     }
 
     /// The deferred memory edit must reach the launch plan and then the spec.

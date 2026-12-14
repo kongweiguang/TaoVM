@@ -218,15 +218,24 @@ pub fn icon_button(
 
 /// One option in a hand-built segmented control. `Selectable` supplies the
 /// selected styling; the caller supplies the action.
+///
+/// The label is written to three places on purpose: the visible text, the
+/// accessible name and the element id. Building only the id left a segmented
+/// control that rendered as an empty button, so this helper — not the caller —
+/// owns all three and a reuse cannot silently lose the visible label again.
+///
+/// The id is derived from the label **without** the selected state: including it
+/// would hand the button a new focus handle on every toggle, and a keyboard user
+/// pressing Enter on a segment would lose focus. Labels must therefore be unique
+/// within one segmented group, which is also what a user sees.
 pub fn segment(label: impl Into<SharedString>, selected: bool) -> Button {
-    Button::new(format!(
-        "segment-{}-{}",
-        label.into(),
-        if selected { "on" } else { "off" }
-    ))
-    .small()
-    .compact()
-    .selected(selected)
+    let label = label.into();
+    Button::new(format!("segment-{label}"))
+        .small()
+        .compact()
+        .selected(selected)
+        .label(label.clone())
+        .accessibility_label(label)
 }
 
 /// A compact inline informational panel. It never auto-dismisses: the reason for

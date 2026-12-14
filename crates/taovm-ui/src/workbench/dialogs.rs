@@ -198,7 +198,9 @@ impl Workbench {
     pub(super) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = dialog_width(window.bounds().size.width, 470.);
         let content_max_height = about_scroll_height(window.bounds().size.height);
+        let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let close_weak = weak.clone();
             dialog
                 .title(format!("关于 {PRODUCT_NAME}"))
                 .width(width)
@@ -213,14 +215,13 @@ impl Workbench {
                                 .overflow_y_scroll()
                                 .child(about_content(cx)),
                         )
-                        .child(
-                            h_flex().justify_end().child(
-                                Button::new("about-close")
-                                    .primary()
-                                    .label("关闭")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                        .child(h_flex().justify_end().child(
+                            Button::new("about-close").primary().label("关闭").on_click(
+                                move |_, window, cx| {
+                                    Workbench::close_dialog_with_focus(&close_weak, window, cx)
+                                },
                             ),
-                        ),
+                        )),
                 )
         });
     }
@@ -237,7 +238,9 @@ impl Workbench {
         let title = title.into();
         let body = body.into();
         let width = dialog_width(window.bounds().size.width, 520.);
+        let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
+            let close_weak = weak.clone();
             dialog.title(title.clone()).width(width).child(
                 v_flex()
                     .gap_3()
@@ -253,7 +256,9 @@ impl Workbench {
                             Button::new("limitation-close")
                                 .primary()
                                 .label("知道了")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .on_click(move |_, window, cx| {
+                                    Workbench::close_dialog_with_focus(&close_weak, window, cx)
+                                }),
                         ),
                     ),
             )
@@ -367,6 +372,7 @@ impl Workbench {
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let mut body = v_flex().w_full().gap_2();
+            let close_weak = weak.clone();
             body = body.child(row(cx, "数据目录", data_root.clone(), true));
             body = body.child(row(cx, "宿主探测", "设置 → 运行环境", false));
             match &result {
@@ -490,7 +496,9 @@ impl Workbench {
                                 Button::new("diagnostics-close")
                                     .primary()
                                     .label("关闭")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    .on_click(move |_, window, cx| {
+                                        Workbench::close_dialog_with_focus(&close_weak, window, cx)
+                                    }),
                             ),
                     ),
             )
@@ -557,6 +565,16 @@ fn about_content(cx: &App) -> impl IntoElement {
                     shortcuts::TOGGLE_SIDEBAR_LABEL,
                 ))
                 .child(shortcut_row(cx, "聚焦搜索", shortcuts::FOCUS_SEARCH_LABEL))
+                .child(shortcut_row(
+                    cx,
+                    "列表中上移（手动排序）",
+                    shortcuts::MOVE_MACHINE_UP_LABEL,
+                ))
+                .child(shortcut_row(
+                    cx,
+                    "列表中下移（手动排序）",
+                    shortcuts::MOVE_MACHINE_DOWN_LABEL,
+                ))
                 .child(shortcut_row(
                     cx,
                     "循环切换外观",

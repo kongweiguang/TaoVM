@@ -1124,6 +1124,16 @@ impl WorkbenchBackend for SlowWriteBackend {
         Err(fake_unused("update_config_cancellable"))
     }
 
+    /// 放弃待应用更改不在这些用例范围：显式返回“未使用”，而不是假装成功，
+    /// 以免以后有人在假后端上误以为该路径已被覆盖。
+    fn discard_pending(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+    ) -> Result<UpdateResult, ServiceError> {
+        Err(fake_unused("discard_pending"))
+    }
+
     fn start_machine_cancellable(
         &self,
         _id: MachineId,

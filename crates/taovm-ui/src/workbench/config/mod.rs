@@ -8,7 +8,9 @@
 //! the UI cannot claim a field is immediate when the domain defers it.
 
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench};
-use ::gpui::{App, AppContext as _, Context, Entity, Subscription, Window};
+use ::gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Subscription, Window,
+};
 use gpui_kit::component::input::{InputEvent, InputState};
 use taovm_application::ServiceErrorCode;
 use taovm_domain::{
@@ -120,40 +122,33 @@ impl FieldId {
         }
     }
 
-    /// 稳定的界面展示文本，不用于持久化或分支判断。
-    fn label(self) -> &'static str {
+    /// 对应的领域字段。标签、生效时机与待生效对照都走同一映射，否则字段改名或
+    /// 改生效时机时界面会自相矛盾。
+    fn config_field(self) -> ConfigField {
         match self {
-            Self::Name => ConfigField::Name.label(),
-            Self::Description => ConfigField::Description.label(),
-            Self::Guest => ConfigField::Guest.label(),
-            Self::Cpu => ConfigField::CpuCount.label(),
-            Self::Memory => ConfigField::MemoryMib.label(),
-            Self::Disk => ConfigField::DiskGib.label(),
-            Self::Display => ConfigField::Display.label(),
-            Self::Network => ConfigField::Network.label(),
-            Self::Clipboard => ConfigField::Clipboard.label(),
-            Self::Shares => ConfigField::Shares.label(),
-            Self::Tools => ConfigField::GuestTools.label(),
-            Self::Firmware => ConfigField::Firmware.label(),
+            Self::Name => ConfigField::Name,
+            Self::Description => ConfigField::Description,
+            Self::Guest => ConfigField::Guest,
+            Self::Cpu => ConfigField::CpuCount,
+            Self::Memory => ConfigField::MemoryMib,
+            Self::Disk => ConfigField::DiskGib,
+            Self::Display => ConfigField::Display,
+            Self::Network => ConfigField::Network,
+            Self::Clipboard => ConfigField::Clipboard,
+            Self::Shares => ConfigField::Shares,
+            Self::Tools => ConfigField::GuestTools,
+            Self::Firmware => ConfigField::Firmware,
         }
     }
 
-    /// 生效时机由领域字段决定；只读字段单独标注。
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    fn label(self) -> &'static str {
+        self.config_field().label()
+    }
+
+    /// 生效时机由领域字段决定；只读字段也走同一张表。
     fn effect(self) -> ChangeEffect {
-        match self {
-            Self::Name => ConfigField::Name.effect(),
-            Self::Description => ConfigField::Description.effect(),
-            Self::Guest => ConfigField::Guest.effect(),
-            Self::Cpu => ConfigField::CpuCount.effect(),
-            Self::Memory => ConfigField::MemoryMib.effect(),
-            Self::Disk => ConfigField::DiskGib.effect(),
-            Self::Display => ConfigField::Display.effect(),
-            Self::Network => ConfigField::Network.effect(),
-            Self::Clipboard => ConfigField::Clipboard.effect(),
-            Self::Shares => ConfigField::Shares.effect(),
-            Self::Tools => ConfigField::GuestTools.effect(),
-            Self::Firmware => ConfigField::Firmware.effect(),
-        }
+        self.config_field().effect()
     }
 
     /// 说明解释影响，而不是复述字段名。
@@ -276,6 +271,14 @@ impl ConfigEditor {
     /// 编辑器绑定的机器标识；选择变化时据此重建草稿。
     pub(super) fn machine_id(&self) -> MachineId {
         self.machine_id
+    }
+
+    /// 配置页搜索框的焦点句柄。
+    ///
+    /// 保存或放弃待应用后，被点的按钮会消失或变灰；把焦点交还给这个稳定入口比
+    /// 让焦点掉回窗口根更可预测。输入框是私有实现，外部模块不应直接读字段。
+    pub(super) fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.search.read(cx).focus_handle(cx).clone()
     }
 }
 
@@ -536,6 +539,76 @@ impl Workbench {
         }
     }
 
+    /// 展开/收起“热更新限制”详情。首屏只留一行状态摘要，逐项分类按需展开。
+    fn toggle_config_limits(&mut self, cx: &mut Context<Self>) {
+        self.config_limits_open = !self.config_limits_open;
+        cx.notify();
+    }
+
+    /// 撤销全部待生效更改。
+    ///
+    /// 必须走专用的应用层用例：运行中再次提交当前值只会重新记一条待生效项，
+    /// 用户因此永远清不掉它。成功之后只刷新草稿的比对基准，不动用户正在编辑的
+    /// 输入：待生效值只是“下次启动的投影”，它与当前草稿是两件事，一并丢掉会让
+    /// 用户无法理解的输入凭空消失。
+    pub(super) fn discard_pending_changes(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let count = machine.pending().len();
+        if count == 0 {
+            self.show_toast("没有待应用的更改", ToastKind::Info, cx);
+            return;
+        }
+        let id = machine.id();
+        let revision = machine.revision();
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.discard_pending(id, revision) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(updated) => {
+                        this.invalidate_list_requests();
+                        this.replace_machine(updated.machine.clone());
+                        // 只把草稿的比对基准换成新的权威记录；旧修订的待生效项
+                        // 已不存在，保留草稿才能让用户接着改别的字段。
+                        if let Some(editor) = this.config.as_mut()
+                            && editor.machine_id == updated.machine.id()
+                        {
+                            editor.base_revision = updated.machine.revision();
+                            editor.base_spec = updated.machine.spec().clone();
+                        }
+                        this.config_focus_pending = true;
+                        this.error = None;
+                        this.show_toast(
+                            format!("已放弃 {count} 项待应用更改；当前配置未改动"),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        // 旧修订意味着列表已过时，其他错误则来自真实写入失败；两种
+                        // 情况都以重新读取权威记录为安全恢复路径。
+                        this.error = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Submit the batch. The draft stays on failure so the user can correct it;
     /// a successful save invalidates the editor and reloads from the committed
     /// machine revision.
@@ -579,6 +652,7 @@ impl Workbench {
                         this.invalidate_list_requests();
                         this.replace_machine(updated.machine);
                         this.config = None;
+                        this.config_focus_pending = true;
                         this.error = None;
                         if deferred == 0 {
                             this.show_toast("配置已保存", ToastKind::Success, cx);
