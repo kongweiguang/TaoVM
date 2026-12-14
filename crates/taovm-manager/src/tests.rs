@@ -8975,3 +8975,376 @@ fn ubuntu_tools_media_locks_are_per_machine() {
     assert!(lock_b.try_lock().is_ok(), "机器 A 的介质锁不得阻塞机器 B");
     drop(guard);
 }
+
+/// 交叉中断保护：整机删除续清理隔离目录前必须发现未结算的快照恢复/删除事务，
+/// 保留现场并拒绝清理，而不是把含快照事务日志的目录当作普通待删树删掉。
+#[test]
+fn machine_deletion_reconcile_refuses_tombstone_with_unsettled_snapshot_transaction() {
+    let root = TempRoot::new("manage-cross-snapshot-journal");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Macos, "交叉中断保留"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    let snapshot_journal_dir = tombstone_dir.join("recovery").join("snapshot-restore");
+    fs::create_dir_all(&snapshot_journal_dir).unwrap();
+    let snapshot_journal = snapshot_journal_dir.join("journal.json");
+    fs::write(&snapshot_journal, b"{\"schema\":1}").unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = match Manager::open(root.0.clone()) {
+        Ok(_) => panic!("must refuse cleanup"),
+        Err(error) => error,
+    };
+    assert!(
+        error.message().contains("快照恢复事务日志未通过校验"),
+        "{}",
+        error.message()
+    );
+    assert!(tombstone_dir.is_dir(), "tombstone must be preserved");
+    assert_eq!(
+        fs::read(&snapshot_journal).unwrap(),
+        b"{\"schema\":1}",
+        "snapshot journal must not be deleted"
+    );
+}
+
+/// 构造一份确认绑定完整、仅用于测试 Ubuntu 门禁的恢复请求。
+///
+/// 为什么不从快照条目构造：这些用例验证管理入口在进入适配器前就因 Ubuntu
+/// 启动/运行/未确认被拒绝，请求字段只需要通过应用层形状；不会创建真实快照。
+fn ubuntu_snapshot_restore_probe(
+    machine_id: MachineId,
+    revision: u64,
+) -> taovm_application::SnapshotRestoreRequest {
+    taovm_application::SnapshotRestoreRequest {
+        machine_id,
+        snapshot_id: taovm_domain::SnapshotId::new_v4(),
+        expected_machine_revision: revision,
+        expected_disk_name: "system.raw".to_owned(),
+        expected_disk_bytes: 1024,
+        expected_disk_sha256: "a".repeat(64),
+        expected_snapshot_state: taovm_application::SnapshotState::Complete,
+        expected_snapshot_attempt: 1,
+        confirmed: true,
+    }
+}
+
+/// 构造一份确认绑定完整、仅用于测试 Ubuntu 门禁的删除请求。
+fn ubuntu_snapshot_delete_probe(
+    machine_id: MachineId,
+    revision: u64,
+) -> taovm_application::SnapshotDeleteRequest {
+    taovm_application::SnapshotDeleteRequest {
+        machine_id,
+        snapshot_id: taovm_domain::SnapshotId::new_v4(),
+        expected_machine_revision: revision,
+        expected_state: taovm_application::SnapshotState::Complete,
+        expected_attempt: 1,
+        expected_disk_bytes: 1024,
+        expected_checksum_sha256: Some("a".repeat(64)),
+        confirmed: true,
+    }
+}
+
+/// Ubuntu 启动标记、领域运行中与未结算运行许可都必须阻断快照、恢复、删除及整机管理。
+///
+/// 为什么覆盖多种状态来源：启动预留可能只有内存标记；运行中可能已进入领域
+/// Running；重开后可能只剩持久许可 Running/Launching。任一入口若绕过统一的
+/// Ubuntu 静止闸门，都可能在系统盘仍被写入时复制、回退或删除。
+#[test]
+fn ubuntu_starting_and_running_block_snapshot_restore_delete_and_management() {
+    let root = TempRoot::new("ubuntu-snapshot-restore-gate");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 快照恢复闸门").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let id = machine.id();
+    let revision = backend.service.get_machine(id).unwrap().revision();
+
+    // 1) 只有进程内启动标记（领域仍为 Stopped）：也必须阻断。
+    let guard = backend.begin_ubuntu_starting(id);
+    let readiness = backend.snapshot_readiness(id).unwrap();
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| blocker.message.contains("Ubuntu 正在启动")),
+        "{:?}",
+        readiness.blockers
+    );
+    let error = backend
+        .snapshot_create(
+            taovm_application::SnapshotCreateRequest::new(id),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu 正在启动"), "{error}");
+    let error = backend
+        .snapshot_restore(
+            ubuntu_snapshot_restore_probe(id, revision),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu 正在启动"), "{error}");
+    let error = backend
+        .snapshot_delete(
+            ubuntu_snapshot_delete_probe(id, revision),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu 正在启动"), "{error}");
+    let plan = backend.prepare_machine_deletion(id).unwrap();
+    assert!(!plan.can_delete);
+    assert!(
+        plan.blockers.iter().any(|blocker| {
+            blocker.code == taovm_application::MachineManagementBlockerCode::ActiveWrite
+                && blocker.message.contains("Ubuntu 正在启动")
+        }),
+        "{:?}",
+        plan.blockers
+    );
+    let error = backend.remove_machine_from_list(id, revision).unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineRemovalBlocked,
+        "{error}"
+    );
+    drop(guard);
+
+    // 2) 领域进入运行中：即使没有进程内启动标记，也必须阻断。
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(id).unwrap();
+    let started = backend
+        .service
+        .begin_ubuntu_session_with_snapshot(id, fresh.revision(), holder)
+        .unwrap();
+    let running = backend
+        .service
+        .confirm_ubuntu_session_running(
+            id,
+            started.generation,
+            &started.pending_snapshot,
+            Some("运行中".to_owned()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(running.state(), LifecycleState::Running);
+    let readiness = backend.snapshot_readiness(id).unwrap();
+    assert!(!readiness.ready);
+    assert!(
+        readiness.blockers.iter().any(|blocker| {
+            blocker.code == taovm_application::SnapshotBlockerCode::MachineActive
+                && blocker.message.contains("Ubuntu 当前状态为「运行中」")
+        }),
+        "{:?}",
+        readiness.blockers
+    );
+    let error = backend
+        .snapshot_create(
+            taovm_application::SnapshotCreateRequest::new(id),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+    let error = backend
+        .snapshot_restore(
+            ubuntu_snapshot_restore_probe(id, running.revision()),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+    let plan = backend.prepare_machine_deletion(id).unwrap();
+    assert!(!plan.can_delete);
+    let error = backend
+        .remove_machine_from_list(id, running.revision())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineRemovalBlocked,
+        "{error}"
+    );
+
+    // 3) 停机领域但磁盘上仍有未结算的持久 Ubuntu 许可：同样阻断。
+    let second = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 持久许可闸门"))
+        .unwrap();
+    let second_dir = backend.store.data_root().machine_dir(second.id()).unwrap();
+    let mut record = ubuntu_run_record(second.id());
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    taovm_install::ubuntu::write_session_record(&second_dir, &record).unwrap();
+    let readiness = backend.snapshot_readiness(second.id()).unwrap();
+    assert!(!readiness.ready);
+    assert!(
+        readiness.blockers.iter().any(|blocker| {
+            matches!(
+                blocker.code,
+                taovm_application::SnapshotBlockerCode::MachineActive
+                    | taovm_application::SnapshotBlockerCode::MachineUnconfirmed
+            ) && blocker.message.contains("Ubuntu")
+        }),
+        "{:?}",
+        readiness.blockers
+    );
+    let error = backend
+        .snapshot_restore(
+            ubuntu_snapshot_restore_probe(second.id(), second.revision()),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+    let error = backend
+        .snapshot_delete(
+            ubuntu_snapshot_delete_probe(second.id(), second.revision()),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+}
+
+/// 重开后未确认（领域 Unknown）的 Ubuntu 机器必须给出未确认阻断并拒绝恢复/快照。
+///
+/// 为什么用真实重开：进程内会话表清空后仍可能留下未知领域状态与持久许可，
+/// 这正是“未确认”最危险的窗口；测试只合成临时根与伪造进程身份，不启动 VM。
+#[test]
+fn ubuntu_unconfirmed_machine_blocks_snapshot_restore_and_management() {
+    let root = TempRoot::new("ubuntu-unconfirmed-snapshot-gate");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 未确认快照闸门").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let id = machine.id();
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(id).unwrap();
+    let (generation, _) = backend
+        .service
+        .begin_ubuntu_session(id, fresh.revision(), holder)
+        .unwrap();
+    backend
+        .service
+        .record_ubuntu_session(
+            id,
+            generation,
+            taovm_domain::EngineState::Running,
+            Some("运行".to_owned()),
+        )
+        .unwrap();
+    let dir = backend.store.data_root().machine_dir(id).unwrap();
+    let mut record = ubuntu_run_record(id);
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    record.spawn_intent = true;
+    record.pid = Some(u32::MAX - 1);
+    record.process_start_time = Some(1);
+    record.guest_started = Some(true);
+    taovm_install::ubuntu::write_session_record(&dir, &record).unwrap();
+    drop(backend);
+    drop(manager);
+
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let unknown = backend.service.get_machine(id).unwrap();
+    assert_eq!(unknown.state(), LifecycleState::Unknown);
+    let readiness = backend.snapshot_readiness(id).unwrap();
+    assert!(!readiness.ready);
+    assert!(
+        readiness.blockers.iter().any(|blocker| {
+            blocker.code == taovm_application::SnapshotBlockerCode::MachineUnconfirmed
+                && blocker.message.contains("Ubuntu 当前状态")
+        }),
+        "{:?}",
+        readiness.blockers
+    );
+    let error = backend
+        .snapshot_create(
+            taovm_application::SnapshotCreateRequest::new(id),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+    let error = backend
+        .snapshot_restore(
+            ubuntu_snapshot_restore_probe(id, unknown.revision()),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+    let error = backend
+        .snapshot_delete(
+            ubuntu_snapshot_delete_probe(id, unknown.revision()),
+            &CancelToken::new(),
+            Arc::new(taovm_application::NoopSnapshotObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked, "{error}");
+    assert!(error.message().contains("Ubuntu"), "{error}");
+    let plan = backend.prepare_machine_deletion(id).unwrap();
+    assert!(!plan.can_delete);
+    assert!(
+        plan.blockers.iter().any(|blocker| {
+            blocker.code == taovm_application::MachineManagementBlockerCode::NotStopped
+                || (blocker.code == taovm_application::MachineManagementBlockerCode::ActiveWrite
+                    && blocker.message.contains("Ubuntu"))
+        }),
+        "{:?}",
+        plan.blockers
+    );
+    let error = backend
+        .remove_machine_from_list(id, unknown.revision())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineRemovalBlocked,
+        "{error}"
+    );
+}

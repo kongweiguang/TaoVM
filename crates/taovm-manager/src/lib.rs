@@ -71,12 +71,13 @@ use taovm_application::{
     RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
     SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
     ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
-    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
-    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotReadiness,
-    SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
-    StartResult, StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult,
-    WindowsInstallRequest, WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences,
-    WorkspaceDiagnostics,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport,
+    SnapshotDeleteRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotOrigin, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
+    SnapshotRestoreStatus, SnapshotRunId, SnapshotService, SnapshotTaskStatus,
+    SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError, UbuntuInstallStatus,
+    UbuntuStartRequest, UpdateResult, WindowsInstallRequest, WindowsPreflightResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -416,13 +417,10 @@ impl Manager {
         // 在打开工作台时把仍为 running 的现场收敛为 failed，否则目标机器的启动
         // 门禁会永远把它当成“正在克隆”。只改状态，不删除任何磁盘或机器。
         for machine in service.list_machines().map_err(ManagerError::from)? {
-            match snapshot::reconcile_interrupted(
-                store.data_root(),
-                machine.id(),
-                taovm_domain::Timestamp::from_millis(
-                    taovm_application::Clock::now(&SystemClock).millis(),
-                ),
-            ) {
+            let now = taovm_domain::Timestamp::from_millis(
+                taovm_application::Clock::now(&SystemClock).millis(),
+            );
+            match snapshot::reconcile_interrupted(store.data_root(), machine.id(), now) {
                 Ok(true) => {
                     activity::record_activity_in_store(
                         store.as_ref(),
@@ -441,6 +439,77 @@ impl Manager {
                     machine.name().as_str(),
                     error.message()
                 )),
+            }
+        }
+        // 快照恢复/删除事务的重开收敛：重置进程后，活动机器与已移除机器目录里
+        // 都可能留有未结算日志；先按持久日志安全回退/续清，再继续启动。失败只
+        // 保留现场并给出可执行通知，启动门禁仍会阻断未结算现场。
+        for machine in service.list_all_machines().map_err(ManagerError::from)? {
+            let now = taovm_domain::Timestamp::from_millis(
+                taovm_application::Clock::now(&SystemClock).millis(),
+            );
+            match snapshot::reconcile_restore_at_start(store.data_root(), machine.id(), now) {
+                Ok(Some(status)) => {
+                    activity::record_activity_in_store(
+                        store.as_ref(),
+                        ActivityEvent::with_detail_code(
+                            machine.id(),
+                            ActivityKind::TaskInterrupted,
+                            "SNAPSHOT_RESTORE_RECOVERED",
+                        ),
+                    );
+                    notices.push(format!(
+                        "「{}」上次快照恢复已收敛为{}：{}",
+                        machine.name().as_str(),
+                        status.state.label(),
+                        status.message.as_deref().unwrap_or("现场已保留")
+                    ));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    activity::record_activity_in_store(
+                        store.as_ref(),
+                        ActivityEvent::with_detail_code(
+                            machine.id(),
+                            ActivityKind::TaskInterrupted,
+                            "SNAPSHOT_RESTORE_RECONCILE_FAILED",
+                        ),
+                    );
+                    notices.push(format!(
+                        "「{}」的快照恢复现场未能收敛：{}",
+                        machine.name().as_str(),
+                        error.message()
+                    ));
+                }
+            }
+            match snapshot::reconcile_delete_at_start(store.data_root(), machine.id(), now) {
+                Ok(Some(notice)) => {
+                    activity::record_activity_in_store(
+                        store.as_ref(),
+                        ActivityEvent::with_detail_code(
+                            machine.id(),
+                            ActivityKind::TaskInterrupted,
+                            "SNAPSHOT_DELETE_RECOVERED",
+                        ),
+                    );
+                    notices.push(format!("「{}」{}", machine.name().as_str(), notice));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    activity::record_activity_in_store(
+                        store.as_ref(),
+                        ActivityEvent::with_detail_code(
+                            machine.id(),
+                            ActivityKind::TaskInterrupted,
+                            "SNAPSHOT_DELETE_RECONCILE_FAILED",
+                        ),
+                    );
+                    notices.push(format!(
+                        "「{}」的快照删除现场未能收敛：{}",
+                        machine.name().as_str(),
+                        error.message()
+                    ));
+                }
             }
         }
         for repair in &projection_report.repairs {
@@ -922,40 +991,13 @@ impl ManagerBackend {
         Ok(())
     }
 
-    /// 快照复制前的 Ubuntu 静止闸门：有活动会话或未结算许可就拒绝。
+    /// 快照复制/恢复/删除前的 Ubuntu 静止闸门。
     ///
-    /// 为什么不能只看“内存里没有会话”：重开后本进程没有会话，但许可可能仍对应
-    /// 一个正在写盘的 QEMU；只有已明确结算为 `Exited` 的许可才能当成静止。
+    /// 为什么委托 Ubuntu 适配器：启动标记、Tools 会话登记、领域状态、引擎观测与
+    /// 持久许可分别覆盖不同中断窗口，只有同一处实现才能保证页面、创建、克隆、
+    /// 恢复与删除使用同一判定；任何启动中/运行中/未确认状态都失败关闭。
     fn ensure_ubuntu_quiet_for_snapshot(&self, id: MachineId) -> Result<(), ServiceError> {
-        if self.ubuntu_engine().has_active_session(id.as_uuid()) {
-            return Err(ServiceError::new(
-                ServiceErrorCode::SnapshotBlocked,
-                "这台机器的 Ubuntu 安装/试用会话仍在运行，无法保证系统盘静止",
-            )
-            .retryable(true)
-            .with_hint("先停止 Ubuntu 会话并确认退出，再创建快照"));
-        }
-        let dir = self
-            .store
-            .data_root()
-            .machine_dir(id)
-            .map_err(ServiceError::from)?;
-        match taovm_install::ubuntu::read_session_record(&dir) {
-            Ok(Some(record)) if record.phase != taovm_install::ubuntu::UbuntuRunPhase::Exited => {
-                Err(ServiceError::new(
-                    ServiceErrorCode::SnapshotBlocked,
-                    "Ubuntu 运行许可还没有结算，不能证明系统盘静止",
-                )
-                .retryable(true)
-                .with_hint("刷新 Ubuntu 安装卡片确认会话已结束，再创建快照"))
-            }
-            Ok(_) => Ok(()),
-            Err(error) => Err(ServiceError::new(
-                ServiceErrorCode::SnapshotBlocked,
-                format!("无法读取 Ubuntu 运行许可：{error}"),
-            )
-            .with_hint("检查机器目录权限；不要手工删除许可")),
-        }
+        self.ubuntu_snapshot_gate(id)
     }
 
     /// 启动/安装前的反向互斥：这台机器正在拍快照时不启动、不改写系统盘。
@@ -965,15 +1007,35 @@ impl ManagerBackend {
     /// 把它当成一次随机失败。
     fn ensure_no_snapshot_run(&self, id: MachineId, action: &str) -> Result<(), ServiceError> {
         if let Some(status) = self.snapshot_runs.observe(id)?.running {
+            let activity = match status.task_kind {
+                taovm_application::SnapshotTaskKind::Create => "正在创建快照",
+                taovm_application::SnapshotTaskKind::Clone => "正在克隆虚拟机",
+                taovm_application::SnapshotTaskKind::Restore => "正在恢复快照",
+                taovm_application::SnapshotTaskKind::Delete => "正在删除快照",
+            };
             return Err(ServiceError::new(
                 ServiceErrorCode::OperationInProgress,
                 format!(
-                    "这台机器正在创建快照（{}），不能{action}",
+                    "这台机器{activity}（{}），不能{action}",
                     status.phase.label()
                 ),
             )
             .retryable(true)
-            .with_hint("等快照结束或先在快照页取消它；复制系统盘期间不会同时启动或安装"));
+            .with_hint("等快照任务结束或先在快照页取消它；写盘任务期间不会同时启动或安装"));
+        }
+        if let Some(reason) = snapshot::restore_start_blocker(self.store.data_root(), id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("不能{action}：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛快照恢复事务，未结算前不会启动或覆盖磁盘"));
+        }
+        if let Some(reason) = snapshot::delete_start_blocker(self.store.data_root(), id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("不能{action}：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛快照删除事务，未结算前不会启动或安装"));
         }
         Ok(())
     }
@@ -2387,7 +2449,21 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// 只读一致性检查；不登记任务租约，打开页面不会挡住启动。
+    ///
+    /// 对 Ubuntu 机器先返回启动中/运行中/未确认的具名阻断；只有明确停机的
+    /// Ubuntu 才继续落到适配器的“只支持 macOS”说明，避免把正在写盘的机器
+    /// 误报成仅仅“不支持家族”。
     fn snapshot_readiness(&self, id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+        let machine = self.service.get_machine(id)?;
+        if machine.spec().guest.family == taovm_domain::GuestFamily::Linux
+            && let Some(blocker) = self.ubuntu_snapshot_blocker(id)?
+        {
+            return Ok(SnapshotReadiness {
+                ready: false,
+                blockers: vec![blocker],
+                evidence: Vec::new(),
+            });
+        }
         self.snapshots.readiness(id)
     }
 
@@ -2483,11 +2559,28 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// 只读克隆判定：不创建机器、不写快照。
+    ///
+    /// 启动中/运行中/未确认 Ubuntu 来源先返回统一 Ubuntu 阻断；否则只读判定
+    /// 可能穿过尚未落盘的内存启动标记，给出误导的清单错误。
     fn snapshot_clone_readiness(
         &self,
         source: MachineId,
         snapshot: SnapshotId,
     ) -> Result<SnapshotCloneReadiness, ServiceError> {
+        let machine = self.service.get_machine(source)?;
+        if machine.spec().guest.family == taovm_domain::GuestFamily::Linux
+            && let Some(blocker) = self.ubuntu_snapshot_blocker(source)?
+        {
+            return Ok(SnapshotCloneReadiness {
+                ready: false,
+                source_name: machine.name().as_str().to_owned(),
+                snapshot_label: String::new(),
+                disk_bytes: 0,
+                boot_volume_bytes: 0,
+                blockers: vec![blocker],
+                evidence: Vec::new(),
+            });
+        }
         self.snapshots.clone_readiness(source, snapshot)
     }
 
@@ -2552,6 +2645,117 @@ impl WorkbenchBackend for ManagerBackend {
         target: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         self.snapshots.clone_status(target)
+    }
+
+    /// 就地恢复一份已核验停机快照；工作台在后台执行器上调用。
+    ///
+    /// 与创建/克隆共用同一张运行登记表与活动时间线：活动或未结算的恢复会阻断
+    /// 整机移除/删除/启动，且本操作自身也会拒绝已移除记录。
+    fn snapshot_restore(
+        &self,
+        request: SnapshotRestoreRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotRestoreReport, ServiceError> {
+        let machine_id = request.machine_id;
+        let progress = Arc::new(snapshot::tasks::ProgressCell::default());
+        let begun = {
+            let _gate = self
+                .coordination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match self.ensure_snapshot_source_quiet(machine_id) {
+                Ok(()) => self.snapshot_runs.begin_run(
+                    machine_id,
+                    taovm_application::SnapshotTaskKind::Restore,
+                    SnapshotOrigin::Desktop,
+                    None,
+                    None,
+                    cancel,
+                    progress.clone(),
+                ),
+                Err(error) => Err(error),
+            }
+        };
+        let (mut reservation, _status) = match begun {
+            Ok(begun) => begun,
+            Err(error) => {
+                self.record_activity_error(machine_id, ActivityKind::SnapshotFailed, &error);
+                return Err(error);
+            }
+        };
+        {
+            let order = self.snapshot_runs.activity_order();
+            let _order = order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.record_activity(machine_id, ActivityKind::SnapshotStarted);
+        }
+        let tee = Arc::new(TeeSnapshotObserver {
+            first: observer,
+            second: progress as Arc<dyn SnapshotObserver>,
+        });
+        let result = self.snapshots.restore(&request, cancel, tee.as_ref());
+        reservation.complete_restore(result.clone());
+        result
+    }
+
+    /// 最近一次快照恢复事务的持久状态。
+    fn snapshot_restore_status(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<Option<SnapshotRestoreStatus>, ServiceError> {
+        self.snapshots.restore_status(machine_id)
+    }
+
+    /// 删除一份本机快照；与创建/克隆共用同一张运行登记表与活动时间线。
+    fn snapshot_delete(
+        &self,
+        request: SnapshotDeleteRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotDeleteReport, ServiceError> {
+        let machine_id = request.machine_id;
+        let progress = Arc::new(snapshot::tasks::ProgressCell::default());
+        let begun = {
+            let _gate = self
+                .coordination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match self.ensure_snapshot_source_quiet(machine_id) {
+                Ok(()) => self.snapshot_runs.begin_run(
+                    machine_id,
+                    taovm_application::SnapshotTaskKind::Delete,
+                    SnapshotOrigin::Desktop,
+                    None,
+                    None,
+                    cancel,
+                    progress.clone(),
+                ),
+                Err(error) => Err(error),
+            }
+        };
+        let (mut reservation, _status) = match begun {
+            Ok(begun) => begun,
+            Err(error) => {
+                self.record_activity_error(machine_id, ActivityKind::SnapshotFailed, &error);
+                return Err(error);
+            }
+        };
+        {
+            let order = self.snapshot_runs.activity_order();
+            let _order = order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.record_activity(machine_id, ActivityKind::SnapshotStarted);
+        }
+        let tee = Arc::new(TeeSnapshotObserver {
+            first: observer,
+            second: progress as Arc<dyn SnapshotObserver>,
+        });
+        let result = self.snapshots.delete(&request, cancel, tee.as_ref());
+        reservation.complete_delete(result.clone());
+        result
     }
 
     /// 同一瞬间的后台快照事实：当前运行 + 最近一次终态。

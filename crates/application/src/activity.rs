@@ -83,6 +83,8 @@ pub enum ActivityKind {
     SnapshotCreated,
     SnapshotVerified,
     SnapshotCloned,
+    SnapshotRestored,
+    SnapshotDeleted,
     SnapshotFailed,
     SnapshotCancelled,
     Anomaly,
@@ -115,6 +117,8 @@ impl ActivityKind {
             Self::SnapshotCreated => "snapshot_created",
             Self::SnapshotVerified => "snapshot_verified",
             Self::SnapshotCloned => "snapshot_cloned",
+            Self::SnapshotRestored => "snapshot_restored",
+            Self::SnapshotDeleted => "snapshot_deleted",
             Self::SnapshotFailed => "snapshot_failed",
             Self::SnapshotCancelled => "snapshot_cancelled",
             Self::Anomaly => "anomaly",
@@ -147,6 +151,8 @@ impl ActivityKind {
             "snapshot_created" => Self::SnapshotCreated,
             "snapshot_verified" => Self::SnapshotVerified,
             "snapshot_cloned" => Self::SnapshotCloned,
+            "snapshot_restored" => Self::SnapshotRestored,
+            "snapshot_deleted" => Self::SnapshotDeleted,
             "snapshot_failed" => Self::SnapshotFailed,
             "snapshot_cancelled" => Self::SnapshotCancelled,
             "anomaly" => Self::Anomaly,
@@ -182,6 +188,8 @@ impl ActivityKind {
             | Self::SnapshotCreated
             | Self::SnapshotVerified
             | Self::SnapshotCloned
+            | Self::SnapshotRestored
+            | Self::SnapshotDeleted
             | Self::SnapshotFailed
             | Self::SnapshotCancelled => ActivityCategory::Task,
             Self::Unknown => ActivityCategory::Config,
@@ -207,7 +215,9 @@ impl ActivityKind {
             | Self::InstallFinished
             | Self::SnapshotCreated
             | Self::SnapshotVerified
-            | Self::SnapshotCloned => ActivitySeverity::Success,
+            | Self::SnapshotCloned
+            | Self::SnapshotRestored
+            | Self::SnapshotDeleted => ActivitySeverity::Success,
             _ => ActivitySeverity::Info,
         }
     }
@@ -235,6 +245,8 @@ impl ActivityKind {
             Self::SnapshotCreated => "快照已创建",
             Self::SnapshotVerified => "快照校验通过",
             Self::SnapshotCloned => "已从快照克隆新机器",
+            Self::SnapshotRestored => "已从快照恢复本机",
+            Self::SnapshotDeleted => "已删除快照",
             Self::SnapshotFailed => "快照/克隆任务失败",
             Self::SnapshotCancelled => "快照/克隆任务已取消",
             Self::Anomaly => "检测到异常",

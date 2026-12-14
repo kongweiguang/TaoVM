@@ -21,8 +21,8 @@ use crate::restore::probe_host_facts;
 use std::sync::{Arc, Mutex, Weak};
 use taovm_application::{
     CancelToken, ImageContainer, MachineOperationLock, RunSessionAuthority, ServiceError,
-    ServiceErrorCode, UbuntuInstallStatus, UbuntuMode, UbuntuSessionView, UbuntuStartRequest,
-    UbuntuToolsMediaView,
+    ServiceErrorCode, SnapshotBlocker, SnapshotBlockerCode, UbuntuInstallStatus, UbuntuMode,
+    UbuntuSessionView, UbuntuStartRequest, UbuntuToolsMediaView,
 };
 use taovm_domain::EngineState;
 use taovm_domain::{
@@ -257,7 +257,7 @@ impl ManagerBackend {
     }
 
     /// 是否存在该机器任一已登记的 Continue+Tools 会话（启动/运行/收尾）。
-    fn has_any_ubuntu_tools_session(&self, id: MachineId) -> bool {
+    pub(crate) fn has_any_ubuntu_tools_session(&self, id: MachineId) -> bool {
         self.ubuntu_tools_sessions
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -295,6 +295,130 @@ impl ManagerBackend {
             true
         } else {
             false
+        }
+    }
+
+    /// 返回当前阻止安全快照/恢复/删除的 Ubuntu 事实；没有阻断时为 `None`。
+    ///
+    /// 为什么必须同时看启动标记、Tools 会话登记、领域状态、引擎观测与持久许可：
+    /// 启动预留可能尚未落许可；运行/收尾中的 Tools 会话可能只存在内存登记；重开
+    /// 后内存表为空但领域 `Unknown`/引擎 `Unverified` 或持久许可仍为 `Launching`/
+    /// `Running`；任何单项放行都可能让复制、恢复或删除越过仍在写盘或无法证明已
+    /// 停机的 Ubuntu。这里只做只读检查，不结束进程、不改记录；读不出状态时同样
+    /// 返回阻断而非猜测静止。
+    pub(crate) fn ubuntu_snapshot_blocker(
+        &self,
+        id: MachineId,
+    ) -> Result<Option<SnapshotBlocker>, ServiceError> {
+        let machine = self.service.get_machine(id)?;
+        if self.is_ubuntu_starting(id) {
+            return Ok(Some(SnapshotBlocker::new(
+                SnapshotBlockerCode::MachineActive,
+                "Ubuntu 正在启动，尚未确认系统盘静止，不能创建/恢复/删除快照",
+                "等这次启动确认或失败返回后再操作快照；不会打断正在启动的会话",
+            )));
+        }
+        let is_linux = machine.spec().guest.family == GuestFamily::Linux;
+        if is_linux && self.has_any_ubuntu_tools_session(id) {
+            return Ok(Some(SnapshotBlocker::new(
+                SnapshotBlockerCode::MachineActive,
+                "Ubuntu 受限 Tools 会话仍在运行或收尾，无法证明系统盘静止，不能创建/恢复/删除快照",
+                "先停止会话并等待退出/收尾回调完成，再操作快照；TaoVM 不会替你结束进程",
+            )));
+        }
+        if is_linux && !machine.state().is_settled() {
+            let code = if matches!(machine.state(), LifecycleState::Unknown) {
+                SnapshotBlockerCode::MachineUnconfirmed
+            } else {
+                SnapshotBlockerCode::MachineActive
+            };
+            return Ok(Some(SnapshotBlocker::new(
+                code,
+                format!(
+                    "Ubuntu 当前状态为「{}」，尚未确认停机，不能创建/恢复/删除快照",
+                    machine.state().label()
+                ),
+                "先确认 Ubuntu 会话已退出并刷新状态；启动中/运行中/未知状态不会被当作可快照",
+            )));
+        }
+        if self.ubuntu_engine().has_active_session(id.as_uuid()) {
+            return Ok(Some(SnapshotBlocker::new(
+                SnapshotBlockerCode::MachineActive,
+                "这台机器的 Ubuntu 安装/试用会话仍在运行，无法保证系统盘静止",
+                "先停止 Ubuntu 会话并确认退出，再创建/恢复/删除快照",
+            )));
+        }
+        if is_linux {
+            match self.ubuntu_engine().observe(id.as_uuid()) {
+                Ok(Some(observation)) => match observation.state {
+                    RunState::Starting | RunState::Running | RunState::Paused => {
+                        return Ok(Some(SnapshotBlocker::new(
+                            SnapshotBlockerCode::MachineActive,
+                            "Ubuntu 会话仍活动或正在启动，无法证明系统盘静止，不能创建/恢复/删除快照",
+                            "先停止会话并确认退出后再操作快照；TaoVM 不会替你结束进程",
+                        )));
+                    }
+                    RunState::Unverified => {
+                        return Ok(Some(SnapshotBlocker::new(
+                            SnapshotBlockerCode::MachineUnconfirmed,
+                            "Ubuntu 会话状态未确认，无法证明系统盘静止，不能创建/恢复/删除快照",
+                            "在 Ubuntu 卡片核对进程或结算会话后再操作快照；未确认前不会复制或覆盖系统盘",
+                        )));
+                    }
+                    RunState::Exited(_) => {}
+                },
+                Ok(None) => {}
+                Err(error) if error.code() == taovm_restore::ErrorCode::StateMissing => {}
+                Err(error) => {
+                    return Ok(Some(SnapshotBlocker::new(
+                        SnapshotBlockerCode::MachineUnconfirmed,
+                        format!("无法核对 Ubuntu 会话状态，不能证明系统盘静止：{error}"),
+                        "检查 Ubuntu 状态记录/权限；状态不明时不会创建、恢复或删除快照",
+                    )));
+                }
+            }
+        }
+        // 与候选基线的 Tools 只读介质安全变更一致：读取会话记录前核对真实
+        // 机器目录与 marker，拒绝沿 junction/外来目录读取记录。
+        let dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        match taovm_install::ubuntu::read_session_record(&dir) {
+            Ok(Some(record)) if record.phase != taovm_install::ubuntu::UbuntuRunPhase::Exited => {
+                Ok(Some(SnapshotBlocker::new(
+                    SnapshotBlockerCode::MachineActive,
+                    format!(
+                        "Ubuntu 运行许可尚未结算（{}），无法证明系统盘静止，不能创建/恢复/删除快照",
+                        record.phase.as_str()
+                    ),
+                    "刷新 Ubuntu 安装卡片确认会话已结束，再操作快照",
+                )))
+            }
+            Ok(_) => Ok(None),
+            Err(error) => Ok(Some(SnapshotBlocker::new(
+                SnapshotBlockerCode::MachineUnconfirmed,
+                format!("无法读取 Ubuntu 运行许可：{error}"),
+                "检查机器目录权限；不要手工删除 Ubuntu 运行许可",
+            ))),
+        }
+    }
+
+    /// 快照/恢复/删除入口的 Ubuntu 静止门禁：把阻断项映射为稳定的可重试失败。
+    ///
+    /// 为什么与只读就绪共用同一判定：创建、克隆、恢复、删除与页面展示必须对
+    /// “Ubuntu 是否可以安全操作快照”给出一致结论，不能出现页面说阻断、某个
+    /// 入口却绕过检查继续写盘的差异。
+    pub(crate) fn ubuntu_snapshot_gate(&self, id: MachineId) -> Result<(), ServiceError> {
+        match self.ubuntu_snapshot_blocker(id)? {
+            Some(blocker) => Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                blocker.message,
+            )
+            .with_hint(blocker.hint)
+            .retryable(true)),
+            None => Ok(()),
         }
     }
 

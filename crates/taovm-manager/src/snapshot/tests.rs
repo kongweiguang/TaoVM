@@ -17,13 +17,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use taovm_application::{
     CancelToken, MachineOperationLock, ServiceError, SnapshotCloneObserver, SnapshotCloneProgress,
-    SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest, SnapshotLibrary,
-    SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotReadiness, SnapshotState,
-    SnapshotVerifyReport, SnapshotWorkspace, WorkbenchBackend,
+    SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest, SnapshotDeleteRequest,
+    SnapshotLibrary, SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotReadiness,
+    SnapshotRestoreRequest, SnapshotRestoreState, SnapshotState, SnapshotVerifyReport,
+    SnapshotWorkspace, WorkbenchBackend,
 };
 use taovm_domain::{
-    GuestArch, GuestFamily, GuestProfile, Machine, MachineId, MachineName, MachineSpec, SnapshotId,
-    Timestamp,
+    ConfigChange, GuestArch, GuestFamily, GuestProfile, Machine, MachineId, MachineName,
+    MachineSpec, SnapshotId, Timestamp,
 };
 use taovm_infrastructure::SystemClock;
 use taovm_restore::runtime::RuntimeIdentity;
@@ -3246,4 +3247,2556 @@ fn clone_path_and_link_guards_reject_escape_forms() {
     assert!(super::clone::clone_disk_name("system.raw").is_ok());
     assert!(super::clone::clone_relative_name("EFI/stela/stela.cfg").is_ok());
     assert!(super::clone::clone_relative_name("EFI/../x").is_err());
+}
+
+/// 测试辅助：读取当前权威机器修订（绑定运行时后修订会推进）。
+fn current_revision(fixture: &Fixture) -> u64 {
+    fixture
+        .backend
+        .service
+        .get_machine(fixture.machine.id())
+        .unwrap()
+        .revision()
+}
+
+/// 测试辅助：按快照标识取列表里的真实条目。
+fn entry_by_id(fixture: &Fixture, id: SnapshotId) -> taovm_application::SnapshotEntry {
+    fixture
+        .store
+        .library(fixture.machine.id())
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .expect("snapshot entry")
+}
+
+/// 测试辅助：构造已确认的恢复请求，绑定当前机器修订与条目事实。
+fn confirmed_restore(
+    fixture: &Fixture,
+    entry: &taovm_application::SnapshotEntry,
+) -> SnapshotRestoreRequest {
+    SnapshotRestoreRequest::for_entry(fixture.machine.id(), current_revision(fixture), entry)
+        .expect("restore request")
+        .confirm()
+}
+
+/// 测试辅助：构造已确认的删除请求。
+fn confirmed_delete(
+    fixture: &Fixture,
+    entry: &taovm_application::SnapshotEntry,
+) -> SnapshotDeleteRequest {
+    SnapshotDeleteRequest::for_entry(fixture.machine.id(), current_revision(fixture), entry)
+        .confirm()
+}
+
+/// 测试辅助：只给所有者加回写位，避免 Unix 上把测试文件放宽成 world-writable。
+#[allow(clippy::permissions_set_readonly_false)]
+fn test_writable_permissions(mut permissions: std::fs::Permissions) -> std::fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        permissions.set_readonly(false);
+    }
+    permissions
+}
+
+/// 测试辅助：解除只读属性并写入（模拟快照/现存文件被外部替换或写入）。
+fn write_over_readonly(path: &Path, bytes: &[u8]) {
+    let metadata = std::fs::symlink_metadata(path).expect("metadata");
+    if metadata.permissions().readonly() {
+        let permissions = test_writable_permissions(metadata.permissions());
+        std::fs::set_permissions(path, permissions).expect("clear readonly");
+    }
+    std::fs::write(path, bytes).expect("write file");
+}
+
+/// 测试辅助：删除文件前解除只读属性。
+fn remove_file_force(path: &Path) {
+    let metadata = std::fs::symlink_metadata(path).expect("metadata");
+    if metadata.permissions().readonly() {
+        let permissions = test_writable_permissions(metadata.permissions());
+        std::fs::set_permissions(path, permissions).expect("clear readonly");
+    }
+    std::fs::remove_file(path).expect("remove file");
+}
+
+/// 测试辅助：两个路径是否同一文件对象（硬链接/同对象）。
+fn same_file(left: &Path, right: &Path) -> bool {
+    let left = std::fs::File::open(left).expect("open left");
+    let right = std::fs::File::open(right).expect("open right");
+    taovm_restore::fsx::same_file_handles(&left, &right).expect("file identity")
+}
+
+/// 测试辅助：在合成根内创建目录 junction（Windows）/symlink（其它平台）。
+fn make_directory_link(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return;
+        }
+        // 无符号链接权限时使用目录 junction；用 raw_arg 传一条完整命令行，避免
+        // Rust 对含空格的单个参数再次转义破坏 mklink 的 Link/Target 位置。
+        let command = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
+        let output = std::process::Command::new("cmd")
+            .arg("/C")
+            .raw_arg(command)
+            .output()
+            .expect("mklink must run");
+        assert!(
+            output.status.success(),
+            "junction creation failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+}
+
+/// 就地恢复替换系统盘/引导卷/NVRAM，旧盘与旧启动链留在可找回的备份目录。
+#[test]
+fn restore_replaces_artifacts_and_keeps_old_disk_and_boot_chain() {
+    let fixture = Fixture::new("restore-ok");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    assert!(entry.can_restore());
+
+    // 改动当前系统盘（同长度）、引导卷与 NVRAM：恢复后应回到快照内容，改动前
+    // 的内容保存在备份目录。固件模板保持受信内容（被替换时安装门禁会先阻断）。
+    let old_disk = vec![0x77_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &old_disk);
+    let boot_dir = fixture.machine_dir.join("recovery/install/installed-boot");
+    std::fs::write(boot_dir.join("old-only.txt"), b"old boot marker").unwrap();
+    let stela_path = boot_dir.join("EFI/stela/stela.cfg");
+    write_over_readonly(&stela_path, b"build=old\n");
+    let nvram_path = fixture.machine_dir.join("recovery/uefi-vars.fd");
+    let old_nvram = vec![0x66_u8; 65536];
+    write_over_readonly(&nvram_path, &old_nvram);
+    let firmware_path = fixture.machine_dir.join("recovery/firmware/edk2-vars.fd");
+    let old_firmware = vec![0x33_u8; 65536];
+    write_over_readonly(&firmware_path, &old_firmware);
+
+    let request = confirmed_restore(&fixture, &entry);
+    let report = fixture
+        .store
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect("restore succeeds");
+    assert_eq!(report.snapshot_id, snapshot);
+    assert_eq!(report.disk_sha256, entry.checksum_sha256.clone().unwrap());
+    assert_eq!(
+        std::fs::read(&fixture.disk_path).unwrap(),
+        fixture.disk_bytes
+    );
+    let install = fixture.machine_dir.join("recovery/install");
+    assert!(
+        same_file(&fixture.disk_path, &install.join("system.raw.taovm-id")),
+        "恢复后系统盘必须与身份链接是同一对象"
+    );
+    assert_eq!(
+        std::fs::read(boot_dir.join("EFI/stela/stela.cfg")).unwrap(),
+        b"build=26B131\n"
+    );
+    assert!(
+        !boot_dir.join("old-only.txt").exists(),
+        "恢复替换了引导卷目录"
+    );
+    assert_eq!(
+        std::fs::read(&firmware_path).unwrap(),
+        vec![0x11_u8; 65536],
+        "恢复把被替换的固件模板换回快照里的受信模板"
+    );
+    assert_eq!(std::fs::read(&nvram_path).unwrap(), vec![0x22_u8; 65536]);
+    assert!(
+        same_file(
+            &nvram_path,
+            &fixture.machine_dir.join("recovery/uefi-vars.fd.taovm-id")
+        ),
+        "恢复后 NVRAM 身份链接必须与新 NVRAM 一致"
+    );
+
+    let backup = fixture.machine_dir.join(&report.backup_relative);
+    assert_eq!(std::fs::read(backup.join("system.raw")).unwrap(), old_disk);
+    assert!(same_file(
+        &backup.join("system.raw"),
+        &backup.join("system.raw.taovm-id")
+    ));
+    assert_eq!(
+        std::fs::read(backup.join("installed-boot/old-only.txt")).unwrap(),
+        b"old boot marker"
+    );
+    assert_eq!(
+        std::fs::read(backup.join("installed-boot/EFI/stela/stela.cfg")).unwrap(),
+        b"build=old\n"
+    );
+    assert_eq!(
+        std::fs::read(backup.join("uefi-vars.fd")).unwrap(),
+        old_nvram
+    );
+    assert_eq!(
+        std::fs::read(backup.join("firmware/edk2-vars.fd")).unwrap(),
+        old_firmware,
+        "旧固件模板也保留在备份目录"
+    );
+    assert!(backup.join("backup.json").exists());
+
+    let status = fixture
+        .store
+        .restore_status(fixture.machine.id())
+        .unwrap()
+        .expect("restore status");
+    assert_eq!(status.state, SnapshotRestoreState::Committed);
+    assert_eq!(
+        status.backup_relative.as_deref(),
+        Some(report.backup_relative.as_str())
+    );
+    assert!(
+        fixture
+            .store
+            .library(fixture.machine.id())
+            .unwrap()
+            .entries
+            .iter()
+            .any(|item| item.id == snapshot),
+        "恢复不删除快照"
+    );
+    let readiness = fixture.store.readiness(fixture.machine.id()).unwrap();
+    assert!(readiness.ready, "{:?}", readiness.blockers);
+}
+
+/// 恢复必须要求确认、绑定机/盘/快照/修订，并在快照被篡改时于写盘前失败。
+#[test]
+fn restore_requires_confirmation_binding_and_full_snapshot_verification() {
+    let fixture = Fixture::new("restore-bind");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let original = std::fs::read(&fixture.disk_path).unwrap();
+    let journal = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/journal.json");
+
+    let unconfirmed =
+        SnapshotRestoreRequest::for_entry(fixture.machine.id(), current_revision(&fixture), &entry)
+            .unwrap();
+    let error = fixture
+        .store
+        .restore(
+            &unconfirmed,
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("unconfirmed restore must fail");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!journal.exists());
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+
+    let mut stale = confirmed_restore(&fixture, &entry);
+    stale.expected_machine_revision += 1;
+    let error = fixture
+        .store
+        .restore(&stale, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("stale revision must fail");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!journal.exists());
+
+    let mut wrong_disk = confirmed_restore(&fixture, &entry);
+    wrong_disk.expected_disk_sha256 = "0".repeat(64);
+    let error = fixture
+        .store
+        .restore(
+            &wrong_disk,
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("wrong snapshot digest binding must fail");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!journal.exists());
+
+    // 篡改快照盘内容：全量校验失败，现存系统盘不动、不创建恢复事务。
+    let snapshot_disk = fixture.layout().disk_path(snapshot, "system.raw");
+    let mut tampered = std::fs::read(&snapshot_disk).unwrap();
+    tampered[0] ^= 0xFF;
+    write_over_readonly(&snapshot_disk, &tampered);
+    let request = confirmed_restore(&fixture, &entry);
+    let error = fixture
+        .store
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("tampered snapshot must fail");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotVerifyFailed,
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+    assert!(!journal.exists());
+}
+
+/// 空间不足与锁被占用都在写事务前阻断；不会留下恢复目录或改动系统盘。
+#[test]
+fn restore_space_gate_and_locks_block_before_creating_a_transaction() {
+    let fixture = Fixture::new("restore-gates");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let request = confirmed_restore(&fixture, &entry);
+    let original = std::fs::read(&fixture.disk_path).unwrap();
+    let journal = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/journal.json");
+
+    let tight = SnapshotStore::new(
+        fixture.backend.store.data_root().clone(),
+        fixture.backend.service.clone(),
+        Arc::new(SystemClock),
+    )
+    .with_probe(
+        Arc::new(|_| ProcessProbe::NotRunning),
+        CopyLimits {
+            reserve_bytes: 0,
+            chunk_bytes: 256 * 1024,
+            free_override: Some(1024),
+        },
+    );
+    let error = tight
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("insufficient space must block");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!journal.exists());
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+
+    let held_recovery = taovm_restore::store::RecoveryRunLock::acquire(&fixture.machine_dir)
+        .expect("hold recovery lock");
+    let error = fixture
+        .store
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("recovery lock busy must block");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!journal.exists());
+    drop(held_recovery);
+
+    let held_machine =
+        taovm_infrastructure::FileOperationLock::new(fixture.backend.store.data_root().clone())
+            .try_acquire(fixture.machine.id())
+            .unwrap()
+            .expect("hold machine lock");
+    let error = fixture
+        .store
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("machine lock busy must block");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!journal.exists());
+    drop(held_machine);
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+}
+
+/// 恢复拒绝与现存盘共享硬链接的快照副本，也拒绝快照目录中的重解析点。
+#[test]
+fn restore_refuses_hardlinked_snapshot_copy_and_reparse_points() {
+    let fixture = Fixture::new("restore-hardlink");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let snapshot_disk = fixture.layout().disk_path(snapshot, "system.raw");
+    remove_file_force(&snapshot_disk);
+    std::fs::hard_link(&fixture.disk_path, &snapshot_disk).unwrap();
+    let request = confirmed_restore(&fixture, &entry);
+    let original = std::fs::read(&fixture.disk_path).unwrap();
+    let error = fixture
+        .store
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("hardlinked snapshot disk must be refused");
+    assert!(
+        error.message().contains("硬链接") || error.message().contains("同一文件对象"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+    assert!(
+        !fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/journal.json")
+            .exists()
+    );
+
+    let reparse = Fixture::new("restore-reparse");
+    let snapshot = verified_snapshot(&reparse);
+    let entry = entry_by_id(&reparse, snapshot);
+    let victim = reparse.root.path().join("victim-dir");
+    std::fs::create_dir_all(&victim).unwrap();
+    let link = reparse.layout().boot_root(snapshot).join("linked-dir");
+    make_directory_link(&victim, &link);
+    let request = confirmed_restore(&reparse, &entry);
+    let error = reparse
+        .store
+        .restore(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("reparse point in snapshot must be refused");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    let _ = std::fs::remove_dir(&link);
+    assert!(
+        !reparse
+            .machine_dir
+            .join("recovery/snapshot-restore/journal.json")
+            .exists()
+    );
+}
+
+/// 提交阶段断电/崩溃后重开：按日志安全回退到旧系统盘与旧启动链，新副本保留在暂存。
+#[test]
+fn restore_commit_crash_rolls_back_old_disk_on_reopen() {
+    let fixture = Fixture::new("restore-crash");
+    let snapshot = verified_snapshot(&fixture);
+    let old_disk = vec![0x44_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &old_disk);
+    let boot_dir = fixture.machine_dir.join("recovery/install/installed-boot");
+    std::fs::write(boot_dir.join("old-only.txt"), b"old boot marker").unwrap();
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    write_matching_precommit(&fixture, &journal);
+
+    let txid = journal.txid.clone();
+    let root = fixture.machine_dir.join("recovery/snapshot-restore");
+    let staging = root.join("staging").join(&txid);
+    let backup = root.join("backups").join(&txid);
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&backup).unwrap();
+
+    // 模拟提交在“旧盘/旧身份已移入备份、新盘与新身份已放到目标、引导卷也已换新”
+    // 之后断电：恢复日志处于 Committing。
+    let install = fixture.machine_dir.join("recovery/install");
+    let disk_id = install.join("system.raw.taovm-id");
+    std::fs::rename(&fixture.disk_path, backup.join("system.raw")).unwrap();
+    std::fs::rename(&disk_id, backup.join("system.raw.taovm-id")).unwrap();
+    std::fs::copy(
+        fixture.layout().disk_path(snapshot, "system.raw"),
+        &fixture.disk_path,
+    )
+    .unwrap();
+    std::fs::hard_link(&fixture.disk_path, &disk_id).unwrap();
+    std::fs::rename(&boot_dir, backup.join("installed-boot")).unwrap();
+    std::fs::create_dir_all(boot_dir.join("EFI/stela")).unwrap();
+    std::fs::write(boot_dir.join("EFI/stela/stela.cfg"), b"build=new\n").unwrap();
+    let firmware_path = fixture.machine_dir.join("recovery/firmware/edk2-vars.fd");
+    let nvram_path = fixture.machine_dir.join("recovery/uefi-vars.fd");
+    std::fs::create_dir_all(backup.join("firmware")).unwrap();
+    std::fs::rename(&firmware_path, backup.join("firmware/edk2-vars.fd")).unwrap();
+    std::fs::rename(&nvram_path, backup.join("uefi-vars.fd")).unwrap();
+    std::fs::write(&firmware_path, vec![0x33_u8; 65536]).unwrap();
+    std::fs::write(&nvram_path, vec![0x66_u8; 65536]).unwrap();
+
+    assert!(
+        fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/precommit")
+            .join(format!("{txid}.json"))
+            .exists(),
+        "真实捕获流程必须落盘提交前指印"
+    );
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some(),
+        "未结算的恢复事务必须阻断启动"
+    );
+
+    let status = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(100),
+    )
+    .expect("reconcile")
+    .expect("status");
+    assert_eq!(status.state, SnapshotRestoreState::RolledBack);
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), old_disk);
+    assert!(same_file(&fixture.disk_path, &disk_id));
+    assert_eq!(
+        std::fs::read(boot_dir.join("old-only.txt")).unwrap(),
+        b"old boot marker"
+    );
+    assert_eq!(
+        std::fs::read(boot_dir.join("EFI/stela/stela.cfg")).unwrap(),
+        b"build=26B131\n",
+        "旧引导卷内容必须回退"
+    );
+    assert!(
+        staging.join("displaced").exists(),
+        "新副本保留在暂存 displaced 目录"
+    );
+    assert!(staging.join("displaced/installed-boot").exists());
+    assert!(!backup.join("system.raw").exists(), "旧盘已回退到原位置");
+    assert!(!backup.join("installed-boot").exists());
+    assert_eq!(std::fs::read(&firmware_path).unwrap(), vec![0x11_u8; 65536]);
+    assert_eq!(std::fs::read(&nvram_path).unwrap(), vec![0x22_u8; 65536]);
+    let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.phase, super::restore::RestoreJournalPhase::RolledBack);
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_none(),
+        "回退完成后恢复启动"
+    );
+    let readiness = fixture.store.readiness(fixture.machine.id()).unwrap();
+    assert!(readiness.ready, "{:?}", readiness.blockers);
+}
+
+/// 复制阶段中断只标记失败且不触碰现存盘；重开后可看到明确的未修改状态。
+#[test]
+fn restore_staging_crash_keeps_live_disk_unchanged() {
+    let fixture = Fixture::new("restore-staging-crash");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let manifest = super::read_manifest(&fixture.layout().manifest_path(snapshot)).unwrap();
+    let original = std::fs::read(&fixture.disk_path).unwrap();
+    let txid = super::manifest::new_token();
+    let staging = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/staging")
+        .join(&txid);
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("system.raw"), b"partial staging").unwrap();
+    let journal = super::restore::RestoreJournal {
+        schema: 1,
+        txid: txid.clone(),
+        machine_id: fixture.machine.id(),
+        snapshot_id: snapshot,
+        snapshot_label: entry.label.clone(),
+        machine_revision: current_revision(&fixture),
+        manifest_sha256: manifest.digest().unwrap(),
+        disk_sha256: manifest.disk.sha256.clone(),
+        disk_bytes: manifest.disk.bytes,
+        boot_bytes: manifest.boot_volume.as_ref().unwrap().bytes,
+        firmware_bytes: manifest.firmware_vars.as_ref().unwrap().bytes,
+        nvram_bytes: manifest.nvram.as_ref().unwrap().bytes,
+        target_disk_relative: "recovery/install/system.raw".to_owned(),
+        target_disk_identity_relative: "recovery/install/system.raw.taovm-id".to_owned(),
+        target_boot_relative: "recovery/install/installed-boot".to_owned(),
+        target_firmware_relative: "recovery/firmware/edk2-vars.fd".to_owned(),
+        target_nvram_relative: "recovery/uefi-vars.fd".to_owned(),
+        target_nvram_identity_relative: "recovery/uefi-vars.fd.taovm-id".to_owned(),
+        target_disk_existed: true,
+        target_disk_identity_existed: true,
+        target_boot_existed: true,
+        target_firmware_existed: true,
+        target_nvram_existed: true,
+        target_nvram_identity_existed: false,
+        staging_relative: format!("recovery/snapshot-restore/staging/{txid}"),
+        backup_relative: format!("recovery/snapshot-restore/backups/{txid}"),
+        phase: super::restore::RestoreJournalPhase::Staging,
+        message: None,
+        hint: None,
+        started_at: Timestamp::from_millis(1),
+        updated_at: Timestamp::from_millis(2),
+    };
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let status = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(100),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(status.state, SnapshotRestoreState::Failed);
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+    assert!(staging.join("system.raw").exists(), "暂存现场保留供诊断");
+    let readiness = fixture.store.readiness(fixture.machine.id()).unwrap();
+    assert!(readiness.ready, "{:?}", readiness.blockers);
+}
+
+/// 连续两次就地恢复：旧盘备份各自保留、旧事务日志归档映射仍可追溯。
+#[test]
+fn repeated_restores_keep_each_old_disk_backup_and_history() {
+    let fixture = Fixture::new("restore-history");
+    let first = verified_snapshot(&fixture);
+    let first_entry = entry_by_id(&fixture, first);
+    let disk_a_old = vec![0x44_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &disk_a_old);
+    let report_one = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &first_entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("first restore");
+    let txid_one = fixture
+        .store
+        .restore_status(fixture.machine.id())
+        .unwrap()
+        .unwrap()
+        .txid;
+    assert!(
+        fixture
+            .machine_dir
+            .join(&report_one.backup_relative)
+            .join("system.raw")
+            .exists()
+    );
+
+    // 第二次快照记录当前盘（0x55）；随后写入 0x66，再恢复回 0x55。
+    let disk_b_source = vec![0x55_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &disk_b_source);
+    let second = fixture
+        .create(
+            SnapshotCreateRequest::with_label(fixture.machine.id(), "第二次基线"),
+            &CancelToken::new(),
+        )
+        .expect("second snapshot");
+    let verified = fixture
+        .store
+        .verify(
+            fixture.machine.id(),
+            second.id,
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .unwrap();
+    assert!(verified.ok);
+    let second_entry = entry_by_id(&fixture, second.id);
+    let disk_b_current = vec![0x66_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &disk_b_current);
+    let report_two = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &second_entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("second restore");
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), disk_b_source);
+    assert_ne!(report_one.backup_relative, report_two.backup_relative);
+    assert_eq!(
+        std::fs::read(
+            fixture
+                .machine_dir
+                .join(&report_one.backup_relative)
+                .join("system.raw")
+        )
+        .unwrap(),
+        disk_a_old
+    );
+    assert_eq!(
+        std::fs::read(
+            fixture
+                .machine_dir
+                .join(&report_two.backup_relative)
+                .join("system.raw")
+        )
+        .unwrap(),
+        disk_b_current
+    );
+    let history = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/history")
+        .join(format!("{txid_one}.json"));
+    assert!(history.exists(), "上一份完成日志应归档保留备份映射");
+    let status = fixture
+        .store
+        .restore_status(fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.state, SnapshotRestoreState::Committed);
+    assert_eq!(
+        status.backup_relative.as_deref(),
+        Some(report_two.backup_relative.as_str())
+    );
+}
+
+/// 删除完整/未完成快照：回收目录树、保留当前系统盘与恢复备份，并释放配额。
+#[test]
+fn delete_removes_complete_and_incomplete_snapshots_without_touching_live_data() {
+    let fixture = Fixture::new("delete-ok");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let live_before = std::fs::read(&fixture.disk_path).unwrap();
+    let request = confirmed_delete(&fixture, &entry);
+    let report = fixture
+        .store
+        .delete(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect("delete succeeds");
+    assert_eq!(report.snapshot_id, snapshot);
+    assert_eq!(report.label, entry.label);
+    assert!(report.freed_bytes > 0);
+    assert!(!fixture.layout().snapshot_dir(snapshot).exists());
+    assert!(
+        !fixture
+            .machine_dir
+            .join("recovery/snapshot-delete.json")
+            .exists()
+    );
+    assert!(
+        fixture
+            .store
+            .library(fixture.machine.id())
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), live_before);
+
+    let (incomplete, _label) = fixture.cancelled_snapshot();
+    let incomplete_entry = entry_by_id(&fixture, incomplete);
+    let report = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &incomplete_entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("delete incomplete snapshot");
+    assert_eq!(report.snapshot_id, incomplete);
+    assert!(!fixture.layout().snapshot_dir(incomplete).exists());
+    assert!(
+        fixture
+            .store
+            .library(fixture.machine.id())
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+/// 删除需要确认与绑定核对；链接/重解析点与硬链接共享都被拒绝并保留现场。
+#[test]
+fn delete_requires_binding_and_refuses_links_and_hardlinks() {
+    let fixture = Fixture::new("delete-guards");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let snapshot_dir = fixture.layout().snapshot_dir(snapshot);
+    let unconfirmed =
+        SnapshotDeleteRequest::for_entry(fixture.machine.id(), current_revision(&fixture), &entry);
+    let error = fixture
+        .store
+        .delete(
+            &unconfirmed,
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("unconfirmed delete must fail");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(snapshot_dir.exists());
+
+    let mut stale = confirmed_delete(&fixture, &entry);
+    stale.expected_machine_revision += 1;
+    assert!(
+        fixture
+            .store
+            .delete(&stale, &CancelToken::new(), &RecordingObserver::default())
+            .is_err()
+    );
+    let mut changed = confirmed_delete(&fixture, &entry);
+    changed.expected_attempt += 1;
+    assert!(
+        fixture
+            .store
+            .delete(&changed, &CancelToken::new(), &RecordingObserver::default())
+            .is_err()
+    );
+    assert!(snapshot_dir.exists());
+
+    // 硬链接到现存系统盘：拒绝删除，快照与系统盘都保留。
+    let snapshot_disk = snapshot_dir.join("system.raw");
+    let original_snapshot_disk = std::fs::read(&snapshot_disk).unwrap();
+    remove_file_force(&snapshot_disk);
+    std::fs::hard_link(&fixture.disk_path, &snapshot_disk).unwrap();
+    let error = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("hardlinked snapshot file must be refused for delete");
+    assert!(
+        error.message().contains("硬链接") || error.message().contains("同一文件对象"),
+        "{error}"
+    );
+    assert!(snapshot_dir.exists());
+    assert!(fixture.disk_path.exists());
+    assert_eq!(
+        std::fs::read(&fixture.disk_path).unwrap(),
+        original_snapshot_disk
+    );
+
+    // 重解析点（junction/symlink）在快照目录内：拒绝删除并保留目标目录。
+    let reparse = Fixture::new("delete-reparse");
+    let snapshot = verified_snapshot(&reparse);
+    let entry = entry_by_id(&reparse, snapshot);
+    let snapshot_dir = reparse.layout().snapshot_dir(snapshot);
+    let victim = reparse.root.path().join("victim-delete-dir");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), b"user data").unwrap();
+    let link = snapshot_dir.join("boot").join("linked-dir");
+    make_directory_link(&victim, &link);
+    let error = reparse
+        .store
+        .delete(
+            &confirmed_delete(&reparse, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("reparse point in snapshot must be refused for delete");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    assert!(snapshot_dir.exists());
+    assert_eq!(
+        std::fs::read(victim.join("keep.txt")).unwrap(),
+        b"user data"
+    );
+    let _ = std::fs::remove_dir(&link);
+}
+
+/// 删除事务断电重开：改名提交前保留快照；提交后继续回收墓碑并清理日志。
+#[test]
+fn delete_transaction_reconciles_before_and_after_rename_commit() {
+    let fixture = Fixture::new("delete-crash");
+    let first = verified_snapshot(&fixture);
+    let first_entry = entry_by_id(&fixture, first);
+    let snapshots_root = fixture.layout().root();
+    let original = snapshots_root.join(first.canonical());
+    let txid = super::manifest::new_token();
+    let tombstone_name = format!(".deleting-{first}-{txid}");
+    let journal = super::delete::DeleteJournal {
+        schema: 1,
+        txid,
+        machine_id: fixture.machine.id(),
+        snapshot_id: first,
+        snapshot_label: first_entry.label.clone(),
+        original_name: first.canonical(),
+        tombstone_name: tombstone_name.clone(),
+        disk_name: Some("system.raw".to_owned()),
+        phase: super::delete::DeleteJournalPhase::Renaming,
+        started_at: Timestamp::from_millis(1),
+        updated_at: Timestamp::from_millis(2),
+    };
+    // 改名之前断电：原快照保留，日志被安全清理。
+    taovm_restore::fsx::write_json_new(
+        &super::delete::delete_journal_path(&fixture.machine_dir),
+        &journal,
+    )
+    .unwrap();
+    let notice = super::delete::reconcile_delete_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(10),
+    )
+    .unwrap()
+    .expect("notice");
+    assert!(notice.contains("保持原样"), "{notice}");
+    assert!(original.exists());
+    assert!(!super::delete::delete_journal_path(&fixture.machine_dir).exists());
+
+    // 改名之后断电：墓碑已被改名，重开必须继续回收墓碑且不恢复为有效快照。
+    let txid = super::manifest::new_token();
+    let tombstone_name = format!(".deleting-{first}-{txid}");
+    let tombstone = snapshots_root.join(&tombstone_name);
+    std::fs::rename(&original, &tombstone).unwrap();
+    let journal = super::delete::DeleteJournal {
+        schema: 1,
+        txid,
+        machine_id: fixture.machine.id(),
+        snapshot_id: first,
+        snapshot_label: first_entry.label.clone(),
+        original_name: first.canonical(),
+        tombstone_name,
+        disk_name: Some("system.raw".to_owned()),
+        phase: super::delete::DeleteJournalPhase::Deleting,
+        started_at: Timestamp::from_millis(3),
+        updated_at: Timestamp::from_millis(4),
+    };
+    taovm_restore::fsx::write_json_new(
+        &super::delete::delete_journal_path(&fixture.machine_dir),
+        &journal,
+    )
+    .unwrap();
+    let notice = super::delete::reconcile_delete_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(20),
+    )
+    .unwrap()
+    .expect("notice");
+    assert!(notice.contains("继续完成"), "{notice}");
+    assert!(!tombstone.exists(), "墓碑目录必须回收");
+    assert!(!original.exists());
+    assert!(!super::delete::delete_journal_path(&fixture.machine_dir).exists());
+    let library = fixture.store.library(fixture.machine.id()).unwrap();
+    assert!(library.entries.is_empty());
+    assert!(library.issues.is_empty(), "{:?}", library.issues);
+}
+
+/// 管理器运行登记表排他：同机已有任务时恢复/删除在写任何东西前被拒绝。
+#[test]
+fn restore_and_delete_are_excluded_by_the_snapshot_run_registry() {
+    let fixture = Fixture::new("maintenance-exclusive");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let restore = confirmed_restore(&fixture, &entry);
+    let delete = confirmed_delete(&fixture, &entry);
+    let cancel = CancelToken::new();
+    let progress = Arc::new(super::tasks::ProgressCell::default());
+    let (reservation, _status) = fixture
+        .backend
+        .snapshot_runs
+        .begin_run(
+            fixture.machine.id(),
+            taovm_application::SnapshotTaskKind::Create,
+            taovm_application::SnapshotOrigin::Desktop,
+            None,
+            Some("占位任务"),
+            &cancel,
+            progress,
+        )
+        .unwrap();
+    let error = fixture
+        .backend
+        .snapshot_restore(
+            restore,
+            &CancelToken::new(),
+            Arc::new(RecordingObserver::default()),
+        )
+        .expect_err("restore must be refused while another snapshot run is active");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::OperationInProgress
+    );
+    assert!(
+        !fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/journal.json")
+            .exists()
+    );
+    let error = fixture
+        .backend
+        .snapshot_delete(
+            delete,
+            &CancelToken::new(),
+            Arc::new(RecordingObserver::default()),
+        )
+        .expect_err("delete must be refused while another snapshot run is active");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::OperationInProgress
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).exists());
+    drop(reservation);
+}
+
+/// 测试辅助：构造一份与当前机器/快照绑定都合法的恢复事务日志（不写盘）。
+fn restore_journal_for(
+    fixture: &Fixture,
+    snapshot: SnapshotId,
+    phase: super::restore::RestoreJournalPhase,
+) -> super::restore::RestoreJournal {
+    let entry = entry_by_id(fixture, snapshot);
+    let manifest = super::read_manifest(&fixture.layout().manifest_path(snapshot)).unwrap();
+    let txid = super::manifest::new_token();
+    super::restore::RestoreJournal {
+        schema: 1,
+        txid: txid.clone(),
+        machine_id: fixture.machine.id(),
+        snapshot_id: snapshot,
+        snapshot_label: entry.label.clone(),
+        machine_revision: current_revision(fixture),
+        manifest_sha256: manifest.digest().unwrap(),
+        disk_sha256: manifest.disk.sha256.clone(),
+        disk_bytes: manifest.disk.bytes,
+        boot_bytes: manifest.boot_volume.as_ref().unwrap().bytes,
+        firmware_bytes: manifest.firmware_vars.as_ref().unwrap().bytes,
+        nvram_bytes: manifest.nvram.as_ref().unwrap().bytes,
+        target_disk_relative: "recovery/install/system.raw".to_owned(),
+        target_disk_identity_relative: "recovery/install/system.raw.taovm-id".to_owned(),
+        target_boot_relative: "recovery/install/installed-boot".to_owned(),
+        target_firmware_relative: "recovery/firmware/edk2-vars.fd".to_owned(),
+        target_nvram_relative: "recovery/uefi-vars.fd".to_owned(),
+        target_nvram_identity_relative: "recovery/uefi-vars.fd.taovm-id".to_owned(),
+        target_disk_existed: true,
+        target_disk_identity_existed: true,
+        target_boot_existed: true,
+        target_firmware_existed: true,
+        target_nvram_existed: true,
+        target_nvram_identity_existed: false,
+        staging_relative: format!("recovery/snapshot-restore/staging/{txid}"),
+        backup_relative: format!("recovery/snapshot-restore/backups/{txid}"),
+        phase,
+        message: None,
+        hint: None,
+        started_at: Timestamp::from_millis(1),
+        updated_at: Timestamp::from_millis(2),
+    }
+}
+
+/// 阻断 1：未结算的恢复日志必须同时阻断快照创建与删除（不只看启动/安装）。
+#[test]
+fn unsettled_restore_journal_blocks_snapshot_create_and_delete() {
+    let fixture = Fixture::new("restore-journal-gate");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::RollingBack,
+    );
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    let error = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("unsettled restore journal must block delete");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).exists());
+
+    let error = fixture
+        .create(
+            SnapshotCreateRequest::with_label(fixture.machine.id(), "不应创建"),
+            &CancelToken::new(),
+        )
+        .expect_err("unsettled restore journal must block create");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .library(fixture.machine.id())
+            .unwrap()
+            .entries
+            .len(),
+        1,
+        "被阻断的创建不能留下新快照目录"
+    );
+    let readiness = fixture.store.readiness(fixture.machine.id()).unwrap();
+    assert!(!readiness.ready);
+    assert!(
+        readiness.blockers.iter().any(
+            |blocker| blocker.code == taovm_application::SnapshotBlockerCode::RestoreInProgress
+        ),
+        "{:?}",
+        readiness.blockers
+    );
+}
+
+/// 阻断 2：恢复/删除的独占修订门拒绝并发改名/改配置/重绑/能力刷新；释放后旧确认失效。
+#[test]
+fn maintenance_gate_rejects_concurrent_mutations_and_stales_old_confirmation() {
+    let fixture = Fixture::new("maintenance-gate");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let machine_id = fixture.machine.id();
+    let revision = current_revision(&fixture);
+    let guard = fixture
+        .backend
+        .service
+        .begin_maintenance(machine_id)
+        .expect("maintenance guard");
+    let error = fixture
+        .backend
+        .service
+        .update_config(
+            machine_id,
+            revision,
+            vec![ConfigChange::name(MachineName::parse("并发改名").unwrap())],
+            &CancelToken::new(),
+        )
+        .expect_err("config mutation must be rejected during maintenance");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::OperationInProgress,
+        "{error}"
+    );
+    assert_eq!(current_revision(&fixture), revision);
+    let error = fixture
+        .backend
+        .service
+        .refresh_capabilities(machine_id)
+        .expect_err("capability refresh must be rejected during maintenance");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::OperationInProgress,
+        "{error}"
+    );
+    // 第二个维护请求也不能叠加进入。
+    let error = fixture
+        .backend
+        .service
+        .begin_maintenance(machine_id)
+        .expect_err("second maintenance must be rejected");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::OperationInProgress,
+        "{error}"
+    );
+    drop(guard);
+    fixture
+        .backend
+        .service
+        .update_config(
+            machine_id,
+            revision,
+            vec![ConfigChange::name(
+                MachineName::parse("释放后改名").unwrap(),
+            )],
+            &CancelToken::new(),
+        )
+        .expect("mutation succeeds after maintenance release");
+    assert!(current_revision(&fixture) > revision);
+    // 旧确认的修订已失效：删除必须拒绝且保留快照。
+    let error = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("stale revision confirmation must be refused");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).exists());
+}
+
+/// 阻断 3：恢复硬链接矩阵补齐 固件↔目标盘 等交叉组合；Windows 无链接数 API 也拒绝。
+#[test]
+fn restore_hardlink_matrix_covers_cross_core_links() {
+    // 让合成盘与固件模板同长度同内容，才能用硬链接构造“摘要/长度都合法”的
+    // 固件↔目标盘交叉组合：旧实现只查 固件↔固件/NVRAM，漏掉这一对。
+    let disk = vec![0x11_u8; 65536];
+    let fixture = Fixture::with_disk(
+        "restore-hl-matrix",
+        test_limits(),
+        |_| ProcessProbe::NotRunning,
+        disk,
+    );
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let snapshot_firmware = fixture.layout().firmware_path(snapshot, "edk2-vars.fd");
+    remove_file_force(&snapshot_firmware);
+    std::fs::hard_link(&fixture.disk_path, &snapshot_firmware).unwrap();
+    let original = std::fs::read(&fixture.disk_path).unwrap();
+    let error = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("firmware hardlinked to live disk must be refused");
+    assert!(
+        error.message().contains("硬链接") || error.message().contains("同一文件对象"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+    assert!(
+        !fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/journal.json")
+            .exists()
+    );
+}
+
+/// 阻断 3：保护集枚举超限/超深/错误必须失败关闭，不能在截断后继续删除。
+#[test]
+fn protected_file_scan_fails_closed_on_cap_or_depth() {
+    let fixture = Fixture::new("protected-scan-cap");
+    let root = fixture.root.path().join("scan-root");
+    std::fs::create_dir_all(&root).unwrap();
+    for index in 0..3 {
+        std::fs::write(root.join(format!("f{index}.bin")), b"x").unwrap();
+    }
+    let excluded = root.join("nonexistent");
+    let mut files = Vec::new();
+    super::delete::collect_protected_files(&root, &excluded, &mut files, 0, 2)
+        .expect_err("entry cap must fail closed");
+    let mut deep_root = root.clone();
+    for _ in 0..34 {
+        deep_root = deep_root.join("a");
+    }
+    std::fs::create_dir_all(&deep_root).unwrap();
+    let mut files = Vec::new();
+    super::delete::collect_protected_files(&root, &excluded, &mut files, 0, 1000)
+        .expect_err("too-deep tree must fail closed");
+}
+
+/// 阻断 4：snapshots 根目录为 junction 时列表/删除拒绝，且不触碰外部快照。
+#[test]
+fn snapshot_root_reparse_point_is_refused_by_library_and_delete() {
+    let fixture = Fixture::new("snapshot-root-junction");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let snapshots_root = fixture.layout().root();
+    let snapshot_dir = fixture.layout().snapshot_dir(snapshot);
+    let external = fixture.root.path().join("external-snapshots");
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::rename(&snapshot_dir, external.join(snapshot.canonical())).unwrap();
+    std::fs::remove_dir(&snapshots_root).unwrap();
+    make_directory_link(&external, &snapshots_root);
+
+    let error = fixture
+        .store
+        .library(fixture.machine.id())
+        .expect_err("library must refuse linked snapshots root");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    let error = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("delete must refuse linked snapshots root");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    assert!(external.join(snapshot.canonical()).exists());
+    let _ = std::fs::remove_dir(&snapshots_root);
+}
+
+/// 阻断 4：recovery/install 子目录为 junction 时恢复拒绝，不覆盖外部安装目录。
+#[test]
+fn restore_refuses_recovery_install_junction() {
+    let fixture = Fixture::new("restore-install-junction");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let install = fixture.machine_dir.join("recovery/install");
+    let external = fixture.root.path().join("external-install");
+    std::fs::rename(&install, &external).unwrap();
+    make_directory_link(&external, &install);
+    let before = std::fs::read(external.join("system.raw")).unwrap();
+    let error = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("junction recovery/install must be refused");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(external.join("system.raw")).unwrap(), before);
+    assert!(
+        !fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/journal.json")
+            .exists()
+    );
+    let _ = std::fs::remove_dir(&install);
+}
+
+/// 阻断 5：清单发布临时文件可被删除；日志丢失的孤儿墓碑按严格命名与树核对回收。
+#[test]
+fn delete_allows_manifest_publish_temp_and_reclaims_orphan_tombstone() {
+    let fixture = Fixture::new("delete-manifest-temp");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let snapshot_dir = fixture.layout().snapshot_dir(snapshot);
+    let manifest = snapshot_dir.join("manifest.json");
+    let temp = snapshot_dir.join(format!(
+        ".manifest.json.{}.tmp",
+        super::manifest::new_token().replace('-', "")
+    ));
+    let _ = std::fs::hard_link(&manifest, &temp);
+    fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("manifest publish temp must not block delete");
+    assert!(!snapshot_dir.exists());
+
+    let orphaned = Fixture::new("delete-orphan-tombstone");
+    let snapshot = verified_snapshot(&orphaned);
+    let snapshots_root = orphaned.layout().root();
+    let original = orphaned.layout().snapshot_dir(snapshot);
+    let txid = super::manifest::new_token();
+    let tombstone = snapshots_root.join(format!(".deleting-{snapshot}-{txid}"));
+    std::fs::rename(&original, &tombstone).unwrap();
+    let notice = super::delete::reconcile_delete_at_start(
+        orphaned.backend.store.data_root(),
+        orphaned.machine.id(),
+        Timestamp::from_millis(10),
+    )
+    .unwrap()
+    .expect("orphan tombstone notice");
+    assert!(notice.contains("墓碑"), "{notice}");
+    assert!(!tombstone.exists());
+    let library = orphaned.store.library(orphaned.machine.id()).unwrap();
+    assert!(library.entries.is_empty());
+    assert!(library.issues.is_empty(), "{:?}", library.issues);
+
+    // 旧格式墓碑带可核对清单也兼容回收；无可核对清单则保留拒绝猜测。
+    let legacy = Fixture::new("delete-legacy-orphan");
+    let snapshot = verified_snapshot(&legacy);
+    let snapshots_root = legacy.layout().root();
+    let original = legacy.layout().snapshot_dir(snapshot);
+    let txid = super::manifest::new_token();
+    let tombstone = snapshots_root.join(format!(".deleting-{txid}"));
+    std::fs::rename(&original, &tombstone).unwrap();
+    let notice = super::delete::reconcile_delete_at_start(
+        legacy.backend.store.data_root(),
+        legacy.machine.id(),
+        Timestamp::from_millis(20),
+    )
+    .unwrap()
+    .expect("legacy orphan notice");
+    assert!(notice.contains("墓碑"), "{notice}");
+    assert!(!tombstone.exists());
+}
+
+/// 阻断 5/6：staged 日志但备份目录已出现（断电重排）必须回退而不是当“原盘未动”。
+#[test]
+fn staged_journal_with_backup_present_rolls_back_on_reopen() {
+    let fixture = Fixture::new("staged-backup-rollback");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Staged,
+    );
+    let old_disk = vec![0x44_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &old_disk);
+    write_matching_precommit(&fixture, &journal);
+    let install = fixture.machine_dir.join("recovery/install");
+    let backup = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups")
+        .join(&journal.txid);
+    std::fs::create_dir_all(&backup).unwrap();
+    // 日志仍为 staged，但备份已含旧盘、目标已是新盘：必须按回退处理。
+    std::fs::rename(&fixture.disk_path, backup.join("system.raw")).unwrap();
+    std::fs::rename(
+        install.join("system.raw.taovm-id"),
+        backup.join("system.raw.taovm-id"),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture.layout().disk_path(snapshot, "system.raw"),
+        &fixture.disk_path,
+    )
+    .unwrap();
+    std::fs::hard_link(&fixture.disk_path, install.join("system.raw.taovm-id")).unwrap();
+    let boot_dir = install.join("installed-boot");
+    std::fs::rename(&boot_dir, backup.join("installed-boot")).unwrap();
+    let new_boot_tmp = install.join("new-boot-tmp");
+    copy_dir_recursive(&fixture.layout().boot_root(snapshot), &new_boot_tmp);
+    std::fs::rename(new_boot_tmp, &boot_dir).unwrap();
+    let firmware_path = fixture.machine_dir.join("recovery/firmware/edk2-vars.fd");
+    let nvram_path = fixture.machine_dir.join("recovery/uefi-vars.fd");
+    std::fs::create_dir_all(backup.join("firmware")).unwrap();
+    std::fs::rename(&firmware_path, backup.join("firmware/edk2-vars.fd")).unwrap();
+    std::fs::rename(&nvram_path, backup.join("uefi-vars.fd")).unwrap();
+    std::fs::write(&firmware_path, vec![0x33_u8; 65536]).unwrap();
+    std::fs::write(&nvram_path, vec![0x66_u8; 65536]).unwrap();
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let status = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(50),
+    )
+    .unwrap()
+    .expect("rollback status");
+    assert_eq!(status.state, SnapshotRestoreState::RolledBack);
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), old_disk);
+    assert!(same_file(
+        &fixture.disk_path,
+        &install.join("system.raw.taovm-id")
+    ));
+}
+
+/// 阻断 6：旧 rolling_back 事务让目标盘/身份暂缺时，重试恢复先回退再探测并一次成功。
+#[test]
+fn restore_settles_prior_rolling_back_journal_before_probe_and_retry() {
+    let fixture = Fixture::new("restore-settle-prior");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::RollingBack,
+    );
+    let old_disk = vec![0x44_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &old_disk);
+    let boot_dir = fixture.machine_dir.join("recovery/install/installed-boot");
+    std::fs::write(boot_dir.join("old-only.txt"), b"old boot marker").unwrap();
+    write_matching_precommit(&fixture, &journal);
+    let install = fixture.machine_dir.join("recovery/install");
+    let staging = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/staging")
+        .join(&journal.txid);
+    let backup = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups")
+        .join(&journal.txid);
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&backup).unwrap();
+    // 模拟提交中旧盘/旧身份/旧引导卷已移入备份、目标暂缺的现场。
+    std::fs::rename(&fixture.disk_path, backup.join("system.raw")).unwrap();
+    std::fs::rename(
+        install.join("system.raw.taovm-id"),
+        backup.join("system.raw.taovm-id"),
+    )
+    .unwrap();
+    std::fs::rename(&boot_dir, backup.join("installed-boot")).unwrap();
+    std::fs::create_dir_all(backup.join("firmware")).unwrap();
+    std::fs::rename(
+        fixture.machine_dir.join("recovery/firmware/edk2-vars.fd"),
+        backup.join("firmware/edk2-vars.fd"),
+    )
+    .unwrap();
+    std::fs::rename(
+        fixture.machine_dir.join("recovery/uefi-vars.fd"),
+        backup.join("uefi-vars.fd"),
+    )
+    .unwrap();
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let report = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("restore settles prior journal before probing and succeeds");
+    assert_eq!(report.snapshot_id, snapshot);
+    assert_eq!(
+        std::fs::read(&fixture.disk_path).unwrap(),
+        fixture.disk_bytes
+    );
+    assert!(same_file(
+        &fixture.disk_path,
+        &install.join("system.raw.taovm-id")
+    ));
+    let history = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/history")
+        .join(format!("{}.json", journal.txid));
+    assert!(history.exists(), "旧事务日志应归档保留");
+    let new_backup = fixture.machine_dir.join(&report.backup_relative);
+    assert_eq!(
+        std::fs::read(new_backup.join("system.raw")).unwrap(),
+        old_disk,
+        "重试恢复的备份应包含回退后捕获的旧盘"
+    );
+    assert!(new_backup.join("installed-boot/old-only.txt").exists());
+    let status = fixture
+        .store
+        .restore_status(fixture.machine.id())
+        .unwrap()
+        .expect("status");
+    assert_eq!(status.state, SnapshotRestoreState::Committed);
+}
+
+/// 阻断 1：删除在取锁后核对修订，外部锁/生命周期推进后旧确认必须被拒绝。
+#[test]
+fn delete_checks_revision_under_lock_and_rejects_lifecycle_race() {
+    let fixture = Fixture::new("delete-lock-revision");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let request = confirmed_delete(&fixture, &entry);
+    let machine_id = fixture.machine.id();
+    let held =
+        taovm_infrastructure::FileOperationLock::new(fixture.backend.store.data_root().clone())
+            .try_acquire(machine_id)
+            .unwrap()
+            .expect("hold machine lock like a lifecycle operation");
+    let error = fixture
+        .store
+        .delete(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("delete must not proceed while machine lock is held");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    // 模拟生命周期/观测在锁外仍推进了修订（例如改名或状态观测完成），释放锁
+    // 后删除才能取锁；此时必须重读修订并发现旧确认过时。
+    let revision = current_revision(&fixture);
+    fixture
+        .backend
+        .service
+        .update_config(
+            machine_id,
+            revision,
+            vec![ConfigChange::name(
+                MachineName::parse("删除前改名").unwrap(),
+            )],
+            &CancelToken::new(),
+        )
+        .expect("advance revision");
+    drop(held);
+    let error = fixture
+        .store
+        .delete(&request, &CancelToken::new(), &RecordingObserver::default())
+        .expect_err("stale confirmed revision must be rejected after lock acquisition");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).exists());
+}
+
+/// 阻断 2：回退与重试在路径祖先为 junction 时不得移动机器外文件或接受外部备份。
+#[test]
+fn restore_rollback_refuses_ancestor_reparse_before_moving_external_files() {
+    let fixture = Fixture::new("rollback-junction");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    let install = fixture.machine_dir.join("recovery/install");
+    let external = fixture.root.path().join("external-install");
+    std::fs::rename(&install, &external).unwrap();
+    make_directory_link(&external, &install);
+    let external_before = std::fs::read(external.join("system.raw")).unwrap();
+    let backup = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups")
+        .join(&journal.txid);
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("system.raw"), b"backup old disk").unwrap();
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(20),
+    )
+    .expect_err("reconcile rollback must refuse junction ancestors");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(external.join("system.raw")).unwrap(),
+        external_before,
+        "外部安装目录的盘不得被回退移走"
+    );
+    assert!(
+        !fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/staging")
+            .join(&journal.txid)
+            .join("displaced")
+            .join("system.raw")
+            .exists(),
+        "拒绝链检查前不得移动外部盘到 displaced"
+    );
+    let error = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("restore retry must refuse junction before settling");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(external.join("system.raw")).unwrap(),
+        external_before
+    );
+    let _ = std::fs::remove_dir(&install);
+}
+
+/// 阻断 2 补充：backups/<txid> 自身为 junction 时回退同样拒绝且不动外部备份。
+#[test]
+fn restore_rollback_refuses_junction_backup_directory() {
+    let fixture = Fixture::new("rollback-backup-junction");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    let backups_parent = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups");
+    std::fs::create_dir_all(&backups_parent).unwrap();
+    let external = fixture.root.path().join("external-backup");
+    std::fs::create_dir_all(&external).unwrap();
+    let external_disk = external.join("system.raw");
+    std::fs::write(&external_disk, b"external old disk").unwrap();
+    let backup = backups_parent.join(&journal.txid);
+    make_directory_link(&external, &backup);
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(30),
+    )
+    .expect_err("junction backup directory must be refused");
+    assert!(
+        error.message().contains("链接") || error.message().contains("重解析"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&external_disk).unwrap(), b"external old disk");
+    assert!(external_disk.exists());
+    let _ = std::fs::remove_dir(&backup);
+}
+
+/// 阻断 3：没有可核对清单/进度记录的孤儿墓碑不得删除，必须保留为 issue。
+#[test]
+fn orphan_tombstone_without_provenance_is_preserved() {
+    let fixture = Fixture::new("orphan-unproven");
+    let snapshot = verified_snapshot(&fixture);
+    let snapshots_root = fixture.layout().root();
+
+    // 1) 只有 boot/keep.txt，没有 manifest/attempts/删除日志。
+    let txid = super::manifest::new_token();
+    let fake_id = SnapshotId::new_v4();
+    let unproven = snapshots_root.join(format!(".deleting-{fake_id}-{txid}"));
+    std::fs::create_dir_all(unproven.join("boot")).unwrap();
+    std::fs::write(unproven.join("boot/keep.txt"), b"user data").unwrap();
+
+    // 2) 清单存在但属于另一个快照（与墓碑名标识不一致）。
+    let manifest_source = fixture.layout().snapshot_dir(snapshot);
+    let wrong_id = SnapshotId::new_v4();
+    let txid2 = super::manifest::new_token();
+    let mismatched = snapshots_root.join(format!(".deleting-{wrong_id}-{txid2}"));
+    std::fs::create_dir_all(&mismatched).unwrap();
+    for name in ["manifest.json", "boot"] {
+        let source = manifest_source.join(name);
+        let target = mismatched.join(name);
+        if source.is_dir() {
+            copy_dir_recursive(&source, &target);
+        } else {
+            std::fs::copy(&source, &target).unwrap();
+        }
+    }
+
+    let notice = super::delete::reconcile_delete_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(40),
+    )
+    .expect("unproven tombstones are not fatal");
+    assert!(notice.is_none(), "不得报告已回收: {notice:?}");
+    assert!(
+        unproven.join("boot/keep.txt").exists(),
+        "不明归属内容不得删除"
+    );
+    assert!(mismatched.join("manifest.json").exists());
+    assert!(mismatched.join("boot").exists());
+    let library = fixture.store.library(fixture.machine.id()).unwrap();
+    assert!(!library.issues.is_empty(), "未回收墓碑必须在 issues 可见");
+}
+
+/// 测试辅助：在合成根内递归复制目录（只用于复制自己创建的合成快照布局）。
+fn copy_dir_recursive(source: &Path, target: &Path) {
+    std::fs::create_dir_all(target).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let destination = target.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        if metadata.is_dir() {
+            copy_dir_recursive(&path, &destination);
+        } else {
+            std::fs::copy(&path, &destination).unwrap();
+        }
+    }
+}
+
+/// 阻断 4：备份盘缺失时，即使目标盘存在且身份链接自洽，也不得把新盘当旧盘
+/// 写出 `rolled_back`；无法证明旧盘原位时必须阻断。
+#[test]
+fn rollback_refuses_new_disk_when_backup_missing() {
+    let fixture = Fixture::new("rollback-no-backup");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    let install = fixture.machine_dir.join("recovery/install");
+    let disk_id = install.join("system.raw.taovm-id");
+    // 模拟提交后新盘已放在目标、新身份链接自洽，但旧盘备份条目丢失。
+    remove_file_force(&disk_id);
+    remove_file_force(&fixture.disk_path);
+    std::fs::copy(
+        fixture.layout().disk_path(snapshot, "system.raw"),
+        &fixture.disk_path,
+    )
+    .unwrap();
+    let new_disk_bytes = vec![0x99_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &new_disk_bytes);
+    std::fs::hard_link(&fixture.disk_path, &disk_id).unwrap();
+    let backup = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups")
+        .join(&journal.txid);
+    std::fs::create_dir_all(&backup).unwrap();
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(50),
+    )
+    .expect_err("missing backup cannot be inferred as rolled back");
+    assert!(
+        error.message().contains("拒绝推断") || error.message().contains("无法证明"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), new_disk_bytes);
+    let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        after.phase,
+        super::restore::RestoreJournalPhase::RolledBack,
+        "不得随意推断已回退"
+    );
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// 阻断 4 补充：旧日志停在 `staged` 且备份目录项也丢失时，若目标已被替换为
+/// 新盘（无提交前指印或指印不符），不得标记 `failed` 放行，也不得推断已回退。
+#[test]
+fn staged_journal_with_missing_backup_and_replaced_disk_fails_closed() {
+    let fixture = Fixture::new("staged-no-backup-new-disk");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Staged,
+    );
+    let install = fixture.machine_dir.join("recovery/install");
+    let disk_id = install.join("system.raw.taovm-id");
+    remove_file_force(&disk_id);
+    remove_file_force(&fixture.disk_path);
+    std::fs::copy(
+        fixture.layout().disk_path(snapshot, "system.raw"),
+        &fixture.disk_path,
+    )
+    .unwrap();
+    let new_disk_bytes = vec![0x88_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &new_disk_bytes);
+    std::fs::hard_link(&fixture.disk_path, &disk_id).unwrap();
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(60),
+    )
+    .expect_err("staged without backup/precommit proof must not infer untouched or rolled back");
+    assert!(
+        error.message().contains("拒绝推断")
+            || error.message().contains("无法证明")
+            || error.message().contains("备份"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), new_disk_bytes);
+    let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_ne!(after.phase, super::restore::RestoreJournalPhase::Failed);
+    assert_ne!(after.phase, super::restore::RestoreJournalPhase::RolledBack);
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// 测试辅助：用生产捕获流程写一份真实提交前指印（含完整摘要），不手写摘要 JSON。
+fn write_matching_precommit(fixture: &Fixture, journal: &super::restore::RestoreJournal) {
+    super::restore::write_precommit_for_test(
+        &fixture.machine_dir,
+        journal,
+        CopyLimits {
+            reserve_bytes: 0,
+            ..test_limits()
+        },
+    )
+    .expect("capture real precommit stamps");
+}
+/// 本轮阻断：缺 precommit 指印时，备份只有旧盘、目标已是新启动链，回退不得
+/// 凭存在性接受新 boot/firmware/NVRAM 并写出 `rolled_back`；应在任何移动前拒绝。
+#[test]
+fn rollback_without_precommit_rejects_new_boot_chain_before_moves() {
+    let fixture = Fixture::new("rollback-no-precommit-new-boot");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    let install = fixture.machine_dir.join("recovery/install");
+    let backup = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups")
+        .join(&journal.txid);
+    std::fs::create_dir_all(&backup).unwrap();
+    // 旧盘在备份、目标盘缺失；boot/firmware/NVRAM 目标为新内容且无备份。
+    std::fs::rename(&fixture.disk_path, backup.join("system.raw")).unwrap();
+    std::fs::rename(
+        install.join("system.raw.taovm-id"),
+        backup.join("system.raw.taovm-id"),
+    )
+    .unwrap();
+    let boot_dir = install.join("installed-boot");
+    std::fs::remove_dir_all(&boot_dir).unwrap();
+    copy_dir_recursive(&fixture.layout().boot_root(snapshot), &boot_dir);
+    std::fs::write(
+        fixture.machine_dir.join("recovery/firmware/edk2-vars.fd"),
+        vec![0x33_u8; 65536],
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.machine_dir.join("recovery/uefi-vars.fd"),
+        vec![0x66_u8; 65536],
+    )
+    .unwrap();
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(70),
+    )
+    .expect_err("missing precommit must not accept new boot chain by existence");
+    assert!(
+        error.message().contains("无法证明")
+            || error.message().contains("拒绝推断")
+            || error.message().contains("提交前指印"),
+        "{error}"
+    );
+    let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_ne!(after.phase, super::restore::RestoreJournalPhase::RolledBack);
+    assert!(!fixture.disk_path.exists(), "预检失败前不得移动旧盘到目标");
+    assert!(backup.join("system.raw").exists());
+    assert!(std::fs::read(install.join("installed-boot/EFI/stela/stela.cfg")).is_ok());
+    assert_eq!(
+        std::fs::read(fixture.machine_dir.join("recovery/firmware/edk2-vars.fd")).unwrap(),
+        vec![0x33_u8; 65536]
+    );
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// 指印存在且匹配旧目标时，`staged` 且备份目录缺失可安全标失败（原盘未动）。
+#[test]
+fn matching_precommit_allows_staged_failed_without_backup() {
+    let fixture = Fixture::new("staged-matching-precommit");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Staged,
+    );
+    let original = std::fs::read(&fixture.disk_path).unwrap();
+    write_matching_precommit(&fixture, &journal);
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let status = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(80),
+    )
+    .unwrap()
+    .expect("failed status");
+    assert_eq!(status.state, SnapshotRestoreState::Failed);
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), original);
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+/// 指印存在但内容已变化（即使长度相同/时间戳被保留）时必须 fail closed。
+#[test]
+fn precommit_checksum_mismatch_fails_closed_even_with_preserved_mtime() {
+    let fixture = Fixture::new("precommit-mismatch");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Staged,
+    );
+    write_matching_precommit(&fixture, &journal);
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let firmware = fixture.machine_dir.join("recovery/firmware/edk2-vars.fd");
+    let old_mtime = std::fs::symlink_metadata(&firmware)
+        .unwrap()
+        .modified()
+        .ok();
+    let mut changed = std::fs::read(&firmware).unwrap();
+    changed[0] ^= 0xFF;
+    std::fs::write(&firmware, &changed).unwrap();
+    // 尽量保留修改时间，验证不能仅靠 mtime/长度或路径存在推断旧启动链。
+    if let Some(mtime) = old_mtime
+        && let Ok(handle) = std::fs::OpenOptions::new().write(true).open(&firmware)
+    {
+        let _ = handle.set_modified(mtime);
+    }
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(90),
+    )
+    .expect_err("precommit checksum mismatch must fail closed");
+    assert!(
+        error.message().contains("拒绝推断")
+            || error.message().contains("无法证明")
+            || error.message().contains("提交前指印"),
+        "{error}"
+    );
+    let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_ne!(after.phase, super::restore::RestoreJournalPhase::Failed);
+    assert_ne!(after.phase, super::restore::RestoreJournalPhase::RolledBack);
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// 测试辅助：用生产捕获指印后模拟“旧盘与旧启动链已进备份、新盘与新启动链
+/// 已放目标”的完整提交断电现场；`capture_precommit=false` 用于缺指印回归。
+fn stage_full_commit_crash(
+    fixture: &Fixture,
+    snapshot: SnapshotId,
+    journal: &super::restore::RestoreJournal,
+    capture_precommit: bool,
+) {
+    if capture_precommit {
+        write_matching_precommit(fixture, journal);
+    }
+    let install = fixture.machine_dir.join("recovery/install");
+    let backup = fixture
+        .machine_dir
+        .join("recovery/snapshot-restore/backups")
+        .join(&journal.txid);
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::create_dir_all(backup.join("firmware")).unwrap();
+    std::fs::rename(&fixture.disk_path, backup.join("system.raw")).unwrap();
+    std::fs::rename(
+        install.join("system.raw.taovm-id"),
+        backup.join("system.raw.taovm-id"),
+    )
+    .unwrap();
+    let boot_dir = install.join("installed-boot");
+    std::fs::rename(&boot_dir, backup.join("installed-boot")).unwrap();
+    std::fs::rename(
+        fixture.machine_dir.join("recovery/firmware/edk2-vars.fd"),
+        backup.join("firmware/edk2-vars.fd"),
+    )
+    .unwrap();
+    std::fs::rename(
+        fixture.machine_dir.join("recovery/uefi-vars.fd"),
+        backup.join("uefi-vars.fd"),
+    )
+    .unwrap();
+
+    std::fs::copy(
+        fixture.layout().disk_path(snapshot, "system.raw"),
+        &fixture.disk_path,
+    )
+    .unwrap();
+    let new_disk = vec![0x99_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &new_disk);
+    std::fs::hard_link(&fixture.disk_path, install.join("system.raw.taovm-id")).unwrap();
+    copy_dir_recursive(&fixture.layout().boot_root(snapshot), &boot_dir);
+    std::fs::write(
+        fixture.machine_dir.join("recovery/firmware/edk2-vars.fd"),
+        vec![0x33_u8; 65536],
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.machine_dir.join("recovery/uefi-vars.fd"),
+        vec![0x66_u8; 65536],
+    )
+    .unwrap();
+    super::restore::write_journal(&fixture.machine_dir, journal).unwrap();
+}
+
+/// 备份存在但缺提交前指印时同样必须 fail closed：不能用“存在”代替内容证明。
+#[test]
+fn rollback_rejects_backup_without_precommit_even_when_backups_present() {
+    let fixture = Fixture::new("rollback-backup-no-precommit");
+    let snapshot = verified_snapshot(&fixture);
+    let old_disk = vec![0x44_u8; fixture.disk_bytes.len()];
+    write_over_readonly(&fixture.disk_path, &old_disk);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    stage_full_commit_crash(&fixture, snapshot, &journal, false);
+    let new_disk = std::fs::read(&fixture.disk_path).unwrap();
+    let error = super::restore::reconcile_restore_at_start(
+        fixture.backend.store.data_root(),
+        fixture.machine.id(),
+        Timestamp::from_millis(100),
+    )
+    .expect_err("backups without precommit stamps must not be accepted");
+    assert!(
+        error.message().contains("提交前指印") || error.message().contains("拒绝推断"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&fixture.disk_path).unwrap(), new_disk);
+    let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+        .unwrap()
+        .unwrap();
+    assert_ne!(after.phase, super::restore::RestoreJournalPhase::RolledBack);
+    assert!(
+        super::restore::restore_start_blocker(
+            fixture.backend.store.data_root(),
+            fixture.machine.id()
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+/// 备份存在但内容与真实捕获的提交前指印不符（盘/引导卷/固件/NVRAM 任一损坏或
+/// 被改写）时，回退必须在任何移动前拒绝，不得写出 `rolled_back`。
+#[test]
+fn rollback_rejects_corrupted_backup_content_despite_precommit() {
+    for kind in ["disk", "boot", "firmware", "nvram"] {
+        let fixture = Fixture::new(&format!("rollback-corrupt-{kind}"));
+        let snapshot = verified_snapshot(&fixture);
+        let old_disk = vec![0x44_u8; fixture.disk_bytes.len()];
+        write_over_readonly(&fixture.disk_path, &old_disk);
+        let journal = restore_journal_for(
+            &fixture,
+            snapshot,
+            super::restore::RestoreJournalPhase::Committing,
+        );
+        stage_full_commit_crash(&fixture, snapshot, &journal, true);
+        let backup = fixture
+            .machine_dir
+            .join("recovery/snapshot-restore/backups")
+            .join(&journal.txid);
+        match kind {
+            "disk" => {
+                let path = backup.join("system.raw");
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[0] ^= 0xFF;
+                write_over_readonly(&path, &bytes);
+            }
+            "boot" => {
+                let path = backup.join("installed-boot/EFI/stela/stela.cfg");
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[0] ^= 0xFF;
+                write_over_readonly(&path, &bytes);
+            }
+            "firmware" => {
+                let path = backup.join("firmware/edk2-vars.fd");
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[0] ^= 0xFF;
+                write_over_readonly(&path, &bytes);
+            }
+            "nvram" => {
+                let path = backup.join("uefi-vars.fd");
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[0] ^= 0xFF;
+                write_over_readonly(&path, &bytes);
+            }
+            _ => unreachable!(),
+        }
+        let new_disk = std::fs::read(&fixture.disk_path).unwrap();
+        let error = super::restore::reconcile_restore_at_start(
+            fixture.backend.store.data_root(),
+            fixture.machine.id(),
+            Timestamp::from_millis(110),
+        )
+        .expect_err("corrupted backup content must fail closed");
+        assert!(
+            error.message().contains("提交前指印") || error.message().contains("不一致"),
+            "{kind}: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&fixture.disk_path).unwrap(),
+            new_disk,
+            "{kind}: 指印/备份预检失败前不得移动任何文件"
+        );
+        let after = super::restore::read_journal(&fixture.machine_dir, fixture.machine.id())
+            .unwrap()
+            .unwrap();
+        assert_ne!(after.phase, super::restore::RestoreJournalPhase::RolledBack);
+        assert!(
+            super::restore::restore_start_blocker(
+                fixture.backend.store.data_root(),
+                fixture.machine.id()
+            )
+            .unwrap()
+            .is_some(),
+            "{kind}"
+        );
+    }
+}
+
+/// 未结算的快照恢复/删除事务必须阻断整机移除、永久删除与启动。
+///
+/// 为什么放在管理器级：这些入口分别走整机列表管理与生命周期启动，不是快照
+/// 适配器自己就能拦住的；测试通过真实 `ManagerBackend` 验证两边共享同一份
+/// 持久门禁，避免快照现场被整机删除或启动覆盖。
+#[test]
+fn unsettled_snapshot_transactions_block_machine_removal_deletion_and_start() {
+    let fixture = Fixture::new("management-snapshot-gate");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let machine_id = fixture.machine.id();
+    let revision = current_revision(&fixture);
+    let restore_journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::RollingBack,
+    );
+    super::restore::write_journal(&fixture.machine_dir, &restore_journal).unwrap();
+
+    let plan = fixture
+        .backend
+        .prepare_machine_deletion(machine_id)
+        .unwrap();
+    assert!(!plan.can_delete, "未结算恢复事务时不能删除整机");
+    assert!(
+        plan.blockers.iter().any(|blocker| blocker.code
+            == taovm_application::MachineManagementBlockerCode::ActiveWrite
+            && blocker.message.contains("快照恢复事务尚未结算")),
+        "{:?}",
+        plan.blockers
+    );
+    let error = fixture
+        .backend
+        .remove_machine_from_list(machine_id, revision)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::MachineRemovalBlocked,
+        "{error}"
+    );
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id,
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+    let error = fixture
+        .backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::MachineDeletionBlocked,
+        "{error}"
+    );
+    let error = fixture
+        .backend
+        .start_machine(machine_id, revision)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(fixture.machine_dir.is_dir());
+    assert!(fixture.layout().snapshot_dir(snapshot).is_dir());
+
+    // 改留一份未结算的删除日志：同样的三个入口都必须被拦住。
+    std::fs::remove_file(super::restore::journal_path(&fixture.machine_dir)).unwrap();
+    let txid = super::manifest::new_token();
+    let delete_journal = super::delete::DeleteJournal {
+        schema: 1,
+        txid: txid.clone(),
+        machine_id,
+        snapshot_id: snapshot,
+        snapshot_label: entry.label.clone(),
+        original_name: snapshot.canonical(),
+        tombstone_name: format!(".deleting-{}-{}", snapshot.canonical(), txid),
+        disk_name: None,
+        phase: super::delete::DeleteJournalPhase::Renaming,
+        started_at: Timestamp::from_millis(1),
+        updated_at: Timestamp::from_millis(2),
+    };
+    taovm_restore::fsx::write_json_new(
+        &super::delete::delete_journal_path(&fixture.machine_dir),
+        &delete_journal,
+    )
+    .unwrap();
+    let plan = fixture
+        .backend
+        .prepare_machine_deletion(machine_id)
+        .unwrap();
+    assert!(!plan.can_delete, "未结算删除事务时不能删除整机");
+    assert!(
+        plan.blockers.iter().any(|blocker| blocker.code
+            == taovm_application::MachineManagementBlockerCode::ActiveWrite
+            && blocker.message.contains("快照删除事务尚未结算")),
+        "{:?}",
+        plan.blockers
+    );
+    let error = fixture
+        .backend
+        .remove_machine_from_list(machine_id, revision)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::MachineRemovalBlocked,
+        "{error}"
+    );
+    let error = fixture
+        .backend
+        .start_machine(machine_id, revision)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).is_dir());
+}
+
+/// 已移除机器的快照必须不可用，同时在就绪/列表与活动时间线留下可见反馈。
+#[test]
+fn removed_machine_snapshots_are_unavailable_with_visible_feedback() {
+    let fixture = Fixture::new("removed-snapshot-unavailable");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let machine_id = fixture.machine.id();
+    let revision = current_revision(&fixture);
+    let removed = fixture
+        .backend
+        .remove_machine_from_list(machine_id, revision)
+        .unwrap();
+    assert!(removed.is_removed());
+
+    let readiness = fixture.store.readiness(machine_id).unwrap();
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| blocker.code == taovm_application::SnapshotBlockerCode::MachineRemoved),
+        "{:?}",
+        readiness.blockers
+    );
+    let error = fixture.store.library(machine_id).unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(error.message().contains("已从列表移除"), "{error}");
+    let error = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    let error = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &entry),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).is_dir());
+
+    let observer: Arc<dyn SnapshotObserver> = Arc::new(RecordingObserver::default());
+    let error = fixture
+        .backend
+        .snapshot_restore(
+            confirmed_restore(&fixture, &entry),
+            &CancelToken::new(),
+            observer,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked,
+        "{error}"
+    );
+    let activity = fixture.backend.machine_activity(machine_id).unwrap();
+    let started = activity
+        .iter()
+        .position(|entry| entry.kind == taovm_application::ActivityKind::SnapshotStarted)
+        .expect("removed snapshot restore start event");
+    let failed = activity
+        .iter()
+        .position(|entry| entry.kind == taovm_application::ActivityKind::SnapshotFailed)
+        .expect("removed snapshot restore failed event");
+    assert!(
+        failed < started,
+        "visible failure must be newer than start: {activity:#?}"
+    );
+    assert!(fixture.layout().snapshot_dir(snapshot).is_dir());
+}
+
+/// 已取消的恢复/删除请求必须在写任何事务日志前拒绝，原快照与系统盘保持不变。
+#[test]
+fn pre_cancelled_restore_and_delete_leave_no_transaction() {
+    let fixture = Fixture::new("snapshot-cancel-precheck");
+    let snapshot = verified_snapshot(&fixture);
+    let entry = entry_by_id(&fixture, snapshot);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = fixture
+        .store
+        .restore(
+            &confirmed_restore(&fixture, &entry),
+            &cancel,
+            &RecordingObserver::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::Cancelled,
+        "{error}"
+    );
+    let error = fixture
+        .store
+        .delete(
+            &confirmed_delete(&fixture, &entry),
+            &cancel,
+            &RecordingObserver::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::Cancelled,
+        "{error}"
+    );
+    assert!(!super::restore::journal_path(&fixture.machine_dir).exists());
+    assert!(!super::delete::delete_journal_path(&fixture.machine_dir).exists());
+    assert!(fixture.layout().snapshot_dir(snapshot).is_dir());
+    assert_eq!(
+        std::fs::read(&fixture.disk_path).unwrap(),
+        fixture.disk_bytes
+    );
+}
+
+/// 测试辅助：把夹具机器按真实永久删除顺序移入隔离目录并删除数据库行，
+/// 保留删除日志供 `reconcile_pending_deletions` 续清测试使用。
+fn move_fixture_into_pending_delete_tombstone(fixture: &Fixture, tombstone: &str) -> PathBuf {
+    let data_root = fixture.backend.store.data_root().clone();
+    let revision = current_revision(fixture);
+    let (manifest, _) = taovm_transfer::machine_tree::scan_tree_manifest(
+        &fixture.machine_dir,
+        Some(taovm_infrastructure::paths::MACHINE_MARKER),
+    )
+    .unwrap();
+    let journal = taovm_infrastructure::machine_removal::DeletionJournal::new(
+        fixture.machine.id(),
+        revision,
+        tombstone.to_owned(),
+    )
+    .with_cleanup_manifest(serde_json::to_string(&manifest).unwrap());
+    taovm_infrastructure::machine_removal::write_deletion_journal(&data_root, &journal).unwrap();
+    let target = taovm_infrastructure::machine_removal::prepare_tombstone_destination(
+        &data_root,
+        fixture.machine.id(),
+        tombstone,
+    )
+    .unwrap();
+    taovm_transfer::machine_tree::move_tree_verified(
+        &fixture.machine_dir,
+        &target,
+        Some(taovm_infrastructure::paths::MACHINE_MARKER),
+        &manifest,
+    )
+    .unwrap();
+    fixture
+        .backend
+        .store
+        .delete_machine_row(fixture.machine.id(), revision, &CancelToken::new())
+        .unwrap();
+    target
+}
+
+/// 终态恢复日志（成功恢复后正常保留）不应阻塞永久删除收尾重开清理。
+///
+/// 为什么放在真实删除续清路径：先按删除日志名单与目录标记核验隔离目录，再
+/// 通过快照日志解析/校验确认确为终态，最后才允许续清；完整走一遍能防止再次
+/// 退化成“只看到 journal.json 文件存在就永久阻断管理器启动”。
+#[test]
+fn terminal_restore_journal_allows_permanent_delete_cleanup_reopen() {
+    let fixture = Fixture::new("delete-terminal-restore-journal");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committed,
+    );
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let tombstone =
+        taovm_infrastructure::machine_removal::generate_tombstone_name(fixture.machine.id());
+    let tombstone_dir = move_fixture_into_pending_delete_tombstone(&fixture, &tombstone);
+    let data_root = fixture.backend.store.data_root().clone();
+    let lock = taovm_infrastructure::FileOperationLock::new(data_root.clone());
+    let notices =
+        crate::management::reconcile_pending_deletions(&fixture.backend.store, &lock).unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("永久删除目录清理")),
+        "{notices:?}"
+    );
+    assert!(
+        !tombstone_dir.exists(),
+        "terminal journal must not freeze cleanup"
+    );
+    assert!(
+        !data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", fixture.machine.id().canonical()))
+            .exists(),
+        "deletion journal must be removed after cleanup"
+    );
+}
+
+/// 未结算恢复日志仍必须阻断永久删除续清并保留隔离目录、删除日志与日志现场。
+#[test]
+fn unsettled_restore_journal_still_blocks_permanent_delete_cleanup() {
+    let fixture = Fixture::new("delete-unsettled-restore-journal");
+    let snapshot = verified_snapshot(&fixture);
+    let journal = restore_journal_for(
+        &fixture,
+        snapshot,
+        super::restore::RestoreJournalPhase::Committing,
+    );
+    super::restore::write_journal(&fixture.machine_dir, &journal).unwrap();
+    let tombstone =
+        taovm_infrastructure::machine_removal::generate_tombstone_name(fixture.machine.id());
+    let tombstone_dir = move_fixture_into_pending_delete_tombstone(&fixture, &tombstone);
+    let data_root = fixture.backend.store.data_root().clone();
+    let lock = taovm_infrastructure::FileOperationLock::new(data_root.clone());
+    let error = crate::management::reconcile_pending_deletions(&fixture.backend.store, &lock)
+        .expect_err("unsettled restore journal must block cleanup");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::MachineDeletionBlocked,
+        "{error}"
+    );
+    assert!(
+        error.message().contains("未结算的快照恢复/删除事务"),
+        "{error}"
+    );
+    assert!(tombstone_dir.exists());
+    assert!(super::restore::journal_path(&tombstone_dir).exists());
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", fixture.machine.id().canonical()))
+            .exists()
+    );
 }

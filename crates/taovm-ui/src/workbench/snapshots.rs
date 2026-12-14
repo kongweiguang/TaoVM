@@ -23,9 +23,10 @@ use std::sync::{
 use std::time::Duration;
 use taovm_application::{
     CancelToken, ServiceError, SnapshotCloneObserver, SnapshotCloneProgress, SnapshotCloneReport,
-    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
-    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase,
-    SnapshotProgress, SnapshotReadiness, SnapshotTaskStatus, SnapshotVerifyReport,
+    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport,
+    SnapshotDeleteRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotReadiness, SnapshotRestoreReport,
+    SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotTaskStatus, SnapshotVerifyReport,
 };
 use taovm_domain::{MachineId, SnapshotId};
 
@@ -114,6 +115,10 @@ pub(super) enum SnapshotTaskKind {
     Verify,
     /// 从已核验快照克隆成新机器。
     Clone,
+    /// 把已核验停机快照就地恢复到本机。
+    Restore,
+    /// 删除一份本机快照。
+    Delete,
 }
 
 impl SnapshotTaskKind {
@@ -123,6 +128,8 @@ impl SnapshotTaskKind {
             Self::Create => "创建快照",
             Self::Verify => "校验快照",
             Self::Clone => "克隆虚拟机",
+            Self::Restore => "恢复快照",
+            Self::Delete => "删除快照",
         }
     }
 }
@@ -157,6 +164,8 @@ pub(super) struct SnapshotsPanel {
     pub(super) verify_error: Option<UiError>,
     /// 目标机器上的持久克隆现场；没有克隆记录时为 `None`。
     pub(super) clone_status: Option<SnapshotCloneStatus>,
+    /// 最近一次快照恢复事务的持久状态（含旧盘备份位置/回退结果）。
+    pub(super) restore_status: Option<SnapshotRestoreStatus>,
     /// 名称输入框；为空时使用自动名称。
     pub(super) label: Option<Entity<InputState>>,
 }
@@ -186,6 +195,7 @@ impl SnapshotsPanel {
         self.error = None;
         self.verify_error = None;
         self.clone_status = None;
+        self.restore_status = None;
         self.external = None;
         self.generation = self.generation.wrapping_add(1);
         // 任务属于上一台机器：切换后不再显示它的进度（它仍会自己结束并写回磁盘）。
@@ -219,6 +229,7 @@ impl SnapshotsPanel {
         library: Result<SnapshotLibrary, ServiceError>,
         observation: Result<SnapshotObservation, ServiceError>,
         clone_status: Result<Option<SnapshotCloneStatus>, ServiceError>,
+        restore_status: Result<Option<SnapshotRestoreStatus>, ServiceError>,
     ) -> bool {
         if !self.accepts(generation) {
             return false;
@@ -233,6 +244,9 @@ impl SnapshotsPanel {
         }
         if let Ok(status) = clone_status {
             self.clone_status = status;
+        }
+        if let Ok(status) = restore_status {
+            self.restore_status = status;
         }
         match (readiness, library) {
             (Ok(readiness), Ok(library)) => {
@@ -292,7 +306,7 @@ impl Workbench {
         }
     }
 
-    /// 读取一致性、列表与后台任务。三个调用都只读，失败都进错误区而不是静默丢弃。
+    /// 读取一致性、列表、后台任务、克隆/恢复现场。全部只读，失败都进错误区而不静默丢弃。
     pub(super) fn request_snapshot_status(&mut self, id: MachineId, cx: &mut Context<Self>) {
         // 只读取当前选中的机器：切换机器后旧请求的代次会失效，这里再挡一次，避免
         // 把上一台的清单写进新机器的页面。
@@ -302,19 +316,26 @@ impl Workbench {
         let generation = self.snapshots.begin();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let (readiness, library, observation, clone_status) = cx
+            let (readiness, library, observation, clone_status, restore_status) = cx
                 .background_spawn(async move {
                     (
                         backend.snapshot_readiness(id),
                         backend.snapshot_library(id),
                         backend.snapshot_observation(id),
                         backend.snapshot_clone_status(id),
+                        backend.snapshot_restore_status(id),
                     )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.snapshots
-                    .apply(generation, readiness, library, observation, clone_status);
+                this.snapshots.apply(
+                    generation,
+                    readiness,
+                    library,
+                    observation,
+                    clone_status,
+                    restore_status,
+                );
                 cx.notify();
             });
         })
@@ -498,6 +519,146 @@ impl Workbench {
         );
     }
 
+    /// 恢复前的桌面确认。
+    ///
+    /// 确认框把机器修订、快照标识/摘要与目标盘一起展示；默认按钮是取消。确认后
+    /// 构造的请求绑定这一组值，机器或快照在准备期间变化会被管理器拒绝。
+    pub(super) fn confirm_snapshot_restore(
+        &mut self,
+        machine: &taovm_domain::Machine,
+        entry: SnapshotEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.can_restore() {
+            self.snapshots.verify_error = Some(UiError::new(
+                "TAOVM_UI_SNAPSHOT_RESTORE_NOT_READY",
+                "这个快照还不能就地恢复",
+                Some("先执行“校验”；旧版本或缺少引导卷/固件/NVRAM 的快照需要重新创建"),
+            ));
+            cx.notify();
+            return;
+        }
+        let ready = self
+            .snapshots
+            .readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.ready);
+        if !ready {
+            self.snapshots.verify_error = Some(UiError::new(
+                "TAOVM_UI_SNAPSHOT_RESTORE_BLOCKED",
+                "当前机器未满足停机恢复条件",
+                Some("先正常关机并处理页面列出的阻断项；恢复不会在运行或未确认时覆盖系统盘"),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(request) =
+            SnapshotRestoreRequest::for_entry(machine.id(), machine.revision(), &entry)
+        else {
+            return;
+        };
+        let request = request.confirm();
+        let source = machine.name().as_str().to_owned();
+        let revision = machine.revision();
+        let host = request.expected_disk_name.clone();
+        let disk_gib = request.expected_disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let checksum = request
+            .expected_disk_sha256
+            .get(..12)
+            .unwrap_or(&request.expected_disk_sha256)
+            .to_owned();
+        let label = entry.label.clone();
+        let snapshot_id = entry.id.canonical();
+        let body = format!(
+            "把「{source}」（修订 {revision}）的系统盘恢复到快照「{label}」（{snapshot_id}）。\n\n\
+             目标盘：{host}（{disk_gib:.1} GiB，SHA-256 {checksum}…）。\n\
+             恢复会替换当前系统盘、引导卷、固件变量与 NVRAM；旧系统盘和旧启动链会保留在\
+             recovery/snapshot-restore/backups/ 下的本次事务目录中，不会自动删除。\n\n\
+             必须已关机且没有运行/安装/快照任务；恢复前会重新全量校验快照并预检空间，\
+             失败或断电重开会安全回退到当前系统盘。恢复后请重新核对来宾账户、密钥与应用数据。\n\n\
+             建议先把当前重要数据另存；确认只对此刻看到的这台机器/这块盘/这份快照有效。"
+        );
+        self.open_confirmation(
+            "用这个快照就地恢复系统盘？",
+            body,
+            "确认恢复",
+            move |this, _window, cx| {
+                this.start_snapshot_restore(request.clone(), cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 执行已确认的就地恢复。
+    fn start_snapshot_restore(&mut self, request: SnapshotRestoreRequest, cx: &mut Context<Self>) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        self.spawn_snapshot_action(
+            request.machine_id,
+            SnapshotTaskKind::Restore,
+            Action::Restore(request),
+            cx,
+        );
+    }
+
+    /// 删除前的桌面确认。
+    pub(super) fn confirm_snapshot_delete(
+        &mut self,
+        machine: &taovm_domain::Machine,
+        entry: SnapshotEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request =
+            SnapshotDeleteRequest::for_entry(machine.id(), machine.revision(), &entry).confirm();
+        let source = machine.name().as_str().to_owned();
+        let revision = machine.revision();
+        let label = entry.label.clone();
+        let snapshot_id = entry.id.canonical();
+        let state = entry.state.label();
+        let checksum = entry
+            .checksum_sha256
+            .as_ref()
+            .map(|value| format!("SHA-256 {}…", value.get(..12).unwrap_or(value)))
+            .unwrap_or_else(|| "未完成/无摘要".to_owned());
+        let body = format!(
+            "永久删除「{source}」（修订 {revision}）的快照「{label}」（{snapshot_id}，{state}，第 {} 次尝试，{checksum}）。\n\n\
+             删除会回收该快照目录及其未完成/暂存内容；不会删除当前系统盘、恢复事务保留的旧盘备份\
+             或其它快照。删除后不能从 TaoVM 恢复这份快照，只能重新创建。\n\n\
+             必须已关机且没有运行/安装/快照任务；目录包含链接/重解析点、硬链接或未知条目时会拒绝删除并保留现场。\n\n\
+             确认只对此刻看到的这条快照有效；若列表在确认后发生变化会拒绝删除。",
+            entry.attempt
+        );
+        self.open_confirmation(
+            "永久删除这份快照？",
+            body,
+            "确认删除",
+            move |this, _window, cx| {
+                this.start_snapshot_delete(request.clone(), cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 执行已确认的删除。
+    fn start_snapshot_delete(&mut self, request: SnapshotDeleteRequest, cx: &mut Context<Self>) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        self.spawn_snapshot_action(
+            request.machine_id,
+            SnapshotTaskKind::Delete,
+            Action::Delete(request),
+            cx,
+        );
+    }
+
     /// 取消当前任务。只设置共享令牌：适配器会在块边界停下并保留现场。
     pub(super) fn cancel_snapshot_task(&mut self, cx: &mut Context<Self>) {
         if let Some(task) = self.snapshots.task.as_ref() {
@@ -545,6 +706,12 @@ impl Workbench {
                     Action::Clone(request) => backend
                         .snapshot_clone(request, &cancel, clone_observer)
                         .map(Outcome::Cloned),
+                    Action::Restore(request) => backend
+                        .snapshot_restore(request, &cancel, observer)
+                        .map(Outcome::Restored),
+                    Action::Delete(request) => backend
+                        .snapshot_delete(request, &cancel, observer)
+                        .map(Outcome::Deleted),
                 };
                 *worker_slot
                     .lock()
@@ -639,13 +806,38 @@ impl Workbench {
                         // 目标机器是这次操作的真实产物：重新读取列表并选中它。
                         self.reload_machines(cx, Some(report.target_machine_id));
                     }
+                    Outcome::Restored(report) => {
+                        self.show_toast(
+                            format!(
+                                "已恢复快照「{}」；旧系统盘与旧启动链保留在 {}，可找回",
+                                report.snapshot_label, report.backup_relative
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Outcome::Deleted(report) => {
+                        self.show_toast(
+                            format!("已删除快照「{}」", report.label),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
                 }
             }
             Err(error) => {
                 let target = error.target_machine();
                 // 取消不是失败：不弹错误，只提示现场已保留。
                 if error.code() == taovm_application::ServiceErrorCode::Cancelled {
-                    if target.is_some() {
+                    if task_kind == Some(SnapshotTaskKind::Restore) {
+                        self.show_toast(
+                            "已取消恢复；原系统盘未被修改，已暂存的内容保留",
+                            ToastKind::Info,
+                            cx,
+                        );
+                    } else if task_kind == Some(SnapshotTaskKind::Delete) {
+                        self.show_toast("已取消删除；快照保持原样", ToastKind::Info, cx);
+                    } else if target.is_some() {
                         self.show_toast(
                             "已取消；已创建的目标机器与未完成内容保留在列表里，本版本不自动删除",
                             ToastKind::Info,
@@ -682,6 +874,8 @@ enum Action {
     Create(SnapshotCreateRequest),
     Verify(SnapshotId),
     Clone(SnapshotCloneRequest),
+    Restore(SnapshotRestoreRequest),
+    Delete(SnapshotDeleteRequest),
 }
 
 /// 后台结果。
@@ -689,6 +883,8 @@ enum Outcome {
     Created(SnapshotEntry),
     Verified(SnapshotVerifyReport),
     Cloned(SnapshotCloneReport),
+    Restored(SnapshotRestoreReport),
+    Deleted(SnapshotDeleteReport),
 }
 
 /// 克隆任务结束（无论成功、失败、取消）都必须刷新机器列表：目标机器可能已经
@@ -762,7 +958,8 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
-            Ok(None)
+            Ok(None),
+            Ok(None),
         ));
         assert!(panel.library.is_none(), "旧响应不得写入取景器");
         assert!(panel.apply(
@@ -770,7 +967,8 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
-            Ok(None)
+            Ok(None),
+            Ok(None),
         ));
         assert!(panel.library.is_some());
     }
@@ -785,7 +983,8 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
-            Ok(None)
+            Ok(None),
+            Ok(None),
         ));
         let generation = panel.begin();
         assert!(!panel.apply(
@@ -796,7 +995,8 @@ mod tests {
             )),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
-            Ok(None)
+            Ok(None),
+            Ok(None),
         ));
         assert!(panel.library.is_some(), "旧清单必须保留");
         assert!(panel.error.is_some(), "错误必须可见");
@@ -830,7 +1030,8 @@ mod tests {
                 running: Some(external),
                 last: None,
             }),
-            Ok(None)
+            Ok(None),
+            Ok(None),
         ));
         let shown = panel.external_task().expect("外部任务必须可见");
         assert_eq!(shown.origin, SnapshotOrigin::Control);
@@ -843,7 +1044,8 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
-            Ok(None)
+            Ok(None),
+            Ok(None),
         ));
         assert!(panel.external_task().is_none());
     }
@@ -898,5 +1100,51 @@ mod tests {
         assert!(empty_hint(Some(&ready)).contains("可以创建"));
         assert!(empty_hint(Some(&SnapshotReadiness::default())).contains("阻断"));
         assert!(empty_hint(None).contains("正在读取"));
+    }
+
+    /// 恢复事务状态进入取景器：完成后要保留旧盘备份相对路径；切机器清空。
+    #[test]
+    fn restore_status_is_kept_and_cleared_with_machine() {
+        let mut panel = SnapshotsPanel::default();
+        let machine = MachineId::new_v4();
+        panel.select_machine(machine);
+        let generation = panel.begin();
+        let status = SnapshotRestoreStatus {
+            txid: "tx-1".to_owned(),
+            machine_id: machine,
+            snapshot_id: taovm_domain::SnapshotId::new_v4(),
+            snapshot_label: "基线".to_owned(),
+            state: taovm_application::SnapshotRestoreState::Committed,
+            backup_relative: Some("recovery/snapshot-restore/backups/tx-1".to_owned()),
+            message: None,
+            hint: None,
+            updated_at: taovm_domain::Timestamp::from_millis(9),
+        };
+        assert!(panel.apply(
+            generation,
+            Ok(SnapshotReadiness::default()),
+            Ok(SnapshotLibrary::default()),
+            Ok(SnapshotObservation::default()),
+            Ok(None),
+            Ok(Some(status)),
+        ));
+        assert_eq!(
+            panel
+                .restore_status
+                .as_ref()
+                .and_then(|status| status.backup_relative.as_deref()),
+            Some("recovery/snapshot-restore/backups/tx-1")
+        );
+        panel.select_machine(MachineId::new_v4());
+        assert!(
+            panel.restore_status.is_none(),
+            "切换机器不能带走上一台的旧盘位置"
+        );
+        assert!(!should_refresh_machines_after(Some(
+            SnapshotTaskKind::Restore
+        )));
+        assert!(!should_refresh_machines_after(Some(
+            SnapshotTaskKind::Delete
+        )));
     }
 }

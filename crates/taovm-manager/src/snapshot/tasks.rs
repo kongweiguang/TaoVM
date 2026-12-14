@@ -35,9 +35,10 @@ use std::sync::{
 };
 use taovm_application::{
     ActivityEvent, ActivityKind, CancelToken, Clock, ServiceErrorCode, SnapshotCloneReport,
-    SnapshotCloneRequest, SnapshotCreateRequest, SnapshotEntry, SnapshotObserver, SnapshotOrigin,
-    SnapshotPhase, SnapshotProgress, SnapshotRunId, SnapshotRunOutcome, SnapshotService,
-    SnapshotTaskKind, SnapshotTaskStatus, normalize_snapshot_label,
+    SnapshotCloneRequest, SnapshotCreateRequest, SnapshotDeleteReport, SnapshotEntry,
+    SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotRestoreReport,
+    SnapshotRunId, SnapshotRunOutcome, SnapshotService, SnapshotTaskKind, SnapshotTaskStatus,
+    normalize_snapshot_label,
 };
 use taovm_domain::{MachineId, Timestamp};
 
@@ -146,6 +147,8 @@ struct Registry {
 enum RunProduct<'a> {
     Snapshot(Result<&'a SnapshotEntry, &'a ServiceError>),
     Clone(Result<&'a SnapshotCloneReport, &'a ServiceError>),
+    Restore(Result<&'a SnapshotRestoreReport, &'a ServiceError>),
+    Delete(Result<&'a SnapshotDeleteReport, &'a ServiceError>),
 }
 
 /// 完成事件的归属：只有当前登记的同一个 `task_id` 才能写终态。
@@ -369,7 +372,16 @@ impl SnapshotRuns {
             RunProduct::Clone(Ok(_)) => {
                 ActivityEvent::new(machine_id, ActivityKind::SnapshotCloned)
             }
-            RunProduct::Snapshot(Err(error)) | RunProduct::Clone(Err(error)) => {
+            RunProduct::Restore(Ok(_)) => {
+                ActivityEvent::new(machine_id, ActivityKind::SnapshotRestored)
+            }
+            RunProduct::Delete(Ok(_)) => {
+                ActivityEvent::new(machine_id, ActivityKind::SnapshotDeleted)
+            }
+            RunProduct::Snapshot(Err(error))
+            | RunProduct::Clone(Err(error))
+            | RunProduct::Restore(Err(error))
+            | RunProduct::Delete(Err(error)) => {
                 if error.code() == ServiceErrorCode::Cancelled {
                     ActivityEvent::new(machine_id, ActivityKind::SnapshotCancelled)
                 } else {
@@ -421,6 +433,34 @@ impl SnapshotRuns {
                 outcome.target_machine_id = error.target_machine();
                 outcome
             }
+            RunProduct::Restore(Ok(report)) => SnapshotRunOutcome::restore_succeeded(
+                running.task_id,
+                running.machine_id,
+                report,
+                running.origin,
+                running.started_at,
+                finished_at,
+            ),
+            RunProduct::Restore(Err(error)) | RunProduct::Delete(Err(error)) => {
+                SnapshotRunOutcome::failed(
+                    running.task_id,
+                    running.machine_id,
+                    running.origin,
+                    running.kind,
+                    running.label.clone(),
+                    running.progress.phase(),
+                    error,
+                    running.started_at,
+                    finished_at,
+                )
+            }
+            RunProduct::Delete(Ok(report)) => SnapshotRunOutcome::delete_succeeded(
+                running.task_id,
+                report,
+                running.origin,
+                running.started_at,
+                finished_at,
+            ),
         };
         registry.last.insert(machine_id, outcome);
         drop(registry);
@@ -727,6 +767,36 @@ impl RunReservation {
     pub(crate) fn complete_clone(&mut self, result: Result<SnapshotCloneReport, ServiceError>) {
         self.runs.finish_product(
             RunProduct::Clone(match &result {
+                Ok(report) => Ok(report),
+                Err(error) => Err(error),
+            }),
+            self.machine_id,
+            Owner {
+                task_id: self.task_id,
+            },
+        );
+        self.finished = true;
+    }
+
+    /// 就地恢复运行的终态。
+    pub(crate) fn complete_restore(&mut self, result: Result<SnapshotRestoreReport, ServiceError>) {
+        self.runs.finish_product(
+            RunProduct::Restore(match &result {
+                Ok(report) => Ok(report),
+                Err(error) => Err(error),
+            }),
+            self.machine_id,
+            Owner {
+                task_id: self.task_id,
+            },
+        );
+        self.finished = true;
+    }
+
+    /// 快照删除运行的终态。
+    pub(crate) fn complete_delete(&mut self, result: Result<SnapshotDeleteReport, ServiceError>) {
+        self.runs.finish_product(
+            RunProduct::Delete(match &result {
                 Ok(report) => Ok(report),
                 Err(error) => Err(error),
             }),

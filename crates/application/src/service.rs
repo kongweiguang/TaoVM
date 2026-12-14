@@ -26,7 +26,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
 };
 use taovm_domain::{
     CapabilityReport, ChangeOutcome, ClientHolder, ClientKind, ConfigChange, ConfigField,
@@ -159,6 +159,82 @@ pub struct OperationResult {
     pub operation: Operation,
 }
 
+/// 每台机器的修订门状态：配置/任务写入是共享读者，快照恢复/删除需要独占写者。
+///
+/// 为什么不能只靠修订号 CAS：确认绑定要求“读取的修订”与“实际提交期间”之间
+/// 不能有其它写入落地。CAS 只能拒绝过时写入，不能阻止确认后的新修订。这里让
+/// 恢复/删除先置 `exclusive`（立刻拒绝新的配置/能力写入），再等已经进入的短写
+/// 事务结束，随后才读取并核对修订；因此核对到提交之间不会再有修订变化。
+#[derive(Default)]
+struct RevisionGateState {
+    exclusive: bool,
+    shared: usize,
+}
+
+/// 每台机器独立的修订门；锁与条件变量都在同一对象里，避免全局串行。
+struct RevisionGate {
+    state: Mutex<RevisionGateState>,
+    signal: Condvar,
+}
+
+impl RevisionGate {
+    /// 新建一个无持有者的门；构造不访问存储或磁盘。
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RevisionGateState::default()),
+            signal: Condvar::new(),
+        }
+    }
+}
+
+/// 普通修订写入持有的共享守卫；Drop 时释放并唤醒等待的维护独占者。
+struct SharedRevisionGuard {
+    gate: Arc<RevisionGate>,
+}
+
+impl Drop for SharedRevisionGuard {
+    /// 任何返回路径（成功、校验失败、取消、panic 展开）都释放共享计数。
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.shared = state.shared.saturating_sub(1);
+        if state.shared == 0 {
+            self.gate.signal.notify_all();
+        }
+    }
+}
+
+/// 快照恢复/删除持有的独占修订守卫；与一次破坏性用例同寿命。
+///
+/// 守卫存在期间配置改名、改配置、运行时重绑与能力刷新都 fail closed（返回
+/// `OperationInProgress`），不会推进机器修订；释放后写入重新可用。
+pub struct MaintenanceGuard {
+    gate: Arc<RevisionGate>,
+}
+
+impl std::fmt::Debug for MaintenanceGuard {
+    /// 只报告守卫存在，不暴露内部同步对象。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("MaintenanceGuard")
+    }
+}
+
+impl Drop for MaintenanceGuard {
+    /// 退出维护（成功/失败/取消/panic）必须清除独占标记并唤醒被拒的写入。
+    fn drop(&mut self) {
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.exclusive = false;
+        self.gate.signal.notify_all();
+    }
+}
+
 /// Facade that every entry point shares.
 pub struct MachineService {
     machines: Arc<dyn MachineRepository>,
@@ -170,6 +246,8 @@ pub struct MachineService {
     /// `held_sessions` until stop/crash/recovery; the OS releases it on crash.
     operation_lock: Arc<dyn MachineOperationLock>,
     held_sessions: Mutex<BTreeMap<MachineId, Box<dyn OperationGuard>>>,
+    /// 每台机器的修订门映射；标量只分配一次，之后共享同一 `Arc`。
+    revision_gates: Mutex<BTreeMap<MachineId, Arc<RevisionGate>>>,
 }
 
 impl MachineService {
@@ -191,7 +269,71 @@ impl MachineService {
             host,
             operation_lock,
             held_sessions: Mutex::new(BTreeMap::new()),
+            revision_gates: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// 取得机器对应的修订门；映射锁只保护插入，不参与等待。
+    fn revision_gate(&self, id: MachineId) -> Arc<RevisionGate> {
+        let mut gates = self
+            .revision_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .entry(id)
+            .or_insert_with(|| Arc::new(RevisionGate::new()))
+            .clone()
+    }
+
+    /// 进入一次修订写入。若机器正处于快照恢复/删除维护中，立即拒绝而不是等待
+    /// 长时间复制结束；这样配置页不会卡住，旧修订也不会在确认后悄悄变化。
+    fn begin_revision_write(&self, id: MachineId) -> Result<SharedRevisionGuard, ServiceError> {
+        let gate = self.revision_gate(id);
+        let mut state = gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.exclusive {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                "这台虚拟机正在执行快照恢复或删除，不能修改配置或重新绑定运行时",
+            )
+            .retryable(true)
+            .with_hint("等待恢复/删除事务结束后重试；确认时看到的机器修订在维护期间保持不变"));
+        }
+        state.shared += 1;
+        drop(state);
+        Ok(SharedRevisionGuard { gate })
+    }
+
+    /// 进入快照恢复/删除的独占修订维护。
+    ///
+    /// 先置独占以拒绝新的写入，再等待已进入的短写入完成；随后调用方必须重新读取
+    /// 机器修订并核对绑定。已在维护中时返回 `OperationInProgress`，不排队避免
+    /// 两个破坏性事务互相叠加。
+    pub fn begin_maintenance(&self, id: MachineId) -> Result<MaintenanceGuard, ServiceError> {
+        let gate = self.revision_gate(id);
+        let mut state = gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.exclusive {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                "这台虚拟机已有快照恢复或删除事务在进行",
+            )
+            .retryable(true)
+            .with_hint("等待当前恢复/删除结束后重试；不会并发提交两个破坏性操作"));
+        }
+        state.exclusive = true;
+        while state.shared > 0 {
+            state = gate
+                .signal
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        drop(state);
+        Ok(MaintenanceGuard { gate })
     }
 
     /// 创建时绑定的宿主平台；配置校验依赖它。
@@ -1242,6 +1384,8 @@ impl MachineService {
     /// is unrelated to the boot chain; re-probing is cheap compared with forcing
     /// the user to repeat the action.
     pub fn refresh_capabilities(&self, id: MachineId) -> Result<Machine, ServiceError> {
+        // 能力报告也会推进修订；与配置写入共享修订门，不能绕过恢复/删除的确认绑定。
+        let _revision = self.begin_revision_write(id)?;
         let mut machine = self.load_required(id)?;
         for _ in 0..3 {
             let revision = machine.revision();
@@ -1523,6 +1667,9 @@ impl MachineService {
         cancel: &CancelToken,
         apply: impl FnOnce(&mut Machine, Timestamp) -> Result<T, ServiceError>,
     ) -> Result<(Machine, T), ServiceError> {
+        // 先过修订门再读记录：与恢复/删除的独占维护互斥，保证修订绑定不会在
+        // 核对后又被改名/改配置/重绑偷偷推进；过时修订仍由下方 CAS 拒绝。
+        let _revision = self.begin_revision_write(id)?;
         cancel.check()?;
         let mut machine = self.load_required(id)?;
         if machine.revision() != expected_revision {

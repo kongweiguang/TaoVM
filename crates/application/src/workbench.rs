@@ -54,9 +54,10 @@ use crate::runtime::{
 };
 use crate::snapshot::{
     SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest,
-    SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary,
-    SnapshotObservation, SnapshotObserver, SnapshotReadiness, SnapshotRunId, SnapshotTaskStatus,
-    SnapshotVerifyReport,
+    SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport, SnapshotDeleteRequest,
+    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotReadiness,
+    SnapshotRestoreReport, SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotRunId,
+    SnapshotTaskStatus, SnapshotVerifyReport,
 };
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, ServiceErrorCode,
@@ -1680,6 +1681,50 @@ pub trait WorkbenchBackend: Send + Sync {
             "当前后端不支持后台克隆任务",
         )
         .with_hint("请在工作台的快照页克隆"))
+    }
+
+    /// 就地恢复一份已核验停机快照（仅工作台本机用户确认入口）。
+    ///
+    /// 请求里的机/盘/快照/修订绑定和 `confirmed` 必须由实现重新核对；任何一项
+    /// 不匹配都要在覆盖现存盘之前拒绝。默认拒绝，避免未实现的适配器显得可用。
+    fn snapshot_restore(
+        &self,
+        request: SnapshotRestoreRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotRestoreReport, ServiceError> {
+        let _ = (request, cancel, observer);
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前后端不支持就地恢复快照",
+        )
+        .with_hint("升级到包含恢复适配器的版本；本操作没有修改任何磁盘"))
+    }
+
+    /// 最近一次快照恢复事务的持久状态；没有时返回 `None`。
+    fn snapshot_restore_status(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<Option<SnapshotRestoreStatus>, ServiceError> {
+        let _ = machine_id;
+        Ok(None)
+    }
+
+    /// 删除一份本机快照目录（仅工作台本机用户确认入口）。
+    ///
+    /// 实现必须拒绝链接/重解析点与硬链接，并通过可重开的删除事务回收；
+    /// 默认拒绝，不删除任何内容。
+    fn snapshot_delete(
+        &self,
+        request: SnapshotDeleteRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotDeleteReport, ServiceError> {
+        let _ = (request, cancel, observer);
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前后端不支持删除快照")
+                .with_hint("升级到包含删除适配器的版本；本操作没有删除任何内容"),
+        )
     }
 
     // ---- P21b 后台快照任务（CLI/MCP 控制通道用）--------------------------------

@@ -308,6 +308,8 @@ pub(super) fn activity_icon(kind: ActivityKind) -> gpui_kit::assets::IconName {
         | ActivityKind::SnapshotCreated
         | ActivityKind::SnapshotVerified
         | ActivityKind::SnapshotCloned
+        | ActivityKind::SnapshotRestored
+        | ActivityKind::SnapshotDeleted
         | ActivityKind::SnapshotFailed
         | ActivityKind::SnapshotCancelled => IconName::Camera,
         ActivityKind::Takeover => IconName::RefreshCw,

@@ -144,8 +144,8 @@ pub use runtime::{
 };
 pub use service::{
     AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,
-    MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
-    StartResult, UbuntuLaunchPreview, UbuntuSessionStart, UpdateResult,
+    MachineService, MaintenanceGuard, ObservationResult, OperationResult, RecoveryEntry,
+    RecoverySummary, StartResult, UbuntuLaunchPreview, UbuntuSessionStart, UpdateResult,
 };
 pub use shares::{
     ShareEvidenceStore, SharedFolderAccess, SharedFolderApprovalView, SharedFolderCandidateView,
@@ -159,11 +159,13 @@ pub use snapshot::{
     SNAPSHOT_MIN_CLONE_SCHEMA, SNAPSHOT_SCHEMA_VERSION, SnapshotBlocker, SnapshotBlockerCode,
     SnapshotCloneObserver, SnapshotCloneProgress, SnapshotCloneReadiness, SnapshotCloneReport,
     SnapshotCloneRequest, SnapshotCloneState, SnapshotCloneStatus, SnapshotCreateRequest,
-    SnapshotEntry, SnapshotEntryIssue, SnapshotIssue, SnapshotLibrary, SnapshotObservation,
-    SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotReadiness,
-    SnapshotRunId, SnapshotRunOutcome, SnapshotRunState, SnapshotService, SnapshotState,
-    SnapshotTaskKind, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
-    default_clone_name, default_snapshot_label, evaluate_quiescence, normalize_snapshot_label,
+    SnapshotDeleteReport, SnapshotDeleteRequest, SnapshotEntry, SnapshotEntryIssue, SnapshotIssue,
+    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase,
+    SnapshotProgress, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
+    SnapshotRestoreState, SnapshotRestoreStatus, SnapshotRunId, SnapshotRunOutcome,
+    SnapshotRunState, SnapshotService, SnapshotState, SnapshotTaskKind, SnapshotTaskStatus,
+    SnapshotVerifyReport, SnapshotWorkspace, default_clone_name, default_snapshot_label,
+    evaluate_quiescence, normalize_snapshot_label,
 };
 /// Re-exported so callers that construct typed routing values (for example a
 /// desktop test or a future CLI) do not need a direct domain dependency.

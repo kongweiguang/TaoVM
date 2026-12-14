@@ -27,7 +27,8 @@ impl Workbench {
     /// 页面只展示磁盘上的真实事实：一致性阻断、快照清单（含未完成/损坏）、校验
     /// 结果与进度；控制通道受理的复制单独一行并可由用户停止。没有可创建条件时
     /// **只显示一条可执行的阻断说明并隐藏创建入口**（不渲染两个禁用按钮、不弹
-    /// “暂不可用”）；已有快照仍可查看与校验。不提供恢复/删除/克隆。
+    /// “暂不可用”）；已有快照仍可查看/校验/克隆，并通过逐次确认对话框执行本机
+    /// 就地恢复与删除（控制通道仍不提供这两个动作）。
     pub(super) fn render_snapshots(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.snapshots;
         let readiness = panel.readiness.clone();
@@ -39,6 +40,7 @@ impl Workbench {
         let progress = panel.progress();
         let external_task = panel.external_task().cloned();
         let clone_status = panel.clone_status.clone();
+        let restore_status = panel.restore_status.clone();
         let busy = panel.busy();
         let label_input = panel.label.clone();
         let offer_create = snapshots::can_offer_create(readiness.as_ref());
@@ -102,6 +104,65 @@ impl Workbench {
                 );
             }
             body = body.child(line);
+        }
+
+        // 最近一次快照恢复事务的持久状态：让用户看到“恢复完成/已安全回退”和旧盘
+        // 备份目录；路径是机器内相对路径，不展示宿主绝对路径。
+        if let Some(status) = restore_status {
+            let tone = if status.state == taovm_application::SnapshotRestoreState::Committed {
+                cx.theme().success
+            } else if status.state.is_terminal() {
+                cx.theme().warning
+            } else {
+                cx.theme().muted_foreground
+            };
+            let mut card = v_flex()
+                .w_full()
+                .gap_1()
+                .p_3()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .text_color(tone)
+                        .child(format!(
+                            "{} · 快照「{}」",
+                            status.state.label(),
+                            status.snapshot_label
+                        )),
+                );
+            if let Some(backup) = status.backup_relative.clone() {
+                card = card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("旧盘与旧启动链备份：{backup}")),
+                );
+            }
+            if let Some(message) = status.message.clone() {
+                card = card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(message),
+                );
+            }
+            if let Some(hint) = status.hint.clone() {
+                card = card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().warning)
+                        .child(hint),
+                );
+            }
+            body = body.child(card);
         }
 
         // 1) 无法创建时把阻断项逐条列出：用户需要知道下一步做什么。
@@ -547,6 +608,40 @@ impl Workbench {
                     .line_height(px(17.))
                     .text_color(cx.theme().muted_foreground)
                     .child(reason),
+            );
+        }
+        if entry.can_restore() {
+            let restore_entry = entry.clone();
+            actions = actions.child(
+                Button::new(format!("snapshot-restore-{}", entry.id.canonical()))
+                    .small()
+                    .secondary()
+                    .label("恢复…")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(machine) = this.selected_machine() else {
+                            return;
+                        };
+                        this.confirm_snapshot_restore(&machine, restore_entry.clone(), window, cx);
+                    })),
+            );
+        }
+        {
+            // 删除对完整/未完成条目都开放，但必须经过逐次确认并绑定当前修订与
+            // 条目事实；损坏目录不在 entries 列表里，只作为 issue 保留不可删除。
+            let delete_entry = entry.clone();
+            actions = actions.child(
+                Button::new(format!("snapshot-delete-{}", entry.id.canonical()))
+                    .small()
+                    .ghost()
+                    .label("删除…")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(machine) = this.selected_machine() else {
+                            return;
+                        };
+                        this.confirm_snapshot_delete(&machine, delete_entry.clone(), window, cx);
+                    })),
             );
         }
         row.child(actions).into_any_element()

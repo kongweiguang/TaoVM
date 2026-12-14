@@ -20,11 +20,19 @@
 mod boot;
 mod clone;
 mod copy;
+mod delete;
 mod manifest;
+mod restore;
 mod source;
 pub(crate) mod tasks;
 
 pub(crate) use clone::{clone_start_blocker, reconcile_interrupted};
+pub(crate) use delete::{
+    delete_journal_blocks_cleanup, delete_start_blocker, reconcile_delete_at_start,
+};
+pub(crate) use restore::{
+    reconcile_restore_at_start, restore_journal_blocks_cleanup, restore_start_blocker,
+};
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +43,7 @@ use manifest::{
     DirectoryCopy, ImageFacts, MAX_DOCUMENT_BYTES, SnapshotAttempt, SnapshotLayout,
     SnapshotManifest, VerifyRecord, verify_record,
 };
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use taovm_application::{
@@ -47,7 +56,7 @@ use taovm_application::{
     SnapshotProgress, SnapshotReadiness, SnapshotState, SnapshotVerifyReport, SnapshotWorkspace,
     default_snapshot_label, evaluate_quiescence, normalize_snapshot_label,
 };
-use taovm_domain::{GuestFamily, MachineId, SnapshotId};
+use taovm_domain::{GuestFamily, LifecycleState, Machine, MachineId, SnapshotId};
 use taovm_infrastructure::FileOperationLock;
 use taovm_install::SessionEvidence;
 use taovm_restore::store::RecoveryRunLock;
@@ -144,6 +153,30 @@ impl SnapshotStore {
         let machine = self.service.get_machine(machine_id)?;
         let layout = self.layout(machine_id)?;
         let probe = source::probe(&machine, layout.machine_dir());
+        Ok(self.facts_from_probe(&layout, &machine, held, probe))
+    }
+
+    /// 就地恢复专用的一致性事实：允许当前固件模板与审批摘要不一致（恢复会用
+    /// 已核验快照里的受信模板替换），其余安装/进程/锁事实与创建快照完全相同。
+    fn facts_for_restore(
+        &self,
+        machine_id: MachineId,
+        held: &HeldLocks,
+    ) -> Result<(QuiescenceFacts, Option<source::SnapshotSource>), ServiceError> {
+        let machine = self.service.get_machine(machine_id)?;
+        let layout = self.layout(machine_id)?;
+        let probe = source::probe_for_restore(&machine, layout.machine_dir());
+        Ok(self.facts_from_probe(&layout, &machine, held, probe))
+    }
+
+    /// 把来源探测结果与安装进程/运行许可事实合成一致性输入。
+    fn facts_from_probe(
+        &self,
+        layout: &SnapshotLayout,
+        machine: &taovm_domain::Machine,
+        held: &HeldLocks,
+        probe: source::SourceProbe,
+    ) -> (QuiescenceFacts, Option<source::SnapshotSource>) {
         let install_process = match probe.record.as_ref() {
             Some(record) => {
                 let probe_fn = self.probe.clone();
@@ -164,7 +197,7 @@ impl SnapshotStore {
             // 记录读不出来时安装状态本身就是 Unreadable，这一项不会被当成好消息。
             None => InstallProcessFact::Clear,
         };
-        let run_permit = self.run_permit(&layout);
+        let run_permit = self.run_permit(layout);
         let facts = QuiescenceFacts {
             machine_lock_held: held.machine,
             recovery_lock: held.recovery,
@@ -173,7 +206,7 @@ impl SnapshotStore {
             install_process,
             run_permit,
         };
-        Ok((facts, probe.source))
+        (facts, probe.source)
     }
 
     /// 只读分类 P10 运行许可。
@@ -259,10 +292,103 @@ fn recovery_lock_fact(machine_dir: &Path) -> (RecoveryLockFact, Option<RecoveryR
 }
 
 impl SnapshotStore {
+    /// 取回仍处于活动列表的机器；已从列表移除的记录不可用，必须给出可行动的
+    /// 反馈而不是静默当作普通停机机器操作快照。
+    fn ensure_machine_active(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<taovm_domain::Machine, ServiceError> {
+        let machine = self.service.get_machine(machine_id)?;
+        if machine.is_removed() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "这台虚拟机已从列表移除，快照操作不可用",
+            )
+            .with_hint(
+                "先在侧栏“已移除”分组把虚拟机恢复到列表，再操作快照；已移除记录不会被启动或修改",
+            ));
+        }
+        Ok(machine)
+    }
+
+    /// 适配器层可独立看到的 Ubuntu 不安全状态（领域状态、持久运行许可与目录身份）。
+    ///
+    /// 为什么还要在适配器里再查一次：管理器入口会额外检查进程内启动标记与 Tools
+    /// 会话登记，但仓储/适配器直调路径没有那些内存事实；领域 `Starting/Running/
+    /// Unknown` 或未结算到 `Exited` 的 Ubuntu 许可同样不能复制、恢复或删除。返回
+    /// `Some` 时调用方必须以快照阻断拒绝，不能等到“仅支持 macOS”才顺带失败。
+    /// 读取持久许可前用 `verify_machine_dir` 复核真实目录与机器标记，避免沿
+    /// junction/被替换目录读到数据根之外的记录。
+    fn ubuntu_quiescence_blocker(
+        &self,
+        machine: &Machine,
+    ) -> Result<Option<SnapshotBlocker>, ServiceError> {
+        if machine.spec().guest.family != GuestFamily::Linux {
+            return Ok(None);
+        }
+        if !machine.state().is_settled() {
+            let code = if matches!(machine.state(), LifecycleState::Unknown) {
+                SnapshotBlockerCode::MachineUnconfirmed
+            } else {
+                SnapshotBlockerCode::MachineActive
+            };
+            return Ok(Some(SnapshotBlocker::new(
+                code,
+                format!(
+                    "Ubuntu 当前状态为「{}」，尚未确认停机，不能创建/恢复/删除快照",
+                    machine.state().label()
+                ),
+                "先确认 Ubuntu 会话已退出并刷新状态；启动中/运行中/未知状态不会被视为可快照",
+            )));
+        }
+        let machine_dir = self
+            .data_root
+            .verify_machine_dir(machine.id())
+            .map_err(ServiceError::from)?;
+        match taovm_install::ubuntu::read_session_record(&machine_dir) {
+            Ok(Some(record)) if record.phase != taovm_install::ubuntu::UbuntuRunPhase::Exited => {
+                Ok(Some(SnapshotBlocker::new(
+                    SnapshotBlockerCode::MachineActive,
+                    format!(
+                        "Ubuntu 运行许可尚未结算（{}），无法证明系统盘静止，不能创建/恢复/删除快照",
+                        record.phase.as_str()
+                    ),
+                    "刷新 Ubuntu 卡片确认会话已退出后再操作快照；TaoVM 不会在未确认时复制或覆盖系统盘",
+                )))
+            }
+            Ok(_) => Ok(None),
+            Err(error) => Ok(Some(SnapshotBlocker::new(
+                SnapshotBlockerCode::MachineUnconfirmed,
+                format!("无法读取 Ubuntu 运行许可：{error}"),
+                "检查机器目录权限；不要手工删除 Ubuntu 运行许可",
+            ))),
+        }
+    }
+
     /// 只读一致性检查：尝试取得两把锁再立刻释放，因此不会挡住随后的启动。
     fn readiness_inner(&self, machine_id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
         // 机器记录必须先能读出来；读不出来是机器级故障，不是“不能拍快照”。
         let machine = self.service.get_machine(machine_id)?;
+        if machine.is_removed() {
+            return Ok(SnapshotReadiness {
+                ready: false,
+                blockers: vec![SnapshotBlocker::new(
+                    SnapshotBlockerCode::MachineRemoved,
+                    "这台虚拟机已从列表移除，快照不可用",
+                    "先在侧栏“已移除”分组恢复到列表；已移除记录不会创建、恢复或删除快照",
+                )],
+                evidence: Vec::new(),
+            });
+        }
+        // Ubuntu 启动中/运行中/未确认即使最终仍不支持快照，也要先给出真实的
+        // 不安全状态，而不是让用户误以为等“支持 macOS 以外家族”就能操作。
+        if let Some(blocker) = self.ubuntu_quiescence_blocker(&machine)? {
+            return Ok(SnapshotReadiness {
+                ready: false,
+                blockers: vec![blocker],
+                evidence: Vec::new(),
+            });
+        }
         // P20d：当前快照实现只复制 P09 的 macOS 系统盘。Linux 机器要给出准确的
         // “不支持”事实，不能沿用“还没有安装系统”的 macOS 结论。macOS 路径不变。
         if machine.spec().guest.family != GuestFamily::Macos {
@@ -272,6 +398,28 @@ impl SnapshotStore {
                     SnapshotBlockerCode::UnsupportedFamily,
                     "停机一致性快照目前只支持 macOS",
                     "Ubuntu 机器暂不支持快照；只读试用、安装与从系统盘启动不受影响",
+                )],
+                evidence: Vec::new(),
+            });
+        }
+        if let Some(reason) = restore::restore_start_blocker(&self.data_root, machine_id)? {
+            return Ok(SnapshotReadiness {
+                ready: false,
+                blockers: vec![SnapshotBlocker::new(
+                    SnapshotBlockerCode::RestoreInProgress,
+                    "快照恢复事务尚未结算，当前不能读取/创建/删除快照",
+                    format!("{reason}；重开管理器会先执行安全回退"),
+                )],
+                evidence: Vec::new(),
+            });
+        }
+        if let Some(reason) = delete::delete_start_blocker(&self.data_root, machine_id)? {
+            return Ok(SnapshotReadiness {
+                ready: false,
+                blockers: vec![SnapshotBlocker::new(
+                    SnapshotBlockerCode::DeleteInProgress,
+                    "快照删除事务尚未结算，当前不能创建/恢复快照",
+                    format!("{reason}；重开管理器会先安全收敛"),
                 )],
                 evidence: Vec::new(),
             });
@@ -316,6 +464,17 @@ impl SnapshotStore {
         machine_id: MachineId,
     ) -> Result<SnapshotEntry, SnapshotIssue> {
         let dir_name = id.canonical();
+        // 目录祖先链（含 snapshots/ 根与快照目录本身）必须先证明没有重解析点；
+        // 否则 read_manifest/attempts/verifications 会穿过 junction 读到机器外数据。
+        if ensure_path_chain_no_links(layout.machine_dir(), &layout.snapshot_dir(id), "快照目录")
+            .is_err()
+        {
+            return Err(SnapshotIssue::new(
+                dir_name,
+                "TAOVM_SNAPSHOT_LINKED_ENTRY",
+                "快照目录或其父级包含链接/重解析点；现场已保留，TaoVM 不会跟随或删除",
+            ));
+        }
         let verification = latest_verification(layout, id);
         match read_manifest(&layout.manifest_path(id)) {
             Ok(manifest) => {
@@ -699,13 +858,31 @@ impl SnapshotWorkspace for SnapshotStore {
     /// 一个坏目录不能遮蔽其余快照：无法解析的条目进 `issues`，其余照常返回，界面
     /// 因此能同时显示“有 3 个完整快照”和“第 4 个目录损坏”。
     fn library(&self, machine_id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
-        self.service.get_machine(machine_id)?;
+        self.ensure_machine_active(machine_id)?;
         let layout = self.layout(machine_id)?;
         let root = layout.root();
+        ensure_path_chain_no_links(layout.machine_dir(), &root, "快照根目录")?;
         let mut library = SnapshotLibrary::default();
+        match std::fs::symlink_metadata(&root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(library),
+            Ok(metadata) if taovm_restore::fsx::is_link_like(&metadata) || !metadata.is_dir() => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotBlocked,
+                    "快照根目录是链接/重解析点或不是真实目录；拒绝读取或删除",
+                )
+                .with_hint("保留现场并移除链接/重解析点；TaoVM 不会跟随链接读取快照"));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotBlocked,
+                    format!("无法读取快照根目录信息：{error}"),
+                )
+                .with_hint("检查数据目录权限；不要手工创建或删除快照目录"));
+            }
+        }
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(library),
             Err(error) => {
                 return Err(ServiceError::new(
                     ServiceErrorCode::SnapshotBlocked,
@@ -727,8 +904,8 @@ impl SnapshotWorkspace for SnapshotStore {
                 }
             };
             let name = entry.file_name().to_string_lossy().to_string();
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
+            let metadata = match std::fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
                 Err(error) => {
                     library.issues.push(SnapshotIssue::new(
                         name,
@@ -738,7 +915,15 @@ impl SnapshotWorkspace for SnapshotStore {
                     continue;
                 }
             };
-            if !file_type.is_dir() {
+            if taovm_restore::fsx::is_link_like(&metadata) {
+                library.issues.push(SnapshotIssue::new(
+                    name,
+                    "TAOVM_SNAPSHOT_LINKED_ENTRY",
+                    "快照目录里出现链接/重解析点；TaoVM 不会跟随、读取或删除它",
+                ));
+                continue;
+            }
+            if !metadata.is_dir() {
                 // 目录外的散落文件不是快照；报告而不删除。
                 library.issues.push(SnapshotIssue::new(
                     name,
@@ -786,7 +971,14 @@ impl SnapshotWorkspace for SnapshotStore {
         let layout = self.layout(request.machine_id)?;
         // 与只读就绪判定同一事实：非 macOS 家族不存在可复制的 P09 系统盘，
         // 在写任何目录之前拒绝，避免直调入口得到“未安装”的误导文案。
-        let machine = self.service.get_machine(request.machine_id)?;
+        let machine = self.ensure_machine_active(request.machine_id)?;
+        if let Some(blocker) = self.ubuntu_quiescence_blocker(&machine)? {
+            return Err(
+                ServiceError::new(ServiceErrorCode::SnapshotBlocked, blocker.message)
+                    .with_hint(blocker.hint)
+                    .retryable(true),
+            );
+        }
         if machine.spec().guest.family != GuestFamily::Macos {
             return Err(ServiceError::new(
                 ServiceErrorCode::SnapshotBlocked,
@@ -794,6 +986,21 @@ impl SnapshotWorkspace for SnapshotStore {
             )
             .with_hint("Ubuntu 机器暂不支持快照；只读试用、安装与从系统盘启动不受影响"));
         }
+        if let Some(reason) = restore::restore_start_blocker(&self.data_root, request.machine_id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("恢复事务尚未结算，拒绝创建快照：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先执行安全回退，结算前不会复制或改写任何磁盘"));
+        }
+        if let Some(reason) = delete::delete_start_blocker(&self.data_root, request.machine_id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("删除事务尚未结算，拒绝创建快照：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛删除事务，结算前不会复制或改写任何磁盘"));
+        }
+        ensure_path_chain_no_links(layout.machine_dir(), &layout.root(), "快照根目录")?;
         // 写锁之前先做一次只读来源探测：从未安装/未完成/缺盘/记录不可读时直接
         // 返回干净的安装阻断，避免把“恢复目录不存在”的 stat/os error 当成用户错误。
         let early = source::probe(&machine, layout.machine_dir());
@@ -991,8 +1198,30 @@ impl SnapshotWorkspace for SnapshotStore {
         cancel: &CancelToken,
         observer: &dyn SnapshotObserver,
     ) -> Result<SnapshotVerifyReport, ServiceError> {
-        self.service.get_machine(machine_id)?;
+        let machine = self.ensure_machine_active(machine_id)?;
+        if let Some(blocker) = self.ubuntu_quiescence_blocker(&machine)? {
+            return Err(
+                ServiceError::new(ServiceErrorCode::SnapshotBlocked, blocker.message)
+                    .with_hint(blocker.hint)
+                    .retryable(true),
+            );
+        }
+        if let Some(reason) = restore::restore_start_blocker(&self.data_root, machine_id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("快照恢复事务尚未结算，拒绝校验快照：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛恢复事务"));
+        }
+        if let Some(reason) = delete::delete_start_blocker(&self.data_root, machine_id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("快照删除事务尚未结算，拒绝校验快照：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛删除事务"));
+        }
         let layout = self.layout(machine_id)?;
+        ensure_path_chain_no_links(layout.machine_dir(), &layout.snapshot_dir(id), "快照目录")?;
         let manifest = read_manifest(&layout.manifest_path(id)).map_err(|error| {
             let hint = if manifest_present(&layout, id) {
                 "清单存在但不完整或无法解析：现场已保留，不会被删除或覆盖。请保留该目录并创建一个新快照；不要手工编辑或删除清单"
@@ -1133,6 +1362,34 @@ impl SnapshotWorkspace for SnapshotStore {
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         self.service.get_machine(target_machine_id)?;
         self.read_journal(target_machine_id)
+    }
+
+    /// 就地恢复一份已核验停机快照。
+    fn restore(
+        &self,
+        request: &taovm_application::SnapshotRestoreRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<taovm_application::SnapshotRestoreReport, ServiceError> {
+        self.restore_inner(request, cancel, observer)
+    }
+
+    /// 最近一次恢复事务状态。
+    fn restore_status(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<Option<taovm_application::SnapshotRestoreStatus>, ServiceError> {
+        self.restore_status_inner(machine_id)
+    }
+
+    /// 删除一份本机快照目录。
+    fn delete(
+        &self,
+        request: &taovm_application::SnapshotDeleteRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<taovm_application::SnapshotDeleteReport, ServiceError> {
+        self.delete_inner(request, cancel, observer)
     }
 }
 
@@ -1681,6 +1938,140 @@ fn ensure_real_dir(path: &Path) -> Result<(), ServiceError> {
         )
         .retryable(true)),
     }
+}
+
+/// 从已核对机器目录到目标路径逐段拒绝链接/重解析点与穿越。
+///
+/// 为什么必须查祖先而不只查叶子：Windows junction / Unix symlink 出现在中间目录
+/// （例如 `snapshots/` 或 `recovery/install`）时，叶子的 `symlink_metadata` 已经穿过了
+/// 重解析点；只查叶子会把对外部目录的读写/删除误当成机器内操作。缺失的后续路径
+/// 不会跟随链接，因此遇到 NotFound 停止；存在但非目录的中间段一律拒绝。
+/// 返回的错误只含动作与类别标签，不含宿主绝对路径。
+pub(super) fn ensure_path_chain_no_links(
+    base: &Path,
+    target: &Path,
+    label: &str,
+) -> Result<(), ServiceError> {
+    let base_metadata = std::fs::symlink_metadata(base).map_err(|error| {
+        ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("无法读取机器目录信息以核对{label}：{error}"),
+        )
+        .with_hint("检查数据目录权限；无法证明归属时不会继续")
+    })?;
+    if taovm_restore::fsx::is_link_like(&base_metadata) || !base_metadata.is_dir() {
+        return Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("机器目录不是真实目录，无法安全定位{label}"),
+        )
+        .with_hint("保留现场并检查数据根目录；TaoVM 不会穿过链接操作"));
+    }
+    let relative = target.strip_prefix(base).map_err(|_| {
+        ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("{label}不在机器目录内，拒绝操作"),
+        )
+        .with_hint("保留现场并检查路径来源；不要手工编辑事务日志")
+    })?;
+    let parts: Vec<_> = relative.components().collect();
+    if parts.is_empty() {
+        return Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("{label}不能指向机器目录本身"),
+        )
+        .with_hint("保留现场并检查路径来源"));
+    }
+    let mut current = base.to_path_buf();
+    for (index, component) in parts.iter().enumerate() {
+        let text = match component {
+            std::path::Component::Normal(value) => value.to_str().ok_or_else(|| {
+                ServiceError::new(
+                    ServiceErrorCode::SnapshotBlocked,
+                    format!("{label}路径不是有效 UTF-8"),
+                )
+                .with_hint("保留现场并检查路径来源")
+            })?,
+            _ => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotBlocked,
+                    format!("{label}包含 `..`、根或前缀片段"),
+                )
+                .with_hint("保留现场并检查路径来源"));
+            }
+        };
+        current.push(text);
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotBlocked,
+                    format!("无法读取{label}路径信息：{error}"),
+                )
+                .with_hint("检查数据目录权限；无法证明无链接时不会继续"));
+            }
+        };
+        if taovm_restore::fsx::is_link_like(&metadata) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("{label}的路径包含链接/重解析点，拒绝操作"),
+            )
+            .with_hint("保留现场并移除链接/重解析点后重试；TaoVM 不会跟随链接操作"));
+        }
+        let is_last = index + 1 == parts.len();
+        if !is_last && !metadata.is_dir() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("{label}的父级路径不是真实目录，拒绝操作"),
+            )
+            .with_hint("保留现场并检查机器目录"));
+        }
+    }
+    Ok(())
+}
+
+/// 把目录项变化落盘，建立日志/改名/移位的持久顺序。
+///
+/// 仅 `sync_all` 临时文件并不能保证重命名后的目录项在断电后保留；事务日志与提交
+/// 顺序依赖目录条目持久化，因此在每次写日志、改名、移入备份/目标后都同步受影响
+/// 的父目录。Unix 直接打开目录同步；Windows 以 `FILE_FLAG_BACKUP_SEMANTICS` 打开
+/// 目录句柄再同步（不引入 `unsafe`），失败时返回可重试错误而不是假装已持久化。
+pub(super) fn sync_directory(path: &Path) -> Result<(), ServiceError> {
+    #[cfg(unix)]
+    let file = std::fs::File::open(path);
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let open = |write: bool| {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            if write {
+                options.write(true);
+            }
+            options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            options.open(path)
+        };
+        open(true).or_else(|_| open(false))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|error| {
+        ServiceError::new(
+            ServiceErrorCode::SnapshotFailed,
+            format!("无法打开事务目录以落盘元数据：{error}"),
+        )
+        .retryable(true)
+        .with_hint("检查目录权限与占用后重试；不会把未落盘的日志当作已完成提交")
+    })?;
+    file.sync_all().map_err(|error| {
+        ServiceError::new(
+            ServiceErrorCode::SnapshotFailed,
+            format!("无法落盘事务目录元数据：{error}"),
+        )
+        .retryable(true)
+        .with_hint("确认数据目录可写且未被占用后重试；未完成日志会由重开安全收敛")
+    })
 }
 
 /// 确保 `snapshots/` 根目录存在。

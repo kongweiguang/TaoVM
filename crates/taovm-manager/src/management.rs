@@ -175,6 +175,41 @@ fn journal_manifest(journal: &DeletionJournal) -> Result<machine_tree::TreeManif
 /// 但数据库行仍在（把隔离目录改名回原处，机器完整保留）、数据库行已删但清理
 /// 未完成（继续删除隔离目录）。任何无法唯一判断或归属失败的现场都阻断启动，
 /// 不让普通投影恢复把缺失的机器目录误重建为空壳。
+/// 判断目录内是否留有未结算的快照恢复/删除事务。
+///
+/// 为什么整机删除续清前要检查：正常入口下快照事务会阻断永久删除，但交叉中断
+/// 或人工构造的现场仍可能让删除日志与快照日志同时存在；此时不能按整机删除清单
+/// 把含未结算快照现场的目录当作待清理树删掉，必须保留并阻塞续清。
+///
+/// 为什么不能只看到文件就判阻断或放行：成功恢复后会留下校验过的终态日志，永久
+/// 删除收尾中断重开时若仅按“文件存在”阻断，整个管理器会永久打不开；反过来只看
+/// 文件里的 phase 文本也会把伪造/损坏/属于其它机器的日志当成放行依据。这里要求
+/// 调用方先核验目录身份，再通过快照适配层沿无链接路径解析并校验日志；只有归属、
+/// schema、相对路径都通过且确为终态的恢复日志才不阻断，删除日志仍一律视为未结算。
+fn snapshot_transaction_journal_present(
+    dir: &Path,
+    machine_id: MachineId,
+) -> Result<bool, ServiceError> {
+    let restore = crate::snapshot::restore_journal_blocks_cleanup(dir, machine_id).map_err(|error| {
+        ServiceError::new(
+            ServiceErrorCode::MachineDeletionBlocked,
+            format!("整机删除目录内的快照恢复事务日志未通过校验：{}", error.message()),
+        )
+        .with_hint("保留删除日志、隔离目录/原目录与快照现场并导出诊断；TaoVM 不会仅凭文件存在或未经验证的日志清理")
+    })?;
+    if restore {
+        return Ok(true);
+    }
+    let delete = crate::snapshot::delete_journal_blocks_cleanup(dir, machine_id).map_err(|error| {
+        ServiceError::new(
+            ServiceErrorCode::MachineDeletionBlocked,
+            format!("整机删除目录内的快照删除事务日志未通过校验：{}", error.message()),
+        )
+        .with_hint("保留删除日志、隔离目录/原目录与快照现场并导出诊断；TaoVM 不会仅凭文件存在或未经验证的日志清理")
+    })?;
+    Ok(delete)
+}
+
 pub(crate) fn reconcile_pending_deletions(
     store: &SqliteStore,
     machine_locks: &FileOperationLock,
@@ -226,7 +261,18 @@ pub(crate) fn reconcile_pending_deletions(
             }
             // 数据库行已删、目录已进隔离区：继续按日志清单清理树，再移除日志。
             (None, false, true) => {
+                // 先按删除日志清单与隔离目录身份标记核验权威目录，再读取其内部
+                // 快照事务日志；目录身份不成立时不信任其中任何文件。
                 let manifest = journal_manifest(&journal)?;
+                let verified_dir = verify_tombstone_dir(data_root, id, &journal.tombstone)
+                    .map_err(ServiceError::from)?;
+                if snapshot_transaction_journal_present(&verified_dir, id)? {
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::MachineDeletionBlocked,
+                        "整机删除隔离目录内存在未结算的快照恢复/删除事务；拒绝清理以保留现场",
+                    )
+                    .with_hint("保留删除日志、隔离目录与快照现场并导出诊断；先人工核对交叉中断现场，TaoVM 不会删除含未结算快照事务的目录"));
+                }
                 cleanup_verified_tombstone(data_root, id, &journal.tombstone, &manifest)?;
                 machine_removal::remove_deletion_journal(data_root, id)
                     .map_err(ServiceError::from)?;
@@ -235,6 +281,17 @@ pub(crate) fn reconcile_pending_deletions(
             // 理论上删除顺序不会产生“行已删、原目录还在”，但若崩溃/回滚异常留下
             // 该现场，日志已代表本机确认：重新核对归属与安全树后改名并续清。
             (None, true, false) => {
+                // 先核验遗留原目录确属这台受管机器，再在已核验目录上读取快照
+                // 事务日志；拒绝把外来目录里伪造的终态日志当作清理放行依据。
+                let manifest = journal_manifest(&journal)?;
+                let tree = verify_owned_machine_tree(data_root, id).map_err(ServiceError::from)?;
+                if snapshot_transaction_journal_present(&tree.canonical_dir, id)? {
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::MachineDeletionBlocked,
+                        "整机删除遗留原目录内存在未结算的快照恢复/删除事务；拒绝移动或清理以保留现场",
+                    )
+                    .with_hint("保留删除日志、原目录与快照现场并导出诊断；先人工核对交叉中断现场，TaoVM 不会删除含未结算快照事务的目录"));
+                }
                 // Unix 没有句柄相对移动/清理实现：必须在任何 prepare/move/清理
                 // 之前拒绝，绝不允许先把原机器目录移到隔离区再因平台能力失败。
                 if !machine_tree::supports_safe_tree_removal() {
@@ -246,8 +303,6 @@ pub(crate) fn reconcile_pending_deletions(
                         "原机器目录、删除日志与隔离区均未改动；保留现场并导出诊断，Unix 不提供路径式移动或清理回退",
                     ));
                 }
-                let manifest = journal_manifest(&journal)?;
-                let tree = verify_owned_machine_tree(data_root, id).map_err(ServiceError::from)?;
                 let tombstone_dir = move_verified_to_tombstone(
                     data_root,
                     id,
@@ -373,6 +428,32 @@ impl ManagerBackend {
                 "保留现场并重开工作台后再试；TaoVM 不在状态不明时删除",
             )),
         }
+        match crate::snapshot::restore_start_blocker(self.store.data_root(), id) {
+            Ok(Some(reason)) => blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                format!("快照恢复事务尚未结算：{reason}"),
+                "重开工作台让恢复事务先安全回退/收敛；未结算前不能移除、永久删除或启动",
+            )),
+            Ok(None) => {}
+            Err(error) => blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                format!("无法核对快照恢复现场：{}", error.message()),
+                "保留现场并检查机器目录权限/链接；状态不明时不会移除或删除",
+            )),
+        }
+        match crate::snapshot::delete_start_blocker(self.store.data_root(), id) {
+            Ok(Some(reason)) => blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                format!("快照删除事务尚未结算：{reason}"),
+                "重开工作台让删除事务先安全续清/回滚；未结算前不能移除、永久删除或启动",
+            )),
+            Ok(None) => {}
+            Err(error) => blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                format!("无法核对快照删除现场：{}", error.message()),
+                "保留现场并检查机器目录权限/链接；状态不明时不会移除或删除",
+            )),
+        }
         match self.snapshots.clone_status(id) {
             Ok(Some(status)) if status.state == taovm_application::SnapshotCloneState::Running => {
                 blockers.push(MachineManagementBlocker::new(
@@ -389,6 +470,22 @@ impl ManagerBackend {
             )),
         }
         self.prune_ubuntu_writers();
+        if self.is_ubuntu_starting(id) {
+            blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                "Ubuntu 正在启动，尚未确认进程与系统盘静止",
+                "等这次启动确认或失败返回后再移除、恢复或删除；不会打断正在启动的会话",
+            ));
+        }
+        if machine.spec().guest.family == GuestFamily::Linux
+            && self.has_any_ubuntu_tools_session(id)
+        {
+            blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                "Ubuntu 受限 Tools 会话仍在运行或收尾",
+                "先停止会话并等待退出/收尾回调完成，再移除、恢复或删除",
+            ));
+        }
         let ubuntu_session_active = self.ubuntu_engine().has_active_session(id.as_uuid());
         let ubuntu_writer = self
             .ubuntu_writers
@@ -406,6 +503,38 @@ impl ManagerBackend {
                 "Ubuntu 安装/试用会话仍在运行或保留写入登记",
                 "先停止 Ubuntu 会话并确认进程退出，再操作列表或删除",
             ));
+        }
+        if machine.spec().guest.family == GuestFamily::Linux {
+            match self.ubuntu_engine().observe(id.as_uuid()) {
+                Ok(Some(observation)) => match observation.state {
+                    taovm_install::ubuntu::RunState::Starting
+                    | taovm_install::ubuntu::RunState::Running
+                    | taovm_install::ubuntu::RunState::Paused
+                        if !(ubuntu_session_active || ubuntu_writer) =>
+                    {
+                        blockers.push(MachineManagementBlocker::new(
+                            MachineManagementBlockerCode::ActiveWrite,
+                            "Ubuntu 会话仍活动或正在启动",
+                            "先停止 Ubuntu 会话并确认退出，再操作列表或删除",
+                        ));
+                    }
+                    taovm_install::ubuntu::RunState::Unverified => {
+                        blockers.push(MachineManagementBlocker::new(
+                            MachineManagementBlockerCode::ActiveWrite,
+                            "Ubuntu 会话状态未确认，无法证明已停机",
+                            "在 Ubuntu 卡片核对进程或结算会话后再操作；未确认前不会移除、恢复或删除",
+                        ));
+                    }
+                    _ => {}
+                },
+                Ok(None) => {}
+                Err(error) if error.code() == taovm_restore::ErrorCode::StateMissing => {}
+                Err(error) => blockers.push(MachineManagementBlocker::new(
+                    MachineManagementBlockerCode::ActiveWrite,
+                    format!("无法核对 Ubuntu 会话状态：{error}"),
+                    "保留现场并检查 Ubuntu 状态记录/权限；状态不明时不会移除或删除",
+                )),
+            }
         }
         if let Ok(dir) = self.store.data_root().machine_dir(id) {
             match taovm_install::ubuntu::read_session_record(&dir) {

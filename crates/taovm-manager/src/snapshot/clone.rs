@@ -178,6 +178,36 @@ impl SnapshotStore {
             source_name: source.name().as_str().to_owned(),
             ..SnapshotCloneReadiness::default()
         };
+        if source.is_removed() {
+            readiness.blockers.push(SnapshotBlocker::new(
+                SnapshotBlockerCode::MachineRemoved,
+                "这台虚拟机已从列表移除，快照克隆不可用",
+                "先在侧栏“已移除”分组把虚拟机恢复到列表，再克隆快照",
+            ));
+            return Ok(readiness);
+        }
+        if let Some(blocker) = self.ubuntu_quiescence_blocker(&source)? {
+            readiness.blockers.push(blocker);
+            return Ok(readiness);
+        }
+        if let Some(reason) =
+            super::restore::restore_start_blocker(&self.data_root, source_machine_id)?
+        {
+            readiness.blockers.push(SnapshotBlocker::new(
+                SnapshotBlockerCode::RestoreInProgress,
+                "快照恢复事务尚未结算，不能克隆",
+                format!("{reason}；重开管理器会先执行安全回退"),
+            ));
+        }
+        if let Some(reason) =
+            super::delete::delete_start_blocker(&self.data_root, source_machine_id)?
+        {
+            readiness.blockers.push(SnapshotBlocker::new(
+                SnapshotBlockerCode::DeleteInProgress,
+                "快照删除事务尚未结算，不能克隆",
+                format!("{reason}；重开管理器会先安全收敛"),
+            ));
+        }
         let manifest = match read_manifest(&layout.manifest_path(id)) {
             Ok(manifest) => manifest,
             Err(error) => {
@@ -454,6 +484,25 @@ impl SnapshotStore {
                 "克隆需要用户确认目标与磁盘影响",
             )
             .with_hint("在工作台确认对话框中确认，或在 CLI/MCP 显式传 confirm=true"));
+        }
+        self.ensure_machine_active(request.source_machine_id)?;
+        if let Some(reason) =
+            super::restore::restore_start_blocker(&self.data_root, request.source_machine_id)?
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("快照恢复事务尚未结算，拒绝克隆：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛恢复事务"));
+        }
+        if let Some(reason) =
+            super::delete::delete_start_blocker(&self.data_root, request.source_machine_id)?
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("快照删除事务尚未结算，拒绝克隆：{reason}"),
+            )
+            .with_hint("保留现场；重开管理器会先收敛删除事务"));
         }
         let started_at = self.clock.now();
         let readiness =

@@ -343,6 +343,14 @@ impl SnapshotEntry {
     pub fn can_clone(&self) -> bool {
         self.clone_ready && self.is_usable() && self.verify_ok == Some(true)
     }
+
+    /// 是否具备就地恢复的结构条件：与克隆相同，必须是 v2、显式校验通过、
+    /// 盘/引导卷/固件/NVRAM 齐全且当前没有损坏提示。真正的停机、锁、空间与
+    /// 全量内容校验仍由管理器在写任何字节之前重新核对，不能把这个布尔值当作
+    /// 安全证明。
+    pub fn can_restore(&self) -> bool {
+        self.can_clone()
+    }
 }
 
 /// 一台机器的快照列表与目录问题。
@@ -561,6 +569,28 @@ pub enum SnapshotBlockerCode {
     CloneSpaceInsufficient,
     /// 克隆请求未带桌面确认。
     CloneConfirmationRequired,
+    /// 就地恢复请求未带本机用户确认。
+    RestoreConfirmationRequired,
+    /// 快照没有通过显式校验（恢复前必须有一份可复核的通过记录）。
+    RestoreNotVerified,
+    /// 快照是旧版本或缺少恢复所需的盘/引导卷/固件/NVRAM。
+    RestoreSchemaUnsupported,
+    /// 快照内容损坏、被链接/硬链接替换或与清单不一致。
+    RestoreDamaged,
+    /// 恢复前或恢复中目标卷空间不足。
+    RestoreSpaceInsufficient,
+    /// 删除快照请求未带本机用户确认。
+    DeleteConfirmationRequired,
+    /// 确认后快照发生变化（状态/尝试/摘要/机器修订不匹配）。
+    DeleteChanged,
+    /// 快照目录包含链接/重解析点、硬链接或未知条目，拒绝删除。
+    DeleteTargetInvalid,
+    /// 恢复事务尚未结算；读取/创建/删除/启动都必须等安全回退完成。
+    RestoreInProgress,
+    /// 删除事务尚未结算；需先按持久日志安全收敛墓碑。
+    DeleteInProgress,
+    /// 虚拟机已从列表移除；快照页/恢复/删除不可用，需先恢复到列表。
+    MachineRemoved,
 }
 
 impl SnapshotBlockerCode {
@@ -587,6 +617,17 @@ impl SnapshotBlockerCode {
             Self::CloneNameConflict => "TAOVM_SNAPSHOT_CLONE_NAME_CONFLICT",
             Self::CloneSpaceInsufficient => "TAOVM_SNAPSHOT_CLONE_SPACE_INSUFFICIENT",
             Self::CloneConfirmationRequired => "TAOVM_SNAPSHOT_CLONE_CONFIRMATION_REQUIRED",
+            Self::RestoreConfirmationRequired => "TAOVM_SNAPSHOT_RESTORE_CONFIRMATION_REQUIRED",
+            Self::RestoreNotVerified => "TAOVM_SNAPSHOT_RESTORE_NOT_VERIFIED",
+            Self::RestoreSchemaUnsupported => "TAOVM_SNAPSHOT_RESTORE_SCHEMA_UNSUPPORTED",
+            Self::RestoreDamaged => "TAOVM_SNAPSHOT_RESTORE_DAMAGED",
+            Self::RestoreSpaceInsufficient => "TAOVM_SNAPSHOT_RESTORE_SPACE_INSUFFICIENT",
+            Self::DeleteConfirmationRequired => "TAOVM_SNAPSHOT_DELETE_CONFIRMATION_REQUIRED",
+            Self::DeleteChanged => "TAOVM_SNAPSHOT_DELETE_CHANGED",
+            Self::DeleteTargetInvalid => "TAOVM_SNAPSHOT_DELETE_TARGET_INVALID",
+            Self::RestoreInProgress => "TAOVM_SNAPSHOT_RESTORE_IN_PROGRESS",
+            Self::DeleteInProgress => "TAOVM_SNAPSHOT_DELETE_IN_PROGRESS",
+            Self::MachineRemoved => "TAOVM_SNAPSHOT_MACHINE_REMOVED",
         }
     }
 }
@@ -1031,6 +1072,63 @@ impl SnapshotRunOutcome {
         }
     }
 
+    /// 恢复成功：终态指向来源机器与快照，失败/取消不伪造快照条目。
+    pub fn restore_succeeded(
+        task_id: SnapshotRunId,
+        machine_id: MachineId,
+        report: &SnapshotRestoreReport,
+        origin: SnapshotOrigin,
+        started_at: Timestamp,
+        finished_at: Timestamp,
+    ) -> Self {
+        Self {
+            task_id,
+            machine_id,
+            origin,
+            task_kind: SnapshotTaskKind::Restore,
+            target_machine_id: None,
+            target_name: None,
+            label: Some(report.snapshot_label.clone()),
+            state: SnapshotRunState::Succeeded,
+            snapshot_id: Some(report.snapshot_id),
+            phase: SnapshotPhase::Publishing,
+            code: None,
+            message: None,
+            hint: None,
+            cancel_requested: false,
+            started_at,
+            finished_at,
+        }
+    }
+
+    /// 删除成功：终态保留被删除快照的标识与名称。
+    pub fn delete_succeeded(
+        task_id: SnapshotRunId,
+        report: &SnapshotDeleteReport,
+        origin: SnapshotOrigin,
+        started_at: Timestamp,
+        finished_at: Timestamp,
+    ) -> Self {
+        Self {
+            task_id,
+            machine_id: report.machine_id,
+            origin,
+            task_kind: SnapshotTaskKind::Delete,
+            target_machine_id: None,
+            target_name: None,
+            label: Some(report.label.clone()),
+            state: SnapshotRunState::Succeeded,
+            snapshot_id: Some(report.snapshot_id),
+            phase: SnapshotPhase::Publishing,
+            code: None,
+            message: None,
+            hint: None,
+            cancel_requested: false,
+            started_at,
+            finished_at,
+        }
+    }
+
     /// 是否是一次成功运行。
     pub fn is_success(&self) -> bool {
         self.state == SnapshotRunState::Succeeded
@@ -1068,6 +1166,10 @@ pub enum SnapshotTaskKind {
     Create,
     /// 从已核验快照克隆成新机器。
     Clone,
+    /// 把已核验停机快照就地恢复到来源机器（仅工作台确认入口）。
+    Restore,
+    /// 删除一份本机快照目录（仅工作台确认入口）。
+    Delete,
 }
 
 impl SnapshotTaskKind {
@@ -1076,6 +1178,8 @@ impl SnapshotTaskKind {
         match self {
             Self::Create => "create",
             Self::Clone => "clone",
+            Self::Restore => "restore",
+            Self::Delete => "delete",
         }
     }
 
@@ -1084,6 +1188,8 @@ impl SnapshotTaskKind {
         match self {
             Self::Create => "创建快照",
             Self::Clone => "克隆虚拟机",
+            Self::Restore => "恢复快照",
+            Self::Delete => "删除快照",
         }
     }
 }
@@ -1383,6 +1489,202 @@ pub struct SnapshotCloneReport {
     pub warnings: Vec<String>,
 }
 
+/// 一次就地恢复请求。
+///
+/// 为什么把机/盘/快照/修订全部写进请求而不是只传两个标识：恢复会在停机后覆盖
+/// 当前系统盘与启动链。用户确认的是**看到的那一刻**那台机器、那块盘、那份快照；
+/// 任何一项在确认后变化（改名/改配置推进修订、盘被替换、快照被重新校验或改写）
+/// 都必须让请求失效，而不是把确认套到新的对象上。桌面入口要求 `confirmed=true`；
+/// 控制通道不暴露这个动作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRestoreRequest {
+    pub machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    /// 用户确认时看到的机器修订号（P04 每次修改都会推进）。
+    pub expected_machine_revision: u64,
+    /// 目标系统盘在快照/当前机器里的文件名（单段安全名）。
+    pub expected_disk_name: String,
+    /// 目标系统盘承载的逻辑大小；与当前系统盘不一致时拒绝恢复。
+    pub expected_disk_bytes: u64,
+    /// 快照系统盘的 SHA-256；全量校验必须与它一致。
+    pub expected_disk_sha256: String,
+    pub expected_snapshot_state: SnapshotState,
+    pub expected_snapshot_attempt: u32,
+    pub confirmed: bool,
+}
+
+impl SnapshotRestoreRequest {
+    /// 从界面列表里的快照条目构造“尚未确认”的请求；盘名/摘要缺失时返回
+    /// `None`（未完成或损坏条目不能恢复）。调用方必须在用户读完确认对话框后
+    /// 调用 [`Self::confirm`]。
+    pub fn for_entry(
+        machine_id: MachineId,
+        expected_machine_revision: u64,
+        entry: &SnapshotEntry,
+    ) -> Option<Self> {
+        Some(Self {
+            machine_id,
+            snapshot_id: entry.id,
+            expected_machine_revision,
+            expected_disk_name: entry.disk_name.clone()?,
+            expected_disk_bytes: entry.disk_bytes,
+            expected_disk_sha256: entry.checksum_sha256.clone()?,
+            expected_snapshot_state: entry.state,
+            expected_snapshot_attempt: entry.attempt,
+            confirmed: false,
+        })
+    }
+
+    /// 标记为本机用户已在确认对话框中明确确认。
+    pub fn confirm(mut self) -> Self {
+        self.confirmed = true;
+        self
+    }
+}
+
+/// 就地恢复成功后的报告。路径只给机器目录内的相对路径，不含宿主绝对路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRestoreReport {
+    pub machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_label: String,
+    pub restored_bytes: u64,
+    pub disk_sha256: String,
+    pub boot_volume_bytes: u64,
+    /// 旧系统盘/旧启动链的备份目录（相对机器目录）。保留供用户找回，不自动删除。
+    pub backup_relative: String,
+    pub completed_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// 持久恢复事务的阶段。
+///
+/// 写盘前的阶段（`Staging`/`Staged`）不修改现存盘；`Committing`/`RollingBack`
+/// 表示已开始替换或回退，重开管理器时必须先结算才能启动机器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotRestoreState {
+    /// 正在向事务暂存目录复制并校验快照内容；现存系统盘未改动。
+    Staging,
+    /// 暂存内容已全部校验，尚未替换现存文件。
+    Staged,
+    /// 正在替换系统盘/启动卷/固件变量/NVRAM；中途失败或断电必须回退。
+    Committing,
+    /// 已提交并复核；旧盘备份保留可找回。
+    Committed,
+    /// 正在把备份移回原路径（失败/取消/重开收敛）。
+    RollingBack,
+    /// 已安全回退到原系统盘；终态。
+    RolledBack,
+    /// 写盘前失败/取消；现存系统盘未改动；终态。
+    Failed,
+}
+
+impl SnapshotRestoreState {
+    /// 稳定持久化文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Staging => "staging",
+            Self::Staged => "staged",
+            Self::Committing => "committing",
+            Self::Committed => "committed",
+            Self::RollingBack => "rolling_back",
+            Self::RolledBack => "rolled_back",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// 界面文案。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Staging => "正在准备恢复",
+            Self::Staged => "已校验，等待提交",
+            Self::Committing => "正在替换系统盘",
+            Self::Committed => "恢复完成",
+            Self::RollingBack => "正在回退",
+            Self::RolledBack => "已安全回退",
+            Self::Failed => "恢复未开始",
+        }
+    }
+
+    /// 终态不需要重开收敛，也不阻止启动。
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Committed | Self::RolledBack | Self::Failed)
+    }
+}
+
+/// 最近一次快照恢复事务的只读状态；用于重开后展示“恢复完成/已回退”和旧盘位置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRestoreStatus {
+    pub txid: String,
+    pub machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_label: String,
+    pub state: SnapshotRestoreState,
+    /// 旧盘备份目录（机器内相对路径）；提交成功后保留。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_relative: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    pub updated_at: Timestamp,
+}
+
+/// 删除一份快照的请求；同样绑定机器修订与用户看到的那条条目事实。
+///
+/// 删除会不可逆地回收快照内容（含未完成目录与暂存文件），但它**不**删除恢复事务
+/// 留下的旧盘备份，也不碰快照目录之外的任何文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDeleteRequest {
+    pub machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub expected_machine_revision: u64,
+    pub expected_state: SnapshotState,
+    pub expected_attempt: u32,
+    pub expected_disk_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_checksum_sha256: Option<String>,
+    pub confirmed: bool,
+}
+
+impl SnapshotDeleteRequest {
+    /// 从列表条目构造未确认请求；用户确认后调用 [`Self::confirm`]。
+    pub fn for_entry(
+        machine_id: MachineId,
+        expected_machine_revision: u64,
+        entry: &SnapshotEntry,
+    ) -> Self {
+        Self {
+            machine_id,
+            snapshot_id: entry.id,
+            expected_machine_revision,
+            expected_state: entry.state,
+            expected_attempt: entry.attempt,
+            expected_disk_bytes: entry.disk_bytes,
+            expected_checksum_sha256: entry.checksum_sha256.clone(),
+            confirmed: false,
+        }
+    }
+
+    /// 标记为本机用户明确确认。
+    pub fn confirm(mut self) -> Self {
+        self.confirmed = true;
+        self
+    }
+}
+
+/// 删除成功报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDeleteReport {
+    pub machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub label: String,
+    pub freed_bytes: u64,
+    pub deleted_at: Timestamp,
+}
+
 /// 生成默认的克隆目标名称；适配器在冲突时追加序号，本函数只给起点。
 pub fn default_clone_name(source_name: &str) -> String {
     format!("{} 副本", source_name.trim())
@@ -1472,6 +1774,48 @@ pub trait SnapshotWorkspace: Send + Sync {
         _target_machine_id: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         Ok(None)
+    }
+
+    /// 就地恢复一份已核验停机快照。
+    ///
+    /// 默认实现明确拒绝，避免未实现恢复的适配器被界面误认为可用。实现必须在
+    /// 写任何现存盘之前完成：确认绑定核对、停机与锁门禁、空间预检、快照全量
+    /// 校验，并把旧盘与旧启动链保留到可找回的备份位置。
+    fn restore(
+        &self,
+        _request: &SnapshotRestoreRequest,
+        _cancel: &CancelToken,
+        _observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotRestoreReport, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前实现不支持就地恢复快照",
+        )
+        .with_hint("升级到包含恢复适配器的版本；本操作没有修改任何磁盘"))
+    }
+
+    /// 读取当前机器最近一次快照恢复事务的持久状态；没有时返回 `None`。
+    fn restore_status(
+        &self,
+        _machine_id: MachineId,
+    ) -> Result<Option<SnapshotRestoreStatus>, ServiceError> {
+        Ok(None)
+    }
+
+    /// 删除一份本机快照目录。
+    ///
+    /// 默认实现明确拒绝；实现必须核对确认绑定、停机与任务排他、拒绝链接/重解析点
+    /// 与硬链接，并通过可重开的删除事务回收，不能触碰快照目录之外的任何文件。
+    fn delete(
+        &self,
+        _request: &SnapshotDeleteRequest,
+        _cancel: &CancelToken,
+        _observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotDeleteReport, ServiceError> {
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前实现不支持删除快照")
+                .with_hint("升级到包含删除适配器的版本；本操作没有删除任何内容"),
+        )
     }
 }
 
@@ -1646,6 +1990,54 @@ impl SnapshotService {
         target_machine_id: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         self.workspace.clone_status(target_machine_id)
+    }
+
+    /// 就地恢复快照。与创建/校验共用同一台机器的单飞租约。
+    pub fn restore(
+        &self,
+        request: &SnapshotRestoreRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotRestoreReport, ServiceError> {
+        cancel.check()?;
+        if !request.confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "恢复快照需要本机用户明确确认目标机器、系统盘与快照",
+            )
+            .with_hint(
+                "在快照页确认对话框中确认；确认只对当时看到的那台机器/那块盘/那份快照有效",
+            ));
+        }
+        let _lease = SnapshotLease::acquire(&self.active, request.machine_id)?;
+        self.workspace.restore(request, cancel, observer)
+    }
+
+    /// 最近一次恢复事务状态；没有时返回 `None`。
+    pub fn restore_status(
+        &self,
+        machine_id: MachineId,
+    ) -> Result<Option<SnapshotRestoreStatus>, ServiceError> {
+        self.workspace.restore_status(machine_id)
+    }
+
+    /// 删除一份快照。与创建/恢复共用同一台机器的单飞租约。
+    pub fn delete(
+        &self,
+        request: &SnapshotDeleteRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotDeleteReport, ServiceError> {
+        cancel.check()?;
+        if !request.confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "删除快照需要本机用户明确确认机器、修订与要删除的快照",
+            )
+            .with_hint("在快照页确认对话框中确认；确认只对当时看到的那条快照有效"));
+        }
+        let _lease = SnapshotLease::acquire(&self.active, request.machine_id)?;
+        self.workspace.delete(request, cancel, observer)
     }
 
     /// 是否已有任务在这台机器上运行；界面用它禁用重复入口。
@@ -2315,6 +2707,110 @@ mod tests {
             )
             .expect_err("已取消的请求必须失败");
         assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+        assert!(!service.is_busy(machine));
+    }
+
+    /// 恢复/删除请求必须显式确认，且从条目构造时绑定机器/盘/快照/修订等字段。
+    ///
+    /// 未确认请求在服务层就被拒绝，不占用单飞租约、也不调用适配器；确认后的请求
+    /// 保留调用方看到的那组值，后续任何变化由管理器重新核对。
+    #[test]
+    fn restore_and_delete_require_confirmation_and_bind_entry_fields() {
+        let machine = MachineId::new_v4();
+        let entry = SnapshotEntry {
+            id: SnapshotId::new_v4(),
+            machine_id: machine,
+            label: "基线".to_owned(),
+            state: SnapshotState::Complete,
+            attempt: 2,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            created_at: Timestamp::from_millis(1),
+            updated_at: Timestamp::from_millis(2),
+            disk_bytes: 4096,
+            stored_bytes: 2048,
+            checksum_sha256: Some("a".repeat(64)),
+            disk_name: Some("system.raw".to_owned()),
+            verified_at: Some(Timestamp::from_millis(3)),
+            verify_ok: Some(true),
+            boot_volume_bytes: 512,
+            clone_ready: true,
+            clone_blocker: None,
+            issue_kind: None,
+            issue: None,
+            warnings: Vec::new(),
+        };
+        assert!(entry.can_restore());
+        let restore =
+            SnapshotRestoreRequest::for_entry(machine, 7, &entry).expect("restore request");
+        assert!(!restore.confirmed);
+        assert_eq!(restore.expected_machine_revision, 7);
+        assert_eq!(restore.expected_disk_name, "system.raw");
+        assert_eq!(restore.expected_disk_bytes, 4096);
+        assert_eq!(restore.expected_snapshot_attempt, 2);
+        let confirmed = restore.clone().confirm();
+        assert!(confirmed.confirmed);
+
+        let delete = SnapshotDeleteRequest::for_entry(machine, 7, &entry);
+        assert!(!delete.confirmed);
+        assert_eq!(delete.expected_checksum_sha256, entry.checksum_sha256);
+        assert_eq!(delete.expected_state, SnapshotState::Complete);
+        let confirmed_delete = delete.clone().confirm();
+        assert!(confirmed_delete.confirmed);
+
+        struct RejectWorkspace;
+        impl SnapshotWorkspace for RejectWorkspace {
+            fn readiness(&self, _: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+                Ok(SnapshotReadiness::default())
+            }
+            fn library(&self, _: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+                Ok(SnapshotLibrary::default())
+            }
+            fn create(
+                &self,
+                _: &SnapshotCreateRequest,
+                _: &CancelToken,
+                _: &dyn SnapshotObserver,
+            ) -> Result<SnapshotEntry, ServiceError> {
+                Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotFailed,
+                    "不应调用",
+                ))
+            }
+            fn verify(
+                &self,
+                _: MachineId,
+                _: SnapshotId,
+                _: &CancelToken,
+                _: &dyn SnapshotObserver,
+            ) -> Result<SnapshotVerifyReport, ServiceError> {
+                Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotFailed,
+                    "不应调用",
+                ))
+            }
+        }
+        let service = SnapshotService::new(
+            Arc::new(RejectWorkspace),
+            Arc::new(FixedClock) as Arc<dyn Clock>,
+        );
+        let cancel = CancelToken::new();
+        let error = service
+            .restore(&restore, &cancel, &NoopSnapshotObserver)
+            .expect_err("未确认恢复必须被拒绝");
+        let error_confirmed_default = service
+            .restore(&confirmed, &cancel, &NoopSnapshotObserver)
+            .expect_err("默认拒绝的适配器也不能把未实现的恢复包装成成功");
+        assert_eq!(
+            error_confirmed_default.code(),
+            ServiceErrorCode::SnapshotBlocked
+        );
+        assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked);
+        assert!(!service.is_busy(machine));
+        let delete_unconfirmed = SnapshotDeleteRequest::for_entry(machine, 7, &entry);
+        let error = service
+            .delete(&delete_unconfirmed, &cancel, &NoopSnapshotObserver)
+            .expect_err("未确认删除必须被拒绝");
+        assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked);
         assert!(!service.is_busy(machine));
     }
 }

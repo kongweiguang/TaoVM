@@ -118,6 +118,24 @@ pub(crate) struct SnapshotSource {
 /// 为什么不让它返回 `Err`：页面每次打开都要显示“为什么不能创建快照”，把原因塞进
 /// 导入错误会让界面只剩一句“操作失败”。
 pub(crate) fn probe(machine: &Machine, machine_dir: &Path) -> SourceProbe {
+    probe_with_policy(machine, machine_dir, false)
+}
+
+/// 就地恢复专用的只读来源探测。
+///
+/// 与普通快照/启动门禁唯一的区别：允许当前每机固件变量模板与安装记录不一致时
+/// 仍返回来源路径，因为恢复会用已按快照运行时核验通过的模板替换它。系统盘身份、
+/// 引导卷与其他安装记录不变量仍按同一严格读取器核对，不合格仍然阻断。
+pub(crate) fn probe_for_restore(machine: &Machine, machine_dir: &Path) -> SourceProbe {
+    probe_with_policy(machine, machine_dir, true)
+}
+
+/// 带“是否允许修复被替换固件模板”策略的探测实现；普通入口固定 `false`。
+fn probe_with_policy(
+    machine: &Machine,
+    machine_dir: &Path,
+    allow_firmware_template_mismatch: bool,
+) -> SourceProbe {
     let unreadable = |reason: InstallUnreadableReason| SourceProbe {
         install: InstallStateFact::Unreadable { reason },
         record: None,
@@ -128,6 +146,13 @@ pub(crate) fn probe(machine: &Machine, machine_dir: &Path) -> SourceProbe {
         // P04 目录/标记不成立：这不是“没安装”，而是机器目录本身不可核对。
         Err(_) => return unreadable(InstallUnreadableReason::Corrupt),
     };
+    // recovery 及其下任何中间目录出现链接/重解析点时，恢复状态与磁盘路径都可能
+    // 指向机器外；在读取任何安装事实之前按“不可核对”拒绝，而不是跟随链接。
+    if super::ensure_path_chain_no_links(machine_dir, layout.recovery_dir(), "recovery 目录")
+        .is_err()
+    {
+        return unreadable(InstallUnreadableReason::Corrupt);
+    }
 
     // 1) recovery 目录不存在 = 从未开始安装/准备。
     let recovery_dir = layout.recovery_dir();
@@ -210,7 +235,7 @@ pub(crate) fn probe(machine: &Machine, machine_dir: &Path) -> SourceProbe {
             source: None,
         };
     }
-    match source_from_record(machine, &layout, &record) {
+    match source_from_record(machine, &layout, &record, allow_firmware_template_mismatch) {
         Ok(source) => SourceProbe {
             install: InstallStateFact::Ready,
             record: Some(record),
@@ -232,6 +257,7 @@ fn source_from_record(
     machine: &Machine,
     layout: &RecoveryLayout,
     record: &InstallRecord,
+    allow_firmware_template_mismatch: bool,
 ) -> Result<SnapshotSource, SourceProblem> {
     let receipt: &MediaReceipt = record.media.as_ref().ok_or(SourceProblem::Corrupt)?;
     let machine_dir = layout.machine_dir();
@@ -239,6 +265,23 @@ fn source_from_record(
     if !taovm_restore::fsx::is_within(machine_dir, &disk_path) {
         return Err(SourceProblem::Corrupt);
     }
+    // 回执里的系统盘、引导卷、固件模板与 NVRAM 路径都可能是经 junction/symlink
+    // 拼出的；祖先链含重解析点即视为安装记录不可核对，防止快照/恢复/克隆越界。
+    let nvram_path = layout.recovery_dir().join("uefi-vars.fd");
+    for (path, label) in [
+        (&disk_path, "系统盘路径"),
+        (&receipt.boot_volume_path, "引导卷路径"),
+        (&layout.firmware_vars(), "固件变量路径"),
+        (
+            &layout.install_dir().join("system.raw.taovm-id"),
+            "系统盘身份路径",
+        ),
+    ] {
+        super::ensure_path_chain_no_links(machine_dir, path, label)
+            .map_err(|_| SourceProblem::Corrupt)?;
+    }
+    super::ensure_path_chain_no_links(machine_dir, &nvram_path, "NVRAM 路径")
+        .map_err(|_| SourceProblem::Corrupt)?;
     // 先分“缺失/不可访问/不是普通文件”，再核对身份；顺序反过来会把缺盘报成
     // 身份不符，把权限错误报成记录损坏。
     match std::fs::symlink_metadata(&disk_path) {
@@ -288,7 +331,9 @@ fn source_from_record(
                 .ok_or(SourceProblem::FirmwareTemplateMismatch)?;
             let digest = taovm_restore::fsx::sha256_file(&firmware_vars_path, None)
                 .map_err(|_| SourceProblem::Corrupt)?;
-            if !taovm_restore::fsx::sha256_eq(&digest.sha256, expected) {
+            if !allow_firmware_template_mismatch
+                && !taovm_restore::fsx::sha256_eq(&digest.sha256, expected)
+            {
                 return Err(SourceProblem::FirmwareTemplateMismatch);
             }
             let name = firmware_vars_path
@@ -305,7 +350,6 @@ fn source_from_record(
 
     // 真实 NVRAM 由 supervise 从模板初始化；模板不能替代它。缺失时快照仍可
     // 创建，但 clone_readiness 会阻断（不能证明新机器能按原 NVRAM 启动）。
-    let nvram_path = layout.recovery_dir().join("uefi-vars.fd");
     let nvram = match std::fs::symlink_metadata(&nvram_path) {
         Ok(metadata) if !taovm_restore::fsx::is_link_like(&metadata) && metadata.is_file() => {
             let name = nvram_path
