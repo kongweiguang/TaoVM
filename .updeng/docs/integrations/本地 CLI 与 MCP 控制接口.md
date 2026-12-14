@@ -484,7 +484,7 @@ cargo test --locked -p taovm-mcp
 
 安全与可靠性约束：
 
-- 所有数据根和两个 `--client-home` 都建在本次 `%TEMP%` 子目录下；不读取默认数据根、真实用户虚拟机和授权记录。
+- 所有数据根和两个 `--client-home` 都建在本次 `%TEMP%` 子目录下；不读取默认数据根、真实用户虚拟机和授权记录。每个用例的临时根本身由进程内原子序号选候选并以 `create_dir` 原子占用（目录已存在则顺延），不依赖墙钟时间戳：同一测试进程里的并行用例不会拿到同一目录或互相删除根、争抢 `locks/manager-instance.lock` 与 `control/channel.token`，同机其他测试进程则由 PID 隔离；`parallel_verification_roots_are_isolated` 用多线程同步起跑回归这一不共享约束。
 - 只接受 Cargo 构建的 `taovm-cli-for-test` example 与 `CARGO_BIN_EXE_taovm-mcp`，没有环境变量或命令行覆盖任意程序路径；example 不是产品产物，不进入发布包。
 - 每个等待都有上限（CLI 30 s、主机启动 30 s、MCP 20 s/120 s、退出宽限 10–20 s）；CLI 超时会被终止并失败，子进程只在自身句柄上 `kill/wait`，panic 时 `Drop` 兜底，不按进程名操作。
 - 配对码只用于一次控制台输入；测试日志只打印“已显示配对码（已隐去）”，所有 panic transcript 通过注册 secret 替换为 `<已隐去>`，不记录码或凭证。

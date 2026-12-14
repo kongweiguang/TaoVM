@@ -47,7 +47,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -355,22 +359,43 @@ impl Drop for Session {
     }
 }
 
+/// Process-wide candidate counter for verification roots.
+///
+/// Why not wall-clock nanoseconds alone: Windows `SystemTime::now()` advances in
+/// coarse ticks (about 100 ns here), and the integration tests in this binary run
+/// in parallel under one PID. Two tests can observe the same timestamp, receive
+/// the same directory, and then fight over its manager instance lock; worse, one
+/// test's `Drop` deletes the other's live root and channel token. The atomic
+/// sequence makes every candidate in this process distinct regardless of clock
+/// resolution, while the PID separates concurrent test processes on the same host.
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(1);
+
 /// One isolated verification root.
 struct VerifyRoot(PathBuf);
 
 impl VerifyRoot {
-    /// Fresh directory under the process temp directory.
+    /// Claim a fresh directory under the process temp directory.
+    ///
+    /// `create_dir` (not `create_dir_all`) is the atomic claim: a stale directory
+    /// left by an earlier process that reused this PID makes that candidate fail
+    /// with `AlreadyExists`, so the loop advances to the next sequence instead of
+    /// sharing or adopting it. This makes parallel tests and repeated same-host
+    /// runs independent without relying on timing or random retries.
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "taovm-p15-external-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or_default()
-        ));
-        std::fs::create_dir_all(&path).expect("create verification root");
-        Self(path)
+        let temp = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let sequence = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
+            let path = temp.join(format!("taovm-p15-external-{pid}-{sequence}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!(
+                    "failed to create verification root {}: {error}",
+                    path.display()
+                ),
+            }
+        }
     }
 
     /// Data root owned by this run; the harness only writes below it.
@@ -572,6 +597,73 @@ fn cli_error(exe: &Path, args: &[&str], expected_code: u16) -> Value {
     let envelope: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|error| panic!("non-JSON CLI output ({error}): {}", redact_ids(&stdout)));
     envelope["error"].clone()
+}
+
+/// Parallel verification roots must never alias, even when workers start on the
+/// same clock tick in one process.
+///
+/// The old timestamp-only naming can hand two workers the same path; `Drop` from
+/// one then removes the other's data root while its manager still holds the
+/// instance lock or before its client reads the channel token. The test keeps
+/// every root alive across two rounds so any aliasing is observed directly rather
+/// than masked by immediate cleanup.
+#[test]
+fn parallel_verification_roots_are_isolated() {
+    const WORKERS: usize = 8;
+    const ROOTS_PER_WORKER: usize = 16;
+    const ROUNDS: usize = 2;
+
+    for round in 0..ROUNDS {
+        let barrier = Arc::new(std::sync::Barrier::new(WORKERS));
+        let mut handles = Vec::new();
+        for worker in 0..WORKERS {
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let mut roots = Vec::new();
+                for index in 0..ROOTS_PER_WORKER {
+                    let root = VerifyRoot::new();
+                    let data = root.data();
+                    std::fs::create_dir_all(&data).expect("create isolated data root");
+                    std::fs::write(data.join("owner"), format!("worker-{worker}-root-{index}"))
+                        .expect("write owner marker");
+                    roots.push(root);
+                }
+                roots
+            }));
+        }
+        let mut roots: Vec<VerifyRoot> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("root worker"))
+            .collect();
+        assert_eq!(roots.len(), WORKERS * ROOTS_PER_WORKER, "round {round}");
+
+        let mut paths: Vec<PathBuf> = roots.iter().map(|root| root.0.clone()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(
+            paths.len(),
+            roots.len(),
+            "round {round}: parallel workers received an aliased verification root"
+        );
+
+        // Dropping one root must remove only that root. If another live root had
+        // the same path, its marker would disappear here before cleanup.
+        let dropped_root = roots.remove(0);
+        let dropped = dropped_root.0.clone();
+        drop(dropped_root);
+        assert!(
+            !dropped.exists(),
+            "round {round}: dropped verification root was not removed"
+        );
+        for root in &roots {
+            assert!(
+                root.data().join("owner").is_file(),
+                "round {round}: dropping one root removed a live sibling"
+            );
+        }
+        drop(roots);
+    }
 }
 
 /// End-to-end verification of the two real executables against one isolated root.
