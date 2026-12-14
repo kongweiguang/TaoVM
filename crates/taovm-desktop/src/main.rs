@@ -270,9 +270,7 @@ fn print_check(command: &Command) {
     println!(
         "desktop: 安装阶段与正常运行共用的 QMP screendump 单帧窗口；关闭窗口不停止虚拟机，正常运行的启停/暂停/重启在机器页"
     );
-    println!(
-        "engine: 已安装到 Ready 的 macOS ARM64 可启动/暂停/继续/重启/关机；其它宿主或来宾保持明确不可用"
-    );
+    println!("{}", ENGINE_CHECK_LINE);
     if command.apps_fixture {
         println!(
             "apps: 已启用隔离夹具（仅限 --data-dir 指定目录）；合成帧与按需发现的合成对话框，不含真实来宾或输入"
@@ -296,6 +294,11 @@ fn print_check(command: &Command) {
     }
     println!("安装/恢复入口仅在用户逐项确认后可用；--check 不打开窗口、不执行安装、不写入用户目录");
 }
+
+/// Headless capability summary. Keep Ubuntu x64's verified read-only trial /
+/// install / boot-from-disk path visible next to the macOS ARM64 lifecycle; an
+/// older line claimed only macOS and wrongly presented Ubuntu as unavailable.
+const ENGINE_CHECK_LINE: &str = "engine: 已安装到 Ready 的 macOS ARM64 可启动/暂停/继续/重启/关机；Windows x64 上 Linux x86_64 的 Ubuntu 可只读试用、安装到新系统盘或从系统盘启动（需已校验 ISO 与受信运行时），由概览 Ubuntu 卡片提供；其它宿主或来宾保持明确不可用";
 
 /// Print the documented entry-point surface without initializing GPUI.
 fn print_help() {
@@ -914,6 +917,17 @@ mod tests {
         assert!(message.contains("数据根不存在"), "{message}");
         assert!(!missing.exists(), "the guard must not create the root");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The headless summary must not regress to the stale macOS-only capability
+    /// claim: Ubuntu x64 trial/install/boot is a real supported chain.
+    #[test]
+    fn check_mentions_ubuntu_capability() {
+        assert!(ENGINE_CHECK_LINE.contains("macOS ARM64"));
+        assert!(ENGINE_CHECK_LINE.contains("Ubuntu"));
+        assert!(ENGINE_CHECK_LINE.contains("只读试用"));
+        assert!(ENGINE_CHECK_LINE.contains("安装到新系统盘"));
+        assert!(ENGINE_CHECK_LINE.contains("从系统盘启动"));
     }
 
     /// The reviewed appearance values map one-to-one into persisted preferences.

@@ -145,8 +145,8 @@ impl WizardView {
                                 .compact()
                                 .selected(self.arch == GuestArch::X86_64)
                                 .label("x86_64")
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.set_arch(GuestArch::X86_64, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_arch(GuestArch::X86_64, window, cx)
                                 })),
                         )
                         .child(
@@ -156,8 +156,8 @@ impl WizardView {
                                 .selected(self.arch == GuestArch::Aarch64)
                                 .label("ARM64 · 未验证")
                                 .tooltip("ARM64 目标尚未在 Windows x64 实机验证")
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.set_arch(GuestArch::Aarch64, cx)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_arch(GuestArch::Aarch64, window, cx)
                                 })),
                         ),
                 )
@@ -716,9 +716,7 @@ impl WizardView {
                     .disabled(!supported)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.network = choice.clone();
-                        this.error = None;
-                        cx.notify();
+                        this.select_network(choice.clone(), cx);
                     })),
             );
         }

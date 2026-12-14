@@ -62,7 +62,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use taovm_domain::{
     ClientHolder, ClientKind, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
-    MachineSpec, OperationId, RuntimeId, SnapshotId,
+    MachineSpec, NetworkMode, OperationId, RuntimeId, SnapshotId,
 };
 
 /// Defaults from the reviewed interaction spec. They live here so the wizard,
@@ -120,6 +120,113 @@ impl MachineSort {
             Self::Created => "创建时间",
             Self::Manual => "手动",
         }
+    }
+}
+
+/// Global initial values for newly created machines. This is stored inside
+/// [`WorkbenchPreferences`] and read only when the wizard builds a fresh draft;
+/// existing machine records are never derived from or rewritten by this value.
+///
+/// Fields use the same units as [`MachineSpec`] so the wizard can hand them to
+/// domain validation without a second unit system. `normalize` keeps a
+/// hand-edited preferences file within the domain ranges and whole-GiB memory
+/// steps because both the settings page and the wizard edit memory in GB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewMachineDefaults {
+    pub cpu_count: u16,
+    pub memory_mib: u64,
+    pub disk_gib: u64,
+    /// Per-machine bridge interface names are chosen in the wizard; a global
+    /// default only carries the mode (an empty bridge still needs an interface).
+    pub network: NetworkMode,
+}
+
+impl Default for NewMachineDefaults {
+    /// Reviewed first-run values: moderate resources and NAT, without assuming
+    /// a specific host. Guest-specific floors (macOS memory, Ubuntu network)
+    /// are applied later by [`Self::resolved_for`].
+    fn default() -> Self {
+        Self {
+            cpu_count: 4,
+            memory_mib: 8 * 1024,
+            disk_gib: 64,
+            network: NetworkMode::Nat,
+        }
+    }
+}
+
+impl NewMachineDefaults {
+    /// Repair values that are valid JSON but not valid machine defaults. This is
+    /// deliberately tolerant: the preferences file is presentation state and an
+    /// old or hand-edited file must not prevent the workbench from opening. The
+    /// domain still re-validates the final draft when the wizard saves.
+    pub fn normalize(&mut self) {
+        self.cpu_count = self
+            .cpu_count
+            .clamp(MachineSpec::MIN_CPU, MachineSpec::MAX_CPU);
+        self.memory_mib = self
+            .memory_mib
+            .clamp(MachineSpec::MIN_MEMORY_MIB, MachineSpec::MAX_MEMORY_MIB);
+        // The settings page and the wizard both expose memory in whole GB; keep
+        // the stored value aligned so reopening the form does not truncate it.
+        let gib = self.memory_mib.div_ceil(1024).max(1);
+        self.memory_mib = (gib * 1024).min(MachineSpec::MAX_MEMORY_MIB);
+        self.disk_gib = self
+            .disk_gib
+            .clamp(MachineSpec::MIN_DISK_GIB, MachineSpec::MAX_DISK_GIB);
+        // A global bridge default cannot name a specific host interface; each
+        // new machine asks for it in the wizard. Clear stale interface text so a
+        // renamed/removed NIC does not leak into a future draft.
+        if matches!(self.network, NetworkMode::Bridged { .. }) {
+            self.network = NetworkMode::Bridged {
+                interface: String::new(),
+            };
+        }
+    }
+
+    /// Resolve the effective starting values for one concrete guest on this
+    /// host and backend network scope.
+    ///
+    /// Precedence is deliberate: saved global defaults are tried first, then
+    /// system/availability constraints override only what would be invalid
+    /// (macOS memory floor, unsupported network mode). A host that cannot run
+    /// the guest is handled by the wizard's support gate, not by inventing a
+    /// different guest; `host` is still part of the signature so callers cannot
+    /// forget which compatibility matrix the draft is being created for.
+    pub fn resolved_for(
+        &self,
+        host: HostPlatform,
+        guest: GuestProfile,
+        scope: crate::NetworkScope,
+    ) -> Self {
+        let mut resolved = self.clone();
+        resolved.normalize();
+        let builtin = *self == Self::default();
+        let host_supports_guest =
+            host.support_level(guest) != taovm_domain::SupportLevel::Unsupported;
+
+        if guest.family == taovm_domain::GuestFamily::Macos {
+            // Keep the reviewed macOS recommendation when the user has never
+            // customized anything (old ui-state files included). Once the user
+            // has an explicit global default, only an invalid memory value is
+            // raised to the hard minimum instead of replacing a larger choice.
+            if builtin && host_supports_guest {
+                resolved.disk_gib = 100;
+            }
+            if resolved.memory_mib < MachineSpec::MACOS_MIN_MEMORY_MIB {
+                resolved.memory_mib = if builtin && host_supports_guest {
+                    16 * 1024
+                } else {
+                    12 * 1024
+                };
+            }
+        }
+
+        if !scope.supports(&resolved.network) {
+            resolved.network = scope.preferred_mode();
+        }
+        resolved
     }
 }
 
@@ -189,6 +296,10 @@ pub struct WorkbenchPreferences {
     /// 默认值和显式展开，那会把窄窗里的用户选择覆盖掉。
     #[serde(default)]
     pub metrics_expanded: Option<bool>,
+    /// 设置·默认配置保存的全局新建默认值。旧 `ui-state.json` 没有该字段时
+    /// 由 serde 使用内置默认升级，不阻止工作台打开；已有机器不读取这一项。
+    #[serde(default)]
+    pub new_machine_defaults: NewMachineDefaults,
 }
 
 impl Default for WorkbenchPreferences {
@@ -211,6 +322,7 @@ impl Default for WorkbenchPreferences {
             host_probe: HostProbeRequest::default(),
             paused_downloads: Vec::new(),
             metrics_expanded: None,
+            new_machine_defaults: NewMachineDefaults::default(),
         }
     }
 }
@@ -245,6 +357,7 @@ impl WorkbenchPreferences {
 
         self.window = self.window.and_then(WindowGeometry::sanitized);
         self.host_probe.normalize();
+        self.new_machine_defaults.normalize();
 
         // Keep the pause list bounded and unique by target. A hand-edited entry
         // with a relative path or a separator in the file name is dropped rather
@@ -1927,6 +2040,88 @@ mod tests {
             preferences.metrics_expanded, None,
             "no explicit choice until the user toggles the card"
         );
+        assert_eq!(
+            preferences.new_machine_defaults,
+            NewMachineDefaults::default()
+        );
+    }
+
+    /// Old preferences files without the new field upgrade to built-in defaults;
+    /// partial/out-of-range values are normalized instead of blocking the app.
+    #[test]
+    fn legacy_preferences_upgrade_and_normalize_new_machine_defaults() {
+        let legacy: WorkbenchPreferences = serde_json::from_str(
+            r#"{"appearance":"dark","new_machine_defaults":{"cpu_count":0,"memory_mib":512,"disk_gib":1,"network":{"mode":"bridged","interface":"old-nic"}}}"#,
+        )
+        .unwrap();
+        let partial: WorkbenchPreferences =
+            serde_json::from_str(r#"{"new_machine_defaults":{"cpu_count":6}}"#).unwrap();
+        assert_eq!(partial.new_machine_defaults.cpu_count, 6);
+        assert_eq!(partial.new_machine_defaults.memory_mib, 8 * 1024);
+        assert_eq!(partial.new_machine_defaults.disk_gib, 64);
+        assert_eq!(partial.new_machine_defaults.network, NetworkMode::Nat);
+        let mut normalized = legacy;
+        normalized.normalize();
+        let defaults = &normalized.new_machine_defaults;
+        assert_eq!(defaults.cpu_count, MachineSpec::MIN_CPU);
+        assert_eq!(defaults.memory_mib, 1024);
+        assert_eq!(defaults.disk_gib, MachineSpec::MIN_DISK_GIB);
+        assert_eq!(
+            defaults.network,
+            NetworkMode::Bridged {
+                interface: String::new()
+            }
+        );
+
+        let old: WorkbenchPreferences = serde_json::from_str("{\"sidebar_width\": 280}").unwrap();
+        assert_eq!(old.new_machine_defaults, NewMachineDefaults::default());
+        assert_eq!(old.sidebar_width, 280.);
+    }
+
+    /// Resolved defaults respect system/host availability: Ubuntu gets its only
+    /// supported network, macOS gets at least the domain memory floor, and a
+    /// supported explicit choice is preserved.
+    #[test]
+    fn defaults_resolve_against_guest_availability() {
+        let host = HostPlatform::WindowsX64;
+        let linux = GuestProfile::new(
+            taovm_domain::GuestFamily::Linux,
+            taovm_domain::GuestArch::X86_64,
+        );
+        let macos = GuestProfile::new(
+            taovm_domain::GuestFamily::Macos,
+            taovm_domain::GuestArch::Aarch64,
+        );
+        let defaults = NewMachineDefaults::default();
+        let resolved = defaults.resolved_for(host, linux, crate::NetworkScope::disconnected_only());
+        assert_eq!(resolved.network, NetworkMode::Disconnected);
+        assert_eq!(resolved.cpu_count, 4);
+
+        let mac = defaults.resolved_for(host, macos, crate::NetworkScope::nat_only());
+        assert_eq!(mac.memory_mib, 16 * 1024);
+        assert_eq!(mac.disk_gib, 100);
+        assert_eq!(mac.network, NetworkMode::Nat);
+
+        let explicit = NewMachineDefaults {
+            cpu_count: 6,
+            memory_mib: 10 * 1024,
+            disk_gib: 64,
+            network: NetworkMode::HostOnly,
+        };
+        let mac = explicit.resolved_for(host, macos, crate::NetworkScope::nat_only());
+        assert_eq!(mac.memory_mib, 12 * 1024);
+        assert_eq!(mac.disk_gib, 64, "explicit disk default stays valid");
+        assert_eq!(mac.network, NetworkMode::Nat, "unsupported mode falls back");
+        let windows = explicit.resolved_for(
+            host,
+            GuestProfile::new(
+                taovm_domain::GuestFamily::Windows,
+                taovm_domain::GuestArch::X86_64,
+            ),
+            crate::NetworkScope::unrestricted(),
+        );
+        assert_eq!(windows.cpu_count, 6);
+        assert_eq!(windows.network, NetworkMode::HostOnly);
     }
 
     /// 旧偏好文件没有 `metrics_expanded` 时必须读成 `None`（由布局自动决定首次

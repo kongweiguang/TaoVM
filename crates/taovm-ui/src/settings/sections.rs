@@ -5,6 +5,7 @@
 
 use super::SettingsView;
 use super::control;
+use super::defaults::{self, DefaultsSaveState, network_choices, same_mode};
 use super::host_environment::{self, ProbeStatus, Row, RowTone};
 use crate::{
     appearance::{self, AppearancePreference},
@@ -124,36 +125,202 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Defaults come from the domain. They are read-only until a real global
-    /// default store exists.
+    /// Global new-machine defaults. The form is deliberately compact and wraps
+    /// at the 720px minimum window; saving goes through the workbench's single
+    /// preferences queue and failures stay inline with an explicit retry.
     pub(super) fn render_defaults(&self, cx: &mut Context<Self>) -> AnyElement {
-        section(
-            cx,
-            "默认配置",
-            "新建向导使用的内置默认值；修改全局默认的存储暂不可用，当前只作为只读参考。",
-            vec![
-                fact_row(cx, "处理器", "4 核", "新建时可在向导中修改。"),
-                fact_row(
+        let parsed = self.parsed_defaults(cx);
+        let save_state = self.defaults.save_state.clone();
+        let saving = save_state == DefaultsSaveState::Saving;
+        let failed = match &save_state {
+            DefaultsSaveState::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        let dirty = parsed
+            .as_ref()
+            .is_ok_and(|draft| self.defaults.is_dirty(draft));
+        // Success is shown only while the visible draft still equals the
+        // durable baseline; an edit during a slow save stays visibly unsaved.
+        let success = save_state == DefaultsSaveState::Saved && !dirty;
+        let can_save = !saving && parsed.is_ok() && (dirty || failed.is_some());
+        let restrict_network = !self.available_default_networks.is_empty();
+
+        let mut network_buttons = h_flex().flex_wrap().items_center().gap_1();
+        let mut unavailable = Vec::new();
+        for (mode, label) in network_choices() {
+            let supported = !restrict_network
+                || self
+                    .available_default_networks
+                    .iter()
+                    .any(|available| same_mode(available, &mode));
+            if !supported {
+                unavailable.push(label);
+            }
+            let selected = same_mode(&self.defaults.network, &mode);
+            // `selected` alone is subtle on compact buttons; the explicit check
+            // mark makes the chosen mode readable at a glance without relying on
+            // color or a hover tooltip.
+            let label_text = if selected {
+                format!("✓ {label}")
+            } else {
+                label.to_owned()
+            };
+            network_buttons = network_buttons.child(
+                Button::new(format!("settings-defaults-network-{label}"))
+                    .small()
+                    .compact()
+                    .selected(selected)
+                    .disabled(!supported || saving)
+                    .label(label_text)
+                    .tooltip(if saving {
+                        "正在保存，请稍候"
+                    } else if supported {
+                        "新建向导的默认网络"
+                    } else {
+                        "当前宿主不可用"
+                    })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.choose_defaults_network(mode.clone(), cx)
+                    })),
+            );
+        }
+
+        let mut body = v_flex().w_full().gap_3();
+        body = body.child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_start()
+                .gap_3()
+                .child(defaults_field(
+                    cx,
+                    "处理器",
+                    &self.defaults_cpu_input,
+                    "核",
+                    "1–64 核",
+                    saving,
+                ))
+                .child(defaults_field(
                     cx,
                     "内存",
-                    "8 GB（macOS 16 GB）",
-                    "macOS ARM 的最小值由领域强制为 12 GB。",
-                ),
-                fact_row(cx, "磁盘", "64 GB", "只记录配置；当前不会创建虚拟磁盘。"),
-                fact_row(
+                    &self.defaults_memory_input,
+                    "GB",
+                    "macOS 至少 12 GB",
+                    saving,
+                ))
+                .child(defaults_field(
                     cx,
-                    "网络",
-                    "NAT",
-                    "桥接必须选择具体网卡，且尚未验证实际连通。",
+                    "磁盘",
+                    &self.defaults_disk_input,
+                    "GB",
+                    "仅记录配额",
+                    saving,
+                )),
+        );
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(div().text_size(px(12.)).font_medium().child("网络"))
+                .child(network_buttons)
+                .when_some(self.defaults.network_upgraded_from.as_ref(), |this, old| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().warning)
+                            .child(format!(
+                                "原「{}」不可用，已改用「{}」；保存后生效。",
+                                defaults::mode_label(old),
+                                defaults::mode_label(&self.defaults.network)
+                            )),
+                    )
+                })
+                .when(!unavailable.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("当前宿主不可用：{}。", unavailable.join("、"))),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("不同系统会按可用网络调整。"),
                 ),
-                disabled_row(
-                    cx,
-                    "保存为全局默认",
-                    "暂不可用",
-                    "暂不支持保存全局默认；新建向导仍使用内置值。",
-                ),
-            ],
-        )
+        );
+        if let Err(error) = &parsed {
+            body = body.child(defaults_error_panel(cx, "输入有误", error, None));
+        }
+        if let Some(error) = &failed {
+            let retry = Button::new("settings-defaults-retry")
+                .secondary()
+                .small()
+                .label("重试保存")
+                .disabled(saving)
+                .on_click(cx.listener(|this, _, _window, cx| this.retry_defaults(cx)))
+                .into_any_element();
+            body = body.child(defaults_error_panel(cx, "保存失败", error, Some(retry)));
+        }
+
+        let status = if saving {
+            ("正在保存…", None)
+        } else if failed.is_some() {
+            ("保存失败，可重试。", Some(cx.theme().danger))
+        } else if success {
+            ("已保存。", Some(cx.theme().success))
+        } else if dirty {
+            ("有未保存的更改。", Some(cx.theme().warning))
+        } else {
+            ("与已保存一致。", None)
+        };
+        let mut save_row = h_flex().w_full().flex_wrap().items_center().gap_3();
+        save_row = save_row.child(
+            Button::new("settings-defaults-save")
+                .primary()
+                .small()
+                .label(if saving {
+                    "正在保存…"
+                } else {
+                    "保存默认配置"
+                })
+                .disabled(!can_save)
+                .tooltip(if saving {
+                    "正在保存，请稍候"
+                } else if parsed.is_err() {
+                    "先修正上方输入"
+                } else if !can_save {
+                    "没有未保存的更改"
+                } else {
+                    "保存为新建虚拟机的初始值"
+                })
+                .on_click(cx.listener(|this, _, _window, cx| this.save_defaults(cx))),
+        );
+        save_row = save_row.child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(status.1.unwrap_or(cx.theme().muted_foreground))
+                .child(status.0),
+        );
+        body = body.child(save_row).child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(cx.theme().muted_foreground)
+                .child("只影响新建虚拟机，不改变已有配置。"),
+        );
+
+        v_flex()
+            .w_full()
+            .gap_4()
+            .child(section_heading(cx, "默认配置", "仅作为新建向导的初始值。"))
+            .child(components::card(cx).child(v_flex().p_4().gap_3().child(body)))
+            .into_any_element()
     }
 
     /// Storage facts are real: the path was chosen by the entry point.
@@ -397,7 +564,7 @@ impl SettingsView {
                     cx,
                     "默认模式",
                     "按系统能力",
-                    "Ubuntu x64 仅断开；macOS 为 NAT。新建向导会按所选系统收敛默认值，不可用项保留并说明原因。",
+                    "Ubuntu x64 仅断开；macOS 为 NAT。新建向导会按所选系统调整，不可用项保留并说明原因。",
                 ),
                 fact_row(
                     cx,
@@ -1319,8 +1486,8 @@ impl SettingsView {
                         .child(fact_row_inner(
                             cx,
                             "当前可用功能",
-                            "配置存储、工作台、全新安装与正常运行、本地 CLI/MCP 控制",
-                            "快照、剪贴板、文件传输与单应用窗口仍未接入；AI 控制入口默认关闭。",
+                            "配置与镜像管理、安装与生命周期、文本剪贴板、本地 CLI/MCP 控制",
+                            "图片/文件剪贴板、文件传输与独立应用窗口尚未就绪；AI 控制默认关闭。",
                         ))
                         .child(fact_row_inner(
                             cx,
@@ -1338,6 +1505,100 @@ impl SettingsView {
             )
             .into_any_element()
     }
+}
+
+/// One compact numeric input block on the defaults page. `flex_1` with a small
+/// min width lets the three blocks wrap at the 720px minimum window instead of
+/// squeezing inputs off-screen.
+fn defaults_field(
+    cx: &App,
+    label: &'static str,
+    input: &Entity<InputState>,
+    suffix: &'static str,
+    help: &'static str,
+    disabled: bool,
+) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w(px(140.))
+        .gap_1()
+        .child(div().text_size(px(12.)).font_medium().child(label))
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(Input::new(input).small().w(px(96.)).disabled(disabled))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(suffix),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .text_color(cx.theme().muted_foreground)
+                .child(help),
+        )
+        .into_any_element()
+}
+
+/// Inline defaults error panel. The classified code stays visible for bug
+/// reports; Retry is appended only for a real save failure, not for bad input.
+fn defaults_error_panel(
+    cx: &App,
+    title: &'static str,
+    error: &crate::error::UiError,
+    retry: Option<AnyElement>,
+) -> AnyElement {
+    let mut text = v_flex()
+        .flex_1()
+        .min_w(px(180.))
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_medium()
+                .text_color(cx.theme().danger)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(cx.theme().danger)
+                .child(error.message.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_family("Cascadia Mono")
+                .text_color(cx.theme().muted_foreground)
+                .child(error.code.clone()),
+        );
+    if let Some(hint) = &error.hint {
+        text = text.child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(17.))
+                .text_color(cx.theme().muted_foreground)
+                .child(hint.clone()),
+        );
+    }
+    let mut panel = h_flex()
+        .w_full()
+        .items_start()
+        .gap_3()
+        .p_3()
+        .rounded(px(8.))
+        .bg(cx.theme().danger.alpha(0.08))
+        .child(text);
+    if let Some(retry) = retry {
+        panel = panel.child(retry);
+    }
+    panel.into_any_element()
 }
 
 /// Compact label/value row for the runtime import card. Values are user data

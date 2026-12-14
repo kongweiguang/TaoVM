@@ -35,7 +35,12 @@ use crate::{
     appearance::{self, AppearancePreference},
     error::UiError,
     model::{BackgroundWork, restored_selection},
-    settings::HostProbeInputs,
+    settings::{
+        HostProbeInputs,
+        defaults::{
+            DefaultsPersistence, DefaultsSaveFeedback, DefaultsSaveRequest, DefaultsSaveState,
+        },
+    },
     shortcuts,
 };
 use ::gpui::{
@@ -391,6 +396,15 @@ pub struct Workbench {
     pref_save_in_flight: bool,
     pref_dirty: bool,
     pref_error: Option<UiError>,
+    /// Last defaults-save request id handled from the settings window. The id
+    /// comes from a process-wide counter so reopened settings windows cannot
+    /// collide with an older handled request.
+    last_defaults_request_id: u64,
+    /// Durable vs pending defaults state. Pending values are overlaid only on
+    /// the write snapshot, never in `preferences`/`PreferencesSnapshot`; a
+    /// successful containing write promotes them immediately so later coalesced
+    /// failures cannot roll back an already durable value.
+    defaults_persistence: DefaultsPersistence,
     search_focus_pending: bool,
     wizard_window: Option<AnyWindowHandle>,
     settings_window: Option<AnyWindowHandle>,
@@ -598,6 +612,44 @@ impl Workbench {
         });
         subscriptions.push(host_probe_subscription);
 
+        // The settings window cannot write the preferences file directly without
+        // risking stale full-snapshot writes. It publishes an explicit save
+        // request with a monotonic id; the workbench remains the single writer
+        // and reports the durable outcome back through DefaultsSaveFeedback.
+        cx.set_global(DefaultsSaveRequest::default());
+        cx.set_global(DefaultsSaveFeedback::default());
+        let defaults_save_subscription = cx.observe_global::<DefaultsSaveRequest>(|this, cx| {
+            let request = cx.global::<DefaultsSaveRequest>().clone();
+            if request.request_id == 0 || request.request_id == this.last_defaults_request_id {
+                return;
+            }
+            this.last_defaults_request_id = request.request_id;
+            if !this
+                .defaults_persistence
+                .accept(request.request_id, request.defaults)
+            {
+                let state = DefaultsSaveState::Failed(
+                    UiError::new(
+                        "TAOVM_DEFAULTS_BUSY",
+                        "上一份默认配置仍在保存",
+                        Some("等待保存完成后再试"),
+                    )
+                    .retryable(),
+                );
+                cx.set_global(DefaultsSaveFeedback {
+                    request_id: request.request_id,
+                    state,
+                });
+                return;
+            }
+            // Always schedule a write on an explicit save, even when the value
+            // equals committed defaults: after a previous failure the disk may
+            // still hold the old value, so Retry must hit the preferences file.
+            this.persist_preferences(cx);
+            cx.notify();
+        });
+        subscriptions.push(defaults_save_subscription);
+
         // Main-window close is guarded here: a dirty config draft, an open
         // wizard, or an in-flight mutation must not be discarded by the OS close
         // button. The desktop entry only handles the already-approved quit.
@@ -637,6 +689,8 @@ impl Workbench {
             preferences.metrics_expanded,
             initial_metrics.tight || initial_metrics.compact_height,
         );
+        let defaults_persistence =
+            DefaultsPersistence::new(preferences.new_machine_defaults.clone());
         let workbench = Self {
             backend,
             control,
@@ -703,6 +757,8 @@ impl Workbench {
             pref_save_in_flight: false,
             pref_dirty: false,
             pref_error: None,
+            last_defaults_request_id: 0,
+            defaults_persistence,
             search_focus_pending: false,
             wizard_window: None,
             settings_window: None,
@@ -1541,6 +1597,9 @@ impl Workbench {
     fn persist_preferences(&mut self, cx: &mut Context<Self>) {
         self.preferences.generation = self.preferences.generation.wrapping_add(1);
         self.pref_dirty = true;
+        // Committed snapshot only: any pending defaults overlay belongs solely
+        // to the file write below and must stay invisible to wizard/settings
+        // until the containing write succeeds.
         cx.set_global(PreferencesSnapshot(self.preferences.clone()));
         if self.pref_save_in_flight {
             return;
@@ -1548,19 +1607,54 @@ impl Workbench {
         self.pref_dirty = false;
         self.pref_save_in_flight = true;
         let backend = self.backend.clone();
-        let preferences = self.preferences.clone();
+        let mut preferences = self.preferences.clone();
+        let included_defaults = self
+            .defaults_persistence
+            .overlay_for_write(&mut preferences);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { backend.save_preferences(&preferences) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pref_save_in_flight = false;
-                match result {
-                    Ok(()) => this.pref_error = None,
-                    Err(error) => this.pref_error = Some(error.into()),
+                let outcome: Result<(), UiError> = match result {
+                    Ok(()) => {
+                        this.pref_error = None;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let error = UiError::from(error);
+                        this.pref_error = Some(error.clone());
+                        Err(error)
+                    }
+                };
+                if outcome.is_ok()
+                    && let Some((request_id, defaults)) = this
+                        .defaults_persistence
+                        .on_write_succeeded(included_defaults)
+                {
+                    // Promote immediately when the write that carried the
+                    // pending value is durable, even if another coalesced write
+                    // is still queued. A later failed write must never roll back
+                    // a value the file already has.
+                    this.preferences.new_machine_defaults = defaults;
+                    cx.set_global(PreferencesSnapshot(this.preferences.clone()));
+                    cx.set_global(DefaultsSaveFeedback {
+                        request_id,
+                        state: DefaultsSaveState::Saved,
+                    });
                 }
                 if this.pref_dirty {
                     this.persist_preferences(cx);
+                } else if let Err(error) = &outcome {
+                    // Only a settled failure with no queued retry rejects the
+                    // pending request; committed defaults were never touched.
+                    if let Some(request_id) = this.defaults_persistence.on_queue_failed() {
+                        cx.set_global(DefaultsSaveFeedback {
+                            request_id,
+                            state: DefaultsSaveState::Failed(error.clone()),
+                        });
+                    }
                 }
                 cx.notify();
             });

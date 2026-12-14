@@ -259,6 +259,57 @@ mod tests {
         assert!(path.is_dir());
     }
 
+    /// Global new-machine defaults round-trip through the preferences file and
+    /// old files without the field load with built-in defaults.
+    #[test]
+    fn new_machine_defaults_round_trip_and_legacy_file_loads_defaults() {
+        let temp = TempDir::new("new-defaults");
+        let path = temp.0.join("ui-state.json");
+        fs::write(&path, br#"{"appearance":"dark"}"#).unwrap();
+        let preferences = PreferencesFile::in_root(&temp.0);
+        let legacy = preferences.load().unwrap();
+        assert_eq!(
+            legacy.new_machine_defaults,
+            taovm_application::NewMachineDefaults::default()
+        );
+
+        let value = WorkbenchPreferences {
+            new_machine_defaults: taovm_application::NewMachineDefaults {
+                cpu_count: 6,
+                memory_mib: 12 * 1024,
+                disk_gib: 128,
+                network: taovm_domain::NetworkMode::Disconnected,
+            },
+            ..WorkbenchPreferences::default()
+        };
+        preferences.save(&value).unwrap();
+        let loaded = preferences.load().unwrap();
+        assert_eq!(loaded.new_machine_defaults, value.new_machine_defaults);
+    }
+
+    /// A failed save can be retried after the path recovers; the second save
+    /// writes the requested defaults without stale generation rejection.
+    #[test]
+    fn failed_preferences_save_can_be_retried() {
+        let temp = TempDir::new("retry-save");
+        let path = temp.0.join("ui-state.json");
+        fs::create_dir(&path).unwrap();
+        let preferences = PreferencesFile::in_root(&temp.0);
+        let failed = preferences
+            .save(&WorkbenchPreferences::default())
+            .unwrap_err();
+        assert_eq!(failed.code(), StoreErrorCode::UnsafePath);
+        fs::remove_dir(&path).unwrap();
+        let mut retry = WorkbenchPreferences {
+            generation: 1,
+            ..WorkbenchPreferences::default()
+        };
+        retry.new_machine_defaults.cpu_count = 8;
+        preferences.save(&retry).unwrap();
+        let loaded = preferences.load().unwrap();
+        assert_eq!(loaded.new_machine_defaults.cpu_count, 8);
+    }
+
     /// A slow background save must not overwrite a newer generation. This is the
     /// close-flush race observed in review, tested at the storage boundary.
     #[test]

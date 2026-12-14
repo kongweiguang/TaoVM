@@ -28,6 +28,7 @@ use taovm_application::{CancelToken, ControlFeedback, LocalControlHost, Workbenc
 use taovm_domain::HostPlatform;
 
 mod control;
+pub(crate) mod defaults;
 mod host_environment;
 mod runtime_setup;
 mod sections;
@@ -103,7 +104,7 @@ impl SettingsSection {
         match self {
             Self::General => "启动 窗口 语言 托盘 恢复",
             Self::Appearance => "浅色 深色 跟随系统 主题 减少动画 密度",
-            Self::Defaults => "默认 处理器 内存 磁盘 网络 新建",
+            Self::Defaults => "默认配置 全局 新建 处理器 内存 磁盘 网络 保存",
             Self::Storage => "数据目录 存储 磁盘 清理 迁移",
             Self::Runtime => "运行环境 运行时 固件 驱动 加速 诊断",
             Self::Network => "nat 桥接 网卡 端口 代理 网络",
@@ -178,9 +179,22 @@ pub struct SettingsView {
     runtime_setup: runtime_setup::RuntimeSetupState,
     runtime_dir_input: Entity<InputState>,
     firmware_input: Entity<InputState>,
+    defaults: defaults::DefaultsEditor,
+    defaults_cpu_input: Entity<InputState>,
+    defaults_memory_input: Entity<InputState>,
+    defaults_disk_input: Entity<InputState>,
+    available_default_networks: Vec<taovm_domain::NetworkMode>,
+    /// Committed defaults received while this window was open; applied to the
+    /// input entities on the next render, which is the only place with a Window.
+    defaults_sync_pending: Option<taovm_application::NewMachineDefaults>,
     _search_subscription: Subscription,
     _pair_code_subscription: Subscription,
     _client_name_subscription: Subscription,
+    _defaults_cpu_subscription: Subscription,
+    _defaults_memory_subscription: Subscription,
+    _defaults_disk_subscription: Subscription,
+    _defaults_feedback_subscription: Subscription,
+    _defaults_snapshot_subscription: Subscription,
 }
 
 impl SettingsView {
@@ -226,6 +240,108 @@ impl SettingsView {
         if let Some(firmware) = host_probe_request.firmware_paths.first().cloned() {
             firmware_input.update(cx, |state, cx| state.set_value(firmware, window, cx));
         }
+        // Global new-machine defaults came from the same preferences snapshot the
+        // workbench already loaded. Read it here instead of seeding another copy
+        // through SettingsSeed, so old callers need no extra argument and the
+        // values cannot diverge from the persisted file.
+        let persisted_defaults = cx
+            .try_global::<crate::workbench::PreferencesSnapshot>()
+            .map(|snapshot| snapshot.0.new_machine_defaults.clone())
+            .unwrap_or_default();
+        let guest_scopes = defaults::host_guest_scopes(backend.as_ref());
+        let available_default_networks = defaults::available_networks(host, &guest_scopes);
+        let defaults_editor =
+            defaults::DefaultsEditor::new(persisted_defaults, &available_default_networks);
+        let defaults_cpu_input = cx.new(|cx| InputState::new(window, cx).placeholder("核"));
+        defaults_cpu_input.update(cx, |state, cx| {
+            state.set_value(defaults_editor.baseline.cpu_count.to_string(), window, cx)
+        });
+        let defaults_memory_input = cx.new(|cx| InputState::new(window, cx).placeholder("GB"));
+        defaults_memory_input.update(cx, |state, cx| {
+            state.set_value(
+                (defaults_editor.baseline.memory_mib / 1024).to_string(),
+                window,
+                cx,
+            )
+        });
+        let defaults_disk_input = cx.new(|cx| InputState::new(window, cx).placeholder("GB"));
+        defaults_disk_input.update(cx, |state, cx| {
+            state.set_value(defaults_editor.baseline.disk_gib.to_string(), window, cx)
+        });
+        // The settings window only observes the workbench-owned result; creating a
+        // default here lets the page open in isolation without panicking on the
+        // first render, while the workbench replaces it when the save settles.
+        if cx.try_global::<defaults::DefaultsSaveFeedback>().is_none() {
+            cx.set_global(defaults::DefaultsSaveFeedback::default());
+        }
+        if cx
+            .try_global::<crate::workbench::PreferencesSnapshot>()
+            .is_none()
+        {
+            cx.set_global(crate::workbench::PreferencesSnapshot(
+                taovm_application::WorkbenchPreferences::default(),
+            ));
+        }
+        let defaults_cpu_subscription = cx.subscribe_in(
+            &defaults_cpu_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.defaults.on_edit();
+                    cx.notify();
+                }
+            },
+        );
+        let defaults_memory_subscription = cx.subscribe_in(
+            &defaults_memory_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.defaults.on_edit();
+                    cx.notify();
+                }
+            },
+        );
+        let defaults_disk_subscription = cx.subscribe_in(
+            &defaults_disk_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.defaults.on_edit();
+                    cx.notify();
+                }
+            },
+        );
+        let defaults_feedback_subscription =
+            cx.observe_global::<defaults::DefaultsSaveFeedback>(|this, cx| {
+                let feedback = cx.global::<defaults::DefaultsSaveFeedback>().clone();
+                let current = this.parsed_defaults(cx).ok();
+                if this.defaults.apply_feedback(&feedback, current.as_ref()) {
+                    cx.notify();
+                }
+            });
+        // A save started before this window opened may commit later; observe the
+        // durable snapshot so a reopened settings window never stays on an old
+        // baseline and never treats an uncommitted value as saved.
+        let defaults_snapshot_subscription = cx
+            .observe_global::<crate::workbench::PreferencesSnapshot>(|this, cx| {
+                let committed = cx
+                    .global::<crate::workbench::PreferencesSnapshot>()
+                    .0
+                    .new_machine_defaults
+                    .clone();
+                if this.defaults.baseline == committed {
+                    return;
+                }
+                let current = this.parsed_defaults(cx).ok();
+                if this
+                    .defaults
+                    .sync_from_store(committed.clone(), current.as_ref())
+                {
+                    this.defaults_sync_pending = Some(committed);
+                }
+                cx.notify();
+            });
         let subscription = cx.subscribe_in(
             &search,
             window,
@@ -324,9 +440,20 @@ impl SettingsView {
             runtime_setup: runtime_setup::RuntimeSetupState::default(),
             runtime_dir_input,
             firmware_input,
+            defaults: defaults_editor,
+            defaults_cpu_input,
+            defaults_memory_input,
+            defaults_disk_input,
+            available_default_networks,
+            defaults_sync_pending: None,
             _search_subscription: subscription,
             _pair_code_subscription: pair_code_subscription,
             _client_name_subscription: client_name_subscription,
+            _defaults_cpu_subscription: defaults_cpu_subscription,
+            _defaults_memory_subscription: defaults_memory_subscription,
+            _defaults_disk_subscription: defaults_disk_subscription,
+            _defaults_feedback_subscription: defaults_feedback_subscription,
+            _defaults_snapshot_subscription: defaults_snapshot_subscription,
         }
     }
 
@@ -645,6 +772,63 @@ impl SettingsView {
         }
     }
 
+    /// Parse the current defaults form using the same validation rules as the
+    /// domain. Rendering calls this to show an inline error and disable Save;
+    /// the click handler uses it again right before sending the request.
+    fn parsed_defaults(&self, cx: &App) -> Result<taovm_application::NewMachineDefaults, UiError> {
+        let cpu = self.defaults_cpu_input.read(cx).value().to_string();
+        let memory = self.defaults_memory_input.read(cx).value().to_string();
+        let disk = self.defaults_disk_input.read(cx).value().to_string();
+        self.defaults.parse(&cpu, &memory, &disk)
+    }
+
+    /// Send the current draft to the workbench-owned preferences queue. The
+    /// result arrives later through [`defaults::DefaultsSaveFeedback`]; the UI
+    /// shows a saving state immediately so double clicks cannot queue twice.
+    pub(super) fn save_defaults(&mut self, cx: &mut Context<Self>) {
+        if self.defaults.save_state == defaults::DefaultsSaveState::Saving {
+            return;
+        }
+        let Ok(draft) = self.parsed_defaults(cx) else {
+            cx.notify();
+            return;
+        };
+        let request_id = self.defaults.begin_save(draft.clone());
+        cx.set_global(defaults::DefaultsSaveRequest {
+            request_id,
+            defaults: draft,
+        });
+        cx.notify();
+    }
+
+    /// Retry the exact last submitted defaults after a visible save failure.
+    pub(super) fn retry_defaults(&mut self, cx: &mut Context<Self>) {
+        if self.defaults.save_state == defaults::DefaultsSaveState::Saving {
+            return;
+        }
+        if let Some((request_id, defaults)) = self.defaults.retry() {
+            cx.set_global(defaults::DefaultsSaveRequest {
+                request_id,
+                defaults,
+            });
+            cx.notify();
+        }
+    }
+
+    /// Choose one default network mode; availability is filtered in rendering,
+    /// and the editor remembers the explicit choice against later family changes.
+    pub(super) fn choose_defaults_network(
+        &mut self,
+        network: taovm_domain::NetworkMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.defaults.save_state == defaults::DefaultsSaveState::Saving {
+            return;
+        }
+        self.defaults.choose_network(network);
+        cx.notify();
+    }
+
     /// 当前搜索词；空值表示按分类显示。
     fn query(&self, cx: &App) -> String {
         self.search.read(cx).value().trim().to_lowercase()
@@ -817,6 +1001,18 @@ impl Render for SettingsView {
         if std::mem::take(&mut self.clear_pair_code_pending) {
             self.pair_code_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if let Some(defaults) = self.defaults_sync_pending.take() {
+            self.defaults.network = defaults.network.clone();
+            self.defaults_cpu_input.update(cx, |state, cx| {
+                state.set_value(defaults.cpu_count.to_string(), window, cx)
+            });
+            self.defaults_memory_input.update(cx, |state, cx| {
+                state.set_value((defaults.memory_mib / 1024).to_string(), window, cx)
+            });
+            self.defaults_disk_input.update(cx, |state, cx| {
+                state.set_value(defaults.disk_gib.to_string(), window, cx)
+            });
         }
         // First-frame probe start happens in the deferred callback registered by
         // the constructor, so render never spawns a task.

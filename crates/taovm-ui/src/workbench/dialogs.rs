@@ -127,8 +127,20 @@ impl Workbench {
         let options = child_window_options(parent, "新建虚拟机", 900., 716., 640., 560.);
         let weak = cx.entity().downgrade();
         let parent_window = window.window_handle();
+        let defaults = self.preferences.new_machine_defaults.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| WizardView::new(window, cx, backend, weak, parent_window, host, names))
+            cx.new(|cx| {
+                WizardView::new(
+                    window,
+                    cx,
+                    backend,
+                    weak,
+                    parent_window,
+                    host,
+                    defaults,
+                    names,
+                )
+            })
         }) {
             Ok((handle, _)) => {
                 self.wizard_window = Some(handle);
@@ -532,6 +544,13 @@ fn row(
     components::info_row(cx, label, value, mono)
 }
 
+/// Concise current product summary shared by the F1 About dialog. It avoids
+/// enumerating stale subsystem statuses; capabilities not yet wired stay named
+/// as not ready without claiming implemented ones are missing.
+pub(super) const ABOUT_SUMMARY: &str = "TaoVM 是本地优先的虚拟机工作台，支持配置与镜像管理、安装与生命周期管理、\
+     只读桌面观察、文本剪贴板与本地 MCP 控制。\
+     图片/文件剪贴板、文件传输和独立应用窗口尚未就绪。";
+
 /// About content. Static and cheap, rebuilt only while the dialog exists.
 fn about_content(cx: &App) -> impl IntoElement {
     v_flex()
@@ -558,12 +577,7 @@ fn about_content(cx: &App) -> impl IntoElement {
                 .text_size(px(12.))
                 .line_height(px(18.))
                 .text_color(cx.theme().muted_foreground)
-                .child(
-                    "TaoVM 是本地优先的虚拟机工作台。当前版本提供配置存储、工作台、\
-                     主题、建机配置、运行环境绑定、安装监督与正常运行（启动/暂停/继续/重启/关机）；\
-                     桌面窗口是 QMP 单帧观察，不含原生桌面采集；Tools 已支持首次配对与撤销，\
-                     剪贴板/文件传输与 MCP 仍未接入。",
-                ),
+                .child(ABOUT_SUMMARY),
         )
         .child(div().h(px(1.)).w_full().bg(cx.theme().border))
         .child(
@@ -639,4 +653,21 @@ fn child_window_options(
         ..TitleBar::title_bar_options()
     });
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ABOUT_SUMMARY;
+
+    /// F1 About must not regress to the stale denial of text clipboard and MCP
+    /// support, while still being concise about not-ready subsystems.
+    #[test]
+    fn about_summary_matches_current_capabilities() {
+        assert!(ABOUT_SUMMARY.contains("文本剪贴板"));
+        assert!(ABOUT_SUMMARY.contains("本地 MCP 控制"));
+        assert!(!ABOUT_SUMMARY.contains("MCP 仍未接入"));
+        assert!(!ABOUT_SUMMARY.contains("剪贴板/文件传输与 MCP"));
+        assert!(ABOUT_SUMMARY.contains("图片/文件剪贴板"));
+        assert!(ABOUT_SUMMARY.contains("尚未就绪"));
+    }
 }

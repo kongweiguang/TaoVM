@@ -38,7 +38,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
-use taovm_application::WorkbenchBackend;
+use taovm_application::{NetworkScope, NewMachineDefaults, WorkbenchBackend};
 use taovm_domain::{
     ClipboardPolicy, GuestArch, GuestFamily, GuestProfile, HostPlatform, ImageBinding, MachineSpec,
     NetworkMode, SupportLevel,
@@ -111,6 +111,14 @@ pub struct WizardView {
     parent: WeakEntity<Workbench>,
     parent_window: AnyWindowHandle,
     host: HostPlatform,
+    defaults: NewMachineDefaults,
+    cpu_edited: bool,
+    memory_edited: bool,
+    disk_edited: bool,
+    network_edited: bool,
+    last_auto_cpu: String,
+    last_auto_memory: String,
+    last_auto_disk: String,
     existing_names: Vec<String>,
     step: usize,
     family: GuestFamily,
@@ -149,6 +157,12 @@ pub struct WizardView {
 impl WizardView {
     /// Build the draft from the current host and the names already in the list.
     /// The initial name is unique when a default would collide.
+    ///
+    /// GPUI constructors already take both `window` and `cx`; the remaining
+    /// explicit seeds keep the window, parent, host, defaults and existing-name
+    /// snapshot visible at the single call site instead of hiding them in a
+    /// mutable builder.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -156,20 +170,28 @@ impl WizardView {
         parent: WeakEntity<Workbench>,
         parent_window: AnyWindowHandle,
         host: HostPlatform,
+        mut defaults: NewMachineDefaults,
         existing_names: Vec<String>,
     ) -> Self {
         let family = GuestFamily::Windows;
         let arch = GuestArch::X86_64;
         let suggested = suggest_name(family, &existing_names);
         let name = text_input(window, cx, "虚拟机名称", &suggested);
-        let cpu = text_input(window, cx, "核", "4");
-        let memory_gb = text_input(window, cx, "GB", "8");
-        let disk_gb = text_input(window, cx, "GB", "64");
+        // The persisted global defaults are resolved through host/guest/backend
+        // availability before they become the draft. A saved value that would
+        // be rejected (e.g. NAT on Ubuntu x64) is never shown as an initial draft.
+        defaults.normalize();
+        let guest = GuestProfile::new(family, arch);
+        let network_scope = backend.network_scope_for(guest);
+        let resolved = defaults.resolved_for(host, guest, network_scope);
+        let cpu_value = resolved.cpu_count.to_string();
+        let memory_value = (resolved.memory_mib / 1024).to_string();
+        let disk_value = resolved.disk_gib.to_string();
+        let cpu = text_input(window, cx, "核", &cpu_value);
+        let memory_gb = text_input(window, cx, "GB", &memory_value);
+        let disk_gb = text_input(window, cx, "GB", &disk_value);
         let bridge = text_input(window, cx, "网卡名称", "");
-        // 默认网络必须按后端能力取：Linux 只支持断开，不能先生成 NAT 再被拒绝。
-        let network = backend
-            .network_scope_for(GuestProfile::new(family, arch))
-            .preferred_mode();
+        let network = resolved.network.clone();
         let local_path = text_input(window, cx, "本地 IPSW 或 ISO 的绝对路径", "");
         let focus_handle = cx.focus_handle();
 
@@ -181,6 +203,42 @@ impl WizardView {
                     let value = this.name.read(cx).value().to_owned();
                     if value != this.last_suggested {
                         this.name_user_edited = true;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let cpu_subscription = cx.subscribe_in(
+            &cpu,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if this.cpu.read(cx).value() != this.last_auto_cpu {
+                        this.cpu_edited = true;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let memory_subscription = cx.subscribe_in(
+            &memory_gb,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if this.memory_gb.read(cx).value() != this.last_auto_memory {
+                        this.memory_edited = true;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let disk_subscription = cx.subscribe_in(
+            &disk_gb,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if this.disk_gb.read(cx).value() != this.last_auto_disk {
+                        this.disk_edited = true;
                     }
                     cx.notify();
                 }
@@ -203,6 +261,14 @@ impl WizardView {
             parent,
             parent_window,
             host,
+            defaults,
+            cpu_edited: false,
+            memory_edited: false,
+            disk_edited: false,
+            network_edited: false,
+            last_auto_cpu: cpu_value,
+            last_auto_memory: memory_value,
+            last_auto_disk: disk_value,
             existing_names,
             step: 0,
             family,
@@ -233,7 +299,12 @@ impl WizardView {
             image_notice: None,
             focus_handle,
             scroll: ScrollHandle::new(),
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![
+                subscription,
+                cpu_subscription,
+                memory_subscription,
+                disk_subscription,
+            ],
         };
         // The catalog is read after the entity exists, so a slow or broken library
         // never blocks the window from opening. Step 2 shows loading/error state.
@@ -325,57 +396,92 @@ impl WizardView {
         } else {
             GuestArch::X86_64
         };
-        if family == GuestFamily::Macos {
-            if self
-                .memory_gb
-                .read(cx)
-                .value()
-                .trim()
-                .parse::<u64>()
-                .is_ok_and(|value| value < 12)
-            {
-                self.memory_gb
-                    .update(cx, |state, cx| state.set_value("16", window, cx));
-            }
-            let disk = self.disk_gb.read(cx).value().trim().to_owned();
-            if disk.is_empty() || disk == "64" {
-                self.disk_gb
-                    .update(cx, |state, cx| state.set_value("100", window, cx));
-            }
-        }
         if !self.name_user_edited {
             let suggested = suggest_name(family, &self.existing_names);
             self.last_suggested = suggested.clone();
             self.name
                 .update(cx, |state, cx| state.set_value(suggested, window, cx));
         }
-        self.reconcile_network_scope();
+        self.reconcile_resources_for_guest(window, cx);
         self.reconcile_image_selection();
         self.error = None;
         cx.notify();
     }
 
     /// Switch the architecture for non-macOS families. macOS never exposes this.
-    fn set_arch(&mut self, arch: GuestArch, cx: &mut Context<Self>) {
+    fn set_arch(&mut self, arch: GuestArch, window: &mut Window, cx: &mut Context<Self>) {
         if self.family != GuestFamily::Macos {
             self.arch = arch;
-            self.reconcile_network_scope();
+            self.reconcile_resources_for_guest(window, cx);
             self.reconcile_image_selection();
             self.error = None;
             cx.notify();
         }
     }
 
-    /// 家族/架构变化后，把“当前网络”收敛到该家族实际支持的模式。
-    ///
-    /// 只在不支持时才切换，用户显式选过的合法模式保持不变。
-    fn reconcile_network_scope(&mut self) {
-        let scope = self
-            .backend
-            .network_scope_for(GuestProfile::new(self.family, self.arch));
-        if !scope.supports(&self.network) {
-            self.network = scope.preferred_mode();
+    /// Choose a network mode explicitly in step 3. This marks the field as
+    /// user-edited so later family/arch changes keep a supported explicit mode
+    /// instead of replacing it with the global default again.
+    fn select_network(&mut self, network: NetworkMode, cx: &mut Context<Self>) {
+        self.network = network;
+        self.network_edited = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Reconcile the wizard draft after a family/arch change. Unedited fields
+    /// follow the resolved global defaults; explicit user values stay unless
+    /// unavailable for the selected guest (macOS memory floor, unsupported
+    /// network). Applying values updates `last_auto_*` first so the Change
+    /// subscription does not mistake programmatic writes for user edits.
+    fn reconcile_resources_for_guest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let guest = GuestProfile::new(self.family, self.arch);
+        let scope = self.backend.network_scope_for(guest);
+        let resolved = self.defaults.resolved_for(self.host, guest, scope);
+        let current = WizardResources {
+            cpu: self.cpu.read(cx).value().to_string(),
+            memory_gb: self.memory_gb.read(cx).value().to_string(),
+            disk_gb: self.disk_gb.read(cx).value().to_string(),
+            network: self.network.clone(),
+        };
+        let edited = WizardEditedResources {
+            cpu: self.cpu_edited,
+            memory: self.memory_edited,
+            disk: self.disk_edited,
+            network: self.network_edited,
+        };
+        let next = reconcile_wizard_resources(&current, edited, &resolved, scope, self.family);
+        if next.cpu != current.cpu {
+            if !self.cpu_edited {
+                self.last_auto_cpu = next.cpu.clone();
+            }
+            let value = next.cpu.clone();
+            self.cpu
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        } else if !self.cpu_edited {
+            self.last_auto_cpu = next.cpu;
         }
+        if next.memory_gb != current.memory_gb {
+            if !self.memory_edited {
+                self.last_auto_memory = next.memory_gb.clone();
+            }
+            let value = next.memory_gb.clone();
+            self.memory_gb
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        } else if !self.memory_edited {
+            self.last_auto_memory = next.memory_gb;
+        }
+        if next.disk_gb != current.disk_gb {
+            if !self.disk_edited {
+                self.last_auto_disk = next.disk_gb.clone();
+            }
+            let value = next.disk_gb.clone();
+            self.disk_gb
+                .update(cx, |state, cx| state.set_value(value, window, cx));
+        } else if !self.disk_edited {
+            self.last_auto_disk = next.disk_gb;
+        }
+        self.network = next.network;
     }
 
     /// Read the catalog for step 2. Runs in the background; only the read model is
@@ -1226,6 +1332,71 @@ impl Render for WizardView {
     }
 }
 
+/// Raw resource fields before they are parsed into a `MachineSpec`. Keeping
+/// them as text preserves invalid user input for inline validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WizardResources {
+    cpu: String,
+    memory_gb: String,
+    disk_gb: String,
+    network: NetworkMode,
+}
+
+/// Which resource fields the user changed explicitly. Unedited fields follow
+/// the resolved global/system defaults; explicit values survive family/arch
+/// changes as long as they remain available for the selected guest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WizardEditedResources {
+    cpu: bool,
+    memory: bool,
+    disk: bool,
+    network: bool,
+}
+
+/// Compute the next draft resource values for a guest change.
+///
+/// Precedence: explicit user input is kept when valid; only a hard system
+/// constraint (macOS memory floor, network unavailable for the guest) replaces
+/// it. Untouched fields follow the resolved global defaults, which already
+/// applied host/guest availability.
+fn reconcile_wizard_resources(
+    current: &WizardResources,
+    edited: WizardEditedResources,
+    resolved: &NewMachineDefaults,
+    scope: NetworkScope,
+    family: GuestFamily,
+) -> WizardResources {
+    let mut next = current.clone();
+    if !edited.cpu {
+        next.cpu = resolved.cpu_count.to_string();
+    }
+    if !edited.memory {
+        next.memory_gb = (resolved.memory_mib / 1024).to_string();
+    } else if family == GuestFamily::Macos {
+        // Even an explicit memory value below the macOS hard floor cannot be
+        // saved; move to the resolved recommendation/minimum instead of letting
+        // the user discover it only on the final preflight.
+        if let Ok(value) = current.memory_gb.trim().parse::<u64>()
+            && value < 12
+        {
+            next.memory_gb = (resolved.memory_mib / 1024).max(12).to_string();
+        }
+    }
+    if !edited.disk {
+        next.disk_gb = resolved.disk_gib.to_string();
+    }
+    next.network = if edited.network {
+        if scope.supports(&current.network) {
+            current.network.clone()
+        } else {
+            scope.preferred_mode()
+        }
+    } else {
+        resolved.network.clone()
+    };
+    next
+}
+
 /// Small label/help/control block used by the hardware step.
 fn parse_number<T>(value: &str, field: &'static str) -> Result<T, UiError>
 where
@@ -1285,7 +1456,77 @@ fn text_input(
 
 #[cfg(test)]
 mod tests {
-    use super::{GuestFamily, parse_number, suggest_name};
+    use super::{
+        GuestFamily, NetworkMode, NetworkScope, NewMachineDefaults, WizardEditedResources,
+        WizardResources, parse_number, reconcile_wizard_resources, suggest_name,
+    };
+
+    /// A family/arch change updates untouched fields from the resolved defaults,
+    /// while explicit fields stay put unless a hard availability rule applies.
+    #[test]
+    fn family_change_keeps_explicit_choices_and_reconciles_unavailable_ones() {
+        let resolved = NewMachineDefaults {
+            cpu_count: 8,
+            memory_mib: 16 * 1024,
+            disk_gib: 100,
+            network: NetworkMode::Nat,
+        };
+        let current = WizardResources {
+            cpu: "6".to_owned(),
+            memory_gb: "8".to_owned(),
+            disk_gb: "64".to_owned(),
+            network: NetworkMode::HostOnly,
+        };
+        // Explicit CPU/disk/network stay; explicit macOS memory below 12 GB is
+        // raised to the resolved floor; everything else follows defaults.
+        let edited = WizardEditedResources {
+            cpu: true,
+            memory: true,
+            disk: true,
+            network: true,
+        };
+        let next = reconcile_wizard_resources(
+            &current,
+            edited,
+            &resolved,
+            NetworkScope::nat_only(),
+            GuestFamily::Macos,
+        );
+        assert_eq!(next.cpu, "6");
+        assert_eq!(next.memory_gb, "16");
+        assert_eq!(next.disk_gb, "64");
+        assert_eq!(next.network, NetworkMode::Nat);
+
+        // Untouched fields follow the resolved defaults for a fresh guest.
+        let next = reconcile_wizard_resources(
+            &current,
+            WizardEditedResources::default(),
+            &resolved,
+            NetworkScope::nat_only(),
+            GuestFamily::Macos,
+        );
+        assert_eq!(next.cpu, "8");
+        assert_eq!(next.memory_gb, "16");
+        assert_eq!(next.disk_gb, "100");
+        assert_eq!(next.network, NetworkMode::Nat);
+
+        // An explicit network mode supported by the new guest is preserved.
+        let current = WizardResources {
+            network: NetworkMode::Disconnected,
+            ..current
+        };
+        let next = reconcile_wizard_resources(
+            &current,
+            WizardEditedResources {
+                network: true,
+                ..WizardEditedResources::default()
+            },
+            &resolved,
+            NetworkScope::nat_only(),
+            GuestFamily::Windows,
+        );
+        assert_eq!(next.network, NetworkMode::Nat);
+    }
 
     /// Numeric parsing is shared by the wizard's CPU, memory and disk fields; an
     /// empty or non-numeric value must produce a field-specific error rather than

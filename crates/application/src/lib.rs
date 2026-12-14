@@ -158,7 +158,7 @@ pub use ubuntu::{
 };
 pub use workbench::{
     AppearanceMode, DEFAULT_SIDEBAR_WIDTH, EngineAvailability, MAX_SIDEBAR_WIDTH,
-    MIN_SIDEBAR_WIDTH, MachineSort, PortForwardReportView, PortForwardRuleView,
+    MIN_SIDEBAR_WIDTH, MachineSort, NewMachineDefaults, PortForwardReportView, PortForwardRuleView,
     PortForwardStateView, RAIL_SIDEBAR_WIDTH, WindowGeometry, WorkbenchBackend,
     WorkbenchPreferences, WorkspaceDiagnostics,
 };

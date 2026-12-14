@@ -303,6 +303,45 @@ fn creates_saves_switches_and_reopens_real_state() {
     );
 }
 
+/// Global new-machine defaults survive reopen in `ui-state.json` but never
+/// rewrite an existing machine's saved configuration.
+#[test]
+fn new_machine_defaults_persist_without_touching_existing_machines() {
+    let root = TempRoot::new("defaults-existing");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "已有机器"))
+        .unwrap();
+    let original = machine.spec().clone();
+
+    let mut preferences = backend.load_preferences().unwrap();
+    preferences.new_machine_defaults.cpu_count = 8;
+    preferences.new_machine_defaults.memory_mib = 12 * 1024;
+    preferences.new_machine_defaults.disk_gib = 200;
+    preferences.new_machine_defaults.network = NetworkMode::Disconnected;
+    let expected_defaults = preferences.new_machine_defaults.clone();
+    backend.save_preferences(&preferences).unwrap();
+
+    let listed = backend.list_machines().unwrap();
+    let same = listed
+        .machines
+        .iter()
+        .find(|candidate| candidate.id() == machine.id())
+        .expect("existing machine remains");
+    assert_eq!(same.spec(), &original);
+    drop(manager);
+
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let reopened = manager.backend();
+    assert_eq!(
+        reopened.load_preferences().unwrap().new_machine_defaults,
+        expected_defaults
+    );
+    let listed = reopened.list_machines().unwrap();
+    assert_eq!(listed.machines[0].spec(), &original);
+}
+
 /// 没有待生效项时“放弃待应用更改”不写库、不推进修订；旧修订仍被拒绝。
 ///
 /// 管理器层无法把机器跑起来（本轮没有引擎），所以这里固定的是接线与 CAS：
