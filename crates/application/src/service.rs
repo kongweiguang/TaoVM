@@ -296,7 +296,7 @@ impl MachineService {
         if state.exclusive {
             return Err(ServiceError::new(
                 ServiceErrorCode::OperationInProgress,
-                "这台虚拟机正在执行快照恢复或删除，不能修改配置或重新绑定运行时",
+                "这台虚拟机正在执行快照恢复、快照删除或整机永久删除，不能修改配置或重新绑定运行时",
             )
             .retryable(true)
             .with_hint("等待恢复/删除事务结束后重试；确认时看到的机器修订在维护期间保持不变"));
@@ -320,7 +320,7 @@ impl MachineService {
         if state.exclusive {
             return Err(ServiceError::new(
                 ServiceErrorCode::OperationInProgress,
-                "这台虚拟机已有快照恢复或删除事务在进行",
+                "这台虚拟机已有快照恢复、快照删除或整机永久删除事务在进行",
             )
             .retryable(true)
             .with_hint("等待当前恢复/删除结束后重试；不会并发提交两个破坏性操作"));

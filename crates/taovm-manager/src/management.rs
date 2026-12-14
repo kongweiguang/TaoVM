@@ -36,6 +36,31 @@ use taovm_infrastructure::{
 use taovm_transfer::machine_tree::{self, TreeErrorKind, TreeGuardError, TreeGuardStats};
 use uuid::Uuid;
 
+// 测试专用：在永久删除把机器目录移入墓碑后、删除数据库行前暂停，让并发用例
+// 能确定性地尝试重命名/改配置/能力刷新，而不依赖线程时序碰运气。
+#[cfg(test)]
+std::thread_local! {
+    static DELETION_AFTER_TOMBSTONE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// 测试专用：安装当前线程在删除墓碑窗口执行的阻塞回调。
+///
+/// 使用线程局部槽而不是全局静态，避免并行测试之间互相触发；生产构建不包含该钩子。
+#[cfg(test)]
+pub(crate) fn set_deletion_after_tombstone_hook(hook: Option<Box<dyn FnOnce()>>) {
+    DELETION_AFTER_TOMBSTONE_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+/// 测试专用：消费并执行墓碑窗口回调；回调只执行一次，避免后续删除误触发。
+#[cfg(test)]
+fn run_deletion_after_tombstone_hook() {
+    let hook = DELETION_AFTER_TOMBSTONE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// 一次预检留在进程内的目标绑定。进程重开后必须重新预检，避免旧页面/旧令牌
 /// 在没有重新核对目录与阻塞项的情况下直接删除。
 #[derive(Debug, Clone)]
@@ -965,8 +990,14 @@ impl ManagerBackend {
     }
 
     /// 执行永久删除。确认校验全部在本机管理器完成：必须带当前预检令牌、
-    /// 当前修订、完整目标名称与 `confirmed=true`；随后在协调锁与机器 OS 锁内
-    /// 重新核对所有阻断项，再写日志、改名、删行、清理。
+    /// 当前修订、完整目标名称与 `confirmed=true`；随后取得独占修订维护，
+    /// 再在协调锁与机器 OS 锁内重新核对所有阻断项，再写日志、改名、删行、清理。
+    ///
+    /// 为什么必须先拿独占维护：墓碑改名后、数据库行 CAS 删除前，配置/重命名/
+    /// 能力刷新若能提交，会推进修订并通过投影重建原机器目录，随后删行 CAS 失败
+    /// 而回滚拒绝覆盖已重建目录，留下日志、墓碑与原目录并存导致重开失败。
+    /// 维护门必须在协调锁/机器锁和任何服务写入之前取得，持有期间只读记录或
+    /// 走存储原语，不能重入普通共享修订写入（否则可能自我等待或直接冲突）。
     pub fn permanently_delete_machine(
         &self,
         request: MachineDeletionRequest,
@@ -1013,9 +1044,16 @@ impl ManagerBackend {
             ));
         }
         cancel.check()?;
-        // 固定锁顺序：协调锁 → 机器 OS 锁（与 Ubuntu/快照入口一致），避免与
-        // 同时开始的安装/复制形成反向等待。协调锁只保留到数据库删除提交，
-        // 之后释放，目录树清理期间仍持有机器锁。
+        // 固定锁顺序：独占修订维护 → 协调锁 → 机器 OS 锁（与快照恢复/删除一致）。
+        // 维护门在任何服务写入前取得，把墓碑改名到删行提交之间的修订冻结；
+        // 持有期间绝不调用会再次进入共享修订门的服务用例。
+        let _maintenance = match self.service.begin_maintenance(id) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.invalidate_delete_plan(id);
+                return Err(error);
+            }
+        };
         let gate = self
             .coordination
             .lock()
@@ -1124,6 +1162,8 @@ impl ManagerBackend {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        run_deletion_after_tombstone_hook();
         // 在删除数据库行之前用同一核验清单对隔离目录做精确复核：改名后换入
         // 真实目录、改动条目或塞入新文件都阻断并回滚改名，不进入不可逆提交。
         if let Err(error) = machine_tree::verify_tree_matches_manifest(

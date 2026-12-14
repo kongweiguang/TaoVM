@@ -7157,6 +7157,119 @@ fn lossless_remove_and_restore_survive_reopen() {
     assert_eq!(manager.backend().list_machines().unwrap().machines.len(), 1);
 }
 
+/// 永久删除在墓碑改名后必须堵住并发重命名/配置更新/能力刷新，并保证重启可打开。
+///
+/// 测试用线程局部钩子把删除暂停在“目录已改名、数据库行尚未删除”的确定窗口；
+/// 此时若维护门缺失，更新会成功并重建原机器目录，随后删行 CAS 失败且回滚失败，
+/// 重开管理器会被日志/墓碑/原目录并存阻断。
+#[test]
+fn permanent_delete_blocks_concurrent_config_updates_and_reopens() {
+    let root = TempRoot::new("manage-delete-maintenance-race");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let api = manager.backend();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "删除并发目标"))
+        .unwrap();
+    let target_dir = backend.store.data_root().machine_dir(target.id()).unwrap();
+    fs::write(target_dir.join("payload.bin"), b"delete me").unwrap();
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    assert!(plan.can_delete, "{:?}", plan.blockers);
+    let revision = plan.expected_revision;
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: target.id(),
+        expected_revision: revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let delete_backend = backend.clone();
+    let deletion = thread::spawn(move || {
+        crate::management::set_deletion_after_tombstone_hook(Some(Box::new(move || {
+            entered_tx.send(()).expect("signal tombstone hook");
+            resume_rx.recv().expect("wait for resume");
+        })));
+        delete_backend.permanently_delete_machine(request, &CancelToken::new())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("deletion must reach the tombstone window");
+    assert!(
+        !target_dir.exists(),
+        "目录已移入墓碑，原机器路径必须保持缺失"
+    );
+
+    // 重命名、批量配置更新与服务能力刷新都应在维护期间被拒绝，且不得推进修订
+    // 或通过投影重建 machines/<uuid>。
+    let rename = api
+        .rename_machine(
+            target.id(),
+            revision,
+            MachineName::parse("并发改名").unwrap(),
+        )
+        .expect_err("rename must be blocked during permanent deletion");
+    assert_eq!(rename.code(), ServiceErrorCode::OperationInProgress);
+    let update = api
+        .update_config(
+            target.id(),
+            revision,
+            vec![ConfigChange::memory_mib(20_480)],
+        )
+        .expect_err("config update must be blocked during permanent deletion");
+    assert_eq!(update.code(), ServiceErrorCode::OperationInProgress);
+    let refresh = backend
+        .service
+        .refresh_capabilities(target.id())
+        .expect_err("capability refresh must be blocked during permanent deletion");
+    assert_eq!(refresh.code(), ServiceErrorCode::OperationInProgress);
+    assert_eq!(
+        backend.service.get_machine(target.id()).unwrap().revision(),
+        revision,
+        "被拒绝的并发写入不得推进修订"
+    );
+    assert!(
+        !target_dir.exists(),
+        "被拒绝的并发写入不得经投影重建原机器目录"
+    );
+
+    resume_tx.send(()).expect("resume deletion");
+    let receipt = deletion
+        .join()
+        .expect("deletion thread must not panic")
+        .expect("deletion must complete after concurrent writes are blocked");
+    assert_eq!(receipt.machine_id, target.id());
+    assert!(!target_dir.exists());
+    drop(api);
+    drop(backend);
+    drop(manager);
+
+    // 重开必须成功，不能留下删除日志/墓碑/重建目录并存的阻断现场。
+    let reopened = Manager::open(root.0.clone()).expect("manager must reopen cleanly");
+    assert!(
+        reopened.startup_notices().is_empty(),
+        "{:?}",
+        reopened.startup_notices()
+    );
+    assert!(
+        reopened
+            .backend()
+            .list_machines()
+            .unwrap()
+            .machines
+            .is_empty()
+    );
+    assert!(
+        !reopened
+            .data_root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
 /// 永久删除必须同时满足本机确认、目标名称、修订与一次性令牌；成功只删目标。
 #[test]
 fn permanent_delete_requires_local_confirmation_and_removes_only_target() {
