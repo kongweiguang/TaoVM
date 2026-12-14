@@ -196,6 +196,21 @@ impl RestorePreparationStatus {
         }
     }
 
+    /// 当前系统家族未接入恢复/安装时的中性状态。不是错误，也不是“已准备”。
+    /// 当前系统家族尚未接入安装执行时的稳定状态。
+    ///
+    /// P20c 起 Linux x86_64 有独立的安装链（Ubuntu），这个值只用于完全没有
+    /// 安装执行入口的系统家族；管理器不会再把它当成“已接入”的答复。
+    #[allow(dead_code)]
+    pub fn not_connected(machine_id: MachineId, family_label: &str) -> Self {
+        let mut status = Self::absent(machine_id);
+        status.stage_label = "尚未接入".to_owned();
+        status.next_action =
+            format!("当前版本只支持识别、校验与绑定 {family_label} 安装镜像；安装执行尚未接入");
+        status.installation_label = "未接入".to_owned();
+        status
+    }
+
     /// 界面上的恢复模式文案；状态读取失败时为未知。
     pub fn mode_label(&self) -> &'static str {
         match self.mode {

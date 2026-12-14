@@ -907,6 +907,193 @@ fn synthetic_ipsw_with_pad(
     writer.finish().unwrap();
 }
 
+/// Build a tiny but structurally valid Ubuntu ISO for adapter tests.
+///
+/// The fixture contains a real primary volume descriptor, directory records and
+/// the Ubuntu live-media tree. Version, architecture and boot facts must come
+/// from this content, not from the `.iso` suffix.
+fn synthetic_ubuntu_iso(path: &PathBuf, release_line: &str, efi_file: &str) {
+    const BLOCK: usize = 2048;
+    const SQUASHFS_BYTES: usize = 1024 * 1024;
+    const SQUASHFS_SECTORS: usize = SQUASHFS_BYTES / BLOCK;
+    const EFI_LBA: usize = 29 + SQUASHFS_SECTORS;
+    const ISOLINUX_LBA: usize = EFI_LBA + 1;
+    const TOTAL_SECTORS: usize = ISOLINUX_LBA + 1;
+
+    fn both_u32(target: &mut [u8], offset: usize, value: u32) {
+        target[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        target[offset + 4..offset + 8].copy_from_slice(&value.to_be_bytes());
+    }
+    fn both_u16(target: &mut [u8], offset: usize, value: u16) {
+        target[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        target[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    fn record_len(name: &str) -> usize {
+        let raw = 33 + name.len();
+        raw + (raw % 2)
+    }
+    fn dir_size(children: &[&str]) -> u32 {
+        let mut size = 34 + 34;
+        for name in children {
+            size += record_len(name);
+        }
+        u32::try_from(size).expect("directory size")
+    }
+    fn put_record(
+        target: &mut [u8],
+        position: usize,
+        lba: u32,
+        size: u32,
+        is_dir: bool,
+        name: &[u8],
+    ) -> usize {
+        let unpadded = 33 + name.len();
+        let length = unpadded + (unpadded % 2);
+        let record = &mut target[position..position + length];
+        record.fill(0);
+        record[0] = u8::try_from(length).expect("record length");
+        both_u32(record, 2, lba);
+        both_u32(record, 10, size);
+        record[18..25].copy_from_slice(&[124, 1, 1, 0, 0, 0, 0]);
+        record[25] = if is_dir { 0x02 } else { 0x00 };
+        both_u16(record, 28, 1);
+        record[32] = u8::try_from(name.len()).expect("name length");
+        record[33..33 + name.len()].copy_from_slice(name);
+        position + length
+    }
+
+    let info_size = u32::try_from(release_line.len()).expect("release size");
+    let boot_dir_size = dir_size(&[efi_file]);
+    let total_bytes = TOTAL_SECTORS * BLOCK;
+    let mut image = vec![0_u8; total_bytes];
+
+    {
+        let pvd = &mut image[16 * BLOCK..17 * BLOCK];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[40..52].copy_from_slice(b"UBUNTU TEST ");
+        both_u32(
+            pvd,
+            80,
+            u32::try_from(TOTAL_SECTORS).expect("volume sectors"),
+        );
+        both_u16(pvd, 120, 1);
+        both_u16(pvd, 124, 1);
+        both_u16(pvd, 128, 2048);
+        put_record(pvd, 156, 20, 224, true, &[0]);
+    }
+    {
+        let terminator = &mut image[17 * BLOCK..18 * BLOCK];
+        terminator[0] = 255;
+        terminator[1..6].copy_from_slice(b"CD001");
+        terminator[6] = 1;
+    }
+
+    // Root directory at sector 20.
+    {
+        let dir = &mut image[20 * BLOCK..21 * BLOCK];
+        let mut position = put_record(dir, 0, 20, 224, true, &[0]);
+        position = put_record(dir, position, 20, 224, true, &[1]);
+        position = put_record(dir, position, 21, 108, true, b".DISK");
+        position = put_record(dir, position, 22, 208, true, b"CASPER");
+        position = put_record(dir, position, 23, 106, true, b"EFI");
+        put_record(dir, position, 25, 116, true, b"ISOLINUX");
+    }
+    // `.disk/info` directory at sector 21.
+    {
+        let dir = &mut image[21 * BLOCK..22 * BLOCK];
+        let mut position = put_record(dir, 0, 21, 108, true, &[0]);
+        position = put_record(dir, position, 20, 224, true, &[1]);
+        put_record(dir, position, 26, info_size, false, b"INFO.;1");
+    }
+    // casper directory at sector 22.
+    {
+        let dir = &mut image[22 * BLOCK..23 * BLOCK];
+        let mut position = put_record(dir, 0, 22, 208, true, &[0]);
+        position = put_record(dir, position, 20, 224, true, &[1]);
+        position = put_record(dir, position, 27, 64, false, b"VMLINUZ.;1");
+        position = put_record(dir, position, 28, 64, false, b"INITRD.;1");
+        put_record(
+            dir,
+            position,
+            29,
+            u32::try_from(SQUASHFS_BYTES).expect("squashfs size"),
+            false,
+            b"FILESYSTEM.SQUASHFS;1",
+        );
+    }
+    // EFI and EFI/BOOT directories.
+    {
+        let dir = &mut image[23 * BLOCK..24 * BLOCK];
+        let mut position = put_record(dir, 0, 23, 106, true, &[0]);
+        position = put_record(dir, position, 20, 224, true, &[1]);
+        put_record(dir, position, 24, boot_dir_size, true, b"BOOT");
+    }
+    {
+        let dir = &mut image[24 * BLOCK..25 * BLOCK];
+        let mut position = put_record(dir, 0, 24, boot_dir_size, true, &[0]);
+        position = put_record(dir, position, 23, 106, true, &[1]);
+        put_record(
+            dir,
+            position,
+            u32::try_from(EFI_LBA).expect("efi lba"),
+            512,
+            false,
+            efi_file.as_bytes(),
+        );
+    }
+    // isolinux directory.
+    {
+        let dir = &mut image[25 * BLOCK..26 * BLOCK];
+        let mut position = put_record(dir, 0, 25, 116, true, &[0]);
+        position = put_record(dir, position, 20, 224, true, &[1]);
+        put_record(
+            dir,
+            position,
+            u32::try_from(ISOLINUX_LBA).expect("isolinux lba"),
+            512,
+            false,
+            b"ISOLINUX.BIN;1",
+        );
+    }
+
+    image[26 * BLOCK..26 * BLOCK + release_line.len()].copy_from_slice(release_line.as_bytes());
+    image[27 * BLOCK..27 * BLOCK + 64].fill(1);
+    image[28 * BLOCK..28 * BLOCK + 64].fill(2);
+    image[29 * BLOCK..(29 + SQUASHFS_SECTORS) * BLOCK].fill(3);
+    {
+        let header = &mut image[29 * BLOCK..29 * BLOCK + 96];
+        header[0..4].copy_from_slice(b"hsqs");
+        header[4..8].copy_from_slice(&1_u32.to_le_bytes());
+        header[12..16].copy_from_slice(&131_072_u32.to_le_bytes());
+        header[20..22].copy_from_slice(&4_u16.to_le_bytes());
+        header[22..24].copy_from_slice(&17_u16.to_le_bytes());
+        header[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        header[28..30].copy_from_slice(&4_u16.to_le_bytes());
+        header[30..32].copy_from_slice(&0_u16.to_le_bytes());
+        header[32..40].copy_from_slice(&1_u64.to_le_bytes());
+        header[40..48].copy_from_slice(
+            &u64::try_from(SQUASHFS_BYTES)
+                .expect("squashfs bytes")
+                .to_le_bytes(),
+        );
+        header[48..56].copy_from_slice(&96_u64.to_le_bytes());
+        header[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+        header[64..72].copy_from_slice(&96_u64.to_le_bytes());
+        header[72..80].copy_from_slice(&96_u64.to_le_bytes());
+        header[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+        header[88..96].copy_from_slice(&u64::MAX.to_le_bytes());
+    }
+    image[EFI_LBA * BLOCK..EFI_LBA * BLOCK + 512].fill(4);
+    image[ISOLINUX_LBA * BLOCK..ISOLINUX_LBA * BLOCK + 512].fill(5);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, &image).unwrap();
+}
+
 /// Import one file through the real adapter and return its bindable snapshot.
 fn import_image(
     backend: &dyn taovm_application::WorkbenchBackend,
@@ -1283,6 +1470,798 @@ fn stopped_machine_can_rebind_and_clear_image_to_release_references() {
     assert!(cleared.machine.spec().image.is_none());
     backend.remove_image(second_binding.reference_id).unwrap();
     assert!(second.exists());
+}
+
+// P20a: a Ubuntu ISO is recognised from its content, binds a Linux machine,
+// can be rebound/cleared without deleting the machine, and survives a real
+// manager reopen. Nothing here installs or starts a guest.
+#[test]
+fn ubuntu_iso_binds_linux_machine_rebinds_and_survives_reopen() {
+    let root = TempRoot::new("ubuntu-iso-bind");
+    let data_root = root.0.join("data");
+    let first = root.0.join("source").join("ubuntu-24.04.3.iso");
+    let second = root.0.join("source").join("ubuntu-22.04.5.iso");
+    synthetic_ubuntu_iso(
+        &first,
+        "Ubuntu 24.04.3 LTS \"Noble Numbat\" - Release amd64 (20250805)\n",
+        "BOOTX64.EFI;1",
+    );
+    synthetic_ubuntu_iso(
+        &second,
+        "Ubuntu 22.04.5 LTS \"Jammy Jellyfish\" - Release amd64 (20240912)\n",
+        "BOOTX64.EFI;1",
+    );
+
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let first_image = import_image(backend.as_ref(), &first);
+    assert_eq!(
+        first_image.record.container,
+        taovm_application::ImageContainer::Iso
+    );
+    assert_eq!(first_image.record.format_label, "ISO 9660");
+    assert_eq!(first_image.record.product_version, "24.04.3 LTS");
+    assert_eq!(first_image.record.product_build, "20250805");
+    assert_eq!(
+        first_image.record.boot_label().as_deref(),
+        Some("BIOS + UEFI")
+    );
+    let first_binding = first_image.record.binding.clone().expect("Linux binding");
+    assert_eq!(first_binding.family, GuestFamily::Linux);
+    assert!(first_image.record.is_selectable());
+
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Linux, "Ubuntu 开发"),
+            first_binding.clone(),
+        ))
+        .unwrap();
+    assert_eq!(machine.spec().image.as_ref(), Some(&first_binding));
+    let blocked = backend
+        .remove_image(first_binding.reference_id)
+        .unwrap_err();
+    assert_eq!(blocked.code(), ServiceErrorCode::ImageInUse);
+    drop(manager);
+
+    // Reopen: the catalog row and the machine binding must both be durable.
+    let reopened = Manager::open(data_root).unwrap();
+    let backend = reopened.backend();
+    let library = backend.image_library().unwrap();
+    let persisted = library
+        .images
+        .iter()
+        .find(|record| record.reference_id == first_binding.reference_id)
+        .expect("ISO reference persists");
+    assert_eq!(persisted.container, taovm_application::ImageContainer::Iso);
+    assert_eq!(persisted.product_version, "24.04.3 LTS");
+    let machine = backend
+        .list_machines()
+        .unwrap()
+        .machines
+        .into_iter()
+        .find(|candidate| candidate.id() == machine.id())
+        .expect("machine persists");
+    assert_eq!(machine.spec().image.as_ref(), Some(&first_binding));
+
+    // Edit the binding through the same stopped-only config path, then clear it.
+    let second_image = import_image(backend.as_ref(), &second);
+    let second_binding = second_image.record.binding.clone().unwrap();
+    let rebound = backend
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![ConfigChange::image(Some(second_binding.clone()))],
+        )
+        .unwrap();
+    assert_eq!(rebound.machine.spec().image.as_ref(), Some(&second_binding));
+    backend.remove_image(first_binding.reference_id).unwrap();
+    assert!(first.exists(), "removing a reference never deletes the ISO");
+
+    let cleared = backend
+        .update_config(
+            machine.id(),
+            rebound.machine.revision(),
+            vec![ConfigChange::image(None)],
+        )
+        .unwrap();
+    assert!(cleared.machine.spec().image.is_none());
+    backend.remove_image(second_binding.reference_id).unwrap();
+    assert!(second.exists());
+}
+
+// A structurally valid ISO that is not an Ubuntu medium stays visible in the
+// library with a concrete reason, but cannot be bound even by a hand-built
+// binding.
+#[test]
+fn foreign_iso_is_listed_but_not_bindable() {
+    let root = TempRoot::new("iso-foreign");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("other.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Debian GNU/Linux 12 \"Bookworm\" - Official amd64 NETINST (20230610)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
+    assert!(imported.record.binding.is_none());
+    assert!(!imported.record.is_selectable());
+    assert!(
+        imported
+            .record
+            .bind_note
+            .as_deref()
+            .is_some_and(|note| note.contains("Ubuntu")),
+        "{:?}",
+        imported.record.bind_note
+    );
+    assert_eq!(backend.image_library().unwrap().images.len(), 1);
+
+    let forged = taovm_domain::ImageBinding {
+        reference_id: imported.record.reference_id,
+        content_sha256: imported.record.content_sha256.clone(),
+        path: imported.record.path.clone(),
+        display_name: imported.record.display_name.clone(),
+        family: GuestFamily::Linux,
+        platform: "Ubuntu".to_owned(),
+        product_version: "24.04.3 LTS".to_owned(),
+        product_build: "20250805".to_owned(),
+        architectures: vec![taovm_domain::ImageArch::X86_64],
+        size_bytes: imported.record.size_bytes,
+        trust: ImageTrust::Unverified,
+    };
+    let error = backend
+        .create_machine(with_binding(spec(GuestFamily::Linux, "伪造绑定"), forged))
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+}
+
+// A Linux ISO must not be forced onto another family or architecture: the live
+// catalog re-validation rejects both.
+#[test]
+fn ubuntu_iso_is_rejected_for_windows_and_arm64_guests() {
+    let root = TempRoot::new("iso-platform");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("amd64.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Ubuntu 24.04.3 LTS \"Noble Numbat\" - Release amd64 (20250805)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let binding = import_image(backend.as_ref(), &source)
+        .record
+        .binding
+        .clone()
+        .unwrap();
+
+    let windows = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Windows, "Windows 误绑"),
+            binding.clone(),
+        ))
+        .unwrap_err();
+    assert_eq!(windows.code(), ServiceErrorCode::ImageStaleBinding);
+
+    let arm_spec = MachineSpec::new(
+        MachineName::parse("Linux ARM").unwrap(),
+        GuestProfile::new(GuestFamily::Linux, GuestArch::Aarch64),
+    );
+    let arm = backend
+        .create_machine(with_binding(arm_spec, binding))
+        .unwrap_err();
+    assert_eq!(arm.code(), ServiceErrorCode::ImageStaleBinding);
+}
+
+// Ubuntu 状态必须把“缺镜像/缺运行环境”分开说明，同时在两者都不满足时拒绝启动，
+// 且不得创建系统盘。这里不伪造运行时：绑定预览版需要真实批准条目，离线只能验证
+// 拒绝路径，真正的执行路径由隔离执行器测试覆盖。
+#[test]
+fn ubuntu_status_names_the_missing_piece_and_refuses_start() {
+    let root = TempRoot::new("ubuntu-status");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("amd64.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Ubuntu 24.04.5 LTS \"Noble Numbat\" - Release amd64 (20260909)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let binding = import_image(backend.as_ref(), &source)
+        .record
+        .binding
+        .clone()
+        .expect("Linux binding");
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Linux, "Ubuntu 待绑定运行时"),
+            binding,
+        ))
+        .unwrap();
+
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(status.supported);
+    assert!(!status.runtime_ready);
+    assert!(status.image_verified, "synthetic ISO must be bindable");
+    assert!(!status.can_trial && !status.can_install && !status.can_continue);
+    assert!(
+        status
+            .blocker
+            .as_deref()
+            .is_some_and(|blocker| blocker.contains("还没有绑定运行环境")),
+        "blocker: {:?}",
+        status.blocker
+    );
+    assert_eq!(status.session, None);
+    assert_eq!(status.system_disk, None);
+
+    // 启动请求在写入任何东西之前被拒绝；安装不创建系统盘。
+    let error = backend
+        .start_ubuntu_session(taovm_application::UbuntuStartRequest {
+            machine_id: machine.id(),
+            mode: taovm_application::UbuntuMode::Install,
+            expected_revision: machine.revision(),
+            disk_gib: 20,
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    assert!(!machine_dir.join("disks").join("system.raw").exists());
+    assert!(!machine_dir.join("ubuntu").join("session.json").exists());
+
+    // 未选择镜像的机器必须明确说明缺的是镜像，而不是笼统的“不可用”。
+    let bare = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 未选镜像"))
+        .unwrap();
+    let status = backend.ubuntu_install_status(bare.id()).unwrap();
+    assert!(!status.image_verified);
+    assert!(
+        status
+            .blocker
+            .as_deref()
+            .is_some_and(|blocker| blocker.contains("尚未选择安装镜像")),
+        "blocker: {:?}",
+        status.blocker
+    );
+}
+
+// 审阅意见 3：状态必须区分“盘可无损重试”与“盘已使用不可重装”，并且不能靠
+// 删除/清空来解锁入口。这里不创建 GiB 级文件：状态只看许可与文件长度。
+#[test]
+fn ubuntu_status_distinguishes_retryable_disk_from_used_disk() {
+    let root = TempRoot::new("ubuntu-disk-state");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("amd64.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Ubuntu 24.04.5 LTS \"Noble Numbat\" - Release amd64 (20260909)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let binding = import_image(backend.as_ref(), &source)
+        .record
+        .binding
+        .clone()
+        .expect("Linux binding");
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Linux, "Ubuntu 盘状态"),
+            binding,
+        ))
+        .unwrap();
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    std::fs::create_dir_all(machine_dir.join("disks")).unwrap();
+    let disk = machine_dir.join("disks").join("system.raw");
+    std::fs::write(&disk, b"not a real disk").unwrap();
+
+    // spawn 前失败 → 可无损重试；安装入口不报“已有系统盘”。
+    let mut record = taovm_install::ubuntu::UbuntuRunRecord::launch(
+        "permit".to_owned(),
+        machine.id().to_string(),
+        taovm_install::ubuntu::UbuntuMode::Install,
+        taovm_install::ubuntu::UbuntuLaunchEvidence {
+            args_sha256: "a".repeat(64),
+            engine_sha256: "b".repeat(64),
+            iso_sha256: Some("c".repeat(64)),
+            vars_sha256: "d".repeat(64),
+            runtime_manifest_sha256: "e".repeat(64),
+            runtime_rel: "stambha/synthetic".to_owned(),
+            disk_rel: Some("disks/system.raw".to_owned()),
+            disk_gib: Some(8),
+        },
+    );
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Exited;
+    record.disk_prior = Some(taovm_install::ubuntu::DiskProvenance::Unused);
+    record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::LaunchFailed);
+    taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
+
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(status.system_disk.is_some());
+    assert!(status.system_disk_unused);
+    assert_eq!(
+        status.system_disk_gib, None,
+        "tiny test file is not a real disk"
+    );
+    assert_eq!(status.install_blocker, None);
+    assert!(!status.can_continue, "空盘不能从系统盘启动");
+
+    // 有过 PID 的运行 → 盘已被打开，禁止重装；入口保留明确阻断。
+    record.pid = Some(4242);
+    record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::UserStop);
+    taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(!status.system_disk_unused);
+    assert!(
+        status
+            .install_blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("不会覆盖")),
+        "blocker: {:?}",
+        status.install_blocker
+    );
+    // 盘内容从未被改写。
+    assert_eq!(std::fs::read(&disk).unwrap(), b"not a real disk");
+
+    // 盘存在但没有可归属的许可 → 既不能重装也不能从来历不明的盘启动。
+    std::fs::remove_file(machine_dir.join("ubuntu").join("session.json")).unwrap();
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(status.system_disk_content_unknown);
+    assert!(!status.can_install);
+    assert!(!status.can_continue);
+    assert!(
+        status
+            .install_blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("来历不明")),
+        "blocker: {:?}",
+        status.install_blocker
+    );
+}
+
+// P21b 快照与 P20c Ubuntu 的交汇：未结算的 Ubuntu 许可必须能拦住快照复制，
+// 不能因为“本进程没有内存会话”就把正在写的盘当成静止。
+#[test]
+fn unsettled_ubuntu_record_blocks_snapshot_source() {
+    let root = TempRoot::new("ubuntu-snapshot-gate");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 快照闸门"))
+        .unwrap();
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let record = taovm_install::ubuntu::UbuntuRunRecord::launch(
+        "permit".to_owned(),
+        machine.id().to_string(),
+        taovm_install::ubuntu::UbuntuMode::Trial,
+        taovm_install::ubuntu::UbuntuLaunchEvidence {
+            args_sha256: "a".repeat(64),
+            engine_sha256: "b".repeat(64),
+            iso_sha256: Some("c".repeat(64)),
+            vars_sha256: "d".repeat(64),
+            runtime_manifest_sha256: "e".repeat(64),
+            runtime_rel: "stambha/synthetic".to_owned(),
+            disk_rel: None,
+            disk_gib: None,
+        },
+    );
+    taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
+
+    let error = backend
+        .ensure_snapshot_source_quiet(machine.id())
+        .expect_err("unsettled Ubuntu record");
+    assert_eq!(error.code(), ServiceErrorCode::SnapshotBlocked);
+    assert!(error.message().contains("Ubuntu"), "{error}");
+
+    // 结算后放行（仍可能因 P09 未安装而在下一步被拒，但不再归因于 Ubuntu 运行）。
+    let mut settled = record.clone();
+    settled.phase = taovm_install::ubuntu::UbuntuRunPhase::Exited;
+    settled.exit_reason = Some(taovm_install::ubuntu::RunExitReason::UserStop);
+    taovm_install::ubuntu::write_session_record(&machine_dir, &settled).unwrap();
+    backend
+        .ensure_snapshot_source_quiet(machine.id())
+        .expect("settled Ubuntu record must not block snapshots");
+}
+
+// P20d：Ubuntu 快照页必须给出“当前只支持 macOS”的事实，而不是沿用 P09 的
+// “还没有安装系统”；同一条阻断也用于直接创建入口。
+#[test]
+fn ubuntu_snapshot_readiness_is_explicitly_unsupported() {
+    let root = TempRoot::new("ubuntu-snapshot-readiness");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 快照只读"))
+        .unwrap();
+    let readiness = backend.snapshot_readiness(machine.id()).unwrap();
+    assert!(!readiness.ready);
+    assert_eq!(readiness.blockers.len(), 1);
+    assert_eq!(
+        readiness.blockers[0].code,
+        taovm_application::SnapshotBlockerCode::UnsupportedFamily
+    );
+    assert!(
+        readiness.blockers[0].message.contains("macOS"),
+        "{readiness:?}"
+    );
+    assert!(
+        readiness.blockers[0].hint.contains("Ubuntu"),
+        "{readiness:?}"
+    );
+}
+
+// 审阅 A：许可已退出但 PID 身份不可比时，状态不得给出“必失败”的放弃按钮。
+#[test]
+fn ubuntu_status_hides_abandon_when_identity_is_unknown() {
+    let root = TempRoot::new("ubuntu-abandon-status");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("amd64.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Ubuntu 24.04.5 LTS \"Noble Numbat\" - Release amd64 (20260909)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let binding = import_image(backend.as_ref(), &source)
+        .record
+        .binding
+        .clone()
+        .expect("Linux binding");
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Linux, "Ubuntu 放弃状态"),
+            binding,
+        ))
+        .unwrap();
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let mut record = taovm_install::ubuntu::UbuntuRunRecord::launch(
+        "permit".to_owned(),
+        machine.id().to_string(),
+        taovm_install::ubuntu::UbuntuMode::Trial,
+        taovm_install::ubuntu::UbuntuLaunchEvidence {
+            args_sha256: "a".repeat(64),
+            engine_sha256: "b".repeat(64),
+            iso_sha256: Some("c".repeat(64)),
+            vars_sha256: "d".repeat(64),
+            runtime_manifest_sha256: "e".repeat(64),
+            runtime_rel: "stambha/synthetic".to_owned(),
+            disk_rel: None,
+            disk_gib: None,
+        },
+    );
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Exited;
+    record.pid = Some(std::process::id());
+    record.process_start_time = None;
+    record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::LaunchFailed);
+    taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
+
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(status.needs_reconciliation);
+    assert!(!status.can_abandon, "identity unknown must hide abandon");
+    assert!(
+        status
+            .abandon_blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("无法证明")),
+        "blocker: {:?}",
+        status.abandon_blocker
+    );
+}
+
+// 审阅 5：Ubuntu 会话必须持有与快照/生命周期相同的每机 OS 锁；另一持有者
+// 不能让 Ubuntu 写入静默并行。
+#[test]
+fn ubuntu_lease_requires_the_machine_lock() {
+    let root = TempRoot::new("ubuntu-machine-lock");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 机锁"))
+        .unwrap();
+
+    let lock = taovm_infrastructure::FileOperationLock::new(
+        taovm_infrastructure::DataRoot::open(&data_root).expect("data root"),
+    );
+    let held = taovm_application::MachineOperationLock::try_acquire(&lock, machine.id())
+        .expect("lock adapter")
+        .expect("lock acquired");
+    let error = backend
+        .begin_ubuntu_lease(machine.id())
+        .expect_err("machine lock owned");
+    assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+    drop(held);
+
+    backend
+        .begin_ubuntu_lease(machine.id())
+        .expect("lock released");
+    backend.release_ubuntu_lease(machine.id());
+}
+
+// 审阅 E：来宾自行关机、界面没再读状态时，同卷下载不应被永久拒绝。
+#[test]
+fn stale_ubuntu_writer_is_reclaimed_before_refusing_downloads() {
+    let root = TempRoot::new("ubuntu-writer-prune");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 回收"))
+        .unwrap();
+
+    // 登记一个没有任何活动会话的写入者（模拟来宾关机后未读状态）。
+    backend
+        .begin_ubuntu_lease(machine.id())
+        .expect("writer lease");
+    // 下载入口在检查前自动回收：不返回“正在运行 Ubuntu 安装会话”。
+    let lease = backend
+        .begin_download_session(vec![backend.install_volume()], "测试下载")
+        .expect("stale writer must not block downloads");
+    drop(lease);
+}
+
+// 审阅 5/E：Ubuntu 写入登记与下载/托管复制共享同一数据根时互斥，但已结束的
+// 登记必须自动回收。离线只能确定性地验证：
+// - 同卷下载会阻止 Ubuntu 启动（不产生登记）；
+// - 没有活动会话的旧登记不会阻止下载（自动回收）；
+// 有活动会话时阻止下载由 `has_active_session` 判定，其会话生命周期已在
+// taovm-install 的 Ubuntu 会话测试里覆盖，这里不伪造活动会话。
+#[test]
+fn ubuntu_lease_excludes_same_volume_writes_and_reclaims_stale_entries() {
+    let root = TempRoot::new("ubuntu-lease");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Ubuntu 租约"))
+        .unwrap();
+
+    let download = backend
+        .begin_download_session(vec![backend.install_volume()], "测试下载")
+        .expect("download lease");
+    let error = backend
+        .begin_ubuntu_lease(machine.id())
+        .expect_err("download must block install");
+    assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+    drop(download);
+
+    // 登记（模拟会话已结束但界面尚未刷新）：下载入口自动回收，不误拒。
+    backend
+        .begin_ubuntu_lease(machine.id())
+        .expect("install lease");
+    let lease = backend
+        .begin_download_session(vec![backend.install_volume()], "测试下载")
+        .expect("stale writer must be reclaimed");
+    drop(lease);
+    backend.release_ubuntu_lease(machine.id());
+}
+
+// macOS 专属的 P09/Stambha 状态只属于 macOS ARM64。Linux x86_64 在 P20c 之后
+// 可以绑定同一份受信运行时（取其中的 QEMU 与 EDK2），但安装/恢复状态、介质与
+// 恢复预检仍然不适用；Windows 与 Linux ARM64 连运行环境也不适用。
+#[test]
+fn p09_status_is_macos_only_and_runtime_binding_is_scoped_by_family() {
+    let root = TempRoot::new("linux-family-dispatch");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("amd64.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Ubuntu 24.04.5 LTS \"Noble Numbat\" - Release amd64 (20260909)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let binding = import_image(backend.as_ref(), &source)
+        .record
+        .binding
+        .clone()
+        .expect("Linux binding");
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Linux, "Ubuntu 家族分派"),
+            binding,
+        ))
+        .unwrap();
+
+    // Linux x86_64：P09 恢复状态仍然不适用，但拒绝信息必须指向 Ubuntu 入口，
+    // 而不是把“已接入但入口不同”说成“未实现”。
+    let status = backend.restore_install_status(machine.id()).unwrap_err();
+    assert_eq!(status.code(), ServiceErrorCode::RestorePreflightFailed);
+    assert!(status.message().contains("macOS ARM64"), "{status}");
+    assert!(
+        status
+            .hint()
+            .is_some_and(|hint| hint.contains("Ubuntu 安装与试用")),
+        "{status}"
+    );
+
+    let preparation = backend.restore_preparation(machine.id()).unwrap_err();
+    assert_eq!(preparation.code(), ServiceErrorCode::RestorePreflightFailed);
+
+    // Linux x86_64：运行环境可以绑定（QEMU + EDK2），但还没有绑定。
+    let runtime = backend.machine_runtime_status(machine.id()).unwrap();
+    assert!(!runtime.bound);
+    assert!(!runtime.ready);
+    assert!(
+        runtime
+            .blockers
+            .iter()
+            .any(|blocker| blocker.contains("还没有绑定运行环境")),
+        "blockers: {:?}",
+        runtime.blockers
+    );
+    assert!(!runtime.blockers.iter().any(|blocker| {
+        let lower = blocker.to_ascii_lowercase();
+        lower.contains("stambha") || lower.contains("preview.3")
+    }));
+
+    // 绑定流程允许进入，但未登记的运行时仍然被拒绝。
+    let error = backend
+        .bind_machine_runtime(
+            machine.id(),
+            machine.revision(),
+            RuntimeId::new_v4(),
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::RuntimeUnavailable);
+}
+
+// Windows 来宾与 Linux ARM64 都不进入运行环境路径：它们的执行链尚未接入，
+// 状态必须是“不适用”，绑定在查运行时之前就被拒绝。
+#[test]
+fn unsupported_families_stay_out_of_the_runtime_path() {
+    let root = TempRoot::new("unsupported-runtime");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+
+    for (family, arch, name) in [
+        (GuestFamily::Windows, GuestArch::X86_64, "Windows 未接入"),
+        (GuestFamily::Linux, GuestArch::Aarch64, "Linux ARM64 未接入"),
+    ] {
+        let spec = MachineSpec::new(
+            MachineName::parse(name).unwrap(),
+            GuestProfile::new(family, arch),
+        );
+        let machine = backend.create_machine(spec).unwrap();
+        let runtime = backend.machine_runtime_status(machine.id()).unwrap();
+        assert!(!runtime.bound);
+        assert!(!runtime.ready);
+        assert_eq!(runtime.firmware_label, "不适用");
+        assert!(
+            runtime
+                .blockers
+                .iter()
+                .any(|blocker| blocker.contains("尚未接入")),
+            "blockers: {:?}",
+            runtime.blockers
+        );
+        let error = backend
+            .bind_machine_runtime(
+                machine.id(),
+                machine.revision(),
+                RuntimeId::new_v4(),
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::InvalidRequest, "{name}");
+    }
+}
+
+// The macOS-only install/restore path must refuse a Linux ISO machine before it
+// rehashes anything, so a valid Ubuntu image cannot surface an Apple-specific
+// error or be treated as an IPSW.
+#[test]
+fn linux_iso_machine_never_enters_the_macos_restore_path() {
+    use taovm_application::restore::{RestoreMode, RestorePreflightRequest};
+    let root = TempRoot::new("iso-restore-guard");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("amd64.iso");
+    synthetic_ubuntu_iso(
+        &source,
+        "Ubuntu 24.04.3 LTS \"Noble Numbat\" - Release amd64 (20250805)\n",
+        "BOOTX64.EFI;1",
+    );
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let binding = import_image(backend.as_ref(), &source)
+        .record
+        .binding
+        .clone()
+        .unwrap();
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Linux, "Ubuntu 开发"),
+            binding,
+        ))
+        .unwrap();
+    let error = backend
+        .restore_preflight(
+            RestorePreflightRequest {
+                machine_id: machine.id(),
+                mode: RestoreMode::Development,
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::RestorePreflightFailed);
+    assert!(error.message().contains("macOS IPSW"), "{error}");
+}
+
+// The directory scan offers `.iso` and `.ipsw` names only as candidates; the
+// content is still validated by the importer.
+#[test]
+fn directory_scan_lists_iso_and_ipsw_candidates() {
+    let root = TempRoot::new("iso-scan");
+    let data_root = root.0.join("data");
+    let scan_root = root.0.join("scan");
+    fs::create_dir_all(scan_root.join("nested")).unwrap();
+    fs::write(scan_root.join("a.iso"), b"placeholder").unwrap();
+    fs::write(scan_root.join("b.IPSW"), b"placeholder").unwrap();
+    fs::write(scan_root.join("c.txt"), b"not an image").unwrap();
+    fs::write(scan_root.join("nested").join("d.iso"), b"nested").unwrap();
+    let manager = Manager::open(data_root).unwrap();
+    let scan = manager
+        .backend()
+        .scan_image_directory(&scan_root.to_string_lossy())
+        .unwrap();
+    let names: Vec<&str> = scan
+        .candidates
+        .iter()
+        .map(|candidate| candidate.display_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["a.iso", "b.IPSW"]);
+    assert!(scan.skipped >= 2);
+}
+
+// A compressed container is refused before a managed copy can stream it into
+// the data root.
+#[test]
+fn compressed_iso_is_rejected_before_any_copy() {
+    let root = TempRoot::new("iso-compressed");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("ubuntu.iso.gz");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"\x1f\x8b\x08\x00compressed").unwrap();
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let error = backend
+        .import_image(
+            taovm_application::ImageImportRequest {
+                path: source.to_string_lossy().into_owned(),
+                expected_sha256: None,
+                replace_changed: false,
+                managed_copy: true,
+            },
+            &CancelToken::new(),
+            std::sync::Arc::new(taovm_application::NoopImageObserver),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    assert!(error.message().contains("压缩"), "{error}");
+    assert!(
+        !data_root.join("images").exists(),
+        "a rejected compressed file must not create the catalog or a managed copy"
+    );
 }
 
 // Explicit same-path replacement is reachable only with the opt-in and is
@@ -3519,24 +4498,35 @@ fn managed_download_copies_into_storage_and_keeps_the_download() {
     assert_eq!(backend.image_library().unwrap().images.len(), 1);
 }
 
-/// A managed copy of an unsupported file is not deleted when the inspector
-/// rejects it. The error names the retained copy and the original stays untouched;
-/// otherwise the UI would claim "not copied" while a file sits in the data root.
+/// A managed copy of a recognized container that fails content inspection is
+/// not deleted. An unrecognized container is refused *before* the copy, so this
+/// test uses a ZIP without BuildManifest: it is copied, then rejected by the
+/// IPSW inspector. The error names the retained copy; the original is untouched.
 #[test]
 fn failed_managed_import_keeps_the_copy_and_names_it() {
+    use std::io::Write as _;
     let root = TempRoot::new("managed-reject");
     let data_root = root.0.join("data");
     let source = root.0.join("source").join("not-an-image.iso");
     fs::create_dir_all(source.parent().unwrap()).unwrap();
-    fs::write(&source, b"not an ipsw").unwrap();
+    {
+        let file = fs::File::create(&source).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"not an ipsw").unwrap();
+        writer.finish().unwrap();
+    }
+    let source_bytes = fs::read(&source).unwrap();
     let manager = Manager::open(data_root.clone()).unwrap();
     let backend = manager.backend_handle();
-    let error = import_image_managed(backend.as_ref(), &source).expect_err("not an IPSW");
+    let error = import_image_managed(backend.as_ref(), &source).expect_err("no manifest");
     assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
     let hint = error.hint().unwrap_or_default();
     assert!(hint.contains("托管副本保留在"), "hint: {hint}");
     assert!(hint.contains("原文件未修改"), "hint: {hint}");
-    assert_eq!(fs::read(&source).unwrap(), b"not an ipsw");
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
     assert!(backend.image_library().unwrap().images.is_empty());
     let managed = data_root.join("images").join("managed");
     let files = if managed.exists() {

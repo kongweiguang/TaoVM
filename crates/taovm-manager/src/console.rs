@@ -49,6 +49,10 @@ impl ManagerBackend {
         if let Some(active) = self.active_install(id) {
             return Some(ConsoleOwner::Install(active));
         }
+        // Ubuntu 会话与 macOS 正常运行不会同时出现：前者只对 Linux 来宾生效。
+        if let Some(console) = self.ubuntu_engine().console(id.as_uuid()) {
+            return Some(ConsoleOwner::Ubuntu(console));
+        }
         self.runtime_console(id).map(ConsoleOwner::Runtime)
     }
 
@@ -78,6 +82,11 @@ impl ManagerBackend {
                 id,
                 &console.hub.status(),
                 ConsoleKind::Runtime,
+            )),
+            Some(ConsoleOwner::Ubuntu(console)) => Ok(status_from_hub(
+                id,
+                &console.hub.status(),
+                ConsoleKind::Ubuntu,
             )),
             None => Ok(ConsoleSessionStatus::absent(
                 id,
@@ -223,14 +232,17 @@ impl ManagerBackend {
 enum ConsoleOwner {
     Install(Arc<ActiveInstall>),
     Runtime(taovm_install::runtime::RunConsole),
+    /// Ubuntu 试用/安装会话（P20c）。
+    Ubuntu(taovm_install::ubuntu::UbuntuConsole),
 }
 
 impl ConsoleOwner {
-    /// 控制台门面（两者共用同一个类型）。
+    /// 控制台门面（三者共用同一个类型）。
     fn hub(&self) -> Arc<taovm_install::console::ConsoleHub> {
         match self {
             Self::Install(active) => active.console.clone(),
             Self::Runtime(console) => console.hub.clone(),
+            Self::Ubuntu(console) => console.hub.clone(),
         }
     }
 
@@ -239,6 +251,7 @@ impl ConsoleOwner {
         match self {
             Self::Install(_) => ConsoleKind::Install,
             Self::Runtime(_) => ConsoleKind::Runtime,
+            Self::Ubuntu(_) => ConsoleKind::Ubuntu,
         }
     }
 }
@@ -248,6 +261,7 @@ impl ConsoleOwner {
 enum ConsoleKind {
     Install,
     Runtime,
+    Ubuntu,
 }
 
 /// 把门面状态映射成应用层状态。能力说明固定标注 QMP 单帧，未验证的一致性
@@ -258,18 +272,28 @@ fn status_from_hub(
     kind: ConsoleKind,
 ) -> ConsoleSessionStatus {
     let mut notes = status.notes.clone();
-    let mut required = vec![
-        "画面来自 QMP screendump 单帧（PPM）；不是原生桌面采集，也不保证与托管 vGPU 画面一致"
-            .to_owned(),
-        "关闭桌面窗口不会停止虚拟机".to_owned(),
-        "本机键鼠操作优先：AI 正在写入时，窗口里的一次按键/点击会立即收回 AI 写入权并释放它按住的键"
-            .to_owned(),
-    ];
+    let mut required = match kind {
+        // Ubuntu 的入口与 macOS 不同：不展示恢复/首启或 PPM 实现细节，只说
+        // 用户需要知道的“这是本次会话的画面、关窗口不会停会话”。
+        ConsoleKind::Ubuntu => vec![
+            "画面来自虚拟机的屏幕截图；与来宾实际显示是否完全一致尚未验证".to_owned(),
+            "关闭窗口不会停止 Ubuntu 会话".to_owned(),
+            "本机键鼠操作优先：窗口里的按键/点击会收回 AI 写入权".to_owned(),
+        ],
+        _ => vec![
+            "画面来自 QMP screendump 单帧（PPM）；不是原生桌面采集，也不保证与托管 vGPU 画面一致"
+                .to_owned(),
+            "关闭桌面窗口不会停止虚拟机".to_owned(),
+            "本机键鼠操作优先：AI 正在写入时，窗口里的一次按键/点击会立即收回 AI 写入权并释放它按住的键"
+                .to_owned(),
+        ],
+    };
     required.push(match kind {
         ConsoleKind::Install => "停止任务才走 P09 的 QMP quit/Child 句柄停止与状态写回".to_owned(),
         ConsoleKind::Runtime => {
             "关机/暂停/重启请回虚拟机页面操作；它们由运行引擎按会话代次确认".to_owned()
         }
+        ConsoleKind::Ubuntu => "停止/暂停本次 Ubuntu 会话请回虚拟机页面操作".to_owned(),
     });
     for note in required {
         if !notes.iter().any(|existing| existing == &note) {

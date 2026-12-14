@@ -5,11 +5,13 @@
 //! The image crate is a library with no UI or storage policy. This module is the
 //! application boundary: the UI and future CLI/MCP consume these stable values,
 //! and the manager adapts `taovm-images` to them. Keeping the adapter out of the
-//! UI is what guarantees hashing and ZIP parsing never run on a GPUI frame.
+//! UI is what guarantees hashing, ZIP parsing and ISO 9660 parsing never run on a
+//! GPUI frame.
 //!
 //! `binding` is the only value the wizard may copy into a machine spec. It is a
-//! snapshot (reference id + digest + manifest metadata), so a later removal or
-//! relocation of the catalog row cannot silently change an existing machine.
+//! snapshot (reference id + digest + manifest/release metadata), so a later
+//! removal or relocation of the catalog row cannot silently change an existing
+//! machine.
 
 use crate::ServiceError;
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,59 @@ pub struct ImageSourceReference {
     pub product_build: String,
 }
 
+/// Container family of a catalog reference.
+///
+/// This is a stable discriminator, not display text: trust wording, boot labels
+/// and binding rules branch on it. The variants stay separate so an ISO is never
+/// described with IPSW-specific Apple wording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ImageContainer {
+    /// Apple restore image (ZIP with a manifest).
+    Ipsw,
+    /// ISO 9660 optical image.
+    Iso,
+}
+
+impl Default for ImageContainer {
+    /// Older read-model payloads written before ISO support decode as IPSW.
+    fn default() -> Self {
+        Self::Ipsw
+    }
+}
+
+impl ImageContainer {
+    /// 稳定的界面展示文本，不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ipsw => "IPSW",
+            Self::Iso => "ISO 9660",
+        }
+    }
+}
+
+/// Boot mechanisms proven present in an ISO image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageBootModes {
+    /// An x86 BIOS boot path was proven.
+    pub bios: bool,
+    /// A UEFI boot path was proven.
+    pub uefi: bool,
+}
+
+impl ImageBootModes {
+    /// 只由已证实的两项标志组成的展示文本。
+    pub fn label(self) -> String {
+        match (self.bios, self.uefi) {
+            (true, true) => "BIOS + UEFI".to_owned(),
+            (true, false) => "BIOS".to_owned(),
+            (false, true) => "UEFI".to_owned(),
+            (false, false) => "未发现".to_owned(),
+        }
+    }
+}
+
 /// One catalog reference with its derived presence and bindable snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -67,8 +122,12 @@ pub struct ImageRecord {
     pub content_sha256: String,
     pub path: String,
     pub display_name: String,
-    /// Container label for display (`IPSW`). Unknown formats are never described
-    /// as recognized images.
+    /// Container family. Defaults to `Ipsw` for read-model payloads written
+    /// before ISO support existed.
+    #[serde(default)]
+    pub container: ImageContainer,
+    /// Container label for display (`IPSW`, `ISO 9660`). Unknown formats are
+    /// never described as recognized images.
     pub format_label: String,
     /// Where the reference came from (for example `本地文件`). Kept separate from
     /// the trust state: a local file is never shown as source-verified.
@@ -79,6 +138,23 @@ pub struct ImageRecord {
     pub architectures: Vec<ImageArch>,
     pub size_bytes: u64,
     pub trust: ImageTrust,
+    /// Proven boot modes for an ISO; `None` for a ZIP/IPSW.
+    #[serde(default)]
+    pub boot: Option<ImageBootModes>,
+    /// Every `casper/*.SQUASHFS` component passed the SquashFS superblock and
+    /// length checks, and the combined rootfs meets the size floor. This is not a
+    /// signature or digest-trust claim.
+    #[serde(default)]
+    pub rootfs_verified: bool,
+    /// A `casper/SHA256SUMS` manifest was present, parseable and covered exactly
+    /// the validated components by name. Digest contents were not recomputed.
+    #[serde(default)]
+    pub rootfs_manifest_checked: bool,
+    /// Why this row cannot be bound to a machine, when it cannot. It is display
+    /// text derived from library facts, never a guess. A `None` here with
+    /// `binding == None` means the container does not map to a family.
+    #[serde(default)]
+    pub bind_note: Option<String>,
     pub verified_at: Option<i64>,
     /// Present only when the live catalog row was promoted by an actual
     /// streamed digest comparison against a reviewed Apple record. An image
@@ -115,11 +191,37 @@ impl ImageRecord {
 
     /// Version/Build summary that never falls back to the file name.
     pub fn version_label(&self) -> String {
-        if self.product_version.is_empty() && self.product_build.is_empty() {
-            "版本未识别".to_owned()
-        } else {
-            format!("{} ({})", self.product_version, self.product_build)
+        match (
+            self.product_version.is_empty(),
+            self.product_build.is_empty(),
+        ) {
+            (true, true) => "版本未识别".to_owned(),
+            (false, true) => self.product_version.clone(),
+            (true, false) => self.product_build.clone(),
+            (false, false) => format!("{} ({})", self.product_version, self.product_build),
         }
+    }
+
+    /// Proven boot modes, when the container has any.
+    pub fn boot_label(&self) -> Option<String> {
+        self.boot.map(ImageBootModes::label)
+    }
+
+    /// Rootfs evidence line for ISO rows, kept separate from catalog trust and
+    /// boot-mode evidence. `None` for formats without a live rootfs.
+    pub fn rootfs_label(&self) -> Option<String> {
+        if self.container != ImageContainer::Iso {
+            return None;
+        }
+        Some(if self.rootfs_verified {
+            if self.rootfs_manifest_checked {
+                "根文件系统：SquashFS 头/长度已核对 · 清单覆盖（未重算摘要）".to_owned()
+            } else {
+                "根文件系统：SquashFS 头/长度已核对".to_owned()
+            }
+        } else {
+            "根文件系统：未通过 SquashFS 核对".to_owned()
+        })
     }
 
     /// Path for display only. Windows canonicalisation returns a verbatim
@@ -287,10 +389,15 @@ pub struct ImageImportResult {
     pub hash_computed: bool,
     /// An existing reference at the same path was explicitly replaced.
     pub replaced: bool,
+    /// Stored container facts were re-derived and written back because they were
+    /// produced by an older reader. The content digest did not change.
+    #[serde(default)]
+    pub metadata_refreshed: bool,
 }
 
-/// One `.ipsw` candidate found by a non-recursive directory scan. Extension only
-/// decides whether to offer the file; the import still validates the content.
+/// One `.ipsw`/`.iso` candidate found by a non-recursive directory scan.
+/// Extension only decides whether to offer the file; the import still validates
+/// the content and a `.iso` name is never taken as proof of a format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageScanCandidate {
     pub path: String,
@@ -360,7 +467,8 @@ pub trait ImageLibrary: Send + Sync {
     /// Re-stat only; never hashes.
     fn refresh(&self) -> Result<ImageLibraryView, ServiceError>;
 
-    /// Non-recursive `.ipsw` listing for the explicit directory the user chose.
+    /// Non-recursive `.ipsw`/`.iso` listing for the explicit directory the user
+    /// chose. Names only select candidates; content decides what is imported.
     fn scan_directory(&self, directory: &str) -> Result<ImageScanResult, ServiceError>;
 
     /// Relocate a missing reference. Identity must match; otherwise the caller
@@ -447,6 +555,7 @@ mod tests {
             content_sha256: "a".repeat(64),
             path: "D:\\a.ipsw".to_owned(),
             display_name: "a.ipsw".to_owned(),
+            container: ImageContainer::Ipsw,
             format_label: "IPSW".to_owned(),
             origin_label: "本地文件".to_owned(),
             platform: "macOS".to_owned(),
@@ -455,6 +564,10 @@ mod tests {
             architectures: vec![ImageArch::Arm64],
             size_bytes: 1,
             trust: ImageTrust::Unverified,
+            boot: None,
+            rootfs_verified: false,
+            rootfs_manifest_checked: false,
+            bind_note: None,
             verified_at: None,
             source_reference: None,
             builtin_reference_known: false,
@@ -495,6 +608,7 @@ mod tests {
             content_sha256: "a".repeat(64),
             path: "D:\\a.ipsw".to_owned(),
             display_name: "a.ipsw".to_owned(),
+            container: ImageContainer::Ipsw,
             format_label: "IPSW".to_owned(),
             origin_label: "本地文件".to_owned(),
             platform: "macOS".to_owned(),
@@ -503,6 +617,10 @@ mod tests {
             architectures: vec![ImageArch::Arm64],
             size_bytes: 1,
             trust: ImageTrust::Unverified,
+            boot: None,
+            rootfs_verified: false,
+            rootfs_manifest_checked: false,
+            bind_note: None,
             verified_at: None,
             source_reference: None,
             builtin_reference_known: true,
@@ -529,5 +647,69 @@ mod tests {
             assert!(source.url.starts_with("https://"));
             assert!(!source.url.contains("mirror"));
         }
+    }
+
+    /// ISO labels must stay honest: a version without a build stamp is not
+    /// rendered as `version ()`, and boot text exists only when the library
+    /// proved a boot path.
+    #[test]
+    fn iso_version_and_boot_labels_are_honest() {
+        let mut record = ImageRecord {
+            reference_id: 9,
+            content_sha256: "b".repeat(64),
+            path: "D:\\ubuntu.iso".to_owned(),
+            display_name: "ubuntu.iso".to_owned(),
+            container: ImageContainer::Iso,
+            format_label: "ISO 9660".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "Ubuntu".to_owned(),
+            product_version: "24.04.3 LTS".to_owned(),
+            product_build: String::new(),
+            architectures: vec![ImageArch::X86_64],
+            size_bytes: 1,
+            trust: ImageTrust::Unverified,
+            boot: Some(ImageBootModes {
+                bios: true,
+                uefi: false,
+            }),
+            rootfs_verified: true,
+            rootfs_manifest_checked: false,
+            bind_note: None,
+            verified_at: None,
+            source_reference: None,
+            builtin_reference_known: false,
+            last_seen_at: 0,
+            presence: ImagePresence::Present,
+            binding: None,
+        };
+        assert_eq!(record.version_label(), "24.04.3 LTS");
+        assert_eq!(record.boot_label().as_deref(), Some("BIOS"));
+        assert!(
+            record
+                .rootfs_label()
+                .as_deref()
+                .is_some_and(|label| label.contains("SquashFS 头"))
+        );
+        record.rootfs_manifest_checked = true;
+        assert!(
+            record
+                .rootfs_label()
+                .as_deref()
+                .is_some_and(|label| label.contains("清单覆盖"))
+        );
+        record.rootfs_verified = false;
+        assert!(
+            record
+                .rootfs_label()
+                .as_deref()
+                .is_some_and(|label| label.contains("未通过"))
+        );
+        record.product_version.clear();
+        record.product_build = "20250805".to_owned();
+        assert_eq!(record.version_label(), "20250805");
+        record.product_build.clear();
+        assert_eq!(record.version_label(), "版本未识别");
+        record.boot = None;
+        assert_eq!(record.boot_label(), None);
     }
 }

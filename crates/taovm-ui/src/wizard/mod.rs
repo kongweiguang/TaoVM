@@ -166,7 +166,7 @@ impl WizardView {
         let memory_gb = text_input(window, cx, "GB", "8");
         let disk_gb = text_input(window, cx, "GB", "64");
         let bridge = text_input(window, cx, "网卡名称", "");
-        let local_path = text_input(window, cx, "本地 IPSW 的绝对路径", "");
+        let local_path = text_input(window, cx, "本地 IPSW 或 ISO 的绝对路径", "");
         let focus_handle = cx.focus_handle();
 
         let subscription = cx.subscribe_in(
@@ -439,6 +439,23 @@ impl WizardView {
         applicable_images(&self.images, GuestProfile::new(self.family, self.arch))
     }
 
+    /// Boot modes of the selected image, taken from the live catalog row.
+    ///
+    /// The machine binding snapshot deliberately carries no boot field (it is a
+    /// domain value shared with records written before ISO support). Reading the
+    /// live row keeps the summary correct for the current file and shows no boot
+    /// claim when the catalog is unavailable.
+    fn selected_image_boot(&self) -> Option<String> {
+        let selected = self.selected_image.as_ref()?;
+        self.images
+            .iter()
+            .find(|record| {
+                record.reference_id == selected.reference_id
+                    && record.content_sha256 == selected.content_sha256
+            })
+            .and_then(|record| record.boot_label())
+    }
+
     /// Whether the current task is still reading the image.
     fn importing(&self) -> bool {
         image_task_running(&self.import_task)
@@ -474,7 +491,7 @@ impl WizardView {
                     _ => Some(UiError::new(
                         "TAOVM_WIZARD_IMAGE_LOCAL",
                         "先导入并选择一个本地镜像",
-                        Some("选择 IPSW 后点击“导入并选择”；也可以改为稍后安装"),
+                        Some("选择 IPSW 或 ISO 后点击“导入并选择”；也可以改为稍后安装"),
                     )),
                 }
             }
@@ -491,7 +508,7 @@ impl WizardView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 IPSW 安装镜像".into()),
+            prompt: Some("选择 IPSW 或 ISO 安装镜像".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = receiver.await;
@@ -537,8 +554,8 @@ impl WizardView {
         if path.is_empty() {
             self.error = Some(UiError::new(
                 "TAOVM_WIZARD_IMAGE_PATH",
-                "先选择或填写 IPSW 文件",
-                Some("支持 Apple IPSW；文件不会被复制或修改"),
+                "先选择或填写镜像文件",
+                Some("支持 Apple IPSW 与 Ubuntu ISO；文件不会被复制或修改"),
             ));
             cx.notify();
             return;
@@ -907,11 +924,14 @@ impl WizardView {
             detail: match (&self.image_source, &self.selected_image) {
                 (ImageSource::Later, _) => "未选择镜像；本次只保存配置，不安装系统".to_owned(),
                 (_, Some(binding)) => format!(
-                    "{} · {} · {} · {}",
+                    "{} · {} · {} · {}{}",
                     binding.display_name,
                     binding.product_version,
                     binding.product_build,
-                    binding.trust.label()
+                    binding.trust.label(),
+                    self.selected_image_boot()
+                        .map(|boot| format!(" · {boot} 启动"))
+                        .unwrap_or_default()
                 ),
                 _ => "尚未选择或导入可用的镜像".to_owned(),
             },

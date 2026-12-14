@@ -24,7 +24,10 @@ pub mod ports;
 pub mod restore;
 pub mod runtime;
 pub mod service;
+// P20c：Ubuntu x64 安装/试用。只暴露用户可感知的动作与事实；没有“已安装”字段，
+// 因为产品无法从镜像/退出码证明来宾安装完成。
 pub mod snapshot;
+pub mod ubuntu;
 pub mod workbench;
 
 #[cfg(test)]
@@ -71,10 +74,11 @@ pub use guest::{
     GuestStepState, GuestTextStatus, RunSecretIssuer, RunSecretSource, RunSessionAuthority,
 };
 pub use image::{
-    ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
-    ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
-    ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageSourceReference,
-    ImageUsage, NoopImageObserver, OFFICIAL_IMAGE_SOURCES, OfficialImageSource,
+    ImageBootModes, ImageContainer, ImageImportObserver, ImageImportPhase, ImageImportProgress,
+    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView,
+    ImageMachineUsage, ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult,
+    ImageSourceReference, ImageUsage, NoopImageObserver, OFFICIAL_IMAGE_SOURCES,
+    OfficialImageSource,
 };
 pub use image_download::{
     CompletedImageDownload, DOWNLOAD_RATE_PRESETS, DownloadOnlyReason, DownloadRatePreset,
@@ -123,6 +127,10 @@ pub use snapshot::{
 /// Re-exported so callers that construct typed routing values (for example a
 /// desktop test or a future CLI) do not need a direct domain dependency.
 pub use taovm_domain::MachineId;
+pub use ubuntu::{
+    MAX_UBUNTU_DISK_GIB, MIN_UBUNTU_DISK_GIB, UbuntuInstallGateway, UbuntuInstallStatus,
+    UbuntuMode, UbuntuSessionView, UbuntuStartRequest,
+};
 pub use workbench::{
     AppearanceMode, DEFAULT_SIDEBAR_WIDTH, EngineAvailability, MAX_SIDEBAR_WIDTH,
     MIN_SIDEBAR_WIDTH, MachineSort, PortForwardReportView, PortForwardRuleView,

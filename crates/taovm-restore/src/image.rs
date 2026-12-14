@@ -10,9 +10,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use taovm_images::{
-    ImageError, ImageFormat, ImageInspector, InspectOptions, IpswInspector, NoopProgress,
-};
+use taovm_images::{ImageError, ImageFormat, InspectOptions, IpswInspector, NoopProgress};
 
 /// IPSW 默认最小字节数。只是截断防线，不用于版本判断。
 pub const DEFAULT_MIN_IPSW_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -66,7 +64,7 @@ pub fn probe_ipsw(path: &Path, policy: &IpswPolicy) -> Result<IpswIdentity> {
     let path = crate::fsx::absolutize(path)?;
     let mut progress = NoopProgress;
     let metadata = IpswInspector
-        .inspect(&path, &InspectOptions::default(), &mut progress)
+        .inspect_ipsw(&path, &InspectOptions::default(), &mut progress)
         .map_err(map_inspect_error)?;
     if metadata.format != ImageFormat::Ipsw {
         return Err(Error::new(

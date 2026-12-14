@@ -22,7 +22,7 @@ use crate::fscheck;
 use crate::hash::Sha256Digest;
 use crate::inspector::{ImageInspector, InspectOptions};
 use crate::model::{
-    Architecture, FileIdentity, ImageFormat, ImageMetadata, classify_architectures,
+    Architecture, FileIdentity, ImageFacts, ImageFormat, ImageMetadata, classify_architectures,
 };
 use crate::progress::{CancelToken, Progress, ProgressPhase, ProgressSink};
 
@@ -149,12 +149,14 @@ impl IpswLimits {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IpswInspector;
 
-impl ImageInspector for IpswInspector {
-    fn format(&self) -> ImageFormat {
-        ImageFormat::Ipsw
-    }
-
-    fn inspect(
+impl IpswInspector {
+    /// Inspects an IPSW and returns its manifest-derived metadata.
+    ///
+    /// This inherent method keeps the IPSW-specific return type available to
+    /// examples and tests; the generic [`ImageInspector`] impl wraps it in
+    /// [`ImageFacts`] so the catalog can dispatch by container without one format
+    /// borrowing the other's shape.
+    pub fn inspect_ipsw(
         &self,
         path: &Path,
         options: &InspectOptions,
@@ -377,6 +379,24 @@ impl ImageInspector for IpswInspector {
             Some(manifest_bytes.len() as u64),
         ));
         Ok(metadata)
+    }
+}
+
+impl ImageInspector for IpswInspector {
+    fn format(&self) -> ImageFormat {
+        ImageFormat::Ipsw
+    }
+
+    /// Wraps the IPSW result so a caller can dispatch on container format. The
+    /// tag comes from the parsed manifest, not from the requested inspector.
+    fn inspect(
+        &self,
+        path: &Path,
+        options: &InspectOptions,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<ImageFacts> {
+        self.inspect_ipsw(path, options, progress)
+            .map(ImageFacts::Ipsw)
     }
 }
 

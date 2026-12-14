@@ -44,6 +44,9 @@ pub mod reconcile;
 pub mod runtime;
 pub mod supervise;
 pub mod trust;
+// P20c：Ubuntu x64 的安装/试用执行适配器。与 P09 恢复状态机分离：产品不会从
+// 任何证据推断“Ubuntu 已安装完成”，只记录启动器运行过、用户手动确认继续启动。
+pub mod ubuntu;
 
 pub use authorization::{InstallAuthorization, RestoreMode, RetryAuthorization};
 pub use cancel::InstallCancelToken;

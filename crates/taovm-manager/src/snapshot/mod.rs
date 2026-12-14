@@ -42,7 +42,7 @@ use taovm_application::{
     SnapshotVerifyReport, SnapshotWorkspace, default_snapshot_label, evaluate_quiescence,
     normalize_snapshot_label,
 };
-use taovm_domain::{MachineId, SnapshotId};
+use taovm_domain::{GuestFamily, MachineId, SnapshotId};
 use taovm_infrastructure::FileOperationLock;
 use taovm_install::SessionEvidence;
 use taovm_restore::store::RecoveryRunLock;
@@ -255,7 +255,20 @@ impl SnapshotStore {
     /// 只读一致性检查：尝试取得两把锁再立刻释放，因此不会挡住随后的启动。
     fn readiness_inner(&self, machine_id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
         // 机器记录必须先能读出来；读不出来是机器级故障，不是“不能拍快照”。
-        self.service.get_machine(machine_id)?;
+        let machine = self.service.get_machine(machine_id)?;
+        // P20d：当前快照实现只复制 P09 的 macOS 系统盘。Linux 机器要给出准确的
+        // “不支持”事实，不能沿用“还没有安装系统”的 macOS 结论。macOS 路径不变。
+        if machine.spec().guest.family != GuestFamily::Macos {
+            return Ok(SnapshotReadiness {
+                ready: false,
+                blockers: vec![SnapshotBlocker::new(
+                    SnapshotBlockerCode::UnsupportedFamily,
+                    "停机一致性快照目前只支持 macOS",
+                    "Ubuntu 机器暂不支持快照；只读试用、安装与从系统盘启动不受影响",
+                )],
+                evidence: Vec::new(),
+            });
+        }
         let layout = self.layout(machine_id)?;
         let machine_lock = match self.lock.try_acquire(machine_id) {
             Ok(lock) => lock,
@@ -693,9 +706,18 @@ impl SnapshotWorkspace for SnapshotStore {
     ) -> Result<SnapshotEntry, ServiceError> {
         observer.observe(SnapshotProgress::starting(SnapshotPhase::Preparing));
         let layout = self.layout(request.machine_id)?;
+        // 与只读就绪判定同一事实：非 macOS 家族不存在可复制的 P09 系统盘，
+        // 在写任何目录之前拒绝，避免直调入口得到“未安装”的误导文案。
+        let machine = self.service.get_machine(request.machine_id)?;
+        if machine.spec().guest.family != GuestFamily::Macos {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "停机一致性快照目前只支持 macOS",
+            )
+            .with_hint("Ubuntu 机器暂不支持快照；只读试用、安装与从系统盘启动不受影响"));
+        }
         // 写锁之前先做一次只读来源探测：从未安装/未完成/缺盘/记录不可读时直接
         // 返回干净的安装阻断，避免把“恢复目录不存在”的 stat/os error 当成用户错误。
-        let machine = self.service.get_machine(request.machine_id)?;
         let early = source::probe(&machine, layout.machine_dir());
         if !early.install.is_ready() {
             let readiness = evaluate_quiescence(&QuiescenceFacts {

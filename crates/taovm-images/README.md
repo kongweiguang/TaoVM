@@ -1,7 +1,7 @@
 <!-- @author kongweiguang -->
 # taovm-images（本地镜像识别与引用库）
 
-TaoVM 的本地镜像识别与引用库，当前只实现 **IPSW 主链**。它不依赖 UI、GPUI、Tokio、用户主目录或产品 `state.db`；调用方传入数据根与文件路径，并在自己的工作线程运行它。
+TaoVM 的本地镜像识别与引用库，实现 **IPSW 主链与 Ubuntu ISO 链**。两条链的读取器、元数据和信任链完全分开，只共享引用库的 SHA-256 内容身份与引用保护。它不依赖 UI、GPUI、Tokio、用户主目录或产品 `state.db`；调用方传入数据根与文件路径，并在自己的工作线程运行它。
 
 产品接线：`taovm-manager::images` 是唯一打开本 crate 的适配器，通过 `taovm-application::WorkbenchBackend` 暴露给原生工作台与建机向导。UI 不链接本 crate；导入、哈希与 ZIP 解析都在 GPUI 后台执行器上运行。
 
@@ -11,10 +11,13 @@ TaoVM 的本地镜像识别与引用库，当前只实现 **IPSW 主链**。它�
 
 - 从 IPSW 的 ZIP 内部读取根 `BuildManifest.plist`，不落盘解压。
 - 从清单而不是文件名识别产品版本、Build、支持机型与适用架构。
+- 从 Ubuntu ISO 的第 16 扇区主卷描述符、目录记录、`/.disk/info` 发布记录、casper 组件与 El Torito 启动目录识别版本、架构与 BIOS/UEFI；live 根文件系统要求每个 `CASPER/*.SQUASHFS` 组件是真实 SquashFS 4.0（魔数/版本/块大小/压缩号/表/长度），且总 `bytes_used` ≥ 1 MiB；存在 `casper/SHA256SUMS` 时按 Rock Ridge 名称核对组件覆盖（不重算摘要）。不按产品文件名硬编码，不挂载、不解压、不执行镜像。
+- 按内容探测容器：ZIP→IPSW、第 16 扇区 `CD001`→ISO、gzip/xz/zstd/bzip2/7z/rar→明确拒绝。
 - 限制 ZIP 条目数、条目名长度、路径穿越、重复条目、清单解压大小、压缩比、模型数量和字段长度。
+- 限制 ISO 卷描述符数量、目录数、条目数、深度、目录字节与元数据大小；both-endian 字段必须一致，extent 必须位于声明卷内。
 - 支持 ZIP64（真实 25.6 GB UniversalMac IPSW 的中央目录偏移超过 4 GiB）。
 - 流式 SHA-256，有界缓冲、进度回调、取消令牌；检测读取期间文件增长/缩短/身份变化。
-- `ImageInspector` 契约与可序列化 `ImageMetadata`。
+- `ImageInspector` 契约与可序列化容器事实（`ImageFacts::{Ipsw, Iso}`）；旧 IPSW 行 JSON 形状不变。ISO 事实带 `facts_revision`（当前 2）与 `rootfs` 证据；旧版本写入的空架构/缺少根文件系统证据行会在重新导入同一路径时重新哈希、重新识别并修复共享内容行。
 - 独立 `images/catalog.sqlite` 引用库：按 SHA-256 去重、重开持久化、移位重定位、仅移除引用、显式重新校验。
 - 容忍损坏行：`list_references_tolerant` 返回健康引用与带 `ref_id` 的 `ReferenceIssue`，损坏行不会被静默丢弃，可按 id 移除。
 - 跨库检查钩子：`ImportOptions::commit_check` 在替换事务内运行调用方检查；`remove_reference_checked` 在删除事务内运行同一类检查；`with_write_guard` 提供不含长哈希的短写锁，供“校验引用后写机器库”使用。
@@ -28,8 +31,8 @@ TaoVM 的本地镜像识别与引用库，当前只实现 **IPSW 主链**。它�
 
 未实现（按任务边界留给后续）：
 
-- ISO、下载、安装/恢复流程（P07c/P08/P09 与后续阶段）。
-- Apple 签名、恢复服务器或 IPSW 官方来源校验。`expected_sha256` 只表示调用方提供了可信期望值。
+- ISO 安装/启动与系统初始化（P20b 及后续）；ISO 下载自动入库仍只对 `.ipsw` 生效。
+- Apple 签名、恢复服务器或 IPSW 官方来源校验；Ubuntu 官方 `SHA256SUMS` 内置记录与签名校验。`expected_sha256` 只表示调用方提供了可信期望值。
 - 自动清理孤儿内容之外的任何文件操作；内容行清理仅发生在数据库内。
 - 跨卷移动后的隐式重哈希。身份不一致时要求重新导入，避免后台任务静默全量哈希。
 
@@ -82,20 +85,41 @@ TaoVM 的本地镜像识别与引用库，当前只实现 **IPSW 主链**。它�
 | 模型数量 | 512 | 4,096 |
 | 单字段字符数 | 128 | 1,024 |
 
+`IsoLimits::default()`：
+
+| 限制 | 默认值 | 绝对上限 |
+|---|---:|---:|
+| 卷描述符扫描 | 16 | 32 |
+| 目录数 | 512 | 4,096 |
+| 总条目数 | 8,192 | 65,536 |
+| 单目录条目数 | 1,024 | 8,192 |
+| 目录深度 | 8 | 16 |
+| 单目录字节 | 1 MiB | 4 MiB |
+| `/.disk/info` 字节 | 8 KiB | 64 KiB |
+| 单字段字符数 | 256 | 1,024 |
+| El Torito 条目 | 16 | 64 |
+| 镜像大小 | — | 64 GiB |
+
 哈希缓冲默认 1 MiB，允许 4 KiB–8 MiB。ZIP 只读取根 `BuildManifest.plist`，其余条目只校验名称与数量。
-清单解析本身受解压大小约束，但 plist 解析阶段不可中断；取消会在解析后和写库前再次检查。
+ISO 只读取卷描述符、目录 extent、`/.disk/info` 与 El Torito 目录；大文件（内核、squashfs）只校验 extent 与长度，不读入内存。
+清单解析与目录投影受各自上限约束；取消在每次有界读取前检查。
 
 ## 公开接口
 
 ```rust
 use taovm_images::{
-    ImageInspector, IpswInspector, InspectOptions, ImageCatalog, ImportOptions,
-    ImageOrigin, Sha256Digest,
+    ContainerKind, ImageCatalog, ImageFacts, ImageInspector, ImportOptions, ImageOrigin,
+    Sha256Digest, detect_container,
 };
 
-let inspector = IpswInspector;
-let metadata = inspector.inspect(
-    std::path::Path::new("image.ipsw"),
+// Detection chooses the reader; the caller never decides from a file name.
+let inspector: &dyn ImageInspector = match detect_container(std::path::Path::new("image.iso"))? {
+    ContainerKind::Zip => &taovm_images::IpswInspector,
+    ContainerKind::Iso => &taovm_images::IsoInspector,
+    ContainerKind::Unknown => return Err("not a supported container".into()),
+};
+let facts: ImageFacts = inspector.inspect(
+    std::path::Path::new("image.iso"),
     &InspectOptions::default(),
     &mut (),
 )?;
@@ -106,18 +130,19 @@ let options = ImportOptions {
     expected_sha256: Some(Sha256Digest::from_hex("<64 hex>")?),
     ..ImportOptions::default()
 };
-let outcome = catalog.import_ipsw(&inspector, std::path::Path::new("image.ipsw"), &options, &mut ())?;
+let outcome = catalog.import_image(inspector, std::path::Path::new("image.iso"), &options, &mut ())?;
 ```
 
 主要类型：
 
-- `IpswInspector` / `ImageInspector`：同步、对象安全，适合后台线程调用。
-- `ImageMetadata`：`serde` 可序列化，字段来自清单。
+- `IpswInspector`、`IsoInspector` / `ImageInspector`：同步、对象安全，适合后台线程调用。
+- `ImageMetadata`（IPSW）与 `IsoMetadata`（ISO）：`serde` 可序列化，字段只来自容器内容；`ImageFacts` 是两者的容器区分枚举。
+- `detect_container`、`ContainerKind`：按首字节与第 16 扇区签名选择读取器；压缩容器返回 `CompressedImage`。
 - `hash_file`、`HashOptions`、`HashReport`、`Sha256Digest`。
-- `ImageCatalog`：`open`、`import_ipsw`、`list_references`、`list_references_tolerant`、`list_contents`、`find_reference_by_path`、
+- `ImageCatalog`：`open`、`import_image`、`import_ipsw`、`list_references`、`list_references_tolerant`、`list_contents`、`find_reference_by_path`、
   `relocate_reference`、`remove_reference`、`remove_reference_checked`、`verify_reference`、`with_write_guard`。
 - `CommitCheck`：在导入替换/移除事务内执行的调用方检查；`ReferenceIssue`：带 `ref_id` 的损坏行。
-- `ProgressSink`、`FnProgress`、`CancelToken`。
+- `ProgressSink`、`FnProgress`、`CancelToken`、`IsoLimits`、`IpswLimits`。
 
 ## 产品接入方式
 
@@ -126,8 +151,9 @@ let outcome = catalog.import_ipsw(&inspector, std::path::Path::new("image.ipsw")
 2. `taovm-manager` 的 `ImageWorkspace` 把本 crate 的类型映射为 `taovm-application` 的
    `ImageRecord`/`ImageImportProgress`/`ImageBinding` 快照，并负责使用关系与移除保护。
 3. UI 只调用 `WorkbenchBackend`；导入、扫描、重定位、校验与移除都在后台执行器运行。
-4. `expected_sha256` 必须由调用方从可信来源取得；库无法判断期望值本身的来源。
-5. 不把 `ImageMetadata` 中的机型、版本字符串直接拼进 HTML/日志而不转义；它们来自不可信清单，虽已做长度与字符校验。
+4. `expected_sha256` 必须由调用方从可信来源取得；库无法判断期望值本身的来源。ISO 不使用内置 Apple 参考表。
+5. 不把 `ImageFacts` 中的机型、版本/发布字符串直接拼进 HTML/日志而不转义；它们来自不可信内容，虽已做长度与字符校验。
+6. 管理器按 `detect_container` 选择读取器；UI 不选择容器、不按扩展名分支。
 
 ## 示例
 
@@ -146,8 +172,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p taovm-images
 ```
 
-本轮实测：`cargo test -p taovm-images` **74 passed，1 ignored**（真实 IPSW 测试默认忽略）；
-workspace 门禁与本 crate 的 fmt/clippy 均通过。
+本轮实测：`cargo test -p taovm-images` **117 passed，1 ignored**（真实 IPSW 测试默认忽略）；
+本轮定向 fmt/clippy 以改写包为准（未跑全 workspace 门禁）。
 
 真实 IPSW 只读识别（不哈希整文件）：
 
@@ -156,16 +182,32 @@ $env:TAOVM_TEST_IPSW = '<UniversalMac_..._Restore.ipsw>'
 cargo test -p taovm-images --test real_ipsw -- --ignored --nocapture
 ```
 
-产品装配的真实导入（会流式计算一次整文件 SHA-256；使用隔离数据目录）：
+真实 Ubuntu ISO 验收（本轮未运行；读取整文件一次并写入隔离数据根）：
+
+```powershell
+# 只读元数据 + 一次全量哈希 + 重开快路径（IPSW 与 ISO 同一命令，按内容选读取器）
+cargo run -p taovm-images --example inspect -- `
+  --image '<ubuntu-24.04.3-desktop-amd64.iso>' `
+  --catalog-dir '<isolated-temp-data-root>'
+
+cargo run -p taovm-manager --example import_image -- `
+  --image '<ubuntu-24.04.3-desktop-amd64.iso>' `
+  --data-dir '<isolated-temp-data-root>' `
+  --machine-name 'Ubuntu 验收机'
+```
+
+输出应包含 `"container":"iso"`、`"platform":"Ubuntu"`、正确的 `product_version`/`product_build`、`architectures` 与 `boot`；Linux 机器应创建成功。若要在真实 ISO 上重新核对官方 `SHA256SUMS`，用 `--expected-sha256 <hex>` 传入从官方页面取得的摘要；不匹配会拒绝入库。
+
+产品装配的真实导入（同样命令可用于 IPSW/ISO；会流式计算一次整文件 SHA-256，使用隔离数据目录）：
 
 ```powershell
 cargo run -p taovm-manager --example import_image -- `
-  --ipsw '<UniversalMac_..._Restore.ipsw>' `
+  --image '<UniversalMac_..._Restore.ipsw>' `
   --data-dir '<isolated-temp-data-root>' `
   --machine-name 'macOS 验收机'
 ```
 
-示例只读打开 IPSW，只写 `<isolated-temp-data-root>/images/catalog.sqlite`、`state.db` 与派生投影。
+示例只读打开镜像，只写 `<isolated-temp-data-root>/images/catalog.sqlite`、`state.db` 与派生投影；创建的机器家族/架构来自真实绑定。
 
 ## 测试覆盖
 
@@ -184,6 +226,11 @@ cargo run -p taovm-manager --example import_image -- `
   显式预期强制重算、替换内容重置信任、Unicode/空格路径重开。
 - 返工新增：损坏行容忍列表与按 id 移除、检查拒绝时回滚、同路径双写收敛、写锁阻塞移除直到释放、
   导入/移除并发无孤儿内容、提交前 usage 检查、同内容异身份导入刷新身份、重定位路径冲突与事务串行。
+
+- 合成 ISO（21 项集成测试）：卷描述符/目录记录/El Torito 校验、版本与架构只来自 `/.disk/info`、文件名不参与、arm64/UEFI、Ubuntu Server 拆分 squashfs、SquashFS 4.0 头/表/长度与 1 MiB 下限、无效组件/超长 `bytes_used`、`SHA256SUMS` 名称覆盖与不匹配、Rock Ridge `NM`、非 Ubuntu/非 UTF-8 降级、缺 casper、架构与 EFI 矛盾、截断/both-endian/坏启动目录/重复目录 extent 拒绝、条目/深度/元数据上限、预取消、同摘要去重与重开、期望摘要只记为非官方、ISO 不被 Apple 表升级。
+- 引用库 ISO：旧 `facts_revision` 空架构/无根文件系统记录重新导入时重新哈希+识别并修复内容行；两个同摘要引用同时修复。
+- ISO 单元测试：发布记录语法、架构词映射、目录名规范化与跳过规则、both-endian 校验、El Torito 多分节解析与校验和。
+- 容器探测：ZIP/ISO 按内容识别、gzip/xz/zstd/bzip2/7z 明确拒绝、未知内容不猜测。
 
 测试产物写在系统临时目录下的 `taovm-images-tests/` 并保留；测试代码不调用删除操作。
 真实 IPSW 测试默认 `ignored`，只由显式命令启用。

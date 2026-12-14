@@ -66,6 +66,8 @@ impl Workbench {
             && let Some(machine) = self.selected_machine()
         {
             self.ensure_installation_status(&machine, cx);
+            // Ubuntu 状态：只读，不创建磁盘或进程；只在 Linux 机器上发起。
+            self.ensure_ubuntu_status(&machine, cx);
             // Interop state is read from the mutable render path too: the page
             // renders a snapshot, it must not start a channel from a pure view.
             if self.tab == DetailTab::Interop {
@@ -101,7 +103,7 @@ impl Workbench {
             WorkspacePage::Images => self
                 .render_page_header(
                     "镜像库",
-                    "本地 IPSW 默认引用原文件：识别版本与架构、计算 SHA-256、去重与重新定位；\
+                    "本地 IPSW/ISO 默认引用原文件：按内容识别版本与架构、计算 SHA-256、去重与重新定位；\
                      需要时另选复制到托管目录，原文件不移动、不删除。",
                     cx,
                 )
@@ -241,7 +243,18 @@ impl Workbench {
         let state = machine.state();
         let running = state == taovm_domain::LifecycleState::Running;
         let paused = state == taovm_domain::LifecycleState::Paused;
-        // 安装会话优先；运行中的机器也可能有可观察的控制台。
+        let macos_installation = super::macos_installation_only(machine.spec().guest.family);
+        // P20d：Linux 机器的入口从 Ubuntu 状态派生，不再落到“启动不可用/查看原因”。
+        let ubuntu_entry = (machine.spec().guest.family == taovm_domain::GuestFamily::Linux)
+            .then(|| self.ubuntu_entry(machine.id()));
+        let ubuntu_menu = self.ubuntu_menu_state(machine.id());
+        let ubuntu_badge = match ubuntu_entry {
+            Some(super::ubuntu::UbuntuEntry::Active {
+                paused: session_paused,
+                ..
+            }) => Some(ubuntu_status_badge(cx, session_paused)),
+            _ => None,
+        }; // 安装会话优先；运行中的机器也可能有可观察的控制台。
         let console_active = running
             || paused
             || self.installation.view(machine.id()).is_some_and(|view| {
@@ -253,7 +266,7 @@ impl Workbench {
             });
         // 结构性判断：状态已结算且有运行时锁。真实证据（安装 Ready、介质/运行时
         // 闸门、WHPX）由引擎在启动前重新探测，界面不替它下结论。
-        let can_start = state.is_settled() && machine.runtime().is_some();
+        let can_start = macos_installation && state.is_settled() && machine.runtime().is_some();
         let needs_observation = state.needs_observation();
         // 控制能力来自引擎证据：重开后只能观察的会话不能显示可用的“继续”。
         let can_control = machine
@@ -268,7 +281,7 @@ impl Workbench {
             .capabilities()
             .status(taovm_domain::CapabilityId::MachineStart)
             .blocking_text();
-        let blocked_detail: String =
+        let blocked_detail: String = if macos_installation {
             capability_blocker.unwrap_or_else(|| match self.installation.runtime_status.as_ref() {
                 Some(status) if status.ready => {
                     "运行环境已绑定；启动前还会重新核对安装与介质证据。".to_owned()
@@ -276,10 +289,23 @@ impl Workbench {
                 Some(_) => "运行环境需要处理；打开概览查看阻断项。".to_owned(),
                 None if machine.runtime().is_some() => "运行环境已绑定；正在读取状态。".to_owned(),
                 None => "尚未绑定运行环境；打开概览绑定后再继续。".to_owned(),
-            });
+            })
+        } else if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
+            self.ubuntu_reason()
+        } else {
+            format!(
+                "当前版本对 {} 只支持镜像识别、校验与建机绑定；请到概览的安装卡片处理",
+                machine.spec().guest.family.label()
+            )
+        };
         let header_machine_id = machine.id();
-        let install_ready = self.install_ready(header_machine_id);
-        let needs_install = state.is_settled() && install_ready == Some(false);
+        let install_ready = if macos_installation {
+            self.install_ready(header_machine_id)
+        } else {
+            None
+        };
+        let needs_install =
+            macos_installation && state.is_settled() && install_ready == Some(false);
         let intent = state.is_intent();
         let description = if machine.spec().description.is_empty() {
             format!(
@@ -332,7 +358,10 @@ impl Workbench {
                                             .text_color(cx.theme().foreground)
                                             .child(machine.name().as_str().to_owned()),
                                     )
-                                    .child(components::status_badge(cx, state)),
+                                    .child(match ubuntu_badge {
+                                        Some(badge) => badge,
+                                        None => components::status_badge(cx, state),
+                                    }),
                             )
                             .child(
                                 div()
@@ -349,7 +378,9 @@ impl Workbench {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .child(if needs_observation {
+                    .child(if let Some(entry) = ubuntu_entry {
+                        self.render_ubuntu_header_action(machine, entry, cx)
+                    } else if needs_observation {
                         Button::new("machine-observe")
                             .secondary()
                             .small()
@@ -450,11 +481,70 @@ impl Workbench {
                                     state,
                                     console_active,
                                     install_ready,
+                                    ubuntu: ubuntu_menu,
                                 },
                             )
                         }),
                     ),
             )
+    }
+
+    /// Ubuntu 页头主动作：读取中/打开控制台/看原因/打开卡片。
+    ///
+    /// 安装永远不在这里直接开始；它只能从安装卡片的确认对话框进入。停止本次
+    /// 会话在卡片、预览与右键菜单里都能找到，页头只保留一个明确主动作。
+    fn render_ubuntu_header_action(
+        &self,
+        machine: &Machine,
+        entry: super::ubuntu::UbuntuEntry,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        use super::ubuntu::{UbuntuPrimaryAction, ubuntu_primary_action};
+        let id = machine.id();
+        let console_ready = self
+            .ubuntu
+            .status
+            .as_ref()
+            .and_then(|status| status.session.as_ref())
+            .is_some_and(|view| view.console_session > 0);
+        match ubuntu_primary_action(entry) {
+            UbuntuPrimaryAction::Loading => Button::new("machine-ubuntu-loading")
+                .secondary()
+                .small()
+                .label("读取中…")
+                .disabled(true),
+            UbuntuPrimaryAction::OpenConsole => Button::new("machine-ubuntu-console")
+                .secondary()
+                .small()
+                .icon(IconName::Maximize)
+                .label("打开控制台")
+                .disabled(!console_ready)
+                .when(!console_ready, |this| {
+                    this.tooltip("控制台正在准备；稍后刷新状态")
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_desktop_id(id, window, cx)),
+                ),
+            UbuntuPrimaryAction::OpenCard => Button::new("machine-ubuntu-card")
+                .secondary()
+                .small()
+                .icon(IconName::Play)
+                .label("安装 Ubuntu")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.guide_to_ubuntu_card(id, window, cx)
+                })),
+            UbuntuPrimaryAction::ShowReason => {
+                let reason = self.ubuntu_reason();
+                Button::new("machine-ubuntu-reason")
+                    .secondary()
+                    .small()
+                    .icon(IconName::Info)
+                    .label("查看原因")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_limitation("Ubuntu 还不能开始", &reason, window, cx)
+                    }))
+            }
+        }
     }
 
     /// Detail tabs use a 2px underline and text weight, not only color. Each tab
@@ -692,6 +782,18 @@ impl Workbench {
                 || view.install.status == TaskStatus::Running
         });
         let draft_dirty = self.config_has_unsaved_changes(cx);
+        // Boot evidence lives in the live catalog row, not in the machine's
+        // binding snapshot; show it only while that exact reference is loaded.
+        let live_image_boot = spec.image.as_ref().and_then(|binding| {
+            self.images
+                .records
+                .iter()
+                .find(|record| {
+                    record.reference_id == binding.reference_id
+                        && record.content_sha256 == binding.content_sha256
+                })
+                .and_then(|record| record.boot_label())
+        });
         let info = components::card(cx)
             .when(!metrics.stacked_detail(), |this| {
                 this.w(px(310.)).flex_shrink_0()
@@ -704,7 +806,13 @@ impl Workbench {
                     .child(components::info_row(
                         cx,
                         "状态",
-                        machine.state().label(),
+                        // Ubuntu 会话不写领域生命周期；这里叠加展示真实动作状态，
+                        // 避免信息栏与安装卡互相矛盾。
+                        match self.ubuntu_session_indicator(machine_id) {
+                            Some(indicator) if indicator.paused => "已暂停 · 安装会话".to_owned(),
+                            Some(_) => "运行中 · 安装会话".to_owned(),
+                            None => machine.state().label().to_owned(),
+                        },
                         false,
                     ))
                     .child(components::info_row(
@@ -742,6 +850,14 @@ impl Workbench {
                         },
                         false,
                     ))
+                    .when_some(live_image_boot, |this, boot| {
+                        this.child(components::info_row(
+                            cx,
+                            "启动方式",
+                            format!("{boot}（镜像库实时证据）"),
+                            false,
+                        ))
+                    })
                     .child(components::info_row(
                         cx,
                         "处理器",
@@ -871,7 +987,10 @@ impl Workbench {
                     ),
             );
 
-        let preview = components::card(cx)
+        let preview = if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
+            self.render_ubuntu_preview(machine, cx)
+        } else {
+            components::card(cx)
             .overflow_hidden()
             .child(
                 div()
@@ -951,7 +1070,9 @@ impl Workbench {
                                 this.open_desktop_id(machine_id, window, cx)
                             })),
                     ),
-            );
+            )
+            .into_any_element()
+        };
 
         let resources = components::card(cx)
             .child(
@@ -1017,6 +1138,33 @@ impl Workbench {
                 .into_any_element()
         }
     }
+}
+
+/// Ubuntu 会话期间的页头状态徽标：领域状态仍是“已关机”，但运行事实必须显示。
+fn ubuntu_status_badge(cx: &App, paused: bool) -> Div {
+    let color = if paused {
+        cx.theme().warning
+    } else {
+        cx.theme().success
+    };
+    h_flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded(px(999.))
+        .bg(color.alpha(0.14))
+        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(color)
+                .child(if paused {
+                    "Ubuntu 已暂停"
+                } else {
+                    "Ubuntu 运行中"
+                }),
+        )
 }
 
 /// Wall-clock millis for relative labels. The UI's clock is only used for

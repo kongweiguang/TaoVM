@@ -383,6 +383,15 @@ impl Workbench {
         cx: &mut gpui::Context<Self>,
     ) {
         self.installation.select_machine(machine.id());
+        if !super::macos_installation_only(machine.spec().guest.family) {
+            // Do not read P09 recovery or Stambha runtime status for Linux/Windows:
+            // P04 binding validation is macOS-only and would surface a red
+            // "P09 only adopts macOS ARM64 machines" error in an unrelated card.
+            self.installation.runtime_loading = false;
+            self.installation.runtime_error = None;
+            self.installation.runtime_status = None;
+            return;
+        }
         let status_idle = self.installation.view(machine.id()).is_none_or(|view| {
             view.status.status == TaskStatus::Idle
                 && view.status.value.is_none()

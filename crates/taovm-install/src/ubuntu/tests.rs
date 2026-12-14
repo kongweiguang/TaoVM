@@ -1,0 +1,780 @@
+// @author kongweiguang
+//!
+//! Ubuntu x64 安装/试用适配器的离线定向验证。
+//!
+//! 所有夹具都在隔离临时目录内合成：一个最小 ISO 字节串、一个替换运行时来源、
+//! 以及项目内已有的 QMP 子进程夹具（`tests/qemu_fixture.rs`，不是真实 QEMU）。
+//! 测试会真正 spawn 子进程并走真实 QMP 行协议与真实监督线程，但**不会**加载
+//! 固件、磁盘或任何用户数据，也不访问网络。
+
+use super::*;
+use crate::cancel::InstallCancelToken;
+use crate::ubuntu::engine::{UbuntuEngine, UbuntuRuntimeSource};
+use crate::ubuntu::verify::{UbuntuDiskSpec, UbuntuRuntime, verify_capacity};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use taovm_restore::ErrorCode;
+use uuid::Uuid;
+
+/// 隔离临时根；测试结束就删。
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    /// 新建唯一临时目录，不复用其它测试的路径。
+    fn new(prefix: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("taovm-wolf-{prefix}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp root");
+        Self(root)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// 创建一台机器目录（含机器标记文件），返回机器 id 与目录。
+    fn machine(&self, id: Uuid) -> PathBuf {
+        let dir = self.0.join("machines").join(id.hyphenated().to_string());
+        std::fs::create_dir_all(&dir).expect("machine dir");
+        dir
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// 合成一份“已校验”的 ISO 介质：内容很小，但摘要按真实字节计算。
+fn synthetic_iso(root: &Path, bytes: &[u8]) -> UbuntuIsoMedium {
+    let path = root.join("images").join("ubuntu-synthetic.iso");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    UbuntuIsoMedium {
+        path,
+        sha256: taovm_restore::fsx::sha256_bytes(bytes),
+        size_bytes: bytes.len() as u64,
+    }
+}
+
+/// 运行时来源替身：返回指向 QMP 夹具的合成运行时，其余字段是明显的测试值。
+struct FakeRuntime {
+    runtime: UbuntuRuntime,
+}
+
+impl UbuntuRuntimeSource for FakeRuntime {
+    fn resolve(
+        &self,
+        _data_root: &Path,
+        _pin: &UbuntuRuntimePin,
+    ) -> crate::error::Result<UbuntuRuntime> {
+        Ok(self.runtime.clone())
+    }
+}
+
+/// 找到 `tests/qemu_fixture.rs` 编译出的可执行文件（与 P09/P10 测试同一做法）。
+fn qemu_fixture_exe() -> PathBuf {
+    let current = std::env::current_exe().expect("test exe");
+    let deps = current.parent().expect("deps dir");
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(deps)
+        .expect("read deps")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_stem()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("qemu_fixture-"))
+        })
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                None | Some("exe")
+            )
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop().expect("qemu fixture binary")
+}
+
+/// 构造合成运行时：QEMU 指向夹具，固件文件是小型占位（沙盒不加载它们）。
+fn fake_runtime(root: &Path, data_root: &Path) -> (UbuntuRuntime, UbuntuRuntimePin) {
+    let runtime_root = data_root.join("runtimes").join("synthetic").join("p20c");
+    std::fs::create_dir_all(runtime_root.join("firmware")).unwrap();
+    let code = runtime_root.join("firmware").join("edk2-code.fd");
+    let vars = runtime_root.join("firmware").join("edk2-vars.fd");
+    std::fs::write(&code, b"code").unwrap();
+    std::fs::write(&vars, b"vars").unwrap();
+    let engine = qemu_fixture_exe();
+    let _ = root;
+    let runtime = UbuntuRuntime {
+        root: runtime_root.clone(),
+        manifest_sha256: "1".repeat(64),
+        engine,
+        engine_sha256: "2".repeat(64),
+        code,
+        code_sha256: "3".repeat(64),
+        vars_template: vars.clone(),
+        vars_sha256: taovm_restore::fsx::sha256_bytes(b"vars"),
+        share: None,
+        verified_files: 3,
+        verified_bytes: 12,
+    };
+    let pin = UbuntuRuntimePin {
+        root: runtime_root,
+        manifest_sha256: "1".repeat(64),
+        edk2_code: "3".repeat(64),
+        edk2_vars: runtime.vars_sha256.clone(),
+    };
+    (runtime, pin)
+}
+
+/// 起一台引擎，返回引擎、机器 id 与目录。
+fn engine_with_machine(root: &TempRoot, machine_id: Uuid) -> (UbuntuEngine, PathBuf) {
+    let data_root = root.path();
+    let machine_dir = root.machine(machine_id);
+    let (runtime, _pin) = fake_runtime(root.path(), data_root);
+    let engine = UbuntuEngine::new(data_root.to_path_buf()).with_test_runtime(
+        Arc::new(FakeRuntime { runtime }),
+        Duration::from_millis(600),
+    );
+    (engine, machine_dir)
+}
+
+/// 一次只读试用：真实 spawn 夹具子进程，验证控制台、观测与停止。
+#[test]
+fn trial_session_starts_observes_and_stops() {
+    let root = TempRoot::new("trial");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let iso = synthetic_iso(root.path(), b"synthetic ubuntu iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+
+    // 夹具工作目录里写一份“立即空闲”的剧本，避免进程在测试中途自行退出。
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: iso.clone(),
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("trial start");
+    assert_eq!(report.mode, UbuntuMode::Trial);
+    assert!(report.disk.is_none());
+    assert!(report.pid > 0);
+    assert!(report.evidence().contains("不挂任何磁盘"));
+
+    let observation = engine.observe(machine_id).unwrap().expect("observation");
+    assert!(matches!(observation.state, RunState::Running));
+    assert_eq!(observation.generation, report.session);
+
+    // 旧会话编号不能控制新会话；正确编号才能停止。
+    let stale = engine
+        .stop(machine_id, report.session + 100)
+        .expect_err("stale session");
+    assert_eq!(stale.code(), ErrorCode::StageTransitionInvalid);
+    let exit = engine.stop(machine_id, report.session).expect("stop");
+    assert!(exit.reclaimed);
+    assert!(exit.reason.is_normal_stop());
+
+    let snapshot = engine.snapshot(machine_id).unwrap();
+    let record = snapshot.record.expect("record");
+    assert_eq!(record.phase, UbuntuRunPhase::Exited);
+    assert!(record.iso_sha256.is_some());
+    assert_eq!(record.runtime_rel, "synthetic/p20c");
+    assert!(snapshot.disk.is_none());
+}
+
+/// 旧代次不能停止新会话；没有会话时也不能伪造成“已停止”。
+#[test]
+fn stale_generation_and_missing_handle_are_rejected() {
+    let root = TempRoot::new("session");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let iso = synthetic_iso(root.path(), b"iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 1,
+                memory_mib: 2048,
+                disk_gib: 8,
+                iso,
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("start");
+    let session = report.session;
+    let error = engine
+        .stop(machine_id, session + 1)
+        .expect_err("stale session");
+    assert_eq!(error.code(), ErrorCode::StageTransitionInvalid);
+    let exit = engine.stop(machine_id, session).expect("stop");
+    assert!(exit.reclaimed);
+
+    // 停止之后再停一次：会话已结束，必须返回事实而不是伪造再次停止。
+    let again = engine.stop(machine_id, session).expect("exited fact");
+    assert!(again.reclaimed);
+
+    // 另一台从未启动的机器没有控制句柄，必须明确报错。
+    let other = Uuid::new_v4();
+    root.machine(other);
+    let error = engine.stop(other, 1).expect_err("no handle");
+    assert_eq!(error.code(), ErrorCode::LaunchNotReconciled);
+}
+
+/// 未确认 WHPX 时必须在任何副作用之前拒绝。
+#[test]
+fn missing_whpx_is_rejected_before_any_side_effect() {
+    let root = TempRoot::new("whpx");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let iso = synthetic_iso(root.path(), b"iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso,
+                runtime: pin,
+                whpx_ready: false,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("whpx");
+    assert_eq!(failure.error.code(), ErrorCode::WhpxUnavailable);
+    assert!(!failure.may_have_started);
+    assert!(!machine_dir.join("disks").join("system.raw").exists());
+    assert!(engine.snapshot(machine_id).unwrap().record.is_none());
+}
+
+/// ISO 摘要不符时拒绝，并且不产生许可或磁盘。
+#[test]
+fn mismatched_iso_digest_is_rejected() {
+    let root = TempRoot::new("iso-digest");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let mut iso = synthetic_iso(root.path(), b"iso bytes");
+    iso.sha256 = "0".repeat(64);
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso,
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("digest");
+    assert_eq!(failure.error.code(), ErrorCode::IpswHashMismatch);
+    assert!(!failure.may_have_started);
+    assert!(!machine_dir.join("disks").join("system.raw").exists());
+}
+
+/// 容量闸门是纯函数：不足时必须阻断，且错误码专用于空间。
+#[test]
+fn capacity_gate_reports_disk_space() {
+    let reserve = 2 * 1024 * 1024 * 1024_u64;
+    assert!(verify_capacity(8, 10 * 1024 * 1024 * 1024, reserve).is_ok());
+    let error = verify_capacity(8, 9 * 1024 * 1024 * 1024, reserve).expect_err("space");
+    assert_eq!(error.code(), ErrorCode::DiskSpaceInsufficient);
+}
+
+/// 已存在的磁盘绝不覆盖；这是“只创建隔离新盘”的硬约束。
+#[test]
+fn existing_disk_is_never_overwritten() {
+    let root = TempRoot::new("disk-exists");
+    let machine_id = Uuid::new_v4();
+    let machine = root.machine(machine_id);
+    std::fs::create_dir_all(machine.join("disks")).unwrap();
+    let disk = machine.join("disks").join("system.raw");
+    std::fs::write(&disk, b"existing user bytes").unwrap();
+    let error = create_system_disk(
+        &machine,
+        UbuntuDiskSpec {
+            disk_gib: test_disk_gib(),
+        },
+    )
+    .expect_err("existing");
+    assert_eq!(error.code(), ErrorCode::MachineExists);
+    assert_eq!(std::fs::read(&disk).unwrap(), b"existing user bytes");
+}
+
+/// 测试用最小容量；与生产常量一致，避免测试与实现各写一个数字。
+fn test_disk_gib() -> u32 {
+    MIN_DISK_GIB
+}
+
+/// 从系统盘启动要求盘已存在；不会凭空创建一块盘冒充“已安装”。
+#[test]
+fn continue_requires_an_existing_disk() {
+    let root = TempRoot::new("continue");
+    let machine_id = Uuid::new_v4();
+    let (engine, _machine_dir) = engine_with_machine(&root, machine_id);
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Continue,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: UbuntuIsoMedium {
+                    path: root.path().join("unused.iso"),
+                    sha256: "0".repeat(64),
+                    size_bytes: 1,
+                },
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("no disk");
+    assert_eq!(failure.error.code(), ErrorCode::MediaFileMissing);
+}
+
+/// 放弃入口要求显式确认；没有确认时不做任何写入。
+#[test]
+fn abandon_requires_explicit_confirmation() {
+    let root = TempRoot::new("abandon");
+    let machine_id = Uuid::new_v4();
+    let (engine, _machine_dir) = engine_with_machine(&root, machine_id);
+    let error = engine
+        .abandon_unconfirmed(machine_id, 1, false)
+        .expect_err("confirm");
+    assert_eq!(error.code(), ErrorCode::MediaAuthorizationRequired);
+}
+
+/// 构造一份可写入的许可；`phase=Running`、`pid` 存在但启动时间缺失。
+fn record_with_unknown_identity(machine_id: Uuid) -> UbuntuRunRecord {
+    let mut record = UbuntuRunRecord::launch(
+        "permit-unknown".to_owned(),
+        machine_id.to_string(),
+        UbuntuMode::Trial,
+        UbuntuLaunchEvidence {
+            args_sha256: "a".repeat(64),
+            engine_sha256: "b".repeat(64),
+            iso_sha256: Some("c".repeat(64)),
+            vars_sha256: "d".repeat(64),
+            runtime_manifest_sha256: "e".repeat(64),
+            runtime_rel: "synthetic/p20c".to_owned(),
+            disk_rel: None,
+            disk_gib: None,
+        },
+    );
+    record.phase = UbuntuRunPhase::Running;
+    record.pid = Some(std::process::id());
+    record.process_start_time = None;
+    record
+}
+
+/// 审阅意见 1 的最小复现：许可有存活 PID 但缺启动时间，不得被当成已退出，
+/// 也不得允许第二次启动。
+#[test]
+fn live_pid_without_start_time_blocks_second_start() {
+    let root = TempRoot::new("identity-unknown");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let mut record = record_with_unknown_identity(machine_id);
+    write_session_record(&machine_dir, &record).expect("session");
+
+    let observation = engine.observe(machine_id).unwrap().expect("observation");
+    assert!(
+        matches!(observation.state, RunState::Unverified),
+        "unknown identity must stay unverified: {:?}",
+        observation.state
+    );
+    // 许可不得被改写：仍是 Running，仍保留 PID。
+    let read = read_session_record(&machine_dir).unwrap().unwrap();
+    assert_eq!(read.phase, UbuntuRunPhase::Running);
+    assert_eq!(read.pid, record.pid);
+
+    // 第二次启动必须被身份不明拦住，而不是开第二个 QEMU。
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"iso bytes"),
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("second start");
+    assert_eq!(failure.error.code(), ErrorCode::LaunchNotReconciled);
+    // 中止是“可能已有进程”的保守结论：不能把未知状态说成“明确未执行”。
+    assert!(failure.may_have_started);
+    record.note = None;
+    let read = read_session_record(&machine_dir).unwrap().unwrap();
+    assert_eq!(read.phase, UbuntuRunPhase::Running);
+}
+
+/// 放弃入口同样保守：PID 存活但身份不明时拒绝，并提示准确原因。
+#[test]
+fn abandon_refuses_unknown_identity() {
+    let root = TempRoot::new("abandon-unknown");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let record = record_with_unknown_identity(machine_id);
+    write_session_record(&machine_dir, &record).expect("session");
+
+    let error = engine
+        .abandon_unconfirmed(machine_id, 0, true)
+        .expect_err("must refuse");
+    assert_eq!(error.code(), ErrorCode::LaunchNotReconciled);
+    let read = read_session_record(&machine_dir).unwrap().unwrap();
+    assert_eq!(read.phase, UbuntuRunPhase::Running);
+}
+
+/// 审阅意见 3：spawn 前失败的空盘可以无损重试——但“从系统盘启动”必须被拒绝，
+/// 且盘上一个字节都不会被改动。
+#[test]
+fn continue_on_a_proven_unused_disk_is_refused_and_disk_is_untouched() {
+    let root = TempRoot::new("unused-disk");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    std::fs::create_dir_all(machine_dir.join("disks")).unwrap();
+    let disk = machine_dir.join("disks").join("system.raw");
+    std::fs::write(&disk, b"marker-bytes").unwrap();
+
+    let mut record = record_with_unknown_identity(machine_id);
+    record.phase = UbuntuRunPhase::Exited;
+    record.pid = None;
+    record.disk_rel = Some("disks/system.raw".to_owned());
+    record.disk_gib = Some(8);
+    record.disk_prior = Some(crate::ubuntu::DiskProvenance::Unused);
+    record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+    write_session_record(&machine_dir, &record).expect("session");
+
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Continue,
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 8,
+                iso: UbuntuIsoMedium {
+                    path: root.path().join("unused.iso"),
+                    sha256: "0".repeat(64),
+                    size_bytes: 1,
+                },
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("continue on unused disk");
+    assert_eq!(failure.error.code(), ErrorCode::MediaNotReady);
+    assert!(!failure.may_have_started);
+    assert_eq!(std::fs::read(&disk).unwrap(), b"marker-bytes");
+}
+
+/// 文件身份闸门：同一文件（含硬链接）不得同时充当 ISO 与系统盘；
+/// 系统盘必须在 disks/，ISO 不得在机器目录内。
+#[test]
+fn media_identity_is_checked_by_real_file_identity() {
+    let root = TempRoot::new("media-identity");
+    let machine = root.machine(Uuid::new_v4());
+    std::fs::create_dir_all(machine.join("disks")).unwrap();
+    let iso_dir = root.path().join("images");
+    std::fs::create_dir_all(&iso_dir).unwrap();
+    let iso = iso_dir.join("ubuntu.iso");
+    std::fs::write(&iso, b"iso").unwrap();
+    let disk = machine.join("disks").join("system.raw");
+    std::fs::write(&disk, b"disk").unwrap();
+
+    // 正常：两个不同文件。
+    crate::ubuntu::verify::verify_media_identity(&machine, Some(&iso), Some(&disk))
+        .expect("distinct files");
+
+    // 硬链接：让 ISO 路径实际指向系统盘（同一文件身份），路径不同也拒绝。
+    let link = iso_dir.join("hardlink-iso.raw");
+    std::fs::hard_link(&disk, &link).expect("hard link");
+    let error = crate::ubuntu::verify::verify_media_identity(&machine, Some(&link), Some(&disk))
+        .expect_err("same identity");
+    assert_eq!(error.code(), ErrorCode::PathConflict);
+
+    // ISO 与系统盘是同一个路径。
+    let error = crate::ubuntu::verify::verify_media_identity(&machine, Some(&disk), Some(&disk))
+        .expect_err("same path");
+    assert_eq!(error.code(), ErrorCode::PathConflict);
+
+    // ISO 位于机器目录内。
+    let inside = machine.join("images").join("inside.iso");
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::write(&inside, b"iso").unwrap();
+    let error = crate::ubuntu::verify::verify_media_identity(&machine, Some(&inside), None)
+        .expect_err("inside machine");
+    assert_eq!(error.code(), ErrorCode::PathEscape);
+
+    // 系统盘在 disks/ 之外。
+    let outside = root.path().join("outside.raw");
+    std::fs::write(&outside, b"x").unwrap();
+    let error = crate::ubuntu::verify::verify_media_identity(&machine, None, Some(&outside))
+        .expect_err("outside disks");
+    assert_eq!(error.code(), ErrorCode::PathEscape);
+}
+
+/// 测试用进程身份（用于同映像扫描注入）。
+fn candidate(pid: u32) -> taovm_stambha::process::ImageProcessCandidate {
+    taovm_stambha::process::ImageProcessCandidate {
+        identity: taovm_stambha::process::ProcessIdentity {
+            pid,
+            start_time: Some(1),
+            image_path: Some("qemu-system-x86_64.exe".to_owned()),
+        },
+        same_image: true,
+    }
+}
+
+/// 审阅 A：许可已退出但 PID 仍存活且身份不可比时，不得提供“必失败”的放弃入口。
+#[test]
+fn abandon_precheck_blocks_when_an_exited_record_has_a_live_pid() {
+    let root = TempRoot::new("abandon-exited-live");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let mut record = record_with_unknown_identity(machine_id);
+    record.phase = UbuntuRunPhase::Exited;
+    record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+    write_session_record(&machine_dir, &record).expect("session");
+
+    let precheck = engine.abandon_precheck(machine_id).expect("precheck");
+    assert!(
+        matches!(precheck, AbandonPrecheck::Blocked { .. }),
+        "precheck: {precheck:?}"
+    );
+    let error = engine
+        .abandon_unconfirmed(machine_id, 0, true)
+        .expect_err("abandon");
+    assert_eq!(error.code(), ErrorCode::LaunchNotReconciled);
+    // 许可与盘都没有被改写。
+    let read = read_session_record(&machine_dir).unwrap().unwrap();
+    assert_eq!(read.phase, UbuntuRunPhase::Exited);
+}
+
+/// 审阅 B：许可写不进去（ubuntu/ 被普通文件占位）时，必须在创建任何盘之前失败。
+#[test]
+fn intent_failure_happens_before_any_disk_is_created() {
+    let root = TempRoot::new("intent-before-disk");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    std::fs::write(machine_dir.join("ubuntu"), b"not a directory").unwrap();
+    let (_, pin) = fake_runtime(root.path(), root.path());
+
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"iso bytes"),
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("intent failure");
+    assert_eq!(failure.error.code(), ErrorCode::PathConflict);
+    assert!(!failure.may_have_started);
+    assert!(!machine_dir.join("disks").join("system.raw").exists());
+}
+
+/// 审阅 D：跨进程机锁被持有期间不得启动；释放后可以正常开始。
+#[test]
+fn machine_lock_blocks_concurrent_start() {
+    let root = TempRoot::new("machine-lock");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let lock_path = machine_dir.join("ubuntu").join("session.lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let iso = synthetic_iso(root.path(), b"iso bytes");
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 0,
+                iso: iso.clone(),
+                runtime: pin.clone(),
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("lock held");
+    assert_eq!(failure.error.code(), ErrorCode::MachineBusy);
+    assert!(failure.may_have_started);
+
+    fs2::FileExt::unlock(&held).unwrap();
+    drop(held);
+
+    // 锁释放后正常开始，证明没有留下需要手工清理的锁。
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        b"{}",
+    )
+    .unwrap();
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 2048,
+                disk_gib: 0,
+                iso,
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("lock released");
+    let _ = engine.stop(machine_id, report.session);
+}
+
+/// 崩溃窗口恢复：停在“未写 spawn 意图”的 Launching 记录，在确认无进程后可以
+/// 标记结束，并且系统盘仍可证明未使用（可无损重试）。
+#[test]
+fn crash_before_spawn_can_be_abandoned_and_the_disk_stays_reusable() {
+    let root = TempRoot::new("crash-recovery");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let engine = engine
+        .with_process_scan(|_| taovm_stambha::process::ImageProcessScan::Processes(Vec::new()));
+    std::fs::create_dir_all(machine_dir.join("disks")).unwrap();
+    let disk = machine_dir.join("disks").join("system.raw");
+    std::fs::write(&disk, b"marker-bytes").unwrap();
+
+    let mut record = record_with_unknown_identity(machine_id);
+    record.phase = UbuntuRunPhase::Launching;
+    record.pid = None;
+    record.spawn_intent = false;
+    record.disk_rel = Some("disks/system.raw".to_owned());
+    record.disk_gib = Some(8);
+    record.disk_prior = Some(crate::ubuntu::DiskProvenance::Unused);
+    write_session_record(&machine_dir, &record).expect("session");
+
+    assert_eq!(
+        engine.abandon_precheck(machine_id).expect("precheck"),
+        AbandonPrecheck::Allowed
+    );
+    engine
+        .abandon_unconfirmed(machine_id, 0, true)
+        .expect("abandon");
+    let read = read_session_record(&machine_dir).unwrap().unwrap();
+    assert_eq!(read.phase, UbuntuRunPhase::Exited);
+    assert_eq!(
+        read.exit_reason,
+        Some(crate::runtime::RunExitReason::ExplicitAbandon)
+    );
+    assert_eq!(
+        read.disk_provenance("disks/system.raw"),
+        crate::ubuntu::DiskProvenance::Unused
+    );
+    assert_eq!(std::fs::read(&disk).unwrap(), b"marker-bytes");
+}
+
+/// 无 PID 但有同映像进程时：预判拒绝并给出准确原因，不写放弃记录。
+#[test]
+fn abandon_without_pid_is_blocked_by_any_same_image_process() {
+    let root = TempRoot::new("abandon-candidates");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let engine = engine.with_process_scan(|_| {
+        taovm_stambha::process::ImageProcessScan::Processes(vec![candidate(4242)])
+    });
+    let mut record = record_with_unknown_identity(machine_id);
+    record.phase = UbuntuRunPhase::Launching;
+    record.pid = None;
+    record.spawn_intent = true;
+    write_session_record(&machine_dir, &record).expect("session");
+
+    let precheck = engine.abandon_precheck(machine_id).expect("precheck");
+    match precheck {
+        AbandonPrecheck::Blocked { reason } => {
+            assert!(reason.contains("无法证明"), "reason: {reason}");
+        }
+        other => panic!("expected blocked: {other:?}"),
+    }
+    engine
+        .abandon_unconfirmed(machine_id, 0, true)
+        .expect_err("blocked abandon");
+    let read = read_session_record(&machine_dir).unwrap().unwrap();
+    assert_eq!(read.phase, UbuntuRunPhase::Launching);
+}
+
+/// 独立 vars 副本：首次从模板复制、之后保留来宾写入的内容。
+#[test]
+fn independent_vars_are_copied_once_and_kept() {
+    let root = TempRoot::new("vars");
+    let machine_id = Uuid::new_v4();
+    let (_engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let (runtime, _pin) = fake_runtime(root.path(), root.path());
+    let (path, digest) = ensure_independent_vars(&runtime, &machine_dir).expect("create");
+    assert_eq!(std::fs::read(&path).unwrap(), b"vars");
+    assert_eq!(digest, runtime.vars_sha256);
+
+    // 来宾写 NVRAM 是正常行为：内容变化不应导致再也启动不了。
+    std::fs::write(&path, b"guest nvram").unwrap();
+    let (path2, digest2) = ensure_independent_vars(&runtime, &machine_dir).expect("reuse");
+    assert_eq!(path, path2);
+    assert_ne!(digest2, runtime.vars_sha256);
+    assert_eq!(std::fs::read(&path2).unwrap(), b"guest nvram");
+}

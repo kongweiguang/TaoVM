@@ -38,16 +38,32 @@ impl Workbench {
             self.show_toast("先选择一台虚拟机", ToastKind::Info, cx);
             return;
         };
+        let ubuntu_session = self
+            .ubuntu
+            .status
+            .as_ref()
+            .filter(|status| status.machine_id == id)
+            .and_then(|status| status.session.clone());
         let available = self.installation.view(id).is_some_and(|view| {
             view.status
                 .value
                 .as_ref()
                 .is_some_and(|status| status.active)
                 || view.install.status == TaskStatus::Running
-        });
+        }) || ubuntu_session
+            .as_ref()
+            .is_some_and(|view| view.console_session > 0);
         if !available {
             self.show_toast(
-                "后台恢复/首次启动任务未运行；先开始安装并等待 QEMU 启动，桌面窗口不会自行启动进程",
+                if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
+                    if ubuntu_session.is_some() {
+                        "控制台正在准备；稍后刷新状态后再打开"
+                    } else {
+                        "先开始只读试用；控制台就绪后可打开"
+                    }
+                } else {
+                    "后台恢复/首次启动任务未运行；先开始安装并等待 QEMU 启动，桌面窗口不会自行启动进程"
+                },
                 ToastKind::Info,
                 cx,
             );

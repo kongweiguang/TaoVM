@@ -50,6 +50,8 @@ use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, ServiceErrorCode,
     StartResult, UpdateResult,
 };
+// Ubuntu 执行契约：界面只拿到可执行动作与事实，不接触 QEMU、磁盘或 QMP。
+use crate::ubuntu::{UbuntuInstallStatus, UbuntuStartRequest};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use taovm_domain::{
@@ -840,6 +842,95 @@ pub trait WorkbenchBackend: Send + Sync {
         id: MachineId,
         expected_session: u64,
     ) -> Result<ConsoleSessionStatus, ServiceError>;
+
+    // ---- Ubuntu x64 安装与只读试用（P20c） ----
+    //
+    // 这组方法的默认实现是“未接入”：新适配器必须显式覆盖才能宣称可用。界面
+    // 不自行推断支持哪个系统家族，也不把“镜像已绑定”当成“可以启动”。
+
+    /// 读取 Ubuntu 安装/试用的只读状态。
+    ///
+    /// 契约：只读机器记录、运行时锁、已绑定镜像与持久化运行许可；不创建磁盘、
+    /// 不启动进程、不消费一次运行。返回的 `can_*` 必须是后端复核后的结论。
+    fn ubuntu_install_status(&self, id: MachineId) -> Result<UbuntuInstallStatus, ServiceError> {
+        Ok(UbuntuInstallStatus::unavailable(
+            id,
+            "当前构建未接入 Ubuntu 安装执行",
+        ))
+    }
+
+    /// 启动一次 Ubuntu 会话（只读试用 / 安装到新系统盘 / 从系统盘启动）。
+    ///
+    /// 契约：实现必须先复核已绑定镜像的内容与受信运行时，再按模式决定是否创建
+    /// 新盘；取消令牌用于 ISO 哈希阶段。失败不得留下“正在运行”的观测，也不得
+    /// 把未经证实的安装完成写成事实。
+    fn start_ubuntu_session(
+        &self,
+        request: UbuntuStartRequest,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = request;
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu 安装执行",
+        )
+        .with_hint("该入口只在安装执行已接入的构建中可用"))
+    }
+
+    /// 停止当前 Ubuntu 会话并等待退出事实；`session` 来自状态里的会话编号。
+    fn stop_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = (id, session);
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu 安装执行",
+        ))
+    }
+
+    /// 暂停当前 Ubuntu 会话（同一 QMP 通道，必须由引擎确认）。
+    fn pause_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = (id, session);
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu 安装执行",
+        ))
+    }
+
+    /// 继续当前 Ubuntu 会话。
+    fn resume_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = (id, session);
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu 安装执行",
+        ))
+    }
+
+    /// 用户确认系统中没有该 QEMU 后，放弃无法证明的运行许可。
+    ///
+    /// 契约：`confirmed` 是显式用户决定；实现不得终止进程、删除磁盘或放宽任何
+    /// 证据要求。
+    fn abandon_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+        confirmed: bool,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = (id, session, confirmed);
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu 安装执行",
+        ))
+    }
 
     /// Run one read-only host probe with the caller's explicit assets.
     ///

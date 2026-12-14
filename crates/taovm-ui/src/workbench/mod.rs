@@ -18,11 +18,13 @@ pub mod handoff;
 pub(crate) mod images;
 mod installation;
 mod interop;
+// P20c：Ubuntu 安装/试用面板（状态 + 动作 + 卡片渲染）。
 mod overview;
 mod shell;
 mod sidebar;
 /// P21b 快照页：只读一致性事实、创建/重试/校验与取消。
 mod snapshots;
+mod ubuntu;
 
 use crate::{
     actions::{
@@ -54,15 +56,51 @@ use taovm_application::{
     RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry, WorkbenchBackend,
     WorkbenchPreferences, suggested_file_name,
 };
-use taovm_domain::{HostPlatform, Machine, MachineId};
+use taovm_domain::{GuestFamily, HostPlatform, Machine, MachineId};
 
 use config::ConfigEditor;
 use images::{ImageLibraryState, image_task_running};
-
 /// 安装记录是否已到 `Ready`。`None` 表示尚未读取或读取失败，界面不能据此
 /// 断言“未安装”，也不能因此把有效入口藏起来。
 pub(super) fn install_ready_from_status(status: Option<&RestoreInstallStatus>) -> Option<bool> {
     status.map(|status| status.stage.as_deref() == Some("ready"))
+}
+
+/// 当前产品只接入 macOS ARM64 的安装/恢复链（IPSW + Stambha/P09）。
+///
+/// Linux/Windows 支持镜像识别、校验与建机绑定，但安装执行尚未接入。所有
+/// 安装状态、运行环境绑定、Apple 授权和恢复按钮必须按此函数分派，避免把
+/// P09 的错误或 Stambha 提示显示到其他系统家族上。
+pub(super) const fn macos_installation_only(family: GuestFamily) -> bool {
+    matches!(family, GuestFamily::Macos)
+}
+
+/// 安装执行按系统家族分派：macOS 走 IPSW/恢复链，Linux x86_64 走 Ubuntu 安装链。
+///
+/// 两者共享界面入口位置，但证据、文案与后端完全不同；这个函数只回答“该家族
+/// 是否有已接入的安装漏斗”，不判断具体机器能否开始。
+pub(super) const fn installation_chain_for(family: GuestFamily) -> Option<InstallChain> {
+    match family {
+        GuestFamily::Macos => Some(InstallChain::Macos),
+        GuestFamily::Linux => Some(InstallChain::Ubuntu),
+        GuestFamily::Windows => None,
+    }
+}
+
+/// 已接入的安装执行链。新增系统时只能通过这里扩展，避免界面自己分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InstallChain {
+    /// IPSW + Stambha 恢复（P09）。
+    Macos,
+    /// Ubuntu ISO + 受信 QEMU/EDK2（P20c）。
+    Ubuntu,
+}
+
+/// 界面用的 Ubuntu 会话指示：只用于把“运行中”显示出来，不写领域状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UbuntuSessionIndicator {
+    pub running: bool,
+    pub paused: bool,
 }
 
 /// 运行期控制动作。每个动作对应一个真实应用用例，不在界面里直接改状态。
@@ -320,6 +358,8 @@ pub struct Workbench {
     /// 下一次 Tab 从窗口根重新开始，失去“保存后接着改”的键盘路径。
     config_focus_pending: bool,
     installation: installation::InstallationPanel,
+    /// Ubuntu 安装/试用面板；事实都来自应用层状态，界面不自行推断。
+    ubuntu: ubuntu::UbuntuPanel,
     /// 互通页取景器：只在用户打开互通页或执行互通动作时使用。
     interop: interop::InteropPanel,
     /// 连接页取景器：只在用户打开连接页或点击按钮时读取与检测。
@@ -614,6 +654,7 @@ impl Workbench {
             config_limits_open: false,
             config_focus_pending: false,
             installation: installation::InstallationPanel::default(),
+            ubuntu: ubuntu::UbuntuPanel::default(),
             interop: interop::InteropPanel::default(),
             connection: connection::ConnectionPanel::default(),
             snapshots: snapshots::SnapshotsPanel::new(window, cx),
@@ -2289,13 +2330,14 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::{
-        Workbench, about_scroll_height, dialog_width, install_ready_from_status, next_focus_step,
+        InstallChain, Workbench, about_scroll_height, dialog_width, install_ready_from_status,
+        installation_chain_for, macos_installation_only, next_focus_step,
     };
     use crate::shortcuts;
     use gpui_kit::component::input::{Escape, Search};
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, px};
     use taovm_application::RestoreInstallStatus;
-    use taovm_domain::MachineId;
+    use taovm_domain::{GuestFamily, MachineId};
 
     /// 只有 `ready` 阶段才允许直接启动；未准备/准备中一律引导去安装，
     /// 未知（尚未读取）不能冒充“未安装”。
@@ -2308,6 +2350,30 @@ mod tests {
         status.stage = Some("ready".to_owned());
         assert_eq!(install_ready_from_status(Some(&status)), Some(true));
         assert_eq!(install_ready_from_status(None), None);
+    }
+
+    /// 安装/恢复链只属于 macOS ARM64。Linux/Windows 必须走各自的“尚未接入”
+    /// 卡片，不能请求 P09、Stambha、EFI 或 Apple 授权状态。
+    #[test]
+    fn installation_is_dispatched_by_family() {
+        assert!(macos_installation_only(GuestFamily::Macos));
+        assert!(!macos_installation_only(GuestFamily::Linux));
+        assert!(!macos_installation_only(GuestFamily::Windows));
+    }
+
+    /// 安装漏斗按家族分派：macOS 走 IPSW/恢复，Linux 走 Ubuntu 安装链，Windows
+    /// 尚未接入。界面不得把两个链的文案或后端混用。
+    #[test]
+    fn installation_chain_covers_macos_and_ubuntu_only() {
+        assert_eq!(
+            installation_chain_for(GuestFamily::Macos),
+            Some(InstallChain::Macos)
+        );
+        assert_eq!(
+            installation_chain_for(GuestFamily::Linux),
+            Some(InstallChain::Ubuntu)
+        );
+        assert_eq!(installation_chain_for(GuestFamily::Windows), None);
     }
 
     /// 焦点 worker 最后一事件胜出：目标变化时不能沿用旧 sent 收敛。

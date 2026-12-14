@@ -379,6 +379,108 @@ fn check_color(cx: &Context<Workbench>, status: RestoreCheckStatus) -> Hsla {
 }
 
 impl Workbench {
+    /// Linux/Windows overview card. These families support image recognition,
+    /// checksum verification and machine binding, but their install execution is
+    /// not connected. The card deliberately does not read P09 recovery status,
+    /// bind or show Stambha, EFI, Apple authorization or macOS capabilities.
+    fn render_family_installation(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
+        let family = machine.spec().guest.family;
+        let active = machine.state().is_active();
+        let busy = self.busy.is_some();
+        let image_line = match machine.spec().image.as_ref() {
+            Some(binding) => format!(
+                "安装镜像：{} · {} ({})",
+                binding.display_name, binding.product_version, binding.product_build
+            ),
+            None => "安装镜像：尚未选择".to_owned(),
+        };
+        components::card(cx)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .child("安装"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(cx.theme().warning)
+                                            .child("尚未接入"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("family-image-edit")
+                                    .secondary()
+                                    .small()
+                                    .label("更换镜像…")
+                                    .disabled(active || busy)
+                                    .when(active, |this| {
+                                        this.tooltip("运行中不能更换安装镜像；先正常关机")
+                                    })
+                                    .when(busy, |this| {
+                                        this.tooltip("另一个操作正在进行，完成后再更换")
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.open_image_rebind(cx)
+                                    })),
+                            ),
+                    )
+                    .child(components::hairline(cx))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "当前版本对 {} 只支持镜像识别、校验与建机绑定；安装执行尚未接入。",
+                                family.label()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(image_line),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "不会调用 macOS 恢复、Stambha、EFI 或 Apple 授权流程；这里不展示可绑定的运行环境。",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "可从右侧“虚拟机信息”更换或移除绑定；已绑定的镜像仍会在镜像库显示使用关系。",
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Render the "安装与恢复" card. Normal view is deliberately short; one
     /// details toggle reveals hashes and backend diagnostics.
     pub(super) fn render_installation(
@@ -386,6 +488,15 @@ impl Workbench {
         machine: &Machine,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Linux x86_64 有自己的安装漏斗（Ubuntu）。它不复用 P09 的恢复状态、
+        // 介质或授权文案，也不显示任何 macOS 术语。
+        match super::super::installation_chain_for(machine.spec().guest.family) {
+            Some(super::super::InstallChain::Ubuntu) => {
+                return self.render_ubuntu_installation(machine, cx);
+            }
+            Some(super::super::InstallChain::Macos) => {}
+            None => return self.render_family_installation(machine, cx),
+        }
         let panel = &self.installation;
         let installed_hint = panel
             .current_status()

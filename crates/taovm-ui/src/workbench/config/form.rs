@@ -17,7 +17,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use taovm_domain::{ClipboardPolicy, ConfigField, Machine, NetworkMode};
+use taovm_domain::{ClipboardPolicy, ConfigField, GuestFamily, Machine, NetworkMode};
 
 impl Workbench {
     pub(crate) fn render_config(
@@ -772,7 +772,18 @@ impl Workbench {
             FieldId::Firmware => {
                 let text = self
                     .selected_machine()
-                    .and_then(|machine| machine.runtime().map(|_| "由运行环境管理".to_owned()))
+                    .map(|machine| {
+                        if machine.spec().guest.family != GuestFamily::Macos {
+                            // Firmware/runtime locks are the macOS IPSW chain;
+                            // Linux/Windows must not be offered a Stambha or
+                            // EFI binding they cannot use.
+                            "不适用（当前系统安装尚未接入）".to_owned()
+                        } else if machine.runtime().is_some() {
+                            "由运行环境管理".to_owned()
+                        } else {
+                            "尚未绑定运行时".to_owned()
+                        }
+                    })
                     .unwrap_or_else(|| "尚未绑定运行时".to_owned());
                 readonly_value(cx, text)
             }

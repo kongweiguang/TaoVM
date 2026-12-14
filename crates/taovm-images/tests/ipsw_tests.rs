@@ -11,14 +11,12 @@ use common::{
     ZipEntry, create_directory_link, manifest_xml, manifest_xml_with, simple_ipsw, unique_dir,
     write_duplicate_zip, write_file, write_ipsw, write_zip,
 };
-use taovm_images::{
-    Architecture, ImageError, ImageInspector, InspectOptions, IpswInspector, IpswLimits,
-};
+use taovm_images::{Architecture, ImageError, InspectOptions, IpswInspector, IpswLimits};
 
 /// Convenience wrapper with default limits and no cancellation for positive
 /// fixtures; negative tests construct their own options where needed.
 fn inspect(path: &Path) -> taovm_images::Result<taovm_images::ImageMetadata> {
-    IpswInspector.inspect(path, &InspectOptions::default(), &mut ())
+    IpswInspector.inspect_ipsw(path, &InspectOptions::default(), &mut ())
 }
 
 // A misleading extension must not influence metadata; the manifest is the
@@ -221,7 +219,7 @@ fn entry_count_limit_is_enforced() {
         ..InspectOptions::default()
     };
     assert!(matches!(
-        IpswInspector.inspect(&path, &options, &mut ()),
+        IpswInspector.inspect_ipsw(&path, &options, &mut ()),
         Err(ImageError::TooManyEntries { count: 2, max: 1 })
     ));
 }
@@ -240,7 +238,7 @@ fn manifest_size_limit_is_enforced() {
         ..InspectOptions::default()
     };
     assert!(matches!(
-        IpswInspector.inspect(&path, &options, &mut ()),
+        IpswInspector.inspect_ipsw(&path, &options, &mut ()),
         Err(ImageError::EntryTooLarge { .. })
     ));
 }
@@ -261,7 +259,7 @@ fn compression_ratio_bomb_is_rejected_before_parsing() {
         ..InspectOptions::default()
     };
     assert!(matches!(
-        IpswInspector.inspect(&path, &options, &mut ()),
+        IpswInspector.inspect_ipsw(&path, &options, &mut ()),
         Err(ImageError::CompressionRatioExceeded { .. })
     ));
 }
@@ -337,7 +335,7 @@ fn too_many_models_are_rejected() {
         ..InspectOptions::default()
     };
     assert!(matches!(
-        IpswInspector.inspect(&path, &options, &mut ()),
+        IpswInspector.inspect_ipsw(&path, &options, &mut ()),
         Err(ImageError::TooManyModels { count: 2, max: 1 })
     ));
 }
@@ -380,7 +378,7 @@ fn cancellation_before_opening_is_observed() {
         ..InspectOptions::default()
     };
     assert!(matches!(
-        IpswInspector.inspect(&path, &options, &mut ()),
+        IpswInspector.inspect_ipsw(&path, &options, &mut ()),
         Err(ImageError::Cancelled)
     ));
 }

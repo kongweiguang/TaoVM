@@ -4,17 +4,19 @@
 //!
 //! This example goes through the same `Manager`/`WorkbenchBackend` path the native
 //! workbench uses: it opens the data root, runs the real catalog adapter, imports
-//! one local IPSW (one streaming SHA-256), prints the stored metadata/binding and,
-//! optionally, creates a real macOS ARM64 machine bound to that reference.
+//! one local image (one streaming SHA-256), prints the stored metadata/binding
+//! and, optionally, creates a real machine bound to that reference. The format is
+//! detected from content, so the same command works for an IPSW or an Ubuntu ISO;
+//! the created machine uses the binding's family and architecture.
 //!
 //! It never writes to the image and never uses the default user data root; both
 //! paths are explicit. Use a temporary data directory for acceptance:
 //!
 //! ```powershell
 //! cargo run -p taovm-manager --example import_image -- `
-//!   --ipsw '<UniversalMac...Restore.ipsw>' `
+//!   --image '<UniversalMac...Restore.ipsw_or_ubuntu.iso>' `
 //!   --data-dir '<isolated-temp-data-root>' `
-//!   --machine-name 'macOS 验收机'
+//!   --machine-name '镜像验收机'
 //! ```
 
 use std::{
@@ -36,7 +38,7 @@ use taovm_manager::Manager;
 /// Minimal argument surface; every path is required or optional explicitly, and
 /// the example never falls back to the user's real data directory.
 struct Args {
-    ipsw: PathBuf,
+    image: PathBuf,
     data_dir: PathBuf,
     expected_sha256: Option<String>,
     machine_name: Option<String>,
@@ -97,7 +99,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let source_before =
-        std::fs::metadata(&args.ipsw).map_err(|error| format!("cannot stat IPSW: {error}"))?;
+        std::fs::metadata(&args.image).map_err(|error| format!("cannot stat image: {error}"))?;
     let manager = Manager::open(args.data_dir.clone())
         .map_err(|error| format!("cannot open data root: {error}"))?;
     let backend = manager.backend();
@@ -105,7 +107,7 @@ fn run() -> Result<(), String> {
     let result = backend
         .import_image(
             ImageImportRequest {
-                path: args.ipsw.to_string_lossy().into_owned(),
+                path: args.image.to_string_lossy().into_owned(),
                 expected_sha256: args.expected_sha256,
                 replace_changed: false,
                 managed_copy: false,
@@ -148,13 +150,22 @@ fn run() -> Result<(), String> {
             .binding
             .clone()
             .ok_or_else(|| "imported record has no bindable family".to_owned())?;
-        let spec = MachineSpec::new(
+        let arch = match binding.architectures.first() {
+            Some(taovm_domain::ImageArch::Arm64) => GuestArch::Aarch64,
+            _ => GuestArch::X86_64,
+        };
+        let mut spec = MachineSpec::new(
             MachineName::parse(&name).map_err(|error| error.message().to_owned())?,
-            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+            GuestProfile::new(binding.family, arch),
         )
-        .with_memory_mib(16_384)
-        .with_disk_gib(100)
         .with_image(binding.clone());
+        // macOS ARM needs the product memory floor; Linux keeps the wizard's
+        // lighter default. Neither value starts a guest or writes a disk.
+        spec = if binding.family == GuestFamily::Macos {
+            spec.with_memory_mib(16_384).with_disk_gib(100)
+        } else {
+            spec.with_disk_gib(64)
+        };
         let machine = backend
             .create_machine(spec)
             .map_err(|error| format!("create machine failed: {error}"))?;
@@ -171,7 +182,7 @@ fn run() -> Result<(), String> {
     }
 
     let source_after =
-        std::fs::metadata(&args.ipsw).map_err(|error| format!("cannot re-stat IPSW: {error}"))?;
+        std::fs::metadata(&args.image).map_err(|error| format!("cannot re-stat image: {error}"))?;
     let unchanged = source_before.len() == source_after.len()
         && source_before.modified().ok() == source_after.modified().ok();
     if !unchanged {
@@ -183,16 +194,18 @@ fn run() -> Result<(), String> {
 /// Parse the reviewed flag set; no positional arguments and no implicit defaults
 /// for the two paths.
 fn parse_args() -> Result<Args, String> {
-    let mut ipsw = None;
+    let mut image = None;
     let mut data_dir = None;
     let mut expected_sha256 = None;
     let mut machine_name = None;
     let mut args = env::args().skip(1);
-    let usage = "usage: import_image --ipsw <file.ipsw> --data-dir <isolated-data-root> \
+    let usage = "usage: import_image --image <file.ipsw|file.iso> --data-dir <isolated-data-root> \
                  [--expected-sha256 <hex>] [--machine-name <name>]";
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--ipsw" => ipsw = Some(PathBuf::from(args.next().ok_or("--ipsw needs a path")?)),
+            "--image" | "--ipsw" | "--iso" => {
+                image = Some(PathBuf::from(args.next().ok_or("--image needs a path")?))
+            }
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?))
             }
@@ -210,7 +223,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        ipsw: ipsw.ok_or("missing --ipsw")?,
+        image: image.ok_or("missing --image")?,
         data_dir: data_dir.ok_or("missing --data-dir")?,
         expected_sha256,
         machine_name,

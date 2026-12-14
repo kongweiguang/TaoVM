@@ -380,7 +380,14 @@ impl ManagerBackend {
         &self,
         machine_id: MachineId,
     ) -> Result<RestoreInstallStatus, ServiceError> {
-        let _ = self.service.get_machine(machine_id)?;
+        let machine = self.service.get_machine(machine_id)?;
+        if machine.spec().guest.family != taovm_domain::GuestFamily::Macos {
+            // P09 恢复状态只描述 macOS 的 IPSW 链。Linux 的安装执行已经接入，
+            // 但它属于另一条链（Ubuntu ISO + QEMU）；在这里返回“尚未接入”会让
+            // CLI/MCP 把“已接入但入口不同”说成“未实现”，所以明确拒绝并指向
+            // 正确的入口。界面不会调用这个方法（按家族分派）。
+            return Err(macos_only_status_error(machine.spec().guest.family));
+        }
         let machine_dir = self
             .store
             .data_root()
@@ -546,7 +553,16 @@ impl ManagerBackend {
         cancel: &CancelToken,
         observer: Arc<dyn RestoreInstallObserver>,
     ) -> Result<RestoreInstallResult, ServiceError> {
-        // 授权是第一步：缺少任何一项确认时，不读机器、不探测宿主、不写盘。
+        // 授权是第一步：缺少任何一项确认时，不探测宿主、不写盘。先只读机器
+        // 家族，避免把 Linux/Windows 误带进 Apple 授权与恢复流程。
+        let machine = self.service.get_machine(request.machine_id)?;
+        if machine.spec().guest.family != taovm_domain::GuestFamily::Macos {
+            return Err(ServiceError::new(
+                ServiceErrorCode::RestoreInstallBlocked,
+                "当前安装执行只支持 macOS ARM64 IPSW",
+            )
+            .with_hint("Linux/Windows 目前只支持镜像识别、校验与建机绑定；尚未接入安装执行"));
+        }
         if !request.consent.all_confirmed() {
             return Err(ServiceError::new(
                 ServiceErrorCode::RestoreInstallAuthorizationRequired,
@@ -556,7 +572,6 @@ impl ManagerBackend {
             .retryable(false));
         }
         cancel.check()?;
-        let machine = self.service.get_machine(request.machine_id)?;
         if machine.state().is_active() {
             return Err(ServiceError::new(
                 ServiceErrorCode::RestoreInstallBlocked,
@@ -842,6 +857,10 @@ impl ManagerBackend {
         &self,
         machine: &Machine,
     ) -> Result<(PathBuf, PathBuf, CatalogTrustEvidence), ServiceError> {
+        // P09 install execution builds Apple recovery media from an IPSW. A Linux
+        // ISO binding must not enter that contract; this is a clear "not yet"
+        // rather than an Apple-specific error on a valid Ubuntu image.
+        crate::restore::ensure_ipsw_guest(machine)?;
         let status = self.runtime_status_for(machine)?;
         if !status.ready {
             return Err(ServiceError::new(
@@ -1257,6 +1276,28 @@ const fn launch_phase(phase: RestoreInstallPhase) -> LaunchPhase {
         | RestoreInstallPhase::CheckingRuntime
         | RestoreInstallPhase::BuildingMedia => LaunchPhase::Restore,
     }
+}
+
+/// 非 macOS 家族读取 P09 安装/恢复状态的统一拒绝。
+///
+/// 为什么不返回“尚未接入”状态：P20c 起 Linux x86_64 的安装执行已经接入，只是
+/// 入口不同（Ubuntu 卡片）；把它描述成“未实现”会让 CLI/MCP 给出错误结论。
+/// Windows 与 Linux ARM64 确实尚未接入，但同一处拒绝仍需说明去哪里看。
+pub(crate) fn macos_only_status_error(family: taovm_domain::GuestFamily) -> ServiceError {
+    let hint = match family {
+        taovm_domain::GuestFamily::Linux => {
+            "Ubuntu 安装与试用在概览的安装卡片里；这里只读取 macOS 恢复状态"
+        }
+        _ => "该系统的安装执行尚未接入；请在概览里查看可用入口",
+    };
+    ServiceError::new(
+        ServiceErrorCode::RestorePreflightFailed,
+        format!(
+            "安装与恢复状态只适用于 macOS ARM64；当前是 {}",
+            family.label()
+        ),
+    )
+    .with_hint(hint)
 }
 
 /// 监督报告阶段反向映射；仅三个运行阶段会出现在报告里。

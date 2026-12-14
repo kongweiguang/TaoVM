@@ -30,7 +30,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use taovm_application::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort};
+use taovm_application::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort, UbuntuMode};
 use taovm_domain::{LifecycleState, Machine, MachineId};
 
 /// Marker payload for the sidebar drag. The actual start position lives on the
@@ -354,6 +354,7 @@ impl Workbench {
             let sort = self.preferences.sort;
             let console_active = self.console_active(id);
             let install_ready = self.install_ready(id);
+            let ubuntu_menu = self.ubuntu_menu_state(id);
             // `for machine in &ordered` 给出 `&&Machine`；直接 `.clone()` 会把
             // 引用克隆一份并借出 `self`，菜单闭包需要 `'static` 的拥有值。
             let context_machine = (*machine).clone();
@@ -404,6 +405,7 @@ impl Workbench {
                                 state,
                                 console_active,
                                 install_ready,
+                                ubuntu: ubuntu_menu,
                             },
                         );
                         // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
@@ -621,6 +623,7 @@ impl Workbench {
         let selected = self.selected == Some(id);
         let console_active = self.console_active(id);
         let install_ready = self.install_ready(id);
+        let ubuntu_menu = self.ubuntu_menu_state(id);
         let renaming = self
             .rename
             .as_ref()
@@ -655,6 +658,18 @@ impl Workbench {
         let menu_slot = self.context_menu.clone();
         let state = machine.state();
         let context_machine = machine.clone();
+        // Ubuntu 会话不写领域生命周期；只在这里叠加展示，避免“正在运行却显示已关机”。
+        let ubuntu_session = self.ubuntu_session_indicator(id);
+        let display_state = match ubuntu_session {
+            Some(indicator) if indicator.paused => LifecycleState::Paused,
+            Some(indicator) if indicator.running => LifecycleState::Running,
+            _ => state,
+        };
+        let status_text = match ubuntu_session {
+            Some(indicator) if indicator.paused => "已暂停 · 安装会话".to_owned(),
+            Some(_) => "运行中 · 安装会话".to_owned(),
+            None => state.label().to_owned(),
+        };
         let sort = self.preferences.sort;
         let name = machine.name().as_str().to_owned();
         let family = machine.spec().guest.family;
@@ -753,6 +768,7 @@ impl Workbench {
                         state,
                         console_active,
                         install_ready,
+                        ubuntu: ubuntu_menu,
                     },
                 );
                 // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
@@ -787,13 +803,13 @@ impl Workbench {
                                         div()
                                             .size(px(5.))
                                             .rounded(px(2.5))
-                                            .bg(components::status_color(cx, state)),
+                                            .bg(components::status_color(cx, display_state)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(state.label()),
+                                            .child(status_text.clone()),
                                     )
                                     .child(
                                         div()
@@ -1283,6 +1299,8 @@ pub(super) struct MachineMenuContext {
     pub console_active: bool,
     /// `None` = 安装状态尚未读取/读取失败；`Some(false)` 才把启动改成“去安装”。
     pub install_ready: Option<bool>,
+    /// Ubuntu 机器的入口事实；其它家族为 None。
+    pub ubuntu: Option<super::ubuntu::UbuntuMenuState>,
 }
 
 /// Shared machine menu for right-click and the header "more" button.
@@ -1298,15 +1316,22 @@ pub(super) fn machine_menu(
         state,
         console_active,
         install_ready,
+        ubuntu,
     } = context;
     let id = machine.id();
     let settled = state.is_settled();
+    let chain = super::installation_chain_for(machine.spec().guest.family);
+    let macos_installation = matches!(chain, Some(super::InstallChain::Macos));
+    let ubuntu_installation = matches!(chain, Some(super::InstallChain::Ubuntu));
+    if ubuntu_installation {
+        return ubuntu_machine_menu(menu, weak, machine, favorite, sort, ubuntu);
+    }
     // 启动入口只做结构性判断：运行时已绑定、状态已结算。真正的证据（安装 Ready、
     // 介质/运行时闸门、WHPX）由引擎在启动前重新探测；这里不能先替它下结论。
-    let can_start = settled && machine.runtime().is_some();
+    let can_start = macos_installation && settled && machine.runtime().is_some();
     // 已经读到安装状态且未到 Ready：入口改为“去安装”，不直接发起一次注定失败
     // 的启动。`None` 表示尚未读/读取失败，不能据此把入口藏起来。
-    let needs_install = settled && install_ready == Some(false);
+    let needs_install = macos_installation && settled && install_ready == Some(false);
     // 意图态由正在执行的用例拥有；引擎仍在执行时后端会拒绝恢复。
     let intent = state.is_intent();
     let running = state == LifecycleState::Running;
@@ -1367,7 +1392,16 @@ pub(super) fn machine_menu(
                 let _ = start_weak.update(cx, |this, cx| this.start_machine_id(id, window, cx));
             })
         } else if settled {
-            disabled_menu_item("启动", "需先配置运行环境")
+            disabled_menu_item(
+                "启动",
+                if macos_installation {
+                    "需先配置运行环境"
+                } else if ubuntu_installation {
+                    "在概览里选择只读试用或从系统盘启动"
+                } else {
+                    "当前系统安装执行尚未接入"
+                },
+            )
         } else if state.needs_observation() {
             disabled_menu_item("启动", "当前状态需要先确认")
         } else {
@@ -1442,6 +1476,199 @@ pub(super) fn machine_menu(
         )
         .item(
             PopupMenuItem::new("创建快照…").on_click(move |_, window, cx| {
+                let _ = snapshot_weak.update(cx, |this, cx| this.open_snapshot_page(window, cx));
+            }),
+        )
+        .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {
+            let _ = rename_weak.update(cx, |this, cx| this.begin_rename_id(id, window, cx));
+        }))
+        .item(
+            PopupMenuItem::new(if favorite { "取消收藏" } else { "收藏" }).on_click(
+                move |_, _window, cx| {
+                    let _ = favorite_weak.update(cx, |this, cx| this.toggle_favorite(id, cx));
+                },
+            ),
+        )
+        .separator();
+
+    if sort == MachineSort::Manual {
+        menu = menu
+            .item(
+                PopupMenuItem::new(format!("上移（{}）", shortcuts::MOVE_MACHINE_UP_LABEL))
+                    .on_click(move |_, _window, cx| {
+                        let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(format!("下移（{}）", shortcuts::MOVE_MACHINE_DOWN_LABEL))
+                    .on_click(move |_, _window, cx| {
+                        let _ =
+                            down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
+                    }),
+            );
+    } else {
+        menu = menu
+            .item(
+                PopupMenuItem::new(format!(
+                    "上移（{}，将切换为手动）",
+                    shortcuts::MOVE_MACHINE_UP_LABEL
+                ))
+                .on_click(move |_, _window, cx| {
+                    let _ = up_weak.update(cx, |this, cx| this.move_machine_manual(id, -1, cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new(format!(
+                    "下移（{}，将切换为手动）",
+                    shortcuts::MOVE_MACHINE_DOWN_LABEL
+                ))
+                .on_click(move |_, _window, cx| {
+                    let _ = down_weak.update(cx, |this, cx| this.move_machine_manual(id, 1, cx));
+                }),
+            );
+    }
+
+    menu.separator()
+        .item(disabled_menu_item("打开所在目录", "系统文件夹入口暂不可用"))
+        .item(disabled_menu_item(
+            "从列表移除",
+            "当前版本不提供永久删除；不会改动磁盘",
+        ))
+        .item(disabled_menu_item(
+            "删除虚拟机",
+            "删除需要独立确认与磁盘清理设计",
+        ))
+        .item(disabled_menu_item("查看日志", "配置运行环境后才有日志"))
+        .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
+}
+
+/// Ubuntu 机器的右键/更多菜单。
+///
+/// 与 macOS 菜单分开：这里没有恢复、安装 Ready、正常关机或重启等 P09 语义；
+/// 只提供只读试用、打开安装卡片、从系统盘启动、打开/停止本次控制台。安装永远
+/// 只打开卡片，不在这里直接创建磁盘。
+fn ubuntu_machine_menu(
+    menu: PopupMenu,
+    weak: ::gpui::WeakEntity<Workbench>,
+    machine: &Machine,
+    favorite: bool,
+    sort: MachineSort,
+    ubuntu: Option<super::ubuntu::UbuntuMenuState>,
+) -> PopupMenu {
+    let state = ubuntu.unwrap_or(super::ubuntu::UbuntuMenuState {
+        active: false,
+        paused: false,
+        console_ready: false,
+        can_trial: false,
+        can_install: false,
+        can_continue: false,
+        needs_attention: false,
+        session: None,
+    });
+    let id = machine.id();
+    let active = state.active;
+    let console_ready = state.console_ready;
+    let session = state.session.unwrap_or(0);
+    let open_weak = weak.clone();
+    let trial_weak = weak.clone();
+    let install_weak = weak.clone();
+    let continue_weak = weak.clone();
+    let stop_weak = weak.clone();
+    let refresh_weak = weak.clone();
+    let edit_weak = weak.clone();
+    let snapshot_weak = weak.clone();
+    let rename_weak = weak.clone();
+    let favorite_weak = weak.clone();
+    let up_weak = weak.clone();
+    let down_weak = weak.clone();
+
+    let mut menu = menu
+        .item(if active && console_ready {
+            PopupMenuItem::new("打开控制台").on_click(move |_, window, cx| {
+                let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
+            })
+        } else {
+            disabled_menu_item(
+                "打开控制台",
+                if active {
+                    "控制台正在准备；稍后刷新状态"
+                } else {
+                    "先开始只读试用"
+                },
+            )
+        })
+        .item(if state.can_trial && !active {
+            PopupMenuItem::new("只读试用（无磁盘、无网络）").on_click(move |_, window, cx| {
+                let _ = trial_weak.update(cx, |this, cx| {
+                    this.select_and_start_ubuntu(id, UbuntuMode::Trial, window, cx)
+                });
+            })
+        } else if ubuntu.is_none() {
+            // 右键时该机器状态尚未读取（选中后才会加载）：不在菜单里直接启动，
+            // 把用户带到卡片的同一入口确认。
+            PopupMenuItem::new("只读试用…（在概览中确认）").on_click(move |_, window, cx| {
+                let _ = trial_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+            })
+        } else {
+            disabled_menu_item(
+                "只读试用（无磁盘、无网络）",
+                if active {
+                    "本次会话正在运行"
+                } else {
+                    "需先绑定镜像与运行环境"
+                },
+            )
+        })
+        .item(
+            PopupMenuItem::new("安装 Ubuntu…").on_click(move |_, window, cx| {
+                let _ =
+                    install_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+            }),
+        )
+        .item(if state.can_continue && !active {
+            PopupMenuItem::new("从系统盘启动").on_click(move |_, window, cx| {
+                let _ = continue_weak.update(cx, |this, cx| {
+                    this.select_and_start_ubuntu(id, UbuntuMode::Continue, window, cx)
+                });
+            })
+        } else if ubuntu.is_none() {
+            PopupMenuItem::new("从系统盘启动…（在概览中确认）").on_click(move |_, window, cx| {
+                let _ =
+                    continue_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+            })
+        } else {
+            disabled_menu_item(
+                "从系统盘启动",
+                if active {
+                    "本次会话正在运行"
+                } else {
+                    "还没有可从系统盘启动的磁盘"
+                },
+            )
+        })
+        .item(if active && session != 0 {
+            PopupMenuItem::new("停止 Ubuntu 会话").on_click(move |_, window, cx| {
+                let _ = stop_weak.update(cx, |this, cx| {
+                    this.select_and_stop_ubuntu(id, session, window, cx)
+                });
+            })
+        } else {
+            disabled_menu_item("停止 Ubuntu 会话", "本次会话未运行")
+        })
+        .item(
+            PopupMenuItem::new("刷新状态").on_click(move |_, window, cx| {
+                let _ = refresh_weak.update(cx, |this, cx| this.refresh_ubuntu_for(id, window, cx));
+            }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {
+                let _ =
+                    edit_weak.update(cx, |this, cx| this.edit_machine_from_menu(id, window, cx));
+            }),
+        )
+        .item(
+            PopupMenuItem::new("快照…（Ubuntu 暂不支持）").on_click(move |_, window, cx| {
                 let _ = snapshot_weak.update(cx, |this, cx| this.open_snapshot_page(window, cx));
             }),
         )

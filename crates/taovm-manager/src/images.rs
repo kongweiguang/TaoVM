@@ -28,16 +28,16 @@ use std::{
     time::Duration,
 };
 use taovm_application::{
-    CancelToken, ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
-    ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,
-    ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult, ImageUsage, MachineService,
-    ServiceError, ServiceErrorCode,
+    CancelToken, ImageBootModes, ImageContainer, ImageImportObserver, ImageImportPhase,
+    ImageImportProgress, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryIssue,
+    ImageLibraryView, ImageMachineUsage, ImagePresence, ImageRecord, ImageScanCandidate,
+    ImageScanResult, ImageUsage, MachineService, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{GuestFamily, ImageArch, ImageBinding, ImageTrust, Machine};
 use taovm_images::{
-    CatalogReference, ChangedPathPolicy, CommitCheck, FileIdentity, ImageCatalog, ImageError,
-    ImageOrigin, ImportOptions, ImportOutcome, IpswInspector, Progress, ProgressPhase,
-    ProgressSink, Sha256Digest,
+    CatalogReference, ChangedPathPolicy, CommitCheck, ContainerKind, FileIdentity, ImageCatalog,
+    ImageError, ImageInspector, ImageOrigin, ImportOptions, ImportOutcome, IpswInspector,
+    IsoInspector, Progress, ProgressPhase, ProgressSink, Sha256Digest,
 };
 
 /// Maximum number of `.ipsw` files returned by one directory scan. The cap keeps
@@ -173,6 +173,19 @@ impl ImageWorkspace {
             ));
         }
         let expected = parse_expected(request.expected_sha256.as_deref())?;
+        // Detect the container by content before any managed copy: an invalid or
+        // compressed file must not be streamed into the data root first.
+        let container = taovm_images::detect_container(Path::new(path)).map_err(map_image_error)?;
+        let inspector: &dyn ImageInspector = match container {
+            ContainerKind::Zip => &IpswInspector,
+            ContainerKind::Iso => &IsoInspector,
+            ContainerKind::Unknown => {
+                return Err(image_rejected(
+                    "无法识别镜像容器：既不是 Apple IPSW，也不是 ISO 9660",
+                    "TaoVM 按文件内容识别，不按扩展名猜测；请选择 IPSW 或 Ubuntu ISO",
+                ));
+            }
+        };
         let mut import_path = PathBuf::from(path);
         let mut import_origin = origin;
         let mut import_expected = expected;
@@ -213,12 +226,13 @@ impl ImageWorkspace {
             origin: import_origin,
             expected_sha256: import_expected,
             limits: Default::default(),
+            iso_limits: Default::default(),
             cancel: bridge.image_token(),
             on_changed,
             commit_check,
         };
         let outcome = catalog
-            .import_ipsw(&IpswInspector, &import_path, &options, &mut progress)
+            .import_image(inspector, &import_path, &options, &mut progress)
             .map_err(|error| {
                 let mapped = map_image_error(error);
                 match &managed_path {
@@ -247,12 +261,18 @@ impl ImageWorkspace {
                 deduplicated,
                 hash_computed,
                 replaced,
+                metadata_refreshed: false,
             }),
-            ImportOutcome::Unchanged { hash_computed, .. } => Ok(ImageImportResult {
+            ImportOutcome::Unchanged {
+                hash_computed,
+                metadata_refreshed,
+                ..
+            } => Ok(ImageImportResult {
                 record,
                 deduplicated: false,
                 hash_computed,
                 replaced: false,
+                metadata_refreshed,
             }),
         }
     }
@@ -325,13 +345,12 @@ impl ImageWorkspace {
                 }
             };
             let path = entry.path();
-            let is_candidate = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ipsw"))
-                && fs::symlink_metadata(&path)
-                    .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-                    .unwrap_or(false);
+            let is_candidate = entry.file_name().to_str().is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.ends_with(".ipsw") || lower.ends_with(".iso")
+            }) && fs::symlink_metadata(&path)
+                .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+                .unwrap_or(false);
             if !is_candidate {
                 skipped += 1;
                 continue;
@@ -630,13 +649,18 @@ pub(crate) fn reconcile_trust<'a>(
     reference: &CatalogReference,
     references: &'a [taovm_images::AppleReference],
 ) -> (ImageTrust, Option<&'a taovm_images::AppleReference>) {
-    let matched = taovm_images::apple::match_reference(
-        references,
-        &reference.sha256,
-        reference.size_bytes,
-        reference.format,
-        &reference.metadata,
-    );
+    // Only IPSW facts are eligible for the built-in Apple table. An ISO row is
+    // never compared with it, so a synthetic or corrupted ISO cannot become
+    // "reviewed Apple content" even if a digest collides.
+    let matched = reference.metadata.ipsw().and_then(|ipsw| {
+        taovm_images::apple::match_reference(
+            references,
+            &reference.sha256,
+            reference.size_bytes,
+            ipsw.format,
+            ipsw,
+        )
+    });
     let trust = match reference.trust {
         taovm_images::TrustState::ReferenceVerified if matched.is_some() => {
             ImageTrust::ReferenceVerified
@@ -646,6 +670,28 @@ pub(crate) fn reconcile_trust<'a>(
         _ => ImageTrust::Unverified,
     };
     (trust, matched)
+}
+
+/// Maps library architecture values to the domain's binding vocabulary.
+fn map_architectures(metadata: &taovm_images::ImageFacts) -> Vec<ImageArch> {
+    metadata
+        .architectures()
+        .iter()
+        .map(|arch| match arch {
+            taovm_images::Architecture::Arm64 => ImageArch::Arm64,
+            taovm_images::Architecture::X86_64 => ImageArch::X86_64,
+            _ => ImageArch::Unknown,
+        })
+        .collect()
+}
+
+/// Container discriminator and display format label.
+fn container_labels(format: taovm_images::ImageFormat) -> (ImageContainer, &'static str) {
+    match format {
+        taovm_images::ImageFormat::Ipsw => (ImageContainer::Ipsw, "IPSW"),
+        taovm_images::ImageFormat::Iso => (ImageContainer::Iso, "ISO 9660"),
+        _ => (ImageContainer::Ipsw, "未识别格式"),
+    }
 }
 
 /// Convert a catalog row to the UI read model. The presence value is supplied by
@@ -662,19 +708,20 @@ pub(crate) fn record_from_reference_with_references(
     references: &[taovm_images::AppleReference],
 ) -> ImageRecord {
     let metadata = &reference.metadata;
-    let architectures = metadata
-        .architectures
-        .iter()
-        .map(|arch| match arch {
-            taovm_images::Architecture::Arm64 => ImageArch::Arm64,
-            taovm_images::Architecture::X86_64 => ImageArch::X86_64,
-            _ => ImageArch::Unknown,
-        })
-        .collect::<Vec<_>>();
-    let format_label = match reference.format {
-        taovm_images::ImageFormat::Ipsw => "IPSW".to_owned(),
-        _ => "未识别格式".to_owned(),
-    };
+    let architectures = map_architectures(metadata);
+    let (container, format_label) = container_labels(reference.format);
+    let boot = metadata.iso().map(|iso| ImageBootModes {
+        bios: iso.boot.bios,
+        uefi: iso.boot.uefi,
+    });
+    let rootfs_verified = metadata
+        .iso()
+        .and_then(|iso| iso.rootfs.as_ref())
+        .is_some_and(taovm_images::RootfsEvidence::verified);
+    let rootfs_manifest_checked = metadata
+        .iso()
+        .and_then(|iso| iso.rootfs.as_ref())
+        .is_some_and(|rootfs| rootfs.manifest_checked);
     let (trust, matched) = reconcile_trust(reference, references);
     let source_reference = if trust == ImageTrust::ReferenceVerified {
         matched.map(|record| taovm_application::ImageSourceReference {
@@ -685,12 +732,19 @@ pub(crate) fn record_from_reference_with_references(
     } else {
         None
     };
+    let binding = binding_from_reference(reference, references);
+    let bind_note = if binding.is_none() {
+        bind_note_for(reference)
+    } else {
+        None
+    };
     ImageRecord {
         reference_id: reference.ref_id,
         content_sha256: reference.sha256.to_string(),
         path: reference.path.to_string_lossy().into_owned(),
         display_name: reference.display_name.clone(),
-        format_label,
+        container,
+        format_label: format_label.to_owned(),
         origin_label: match reference.origin {
             ImageOrigin::LocalFile => "本地文件".to_owned(),
             ImageOrigin::HttpsDownload => "HTTPS 下载（用户提供地址）".to_owned(),
@@ -699,46 +753,119 @@ pub(crate) fn record_from_reference_with_references(
             ImageOrigin::Unknown => "未知来源".to_owned(),
             _ => "未知来源".to_owned(),
         },
-        platform: metadata.platform.clone(),
-        product_version: metadata.product_version.clone(),
-        product_build: metadata.product_build.clone(),
+        platform: metadata.platform().to_owned(),
+        product_version: metadata.product_version().to_owned(),
+        product_build: metadata.product_build().to_owned(),
         architectures,
         size_bytes: reference.size_bytes,
         trust,
+        boot,
+        rootfs_verified,
+        rootfs_manifest_checked,
+        bind_note,
         verified_at: reference.verified_at,
         source_reference,
         builtin_reference_known: matched.is_some(),
         last_seen_at: reference.last_seen_at,
         presence,
-        binding: binding_from_reference(reference, references),
+        binding,
     }
+}
+
+/// Why one row cannot be bound, using fixed product text.
+///
+/// The library warnings are English diagnostics; the UI shows one concise,
+/// accurate Chinese reason instead of echoing untrusted or developer-facing text.
+fn bind_note_for(reference: &CatalogReference) -> Option<String> {
+    match reference.format {
+        taovm_images::ImageFormat::Ipsw => {
+            Some("机型列表未能识别出可用架构；镜像仍可保留在库中".to_string())
+        }
+        taovm_images::ImageFormat::Iso => {
+            let iso = reference.metadata.iso()?;
+            Some(iso_bind_note(iso))
+        }
+        _ => Some("容器格式无法映射为可安装介质".to_string()),
+    }
+}
+
+/// Concise Chinese reason for an ISO that cannot be bound.
+fn iso_bind_note(iso: &taovm_images::IsoMetadata) -> String {
+    if iso
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("not a valid SquashFS"))
+    {
+        return "根文件系统不是有效的 SquashFS 镜像，或长度与 ISO 记录不符".to_string();
+    }
+    if iso
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("root file system is too small"))
+    {
+        return "根文件系统小于 live 安装介质的尺寸下限".to_string();
+    }
+    if iso
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("checksum manifest"))
+    {
+        return "根文件系统校验清单不存在、不可解析或未覆盖全部组件".to_string();
+    }
+    if !iso.is_ubuntu() {
+        let foreign = iso
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Ubuntu release record"));
+        return if foreign {
+            "未识别为受支持的 Ubuntu 安装镜像：发布记录不是 Ubuntu 记录".to_string()
+        } else {
+            "未识别为受支持的 Ubuntu 安装镜像：缺少 /.disk/info 或 casper 启动组件".to_string()
+        };
+    }
+    if iso
+        .architectures
+        .iter()
+        .all(|arch| matches!(arch, taovm_images::Architecture::Unknown))
+    {
+        return "发行版架构不受支持（只支持 amd64/arm64）".to_string();
+    }
+    if !iso.boot.any() {
+        return "未发现可验证的 BIOS/UEFI 启动路径".to_string();
+    }
+    if iso
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("EFI boot file"))
+    {
+        return "发行版架构与 EFI 启动文件不一致".to_string();
+    }
+    "镜像未通过识别检查，不能用于建机".to_string()
 }
 
 /// Build an install-medium snapshot, or `None` when the container/platform
 /// cannot map to a supported guest family.
 ///
-/// IPSW is macOS-only by definition. A future ISO inspector must add an explicit
-/// mapping instead of guessing a family from a display string.
+/// IPSW maps to macOS and ISO maps to Linux only after the Ubuntu evidence is
+/// complete. The two mappings are explicit; nothing is inferred from a display
+/// string or a file extension.
 fn binding_from_reference(
     reference: &CatalogReference,
     references: &[taovm_images::AppleReference],
 ) -> Option<ImageBinding> {
     let family = match reference.format {
         taovm_images::ImageFormat::Ipsw => GuestFamily::Macos,
+        taovm_images::ImageFormat::Iso => {
+            if !reference.metadata.iso().is_some_and(|iso| iso.bindable()) {
+                return None;
+            }
+            GuestFamily::Linux
+        }
         _ => return None,
     };
-    let architectures = reference
-        .metadata
-        .architectures
-        .iter()
-        .map(|arch| match arch {
-            taovm_images::Architecture::Arm64 => ImageArch::Arm64,
-            taovm_images::Architecture::X86_64 => ImageArch::X86_64,
-            _ => ImageArch::Unknown,
-        })
-        .collect::<Vec<_>>();
-    // A binding is only useful when at least one architecture was proven from the
-    // manifest. "Unknown only" rows stay visible in the library and can be
+    let architectures = map_architectures(&reference.metadata);
+    // A binding is only useful when at least one architecture was proven from
+    // the content. "Unknown only" rows stay visible in the library and can be
     // removed, but must never be offered as install media.
     if !architectures.iter().any(|arch| *arch != ImageArch::Unknown) {
         return None;
@@ -749,9 +876,9 @@ fn binding_from_reference(
         path: reference.path.to_string_lossy().into_owned(),
         display_name: reference.display_name.clone(),
         family,
-        platform: reference.metadata.platform.clone(),
-        product_version: reference.metadata.product_version.clone(),
-        product_build: reference.metadata.product_build.clone(),
+        platform: reference.metadata.platform().to_owned(),
+        product_version: reference.metadata.product_version().to_owned(),
+        product_build: reference.metadata.product_build().to_owned(),
         architectures,
         size_bytes: reference.size_bytes,
         trust: reconcile_trust(reference, references).0,
@@ -1036,7 +1163,7 @@ pub(crate) fn map_image_error(error: ImageError) -> ServiceError {
         ),
         ImageError::NotRegularFile { ref path } => image_rejected(
             format!("所选路径不是普通文件：{}", path.display()),
-            "选择或拖入一个 IPSW 文件；文件夹请用“选择文件夹…”做单层扫描",
+            "选择或拖入一个 IPSW 或 ISO 文件；文件夹请用“选择文件夹…”做单层扫描",
         ),
         ImageError::LinkRejected { ref path } => image_rejected(
             format!("不接受链接或重解析点：{}", path.display()),
@@ -1044,11 +1171,35 @@ pub(crate) fn map_image_error(error: ImageError) -> ServiceError {
         ),
         ImageError::EmptyFile { ref path } => image_rejected(
             format!("文件为空：{}", path.display()),
-            "选择有内容的 IPSW；文件不会被修改",
+            "选择有内容的 IPSW 或 ISO；文件不会被修改",
+        ),
+        ImageError::MissingBuildManifest => image_rejected(
+            "ZIP 容器里没有根 BuildManifest.plist",
+            "TaoVM 只识别 Apple IPSW；如果这是打包成 ZIP 的 ISO，请先在本地解压出 ISO 再导入。TaoVM 不会自动解压或执行镜像内容",
+        ),
+        ImageError::IsoNotIso9660 { detail } => image_rejected(
+            format!("不是 ISO 9660 安装镜像：{detail}"),
+            "TaoVM 读取第 16 扇区的 ISO 9660 卷描述符；不按文件名猜测。若文件是压缩包，请先解压",
+        ),
+        ImageError::IsoStructure { detail } => image_rejected(
+            format!("ISO 9660 结构损坏或不一致：{detail}"),
+            "镜像未被修改；请重新获取或重新下载同一版本的 ISO 后再导入",
+        ),
+        ImageError::IsoLimit { detail } => image_rejected(
+            format!("镜像超出可安全识别的边界：{detail}"),
+            "TaoVM 不会为可疑镜像放宽硬上限；可先确认文件是否完整",
+        ),
+        ImageError::UbuntuMetadata { detail } => image_rejected(
+            format!("Ubuntu 发布记录无法解析：{detail}"),
+            "发布记录来自镜像内部的 /.disk/info；TaoVM 不会按文件名推断版本，也不会执行镜像内容",
+        ),
+        ImageError::CompressedImage { kind } => image_rejected(
+            format!("压缩镜像（{kind}）不受支持"),
+            "TaoVM 不解压、不挂载、不执行镜像内容；请先在本地解压出 ISO 再导入",
         ),
         _ => image_rejected(
-            format!("不是可用的 IPSW 安装镜像：{message}"),
-            "当前只支持包含 BuildManifest.plist 的 Apple IPSW；原文件不会被修改；托管复制是否发生取决于导入选项",
+            format!("不是可用的安装镜像：{message}"),
+            "当前支持包含 BuildManifest.plist 的 Apple IPSW 与 ISO 9660 的 Ubuntu 安装镜像；原文件不会被修改；托管复制是否发生取决于导入选项",
         ),
     }
 }

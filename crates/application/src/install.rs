@@ -356,6 +356,26 @@ impl RestoreInstallStatus {
         }
     }
 
+    /// 当前系统家族尚未接入安装执行时的稳定状态。
+    ///
+    /// 它既不是“未安装”（会误导为可以安装），也不是错误。UI 应据此显示
+    /// “尚未接入”并保留镜像编辑入口，不能调用 macOS 恢复或 Apple 授权流程。
+    ///
+    /// P20c 起 Linux x86_64 有独立的安装链（Ubuntu），因此这个值只用于完全没有
+    /// 安装执行入口的系统家族；管理器不会把“已接入但入口不同”描述成它。
+    #[allow(dead_code)]
+    pub fn not_connected(machine_id: MachineId, family_label: &str) -> Self {
+        let mut status = Self::absent(machine_id);
+        status.stage_label = "尚未接入".to_owned();
+        status.next_action =
+            format!("当前版本只支持识别、校验与绑定 {family_label} 安装镜像；安装执行尚未接入");
+        status.installation_label = "未接入".to_owned();
+        status.media_label = "不适用".to_owned();
+        status.reconciliation_detail = "不适用（安装尚未接入）".to_owned();
+        status.notes = vec!["不会调用 macOS 恢复、EFI 或 Apple 授权流程".to_owned()];
+        status
+    }
+
     /// 是否允许用户点击“开始安装/继续”。目录、授权、媒体、进程与机器变更
     /// 全部满足才为真；界面不能只看其中一项。名称/修订/投影变化也必须重新
     /// 准备，严格执行路径不会绕过它。

@@ -25,7 +25,8 @@ use crate::fscheck;
 use crate::hash::{self, HashOptions, Sha256Digest};
 use crate::inspector::{ImageInspector, InspectOptions};
 use crate::ipsw::IpswLimits;
-use crate::model::{FileIdentity, ImageFormat, ImageMetadata, ImageOrigin, TrustState};
+use crate::iso::IsoLimits;
+use crate::model::{FileIdentity, ImageFacts, ImageFormat, ImageOrigin, TrustState};
 use crate::progress::{CancelToken, Progress, ProgressPhase, ProgressSink};
 
 /// Fixed catalog file name. The parent directory is normally `<data>/images`.
@@ -116,6 +117,8 @@ pub struct ImportOptions {
     pub expected_sha256: Option<Sha256Digest>,
     /// Limits applied to the IPSW manifest read.
     pub limits: IpswLimits,
+    /// Limits applied to the ISO 9660 directory walk and metadata read.
+    pub iso_limits: IsoLimits,
     /// Cancellation observed during inspection, hashing and before commit.
     pub cancel: CancelToken,
     /// Behavior when the same canonical path changed identity.
@@ -165,6 +168,7 @@ impl Default for ImportOptions {
             origin: ImageOrigin::Unknown,
             expected_sha256: None,
             limits: IpswLimits::default(),
+            iso_limits: IsoLimits::default(),
             cancel: CancelToken::new(),
             on_changed: ChangedPathPolicy::Reject,
             commit_check: None,
@@ -189,8 +193,10 @@ pub struct CatalogReference {
     pub size_bytes: u64,
     /// Content format.
     pub format: ImageFormat,
-    /// Manifest-derived metadata.
-    pub metadata: ImageMetadata,
+    /// Container-specific facts. IPSW and ISO metadata are separate variants;
+    /// the catalog serializes the inner value so existing IPSW rows keep their
+    /// historical JSON shape.
+    pub metadata: ImageFacts,
     /// Provenance supplied at import time.
     pub origin: ImageOrigin,
     /// Digest verification state.
@@ -231,8 +237,8 @@ pub struct CatalogContent {
     pub size_bytes: u64,
     /// Content format.
     pub format: ImageFormat,
-    /// Manifest-derived metadata stored once per content.
-    pub metadata: ImageMetadata,
+    /// Container-specific facts stored once per content.
+    pub metadata: ImageFacts,
     /// Unix timestamp when the content was first imported.
     pub created_at: i64,
     /// Number of references currently pointing at this content.
@@ -254,14 +260,18 @@ pub enum ImportOutcome {
         /// Whether an existing changed reference was replaced.
         replaced: bool,
     },
-    /// The same canonical path had an unchanged identity, so the stored digest
-    /// was reused without a full re-hash.
+    /// The same canonical path had an unchanged identity. A stored digest is
+    /// reused unless the caller requested verification or the stored facts were
+    /// produced by an older reader and must be re-derived.
     Unchanged {
         /// Current reference state.
         reference: CatalogReference,
-        /// True only when the caller requested digest verification and the hash
-        /// was actually re-run.
+        /// True when a full SHA-256 was actually re-run (explicit verification or
+        /// a metadata refresh).
         hash_computed: bool,
+        /// True when stale container facts were re-inspected and written back.
+        #[serde(default)]
+        metadata_refreshed: bool,
     },
 }
 
@@ -281,6 +291,17 @@ impl ImportOutcome {
             Self::Imported { hash_computed, .. } | Self::Unchanged { hash_computed, .. } => {
                 *hash_computed
             }
+        }
+    }
+
+    /// Reports whether stale container facts were re-inspected and written back.
+    #[must_use]
+    pub fn metadata_refreshed(&self) -> bool {
+        match self {
+            Self::Imported { .. } => false,
+            Self::Unchanged {
+                metadata_refreshed, ..
+            } => *metadata_refreshed,
         }
     }
 }
@@ -499,8 +520,8 @@ impl ImageCatalog {
                 ImageFormat::from_db(&format).ok_or_else(|| ImageError::CatalogCorrupt {
                     detail: "unknown image format in content row".to_string(),
                 })?;
-            let metadata: ImageMetadata = serde_json::from_str(&metadata_json)?;
-            if metadata.format != format {
+            let metadata = ImageFacts::from_metadata_json(format, &metadata_json)?;
+            if metadata.format() != format {
                 return Err(ImageError::CatalogCorrupt {
                     detail: "content format and metadata format disagree".to_string(),
                 });
@@ -541,26 +562,24 @@ impl ImageCatalog {
         reference_by_path_in(&self.connection, path)
     }
 
-    /// Imports an IPSW reference, hashing it once unless the same path is
-    /// unchanged.
+    /// Imports a local image reference with the supplied inspector.
     ///
-    /// A new path always goes through a bounded manifest read and a streaming
+    /// A new path always goes through a bounded content read and a streaming
     /// SHA-256. The transaction is written only after both complete and the
     /// digest expectation, if any, matches. Cancellation or a changed file
     /// therefore leaves no partial row.
     ///
-    /// The production call uses the reviewed Apple records. Tests pass a
-    /// synthetic table through [`Self::import_ipsw_with_references`] so the
-    /// upgrade path can be proven with an isolated fixture; production constants
-    /// are never generated from user state.
-    pub fn import_ipsw(
+    /// The manager passes the inspector that matches the detected container
+    /// (IPSW or ISO). The catalog itself stays format-neutral: it stores the
+    /// facts the inspector proves and never infers a format from a path.
+    pub fn import_image(
         &mut self,
         inspector: &dyn ImageInspector,
         path: &Path,
         options: &ImportOptions,
         progress: &mut dyn ProgressSink,
     ) -> Result<ImportOutcome> {
-        self.import_ipsw_with_references(
+        self.import_image_with_references(
             inspector,
             path,
             options,
@@ -569,13 +588,44 @@ impl ImageCatalog {
         )
     }
 
+    /// Imports an IPSW reference, hashing it once unless the same path is
+    /// unchanged.
+    ///
+    /// Kept as a named entry point for callers that already know the file is an
+    /// IPSW (examples, evidence runs and the existing tests). The production
+    /// path uses [`Self::import_image`] after content detection.
+    pub fn import_ipsw(
+        &mut self,
+        inspector: &dyn ImageInspector,
+        path: &Path,
+        options: &ImportOptions,
+        progress: &mut dyn ProgressSink,
+    ) -> Result<ImportOutcome> {
+        self.import_image(inspector, path, options, progress)
+    }
+
+    /// Imports an IPSW with an explicit reviewed Apple reference table.
+    ///
+    /// Retained for the promotion tests, which prove that only a full field
+    /// match against a reviewed record upgrades trust.
+    pub fn import_ipsw_with_references(
+        &mut self,
+        inspector: &dyn ImageInspector,
+        path: &Path,
+        options: &ImportOptions,
+        progress: &mut dyn ProgressSink,
+        references: &[crate::apple::AppleReference],
+    ) -> Result<ImportOutcome> {
+        self.import_image_with_references(inspector, path, options, progress, references)
+    }
+
     /// Import with an explicit reviewed Apple reference table.
     ///
     /// The table is a parameter rather than a hidden global so the upgrade rule
-    /// can be tested with a synthetic image whose digest is known. The stored
-    /// trust is always decided from the bytes read in this call; an existing
-    /// reference's trust is never copied onto replacement content.
-    pub fn import_ipsw_with_references(
+    /// can be tested with a synthetic image whose digest is known. It is consulted
+    /// only for IPSW facts: an ISO never inherits an Apple record, and the stored
+    /// trust is always decided from the bytes read in this call.
+    pub fn import_image_with_references(
         &mut self,
         inspector: &dyn ImageInspector,
         path: &Path,
@@ -622,22 +672,37 @@ impl ImageCatalog {
                             ref_id: existing.ref_id,
                         });
                     }
-                    let trust = if crate::apple::match_reference(
-                        references,
-                        &report.digest,
-                        report.bytes_hashed,
-                        existing.format,
-                        &existing.metadata,
-                    )
-                    .is_some()
-                    {
+                    let trust = if existing.metadata.ipsw().is_some_and(|ipsw| {
+                        crate::apple::match_reference(
+                            references,
+                            &report.digest,
+                            report.bytes_hashed,
+                            ipsw.format,
+                            ipsw,
+                        )
+                        .is_some()
+                    }) {
                         TrustState::ReferenceVerified
                     } else {
                         // The caller supplied the expected value; the library
                         // cannot judge its origin, so this is not official.
                         TrustState::TrustedDigest
                     };
-                    self.mark_trust(existing.ref_id, trust, &report.identity)?;
+                    if existing.metadata.needs_metadata_refresh() {
+                        // An explicit expected digest also repairs facts produced
+                        // by an older reader; the already computed report is
+                        // reused so the file is not hashed twice.
+                        return self.refresh_with_report(
+                            path,
+                            existing,
+                            &before,
+                            &report,
+                            inspector,
+                            options,
+                            progress,
+                            Some(trust),
+                        );
+                    }
                     let updated = self.get_reference(existing.ref_id)?.ok_or(
                         ImageError::ReferenceNotFound {
                             ref_id: existing.ref_id,
@@ -646,13 +711,32 @@ impl ImageCatalog {
                     return Ok(ImportOutcome::Unchanged {
                         reference: updated,
                         hash_computed: true,
+                        metadata_refreshed: false,
                     });
+                }
+                if existing.metadata.needs_metadata_refresh() {
+                    // Identity-only reuse would keep facts that an older reader
+                    // derived incorrectly (for example an empty architecture
+                    // list). Re-hash once so the refreshed facts belong to the
+                    // same bytes as the stored digest, then inspect again.
+                    let report = hash::hash_file(
+                        path,
+                        &HashOptions {
+                            cancel: options.cancel.clone(),
+                            ..HashOptions::default()
+                        },
+                        progress,
+                    )?;
+                    return self.refresh_with_report(
+                        path, existing, &before, &report, inspector, options, progress, None,
+                    );
                 }
                 // Identity-only reuse: no new digest, no trust upgrade and no
                 // verified_at refresh. A changed origin is not applied here.
                 return Ok(ImportOutcome::Unchanged {
                     reference: existing.clone(),
                     hash_computed: false,
+                    metadata_refreshed: false,
                 });
             }
             if options.on_changed == ChangedPathPolicy::Reject {
@@ -667,11 +751,12 @@ impl ImageCatalog {
             path,
             &InspectOptions {
                 limits: options.limits.clone(),
+                iso_limits: options.iso_limits.clone(),
                 cancel: options.cancel.clone(),
             },
             progress,
         )?;
-        if metadata.file_size_bytes != before.size_bytes {
+        if metadata.file_size_bytes() != before.size_bytes {
             return Err(ImageError::FileChanged { path: canonical });
         }
 
@@ -711,7 +796,7 @@ impl ImageCatalog {
     fn commit_import(
         &mut self,
         canonical: &Path,
-        metadata: &ImageMetadata,
+        metadata: &ImageFacts,
         report: &hash::HashReport,
         options: &ImportOptions,
         progress: &mut dyn ProgressSink,
@@ -723,19 +808,22 @@ impl ImageCatalog {
         let path_text = canonical.to_string_lossy().into_owned();
         let display_name = display_name(canonical);
         let sha256_text = report.digest.to_string();
-        let format_text = metadata.format.as_str();
-        let metadata_json = serde_json::to_string(metadata)?;
+        let format_text = metadata.format().as_str();
+        let metadata_json = metadata.to_metadata_json()?;
         let identity_json = serde_json::to_string(&report.identity)?;
         // Trust is decided from this call's streamed bytes. A reviewed Apple
         // record outranks a caller-supplied expected digest; a pasted value is
-        // never promoted to "official source".
-        let matched_reference = crate::apple::match_reference(
-            references,
-            &report.digest,
-            report.bytes_hashed,
-            metadata.format,
-            metadata,
-        );
+        // never promoted to "official source". ISO facts are deliberately not
+        // compared with the Apple table: the two formats stay isolated.
+        let matched_reference = metadata.ipsw().and_then(|ipsw| {
+            crate::apple::match_reference(
+                references,
+                &report.digest,
+                report.bytes_hashed,
+                ipsw.format,
+                ipsw,
+            )
+        });
         let trust = if matched_reference.is_some() {
             TrustState::ReferenceVerified
         } else if options.expected_sha256.is_some() {
@@ -812,6 +900,7 @@ impl ImageCatalog {
                 return Ok(ImportOutcome::Unchanged {
                     reference,
                     hash_computed: true,
+                    metadata_refreshed: false,
                 });
             }
             if options.on_changed == ChangedPathPolicy::Reject {
@@ -933,6 +1022,137 @@ impl ImageCatalog {
             hash_computed: true,
             replaced,
         })
+    }
+
+    /// Re-inspects an unchanged path whose stored facts were produced by an
+    /// older reader.
+    ///
+    /// A full digest is required before the new facts are written so metadata
+    /// cannot be attributed to different bytes under the old content id. The
+    /// digest comparison keeps the content row and every reference sharing it
+    /// consistent; a mismatch is a real content change and must be handled by the
+    /// caller's explicit replacement policy.
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_with_report(
+        &mut self,
+        path: &Path,
+        existing: &CatalogReference,
+        before: &FileIdentity,
+        report: &hash::HashReport,
+        inspector: &dyn ImageInspector,
+        options: &ImportOptions,
+        progress: &mut dyn ProgressSink,
+        trust: Option<TrustState>,
+    ) -> Result<ImportOutcome> {
+        if report.digest != existing.sha256 || report.bytes_hashed != existing.size_bytes {
+            return Err(ImageError::ReferenceContentMismatch {
+                ref_id: existing.ref_id,
+            });
+        }
+        if !before.matches(&report.identity) {
+            return Err(ImageError::FileChanged {
+                path: path.to_path_buf(),
+            });
+        }
+        options.cancel.check()?;
+        let metadata = inspector.inspect(
+            path,
+            &InspectOptions {
+                limits: options.limits.clone(),
+                iso_limits: options.iso_limits.clone(),
+                cancel: options.cancel.clone(),
+            },
+            progress,
+        )?;
+        if metadata.format() != existing.format || metadata.file_size_bytes() != existing.size_bytes
+        {
+            return Err(ImageError::CatalogCorrupt {
+                detail: "re-inspected facts do not match the stored content identity".to_string(),
+            });
+        }
+        let updated =
+            self.store_refreshed_metadata(existing.ref_id, &metadata, &report.identity, trust)?;
+        Ok(ImportOutcome::Unchanged {
+            reference: updated,
+            hash_computed: true,
+            metadata_refreshed: true,
+        })
+    }
+
+    /// Writes re-derived facts for one content row and refreshes the reference
+    /// identity.
+    ///
+    /// `image_contents.metadata_json` is shared by every reference with the same
+    /// digest, so updating it repairs all of them at once. Trust is only changed
+    /// when the caller performed an explicit expected-digest verification; a
+    /// plain metadata refresh preserves the historical trust and verified time.
+    fn store_refreshed_metadata(
+        &mut self,
+        ref_id: i64,
+        metadata: &ImageFacts,
+        identity: &FileIdentity,
+        trust: Option<TrustState>,
+    ) -> Result<CatalogReference> {
+        let metadata_json = metadata.to_metadata_json()?;
+        let format_text = metadata.format().as_str();
+        let size_bytes =
+            i64::try_from(metadata.file_size_bytes()).map_err(|_| ImageError::CatalogCorrupt {
+                detail: "refreshed content size does not fit in SQLite INTEGER".to_string(),
+            })?;
+        let identity_json = serde_json::to_string(identity)?;
+        let now = unix_now();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let content_id: i64 = transaction
+            .query_row(
+                "SELECT content_id FROM image_references WHERE ref_id = ?1",
+                params![ref_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(ImageError::ReferenceNotFound { ref_id })?;
+        let (stored_size, stored_format): (i64, String) = transaction
+            .query_row(
+                "SELECT size_bytes, format FROM image_contents WHERE content_id = ?1",
+                params![content_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| ImageError::CatalogCorrupt {
+                detail: "content row for the refreshed reference is missing".to_string(),
+            })?;
+        if stored_size != size_bytes || stored_format != format_text {
+            return Err(ImageError::CatalogCorrupt {
+                detail: "re-inspected facts disagree with the stored content row".to_string(),
+            });
+        }
+        transaction.execute(
+            "UPDATE image_contents SET metadata_json = ?1 WHERE content_id = ?2",
+            params![metadata_json, content_id],
+        )?;
+        match trust {
+            Some(trust) => {
+                transaction.execute(
+                    "UPDATE image_references
+                     SET identity_json = ?1, last_seen_at = ?2, trust = ?3, verified_at = ?2
+                     WHERE ref_id = ?4",
+                    params![identity_json, now, trust.as_str(), ref_id],
+                )?;
+            }
+            None => {
+                transaction.execute(
+                    "UPDATE image_references
+                     SET identity_json = ?1, last_seen_at = ?2
+                     WHERE ref_id = ?3",
+                    params![identity_json, now, ref_id],
+                )?;
+            }
+        }
+        let reference = reference_by_id_in(&transaction, ref_id)?
+            .ok_or(ImageError::ReferenceNotFound { ref_id })?;
+        transaction.commit()?;
+        Ok(reference)
     }
 
     /// Runs a short callback while holding the catalog's SQLite write lock on a
@@ -1150,13 +1370,15 @@ impl ImageCatalog {
         if report.digest != existing.sha256 || report.bytes_hashed != existing.size_bytes {
             return Err(ImageError::ReferenceContentMismatch { ref_id });
         }
-        let matched_reference = crate::apple::match_reference(
-            references,
-            &report.digest,
-            report.bytes_hashed,
-            existing.format,
-            &existing.metadata,
-        );
+        let matched_reference = existing.metadata.ipsw().and_then(|ipsw| {
+            crate::apple::match_reference(
+                references,
+                &report.digest,
+                report.bytes_hashed,
+                ipsw.format,
+                ipsw,
+            )
+        });
         if matched_reference.is_some() {
             self.mark_trust(ref_id, TrustState::ReferenceVerified, &report.identity)?;
         } else if expected.is_some() {
@@ -1786,8 +2008,8 @@ impl StoredReference {
         let trust = TrustState::from_db(&self.trust).ok_or_else(|| ImageError::CatalogCorrupt {
             detail: "unknown trust state in reference row".to_string(),
         })?;
-        let metadata: ImageMetadata = serde_json::from_str(&self.metadata_json)?;
-        if metadata.format != format {
+        let metadata = ImageFacts::from_metadata_json(format, &self.metadata_json)?;
+        if metadata.format() != format {
             return Err(ImageError::CatalogCorrupt {
                 detail: "reference format and metadata format disagree".to_string(),
             });

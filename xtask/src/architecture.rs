@@ -289,6 +289,9 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
             "taovm-images",
             "taovm-restore",
             "taovm-stambha",
+            // P20c：创建 Ubuntu 系统盘前必须以卷的真实可用空间判定，
+            // 不能靠“看起来够大”就写盘；与磁盘锁复用同一实现。
+            "fs2",
         ],
     ),
     // P12 protocol: cryptography is limited to reviewed implementations. This

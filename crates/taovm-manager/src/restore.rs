@@ -36,6 +36,24 @@ use taovm_restore::preflight::{
 use taovm_restore::runtime::{PREVIEW3_BUILD, RuntimePolicy};
 use taovm_restore::store::{PreparedChange, PreparedProjection};
 
+/// Reject a non-macOS guest before the IPSW-only install/restore path.
+///
+/// P09 rehashes an IPSW and builds Apple recovery media. A Linux ISO binding
+/// must never enter that contract: it would be rehashed under IPSW rules and
+/// could report an Apple-specific failure for a perfectly valid Ubuntu image.
+/// Linux installation is a later runtime phase, so this is an explicit "not
+/// supported yet", not a degraded success.
+pub(crate) fn ensure_ipsw_guest(machine: &Machine) -> Result<(), ServiceError> {
+    if machine.spec().guest.family != taovm_domain::GuestFamily::Macos {
+        return Err(ServiceError::new(
+            ServiceErrorCode::RestorePreflightFailed,
+            "当前安装与恢复只支持 macOS IPSW",
+        )
+        .with_hint("Linux ISO 目前只完成识别、校验与建机绑定；安装执行尚未接入"));
+    }
+    Ok(())
+}
+
 /// Upper bound for the prepare-time IPSW rehash. Generous for a 25 GB image on
 /// a slow disk; the progress callback also observes user cancellation.
 const IPSW_RECHECK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -381,7 +399,14 @@ impl ManagerBackend {
         machine_id: MachineId,
     ) -> Result<RestorePreparationStatus, ServiceError> {
         // Reject an unknown or undecodable machine before reading any directory.
-        let _ = self.service.get_machine(machine_id)?;
+        let machine = self.service.get_machine(machine_id)?;
+        if machine.spec().guest.family != taovm_domain::GuestFamily::Macos {
+            // 与 `restore_install_status` 同一理由：P09 的恢复目录只属于
+            // macOS；Linux 的 Ubuntu 安装不使用它。
+            return Err(crate::install::macos_only_status_error(
+                machine.spec().guest.family,
+            ));
+        }
         let machine_dir = self
             .store
             .data_root()
@@ -485,6 +510,7 @@ impl ManagerBackend {
     ) -> Result<(PreflightReport, PreflightRequest, RestorePreflightResult), ServiceError> {
         cancel.check()?;
         let machine = self.service.get_machine(request.machine_id)?;
+        ensure_ipsw_guest(&machine)?;
         let machine_dir = self
             .store
             .data_root()
@@ -761,6 +787,7 @@ impl ManagerBackend {
     /// Resolve the machine's image through the live catalog; a detached or
     /// removed reference is a hard preflight failure.
     fn current_image_for(&self, machine: &Machine) -> Result<ImageBinding, ServiceError> {
+        ensure_ipsw_guest(machine)?;
         let snapshot = machine.spec().image.as_ref().ok_or_else(|| {
             ServiceError::new(
                 ServiceErrorCode::RestorePreflightFailed,

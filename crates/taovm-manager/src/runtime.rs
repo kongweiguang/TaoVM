@@ -17,8 +17,8 @@ use taovm_application::runtime::{
 };
 use taovm_application::{CancelToken, Clock, ServiceError, ServiceErrorCode};
 use taovm_domain::{
-    FirmwareDigests, FirmwareSelection, Machine, RuntimeChannel, RuntimeDescriptor, RuntimeId,
-    RuntimeKind, RuntimeVersion, Sha256Hex,
+    FirmwareDigests, FirmwareSelection, GuestFamily, Machine, RuntimeChannel, RuntimeDescriptor,
+    RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex,
 };
 use taovm_infrastructure::SystemClock;
 use taovm_stambha as stambha;
@@ -411,6 +411,35 @@ impl ManagerBackend {
         &self,
         machine: &Machine,
     ) -> Result<MachineRuntimeStatus, ServiceError> {
+        // macOS ARM64 走 IPSW/Stambha 链；Linux x86_64 只在同一份受信运行时里
+        // 取 QEMU 与 EDK2（P20c），两者的绑定与闸门相同，但后续执行不同。
+        let linux = crate::ubuntu::supports_guest(machine);
+        if machine.spec().guest.family != GuestFamily::Macos && !linux {
+            // A Windows or ARM64 Linux machine must not be told to import or bind
+            // Stambha preview.3; the UI also avoids this call, and this guard
+            // keeps CLI/MCP callers honest.
+            return Ok(MachineRuntimeStatus {
+                bound: false,
+                runtime_id: None,
+                runtime_label: None,
+                manifest_sha256: None,
+                install_rel: None,
+                runtime_present: false,
+                manifest_matches: false,
+                engine_hash_matches: false,
+                firmware_matches: false,
+                firmware_label: "不适用".to_owned(),
+                ready: false,
+                blockers: vec![format!(
+                    "{} 运行环境与安装执行尚未接入",
+                    machine.spec().guest.family.label()
+                )],
+                notes: vec![
+                    "当前版本只支持 macOS ARM64 与 Linux x86_64 的运行环境；其它组合尚未接入"
+                        .to_owned(),
+                ],
+            });
+        }
         let firmware_label = firmware_label(&machine.spec().firmware);
         let Some(lock) = machine.runtime() else {
             return Ok(MachineRuntimeStatus {
@@ -444,7 +473,14 @@ impl ManagerBackend {
             .join(&descriptor.install_rel);
         let mut blockers = Vec::new();
         let mut notes =
-            vec!["就绪只表示运行时/固件已锁定；不代表已安装 macOS，也不代表可以启动".to_owned()];
+            vec!["就绪只表示运行时/固件已锁定；不代表已安装系统，也不代表可以启动".to_owned()];
+        if linux {
+            // Linux 直接使用同一份受信运行时里的 QEMU 与 EDK2；安装是否完成只能
+            // 由用户在安装器中确认，所以状态页不提供“已安装”字段。
+            notes.push(
+                "Linux 使用该运行时内的 QEMU 与 EDK2；安装完成后需你手动从系统盘启动".to_owned(),
+            );
+        }
         let runtime_present = match ensure_real_runtime_dir(&staged) {
             Ok(()) => true,
             Err(error) => {
@@ -564,6 +600,26 @@ impl ManagerBackend {
         allow_rebind: bool,
     ) -> Result<Machine, ServiceError> {
         let machine = self.service.get_machine(id)?;
+        let linux = crate::ubuntu::supports_guest(&machine);
+        if machine.spec().guest.family != GuestFamily::Macos && !linux {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "运行环境与安装执行只支持 macOS ARM64 与 Linux x86_64",
+            )
+            .with_hint("其它系统目前只支持镜像识别、校验与建机绑定；不要绑定 Stambha"));
+        }
+        if user_firmware_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+            && !linux
+        {
+            // 用户覆盖固件是 macOS 的 AMD wire3 样本；Linux 必须用运行时默认 EDK2。
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "Linux 机器只能使用运行时默认固件",
+            )
+            .with_hint("清除用户固件选择后再绑定"));
+        }
         let status = self.runtime_status_for(&machine)?;
         if status.runtime_id == Some(runtime_id) && status.ready {
             return Err(ServiceError::new(
@@ -715,6 +771,15 @@ impl ManagerBackend {
         cancel.check()?;
         self.ensure_no_install_session(id, "执行无盘检查")?;
         let machine = self.service.get_machine(id)?;
+        if machine.spec().guest.family != GuestFamily::Macos {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "无盘检查只针对 macOS ARM64 运行环境",
+                // Linux 的无盘路径是“安装卡片里的只读试用”，不是 P08 的无盘
+                // QMP 诊断；两者不能互相替代。
+            )
+            .with_hint("Linux 的只读试用在概览的安装卡片里；这里不执行 Stambha 引导计划"));
+        }
         let status = self.runtime_status_for(&machine)?;
         if !status.ready {
             return Err(ServiceError::new(

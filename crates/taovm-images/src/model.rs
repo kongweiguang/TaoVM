@@ -11,15 +11,23 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{ImageError, Result};
 use crate::hash::Sha256Digest;
+use crate::iso::IsoMetadata;
 
 /// Image container formats understood by this crate.
+///
+/// The two variants have deliberately separate inspectors and metadata types.
+/// A file is one format or the other; nothing is shared except this tag and the
+/// catalog's content identity, so an ISO cannot inherit an IPSW's trust story.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ImageFormat {
     /// Apple Universal Mac restore image (ZIP with BuildManifest.plist).
     Ipsw,
+    /// ISO 9660 optical image (Ubuntu install media in this phase).
+    Iso,
 }
 
 impl ImageFormat {
@@ -28,6 +36,7 @@ impl ImageFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ipsw => "ipsw",
+            Self::Iso => "iso",
         }
     }
 
@@ -36,6 +45,7 @@ impl ImageFormat {
     pub fn from_db(value: &str) -> Option<Self> {
         match value {
             "ipsw" => Some(Self::Ipsw),
+            "iso" => Some(Self::Iso),
             _ => None,
         }
     }
@@ -253,6 +263,170 @@ fn platform_key(metadata: &Metadata) -> Option<String> {
 #[cfg(not(any(windows, unix)))]
 fn platform_key(_metadata: &Metadata) -> Option<String> {
     None
+}
+
+/// Container-specific metadata stored once per content digest.
+///
+/// The enum keeps the IPSW and ISO shapes genuinely separate: an ISO has no
+/// `BuildManifest.plist`, no Mac model list and no manifest digest, while an
+/// IPSW has no volume descriptor or boot catalog. Storing either shape in the
+/// other type would force meaningless fields and invite a caller to read ISO
+/// facts from an IPSW row.
+///
+/// The catalog serializes the *inner* value, so existing IPSW rows written by
+/// earlier versions decode unchanged and no catalog migration is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ImageFacts {
+    /// Apple restore image facts.
+    Ipsw(ImageMetadata),
+    /// ISO 9660 facts.
+    Iso(IsoMetadata),
+}
+
+impl ImageFacts {
+    /// Container format this value describes.
+    #[must_use]
+    pub const fn format(&self) -> ImageFormat {
+        match self {
+            Self::Ipsw(metadata) => metadata.format,
+            Self::Iso(metadata) => metadata.format,
+        }
+    }
+
+    /// Platform label derived from the container content.
+    #[must_use]
+    pub fn platform(&self) -> &str {
+        match self {
+            Self::Ipsw(metadata) => &metadata.platform,
+            Self::Iso(metadata) => &metadata.platform,
+        }
+    }
+
+    /// Marketing product version, for example `27.2.1` or `24.04.3 LTS`.
+    #[must_use]
+    pub fn product_version(&self) -> &str {
+        match self {
+            Self::Ipsw(metadata) => &metadata.product_version,
+            Self::Iso(metadata) => &metadata.product_version,
+        }
+    }
+
+    /// Build or release stamp, for example `26B131` or `20250805`.
+    #[must_use]
+    pub fn product_build(&self) -> &str {
+        match self {
+            Self::Ipsw(metadata) => &metadata.product_build,
+            Self::Iso(metadata) => &metadata.product_build,
+        }
+    }
+
+    /// Human-readable label composed only from inspected content.
+    #[must_use]
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Ipsw(metadata) => &metadata.display_name,
+            Self::Iso(metadata) => &metadata.display_name,
+        }
+    }
+
+    /// Architectures proved by the container.
+    #[must_use]
+    pub fn architectures(&self) -> &[Architecture] {
+        match self {
+            Self::Ipsw(metadata) => &metadata.architectures,
+            Self::Iso(metadata) => &metadata.architectures,
+        }
+    }
+
+    /// Non-fatal inconsistencies found while inspecting.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        match self {
+            Self::Ipsw(metadata) => &metadata.warnings,
+            Self::Iso(metadata) => &metadata.warnings,
+        }
+    }
+
+    /// File length observed during inspection.
+    #[must_use]
+    pub fn file_size_bytes(&self) -> u64 {
+        match self {
+            Self::Ipsw(metadata) => metadata.file_size_bytes,
+            Self::Iso(metadata) => metadata.file_size_bytes,
+        }
+    }
+
+    /// IPSW facts, when this value describes an IPSW. Only this branch may be
+    /// compared with the reviewed Apple records.
+    #[must_use]
+    pub fn ipsw(&self) -> Option<&ImageMetadata> {
+        match self {
+            Self::Ipsw(metadata) => Some(metadata),
+            Self::Iso(_) => None,
+        }
+    }
+
+    /// ISO facts, when this value describes an ISO.
+    #[must_use]
+    pub fn iso(&self) -> Option<&IsoMetadata> {
+        match self {
+            Self::Ipsw(_) => None,
+            Self::Iso(metadata) => Some(metadata),
+        }
+    }
+
+    /// Whether the stored facts predate the current ISO reader and should be
+    /// re-derived from the same bytes.
+    ///
+    /// Only ISO facts carry a revision. IPSW facts are never refreshed from an
+    /// identity fast path: their trust can come from the reviewed Apple table and
+    /// rewriting them without a fresh manifest read would blur that evidence.
+    #[must_use]
+    pub fn needs_metadata_refresh(&self) -> bool {
+        match self {
+            Self::Ipsw(_) => false,
+            Self::Iso(metadata) => metadata.facts_revision < crate::iso::ISO_FACTS_REVISION,
+        }
+    }
+
+    /// Serializes only the container-specific payload, not the enum tag, so the
+    /// database keeps the historical IPSW JSON shape.
+    pub fn to_metadata_json(&self) -> Result<String> {
+        match self {
+            Self::Ipsw(metadata) => Ok(serde_json::to_string(metadata)?),
+            Self::Iso(metadata) => Ok(serde_json::to_string(metadata)?),
+        }
+    }
+
+    /// Decodes a stored payload using the row's discriminator.
+    ///
+    /// The discriminator decides the decoder; parsing the wrong shape is a
+    /// corruption error rather than a best-effort guess. This is what keeps an
+    /// ISO row from being interpreted as an IPSW after a hand edit or a future
+    /// version wrote a different shape.
+    pub fn from_metadata_json(format: ImageFormat, json: &str) -> Result<Self> {
+        match format {
+            ImageFormat::Ipsw => {
+                let metadata: ImageMetadata = serde_json::from_str(json)?;
+                if metadata.format != ImageFormat::Ipsw {
+                    return Err(ImageError::CatalogCorrupt {
+                        detail: "IPSW metadata declares a different format".to_string(),
+                    });
+                }
+                Ok(Self::Ipsw(metadata))
+            }
+            ImageFormat::Iso => {
+                let metadata: IsoMetadata = serde_json::from_str(json)?;
+                if metadata.format != ImageFormat::Iso {
+                    return Err(ImageError::CatalogCorrupt {
+                        detail: "ISO metadata declares a different format".to_string(),
+                    });
+                }
+                Ok(Self::Iso(metadata))
+            }
+        }
+    }
 }
 
 /// Verified metadata extracted from an IPSW's internal BuildManifest.

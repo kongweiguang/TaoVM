@@ -186,6 +186,51 @@ pub enum ImageError {
         max: usize,
     },
 
+    /// The file does not carry an ISO 9660 volume descriptor at sector 16. This
+    /// is separate from [`Self::IsoStructure`] so the manager can say "not a
+    /// recognised image" instead of "a damaged image".
+    #[error("not an ISO 9660 image: {detail}")]
+    IsoNotIso9660 {
+        /// Fixed or sanitized description.
+        detail: String,
+    },
+
+    /// An ISO 9660 structure is internally inconsistent or points outside the
+    /// declared volume. The reader never repairs or guesses around it.
+    #[error("ISO 9660 structure error: {detail}")]
+    IsoStructure {
+        /// Fixed or sanitized description.
+        detail: String,
+    },
+
+    /// A configured ISO bound was exceeded. The image stays untouched; the
+    /// caller may import it with a deliberately larger (but still clamped)
+    /// limit only if the limit is a product decision, not a user toggle.
+    #[error("ISO limit exceeded: {detail}")]
+    IsoLimit {
+        /// Fixed or sanitized description.
+        detail: String,
+    },
+
+    /// Ubuntu's `/.disk/info` release record is present but not parseable. A
+    /// malformed record is rejected rather than displayed as an unknown distro
+    /// because the file is the image's own claim about its version.
+    #[error("Ubuntu release metadata is invalid: {detail}")]
+    UbuntuMetadata {
+        /// Fixed or sanitized description.
+        detail: String,
+    },
+
+    /// The file is a compressed container. TaoVM never decompresses an image to
+    /// inspect or install it, so the caller must extract it first. Detecting
+    /// this is a courtesy: the alternative would be a misleading "not an ISO"
+    /// error after reading only the first bytes.
+    #[error("compressed image containers are not supported: {kind}")]
+    CompressedImage {
+        /// Fixed container family, for example `gzip` or `xz`.
+        kind: String,
+    },
+
     /// The caller cancelled the operation. Cancellation is checked between
     /// bounded reads and before the catalog transaction, so a cancelled import
     /// leaves no partial reference or content row.

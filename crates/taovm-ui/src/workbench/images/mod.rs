@@ -37,10 +37,10 @@ use gpui_kit::*;
 use std::sync::Arc;
 use taovm_application::{
     CancelToken, DOWNLOAD_RATE_PRESETS, DownloadOnlyReason, DownloadReuseReason,
-    IMAGE_DOWNLOAD_MAX_BYTES, ImageDownloadOutcome, ImageDownloadRequest, ImageImportRequest,
-    ImageLibraryIssue, ImageLibraryView, ImagePresence, ImageRecord, ImageScanResult, ImageUsage,
-    OFFICIAL_IMAGE_SOURCES, PausedDownload, ServiceError, ServiceErrorCode, suggested_file_name,
-    unix_now,
+    IMAGE_DOWNLOAD_MAX_BYTES, ImageContainer, ImageDownloadOutcome, ImageDownloadRequest,
+    ImageImportRequest, ImageLibraryIssue, ImageLibraryView, ImagePresence, ImageRecord,
+    ImageScanResult, ImageUsage, OFFICIAL_IMAGE_SOURCES, PausedDownload, ServiceError,
+    ServiceErrorCode, suggested_file_name, unix_now,
 };
 use taovm_domain::{ConfigChange, GuestFamily, GuestProfile, ImageBinding, Machine, MachineId};
 pub(crate) use worker::{
@@ -391,14 +391,22 @@ pub(crate) fn format_image_bytes(bytes: u64) -> String {
 /// transfer-derived digest only proves that one comparison passed, and only the
 /// built-in record was reviewed together with the product.
 ///
+/// ISO rows never mention the Apple table: the two formats have separate evidence
+/// chains, so an Ubuntu digest is described only as a local hash or a match with
+/// a caller-supplied checksum.
+///
 /// When the file is not currently present, the line must not imply that the
 /// current bytes are verified: the digest and source are historical facts about
 /// the imported content, and the presence badge tells the user what to do next.
 pub(crate) fn trust_label(record: &ImageRecord) -> String {
+    let iso = record.container == ImageContainer::Iso;
     if record.presence != ImagePresence::Present {
         return match record.trust {
             taovm_domain::ImageTrust::ReferenceVerified => {
                 "曾核对内置 Apple 参考记录；当前文件不可用，需重新定位或校验".to_owned()
+            }
+            taovm_domain::ImageTrust::VerifiedDigest if iso => {
+                "导入/校验时摘要一致（非官方来源）；当前文件不可用".to_owned()
             }
             taovm_domain::ImageTrust::VerifiedDigest => {
                 if record.origin_label.contains("HTTPS 下载") {
@@ -408,6 +416,9 @@ pub(crate) fn trust_label(record: &ImageRecord) -> String {
                 } else {
                     "导入/校验时摘要一致；当前文件不可用".to_owned()
                 }
+            }
+            taovm_domain::ImageTrust::Unverified if iso => {
+                "已计算 SHA-256（未与官方校验值比对）；当前文件不可用".to_owned()
             }
             taovm_domain::ImageTrust::Unverified if record.builtin_reference_known => {
                 "已计算 SHA-256；当前文件不可用".to_owned()
@@ -421,6 +432,9 @@ pub(crate) fn trust_label(record: &ImageRecord) -> String {
         taovm_domain::ImageTrust::ReferenceVerified => {
             "内置 Apple 参考记录已核对（实际摘要一致）".to_owned()
         }
+        taovm_domain::ImageTrust::VerifiedDigest if iso => {
+            "导入/校验时摘要一致（非官方来源）".to_owned()
+        }
         taovm_domain::ImageTrust::VerifiedDigest => {
             // The expectation for a downloaded file is the digest computed while
             // the bytes were written, then re-checked during import. Calling that
@@ -433,6 +447,9 @@ pub(crate) fn trust_label(record: &ImageRecord) -> String {
             } else {
                 "导入/校验时摘要一致（非官方来源）".to_owned()
             }
+        }
+        taovm_domain::ImageTrust::Unverified if iso => {
+            "已计算 SHA-256（未与官方校验值比对）".to_owned()
         }
         taovm_domain::ImageTrust::Unverified if record.builtin_reference_known => {
             "已计算 SHA-256（内置参考记录可核对，待重新校验）".to_owned()
@@ -583,7 +600,16 @@ impl Workbench {
         match result {
             Ok(ImageWorkerResult::Imported(result)) => {
                 let record = &result.record;
-                let mut summary = if result.hash_computed {
+                let mut summary = if result.metadata_refreshed {
+                    // Re-importing an old row re-hashed the file and re-derived
+                    // its facts. Saying "已导入" would suggest a new reference.
+                    format!(
+                        "已刷新「{}」的识别结果（内容未变）· {} · {}",
+                        record.display_name,
+                        record.version_label(),
+                        record.architecture_label()
+                    )
+                } else if result.hash_computed {
                     format!(
                         "已导入「{}」· {} · {}",
                         record.display_name,
@@ -604,7 +630,9 @@ impl Workbench {
                 if record.origin_label.contains("托管副本") {
                     summary.push_str(" · 已复制到托管目录");
                 }
-                if result.hash_computed {
+                if result.metadata_refreshed {
+                    summary.push_str(" · 已重新核对 SHA-256");
+                } else if result.hash_computed {
                     summary.push_str(" · 已计算 SHA-256");
                 }
                 task.summary = Some(summary.clone().into());
@@ -1742,11 +1770,15 @@ impl Workbench {
                                         .text_size(px(11.5))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "{} · {} · {} · {}",
+                                            "{} · {} · {} · {}{}",
                                             record.version_label(),
                                             record.architecture_label(),
                                             format_image_bytes(record.size_bytes),
-                                            trust_label(record)
+                                            trust_label(record),
+                                            record
+                                                .boot_label()
+                                                .map(|boot| format!(" · {boot} 启动"))
+                                                .unwrap_or_default()
                                         )),
                                 ),
                         )
@@ -1843,7 +1875,7 @@ impl Workbench {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 IPSW 安装镜像".into()),
+            prompt: Some("选择 IPSW 或 ISO 安装镜像".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = receiver.await;
@@ -1886,7 +1918,7 @@ impl Workbench {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择包含 IPSW 的文件夹（只扫描这一层）".into()),
+            prompt: Some("选择包含 IPSW 或 ISO 的文件夹（只扫描这一层）".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = receiver.await;
@@ -1919,7 +1951,7 @@ impl Workbench {
     }
 
     /// Scan one explicit directory. Non-recursive by contract; the adapter filters
-    /// `.ipsw` candidates and never hashes them.
+    /// `.ipsw`/`.iso` candidates and never hashes them.
     pub(super) fn scan_image_directory(&mut self, directory: String, cx: &mut Context<Self>) {
         if directory.trim().is_empty() {
             self.images.scan_error = Some(UiError::new(
@@ -1963,7 +1995,7 @@ impl Workbench {
             self.images.scan_error = Some(UiError::new(
                 "TAOVM_IMAGE_PATH",
                 "先填写或选择镜像文件",
-                Some("支持 Apple IPSW；文件不会被复制或修改"),
+                Some("支持 Apple IPSW 与 Ubuntu ISO；文件不会被复制或修改"),
             ));
             cx.notify();
             return;
@@ -2064,9 +2096,9 @@ impl Workbench {
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
                                 "将重新读取「{name}」（{size}）并计算 SHA-256；不会修改文件。\
-                                 留空时把实际摘要与内置 Apple 参考记录比对，命中才升级为\
-                                 “已核对”；填写期望摘要则同时核对提供的值，匹配只记录为\
-                                 “摘要一致”（不是官方来源）。不一致会报告并保持原记录。"
+                                 留空时按镜像类型核对：IPSW 与内置 Apple 参考记录比对，命中才升级；\
+                                 ISO 不使用 Apple 记录，只保留本地摘要。填写期望摘要则同时核对\
+                                 提供的值，匹配只记录为“摘要一致”（不是官方来源）。不一致会报告并保持原记录。"
                             )),
                     )
                     .child(Input::new(&expected_for_confirm).small().w_full())
@@ -2648,8 +2680,9 @@ impl Workbench {
             let (title, body) = if self.images.records.is_empty() {
                 (
                     "镜像库为空",
-                    "导入本地 IPSW 作为只读引用，或粘贴 HTTPS 地址下载后自动入库。\
-                     TaoVM 读取清单识别版本与架构并流式计算 SHA-256，默认只引用原文件；\
+                    "导入本地 IPSW/ISO 作为只读引用，或粘贴 HTTPS 地址下载后自动入库。\
+                     TaoVM 读取镜像内部元数据（IPSW 清单 / ISO 卷与发布记录）识别版本与架构，\
+                     并流式计算 SHA-256；默认只引用原文件；\
                      需要时可在导入面板勾选复制到托管目录，原文件不移动、不删除。\
                      下载直接连到地址提供方，不经过 TaoVM 服务器。",
                 )
@@ -2789,7 +2822,8 @@ impl Workbench {
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(
-                            "支持 Apple IPSW（根目录含 BuildManifest.plist）。\
+                            "按内容识别 Apple IPSW（ZIP + BuildManifest.plist）或\
+                             Ubuntu ISO（第 16 扇区 ISO 9660 卷描述符 + /.disk/info）。\
                          版本、Build 与架构只从清单读取，不按文件名猜测；\
                          默认文件留在原位置，只记录引用与 SHA-256；勾选托管复制时另行写入数据根托管目录。",
                         ),
@@ -2956,7 +2990,7 @@ impl Workbench {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("也可把 IPSW 文件直接拖到本页"),
+                                .child("也可把 IPSW 或 ISO 文件直接拖到本页"),
                         ),
                 );
 
@@ -3036,7 +3070,7 @@ impl Workbench {
                     div()
                         .text_size(px(11.5))
                         .text_color(cx.theme().muted_foreground)
-                        .child("这个文件夹（这一层）没有 .ipsw 文件。"),
+                        .child("这个文件夹（这一层）没有 .ipsw 或 .iso 文件。"),
                 );
             }
             if scan.truncated {
@@ -3568,6 +3602,10 @@ impl Workbench {
         } else {
             "历史来源"
         };
+        let boot_suffix = record
+            .boot_label()
+            .map(|boot| format!(" · {boot} 启动"))
+            .unwrap_or_default();
 
         let weak = cx.entity().downgrade();
         let weak_verify = weak.clone();
@@ -3608,12 +3646,13 @@ impl Workbench {
                                             .text_size(px(11.5))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(format!(
-                                                "{} · {} · {} · {} · {}",
+                                                "{} · {} · {} · {} · {}{}",
                                                 record.format_label,
                                                 record.origin_label,
                                                 record.version_label(),
                                                 record.architecture_label(),
-                                                format_image_bytes(record.size_bytes)
+                                                format_image_bytes(record.size_bytes),
+                                                boot_suffix
                                             )),
                                     ),
                             )
@@ -3676,6 +3715,28 @@ impl Workbench {
                                     "{source_prefix}：Apple 官方记录 · {} ({}) · {}",
                                     source.product_version, source.product_build, source.source_url
                                 )),
+                        )
+                    })
+                    .when_some(record.rootfs_label(), |this, label| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .text_color(if record.rootfs_verified {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    cx.theme().warning
+                                })
+                                .child(label),
+                        )
+                    })
+                    .when_some(record.bind_note.clone(), |this, note| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().warning)
+                                .child(format!("不可用于建机：{note}")),
                         )
                     })
                     .when(record.can_promote_to_reference(), |this| {
@@ -3871,6 +3932,7 @@ mod tests {
             content_sha256: binding.content_sha256.clone(),
             path: binding.path.clone(),
             display_name: binding.display_name.clone(),
+            container: taovm_application::ImageContainer::Ipsw,
             format_label: "IPSW".to_owned(),
             origin_label: "本地文件".to_owned(),
             platform: "macOS".to_owned(),
@@ -3879,6 +3941,55 @@ mod tests {
             architectures: vec![arch],
             size_bytes: binding.size_bytes,
             trust: ImageTrust::Unverified,
+            boot: None,
+            rootfs_verified: false,
+            rootfs_manifest_checked: false,
+            bind_note: None,
+            verified_at: None,
+            source_reference: None,
+            builtin_reference_known: false,
+            last_seen_at: 0,
+            presence,
+            binding: Some(binding),
+        }
+    }
+
+    /// Build an Ubuntu ISO record for Linux applicability and wording tests.
+    fn iso_record(arch: ImageArch, presence: ImagePresence) -> ImageRecord {
+        let binding = ImageBinding {
+            reference_id: 9,
+            content_sha256: "b".repeat(64),
+            path: "D:\\images\\ubuntu-24.04.3-desktop-amd64.iso".to_owned(),
+            display_name: "ubuntu-24.04.3-desktop-amd64.iso".to_owned(),
+            family: GuestFamily::Linux,
+            platform: "Ubuntu".to_owned(),
+            product_version: "24.04.3 LTS".to_owned(),
+            product_build: "20250805".to_owned(),
+            architectures: vec![arch],
+            size_bytes: 6_200_000_000,
+            trust: ImageTrust::Unverified,
+        };
+        ImageRecord {
+            reference_id: 9,
+            content_sha256: binding.content_sha256.clone(),
+            path: binding.path.clone(),
+            display_name: binding.display_name.clone(),
+            container: taovm_application::ImageContainer::Iso,
+            format_label: "ISO 9660".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "Ubuntu".to_owned(),
+            product_version: "24.04.3 LTS".to_owned(),
+            product_build: "20250805".to_owned(),
+            architectures: vec![arch],
+            size_bytes: binding.size_bytes,
+            trust: ImageTrust::Unverified,
+            boot: Some(taovm_application::ImageBootModes {
+                bios: true,
+                uefi: true,
+            }),
+            rootfs_verified: true,
+            rootfs_manifest_checked: false,
+            bind_note: None,
             verified_at: None,
             source_reference: None,
             builtin_reference_known: false,
@@ -4133,5 +4244,108 @@ mod tests {
             &[missing],
             GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64)
         ));
+    }
+
+    /// A Ubuntu ISO is offered to a Linux guest of the same architecture and to
+    /// no other family or architecture.
+    #[test]
+    fn linux_iso_is_offered_only_to_matching_linux_guests() {
+        let iso = iso_record(ImageArch::X86_64, ImagePresence::Present);
+        assert!(
+            iso.is_selectable(),
+            "a present Linux ISO must be selectable"
+        );
+        assert_eq!(iso.boot_label().as_deref(), Some("BIOS + UEFI"));
+        let records = vec![iso.clone()];
+        let offered = applicable_images(
+            &records,
+            GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+        );
+        assert_eq!(offered.len(), 1);
+        assert!(
+            applicable_images(
+                &records,
+                GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64)
+            )
+            .is_empty(),
+            "a Linux ISO must not install Windows"
+        );
+        assert!(
+            applicable_images(
+                &records,
+                GuestProfile::new(GuestFamily::Linux, GuestArch::Aarch64)
+            )
+            .is_empty(),
+            "an amd64 ISO must not install arm64 Linux"
+        );
+        assert!(
+            applicable_images(
+                &records,
+                GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64)
+            )
+            .is_empty(),
+            "a Linux ISO must not install macOS"
+        );
+    }
+
+    /// ISO trust wording must never claim an Apple reference; the two evidence
+    /// chains are intentionally separate.
+    #[test]
+    fn iso_trust_wording_never_mentions_apple() {
+        let mut iso = iso_record(ImageArch::X86_64, ImagePresence::Present);
+        let unverified = trust_label(&iso);
+        assert!(unverified.contains("未与官方校验值比对"), "{unverified}");
+        assert!(!unverified.contains("Apple"), "{unverified}");
+        assert!(!unverified.contains("内置"), "{unverified}");
+
+        iso.trust = ImageTrust::VerifiedDigest;
+        let verified = trust_label(&iso);
+        assert!(verified.contains("非官方来源"), "{verified}");
+        assert!(!verified.contains("Apple"), "{verified}");
+
+        iso.presence = ImagePresence::Missing;
+        let missing = trust_label(&iso);
+        assert!(missing.contains("当前文件不可用"), "{missing}");
+        assert!(!missing.contains("Apple"), "{missing}");
+    }
+
+    /// ISO rootfs evidence is displayed separately from digest trust and boot
+    /// modes; a failed SquashFS check must be visible, not hidden by a digest.
+    #[test]
+    fn iso_rootfs_evidence_is_separate_from_trust_and_boot() {
+        let mut iso = iso_record(ImageArch::X86_64, ImagePresence::Present);
+        assert!(
+            iso.rootfs_label()
+                .as_deref()
+                .is_some_and(|label| label.contains("SquashFS 头"))
+        );
+        iso.rootfs_manifest_checked = true;
+        assert!(
+            iso.rootfs_label()
+                .as_deref()
+                .is_some_and(|label| label.contains("清单覆盖"))
+        );
+        iso.rootfs_verified = false;
+        assert!(
+            iso.rootfs_label()
+                .as_deref()
+                .is_some_and(|label| label.contains("未通过"))
+        );
+        assert_eq!(iso.boot_label().as_deref(), Some("BIOS + UEFI"));
+    }
+
+    /// An unbindable ISO carries a concrete reason instead of becoming silently
+    /// absent or selectable.
+    #[test]
+    fn unbindable_iso_stays_visible_with_a_reason() {
+        let mut iso = iso_record(ImageArch::Unknown, ImagePresence::Present);
+        iso.binding = None;
+        iso.bind_note = Some("发行版架构不受支持（只支持 amd64/arm64）".to_owned());
+        assert!(!iso.is_selectable());
+        assert_eq!(iso.format_label, "ISO 9660");
+        assert_eq!(
+            iso.bind_note.as_deref(),
+            Some("发行版架构不受支持（只支持 amd64/arm64）")
+        );
     }
 }

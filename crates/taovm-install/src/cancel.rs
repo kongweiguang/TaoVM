@@ -22,6 +22,18 @@ impl InstallCancelToken {
         Self::default()
     }
 
+    /// 从应用层取消标志构造：镜像哈希与 QMP 等待共享同一原子量。
+    ///
+    /// 为什么用标志而不是直接依赖应用层类型：本 crate 不得依赖
+    /// `taovm-application`（架构门禁锁定依赖方向），而两个底层令牌都已经有
+    /// “只观察外部标志”的构造入口。
+    pub fn from_shared_flag(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            images: taovm_images::CancelToken::from_flag(flag.clone()),
+            qemu: taovm_stambha::CancelToken::from_flag(flag),
+        }
+    }
+
     /// 请求取消。可重复调用；第一次之后两边都保持已取消。
     pub fn cancel(&self) {
         self.images.cancel();

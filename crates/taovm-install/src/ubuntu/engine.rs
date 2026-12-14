@@ -1,0 +1,2242 @@
+// @author kongweiguang
+//!
+//! Ubuntu x64 运行引擎：启动、单 QMP 控制台、停止与重开对账。
+//!
+//! 为什么与 P10c 的 `RuntimeEngine` 分开：后者的启动前提是“macOS 安装到达
+//! `Ready`、介质回执仍在、boot volume 与系统盘是同一文件对象”，并由 Stambha
+//! 生成 boot-plan。Ubuntu 没有这些事实，也不需要它们：它的事实是“受信 QEMU +
+//! EDK2 + 已校验 ISO +（安装时）本机新盘”。把两者塞进一个状态机只能靠布尔分支，
+//! 最终会让某一系统的证据变成另一系统的默认值。
+//!
+//! 共用的部分刻意保持单一实现：受信运行时复核（`trust`）、QEMU 进程句柄
+//! （`taovm_stambha::process`）、QMP 客户端、单帧控制台（`taovm_console`）。
+//!
+//! 不伪造的行为：
+//! - 只有真正收到 `process.try_wait()` 的退出事实才写 `Exited`；未确认回收时
+//!   保留 `Running` 许可并报告 `Unverified`，下一次启动仍会被 PID 挡住。
+//! - 安装是否成功不由产品判断：引擎只记录“安装器运行过/已退出”，界面把
+//!   “从系统盘继续启动”留给用户手动确认。
+//! - 重开客户端后没有控制句柄时，只能观察；不会按 PID 终止任何进程。
+
+use crate::cancel::InstallCancelToken;
+use crate::error::{Result, blocked, map_stambha};
+use crate::ubuntu::plan::{
+    CONSOLE_DEVICE_ID, UBUNTU_CONSOLE_PHASE, UbuntuBootPlan, UbuntuPlanInputs, build_boot_plan,
+};
+use crate::ubuntu::session::{
+    UbuntuRunPhase, UbuntuRunRecord, UbuntuSnapshot, now_ms, read_session_record,
+    write_abandoned_record, write_session_record,
+};
+use crate::ubuntu::verify::{
+    UbuntuDiskSpec, UbuntuRuntime, create_system_disk, ensure_independent_vars,
+    inspect_system_disk, verify_iso_medium, verify_media_identity, verify_ubuntu_runtime,
+};
+use crate::ubuntu::{UbuntuDiskInfo, UbuntuMode, UbuntuStartReport, UbuntuStartRequest};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use taovm_console::{
+    Channel as ConsoleChannel, ConsoleError, ConsoleHub, ConsoleOptions, QmpFail as ConsoleQmpFail,
+    ScreendumpLimits,
+};
+use taovm_restore::ErrorCode;
+use taovm_restore::fsx;
+use taovm_stambha::process::{EngineProcess, EngineSpec, ProcessIdentity, ProcessProbe};
+use taovm_stambha::qmp::{DEFAULT_MAX_LINE_BYTES, QmpClient, QmpOptions};
+use uuid::Uuid;
+
+/// 监督循环空闲等待：停止/控制请求最多延迟一个周期被处理。
+pub const UBUNTU_IDLE_WAIT: Duration = Duration::from_millis(100);
+/// 启动等待上限：spawn + QMP 握手 + 控制台绑定。
+const START_TIMEOUT: Duration = Duration::from_secs(90);
+/// 暂停/继续的确认等待上限（QMP 单命令 5 s，留排队余量）。
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+/// 停止总上限：礼貌关机宽限 + quit 宽限 + 句柄终止。
+const STOP_TIMEOUT: Duration = Duration::from_secs(150);
+/// 默认礼貌关机宽限。Ubuntu 安装器可能正在写盘，先给它机会正常结束。
+const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
+
+/// 启动失败。`may_have_started` 决定上层能否把状态回退成“已关机”。
+#[derive(Debug, Clone)]
+pub struct UbuntuStartFailure {
+    pub error: taovm_restore::Error,
+    /// true 表示可能已有 QEMU 子进程；上层必须按“未知”处理。
+    pub may_have_started: bool,
+}
+
+/// 控制台句柄：门面 + 会话代次。界面按代次绑定帧与输入。
+#[derive(Clone)]
+pub struct UbuntuConsole {
+    pub session: u64,
+    pub hub: Arc<ConsoleHub>,
+}
+
+/// 运行时来源。生产实现走 P08 的受信副本复核；隔离测试注入合成运行时，
+/// 以便用真实子进程与真实 QMP 行协议验证监督逻辑（不加载固件/磁盘）。
+pub trait UbuntuRuntimeSource: Send + Sync {
+    /// 复核并返回 QEMU/EDK2 现场证据。
+    fn resolve(
+        &self,
+        data_root: &Path,
+        pin: &crate::ubuntu::UbuntuRuntimePin,
+    ) -> Result<UbuntuRuntime>;
+}
+
+/// 生产实现：每次启动都重新走批准条目与执行前闸门。
+pub struct VerifiedRuntimeSource;
+
+impl UbuntuRuntimeSource for VerifiedRuntimeSource {
+    fn resolve(
+        &self,
+        data_root: &Path,
+        pin: &crate::ubuntu::UbuntuRuntimePin,
+    ) -> Result<UbuntuRuntime> {
+        verify_ubuntu_runtime(data_root, pin)
+    }
+}
+
+/// 控制命令种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UbuntuCommandKind {
+    Pause,
+    Resume,
+}
+
+/// 一条待执行控制。
+struct PendingControl {
+    kind: UbuntuCommandKind,
+    reply: Option<std::sync::mpsc::SyncSender<Result<()>>>,
+}
+
+/// 会话控制队列；`stop_requested` 与队列在同一把锁下，避免“停止后又有暂停”竞态。
+struct SessionControl {
+    pending: Option<PendingControl>,
+    stop_requested: bool,
+}
+
+/// 一次 Ubuntu 运行会话。字段用锁/原子量暴露给界面、停止路径与监督线程。
+pub struct UbuntuSession {
+    machine_id: Uuid,
+    session: u64,
+    mode: UbuntuMode,
+    pid: AtomicU32,
+    console: Arc<ConsoleHub>,
+    console_session: AtomicU64,
+    control: Mutex<SessionControl>,
+    state: Mutex<crate::runtime::RunState>,
+    work: Condvar,
+    finished: AtomicBool,
+    stop_grace: Duration,
+}
+
+impl UbuntuSession {
+    /// 新建尚未启动的会话；pid 与状态由监督线程填写。
+    fn prepare(
+        machine_id: Uuid,
+        session: u64,
+        mode: UbuntuMode,
+        stop_grace: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            machine_id,
+            session,
+            mode,
+            pid: AtomicU32::new(0),
+            console: Arc::new(ConsoleHub::new()),
+            console_session: AtomicU64::new(0),
+            control: Mutex::new(SessionControl {
+                pending: None,
+                stop_requested: false,
+            }),
+            state: Mutex::new(crate::runtime::RunState::Starting),
+            work: Condvar::new(),
+            finished: AtomicBool::new(false),
+            stop_grace,
+        })
+    }
+
+    /// 本次会话的模式；界面据此显示“试用”或“安装”。
+    pub fn mode(&self) -> UbuntuMode {
+        self.mode
+    }
+
+    /// 引擎分配的会话编号；控制命令按它收敛。
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// 当前状态快照（克隆）。
+    pub fn state(&self) -> crate::runtime::RunState {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// 是否已结束（监督线程已写出终态）。
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    /// 记录真实 PID。
+    fn set_pid(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+    }
+
+    /// 当前 PID；0 表示尚未 spawn。
+    fn pid(&self) -> u32 {
+        self.pid.load(Ordering::SeqCst)
+    }
+
+    /// 控制台会话代次；0 表示控制台未绑定。
+    fn console_session(&self) -> u64 {
+        self.console_session.load(Ordering::SeqCst)
+    }
+
+    /// 绑定控制台会话代次。
+    fn set_console_session(&self, session: Option<u64>) {
+        self.console_session
+            .store(session.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// 设置状态并通知等待者。
+    fn set_state(&self, next: crate::runtime::RunState) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = next;
+        self.work.notify_all();
+    }
+
+    /// 记录终态；只写一次，避免退出后被控制命令改写。
+    fn finish(&self, exit: crate::runtime::RunState) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = exit;
+        self.finished.store(true, Ordering::SeqCst);
+        self.work.notify_all();
+    }
+
+    /// 校验调用方持有的会话编号；旧窗口不能控制新会话。
+    fn ensure_session(&self, session: u64) -> Result<()> {
+        if session == self.session {
+            return Ok(());
+        }
+        Err(blocked(
+            ErrorCode::StageTransitionInvalid,
+            format!("请求的是会话 {session}，当前会话为 {}", self.session),
+            "刷新界面后按当前会话重新操作",
+        ))
+    }
+
+    /// 请求停止（幂等）。
+    fn request_stop(&self) {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stop_requested = true;
+        self.work.notify_all();
+    }
+
+    /// 是否已请求停止。
+    fn stop_requested(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stop_requested
+    }
+
+    /// 阻塞等待终态。与 P10c 相同：`Unverified` 不是超时，也不是已停止。
+    fn wait_terminal(&self, timeout: Duration) -> TerminalWait {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            match &*state {
+                crate::runtime::RunState::Exited(exit) => {
+                    return TerminalWait::Exited(exit.clone());
+                }
+                crate::runtime::RunState::Unverified => return TerminalWait::Unverified,
+                _ => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return TerminalWait::TimedOut;
+            }
+            let (next, _) = self
+                .work
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner());
+            state = next;
+        }
+    }
+
+    /// 提交一条控制命令并等待监督线程确认。
+    fn control(&self, kind: UbuntuCommandKind) -> Result<()> {
+        let (sender, receiver) = sync_channel(1);
+        {
+            let mut control = self
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if control.stop_requested {
+                return Err(blocked(
+                    ErrorCode::MachineBusy,
+                    "会话正在停止，控制命令未提交",
+                    "等待关机完成后重新启动",
+                ));
+            }
+            if control.pending.is_some() {
+                return Err(blocked(
+                    ErrorCode::MachineBusy,
+                    "已有控制命令在等待确认",
+                    "等待上一条命令完成后再试",
+                ));
+            }
+            control.pending = Some(PendingControl {
+                kind,
+                reply: Some(sender),
+            });
+        }
+        self.work.notify_all();
+        match receiver.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "控制命令未在等待上限内确认",
+                "先刷新状态；引擎可能已退出，重开对账会给出结论",
+            )),
+        }
+    }
+
+    /// 取出待执行控制；停止请求优先由调用方单独检查。
+    fn take_request(&self) -> Option<PendingControl> {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .pending
+            .take()
+    }
+
+    /// 等待下一次唤醒，不做忙轮询。
+    fn wait_for_work(&self, timeout: Duration) {
+        let control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _ = self
+            .work
+            .wait_timeout(control, timeout)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
+/// `stop` 等待的终态；超时与“未确认回收”必须分开。
+enum TerminalWait {
+    Exited(crate::runtime::RunExit),
+    Unverified,
+    TimedOut,
+}
+
+/// 同映像进程扫描函数的类型别名（隔离测试可注入确定结果）。
+type ProcessScanFn = dyn Fn(&Path) -> taovm_stambha::process::ImageProcessScan + Send + Sync;
+
+/// Ubuntu 运行引擎。按机器保存活动会话；没有会话时只读持久化许可。
+pub struct UbuntuEngine {
+    data_root: PathBuf,
+    sessions: Mutex<BTreeMap<Uuid, Arc<UbuntuSession>>>,
+    /// 引擎分配的会话编号；从 1 开始单调递增，只在控制命令里作为硬边界。
+    next_session: AtomicU64,
+    stop_grace: Duration,
+    runtime_source: Arc<dyn UbuntuRuntimeSource>,
+    /// 同映像进程扫描；隔离测试可注入确定结果。
+    ///
+    /// 为什么需要注入点：真实的 `processes_with_image` 会看到并行测试自己 spawn 的
+    /// QMP 夹具，使“无进程时允许放弃”的回归变成随机结果。生产路径仍用真实扫描。
+    process_scan: Option<Arc<ProcessScanFn>>,
+}
+
+impl UbuntuEngine {
+    /// 绑定数据根。不创建目录、不启动进程、不读用户数据。
+    pub fn new(data_root: PathBuf) -> Self {
+        Self {
+            data_root,
+            sessions: Mutex::new(BTreeMap::new()),
+            next_session: AtomicU64::new(1),
+            stop_grace: DEFAULT_STOP_GRACE,
+            runtime_source: Arc::new(VerifiedRuntimeSource),
+            process_scan: None,
+        }
+    }
+
+    /// 隔离测试注入：替换运行时来源与停止宽限。
+    #[cfg(test)]
+    pub(crate) fn with_test_runtime(
+        mut self,
+        source: Arc<dyn UbuntuRuntimeSource>,
+        stop_grace: Duration,
+    ) -> Self {
+        self.runtime_source = source;
+        self.stop_grace = stop_grace;
+        self
+    }
+
+    /// 隔离测试注入同映像扫描结果；生产构造不会设置该项。
+    #[cfg(test)]
+    pub(crate) fn with_process_scan(
+        mut self,
+        scan: impl Fn(&Path) -> taovm_stambha::process::ImageProcessScan + Send + Sync + 'static,
+    ) -> Self {
+        self.process_scan = Some(Arc::new(scan));
+        self
+    }
+
+    /// 同映像进程扫描；测试注入优先，否则走真实进程表。
+    fn scan_processes(&self, engine_path: &Path) -> taovm_stambha::process::ImageProcessScan {
+        match &self.process_scan {
+            Some(scan) => scan(engine_path),
+            None => taovm_stambha::process::processes_with_image(engine_path),
+        }
+    }
+
+    /// 机器目录（`<data-root>/machines/<uuid>`）。目录必须是真实目录。
+    fn machine_dir(&self, machine_id: Uuid) -> Result<PathBuf> {
+        let machines = self.data_root.join("machines");
+        let dir = machines.join(machine_id.hyphenated().to_string());
+        let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
+            blocked(
+                ErrorCode::StateMissing,
+                format!("机器目录不可读：{}（{error}）", dir.display()),
+                "先在工作台创建这台虚拟机；不要手工搬移机器目录",
+            )
+        })?;
+        if fsx::is_link_like(&metadata) || !metadata.is_dir() {
+            return Err(blocked(
+                ErrorCode::PathConflict,
+                format!("机器目录不是真实目录：{}", dir.display()),
+                "检查数据根；不要把机器目录指向其它位置",
+            ));
+        }
+        Ok(dir)
+    }
+
+    /// 活动会话（未结束）。结束后仍留在表里供控制台/停止读取，重新启动时替换。
+    fn active_session(&self, machine_id: Uuid) -> Option<Arc<UbuntuSession>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        sessions
+            .get(&machine_id)
+            .filter(|session| !session.is_finished())
+            .cloned()
+    }
+
+    /// 是否存在活动会话（未结束）。
+    pub fn has_active_session(&self, machine_id: Uuid) -> bool {
+        self.active_session(machine_id).is_some()
+    }
+
+    /// 控制台句柄；没有活动控制台时返回 None（不建第二路 QMP）。
+    pub fn console(&self, machine_id: Uuid) -> Option<UbuntuConsole> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&machine_id)
+            .cloned()?;
+        let session_id = session.console_session();
+        if session_id == 0 {
+            return None;
+        }
+        Some(UbuntuConsole {
+            session: session_id,
+            hub: Arc::clone(&session.console),
+        })
+    }
+
+    /// 只读快照：持久化许可 + 系统盘。不创建进程，也不消费一次运行。
+    pub fn snapshot(&self, machine_id: Uuid) -> Result<UbuntuSnapshot> {
+        let dir = self.machine_dir(machine_id)?;
+        let record = read_session_record(&dir)?;
+        let disk = inspect_system_disk(&dir)?;
+        Ok(UbuntuSnapshot {
+            machine_id: machine_id.to_string(),
+            record,
+            disk,
+        })
+    }
+
+    /// 启动一次会话。失败时返回 `may_have_started`，让上层区分“明确未执行”
+    /// 与“可能已有进程”。
+    pub fn start(
+        &self,
+        request: UbuntuStartRequest,
+        cancel: &InstallCancelToken,
+    ) -> std::result::Result<UbuntuStartReport, UbuntuStartFailure> {
+        let machine_id = request.machine_id;
+        let dir = match self.machine_dir(machine_id) {
+            Ok(dir) => dir,
+            Err(error) => {
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+        if !request.whpx_ready {
+            return Err(UbuntuStartFailure {
+                error: blocked(
+                    ErrorCode::WhpxUnavailable,
+                    "宿主 WHPX 未通过启动前确认",
+                    "在运行环境设置中重新检测硬件虚拟化；TaoVM 不会用纯软件模拟冒充",
+                ),
+                may_have_started: false,
+            });
+        }
+        if self.active_session(machine_id).is_some() {
+            return Err(UbuntuStartFailure {
+                error: blocked(
+                    ErrorCode::LaunchAlreadyPending,
+                    "这台机器已有正在运行的会话",
+                    "先停止当前会话并等待确认退出",
+                ),
+                may_have_started: true,
+            });
+        }
+        // 上一次许可可能对应仍在运行的进程；在这一步拒绝，绝不并发开第二个 QEMU。
+        if let Err(error) = ensure_record_idle(&dir) {
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: true,
+            });
+        }
+        if cancel.is_cancelled() {
+            return Err(UbuntuStartFailure {
+                error: blocked(
+                    ErrorCode::Cancelled,
+                    "启动请求已取消，未执行任何操作",
+                    "重新发起启动",
+                ),
+                may_have_started: false,
+            });
+        }
+
+        // 介质：安装与试用都必须重新比对大小与 SHA-256。
+        let iso_receipt = if request.mode.uses_medium() {
+            match verify_iso_medium(&request.iso, &cancel.images()) {
+                Ok(receipt) => Some(receipt),
+                Err(error) => {
+                    return Err(UbuntuStartFailure {
+                        error,
+                        may_have_started: false,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        // 运行时：批准条目 + 执行前闸门 + 机器锁一致性。纯读，不写文件。
+        let runtime = match self
+            .runtime_source
+            .resolve(&self.data_root, &request.runtime)
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+
+        // 运行时相对路径必须先算好：许可只存相对路径，且同映像进程扫描要用它
+        // 重新拼出 QEMU 程序。不在 runtimes/ 下时直接拒绝，不落一条无法对账的许可。
+        let runtime_rel = runtime
+            .root
+            .strip_prefix(self.data_root.join("runtimes"))
+            .map(|relative| {
+                relative
+                    .components()
+                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        if runtime_rel.is_empty() {
+            return Err(UbuntuStartFailure {
+                error: blocked(
+                    ErrorCode::RuntimeManifestMissing,
+                    "运行时目录不在数据根的 runtimes/ 下",
+                    "重新导入受信运行时；不要从任意目录执行 QEMU",
+                ),
+                may_have_started: false,
+            });
+        }
+
+        // 计划与 vars 摘要都是纯读：写意图之前不需要创建任何数据文件。
+        let disk_path = dir.join(crate::ubuntu::verify::SYSTEM_DISK_REL);
+        let vars_path = dir.join(crate::ubuntu::UEFI_VARS_REL);
+        let plan = match build_boot_plan(&UbuntuPlanInputs {
+            mode: request.mode,
+            cpus: request.cpus,
+            memory_mib: request.memory_mib,
+            engine: runtime.engine.clone(),
+            code: runtime.code.clone(),
+            vars: vars_path.clone(),
+            share: runtime.share.clone(),
+            iso: request.mode.uses_medium().then(|| request.iso.path.clone()),
+            disk: (request.mode.uses_system_disk()).then(|| disk_path.clone()),
+        }) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+        let planned_vars_sha256 = match vars_digest_for_intent(&runtime, &dir) {
+            Ok(digest) => digest,
+            Err(error) => {
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+
+        // ---- 写盘临界区开始 ----
+        // 先持有跨进程机锁（与 P04 的 FileOperationLock 同一 fs2 机制），再读许可、
+        // 写意图、建盘。没有这一步，两个进程可以同时通过“没有许可”的检查并各自
+        // 建盘/启动；也不能用 UI 的 pending 充当互斥。
+        let _machine_lock = match UbuntuMachineLock::acquire(&dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                // 只有“锁被另一个进程持有”（MachineBusy）才按“可能已有进程”处理；
+                // 目录/锁文件本身的问题没有产生任何进程，是明确未执行。
+                let may_have_started = error.code() == ErrorCode::MachineBusy;
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started,
+                });
+            }
+        };
+        // 锁内重新读取许可：不能信任锁外看到的状态。
+        if let Err(error) = ensure_record_idle(&dir) {
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: true,
+            });
+        }
+        let previous = match read_session_record(&dir) {
+            Ok(previous) => previous,
+            Err(error) => {
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+
+        // 盘计划在写意图之前纯读完成：不可用的盘（来历不明、空盘继续启动、
+        // 容量不符）必须在任何写入之前拒绝，不能先写一条会污染归属的许可。
+        let (disk_prior, disk_plan) =
+            match plan_disk(request.mode, &dir, request.disk_gib, previous.as_ref()) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return Err(UbuntuStartFailure {
+                        error,
+                        may_have_started: false,
+                    });
+                }
+            };
+
+        let permit_id = Uuid::new_v4().to_string();
+        let mut record = UbuntuRunRecord::launch(
+            permit_id,
+            machine_id.to_string(),
+            request.mode,
+            crate::ubuntu::UbuntuLaunchEvidence {
+                args_sha256: plan.args_sha256().to_owned(),
+                engine_sha256: runtime.engine_sha256.clone(),
+                iso_sha256: iso_receipt.as_ref().map(|receipt| receipt.sha256.clone()),
+                vars_sha256: planned_vars_sha256,
+                runtime_manifest_sha256: runtime.manifest_sha256.clone(),
+                runtime_rel,
+                disk_rel: request
+                    .mode
+                    .uses_system_disk()
+                    .then(|| crate::ubuntu::verify::SYSTEM_DISK_REL.to_owned()),
+                disk_gib: match request.mode {
+                    // 只有安装会（重新）声明一块新盘；从系统盘启动不重新声明。
+                    UbuntuMode::Install => Some(request.disk_gib),
+                    _ => None,
+                },
+            },
+        );
+        // 归属只从许可传承：本次尝试不能把已用过的盘重新描述成“空盘”。
+        record.disk_prior = disk_prior;
+        // 意图必须先落盘：之后创建的盘才能用“许可 + 未写 spawn 意图”证明归属。
+        // 这一步失败时不得创建任何数据文件。
+        if let Err(error) = write_session_record(&dir, &record) {
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            });
+        }
+
+        // 按计划（新建 / 原样沿用）落实磁盘；沿用不打开写入。
+        let disk = match apply_disk_plan(&dir, disk_plan) {
+            Ok(disk) => disk,
+            Err(error) => {
+                let error = finish_unstarted(&dir, &mut record, error);
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+        let (vars_actual, vars_sha256) = match ensure_independent_vars(&runtime, &dir) {
+            Ok(value) => value,
+            Err(error) => {
+                let error = finish_unstarted(&dir, &mut record, error);
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+        debug_assert_eq!(vars_actual, vars_path);
+        if vars_sha256 != record.vars_sha256 {
+            // 副本在意图之后被初始化或内容已存在：写回实际摘要，保证许可可复核。
+            record.vars_sha256 = vars_sha256;
+            record.updated_at_ms = now_ms();
+            if let Err(error) = write_session_record(&dir, &record) {
+                let error = finish_unstarted(&dir, &mut record, error);
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        }
+
+        // 参数白名单比较的是字符串；这里再按真实文件身份确认“ISO ≠ 系统盘”，
+        // 且系统盘位于本机 disks/。链接或不同路径写法无法绕过。
+        let iso_path = request.mode.uses_medium().then(|| request.iso.path.clone());
+        let disk_path = disk
+            .as_ref()
+            .map(|_| dir.join(crate::ubuntu::verify::SYSTEM_DISK_REL));
+        if let Err(error) = verify_media_identity(&dir, iso_path.as_deref(), disk_path.as_deref()) {
+            let error = finish_unstarted(&dir, &mut record, error);
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            });
+        }
+
+        // 写“即将 spawn”意图。从这里开始，即使进程崩溃，盘也不能再被判为未使用。
+        record.spawn_intent = true;
+        record.updated_at_ms = now_ms();
+        if let Err(error) = write_session_record(&dir, &record) {
+            // 该写入失败时盘尚未交付给任何进程；恢复为“可复用”的失败记录。
+            record.spawn_intent = false;
+            let error = finish_unstarted(&dir, &mut record, error);
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            });
+        }
+
+        let session = UbuntuSession::prepare(
+            machine_id,
+            self.next_session.fetch_add(1, Ordering::SeqCst),
+            request.mode,
+            self.stop_grace,
+        );
+        {
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            sessions.insert(machine_id, Arc::clone(&session));
+        }
+        let cancel = cancel.clone();
+        let (sender, receiver) = sync_channel(1);
+        let mut recovery = record.clone();
+        let supervisor = SupervisorInput {
+            session: Arc::clone(&session),
+            machine_dir: dir.clone(),
+            record,
+            plan,
+            runtime,
+            canceller: cancel,
+        };
+        let spawned = std::thread::Builder::new()
+            .name(format!("taovm-ubuntu-{}", &machine_id.to_string()[..8]))
+            .spawn(move || supervise(supervisor, sender));
+        if let Err(error) = spawned {
+            // 监督线程没建起来：没有进程，也没有执行过 spawn。把意图恢复为“可复用”，
+            // 否则这块盘会永远停在“可能已使用”。
+            recovery.spawn_intent = false;
+            let error = finish_unstarted(
+                &dir,
+                &mut recovery,
+                blocked(
+                    ErrorCode::ProcessFailed,
+                    format!("创建 Ubuntu 监督线程失败：{error}"),
+                    "重启客户端后重试；不要并发启动同一台机器",
+                ),
+            );
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            });
+        }
+
+        match receiver.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(report)) => Ok(report),
+            Ok(Err(failure)) => Err(failure),
+            Err(_) => {
+                // 调用方超时：请求停止并保留会话，让下一次观测结算。
+                session.request_stop();
+                Err(UbuntuStartFailure {
+                    error: blocked(
+                        ErrorCode::ProcessTimeout,
+                        "等待启动确认超时",
+                        "刷新状态；引擎会在监督线程里继续处理停止请求",
+                    ),
+                    may_have_started: true,
+                })
+            }
+        }
+    }
+
+    /// 停止会话并等待回收事实。
+    pub fn stop(&self, machine_id: Uuid, session_id: u64) -> Result<crate::runtime::RunExit> {
+        let session = self.session(machine_id)?;
+        session.ensure_session(session_id)?;
+        if session.is_finished() {
+            return match session.state() {
+                crate::runtime::RunState::Exited(exit) => Ok(exit),
+                _ => Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "会话已结束但没有可引用的退出事实",
+                    "先刷新状态；必要时使用“放弃未确认运行”",
+                )),
+            };
+        }
+        session.request_stop();
+        match session.wait_terminal(STOP_TIMEOUT) {
+            TerminalWait::Exited(exit) => Ok(exit),
+            TerminalWait::Unverified => Err(blocked(
+                ErrorCode::ProcessFailed,
+                "停止已请求，但未取得进程退出事实",
+                "在任务管理器确认该 QEMU 已退出后刷新；TaoVM 不会按 PID 终止",
+            )),
+            TerminalWait::TimedOut => Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "停止等待超时，进程可能仍在运行",
+                "刷新状态先对账；不要重复启动同一台机器",
+            )),
+        }
+    }
+
+    /// 暂停：同一 QMP 发 `stop`，必须由引擎确认。
+    pub fn pause(&self, machine_id: Uuid, session_id: u64) -> Result<()> {
+        let session = self.session(machine_id)?;
+        session.ensure_session(session_id)?;
+        session.control(UbuntuCommandKind::Pause)
+    }
+
+    /// 继续：同一 QMP 发 `cont`。
+    pub fn resume(&self, machine_id: Uuid, session_id: u64) -> Result<()> {
+        let session = self.session(machine_id)?;
+        session.ensure_session(session_id)?;
+        session.control(UbuntuCommandKind::Resume)
+    }
+
+    /// 会话句柄；没有会话时给出明确原因（不是“已停止”）。
+    fn session(&self, machine_id: Uuid) -> Result<Arc<UbuntuSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&machine_id)
+            .cloned()
+            .ok_or_else(|| {
+                blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "本进程没有这台机器的控制句柄",
+                    "启动后才有控制句柄；重开客户端只能观察，无法停止或暂停",
+                )
+            })
+    }
+
+    /// 观测当前事实。
+    ///
+    /// 返回 `None` 表示这台机器从未启动过（没有许可），与“已退出”严格区分。
+    /// 没有内存会话时只按持久化许可 + 进程身份对账；能证明进程已不在时写回
+    /// `Exited(EngineCrash)`，证明不了时报告 `Unverified` 且不改写许可。
+    pub fn observe(&self, machine_id: Uuid) -> Result<Option<crate::runtime::RunObservation>> {
+        let dir = self.machine_dir(machine_id)?;
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&machine_id)
+            .cloned()
+        {
+            let state = session.state();
+            let pid = match session.pid() {
+                0 => None,
+                pid => Some(pid),
+            };
+            return Ok(Some(crate::runtime::RunObservation {
+                machine_id,
+                generation: session.session,
+                detail: console_detail(&session),
+                state,
+                pid,
+            }));
+        }
+        let Some(mut record) = read_session_record(&dir)? else {
+            return Ok(None);
+        };
+        let state = reconcile_record(&dir, &mut record)?;
+        let unverified = matches!(state, crate::runtime::RunState::Unverified);
+        let detail = if unverified {
+            "无法证明记录的进程已退出；先在任务管理器确认，再刷新".to_owned()
+        } else {
+            match record.phase {
+                UbuntuRunPhase::Running => "重开后没有控制句柄；只能观察".to_owned(),
+                UbuntuRunPhase::Launching => "上次启动许可未确认；可能仍有进程".to_owned(),
+                UbuntuRunPhase::Exited => "上一次运行已结束".to_owned(),
+            }
+        };
+        Ok(Some(crate::runtime::RunObservation {
+            machine_id,
+            generation: 0,
+            state,
+            pid: record.pid,
+            detail: Some(detail),
+        }))
+    }
+
+    /// 只读的放弃预判：决定界面是否应该提供“标记结束”入口。
+    ///
+    /// 界面不再凭 `needs_reconciliation` 就展示按钮；否则会出现“按钮必失败”的
+    /// 环路（审阅 A）。判定与 [`Self::abandon_unconfirmed`] 使用同一函数。
+    pub fn abandon_precheck(&self, machine_id: Uuid) -> Result<AbandonPrecheck> {
+        let dir = self.machine_dir(machine_id)?;
+        let Some(record) = read_session_record(&dir)? else {
+            return Ok(AbandonPrecheck::NotNeeded);
+        };
+        self.abandon_decision(machine_id, &dir, &record)
+    }
+
+    /// 放弃的单一判定。只可读：不写许可、不终止进程。
+    fn abandon_decision(
+        &self,
+        machine_id: Uuid,
+        dir: &Path,
+        record: &UbuntuRunRecord,
+    ) -> Result<AbandonPrecheck> {
+        if let Some(active) = self.active_session(machine_id)
+            && !active.is_finished()
+        {
+            return Ok(AbandonPrecheck::Blocked {
+                reason: "会话仍在执行；先等待停止完成".to_owned(),
+            });
+        }
+        if record.phase == UbuntuRunPhase::Exited {
+            let Some(pid) = record.pid else {
+                return Ok(AbandonPrecheck::NotNeeded);
+            };
+            return Ok(
+                match assess_lease(
+                    Some(pid),
+                    record.process_start_time,
+                    taovm_stambha::process::probe_process(pid),
+                ) {
+                    LeaseVerdict::Gone => AbandonPrecheck::NotNeeded,
+                    LeaseVerdict::Alive => AbandonPrecheck::Blocked {
+                        reason: "运行许可已标记退出，但记录的进程仍被证明存活；先在任务管理器结束该 QEMU"
+                            .to_owned(),
+                    },
+                    LeaseVerdict::Unknown => AbandonPrecheck::Blocked {
+                        reason: "运行许可已标记退出，但该 PID 仍存在且无法证明是当初的 QEMU；先结束该进程，刷新会自动结算"
+                            .to_owned(),
+                    },
+                },
+            );
+        }
+        match record.pid {
+            Some(pid) => Ok(
+                match assess_lease(
+                    Some(pid),
+                    record.process_start_time,
+                    taovm_stambha::process::probe_process(pid),
+                ) {
+                    LeaseVerdict::Alive => AbandonPrecheck::Blocked {
+                        reason: "记录的进程仍被证明存活；先在任务管理器结束该 QEMU".to_owned(),
+                    },
+                    LeaseVerdict::Unknown => AbandonPrecheck::Blocked {
+                        reason: "运行许可没有可比的进程启动时间，无法证明该 PID 就是当初的 QEMU；先在任务管理器结束该进程"
+                            .to_owned(),
+                    },
+                    LeaseVerdict::Gone => AbandonPrecheck::Allowed,
+                },
+            ),
+            None => self.scan_for_abandon(dir, record),
+        }
+    }
+
+    /// 无 PID 记录的放弃可行性：只能靠同映像扫描证明“本机没有残留”。
+    fn scan_for_abandon(&self, _dir: &Path, record: &UbuntuRunRecord) -> Result<AbandonPrecheck> {
+        let engine = self
+            .data_root
+            .join("runtimes")
+            .join(fsx::safe_relative_path(
+                &record.runtime_rel,
+                "运行时相对路径",
+            )?)
+            .join("qemu")
+            .join("bin")
+            .join("qemu-system-x86_64.exe");
+        Ok(match self.scan_processes(&engine) {
+            taovm_stambha::process::ImageProcessScan::Processes(candidates) => {
+                if candidates.is_empty() {
+                    AbandonPrecheck::Allowed
+                } else {
+                    AbandonPrecheck::Blocked {
+                        reason: format!(
+                            "上次启动没有记录进程身份，且本机仍有 {} 个使用同一 QEMU 的进程；无法证明它们不属于这台机器",
+                            candidates.len()
+                        ),
+                    }
+                }
+            }
+            taovm_stambha::process::ImageProcessScan::Unavailable { reason } => {
+                AbandonPrecheck::Blocked {
+                    reason: format!("进程表不可读：{reason}；无法确认没有残留进程"),
+                }
+            }
+        })
+    }
+
+    /// 用户确认进程已不在后，写回一条可区分的放弃记录。
+    ///
+    /// 使用与预判相同的判定：`Allowed` 才写入，`NotNeeded`/`Blocked` 都带准确
+    /// 原因返回；它不终止进程、不删除磁盘。全程持有跨进程机锁，避免与启动交错。
+    pub fn abandon_unconfirmed(
+        &self,
+        machine_id: Uuid,
+        session: u64,
+        confirmed: bool,
+    ) -> Result<UbuntuSnapshot> {
+        if !confirmed {
+            return Err(blocked(
+                ErrorCode::MediaAuthorizationRequired,
+                "放弃未确认运行需要用户显式确认",
+                "先确认任务管理器里没有该 QEMU，再勾选确认",
+            ));
+        }
+        let dir = self.machine_dir(machine_id)?;
+        let _machine_lock = UbuntuMachineLock::acquire(&dir)?;
+        if let Some(active) = self.active_session(machine_id) {
+            if !active.is_finished() {
+                return Err(blocked(
+                    ErrorCode::MachineBusy,
+                    "会话仍在执行，不能放弃",
+                    "先等待停止完成；放弃入口只处理已无法证明的运行",
+                ));
+            }
+            if session != 0 && active.session != session {
+                return Err(blocked(
+                    ErrorCode::StageTransitionInvalid,
+                    "会话编号不匹配",
+                    "刷新界面后按当前会话操作",
+                ));
+            }
+        }
+        let Some(mut record) = read_session_record(&dir)? else {
+            return Err(blocked(
+                ErrorCode::StateMissing,
+                "没有可放弃的运行许可",
+                "先刷新状态；没有许可时说明从未启动过",
+            ));
+        };
+        match self.abandon_decision(machine_id, &dir, &record)? {
+            AbandonPrecheck::Allowed => {}
+            AbandonPrecheck::NotNeeded => {
+                return Err(blocked(
+                    ErrorCode::StageTransitionInvalid,
+                    "上一次运行已结算为退出（或本就无法归属），不需要放弃",
+                    "刷新状态即可；若显示的仍是待确认，请按提示处理进程后再刷新",
+                ));
+            }
+            AbandonPrecheck::Blocked { reason } => {
+                return Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    reason,
+                    "按提示处理后再刷新；TaoVM 不会终止进程，也不会删除磁盘",
+                ));
+            }
+        }
+        write_abandoned_record(&dir, &mut record)?;
+        self.snapshot(machine_id)
+    }
+}
+
+/// 放弃入口的预判结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbandonPrecheck {
+    /// 可以写入显式放弃。
+    Allowed,
+    /// 已经结算过，不需要放弃。
+    NotNeeded,
+    /// 无法可靠归属或仍有存活进程：拒绝并说明原因。
+    Blocked { reason: String },
+}
+
+/// 监督线程输入；启动成功前不共享给其它路径。
+struct SupervisorInput {
+    session: Arc<UbuntuSession>,
+    machine_dir: PathBuf,
+    record: UbuntuRunRecord,
+    plan: UbuntuBootPlan,
+    runtime: UbuntuRuntime,
+    canceller: InstallCancelToken,
+}
+
+/// 监督线程：spawn → 写 Running 许可 → QMP 握手 → 控制台 → 主循环。
+fn supervise(
+    input: SupervisorInput,
+    ready: std::sync::mpsc::SyncSender<std::result::Result<UbuntuStartReport, UbuntuStartFailure>>,
+) {
+    let SupervisorInput {
+        session,
+        machine_dir,
+        mut record,
+        plan,
+        runtime,
+        canceller,
+    } = input;
+    let work_dir = machine_dir.join("ubuntu");
+    let spec = match EngineSpec::new(
+        runtime.engine.clone(),
+        plan.args().to_vec(),
+        work_dir.clone(),
+    ) {
+        Ok(spec) => spec,
+        Err(error) => {
+            let error = map_stambha("准备 QEMU 启动描述", error);
+            // 还没有进程：许可仍可证明盘未被交付，允许无损重试。
+            record.spawn_intent = false;
+            fail_launch(&session, &machine_dir, &mut record, error.clone());
+            let _ = ready.send(Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            }));
+            return;
+        }
+    };
+    let spec = taovm_stambha::process::isolated_env(&runtime.engine, &work_dir)
+        .into_iter()
+        .fold(spec, |spec, (key, value)| spec.with_env(key, value));
+    let mut process = match EngineProcess::spawn(spec) {
+        Ok(process) => process,
+        Err(error) => {
+            let error = map_stambha("启动 QEMU", error);
+            // spawn 返回错误意味着没有子进程；盘仍可证明未被交付。
+            record.spawn_intent = false;
+            fail_launch(&session, &machine_dir, &mut record, error.clone());
+            let _ = ready.send(Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            }));
+            return;
+        }
+    };
+    let pid = process.pid();
+    session.set_pid(pid);
+    record.phase = UbuntuRunPhase::Running;
+    record.pid = Some(pid);
+    // 刚 spawn 的子进程可能还读不到启动时间；重试后仍为 None 时，对账会把它
+    // 当作“无法证明身份”而保守拒绝（见 assess_lease），不会误判为已退出。
+    record.process_start_time = capture_start_time(pid);
+    if record.process_start_time.is_none() {
+        record.note = Some(
+            "未能读取进程启动时间；重开对账会保守拒绝第二次启动，直到该 PID 确认不在".to_owned(),
+        );
+    } else {
+        record.note = None;
+    }
+    record.updated_at_ms = now_ms();
+    if let Err(error) = write_session_record(&machine_dir, &record) {
+        // 记录失败时不能继续：重开对账看不到这个进程。按句柄停止并报未知。
+        let exit = terminate_process(&mut process, &canceller);
+        record.phase = UbuntuRunPhase::Exited;
+        record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+        record.exit_success = Some(false);
+        record.exit_code = exit.code;
+        record.note = Some("启动许可写入失败".to_owned());
+        record.updated_at_ms = now_ms();
+        let _ = write_session_record(&machine_dir, &record);
+        session.finish(crate::runtime::RunState::Exited(exit));
+        let _ = ready.send(Err(UbuntuStartFailure {
+            error,
+            may_have_started: true,
+        }));
+        return;
+    }
+
+    let (Some(stdout), Some(stdin)) = (process.take_stdout(), process.take_stdin()) else {
+        // 没有 stdio 就没有 QMP，也无法给界面任何控制；按句柄终止并写回失败。
+        let exit = terminate_process(&mut process, &canceller);
+        let error = blocked(
+            ErrorCode::ProcessFailed,
+            "QEMU stdio 管道不可用",
+            "无法建立 QMP；检查子进程创建后重试",
+        );
+        record.phase = UbuntuRunPhase::Exited;
+        record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+        record.exit_success = Some(false);
+        record.exit_code = exit.code;
+        record.note = Some(error.to_string());
+        record.updated_at_ms = now_ms();
+        let _ = write_session_record(&machine_dir, &record);
+        session.finish(crate::runtime::RunState::Exited(exit));
+        let _ = ready.send(Err(UbuntuStartFailure {
+            error: blocked(
+                ErrorCode::ProcessFailed,
+                "QEMU stdio 管道不可用",
+                "无法建立 QMP；检查子进程创建后重试",
+            ),
+            may_have_started: true,
+        }));
+        return;
+    };
+    let mut channel = UbuntuQmpChannel::new(QmpClient::start(
+        stdout,
+        stdin,
+        QmpOptions {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            handshake_timeout: Duration::from_secs(20),
+            command_timeout: Duration::from_secs(5),
+            cancel: Some(canceller.qemu()),
+        },
+    ));
+    if let Err(error) = channel.qmp().handshake() {
+        let error = map_stambha("QMP 握手", error);
+        let exit = terminate_process(&mut process, &canceller);
+        record.phase = UbuntuRunPhase::Exited;
+        record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+        record.exit_success = Some(false);
+        record.exit_code = exit.code;
+        record.note = Some(format!("QMP 握手失败：{error}"));
+        record.updated_at_ms = now_ms();
+        let _ = write_session_record(&machine_dir, &record);
+        session.finish(crate::runtime::RunState::Exited(exit));
+        let _ = ready.send(Err(UbuntuStartFailure {
+            error,
+            may_have_started: true,
+        }));
+        return;
+    }
+
+    // 控制台绑定失败不停止虚拟机：界面显示原因并允许重试同一通道。
+    let console_session = match attach_console(&machine_dir, &mut channel, &session.console) {
+        Ok(session_id) => session_id,
+        Err(error) => {
+            session
+                .console
+                .record_error("console_attach_failed", error.to_string());
+            0
+        }
+    };
+    session.set_console_session(Some(console_session));
+    session.set_state(crate::runtime::RunState::Running);
+    let report = UbuntuStartReport {
+        machine_id: session.machine_id,
+        session: session.session,
+        mode: session.mode,
+        pid,
+        args_sha256: plan.args_sha256().to_owned(),
+        engine_sha256: runtime.engine_sha256.clone(),
+        iso_sha256: record.iso_sha256.clone().unwrap_or_default(),
+        vars_sha256: record.vars_sha256.clone(),
+        console_session,
+        disk: record.disk_rel.as_ref().map(|rel| UbuntuDiskInfo {
+            rel_path: rel.clone(),
+            size_bytes: inspect_system_disk(&machine_dir)
+                .ok()
+                .flatten()
+                .map(|disk| disk.size_bytes)
+                .unwrap_or(0),
+        }),
+    };
+    if ready.send(Ok(report)).is_err() {
+        // 调用方已放弃等待（超时）：继续按同一路径停止，避免留下无主进程。
+        session.request_stop();
+    }
+
+    // 主循环：控制台取帧/输入、串行控制、停止、进程退出。
+    loop {
+        session.console.serve(&mut channel, Instant::now());
+        if let Some(request) = session.take_request() {
+            let outcome = apply_control(&mut channel, request.kind);
+            let terminal = matches!(session.state(), crate::runtime::RunState::Exited(_));
+            if let Some(reply) = request.reply {
+                let _ = reply.send(outcome);
+            }
+            if terminal {
+                break;
+            }
+        }
+        if session.stop_requested() {
+            let exit = stop_process(&mut process, &mut channel, &canceller, session.stop_grace);
+            let reclaimed = exit.reclaimed;
+            record.phase = UbuntuRunPhase::Exited;
+            record.exit_reason = Some(exit.reason);
+            record.exit_success = Some(exit.success);
+            record.exit_code = exit.code;
+            record.note = Some(if reclaimed {
+                "用户请求停止".to_owned()
+            } else {
+                "停止未确认回收；许可保留原进程身份".to_owned()
+            });
+            record.updated_at_ms = now_ms();
+            if reclaimed {
+                let _ = write_session_record(&machine_dir, &record);
+                session.finish(crate::runtime::RunState::Exited(exit));
+                session.console.end_session("已停止");
+            } else {
+                // 不写 Exited：记录留下的 PID 仍会阻断下一次启动。
+                record.phase = UbuntuRunPhase::Running;
+                let _ = write_session_record(&machine_dir, &record);
+                session.finish(crate::runtime::RunState::Unverified);
+                session.console.end_session("停止未确认回收");
+            }
+            break;
+        }
+        match process.try_wait() {
+            Ok(Some(exit_info)) => {
+                let exit = classify_exit(exit_info, session.stop_requested());
+                record.phase = UbuntuRunPhase::Exited;
+                record.exit_reason = Some(exit.reason);
+                record.exit_success = Some(exit.success);
+                record.exit_code = exit.code;
+                record.note = Some("进程自行退出".to_owned());
+                record.updated_at_ms = now_ms();
+                let _ = write_session_record(&machine_dir, &record);
+                let success = exit.success;
+                session.finish(crate::runtime::RunState::Exited(exit));
+                session.console.end_session(if success {
+                    "来宾已关机"
+                } else {
+                    "引擎进程异常退出"
+                });
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let exit = terminate_process(&mut process, &canceller);
+                let reclaimed = exit.reclaimed;
+                record.phase = UbuntuRunPhase::Exited;
+                record.exit_reason = Some(exit.reason);
+                record.exit_success = Some(exit.success);
+                record.exit_code = exit.code;
+                record.note = Some(format!("等待进程退出失败：{error}"));
+                record.updated_at_ms = now_ms();
+                if reclaimed {
+                    let _ = write_session_record(&machine_dir, &record);
+                    session.finish(crate::runtime::RunState::Exited(exit));
+                    session.console.end_session("无法读取进程退出状态");
+                } else {
+                    record.phase = UbuntuRunPhase::Running;
+                    let _ = write_session_record(&machine_dir, &record);
+                    session.finish(crate::runtime::RunState::Unverified);
+                    session.console.end_session("退出状态不可读且未确认回收");
+                }
+                break;
+            }
+        }
+        session.wait_for_work(UBUNTU_IDLE_WAIT);
+    }
+    session.console.end_session("Ubuntu 会话结束");
+}
+
+/// 启动阶段失败：写回 `Exited(LaunchFailed)`，让重开对账看到真实原因。
+///
+/// 调用方负责在“确认没有 spawn 过”时把 `spawn_intent` 置回 false；本函数只写退出事实。
+fn fail_launch(
+    session: &Arc<UbuntuSession>,
+    machine_dir: &Path,
+    record: &mut UbuntuRunRecord,
+    error: taovm_restore::Error,
+) {
+    record.phase = UbuntuRunPhase::Exited;
+    record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+    record.exit_success = Some(false);
+    record.exit_code = None;
+    record.note = Some(error.to_string());
+    record.updated_at_ms = now_ms();
+    let _ = write_session_record(machine_dir, record);
+    session.finish(crate::runtime::RunState::Exited(crate::runtime::RunExit {
+        code: None,
+        success: false,
+        terminated: false,
+        reason: crate::runtime::RunExitReason::LaunchFailed,
+        waited_ms: 0,
+        reclaimed: true,
+    }));
+}
+
+/// 绑定控制台到唯一 QMP 通道；目录必须在机器目录内。
+fn attach_console(
+    machine_dir: &Path,
+    channel: &mut UbuntuQmpChannel,
+    hub: &ConsoleHub,
+) -> Result<u64> {
+    let screendump_root = machine_dir.join("ubuntu").join("console");
+    let screenshot_root = screendump_root.join("shots");
+    std::fs::create_dir_all(&screendump_root).map_err(|error| {
+        blocked(
+            ErrorCode::Io,
+            format!("创建控制台目录失败：{error}"),
+            "确认机器目录可写",
+        )
+    })?;
+    std::fs::create_dir_all(&screenshot_root).map_err(|error| {
+        blocked(
+            ErrorCode::Io,
+            format!("创建截图目录失败：{error}"),
+            "确认机器目录可写",
+        )
+    })?;
+    let options = ConsoleOptions {
+        limits: ScreendumpLimits::default(),
+        frame_max_age: Duration::from_millis(1500),
+        screendump_root,
+        screenshot_root,
+        screendump_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+    };
+    hub.begin_session(UBUNTU_CONSOLE_PHASE, channel, options)
+        .map_err(|error| {
+            blocked(
+                ErrorCode::ProcessFailed,
+                format!("绑定控制台失败：{error}"),
+                "虚拟机继续运行；桌面窗口显示原因并可重新取帧",
+            )
+        })
+}
+
+/// 执行一条串行控制：必须由 QMP 回复确认，未确认按未执行处理。
+fn apply_control(channel: &mut UbuntuQmpChannel, kind: UbuntuCommandKind) -> Result<()> {
+    let command = match kind {
+        UbuntuCommandKind::Pause => "stop",
+        UbuntuCommandKind::Resume => "cont",
+    };
+    channel
+        .qmp()
+        .execute(command)
+        .map_err(|error| map_stambha(command, error))?;
+    let status = channel
+        .qmp()
+        .query_status()
+        .map_err(|error| map_stambha("query-status", error))?;
+    let expected_running = matches!(kind, UbuntuCommandKind::Resume);
+    if status.running != expected_running {
+        return Err(blocked(
+            ErrorCode::StageTransitionInvalid,
+            format!(
+                "引擎未确认状态变化：期望 running={expected_running}，实际 {}",
+                status.running
+            ),
+            "刷新状态；不要重复发送同一条控制命令",
+        ));
+    }
+    Ok(())
+}
+
+/// 停止路径：礼貌关机 → quit → 句柄终止；只有回收事实才报告成功。
+fn stop_process(
+    process: &mut EngineProcess,
+    channel: &mut UbuntuQmpChannel,
+    cancel: &InstallCancelToken,
+    grace: Duration,
+) -> crate::runtime::RunExit {
+    let started = Instant::now();
+    // 礼貌关机：安装器可能正在写盘，先让它有机会正常结束。
+    let _ = channel.qmp().execute("system_powerdown");
+    if let Ok(Some(exit)) = process.wait_exit(grace) {
+        return classify_exit(exit, true);
+    }
+    // `quit` 是 QEMU 的立即退出命令；失败不影响后面的句柄终止。
+    let _ = channel.qmp().quit();
+    if let Ok(Some(exit)) = process.wait_exit(Duration::from_secs(5)) {
+        return classify_exit(exit, true);
+    }
+    let mut exit = terminate_process(process, cancel);
+    exit.waited_ms = started.elapsed().as_millis();
+    exit
+}
+
+/// 按句柄终止（不是按 PID），并保留是否真正回收。
+fn terminate_process(
+    process: &mut EngineProcess,
+    _cancel: &InstallCancelToken,
+) -> crate::runtime::RunExit {
+    let started = Instant::now();
+    match process.terminate() {
+        Ok(info) => {
+            let mut exit = classify_exit(info, true);
+            exit.terminated = true;
+            exit.waited_ms = started.elapsed().as_millis();
+            exit
+        }
+        Err(_) => crate::runtime::RunExit {
+            code: None,
+            success: false,
+            terminated: false,
+            reason: crate::runtime::RunExitReason::EngineCrash,
+            waited_ms: started.elapsed().as_millis(),
+            reclaimed: false,
+        },
+    }
+}
+
+/// 把进程退出码翻译成退出原因；`stopping` 表示这是用户请求的停止。
+fn classify_exit(
+    info: taovm_stambha::process::ExitInfo,
+    stopping: bool,
+) -> crate::runtime::RunExit {
+    let reason = if stopping {
+        crate::runtime::RunExitReason::UserStop
+    } else if info.success {
+        crate::runtime::RunExitReason::GuestShutdown
+    } else {
+        crate::runtime::RunExitReason::EngineCrash
+    };
+    crate::runtime::RunExit {
+        code: info.code,
+        success: info.success,
+        terminated: false,
+        reason,
+        waited_ms: 0,
+        reclaimed: true,
+    }
+}
+
+/// 许可与现场进程的一致性结论。
+///
+/// 三个值刻意分开：`Gone` 是“能证明已不在”，`Unknown` 是“无法证明”。任何
+/// 将 `Unknown` 当作 `Gone` 的处理都会把一个活着的 QEMU 写出“已退出”，
+/// 从而允许第二个实例写同一块盘。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseVerdict {
+    /// 现场 PID 与许可记录的启动时间一致：就是当初那个进程。
+    Alive,
+    /// 能证明已不在：PID 不存在，或 PID 被另一个进程复用。
+    Gone,
+    /// 无法证明：进程表不可读，或许可没有可比的启动时间。
+    Unknown,
+}
+
+/// 把“持久化身份 + 现场进程事实”折成一个可审计的结论。
+///
+/// 规则（fail closed）：
+/// - 没有记录 PID → `Unknown`（`Launching` 中途失败）。
+/// - 进程表不可读 → `Unknown`。
+/// - 该 PID 不存在 → `Gone`。进程 PID 终生不变，“该 PID 不在”即“当初那个
+///   进程不在”，与是否记录启动时间无关。
+/// - 该 PID 存在且两侧启动时间都可读：相同→`Alive`，不同→`Gone`（PID 复用）。
+/// - 该 PID 存在但任一側启动时间缺失 → `Unknown`。**不得**把“缺时间”当作
+///   “时间不同”：刚 spawn 的子进程常读不到启动时间。
+fn assess_lease(
+    pid: Option<u32>,
+    recorded_start: Option<u64>,
+    probe: ProcessProbe,
+) -> LeaseVerdict {
+    if pid.is_none() {
+        return LeaseVerdict::Unknown;
+    }
+    match probe {
+        ProcessProbe::Unavailable { .. } => LeaseVerdict::Unknown,
+        ProcessProbe::NotRunning => LeaseVerdict::Gone,
+        ProcessProbe::Running(identity) => match (recorded_start, identity.start_time) {
+            (Some(recorded), Some(observed)) if recorded == observed => LeaseVerdict::Alive,
+            (Some(_), Some(_)) => LeaseVerdict::Gone,
+            _ => LeaseVerdict::Unknown,
+        },
+    }
+}
+
+/// 跨进程机器锁：与 P04 的 `FileOperationLock` 使用同一机制（`fs2` 独占锁）。
+///
+/// 为什么不用 P04 的锁文件：那个锁由装配层在启停等生命周期操作里短暂持有，
+/// 拿到就跑全生命周期会在同一进程里自相冲突。这里用同一个机制、同一把语义，
+/// 但锁文件放在 `machines/<uuid>/ubuntu/session.lock`：它只保护“读许可 → 写意图 →
+/// 建盘 / spawn”这一临界区，不阻塞状态读取。
+struct UbuntuMachineLock {
+    file: std::fs::File,
+}
+
+impl UbuntuMachineLock {
+    /// 打开并独占 `ubuntu/session.lock`；已被另一个进程/句柄持有时立即返回错误。
+    fn acquire(machine_dir: &Path) -> Result<Self> {
+        let directory = machine_dir.join("ubuntu");
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => {
+                if fsx::is_link_like(&metadata) || !metadata.is_dir() {
+                    return Err(blocked(
+                        ErrorCode::PathConflict,
+                        format!("{} 不是真实目录", directory.display()),
+                        "检查机器目录；不要用链接或普通文件冒充 ubuntu/ 目录",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&directory).map_err(|error| {
+                    blocked(
+                        ErrorCode::Io,
+                        format!("创建 {} 失败：{error}", directory.display()),
+                        "确认机器目录可写",
+                    )
+                })?;
+            }
+            Err(error) => {
+                return Err(blocked(
+                    ErrorCode::Io,
+                    format!("读取 {} 失败：{error}", directory.display()),
+                    "检查机器目录权限",
+                ));
+            }
+        }
+        let path = directory.join("session.lock");
+        if let Ok(metadata) = std::fs::symlink_metadata(&path)
+            && (fsx::is_link_like(&metadata) || !metadata.is_file())
+        {
+            return Err(blocked(
+                ErrorCode::PathConflict,
+                format!("{} 不是普通文件", path.display()),
+                "检查机器目录；不要用链接代替锁文件",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| {
+                blocked(
+                    ErrorCode::Io,
+                    format!("打开 {} 失败：{error}", path.display()),
+                    "确认机器目录可写",
+                )
+            })?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Self { file }),
+            Err(error) if is_lock_busy(&error) => Err(blocked(
+                ErrorCode::MachineBusy,
+                "另一个 TaoVM 进程正在操作这台机器（启动或放弃）",
+                "等它完成后再试；锁随进程退出自动释放，不会留下需要手工清理的残留",
+            )),
+            Err(error) => Err(blocked(
+                ErrorCode::Io,
+                format!("获取机器锁失败：{error}"),
+                "检查机器目录权限",
+            )),
+        }
+    }
+}
+
+impl Drop for UbuntuMachineLock {
+    /// 尽力解锁；句柄关闭也会释放 OS 锁。
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// 锁竞争判定：与 P04 锁实现保持同一组错误码（不依赖具体平台消息）。
+fn is_lock_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(33)
+        || error.raw_os_error() == Some(11)
+}
+
+/// 只读地算出本次将要使用的 vars 摘要（写意图时用）。
+///
+/// 副本不存在时，其内容必等于锁定模板，所以直接用模板摘要；已存在时按实际内容
+/// 计算（来宾写 NVRAM 是正常行为）。这样写意图不需要先把副本创建出来。
+fn vars_digest_for_intent(runtime: &UbuntuRuntime, machine_dir: &Path) -> Result<String> {
+    let dest = machine_dir.join(crate::ubuntu::UEFI_VARS_REL);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(metadata) => {
+            if fsx::is_link_like(&metadata) || !metadata.is_file() {
+                return Err(blocked(
+                    ErrorCode::PathConflict,
+                    format!("vars 副本不是普通文件：{}", dest.display()),
+                    "检查这台机器的 firmware 目录；不要把 NVRAM 指向宿主文件",
+                ));
+            }
+            Ok(fsx::sha256_file(&dest, None)?.sha256)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(runtime.vars_sha256.clone())
+        }
+        Err(error) => Err(blocked(
+            ErrorCode::Io,
+            format!("读取 {} 失败：{error}", dest.display()),
+            "检查机器目录权限",
+        )),
+    }
+}
+
+/// 把许可写为“spawn 意图写入之前失败”，让这块盘保持可无损复用。
+///
+/// 只能在真的没有 spawn 过时调用；返回原错误供调用方抛出。它不会删除任何文件。
+fn finish_unstarted(
+    machine_dir: &Path,
+    record: &mut UbuntuRunRecord,
+    error: taovm_restore::Error,
+) -> taovm_restore::Error {
+    record.phase = UbuntuRunPhase::Exited;
+    record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+    record.exit_success = Some(false);
+    record.exit_code = None;
+    record.spawn_intent = false;
+    record.note = Some(error.to_string());
+    record.updated_at_ms = now_ms();
+    let _ = write_session_record(machine_dir, record);
+    error
+}
+
+/// 重开对账：只凭持久化许可与进程身份判断，能证明退出才写回。
+fn reconcile_record(
+    machine_dir: &Path,
+    record: &mut UbuntuRunRecord,
+) -> Result<crate::runtime::RunState> {
+    match record.phase {
+        UbuntuRunPhase::Exited => {
+            // 记录写着已退出，但现场仍能证明是当初那个进程时不能放行。
+            if let Some(pid) = record.pid {
+                match assess_lease(
+                    Some(pid),
+                    record.process_start_time,
+                    taovm_stambha::process::probe_process(pid),
+                ) {
+                    LeaseVerdict::Alive | LeaseVerdict::Unknown => {
+                        return Ok(crate::runtime::RunState::Unverified);
+                    }
+                    LeaseVerdict::Gone => {}
+                }
+            }
+            Ok(crate::runtime::RunState::Exited(crate::runtime::RunExit {
+                code: record.exit_code,
+                success: record.exit_success.unwrap_or(false),
+                terminated: false,
+                reason: record
+                    .exit_reason
+                    .unwrap_or(crate::runtime::RunExitReason::GuestShutdown),
+                waited_ms: 0,
+                reclaimed: true,
+            }))
+        }
+        UbuntuRunPhase::Launching | UbuntuRunPhase::Running => {
+            let Some(pid) = record.pid else {
+                return Ok(crate::runtime::RunState::Unverified);
+            };
+            match assess_lease(
+                Some(pid),
+                record.process_start_time,
+                taovm_stambha::process::probe_process(pid),
+            ) {
+                LeaseVerdict::Alive => Ok(crate::runtime::RunState::Running),
+                LeaseVerdict::Gone => {
+                    write_gone(machine_dir, record)?;
+                    Ok(crate::runtime::RunState::Exited(crate::runtime::RunExit {
+                        code: None,
+                        success: false,
+                        terminated: false,
+                        reason: crate::runtime::RunExitReason::EngineCrash,
+                        waited_ms: 0,
+                        reclaimed: true,
+                    }))
+                }
+                LeaseVerdict::Unknown => Ok(crate::runtime::RunState::Unverified),
+            }
+        }
+    }
+}
+
+/// 写回“进程已不在但客户端没来得及记录”的异常退出；绝不猜成来宾正常关机。
+fn write_gone(machine_dir: &Path, record: &mut UbuntuRunRecord) -> Result<()> {
+    record.phase = UbuntuRunPhase::Exited;
+    record.exit_reason = Some(crate::runtime::RunExitReason::EngineCrash);
+    record.exit_success = Some(false);
+    record.exit_code = None;
+    record.note = Some("重开对账：进程已不在，客户端没来得及写回退出".to_owned());
+    record.updated_at_ms = now_ms();
+    write_session_record(machine_dir, record)
+}
+
+/// 启动前检查许可：仍可能对应进程时拒绝，避免第二个 QEMU 抢同一块系统盘。
+///
+/// 只有 `Gone` 才放行；`Unknown` 一律拒绝（审阅意见 1：不得仅凭时间缺失认定退出）。
+fn ensure_record_idle(machine_dir: &Path) -> Result<()> {
+    let Some(record) = read_session_record(machine_dir)? else {
+        return Ok(());
+    };
+    match record.phase {
+        UbuntuRunPhase::Exited => match record.pid {
+            None => Ok(()),
+            Some(pid) => match assess_lease(
+                Some(pid),
+                record.process_start_time,
+                taovm_stambha::process::probe_process(pid),
+            ) {
+                LeaseVerdict::Alive => Err(blocked(
+                    ErrorCode::MachineBusy,
+                    "运行许可写着已退出，但记录的进程仍被证明存活",
+                    "先关闭该 QEMU 并刷新状态；不要并发启动",
+                )),
+                LeaseVerdict::Gone => Ok(()),
+                LeaseVerdict::Unknown => Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "已退出许可里的 PID 仍存在，但没有可比的启动时间，无法证明它不是当初的 QEMU",
+                    "先在任务管理器确认该进程；记录不能再被用来并发启动",
+                )),
+            },
+        },
+        UbuntuRunPhase::Launching => {
+            let Some(pid) = record.pid else {
+                return Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "上一次启动许可已写入但未确认进程身份",
+                    "确认系统中没有该 QEMU 后使用“放弃未确认运行”",
+                ));
+            };
+            match assess_lease(
+                Some(pid),
+                record.process_start_time,
+                taovm_stambha::process::probe_process(pid),
+            ) {
+                LeaseVerdict::Alive => Err(blocked(
+                    ErrorCode::MachineBusy,
+                    "上一次启动的进程仍被证明存活",
+                    "先关闭它并刷新状态；TaoVM 不会并发启动第二台",
+                )),
+                LeaseVerdict::Gone => Ok(()),
+                LeaseVerdict::Unknown => Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "上一次启动许可无法证明进程已退出",
+                    "先在任务管理器确认没有该 QEMU，再使用“放弃未确认运行”",
+                )),
+            }
+        }
+        UbuntuRunPhase::Running => {
+            let Some(pid) = record.pid else {
+                return Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "运行许可缺少进程身份",
+                    "确认系统中没有该 QEMU 后使用“放弃未确认运行”",
+                ));
+            };
+            match assess_lease(
+                Some(pid),
+                record.process_start_time,
+                taovm_stambha::process::probe_process(pid),
+            ) {
+                LeaseVerdict::Alive => Err(blocked(
+                    ErrorCode::MachineBusy,
+                    "上一次会话的进程仍在运行",
+                    "先停止它并确认退出；TaoVM 不会并发启动第二台",
+                )),
+                LeaseVerdict::Gone => Ok(()),
+                LeaseVerdict::Unknown => Err(blocked(
+                    ErrorCode::LaunchNotReconciled,
+                    "上一次会话的 PID 仍存在，但没有可比的启动时间，无法证明它不是当初的 QEMU",
+                    "先在任务管理器确认该进程；若 PID 已不存在，刷新会自动结算",
+                )),
+            }
+        }
+    }
+}
+
+/// 安装用系统盘的决定。拆成纯函数是为了能在不创建 GiB 级文件的前提下
+/// 回归“重试/拒绝/新建”三条分支。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskDecision {
+    /// 还没有系统盘：按请求容量新建。
+    Create,
+    /// 上一次在 spawn 前失败且容量一致：原样沿用（不写入、不截断）。
+    Reuse,
+}
+
+/// 根据现有盘与上一次许可判断安装能否继续。
+///
+/// 只有“可证明未使用且容量相同”才允许沿用；其它情况一律拒绝，错误文本说明
+/// 具体冲突（已使用 / 容量不同），不提供任何“覆盖”选项。
+fn decide_disk(
+    existing: Option<&UbuntuDiskInfo>,
+    disk_gib: u32,
+    previous: Option<&UbuntuRunRecord>,
+) -> Result<DiskDecision> {
+    let Some(existing) = existing else {
+        return Ok(DiskDecision::Create);
+    };
+    let unused = previous.is_some_and(|record| record.disk_provably_unused(&existing.rel_path));
+    if !unused {
+        return Err(blocked(
+            ErrorCode::MachineExists,
+            "这台机器已经有系统盘；TaoVM 不会覆盖或格式化它",
+            "要重新安装请新建一台虚拟机；若上次安装未开始，可刷新后重试安装",
+        ));
+    }
+    let expected = u64::from(disk_gib) * 1024 * 1024 * 1024;
+    if existing.size_bytes != expected {
+        return Err(blocked(
+            ErrorCode::InvalidInput,
+            format!(
+                "已有系统盘容量与本次请求不同（已有 {} GiB，请求 {disk_gib} GiB）",
+                existing.size_bytes / (1024 * 1024 * 1024)
+            ),
+            "用原容量重试；TaoVM 不会改写、扩容或清空已有盘",
+        ));
+    }
+    Ok(DiskDecision::Reuse)
+}
+
+/// 启动前的系统盘计划（纯读，不创建、不修改任何文件）。
+enum DiskPlan {
+    /// 试用：不挂盘。
+    None,
+    /// 安装：按请求容量新建。
+    Create(u32),
+    /// 原样沿用（不打开写入）。
+    Reuse(UbuntuDiskInfo),
+}
+
+/// 只读地制定系统盘计划，并给出本次尝试应记录的“盘归属”。
+///
+/// 两个禁止：不得覆盖已存在文件（即使它看上去是空盘），不得对未被证明未使用的
+/// 盘做重试。归属只来自许可：`Unused` 可重试，`Used`/`PossiblyUsed` 只能启动，
+/// `Unknown` 一律拒绝。
+fn plan_disk(
+    mode: UbuntuMode,
+    machine_dir: &Path,
+    disk_gib: u32,
+    previous: Option<&UbuntuRunRecord>,
+) -> Result<(Option<crate::ubuntu::DiskProvenance>, DiskPlan)> {
+    use crate::ubuntu::DiskProvenance;
+    match mode {
+        UbuntuMode::Trial => Ok((None, DiskPlan::None)),
+        UbuntuMode::Install => {
+            if !(crate::ubuntu::MIN_DISK_GIB..=crate::ubuntu::MAX_DISK_GIB).contains(&disk_gib) {
+                return Err(blocked(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "系统盘容量 {disk_gib} GiB 超出 {}..={} GiB",
+                        crate::ubuntu::MIN_DISK_GIB,
+                        crate::ubuntu::MAX_DISK_GIB
+                    ),
+                    "Ubuntu 服务器安装至少需要 8 GiB；按宿主剩余空间选择容量",
+                ));
+            }
+            let existing = inspect_system_disk(machine_dir)?;
+            match decide_disk(existing.as_ref(), disk_gib, previous)? {
+                DiskDecision::Create => {
+                    Ok((Some(DiskProvenance::Unused), DiskPlan::Create(disk_gib)))
+                }
+                DiskDecision::Reuse => {
+                    let disk = existing.ok_or_else(|| {
+                        blocked(
+                            ErrorCode::StateCorrupt,
+                            "决定沿用系统盘但无法读回它",
+                            "刷新状态；不要手工创建或替换磁盘文件",
+                        )
+                    })?;
+                    Ok((Some(DiskProvenance::Unused), DiskPlan::Reuse(disk)))
+                }
+            }
+        }
+        UbuntuMode::Continue => {
+            let Some(disk) = inspect_system_disk(machine_dir)? else {
+                return Err(blocked(
+                    ErrorCode::MediaFileMissing,
+                    "这台机器还没有系统盘",
+                    "先执行一次“安装到新系统盘”，安装完成后再从这里启动",
+                ));
+            };
+            let provenance = previous
+                .map(|record| record.disk_provenance(&disk.rel_path))
+                .unwrap_or(DiskProvenance::Unknown);
+            match provenance {
+                DiskProvenance::Used | DiskProvenance::PossiblyUsed => {
+                    Ok((Some(provenance), DiskPlan::Reuse(disk)))
+                }
+                DiskProvenance::Unused => Err(blocked(
+                    ErrorCode::MediaNotReady,
+                    "系统盘从未被安装器使用过；先重试安装",
+                    "这块盘仍是空的，不会被清空或覆盖；用相同容量重试安装",
+                )),
+                DiskProvenance::Unknown => Err(blocked(
+                    ErrorCode::PathConflict,
+                    "系统盘存在，但没有可归属的运行许可；TaoVM 不会在来历不明的盘上启动",
+                    "保留该文件不动；若要使用这台机器，请新建虚拟机",
+                )),
+            }
+        }
+    }
+}
+
+/// 落实盘计划：只在 `Create` 时真的创建文件；沿用只返回已有信息。
+fn apply_disk_plan(machine_dir: &Path, plan: DiskPlan) -> Result<Option<UbuntuDiskInfo>> {
+    match plan {
+        DiskPlan::None => Ok(None),
+        DiskPlan::Create(disk_gib) => {
+            create_system_disk(machine_dir, UbuntuDiskSpec { disk_gib }).map(Some)
+        }
+        DiskPlan::Reuse(disk) => Ok(Some(disk)),
+    }
+}
+
+/// 刚 spawn 的子进程可能还读不到启动时间；短暂重试后再记录。
+///
+/// 仍取不到时保留 `None`：对账会把它当作“无法证明”并保守拒绝（见 [`assess_lease`]），
+/// 而不是把它当成“时间不同 → 已退出”。
+fn capture_start_time(pid: u32) -> Option<u64> {
+    for attempt in 0..6u32 {
+        if let Some(start_time) = ProcessIdentity::capture(pid).start_time {
+            return Some(start_time);
+        }
+        if attempt < 5 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    None
+}
+
+/// 控制台附加说明，供界面解释“能看不能停”。
+fn console_detail(session: &UbuntuSession) -> Option<String> {
+    match session.state() {
+        crate::runtime::RunState::Exited(_) => Some("会话已结束".to_owned()),
+        crate::runtime::RunState::Unverified => {
+            Some("无法证明进程已退出；请先在系统中确认".to_owned())
+        }
+        _ if session.console_session() == 0 => {
+            Some("控制台尚未绑定；画面来自 QMP screendump".to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// 把 stambha 的 QMP 失败映射成控制台错误，保留“未发出 / 已发出未确认”。
+fn map_console_qmp(error: taovm_stambha::Error) -> ConsoleError {
+    match error {
+        taovm_stambha::Error::Qmp {
+            phase,
+            kind,
+            command,
+            id,
+            detail,
+            timed_out,
+        } => {
+            let kind = match kind {
+                taovm_stambha::QmpFail::NotSent => ConsoleQmpFail::NotSent,
+                taovm_stambha::QmpFail::SentUnacknowledged => ConsoleQmpFail::SentUnacknowledged,
+                taovm_stambha::QmpFail::CommandRejected => ConsoleQmpFail::CommandRejected,
+                taovm_stambha::QmpFail::Transport => ConsoleQmpFail::Transport,
+                taovm_stambha::QmpFail::Malformed => ConsoleQmpFail::Malformed,
+                taovm_stambha::QmpFail::Unsupported => ConsoleQmpFail::CommandRejected,
+            };
+            ConsoleError::Qmp {
+                phase,
+                kind,
+                command,
+                id,
+                detail: if timed_out {
+                    format!("{detail} (timed out before acknowledgement)")
+                } else {
+                    detail
+                },
+                timed_out,
+            }
+        }
+        taovm_stambha::Error::Cancelled { phase } => ConsoleError::Timeout {
+            phase,
+            waited_ms: 0,
+        },
+        taovm_stambha::Error::Timeout { phase, waited_ms } => {
+            ConsoleError::Timeout { phase, waited_ms }
+        }
+        other => ConsoleError::Qmp {
+            phase: "console".to_owned(),
+            kind: ConsoleQmpFail::Transport,
+            command: None,
+            id: None,
+            detail: other.to_string(),
+            timed_out: false,
+        },
+    }
+}
+
+/// 把 P09 已持有的 `QmpClient` 适配成控制台通道；不建立第二路 QMP。
+struct UbuntuQmpChannel {
+    qmp: QmpClient,
+}
+
+impl UbuntuQmpChannel {
+    fn new(qmp: QmpClient) -> Self {
+        Self { qmp }
+    }
+
+    /// 供握手/状态/停止复用同一会话。
+    fn qmp(&mut self) -> &mut QmpClient {
+        &mut self.qmp
+    }
+}
+
+impl ConsoleChannel for UbuntuQmpChannel {
+    fn execute(&mut self, command: &str, arguments: Option<Value>) -> taovm_console::Result<Value> {
+        match arguments {
+            Some(arguments) => self.qmp.execute_with(command, arguments),
+            None => self.qmp.execute(command),
+        }
+        .map_err(map_console_qmp)
+    }
+
+    fn is_usable(&self) -> bool {
+        self.qmp.is_usable()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ubuntu::UbuntuLaunchEvidence;
+    use taovm_stambha::process::{ProcessIdentity, ProcessProbe};
+
+    /// 构造一份许可，测试只改关心的字段。
+    fn record(mode: UbuntuMode) -> UbuntuRunRecord {
+        UbuntuRunRecord::launch(
+            "permit".to_owned(),
+            Uuid::nil().to_string(),
+            mode,
+            UbuntuLaunchEvidence {
+                args_sha256: "a".repeat(64),
+                engine_sha256: "b".repeat(64),
+                iso_sha256: Some("c".repeat(64)),
+                vars_sha256: "d".repeat(64),
+                runtime_manifest_sha256: "e".repeat(64),
+                runtime_rel: "synthetic".to_owned(),
+                disk_rel: Some("disks/system.raw".to_owned()),
+                disk_gib: Some(8),
+            },
+        )
+    }
+
+    /// 一个“现场进程”值。
+    fn running(start_time: Option<u64>) -> ProcessProbe {
+        ProcessProbe::Running(ProcessIdentity {
+            pid: 4242,
+            start_time,
+            image_path: Some("qemu-system-x86_64.exe".to_owned()),
+        })
+    }
+
+    /// 身份判定矩阵：只有“PID 不在”与“时间可比且不同”能证明退出；
+    /// 时间缺失与进程表不可读都必须落到 Unknown。
+    #[test]
+    fn lease_verdict_never_treats_missing_identity_as_exit() {
+        assert_eq!(
+            assess_lease(None, None, running(None)),
+            LeaseVerdict::Unknown
+        );
+        assert_eq!(
+            assess_lease(
+                Some(4242),
+                None,
+                ProcessProbe::Unavailable {
+                    reason: "denied".to_owned()
+                }
+            ),
+            LeaseVerdict::Unknown
+        );
+        assert_eq!(
+            assess_lease(Some(4242), Some(10), ProcessProbe::NotRunning),
+            LeaseVerdict::Gone
+        );
+        assert_eq!(
+            assess_lease(Some(4242), Some(10), running(Some(10))),
+            LeaseVerdict::Alive
+        );
+        assert_eq!(
+            assess_lease(Some(4242), Some(10), running(Some(11))),
+            LeaseVerdict::Gone
+        );
+        // 关键回归：许可没有启动时间、但 PID 仍在 → 未知，不得当作已退出。
+        assert_eq!(
+            assess_lease(Some(4242), None, running(Some(11))),
+            LeaseVerdict::Unknown
+        );
+        assert_eq!(
+            assess_lease(Some(4242), Some(10), running(None)),
+            LeaseVerdict::Unknown
+        );
+    }
+
+    /// 安装盘决定：无盘→新建；可证明未使用且容量相同→沿用；否则拒绝。
+    #[test]
+    fn disk_substitution_is_refused_but_proven_unused_is_reused() {
+        let disk = UbuntuDiskInfo {
+            rel_path: "disks/system.raw".to_owned(),
+            size_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        assert_eq!(decide_disk(None, 8, None).unwrap(), DiskDecision::Create);
+
+        // 空盘但没有“spawn 前失败”的证据：拒绝，不覆盖。
+        let error = decide_disk(Some(&disk), 8, None).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::MachineExists);
+
+        // 有运行记录的盘（即使已退出）一律不能重装。
+        let mut ran = record(UbuntuMode::Install);
+        ran.phase = UbuntuRunPhase::Exited;
+        ran.pid = Some(4242);
+        ran.exit_reason = Some(crate::runtime::RunExitReason::UserStop);
+        assert_eq!(
+            decide_disk(Some(&disk), 8, Some(&ran)).unwrap_err().code(),
+            ErrorCode::MachineExists
+        );
+
+        // 证明未使用且容量相同：沿用（不写入）。
+        let mut failed = record(UbuntuMode::Install);
+        failed.phase = UbuntuRunPhase::Exited;
+        failed.pid = None;
+        failed.disk_prior = Some(crate::ubuntu::DiskProvenance::Unused);
+        failed.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+        assert_eq!(
+            decide_disk(Some(&disk), 8, Some(&failed)).unwrap(),
+            DiskDecision::Reuse
+        );
+
+        // 容量不同：拒绝，而不是偷偷扩容或截断。
+        assert_eq!(
+            decide_disk(Some(&disk), 20, Some(&failed))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput
+        );
+    }
+}

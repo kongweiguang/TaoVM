@@ -505,6 +505,11 @@ pub enum SnapshotBlockerCode {
     RecoveryUnreadable,
     /// 机器操作锁存在但无法取得（权限/IO），不是“被占用”。
     MachineLockUnreadable,
+    /// 当前系统家族没有接入停机一致性快照（当前实现只覆盖 macOS）。
+    ///
+    /// 为什么单独一个编码：Linux 机器并不是“没有安装系统”，把 Ubuntu 的安装链
+    /// 描述成 macOS 的 `NotInstalled` 会让界面给出错误下一步。
+    UnsupportedFamily,
     /// 安装阶段的进程仍可能占用系统盘。
     InstallProcessActive,
     /// 运行许可无法证明进程已退出。
@@ -524,6 +529,7 @@ impl SnapshotBlockerCode {
             Self::InstallUnreadable => "TAOVM_SNAPSHOT_INSTALL_UNREADABLE",
             Self::RecoveryUnreadable => "TAOVM_SNAPSHOT_RECOVERY_UNREADABLE",
             Self::MachineLockUnreadable => "TAOVM_SNAPSHOT_MACHINE_LOCK_UNREADABLE",
+            Self::UnsupportedFamily => "TAOVM_SNAPSHOT_UNSUPPORTED_FAMILY",
             Self::InstallProcessActive => "TAOVM_SNAPSHOT_INSTALL_PROCESS_ACTIVE",
             Self::RunSessionUnconfirmed => "TAOVM_SNAPSHOT_RUN_UNCONFIRMED",
         }

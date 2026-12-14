@@ -25,6 +25,12 @@ pub enum ProgressPhase {
     /// Parsing the manifest. This phase is bounded by the manifest size limit
     /// but cannot be interrupted inside the plist parser.
     ParsingManifest,
+    /// Reading ISO 9660 volume descriptors from sector 16.
+    ReadingDescriptors,
+    /// Walking ISO 9660 directory extents.
+    ScanningDirectories,
+    /// Reading one bounded metadata file (for example `/.disk/info`).
+    ReadingMetadata,
     /// Streaming the whole file through SHA-256.
     Hashing,
     /// Re-hashing an existing reference for explicit verification.
@@ -113,6 +119,16 @@ impl CancelToken {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 与产品内的其它层共享同一取消标志。
+    ///
+    /// 为什么需要：P20c 的 Ubuntu 启动要在安装介质哈希（4 GB 级）阶段响应界面
+    /// 的“停止”。应用层令牌只暴露 `Arc<AtomicBool>`，这里只能观察、不能替用户
+    /// 写入，两边的语义因此保持一致。
+    #[must_use]
+    pub fn from_flag(flag: Arc<AtomicBool>) -> Self {
+        Self { cancelled: flag }
     }
 
     /// Requests cancellation. Safe to call from any thread, including a

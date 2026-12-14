@@ -10,14 +10,15 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use common::{
-    create_directory_link, directory_entries, file_snapshot, padded_ipsw, read_file, simple_ipsw,
-    sqlite_sidecars, unique_dir, write_file,
+    create_directory_link, directory_entries, file_snapshot, iso_dir, iso_file, padded_ipsw,
+    read_file, simple_ipsw, sqlite_sidecars, squashfs_bytes, unique_dir, write_file,
+    write_test_iso,
 };
 use rusqlite::Connection;
 use taovm_images::{
     CATALOG_APPLICATION_ID, CATALOG_FILE_NAME, CancelToken, ChangedPathPolicy, CommitCheck,
-    ImageCatalog, ImageError, ImageOrigin, ImportOptions, ImportOutcome, IpswInspector, Progress,
-    ProgressPhase, ProgressSink, SCHEMA_VERSION, Sha256Digest, TrustState,
+    ImageCatalog, ImageError, ImageOrigin, ImportOptions, ImportOutcome, IpswInspector,
+    IsoInspector, Progress, ProgressPhase, ProgressSink, SCHEMA_VERSION, Sha256Digest, TrustState,
 };
 
 /// Asserts that no reserved temp database survived in the images directory.
@@ -598,7 +599,7 @@ fn list_contents_reports_reference_counts() {
     let contents = catalog.list_contents().expect("contents");
     assert_eq!(contents.len(), 1);
     assert_eq!(contents[0].reference_count, 2);
-    assert_eq!(contents[0].metadata.product_version, "27.2.1");
+    assert_eq!(contents[0].metadata.product_version(), "27.2.1");
 }
 
 /// Reads application id and user version directly from the SQLite header; this
@@ -1253,4 +1254,152 @@ fn same_content_with_new_identity_refreshes_identity_and_seen_time() {
         "stored identity must match the file left at the path"
     );
     assert!(stored.last_seen_at >= first.reference().last_seen_at);
+}
+
+/// Builds one small valid Ubuntu ISO tree for the metadata-refresh test.
+fn small_ubuntu_iso(path: &Path) {
+    const BOOT: &[u8] = &[0x00, 0xEF];
+    let tree = vec![
+        iso_dir(
+            ".DISK",
+            vec![iso_file(
+                "INFO.;1",
+                "Ubuntu 24.04.3 LTS \"Noble Numbat\" - Release amd64 (20250805)\n",
+            )],
+        ),
+        iso_dir(
+            "CASPER",
+            vec![
+                iso_file("VMLINUZ.;1", vec![1_u8; 64]),
+                iso_file("INITRD.;1", vec![2_u8; 64]),
+                iso_file("FILESYSTEM.SQUASHFS;1", squashfs_bytes(1_100_000)),
+            ],
+        ),
+        iso_dir(
+            "EFI",
+            vec![iso_dir(
+                "BOOT",
+                vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+            )],
+        ),
+    ];
+    write_test_iso(path, "UBUNTU TEST", tree, Some(BOOT));
+}
+
+/// Rows written by a reader that assumed one `filesystem.squashfs` name carry
+/// `facts_revision: 0` and an empty architecture list. Re-importing the same
+/// unchanged path must re-hash once, re-inspect and repair the shared content
+/// row, so every reference with that digest becomes bindable again.
+#[test]
+fn stale_iso_facts_are_refreshed_on_reimport() {
+    let root = unique_dir("catalog-iso-refresh");
+    let path = root.join("ubuntu.iso");
+    small_ubuntu_iso(&path);
+    let second_path = root.join("ubuntu-copy.iso");
+    fs::copy(&path, &second_path).expect("copy fixture");
+    let size = fs::metadata(&path).expect("fixture metadata").len();
+
+    let mut catalog = ImageCatalog::open(&root).expect("open catalog");
+    let options = ImportOptions::default();
+    let first = catalog
+        .import_image(&IsoInspector, &path, &options, &mut ())
+        .expect("import origin");
+    let second = catalog
+        .import_image(&IsoInspector, &second_path, &options, &mut ())
+        .expect("import copy");
+    assert_eq!(
+        first.reference().content_id,
+        second.reference().content_id,
+        "same bytes must share one content row"
+    );
+    assert_eq!(
+        first.reference().metadata.iso().unwrap().facts_revision,
+        taovm_images::ISO_FACTS_REVISION
+    );
+    drop(catalog);
+
+    // Simulate a catalog written by the previous reader: the content row keeps
+    // the old facts (no revision field, empty architectures, no Ubuntu record).
+    let catalog_path = root.join("images").join(CATALOG_FILE_NAME);
+    let connection = Connection::open(&catalog_path).expect("open raw catalog");
+    let old_metadata = serde_json::json!({
+        "format": "iso",
+        "platform": "Linux（未识别发行版）",
+        "product_version": "",
+        "product_build": "",
+        "display_name": "ISO 9660 OLD",
+        "architectures": [],
+        "ubuntu": null,
+        "boot": {"bios": true, "uefi": true, "el_torito": true},
+        "volume_label": "OLD",
+        "root_entries": 0,
+        "directories": 0,
+        "entries": 0,
+        "efi_boot_file": null,
+        "file_size_bytes": size,
+        "warnings": ["release file is present but the casper kernel, initrd or root file system is missing"]
+    });
+    connection
+        .execute(
+            "UPDATE image_contents SET metadata_json = ?1",
+            [old_metadata.to_string()],
+        )
+        .expect("downgrade metadata");
+    drop(connection);
+
+    let mut reopened = ImageCatalog::open(&root).expect("reopen catalog");
+    let refreshed = reopened
+        .import_image(&IsoInspector, &path, &options, &mut ())
+        .expect("reimport refreshes facts");
+    assert!(matches!(
+        refreshed,
+        ImportOutcome::Unchanged {
+            hash_computed: true,
+            metadata_refreshed: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        refreshed.reference().metadata.iso().unwrap().architectures,
+        vec![taovm_images::Architecture::X86_64]
+    );
+    assert_eq!(
+        refreshed
+            .reference()
+            .metadata
+            .iso()
+            .unwrap()
+            .product_version,
+        "24.04.3 LTS"
+    );
+    assert_eq!(refreshed.reference().trust, TrustState::Unverified);
+
+    // The shared content row and the second reference are repaired too.
+    let sibling = reopened
+        .get_reference(second.reference().ref_id)
+        .expect("read sibling")
+        .expect("sibling exists");
+    assert_eq!(
+        sibling.metadata.iso().unwrap().architectures,
+        vec![taovm_images::Architecture::X86_64]
+    );
+    let contents = reopened.list_contents().expect("contents");
+    assert_eq!(contents.len(), 1);
+    assert_eq!(
+        contents[0].metadata.iso().unwrap().architectures,
+        vec![taovm_images::Architecture::X86_64]
+    );
+
+    // Once current, a repeated import is the plain identity fast path again.
+    let plain = reopened
+        .import_image(&IsoInspector, &path, &options, &mut ())
+        .expect("plain reimport");
+    assert!(matches!(
+        plain,
+        ImportOutcome::Unchanged {
+            hash_computed: false,
+            metadata_refreshed: false,
+            ..
+        }
+    ));
 }

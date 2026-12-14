@@ -1,14 +1,17 @@
 // @author kongweiguang
 //!
-//! Read-only IPSW evidence run for P07.
+//! Read-only image evidence run for P07/P20a.
 //!
 //! The first import performs one streaming SHA-256 of the original file and
 //! writes only the separate catalog database. The catalog is then dropped,
 //! reopened, and the same path is imported again; the second import must be an
 //! unchanged fast-path result with `hash_computed: false`.
 //!
+//! The container is detected from content, so the same command works for an IPSW
+//! and for an Ubuntu ISO. Nothing is extracted or executed.
+//!
 //! Usage:
-//! `cargo run --example inspect -- --ipsw <file.ipsw> --catalog-dir <data-root>`
+//! `cargo run --example inspect -- --image <file.ipsw|file.iso> --catalog-dir <data-root>`
 
 use std::env;
 use std::io::Write;
@@ -16,14 +19,15 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use taovm_images::{
-    ImageCatalog, ImageInspector, ImageOrigin, ImportOptions, ImportOutcome, IpswInspector,
-    Progress, ProgressPhase, ProgressSink, Sha256Digest,
+    ContainerKind, ImageCatalog, ImageInspector, ImageOrigin, ImportOptions, ImportOutcome,
+    IpswInspector, IsoInspector, Progress, ProgressPhase, ProgressSink, Sha256Digest,
+    detect_container,
 };
 
 /// Evidence-run arguments. All paths are supplied explicitly; the example does
 /// not read a user profile or a default TaoVM data directory.
 struct Args {
-    ipsw: PathBuf,
+    image: PathBuf,
     catalog_dir: PathBuf,
     expected_sha256: Option<Sha256Digest>,
 }
@@ -101,15 +105,23 @@ fn main() {
 /// second import that must use the unchanged identity fast path.
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let source_before = std::fs::metadata(&args.ipsw)
-        .map_err(|error| format!("cannot stat source IPSW: {error}"))?;
+    let source_before = std::fs::metadata(&args.image)
+        .map_err(|error| format!("cannot stat source image: {error}"))?;
     let source_before_identity = taovm_images::FileIdentity::from_metadata(&source_before);
 
-    let inspector = IpswInspector;
+    // Content decides the reader; the extension is never consulted.
+    let inspector: &dyn ImageInspector =
+        match detect_container(&args.image).map_err(|error| error.to_string())? {
+            ContainerKind::Zip => &IpswInspector,
+            ContainerKind::Iso => &IsoInspector,
+            ContainerKind::Unknown => {
+                return Err("the file is neither a ZIP/IPSW nor an ISO 9660 image".to_string());
+            }
+        };
     let mut inspect_progress = ProgressPrinter::new();
     let metadata = inspector
         .inspect(
-            &args.ipsw,
+            &args.image,
             &taovm_images::InspectOptions::default(),
             &mut inspect_progress,
         )
@@ -133,7 +145,7 @@ fn run() -> Result<(), String> {
     };
     let mut first_progress = ProgressPrinter::new();
     let first = catalog
-        .import_ipsw(&inspector, &args.ipsw, &first_options, &mut first_progress)
+        .import_image(inspector, &args.image, &first_options, &mut first_progress)
         .map_err(|error| error.to_string())?;
     let first_elapsed = started.elapsed();
     println!(
@@ -156,9 +168,9 @@ fn run() -> Result<(), String> {
     };
     let mut second_progress = ProgressPrinter::new();
     let second = reopened
-        .import_ipsw(
-            &inspector,
-            &args.ipsw,
+        .import_image(
+            inspector,
+            &args.image,
             &second_options,
             &mut second_progress,
         )
@@ -180,8 +192,8 @@ fn run() -> Result<(), String> {
     let contents = reopened
         .list_contents()
         .map_err(|error| error.to_string())?;
-    let source_after = std::fs::metadata(&args.ipsw)
-        .map_err(|error| format!("cannot re-stat source IPSW: {error}"))?;
+    let source_after = std::fs::metadata(&args.image)
+        .map_err(|error| format!("cannot re-stat source image: {error}"))?;
     let source_after_identity = taovm_images::FileIdentity::from_metadata(&source_after);
     let source_unchanged = source_before_identity.matches(&source_after_identity);
     let second_was_unchanged = matches!(second, ImportOutcome::Unchanged { .. });
@@ -189,7 +201,7 @@ fn run() -> Result<(), String> {
     let second_hashed = second.hash_computed();
     let evidence = serde_json::json!({
         "event": "evidence",
-        "source_path": args.ipsw.to_string_lossy(),
+        "source_path": args.image.to_string_lossy(),
         "catalog_path": catalog_path.to_string_lossy(),
         "source_size_bytes": source_before_identity.size_bytes,
         "source_unchanged": source_unchanged,
@@ -208,7 +220,7 @@ fn run() -> Result<(), String> {
     );
 
     if !source_unchanged {
-        return Err("source IPSW changed during the evidence run".to_string());
+        return Err("source image changed during the evidence run".to_string());
     }
     if !first_hashed {
         return Err(
@@ -249,9 +261,14 @@ fn outcome_summary(outcome: &ImportOutcome) -> serde_json::Value {
             "last_seen_at": reference.last_seen_at,
             "display_name": reference.display_name,
         }),
-        ImportOutcome::Unchanged { hash_computed, .. } => serde_json::json!({
+        ImportOutcome::Unchanged {
+            hash_computed,
+            metadata_refreshed,
+            ..
+        } => serde_json::json!({
             "kind": "unchanged",
             "hash_computed": hash_computed,
+            "metadata_refreshed": metadata_refreshed,
             "ref_id": reference.ref_id,
             "content_id": reference.content_id,
             "sha256": reference.sha256,
@@ -268,14 +285,14 @@ fn outcome_summary(outcome: &ImportOutcome) -> serde_json::Value {
 /// Parses a deliberately tiny argument surface; the product CLI will own a
 /// richer parser later, while this example stays dependency-light.
 fn parse_args() -> Result<Args, String> {
-    let mut ipsw = None;
+    let mut image = None;
     let mut catalog_dir = None;
     let mut expected_sha256 = None;
     let mut args = env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--ipsw" => {
-                ipsw = Some(PathBuf::from(args.next().ok_or("--ipsw needs a path")?));
+            "--image" | "--ipsw" | "--iso" => {
+                image = Some(PathBuf::from(args.next().ok_or("--image needs a path")?));
             }
             "--catalog-dir" => {
                 catalog_dir = Some(PathBuf::from(
@@ -291,7 +308,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: inspect --ipsw <file.ipsw> --catalog-dir <data-root> [--expected-sha256 <hex>]"
+                    "usage: inspect --image <file.ipsw|file.iso> --catalog-dir <data-root> [--expected-sha256 <hex>]"
                         .to_string(),
                 );
             }
@@ -299,7 +316,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        ipsw: ipsw.ok_or("missing --ipsw")?,
+        image: image.ok_or("missing --image")?,
         catalog_dir: catalog_dir.ok_or("missing --catalog-dir")?,
         expected_sha256,
     })

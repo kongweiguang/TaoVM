@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use taovm_images::{Architecture, FileIdentity, ImageInspector, InspectOptions, IpswInspector};
+use taovm_images::{Architecture, FileIdentity, InspectOptions, IpswInspector};
 
 // This is the independent real-file check: it asserts values derived from the
 // actual manifest, pins the manifest digest, and verifies the source identity
@@ -28,7 +28,7 @@ fn real_ipsw_metadata_is_read_from_the_internal_manifest() {
     let inspector = IpswInspector;
     let mut progress = ();
     let metadata = inspector
-        .inspect(&path, &InspectOptions::default(), &mut progress)
+        .inspect_ipsw(&path, &InspectOptions::default(), &mut progress)
         .expect("real IPSW must be inspectable read-only");
 
     assert_eq!(metadata.product_version, "27.2.1");

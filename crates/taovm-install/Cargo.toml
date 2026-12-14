@@ -27,6 +27,9 @@ serde.workspace = true
 serde_json.workspace = true
 same-file.workspace = true
 uuid.workspace = true
+# Ubuntu 完成安装前必须先确认卷上真的有足够空间；`fs2::available_space` 是
+# 项目已用于磁盘锁的同一实现，不引入新的平台绑定或 unsafe FFI。
+fs2.workspace = true
 taovm-console.workspace = true
 taovm-images.workspace = true
 taovm-restore.workspace = true

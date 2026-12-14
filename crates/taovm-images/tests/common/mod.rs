@@ -377,3 +377,348 @@ pub fn create_directory_link(link: &Path, target: &Path) -> bool {
         std::os::unix::fs::symlink(target, link).is_ok()
     }
 }
+
+// ---------------------------------------------------------------------------
+// ISO 9660 fixtures
+// ---------------------------------------------------------------------------
+
+/// One node of the synthetic ISO 9660 tree.
+///
+/// Names are the on-disk primary-tree names, so tests exercise the same
+/// `;1`/trailing-dot normalization the production reader uses. The builder
+/// deliberately writes a real volume descriptor, directory records and (when
+/// asked) an El Torito catalog, so a passing test proves the parser read the
+/// structures instead of matching a file name.
+pub struct IsoNode {
+    /// Primary-tree name, for example `CASPER` or `INFO.;1`.
+    pub name: &'static str,
+    /// Directory children or file bytes.
+    pub kind: IsoNodeKind,
+}
+
+/// Kind of one ISO fixture node.
+pub enum IsoNodeKind {
+    /// A directory with its children in record order.
+    Dir(Vec<IsoNode>),
+    /// A regular file with its bytes.
+    File(Vec<u8>),
+}
+
+/// Builds a directory node.
+pub fn iso_dir(name: &'static str, children: Vec<IsoNode>) -> IsoNode {
+    IsoNode {
+        name,
+        kind: IsoNodeKind::Dir(children),
+    }
+}
+
+/// Builds a regular-file node.
+pub fn iso_file(name: &'static str, data: impl Into<Vec<u8>>) -> IsoNode {
+    IsoNode {
+        name,
+        kind: IsoNodeKind::File(data.into()),
+    }
+}
+
+/// Builds one El Torito validation entry for the given platform.
+pub fn boot_validation_entry(platform: u8) -> [u8; 32] {
+    let mut entry = [0_u8; 32];
+    entry[0] = 0x01;
+    entry[1] = platform;
+    entry[4..14].copy_from_slice(b"TaoVM test");
+    entry[30] = 0x55;
+    entry[31] = 0xAA;
+    let sum = entry.chunks_exact(2).fold(0_u16, |acc, pair| {
+        acc.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]))
+    });
+    entry[28..30].copy_from_slice(&0_u16.wrapping_sub(sum).to_le_bytes());
+    entry
+}
+
+/// Builds one bootable El Torito boot entry.
+pub fn boot_boot_entry() -> [u8; 32] {
+    let mut entry = [0_u8; 32];
+    entry[0] = 0x88;
+    entry[6..8].copy_from_slice(&4_u16.to_le_bytes());
+    entry[8..12].copy_from_slice(&24_u32.to_le_bytes());
+    entry
+}
+
+/// Builds a multi-section El Torito catalog.
+///
+/// The first platform starts a validation section; every further platform adds
+/// a section header (the last one marked final) and one bootable entry. This is
+/// the shape Ubuntu hybrid media uses for BIOS followed by EFI.
+pub fn boot_catalog(platforms: &[u8]) -> Vec<u8> {
+    let Some((first, rest)) = platforms.split_first() else {
+        return boot_validation_entry(0).to_vec();
+    };
+    let mut catalog = boot_validation_entry(*first).to_vec();
+    catalog.extend_from_slice(&boot_boot_entry());
+    for (index, platform) in rest.iter().enumerate() {
+        let mut header = [0_u8; 32];
+        header[0] = if index + 1 == rest.len() { 0x91 } else { 0x90 };
+        header[1] = *platform;
+        catalog.extend_from_slice(&header);
+        catalog.extend_from_slice(&boot_boot_entry());
+    }
+    catalog
+}
+
+/// First data sector used by [`write_test_iso`]. Exposed so a test that mutates a
+/// record can compute the same offset instead of hard-coding a layout.
+pub const ISO_DATA_START: u64 = 24;
+
+/// Builds a minimally valid SquashFS 4.0 image of `size` bytes.
+///
+/// Only the superblock is real; the body is zero-filled. The inspector reads the
+/// superblock and never decompresses, so this is enough to exercise header,
+/// version, table, length and size-floor validation without a real rootfs.
+pub fn squashfs_bytes(size: usize) -> Vec<u8> {
+    assert!(
+        size >= 1024 * 1024,
+        "live rootfs fixture must meet the size floor"
+    );
+    let mut bytes = vec![0_u8; size];
+    bytes[0..4].copy_from_slice(b"hsqs");
+    bytes[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&131_072_u32.to_le_bytes());
+    bytes[20..22].copy_from_slice(&4_u16.to_le_bytes());
+    bytes[22..24].copy_from_slice(&17_u16.to_le_bytes());
+    bytes[26..28].copy_from_slice(&1_u16.to_le_bytes());
+    bytes[28..30].copy_from_slice(&4_u16.to_le_bytes());
+    bytes[30..32].copy_from_slice(&0_u16.to_le_bytes());
+    bytes[32..40].copy_from_slice(&1_u64.to_le_bytes());
+    bytes[40..48].copy_from_slice(&(size as u64).to_le_bytes());
+    bytes[48..56].copy_from_slice(&96_u64.to_le_bytes());
+    bytes[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    bytes[64..72].copy_from_slice(&96_u64.to_le_bytes());
+    bytes[72..80].copy_from_slice(&96_u64.to_le_bytes());
+    bytes[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+    bytes[88..96].copy_from_slice(&u64::MAX.to_le_bytes());
+    bytes
+}
+
+/// Writes one synthetic ISO 9660 image and returns its path.
+///
+/// Sector layout: system area 0-15, primary volume descriptor 16, optional boot
+/// record 17, terminator 18, boot catalog 19, data from sector 24. Every extent
+/// is laid out from real record lengths, so the image is structurally valid.
+pub fn write_test_iso(
+    path: &Path,
+    volume_label: &str,
+    children: Vec<IsoNode>,
+    boot_platforms: Option<&[u8]>,
+) -> PathBuf {
+    const DATA_START: u64 = ISO_DATA_START;
+    const BOOT_CATALOG_LBA: u64 = 19;
+    const BLOCK: usize = 2048;
+
+    let root = IsoNode {
+        name: "",
+        kind: IsoNodeKind::Dir(children),
+    };
+    let mut next_lba = DATA_START;
+    let placed = place_node(&root, &mut next_lba);
+    let total_sectors = next_lba.max(DATA_START + 1);
+    let total_bytes = usize::try_from(total_sectors).expect("fixture size") * BLOCK;
+    let mut image = vec![0_u8; total_bytes];
+
+    let pvd = &mut image[16 * BLOCK..17 * BLOCK];
+    pvd[0] = 1;
+    pvd[1..6].copy_from_slice(b"CD001");
+    pvd[6] = 1;
+    let label = volume_label.as_bytes();
+    let label_len = label.len().min(32);
+    pvd[40..40 + label_len].copy_from_slice(&label[..label_len]);
+    for byte in &mut pvd[40 + label_len..72] {
+        *byte = b' ';
+    }
+    put_both_u32(
+        pvd,
+        80,
+        u32::try_from(total_sectors).expect("volume sectors"),
+    );
+    put_both_u16(pvd, 120, 1);
+    put_both_u16(pvd, 124, 1);
+    put_both_u16(pvd, 128, u16::try_from(BLOCK).expect("block size"));
+    put_both_u32(pvd, 132, 0);
+    write_record(pvd, 156, placed.lba, placed.size, true, &[0_u8]);
+
+    if let Some(platforms) = boot_platforms {
+        let boot_record = &mut image[17 * BLOCK..18 * BLOCK];
+        boot_record[0] = 0;
+        boot_record[1..6].copy_from_slice(b"CD001");
+        boot_record[6] = 1;
+        boot_record[7..7 + 23].copy_from_slice(b"EL TORITO SPECIFICATION");
+        boot_record[71..75].copy_from_slice(
+            &u32::try_from(BOOT_CATALOG_LBA)
+                .expect("catalog lba")
+                .to_le_bytes(),
+        );
+        let catalog = boot_catalog(platforms);
+        assert!(catalog.len() <= BLOCK, "catalog must fit one sector");
+        let catalog_start = BOOT_CATALOG_LBA as usize * BLOCK;
+        image[catalog_start..catalog_start + catalog.len()].copy_from_slice(&catalog);
+    }
+
+    let terminator_sector = if boot_platforms.is_some() { 18 } else { 17 };
+    let terminator = &mut image[terminator_sector * BLOCK..(terminator_sector + 1) * BLOCK];
+    terminator[0] = 255;
+    terminator[1..6].copy_from_slice(b"CD001");
+    terminator[6] = 1;
+
+    write_directory(&mut image, &placed, placed.lba, placed.size);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("fixture parent");
+    }
+    fs::write(path, &image).expect("fixture write");
+    path.to_path_buf()
+}
+
+/// One placed node with its final sector extent.
+struct PlacedIsoNode {
+    name: &'static str,
+    lba: u64,
+    size: u64,
+    kind: PlacedIsoKind,
+}
+
+/// Placed kind, mirroring [`IsoNodeKind`] with fixed extents.
+enum PlacedIsoKind {
+    Dir(Vec<PlacedIsoNode>),
+    File(Vec<u8>),
+}
+
+/// Assigns contiguous extents to a node and its children.
+fn place_node(node: &IsoNode, next_lba: &mut u64) -> PlacedIsoNode {
+    match &node.kind {
+        IsoNodeKind::Dir(children) => {
+            let size = directory_data_len(children);
+            let lba = *next_lba;
+            *next_lba += size.div_ceil(2048);
+            let placed = children
+                .iter()
+                .map(|child| place_node(child, next_lba))
+                .collect();
+            PlacedIsoNode {
+                name: node.name,
+                lba,
+                size,
+                kind: PlacedIsoKind::Dir(placed),
+            }
+        }
+        IsoNodeKind::File(data) => {
+            let size = u64::try_from(data.len()).expect("file size");
+            let lba = *next_lba;
+            *next_lba += size.div_ceil(2048);
+            PlacedIsoNode {
+                name: node.name,
+                lba,
+                size,
+                kind: PlacedIsoKind::File(data.clone()),
+            }
+        }
+    }
+}
+
+/// Length of one record including the even-length padding.
+fn padded_record_len(name_len: usize) -> u64 {
+    let raw = 33 + u64::try_from(name_len).expect("name length");
+    raw + (raw % 2)
+}
+
+/// Byte length of a directory extent with both special records and children.
+fn directory_data_len(children: &[IsoNode]) -> u64 {
+    let mut offset = 0_u64;
+    advance_directory(&mut offset, 34);
+    advance_directory(&mut offset, 34);
+    for child in children {
+        advance_directory(&mut offset, padded_record_len(child.name.len()));
+    }
+    offset
+}
+
+/// Places one record, moving to the next sector when it would cross a boundary.
+fn advance_directory(offset: &mut u64, length: u64) {
+    let in_sector = *offset % 2048;
+    if in_sector + length > 2048 {
+        *offset += 2048 - in_sector;
+    }
+    *offset += length;
+}
+
+/// Writes a directory extent and, recursively, its child directories.
+fn write_directory(image: &mut [u8], node: &PlacedIsoNode, parent_lba: u64, parent_size: u64) {
+    let PlacedIsoKind::Dir(children) = &node.kind else {
+        return;
+    };
+    let start = u64_to_usize(node.lba) * 2048;
+    let mut position = start;
+    write_record(image, position, node.lba, node.size, true, &[0_u8]);
+    position += 34;
+    write_record(image, position, parent_lba, parent_size, true, &[1_u8]);
+    position += 34;
+    for child in children {
+        let length = usize::try_from(padded_record_len(child.name.len())).expect("record length");
+        let in_sector = (position - start) % 2048;
+        if in_sector + length > 2048 {
+            position += 2048 - in_sector;
+        }
+        write_record(
+            image,
+            position,
+            child.lba,
+            child.size,
+            matches!(child.kind, PlacedIsoKind::Dir(_)),
+            child.name.as_bytes(),
+        );
+        position += length;
+        if let PlacedIsoKind::Dir(_) = child.kind {
+            write_directory(image, child, node.lba, node.size);
+        } else if let PlacedIsoKind::File(data) = &child.kind {
+            let file_start = u64_to_usize(child.lba) * 2048;
+            image[file_start..file_start + data.len()].copy_from_slice(data);
+        }
+    }
+}
+
+/// Writes one ISO 9660 directory record.
+fn write_record(
+    image: &mut [u8],
+    position: usize,
+    extent_lba: u64,
+    size: u64,
+    is_dir: bool,
+    name: &[u8],
+) {
+    let unpadded = 33 + name.len();
+    let padded = unpadded + (unpadded % 2);
+    let record = &mut image[position..position + padded];
+    record.fill(0);
+    record[0] = u8::try_from(padded).expect("record length");
+    put_both_u32(record, 2, u32::try_from(extent_lba).expect("extent"));
+    put_both_u32(record, 10, u32::try_from(size).expect("size"));
+    record[18..25].copy_from_slice(&[124, 1, 1, 0, 0, 0, 0]);
+    record[25] = if is_dir { 0x02 } else { 0x00 };
+    put_both_u16(record, 28, 1);
+    record[32] = u8::try_from(name.len()).expect("name length");
+    record[33..33 + name.len()].copy_from_slice(name);
+}
+
+/// Writes a little-endian and big-endian pair for a `u32`.
+fn put_both_u32(target: &mut [u8], offset: usize, value: u32) {
+    target[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    target[offset + 4..offset + 8].copy_from_slice(&value.to_be_bytes());
+}
+
+/// Writes a little-endian and big-endian pair for a `u16`.
+fn put_both_u16(target: &mut [u8], offset: usize, value: u16) {
+    target[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    target[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+/// Converts a sector number to a byte offset for fixture slicing.
+fn u64_to_usize(value: u64) -> usize {
+    usize::try_from(value).expect("sector fits in memory")
+}

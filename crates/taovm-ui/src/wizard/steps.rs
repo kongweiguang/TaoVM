@@ -238,7 +238,7 @@ impl WizardView {
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "镜像库还没有适用于 {guest} 的镜像。可先在镜像库导入本地 IPSW，\
+                                "镜像库还没有适用于 {guest} 的镜像。可先在镜像库导入本地 IPSW 或 ISO，\
                                  或改为“稍后安装”。"
                             )),
                     )
@@ -296,11 +296,15 @@ impl WizardView {
                                         .text_size(px(11.5))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "{} · {} · {} · {}",
+                                            "{} · {} · {} · {}{}",
                                             record.version_label(),
                                             record.architecture_label(),
                                             format_image_bytes(record.size_bytes),
-                                            trust_label(record)
+                                            trust_label(record),
+                                            record
+                                                .boot_label()
+                                                .map(|boot| format!(" · {boot}"))
+                                                .unwrap_or_default()
                                         )),
                                 ),
                         )
@@ -542,7 +546,7 @@ impl WizardView {
                         ImageSource::LocalFile,
                         self.image_source == ImageSource::LocalFile,
                         cx,
-                        "选择一个本地 IPSW；识别、哈希、取消与失败重试都在后台执行。",
+                        "选择一个本地 IPSW 或 ISO；识别、哈希、取消与失败重试都在后台执行。",
                     ))
                     .when(self.image_source == ImageSource::LocalFile, |this| {
                         this.child(local_body)
@@ -924,11 +928,14 @@ impl WizardView {
                     match (&self.image_source, &self.selected_image) {
                         (ImageSource::Later, _) => "未选择；仅保存配置".to_owned(),
                         (_, Some(binding)) => format!(
-                            "{} · {} ({}) · {}",
+                            "{} · {} ({}) · {}{}",
                             binding.display_name,
                             binding.product_version,
                             binding.product_build,
-                            binding.trust.label()
+                            binding.trust.label(),
+                            self.selected_image_boot()
+                                .map(|boot| format!(" · {boot} 启动"))
+                                .unwrap_or_default()
                         ),
                         _ => "未选择；仅保存配置".to_owned(),
                     },

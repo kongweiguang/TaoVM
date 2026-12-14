@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
-use taovm_images::{ImageCatalog, ImageInspector, ImportOptions, IpswInspector};
+use taovm_images::{ImageCatalog, ImportOptions, IpswInspector};
 
 /// Minimal entry point: two explicit paths in, inspection plus one public
 /// catalog import out. Errors are returned so the process exits non-zero.
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let data_root = next_arg(&mut args, "data-root")?;
 
     let inspector = IpswInspector;
-    let metadata = inspector.inspect(
+    let metadata = inspector.inspect_ipsw(
         Path::new(&ipsw),
         &taovm_images::InspectOptions::default(),
         &mut (),

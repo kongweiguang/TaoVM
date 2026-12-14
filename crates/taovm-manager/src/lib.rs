@@ -21,7 +21,9 @@ pub mod paths;
 pub mod preferences;
 mod restore;
 mod runtime;
+// P20c：Ubuntu x64 安装/试用适配器；只在装配层出现，界面经应用层契约调用。
 mod ssh;
+mod ubuntu;
 
 /// P21b 停机一致性快照适配器：只读来源核对、独立复制、列举与校验。
 mod snapshot;
@@ -48,16 +50,17 @@ use taovm_application::{
     HostShortcut, HostShortcutExport, ImageDownloadObserver, ImageDownloadOutcome,
     ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver, ImageImportRequest,
     ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
-    MachineList, MachineRuntimeStatus, MachineService, ObservationResult, OperationResult,
-    PreservedDownload, RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult,
-    RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePreflightRequest,
-    RestorePreflightResult, RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult,
-    RunSecretIssuer, RunSessionAuthority, RuntimeImportRequest, RuntimeInspection,
-    RuntimeRegistration, ServiceError, ServiceErrorCode, ShortcutDispatch, SnapshotCreateRequest,
-    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin,
-    SnapshotReadiness, SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport,
-    SnapshotWorkspace, StartResult, StoreError, UpdateResult, WorkbenchBackend,
-    WorkbenchPreferences, WorkspaceDiagnostics,
+    MachineList, MachineRuntimeStatus, MachineService, ObservationResult, OperationGuard,
+    OperationResult, PreservedDownload, RestoreInstallObserver, RestoreInstallRequest,
+    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
+    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
+    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
+    ShortcutDispatch, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation,
+    SnapshotObserver, SnapshotOrigin, SnapshotReadiness, SnapshotRunId, SnapshotService,
+    SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError,
+    UbuntuInstallStatus, UbuntuStartRequest, UpdateResult, WorkbenchBackend, WorkbenchPreferences,
+    WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -301,6 +304,9 @@ impl Manager {
             SqliteStore::open_with_recovery(root.root()).map_err(ManagerError::from)?;
         let store = Arc::new(store);
         let data_root = store.data_root().root().to_path_buf();
+        // 每机锁适配器：与 MachineService 内部实例指向同一锁文件，Ubuntu 会话与
+        // 快照/生命周期操作因此互斥。
+        let machine_locks = Arc::new(FileOperationLock::new(store.data_root().clone()));
 
         // 正常运行引擎总是被构造（控制台路由需要它），但只有已审核宿主才会成为
         // 应用层的引擎端口。其它宿主保持 `NoEngine`：拒绝启动，而不是假装有一个
@@ -399,6 +405,9 @@ impl Manager {
             Arc::new(ssh::TcpSshProbe::default()),
             Arc::new(SystemClock),
         ));
+        // Ubuntu 执行引擎与 macOS 运行引擎并列存在：两者共享受信运行时与 QMP
+        // 客户端实现，但各自持有会话表，不把某一系统的状态机当成另一系统的默认值。
+        let ubuntu_engine = ubuntu::build_engine(data_root.clone());
         let backend = Arc::new(ManagerBackend {
             service,
             store,
@@ -415,6 +424,10 @@ impl Manager {
             text_focus: Mutex::new(None),
             text_locked: Mutex::new(None),
             runtime_engine: runtime_engine.clone(),
+            ubuntu_engine,
+            ubuntu_writers: Mutex::new(std::collections::BTreeSet::new()),
+            ubuntu_locks: Mutex::new(std::collections::BTreeMap::new()),
+            machine_locks,
             ssh,
             network_scope,
             snapshots,
@@ -550,6 +563,22 @@ pub struct ManagerBackend {
     text_locked: Mutex<Option<bool>>,
     /// 正常运行引擎；控制台路由与引擎端口共用同一份会话表。
     runtime_engine: Arc<WorkbenchEngine>,
+    /// Ubuntu x64 安装/试用引擎；控制台路由也会查它。
+    ubuntu_engine: Arc<taovm_install::ubuntu::UbuntuEngine>,
+    /// Ubuntu 会话持有的数据根写入登记。
+    ///
+    /// 与下载/托管复制、macOS 安装互斥：三者都向数据根写 GB 级文件，同时进行
+    /// 会让安装与下载互相抢空间。登记的是机器集合（不需要额外句柄），会话结束
+    /// 时由下一次状态读取或控制动作移除；在此之前同卷写入会被拒绝（fail closed）。
+    ubuntu_writers: Mutex<std::collections::BTreeSet<MachineId>>,
+    /// Ubuntu 会话持有的每机 OS 锁（与 P04 机器锁、P21b 快照复制同一把锁）。
+    ///
+    /// 为什么必须持到会话结束：快照创建、生命周期操作与另一个 Ubuntu 实例都靠
+    /// 这把锁互斥；只靠“许可 + 进程身份”能拦住第二个 QEMU，却拦不住“复制盘”的
+    /// 快照任务。锁随会话结束（状态读取/停止/放弃）释放，进程退出时由 OS 释放。
+    ubuntu_locks: Mutex<std::collections::BTreeMap<MachineId, Box<dyn OperationGuard>>>,
+    /// 构造每机锁的适配器；与 `MachineService` 内部那个实例指向同一锁文件。
+    machine_locks: Arc<FileOperationLock>,
     /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
     network_scope: taovm_application::NetworkScope,
     /// P21b 快照用例：同进程单飞 + 适配器。界面只通过它读写快照。
@@ -687,7 +716,47 @@ impl ManagerBackend {
             .retryable(true)
             .with_hint("等安装任务结束（或先停止它）后再创建快照"));
         }
+        // Ubuntu 是另一条写本机系统盘的路径：内存会话与未结算许可都必须先证明静止。
+        // 快照服务本身只认 P09 安装记录，Linux 机器会被“未安装”拦住；这里补上
+        // 准确原因，并防止将来 Linux 快照接入时绕过这条事实。
+        self.ensure_ubuntu_quiet_for_snapshot(id)?;
         Ok(())
+    }
+
+    /// 快照复制前的 Ubuntu 静止闸门：有活动会话或未结算许可就拒绝。
+    ///
+    /// 为什么不能只看“内存里没有会话”：重开后本进程没有会话，但许可可能仍对应
+    /// 一个正在写盘的 QEMU；只有已明确结算为 `Exited` 的许可才能当成静止。
+    fn ensure_ubuntu_quiet_for_snapshot(&self, id: MachineId) -> Result<(), ServiceError> {
+        if self.ubuntu_engine().has_active_session(id.as_uuid()) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "这台机器的 Ubuntu 安装/试用会话仍在运行，无法保证系统盘静止",
+            )
+            .retryable(true)
+            .with_hint("先停止 Ubuntu 会话并确认退出，再创建快照"));
+        }
+        let dir = self
+            .store
+            .data_root()
+            .machine_dir(id)
+            .map_err(ServiceError::from)?;
+        match taovm_install::ubuntu::read_session_record(&dir) {
+            Ok(Some(record)) if record.phase != taovm_install::ubuntu::UbuntuRunPhase::Exited => {
+                Err(ServiceError::new(
+                    ServiceErrorCode::SnapshotBlocked,
+                    "Ubuntu 运行许可还没有结算，不能证明系统盘静止",
+                )
+                .retryable(true)
+                .with_hint("刷新 Ubuntu 安装卡片确认会话已结束，再创建快照"))
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("无法读取 Ubuntu 运行许可：{error}"),
+            )
+            .with_hint("检查机器目录权限；不要手工删除许可")),
+        }
     }
 
     /// 启动/安装前的反向互斥：这台机器正在拍快照时不启动、不改写系统盘。
@@ -736,17 +805,25 @@ impl ManagerBackend {
             .coordination
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 先回收已结束的 Ubuntu 写入登记：不能因为用户没再打开状态页而把
+        // 同卷下载永久拒掉（审阅 E）。
+        self.prune_ubuntu_writers();
         for volume in &volumes {
             let install_writes_volume = *volume == self.install_volume()
-                && !self
+                && (!self
                     .active_installs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_empty();
+                    .is_empty()
+                    || !self
+                        .ubuntu_writers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_empty());
             if install_writes_volume {
                 return Err(ServiceError::new(
                     ServiceErrorCode::OperationInProgress,
-                    "同一磁盘上正在制作安装介质或恢复系统，不能再开始下载或复制镜像",
+                    "同一磁盘上正在制作安装介质、恢复系统或运行 Ubuntu 安装会话，不能再开始下载或复制镜像",
                 )
                 .with_hint(
                     "等待安装任务结束或在另一块磁盘上选择保存文件夹；只读浏览与其他磁盘不受影响",
@@ -771,6 +848,8 @@ impl ManagerBackend {
     /// that volume is a conflict; a download to another disk proceeds. The
     /// message names the task so the user knows what to pause or cancel.
     pub(crate) fn ensure_no_download_on_install_volume(&self) -> Result<(), ServiceError> {
+        // 同卷写入检查前先回收已结束的 Ubuntu 登记，避免误报“正在运行”。
+        self.prune_ubuntu_writers();
         let volume = self.install_volume();
         let sessions = self
             .active_downloads
@@ -787,6 +866,20 @@ impl ManagerBackend {
             .with_hint(
                 "先暂停或取消下载（临时文件会保留），或等下载完成后重试；其他任务不受影响",
             ));
+        }
+        drop(sessions);
+        // Ubuntu 安装会话也写同一个数据根；两者不能同时进行。
+        if !self
+            .ubuntu_writers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                "同一磁盘上正在运行 Ubuntu 安装会话，不能再开始安装任务",
+            )
+            .with_hint("等待 Ubuntu 会话停止后重试；只读浏览不受影响"));
         }
         Ok(())
     }
@@ -1365,6 +1458,59 @@ impl WorkbenchBackend for ManagerBackend {
         expected_session: u64,
     ) -> Result<ConsoleSessionStatus, ServiceError> {
         ManagerBackend::console_request_stop(self, id, expected_session)
+    }
+
+    /// P20c：Ubuntu 安装/试用的只读状态。
+    ///
+    /// 契约：只读机器记录、运行时锁、已绑定镜像与持久化运行许可；会话对账可能
+    /// 写回一条“进程已不在”的退出事实（与 macOS 引擎一致）。不会创建磁盘。
+    fn ubuntu_install_status(&self, id: MachineId) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::ubuntu_status(self, id)
+    }
+
+    /// P20c：启动一次 Ubuntu 会话（试用/安装/从系统盘启动）。
+    fn start_ubuntu_session(
+        &self,
+        request: UbuntuStartRequest,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::start_ubuntu(self, request)
+    }
+
+    /// P20c：停止 Ubuntu 会话并等待退出事实。
+    fn stop_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::stop_ubuntu(self, id, session)
+    }
+
+    /// P20c：暂停 Ubuntu 会话（同一 QMP 通道）。
+    fn pause_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::pause_ubuntu(self, id, session)
+    }
+
+    /// P20c：继续 Ubuntu 会话。
+    fn resume_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::resume_ubuntu(self, id, session)
+    }
+
+    /// P20c：用户确认进程已不在后放弃无法证明的许可。
+    fn abandon_ubuntu_session(
+        &self,
+        id: MachineId,
+        session: u64,
+        confirmed: bool,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::abandon_ubuntu(self, id, session, confirmed)
     }
 
     /// Read-only host probe. The caller runs this on a background executor; the
