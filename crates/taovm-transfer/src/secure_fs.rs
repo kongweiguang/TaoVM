@@ -15,11 +15,15 @@
 
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 use uuid::Uuid;
 
-use crate::path::{PathIdentity, is_link_or_reparse};
+use crate::path::PathIdentity;
+#[cfg(windows)]
+use crate::path::is_link_or_reparse;
 
 /// 安全目录操作错误；不携带路径文本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

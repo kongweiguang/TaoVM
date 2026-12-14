@@ -4,6 +4,7 @@
 //! 秘密的传递路径是刻意收窄的：
 //! - 一次性配对码只从**控制终端**的无回显输入读取（`rpassword` 直接打开 tty，
 //!   不经过 stdin/stdout 管道），不接受命令行参数、环境变量或配置文件里的秘密；
+//!   Windows、macOS 与 Linux 终端入口共用这条路径，Linux 不读取用户密码或现成密钥环条目；
 //! - 本次运行秘密由宿主在配对确认帧里密封交付，解出后只留在内存，并且只用于
 //!   同一个宿主代次的重连；进程重启或宿主换代后必须重新生成配对码；
 //! - 标准输入只承载**不含秘密**的 JSON 配置，标准输出只发结构化事件；
@@ -97,6 +98,15 @@ const HOST_ACTION_SLICE: usize = 4;
 /// 必须由 P10d 用真实 NAT 转发验证，本工具不据此宣称可用。
 const STAMBHA_HOST_ALIAS: [u8; 4] = [10, 0, 2, 2];
 
+/// Ubuntu `guestfwd` 固定来宾别名与端口（与任务 A 固定模板同步）。
+///
+/// 只允许 `10.0.2.100:47823` 这一固定端点：它不是宿主网关 `10.0.2.2`，
+/// 也不允许扫描/填写其他 10.0.2.x、其他端口、局域网或公网地址。当前 QEMU
+/// `guestfwd + restrict=on` 组合与固定宿主端口时序尚未在真实来宾上实测，工具
+/// 只做端点约束，不据此宣称可达。
+const UBUNTU_GUESTFWD_HOST_ALIAS: [u8; 4] = [10, 0, 2, 100];
+const UBUNTU_GUESTFWD_PORT: u16 = 47823;
+
 /// 工具进程的启动形态。
 ///
 /// 不再是配置字段：是否允许一次性配对码输入由运行环境决定（终端 / LaunchAgent），
@@ -113,7 +123,8 @@ enum ToolMode {
 
 /// 来宾持久身份与配对记录的存储选择。
 ///
-/// 产品只接受 `platform`（Windows DPAPI）或 `memory`（测试）；`protected_file`
+/// 产品只接受 `platform`（Windows DPAPI / macOS Keychain / Linux 内核 keyring）
+/// 或 `memory`（测试）；`protected_file`
 /// 是测试专用夹具，只在 `test-store` feature（开发/测试构建）中存在，
 /// 发布构建里连变体都不存在。
 #[derive(Deserialize)]
@@ -146,6 +157,8 @@ enum PeerTransport {
     Loopback,
     /// 回环或 Stambha NAT 固定别名 `10.0.2.2`。
     StambhaNat,
+    /// 回环或 Ubuntu guestfwd 固定端点 `10.0.2.100:47823`。
+    UbuntuGuestfwd,
 }
 
 impl fmt::Debug for StoreConfig {
@@ -713,6 +726,8 @@ enum ToolError {
         message: &'static str,
         action: &'static str,
     },
+    /// 当前平台没有可用的系统安全存储；绝不回退到明文文件。
+    StoreUnavailable,
 }
 
 impl ToolError {
@@ -729,6 +744,7 @@ impl ToolError {
             Self::Io(_) => "io_error",
             Self::Input { code, .. } => code,
             Self::Mode { code, .. } => code,
+            Self::StoreUnavailable => "secure_store_unavailable",
         }
     }
 
@@ -745,6 +761,9 @@ impl ToolError {
             Self::Io(_) => "检查文件路径与权限",
             Self::Input { action, .. } => action,
             Self::Mode { action, .. } => action,
+            Self::StoreUnavailable => {
+                "启用系统安全存储后重新配对；TaoVM 不会把身份或凭据写入明文文件"
+            }
         }
     }
 
@@ -758,6 +777,7 @@ impl ToolError {
             Self::Apps(error) => error.exit_code(),
             Self::Io(_) | Self::Input { .. } => 2,
             Self::Mode { .. } => 2,
+            Self::StoreUnavailable => 2,
         }
     }
 }
@@ -789,6 +809,10 @@ impl fmt::Display for ToolError {
                 message,
                 action,
             } => write!(formatter, "{code}：{message}（{action}）"),
+            Self::StoreUnavailable => write!(
+                formatter,
+                "secure_store_unavailable：当前平台没有可用的系统安全存储，配对保持未就绪（不会写入明文）"
+            ),
         }
     }
 }
@@ -1713,7 +1737,7 @@ fn run_transfer_plan(
         text_sync: text_config,
         plan,
     } = transfer;
-    fs::create_dir_all(&staging_root)?;
+    ensure_private_directory(&staging_root, true)?;
     if let Some(root) = &source_root
         && !root.is_dir()
     {
@@ -1722,13 +1746,14 @@ fn run_transfer_plan(
         }
         .into());
     }
-    if let Some(root) = download_root.as_ref()
-        && !root.is_dir()
-    {
-        return Err(TransferError::InvalidInput {
-            reason: "transfer download_root must be an existing directory",
+    if let Some(root) = download_root.as_ref() {
+        if !root.is_dir() {
+            return Err(TransferError::InvalidInput {
+                reason: "transfer download_root must be an existing directory",
+            }
+            .into());
         }
-        .into());
+        ensure_private_directory(root, false)?;
     }
     let mut service = TransferService::new(ServiceConfig {
         staging_root: staging_root.clone(),
@@ -2449,6 +2474,168 @@ fn verify_downloaded_file(
     Ok(())
 }
 
+/// 统一的传输目录安全拒绝错误；只给稳定码与修复动作，不暴露宿主路径。
+#[cfg(unix)]
+fn insecure_transfer_directory() -> ToolError {
+    ToolError::Input {
+        code: "transfer_directory_insecure",
+        action: "使用当前用户拥有、非链接且权限 0700 的私有目录；并确认从根到该目录的关键祖先属于当前用户或 root，且不被其他用户改写",
+    }
+}
+
+/// 校验/创建仅当前用户可访问的传输目录（staging/download）。
+///
+/// 为什么不能只用默认 `mkdir -p`：多用户来宾中 `/var/tmp` 下的共享暂存/下载目录
+/// 可能被其他用户读取、预先创建占用，或在可写父目录下被替换。Linux 上除最终目录
+/// 必须非链接、权限恰为 0700 外，还要求其 uid 等于当前有效 uid，并沿祖先链检查：
+/// 每个组件都是非链接目录，所有者只能是当前用户或 root，除 root 所有的粘滞目录
+/// （如 /tmp、/var/tmp）外不得对组/其他用户可写；直接父目录必须属于当前用户
+/// （或为 root 粘滞共享目录）。新建 staging 时以 0700 创建。任何一项不满足都明确
+/// 拒绝，不继续写入。
+fn ensure_private_directory(path: &std::path::Path, create: bool) -> Result<(), ToolError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        if create {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        } else if !path.is_dir() {
+            return Err(TransferError::InvalidInput {
+                reason: "transfer download_root must be an existing directory",
+            }
+            .into());
+        }
+        let euid = current_effective_uid().ok_or_else(insecure_transfer_directory)?;
+        let components = absolute_path_components(path).ok_or_else(insecure_transfer_directory)?;
+        let mut facts = Vec::with_capacity(components.len());
+        for component in components {
+            let metadata = std::fs::symlink_metadata(&component)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(insecure_transfer_directory());
+            }
+            facts.push((metadata.uid(), metadata.permissions().mode() & 0o7777));
+        }
+        if !validate_linux_directory_chain(&facts, euid) {
+            return Err(insecure_transfer_directory());
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if create {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        } else if !path.is_dir() {
+            return Err(TransferError::InvalidInput {
+                reason: "transfer download_root must be an existing directory",
+            }
+            .into());
+        }
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_dir()
+            || !is_private_directory_mode(metadata.permissions().mode())
+        {
+            return Err(insecure_transfer_directory());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if create {
+            fs::create_dir_all(path)?;
+        } else if !path.is_dir() {
+            return Err(TransferError::InvalidInput {
+                reason: "transfer download_root must be an existing directory",
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// 把绝对路径拆成从根到自身的逐级组件；拒绝相对路径、`..`/`.` 等歧义形式。
+#[cfg(target_os = "linux")]
+fn absolute_path_components(path: &std::path::Path) -> Option<Vec<PathBuf>> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut current = PathBuf::new();
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::Normal(_) => current.push(component.as_os_str()),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => return None,
+        }
+        if components.last() != Some(&current) {
+            components.push(current.clone());
+        }
+    }
+    Some(components)
+}
+
+/// 读取当前进程的有效 uid；只解析 `/proc/self/status` 的 Uid 行，不访问账户数据库。
+#[cfg(target_os = "linux")]
+fn current_effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_effective_uid(&status)
+}
+
+/// 从 `/proc/self/status` 文本解析有效 uid（第二个 Uid 字段）。
+#[cfg(any(target_os = "linux", test))]
+fn parse_effective_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut fields = rest.split_whitespace();
+            let real = fields.next()?;
+            real.parse::<u32>().ok()?;
+            return fields.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// 校验 Linux 目录链（从根到最终目录的 `(uid, mode)`）：最终目录必须属于当前用户
+/// 且恰为 0700；祖先只能是当前用户或 root 所有，除 root 粘滞目录外不得组/其他可写，
+/// 直接父目录必须是当前用户所有或 root 粘滞共享目录。
+#[cfg(any(target_os = "linux", test))]
+fn validate_linux_directory_chain(facts: &[(u32, u32)], euid: u32) -> bool {
+    let Some(&(final_uid, final_mode)) = facts.last() else {
+        return false;
+    };
+    if facts.len() < 2 || final_uid != euid || final_mode & 0o777 != 0o700 {
+        return false;
+    }
+    let parent_index = facts.len() - 2;
+    for (index, &(uid, mode)) in facts[..facts.len() - 1].iter().enumerate() {
+        if uid != euid && uid != 0 {
+            return false;
+        }
+        let root_sticky = uid == 0 && mode & 0o1000 != 0;
+        if mode & 0o022 != 0 && !root_sticky {
+            return false;
+        }
+        if index == parent_index && uid != euid && !root_sticky {
+            return false;
+        }
+    }
+    true
+}
+
+/// 判断目录权限位是否恰为当前用户私有（0700，允许额外粘滞位但不允许组/其他权限）。
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn is_private_directory_mode(mode: u32) -> bool {
+    mode & 0o777 == 0o700
+}
+
 /// 把来宾本地目录显式批准给已认证宿主。
 ///
 /// 源目录固定只读；下载目录是来宾自己的落点，显式使用读写。两条路径都走
@@ -2467,10 +2654,11 @@ fn add_mount(
 
 /// 解析并约束对端地址。
 ///
-/// 这是“不默认信任网络”的第一道门：回环模式只接受回环；`stambha_nat`
-/// 只额外开放 `10.0.2.2` 这个固定别名，并且端口必须非 0。任何其他地址
-/// （包括 10.0.2.3、局域网、公网、`0.0.0.0`、组播、IPv6 未指定）都拒绝，
-/// 不做 DNS 解析、不扫描、不回退。
+/// 这是“不默认信任网络”的第一道门：三种传输模式都只接受回环；
+/// `stambha_nat` 额外只开放 `10.0.2.2` 的任意非 0 端口；`ubuntu_guestfwd`
+/// 额外只开放固定端点 `10.0.2.100:47823`（与任务 A 启动模板同步，端口不匹配
+/// 也拒绝）。任何其他地址（包括 10.0.2.3、局域网、公网、`0.0.0.0`、组播、
+/// IPv6 未指定）都拒绝，不做 DNS 解析、不扫描、不回退。
 fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAddr> {
     let peer: SocketAddr = value.parse().map_err(|_| ProtocolError::InvalidInput {
         reason: "peer must be an ip:port address",
@@ -2482,6 +2670,17 @@ fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAdd
     }
     if peer.ip().is_loopback() {
         return Ok(peer);
+    }
+    if transport == PeerTransport::UbuntuGuestfwd {
+        if let std::net::IpAddr::V4(address) = peer.ip()
+            && address.octets() == UBUNTU_GUESTFWD_HOST_ALIAS
+            && peer.port() == UBUNTU_GUESTFWD_PORT
+        {
+            return Ok(peer);
+        }
+        return Err(ProtocolError::InvalidInput {
+            reason: "ubuntu_guestfwd only permits 10.0.2.100:47823",
+        });
     }
     if transport == PeerTransport::StambhaNat {
         if let std::net::IpAddr::V4(address) = peer.ip()
@@ -2498,7 +2697,23 @@ fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAdd
     })
 }
 
-fn build_store(config: &StoreConfig) -> ProtocolResult<Box<dyn SecureStore>> {
+/// 把平台存储打开错误映射成稳定的工具错误。
+///
+/// 平台明确没有安全存储时返回独立的 `secure_store_unavailable`，让用户在配对前
+/// 就得到可执行原因；其他读写/格式错误仍走协议存储错误。两条路径都不会回退到
+/// 明文文件或临时文件。
+fn store_open_error(error: guest_protocol::secure_store::StoreError) -> ToolError {
+    if taovm_secure_store::is_platform_unsupported(&error) {
+        ToolError::StoreUnavailable
+    } else {
+        ToolError::Protocol(ProtocolError::Store {
+            reason: error.code(),
+        })
+    }
+}
+
+/// 构造存储；`memory` 是显式测试替身，产品配置走平台安全存储。
+fn build_store(config: &StoreConfig) -> Result<Box<dyn SecureStore>, ToolError> {
     match config {
         StoreConfig::Memory => Ok(Box::new(MemorySecureStore::new())),
         StoreConfig::Platform { path } => {
@@ -2506,22 +2721,19 @@ fn build_store(config: &StoreConfig) -> ProtocolResult<Box<dyn SecureStore>> {
             // 拿不到目录就明确失败，不回退到临时目录或明文文件。
             let root = match path {
                 Some(path) => path.clone(),
-                None => default_platform_store_root()?,
+                None => default_platform_store_root().map_err(ToolError::Protocol)?,
             };
-            let store = taovm_secure_store::PlatformSecretStore::open(root).map_err(|error| {
-                ProtocolError::Store {
-                    reason: error.code(),
-                }
-            })?;
+            let store =
+                taovm_secure_store::PlatformSecretStore::open(root).map_err(store_open_error)?;
             Ok(Box::new(store))
         }
         #[cfg(feature = "test-store")]
         StoreConfig::ProtectedFile { path, key_hex } => {
-            let key = SecureStoreKey::from_hex(key_hex)?;
+            let key = SecureStoreKey::from_hex(key_hex).map_err(ToolError::Protocol)?;
             let store = ProtectedFileStore::open_for_test(path, key).map_err(|error| {
-                ProtocolError::Store {
+                ToolError::Protocol(ProtocolError::Store {
                     reason: error.code(),
-                }
+                })
             })?;
             Ok(Box::new(store))
         }
@@ -2547,24 +2759,46 @@ fn reset_guest_state(store: &mut dyn SecureStore) -> ProtocolResult<()> {
 /// 平台存储的缺省根目录。
 ///
 /// 只用当前用户的持久数据目录；拿不到环境变量时失败，而不是静默改用临时
-/// 目录（那会让“持久身份”每次重启都丢失）。非 Windows 平台即使拿到目录，
-/// 平台存储也会返回“未适配”。
+/// 目录（那会让“持久身份”每次重启都丢失）。Linux 上该路径只用于 keyring
+/// 命名空间哈希，不会在目录内写出身份或明文文件。
 fn default_platform_store_root() -> ProtocolResult<PathBuf> {
+    // 空环境变量按“未设置”处理：Linux 按 XDG 语义回退 HOME/.local/share，Windows/
+    // macOS 则留给 platform_store_root_from 明确失败；绝不把空串拼成相对路径。
     #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA");
+    let base: Option<PathBuf> = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
+    let base: Option<PathBuf> = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
         .map(|home| PathBuf::from(home).join("Library/Application Support"));
     #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    let base: Option<PathBuf> = std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        });
     #[cfg(not(any(windows, unix)))]
-    let base: Option<std::ffi::OsString> = None;
+    let base: Option<PathBuf> = None;
 
-    let base = base.ok_or(ProtocolError::Store {
-        reason: "guest_data_directory_unavailable",
-    })?;
-    Ok(PathBuf::from(base).join("TaoVM").join("Tools"))
+    platform_store_root_from(base)
+}
+
+/// 把平台基础目录规范化为 Tools 存储根；缺失或空值明确失败，不回退临时目录。
+///
+/// Linux 的 `XDG_DATA_HOME` 为空时先按 XDG 语义回退 `HOME/.local/share`；只有
+/// 最终基础目录仍缺失或为空串时才失败。这样空环境变量不会被拼成相对路径
+/// `TaoVM/Tools`，也不会悄悄改变 Linux keyring 命名空间导致已配对身份丢失。
+fn platform_store_root_from(base: Option<PathBuf>) -> ProtocolResult<PathBuf> {
+    let base = base
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or(ProtocolError::Store {
+            reason: "guest_data_directory_unavailable",
+        })?;
+    Ok(base.join("TaoVM").join("Tools"))
 }
 
 fn run_session(
@@ -2790,6 +3024,42 @@ mod tests {
         }
     }
 
+    /// `ubuntu_guestfwd` 只开放固定端点 `10.0.2.100:47823` 与回环；端口、别名
+    /// 任一不符都拒绝，固定端点可达性本身仍待真实 QEMU 验证。
+    #[test]
+    fn ubuntu_guestfwd_only_permits_the_fixed_endpoint() {
+        let allowed = parse_peer("10.0.2.100:47823", PeerTransport::UbuntuGuestfwd).unwrap();
+        assert_eq!(allowed.to_string(), "10.0.2.100:47823");
+        assert!(parse_peer("127.0.0.1:54321", PeerTransport::UbuntuGuestfwd).is_ok());
+        assert!(parse_peer("[::1]:54321", PeerTransport::UbuntuGuestfwd).is_ok());
+        for denied in [
+            "10.0.2.2:47823",
+            "10.0.2.101:47823",
+            "10.0.2.100:54321",
+            "10.0.2.100:0",
+            "192.168.1.10:47823",
+            "0.0.0.0:47823",
+            "8.8.8.8:47823",
+            "[::]:47823",
+        ] {
+            assert!(
+                parse_peer(denied, PeerTransport::UbuntuGuestfwd).is_err(),
+                "{denied} must be rejected"
+            );
+        }
+    }
+
+    /// `ubuntu_guestfwd` 的 serde 名称必须是 `ubuntu_guestfwd`，不能继续接受旧名。
+    #[test]
+    fn ubuntu_guestfwd_config_name_is_exact() {
+        let mut value = config_json();
+        value["peer_transport"] = serde_json::json!("ubuntu_guestfwd");
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.peer_transport, PeerTransport::UbuntuGuestfwd);
+        value["peer_transport"] = serde_json::json!("guestfwd");
+        assert!(serde_json::from_value::<CommandConfig>(value).is_err());
+    }
+
     /// 回环模式下任何非回环地址都必须拒绝，包括 Stambha 固定别名。
     #[test]
     fn loopback_transport_rejects_remote_peers() {
@@ -2858,6 +3128,164 @@ mod tests {
             config.store,
             StoreConfig::Platform { path: Some(_) }
         ));
+    }
+
+    /// 平台存储缺省根必须追加 `TaoVM/Tools`，缺失或空基础目录都明确失败；
+    /// 该回归同时固定 Linux/Unix 分支应传入统一的 `Option<PathBuf>`，且空串不能
+    /// 变成相对 `TaoVM/Tools` 而改变 keyring namespace。
+    #[test]
+    fn platform_store_root_appends_tools_and_rejects_missing_or_empty_base() {
+        let root =
+            platform_store_root_from(Some(PathBuf::from("/home/test/.local/share"))).unwrap();
+        assert_eq!(
+            root,
+            PathBuf::from("/home/test/.local/share")
+                .join("TaoVM")
+                .join("Tools")
+        );
+        for base in [None, Some(PathBuf::new())] {
+            let error = platform_store_root_from(base).unwrap_err();
+            match error {
+                ProtocolError::Store { reason } => {
+                    assert_eq!(reason, "guest_data_directory_unavailable");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    /// Linux 暂存/下载目录只接受严格的 0700 权限，组/其他用户权限一律拒绝。
+    #[test]
+    fn private_transfer_directory_mode_requires_exact_0700() {
+        assert!(is_private_directory_mode(0o700));
+        assert!(is_private_directory_mode(0o1700));
+        for mode in [0o000, 0o600, 0o750, 0o705, 0o755, 0o770, 0o777] {
+            assert!(!is_private_directory_mode(mode), "{mode:o}");
+        }
+    }
+
+    /// Linux 目录链必须同时检查最终目录与关键祖先的所有者和不可写性。
+    #[test]
+    fn linux_directory_chain_requires_owned_final_and_safe_ancestors() {
+        let root = (0u32, 0o755u32);
+        let var = (0, 0o755);
+        let tmp = (0, 0o1777);
+        let parent = (1000, 0o700);
+        let final_dir = (1000, 0o700);
+        assert!(validate_linux_directory_chain(
+            &[root, var, tmp, parent, final_dir],
+            1000
+        ));
+        // 可预测父目录被其他用户预建为可写，或当前用户设成组/其他可写，均拒绝。
+        assert!(!validate_linux_directory_chain(
+            &[root, var, tmp, (1001, 0o777), final_dir],
+            1000
+        ));
+        assert!(!validate_linux_directory_chain(
+            &[root, var, tmp, (1000, 0o777), final_dir],
+            1000
+        ));
+        // 直接父目录 root 所有但不是粘滞共享目录时也拒绝（不能冒充私有父目录）。
+        assert!(!validate_linux_directory_chain(
+            &[root, var, tmp, (0, 0o755), final_dir],
+            1000
+        ));
+        // /tmp 这类 root 粘滞父目录可作为 staging 的直接父目录。
+        assert!(validate_linux_directory_chain(
+            &[root, var, tmp, final_dir],
+            1000
+        ));
+        // 最终目录所有者/权限不符、祖先属于其他非 root 用户或 root 非粘滞可写都拒绝。
+        assert!(!validate_linux_directory_chain(
+            &[root, var, tmp, parent, (1001, 0o700)],
+            1000
+        ));
+        assert!(!validate_linux_directory_chain(
+            &[root, var, tmp, parent, (1000, 0o755)],
+            1000
+        ));
+        assert!(!validate_linux_directory_chain(
+            &[root, var, (1001, 0o755), parent, final_dir],
+            1000
+        ));
+        assert!(!validate_linux_directory_chain(
+            &[root, var, (0, 0o777), parent, final_dir],
+            1000
+        ));
+    }
+
+    /// 有效 uid 只从 `/proc/self/status` 的 Uid 行第二个字段解析，缺失/畸形失败。
+    #[test]
+    fn effective_uid_parser_uses_second_uid_field() {
+        assert_eq!(
+            parse_effective_uid("Name:\ttaovm\nUid:\t1000\t1001\t1001\t1001\n"),
+            Some(1001)
+        );
+        assert_eq!(parse_effective_uid("Name:\ttaovm\n"), None);
+        assert_eq!(parse_effective_uid("Uid:\t1000\n"), None);
+        assert_eq!(parse_effective_uid("Uid:\tbad\t1001\n"), None);
+    }
+
+    /// 平台安全存储不可用必须映射为稳定的 `secure_store_unavailable`，
+    /// 且在配对前失败，不存在任何自动改写为 memory/明文文件的路径。
+    #[test]
+    fn platform_unsupported_store_fails_closed() {
+        let error = store_open_error(guest_protocol::secure_store::StoreError::Io {
+            kind: std::io::ErrorKind::Unsupported,
+        });
+        assert_eq!(error.code(), "secure_store_unavailable");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(format!("{error:?}"), "secure_store_unavailable");
+        let other = store_open_error(guest_protocol::secure_store::StoreError::Decrypt);
+        assert_eq!(other.code(), "secure_store_failure");
+    }
+
+    /// Linux 只读介质内的两份示例配置必须能被真实配置解析器接受，
+    /// 不含任何秘密字段，且 `exec` 只包含约定的只读诊断程序。
+    #[test]
+    fn linux_media_config_templates_are_valid_and_non_secret() {
+        let tools: CommandConfig = serde_json::from_str(include_str!(
+            "../../../packaging/linux/tools-config.example.json"
+        ))
+        .unwrap();
+        assert_eq!(tools.peer_transport, PeerTransport::UbuntuGuestfwd);
+        assert_eq!(tools.peer, "10.0.2.100:47823");
+        assert_eq!(
+            parse_peer(&tools.peer, tools.peer_transport)
+                .unwrap()
+                .to_string(),
+            "10.0.2.100:47823"
+        );
+        assert!(tools.transfer.is_none());
+        let exec = tools.exec.expect("diagnostic template enables exec");
+        assert_eq!(
+            exec.allowed_programs,
+            vec!["uname", "whoami", "id", "pwd", "echo", "df", "uptime"]
+        );
+        assert!(!exec.allow_shell_interpreters);
+        assert!(matches!(tools.store, StoreConfig::Platform { .. }));
+
+        let transfer: CommandConfig = serde_json::from_str(include_str!(
+            "../../../packaging/linux/transfer-config.example.json"
+        ))
+        .unwrap();
+        assert_eq!(transfer.peer_transport, PeerTransport::UbuntuGuestfwd);
+        assert_eq!(transfer.peer, "10.0.2.100:47823");
+        assert_eq!(
+            parse_peer(&transfer.peer, transfer.peer_transport)
+                .unwrap()
+                .to_string(),
+            "10.0.2.100:47823"
+        );
+        let transfer_config = transfer.transfer.expect("transfer template");
+        assert_eq!(
+            transfer_config.staging_root,
+            PathBuf::from("/var/tmp/taovm-tools/staging")
+        );
+        assert!(transfer_config.source_root.is_some());
+        assert!(transfer_config.download_root.is_some());
+        assert!(!transfer_config.plan.is_empty());
+        assert!(matches!(transfer.store, StoreConfig::Platform { .. }));
     }
 
     /// 测试专用文件存储不得出现在发布（默认）构建中：配置直接拒绝。

@@ -73,11 +73,24 @@
   - `stambha_nat`：额外只允许 **`10.0.2.2`** 这一固定别名（Stambha 用户态 NAT 中映射到
     宿主的地址），端口必须非 0；其他 `10.0.2.x`、局域网、公网、`0.0.0.0`、`[::]` 一律拒绝。
     不提供地址扫描或自动发现。
+  - `ubuntu_guestfwd`：额外只允许固定端点 **`10.0.2.100:47823`**（以及回环）；
+    旧 `guestfwd` 名称、端口不符、`10.0.2.2`、其他 `10.0.2.x`、局域网/公网/未指定
+    地址一律拒绝。该端点与任务 A 启动模板同步，**QEMU `guestfwd + restrict=on` 组合、
+    固定端口时序与真实可达性均未验证**，不得据此宣称 Linux 来宾网络可用。
   - `10.0.2.2` 能否真正到达宿主回环端口属于平台事实，**未在本轮验证**（见 §11）。
-- 宿主持久身份：Windows DPAPI（用户范围）或 macOS 登录 Keychain；由
-  `taovm-secure-store` 提供，宿主适配器与来宾工具共用同一实现。其他平台返回
+- 宿主持久身份：Windows DPAPI（用户范围）、macOS 登录 Keychain 或 Linux 内核用户
+  keyring 的 TaoVM 专用槽位；由 `taovm-secure-store` 提供，宿主适配器与来宾工具
+  共用同一实现。Linux 只操作 TaoVM 命名空间下的专用 `user` key，不读取密码、
+  Secret Service、现有密钥环条目或账户数据库，不落明文文件；keyring 被禁用/拒绝时
+  在配对前返回 `secure_store_unavailable`，仅保证同一内核启动内同一用户可见（不承诺
+  跨重启持久化）；`open` 会以 4096 字节探测 key（固定描述
+  `taovm:guest-secret:v1:probe`，每次先清理上次强杀遗留的同一探测 key，异常最多
+  残留一条、不按进程累积）完整验证 add/search/read/unlink 与当前配额，
+  `EDQUOT`/seccomp 拦截 add_key 也在配对前映射为 `secure_store_unavailable`；
+  后续运行中配额/权限变化 fail closed 为 `secure_store_failure`。其他平台返回
   `secure_store_unavailable`。
-- 来宾持久身份：生产配置用 `store.kind = "platform"`；`memory` 只用于测试。
+- 来宾持久身份：生产配置用 `store.kind = "platform"`；`memory` 只用于测试（Linux
+  一次性验收可用显式 `memory`，但必须注明不验证重启持久化）。
   `protected_file` 只在 `test-store` feature（开发/测试构建）里存在，发布构建直接拒绝。
 - 来宾工具需要控制终端才能配对（`rpassword` 直接打开 tty，不经过 stdin/stdout）。
   没有终端时返回 `protected_input_required`，不会退化成可见输入或读配置文件。
@@ -275,7 +288,7 @@ sealed = XChaCha20-Poly1305(key, nonce=随机 24B, aad, plaintext = 当前 run_s
 | 字段 | 必填 | 约束 |
 |---|---|---|
 | `peer` | 是 | `ip:port`；按 `peer_transport` 约束，端口非 0。产品接入时用互通页显示的**来宾端点**（宿主固定端口；NAT 固定转发尚未实测） |
-| `peer_transport` | 否 | `loopback`（默认）或 `stambha_nat`；后者只额外允许 `10.0.2.2` |
+| `peer_transport` | 否 | `loopback`（默认）、`stambha_nat`（额外只允许 `10.0.2.2` 非 0 端口）或 `ubuntu_guestfwd`（额外只允许固定端点 `10.0.2.100:47823`）；未验证端点不得写成可用 |
 | `machine_uuid` | 是 | 持久身份 UUID，必须等于宿主目标 |
 | `heartbeat_*` | 是 | 50ms ≤ 间隔 < 超时 ≤ 300000ms；会话以宿主下发为准 |
 | `heartbeat_count` / `idle_ms` | 是/否 | 0 时按 `idle_ms` 空闲观察 |
@@ -295,7 +308,7 @@ sealed = XChaCha20-Poly1305(key, nonce=随机 24B, aad, plaintext = 当前 run_s
 | `agent.backoff_ms` | 否 | 首次退避毫秒，50..=5000，默认 200；指数递增并封顶 5s |
 | `agent.poll_ms` | 否 | 文本轮询间隔，50..=5000，默认 250 |
 | `agent.max_ticks` | 否 | 只用于有界验收：达到轮询次数后正常退出 |
-| `store` | 是 | `platform`（产品）或 `memory`（测试）；`protected_file` 仅测试构建 |
+| `store` | 是 | `platform`（产品；Windows DPAPI / macOS Keychain / Linux 内核 keyring 专用槽位）或 `memory`（测试）；`protected_file` 仅测试构建 |
 | `apps` | 否 | 显式启用应用助手中继；与 `transfer`/`exec`/`agent` 同处一份配置时附着在同一条已认证会话上，不另开连接、不取代其他数据面；`--apps` 单独模式只启用中继。`apps.max_polls` 仅用于有界验收（省略即随会话持续轮询）；配置不接受 helper 路径/参数 |
 
 **不存在 `run_secret`、`token`、`pairing_code`、`mode`、`generation` 字段**；携带任一字段会因
@@ -501,12 +514,14 @@ GuestRunCredentials::issue_for_pairing(machine)          // 用户配对或确�
 | 客户端上报 generation（含 max） | `invalid_config`（工具）/配置未知字段 | — | 移除旧字段 |
 | 宿主代次回滚 | `stale_generation` | 会话关闭 | 用新宿主运行实例 |
 | 客户端代次与凭据代次不一致 | `stale_generation`，凭据丢弃 | 会话已关闭 | 重新配对 |
-| 平台无安全存储 | 连接失败 | `secure_store_unavailable` | 使用受支持平台；不提供明文回退 |
+| 平台无安全存储 | 配对前失败（工具事件码 `secure_store_unavailable`，退出码 2） | `secure_store_unavailable` | 使用受支持平台/启用来宾 keyring；不提供明文回退 |
+| Linux keyring 重启后消失 | 图标缺失，需终端重新输入一次性配对码 | 读取不到槽位即按缺失处理 | 同一次开机内完成配对与使用；不承诺跨重启持久化 |
 | 后台入口重试预算耗尽 | 已改为慢等待（`agent_waiting_for_host`），不再以 `agent_retry_exhausted` 永久退出 | — | 参数错时保留旧行为：确认通道与地址后重启代理；凭据已保留 |
 | 后台入口缺少文本面/方向关闭/含一次性计划 | `invalid_config`（`agent_*_required`） | — | 补齐 `transfer.text_sync` 与方向；`plan` 只用于交互式验收 |
 | 没有控制终端（LaunchAgent） | `--agent` 不读配对码；无凭据时 `agent_pairing_required` | — | 在终端完成配对 |
 | 命令行携带参数 | `arguments_not_accepted` | — | 只从 stdin 读配置 |
 | `stambha_nat` 下使用其他地址 | `invalid_input`（本地） | 不触达 | 只能使用 `10.0.2.2` 或回环 |
+| `ubuntu_guestfwd` 下使用其他地址/端口或旧 `guestfwd` 名 | `invalid_input` / 配置解析失败（本地） | 不触达 | 只能使用 `10.0.2.100:47823` 或回环 |
 | 身份槽丢失/损坏、跨机数据根、克隆磁盘 | 见 P12c 表 | 见 P12c 表 | 重置后重新配对，认证不降级 |
 
 ## 9. 测试入口（本仓库，单进程）
@@ -653,6 +668,13 @@ P12j/P12k/P12l 追加：续接必须由本机用户批准（未批准不发凭�
 - **无 SSH 的真实首次配对**：本条链路的安装介质、真实来宾、真实 NAT/受限转发都未验证。
   `10.0.2.2` 别名只是被**策略允许**，没有实测连通性；需要 P10d 提供 Stambha 用户态 NAT
   的固定端口转发事实（宿主 `127.0.0.1:<port>` ↔ 来宾 `10.0.2.2:<port>`）后另行验收。
+  `ubuntu_guestfwd` 只约束固定端点 `10.0.2.100:47823`，QEMU `guestfwd + restrict=on`
+  探针、固定宿主端口时序、第二只只读 Tools 介质与真实 Linux 终端配对仍未完成。
+- **Linux 平台安全存储**：内核 keyring 适配器只随 Linux 编译；本轮已用现有便携 Zig
+  0.17.1 在新目录交叉编译 release ELF 及 Linux 目标测试二进制（仅 `--no-run`），
+  但未在真实 Linux 来宾执行，因此 keyring 完整探测/权限/配额/容器拒绝/重启行为
+  仍未验收。只读介质与离线校验见 `packaging/linux/` 及
+  [Linux Tools 只读介质接入](Linux%20Tools只读介质接入.md)。
 - **无回显终端输入**：实现使用 `rpassword` 直接打开 tty（`/dev/tty`、`CONIN$/CONOUT$`），
   单元测试只验证归一化与拒绝路径；未在真实交互终端、macOS 或 LaunchAgent 环境执行。
 - **macOS Keychain 适配器**：代码只在 macOS 上编译，本轮在 Windows 上无法编译或运行；

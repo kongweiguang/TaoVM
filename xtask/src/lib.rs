@@ -5,6 +5,7 @@
 
 pub mod architecture;
 pub mod ci;
+pub mod linux_media;
 mod metadata;
 pub mod windows_package;
 
@@ -31,6 +32,7 @@ where
         [task] if task == "architecture" => architecture::check(&root),
         [task] if task == "ci" => ci::run(&root),
         [task, rest @ ..] if task == "windows-package" => windows_package::run(&root, rest),
+        [task, rest @ ..] if task == "linux-media" => linux_media::run(&root, rest),
         [task] if task == "help" || task == "--help" || task == "-h" => {
             print_help();
             Ok(())
@@ -40,7 +42,7 @@ where
             Ok(())
         }
         _ => Err(format!(
-            "未知参数 `{}`；可用命令：architecture、ci、windows-package、help",
+            "未知参数 `{}`；可用命令：architecture、ci、linux-media、windows-package、help",
             arguments.join(" ")
         )
         .into()),
@@ -86,5 +88,7 @@ fn print_help() {
     println!("  cargo xtask ci             串行运行 fmt、clippy、test、architecture、桌面构建");
     println!("  cargo xtask windows-package build|pack|verify|help");
     println!("                             离线生成并校验 Windows x64 本地分发包（P21）");
+    println!("  cargo xtask linux-media build|pack|verify|help");
+    println!("                             离线生成并校验 Linux Tools 只读 ISO 介质（P12/P20）");
     println!("  cargo xtask help           显示本说明");
 }

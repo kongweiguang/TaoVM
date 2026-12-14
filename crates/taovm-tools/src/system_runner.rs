@@ -21,6 +21,9 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
@@ -64,6 +67,17 @@ const BASELINE_ENV: &[&str] = &[
     "PROGRAMDATA",
 ];
 
+/// Linux 上允许解析系统可执行文件的固定受信目录。
+///
+/// 不读取 PATH、不信任当前目录或可写下载目录：同一 basename 只会在这些目录中
+/// 解析，且显式绝对路径也只能落在这些目录内，避免白名单被同名可执行文件绕过。
+#[cfg(target_os = "linux")]
+const LINUX_TRUSTED_PROGRAM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// 子进程的固定 PATH；即使诊断程序自身需要查找辅助程序，也不会看到可写目录。
+#[cfg(target_os = "linux")]
+const LINUX_TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 /// 真实执行器。
 #[derive(Debug, Default)]
 pub struct SystemRunner;
@@ -87,7 +101,17 @@ impl ProcessRunner for SystemRunner {
                 reason: "system runner is disabled in test builds",
             });
         }
-        let mut command = Command::new(&plan.program);
+        #[cfg(target_os = "linux")]
+        let program = {
+            let trusted_dirs: Vec<PathBuf> = LINUX_TRUSTED_PROGRAM_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            resolve_trusted_program(&plan.program, &trusted_dirs)?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let program = PathBuf::from(&plan.program);
+        let mut command = Command::new(program);
         command.args(&plan.args);
         if let Some(cwd) = &plan.cwd {
             command.current_dir(cwd);
@@ -106,6 +130,9 @@ impl ProcessRunner for SystemRunner {
                 command.env(name, value);
             }
         }
+        // Linux 上把 PATH 固定为受信系统目录，防止子进程从可写目录查找同名程序。
+        #[cfg(target_os = "linux")]
+        command.env("PATH", LINUX_TRUSTED_PATH);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -135,6 +162,84 @@ impl ProcessRunner for SystemRunner {
             exit: None,
         }))
     }
+}
+
+/// 解析受信系统可执行文件：裸名只查 `trusted_dirs`，绝对路径必须位于其中。
+///
+/// 解析全部基于真实文件系统后取 `canonicalize`：拒绝相对路径、目录、非普通文件、
+/// 指向受信目录外的符号链接以及 canonical basename 与请求不一致的别名；不读取
+/// 环境 PATH。这样模板里的只读诊断白名单不会被执行同名文件绕过。
+#[cfg(any(target_os = "linux", test))]
+fn resolve_trusted_program(
+    program: &str,
+    trusted_dirs: &[PathBuf],
+) -> Result<PathBuf, RunnerError> {
+    let failed = || RunnerError::Failed {
+        reason: "program is not a trusted system executable",
+    };
+    if program.is_empty()
+        || program.contains('\0')
+        || program.trim() != program
+        || (!cfg!(windows) && program.contains('\\'))
+    {
+        return Err(failed());
+    }
+    let mut canonical_dirs = Vec::new();
+    for dir in trusted_dirs {
+        if let Ok(canonical) = std::fs::canonicalize(dir)
+            && canonical.is_dir()
+            && !canonical_dirs.contains(&canonical)
+        {
+            canonical_dirs.push(canonical);
+        }
+    }
+    if canonical_dirs.is_empty() {
+        return Err(failed());
+    }
+    let is_trusted_file = |candidate: &Path| -> Option<PathBuf> {
+        let canonical = std::fs::canonicalize(candidate).ok()?;
+        if !canonical.is_file() {
+            return None;
+        }
+        let parent = canonical.parent()?;
+        if !canonical_dirs.iter().any(|dir| dir == parent) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = std::fs::metadata(&canonical).ok()?;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(canonical)
+    };
+
+    let path = Path::new(program);
+    if path.is_absolute() {
+        let requested_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(failed)?;
+        let canonical = is_trusted_file(path).ok_or_else(failed)?;
+        if canonical.file_name().and_then(|name| name.to_str()) != Some(requested_name) {
+            return Err(failed());
+        }
+        return Ok(canonical);
+    }
+    if program.contains('/') {
+        return Err(failed());
+    }
+    for dir in &canonical_dirs {
+        let candidate = dir.join(program);
+        if let Some(canonical) = is_trusted_file(&candidate)
+            && canonical.file_name().and_then(|name| name.to_str()) == Some(program)
+        {
+            return Ok(canonical);
+        }
+    }
+    Err(failed())
 }
 
 /// 起一个读取线程，把管道内容搬进通道；线程在 EOF 或读错误时结束。
@@ -410,6 +515,68 @@ mod tests {
         match error {
             RunnerError::Failed { reason } => assert!(reason.contains("test builds")),
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    /// 受信解析只查 fixed trusted dirs，忽略任何外来 PATH/同名文件，并拒绝
+    /// 受信目录外的绝对路径、相对路径和缺失程序；用合成临时目录在宿主验证。
+    #[cfg(any(target_os = "linux", test))]
+    #[test]
+    fn trusted_program_resolution_ignores_foreign_paths_and_rejects_aliases() {
+        let base = tempfile::Builder::new()
+            .prefix("taovm-runner-trusted-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let trusted = base.path().join("trusted-bin");
+        let foreign = base.path().join("foreign-bin");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+        let trusted_tool = trusted.join("diagnostic");
+        let foreign_tool = foreign.join("diagnostic");
+        std::fs::write(&trusted_tool, b"trusted").unwrap();
+        std::fs::write(&foreign_tool, b"foreign").unwrap();
+        // Linux 上真实解析器要求可执行位；夹具显式设为 0755，保证该测试在
+        // 真实 Linux `cargo test` 中不会因默认 0644 文件被拒绝而失败。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&trusted_tool).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&trusted_tool, permissions).unwrap();
+            let mut foreign_permissions = std::fs::metadata(&foreign_tool).unwrap().permissions();
+            foreign_permissions.set_mode(0o755);
+            std::fs::set_permissions(&foreign_tool, foreign_permissions).unwrap();
+        }
+
+        let resolved =
+            resolve_trusted_program("diagnostic", std::slice::from_ref(&trusted)).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&trusted_tool).unwrap());
+        let explicit = resolve_trusted_program(
+            trusted_tool.to_str().unwrap(),
+            std::slice::from_ref(&trusted),
+        )
+        .unwrap();
+        assert_eq!(explicit, resolved);
+        assert!(
+            resolve_trusted_program(
+                foreign_tool.to_str().unwrap(),
+                std::slice::from_ref(&trusted)
+            )
+            .is_err()
+        );
+        assert!(resolve_trusted_program("missing", std::slice::from_ref(&trusted)).is_err());
+        assert!(resolve_trusted_program("./diagnostic", std::slice::from_ref(&trusted)).is_err());
+
+        // 非可执行普通文件在 Unix 上必须被拒绝。
+        #[cfg(unix)]
+        {
+            let non_exec = trusted.join("read-only-diagnostic");
+            std::fs::write(&non_exec, b"not executable").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&non_exec).unwrap().permissions();
+            permissions.set_mode(0o644);
+            std::fs::set_permissions(&non_exec, permissions).unwrap();
+            assert!(resolve_trusted_program("read-only-diagnostic", &[trusted]).is_err());
         }
     }
 

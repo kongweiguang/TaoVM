@@ -81,7 +81,9 @@
 | 环境变量值不上线 | 请求只带变量**名**；值来自来宾自己的环境 | `environment_names_are_allowlisted_by_shape_and_denylist` |
 | 加载器注入被拒 | `LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`NODE_OPTIONS` 等名称拒绝 | 同上 |
 | 按客户端归属 | 终端记录 `owner`；写入/关闭/取消校验调用方；幂等重试也要求同一调用方 | `only_the_creating_client_may_operate_a_terminal`、`terminal_ownership_is_recorded_and_reuse_is_refused` |
-| 产品允许列表 | 只含只读诊断命令：`uname`、`sw_vers`、`whoami`、`id`、`pwd`、`echo`、`df`、`uptime`（`manager/guest.rs`） | `product_exec_policy_is_a_narrow_read_only_allow_list` |
+| 产品允许列表 | 只含只读诊断命令：`uname`、`sw_vers`、`whoami`、`id`、`pwd`、`echo`、`df`、`uptime`（`manager/guest.rs`）；Linux 只读介质模板显式给出 `uname/whoami/id/pwd/echo/df/uptime` 且禁止 shell | `product_exec_policy_is_a_narrow_read_only_allow_list`、`linux_media_config_templates_are_valid_and_non_secret` |
+| Linux 可信程序解析 | 只从规范化后的 `/usr/bin`、`/bin`、`/usr/sbin`、`/sbin` 解析，拒绝受信目录外绝对路径/改名符号链接，子进程 PATH 固定 | `trusted_program_resolution_ignores_foreign_paths_and_rejects_aliases` |
+| Linux 私有传输目录 | staging/download 必须为当前用户有效 uid 所有且 0700；链接、组/其他权限、他用户预建可写父目录或不可信关键祖先拒绝 | `private_transfer_directory_mode_requires_exact_0700`、`linux_directory_chain_requires_owned_final_and_safe_ancestors`、`effective_uid_parser_uses_second_uid_field` |
 | 策略与提交互斥有序 | 控制面 `ControlPolicy` FIFO 闸门覆盖撤销/禁用/接管/恢复与停止扫描，以及执行面提交/写入的活策略复核与后端调用；停止扫描后无新提交或新终端 | `revoke_and_disable_wait_for_inflight_exec_submit_and_write`、`takeover_waits_for_inflight_exec_submit_and_write` |
 | 未派发/在途启动处理 | 终端被停止后，未派发的 Start 被丢弃；已派发未确认的 Start 在迟到确认后立即收到 Cancel；停止后只保留取消动作 | `cancelling_a_queued_terminal_discards_its_undelivered_start`、`stopping_a_dispatched_start_sends_cancel_after_the_late_ack` |
 | 实际 agent 与执行器同边界 | 交互式、共享数据面与 `--agent` 均经 `build_exec_host` 把 `ExecConfig::policy()` 绑定到 `GuestExecHost` 后再交给 `SystemRunner`；策略拒绝先于派生 | `exec_host_binds_policy_before_system_runner_for_all_entrypoints` |
@@ -230,14 +232,16 @@
   用例 + 终端归属校验 + 按客户端停止/用户接管（含“停全部不置接管态、真正接管才
   置位并拒绝”的回归）+ `exec_and_text_sync_share_one_authenticated_session`
   （同一回环 TLS 会话上文本往返 + 固定命令执行 + 受控根文件写入/读取 + 应用握手/目录/断线重连 + 会话仍活）。
-- `taovm-tools`：61 个单元测试（基线 35 + 执行面 11 + 受控文件/应用助手中继与配置公平调度 15）：非阻塞 stdin 在写满管道时不阻塞、
+- `taovm-tools`：70 个单元测试（基线 35 + 执行面 11 + 受控文件/应用助手中继与配置公平调度 15 + Linux 新增 9）：非阻塞 stdin 在写满管道时不阻塞、
   执行循环无 600 轮上限、交换失败与宿主拒绝两条退出路径都停掉本地进程、
   `max_polls` 可选、已缓存退出码仍等读取线程结束并抽干最后一段输出、
   `agent_polls_exec_on_the_same_session_as_text_sync` 验证宿主只收到配对 + 一条
   数据会话且执行面轮询计数 > 0；`exec_host_binds_policy_before_system_runner_for_all_entrypoints`
   验证三条入口共用策略绑定宿主且测试构建不派生进程；应用侧新增 stdio 信封/固定 sibling 路径/最新帧覆盖/
   多窗口帧轮转切片/释放响应优先/文件切片片间推进/协议撤销分类保留/helper 重启 epoch 隔离/优雅关闭/
-  `--apps` 与配置严格校验；受控文件配置也按显式、严格规则解析。
+  `--apps` 与配置严格校验；受控文件配置也按显式、严格规则解析；Linux 新增覆盖
+  `ubuntu_guestfwd` 固定端点/旧名拒绝、平台安全存储不可用 fail closed、缺省存储根、
+  0700/uid/目录链所有者与祖先、受信系统程序解析及非执行位、Linux 只读介质模板解析。
 - `taovm-application`：279 个（P16 执行端口默认拒绝、接管/恢复用例与 candidate21 的
   P11 资源监控用例以及 P17/P18 应用用例一同通过）。
 - `taovm-manager`：330 通过、1 项既有测试忽略（另有 1 项共享目录端到端测试通过；
@@ -265,8 +269,8 @@
   与续接批准视图协商能力用例；版本仍为 3.3、最低 3.3）。
 - `taovm-ui`：218 个（新增续接批准命令能力披露与风险确认用例：已协商 `guest_exec` 显示风险、要求勾选风险确认且按钮为
   “含命令执行”，确认绑定当前请求并在替换/消失时清除；未协商/空能力明确显示不会开启命令执行且按钮为“不含命令执行”）。
-- `xtask`：72 个（架构门禁 + 离线打包）；`cargo xtask architecture` 通过，新成员
-  `taovm-guest-exec` 与两条依赖边在合并后的白名单内。
+- `xtask`：81 个（架构门禁、离线打包与 Linux 介质 9 项回归）；`cargo xtask architecture` 通过，
+  新成员 `taovm-guest-files` 与 Linux 介质模块均在白名单内。
 - 本次整合到 `candidate21` 基线实跑：`cargo test --offline --locked -j 2 -p guest-protocol
   -p taovm-guest-exec -p taovm-guest-host -p taovm-tools -p taovm-application
   -p taovm-manager -p taovm-control -p taovm-cli -p taovm-mcp -p xtask` 与
@@ -285,5 +289,9 @@
 
 - UI 展示执行面状态与允许列表编辑界面（当前为装配层固定的只读诊断集合）；续接批准卡已按协商事实披露命令能力与风险。
 - 真实来宾执行器验收、PTY、信号与窗口尺寸。
+- Linux 只读介质的真实 Ubuntu 挂载、`ubuntu_guestfwd` 固定端点 `10.0.2.100:47823`
+  可达性与第二只只读光驱接入；真实在 Linux 运行交叉编译出的 ELF、动态加载器/
+  glibc 实际加载与命令执行也未执行（仅在 Windows 上运行测试，Linux 夹具非执行位
+  与目录所有者/祖先校验的真实内核行为仍未实机执行；见[Linux Tools 与只读介质](LinuxTools与只读介质.md)）。
 - 跨会话恢复终端、命令级二次确认、多客户端写入租约（按归属隔离）。
 - 多来宾并发调度与速率限制。

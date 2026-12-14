@@ -752,7 +752,7 @@ impl GuestHostError {
             "secure_store_unavailable",
             "当前平台没有可用的系统安全存储适配",
         )
-        .with_hint("Windows 使用 DPAPI；macOS 使用登录 Keychain（本构建未在真实 Mac 验证）；Linux 密钥环尚未适配，配对保持未就绪")
+        .with_hint("Windows 使用 DPAPI；macOS 使用登录 Keychain（未在真实 Mac 验证）；Linux 使用内核用户 keyring 专用槽位（未在真实 Linux 验证）；安全存储不可用时配对保持未就绪，不落明文")
     }
 
     /// 安全存储读写出错（文件损坏、权限或解封失败）。

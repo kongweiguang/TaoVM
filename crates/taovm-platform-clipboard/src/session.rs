@@ -19,9 +19,13 @@ use std::sync::Arc;
 use taovm_transfer_session::{SessionLockProbe, SessionLockState};
 
 /// 平台查询端口；数据面在每次实际读写前调用它，而不是只依赖定时器。
+/// 只在 Windows/macOS 编译；Linux 等未适配平台没有可注入的锁屏探测，
+/// `platform_session_lock_probe()` 明确返回 `None`。
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlatformSessionLockProbe;
 
+#[cfg(any(windows, target_os = "macos"))]
 impl SessionLockProbe for PlatformSessionLockProbe {
     /// 返回当前 WTS/CGSession 证据；失败为 `Unknown`。
     fn state(&self) -> SessionLockState {
@@ -170,7 +174,7 @@ mod windows_session {
 /// 为什么不用“非 0 即锁定”：`WTS_SESSIONSTATE_UNLOCK` 的数值是 1，而
 /// `WTS_SESSIONSTATE_UNKNOWN` 是 -1；按布尔判断会把“未知”当成已解锁。
 /// 这里只接受两个已定义常量，其他值一律 `Unknown`。
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn lock_state_from_session_flags(flags: i32) -> SessionLockState {
     use windows_sys::Win32::System::RemoteDesktop::{
         WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,

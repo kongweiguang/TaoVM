@@ -454,11 +454,13 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 25] = [
     ),
     // Platform keystore adapter; it must never depend on the UI or storage layers.
     // macOS uses the Security.framework generic-password API (only compiled on
-    // macOS); Windows uses DPAPI. Neither path has a plaintext fallback.
+    // macOS); Windows uses DPAPI; Linux uses the narrow libc keyctl/add_key
+    // adapter for TaoVM-only kernel user-keyring entries. None has a plaintext fallback.
     (
         "taovm-secure-store",
         &[
             "guest-protocol",
+            "libc",
             "security-framework",
             "security-framework-sys",
             "sha2",
@@ -589,7 +591,8 @@ const PLATFORM_PACKAGES: [&str; 9] = [
 const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 
 /// 主控批准的单文件平台例外：窄 API `GetExtendedTcpTable`（P11d）、Windows
-/// Shell Link COM（P19）、会话锁屏查询（P13c）与共享目录句柄身份（P14e）。
+/// Shell Link COM（P19）、会话锁屏查询（P13c）、共享目录句柄身份（P14e）与
+/// Linux 内核 keyring 系统调用（P12/P20）。
 ///
 /// 为什么用源码扫描而不是只依赖 lint：workspace lint 已从 `forbid` 降为 `deny`，
 /// 目的是让模块内的 `#![allow(unsafe_code)]` 生效；如果没有这条门禁，任何人都可以用
@@ -602,7 +605,7 @@ const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 /// ——两项都改才算放行，不能靠放宽 workspace lint 隐式生效。
 const CLIPBOARD_SESSION_SOURCE: &str = "crates/taovm-platform-clipboard/src/session.rs";
 
-const APPROVED_UNSAFE_SOURCES: [&str; 4] = [
+const APPROVED_UNSAFE_SOURCES: [&str; 5] = [
     "crates/taovm-install/src/listener_windows.rs",
     "crates/taovm-desktop/src/shell_link.rs",
     CLIPBOARD_SESSION_SOURCE,
@@ -610,7 +613,15 @@ const APPROVED_UNSAFE_SOURCES: [&str; 4] = [
     // 该文件只做句柄级身份/硬链接查询、删除处置与已核验目录句柄的
     // 相对改名；不递归、不执行外部命令。
     "crates/taovm-transfer/src/win_file_identity.rs",
+    // Linux 内核 keyring 没有稳定的安全包装 API；该文件只调用 libc syscall
+    // add_key/keyctl 管理 TaoVM 专用槽位，不读用户密码或现有 keyring 条目。
+    "crates/taovm-secure-store/src/linux_keyring.rs",
 ];
+
+/// Linux keyring 例外只批准内核 keyctl/add_key 系统调用，不能借该文件夹带其他
+/// FFI；门禁要求两个 syscall 符号都实际出现在代码里。
+const APPROVED_KEYRING_SOURCE: &str = "crates/taovm-secure-store/src/linux_keyring.rs";
+const APPROVED_KEYRING_APIS: [&str; 2] = ["SYS_add_key", "SYS_keyctl"];
 
 /// 剪贴板会话例外的用途凭据：这两条公开 API 是该文件唯一被批准的 FFI。
 ///
@@ -1571,6 +1582,16 @@ fn unsafe_source_violations(relative: &str, content: &str) -> Vec<String> {
             }
         }
     }
+    // Linux keyring 例外仅批准 add_key/keyctl 两个内核系统调用。
+    if relative == APPROVED_KEYRING_SOURCE {
+        for api in APPROVED_KEYRING_APIS {
+            if !uses_approved_api(content, api) {
+                violations.push(format!(
+                    "`{relative}` 缺少已批准的 keyring API `{api}`（代码里必须实际调用）：该例外只用于 TaoVM 专用内核 keyring 槽位"
+                ));
+            }
+        }
+    }
     violations
 }
 
@@ -1981,6 +2002,7 @@ mod tests {
                 "taovm-secure-store",
                 vec![
                     dependency("guest-protocol", "protocol"),
+                    dependency("libc", "libc"),
                     dependency("windows-dpapi", "dpapi"),
                 ],
                 &["lib"],

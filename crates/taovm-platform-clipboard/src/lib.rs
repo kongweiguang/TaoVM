@@ -13,7 +13,7 @@
 #![deny(unsafe_code)]
 
 use taovm_transfer_session::SharedTextClipboard;
-#[cfg(not(test))]
+#[cfg(all(not(test), any(windows, target_os = "macos")))]
 use taovm_transfer_session::shared_text_clipboard;
 
 #[cfg(any(windows, target_os = "macos"))]

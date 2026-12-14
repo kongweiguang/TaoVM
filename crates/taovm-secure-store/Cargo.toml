@@ -1,12 +1,12 @@
 # @author kongweiguang
 #
 # 平台安全存储适配器：宿主配对服务与来宾 Tools 共用同一份实现。
-# Windows 使用 DPAPI，macOS 使用登录 Keychain；其他平台明确不可用，
-# 不提供明文或仅 ACL 的回退。
+# Windows 使用 DPAPI，macOS 使用登录 Keychain，Linux 使用内核用户 keyring 的
+# TaoVM 专用槽位；其他平台明确不可用，不提供明文或仅 ACL 的回退。
 
 [package]
 name = "taovm-secure-store"
-description = "TaoVM 平台安全存储适配器（Windows DPAPI / macOS Keychain）"
+description = "TaoVM 平台安全存储适配器（Windows DPAPI / macOS Keychain / Linux keyring）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,12 @@ guest-protocol.workspace = true
 sha2.workspace = true
 # 解密结果与临时明文缓冲区在释放时清零。
 zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux 没有 DPAPI/Keychain 等价的用户态密封文件接口；只经 libc 的 syscall 调用
+# 内核 keyctl/add_key 管理 TaoVM 专用 key，不读取用户密码、Secret Service 或
+# 现有 keyring 条目。libc 已是锁文件中的既有依赖，离线构建不引入新包。
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # DPAPI 是计划指定的 Windows 凭据保护方式。用它而不是"文件权限 + 自造密钥"，

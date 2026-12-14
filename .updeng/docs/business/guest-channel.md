@@ -44,7 +44,7 @@
 | 平台文本剪贴板 | `crates/taovm-platform-clipboard` | Windows 系统剪贴板 + WTS 锁屏状态 / macOS `NSPasteboard` 窄适配；测试只注入 fake |
 | 来宾工具 | `crates/taovm-tools` | 来宾进程：无回显输入一次性码、配对/同代次重连与可选数据面；无终端的后台入口只用已持久化凭据 |
 | 宿主配对服务 | `crates/taovm-guest-host` | 产品适配器：回环监听、宿主权威、离线注册表、owner 锁、连接观察 |
-| 平台安全存储 | `crates/taovm-secure-store` | Windows DPAPI；macOS 登录 Keychain 适配器（仅 macOS 编译、未在真实 Mac 验证）；其他平台明确不可用 |
+| 平台安全存储 | `crates/taovm-secure-store` | Windows DPAPI；macOS 登录 Keychain（仅 macOS 编译、未在真实 Mac 验证）；Linux 内核用户 keyring 的 TaoVM 专用槽位（仅 Linux 编译、未在真实 Linux 来宾验证）；其他平台明确不可用 |
 | 用例与端口 | `crates/application/src/guest.rs` | 配对前置条件、快照、撤销/重连/停止；不绑定端口、不读写密钥 |
 | 装配 | `crates/taovm-manager/src/guest.rs` | 适配器 ↔ 应用端口换算；运行凭据端口实现 |
 | 界面 | `crates/taovm-ui/src/workbench/interop.rs` + 互通页 | 真实状态、安装引导、按连接能力与最后错误、重连/撤销 |
@@ -79,7 +79,16 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
   槽位名参与附加熵（互换密文会解密失败）；写入先用同目录临时文件再原子替换。
   macOS 使用登录 Keychain 的 generic password 槽位（service 固定，account =
   SHA-256(数据根) 命名空间 + 槽位名）；该代码只在 macOS 上编译，**未在真实 Mac 上
-  编译或运行**，因此不宣称已支持。其他平台明确返回"安全存储未就绪"，不退回明文。
+  编译或运行**，因此不宣称已支持。Linux 使用当前用户内核 keyring（`KEY_SPEC_USER_KEYRING`）
+  下描述为 `taovm:guest-secret:v1:<数据根命名空间哈希>:<槽位哈希>` 的专用 `user` key，
+  不枚举/读取现有密钥环条目、用户密码或账户数据库，不写任何磁盘明文；`open` 以
+  固定探测描述 `taovm:guest-secret:v1:probe` 的 4096 字节探测 key 完整验证
+  add/search/read/unlink 与当前配额，每次先清理上次强杀遗留的同一探测 key（正常
+  无残留、异常最多一条，不按进程累积）；keyring 不可用（容器/seccomp/权限/
+  内核策略/`EDQUOT`）时在配对前返回 `secure_store_unavailable` 并阻断，不回退文件；
+  后续运行中配额/权限变化仍 fail closed 为 `secure_store_failure`。
+  Linux keyring 只保证同一内核启动、同一用户下的进程可见，不承诺跨重启持久化；
+  重启后需重新输入一次性配对码。其他平台明确返回"安全存储未就绪"，不退回明文。
 - **每台虚拟机一套通道身份与注册表**（`<数据根>/guest/<machine-uuid>/`），
   配对注册表只接受该 UUID 的身份。
 - **监听准入有界。** `max_concurrent_connections` 同时限制 TLS 完成前的并发与线程数：
@@ -241,11 +250,14 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
    不读配对码、不创建身份。
 3. 输入宿主显示的一次性配对码 —— 需要用户在来宾终端里操作；输入时去掉分组分隔符；
    宿主指纹可预先固定（`host_fingerprint`），不符时在提交证明前停止。
-4. 确认并建立持久身份 —— Windows 由 DPAPI 保护；macOS Keychain 适配未验证。
+4. 确认并建立持久身份 —— Windows 由 DPAPI 保护；macOS Keychain 适配未验证；Linux
+   使用内核用户 keyring 的专用槽位（仅同一内核启动/同一用户，重启后需重新配对）。
 5. 协商能力并显示连接状态 —— 可用（仅基础能力）。
 6. macOS 额外步骤：首次登录与系统授权 —— **未验证**（TCC/Accessibility 未验收）。
 7. Stambha NAT 场景 —— 来宾通过 `peer_transport=stambha_nat` 只允许访问固定别名
-   `10.0.2.2`；该别名能否到达宿主回环端口属于平台事实，**未实测**。
+   `10.0.2.2`；该别名能否到达宿主回环端口属于平台事实，**未实测**。Linux 固定
+   `ubuntu_guestfwd` 场景只允许回环或 `10.0.2.100:47823`，该组合与固定端口映射
+   同样**未实测**，不得把策略允许当成网络可用。
 
 因此这条路径在**协议与适配器层已实现且有回环测试**，但缺少安装介质、真实来宾与
 真实转发链路，界面不会把不可用步骤显示成已完成。
@@ -318,6 +330,7 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
 | 命令行携带参数 | `arguments_not_accepted` |
 | 无控制终端 | 后台入口 `--agent` 只读持久凭据；没有可用凭据时 `agent_pairing_required`，不读配对码 |
 | `stambha_nat` 下非 `10.0.2.2` 的非回环地址 | `invalid_input`，不触达网络 |
+| `ubuntu_guestfwd` 下非 `10.0.2.100:47823` 的非回环地址 | `invalid_input`，不触达网络（固定端点可达性仍未验证） |
 | 非目标机器（窗口内） | `machine_identity_mismatch`，不登记；令牌仍可用于目标机器 |
 | 非目标/未知身份（窗口外） | TLS 期拒绝（记录为 `secure_channel_failed`） |
 | 客户端 `generation` 字段（含 max） | 帧/配置未知字段拒绝 |
@@ -353,8 +366,9 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
   + 43 个回环集成测试（真实 TCP + rustls；P12h/P12j/P12k/P12l 新增持久凭据、
   批准式续接、单槽竞争、单次活跃会话确认与释放、确认码不落盘、固定端口与降级用例，
   含受保护存储替身、旧快照与拒绝/过期/一次性消费的单测）。
-- `taovm-secure-store`：5 个测试，含真实 DPAPI 往返/篡改拒绝、槽位绑定与
-  跨平台可测的 Keychain 命名空间校验。
+- `taovm-secure-store`：Windows 上 6 个测试通过，含真实 DPAPI 往返/篡改拒绝、槽位绑定，
+  Keychain 与 Linux keyring 命名空间校验；Linux 真实 keyring 完整探测/往返用例只随 Linux
+  编译，本轮以 `--no-run` 交叉编译通过但未在 Linux 上执行。
 - `taovm-guest-host`：66 个测试（执行面 15 条回环/适配器用例见 [来宾命令与终端](guest-exec.md) §8，另含 `apps` 中继两项与受控文件面用例），含真实回环配对/连接/撤销、同代次换秘密、离线撤销与
   重启存活、每机固定端口跨停止/重启/换代保持、端口占用阻断与显式重置、端口与已配置
   转发互斥、待批续接请求状态与经服务的单次活跃会话批准（必须先由来宾当前连接回执）、端口记录损坏失败关闭、owner 锁互斥、
@@ -368,7 +382,7 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
 - `taovm-transfer-session`：26 个文本协调器单元测试 + 16 个真 TLS 集成测试
   （含共享目录列举/取回/写入/撤销与能力门禁、P12h 的“持久凭据恢复文本互通”用例，以及
   `tls_bounded_host_actions_preserve_ack_and_surface_revocation` 的跨片确认保留、后续动作推进与撤销优先）。
-- `taovm-tools`：61 个单元测试（含命令执行面、受控文件配置与 apps 中继/配置/公平调度用例：非阻塞 stdin、循环寿命/清理、共享 TLS 会话轮询、策略绑定宿主边界、stdio 信封、固定 sibling helper、最新帧覆盖、多窗口轮转切片、释放响应优先、有界文件切片推进、协议撤销分类保留、helper 重启 epoch 隔离、优雅关闭、`--apps`/`files` 与配置严格校验），含“配置不接受运行秘密/配对码/旧字段”“只接受
+- `taovm-tools`：70 个单元测试（61 项基线：命令执行面、受控文件配置与 apps 中继/配置/公平调度用例：非阻塞 stdin、循环寿命/清理、共享 TLS 会话轮询、策略绑定宿主边界、stdio 信封、固定 sibling helper、最新帧覆盖、多窗口轮转切片、释放响应优先、有界文件切片推进、协议撤销分类保留、helper 重启 epoch 隔离、优雅关闭、`--apps`/`files` 与配置严格校验；另加 9 项 Linux 新增：`ubuntu_guestfwd` 固定端点/旧名拒绝、平台安全存储不可用 fail closed、缺省存储根缺失/空值、0700 私有目录、有效 uid/目录链所有者与祖先、受信系统程序解析及非执行位、Linux 只读介质模板真实解析/固定端点），含“配置不接受运行秘密/配对码/旧字段”“只接受
   10.0.2.2 的 NAT 模式”“只接受 --agent 与 --apps 参数”、来宾本地身份重置、文本同步验收
   配置的严格字段校验，以及 P12h/P12j/P12l 的后台入口前置条件（无身份 → 要求配对；
   凭据缺失 → 续接待批；拒绝保留配对；重试上界与慢等待；单次活跃会话内批准轮询
@@ -386,7 +400,7 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
   被拒 → `Unverified`”，以及 `Manager` / 通道适配器析构回归；含 P11 指标与 P21 克隆用例）。
 - `taovm-ui`：218 个（含互通页取景器、生命周期重读、失去授权清码与撤销提示、续接批准命令能力/风险披露与风险确认测试；
   P12i 新增接入信息卡只做编译与视图状态验证，未目视）。
-- `xtask`：72 个（架构门禁与离线打包单测）。
+- `xtask`：81 个（架构门禁、离线打包与 Linux 介质 9 项回归）。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo xtask architecture` 通过。
 
@@ -404,6 +418,13 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
 - 无回显终端输入未在真实交互终端（Windows Terminal、macOS Terminal、LaunchAgent）执行；
   只验证了归一化与拒绝路径。
 - macOS Keychain 适配器只在 macOS 上编译，本轮无法编译/运行；未在真实 Mac 来宾验收。
+- Linux 内核 keyring 适配器只在 Linux 上编译；本轮以现有便携 Zig 0.17.1 在新目录
+  交叉编译 `taovm-tools` 与 secure-store/tools 测试二进制（后者仅 `--no-run`），
+  仍在 Windows 上运行全部测试，未在真实 Linux 来宾验收 keyring 完整探测/权限/
+  配额/容器拒绝与重启行为。
+- Linux 只读介质已用新目录编译的真实 Linux ELF 在 `target/linux-media-v5` 构建
+  并通过目录/ISO/schema 2 运行时校验（旧 `target/linux-media`、v3/v4 与旧 ELF 保留不动），
+  但未接入 Ubuntu 启动计划/管理器或真实第二只只读光驱。
 - Tools 安装包构建/安装脚本、LaunchAgent 模板与示例配置已准备，未在 macOS 构建、
   安装或加载；P12h 的后台入口已实现“手动配对后同代次恢复”，但真实 launchd、
   Keychain 首次访问授权、固定来宾可见地址（端点发现）与真实剪贴板均未在 Mac 验收。

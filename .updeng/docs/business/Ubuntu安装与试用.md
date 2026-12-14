@@ -289,6 +289,12 @@ P21b/P21c 的停机快照会复制系统盘，P20c 的 Ubuntu 会话会写系统
 - 控制台画面与来宾实际显示是否一致（沿用 P10 未验证项：`screencap` 单帧不是
   原生桌面采集）。
 - 安装后的网络、Tools 互通与持久化启动顺序仍未覆盖；本轮两种路径都不接网络。
+- P12/P20 任务 B 的 Linux Tools 只读介质由 `packaging/linux/` 独立提供（确定性
+  ISO 9660/Rock Ridge、`manifest.json`、`SHA256SUMS` 与离线校验）；本轮保留旧产物，
+  在新目录 `target/linux-media-v5` 用真实交叉编译 ELF 生成并校验介质（schema 2、
+  runtime/GLIBC 要求与固定端点 `10.0.2.100:47823`），但本引擎尚未接入第二只
+  只读光驱、`ubuntu_guestfwd` 固定网络模板或 Linux keyring 配对流程，详见
+  [Linux Tools 与只读介质](LinuxTools与只读介质.md)。
 - 删除这台机器或系统盘的产品动作（当前不提供，避免误删用户数据）。
 - 同卷互斥在多进程、多窗口与下载并发下的实机时序；离线回归只覆盖“下载阻断
   Ubuntu 启动”与“旧登记自动回收”；“有活动会话时阻断下载”依赖真实会话，未在

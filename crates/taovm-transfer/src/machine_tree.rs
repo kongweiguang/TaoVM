@@ -14,11 +14,9 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::{
-    collections::BTreeMap,
-    fmt, fs, io,
-    path::{Path, PathBuf},
-};
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
+use std::{collections::BTreeMap, fmt, fs, io, path::Path};
 
 /// 树扫描/清理失败类别。调用方按类别阻断，不依赖错误文本。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,7 +117,9 @@ pub struct TreeManifest {
 
 impl TreeManifest {
     /// 以相对路径索引条目，避免删除递归时反复线性查找。路径重复/为空视为
-    /// 损坏清单，调用方应 fail closed。
+    /// 损坏清单，调用方应 fail closed；该索引只在 Windows 句柄级清理中使用，
+    /// Unix 编译不生成无用代码。
+    #[cfg(windows)]
     fn lookup(&self) -> Result<BTreeMap<&str, &ManifestEntry>, TreeGuardError> {
         let mut map = BTreeMap::new();
         for entry in &self.entries {

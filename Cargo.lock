@@ -6965,6 +6965,7 @@ name = "taovm-secure-store"
 version = "0.1.0"
 dependencies = [
  "guest-protocol",
+ "libc",
  "security-framework",
  "security-framework-sys",
  "sha2 0.10.9",

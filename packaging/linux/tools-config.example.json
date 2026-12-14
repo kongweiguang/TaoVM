@@ -1,0 +1,25 @@
+{
+  "peer": "10.0.2.100:47823",
+  "peer_transport": "ubuntu_guestfwd",
+  "machine_uuid": "00000000-0000-4000-8000-000000000000",
+  "heartbeat_interval_ms": 5000,
+  "heartbeat_timeout_ms": 15000,
+  "heartbeat_count": 0,
+  "idle_ms": 0,
+  "reconnect_attempts": 3,
+  "exec": {
+    "allowed_programs": [
+      "uname",
+      "whoami",
+      "id",
+      "pwd",
+      "echo",
+      "df",
+      "uptime"
+    ],
+    "allow_shell_interpreters": false
+  },
+  "store": {
+    "kind": "platform"
+  }
+}

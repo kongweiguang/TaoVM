@@ -196,7 +196,7 @@ impl AgentPlane {
         apps_config: Option<AppsConfig>,
         files_config: Option<FilesConfig>,
     ) -> Result<Self, ToolError> {
-        std::fs::create_dir_all(staging_root)?;
+        crate::ensure_private_directory(staging_root, true)?;
         let service = TransferService::new(ServiceConfig {
             staging_root: staging_root.to_path_buf(),
             limits: TransferLimits::default(),

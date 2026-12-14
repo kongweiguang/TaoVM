@@ -1,0 +1,26 @@
+{
+  "peer": "10.0.2.100:47823",
+  "peer_transport": "ubuntu_guestfwd",
+  "machine_uuid": "00000000-0000-4000-8000-000000000000",
+  "heartbeat_interval_ms": 5000,
+  "heartbeat_timeout_ms": 15000,
+  "heartbeat_count": 0,
+  "idle_ms": 0,
+  "reconnect_attempts": 3,
+  "transfer": {
+    "staging_root": "/var/tmp/taovm-tools/staging",
+    "source_root": "/var/tmp/taovm-tools/source",
+    "download_root": "/var/tmp/taovm-tools/download",
+    "plan": [
+      { "op": "open_data" },
+      { "op": "list_share", "mount_index": 0 },
+      { "op": "receive_host" },
+      { "op": "fetch_share", "mount_index": 0, "path": "说明.txt" },
+      { "op": "receive_host" },
+      { "op": "close_data" }
+    ]
+  },
+  "store": {
+    "kind": "platform"
+  }
+}

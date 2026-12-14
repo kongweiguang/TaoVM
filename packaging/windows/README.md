@@ -139,5 +139,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\tests\life
 - 代码签名、公证、时间戳（需要证书与授权）。
 - MSI/EXE 安装器、开始菜单快捷方式、注册表登记、系统服务。
 - 自动更新、增量更新、安装时联网。
-- 运行时、固件、IPSW、虚拟磁盘、`taovm-tools`（macOS 来宾工具另行打包）。
+- 运行时、固件、IPSW、虚拟磁盘或任何凭据。Linux 来宾只读 Tools 介质由
+  `packaging/linux/` 与 `cargo xtask linux-media` 另行制作/校验；`taovm-tools`
+  macOS 来宾安装包见 `packaging/macos/`。
 - 删除用户数据。
