@@ -1556,6 +1556,7 @@ fn ubuntu_machine_menu(
     ubuntu: Option<super::ubuntu::UbuntuMenuState>,
 ) -> PopupMenu {
     let state = ubuntu.unwrap_or(super::ubuntu::UbuntuMenuState {
+        entry: None,
         active: false,
         paused: false,
         console_ready: false,
@@ -1566,13 +1567,11 @@ fn ubuntu_machine_menu(
         session: None,
     });
     let id = machine.id();
+    let revision = machine.revision();
     let active = state.active;
     let console_ready = state.console_ready;
     let session = state.session.unwrap_or(0);
     let open_weak = weak.clone();
-    let trial_weak = weak.clone();
-    let install_weak = weak.clone();
-    let continue_weak = weak.clone();
     let stop_weak = weak.clone();
     let refresh_weak = weak.clone();
     let edit_weak = weak.clone();
@@ -1582,70 +1581,86 @@ fn ubuntu_machine_menu(
     let up_weak = weak.clone();
     let down_weak = weak.clone();
 
-    let mut menu = menu
-        .item(if active && console_ready {
-            PopupMenuItem::new("打开控制台").on_click(move |_, window, cx| {
-                let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
-            })
-        } else {
-            disabled_menu_item(
-                "打开控制台",
-                if active {
-                    "控制台正在准备；稍后刷新状态"
-                } else {
-                    "先开始只读试用"
-                },
-            )
+    let mut menu = menu.item(if active && console_ready {
+        PopupMenuItem::new("打开控制台").on_click(move |_, window, cx| {
+            let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
         })
-        .item(if state.can_trial && !active {
-            PopupMenuItem::new("只读试用（无磁盘、无网络）").on_click(move |_, window, cx| {
-                let _ = trial_weak.update(cx, |this, cx| {
-                    this.select_and_start_ubuntu(id, UbuntuMode::Trial, window, cx)
-                });
-            })
-        } else if ubuntu.is_none() {
-            // 右键时该机器状态尚未读取（选中后才会加载）：不在菜单里直接启动，
-            // 把用户带到卡片的同一入口确认。
-            PopupMenuItem::new("只读试用…（在概览中确认）").on_click(move |_, window, cx| {
-                let _ = trial_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
-            })
-        } else {
-            disabled_menu_item(
-                "只读试用（无磁盘、无网络）",
-                if active {
-                    "本次会话正在运行"
-                } else {
-                    "需先绑定镜像与运行环境"
-                },
-            )
-        })
-        .item(
-            PopupMenuItem::new("安装 Ubuntu…").on_click(move |_, window, cx| {
-                let _ =
-                    install_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
-            }),
+    } else {
+        disabled_menu_item(
+            "打开控制台",
+            if active {
+                "控制台正在准备；稍后刷新状态"
+            } else {
+                "先启动 Ubuntu 会话"
+            },
         )
-        .item(if state.can_continue && !active {
-            PopupMenuItem::new("从系统盘启动").on_click(move |_, window, cx| {
-                let _ = continue_weak.update(cx, |this, cx| {
-                    this.select_and_start_ubuntu(id, UbuntuMode::Continue, window, cx)
-                });
-            })
-        } else if ubuntu.is_none() {
-            PopupMenuItem::new("从系统盘启动…（在概览中确认）").on_click(move |_, window, cx| {
-                let _ =
-                    continue_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
-            })
-        } else {
-            disabled_menu_item(
-                "从系统盘启动",
-                if active {
-                    "本次会话正在运行"
-                } else {
-                    "还没有可从系统盘启动的磁盘"
-                },
+    });
+
+    // 动作顺序由归一入口决定：已有系统盘时先“从系统盘启动”、不提供安装；
+    // 只在状态尚未读取时保留“去概览确认”的引导项。
+    if let Some(entry) = state.entry {
+        for action in super::ubuntu::ubuntu_actions(entry) {
+            match action {
+                super::ubuntu::UbuntuAction::BootFromDisk if state.can_continue && !active => {
+                    let continue_weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("从系统盘启动").on_click(
+                        move |_, window, cx| {
+                            let _ = continue_weak.update(cx, |this, cx| {
+                                this.confirm_ubuntu_continue(id, revision, window, cx)
+                            });
+                        },
+                    ));
+                }
+                super::ubuntu::UbuntuAction::Install if state.can_install && !active => {
+                    let install_weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("安装 Ubuntu…").on_click(
+                        move |_, window, cx| {
+                            let _ = install_weak
+                                .update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+                        },
+                    ));
+                }
+                super::ubuntu::UbuntuAction::Trial if state.can_trial && !active => {
+                    let trial_weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new("只读试用（无磁盘、无网络）").on_click(
+                        move |_, window, cx| {
+                            let _ = trial_weak.update(cx, |this, cx| {
+                                this.select_and_start_ubuntu(id, UbuntuMode::Trial, window, cx)
+                            });
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let trial_weak = weak.clone();
+        let install_weak = weak.clone();
+        let continue_weak = weak.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new("只读试用…（在概览中确认）").on_click(move |_, window, cx| {
+                    let _ =
+                        trial_weak.update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+                }),
             )
-        })
+            .item(
+                PopupMenuItem::new("安装 Ubuntu…").on_click(move |_, window, cx| {
+                    let _ = install_weak
+                        .update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new("从系统盘启动…（在概览中确认）").on_click(
+                    move |_, window, cx| {
+                        let _ = continue_weak
+                            .update(cx, |this, cx| this.guide_to_ubuntu_card(id, window, cx));
+                    },
+                ),
+            );
+    }
+
+    let mut menu = menu
         .item(if active && session != 0 {
             PopupMenuItem::new("停止 Ubuntu 会话").on_click(move |_, window, cx| {
                 let _ = stop_weak.update(cx, |this, cx| {

@@ -495,8 +495,9 @@ impl Workbench {
 
     /// Ubuntu 页头主动作：读取中/打开控制台/看原因/打开卡片。
     ///
-    /// 安装永远不在这里直接开始；它只能从安装卡片的确认对话框进入。停止本次
-    /// 会话在卡片、预览与右键菜单里都能找到，页头只保留一个明确主动作。
+    /// Ubuntu 页头主动作由归一入口决定：已有可启动盘时“从系统盘启动”是明确
+    /// 主操作并进入确认；安装永远不直接开始，只能从卡片确认进入。
+    /// 运行中的会话先打开控制台（监控与控制台入口）。
     fn render_ubuntu_header_action(
         &self,
         machine: &Machine,
@@ -505,6 +506,8 @@ impl Workbench {
     ) -> Button {
         use super::ubuntu::{UbuntuPrimaryAction, ubuntu_primary_action};
         let id = machine.id();
+        let revision = machine.revision();
+        let pending = self.ubuntu.pending.is_some();
         let console_ready = self
             .ubuntu
             .status
@@ -529,6 +532,15 @@ impl Workbench {
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_desktop_id(id, window, cx)),
                 ),
+            UbuntuPrimaryAction::BootFromDisk => Button::new("machine-ubuntu-continue")
+                .primary()
+                .small()
+                .icon(IconName::Play)
+                .label("从系统盘启动")
+                .disabled(pending)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_ubuntu_continue(id, revision, window, cx)
+                })),
             UbuntuPrimaryAction::OpenCard => Button::new("machine-ubuntu-card")
                 .secondary()
                 .small()
@@ -536,6 +548,20 @@ impl Workbench {
                 .label("安装 Ubuntu")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.guide_to_ubuntu_card(id, window, cx)
+                })),
+            UbuntuPrimaryAction::Trial => Button::new("machine-ubuntu-trial")
+                .secondary()
+                .small()
+                .icon(IconName::Play)
+                .label("只读试用")
+                .disabled(pending)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_and_start_ubuntu(
+                        id,
+                        taovm_application::UbuntuMode::Trial,
+                        window,
+                        cx,
+                    )
                 })),
             UbuntuPrimaryAction::ShowReason => {
                 let reason = self.ubuntu_reason();

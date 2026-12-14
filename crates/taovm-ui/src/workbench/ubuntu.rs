@@ -307,6 +307,7 @@ impl Workbench {
             .filter(|status| status.machine_id == id && status.supported)?;
         let session = status.session.as_ref();
         Some(UbuntuMenuState {
+            entry: Some(UbuntuEntry::from_status(Some(status))),
             active: session.is_some(),
             paused: session.is_some_and(|view| view.paused),
             console_ready: session.is_some_and(|view| view.console_session > 0),
@@ -433,9 +434,13 @@ impl Workbench {
             UbuntuEntry::Loading => ("正在读取 Ubuntu 状态", "稍候会显示控制台入口。".to_owned()),
             UbuntuEntry::NeedsAttention => ("上次运行还没有确认结束", self.ubuntu_reason()),
             UbuntuEntry::Blocked => ("暂不能打开控制台", self.ubuntu_reason()),
-            UbuntuEntry::Ready | UbuntuEntry::ReadyToBoot => (
+            UbuntuEntry::ReadyToBoot => (
                 "暂无画面",
-                "开始只读试用后，可在这里打开 Ubuntu 控制台。".to_owned(),
+                "从系统盘启动后，可在这里打开 Ubuntu 控制台。".to_owned(),
+            ),
+            UbuntuEntry::ReadyToInstall | UbuntuEntry::ReadyToTrial => (
+                "暂无画面",
+                "开始只读试用或安装后，可在这里打开 Ubuntu 控制台。".to_owned(),
             ),
         };
         let session_id = session.as_ref().map(|view| view.session).unwrap_or(0);
@@ -497,7 +502,7 @@ impl Workbench {
                                     .child(if active {
                                         "只对本次会话有效"
                                     } else {
-                                        "只读试用开始后可打开"
+                                        "启动 Ubuntu 会话后可打开"
                                     }),
                             ),
                     )
@@ -511,7 +516,7 @@ impl Workbench {
                                     .small()
                                     .label("打开控制台")
                                     .disabled(!active || !console_ready)
-                                    .when(!active, |this| this.tooltip("先开始只读试用"))
+                                    .when(!active, |this| this.tooltip("先启动 Ubuntu 会话"))
                                     .when(active && !console_ready, |this| {
                                         this.tooltip("控制台正在准备；稍后刷新状态")
                                     })
@@ -533,6 +538,47 @@ impl Workbench {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 从系统盘启动前确认“安装已完成/要从已有盘引导”。
+    ///
+    /// 为什么保留确认：产品无法验证来宾安装是否完成，也不能把盘内容默认视为已安装；
+    /// 但已有系统盘不能被覆盖。确认后只以可写方式从原盘启动，不清空、不重建。
+    pub(super) fn confirm_ubuntu_continue(
+        &mut self,
+        id: MachineId,
+        revision: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() || self.ubuntu.pending.is_some() {
+            return;
+        }
+        let Some(status) = self
+            .ubuntu
+            .status
+            .as_ref()
+            .filter(|status| status.machine_id == id && status.can_continue)
+        else {
+            return;
+        };
+        let body = if status.system_disk_content_unknown {
+            "TaoVM 无法确认这块系统盘的内容，也不会清空或覆盖它。将继续尝试从该盘引导。\n\n只有你确认要从这块已有系统盘启动时才继续。"
+                .to_owned()
+        } else {
+            "TaoVM 无法验证 Ubuntu 安装是否完成，也不会清空或覆盖系统盘。\n\n只有你在 Ubuntu 安装器中完成了安装，并确认要从系统盘启动时才继续。"
+                .to_owned()
+        };
+        self.open_confirmation(
+            "从系统盘启动",
+            body,
+            "从系统盘启动",
+            move |this, _window, cx| {
+                this.start_ubuntu(id, revision, UbuntuMode::Continue, cx);
+            },
+            window,
+            cx,
+        );
     }
 
     /// 安装前的显式确认：创建新盘是不可逆的副作用，不能一次点击就发生。
@@ -600,6 +646,13 @@ impl Workbench {
             .filter(|_| disk_retry)
             .unwrap_or(self.ubuntu.disk_gib);
         let can_continue = status.is_some_and(|status| status.can_continue) && !offline;
+        let entry = UbuntuEntry::from_status(status);
+        let actions = ubuntu_actions(entry);
+        let card_title = if entry == UbuntuEntry::ReadyToInstall {
+            "安装 Ubuntu"
+        } else {
+            "Ubuntu"
+        };
 
         // 状态文本只说当前动作，不复述内部阶段。
         let (chip, chip_color) = match (&session, status) {
@@ -607,7 +660,15 @@ impl Workbench {
             (Some(_), _) => ("正在运行", cx.theme().success),
             (None, Some(status)) if !status.supported => ("不可用", cx.theme().warning),
             (None, Some(status)) if status.needs_reconciliation => ("需要确认", cx.theme().warning),
-            (None, Some(status)) if status.has_actions() => ("可以开始", cx.theme().success),
+            (None, Some(_)) if entry == UbuntuEntry::ReadyToBoot => {
+                ("已有系统盘", cx.theme().success)
+            }
+            (None, Some(_)) if entry == UbuntuEntry::ReadyToInstall => {
+                ("可以开始", cx.theme().success)
+            }
+            (None, Some(_)) if entry == UbuntuEntry::ReadyToTrial => {
+                ("可以只读试用", cx.theme().success)
+            }
             (None, Some(_)) => ("等待处理", cx.theme().warning),
             (None, None) if self.ubuntu.loading => ("正在读取", cx.theme().muted_foreground),
             (None, None) => ("尚未读取", cx.theme().muted_foreground),
@@ -623,12 +684,7 @@ impl Workbench {
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_semibold()
-                                .child("安装 Ubuntu"),
-                        )
+                        .child(div().text_size(px(12.)).font_semibold().child(card_title))
                         .child(div().text_size(px(11.5)).text_color(chip_color).child(chip)),
                 )
                 .child(
@@ -723,156 +779,161 @@ impl Workbench {
             );
         }
 
-        // 只读试用、安装与从盘启动：三行分开，各自说明副作用；安装必须经确认。
+        // 按归一入口渲染动作：已有系统盘时只列“从系统盘启动”与试用，绝不出现
+        // 安装按钮；新盘/可重试盘才列安装，且安装仍进入确认对话框。
         if !running && !paused && supported && !offline {
-            body = body.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("ubuntu-trial")
-                            .secondary()
-                            .small()
-                            .label("只读试用")
-                            .disabled(!can_trial || busy)
-                            .when(!can_trial, |this| {
-                                this.tooltip("需要已核对的镜像与已绑定的运行环境")
-                            })
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.start_ubuntu(id, revision, UbuntuMode::Trial, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("不挂磁盘、不接网络；只用来查看安装器"),
-                    ),
-            );
-            body = body.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("ubuntu-install")
-                            .primary()
-                            .small()
-                            .label(if disk_retry {
-                                "重试安装…"
-                            } else {
-                                "安装到新系统盘…"
-                            })
-                            .disabled(!can_install || busy)
-                            .when(!can_install, |this| {
-                                this.tooltip(if status.is_some_and(|s| s.system_disk_unused) {
-                                    "需要已核对的镜像与已绑定的运行环境；重试会原样沿用系统盘"
-                                } else if status.is_some_and(|s| s.system_disk.is_some()) {
-                                    "已有系统盘且不能被证明未使用；TaoVM 不会覆盖"
-                                } else {
-                                    "需要镜像与运行环境，且这台机器还没有系统盘"
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_ubuntu_install(id, revision, window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if disk_retry {
-                                "沿用上次未使用的系统盘，不清空、不改写"
-                            } else {
-                                "新建独立系统盘，不会覆盖已有盘"
-                            }),
-                    ),
-            );
-            if can_continue {
+            for action in actions {
+                match action {
+                    UbuntuAction::BootFromDisk if can_continue => {
+                        body = body.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("ubuntu-continue")
+                                        .primary()
+                                        .small()
+                                        .label("从系统盘启动")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_ubuntu_continue(id, revision, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            if status.is_some_and(|s| s.system_disk_content_unknown)
+                                            {
+                                                "盘内容无法确认；不会覆盖，只会尝试从该盘引导"
+                                            } else {
+                                                "需你确认安装已完成；盘不会被清空或覆盖"
+                                            },
+                                        ),
+                                ),
+                        );
+                    }
+                    UbuntuAction::Install if can_install => {
+                        body = body.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("ubuntu-install")
+                                        .primary()
+                                        .small()
+                                        .label(if disk_retry {
+                                            "重试安装…"
+                                        } else {
+                                            "安装到新系统盘…"
+                                        })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_ubuntu_install(id, revision, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if disk_retry {
+                                            "沿用上次未使用的系统盘，不清空、不改写"
+                                        } else {
+                                            "新建独立系统盘，不会覆盖已有盘"
+                                        }),
+                                ),
+                        );
+                    }
+                    UbuntuAction::Trial if can_trial => {
+                        let trial_primary = entry == UbuntuEntry::ReadyToTrial;
+                        body = body.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("ubuntu-trial")
+                                        .when(trial_primary, |this| this.primary())
+                                        .when(!trial_primary, |this| this.secondary())
+                                        .small()
+                                        .label("只读试用")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.start_ubuntu(id, revision, UbuntuMode::Trial, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("不挂磁盘、不接网络；只用来查看安装器"),
+                                ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if can_install && actions.contains(&UbuntuAction::Install) {
                 body = body.child(
                     h_flex()
                         .w_full()
                         .items_center()
                         .gap_2()
                         .child(
-                            Button::new("ubuntu-continue")
-                                .secondary()
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("系统盘容量"),
+                        )
+                        .child(
+                            Button::new("ubuntu-disk-down")
+                                .ghost()
                                 .small()
-                                .label("从系统盘启动")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.start_ubuntu(id, revision, UbuntuMode::Continue, cx)
+                                .label("－")
+                                .disabled(
+                                    disk_retry
+                                        || self.ubuntu.disk_gib
+                                            <= taovm_application::MIN_UBUNTU_DISK_GIB,
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ubuntu.disk_gib = this
+                                        .ubuntu
+                                        .disk_gib
+                                        .saturating_sub(DISK_STEP_GIB)
+                                        .max(taovm_application::MIN_UBUNTU_DISK_GIB);
+                                    cx.notify();
                                 })),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if status.is_some_and(|s| s.system_disk_content_unknown) {
-                                    "盘内容无法确认；只会尝试从该盘引导"
-                                } else {
-                                    "安装完成后由你手动选择"
-                                }),
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .child(format!("{shown_disk_gib} GB")),
+                        )
+                        .child(
+                            Button::new("ubuntu-disk-up")
+                                .ghost()
+                                .small()
+                                .label("＋")
+                                .disabled(
+                                    disk_retry
+                                        || self.ubuntu.disk_gib
+                                            >= taovm_application::MAX_UBUNTU_DISK_GIB,
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ubuntu.disk_gib = this
+                                        .ubuntu
+                                        .disk_gib
+                                        .saturating_add(DISK_STEP_GIB)
+                                        .min(taovm_application::MAX_UBUNTU_DISK_GIB);
+                                    cx.notify();
+                                })),
                         ),
                 );
             }
-            body = body.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("系统盘容量"),
-                    )
-                    .child(
-                        Button::new("ubuntu-disk-down")
-                            .ghost()
-                            .small()
-                            .label("－")
-                            .disabled(
-                                disk_retry
-                                    || self.ubuntu.disk_gib
-                                        <= taovm_application::MIN_UBUNTU_DISK_GIB,
-                            )
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.ubuntu.disk_gib = this
-                                    .ubuntu
-                                    .disk_gib
-                                    .saturating_sub(DISK_STEP_GIB)
-                                    .max(taovm_application::MIN_UBUNTU_DISK_GIB);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_semibold()
-                            .child(format!("{shown_disk_gib} GB")),
-                    )
-                    .child(
-                        Button::new("ubuntu-disk-up")
-                            .ghost()
-                            .small()
-                            .label("＋")
-                            .disabled(
-                                disk_retry
-                                    || self.ubuntu.disk_gib
-                                        >= taovm_application::MAX_UBUNTU_DISK_GIB,
-                            )
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.ubuntu.disk_gib = this
-                                    .ubuntu
-                                    .disk_gib
-                                    .saturating_add(DISK_STEP_GIB)
-                                    .min(taovm_application::MAX_UBUNTU_DISK_GIB);
-                                cx.notify();
-                            })),
-                    ),
-            );
         }
 
         // 运行中的动作。
@@ -1027,11 +1088,17 @@ fn current_action_text(
         } else if status.system_disk_content_unknown {
             "系统盘内容无法确认；不会覆盖，可尝试从该盘启动".to_owned()
         } else {
-            "可以只读试用，或从已有系统盘启动".to_owned()
+            "从已有系统盘启动；也可只读试用".to_owned()
         };
     }
+    if status.can_install {
+        return "安装到新系统盘，或只读试用".to_owned();
+    }
+    if status.can_trial {
+        return "只读试用；不会挂载磁盘或网络".to_owned();
+    }
     if status.has_actions() {
-        return "选择只读试用，或安装到新系统盘".to_owned();
+        return "选择当前可用的 Ubuntu 动作".to_owned();
     }
     "先处理上面列出的阻断项".to_owned()
 }
@@ -1049,10 +1116,12 @@ pub(super) enum UbuntuEntry {
     Active { paused: bool, console_ready: bool },
     /// 上次运行未结算，先处理残留。
     NeedsAttention,
-    /// 可以只读试用或安装（含首次与可重试安装）。
-    Ready,
-    /// 系统盘已有可启动内容：可试用、可安装重试或从盘启动。
+    /// 已有可启动内容的系统盘：从系统盘启动是主操作，不能覆盖盘。
     ReadyToBoot,
+    /// 还没有可启动盘或盘可证明未使用：经确认后安装到独立系统盘。
+    ReadyToInstall,
+    /// 不能安装但可只读试用（例如盘归属不明或运行环境只够试用）。
+    ReadyToTrial,
     /// 被证据阻断（缺镜像/运行时、磁盘冲突等）。
     Blocked,
 }
@@ -1075,31 +1144,67 @@ impl UbuntuEntry {
         if status.needs_reconciliation {
             return Self::NeedsAttention;
         }
+        // 已有可引导盘优先于安装/试用：不得在盘上再显示安装入口，
+        // 也不得把试用排在启动之前。
         if status.can_continue {
             return Self::ReadyToBoot;
         }
-        if status.can_trial || status.can_install {
-            return Self::Ready;
+        if status.can_install {
+            return Self::ReadyToInstall;
+        }
+        if status.can_trial {
+            return Self::ReadyToTrial;
         }
         Self::Blocked
     }
 }
 
-/// 页头主动作。安装永远不是主动作：它只能从安装卡片的显式确认进入。
+/// 卡片与右键菜单的统一动作集合/顺序。
+///
+/// 它不负责权限判断（权限仍来自后端 `can_*`）；只保证有盘时启动永远第一、
+/// 不出现无效安装项，试用不会跑到启动前面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UbuntuAction {
+    BootFromDisk,
+    Install,
+    Trial,
+}
+
+/// 入口 → 动作顺序。`ReadyToBoot` 根本没有 `Install` 项，界面因此不会画出一个
+/// 禁用的安装按钮；`ReadyToInstall` 才需要经确认安装。
+pub(super) const fn ubuntu_actions(entry: UbuntuEntry) -> &'static [UbuntuAction] {
+    match entry {
+        UbuntuEntry::ReadyToBoot => &[UbuntuAction::BootFromDisk, UbuntuAction::Trial],
+        UbuntuEntry::ReadyToInstall => &[UbuntuAction::Install, UbuntuAction::Trial],
+        UbuntuEntry::ReadyToTrial => &[UbuntuAction::Trial],
+        UbuntuEntry::Loading
+        | UbuntuEntry::Active { .. }
+        | UbuntuEntry::NeedsAttention
+        | UbuntuEntry::Blocked => &[],
+    }
+}
+
+/// 页头主动作。安装永远不是主动作：它只能从安装卡片的显式确认进入；
+/// 已有可启动盘时“从系统盘启动”是明确的主操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UbuntuPrimaryAction {
     Loading,
     OpenConsole,
+    BootFromDisk,
     OpenCard,
+    Trial,
     ShowReason,
 }
 
-/// 入口 → 主动作。`Ready`/`ReadyToBoot` 都只打开卡片，不直接创建磁盘。
+/// 入口 → 主动作。`ReadyToBoot` 直接走从盘启动（仍经确认对话框），
+/// `ReadyToInstall` 只打开安装卡片，`ReadyToTrial` 直接开始只读试用。
 pub(super) const fn ubuntu_primary_action(entry: UbuntuEntry) -> UbuntuPrimaryAction {
     match entry {
         UbuntuEntry::Loading => UbuntuPrimaryAction::Loading,
         UbuntuEntry::Active { .. } => UbuntuPrimaryAction::OpenConsole,
-        UbuntuEntry::Ready | UbuntuEntry::ReadyToBoot => UbuntuPrimaryAction::OpenCard,
+        UbuntuEntry::ReadyToBoot => UbuntuPrimaryAction::BootFromDisk,
+        UbuntuEntry::ReadyToInstall => UbuntuPrimaryAction::OpenCard,
+        UbuntuEntry::ReadyToTrial => UbuntuPrimaryAction::Trial,
         UbuntuEntry::NeedsAttention | UbuntuEntry::Blocked => UbuntuPrimaryAction::ShowReason,
     }
 }
@@ -1107,6 +1212,8 @@ pub(super) const fn ubuntu_primary_action(entry: UbuntuEntry) -> UbuntuPrimaryAc
 /// 右键/更多菜单所需的 Ubuntu 事实；没有读到这台机器的状态时为空。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct UbuntuMenuState {
+    /// 归一入口；未知状态为 `None`，由菜单保留“去概览确认”的路径。
+    pub entry: Option<UbuntuEntry>,
     pub active: bool,
     pub paused: bool,
     pub console_ready: bool,
@@ -1147,16 +1254,28 @@ mod tests {
         );
 
         let ready = ready_status();
-        assert_eq!(UbuntuEntry::from_status(Some(&ready)), UbuntuEntry::Ready);
+        assert_eq!(
+            UbuntuEntry::from_status(Some(&ready)),
+            UbuntuEntry::ReadyToInstall
+        );
 
         let mut boot = ready_status();
-        boot.can_trial = false;
+        boot.can_trial = true;
         boot.can_install = false;
         boot.can_continue = true;
         boot.system_disk = Some("40 GiB".to_owned());
         assert_eq!(
             UbuntuEntry::from_status(Some(&boot)),
             UbuntuEntry::ReadyToBoot
+        );
+
+        let mut trial = ready_status();
+        trial.can_install = false;
+        trial.can_continue = false;
+        trial.can_trial = true;
+        assert_eq!(
+            UbuntuEntry::from_status(Some(&trial)),
+            UbuntuEntry::ReadyToTrial
         );
 
         let mut attention = ready_status();
@@ -1189,16 +1308,21 @@ mod tests {
         );
     }
 
-    /// 页头主动作不得是“安装”：确认磁盘只能从卡片进入；活动会话先打开控制台。
+    /// 页头主动作不得是“安装”：确认磁盘只能从卡片进入；已有可启动盘时
+    /// “从系统盘启动”必须是明确主操作；活动会话先打开控制台。
     #[test]
     fn ubuntu_primary_action_never_installs() {
         assert_eq!(
-            ubuntu_primary_action(UbuntuEntry::Ready),
+            ubuntu_primary_action(UbuntuEntry::ReadyToInstall),
             UbuntuPrimaryAction::OpenCard
         );
         assert_eq!(
             ubuntu_primary_action(UbuntuEntry::ReadyToBoot),
-            UbuntuPrimaryAction::OpenCard
+            UbuntuPrimaryAction::BootFromDisk
+        );
+        assert_eq!(
+            ubuntu_primary_action(UbuntuEntry::ReadyToTrial),
+            UbuntuPrimaryAction::Trial
         );
         assert_eq!(
             ubuntu_primary_action(UbuntuEntry::Active {
@@ -1219,5 +1343,37 @@ mod tests {
             ubuntu_primary_action(UbuntuEntry::Loading),
             UbuntuPrimaryAction::Loading
         );
+    }
+
+    /// 已有系统盘的状态必须把“从系统盘启动”排在首位，且动作集合里根本不
+    /// 含安装；只有需安装的状态才列安装并保留确认。
+    #[test]
+    fn ready_to_boot_hides_install_and_orders_boot_before_trial() {
+        assert_eq!(
+            ubuntu_actions(UbuntuEntry::ReadyToBoot),
+            &[UbuntuAction::BootFromDisk, UbuntuAction::Trial]
+        );
+        assert_eq!(
+            ubuntu_actions(UbuntuEntry::ReadyToInstall),
+            &[UbuntuAction::Install, UbuntuAction::Trial]
+        );
+        assert_eq!(
+            ubuntu_actions(UbuntuEntry::ReadyToTrial),
+            &[UbuntuAction::Trial]
+        );
+        for entry in [
+            UbuntuEntry::Loading,
+            UbuntuEntry::NeedsAttention,
+            UbuntuEntry::Blocked,
+            UbuntuEntry::Active {
+                paused: false,
+                console_ready: true,
+            },
+        ] {
+            assert!(ubuntu_actions(entry).is_empty(), "{entry:?}");
+        }
+        let boot = ubuntu_actions(UbuntuEntry::ReadyToBoot);
+        assert!(boot.first() == Some(&UbuntuAction::BootFromDisk));
+        assert!(!boot.contains(&UbuntuAction::Install));
     }
 }
