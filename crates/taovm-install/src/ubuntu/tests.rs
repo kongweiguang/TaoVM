@@ -142,6 +142,21 @@ fn engine_with_machine(root: &TempRoot, machine_id: Uuid) -> (UbuntuEngine, Path
     (engine, machine_dir)
 }
 
+/// Windows 的扩展长度前缀形式。真实验收夹具把 `fs::canonicalize` 得到的临时根
+/// 直接交给 Manager，所以生产路径常以 `\\?\` 开头，而运行时复核返回的是去掉
+/// 前缀的规范路径。
+#[cfg(windows)]
+fn extended_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text.starts_with(r"\\?\") {
+        path.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{text}"))
+    }
+}
+
 /// 一次只读试用：真实 spawn 夹具子进程，验证控制台、观测与停止。
 #[test]
 fn trial_session_starts_observes_and_stops() {
@@ -198,6 +213,76 @@ fn trial_session_starts_observes_and_stops() {
     assert!(record.iso_sha256.is_some());
     assert_eq!(record.runtime_rel, "synthetic/p20c");
     assert!(snapshot.disk.is_none());
+}
+
+/// 验收根以 Windows verbatim 形式传入时，Install 仍必须算出运行时相对路径；
+/// 状态页与启动面对的是同一份 `<data-root>/runtimes/...` 副本，不能一个成功一个拒绝。
+#[cfg(windows)]
+#[test]
+fn verbatim_data_root_keeps_runtime_rel_for_install_and_reopen() {
+    let root = TempRoot::new("verbatim");
+    let machine_id = Uuid::new_v4();
+    let machine_dir = root.machine(machine_id);
+    let (runtime, pin) = fake_runtime(root.path(), root.path());
+    let data_root = extended_path(root.path());
+    let engine = UbuntuEngine::new(data_root.clone()).with_test_runtime(
+        Arc::new(FakeRuntime {
+            runtime: runtime.clone(),
+        }),
+        Duration::from_millis(600),
+    );
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        b"{}",
+    )
+    .unwrap();
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"verbatim install iso"),
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("install start with verbatim data root");
+    assert_eq!(report.mode, UbuntuMode::Install);
+    let snapshot = engine.snapshot(machine_id).unwrap();
+    let record = snapshot.record.expect("record");
+    assert_eq!(record.runtime_rel, "synthetic/p20c");
+    assert_eq!(record.disk_rel.as_deref(), Some("disks/system.raw"));
+    let exit = engine.stop(machine_id, report.session).expect("stop");
+    assert!(exit.reclaimed);
+
+    // 重开：同一个 verbatim 数据根构造新引擎，必须仍能读到同一条许可。
+    let reopened = UbuntuEngine::new(data_root).with_test_runtime(
+        Arc::new(FakeRuntime { runtime }),
+        Duration::from_millis(600),
+    );
+    let snapshot = reopened.snapshot(machine_id).unwrap();
+    let record = snapshot.record.expect("record after reopen");
+    assert_eq!(record.phase, UbuntuRunPhase::Exited);
+    assert_eq!(record.runtime_rel, "synthetic/p20c");
+    assert!(snapshot.disk.is_some());
+}
+
+/// 路径规范化只解决同一目录的不同文本形式，不能把 runtimes/ 之外的目录
+/// 当成合法副本。
+#[test]
+fn runtime_rel_still_rejects_a_directory_outside_runtimes() {
+    let root = TempRoot::new("runtime-rel-outside");
+    let outside = root.path().join("outside-runtime");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(root.path().join("runtimes")).unwrap();
+    let error = crate::ubuntu::verify::runtime_rel_under(root.path(), &outside)
+        .expect_err("outside runtimes must be rejected");
+    assert_eq!(error.code(), ErrorCode::RuntimeManifestMissing);
 }
 
 /// 旧代次不能停止新会话；没有会话时也不能伪造成“已停止”。

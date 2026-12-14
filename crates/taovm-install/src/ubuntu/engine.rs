@@ -29,7 +29,8 @@ use crate::ubuntu::session::{
 };
 use crate::ubuntu::verify::{
     UbuntuDiskSpec, UbuntuRuntime, create_system_disk, ensure_independent_vars,
-    inspect_system_disk, verify_iso_medium, verify_media_identity, verify_ubuntu_runtime,
+    inspect_system_disk, runtime_rel_under, verify_iso_medium, verify_media_identity,
+    verify_ubuntu_runtime,
 };
 use crate::ubuntu::{UbuntuDiskInfo, UbuntuMode, UbuntuStartReport, UbuntuStartRequest};
 use serde_json::Value;
@@ -559,28 +560,17 @@ impl UbuntuEngine {
         };
 
         // 运行时相对路径必须先算好：许可只存相对路径，且同映像进程扫描要用它
-        // 重新拼出 QEMU 程序。不在 runtimes/ 下时直接拒绝，不落一条无法对账的许可。
-        let runtime_rel = runtime
-            .root
-            .strip_prefix(self.data_root.join("runtimes"))
-            .map(|relative| {
-                relative
-                    .components()
-                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .unwrap_or_default();
-        if runtime_rel.is_empty() {
-            return Err(UbuntuStartFailure {
-                error: blocked(
-                    ErrorCode::RuntimeManifestMissing,
-                    "运行时目录不在数据根的 runtimes/ 下",
-                    "重新导入受信运行时；不要从任意目录执行 QEMU",
-                ),
-                may_have_started: false,
-            });
-        }
+        // 重新拼出 QEMU 程序。数据根可能带 Windows verbatim 前缀，而复核返回的
+        // runtime.root 已规范化；用同根组件比较，不能直接字符串前缀比较。
+        let runtime_rel = match runtime_rel_under(&self.data_root, &runtime.root) {
+            Ok(relative) => relative,
+            Err(error) => {
+                return Err(UbuntuStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
 
         // 计划与 vars 摘要都是纯读：写意图之前不需要创建任何数据文件。
         let disk_path = dir.join(crate::ubuntu::verify::SYSTEM_DISK_REL);

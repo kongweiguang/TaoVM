@@ -18,7 +18,7 @@
 use crate::error::{Result, blocked};
 use crate::trust::{RuntimeTrust, TrustedRuntime, verify_trusted_runtime};
 use std::fs::OpenOptions;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use taovm_restore::ErrorCode;
 use taovm_restore::fsx;
 
@@ -32,6 +32,67 @@ pub const DISK_FREE_SPACE_RESERVE_GIB: u64 = 2;
 /// 系统盘容量的合理范围。上限防止把异常输入变成一个巨大的稀疏文件。
 pub const MIN_DISK_GIB: u32 = 8;
 pub const MAX_DISK_GIB: u32 = 4096;
+
+/// 计算运行时相对 `<data-root>/runtimes/` 的路径，供会话许可与同映像扫描使用。
+///
+/// 为什么不直接 `runtime_root.strip_prefix(data_root.join("runtimes"))`：
+/// Manager 的数据根可能来自调用方的 `fs::canonicalize`，Windows 上仍带
+/// `\\?\` verbatim 前缀；而 `verify_trusted_runtime` 返回的 root 已经过
+/// `canonicalize_existing`，前缀被去掉。两者指向同一目录，但 `Path` 的 Prefix
+/// 组件不同，直接比较会得到空串，误报“不在 runtimes/ 下”。
+///
+/// 这里先把数据根规范化，再做组件级同根比较；仍然只接受 `runtimes/` 下的
+/// 普通相对段，不接受 `..` 或根/前缀组件。Windows 上组件按文件系统语义忽略
+/// ASCII 大小写，非 Windows 精确比较；不放宽包含关系。
+pub(crate) fn runtime_rel_under(data_root: &Path, runtime_root: &Path) -> Result<String> {
+    let data_root = fsx::canonicalize_existing(data_root, "TaoVM data root")?;
+    let runtimes_root = fsx::canonicalize_existing(&data_root.join("runtimes"), "runtime root")?;
+    let runtime_root = fsx::canonicalize_existing(runtime_root, "runtime directory")?;
+    let root_parts: Vec<_> = runtimes_root.components().collect();
+    let runtime_parts: Vec<_> = runtime_root.components().collect();
+    let matches = runtime_parts.len() > root_parts.len()
+        && root_parts
+            .iter()
+            .zip(&runtime_parts)
+            .all(|(left, right)| components_match(*left, *right));
+    if !matches {
+        return Err(blocked(
+            ErrorCode::RuntimeManifestMissing,
+            "运行时目录不在数据根的 runtimes/ 下",
+            "重新导入受信运行时；不要从任意目录执行 QEMU",
+        ));
+    }
+    let mut parts = Vec::with_capacity(runtime_parts.len() - root_parts.len());
+    for component in &runtime_parts[root_parts.len()..] {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            _ => {
+                return Err(blocked(
+                    ErrorCode::RuntimeManifestMissing,
+                    "运行时相对路径包含非法段",
+                    "重新导入受信运行时；不要手工移动 runtimes/ 内的副本",
+                ));
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// 比较路径组件。Windows 文件系统不区分大小写，而 `Path::strip_prefix` 是
+/// 逐字节比较；这里按 Windows 语义忽略 ASCII 大小写，避免同一副本因盘符/目录
+/// 大小写不同而无法计算相对路径。非 Windows 保持精确比较。
+fn components_match(left: Component<'_>, right: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
 
 /// 机器绑定的运行时。全部字段来自 P04 的 `runtime.lock`，不是调用方自报。
 #[derive(Debug, Clone, PartialEq, Eq)]
