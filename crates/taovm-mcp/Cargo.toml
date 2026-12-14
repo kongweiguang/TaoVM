@@ -13,6 +13,14 @@ description = "TaoVM 本地 MCP 服务（stdio），经受限控制通道操作�
 name = "taovm-mcp"
 path = "src/main.rs"
 
+# Test-only CLI entry for the external control test. Cargo builds examples for
+# `cargo test`, so `target/debug/examples/taovm-cli-for-test` is produced from the
+# current sources in the same invocation. It calls `taovm_cli::main_entry`, so no
+# product logic is copied and a stale `target/debug/taovm-cli.exe` is never used.
+[[example]]
+name = "taovm-cli-for-test"
+path = "examples/taovm-cli-for-test.rs"
+
 [dependencies]
 clap.workspace = true
 rmcp.workspace = true
@@ -20,6 +28,11 @@ serde_json.workspace = true
 taovm-application.workspace = true
 taovm-control.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+# The example above drives the real CLI library. Dev-dependencies are test
+# scaffolding and are excluded from the shipped MCP binary graph.
+taovm-cli.workspace = true
 
 [lints]
 workspace = true

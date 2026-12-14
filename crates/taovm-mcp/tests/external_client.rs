@@ -3,10 +3,15 @@
 //! External-client verification for the P15b control plane (protocol v2).
 //!
 //! This harness spawns the real executables and talks to them the way a user and
-//! an AI client would: a manager host with a console on stdin, `taovm-cli` as a
-//! separate process, and `taovm-mcp` over JSON-RPC on stdio. It is the only test
-//! that crosses the process boundary; the in-process suite cannot prove that the
-//! shipped binaries, their CLI parsing, stdio framing and shutdown behave together.
+//! an AI client would: a manager host with a console on stdin, a CLI process, and
+//! `taovm-mcp` over JSON-RPC on stdio. It is the only test that crosses the process
+//! boundary; the in-process suite cannot prove that the shipped programs, their CLI
+//! parsing, stdio framing and shutdown behave together.
+//!
+//! The CLI process is the package's test-only example `taovm-cli-for-test`. Cargo
+//! builds examples for `cargo test`, and the example calls the real
+//! `taovm_cli::main_entry`, so the test never depends on a possibly stale
+//! `target/debug/taovm-cli.exe` and does not duplicate product logic.
 //!
 //! Everything runs against a fresh data root and two independent client homes under
 //! the process temp directory. Every child is started by this test, every wait is
@@ -15,10 +20,10 @@
 //! manager console; transcripts are redacted before they are printed, so a failing
 //! run does not leave a usable code in the log.
 //!
-//! Run `cargo build -p taovm-cli -p taovm-mcp` first, then
-//! `cargo test --locked -p taovm-mcp --test external_client -- --nocapture`.
-//! The implementer session executed it once against this harness's own temp root;
-//! the main controller can rerun the same command. It never uses the user's data
+//! Run `cargo test --workspace` (or `cargo test -p taovm-mcp`) with `--nocapture`
+//! to see the evidence lines. Cargo builds both the MCP binary and the CLI example
+//! in that invocation; a bare `cargo test --test ...` does not build examples and
+//! fails with a message naming the command to use. It never uses the user's data
 //! root, client homes or grants.
 //!
 //! Covered here (all real processes):
@@ -386,7 +391,13 @@ impl Drop for VerifyRoot {
     }
 }
 
-/// Locate `taovm-cli.exe` next to the test binary's `target/debug` directory.
+/// Locate the test-only CLI example that Cargo builds for this test.
+///
+/// Why not `target/debug/taovm-cli.exe`: `cargo test` does not build another
+/// package's binary, so that path can be missing on a clean tree or stale from an
+/// earlier `cargo build`. Cargo builds examples of the package under test, and
+/// this example calls the real `taovm_cli::main_entry`, so the external test drives
+/// the current CLI sources with no duplicated logic and no file-presence fallback.
 ///
 /// There is deliberately no environment override: the harness accepts only the
 /// executable built from this workspace, never an arbitrary program path.
@@ -396,12 +407,18 @@ fn cli_exe() -> PathBuf {
     let debug = current
         .parent()
         .and_then(Path::parent)
-        .expect("target debug directory")
-        .to_path_buf();
-    let candidate = debug.join("taovm-cli.exe");
+        .expect("target debug directory");
+    let name = if cfg!(windows) {
+        "taovm-cli-for-test.exe"
+    } else {
+        "taovm-cli-for-test"
+    };
+    let candidate = debug.join("examples").join(name);
     assert!(
         candidate.is_file(),
-        "taovm-cli.exe not found at {}; run `cargo build -p taovm-cli -p taovm-mcp` first",
+        "the Cargo-built test CLI is missing at {}; run `cargo test --workspace` or \
+         `cargo test -p taovm-mcp` (both build package examples), not a bare \
+         `cargo test --test ...`",
         candidate.display()
     );
     candidate
@@ -481,22 +498,31 @@ fn start_host(root: &VerifyRoot) -> Session {
 ///
 /// The code is never printed by this harness; it is registered as a secret so a
 /// later failure transcript is redacted. `kind` selects the CLI or MCP identity,
-/// and each uses its own client home.
-fn pair_identity(host: &mut Session, root: &VerifyRoot, home: &Path, kind: &str) {
+/// `home` is that identity's directory, and `label` is the name the user gives the
+/// client (it must match the MCP configuration). Each client is one identity, so
+/// one approval and one revocation affect exactly that client.
+fn pair_identity(
+    host: &mut Session,
+    root: &VerifyRoot,
+    home: &Path,
+    kind: &str,
+    label: Option<&str>,
+) {
     let exe = cli_exe();
-    let mut pair = Session::spawn(
-        "pair",
-        &exe,
-        &[
-            "pair".to_owned(),
-            "--kind".to_owned(),
-            kind.to_owned(),
-            "--data-root".to_owned(),
-            root.data().display().to_string(),
-            "--client-home".to_owned(),
-            home.display().to_string(),
-        ],
-    );
+    let mut args = vec![
+        "pair".to_owned(),
+        "--kind".to_owned(),
+        kind.to_owned(),
+        "--data-root".to_owned(),
+        root.data().display().to_string(),
+        "--client-home".to_owned(),
+        home.display().to_string(),
+    ];
+    if let Some(label) = label {
+        args.push("--client-label".to_owned());
+        args.push(label.to_owned());
+    }
+    let mut pair = Session::spawn("pair", &exe, &args);
     let line = pair.wait_for("配对码：", Duration::from_secs(20));
     let code = line
         .split('：')
@@ -639,7 +665,7 @@ fn external_cli_and_mcp_flow() {
     );
 
     // 4. One-time pairing, then an idempotent repeat.
-    pair_identity(&mut host, &root, &cli_home, "cli");
+    pair_identity(&mut host, &root, &cli_home, "cli", None);
     let (status, stdout, _) = run_cli(
         &exe,
         &[
@@ -954,7 +980,23 @@ fn external_cli_and_mcp_flow() {
     );
     println!("[evidence] 人类输出 status 成功");
 
-    // 9. MCP: unpaired identity is refused at call time, discovery still works.
+    // 9. MCP without a client identity is refused at startup. One shared default
+    //    would let a single approval authorize every MCP host, so the server
+    //    requires the same selector the snippet carries.
+    let mut unlabelled = Session::spawn(
+        "mcp-unlabelled",
+        Path::new(env!("CARGO_BIN_EXE_taovm-mcp")),
+        &["--data-root".to_owned(), data_arg.clone()],
+    );
+    unlabelled.wait_for_stderr("--client-label", Duration::from_secs(10));
+    let status = unlabelled.finish(Duration::from_secs(10));
+    assert!(
+        !status.success(),
+        "an MCP server without a client identity must not start"
+    );
+    println!("[evidence] 未命名的 MCP 客户端被拒绝启动（不共享默认身份）");
+
+    // 10. MCP: unpaired identity is refused at call time, discovery still works.
     let mut mcp = Session::spawn(
         "mcp",
         Path::new(env!("CARGO_BIN_EXE_taovm-mcp")),
@@ -963,6 +1005,8 @@ fn external_cli_and_mcp_flow() {
             data_arg.clone(),
             "--client-home".to_owned(),
             mcp_home_arg.clone(),
+            "--client-label".to_owned(),
+            "codex".to_owned(),
         ],
     );
     let init = json!({
@@ -981,6 +1025,25 @@ fn external_cli_and_mcp_flow() {
         answer["result"]["serverInfo"]["name"],
         json!("taovm"),
         "{answer}"
+    );
+    // The instructions are part of the AI-visible context: they must carry the
+    // identity selector (so the user can pair this exact client) and must never
+    // repeat a host path.
+    let instructions = answer["result"]["instructions"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(instructions.contains("--client-label"), "{instructions}");
+    assert!(
+        instructions.contains("codex"),
+        "the configured client name must be visible: {instructions}"
+    );
+    assert!(
+        !instructions.contains(&data_arg),
+        "instructions leaked the data root: {instructions}"
+    );
+    assert!(
+        !instructions.contains(&mcp_home_arg),
+        "instructions leaked the client home: {instructions}"
     );
     mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 
@@ -1033,15 +1096,30 @@ fn external_cli_and_mcp_flow() {
     mcp.send(&call(3, "vm_list", json!({})).to_string());
     let refused = mcp.wait_json(3, Duration::from_secs(20));
     assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
+    let refused_text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(refused_text.contains("PAIRING_REQUIRED"), "{refused}");
+    // Tool text is copied into an AI transcript: it may name the identity selector
+    // (so the user can pair this exact client) but never a host path.
     assert!(
-        refused["result"]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("PAIRING_REQUIRED")),
-        "{refused}"
+        refused_text.contains("--client-home"),
+        "the refusal must name this client's identity: {refused_text}"
+    );
+    assert!(
+        !refused_text.contains(&data_arg),
+        "tool text leaked the data root: {refused_text}"
+    );
+    assert!(
+        !refused_text.contains(&mcp_home_arg),
+        "tool text leaked the client home: {refused_text}"
     );
 
-    // 10. Pair the MCP identity separately, then call real tools.
-    pair_identity(&mut host, &root, &mcp_home, "mcp");
+    // 11. Pair the MCP identity separately, then call real tools.
+    pair_identity(&mut host, &root, &mcp_home, "mcp", Some("codex"));
+    // The user-approved name is the one they configured; it is display and revoke
+    // scope only, never an authorization input.
+    host.wait_for("已批准客户端 codex", Duration::from_secs(10));
     mcp.send(&call(4, "host_info", json!({})).to_string());
     let info = mcp.wait_json(4, Duration::from_secs(20));
     let info_text = info["result"]["content"][0]["text"]
@@ -1058,6 +1136,29 @@ fn external_cli_and_mcp_flow() {
         redact_ids(info_text)
     );
     println!("[evidence] MCP host_info 成功（标识已隐去）");
+
+    // A second host started from the same configuration must not run: one
+    // identity is one client, so a copied config fails loudly instead of
+    // sharing this approval. The pairing CLI still works (different lock).
+    let mut duplicate = Session::spawn(
+        "mcp-duplicate",
+        Path::new(env!("CARGO_BIN_EXE_taovm-mcp")),
+        &[
+            "--data-root".to_owned(),
+            data_arg.clone(),
+            "--client-home".to_owned(),
+            mcp_home_arg.clone(),
+            "--client-label".to_owned(),
+            "codex".to_owned(),
+        ],
+    );
+    duplicate.wait_for_stderr("另一个进程使用", Duration::from_secs(10));
+    let status = duplicate.finish(Duration::from_secs(10));
+    assert!(
+        !status.success(),
+        "a duplicate MCP client identity must not start"
+    );
+    println!("[evidence] 重复的 MCP 身份被拒启动（一个身份一个客户端）");
 
     mcp.send(&call(5, "vm_list", json!({})).to_string());
     let listed = mcp.wait_json(5, Duration::from_secs(20));
@@ -1177,6 +1278,23 @@ fn external_cli_and_mcp_flow() {
         mcp.send(&call(probe_id, "host_capabilities", json!({})).to_string());
         let probe = mcp.wait_json(probe_id, Duration::from_secs(120));
         if probe["result"]["isError"] == json!(false) {
+            // The host report crosses the protocol boundary: no host absolute path
+            // (PowerShell executable, volume root, ICD manifests) may reach the
+            // client, while the provenance is still a plain file name.
+            let text = probe["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                !text.contains(":\\\\"),
+                "host report leaked an absolute path: {}",
+                redact_ids(text)
+            );
+            assert!(
+                text.contains("\"powershell_host\": \"pwsh.exe\"")
+                    || text.contains("\"powershell_host\": \"powershell.exe\""),
+                "the trusted PowerShell host must be reduced to a file name: {}",
+                redact_ids(text)
+            );
             break;
         }
         let text = probe["result"]["content"][0]["text"]

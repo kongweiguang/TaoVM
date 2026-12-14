@@ -160,7 +160,9 @@ fn create_identity(
     ClientIdentity::load_or_create(&IdentityOptions::new(
         root.home(name),
         kind,
-        identity::LABEL_MCP,
+        // The fixture name is also the display label, mirroring the product rule
+        // that each client is configured with a distinguishable name.
+        name,
     ))
 }
 
@@ -548,6 +550,59 @@ async fn takeover_and_revocation_are_enforced_per_client() {
     stop_host(host).await;
 }
 
+/// A self-reported label is display-only: calls are attributed to the label the
+/// user approved, not to whatever the client claims on a new connection.
+///
+/// Why this is a security regression: "authorize by the name the client reports"
+/// would let any same-user process present itself as an already-approved client.
+/// The registry record (secret plus approved label) is the only source here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_reported_label_does_not_change_authorization() {
+    let root = TempRoot::new("label-authenticity");
+    let host = start_host(&root).await;
+    pair_identity(&root, &host.console, "mcp-label", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let identity = ClientIdentity::load(&root.home("mcp-label"))
+        .expect("load identity")
+        .expect("identity");
+
+    // `RawConnection::hello` presents the label "raw", which the user never
+    // approved. Authentication still succeeds through the secret, and the
+    // manager must keep using the approved label.
+    let mut raw = RawConnection::connect(&root).await;
+    let (nonce, answer) = raw.hello(&identity).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Challenge { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    raw.authenticate(&identity, &nonce, &server_nonce).await;
+    raw.send(&wire::ClientFrame::Request {
+        n: 1,
+        op: "control_status".to_owned(),
+        args: serde_json::Value::Null,
+    })
+    .await;
+    let answer = raw.recv().await.expect("status response");
+    match answer {
+        wire::ServerFrame::Response {
+            n: 1,
+            ok: true,
+            data,
+            ..
+        } => {
+            assert_eq!(
+                data["caller"]["label"],
+                serde_json::json!("mcp-label"),
+                "the approved label must be used, not the hello label"
+            );
+        }
+        other => panic!("unexpected status answer: {other:?}"),
+    }
+    drop(raw);
+    stop_host(host).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn long_capability_probe_is_cancellable_and_leaves_the_host_usable() {
     let root = TempRoot::new("cancel");
@@ -666,6 +721,16 @@ impl RawConnection {
         wire::write_frame(&mut self.writer, frame)
             .await
             .expect("send frame");
+    }
+
+    /// Write raw bytes without framing.
+    ///
+    /// Used to split one frame across the moment a running request finishes, so
+    /// the server's read future is dropped after it consumed part of the frame.
+    async fn write_raw(&mut self, bytes: &[u8]) {
+        use tokio::io::AsyncWriteExt as _;
+        self.writer.write_all(bytes).await.expect("raw write");
+        self.writer.flush().await.expect("raw flush");
     }
 
     /// Receive one frame; `None` means the manager closed the connection.
@@ -1694,6 +1759,80 @@ async fn a_disconnect_during_a_write_keeps_it_tracked_and_does_not_commit() {
     stop_backend_host(task, &console).await;
 }
 
+/// A frame that is partially read when a request finishes must not lose bytes.
+///
+/// Why: the request loop races the next-frame read with the running request, and
+/// `tokio::select!` drops the losing future. `read_until` leaves already-read
+/// bytes only in the buffer it was given; with a local buffer the rest of the
+/// frame would be parsed on its own and close the connection as `BAD_FRAME`.
+///
+/// The partial frame is deliberately large: writing it must be drained by the
+/// server (a named pipe buffer is much smaller), so the read future provably holds
+/// a prefix when the request completes. This is the integration-level guard; the
+/// frame-level invariant is asserted deterministically in `src/tests.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_frame_survives_a_finished_request() {
+    let root = TempRoot::new("partial-frame");
+    let (backend, mut control) = slow_write_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    pair_identity(&root, &console, "raw-partial", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let identity = ClientIdentity::load(&root.home("raw-partial"))
+        .expect("load identity")
+        .expect("identity");
+
+    let mut raw = RawConnection::connect(&root).await;
+    let (nonce, answer) = raw.hello(&identity).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Challenge { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    raw.authenticate(&identity, &nonce, &server_nonce).await;
+    raw.send(&wire::ClientFrame::Request {
+        n: 1,
+        op: "vm_create".to_owned(),
+        args: create_args("半帧"),
+    })
+    .await;
+    control.wait_started().await;
+
+    let pad = "x".repeat(96 * 1024);
+    let frame = format!("{{\"t\":\"cancel\",\"n\":1,\"pad\":\"{pad}\"}}");
+    let split = frame.len() - 1;
+    raw.write_raw(frame.as_bytes().get(..split).expect("prefix"))
+        .await;
+
+    control.release();
+    let response = raw.recv().await.expect("response for request 1");
+    assert!(
+        matches!(response, wire::ServerFrame::Response { n: 1, .. }),
+        "unexpected response: {response:?}"
+    );
+
+    // Completing the frame must be parsed as the cancel, not as a truncated line.
+    raw.write_raw(frame.as_bytes().get(split..).expect("suffix"))
+        .await;
+    raw.write_raw(b"\n").await;
+
+    raw.send(&wire::ClientFrame::Request {
+        n: 2,
+        op: "control_status".to_owned(),
+        args: serde_json::Value::Null,
+    })
+    .await;
+    let answer = raw.recv().await.expect("response for request 2");
+    match answer {
+        wire::ServerFrame::Response { n: 2, ok, .. } => {
+            assert!(ok, "the connection must stay usable")
+        }
+        other => panic!("a lost frame prefix closed the connection: {other:?}"),
+    }
+
+    drop(raw);
+    stop_backend_host(task, &console).await;
+}
+
 /// Host paths and share paths must not reach the AI channel, even though the
 /// workbench stores them. The machine is created with the workbench path (the
 /// control channel cannot express a share), and a bridged adapter is refused at
@@ -1977,12 +2116,11 @@ async fn client_config_from_a_non_default_root_contains_that_root() {
     let root = TempRoot::new("中文 空格 数据根");
     let host = start_host(&root).await;
     let canonical = pipe::canonical_root(&root.data()).expect("canonical root");
-    let config = host.console.client_config();
+    let config = host.console.client_config(Some("codex"));
     assert_eq!(config.data_root, canonical.display().to_string());
     let parsed: serde_json::Value = serde_json::from_str(&config.json).expect("valid json");
-    let args = parsed["mcpServers"]["taovm"]["args"]
-        .as_array()
-        .expect("args array");
+    let entry = &parsed["mcpServers"]["taovm-codex"];
+    let args = entry["args"].as_array().expect("args array");
     assert!(
         args.iter()
             .any(|arg| arg == &serde_json::json!("--data-root")),
@@ -1992,6 +2130,25 @@ async fn client_config_from_a_non_default_root_contains_that_root() {
         args.iter()
             .any(|arg| arg == &serde_json::json!(config.data_root)),
         "data root not in args: {args:?}"
+    );
+    // The name is the identity selector: it must be in the snippet so two MCP
+    // clients configured from this page cannot end up with one grant.
+    assert!(
+        args.iter().any(|arg| arg == &serde_json::json!("codex")),
+        "client label not in args: {args:?}"
+    );
+
+    // Without a name the snippet is a template that the MCP server refuses.
+    let template = host.console.client_config(None);
+    let template_json: serde_json::Value =
+        serde_json::from_str(&template.json).expect("valid json");
+    assert!(
+        template_json["mcpServers"]["taovm-<客户端名称>"]["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .any(|arg| arg == &serde_json::json!("<客户端名称>")),
+        "template must keep the placeholder: {template_json}"
     );
 
     let pair_hint = host.console.pair_hint();
@@ -2138,7 +2295,17 @@ async fn pairing_hint_carries_the_canonical_root() {
     let host = start_host(&root).await;
     let canonical = pipe::canonical_root(&root.data()).expect("canonical");
     let client = client_for(&root, "hint-client", identity::KIND_CLI).expect("client");
-    assert_eq!(client.pair_hint(), pipe::cli_pair_hint(&canonical));
+    // The hint names the exact identity as well as the root: with one identity per
+    // client, a root-only hint would pair a different directory.
+    let pair_hint = client.pair_hint();
+    assert!(
+        pair_hint.starts_with("taovm-cli pair --kind cli --client-home "),
+        "{pair_hint}"
+    );
+    assert!(
+        pair_hint.contains(&format!("\"{}\"", canonical.display())),
+        "{pair_hint}"
+    );
 
     let error = client
         .call(ControlOp::VmList, Value::Null, CancelToken::new())
@@ -2181,10 +2348,10 @@ async fn relative_root_is_canonicalized_for_config_and_pairing_hint() {
         backend,
     )
     .expect("open host with a relative root");
-    let config = host.console().client_config();
+    let config = host.console().client_config(Some("codex"));
     assert_eq!(config.data_root, canonical.display().to_string());
     let parsed: serde_json::Value = serde_json::from_str(&config.json).expect("valid json");
-    let args = parsed["mcpServers"]["taovm"]["args"]
+    let args = parsed["mcpServers"]["taovm-codex"]["args"]
         .as_array()
         .expect("args array");
     assert!(

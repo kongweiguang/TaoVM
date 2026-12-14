@@ -162,8 +162,12 @@ pub struct SettingsView {
     control: Arc<dyn LocalControlHost>,
     control_page: control::ControlPageState,
     /// Cached client snippet: computing it checks the sibling executable on disk,
-    /// which must not happen on every render.
+    /// which must not happen on every render. It is rebuilt when the client-name
+    /// field changes, because the name is part of the snippet's identity selector.
     client_config: taovm_application::ControlClientConfig,
+    /// Name of the MCP client this snippet is for. Each client needs its own name
+    /// so it gets its own identity and can be approved and revoked separately.
+    client_name_input: Entity<InputState>,
     /// Pairing code typed by the user. It is never filled from the client and is
     /// cleared after a completed approval.
     pair_code_input: Entity<InputState>,
@@ -176,6 +180,7 @@ pub struct SettingsView {
     firmware_input: Entity<InputState>,
     _search_subscription: Subscription,
     _pair_code_subscription: Subscription,
+    _client_name_subscription: Subscription,
 }
 
 impl SettingsView {
@@ -200,8 +205,14 @@ impl SettingsView {
         let pair_code_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("例如 ABCD-EFGH（显示在客户端窗口）")
         });
+        // The client name is the identity selector in the copied snippet. Empty by
+        // default: a shared default name is exactly what lets one approval cover
+        // every MCP host, so the user has to name each client explicitly.
+        let client_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 codex、claude-desktop（每个客户端不同）")
+        });
         let control_snapshot = control.snapshot();
-        let client_config = control.client_config();
+        let client_config = control.client_config(None);
         let runtime_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("例如 D:\\TaoVM\\runtimes\\stambha-hosted\\preview.3")
@@ -233,6 +244,19 @@ impl SettingsView {
                 // frame has to follow the field.
                 InputEvent::Change => cx.notify(),
                 _ => {}
+            },
+        );
+        // Rebuild the snippet for the name being typed. The name is the identity
+        // selector, so the preview must follow the field; rebuilding on change
+        // keeps render free of the sibling-executable check.
+        let client_name_subscription = cx.subscribe_in(
+            &client_name_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_client_config(cx);
+                    cx.notify();
+                }
             },
         );
         let focus_handle = cx.focus_handle();
@@ -293,6 +317,7 @@ impl SettingsView {
                 ..control::ControlPageState::default()
             },
             client_config,
+            client_name_input,
             pair_code_input,
             clear_pair_code_pending: false,
             host_probe: host_environment::HostEnvironmentState::default(),
@@ -301,7 +326,24 @@ impl SettingsView {
             firmware_input,
             _search_subscription: subscription,
             _pair_code_subscription: pair_code_subscription,
+            _client_name_subscription: client_name_subscription,
         }
+    }
+
+    /// Rebuild the MCP snippet for the client name currently in the field.
+    ///
+    /// Calls into the host so the executable lookup and the JSON stay in one place
+    /// (the page never builds a launch command itself). An empty field keeps the
+    /// `<客户端名称>` template, which `taovm-mcp` rejects, so copying it before
+    /// naming the client fails loudly instead of sharing one identity.
+    fn refresh_client_config(&mut self, cx: &mut Context<Self>) {
+        let name = self.client_name_input.read(cx).value().trim().to_owned();
+        let label = if name.is_empty() {
+            None
+        } else {
+            Some(name.as_str())
+        };
+        self.client_config = self.control.client_config(label);
     }
 
     /// Start one read-only probe on the background executor.

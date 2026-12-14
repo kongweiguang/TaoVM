@@ -6784,6 +6784,7 @@ dependencies = [
  "rmcp",
  "serde_json",
  "taovm-application",
+ "taovm-cli",
  "taovm-control",
  "tokio",
 ]

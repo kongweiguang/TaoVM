@@ -632,7 +632,8 @@ impl SettingsView {
                             .line_height(px(17.))
                             .text_color(cx.theme().foreground)
                             .child(format!(
-                                "{}（{}）请求长期操作全部现有和新建虚拟机，剩余 {} 秒。",
+                                "{}（{}）请求长期操作全部现有和新建虚拟机，剩余 {} 秒。\
+                                 名称来自该客户端的启动配置，只用于区分与撤销；批准依据是下面这个配对码。",
                                 pending.label, pending.kind, pending.expires_in_seconds
                             )),
                     )
@@ -676,8 +677,9 @@ impl SettingsView {
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(
-                            "当前没有等待批准的配对请求。在客户端运行 taovm-cli pair --kind mcp，\
-                             把客户端窗口显示的配对码输入这里并批准；客户端不能自行批准。",
+                            "当前没有等待批准的配对请求。让该客户端运行 taovm-cli pair --kind mcp \
+                             --client-label <它配置里的名称>（显式目录再用 --client-home），\
+                             把客户端显示的配对码输入这里并批准；名称只用于区分，授权由配对码决定。",
                         ),
                 );
             }
@@ -816,8 +818,26 @@ impl SettingsView {
     }
 
     /// Client configuration snippet. Copied to the clipboard, never fetched.
+    ///
+    /// The name is the identity selector: the snippet carries it as
+    /// `--client-label`, so each client gets its own identity and can be approved
+    /// and revoked on its own. Two clients deliberately need two names; an empty
+    /// field keeps a visible placeholder that the MCP server refuses to run with.
     pub(super) fn render_control_client_config(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = vec![
+        let name = self.client_name_input.read(cx).value().trim().to_owned();
+        let named = !name.is_empty();
+        let identity_row = if named {
+            format!("--client-label {name}")
+        } else {
+            "--client-label <客户端名称>".to_owned()
+        };
+        let rows = vec![
+            fact_row(
+                cx,
+                "身份选择",
+                identity_row,
+                "每个客户端一个名称；名称只用于区分与撤销，不参与授权，授权由配对码与密钥决定。",
+            ),
             fact_row(
                 cx,
                 "数据根",
@@ -828,29 +848,57 @@ impl SettingsView {
                 cx,
                 "MCP 配置片段",
                 self.client_config.json.clone(),
-                "粘贴到客户端的 mcpServers 配置中；标准输出只承载 MCP 协议帧。",
+                "每个客户端单独复制一份；粘贴到该客户端的 mcpServers 配置中。标准输出只承载 MCP 协议帧。",
+            ),
+            fact_row(
+                cx,
+                "服务程序",
+                self.client_config
+                    .command
+                    .clone()
+                    .unwrap_or_else(|| "未找到 taovm-mcp".to_owned()),
+                "与本工作台同目录的 taovm-mcp；未找到时片段中的路径需要换成实际安装位置。",
             ),
         ];
-        match &self.client_config.command {
-            Some(command) => rows.push(fact_row(
+        let mut body = v_flex().w_full().gap_3().child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(120.))
+                        .text_size(px(11.5))
+                        .font_semibold()
+                        .child("客户端名称"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.client_name_input).small()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("每个客户端不同"),
+                ),
+        );
+        if !named {
+            body = body.child(components::notice_panel(
                 cx,
-                "服务程序",
-                command.clone(),
-                "与本工作台同目录的 taovm-mcp。",
-            )),
-            None => rows.push(fact_row(
-                cx,
-                "服务程序",
-                "未找到 taovm-mcp",
-                "该构建未输出 MCP 服务程序；配置片段中的路径需要换成实际安装位置。",
-            )),
+                "先给这个客户端起一个名称",
+                "名称是身份选择器：每个 MCP 客户端用不同名称，才能分别批准与撤销。\
+                 留空时下面的片段是模板，taovm-mcp 会拒绝启动，不会让多个客户端共用一份授权。",
+            ));
         }
-        section(
+        body.child(section(
             cx,
             "连接本地客户端",
             "客户端以 stdio 启动 taovm-mcp；它本身不是第二个管理器，每次调用都经本机通道确认授权。",
             rows,
-        )
+        ))
+        .into_any_element()
     }
 
     /// Permission boundary: what a grant covers and what it never covers.

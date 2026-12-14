@@ -214,6 +214,31 @@ impl ControlError {
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(codes::INVALID_REQUEST, message)
     }
+
+    /// Replace already-known absolute path strings in the user-facing text.
+    ///
+    /// Why this exists: an MCP tool result is copied into an AI transcript, and
+    /// host paths are user context that the channel does not expose (see
+    /// `machine_view`, which hides share/image paths). Pairing hints and identity
+    /// errors are still built from local paths, so the MCP adapter removes the
+    /// exact strings it knows before returning the error.
+    ///
+    /// This is not path detection: only the caller-supplied strings are replaced,
+    /// so unrelated text stays intact and a path the caller did not name cannot be
+    /// revealed by this function. Codes and retryability are preserved for
+    /// scripts; only display text changes.
+    pub fn with_paths_redacted(mut self, paths: &[(String, &'static str)]) -> Self {
+        for (needle, placeholder) in paths {
+            if needle.is_empty() {
+                continue;
+            }
+            self.message = self.message.replace(needle.as_str(), placeholder);
+            if let Some(hint) = self.hint.as_mut() {
+                *hint = hint.replace(needle.as_str(), placeholder);
+            }
+        }
+        self
+    }
 }
 
 impl fmt::Display for ControlError {
@@ -580,22 +605,44 @@ pub fn proof_matches(expected: &str, actual: &str) -> bool {
 /// Read one frame. `Ok(None)` means the peer closed the connection cleanly.
 ///
 /// The size cap is enforced before deserialization so an oversized line cannot
-/// allocate a huge buffer or reach the parser. `read_until` is cancel-safe, which
-/// matters because the request loop reads the next frame concurrently with a
-/// running request to observe `cancel`.
+/// allocate a huge buffer or reach the parser. The buffer is local, so this form
+/// must only be used where the future is never dropped mid-read (handshakes and
+/// non-racing request reads). A read that can be cancelled by `select!` must use
+/// [`read_frame_into`] with a caller-owned buffer.
 pub async fn read_frame<T, R>(reader: &mut R) -> Result<Option<T>, ControlError>
 where
     T: serde::de::DeserializeOwned,
     R: AsyncBufRead + Unpin,
 {
     let mut buffer = Vec::new();
+    read_frame_into(reader, &mut buffer).await
+}
+
+/// Read one frame into a caller-owned buffer.
+///
+/// Why the buffer is an argument: `AsyncBufReadExt::read_until` is cancel-safe
+/// only for the buffer it is given. Tokio may drop a read future that loses a
+/// `select!` race, and bytes already copied into a local `Vec` would be lost
+/// while the reader has consumed them — the next frame would then be parsed from
+/// a truncated line. Keeping the bytes in the caller's buffer means a cancelled
+/// read can be retried and continues where it stopped.
+///
+/// The function leaves the buffer empty after a complete frame or a fatal error
+/// (parse, size or truncation); an I/O error is terminal for the connection and may
+/// leave bytes behind. Partial bytes otherwise stay in place only when the caller
+/// stopped waiting (the future was dropped); the next call appends to them.
+pub async fn read_frame_into<T, R>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<T>, ControlError>
+where
+    T: serde::de::DeserializeOwned,
+    R: AsyncBufRead + Unpin,
+{
     loop {
-        let read = reader
-            .read_until(b'\n', &mut buffer)
-            .await
-            .map_err(|error| {
-                ControlError::new(codes::BAD_FRAME, format!("读取控制通道失败：{error}"))
-            })?;
+        let read = reader.read_until(b'\n', buffer).await.map_err(|error| {
+            ControlError::new(codes::BAD_FRAME, format!("读取控制通道失败：{error}"))
+        })?;
         if read == 0 {
             // A clean EOF between frames is a normal client disconnect. EOF in
             // the middle of a frame is a truncated message and must not be
@@ -603,12 +650,14 @@ where
             if buffer.is_empty() {
                 return Ok(None);
             }
+            buffer.clear();
             return Err(ControlError::new(
                 codes::BAD_FRAME,
                 "消息在换行前结束，连接已关闭",
             ));
         }
         if buffer.len() > MAX_FRAME_BYTES {
+            buffer.clear();
             return Err(ControlError::new(
                 codes::FRAME_TOO_LARGE,
                 format!("单条消息超过 {MAX_FRAME_BYTES} 字节上限"),
@@ -625,10 +674,12 @@ where
     if let Some(stripped) = body.strip_suffix(b"\r") {
         body = stripped;
     }
-    serde_json::from_slice(body).map(Some).map_err(|error| {
+    let frame = serde_json::from_slice(body).map(Some).map_err(|error| {
         ControlError::new(codes::BAD_FRAME, format!("消息格式不正确：{error}"))
             .with_hint("控制通道使用每行一个 JSON 对象；字段名与协议版本必须匹配")
-    })
+    });
+    buffer.clear();
+    frame
 }
 
 /// Write one frame and flush it. A frame above the cap is refused locally so a

@@ -13,12 +13,12 @@
 
 use crate::{
     codes,
-    identity::ClientIdentity,
+    identity::{self, ClientIdentity},
     pipe,
     wire::{
         CANCEL_GRACE, ClientFrame, ControlError, ControlOp, DEFAULT_REQUEST_TIMEOUT,
         HANDSHAKE_TIMEOUT, MAX_REQUEST_TIMEOUT, PAIRING_POLL, PAIRING_TTL, PROTOCOL_VERSION,
-        PairState, ServerFrame, auth_proof, fresh_nonce, read_frame, write_frame,
+        PairState, ServerFrame, auth_proof, fresh_nonce, write_frame,
     },
 };
 use serde_json::Value;
@@ -101,9 +101,34 @@ impl ControlClient {
         &self.data_root
     }
 
-    /// `taovm-cli pair` hint carrying this client's canonical root.
+    /// `taovm-cli pair` hint for this client's identity.
+    ///
+    /// Why it names the identity: with one identity per client, a hint that only
+    /// carried `--data-root` would pair whichever identity the CLI default points
+    /// at, and the running client would stay unpaired. A derived identity is named
+    /// by `--client-label`; an explicit directory is named by `--client-home`.
     pub fn pair_hint(&self) -> String {
-        pipe::cli_pair_hint(&self.data_root)
+        format!(
+            "taovm-cli pair --kind {} {} --data-root {}",
+            self.identity.kind(),
+            self.identity_selector(),
+            pipe::quoted_data_root(&self.data_root)
+        )
+    }
+
+    /// `--client-label` or `--client-home` selecting exactly this identity.
+    ///
+    /// A label is used only when this home is the one the same label derives, so
+    /// the pairing CLI resolves to the same directory instead of a sibling.
+    fn identity_selector(&self) -> String {
+        let derived = identity::default_client_home(self.identity.kind())
+            .ok()
+            .map(|base| identity::client_home_for_label(&base, self.identity.label()));
+        if derived.as_deref() == Some(self.identity.home()) {
+            format!("--client-label \"{}\"", self.identity.label())
+        } else {
+            format!("--client-home \"{}\"", self.identity.home().display())
+        }
     }
 
     /// Effective per-request deadline after clamping.
@@ -351,9 +376,13 @@ impl ControlClient {
     {
         let mut deadline = Instant::now() + self.timeout;
         let mut cancel_sent_by: Option<&'static str> = None;
+        // The answer read is raced with the deadline and the caller's token. Keep
+        // partial bytes outside the future so a lost race cannot swallow half a
+        // frame and turn the real answer into a protocol error.
+        let mut buffer = Vec::new();
         loop {
             tokio::select! {
-                frame = read_bounded(reader, MAX_REQUEST_TIMEOUT) => {
+                frame = read_bounded_into(reader, MAX_REQUEST_TIMEOUT, &mut buffer) => {
                     match frame? {
                         Some(ServerFrame::Response { ok: true, data, .. }) => return Ok(data),
                         Some(ServerFrame::Response { ok: false, error, .. }) => {
@@ -408,7 +437,24 @@ async fn read_bounded<R>(
 where
     R: AsyncBufRead + Unpin,
 {
-    match timeout(limit, read_frame(reader)).await {
+    let mut buffer = Vec::new();
+    read_bounded_into(reader, limit, &mut buffer).await
+}
+
+/// Read one server frame with a deadline, keeping partial bytes in `buffer`.
+///
+/// Same reason as the server's buffered read: this future is raced in
+/// `await_response`, and a dropped `read_until` would lose the bytes it already
+/// copied into a local buffer.
+async fn read_bounded_into<R>(
+    reader: &mut R,
+    limit: Duration,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<ServerFrame>, ControlError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    match timeout(limit, crate::wire::read_frame_into(reader, buffer)).await {
         Ok(result) => result,
         Err(_) => Err(
             ControlError::new(codes::MANAGER_UNAVAILABLE, "等待管理器应答超时")

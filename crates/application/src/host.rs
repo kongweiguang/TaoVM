@@ -22,7 +22,13 @@
 //!
 //! Privacy: reports never contain host names, user names, MAC/IP addresses,
 //! credentials or volume serial numbers. Only the last path component of an
-//! explicitly supplied runtime/firmware asset is echoed back.
+//! explicitly supplied runtime/firmware asset is echoed back by the probe itself.
+//!
+//! The local report still carries the trusted PowerShell executable path and the
+//! data volume root so the settings page can diagnose a fallback install. Those
+//! are host context: [`HostReport::control_view`] is the redacted copy that crosses
+//! the CLI/MCP control channel, where a path could otherwise reach an AI
+//! transcript. The view keeps the measured facts and the final path components.
 
 use serde::{Deserialize, Serialize};
 
@@ -225,6 +231,180 @@ impl HostReport {
             }
         }
         (blocking, warning, info)
+    }
+
+    /// Redacted copy for the control channel (CLI/MCP clients).
+    ///
+    /// Why: the local settings page needs the exact measured text, including the
+    /// trusted PowerShell path and the data volume, to explain a fallback install.
+    /// The control channel publishes to local clients whose results may be copied
+    /// into an AI transcript, where a directory layout is user context — the same
+    /// rule `machine_view` follows for share and image paths. This method is the
+    /// one boundary that removes them; the original report is never mutated.
+    ///
+    /// Rules:
+    /// * path-valued fields keep only the final component (PowerShell executable,
+    ///   Vulkan ICD manifests, runtime/firmware file paths);
+    /// * the data volume root becomes a placeholder while capacity facts stay;
+    /// * free-text reasons, notes, advisory evidence and WHPX notes have absolute
+    ///   path runs masked, because a failed probe embeds the interpreter path.
+    pub fn control_view(&self) -> Self {
+        let mut view = self.clone();
+        view.host = redact_outcome(view.host, |host| {
+            host.powershell_host = host.powershell_host.as_deref().and_then(display_name);
+        });
+        view.cpu = redact_outcome(view.cpu, |_| {});
+        view.memory = redact_outcome(view.memory, |_| {});
+        view.data_disk = redact_outcome(view.data_disk, |disk| {
+            disk.root = VOLUME_PLACEHOLDER.to_owned();
+        });
+        view.whpx = redact_outcome(view.whpx, |whpx| {
+            whpx.note = whpx.note.as_deref().map(mask_absolute_paths);
+        });
+        view.graphics.adapters = redact_outcome(view.graphics.adapters, |_| {});
+        view.graphics.vulkan_loader = redact_outcome(view.graphics.vulkan_loader, |loader| {
+            loader.registered_icd_manifests = loader
+                .registered_icd_manifests
+                .iter()
+                .map(|manifest| {
+                    display_name(manifest.as_str()).unwrap_or_else(|| PATH_PLACEHOLDER.to_owned())
+                })
+                .collect();
+        });
+        view.graphics.vulkan = redact_outcome(view.graphics.vulkan, |_| {});
+        view.network.adapters = redact_outcome(view.network.adapters, |_| {});
+        view.network.npcap = redact_outcome(view.network.npcap, |_| {});
+        view.network.bridge = redact_outcome(view.network.bridge, |_| {});
+        if let Some(runtime) = view.runtime.as_mut() {
+            runtime.reason = runtime.reason.as_deref().map(mask_absolute_paths);
+            for key_file in &mut runtime.key_files {
+                key_file.path = redact_path_text(&key_file.path);
+            }
+            if let Some(integrity) = runtime.integrity.as_mut() {
+                integrity.missing = integrity
+                    .missing
+                    .iter()
+                    .map(|path| redact_path_text(path.as_str()))
+                    .collect();
+                integrity.unreadable = integrity
+                    .unreadable
+                    .iter()
+                    .map(|path| redact_path_text(path.as_str()))
+                    .collect();
+                integrity.rejected_paths = integrity
+                    .rejected_paths
+                    .iter()
+                    .map(|path| redact_path_text(path.as_str()))
+                    .collect();
+                for mismatch in &mut integrity.mismatched {
+                    mismatch.path = redact_path_text(&mismatch.path);
+                }
+            }
+        }
+        for firmware in &mut view.firmware {
+            firmware.reason = firmware.reason.as_deref().map(mask_absolute_paths);
+        }
+        for advisory in &mut view.advisories {
+            advisory.message = mask_absolute_paths(&advisory.message);
+            advisory.basis = advisory
+                .basis
+                .iter()
+                .map(|item| mask_absolute_paths(item.as_str()))
+                .collect();
+        }
+        view.notes = view
+            .notes
+            .iter()
+            .map(|note| mask_absolute_paths(note.as_str()))
+            .collect();
+        view
+    }
+}
+
+/// Placeholder for a removed absolute path in the control-channel report.
+const PATH_PLACEHOLDER: &str = "<路径>";
+/// Placeholder for the data volume root; capacity facts remain visible.
+const VOLUME_PLACEHOLDER: &str = "<数据卷>";
+
+/// Last non-empty component of a path-like string, without touching the file
+/// system. Returns the input unchanged when it has no separator (e.g. `pwsh.exe`).
+fn display_name(path: &str) -> Option<String> {
+    path.rsplit(['\\', '/'])
+        .find(|part| !part.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether a token starts with an unambiguous Windows absolute root.
+///
+/// Why not a general path parser: this runs on probe diagnostics, and only an
+/// absolute root identifies a host layout. A relative fragment carries no host
+/// context by itself, so masking it would damage the message without a benefit.
+fn is_absolute_root(token: &str) -> bool {
+    // Free text may wrap a path in quotes or brackets; the root check must not be
+    // defeated by one leading punctuation character.
+    let token = token.trim_start_matches(['"', '\'', '(', '（', '[', '「', '“', '<']);
+    let bytes = token.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return bytes[2] == b'\\' || bytes[2] == b'/';
+    }
+    token.starts_with("\\\\")
+}
+
+/// Mask absolute-path runs in free text.
+///
+/// Tokens are split on spaces so surrounding prose is kept. When a token starts
+/// with an absolute root, following tokens that still look path-like (contain a
+/// separator) are masked as well, so `C:\Program Files\PowerShell\7\pwsh.exe`
+/// does not leave a `Files\PowerShell\7\pwsh.exe` fragment. No absolute path
+/// survives; ordinary prose stays intact.
+fn mask_absolute_paths(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut inside_absolute_path = false;
+    for (index, token) in text.split(' ').enumerate() {
+        if index > 0 {
+            output.push(' ');
+        }
+        let continuation = inside_absolute_path && (token.contains('\\') || token.contains('/'));
+        if is_absolute_root(token) || continuation {
+            output.push_str(PATH_PLACEHOLDER);
+            inside_absolute_path = true;
+        } else {
+            output.push_str(token);
+            inside_absolute_path = false;
+        }
+    }
+    output
+}
+
+/// A structured path in the control view.
+///
+/// Absolute paths keep only the final component; relative manifest paths are kept
+/// unless they contain an absolute run (which the generic mask handles).
+fn redact_path_text(path: &str) -> String {
+    if is_absolute_root(path) {
+        display_name(path).unwrap_or_else(|| PATH_PLACEHOLDER.to_owned())
+    } else {
+        mask_absolute_paths(path)
+    }
+}
+
+/// Apply a field redaction to an available value and mask absolute paths in the
+/// reason of an unavailable/unknown result. Measurement state is preserved.
+fn redact_outcome<T>(outcome: Outcome<T>, redact: impl FnOnce(&mut T)) -> Outcome<T> {
+    match outcome {
+        Outcome::Available { mut value } => {
+            redact(&mut value);
+            Outcome::Available { value }
+        }
+        Outcome::Unavailable { reason } => Outcome::Unavailable {
+            reason: mask_absolute_paths(&reason),
+        },
+        Outcome::Unknown { reason } => Outcome::Unknown {
+            reason: mask_absolute_paths(&reason),
+        },
     }
 }
 
@@ -757,5 +937,128 @@ mod tests {
         let mut empty = HostProbeRequest::new().with_runtime_dir("   ");
         empty.normalize();
         assert!(empty.inspects_no_asset());
+    }
+
+    /// The control-channel view must remove host paths but keep measurements and
+    /// provenance.
+    ///
+    /// Why: `host_capabilities` is published to CLI/MCP clients and may be copied
+    /// into an AI transcript. The PowerShell executable path, the data volume root
+    /// and the Vulkan ICD manifest paths are host context; the settings page keeps
+    /// the original report so a fallback install remains diagnosable.
+    #[test]
+    fn control_view_removes_host_paths_but_keeps_measurements() {
+        let report = HostReport {
+            schema: REPORT_SCHEMA.to_owned(),
+            generated_at_unix_ms: 1,
+            duration_ms: 2,
+            host: Outcome::available(HostFacts {
+                os_caption: "Windows 11".to_owned(),
+                os_version: "10.0".to_owned(),
+                os_build: Some(26_100),
+                os_update_build_revision: None,
+                os_display_version: None,
+                os_arch: "64-bit".to_owned(),
+                process_arch: "x86_64".to_owned(),
+                powershell_host: Some("C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_owned()),
+                powershell_source: Some(PowerShellHost::Pwsh7Msi),
+                powershell_version: Some("7.7.0".to_owned()),
+                powershell_edition: Some("Core".to_owned()),
+            }),
+            cpu: Outcome::unavailable("未测"),
+            memory: Outcome::unknown("C:\\Windows\\System32 读取失败"),
+            data_disk: Outcome::available(DiskFacts {
+                root: "D:".to_owned(),
+                total_bytes: 2,
+                free_bytes: 1,
+                file_system: Some("NTFS".to_owned()),
+                source: DiskSource::Explicit,
+            }),
+            whpx: Outcome::unknown(
+                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe 超时",
+            ),
+            graphics: GraphicsFacts {
+                adapters: Outcome::available(Vec::new()),
+                vulkan_loader: Outcome::available(VulkanLoader {
+                    present: true,
+                    version: Some("1.4".to_owned()),
+                    registered_icd_manifests: vec![
+                        "C:\\Windows\\System32\\DriverStore\\FileRepository\\igvk64.json"
+                            .to_owned(),
+                    ],
+                }),
+                vulkan: Outcome::unknown("未枚举"),
+            },
+            network: NetworkFacts {
+                adapters: Outcome::unknown("未测"),
+                npcap: Outcome::unknown("未测"),
+                bridge: Outcome::unknown("未测"),
+                nat: NatFacts {
+                    requires_host_adapter: false,
+                    requires_npcap: false,
+                },
+            },
+            runtime: None,
+            firmware: Vec::new(),
+            advisories: vec![Advisory {
+                severity: AdvisorySeverity::Info,
+                code: "test".to_owned(),
+                message: "见 C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_owned(),
+                basis: vec!["路径 C:\\Windows\\System32 不应外传".to_owned()],
+            }],
+            notes: vec![
+                "只读探测".to_owned(),
+                "无法启动 C:\\Program Files\\PowerShell\\7\\pwsh.exe".to_owned(),
+            ],
+        };
+
+        let view = report.control_view();
+        assert_eq!(
+            view.host
+                .value()
+                .and_then(|host| host.powershell_host.as_deref()),
+            Some("pwsh.exe")
+        );
+        assert_eq!(
+            view.data_disk.value().map(|disk| disk.root.as_str()),
+            Some("<数据卷>")
+        );
+        let loader = view.graphics.vulkan_loader.value().expect("loader");
+        assert_eq!(
+            loader.registered_icd_manifests,
+            vec!["igvk64.json".to_owned()]
+        );
+        assert!(
+            view.notes
+                .iter()
+                .all(|note| !note.contains("C:\\") && !note.contains("Files\\PowerShell")),
+            "notes still contain a path: {:?}",
+            view.notes
+        );
+        assert!(view.notes.iter().any(|note| note.contains("<路径>")));
+        assert!(!view.memory.reason().unwrap_or_default().contains("C:\\"));
+        assert!(!view.whpx.reason().unwrap_or_default().contains("C:\\"));
+        assert!(!view.advisories[0].message.contains("C:\\"));
+        assert!(
+            view.advisories[0]
+                .basis
+                .iter()
+                .all(|item| !item.contains("C:\\"))
+        );
+        // Measurements and provenance survive the redaction.
+        assert_eq!(view.data_disk.value().map(|disk| disk.total_bytes), Some(2));
+        assert_eq!(
+            view.host.value().and_then(|host| host.powershell_source),
+            Some(PowerShellHost::Pwsh7Msi)
+        );
+        // The local report is not mutated: the UI keeps the exact path.
+        assert!(report.notes[1].contains("C:\\Program Files"));
+        assert_eq!(
+            report
+                .host
+                .value()
+                .and_then(|host| host.powershell_host.as_deref()),
+            Some("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
+        );
     }
 }

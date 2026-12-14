@@ -195,7 +195,7 @@ fn print_check(command: &Command) {
         "AI control: 默认关闭；由工作台托管本地控制通道，可在 设置 → AI 与 MCP 中启用并逐个配对客户端"
     );
     println!(
-        "MCP: taovm-mcp --stdio 经本机命名管道调用同一管理器；本检查不启动通道、不配对、不调用客户端"
+        "MCP: taovm-mcp --stdio（每个客户端再加 --client-label）经本机命名管道调用同一管理器；本检查不启动通道、不配对、不调用客户端"
     );
     println!(
         "desktop: 安装阶段与正常运行共用的 QMP screendump 单帧窗口；关闭窗口不停止虚拟机，正常运行的启停/暂停/重启在机器页"
@@ -263,24 +263,30 @@ fn run_app(root: PathBuf) {
     // Start the control host before the window so the CLI/MCP can already find it,
     // and keep the entry closed: running the workbench is not consent to AI
     // control. A startup failure does not stop the workbench; the settings page
-    // shows the reason and the rest of the app keeps working.
+    // shows the actual reason and the rest of the app keeps working.
+    //
+    // The host thread binds the Tokio named pipe inside its own runtime; the GPUI
+    // main thread has no reactor, so this call only waits (bounded) for the
+    // handshake. Never call `ManagerHost::open` here directly.
     let control_options = HostOptions::with_output(
         manager.data_root().clone(),
         manager.startup_notices(),
         |line| eprintln!("[control] {line}"),
     );
-    let control_service = match ControlService::start(control_options, backend.clone()) {
-        Ok(service) => Some(Arc::new(service)),
-        Err(error) => {
-            notices.push(format!("本地控制通道未启动：{}", error.render()));
-            None
-        }
-    };
+    let (control_service, control_failure) =
+        match ControlService::start(control_options, backend.clone()) {
+            Ok(service) => (Some(Arc::new(service)), None),
+            Err(error) => {
+                let rendered = error.render();
+                notices.push(format!("本地控制通道未启动：{rendered}"));
+                (None, Some(rendered))
+            }
+        };
     let control: Arc<dyn LocalControlHost> = match control_service.clone() {
         Some(service) => service,
         None => Arc::new(UnavailableControlHost::new(
-            "本地控制通道未能启动",
-            "查看启动提示，修复数据目录或占用同名通道的程序后重新打开工作台",
+            control_failure.unwrap_or_else(|| "本地控制通道未能启动".to_owned()),
+            "修复启动提示中的问题后重新打开工作台；数据目录与同名通道必须在当前 Windows 用户下可用",
             manager.data_root(),
         )),
     };

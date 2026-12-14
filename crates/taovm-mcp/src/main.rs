@@ -53,9 +53,14 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     data_root: Option<PathBuf>,
 
-    /// 客户端身份目录。省略时使用 %LOCALAPPDATA%\TaoVM\control\mcp（与 CLI 分开）
+    /// 客户端身份目录。省略时由 --client-label 派生一个稳定目录
     #[arg(long, value_name = "DIR")]
     client_home: Option<PathBuf>,
+
+    /// 客户端名称（必填，除非给了 --client-home）。每个 MCP 客户端使用不同名称，
+    /// 才能分别批准与撤销；名称不参与授权，授权由配对码与密钥决定。
+    #[arg(long, value_name = "名称")]
+    client_label: Option<String>,
 
     /// 单个请求时限（毫秒，上限 90000）
     #[arg(long, value_name = "MS", default_value_t = 60_000)]
@@ -70,6 +75,15 @@ struct Args {
 struct TaovmMcp {
     data_root: PathBuf,
     client_home: PathBuf,
+    /// Name of this MCP client. Used when the identity is created and shown to
+    /// the user at approval; it never decides authorization.
+    client_label: String,
+    /// Path-free `--client-*` selector for pairing hints and server instructions.
+    identity_selector: String,
+    /// Absolute strings that must not appear in a tool result. The MCP result is
+    /// copied into an AI transcript, so the data root and this client's identity
+    /// directory are replaced with placeholders (see `with_paths_redacted`).
+    private_paths: Vec<(String, &'static str)>,
     timeout: Duration,
 }
 
@@ -80,6 +94,9 @@ impl Clone for TaovmMcp {
         Self {
             data_root: self.data_root.clone(),
             client_home: self.client_home.clone(),
+            client_label: self.client_label.clone(),
+            identity_selector: self.identity_selector.clone(),
+            private_paths: self.private_paths.clone(),
             timeout: self.timeout,
         }
     }
@@ -88,21 +105,46 @@ impl Clone for TaovmMcp {
 impl TaovmMcp {
     /// Resolve defaults once at startup. A missing environment is reported here
     /// instead of failing on the first tool call with a confusing message.
+    ///
+    /// The identity is resolved through the same helper the pairing CLI uses, so a
+    /// named client always gets the same directory in both processes. There is no
+    /// shared MCP default: one identity per client is what makes per-client
+    /// approval and revocation real.
     fn from_args(args: Args) -> Result<Self, String> {
         let data_root = match args.data_root {
             Some(root) => root,
             None => pipe::default_root().map_err(|error| error.render())?,
         };
-        let client_home = match args.client_home {
-            Some(home) => home,
-            // The MCP entry owns its own default identity, separate from the CLI.
-            None => {
-                identity::default_client_home(identity::KIND_MCP).map_err(|error| error.render())?
-            }
+        let explicit_home = args.client_home.clone();
+        let (client_home, client_label) = identity::resolve_identity_home(
+            identity::KIND_MCP,
+            explicit_home.clone(),
+            args.client_label.as_deref(),
+        )
+        .map_err(|error| error.render())?;
+        // The hint cannot carry a real path: it becomes tool text, which an AI
+        // transcript records. An explicit home is therefore shown as a placeholder
+        // the user fills from their own MCP configuration.
+        let identity_selector = match explicit_home {
+            Some(_) => format!(
+                "--client-home <该客户端配置中的身份目录> --client-label \"{client_label}\""
+            ),
+            None => format!("--client-label \"{client_label}\""),
         };
+        let mut private_paths = vec![(data_root.display().to_string(), "<数据目录>")];
+        if let Ok(canonical) = pipe::canonical_root(&data_root) {
+            let text = canonical.display().to_string();
+            if !private_paths.iter().any(|(known, _)| *known == text) {
+                private_paths.push((text, "<数据目录>"));
+            }
+        }
+        private_paths.push((client_home.display().to_string(), "<客户端身份目录>"));
         Ok(Self {
             data_root,
             client_home,
+            client_label,
+            identity_selector,
+            private_paths,
             timeout: Duration::from_millis(args.timeout_ms.clamp(1, 90_000)),
         })
     }
@@ -111,6 +153,9 @@ impl TaovmMcp {
     ///
     /// Identity loading and path canonicalization touch the filesystem, so they
     /// run on the blocking pool; the request itself is async and cancellable.
+    /// Every failure is redacted before it becomes a tool result: the error text
+    /// is copied into an AI transcript, where this machine's paths are user
+    /// context the channel does not reveal anywhere else.
     async fn call(
         &self,
         op: ControlOp,
@@ -119,32 +164,55 @@ impl TaovmMcp {
     ) -> Result<Value, ControlError> {
         let home = self.client_home.clone();
         let data_root = self.data_root.clone();
+        let label = self.client_label.clone();
         let timeout = self.timeout;
-        let identity = tokio::task::spawn_blocking(move || {
+        let prepared = tokio::task::spawn_blocking(move || {
             let identity = ClientIdentity::load_or_create(&identity::IdentityOptions::new(
                 home,
                 identity::KIND_MCP,
-                identity::LABEL_MCP,
+                &label,
             ))?;
             ControlClient::new(&data_root, identity, timeout)
         })
         .await
         .map_err(|error| {
-            ControlError::new(codes::INTERNAL, format!("客户端初始化失败：{error}"))
-        })??;
-        identity.call(op, arguments, cancel).await
+            self.redact(ControlError::new(
+                codes::INTERNAL,
+                format!("客户端初始化失败：{error}"),
+            ))
+        })?;
+        let client = prepared.map_err(|error| self.redact(error))?;
+        client
+            .call(op, arguments, cancel)
+            .await
+            .map_err(|error| self.redact(error))
     }
 
-    /// Pairing command for this server's data root.
+    /// Remove this process's absolute host paths from a tool result.
     ///
-    /// The MCP server gets the same `--data-root` its client uses; a hint without
-    /// it would send the user to the default root and the CLI would fail to find
-    /// this manager. The path is canonical when available and always quoted.
+    /// The manager's machine views already withhold paths; this closes the text
+    /// channel left by pairing/identity errors. Only the exact strings this client
+    /// knows are replaced, so the message keeps its meaning without leaking a
+    /// directory layout into an AI transcript.
+    fn redact(&self, error: ControlError) -> ControlError {
+        error.with_paths_redacted(&self.private_paths)
+    }
+
+    /// Directory that owns this client's identity (used by the process lock).
+    fn identity_home(&self) -> &std::path::Path {
+        &self.client_home
+    }
+
+    /// Pairing command for this server's identity, without host paths.
+    ///
+    /// The data root is deliberately not printed: it is already in the MCP
+    /// configuration the user wrote, and repeating it would put an absolute path
+    /// into every AI-visible refusal. The selector names the exact identity so the
+    /// pairing CLI cannot create a second, unrelated one.
     fn pair_hint(&self) -> String {
-        let root = pipe::canonical_root(&self.data_root).unwrap_or_else(|_| self.data_root.clone());
         format!(
-            "taovm-cli pair --kind mcp --data-root {}",
-            pipe::quoted_data_root(&root)
+            "taovm-cli pair --kind mcp {}（--data-root 使用本 MCP 配置中的同一目录）",
+            self.identity_selector
         )
     }
 }
@@ -184,7 +252,7 @@ fn tool_catalog() -> Vec<Tool> {
 fn tool_description(op: ControlOp) -> String {
     let boundary = match op {
         ControlOp::HostCapabilities => {
-            "。只读系统探测，可能耗时数秒；同一时间只允许一次。取消会中止探测。"
+            "。只读系统探测，可能耗时数秒；同一时间只允许一次。取消会中止探测。报告不返回宿主绝对路径：PowerShell 只留文件名，数据卷与 Vulkan 清单用占位符或末级名称。"
         }
         ControlOp::VmStart => {
             "。启动由用例的真实预检决定：缺少运行时、安装介质或 Ready 证据时返回结构化拒绝，不会伪造运行状态。"
@@ -332,9 +400,11 @@ impl ServerHandler for TaovmMcp {
                 "TaoVM 本地 MCP：虚拟机配置管理、电源请求、任务查询、镜像库与安装状态（只读）与能力发现。\
                  AI 控制入口默认关闭；未启用时调用返回 AI_CONTROL_STOPPED，用户需在 TaoVM 设置 → AI 与 MCP 中启用。\
                  本服务不自配对：未配对时返回 PAIRING_REQUIRED，用户需运行 {pair_hint} 并在设置页输入配对码批准。\
+                 本实例的客户端名称是 \"{label}\"；名称只用于用户区分与撤销该客户端，不参与授权，授权由用户批准的配对码与密钥决定。\
                  电源请求由用例的真实预检决定：未绑定运行时、未完成安装或宿主不支持时返回结构化拒绝，不会伪造运行状态；\
                  用 host_info 或 control_status 的 engine 字段确认本构建接入了哪个运行引擎。\
                  安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘与任意宿主命令不在接口范围内，需要用户单独确认。",
+                label = self.client_label,
             ))
     }
 
@@ -450,6 +520,17 @@ fn main() -> ExitCode {
         }
     };
     runtime.block_on(async move {
+        // Claim this client identity for the process lifetime. Two hosts started
+        // from the same configuration must not silently share one grant; the
+        // second one fails here with a message naming the fix. The pairing CLI
+        // does not take this lock, so the user can still approve this identity.
+        let _instance = match identity::InstanceLock::acquire(server.identity_home()) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("taovm-mcp 启动失败：{}", error.render());
+                return ExitCode::from(1);
+            }
+        };
         eprintln!(
             "taovm-mcp {} 已启动（stdio）；数据目录由本地控制通道定位",
             env!("CARGO_PKG_VERSION")
@@ -594,5 +675,66 @@ mod tests {
         assert_eq!(structured["ok"], json!(false));
         assert_eq!(structured["error"]["code"], json!("PAIRING_REQUIRED"));
         assert_eq!(structured["error"]["hint"], json!("先运行 taovm-cli pair"));
+    }
+
+    /// The pairing hint and the server instructions are AI-visible text, so they
+    /// must name the identity selector and never repeat a host path.
+    ///
+    /// An explicit identity directory is shown as a placeholder: the user wrote
+    /// that path in their own MCP configuration, so repeating it would leak a
+    /// directory layout into every transcript without adding information.
+    #[test]
+    fn identity_selector_never_contains_a_host_path() {
+        let server = TaovmMcp::from_args(Args {
+            data_root: Some(PathBuf::from("D:\\Temp\\taovm-root")),
+            client_home: Some(PathBuf::from("D:\\Temp\\taovm-home")),
+            client_label: Some("codex".to_owned()),
+            timeout_ms: 1_000,
+            stdio: true,
+        })
+        .expect("config");
+        let hint = server.pair_hint();
+        assert!(hint.contains("--client-label \"codex\""), "{hint}");
+        assert!(hint.contains("--client-home"), "{hint}");
+        assert!(!hint.contains("D:\\Temp"), "{hint}");
+    }
+
+    /// No shared default MCP identity: starting without a label or a home must be
+    /// refused before any tool call, so one approval cannot cover every host.
+    #[test]
+    fn mcp_without_an_identity_selector_is_refused() {
+        let error = TaovmMcp::from_args(Args {
+            data_root: Some(PathBuf::from("D:\\Temp\\taovm-root")),
+            client_home: None,
+            client_label: None,
+            timeout_ms: 1_000,
+            stdio: true,
+        })
+        .err()
+        .expect("a default MCP identity must not exist");
+        assert!(error.contains("--client-label"), "{error}");
+    }
+
+    /// Known host paths in a client error are replaced before the error becomes a
+    /// tool result; codes survive so automation still branches on them.
+    #[test]
+    fn tool_errors_redact_known_host_paths() {
+        let server = TaovmMcp::from_args(Args {
+            data_root: Some(PathBuf::from("D:\\Temp\\taovm-root")),
+            client_home: Some(PathBuf::from("D:\\Temp\\taovm-home")),
+            client_label: Some("codex".to_owned()),
+            timeout_ms: 1_000,
+            stdio: true,
+        })
+        .expect("config");
+        let error = ControlError::new("MANAGER_UNAVAILABLE", "无法连接 D:\\Temp\\taovm-root")
+            .with_hint("先运行 taovm-cli host --data-root D:\\Temp\\taovm-root，并使用 D:\\Temp\\taovm-home");
+        let redacted = server.redact(error);
+        assert_eq!(redacted.code(), "MANAGER_UNAVAILABLE");
+        assert!(!redacted.message().contains("D:\\Temp"), "{redacted}");
+        assert!(
+            !redacted.hint().unwrap_or_default().contains("D:\\Temp"),
+            "{redacted}"
+        );
     }
 }

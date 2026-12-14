@@ -53,7 +53,10 @@ pub use args::*;
 pub use client::{ControlClient, HandshakeOutcome, PairOutcome};
 pub use console::ConsoleCommand;
 pub use dispatch::DispatchContext;
-pub use identity::{ClientIdentity, IdentityOptions};
+pub use identity::{
+    ClientIdentity, IDENTITY_LOCK_FILE, INSTANCE_LOCK_FILE, IdentityOptions, InstanceLock,
+    client_home_for_label, normalize_client_label, resolve_identity_home,
+};
 pub use registry::{ClientRegistry, PublicClient};
 pub use server::{HostConsole, HostOptions, HostReportSummary, ManagerHost};
 pub use service::{ControlService, UnavailableControlHost};

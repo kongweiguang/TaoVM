@@ -7,7 +7,7 @@
 
 ## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库、P07e HTTPS 下载、P08b/P09 运行环境与恢复预检、P09d 安装执行接入、P10 正常生命周期、P15b CLI/MCP 控制）
 
-P15b 新增本地控制面与三个入口：`taovm-control` 提供命名管道、一次性配对、DPAPI 保护的长期授权、操作目录与桌面宿主线程；`taovm-cli` 与 `taovm-mcp` 都是经该通道调用同一批 `WorkbenchBackend` 用例的客户端。桌面工作台托管通道，并在“设置 → AI 与 MCP”提供真实的启用、逐客户端配对、撤销、一键停止与恢复入口；入口默认关闭，客户端无法自行批准。`manager-instance.lock` 保证同一数据根只允许一个管理器。控制接口覆盖虚拟机配置、电源请求、任务、能力、镜像库与安装状态（只读）；安装与破坏性重试仍必须由用户在机器页面逐项确认。电源请求由用例的真实预检决定：Windows x64 已接入运行引擎，但机器仍需完成 `Ready` 安装并绑定运行时；`host_info.engine.available=true` 只说明构建接入了引擎，不代替机器级门禁，未就绪时返回用例自身原因而不是“引擎不可用”。通道名由数据根与当前 Windows 用户的 DPAPI 通道令牌派生，连接前还要提交同一令牌的证明；其他账户无法解密或冒充，也不依赖“默认 DACL 已加固”这一未验证假设。设置页复制的 MCP 配置和配对提示总是使用 `pipe::canonical_root` 的规范绝对路径（相对根会规范化，空格/中文按需加引号），从其他 cwd 启动的客户端也不会选错根。`taovm-cli host` 在 stdin 结束时主动关闭通道；关闭不等待未结束的 accept/管道 I/O（桌面宿主最多等 2 秒）。细节见[本地控制与配对](.updeng/docs/business/本地控制与配对.md)与[本地 CLI 与 MCP 控制接口](.updeng/docs/integrations/本地%20CLI%20与%20MCP%20控制接口.md)。
+P15b 新增本地控制面与三个入口：`taovm-control` 提供命名管道、一次性配对、DPAPI 保护的长期授权、操作目录与桌面宿主线程；`taovm-cli` 与 `taovm-mcp` 都是经该通道调用同一批 `WorkbenchBackend` 用例的客户端。桌面工作台托管通道，并在“设置 → AI 与 MCP”提供真实的启用、逐客户端配对、撤销、一键停止与恢复入口；入口默认关闭，客户端无法自行批准。**每个 MCP 客户端一份身份**：片段带 `--client-label <名称>`，MCP 用名称派生出稳定目录；没有共享默认身份，未命名时拒绝启动，所以 Codex、Claude Desktop、Cursor 可以分别批准、分别撤销。名称只用于区分与撤销，授权仍由配对码与密钥决定。`manager-instance.lock` 保证同一数据根只允许一个管理器。控制接口覆盖虚拟机配置、电源请求、任务、能力、镜像库与安装状态（只读）；安装与破坏性重试仍必须由用户在机器页面逐项确认。电源请求由用例的真实预检决定：Windows x64 已接入运行引擎，但机器仍需完成 `Ready` 安装并绑定运行时；`host_info.engine.available=true` 只说明构建接入了引擎，不代替机器级门禁，未就绪时返回用例自身原因而不是“引擎不可用”。通道名由数据根与当前 Windows 用户的 DPAPI 通道令牌派生，连接前还要提交同一令牌的证明；其他账户无法解密或冒充，也不依赖“默认 DACL 已加固”这一未验证假设。设置页复制的 MCP 配置带规范绝对数据根（相对根会规范化，空格/中文按需加引号），从其他 cwd 启动的客户端也不会选错根；MCP 工具结果与 instructions 不回传数据根/身份目录等宿主绝对路径，配对提示只给身份选择器与“数据根用本配置中的同一目录”；`host_capabilities` 只发布脱敏报告（PowerShell 仅文件名、数据卷占位符、Vulkan 清单末级名、自由文本绝对路径为 `<路径>`）。首次生成身份由 `identity.lock` 文件锁串行化，跨进程也只会有一个 client_id；同一身份目录同时只允许一个 MCP 进程（`instance.lock`），复制同一份配置启动第二个宿主会被拒绝并提示换名称。`taovm-cli host` 在 stdin 结束时主动关闭通道；关闭不等待未结束的 accept/管道 I/O（桌面宿主最多等 2 秒）。桌面宿主线程在自己的 Tokio 运行时内绑定命名管道，`ControlService::start` 从 GPUI 主线程有界等待并确认后才开始服务，因此启动、退出和同根重开都不会在无 reactor 的 UI 线程创建 Tokio 资源。细节见[本地控制与配对](.updeng/docs/business/本地控制与配对.md)与[本地 CLI 与 MCP 控制接口](.updeng/docs/integrations/本地%20CLI%20与%20MCP%20控制接口.md)。
 
 P07b 新增产品镜像库 crate 与原生接线：`taovm-images` 负责 IPSW 清单识别、流式 SHA-256 与独立引用库；`taovm-application` 新增镜像读模型/导入端口，`taovm-manager` 是唯一适配器，`taovm-ui` 的镜像库页与四步建机第二步只调用应用端口。导入、哈希、目录扫描与重定位都在 GPUI 后台执行器运行，有阶段进度、取消与失败重试。P07b 阶段只接本地 IPSW 引用，不复制、不删除真实镜像；网络下载由 P07e 单独接入。
 
@@ -98,7 +98,7 @@ P04 已实现：
 - `taovm-manager`：唯一装配层；打开数据根并占用实例锁、修复投影、执行恢复、构造 `MachineService` 与运行引擎适配器（Windows x64 为 `WorkbenchEngine`，其余宿主为 `NoEngine`），并向 UI 暴露 `WorkbenchBackend`；偏好文件读写也在后台执行。
 - `xtask`：成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 只依赖应用/领域/管理器，不依赖基础设施。
 
-未验证/未实现：真实 macOS 安装与启动、ISO 镜像的识别与入库（ISO 可下载但不入库）、桌面/单应用窗口、共享目录与快照、SSH、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入、P07e HTTPS 下载/托管复制与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 实现运行时导入、无盘 QMP 与恢复预检/准备，P09d 接入介质制作与恢复监督，但真实 `stela-dev`、QEMU/WHPX、首帧、设置助理和 Apple 签名尚未验证，不写成可用。P10d 已接入正常运行引擎，但启动仍需一台已 `Ready` 安装并绑定运行时的机器；未就绪时返回用例自身原因（缺运行时/介质/证据），状态保持已关机。P15b 的 CLI/MCP 可执行程序与本地控制通道已构建，并通过进程内与真实子进程用例（含通道令牌、用户证明、stdin EOF 关闭、非默认数据根配置、外部 CLI+MCP 链路）；但真实第三方 MCP 客户端、桌面设置页点击路径、第二个 Windows 账户的负向验收与真实 `Ready` 安装后的经通道启动/停止尚未执行；自定义管道 DACL 未实现，不能写成“DACL 已加固”。“保存配置”不会创建安装任务。
+未验证/未实现：真实 macOS 安装与启动、ISO 镜像的识别与入库（ISO 可下载但不入库）、桌面/单应用窗口、共享目录与快照、SSH、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入、P07e HTTPS 下载/托管复制与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 实现运行时导入、无盘 QMP 与恢复预检/准备，P09d 接入介质制作与恢复监督，但真实 `stela-dev`、QEMU/WHPX、首帧、设置助理和 Apple 签名尚未验证，不写成可用。P10d 已接入正常运行引擎，但启动仍需一台已 `Ready` 安装并绑定运行时的机器；未就绪时返回用例自身原因（缺运行时/介质/证据），状态保持已关机。P15b 的 CLI/MCP 可执行程序与本地控制通道已构建，并通过（返工前）进程内与真实子进程用例（含通道令牌、用户证明、stdin EOF 关闭、非默认数据根配置、外部 CLI+MCP 链路）；P15c 返工新增逐客户端 MCP 身份、文件层首次生成锁、读帧取消保留半帧与 MCP 路径脱敏，相关回归由主控复跑。真实第三方 MCP 客户端、桌面设置页点击路径、第二个 Windows 账户的负向验收与真实 `Ready` 安装后的经通道启动/停止尚未执行；自定义管道 DACL 未实现，不能写成“DACL 已加固”。“保存配置”不会创建安装任务。
 
 未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。宿主探测在 P06a 隔离目录与本机真实运行时上只读复跑过，并确认使用官方商店 PowerShell 7.7；设置页可见交互、取消、Esc 关闭与真实点击仍需原生窗口验收。
 
@@ -123,7 +123,7 @@ cargo test -p taovm-restore
 cargo test -p taovm-images
 cargo test -p taovm-images --test real_ipsw -- --ignored --nocapture
 cargo test -p taovm-control
-cargo test -p taovm-mcp --test external_client -- --nocapture
+cargo test -p taovm-mcp
 cargo build -p taovm-desktop -p taovm-cli -p taovm-mcp
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -245,10 +245,10 @@ cargo build -p taovm-desktop -p taovm-cli -p taovm-mcp
 3. `taovm-cli pair --data-root $root --client-home $cliHome` 打印配对码；在宿主窗口输入该码 → “配对已批准”；再次 `vm list` 成功。
 4. `vm create --name <名称> --guest linux` → 成功；`vm start <id>` → 未绑定运行时/未完成安装的拒绝（状态仍为 `STOPPED`），不会声称引擎不可用；`status` 的“运行引擎：”行说明已接入的引擎。
 5. 宿主窗口输入 `takeover` → 写入被拒（`AI_CONTROL_STOPPED`）、读取仍成功；`resume` 恢复；`revoke all` 后 CLI 退出码 2、`AUTHORIZATION_REVOKED`。
-6. `taovm-cli pair --kind mcp --client-home $mcpHome` 配对 MCP 身份；用 `--data-root $root --client-home $mcpHome` 启动 `taovm-mcp.exe --stdio`，`initialize` → `tools/list`（16 个）→ `tools/call` 可调。
+6. `taovm-cli pair --kind mcp --client-home $mcpHome --client-label codex` 配对 MCP 身份（管理器显示“已批准客户端 codex”）；用 `--data-root $root --client-home $mcpHome --client-label codex` 启动 `taovm-mcp.exe --stdio`，`initialize` → `tools/list`（16 个）→ `tools/call` 可调。另一个 MCP 客户端用不同名称与目录即可独立配对与撤销；不给名称/目录的 MCP 进程拒绝启动。
 7. `quit` 后宿主退出码 0；在同一数据根重新 `host`，入口重新关闭、授权仍有效。
 
-自动化复跑：`cargo test -p taovm-control`、`cargo test -p taovm-control --test control_channel` 与 `cargo test -p taovm-mcp --test external_client -- --nocapture`（后者需先构建 `taovm-cli`/`taovm-mcp`，只使用测试自建临时根与两个临时 client home，输出已隐去配对码与标识）。
+自动化复跑：`cargo test -p taovm-control`、`cargo test -p taovm-control --test control_channel` 与 `cargo test -p taovm-mcp`（或 `cargo test --workspace`）。外部链路用例使用 Cargo 为 `taovm-mcp` 构建的 test-only example `taovm-cli-for-test` 和 `taovm-mcp` 本体，二者在同一次 `cargo test` 中从当前源码构建，不再依赖 `target/debug/taovm-cli.exe`；只使用测试自建临时根与两个临时 client home，输出已隐去配对码与标识。
 
 ## 主控实机验收路径（P05）
 

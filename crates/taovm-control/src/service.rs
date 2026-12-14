@@ -12,9 +12,13 @@
 //!
 //! Constraints:
 //!
-//! * The pipe is claimed synchronously in [`ControlService::start`], before the
-//!   thread exists, so a second host for the same data root fails at a point the
-//!   caller can still report instead of losing a race silently.
+//! * The host thread owns the Tokio runtime and claims the pipe **inside** that
+//!   runtime. The desktop main thread has no reactor, so creating a Tokio named
+//!   pipe there used to panic with "there is no reactor running" on every fresh
+//!   data root. `start` now waits (bounded) for the thread to report the bound
+//!   host, preserving fail-fast errors without entering a runtime on the UI
+//!   thread. The thread only starts serving after `start` acknowledges, so a
+//!   timed-out caller cannot leave an orphan host holding the pipe.
 //! * A failed host start does not stop the workbench: the page shows the reason
 //!   and the manager keeps working with AI control off.
 //! * Shutdown is explicit and bounded (`shutdown`): stop accepting, cancel
@@ -45,6 +49,31 @@ use taovm_application::{
 /// handle is detached and process exit closes the pipe.
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Upper bound on how long [`ControlService::start`] waits for the host thread to
+/// bind the pipe and report back.
+///
+/// The work is local (canonicalize, read the protected authorization file, create
+/// the named pipe). The bound exists so a stuck filesystem or a hung DPAPI call
+/// becomes a diagnosable startup failure instead of a frozen desktop; on timeout
+/// the thread is told to release the pipe and exit. The desktop calls `start`
+/// before opening the window, so it must not wait indefinitely.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Marks the host as stopped on every thread exit, including a panic.
+///
+/// Why a guard instead of explicit stores: a panic in the host loop would skip a
+/// trailing store, leaving the settings page and status bar showing a live
+/// channel. The guard makes the flag truthful on the normal path, startup errors
+/// and unwinds alike; the `done` receiver still reports the exit separately.
+struct HostThreadState(Arc<AtomicBool>);
+
+impl Drop for HostThreadState {
+    /// The host is no longer serving once this thread is gone.
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A running control host and its user-channel handle.
 pub struct ControlService {
     console: HostConsole,
@@ -59,22 +88,29 @@ pub struct ControlService {
 }
 
 impl ControlService {
-    /// Claim the pipe and start the serving thread for this data root.
+    /// Start the host thread and wait (bounded) for it to claim the pipe.
     ///
     /// The backend must be the manager's own `WorkbenchBackend`: every client
-    /// request is routed into the same use cases the desktop uses. A startup
-    /// failure (busy pipe, unreadable authorization file) is returned unchanged so
-    /// the settings page can name it.
+    /// request is routed into the same use cases the desktop uses. Binding the
+    /// Tokio named pipe happens on the host thread, inside its runtime, because
+    /// the GPUI main thread has no reactor. A startup failure (busy pipe,
+    /// unreadable authorization file, runtime failure) is reported by the thread
+    /// and returned unchanged so the settings page can name it.
+    ///
+    /// Handshake: the thread sends the console, then waits for an acknowledgement
+    /// before serving. If the caller times out or drops the channels, the thread
+    /// drops the bound host and releases the pipe instead of leaving a host nobody
+    /// can enable, revoke or stop.
     pub fn start(
         options: HostOptions,
         backend: Arc<dyn WorkbenchBackend>,
     ) -> Result<Self, ControlError> {
-        let host = ManagerHost::open(options, backend)?;
-        let console = host.console();
         let running = Arc::new(AtomicBool::new(true));
         let failure = Arc::new(Mutex::new(None));
         let thread_running = running.clone();
         let thread_failure = failure.clone();
+        let (started_tx, started_rx) = mpsc::channel::<Result<HostConsole, ControlError>>();
+        let (accepted_tx, accepted_rx) = mpsc::channel::<()>();
         // A done channel (not a bare join) lets `shutdown` bound the wait. If the
         // thread panics, the sender drops and the receiver sees `Disconnected`.
         let (done_tx, done_rx) = mpsc::channel();
@@ -82,21 +118,59 @@ impl ControlService {
             // Named so a debugging tool can tell the control thread from a worker.
             .name("taovm-control-host".to_owned())
             .spawn(move || {
+                // Sets `running` false on every exit path, including a panic.
+                let _host_state = HostThreadState(thread_running.clone());
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        record_failure(
-                            &thread_failure,
-                            &thread_running,
+                        let error = ControlError::new(
+                            crate::codes::INTERNAL,
                             format!("无法启动控制通道运行时：{error}"),
                         );
+                        let _ = started_tx.send(Err(error.clone()));
+                        record_failure(&thread_failure, &thread_running, error.render());
                         let _ = done_tx.send(());
                         return;
                     }
                 };
+                // The named pipe is a Tokio resource and needs a reactor. Enter
+                // the host runtime for this synchronous open; the desktop caller
+                // has no runtime and must not be required to create one.
+                let host = {
+                    let _entered = runtime.enter();
+                    ManagerHost::open(options, backend)
+                };
+                let host = match host {
+                    Ok(host) => host,
+                    Err(error) => {
+                        let _ = started_tx.send(Err(error.clone()));
+                        record_failure(&thread_failure, &thread_running, error.render());
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                };
+                let console = host.console();
+                if started_tx.send(Ok(console)).is_err() {
+                    // The caller returned before receiving the console (timeout
+                    // or a panic). Release the pipe rather than serving a host
+                    // nobody can control.
+                    drop(host);
+                    runtime.shutdown_background();
+                    let _ = done_tx.send(());
+                    return;
+                }
+                if accepted_rx.recv_timeout(STARTUP_TIMEOUT).is_err() {
+                    // No acknowledgement: the caller gave up. Dropping the host
+                    // closes the listener so a later start can claim the same
+                    // pipe.
+                    drop(host);
+                    runtime.shutdown_background();
+                    let _ = done_tx.send(());
+                    return;
+                }
                 match runtime.block_on(host.run_until_shutdown()) {
                     Ok(()) => {}
                     Err(error) => record_failure(&thread_failure, &thread_running, error.render()),
@@ -104,7 +178,6 @@ impl ControlService {
                 // Never wait for `spawn_blocking` dispatch (a host probe or a use
                 // case still returning): quit must not depend on it.
                 runtime.shutdown_background();
-                thread_running.store(false, Ordering::SeqCst);
                 let _ = done_tx.send(());
             })
             .map_err(|error| {
@@ -113,12 +186,56 @@ impl ControlService {
                     format!("无法启动控制通道后台线程：{error}"),
                 )
             })?;
+        // Kept optional so failure paths can join without moving the handle out of
+        // the success path's ownership.
+        let mut join = Some(join);
+        let console = match started_rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(console)) => console,
+            Ok(Err(error)) => {
+                // The thread reports the failure and exits; join it so the
+                // handle cannot outlive this call.
+                if let Some(handle) = join.take() {
+                    let _ = handle.join();
+                }
+                return Err(error);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Dropping `accepted_tx` (and `started_rx`) unblocks the thread's
+                // acknowledgement wait; it drops the bound host and releases the
+                // pipe, so a later start can retry the same data root.
+                return Err(ControlError::new(
+                    crate::codes::TIMEOUT,
+                    "控制通道宿主在启动时限内未报告就绪",
+                )
+                .with_hint("关闭占用同名通道的程序或检查数据目录是否可写后重新打开工作台"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(handle) = join.take() {
+                    let _ = handle.join();
+                }
+                return Err(ControlError::new(
+                    crate::codes::INTERNAL,
+                    "控制通道宿主线程在报告就绪前退出",
+                )
+                .with_hint("查看启动提示；数据目录或同名管道可能不可用"));
+            }
+        };
+        if accepted_tx.send(()).is_err() {
+            // The thread exited between reporting the host and acknowledging.
+            if let Some(handle) = join.take() {
+                let _ = handle.join();
+            }
+            return Err(
+                ControlError::new(crate::codes::INTERNAL, "控制通道宿主在启动确认前退出")
+                    .with_hint("重新打开工作台；若仍失败，检查数据目录与同名管道"),
+            );
+        }
         Ok(Self {
             console,
             running,
             failure,
             done: Mutex::new(Some(done_rx)),
-            join: Mutex::new(Some(join)),
+            join: Mutex::new(join),
         })
     }
 
@@ -264,9 +381,9 @@ impl LocalControlHost for ControlService {
         self.console.resume_feedback()
     }
 
-    /// MCP client snippet for this build.
-    fn client_config(&self) -> ControlClientConfig {
-        self.console.client_config()
+    /// MCP client snippet for this build, for one named client.
+    fn client_config(&self, client_label: Option<&str>) -> ControlClientConfig {
+        self.console.client_config(client_label)
     }
 }
 
@@ -277,7 +394,11 @@ impl LocalControlHost for ControlService {
 /// reason, never a silent no-op.
 pub struct UnavailableControlHost {
     snapshot: ControlHostSnapshot,
-    config: ControlClientConfig,
+    /// The served root and this binary's directory, kept so a snippet can still be
+    /// generated for whatever client name the page is showing. Only display data:
+    /// no pipe or secret is touched.
+    data_root: std::path::PathBuf,
+    current_exe: Option<std::path::PathBuf>,
 }
 
 impl UnavailableControlHost {
@@ -289,10 +410,8 @@ impl UnavailableControlHost {
     ) -> Self {
         Self {
             snapshot: ControlHostSnapshot::unavailable(message, hint),
-            config: crate::server::client_config_for_executable(
-                std::env::current_exe().ok(),
-                data_root,
-            ),
+            data_root: data_root.to_path_buf(),
+            current_exe: std::env::current_exe().ok(),
         }
     }
 }
@@ -346,8 +465,12 @@ impl LocalControlHost for UnavailableControlHost {
 
     /// The snippet still helps a user whose channel failed to start: the MCP
     /// process would report the same startup problem.
-    fn client_config(&self) -> ControlClientConfig {
-        self.config.clone()
+    fn client_config(&self, client_label: Option<&str>) -> ControlClientConfig {
+        crate::server::client_config_for_executable(
+            self.current_exe.clone(),
+            &self.data_root,
+            client_label,
+        )
     }
 }
 

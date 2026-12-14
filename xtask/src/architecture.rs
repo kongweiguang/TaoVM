@@ -47,7 +47,7 @@ const EXPECTED_MEMBERS: [&str; 23] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 43] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 44] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -114,6 +114,11 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 43] = [
     ("taovm-secure-store", "guest-protocol"),
     ("taovm-guest-host", "taovm-secure-store"),
     ("taovm-tools", "taovm-secure-store"),
+    // Test-only edge: the `taovm-cli-for-test` example in the MCP package drives
+    // the real CLI library so `cargo test` builds a fresh CLI without depending on
+    // a separate `cargo build`. It is a dev-dependency and stays out of the shipped
+    // MCP graph; the MCP binary must never call the CLI at runtime.
+    ("taovm-mcp", "taovm-cli"),
 ];
 const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
 const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-infrastructure"];
@@ -1205,6 +1210,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/taovm-cli/src/lib.rs",
         "crates/taovm-cli/src/main.rs",
         "crates/taovm-mcp/src/main.rs",
+        "crates/taovm-mcp/examples/taovm-cli-for-test.rs",
         "crates/taovm-ui/src/lib.rs",
         "crates/taovm-desktop/src/main.rs",
         "xtask/src/main.rs",
@@ -1441,6 +1447,11 @@ mod tests {
                     dependency("taovm-application", "application"),
                     dependency("taovm-control", "control"),
                     dependency("tokio", "tokio"),
+                    // Test-only example: the external test drives the real CLI
+                    // library from a Cargo-built example; dev-dependencies stay
+                    // out of the shipped MCP graph (the direct-dependency check
+                    // skips them, the edge allowlist still applies).
+                    dev_dependency("taovm-cli", "cli"),
                 ],
                 &["bin"],
             ),

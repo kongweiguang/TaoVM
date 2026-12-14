@@ -453,6 +453,11 @@ fn host_info(ctx: &DispatchContext) -> Result<Value, ControlError> {
 /// the workbench uses (fixed read-only scripts, no caller-supplied paths). It is
 /// cancellable, bounded by the request deadline, and serialized by the probe gate
 /// so several clients cannot multiply the work.
+///
+/// Only `HostReport::control_view()` is returned: the probe's local report names
+/// the trusted PowerShell executable, the data volume and Vulkan ICD manifests,
+/// which are host context that must not reach an AI transcript. The settings page
+/// calls the backend directly and keeps the original report.
 fn host_capabilities(ctx: &DispatchContext) -> Result<Value, ControlError> {
     let permit = ctx.probe_gate.try_acquire().map_err(|_| {
         ControlError::new(codes::BUSY, "已有一次宿主探测在进行中")
@@ -470,7 +475,7 @@ fn host_capabilities(ctx: &DispatchContext) -> Result<Value, ControlError> {
     let engine = ctx.backend.engine_availability();
     Ok(json!({
         "engine": engine_json(&engine),
-        "host": report,
+        "host": report.control_view(),
         "authorization": authorization_json(ctx),
         "capabilities": capability_json(ctx),
         "withheld": withheld_json(),

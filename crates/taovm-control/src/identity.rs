@@ -11,6 +11,12 @@
 //! The self-reported name is decorative: it is stored for display and audit, and
 //! authorization is decided solely by the secret. Renaming the client does not
 //! change what it may do.
+//!
+//! Per-client isolation: an MCP client names itself with `--client-label` and gets
+//! a stable directory derived from that name, so two MCP hosts never inherit one
+//! grant. The name selects the directory at creation time; it is not a credential
+//! and cannot grant access by itself. There is deliberately no shared MCP default,
+//! and one live process per identity home is enforced by [`InstanceLock`].
 
 use crate::{
     codes,
@@ -18,7 +24,10 @@ use crate::{
     wire::{ControlError, canonical_client_id, normalize_label, parse_client_kind},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{
+    fs::{File, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -29,6 +38,24 @@ use zeroize::Zeroizing;
 
 /// File name inside the client home.
 pub const IDENTITY_FILE: &str = "identity.bin";
+
+/// Cross-process guard around first-use identity creation.
+///
+/// The MCP server and `taovm-cli pair` can touch the same client home at the same
+/// time. Without an OS lock they could both see "no file" and create two
+/// different identities in one home, so the user's approval would name an id the
+/// running server never uses. The lock file is not secret; the identity file
+/// stays DPAPI-protected.
+pub const IDENTITY_LOCK_FILE: &str = "identity.lock";
+
+/// Process-lifetime guard for one live MCP client identity.
+///
+/// One identity is one client: two live processes sharing it would mean one
+/// approval covers both, and one revocation disables both — the exact defect
+/// per-client identities exist to prevent. The pairing CLI does **not** take this
+/// lock (it only reads/creates the identity), so the user can still pair while the
+/// server runs. The OS releases the lock when the process exits.
+pub const INSTANCE_LOCK_FILE: &str = "instance.lock";
 
 /// Current on-disk format.
 const IDENTITY_VERSION: u32 = 1;
@@ -94,8 +121,9 @@ static NEXT_HOME: AtomicU32 = AtomicU32::new(1);
 /// loads the identity on the blocking pool. Without this guard both can observe
 /// "no file", generate different client ids and race two saves: one caller would
 /// keep using an id the manager never saw, and one approval would appear to
-/// vanish. The guard is process-local on purpose; each entry point owns its own
-/// client home, and sharing one home across processes is not a supported model.
+/// vanish. The guard is process-local; [`load_or_create`](ClientIdentity::load_or_create)
+/// also takes an OS file lock so the guarantee holds across processes that share
+/// one client home (the MCP server and the pairing CLI).
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
 impl ClientIdentity {
@@ -118,6 +146,20 @@ impl ClientIdentity {
         let _guard = CREATE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The process-wide lock is not enough across the MCP server and the
+        // pairing CLI. Take an OS lock for the duration of load/create only; it
+        // is released as soon as the file exists, so it never blocks a running
+        // server for its whole lifetime. Uniqueness of the generated client id is
+        // therefore decided by the file system, not by thread-local assumptions.
+        secret::ensure_real_dir(&options.home)?;
+        let create_lock = open_lock_file(&options.home.join(IDENTITY_LOCK_FILE))?;
+        create_lock.lock().map_err(|error| {
+            ControlError::new(
+                codes::INTERNAL,
+                format!("无法锁定身份目录 `{}`：{error}", options.home.display()),
+            )
+            .with_hint("确认客户端目录可写，且没有被其他进程占用")
+        })?;
         if let Some(existing) = Self::load(&options.home)? {
             // An identity belongs to the entry point that created it. Sharing a
             // directory between the CLI and the MCP server would make one pairing
@@ -249,12 +291,54 @@ impl ClientIdentity {
     }
 }
 
+/// An exclusive lock held for the lifetime of one MCP client process.
+///
+/// The guard makes a copied MCP configuration fail loudly instead of silently
+/// sharing a grant: two hosts started from the same `--client-label` cannot both
+/// run, and the second error tells the user to name it differently. The lock file
+/// is not secret; it contains no identity data.
+#[derive(Debug)]
+pub struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    /// Claim `home/instance.lock` without waiting.
+    ///
+    /// Try-once rather than block: a second host for the same identity is a
+    /// configuration mistake the user must fix, not something to queue behind.
+    pub fn acquire(home: &Path) -> Result<Self, ControlError> {
+        secret::ensure_real_dir(home)?;
+        let file = open_lock_file(&home.join(INSTANCE_LOCK_FILE))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(ControlError::new(
+                codes::LIMIT_REACHED,
+                "该 MCP 客户端身份正在被另一个进程使用",
+            )
+            .with_hint(
+                "每个 MCP 客户端使用不同的 --client-label（或 --client-home）；\
+                 同一身份不能同时由两个进程使用",
+            )),
+            Err(std::fs::TryLockError::Error(error)) => Err(ControlError::new(
+                codes::INTERNAL,
+                format!("无法锁定 MCP 实例目录 `{}`：{error}", home.display()),
+            )
+            .with_hint("确认客户端身份目录可写")),
+        }
+    }
+}
+
 /// Default client home for one entry point.
 ///
 /// Kept next to the data-root default in the manager (`%LOCALAPPDATA%\TaoVM`) but
 /// under `control\<kind>`, because it is process-local state, not machine data.
 /// CLI and MCP must not share an identity: one pairing would otherwise authorize
 /// both surfaces and one revocation would disable both.
+///
+/// For MCP this value is the **base** directory: each named client gets a child
+/// directory from [`client_home_for_label`], so two MCP clients never inherit one
+/// grant. There is deliberately no shared default identity for MCP.
 pub fn default_client_home(kind: &str) -> Result<PathBuf, ControlError> {
     if parse_client_kind(kind).is_none() {
         return Err(ControlError::invalid(format!("客户端类型 `{kind}` 无效")));
@@ -279,4 +363,144 @@ pub fn default_client_home(kind: &str) -> Result<PathBuf, ControlError> {
 pub fn isolated_home(parent: &Path) -> PathBuf {
     let index = NEXT_HOME.fetch_add(1, Ordering::Relaxed);
     parent.join(format!("client-{}-{index}", std::process::id()))
+}
+
+/// Normalize a user-supplied client name and reject the template placeholder.
+///
+/// Why the placeholder check: the settings page renders a configuration template
+/// containing `<客户端名称>` while the user has not named a client. If that literal
+/// were accepted, copying the template to two MCP hosts would silently hand them
+/// one identity again — exactly the defect per-client identities exist to avoid.
+/// Rejecting `<`/`>` makes an unedited template fail loudly at startup instead of
+/// sharing a grant, and the message names the fix.
+///
+/// The name is display and directory derivation only; authorization is decided by
+/// the approved secret and the user's pairing code, never by this string.
+pub fn normalize_client_label(raw: &str) -> Result<String, ControlError> {
+    if raw.trim().is_empty() {
+        return Err(ControlError::invalid("客户端名称不能为空")
+            .with_hint("填写一个能区分该客户端的名称，例如 codex、claude-desktop"));
+    }
+    let label = normalize_label(raw);
+    if label.contains('<') || label.contains('>') {
+        return Err(ControlError::invalid("客户端名称不能包含 < 或 >")
+            .with_hint(
+                "把配置模板中的 <客户端名称> 换成该客户端自己的名称（例如 codex），每个客户端用不同名称",
+            ));
+    }
+    // The name is also copied into a shell command in pairing hints; a quote or a
+    // backslash would make that hint point somewhere else when pasted.
+    if label.contains('"') || label.contains('\\') {
+        return Err(ControlError::invalid("客户端名称不能包含引号或反斜杠")
+            .with_hint("用字母、数字、空格、- 或 _ 命名，例如 codex、claude desktop"));
+    }
+    Ok(label)
+}
+
+/// Stable identity directory for one named MCP client.
+///
+/// Why a digest instead of the name: a label may contain spaces or Chinese and
+/// must not become an unsafe or unrepresentable directory name. The digest is
+/// domain-separated and derived from the already-normalized label, so one name
+/// always maps to the same directory (the client keeps its grant across restarts)
+/// while different names do not collide in practice. The label itself lives in
+/// the DPAPI-protected identity file and is the text the user approves.
+pub fn client_home_for_label(base: &Path, label: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(b"taovm.control.client-home.v1\0");
+    hasher.update(label.as_bytes());
+    let digest = secret::to_hex(&hasher.finalize());
+    base.join(&digest[..16])
+}
+
+/// Resolve the identity directory and pairing label for one entry point.
+///
+/// The pairing CLI and the MCP server call this same function so they cannot pick
+/// different homes for one client name. Rules:
+///
+/// * CLI keeps one default home; a label only changes the displayed name.
+/// * MCP requires an explicit `--client-label` or `--client-home`. A label derives
+///   a stable per-client home, and an explicit home wins so an automated run can
+///   use an isolated directory. No default is returned on purpose: a shared
+///   default would authorize every MCP host with one approval.
+pub fn resolve_identity_home(
+    kind: &str,
+    explicit_home: Option<PathBuf>,
+    explicit_label: Option<&str>,
+) -> Result<(PathBuf, String), ControlError> {
+    let label = match explicit_label {
+        Some(raw) => normalize_client_label(raw)?,
+        None => String::new(),
+    };
+    match kind {
+        KIND_CLI => {
+            let home = match explicit_home {
+                Some(home) => home,
+                None => default_client_home(KIND_CLI)?,
+            };
+            let label = if label.is_empty() {
+                LABEL_CLI.to_owned()
+            } else {
+                label
+            };
+            Ok((home, label))
+        }
+        KIND_MCP => {
+            if let Some(home) = explicit_home {
+                let label = if label.is_empty() {
+                    LABEL_MCP.to_owned()
+                } else {
+                    label
+                };
+                return Ok((home, label));
+            }
+            if label.is_empty() {
+                return Err(
+                    ControlError::invalid("MCP 客户端必须标明自己的身份").with_hint(
+                        "使用 --client-label <名称>（每个客户端一个名称）或 --client-home <目录>；\
+                     设置页 → AI 与 MCP 的配置片段已带上该参数",
+                    ),
+                );
+            }
+            let base = default_client_home(KIND_MCP)?;
+            Ok((client_home_for_label(&base, &label), label))
+        }
+        other => Err(ControlError::invalid(format!("客户端类型 `{other}` 无效"))),
+    }
+}
+
+/// Open (and possibly create) a one-byte lock file.
+///
+/// Windows byte-range locks reject a zero-length range, so the file is given one
+/// byte on first creation. The content is irrelevant; only the lock state is, and
+/// the lock is released by the OS when the process exits or the file is dropped.
+fn open_lock_file(path: &Path) -> Result<File, ControlError> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            ControlError::new(
+                codes::INTERNAL,
+                format!("无法打开锁文件 `{}`：{error}", path.display()),
+            )
+        })?;
+    let empty = file.metadata().map(|meta| meta.len() == 0).unwrap_or(true);
+    if empty {
+        file.write_all(b"1").map_err(|error| {
+            ControlError::new(
+                codes::INTERNAL,
+                format!("无法初始化锁文件 `{}`：{error}", path.display()),
+            )
+        })?;
+        file.flush().map_err(|error| {
+            ControlError::new(
+                codes::INTERNAL,
+                format!("无法刷新锁文件 `{}`：{error}", path.display()),
+            )
+        })?;
+    }
+    Ok(file)
 }

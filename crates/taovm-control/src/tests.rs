@@ -494,7 +494,8 @@ fn machine_view_hides_the_image_path() {
 
 /// The settings page builds its MCP snippet from the running binary's directory.
 /// A present sibling must produce a launchable command; a missing one must say so
-/// instead of inventing a path that cannot work.
+/// instead of inventing a path that cannot work. The snippet must also carry the
+/// per-client label: without it every MCP host would share one identity.
 #[test]
 fn client_config_prefers_the_sibling_executable_and_marks_absence() {
     let root = std::env::temp_dir().join(format!(
@@ -508,21 +509,45 @@ fn client_config_prefers_the_sibling_executable_and_marks_absence() {
     let sibling = root.join("taovm-mcp.exe");
     std::fs::write(&sibling, b"").expect("write placeholder");
 
-    let found = crate::server::client_config_for_executable(Some(desktop.clone()), &root);
+    let found = crate::server::client_config_for_executable(Some(desktop.clone()), &root, None);
     let command = found.command.expect("sibling is present");
     assert!(command.ends_with("taovm-mcp.exe"), "{command}");
     let json: serde_json::Value = serde_json::from_str(&found.json).expect("valid json");
+    // No name yet: the placeholder is visible and the MCP server refuses it, so an
+    // unedited copy cannot silently become a second host of the same identity.
     assert_eq!(
-        json["mcpServers"]["taovm"]["args"],
-        serde_json::json!(["--stdio", "--data-root", found.data_root])
+        json["mcpServers"]["taovm-<客户端名称>"]["args"],
+        serde_json::json!([
+            "--stdio",
+            "--data-root",
+            found.data_root,
+            "--client-label",
+            "<客户端名称>"
+        ])
     );
     assert_eq!(
-        json["mcpServers"]["taovm"]["command"],
+        json["mcpServers"]["taovm-<客户端名称>"]["command"],
         serde_json::json!(command)
     );
 
+    // A named client gets its own server key and label; two names cannot overwrite
+    // each other in one configuration file.
+    let named =
+        crate::server::client_config_for_executable(Some(desktop.clone()), &root, Some("codex"));
+    let named_json: serde_json::Value = serde_json::from_str(&named.json).expect("valid json");
+    assert_eq!(
+        named_json["mcpServers"]["taovm-codex"]["args"],
+        serde_json::json!([
+            "--stdio",
+            "--data-root",
+            named.data_root,
+            "--client-label",
+            "codex"
+        ])
+    );
+
     std::fs::remove_file(&sibling).expect("remove sibling");
-    let missing = crate::server::client_config_for_executable(Some(desktop), &root);
+    let missing = crate::server::client_config_for_executable(Some(desktop), &root, Some("codex"));
     assert!(missing.command.is_none());
     assert!(missing.json.contains("TaoVM 安装目录"), "{}", missing.json);
     // The root is present even when the executable is missing: a user can fix the
@@ -555,7 +580,7 @@ fn unavailable_control_host_refuses_actions_with_the_reason() {
     assert!(!host.approve_pairing("ABCD-EFGH").ok);
     assert!(!host.revoke_all().ok);
     assert!(!host.takeover().ok);
-    assert!(!host.client_config().json.is_empty());
+    assert!(!host.client_config(None).json.is_empty());
 }
 
 /// The channel token is DPAPI-protected, stable across reads and required to
@@ -834,4 +859,205 @@ fn machine_view_hides_a_bridged_adapter_and_share_paths() {
         value["spec"]["shares"][0]["host_path"],
         serde_json::Value::Null
     );
+}
+
+/// Two MCP client names must never resolve to one identity directory, and one
+/// name must always resolve to the same directory.
+///
+/// Why this is the regression for per-client isolation: the default MCP identity
+/// used to be one directory for every host, so one approval authorized Codex,
+/// Claude Desktop and Cursor at once and one revocation disabled them all. The
+/// home is derived from the name, so the table itself is the isolation rule.
+#[test]
+fn mcp_client_names_map_to_distinct_stable_homes() {
+    let base = std::path::Path::new("C:\\TaoVM\\control\\mcp");
+    let codex = identity::client_home_for_label(base, "codex");
+    let claude = identity::client_home_for_label(base, "claude-desktop");
+    assert_ne!(codex, claude, "two clients must not share one home");
+    assert_eq!(
+        codex,
+        identity::client_home_for_label(base, "codex"),
+        "one client must keep its home across restarts"
+    );
+    // The directory is a digest: the name is not used as a path component, so a
+    // Chinese name or a name with spaces still gets a safe directory.
+    assert!(!codex.to_string_lossy().contains("codex"), "{codex:?}");
+    let chinese = identity::client_home_for_label(base, "我的客户端");
+    assert_ne!(chinese, codex);
+    assert!(chinese.starts_with(base));
+}
+
+/// MCP refuses to pick a default identity, and the settings template placeholder is
+/// not accepted as a real name.
+///
+/// Why no default: a shared default is exactly how one approval came to authorize
+/// every MCP host. An explicit home stays supported for isolated verification runs.
+#[test]
+fn mcp_identity_requires_an_explicit_name_or_home() {
+    let error = identity::resolve_identity_home(identity::KIND_MCP, None, None)
+        .expect_err("a default MCP identity must not exist");
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
+    assert!(error.hint().is_some(), "{error}");
+
+    let placeholder =
+        identity::resolve_identity_home(identity::KIND_MCP, None, Some("<客户端名称>"))
+            .expect_err("the template placeholder must be refused");
+    assert!(placeholder.message().contains('<'), "{placeholder}");
+
+    // An explicit home wins, which is what isolated runs and the tests rely on.
+    let explicit = std::path::PathBuf::from("C:\\taovm-isolated\\mcp-home");
+    let (home, label) =
+        identity::resolve_identity_home(identity::KIND_MCP, Some(explicit.clone()), Some("codex"))
+            .expect("explicit home");
+    assert_eq!(home, explicit);
+    assert_eq!(label, "codex");
+}
+
+/// Known absolute paths must not survive into a tool result.
+///
+/// The MCP adapter redacts the exact strings it knowingly produced; this asserts
+/// the replacement keeps the message readable while removing the path and that
+/// codes, hints and retryability survive so automation still branches correctly.
+#[test]
+fn known_host_paths_are_redacted_from_error_text() {
+    let error = crate::wire::ControlError::new("INTERNAL", "无法打开 D:\\临时\\数据 目录")
+        .with_hint("运行 taovm-cli host --data-root D:\\临时\\数据")
+        .retryable(true);
+    let redacted = error.with_paths_redacted(&[("D:\\临时\\数据".to_owned(), "<数据目录>")]);
+    assert_eq!(redacted.code(), "INTERNAL");
+    assert_eq!(redacted.message(), "无法打开 <数据目录> 目录");
+    assert_eq!(
+        redacted.hint(),
+        Some("运行 taovm-cli host --data-root <数据目录>")
+    );
+    assert!(redacted.is_retryable());
+}
+
+/// First-use identity creation is serialized by an OS lock, not only by the
+/// process-local mutex.
+///
+/// Why: the default MCP home used to be shared, and the process-local mutex could
+/// not stop the MCP server and the pairing CLI from creating two ids in the same
+/// home. This test holds the lock file the way another process would; the creator
+/// must wait and then create exactly one identity.
+#[test]
+fn first_use_identity_creation_waits_for_the_os_identity_lock() {
+    let home = std::env::temp_dir().join(format!(
+        "taovm-p15-identity-lock-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&home).expect("temp home");
+    let lock_path = home.join(identity::IDENTITY_LOCK_FILE);
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open lock file");
+    // Windows byte-range locks need a non-empty range; mirror the product helper.
+    std::fs::write(&lock_path, b"1").expect("seed lock file");
+    held.lock().expect("take the identity lock");
+
+    let thread_home = home.clone();
+    let creator = std::thread::spawn(move || {
+        ClientIdentity::load_or_create(&identity::IdentityOptions::new(
+            thread_home,
+            identity::KIND_MCP,
+            "codex",
+        ))
+    });
+    // The creator is blocked on the OS lock, so no identity file may appear. The
+    // wait is bounded and one-directional: a slower machine only makes the
+    // assertion safer, and the release below is what lets the thread finish.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !home.join(identity::IDENTITY_FILE).exists(),
+        "identity creation must wait for the OS lock"
+    );
+    held.unlock().expect("release the identity lock");
+    drop(held);
+
+    let created = creator
+        .join()
+        .expect("creator thread")
+        .expect("identity created");
+    assert_eq!(created.kind(), identity::KIND_MCP);
+    assert_eq!(created.label(), "codex");
+    assert!(home.join(identity::IDENTITY_FILE).exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// One live MCP process per identity home.
+///
+/// Why: a copied MCP configuration (same name, same derived home) must not let one
+/// approval cover two running hosts. The second process is refused before it can
+/// serve, with a hint naming the per-client selector.
+#[test]
+fn one_live_instance_per_identity_home() {
+    let home = std::env::temp_dir().join(format!(
+        "taovm-p15-instance-lock-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let first = identity::InstanceLock::acquire(&home).expect("first instance");
+    let error = identity::InstanceLock::acquire(&home)
+        .expect_err("a second live instance of one identity must be refused");
+    assert_eq!(error.code(), codes::LIMIT_REACHED);
+    assert!(
+        error
+            .hint()
+            .is_some_and(|hint| hint.contains("--client-label")),
+        "{error}"
+    );
+    drop(first);
+    identity::InstanceLock::acquire(&home).expect("the process lock is released on drop");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A cancelled frame read must keep the bytes it already consumed.
+///
+/// Why: the request loop races a frame read with the running request. Tokio drops
+/// the losing future; `read_until` leaves the bytes it read in the buffer it was
+/// given, so a local buffer loses half a frame and the next parse fails. The
+/// caller-owned buffer is what makes the next read continue instead.
+#[tokio::test]
+async fn a_cancelled_read_keeps_partial_bytes_in_the_caller_buffer() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut peer, stream) = tokio::io::duplex(256);
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut buffer = Vec::new();
+    let frame = br#"{"t":"cancel","n":1}"#;
+    let split = 8;
+    peer.write_all(&frame[..split])
+        .await
+        .expect("partial write");
+    peer.flush().await.expect("flush");
+
+    // No newline yet, so the read cannot finish and the timeout drops it after it
+    // has copied the partial bytes into `buffer`.
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        crate::wire::read_frame_into::<crate::wire::ClientFrame, _>(&mut reader, &mut buffer),
+    )
+    .await;
+    assert!(timed_out.is_err(), "the frame is incomplete");
+    assert_eq!(
+        buffer,
+        &frame[..split],
+        "a dropped read must leave the bytes in the caller buffer"
+    );
+
+    peer.write_all(&frame[split..]).await.expect("rest");
+    peer.write_all(b"\n").await.expect("newline");
+    peer.flush().await.expect("flush");
+    let parsed =
+        crate::wire::read_frame_into::<crate::wire::ClientFrame, _>(&mut reader, &mut buffer)
+            .await
+            .expect("frame parses")
+            .expect("frame");
+    assert_eq!(parsed, crate::wire::ClientFrame::Cancel { n: 1 });
+    assert!(buffer.is_empty(), "a parsed frame leaves no residue");
 }

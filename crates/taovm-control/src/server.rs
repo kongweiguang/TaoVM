@@ -27,7 +27,7 @@ use crate::{
         ClientFrame, ControlError, ControlOp, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_CONNECTIONS,
         MAX_REQUEST_TIMEOUT, PAIRING_MAX_ATTEMPTS, PAIRING_POLL, PAIRING_TTL, PROTOCOL_VERSION,
         PairState, ServerFrame, auth_proof, fresh_nonce, is_nonce, normalize_label,
-        parse_client_kind, proof_matches, read_frame, write_frame,
+        parse_client_kind, proof_matches, read_frame_into, write_frame,
     },
 };
 use serde_json::json;
@@ -378,6 +378,10 @@ pub struct ManagerHost {
 impl ManagerHost {
     /// Open the control directory, load approvals, claim the pipe name.
     ///
+    /// **Runtime requirement**: the pipe listener is a Tokio resource, so this
+    /// must run with a Tokio runtime in scope. The desktop's `ControlService`
+    /// enters its host runtime for this call (the GPUI main thread has no reactor);
+    /// the CLI calls it from its runtime; the control tests use `#[tokio::test]`.
     /// Claiming the pipe here (not in `run`) means a second host for the same data
     /// root fails immediately, before it prints a success line. The caller must
     /// already hold the manager's data-root instance lock: that lock is what makes
@@ -1048,14 +1052,19 @@ impl HostConsole {
         ControlFeedback::ok(self.resume_control())
     }
 
-    /// Client snippet for a local MCP client.
+    /// Client snippet for one named local MCP client.
     ///
     /// The snippet always carries the data root the host actually serves. The pipe
     /// name is derived from that root and the user-scoped token, so a snippet
     /// without it would silently target the default root and every tool call would
     /// fail with `MANAGER_UNAVAILABLE` for an isolated or portable data directory.
-    pub fn client_config(&self) -> ControlClientConfig {
-        client_config_for_executable(std::env::current_exe().ok(), &self.shared.data_root)
+    /// The label is what gives that client its own identity on the MCP side.
+    pub fn client_config(&self, client_label: Option<&str>) -> ControlClientConfig {
+        client_config_for_executable(
+            std::env::current_exe().ok(),
+            &self.shared.data_root,
+            client_label,
+        )
     }
 
     /// `taovm-cli pair` invocation for this manager's canonical root.
@@ -1123,9 +1132,18 @@ const MCP_EXECUTABLE: &str = if cfg!(windows) {
 /// root, so a snippet without it only works for the platform default. For an
 /// isolated `--data-dir`/`--data-root` run the copied configuration would connect
 /// to nothing.
+///
+/// Why `--client-label` is part of the snippet: one shared MCP identity would let
+/// a single approval authorize every MCP host and one revocation disable them all.
+/// The label is the identity selector — the MCP derives a stable per-client home
+/// from it — and the server key repeats it so two clients in one configuration
+/// file cannot overwrite each other. Without a name the snippet keeps a visible
+/// placeholder; `taovm-mcp` refuses to run with it, so an unedited template fails
+/// loudly instead of silently sharing a grant.
 pub fn client_config_for_executable(
     current: Option<PathBuf>,
     data_root: &Path,
+    client_label: Option<&str>,
 ) -> ControlClientConfig {
     let candidate = current
         .as_ref()
@@ -1149,14 +1167,24 @@ pub fn client_config_for_executable(
         }
     });
     let root_text = root.display().to_string();
-    let document = json!({
-        "mcpServers": {
-            "taovm": {
-                "command": command_text,
-                "args": ["--stdio", "--data-root", root_text],
-            }
-        }
-    });
+    let label = client_label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("<客户端名称>");
+    // The key is display-only; JSON keys may contain Chinese, so the name is used
+    // as typed and two differently named clients stay separate entries. The map is
+    // built explicitly because `json!` treats an unquoted key as a literal name,
+    // not as the value of a variable.
+    let server_key = format!("taovm-{label}");
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        server_key,
+        json!({
+            "command": command_text,
+            "args": ["--stdio", "--data-root", root_text, "--client-label", label],
+        }),
+    );
+    let document = json!({ "mcpServers": servers });
     ControlClientConfig {
         command: command.as_ref().map(|path| path.display().to_string()),
         data_root: root_text,
@@ -1255,12 +1283,36 @@ async fn handle_connection(stream: PipeServer, shared: Arc<Shared>) {
 }
 
 /// Read one frame with a deadline. `Ok(None)` is a clean disconnect.
+///
+/// The local buffer is only safe where this future is never raced; callers that
+/// read while another future may finish use [`read_timed_into`].
 async fn read_timed<T, R>(reader: &mut R, limit: Duration) -> Result<Option<T>, ControlError>
 where
     T: serde::de::DeserializeOwned,
     R: AsyncBufRead + Unpin,
 {
-    match timeout(limit, read_frame(reader)).await {
+    let mut buffer = Vec::new();
+    read_timed_into(reader, limit, &mut buffer).await
+}
+
+/// Read one frame with a deadline, keeping partial bytes in `buffer`.
+///
+/// Why the buffer is owned by the connection loop: the request loop reads the
+/// next frame concurrently with the running request, and `tokio::select!` drops
+/// the losing future. `read_until` leaves already-read bytes in the buffer it was
+/// given, so a local buffer would lose them when the request finishes; a
+/// persistent buffer lets the next read continue the same frame instead of
+/// parsing a truncated line.
+async fn read_timed_into<T, R>(
+    reader: &mut R,
+    limit: Duration,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<T>, ControlError>
+where
+    T: serde::de::DeserializeOwned,
+    R: AsyncBufRead + Unpin,
+{
+    match timeout(limit, read_frame_into(reader, buffer)).await {
         Ok(result) => result,
         Err(_) => Err(ControlError::new(codes::TIMEOUT, "等待对端消息超时")
             .with_hint("重新发起请求；管理器会关闭长时间空闲的连接")),
@@ -1722,8 +1774,12 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut next_sequence: u64 = 1;
+    // One buffer for the whole connection. A request read can be cancelled by the
+    // `select!` inside `run_request`; keeping partial bytes here lets the next
+    // read finish the same frame instead of parsing a truncated line.
+    let mut read_buffer = Vec::new();
     loop {
-        let frame = match read_timed(reader, IDLE_TIMEOUT).await {
+        let frame = match read_timed_into(reader, IDLE_TIMEOUT, &mut read_buffer).await {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(()),
             Err(error) if error.code() == codes::TIMEOUT => {
@@ -1814,7 +1870,16 @@ where
             continue;
         };
 
-        let reply = run_request(reader, shared, &session, n, operation, args).await;
+        let reply = run_request(
+            reader,
+            &mut read_buffer,
+            shared,
+            &session,
+            n,
+            operation,
+            args,
+        )
+        .await;
         match reply {
             RequestReply::Done(outcome) => {
                 let (ok, data, error) = match outcome {
@@ -1863,6 +1928,7 @@ enum RequestReply {
 /// and hashing chunks).
 async fn run_request<R>(
     reader: &mut R,
+    read_buffer: &mut Vec<u8>,
     shared: &Arc<Shared>,
     session: &Session,
     sequence: u64,
@@ -1906,7 +1972,7 @@ where
                     )),
                 };
             }
-            next = read_timed(reader, MAX_REQUEST_TIMEOUT) => {
+            next = read_timed_into(reader, MAX_REQUEST_TIMEOUT, &mut *read_buffer) => {
                 match next {
                     Ok(Some(ClientFrame::Cancel { n })) if n == sequence => {
                         cancel.cancel();

@@ -148,6 +148,11 @@ impl ControlFeedback {
 /// snippet always contains a valid JSON document so "复制配置" never yields an
 /// empty clipboard. `data_root` is the root the host actually serves: the pipe
 /// name depends on it, so a snippet without it would only reach the default root.
+///
+/// `json` carries one `--client-label` value: each MCP client must be named so it
+/// gets its own identity and can be approved and revoked on its own. The page
+/// regenerates it for the name the user is editing; an unnamed snippet keeps a
+/// `<客户端名称>` placeholder, which the MCP server refuses to run with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +197,12 @@ pub trait LocalControlHost: Send + Sync {
     /// Resume AI writes after a takeover. The entry must still be enabled.
     fn resume_control(&self) -> ControlFeedback;
 
-    /// Configuration snippet for a local MCP client.
-    fn client_config(&self) -> ControlClientConfig;
+    /// Configuration snippet for one local MCP client.
+    ///
+    /// `client_label` is the name the user typed for this client. It becomes the
+    /// identity selector (`--client-label`) and the snippet's server key, so two
+    /// clients configured from this page can be approved and revoked separately.
+    /// `None` renders the template with a `<客户端名称>` placeholder, which the MCP
+    /// server rejects until the user replaces it.
+    fn client_config(&self, client_label: Option<&str>) -> ControlClientConfig;
 }

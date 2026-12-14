@@ -298,6 +298,12 @@ mod windows_channel {
 
     /// Create the first (exclusive) instance of the manager's pipe.
     ///
+    /// **Runtime requirement**: Tokio named pipes register with the current
+    /// runtime's reactor, so this must be called inside a Tokio context. The
+    /// desktop's `ControlService` calls it on the host thread while that thread's
+    /// runtime is entered; calling it on the GPUI main thread panicked with
+    /// "there is no reactor running".
+    ///
     /// Exclusivity is the point: without `first_pipe_instance` any process of the
     /// same user could create the pipe first and receive every CLI/MCP request.
     /// `reject_remote_clients` is requested explicitly instead of relying on the

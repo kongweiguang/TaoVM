@@ -62,10 +62,14 @@ enum Command {
     Host,
     /// 请求一次性配对：配对码显示在本窗口，由用户在 TaoVM 设置或 host 窗口批准
     Pair {
-        /// 要配对的入口类型：cli（默认）或 mcp。两种类型使用不同默认身份目录，
-        /// 已存在的身份文件不能被另一种类型复用。
+        /// 要配对的入口类型：cli（默认）或 mcp。两种类型使用不同的身份规则：
+        /// cli 有一个默认目录，mcp 必须用 --client-label 或 --client-home 标明身份。
         #[arg(long, value_parser = [identity::KIND_CLI, identity::KIND_MCP], default_value = identity::KIND_CLI)]
         kind: String,
+        /// 客户端名称，必须与 MCP 配置中的 --client-label 一致。MCP 必填
+        /// （或用 --client-home）；名称只用于区分与撤销，不参与授权。
+        #[arg(long, value_name = "名称")]
+        client_label: Option<String>,
     },
     /// 查询管理器、授权与用户接管状态
     Status,
@@ -189,8 +193,19 @@ enum InstallCommand {
     },
 }
 
-/// Entry point: build a runtime once, then block on command dispatch.
+/// Binary entry point. The body lives in [`main_entry`] so the test-only example
+/// in `taovm-mcp` can drive exactly this CLI without a second implementation.
+#[allow(dead_code)] // Used as the binary entry; unused when compiled as a module.
 fn main() -> ExitCode {
+    main_entry()
+}
+
+/// Entry point: build a runtime once, then block on command dispatch.
+///
+/// Public so `cargo test` can run the real CLI through a Cargo-built example. It
+/// must stay behaviourally identical to the product binary: the example is the
+/// external test's CLI, not a reimplementation.
+pub fn main_entry() -> ExitCode {
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -217,7 +232,7 @@ fn main() -> ExitCode {
 async fn run(cli: Cli) -> ExitCode {
     match &cli.command {
         Command::Host => run_host(&cli).await,
-        Command::Pair { kind } => run_pair(&cli, kind).await,
+        Command::Pair { kind, client_label } => run_pair(&cli, kind, client_label.as_deref()).await,
         Command::Status => {
             run_client(&cli, ControlOp::ControlStatus, serde_json::Value::Null).await
         }
@@ -285,20 +300,21 @@ async fn run_host(cli: &Cli) -> ExitCode {
 /// the TaoVM settings window or the host console; neither side can complete this
 /// alone.
 ///
-/// `--kind mcp` exists because the MCP entry owns a separate identity: the user
-/// pairs it from the CLI, but the file it creates must be usable by `taovm-mcp`
-/// (which loads it as an MCP identity).
-async fn run_pair(cli: &Cli, kind: &str) -> ExitCode {
+/// `--kind mcp` must name the client (`--client-label`) or point at its directory
+/// (`--client-home`); the MCP server resolves the same identity with the same
+/// rule, so one approval covers exactly one MCP client. The name is display and
+/// revocation scope only — it never grants access.
+async fn run_pair(cli: &Cli, kind: &str, client_label: Option<&str>) -> ExitCode {
     let data_root = match resolve_data_root(cli) {
         Ok(path) => path,
         Err(error) => return report_error(cli, &error),
     };
-    let (kind, label) = if kind == identity::KIND_MCP {
-        (identity::KIND_MCP, identity::LABEL_MCP)
-    } else {
-        (identity::KIND_CLI, identity::LABEL_CLI)
-    };
-    let client = match build_client_for(cli, &data_root, kind, label) {
+    let (home, label) =
+        match identity::resolve_identity_home(kind, cli.client_home.clone(), client_label) {
+            Ok(value) => value,
+            Err(error) => return report_error(cli, &error),
+        };
+    let client = match build_client_with_home(&data_root, home, kind, &label, client_timeout(cli)) {
         Ok(client) => client,
         Err(error) => return report_error(cli, &error),
     };
@@ -477,31 +493,39 @@ fn build_client(
     cli: &Cli,
     data_root: &std::path::Path,
 ) -> Result<ControlClient, taovm_control::ControlError> {
-    build_client_for(cli, data_root, identity::KIND_CLI, identity::LABEL_CLI)
-}
-
-/// Bind a client for one entry-point kind.
-///
-/// CLI and MCP use separate default homes: one pairing must not authorize the
-/// other surface, and one revocation must not disable both. An explicit
-/// `--client-home` is honoured but still bound to `kind` by the identity loader.
-fn build_client_for(
-    cli: &Cli,
-    data_root: &std::path::Path,
-    kind: &str,
-    label: &str,
-) -> Result<ControlClient, taovm_control::ControlError> {
     let home = match &cli.client_home {
         Some(home) => home.clone(),
-        None => identity::default_client_home(kind)?,
+        None => identity::default_client_home(identity::KIND_CLI)?,
     };
+    build_client_with_home(
+        data_root,
+        home,
+        identity::KIND_CLI,
+        identity::LABEL_CLI,
+        client_timeout(cli),
+    )
+}
+
+/// Clamp the caller's deadline to the documented server maximum.
+fn client_timeout(cli: &Cli) -> Duration {
+    Duration::from_millis(cli.timeout_ms.clamp(1, 90_000))
+}
+
+/// Bind a client to one identity directory.
+///
+/// The directory is resolved by the caller (`build_client` for CLI commands,
+/// `resolve_identity_home` for pairing) so both processes use the same rule and an
+/// MCP identity is never silently replaced by the CLI default.
+fn build_client_with_home(
+    data_root: &std::path::Path,
+    home: std::path::PathBuf,
+    kind: &str,
+    label: &str,
+    timeout: Duration,
+) -> Result<ControlClient, taovm_control::ControlError> {
     let identity =
         ClientIdentity::load_or_create(&identity::IdentityOptions::new(home, kind, label))?;
-    ControlClient::new(
-        data_root,
-        identity,
-        Duration::from_millis(cli.timeout_ms.clamp(1, 90_000)),
-    )
+    ControlClient::new(data_root, identity, timeout)
 }
 
 /// Resolve the data root from the flag or the platform default.
