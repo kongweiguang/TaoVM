@@ -115,18 +115,17 @@ fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
                 open_shortcut = Some(PathBuf::from(value));
             }
             // The fixture channel exists only for isolated native-window checks on
-            // a host without a macOS guest. It is compiled out of release builds:
-            // a production binary rejects the flag instead of selecting synthetic
-            // guest state. It also requires an explicit `--data-dir` below.
+            // a host without a macOS guest. Release builds reject the flag instead
+            // of selecting synthetic guest state. A `cfg!` branch (a compile-time
+            // constant, folded away) keeps one `apps_fixture` definition with the
+            // same `mut` in both profiles; `#[cfg]` blocks left the binding
+            // unmutated in release and tripped `unused_mut` under `-D warnings`.
+            // It also requires an explicit `--data-dir` below.
             "--apps-fixture" => {
-                #[cfg(debug_assertions)]
-                {
-                    apps_fixture = true;
-                }
-                #[cfg(not(debug_assertions))]
-                {
+                if !cfg!(debug_assertions) {
                     return Err("--apps-fixture 仅在测试构建中可用".to_owned());
                 }
+                apps_fixture = true;
             }
             other if other.starts_with("--data-dir=") => {
                 let value = &other["--data-dir=".len()..];
