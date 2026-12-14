@@ -28,7 +28,8 @@ use serde_json::json;
 use taovm_transfer::{
     AttachmentKind, ChunkData, ClipboardDirection, ClipboardPolicy, Destination, FileChunk,
     FileName, MemoryClipboard, MountAccess, MountId, MountRequest, RecoveryDirection, RelativePath,
-    SendOutcome, ServiceConfig, TransferError, TransferLimits, TransferService, UserConfirmation,
+    SendOutcome, ServiceConfig, ShareConfirmation, ShareLedger, TransferError, TransferLimits,
+    TransferService, UserConfirmation,
 };
 use taovm_transfer_session::{
     GuestAck, GuestRequest, GuestTransferSession, HostAction, HostDataHandler, HostReply,
@@ -68,6 +69,7 @@ fn transfer_caps() -> CapabilityOffer {
         Capability::ClipboardImage,
         Capability::ClipboardFiles,
         Capability::FileTransfer,
+        Capability::SharedFolders,
     ])
 }
 
@@ -1319,5 +1321,334 @@ fn tls_host_initiated_text_image_and_file_reach_guest() {
         .unwrap();
     assert_eq!(sink.file_sets().len(), 1);
     assert_eq!(sink.file_sets()[0][0].bytes.len(), 40_000);
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 受限共享目录的真实 TLS 闭环：列举、宿主→来宾取回、来宾→宿主写入、
+/// 只读拒绝、同名不覆盖与运行中撤销。
+#[test]
+fn tls_shared_folders_list_fetch_upload_and_revoke() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_share = TempDir::new().unwrap();
+    let readonly_share = TempDir::new().unwrap();
+    let guest_drop = TempDir::new().unwrap();
+    let guest_source = TempDir::new().unwrap();
+    fs::write(host_share.path().join("from-host.txt"), b"host bytes").unwrap();
+    fs::write(host_share.path().join("keep.txt"), b"original").unwrap();
+    fs::write(
+        readonly_share.path().join("readonly.txt"),
+        b"read only bytes",
+    )
+    .unwrap();
+    fs::write(guest_source.path().join("upload.txt"), b"guest bytes").unwrap();
+    fs::write(guest_source.path().join("keep.txt"), b"replacement").unwrap();
+
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let mut host_service = text_service(host_staging.path(), TransferLimits::default());
+
+    // 两条共享：一条显式读写，一条保持默认只读。
+    let mut ledger = ShareLedger::new(target, host_staging.path().to_path_buf()).unwrap();
+    let preview = ledger.request(host_share.path(), "可写").unwrap();
+    let write_record = ledger
+        .confirm(ShareConfirmation::approve(preview.request_id(), true))
+        .unwrap();
+    let preview = ledger.request(readonly_share.path(), "只读").unwrap();
+    let readonly_record = ledger
+        .confirm(ShareConfirmation::approve(preview.request_id(), false))
+        .unwrap();
+    let write_mount = host_service.install_share(&write_record).unwrap();
+    let readonly_mount = host_service.install_share(&readonly_record).unwrap();
+
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .service_mut()
+        .set_focus(target)
+        .unwrap();
+
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    let guest_mount = add_mount(
+        &mut guest_service,
+        guest_drop.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let source_mount = add_mount(
+        &mut guest_service,
+        guest_source.path(),
+        host_machine,
+        MountAccess::ReadOnly,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    assert!(session.host_mounts().contains(&write_mount.as_uuid()));
+    assert!(session.host_mounts().contains(&readonly_mount.as_uuid()));
+
+    // 列举：只含名称，不含宿主路径。
+    let listing = session.list_share(write_mount.as_uuid(), None).unwrap();
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "from-host.txt")
+    );
+    assert!(
+        !serde_json::to_string(&listing)
+            .unwrap()
+            .contains(host_share.path().to_str().unwrap())
+    );
+
+    // 宿主→来宾取回：请求受理后必须继续接收 offer/分块/提交。
+    let transfer_id = session
+        .fetch_share(
+            write_mount.as_uuid(),
+            "from-host.txt",
+            guest_mount.as_uuid(),
+        )
+        .unwrap();
+    assert!(!transfer_id.is_nil());
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    assert_eq!(
+        fs::read(guest_drop.path().join("from-host.txt")).unwrap(),
+        b"host bytes"
+    );
+
+    // 来宾→宿主写入。
+    session
+        .send_file(
+            &mut guest.service,
+            source_mount,
+            RelativePath::parse("upload.txt").unwrap(),
+            Destination::Mount {
+                mount_id: write_mount,
+                path: RelativePath::parse("upload.txt").unwrap(),
+            },
+            FileName::parse("upload.txt").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read(host_share.path().join("upload.txt")).unwrap(),
+        b"guest bytes"
+    );
+
+    // 同名目标不覆盖；宿主返回稳定原因码。
+    let error = session
+        .send_file(
+            &mut guest.service,
+            source_mount,
+            RelativePath::parse("keep.txt").unwrap(),
+            Destination::Mount {
+                mount_id: write_mount,
+                path: RelativePath::parse("keep.txt").unwrap(),
+            },
+            FileName::parse("keep.txt").unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "remote_error");
+    assert!(matches!(error, IntegrationError::Remote(code) if code == "already_exists"));
+    assert_eq!(
+        fs::read(host_share.path().join("keep.txt")).unwrap(),
+        b"original"
+    );
+
+    // 只读共享可列举，但上传被拒绝。
+    let listing = session.list_share(readonly_mount.as_uuid(), None).unwrap();
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "readonly.txt")
+    );
+    let error = session
+        .send_file(
+            &mut guest.service,
+            source_mount,
+            RelativePath::parse("upload.txt").unwrap(),
+            Destination::Mount {
+                mount_id: readonly_mount,
+                path: RelativePath::parse("blocked.txt").unwrap(),
+            },
+            FileName::parse("blocked.txt").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, IntegrationError::Remote(code) if code == "access_denied"));
+    assert!(!readonly_share.path().join("blocked.txt").exists());
+
+    // 运行中撤销：下一次列举直接得到稳定拒绝，而不是空目录。
+    let state = harness.state();
+    state.lock().unwrap().install_share_records(&[]).unwrap();
+    let error = session.list_share(write_mount.as_uuid(), None).unwrap_err();
+    assert!(matches!(error, IntegrationError::Remote(code) if code == "access_denied"));
+
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 共享目录操作必须先协商 `shared_folders`；只有 `file_transfer` 时
+/// 取回请求得到 `unsupported_capability`，不会因为挂载 UUID 存在就放行。
+#[test]
+fn share_fetch_requires_shared_folders_capability() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        CapabilityOffer::implemented().with_optional(&[Capability::FileTransfer]),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let error = session
+        .fetch_share(Uuid::new_v4(), "from-host.txt", Uuid::new_v4())
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        IntegrationError::Remote(code) if code == "unsupported_capability"
+    ));
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 宿主→来宾取回方向断线后可续传：接收方恢复本地暂存，宿主按来宾续传点
+/// 恢复发送，最终文件存在且摘要匹配。
+#[test]
+fn tls_share_fetch_resumes_after_disconnect() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_share = TempDir::new().unwrap();
+    let guest_drop = TempDir::new().unwrap();
+    let payload = (0..80_000u32)
+        .map(|value| (value % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(host_share.path().join("large.bin"), &payload).unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let mut host_service = text_service(host_staging.path(), TransferLimits::default());
+    let mut ledger = ShareLedger::new(target, host_staging.path().to_path_buf()).unwrap();
+    let preview = ledger.request(host_share.path(), "docs").unwrap();
+    let record = ledger
+        .confirm(ShareConfirmation::approve(preview.request_id(), false))
+        .unwrap();
+    let host_mount = host_service.install_share(&record).unwrap();
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .service_mut()
+        .set_focus(target)
+        .unwrap();
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    let guest_mount = add_mount(
+        &mut guest_service,
+        guest_drop.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let _transfer_id = session
+        .fetch_share(host_mount.as_uuid(), "large.bin", guest_mount.as_uuid())
+        .unwrap();
+
+    let HostAction::FileOffer { offer } = action(poll(&mut session, None)) else {
+        panic!("expected file offer");
+    };
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let mut ack = Some(GuestAck::FileAccept {
+        accept: accept.clone(),
+    });
+    for _ in 0..2 {
+        let HostAction::FileChunk { chunk } = action(poll(&mut session, ack.take())) else {
+            panic!("expected file chunk");
+        };
+        let chunk_ack = guest
+            .service
+            .receive_chunk(session.transfer_session(), chunk)
+            .unwrap();
+        ack = Some(GuestAck::ChunkAck { ack: chunk_ack });
+    }
+    session.close(&mut guest.service).unwrap();
+
+    // 重新连接并恢复取回方向。
+    let mut session = guest.open_data();
+    let summaries = session.recoverable(&guest.service).unwrap();
+    let summary = summaries
+        .iter()
+        .find(|summary| summary.direction == RecoveryDirection::Receive)
+        .expect("guest must have a receive recovery");
+    let receipt = session
+        .resume_fetch(&mut guest.service, summary.transfer_id)
+        .unwrap();
+    let target = guest_drop.path().join("large.bin");
+    let (length, digest) = taovm_transfer::digest_file(&target).unwrap();
+    assert_eq!(length, payload.len() as u64);
+    assert!(digest.equals(&receipt.digest));
+    assert_eq!(digest, taovm_transfer::Digest::of_bytes(&payload));
     session.close(&mut guest.service).unwrap();
 }

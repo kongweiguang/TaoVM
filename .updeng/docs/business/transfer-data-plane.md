@@ -17,6 +17,9 @@ set_focus(Uuid) / clear_focus()                    焦点路由与抢占
 bind_focus(SessionId)                              焦点切回后显式重新绑定
 set_clipboard_policy(SessionId, ClipboardPolicy)   修改策略并清空剪贴板暂存
 request_mount / confirm_mount / add_mount          一次性挂载批准
+install_share / sync_shares / revoke_share         共享目录安装、同步与撤销
+list_share(session, mount, path?)                  列出已批准共享一层
+ShareLedger::request / confirm / revoke / restore  共享授权台账与身份复核
 send_text / send_image / send_files                构造剪贴板 offer
 receive_clipboard(SessionId, offer, sink)          写入本地落点并生成回执
 handle_receipt / cancel_clipboard                  发送确认与本地取消
@@ -29,6 +32,7 @@ suspend_file / resume_file                         同会话接收中断与恢�
 cancel_file                                        取消发送或接收
 recoverable_for_session                            列出同机器/代次可恢复的共享文件
 resume_recoverable_receive / resume_recoverable_send  跨连接恢复接收/发送
+resume_recoverable_send_offer                      恢复发送并返回已复核的 offer
 cancel_recoverable                                 取消并删除恢复暂存
 revoke_machine / shutdown                          撤销某机、退出时清除全部暂存
 mounts() / mount(MountId)                          读取已批准挂载
@@ -119,7 +123,10 @@ mounts() / mount(MountId)                          读取已批准挂载
 - 跨连接恢复：只有 `Destination::Mount` 的共享文件进入有界恢复区；新会话必须
   同本端/对端机器、同代次、同角色，并重新核对挂载授权、目标不存在、暂存长度/
   部分摘要（接收）或源文件长度/完整摘要（发送）。旧代次、变更的源文件、已占用
-  目标或失效授权都会被拒绝并删除恢复暂存。
+  目标或失效授权都会被拒绝并删除恢复暂存。发送方向恢复使用
+  `resume_recoverable_send_offer` 返回已复核 offer，宿主→来宾取回可据此重新排队。
+- 恢复配额满时淘汰最旧记录并清理暂存；单条超过总字节上限仍拒绝。恢复目录写入
+  `.taovm-owned` 所有权标记，启动只清理带标记、且目录内只含标记/part 的遗留项。
 - 空文件合法：零分块，空摘要，排他提交。
 - `close_session` 删除剪贴板附件与其余暂存；共享文件按配额保留，`cancel_file` /
   `cancel_recoverable` / `revoke_machine` / `shutdown` 删除自己的暂存，不触碰
@@ -127,7 +134,8 @@ mounts() / mount(MountId)                          读取已批准挂载
 
 未实现：
 
-- 目录递归、批量清单、**跨进程**续传（恢复限同一 `TransferService` 生命周期）。
+- 目录递归、批量清单、**跨进程**续传（恢复限同一 `TransferService` 生命周期；
+  启动清理旧进程暂存不等于可跨进程续传）。
 - 文件属性/权限/时间戳保留。
 - 进度百分比以外的 UI 事件；进度由 `ChunkAck.received_bytes` 推导。
 - 大文件性能基线；当前同步读取，调用方必须放到后台线程。
@@ -155,10 +163,39 @@ mounts() / mount(MountId)                          读取已批准挂载
 
 - `openat`/`O_NOFOLLOW` 级别的原子无跟随打开；当前是“检查 + 排他提交”，存在
   极窄 TOCTOU 窗口。
-- 挂载移除、重新挂载、自动挂载、文件变化通知。
+- 挂载移除（一次性批准挂载）、重新挂载、自动挂载、文件变化通知；共享目录已支持
+  安装、运行中同步与撤销，但一次性批准挂载仍没有移除入口。
 - 真实 VirtioFS/WebDAV/Apple 目录共享；本 crate 只处理本地授权目录。
 - 真实符号链接/目录联接夹具在当前 Windows 账户下无法创建（无
   `SeCreateSymbolicLinkPrivilege`）；判定逻辑由单元测试与条件夹具覆盖。
+
+## 6.1 受限共享目录（P14e）
+
+已实现：
+
+- `ShareLedger` 只接受服务签发的一次性请求 + 用户确认；配置、MCP、迁移或快照中的
+  路径不会自动生成授权。
+- 记录绑定目标来宾机器 UUID、规范化宿主路径（仅本地）、目录身份（卷/设备号、
+  文件索引/inode、创建时间）、只读/读写与单调授权版本。
+- 默认只读；写权限由确认时的显式布尔值授予；同一路径已存在记录（含需重新确认）
+  时不能重复添加。
+- 身份不符只标记 `NeedsReapproval`，不进入数据面；用户 `revalidate` 且身份重新
+  匹配后才前进版本。撤销留下墓碑，旧快照不能复活同一共享标识。
+- `install_share` 用共享 UUID 固定挂载 UUID；安装前复核目录身份。
+  `sync_shares` 先完整校验再增删，删除会取消该挂载上的在途传输与恢复记录。
+  `revoke_share` 立即移除挂载并清理。
+- `list_share` 只返回相对路径、单段名称、类型与大小；最多 128 条，名称非法/非
+  UTF-8 计入 `skipped`。宿主路径不进入 DTO。
+- 列举前后各复核一次目录身份；逐段拒绝链接/重解析点；链接条目只报告 `Link`。
+  打开文件后把句柄身份与解析身份比较；多硬链接文件拒绝。
+- Windows 身份/链接数来自句柄查询（`GetFileInformationByHandle(Ex)`），Unix 使用
+  std 元数据；平台身份不可用时 fail closed。
+
+未实现/限制：
+
+- 目录递归、批量清单、目录变化通知、自动挂载。
+- 真实 macOS 本地挂载；当前是 TaoVM Tools 文件服务。
+- 跨进程续传与真实来宾断网；恢复仍限同一 `TransferService` 生命周期。
 
 ## 7. 会话、代次与清单
 
@@ -187,8 +224,8 @@ invalid_input, limit_exceeded, session_closed, session_mismatch, grant_rejected,
 unsupported_protocol, unsupported_capability, policy_denied, focus_lost,
 duplicate_content, machine_mismatch, generation_mismatch, path_rejected,
 access_denied, already_exists, transfer_not_found, invalid_state, digest_mismatch,
-io_error, cancelled, preempted, approval_invalid, encode_error, staging_conflict,
-frame_too_large
+io_error, cancelled, preempted, approval_invalid, approval_pending, encode_error,
+staging_conflict, frame_too_large
 ```
 
 `RejectReason::code()`：
@@ -223,6 +260,8 @@ cargo test
   取消重试、同会话中断续传、空文件、跨机器/旧代次、断线恢复或取消。
 - `tests/recovery.rs`：跨连接恢复成功、旧代次拒绝、目标被占用、源文件摘要/尺寸
   变化、恢复配额、撤销与退出清理。
+- `tests/shares.rs`：真实临时目录的共享列举、路径不泄漏、目录替换、撤销取消
+  在途/恢复、只读拒绝、同名不覆盖、硬链接、链接条目与超过 260 字符的长路径。
 - `tests/session.rs`：会话事实校验、代次 0/nil 反序列化、最大文本/分块帧、线格式
   标签、内部标签枚举未知字段拒绝、路径线校验。
 - `taovm-transfer-session/tests/tls_transfer.rs`：真实 P12 TLS 上的文本/图片、文件

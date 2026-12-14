@@ -72,7 +72,9 @@ use guest_protocol::secure_store::{SecureStore, StoreError};
 use guest_protocol::session::ChannelPolicy;
 use guest_protocol::wire::unix_ms_now;
 use guest_protocol::{DataHandler, SessionDataContext, SessionObserver};
-use taovm_transfer::{ClipboardPolicy, ServiceConfig, TransferLimits, TransferService};
+use taovm_transfer::{
+    ClipboardPolicy, ServiceConfig, ShareRecord, TransferLimits, TransferService,
+};
 use taovm_transfer_session::{
     ClipboardReadiness, HostDataHandler, HostTransferState, SessionLockProbe, SharedTextClipboard,
     TextSync, TextSyncBlocker, TextSyncStatus,
@@ -203,6 +205,20 @@ pub struct GuestChannelSettings {
     pub policy: ChannelPolicy,
     /// 可选的文本同步配置；缺省表示宿主不声明剪贴板能力。
     pub text_sync: Option<TextSyncSettings>,
+    /// 可选的共享目录文件服务配置。
+    ///
+    /// 只启用规则与数据面；具体哪个宿主目录可访问仍由调用方传入的
+    /// [`ShareRecord`] 决定，缺省不共享任何目录。
+    pub shares: Option<ShareServiceSettings>,
+}
+
+/// 共享目录数据面的本地设置。
+#[derive(Debug, Clone)]
+pub struct ShareServiceSettings {
+    /// 数据面暂存根；每台机器再分自己的子目录。
+    pub staging_root: PathBuf,
+    /// 数据面上限；只能收紧默认值。
+    pub limits: TransferLimits,
 }
 
 /// 宿主文本同步配置。
@@ -259,12 +275,22 @@ impl GuestChannelSettings {
             channel_root: data_root.as_ref().join(CHANNEL_DIR),
             policy: ChannelPolicy::DEFAULT,
             text_sync: None,
+            shares: None,
         }
     }
 
     /// 显式启用文本同步；只有真实适配器就绪时才建议调用。
     pub fn with_text_sync(mut self, text_sync: TextSyncSettings) -> Self {
         self.text_sync = Some(text_sync);
+        self
+    }
+
+    /// 显式启用共享目录文件服务。
+    ///
+    /// 启用本身不共享任何目录；调用方在启动通道时传入已由本地用户确认的
+    /// [`ShareRecord`]。未启用时既不协商能力，也不创建共享数据面。
+    pub fn with_shares(mut self, shares: ShareServiceSettings) -> Self {
+        self.shares = Some(shares);
         self
     }
 }
@@ -548,6 +574,15 @@ impl GuestHostError {
     }
 
     /// 文本数据面初始化失败（暂存目录、配额或适配器配置）。
+    /// 共享目录数据面失败：身份失效、暂存不可写或授权集合冲突。
+    pub fn share_service_failed(code: &'static str) -> Self {
+        Self::new(
+            "share_service_failed",
+            format!("共享目录数据面未就绪：{code}"),
+        )
+        .with_hint("重新选择目录并由本地用户确认；不要直接复制旧配置或快照中的路径")
+    }
+
     pub fn text_sync_failed(code: &'static str) -> Self {
         Self::new(
             "text_sync_failed",
@@ -1108,6 +1143,14 @@ impl GuestChannelService {
                 )
             })?;
         }
+        if let Some(shares) = &settings.shares {
+            shares.limits.validate().map_err(|error| {
+                GuestHostError::invalid_input(
+                    format!("共享目录数据面上限无效：{}", error.code()),
+                    "使用默认上限或只收紧各项上限",
+                )
+            })?;
+        }
         Ok(Self {
             settings,
             stores,
@@ -1116,46 +1159,73 @@ impl GuestChannelService {
         })
     }
 
-    /// 构造文本数据面；只在启动时适配器已就绪的路径调用。
+    /// 构造数据面；文本同步和共享目录共用同一个 `TransferService`。
     ///
-    /// 暂存根由配置显式给出并限制在调用方选择的隔离目录；文本不落盘，服务
-    /// 只创建自己的 `sessions`/`recoverable` 子目录。失败必须阻止声明能力。
-    fn text_data_plane(
+    /// 暂存根由配置显式给出并限制在调用方选择的隔离目录；每台机器一个子目录，
+    /// 避免多个通道共享会话/恢复暂存。共享记录在建立任何 P13 会话之前安装，
+    /// 安装失败直接阻止启动，不能留下“能力已声明、挂载未生效”的通道。
+    fn data_plane(
         &self,
         machine: Uuid,
         policy: &ClipboardPolicy,
+        shares: &[ShareRecord],
+        text_ready: bool,
     ) -> Result<Arc<Mutex<HostTransferState>>, GuestHostError> {
-        let settings = self
+        let staging_parent = self
             .settings
-            .text_sync
+            .shares
             .as_ref()
+            .map(|settings| &settings.staging_root)
+            .or_else(|| {
+                self.settings
+                    .text_sync
+                    .as_ref()
+                    .map(|settings| &settings.staging_root)
+            })
             .ok_or_else(|| GuestHostError::text_sync_failed("not_configured"))?;
-        // 每台机器一个子目录：同一服务的多个通道共享系统适配器，但不能共享
-        // 会话/恢复暂存目录，否则清理与恢复记录会跨机器相互影响。
-        let staging_root = settings.staging_root.join(machine.hyphenated().to_string());
+        let limits = self
+            .settings
+            .shares
+            .as_ref()
+            .map(|settings| settings.limits.clone())
+            .or_else(|| {
+                self.settings
+                    .text_sync
+                    .as_ref()
+                    .map(|settings| settings.limits.clone())
+            })
+            .unwrap_or_default();
+        let staging_root = staging_parent.join(machine.hyphenated().to_string());
         std::fs::create_dir_all(&staging_root)
             .map_err(|_| GuestHostError::text_sync_failed("staging_create_failed"))?;
         let service = TransferService::new(ServiceConfig {
             staging_root,
-            limits: settings.limits.clone(),
+            limits: limits.clone(),
         })
         .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
-        let sync = TextSync::new(
-            Arc::clone(&settings.clipboard),
-            policy.clone(),
-            settings.limits.clone(),
-        )
-        .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
-        let sync = match settings.lock_probe.as_ref() {
-            Some(probe) => sync.with_lock_probe(Arc::clone(probe)),
-            // 没有探测时只有装配显式声明“嵌入方是会话权威”才启用调用方证据；
-            // 否则协调器保持锁定，宁可永不同步，也不在没有证据时读写。
-            None if settings.caller_lock_evidence => sync.with_caller_lock_evidence(),
-            None => sync,
-        };
-        let mut state = HostTransferState::new(service)
-            .with_clipboard_policy(policy.clone())
-            .with_text_sync(sync);
+        let mut state = HostTransferState::new(service).with_clipboard_policy(policy.clone());
+        if text_ready {
+            let settings = self
+                .settings
+                .text_sync
+                .as_ref()
+                .ok_or_else(|| GuestHostError::text_sync_failed("not_configured"))?;
+            let sync = TextSync::new(Arc::clone(&settings.clipboard), policy.clone(), limits)
+                .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
+            let sync = match settings.lock_probe.as_ref() {
+                Some(probe) => sync.with_lock_probe(Arc::clone(probe)),
+                // 没有探测时只有装配显式声明“嵌入方是会话权威”才启用调用方证据；
+                // 否则协调器保持锁定，宁可永不同步，也不在没有证据时读写。
+                None if settings.caller_lock_evidence => sync.with_caller_lock_evidence(),
+                None => sync,
+            };
+            state = state.with_text_sync(sync);
+        }
+        if self.settings.shares.is_some() {
+            state
+                .install_share_records(shares)
+                .map_err(|error| GuestHostError::share_service_failed(error.code()))?;
+        }
         // 焦点可能早于通道启动：把服务层记录的意图注入新数据面。没有这一步，
         // “先选机器 → 再启动通道 → 来宾连上”会永远停在未聚焦。
         if *lock(&self.text_focus) == Some(machine) {
@@ -1164,6 +1234,32 @@ impl GuestChannelService {
                 .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
         }
         Ok(Arc::new(Mutex::new(state)))
+    }
+
+    /// 让运行中的通道应用新的已确认共享集合。
+    ///
+    /// 不重启监听、不重新认证：只更新已认证数据面的挂载表与撤销清理。未启用
+    /// 共享服务的通道返回明确错误，绝不临时声明一个握手时未协商的能力。
+    pub fn replace_share_grants(
+        &self,
+        machine: Uuid,
+        records: &[ShareRecord],
+    ) -> Result<(), GuestHostError> {
+        if self.settings.shares.is_none() {
+            return Err(GuestHostError::share_service_failed("not_configured"));
+        }
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        let data = channel
+            .data
+            .as_ref()
+            .ok_or_else(|| GuestHostError::share_service_failed("data_plane_missing"))?;
+        lock(data)
+            .install_share_records(records)
+            .map_err(|error| GuestHostError::share_service_failed(error.code()))?;
+        Ok(())
     }
 
     /// 当前策略。
@@ -1393,6 +1489,21 @@ impl GuestChannelService {
         binding: RunBinding,
         text_policy: ClipboardPolicy,
     ) -> Result<GuestHostStatus, GuestHostError> {
+        self.start_with_shares(machine, binding, text_policy, &[])
+    }
+
+    /// 启动通道并安装已由本地用户确认的共享目录记录。
+    ///
+    /// 共享能力只在 `GuestChannelSettings::shares` 显式配置时声明；记录为空
+    /// 仍表示服务已启用但不共享任何目录。记录在监听建立前安装，失败即拒绝
+    /// 启动，不会出现“界面显示共享已开启、来宾查询却访问失败”的半状态。
+    pub fn start_with_shares(
+        &self,
+        machine: Uuid,
+        binding: RunBinding,
+        text_policy: ClipboardPolicy,
+        shares: &[ShareRecord],
+    ) -> Result<GuestHostStatus, GuestHostError> {
         if machine.is_nil() {
             return Err(GuestHostError::invalid_input(
                 "虚拟机 UUID 不能为空",
@@ -1410,6 +1521,7 @@ impl GuestChannelService {
             .text_sync
             .as_ref()
             .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
+        let shares_enabled = self.settings.shares.is_some();
         let mut channels = lock(&self.channels);
         if let Some(existing) = channels.get(&machine) {
             let healthy = lock(&existing.listener_error).is_none()
@@ -1421,8 +1533,17 @@ impl GuestChannelService {
                 // 否则界面永远停在 permission_required。
                 && (expected_text_policy.is_none()
                     || existing.data.is_some()
-                    || !text_ready_now);
+                    || !text_ready_now)
+                && (!shares_enabled || existing.data.is_some());
             if healthy {
+                if shares_enabled {
+                    let data = existing.data.as_ref().ok_or_else(|| {
+                        GuestHostError::share_service_failed("data_plane_missing")
+                    })?;
+                    lock(data)
+                        .install_share_records(shares)
+                        .map_err(|error| GuestHostError::share_service_failed(error.code()))?;
+                }
                 return Ok(existing.status());
             }
         }
@@ -1462,17 +1583,23 @@ impl GuestChannelService {
             .text_sync
             .as_ref()
             .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
-        let authority = if text_ready {
+        let mut optional = Vec::new();
+        if text_ready {
+            optional.push(Capability::ClipboardText);
+        }
+        if shares_enabled {
+            optional.push(Capability::SharedFolders);
+            optional.push(Capability::FileTransfer);
+        }
+        let authority = if optional.is_empty() {
             authority
-                .with_capabilities(
-                    CapabilityOffer::implemented().with_optional(&[Capability::ClipboardText]),
-                )
-                .map_err(|error| GuestHostError::open_failed(error.code()))?
         } else {
             authority
+                .with_capabilities(CapabilityOffer::implemented().with_optional(&optional))
+                .map_err(|error| GuestHostError::open_failed(error.code()))?
         };
-        let data = if text_ready {
-            Some(self.text_data_plane(machine, &text_policy)?)
+        let data = if text_ready || shares_enabled {
+            Some(self.data_plane(machine, &text_policy, shares, text_ready)?)
         } else {
             None
         };
@@ -1988,6 +2115,7 @@ mod tests {
                 ..ChannelPolicy::DEFAULT
             },
             text_sync: None,
+            shares: None,
         }
     }
 
@@ -2874,6 +3002,7 @@ mod tests {
                 ..ChannelPolicy::DEFAULT
             },
             text_sync: None,
+            shares: None,
         };
         let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
         let machine = Uuid::new_v4();
@@ -3407,5 +3536,86 @@ mod tests {
             "text_sync_not_ready"
         );
         assert_eq!(host_clipboard.lock().unwrap().writes(), 0);
+    }
+
+    /// 显式启用共享服务后才协商 `shared_folders`；记录在启动前安装，
+    /// 身份失效会阻止启动；运行时替换为空集合会立即撤销。
+    #[test]
+    fn shares_are_explicit_and_capability_is_negotiated_only_when_enabled() {
+        use taovm_transfer::{ShareConfirmation, ShareLedger};
+
+        let base = TempDir::new().unwrap();
+        let share_root = base.path().join("shared");
+        std::fs::create_dir(&share_root).unwrap();
+        std::fs::write(share_root.join("hello.txt"), b"hello").unwrap();
+        let staging = base.path().join("share-staging");
+        std::fs::create_dir(&staging).unwrap();
+        let enabled_settings = settings("share-enabled").with_shares(ShareServiceSettings {
+            staging_root: staging.clone(),
+            limits: TransferLimits::default(),
+        });
+        let service = service_with_settings(enabled_settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let mut ledger = ShareLedger::new(machine, staging.clone()).unwrap();
+        let preview = ledger.request(&share_root, "docs").unwrap();
+        let record = ledger
+            .confirm(ShareConfirmation::approve(preview.request_id(), false))
+            .unwrap();
+        let secret = [0x61u8; 32];
+        let status = service
+            .start_with_shares(
+                machine,
+                RunBinding::new(1, secret).unwrap(),
+                ClipboardPolicy::default(),
+                std::slice::from_ref(&record),
+            )
+            .expect("share data plane starts before listening");
+        let ListenerState::Listening(addr) = status.listener else {
+            panic!("share channel must be listening");
+        };
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[Capability::SharedFolders, Capability::FileTransfer],
+        );
+        let report = client.pair(&token_from(&offer)).unwrap();
+        assert!(
+            report
+                .capabilities
+                .iter()
+                .any(|name| name == "shared_folders")
+        );
+        assert!(
+            report
+                .capabilities
+                .iter()
+                .any(|name| name == "file_transfer")
+        );
+
+        // 运行中撤销：数据面同步成功，不再公布任何挂载。
+        service.replace_share_grants(machine, &[]).unwrap();
+
+        // 目录被替换后，旧记录不能再安装；启动必须失败而不是静默无共享。
+        std::fs::rename(&share_root, base.path().join("moved")).unwrap();
+        std::fs::create_dir(&share_root).unwrap();
+        drop(client);
+        let second = service_with_settings(
+            settings("share-stale").with_shares(ShareServiceSettings {
+                staging_root: staging,
+                limits: TransferLimits::default(),
+            }),
+            Arc::new(MemoryStores::default()),
+        );
+        let error = second
+            .start_with_shares(
+                machine,
+                RunBinding::new(1, [0x62u8; 32]).unwrap(),
+                ClipboardPolicy::default(),
+                std::slice::from_ref(&record),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "share_service_failed");
     }
 }

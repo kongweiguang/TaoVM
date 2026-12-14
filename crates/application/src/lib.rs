@@ -25,9 +25,10 @@ pub mod ports;
 pub mod restore;
 pub mod runtime;
 pub mod service;
+pub mod shares;
+pub mod snapshot;
 // P20c：Ubuntu x64 安装/试用。只暴露用户可感知的动作与事实；没有“已安装”字段，
 // 因为产品无法从镜像/退出码证明来宾安装完成。
-pub mod snapshot;
 pub mod ubuntu;
 pub mod workbench;
 
@@ -122,6 +123,11 @@ pub use service::{
     AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,
     MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
     StartResult, UpdateResult,
+};
+pub use shares::{
+    ShareEvidenceStore, SharedFolderAccess, SharedFolderApprovalView, SharedFolderCandidateView,
+    SharedFolderChange, SharedFolderDiagnostic, SharedFolderEntryState, SharedFolderEntryView,
+    SharedFolderService, SharedFolderView,
 };
 pub use snapshot::{
     InstallProcessFact, InstallStateFact, InstallUnreadableReason, MAX_CONCURRENT_SNAPSHOT_TASKS,

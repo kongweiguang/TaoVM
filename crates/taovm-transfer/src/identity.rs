@@ -26,6 +26,12 @@ pub const CAPABILITY_CLIPBOARD_IMAGE: &str = "clipboard_image";
 pub const CAPABILITY_CLIPBOARD_FILES: &str = "clipboard_files";
 /// 文件传输能力名。
 pub const CAPABILITY_FILE_TRANSFER: &str = "file_transfer";
+/// 受限共享目录能力名。
+///
+/// 它只表示两端都实现了“列出已批准共享目录、按相对路径取回文件”的规则；
+/// 是否真的存在可访问目录仍由宿主逐次授权检查，不能因为协商成功就默认
+/// 任何宿主目录可用。
+pub const CAPABILITY_SHARED_FOLDERS: &str = "shared_folders";
 
 /// 运行代次。
 ///

@@ -704,6 +704,21 @@ pub trait GuestChannelHost: Send + Sync {
     fn text_locked(&self, _locked: bool) -> Result<(), GuestChannelError> {
         Ok(())
     }
+
+    /// 把已确认的共享目录集合同步到运行中的已认证数据面。
+    ///
+    /// 默认实现明确报“不支持”，而不是静默成功：没有通道适配器时，界面不能
+    /// 把“已撤销”显示成已对数据面生效。
+    fn share_grants_changed(
+        &self,
+        _id: MachineId,
+        _records: &[taovm_transfer::ShareRecord],
+    ) -> Result<(), GuestChannelError> {
+        Err(GuestChannelError::new(
+            "share_not_supported",
+            "当前通道未实现共享目录同步",
+        ))
+    }
 }
 
 /// 一次性配对码。
@@ -1343,6 +1358,21 @@ impl GuestInteropService {
     /// 系统锁屏/解锁：不依赖窗口焦点，锁屏时取消全部通道的滞留文本。
     pub fn text_set_locked(&self, locked: bool) -> Result<(), ServiceError> {
         self.channels.text_locked(locked).map_err(map_channel_error)
+    }
+
+    /// 把用户刚确认/撤销的共享集合同步到运行中的通道。
+    ///
+    /// 只校验收机器存在，不要求虚拟机正在运行；未启动的通道由适配器返回明确
+    /// 错误，调用方据此提示“下次连接生效”，而不是伪称已经生效。
+    pub fn apply_share_grants(
+        &self,
+        id: MachineId,
+        records: &[taovm_transfer::ShareRecord],
+    ) -> Result<(), ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .share_grants_changed(id, records)
+            .map_err(map_channel_error)
     }
 
     /// 用户显式发送文本；长度、方向、焦点、锁屏与系统权限均由宿主协调器校验。

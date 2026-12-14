@@ -170,12 +170,30 @@ impl GuestRunCredentials for ManagerRunCredentials {
 /// 宿主通道端口的产品实现：只做类型换算与错误归类。
 pub(crate) struct ManagerGuestHost {
     service: GuestChannelService,
+    /// 共享目录授权台账；启动通道时读取已确认记录，运行中变更时同步。
+    shares: Arc<taovm_application::SharedFolderService>,
 }
 
 impl ManagerGuestHost {
     /// 用适配器服务构造端口；服务本身在构造时不绑定端口。
-    pub(crate) fn new(service: GuestChannelService) -> Self {
-        Self { service }
+    pub(crate) fn new(
+        service: GuestChannelService,
+        shares: Arc<taovm_application::SharedFolderService>,
+    ) -> Self {
+        Self { service, shares }
+    }
+
+    /// 读取本机已确认的共享记录；台账错误必须阻止通道启动，不能退化成
+    /// “没有共享”，否则用户会以为撤销已经落盘而数据面仍在使用旧授权。
+    fn share_records(
+        &self,
+        id: MachineId,
+    ) -> Result<Vec<taovm_transfer::ShareRecord>, GuestChannelError> {
+        self.shares.active_records(id).map_err(|error| {
+            channel_error(taovm_guest_host::GuestHostError::share_service_failed(
+                error.wire_code(),
+            ))
+        })
     }
 }
 
@@ -194,8 +212,14 @@ impl GuestChannelHost for ManagerGuestHost {
         let binding =
             taovm_guest_host::RunBinding::new(credential.generation(), credential.expose_secret())
                 .map_err(channel_error)?;
+        let records = self.share_records(id)?;
         self.service
-            .start(id.as_uuid(), binding)
+            .start_with_shares(
+                id.as_uuid(),
+                binding,
+                taovm_transfer::ClipboardPolicy::default(),
+                &records,
+            )
             .map(channel_status)
             .map_err(channel_error)
     }
@@ -217,8 +241,9 @@ impl GuestChannelHost for ManagerGuestHost {
         let binding =
             taovm_guest_host::RunBinding::new(credential.generation(), credential.expose_secret())
                 .map_err(channel_error)?;
+        let records = self.share_records(id)?;
         self.service
-            .start_with_text_policy(
+            .start_with_shares(
                 id.as_uuid(),
                 binding,
                 taovm_transfer::ClipboardPolicy {
@@ -227,8 +252,23 @@ impl GuestChannelHost for ManagerGuestHost {
                     allow_images: false,
                     allow_files: false,
                 },
+                &records,
             )
             .map(channel_status)
+            .map_err(channel_error)
+    }
+
+    /// 把用户刚确认/撤销的共享集合同步到已认证数据面。
+    ///
+    /// 通道未启动时返回明确错误，由应用层按“下次连接生效”处理；已在运行的
+    /// 通道若同步失败则上抛，不能把“界面已撤销、数据面仍可写”说成成功。
+    fn share_grants_changed(
+        &self,
+        id: MachineId,
+        records: &[taovm_transfer::ShareRecord],
+    ) -> Result<(), GuestChannelError> {
+        self.service
+            .replace_share_grants(id.as_uuid(), records)
             .map_err(channel_error)
     }
 

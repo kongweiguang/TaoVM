@@ -26,6 +26,9 @@ time.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
 # 仅在开发/测试时可开启：引入 `guest-protocol` 的测试专用文件存储。
 # 默认关闭，产品构建不包含这个夹具。

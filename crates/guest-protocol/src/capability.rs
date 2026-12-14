@@ -32,11 +32,16 @@ pub enum Capability {
     ClipboardFiles,
     /// 挂载文件传输数据面。
     FileTransfer,
+    /// 受限共享目录列举与按标识取回文件。
+    ///
+    /// 它只表示两端都实现了共享目录规则；是否有可访问目录仍由宿主逐次
+    /// 授权检查，不能因为协商成功就把任何宿主目录当成已共享。
+    SharedFolders,
 }
 
 impl Capability {
     /// 本版本实现的能力全集。新增能力必须同时有实现与验收，不能先声明。
-    pub const SUPPORTED: [Self; 8] = [
+    pub const SUPPORTED: [Self; 9] = [
         Self::Pairing,
         Self::ConnectionState,
         Self::Heartbeat,
@@ -45,6 +50,7 @@ impl Capability {
         Self::ClipboardImage,
         Self::ClipboardFiles,
         Self::FileTransfer,
+        Self::SharedFolders,
     ];
 
     /// 默认会话必需的基础能力；传输能力必须显式启用并双方协商。
@@ -66,6 +72,7 @@ impl Capability {
             Self::ClipboardImage => "clipboard_image",
             Self::ClipboardFiles => "clipboard_files",
             Self::FileTransfer => "file_transfer",
+            Self::SharedFolders => "shared_folders",
         }
     }
 

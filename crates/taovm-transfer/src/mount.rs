@@ -50,8 +50,16 @@ pub struct MountId(Uuid);
 
 impl MountId {
     /// 由服务内部生成，外部只能通过添加挂载获得。
-    fn generate() -> Self {
+    pub(crate) fn generate() -> Self {
         Self(Uuid::new_v4())
+    }
+
+    /// 由持久化共享标识恢复；只允许同一 crate 内的共享台账调用。
+    ///
+    /// 稳定标识让已批准的共享在宿主重启后仍使用同一 UUID。外部仍只能通过
+    /// 服务返回的挂载列表获得标识，不能自行构造。
+    pub(crate) fn from_share(share: Uuid) -> Result<Self, TransferError> {
+        Self::try_from(share)
     }
 
     /// 读取底层 UUID。
@@ -370,6 +378,10 @@ pub struct MountGrant {
     root: PathBuf,
     remote_machine: Uuid,
     access: MountAccess,
+    /// 批准时记录的真实目录身份；每次读取都复核，替换目录后旧授权不再可用。
+    identity: crate::path::PathIdentity,
+    /// 用户授权的单调版本；撤销后版本前进，旧证据不能复活。
+    auth_version: u64,
 }
 
 impl MountGrant {
@@ -391,6 +403,16 @@ impl MountGrant {
     /// 访问模式。
     pub fn access(&self) -> MountAccess {
         self.access
+    }
+
+    /// 批准时的目录身份。
+    pub fn identity(&self) -> crate::path::PathIdentity {
+        self.identity
+    }
+
+    /// 用户授权版本。
+    pub fn auth_version(&self) -> u64 {
+        self.auth_version
     }
 }
 
@@ -422,7 +444,30 @@ impl MountRegistry {
         if self.has_root_peer(&root, remote_machine) {
             return Err(TransferError::AlreadyExists);
         }
+        let identity = crate::path::PathIdentity::of_path(&root)?;
         let id = MountId::generate();
+        self.insert_with_id(id, root, remote_machine, access, identity, 1)?;
+        Ok(id)
+    }
+
+    /// 用指定标识安装一个已持久化的共享；调用方已核对身份与版本。
+    pub(crate) fn insert_with_id(
+        &mut self,
+        id: MountId,
+        root: PathBuf,
+        remote_machine: Uuid,
+        access: MountAccess,
+        identity: crate::path::PathIdentity,
+        auth_version: u64,
+    ) -> Result<(), TransferError> {
+        if self.grants.contains_key(&id) || self.has_root_peer(&root, remote_machine) {
+            return Err(TransferError::AlreadyExists);
+        }
+        if auth_version == 0 {
+            return Err(TransferError::InvalidInput {
+                reason: "share authorization version must be at least 1",
+            });
+        }
         self.grants.insert(
             id,
             MountGrant {
@@ -430,9 +475,16 @@ impl MountRegistry {
                 root,
                 remote_machine,
                 access,
+                identity,
+                auth_version,
             },
         );
-        Ok(id)
+        Ok(())
+    }
+
+    /// 移除挂载；返回被移除的授权供撤销清理。
+    pub(crate) fn remove(&mut self, id: MountId) -> Option<MountGrant> {
+        self.grants.remove(&id)
     }
 
     /// 按标识读取。

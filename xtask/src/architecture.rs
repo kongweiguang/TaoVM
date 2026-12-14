@@ -53,7 +53,7 @@ const EXPECTED_MEMBERS: [&str; 27] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 61] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 63] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -94,6 +94,7 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 61] = [
     ("taovm-application", "taovm-apps"),
     ("taovm-application", "taovm-apps-protocol"),
     ("taovm-application", "taovm-apps-host"),
+    ("taovm-application", "taovm-transfer"),
     ("taovm-manager", "taovm-apps"),
     ("taovm-manager", "taovm-apps-protocol"),
     ("taovm-manager", "taovm-apps-host"),
@@ -111,6 +112,9 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 61] = [
     // port and the adapter that binds a listener. The UI never sees the adapter.
     ("taovm-manager", "taovm-guest-host"),
     ("taovm-manager", "taovm-transfer"),
+    // Test-only loopback harness: the manager integration test drives a real
+    // guest-protocol client against the product host adapter.
+    ("taovm-manager", "guest-protocol"),
     ("taovm-manager", "taovm-transfer-session"),
     ("taovm-manager", "taovm-platform-clipboard"),
     ("taovm-desktop", "taovm-platform-clipboard"),
@@ -167,6 +171,11 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
             "taovm-apps",
             "taovm-apps-protocol",
             "taovm-apps-host",
+            // 受限共享目录：应用层使用已验证的授权台账/身份规则，不直接做
+            // 文件 I/O；具体目录访问仍由宿主适配器经同一规则执行。
+            "taovm-transfer",
+            // 一次性确认请求标识；不是认证凭据。
+            "uuid",
         ],
     ),
     (
@@ -318,6 +327,8 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
         ],
     ),
     // Data plane: pure state machine and limits. No network, no clipboard handle.
+    // `windows-sys` is a target-scoped, narrow query for the stable directory/file
+    // identity and hard-link count; the Unix path uses std metadata instead.
     (
         "taovm-transfer",
         &[
@@ -328,6 +339,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
             "subtle",
             "thiserror",
             "uuid",
+            "windows-sys",
         ],
     ),
     // Data plane wiring: authenticated facts in, bounded frames out.
@@ -527,7 +539,7 @@ const PLATFORM_PACKAGES: [&str; 9] = [
 const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 
 /// 主控批准的单文件平台例外：窄 API `GetExtendedTcpTable`（P11d）、Windows
-/// Shell Link COM（P19）与会话锁屏查询（P13c）。
+/// Shell Link COM（P19）、会话锁屏查询（P13c）与共享目录句柄身份（P14e）。
 ///
 /// 为什么用源码扫描而不是只依赖 lint：workspace lint 已从 `forbid` 降为 `deny`，
 /// 目的是让模块内的 `#![allow(unsafe_code)]` 生效；如果没有这条门禁，任何人都可以用
@@ -540,10 +552,13 @@ const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 /// ——两项都改才算放行，不能靠放宽 workspace lint 隐式生效。
 const CLIPBOARD_SESSION_SOURCE: &str = "crates/taovm-platform-clipboard/src/session.rs";
 
-const APPROVED_UNSAFE_SOURCES: [&str; 3] = [
+const APPROVED_UNSAFE_SOURCES: [&str; 4] = [
     "crates/taovm-install/src/listener_windows.rs",
     "crates/taovm-desktop/src/shell_link.rs",
     CLIPBOARD_SESSION_SOURCE,
+    // 共享目录身份与硬链接计数只能经 `GetFileInformationByHandle(Ex)` 获得；
+    // 该文件只读查询句柄，不修改文件，也不执行外部命令。
+    "crates/taovm-transfer/src/win_file_identity.rs",
 ];
 
 /// 剪贴板会话例外的用途凭据：这两条公开 API 是该文件唯一被批准的 FFI。

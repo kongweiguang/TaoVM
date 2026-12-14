@@ -24,8 +24,8 @@ use crate::error::TransferError;
 use crate::identity::EndpointIdentity;
 use crate::limits::TransferLimits;
 use crate::mount::MountId;
-use crate::path::{FileName, RelativePath, remove_tree_safely};
-use crate::path::{ResolveMode, ResolvedPath, resolve_within};
+use crate::path::{FileName, PathIdentity, RelativePath, remove_tree_safely};
+use crate::path::{ResolveMode, ResolvedPath, resolve_within, verify_directory_identity};
 
 /// 允许的单块字节数下界。
 ///
@@ -438,6 +438,11 @@ impl OutgoingTransfer {
         }
     }
 
+    /// 源挂载；撤销共享时据此取消在途发送。剪贴板附件返回 `None`。
+    pub(crate) fn source_mount(&self) -> Option<MountId> {
+        self.source_mount
+    }
+
     /// 是否可以在连接断开后保留并恢复。
     ///
     /// 只保留共享挂载文件；剪贴板附件属于临时数据，断开即清理。
@@ -691,6 +696,8 @@ pub(crate) struct IncomingLocation {
     pub(crate) commit_target: Option<PathBuf>,
     pub(crate) commit_root: Option<PathBuf>,
     pub(crate) commit_relative: Option<RelativePath>,
+    /// 批准挂载的真实目录身份；提交前复核，防止根目录被整体替换。
+    pub(crate) commit_identity: Option<PathIdentity>,
     pub(crate) attachment_dir: Option<PathBuf>,
 }
 
@@ -719,10 +726,11 @@ pub(crate) struct IncomingTransfer {
     hasher: DigestHasher,
     received: u64,
     next_seq: u64,
-    state: IncomingState,
+    pub(crate) state: IncomingState,
     commit_target: Option<PathBuf>,
     commit_root: Option<PathBuf>,
     commit_relative: Option<RelativePath>,
+    commit_identity: Option<PathIdentity>,
     attachment_dir: Option<PathBuf>,
 }
 
@@ -735,6 +743,7 @@ impl IncomingTransfer {
             commit_target,
             commit_root,
             commit_relative,
+            commit_identity,
             attachment_dir,
         } = location;
         Self {
@@ -749,6 +758,7 @@ impl IncomingTransfer {
             commit_target,
             commit_root,
             commit_relative,
+            commit_identity,
             attachment_dir,
         }
     }
@@ -801,6 +811,7 @@ impl IncomingTransfer {
             commit_target,
             commit_root,
             commit_relative,
+            commit_identity,
             attachment_dir,
         } = location;
         let ResumeState {
@@ -820,6 +831,7 @@ impl IncomingTransfer {
             commit_target,
             commit_root,
             commit_relative,
+            commit_identity,
             attachment_dir,
         }
     }
@@ -902,11 +914,17 @@ impl IncomingTransfer {
             // 链接或占位文件。这里仍不是原子的 no-follow 打开，但把竞态窗口
             // 压缩到一次元数据检查，后续平台适配应改为句柄级校验。
             if let (Some(root), Some(relative)) = (&self.commit_root, &self.commit_relative) {
+                if let Some(identity) = self.commit_identity
+                    && let Err(error) = verify_directory_identity(root, identity)
+                {
+                    self.fail();
+                    return Err(error);
+                }
                 match resolve_within(root, relative, ResolveMode::Create) {
                     Ok(ResolvedPath::Missing(refreshed)) => {
                         self.commit_target = Some(refreshed);
                     }
-                    Ok(ResolvedPath::Existing(_)) => {
+                    Ok(ResolvedPath::Existing(_, _)) => {
                         self.fail();
                         return Err(TransferError::AlreadyExists);
                     }
@@ -923,6 +941,16 @@ impl IncomingTransfer {
                 });
             };
             if let Err(error) = commit_exclusive(&self.staging_path, &target) {
+                self.fail();
+                return Err(error);
+            }
+            // 创建后再核对一次根身份：如果目录在检查与 create_new 之间被
+            // 整体替换，文件可能落到了另一个目录；只删除刚创建的这一个目标，
+            // 再按路径拒绝，不触碰其它文件。
+            if let (Some(root), Some(identity)) = (&self.commit_root, self.commit_identity)
+                && let Err(error) = verify_directory_identity(root, identity)
+            {
+                remove_file_quietly(&target);
                 self.fail();
                 return Err(error);
             }

@@ -30,11 +30,11 @@ use guest_protocol::guest::GuestSession;
 use guest_protocol::identity::PeerIdentity;
 use serde::{Deserialize, Serialize};
 use taovm_transfer::{
-    AttachmentKind, ChunkAck, ClipboardKind, ClipboardOffer, ClipboardPolicy, ClipboardReceipt,
-    ClipboardSink, CommitReceipt, Destination, FileAccept, FileChunk, FileName, FileOffer,
-    Generation, MemoryClipboard, MountId, RecoverableSummary, RelativePath, ResumePoint, Role,
-    SendOutcome, ServiceConfig, SessionGrant, SessionId, SessionOptions, TransferError,
-    TransferLimits, TransferService,
+    AttachmentKind, ChunkAck, CleanupReport, ClipboardKind, ClipboardOffer, ClipboardPolicy,
+    ClipboardReceipt, ClipboardSink, CommitReceipt, Destination, FileAccept, FileChunk, FileName,
+    FileOffer, Generation, MemoryClipboard, MountId, RecoverableSummary, RelativePath, ResumePoint,
+    Role, SendOutcome, ServiceConfig, SessionGrant, SessionId, SessionOptions, ShareListing,
+    ShareRecord, TransferError, TransferLimits, TransferService,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -100,11 +100,32 @@ pub enum GuestRequest {
     Resume {
         /// 传输标识。
         transfer_id: Uuid,
+        /// 来宾接收方的续传点；宿主→来宾方向必填。
+        ///
+        /// 来宾→宿主方向由宿主自己持有接收进度，因此为无 (None)。
+        #[serde(default)]
+        point: Option<ResumePoint>,
     },
     /// 取消传输。
     Cancel {
         /// 传输标识。
         transfer_id: Uuid,
+    },
+    /// 列出宿主已批准共享目录的一层；只传相对路径。
+    ShareList {
+        /// 宿主公布的挂载 UUID。
+        mount_id: Uuid,
+        /// 相对路径；`None` 表示共享根。
+        path: Option<RelativePath>,
+    },
+    /// 请求宿主把共享目录中的文件发送到来宾已批准的挂载。
+    ShareFetch {
+        /// 宿主共享挂载 UUID。
+        mount_id: Uuid,
+        /// 共享内相对文件路径。
+        path: RelativePath,
+        /// 来宾目标挂载 UUID；必须已在 `Mounts` 确认中公布。
+        guest_mount: Uuid,
     },
     /// 取回宿主发起的动作，并携带对上一动作的确认。
     Poll {
@@ -211,12 +232,27 @@ pub enum HostReply {
         /// P13 续传点。
         point: ResumePoint,
     },
+    /// 宿主→来宾取回已恢复并重新排入宿主动作队列。
+    ResumeQueued {
+        /// 传输标识。
+        transfer_id: Uuid,
+    },
     /// 取消结果。
     Cancelled {
         /// 是否确实取消。
         cancelled: bool,
         /// 删除的暂存文件数。
         removed_staging: usize,
+    },
+    /// 共享目录列举结果；只含名称、类型与大小，不含宿主路径。
+    ShareListing {
+        /// 目录内容。
+        listing: ShareListing,
+    },
+    /// 宿主已把取回请求排入文件传输队列；来宾通过 Poll 接收 offer/分块。
+    ShareQueued {
+        /// 新传输标识。
+        transfer_id: Uuid,
     },
     /// 数据面拒绝。
     Error {
@@ -290,6 +326,9 @@ enum HostTask {
         sent_offer: bool,
         sent_finish: bool,
         clipboard_after: Option<AttachmentKind>,
+        /// 源挂载（仅宿主发起的文件）；共享集合变化时丢弃这类排队动作，
+        /// 避免在撤销后仍向对端发送一个已被取消的 offer。
+        share_source: Option<MountId>,
     },
 }
 
@@ -328,6 +367,52 @@ impl HostTransferState {
     /// 读取服务，供测试或宿主界面设置挂载/焦点。
     pub fn service_mut(&mut self) -> &mut TransferService {
         &mut self.service
+    }
+
+    /// 让运行中的数据面与已持久化、已确认的共享集合保持一致。
+    ///
+    /// 新集合全部校验通过后才增删；删除会取消该共享上的在途传输与恢复记录。
+    /// 同时清掉“已发送挂载列表”标记，下一次 Poll 会重新公布挂载 UUID，来宾
+    /// 无需重连即可看到撤销/新增。
+    pub fn install_share_records(
+        &mut self,
+        records: &[ShareRecord],
+    ) -> Result<CleanupReport, TransferError> {
+        let report = self.service.sync_shares(records)?;
+        // 共享集合变化会取消失效挂载上的传输；排队动作只在“源挂载已失效”
+        // 或“对应 transfer 已不在活跃状态”时丢弃，并显式取消仍活跃的传输，
+        // 避免误删其他共享仍在进行的取回，也避免泄漏活跃传输配额。
+        let HostTransferState {
+            service,
+            host_tasks,
+            ..
+        } = self;
+        for (session, queue) in host_tasks.iter_mut() {
+            let mut dropped = Vec::new();
+            queue.retain(|task| {
+                let HostTask::File {
+                    transfer_id,
+                    share_source: Some(mount),
+                    ..
+                } = task
+                else {
+                    return true;
+                };
+                if service.mount(*mount).is_none()
+                    || !service.transfer_is_active(*session, *transfer_id)
+                {
+                    dropped.push(*transfer_id);
+                    return false;
+                }
+                true
+            });
+            for transfer_id in dropped {
+                let _ = service.cancel_file(*session, transfer_id);
+            }
+        }
+        host_tasks.retain(|_, queue| !queue.is_empty());
+        self.mounts_sent.clear();
+        Ok(report)
     }
 
     /// 进程内剪贴板落点，供验收读取。
@@ -710,6 +795,25 @@ impl HostTransferState {
         self.host_tasks.entry(session).or_default().push_back(task);
     }
 
+    /// 移除某会话中指定传输的宿主文件任务；用于请求式 Cancel。
+    ///
+    /// 只按 transfer id 匹配，不按队列位置：取消的可能不是队首，保留的文本
+    /// 或其它文件动作必须继续按原顺序交付。
+    fn remove_host_file_task(&mut self, session: SessionId, transfer_id: Uuid) {
+        let Some(queue) = self.host_tasks.get_mut(&session) else {
+            return;
+        };
+        queue.retain(|task| {
+            !matches!(
+                task,
+                HostTask::File { transfer_id: id, .. } if *id == transfer_id
+            )
+        });
+        if queue.is_empty() {
+            self.host_tasks.remove(&session);
+        }
+    }
+
     /// 宿主发起文件；源挂载需在当前宿主服务内授权。
     pub fn queue_host_file(
         &mut self,
@@ -735,6 +839,7 @@ impl HostTransferState {
                 sent_offer: false,
                 sent_finish: false,
                 clipboard_after,
+                share_source: Some(source_mount),
             },
         );
         Ok(())
@@ -794,6 +899,7 @@ impl HostTransferState {
                 sent_offer: false,
                 sent_finish: false,
                 clipboard_after: Some(AttachmentKind::Image),
+                share_source: None,
             },
         );
         Ok(())
@@ -855,6 +961,7 @@ impl HostTransferState {
                 sent_offer,
                 sent_finish,
                 clipboard_after: _,
+                ..
             } => {
                 if !sent_offer {
                     if let Some(HostTask::File { sent_offer, .. }) = self
@@ -1062,21 +1169,44 @@ impl HostTransferState {
                 let receipt = self.service.finish_file(session, transfer_id)?;
                 Ok(HostReply::Commit { receipt })
             }
-            GuestRequest::Resume { transfer_id } => {
+            GuestRequest::Resume { transfer_id, point } => {
                 let summaries = self.service.recoverable_for_session(session)?;
-                if !summaries
+                let summary = summaries
                     .iter()
-                    .any(|summary| summary.transfer_id == transfer_id)
-                {
-                    return Err(TransferError::TransferNotFound {
+                    .find(|summary| summary.transfer_id == transfer_id)
+                    .ok_or(TransferError::TransferNotFound {
                         transfer: transfer_id,
+                    })?;
+                match summary.direction {
+                    taovm_transfer::RecoveryDirection::Receive => {
+                        let point = self
+                            .service
+                            .resume_recoverable_receive(session, transfer_id)?;
+                        Ok(HostReply::ResumePoint { point })
                     }
-                    .into());
+                    taovm_transfer::RecoveryDirection::Send => {
+                        let point = point.ok_or(TransferError::InvalidInput {
+                            reason: "host-to-guest resume requires the guest receive point",
+                        })?;
+                        let offer = self.service.resume_recoverable_send_offer(
+                            session,
+                            transfer_id,
+                            point,
+                        )?;
+                        self.push_host_task(
+                            session,
+                            HostTask::File {
+                                transfer_id,
+                                offer,
+                                sent_offer: true,
+                                sent_finish: false,
+                                clipboard_after: None,
+                                share_source: Some(summary.mount_id),
+                            },
+                        );
+                        Ok(HostReply::ResumeQueued { transfer_id })
+                    }
                 }
-                let point = self
-                    .service
-                    .resume_recoverable_receive(session, transfer_id)?;
-                Ok(HostReply::ResumePoint { point })
             }
             GuestRequest::Cancel { transfer_id } => {
                 let is_recoverable = self
@@ -1091,10 +1221,64 @@ impl HostTransferState {
                     }
                     Err(error) => return Err(error.into()),
                 };
+                // 与 GuestAck::Cancel 对齐：取消后队列里不能再留下同一个
+                // transfer 的 File 任务，否则后续 Poll 会因 TransferNotFound
+                // 让整条会话的宿主动作永久失败。
+                self.remove_host_file_task(session, transfer_id);
                 Ok(HostReply::Cancelled {
                     cancelled: report.cancelled,
                     removed_staging: report.removed_staging,
                 })
+            }
+            GuestRequest::ShareList { mount_id, path } => {
+                let mount_id = MountId::try_from(mount_id)?;
+                let listing = self.service.list_share(session, mount_id, path.as_ref())?;
+                Ok(HostReply::ShareListing { listing })
+            }
+            GuestRequest::ShareFetch {
+                mount_id,
+                path,
+                guest_mount,
+            } => {
+                self.service.ensure_shared_folders(session)?;
+                let mount_id = MountId::try_from(mount_id)?;
+                if !self
+                    .guest_mounts
+                    .get(&session)
+                    .is_some_and(|mounts| mounts.contains(&guest_mount))
+                {
+                    return Err(TransferError::AccessDenied {
+                        reason: "guest destination mount was not advertised",
+                    }
+                    .into());
+                }
+                let name = path
+                    .components()
+                    .last()
+                    .ok_or(TransferError::PathRejected {
+                        reason: "share path has no file name",
+                    })
+                    .and_then(FileName::parse)?;
+                let destination = Destination::Mount {
+                    mount_id: MountId::try_from(guest_mount)?,
+                    path: RelativePath::parse(name.as_str())?,
+                };
+                let offer = self
+                    .service
+                    .begin_send(session, mount_id, path, destination, name)?;
+                let transfer_id = offer.transfer_id;
+                self.push_host_task(
+                    session,
+                    HostTask::File {
+                        transfer_id,
+                        offer,
+                        sent_offer: false,
+                        sent_finish: false,
+                        clipboard_after: None,
+                        share_source: Some(mount_id),
+                    },
+                );
+                Ok(HostReply::ShareQueued { transfer_id })
             }
             GuestRequest::Poll { ack } => {
                 let action = self.host_poll(session, ack)?;
@@ -1199,6 +1383,11 @@ pub struct GuestTransferSession {
     host_generation: u64,
     capabilities: Vec<String>,
     host_mounts: Vec<Uuid>,
+    /// 本会话已完成并提交的文件回执，按 transfer id 保存。
+    ///
+    /// 为什么需要：取回请求只是“已受理”，工具/调用方必须在收完所有动作后
+    /// 用回执核对目标文件的大小与摘要；只看 Poll 结束会把丢失的传输误报成功。
+    completed_files: BTreeMap<Uuid, CommitReceipt>,
 }
 
 impl GuestTransferSession {
@@ -1231,6 +1420,7 @@ impl GuestTransferSession {
             host_generation,
             capabilities,
             host_mounts: Vec::new(),
+            completed_files: BTreeMap::new(),
         })
     }
 
@@ -1284,6 +1474,11 @@ impl GuestTransferSession {
         &self.host_mounts
     }
 
+    /// 本会话已完成并提交的文件回执。
+    pub fn completed_file(&self, transfer_id: Uuid) -> Option<&CommitReceipt> {
+        self.completed_files.get(&transfer_id)
+    }
+
     /// 借出 P12 会话，用于帧上限/撤销等回归。
     pub fn p12_mut(&mut self) -> &mut GuestSession {
         &mut self.p12
@@ -1296,6 +1491,47 @@ impl GuestTransferSession {
         match reply {
             HostReply::Error { code } => Err(IntegrationError::Remote(code)),
             other => Ok(other),
+        }
+    }
+
+    /// 列出宿主已批准的共享目录一层。
+    ///
+    /// 只使用宿主在 `Mounts` 动作里公布的 UUID 与相对路径；宿主路径永远不
+    /// 进入线上帧。能力未协商时宿主返回 `unsupported_capability`，这里原样
+    /// 上抛，不把空列表当成“目录为空”。
+    pub fn list_share(
+        &mut self,
+        mount_id: Uuid,
+        path: Option<&str>,
+    ) -> Result<ShareListing, IntegrationError> {
+        let path = match path {
+            Some(value) => Some(RelativePath::parse(value)?),
+            None => None,
+        };
+        match self.request(GuestRequest::ShareList { mount_id, path })? {
+            HostReply::ShareListing { listing } => Ok(listing),
+            _ => Err(IntegrationError::Remote("unexpected_reply".to_owned())),
+        }
+    }
+
+    /// 请求宿主把共享文件发送到来宾挂载。
+    ///
+    /// 返回传输标识后，调用方仍需用 [`Self::receive_host_actions`] 处理
+    /// offer、分块与提交；受理请求不等于文件已经到达。
+    pub fn fetch_share(
+        &mut self,
+        mount_id: Uuid,
+        path: &str,
+        guest_mount: Uuid,
+    ) -> Result<Uuid, IntegrationError> {
+        let path = RelativePath::parse(path)?;
+        match self.request(GuestRequest::ShareFetch {
+            mount_id,
+            path,
+            guest_mount,
+        })? {
+            HostReply::ShareQueued { transfer_id } => Ok(transfer_id),
+            _ => Err(IntegrationError::Remote("unexpected_reply".to_owned())),
         }
     }
 
@@ -1425,6 +1661,7 @@ impl GuestTransferSession {
                 }
                 HostAction::FileFinish { transfer_id } => {
                     let receipt = service.finish_file(self.session, transfer_id)?;
+                    self.completed_files.insert(transfer_id, receipt.clone());
                     ack = Some(GuestAck::Commit { receipt });
                 }
                 HostAction::Mounts { mounts } => {
@@ -1478,6 +1715,7 @@ impl GuestTransferSession {
                 }
                 HostAction::FileFinish { transfer_id } => {
                     let receipt = service.finish_file(self.session, transfer_id)?;
+                    self.completed_files.insert(transfer_id, receipt.clone());
                     ack = Some(GuestAck::Commit { receipt });
                 }
                 HostAction::Mounts { mounts } => {
@@ -1589,13 +1827,63 @@ impl GuestTransferSession {
         service: &mut TransferService,
         transfer_id: Uuid,
     ) -> Result<CommitReceipt, IntegrationError> {
-        let reply = self.request(GuestRequest::Resume { transfer_id })?;
+        let reply = self.request(GuestRequest::Resume {
+            transfer_id,
+            point: None,
+        })?;
         let point = match reply {
             HostReply::ResumePoint { point } => point,
             _ => return Err(IntegrationError::Remote("unexpected_reply".to_owned())),
         };
         service.resume_recoverable_send(self.session, transfer_id, point)?;
         self.transfer_out_by_id(service, transfer_id)
+    }
+
+    /// 恢复宿主→来宾取回方向：先恢复本端接收状态，再把接收续传点交给宿主，
+    /// 继续 Poll 直到提交，并用回执确认目标文件。
+    pub fn resume_fetch(
+        &mut self,
+        service: &mut TransferService,
+        transfer_id: Uuid,
+    ) -> Result<CommitReceipt, IntegrationError> {
+        let summary = service
+            .recoverable_for_session(self.session)?
+            .into_iter()
+            .find(|summary| summary.transfer_id == transfer_id)
+            .ok_or(TransferError::TransferNotFound {
+                transfer: transfer_id,
+            })?;
+        if summary.direction != taovm_transfer::RecoveryDirection::Receive {
+            return Err(TransferError::InvalidState {
+                reason: "resume_fetch requires a guest receive recovery",
+            }
+            .into());
+        }
+        let point = service.resume_recoverable_receive(self.session, transfer_id)?;
+        let reply = match self.request(GuestRequest::Resume {
+            transfer_id,
+            point: Some(point),
+        }) {
+            Ok(reply) => reply,
+            Err(error) => {
+                // 宿主拒绝恢复时，本端刚重建的接收暂存不能留在活跃表里，
+                // 否则会占用配额并让下一次恢复看到错误的“已恢复”状态。
+                let _ = service.cancel_file(self.session, transfer_id);
+                return Err(error);
+            }
+        };
+        match reply {
+            HostReply::ResumeQueued { transfer_id: id } if id == transfer_id => {}
+            _ => {
+                let _ = service.cancel_file(self.session, transfer_id);
+                return Err(IntegrationError::Remote("unexpected_reply".to_owned()));
+            }
+        }
+        let mut sink = MemoryClipboard::default();
+        self.receive_host_actions(service, &mut sink)?;
+        self.completed_file(transfer_id)
+            .cloned()
+            .ok_or_else(|| IntegrationError::Remote("resume_not_committed".to_owned()))
     }
 
     /// 列出本端可恢复的共享文件传输。

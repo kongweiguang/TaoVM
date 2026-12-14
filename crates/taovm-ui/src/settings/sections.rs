@@ -444,8 +444,8 @@ impl SettingsView {
                 disabled_row(
                     cx,
                     "共享文件夹",
-                    "暂不可用",
-                    "需要目录选择器、挂载与只读约束。",
+                    "按机器确认",
+                    "在机器详情「共享」页选择目录并确认；当前通过 TaoVM Tools 访问，不挂载，默认只读。",
                 ),
                 disabled_row(cx, "SSH / Kerminal", "暂不可用", "远程登录暂不可用。"),
             ],

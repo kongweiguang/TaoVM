@@ -49,6 +49,9 @@ taovm-platform-clipboard.workspace = true
 # architecture graph as well as from the gate's direct-dependency allowlist.
 zip.workspace = true
 rusqlite.workspace = true
+tempfile.workspace = true
+# 端到端回环验收需要来宾 P12 客户端与宿主权威直接对话。
+guest-protocol.workspace = true
 
 [lints]
 workspace = true

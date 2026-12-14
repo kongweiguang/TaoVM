@@ -39,9 +39,9 @@ use serde::Deserialize;
 use taovm_platform_clipboard::shared_platform_text_clipboard;
 use taovm_transfer::MemoryClipboard;
 use taovm_transfer::{
-    ClipboardDirection, ClipboardPolicy, Destination, FileName, MountAccess, MountId, MountRequest,
-    RecoveryDirection, RelativePath, SendOutcome, ServiceConfig, TransferError, TransferLimits,
-    TransferService, UserConfirmation,
+    ClipboardDirection, ClipboardPolicy, CommitReceipt, Destination, FileName, MountAccess,
+    MountId, MountRequest, RecoveryDirection, RelativePath, SendOutcome, ServiceConfig,
+    TransferError, TransferLimits, TransferService, UserConfirmation,
 };
 use taovm_transfer_session::{
     ClipboardReadiness, GuestTransferSession, InMemoryTextClipboard, IntegrationError, TextSync,
@@ -150,6 +150,12 @@ struct TransferConfig {
     staging_root: PathBuf,
     /// 来宾只读源目录；文件发送只读该目录下的相对路径。
     source_root: PathBuf,
+    /// 可选：接收宿主共享文件的目标目录。
+    ///
+    /// 只有请求 `fetch_share` 时才需要；该目录作为来宾挂载授权，宿主只能写入
+    /// 这个已公布的挂载，且仍不能覆盖同名文件。
+    #[serde(default)]
+    download_root: Option<PathBuf>,
     /// 可选的文本同步验收配置；缺省时仍只做显式文件/文本操作。
     #[serde(default)]
     text_sync: Option<TextSyncConfig>,
@@ -232,6 +238,21 @@ enum TransferOp {
         max_chunks: Option<usize>,
     },
     ReceiveHost,
+    /// 列出宿主已公布的第 N 个共享目录；只传相对路径。
+    ListShare {
+        mount_index: usize,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// 请求宿主把共享文件发送到来宾 `download_root` 挂载。
+    FetchShare {
+        mount_index: usize,
+        path: String,
+    },
+    /// 恢复宿主→来宾取回方向；path 是共享内相对路径，用于核对落点。
+    ResumeFetch {
+        path: String,
+    },
     /// 持续轮询宿主动作与本地剪贴板；`ticks` 只用于有界验收，产品省略。
     RunTextSync {
         #[serde(default)]
@@ -543,6 +564,7 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
             Capability::ClipboardImage,
             Capability::ClipboardFiles,
             Capability::FileTransfer,
+            Capability::SharedFolders,
         ]))?;
     }
 
@@ -646,6 +668,7 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
     let TransferConfig {
         staging_root,
         source_root,
+        download_root,
         text_sync: text_config,
         plan,
     } = transfer;
@@ -653,6 +676,14 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
     if !source_root.is_dir() {
         return Err(TransferError::InvalidInput {
             reason: "transfer source_root must be an existing directory",
+        }
+        .into());
+    }
+    if let Some(root) = download_root.as_ref()
+        && !root.is_dir()
+    {
+        return Err(TransferError::InvalidInput {
+            reason: "transfer download_root must be an existing directory",
         }
         .into());
     }
@@ -703,6 +734,7 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
         .unwrap_or(ClipboardDirection::Both);
     let mut current: Option<GuestTransferSession> = None;
     let mut source_mount: Option<MountId> = None;
+    let mut download_mount: Option<MountId> = None;
 
     for op in plan {
         match op {
@@ -726,10 +758,21 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     },
                 )?;
                 if source_mount.is_none() {
-                    source_mount = Some(add_source_mount(
+                    source_mount = Some(add_mount(
                         &mut service,
                         &source_root,
                         session.host_machine(),
+                        MountAccess::ReadOnly,
+                    )?);
+                }
+                if download_mount.is_none()
+                    && let Some(root) = download_root.as_ref()
+                {
+                    download_mount = Some(add_mount(
+                        &mut service,
+                        root,
+                        session.host_machine(),
+                        MountAccess::ReadWrite,
                     )?);
                 }
                 let text_capability = session
@@ -824,6 +867,77 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     }));
                     handled
                 };
+            }
+            TransferOp::ListShare { mount_index, path } => {
+                let Some(session) = current.as_mut() else {
+                    return Err(TransferError::InvalidInput {
+                        reason: "no open data session",
+                    }
+                    .into());
+                };
+                let mount = session.host_mounts().get(mount_index).copied().ok_or(
+                    TransferError::AccessDenied {
+                        reason: "host share index is not advertised",
+                    },
+                )?;
+                let listing = session.list_share(mount, path.as_deref())?;
+                let entries: Vec<serde_json::Value> = listing
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "name": entry.name,
+                            "kind": entry.kind,
+                            "size": entry.size,
+                        })
+                    })
+                    .collect();
+                emit(serde_json::json!({
+                    "event": "share_listing",
+                    "mount_index": mount_index,
+                    "path": listing.path,
+                    "entries": entries,
+                    "truncated": listing.truncated,
+                    "skipped": listing.skipped,
+                }));
+            }
+            TransferOp::FetchShare { mount_index, path } => {
+                let Some(session) = current.as_mut() else {
+                    return Err(TransferError::InvalidInput {
+                        reason: "no open data session",
+                    }
+                    .into());
+                };
+                let mount = session.host_mounts().get(mount_index).copied().ok_or(
+                    TransferError::AccessDenied {
+                        reason: "host share index is not advertised",
+                    },
+                )?;
+                let destination = download_mount.ok_or(TransferError::InvalidInput {
+                    reason: "fetch_share requires transfer download_root",
+                })?;
+                let transfer_id = session.fetch_share(mount, &path, destination.as_uuid())?;
+                let handled = match text_sync.as_mut() {
+                    Some(sync) => session.receive_host_actions_synced(&mut service, sync)?,
+                    None => {
+                        let mut sink = MemoryClipboard::default();
+                        session.receive_host_actions(&mut service, &mut sink)?
+                    }
+                };
+                let receipt = session.completed_file(transfer_id).cloned().ok_or(
+                    TransferError::InvalidState {
+                        reason: "share fetch did not commit",
+                    },
+                )?;
+                verify_downloaded_file(&download_root, &path, &receipt)?;
+                emit(serde_json::json!({
+                    "event": "share_fetch_completed",
+                    "mount_index": mount_index,
+                    "transfer_id": transfer_id,
+                    "handled": handled,
+                    "bytes": receipt.byte_len,
+                    "digest_verified": true,
+                }));
             }
             TransferOp::RunTextSync { ticks } => {
                 let Some(sync) = text_sync.as_mut() else {
@@ -1015,8 +1129,38 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                 let receipt = session.resume_file(&mut service, transfer_id)?;
                 emit(serde_json::json!({
                     "event": "recovery_resumed",
+                    "direction": "send",
                     "bytes": receipt.byte_len,
                     "expected_bytes": byte_len,
+                }));
+            }
+            TransferOp::ResumeFetch { path } => {
+                let Some(session) = current.as_mut() else {
+                    return Err(TransferError::InvalidInput {
+                        reason: "no open data session",
+                    }
+                    .into());
+                };
+                let summaries = session.recoverable(&service)?;
+                let Some(summary) = summaries
+                    .iter()
+                    .find(|summary| summary.direction == RecoveryDirection::Receive)
+                else {
+                    return Err(TransferError::TransferNotFound {
+                        transfer: Uuid::nil(),
+                    }
+                    .into());
+                };
+                let transfer_id = summary.transfer_id;
+                let byte_len = summary.byte_len;
+                let receipt = session.resume_fetch(&mut service, transfer_id)?;
+                verify_downloaded_file(&download_root, &path, &receipt)?;
+                emit(serde_json::json!({
+                    "event": "recovery_resumed",
+                    "direction": "receive",
+                    "bytes": receipt.byte_len,
+                    "expected_bytes": byte_len,
+                    "digest_verified": true,
                 }));
             }
             TransferOp::CancelRecovered => {
@@ -1051,14 +1195,39 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
     Ok(())
 }
 
-/// 把来宾本地只读目录显式批准给已认证宿主，用于文件发送源。
-fn add_source_mount(
+/// 核对取回落点：文件名来自协议相对路径，根来自用户显式配置的 download_root。
+///
+/// 不能只看 Poll 是否结束：丢失的取回会让 Poll 正常返回却没有目标文件。
+/// 这里用回执里的字节数与 SHA-256 复核实际落点，任何不一致都返回稳定原因。
+fn verify_downloaded_file(
+    download_root: &Option<PathBuf>,
+    path: &str,
+    receipt: &CommitReceipt,
+) -> Result<(), ToolError> {
+    let root = download_root.as_ref().ok_or(TransferError::InvalidInput {
+        reason: "fetch requires transfer download_root",
+    })?;
+    let name = path.rsplit('/').next().ok_or(TransferError::PathRejected {
+        reason: "share path has no file name",
+    })?;
+    let (length, digest) = taovm_transfer::digest_file(&root.join(name))?;
+    if length != receipt.byte_len || !digest.equals(&receipt.digest) {
+        return Err(TransferError::DigestMismatch.into());
+    }
+    Ok(())
+}
+
+/// 把来宾本地目录显式批准给已认证宿主。
+///
+/// 源目录固定只读；下载目录是来宾自己的落点，显式使用读写。两条路径都走
+/// 一次性批准流程，不是在配置里写一个路径就自动授权。
+fn add_mount(
     service: &mut TransferService,
     root: &std::path::Path,
     host_machine: Uuid,
+    access: MountAccess,
 ) -> Result<MountId, ToolError> {
-    let request =
-        MountRequest::new(root.to_path_buf(), host_machine).with_access(MountAccess::ReadOnly);
+    let request = MountRequest::new(root.to_path_buf(), host_machine).with_access(access);
     let request_id = service.request_mount(request)?;
     let approval = service.confirm_mount(request_id, UserConfirmation::approve(request_id))?;
     Ok(service.add_mount(approval)?)
@@ -1258,6 +1427,7 @@ fn exit_code(error: &ProtocolError) -> u8 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use taovm_transfer::{AttachmentKind, Digest, EndpointIdentity, Generation};
 
     /// 无秘密的最小配置；新增字段一律走默认值。
     fn config_json() -> serde_json::Value {
@@ -1438,6 +1608,78 @@ mod tests {
 
         // 任意未知字段（尤其是正文/秘密）必须被拒绝。
         value["transfer"]["text_sync"]["text"] = serde_json::json!("不应该出现");
+        assert!(serde_json::from_value::<CommandConfig>(value).is_err());
+    }
+
+    /// 取回落点必须用回执核对长度与摘要；文件名只取协议相对路径末段。
+    #[test]
+    fn share_fetch_verification_rejects_missing_or_wrong_file() {
+        let base = tempfile::Builder::new()
+            .prefix("taovm-tools-share-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let bytes = b"verified bytes";
+        std::fs::write(base.path().join("说明.txt"), bytes).unwrap();
+        let identity = EndpointIdentity {
+            machine: Uuid::new_v4(),
+            generation: Generation::new(1).unwrap(),
+        };
+        let receipt = CommitReceipt {
+            session_id: Uuid::new_v4(),
+            transfer_id: Uuid::new_v4(),
+            origin: identity,
+            target: identity,
+            destination: Destination::Clipboard {
+                attachment: AttachmentKind::Files,
+            },
+            byte_len: bytes.len() as u64,
+            digest: Digest::of_bytes(bytes),
+        };
+        assert!(
+            verify_downloaded_file(&Some(base.path().to_path_buf()), "说明.txt", &receipt).is_ok()
+        );
+        let wrong = CommitReceipt {
+            digest: Digest::of_bytes(b"other"),
+            ..receipt.clone()
+        };
+        assert!(
+            verify_downloaded_file(&Some(base.path().to_path_buf()), "说明.txt", &wrong).is_err()
+        );
+        assert!(
+            verify_downloaded_file(&Some(base.path().to_path_buf()), "missing.txt", &receipt)
+                .is_err()
+        );
+    }
+
+    /// 共享目录计划只接受相对路径与已公布挂载序号，不接受宿主路径字段。
+    #[test]
+    fn share_plan_is_explicit_and_path_free() {
+        let mut value = config_json();
+        value["transfer"] = serde_json::json!({
+            "staging_root": "C:\\Temp\\taovm-stage",
+            "source_root": "C:\\Temp\\taovm-source",
+            "download_root": "C:\\Temp\\taovm-download",
+            "plan": [
+                { "op": "list_share", "mount_index": 0, "path": "文档" },
+                { "op": "fetch_share", "mount_index": 0, "path": "文档/说明.txt" }
+            ]
+        });
+        let config: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let transfer = config.transfer.expect("transfer config");
+        assert_eq!(
+            transfer.download_root.as_deref(),
+            Some(std::path::Path::new("C:\\Temp\\taovm-download"))
+        );
+        assert!(matches!(
+            transfer.plan[0],
+            TransferOp::ListShare { mount_index: 0, .. }
+        ));
+        assert!(matches!(
+            transfer.plan[1],
+            TransferOp::FetchShare { mount_index: 0, .. }
+        ));
+        // 计划不接受宿主路径字段：线上只公布挂载标识与相对路径。
+        value["transfer"]["plan"][0]["host_path"] = serde_json::json!("C:\\secret");
         assert!(serde_json::from_value::<CommandConfig>(value).is_err());
     }
 

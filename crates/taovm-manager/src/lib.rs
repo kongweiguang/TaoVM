@@ -21,6 +21,7 @@ pub mod paths;
 pub mod preferences;
 mod restore;
 mod runtime;
+mod shares;
 // P20c：Ubuntu x64 安装/试用适配器；只在装配层出现，界面经应用层契约调用。
 mod ssh;
 mod ubuntu;
@@ -57,6 +58,7 @@ use taovm_application::{
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
     RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
+    SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
     ShortcutDispatch, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation,
     SnapshotObserver, SnapshotOrigin, SnapshotReadiness, SnapshotRunId, SnapshotService,
     SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError,
@@ -73,7 +75,8 @@ use taovm_domain::{
     Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId, SnapshotId,
 };
 use taovm_guest_host::{
-    GuestChannelService, GuestChannelSettings, PlatformStoreFactory, TextSyncSettings,
+    GuestChannelService, GuestChannelSettings, PlatformStoreFactory, ShareServiceSettings,
+    TextSyncSettings,
 };
 use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
 use taovm_transfer::{ClipboardPolicy, TransferLimits};
@@ -393,11 +396,24 @@ impl Manager {
             notices.push(format!("恢复跳过了损坏或有冲突的记录：{}", issue.message));
         }
 
+        // 共享目录台账与暂存都在数据根内，不随机器配置或快照复制。
+        let share_staging = data_root.join("share-staging");
+        std::fs::create_dir_all(&share_staging).map_err(|error| {
+            ManagerError::new(
+                format!("共享目录暂存无法创建：{}", error.kind()),
+                Some("检查数据根可写性后重试；不会自动改到其它目录".to_owned()),
+            )
+        })?;
+        let shares = Arc::new(SharedFolderService::new(
+            Arc::new(shares::ShareRecordFile::in_root(&data_root)),
+            share_staging,
+        ));
         let guest = build_guest_service(
             &data_root,
             store.clone(),
             Arc::new(guest_credentials),
             text_clipboard,
+            shares.clone(),
         )?;
         // P14c 连接区域：每机一份 SSH 连接记录与单点服务检测。记录文件在数据根内，
         // 检测适配器只连用户在表单里填写的单个端点。
@@ -412,6 +428,7 @@ impl Manager {
         let backend = Arc::new(ManagerBackend {
             service,
             store,
+            shares,
             images: ImageWorkspace::new(data_root.clone()),
             preferences: PreferencesFile::in_root(&data_root),
             preferences_lock: Mutex::new(()),
@@ -497,8 +514,13 @@ fn build_guest_service(
     store: Arc<SqliteStore>,
     credentials: Arc<crate::guest::ManagerRunCredentials>,
     text_clipboard: Option<SharedTextClipboard>,
+    shares: Arc<SharedFolderService>,
 ) -> Result<Arc<GuestInteropService>, ManagerError> {
-    let mut settings = GuestChannelSettings::in_data_root(data_root);
+    let mut settings =
+        GuestChannelSettings::in_data_root(data_root).with_shares(ShareServiceSettings {
+            staging_root: data_root.join("share-staging"),
+            limits: TransferLimits::default(),
+        });
     if let Some(clipboard) = text_clipboard {
         let staging_root = settings.channel_root.join("text-sync");
         settings = settings.with_text_sync(TextSyncSettings {
@@ -523,7 +545,7 @@ fn build_guest_service(
             })?;
     Ok(Arc::new(GuestInteropService::new(
         store,
-        Arc::new(crate::guest::ManagerGuestHost::new(channels)),
+        Arc::new(crate::guest::ManagerGuestHost::new(channels, shares)),
         credentials,
     )))
 }
@@ -554,6 +576,8 @@ pub struct ManagerBackend {
     /// 来宾互通用例：只在用户打开互通页或点击按钮时读取/启动通道；启停/观察/
     /// 恢复时也会用它按代次收敛旧监听与旧秘密。
     guest: Arc<GuestInteropService>,
+    /// 受限共享目录用例：授权台账与运行中通道的同步入口。
+    shares: Arc<SharedFolderService>,
     /// P14c：每机 SSH 连接记录与单点检测。会话事实只在内存里，不落盘。
     ssh: Arc<taovm_application::SshConnectionService>,
     /// 当前由工作台窗口聚焦并允许文本同步的机器。
@@ -651,6 +675,26 @@ impl ManagerBackend {
     /// 后台线程每次操作使用独立取消令牌；P05 的调用都可快速完成。
     fn cancel() -> CancelToken {
         CancelToken::new()
+    }
+
+    /// 把共享授权变更同步到正在监听的通道。
+    ///
+    /// 未启动时保存成功就是完整结果；已监听时同步失败会关闭通道并上抛，
+    /// 不能留下“台账已撤销、旧挂载仍可写”的状态。
+    fn apply_share_change(
+        &self,
+        id: MachineId,
+        change: &SharedFolderChange,
+    ) -> Result<(), ServiceError> {
+        let snapshot = self.guest.snapshot(id)?;
+        if !snapshot.channel.listening {
+            return Ok(());
+        }
+        if let Err(error) = self.guest.apply_share_grants(id, &change.active) {
+            let _ = self.guest.stop(id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Fresh machine list for cross-store usage checks. The image adapter must not
@@ -1691,6 +1735,71 @@ impl WorkbenchBackend for ManagerBackend {
         confirmation: taovm_application::SshConfirmation,
     ) -> Result<taovm_application::SshConnectionView, ServiceError> {
         ManagerBackend::confirm_ssh_connection(self, id, draft, confirmation)
+    }
+
+    /// 共享目录页：只读台账与配置候选，不触发任何目录访问。
+    fn shared_folders(&self, id: MachineId) -> Result<SharedFolderView, ServiceError> {
+        let machine = self.service.get_machine(id)?;
+        self.shares.view(&machine)
+    }
+
+    /// 登记一次待确认请求；此时尚未授权任何访问。
+    fn share_prepare(
+        &self,
+        id: MachineId,
+        host_path: &str,
+        label: &str,
+    ) -> Result<SharedFolderApprovalView, ServiceError> {
+        self.service.get_machine(id)?;
+        self.shares.prepare(id, host_path, label)
+    }
+
+    /// 用户确认后保存台账，并在通道已监听时立即同步数据面。
+    fn share_confirm(
+        &self,
+        id: MachineId,
+        request_id: &str,
+        allow_write: bool,
+    ) -> Result<SharedFolderView, ServiceError> {
+        let change = self.shares.confirm(id, request_id, allow_write)?;
+        self.apply_share_change(id, &change)?;
+        let machine = self.service.get_machine(id)?;
+        self.shares.view(&machine)
+    }
+
+    /// 拒绝待确认请求；只丢弃这次请求，不改变已确认记录。
+    fn share_decline(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<SharedFolderView, ServiceError> {
+        self.shares.decline(id, request_id)?;
+        let machine = self.service.get_machine(id)?;
+        self.shares.view(&machine)
+    }
+
+    /// 撤销共享；已监听通道会立即取消该目录上的在途传输。
+    fn share_revoke(
+        &self,
+        id: MachineId,
+        share_id: &str,
+    ) -> Result<SharedFolderView, ServiceError> {
+        let change = self.shares.revoke(id, share_id)?;
+        self.apply_share_change(id, &change)?;
+        let machine = self.service.get_machine(id)?;
+        self.shares.view(&machine)
+    }
+
+    /// 用户对身份恢复的历史记录再次确认。
+    fn share_revalidate(
+        &self,
+        id: MachineId,
+        share_id: &str,
+    ) -> Result<SharedFolderView, ServiceError> {
+        let change = self.shares.revalidate(id, share_id)?;
+        self.apply_share_change(id, &change)?;
+        let machine = self.service.get_machine(id)?;
+        self.shares.view(&machine)
     }
 
     fn guest_interop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {

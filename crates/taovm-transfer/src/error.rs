@@ -106,6 +106,13 @@ pub enum TransferError {
     #[error("mount approval invalid: {reason}")]
     ApprovalInvalid { reason: &'static str },
 
+    /// 同一路径已有待确认请求；必须等它完成/取消后再发起新的确认。
+    ///
+    /// 不能与“已经授权”共用 `already_exists`：前者可取消，后者只能撤销；
+    /// 界面和诊断需要区分，否则用户会误以为目录已共享。
+    #[error("share approval is already pending")]
+    ApprovalPending,
+
     /// 序列化失败。
     #[error("frame encoding failed: {reason}")]
     Encode { reason: &'static str },
@@ -152,6 +159,7 @@ impl TransferError {
             Self::Cancelled => "cancelled",
             Self::Preempted => "preempted",
             Self::ApprovalInvalid { .. } => "approval_invalid",
+            Self::ApprovalPending => "approval_pending",
             Self::Encode { .. } => "encode_error",
             Self::StagingConflict { .. } => "staging_conflict",
             Self::FrameTooLarge { .. } => "frame_too_large",

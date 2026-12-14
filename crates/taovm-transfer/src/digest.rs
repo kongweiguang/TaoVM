@@ -5,6 +5,10 @@
 //! 避免把摘要比较变成可计时的旁路；线上统一小写十六进制，便于跨语言核对。
 //! 摘要不可逆，Debug 输出不包含原始内容。
 
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
@@ -103,6 +107,27 @@ impl<'de> Deserialize<'de> for Digest {
         let value = String::deserialize(deserializer)?;
         Self::from_hex(&value).map_err(serde::de::Error::custom)
     }
+}
+
+/// 读取普通文件并流式计算长度与 SHA-256。
+///
+/// 用于调用方在接收完成后核对目标文件；不返回路径，错误只保留 I/O 种类。
+/// 调用方必须自己确认路径所属的落点，不能把任意用户路径交给本函数做删除或
+/// 替换。
+pub fn digest_file(path: &Path) -> Result<(u64, Digest), TransferError> {
+    let mut file = File::open(path).map_err(TransferError::io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut length = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(TransferError::io)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        length = length.saturating_add(read as u64);
+    }
+    Ok((length, digest_from_output(hasher.finalize())))
 }
 
 /// 流式摘要器。

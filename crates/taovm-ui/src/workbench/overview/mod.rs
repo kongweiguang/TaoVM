@@ -78,6 +78,10 @@ impl Workbench {
             if self.tab == DetailTab::Connection {
                 self.ensure_connection_view(&machine, window, cx);
             }
+            // 共享页同样只读台账；确认动作必须来自按钮回调，渲染路径不会批准。
+            if self.tab == DetailTab::Shares {
+                self.ensure_shares_view(&machine, window, cx);
+            }
             // 快照页的只读事实（一致性 + 清单）同样从可变渲染路径读取：它是
             // generation-guarded 的读取，不会在纯视图函数里发起写操作。
             if self.tab == DetailTab::Snapshots {
@@ -626,6 +630,7 @@ impl Workbench {
             DetailTab::Overview => self.render_overview(machine, cx, metrics),
             DetailTab::Config => self.render_config(machine, cx, metrics),
             DetailTab::Connection => self.render_connection(machine, cx),
+            DetailTab::Shares => self.render_shares(machine, cx),
             DetailTab::Snapshots => self.render_snapshots(cx),
             DetailTab::Activity => self.render_activity(machine, cx),
             DetailTab::Interop => self.render_interop(cx),

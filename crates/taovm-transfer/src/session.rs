@@ -14,7 +14,7 @@
 //! - 文件传输取消删除暂存，同会话/跨连接中断支持续传，提交后才可引用。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -32,7 +32,8 @@ use crate::error::TransferError;
 use crate::focus::{FocusEpoch, FocusRouter};
 use crate::identity::{
     CAPABILITY_CLIPBOARD_FILES, CAPABILITY_CLIPBOARD_IMAGE, CAPABILITY_CLIPBOARD_TEXT,
-    CAPABILITY_FILE_TRANSFER, EndpointIdentity, Role, SessionGrant, SessionId,
+    CAPABILITY_FILE_TRANSFER, CAPABILITY_SHARED_FOLDERS, EndpointIdentity, Role, SessionGrant,
+    SessionId,
 };
 use crate::limits::TransferLimits;
 use crate::mount::{
@@ -41,18 +42,100 @@ use crate::mount::{
 };
 use crate::path::{
     FileName, RelativePath, ResolveMode, ResolvedPath, canonical_directory, is_link_or_reparse,
-    remove_tree_safely, resolve_within,
+    remove_tree_safely, resolve_within, verify_directory_identity,
 };
 use crate::policy::{ClipboardKind, ClipboardPolicy};
 use crate::recovery::{
     IncomingRecovery, OutgoingRecovery, Recoverable, RecoverableSummary, RecoveryIdentity,
     RecoveryStore,
 };
+use crate::share::{ShareId, ShareListing, ShareRecord, list_directory, open_shared_file};
 use crate::transfer::{
     ChunkAck, CommitReceipt, Destination, FileAccept, FileChunk, FileOffer, IncomingLocation,
     IncomingRecoveryParts, IncomingTransfer, OutgoingTransfer, ReadyAttachment, ResumePoint,
     ResumeState, SendState, TransferCancelReport, hash_open_file, hash_staged_file,
 };
+
+/// 恢复目录所有权标记文件；只用于识别本服务创建的恢复目录。
+const RECOVERY_OWNER_FILE: &str = ".taovm-owned";
+/// 标记内容第一行；版本变化时旧标记不会被误认成当前格式。
+const RECOVERY_OWNER_MAGIC: &str = "taovm-transfer-recovery-v1";
+/// 标记文件最大字节数；异常大文件不进入内存。
+const MAX_RECOVERY_MARKER_BYTES: u64 = 128;
+
+/// 删除本服务在上一进程留下、且带所有权标记的恢复目录。
+///
+/// 这不是通用清理：只接受恢复目录下严格命名的 UUID 子目录、普通所有权标记
+/// 和普通 part 文件；无标记、链接、其他文件一律保留。这样进程被硬杀后的
+/// 半成品可以回收，同时不会把用户放进暂存根的内容当成自己的。
+fn cleanup_owned_recovery(recovery_dir: &Path) -> Result<(), TransferError> {
+    let entries = std::fs::read_dir(recovery_dir).map_err(TransferError::io)?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !metadata.is_dir() || crate::path::is_link_or_reparse(&metadata) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(transfer_id) = Uuid::parse_str(&name) else {
+            continue;
+        };
+        let marker_path = path.join(RECOVERY_OWNER_FILE);
+        let marker_metadata = match std::fs::symlink_metadata(&marker_path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !marker_metadata.is_file()
+            || crate::path::is_link_or_reparse(&marker_metadata)
+            || marker_metadata.len() > MAX_RECOVERY_MARKER_BYTES
+        {
+            continue;
+        }
+        let marker = match std::fs::read_to_string(&marker_path) {
+            Ok(marker) => marker,
+            Err(_) => continue,
+        };
+        if marker != format!("{RECOVERY_OWNER_MAGIC}\n{transfer_id}\n") {
+            continue;
+        }
+        // 目录里只能有标记和 part；出现其它文件说明可能混入用户内容，保留。
+        let mut allowed_only = true;
+        for child in std::fs::read_dir(&path).map_err(TransferError::io)? {
+            let Ok(child) = child else {
+                allowed_only = false;
+                break;
+            };
+            let name = child.file_name();
+            let Some(name) = name.to_str() else {
+                allowed_only = false;
+                break;
+            };
+            if name != RECOVERY_OWNER_FILE && name != "part" {
+                allowed_only = false;
+                break;
+            }
+        }
+        if !allowed_only {
+            continue;
+        }
+        match std::fs::symlink_metadata(path.join("part")) {
+            Ok(metadata) if metadata.is_file() && !crate::path::is_link_or_reparse(&metadata) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => continue,
+        }
+        let _ = remove_tree_safely(&path, recovery_dir);
+    }
+    Ok(())
+}
 
 /// 服务配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +331,9 @@ pub struct TransferService {
     limits: TransferLimits,
     focus: FocusRouter,
     mounts: MountRegistry,
+    /// 由持久化共享台账安装的挂载；同步时只增删这一集合，不误删一次性
+    /// 挂载批准添加的其它挂载。
+    share_mounts: BTreeSet<MountId>,
     ledger: ApprovalLedger,
     sessions: BTreeMap<SessionId, SessionState>,
     recoverable: RecoveryStore,
@@ -283,6 +369,9 @@ impl TransferService {
                 reason: "recoverable path is not a real directory",
             });
         }
+        // 只清理带有服务写入的所有权标记的恢复目录；无标记的对象可能是用户
+        // 内容或旧版本残留，绝不自动删除。
+        cleanup_owned_recovery(&recovery_dir)?;
         Ok(Self {
             ledger: ApprovalLedger::new(staging_root.clone()),
             staging_root,
@@ -290,6 +379,7 @@ impl TransferService {
             limits: config.limits,
             focus: FocusRouter::new(),
             mounts: MountRegistry::default(),
+            share_mounts: BTreeSet::new(),
             sessions: BTreeMap::new(),
             recoverable: RecoveryStore::default(),
         })
@@ -399,14 +489,11 @@ impl TransferService {
         for (transfer_id, transfer) in std::mem::take(&mut session.incoming) {
             if preserve && transfer.is_recoverable() {
                 let received = transfer.received();
-                if self.can_retain_incoming(received) && self.recoverable.get(transfer_id).is_none()
+                if self.recoverable.get(transfer_id).is_none()
+                    && self.make_room_for_incoming(received, &mut report)
                 {
                     match self.retain_incoming(transfer, transfer_id, identity) {
-                        Ok(()) => {
-                            report.retained_recoverable_transfers =
-                                report.retained_recoverable_transfers.saturating_add(1);
-                            continue;
-                        }
+                        Ok(()) => continue,
                         Err(removed) => {
                             report.aborted_transfers = report.aborted_transfers.saturating_add(1);
                             report.removed_staging_files =
@@ -426,12 +513,10 @@ impl TransferService {
             let active = matches!(transfer.state, SendState::Sending | SendState::Sent);
             if preserve
                 && transfer.is_recoverable()
-                && self.can_retain_outgoing()
                 && self.recoverable.get(transfer_id).is_none()
+                && self.make_room_for_outgoing(&mut report)
             {
                 if self.retain_outgoing(transfer, transfer_id, identity) {
-                    report.retained_recoverable_transfers =
-                        report.retained_recoverable_transfers.saturating_add(1);
                     continue;
                 }
                 if active {
@@ -457,19 +542,56 @@ impl TransferService {
         if session.staging_dir.starts_with(&self.staging_root) {
             let _ = remove_tree_safely(&session.staging_dir, &self.staging_root);
         }
+        if preserve {
+            // 报告描述关闭后的可恢复事实，而不是“曾经保留过”的次数；
+            // 配额淘汰会让旧记录消失，不能用累加值误导调用方。
+            report.retained_recoverable_transfers = self.recoverable.len();
+        }
         Ok(report)
     }
 
-    /// 是否还能保留一条接收恢复记录。
-    fn can_retain_incoming(&self, bytes: u64) -> bool {
-        self.recoverable.len() < self.limits.max_recoverable_transfers
-            && self.recoverable.incoming_bytes().saturating_add(bytes)
-                <= self.limits.max_recoverable_bytes
+    /// 为一条接收恢复记录腾出配额；满额时淘汰最旧记录，而不是丢弃新记录。
+    ///
+    /// 返回 false 只表示单条记录本身超过总字节上限；此时调用方应清理该
+    /// 暂存，不能让它永久占用恢复区。
+    fn make_room_for_incoming(&mut self, bytes: u64, report: &mut CleanupReport) -> bool {
+        while self.recoverable.len() >= self.limits.max_recoverable_transfers {
+            if !self.evict_oldest_recovery(report) {
+                break;
+            }
+        }
+        while self.recoverable.incoming_bytes().saturating_add(bytes)
+            > self.limits.max_recoverable_bytes
+        {
+            if !self.evict_oldest_recovery(report) {
+                break;
+            }
+        }
+        self.recoverable.incoming_bytes().saturating_add(bytes) <= self.limits.max_recoverable_bytes
     }
 
-    /// 是否还能保留一条发送恢复记录（无本地暂存）。
-    fn can_retain_outgoing(&self) -> bool {
-        self.recoverable.len() < self.limits.max_recoverable_transfers
+    /// 为一条发送恢复记录腾出配额；发送记录没有本地暂存。
+    fn make_room_for_outgoing(&mut self, report: &mut CleanupReport) -> bool {
+        while self.recoverable.len() >= self.limits.max_recoverable_transfers {
+            if !self.evict_oldest_recovery(report) {
+                break;
+            }
+        }
+        true
+    }
+
+    /// 淘汰最旧的一条恢复记录及其暂存；只处理恢复区内的自有对象。
+    fn evict_oldest_recovery(&mut self, report: &mut CleanupReport) -> bool {
+        let Some(transfer_id) = self
+            .recoverable
+            .entries()
+            .min_by_key(|(_, record)| record.retained_at())
+            .map(|(transfer_id, _)| *transfer_id)
+        else {
+            return false;
+        };
+        self.discard_recoverable_entry(transfer_id, report);
+        true
     }
 
     /// 把接收暂存移入恢复目录并登记。
@@ -509,6 +631,12 @@ impl TransferService {
         if std::fs::create_dir(&directory).is_err() {
             return Err(remove_file_count(&staging_path));
         }
+        // 标记目录属于本服务的一次恢复记录；下次启动只清理带此标记的孤儿。
+        let marker = format!("{RECOVERY_OWNER_MAGIC}\n{transfer_id}\n");
+        if std::fs::write(directory.join(RECOVERY_OWNER_FILE), marker).is_err() {
+            let _ = remove_tree_safely(&directory, &self.recovery_dir);
+            return Err(remove_file_count(&staging_path));
+        }
         let recovered_path = directory.join("part");
         if std::fs::rename(&staging_path, &recovered_path).is_err() {
             let _ = remove_tree_safely(&directory, &self.recovery_dir);
@@ -524,6 +652,7 @@ impl TransferService {
                 next_seq,
                 partial_digest,
                 mount_id,
+                retained_at: std::time::Instant::now(),
             }),
         );
         Ok(())
@@ -554,6 +683,7 @@ impl TransferService {
                 sent_bytes,
                 sent_seq,
                 mount_id: source_mount,
+                retained_at: std::time::Instant::now(),
             }),
         );
         true
@@ -664,6 +794,195 @@ impl TransferService {
     /// 按标识读取挂载。
     pub fn mount(&self, mount_id: MountId) -> Option<&MountGrant> {
         self.mounts.get(mount_id)
+    }
+
+    /// 安装一条已持久化并已完成用户确认的共享。
+    ///
+    /// 安装前重新核对目录身份，避免启动时用旧快照恢复一个已经换成另一份的
+    /// 同名目录。挂载 UUID 由共享 UUID 固定，来宾重连后仍看到同一标识。
+    pub fn install_share(&mut self, record: &ShareRecord) -> Result<MountId, TransferError> {
+        if !record.is_active() {
+            return Err(TransferError::AccessDenied {
+                reason: "share is not active",
+            });
+        }
+        if record.machine.is_nil() {
+            return Err(TransferError::InvalidInput {
+                reason: "share target machine must not be nil",
+            });
+        }
+        if record.auth_version == 0 {
+            return Err(TransferError::InvalidInput {
+                reason: "share authorization version must be at least 1",
+            });
+        }
+        let root = canonical_directory(record.root_path())?;
+        verify_directory_identity(&root, record.identity)?;
+        let mount_id = MountId::from_share(record.share_id.as_uuid())?;
+        self.mounts.insert_with_id(
+            mount_id,
+            root,
+            record.machine,
+            record.access,
+            record.identity,
+            record.auth_version,
+        )?;
+        self.share_mounts.insert(mount_id);
+        Ok(mount_id)
+    }
+
+    /// 让运行中的数据面与持久化授权集合保持一致。
+    ///
+    /// 先完整校验新集合，再执行增删；任何一条记录身份不符都不会造成部分
+    /// 更新。删除会取消该共享上的在途传输与恢复记录，确保撤销立即生效。
+    pub fn sync_shares(&mut self, records: &[ShareRecord]) -> Result<CleanupReport, TransferError> {
+        let mut desired = BTreeSet::new();
+        let mut seen_paths = BTreeSet::new();
+        for record in records {
+            if !record.is_active() {
+                return Err(TransferError::AccessDenied {
+                    reason: "share is not active",
+                });
+            }
+            if record.machine.is_nil() {
+                return Err(TransferError::InvalidInput {
+                    reason: "share target machine must not be nil",
+                });
+            }
+            let root = canonical_directory(record.root_path())?;
+            verify_directory_identity(&root, record.identity)?;
+            let key = root.to_string_lossy().to_lowercase();
+            if !seen_paths.insert(key) {
+                return Err(TransferError::InvalidInput {
+                    reason: "duplicate share directory",
+                });
+            }
+            let mount_id = MountId::from_share(record.share_id.as_uuid())?;
+            if !desired.insert(mount_id) {
+                return Err(TransferError::InvalidInput {
+                    reason: "duplicate share id",
+                });
+            }
+        }
+        let stale: Vec<MountId> = self
+            .share_mounts
+            .iter()
+            .copied()
+            .filter(|mount_id| !desired.contains(mount_id))
+            .collect();
+        let mut report = CleanupReport::default();
+        for mount_id in stale {
+            report.merge(self.remove_mount(mount_id)?);
+            self.share_mounts.remove(&mount_id);
+        }
+        for record in records {
+            let mount_id = MountId::from_share(record.share_id.as_uuid())?;
+            if let Some(grant) = self.mounts.get(mount_id) {
+                if grant.access() == record.access
+                    && grant.auth_version() == record.auth_version
+                    && grant.identity() == record.identity
+                {
+                    continue;
+                }
+                // 同一共享 id 的权限或授权版本变化时重建挂载，避免数据面继续
+                // 使用旧的只读/读写或旧版本；重建会取消该挂载上的在途传输。
+                report.merge(self.remove_mount(mount_id)?);
+                self.share_mounts.remove(&mount_id);
+            }
+            self.install_share(record)?;
+        }
+        Ok(report)
+    }
+
+    /// 撤销一条共享：移除授权、取消该挂载上的在途传输与恢复记录。
+    pub fn revoke_share(&mut self, share_id: ShareId) -> Result<CleanupReport, TransferError> {
+        let mount_id = MountId::from_share(share_id.as_uuid())?;
+        if !self.share_mounts.remove(&mount_id) {
+            return Err(TransferError::TransferNotFound {
+                transfer: share_id.as_uuid(),
+            });
+        }
+        self.remove_mount(mount_id)
+    }
+
+    /// 确认会话已协商共享目录能力；供取回等不经过 `list_share` 的入口复用。
+    pub fn ensure_shared_folders(&self, session_id: SessionId) -> Result<(), TransferError> {
+        let session = self
+            .sessions
+            .get(&session_id)
+            .ok_or(TransferError::SessionClosed)?;
+        session.ensure_capability(CAPABILITY_SHARED_FOLDERS)
+    }
+
+    /// 列出会话对端可访问的共享目录一层。
+    ///
+    /// 只有两端协商 `shared_folders`、挂载属于该对端且目录身份仍与批准时一致
+    /// 才返回；只读共享同样可以列举。
+    pub fn list_share(
+        &self,
+        session_id: SessionId,
+        mount_id: MountId,
+        path: Option<&RelativePath>,
+    ) -> Result<ShareListing, TransferError> {
+        let session = self
+            .sessions
+            .get(&session_id)
+            .ok_or(TransferError::SessionClosed)?;
+        session.ensure_capability(CAPABILITY_SHARED_FOLDERS)?;
+        let mount = self
+            .mounts
+            .get(mount_id)
+            .ok_or(TransferError::AccessDenied {
+                reason: "share mount is not authorized",
+            })?;
+        if mount.remote_machine() != session.grant.peer.machine {
+            return Err(TransferError::AccessDenied {
+                reason: "share mount belongs to another peer",
+            });
+        }
+        list_directory(mount.root(), mount.identity(), path)
+    }
+
+    /// 移除挂载并清理绑定它的在途传输/恢复记录。
+    fn remove_mount(&mut self, mount_id: MountId) -> Result<CleanupReport, TransferError> {
+        self.mounts.remove(mount_id);
+        let mut report = CleanupReport::default();
+        let mut cancellations: Vec<(SessionId, Uuid)> = Vec::new();
+        for (session_id, session) in &self.sessions {
+            for (transfer_id, transfer) in &session.outgoing {
+                if transfer.source_mount() == Some(mount_id)
+                    && matches!(transfer.state, SendState::Sending | SendState::Sent)
+                {
+                    cancellations.push((*session_id, *transfer_id));
+                }
+            }
+            for (transfer_id, transfer) in &session.incoming {
+                if matches!(
+                    transfer.offer.destination,
+                    Destination::Mount { mount_id: id, .. } if id == mount_id
+                ) {
+                    cancellations.push((*session_id, *transfer_id));
+                }
+            }
+        }
+        for (session_id, transfer_id) in cancellations {
+            if let Ok(cancel) = self.cancel_file(session_id, transfer_id) {
+                report.aborted_transfers = report.aborted_transfers.saturating_add(1);
+                report.removed_staging_files = report
+                    .removed_staging_files
+                    .saturating_add(cancel.removed_staging);
+            }
+        }
+        let recoverable_ids: Vec<Uuid> = self
+            .recoverable
+            .entries()
+            .filter(|(_, record)| record.mount_id() == mount_id)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in recoverable_ids {
+            self.discard_recoverable_entry(transfer_id, &mut report);
+        }
+        Ok(report)
     }
 
     /// 发送纯文本。
@@ -1064,13 +1383,9 @@ impl TransferService {
                 reason: "source mount belongs to another peer",
             });
         }
-        let resolved = resolve_within(mount.root(), &source_path, ResolveMode::Existing)?;
-        let ResolvedPath::Existing(path) = resolved else {
-            return Err(TransferError::PathRejected {
-                reason: "source file does not exist",
-            });
-        };
-        let mut file = File::open(&path).map_err(TransferError::io)?;
+        // 打开时把解析得到的身份与打开后句柄身份绑定，并拒绝多硬链接文件；
+        // 这样路径在校验与读取之间被替换时不会静默读到另一个 inode。
+        let mut file = open_shared_file(mount.root(), mount.identity(), &source_path)?;
         let metadata = file.metadata().map_err(TransferError::io)?;
         if !metadata.is_file() {
             return Err(TransferError::PathRejected {
@@ -1357,96 +1672,111 @@ impl TransferService {
             });
         }
 
-        let (staging_path, commit_target, commit_root, commit_relative, attachment_dir) =
-            match &offer.destination {
-                Destination::Mount { mount_id, path } => {
-                    let mount = mounts.get(*mount_id).ok_or(TransferError::AccessDenied {
-                        reason: "destination mount is not authorized",
-                    })?;
-                    if mount.remote_machine() != session.grant.peer.machine {
-                        return Err(TransferError::AccessDenied {
-                            reason: "destination mount belongs to another peer",
-                        });
-                    }
-                    if !mount.access().allows_write() {
-                        return Err(TransferError::AccessDenied {
-                            reason: "destination mount is read-only",
-                        });
-                    }
-                    if offer.byte_len > limits.max_file_bytes {
-                        return Err(TransferError::LimitExceeded {
-                            limit: "file_bytes",
-                        });
-                    }
-                    let target = match resolve_within(mount.root(), path, ResolveMode::Create)? {
-                        ResolvedPath::Missing(target) => target,
-                        ResolvedPath::Existing(_) => return Err(TransferError::AlreadyExists),
-                    };
-                    (
-                        session
-                            .staging_dir
-                            .join("incoming")
-                            .join(format!("{}.part", offer.transfer_id)),
-                        Some(target),
-                        Some(mount.root().to_path_buf()),
-                        Some(path.clone()),
-                        None,
-                    )
+        let (
+            staging_path,
+            commit_target,
+            commit_root,
+            commit_relative,
+            commit_identity,
+            attachment_dir,
+        ) = match &offer.destination {
+            Destination::Mount { mount_id, path } => {
+                let mount = mounts.get(*mount_id).ok_or(TransferError::AccessDenied {
+                    reason: "destination mount is not authorized",
+                })?;
+                if mount.remote_machine() != session.grant.peer.machine {
+                    return Err(TransferError::AccessDenied {
+                        reason: "destination mount belongs to another peer",
+                    });
                 }
-                Destination::Clipboard { attachment } => {
-                    let kind = attachment.clipboard_kind();
-                    session.ensure_capability(capability_for_attachment(*attachment))?;
-                    if !session.policy.allows_receive(session.grant.role)
-                        || !session.policy.allows_kind(kind)
-                    {
-                        return Err(TransferError::PolicyDenied {
-                            reason: "clipboard policy is disabled for this attachment",
-                        });
-                    }
-                    if session.grant.role == Role::Host
-                        && !focus.is_current(session.grant.peer.machine, session.focus_epoch)
-                    {
-                        return Err(TransferError::FocusLost);
-                    }
-                    let limit = match attachment {
-                        AttachmentKind::Image => limits.max_clipboard_image_bytes,
-                        AttachmentKind::Files => limits.max_clipboard_files_bytes,
-                    };
-                    if offer.byte_len > limit {
-                        return Err(TransferError::LimitExceeded {
-                            limit: match attachment {
-                                AttachmentKind::Image => "clipboard_image_bytes",
-                                AttachmentKind::Files => "clipboard_files_bytes",
-                            },
-                        });
-                    }
-                    if *attachment == AttachmentKind::Image && offer.byte_len == 0 {
-                        return Err(TransferError::InvalidInput {
-                            reason: "image attachment must not be empty",
-                        });
-                    }
-                    SessionState::ensure_clipboard_staging_capacity(
-                        session,
-                        offer.byte_len,
-                        1,
-                        limits,
-                    )?;
-                    let directory = session
+                if !mount.access().allows_write() {
+                    return Err(TransferError::AccessDenied {
+                        reason: "destination mount is read-only",
+                    });
+                }
+                if offer.byte_len > limits.max_file_bytes {
+                    return Err(TransferError::LimitExceeded {
+                        limit: "file_bytes",
+                    });
+                }
+                verify_directory_identity(mount.root(), mount.identity())?;
+                let target = match resolve_within(mount.root(), path, ResolveMode::Create)? {
+                    ResolvedPath::Missing(target) => target,
+                    ResolvedPath::Existing(_, _) => return Err(TransferError::AlreadyExists),
+                };
+                (
+                    session
                         .staging_dir
-                        .join("attachments")
-                        .join(offer.transfer_id.to_string());
-                    std::fs::create_dir(&directory).map_err(|error| {
-                        if error.kind() == std::io::ErrorKind::AlreadyExists {
-                            TransferError::StagingConflict {
-                                reason: "attachment directory already exists",
-                            }
-                        } else {
-                            TransferError::io(error)
-                        }
-                    })?;
-                    (directory.join(".part"), None, None, None, Some(directory))
+                        .join("incoming")
+                        .join(format!("{}.part", offer.transfer_id)),
+                    Some(target),
+                    Some(mount.root().to_path_buf()),
+                    Some(path.clone()),
+                    Some(mount.identity()),
+                    None,
+                )
+            }
+            Destination::Clipboard { attachment } => {
+                let kind = attachment.clipboard_kind();
+                session.ensure_capability(capability_for_attachment(*attachment))?;
+                if !session.policy.allows_receive(session.grant.role)
+                    || !session.policy.allows_kind(kind)
+                {
+                    return Err(TransferError::PolicyDenied {
+                        reason: "clipboard policy is disabled for this attachment",
+                    });
                 }
-            };
+                if session.grant.role == Role::Host
+                    && !focus.is_current(session.grant.peer.machine, session.focus_epoch)
+                {
+                    return Err(TransferError::FocusLost);
+                }
+                let limit = match attachment {
+                    AttachmentKind::Image => limits.max_clipboard_image_bytes,
+                    AttachmentKind::Files => limits.max_clipboard_files_bytes,
+                };
+                if offer.byte_len > limit {
+                    return Err(TransferError::LimitExceeded {
+                        limit: match attachment {
+                            AttachmentKind::Image => "clipboard_image_bytes",
+                            AttachmentKind::Files => "clipboard_files_bytes",
+                        },
+                    });
+                }
+                if *attachment == AttachmentKind::Image && offer.byte_len == 0 {
+                    return Err(TransferError::InvalidInput {
+                        reason: "image attachment must not be empty",
+                    });
+                }
+                SessionState::ensure_clipboard_staging_capacity(
+                    session,
+                    offer.byte_len,
+                    1,
+                    limits,
+                )?;
+                let directory = session
+                    .staging_dir
+                    .join("attachments")
+                    .join(offer.transfer_id.to_string());
+                std::fs::create_dir(&directory).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        TransferError::StagingConflict {
+                            reason: "attachment directory already exists",
+                        }
+                    } else {
+                        TransferError::io(error)
+                    }
+                })?;
+                (
+                    directory.join(".part"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(directory),
+                )
+            }
+        };
 
         let file = match OpenOptions::new()
             .write(true)
@@ -1475,6 +1805,7 @@ impl TransferService {
                 commit_target,
                 commit_root,
                 commit_relative,
+                commit_identity,
                 attachment_dir,
             },
             file,
@@ -1607,6 +1938,28 @@ impl TransferService {
         Err(TransferError::TransferNotFound {
             transfer: transfer_id,
         })
+    }
+
+    /// 指定会话里是否仍有一个活跃的发送/接收状态。
+    ///
+    /// 宿主队列在共享集合变化后需要判断“排队动作对应的传输是否仍存在”：
+    /// 只看挂载是否还在不够，因为同一共享 id 的权限/版本变化会先取消在途
+    /// 传输再重新安装挂载；此时任务必须丢弃，否则会发送已不存在的 transfer。
+    pub fn transfer_is_active(&self, session_id: SessionId, transfer_id: Uuid) -> bool {
+        let Some(session) = self.sessions.get(&session_id) else {
+            return false;
+        };
+        if let Some(transfer) = session.outgoing.get(&transfer_id) {
+            return matches!(transfer.state, SendState::Sending | SendState::Sent);
+        }
+        if let Some(transfer) = session.incoming.get(&transfer_id) {
+            return matches!(
+                transfer.state,
+                crate::transfer::IncomingState::Receiving
+                    | crate::transfer::IncomingState::Suspended
+            );
+        }
+        false
     }
 
     /// 全部恢复记录数（跨已关闭会话），仅供宿主观测/验收；不含内容。
@@ -1770,7 +2123,7 @@ impl TransferService {
         };
         let target = match resolve_within(mount.root(), target_path, ResolveMode::Create) {
             Ok(ResolvedPath::Missing(target)) => target,
-            Ok(ResolvedPath::Existing(_)) => {
+            Ok(ResolvedPath::Existing(_, _)) => {
                 self.discard_recovery_directory(&record);
                 return Err(TransferError::AlreadyExists);
             }
@@ -1870,6 +2223,7 @@ impl TransferService {
                 commit_target: Some(target),
                 commit_root: Some(mount.root().to_path_buf()),
                 commit_relative: Some(target_path),
+                commit_identity: Some(mount.identity()),
                 attachment_dir: None,
             },
             file,
@@ -1904,6 +2258,30 @@ impl TransferService {
         transfer_id: Uuid,
         point: ResumePoint,
     ) -> Result<(), TransferError> {
+        self.resume_recoverable_send_inner(session_id, transfer_id, point)
+            .map(|_| ())
+    }
+
+    /// 与上一个入口相同，但返回已恢复的 offer。
+    ///
+    /// 宿主→来宾取回方向恢复后需要把文件重新排入宿主动作队列；offer 必须来自
+    /// 同一次恢复记录复核，不能由传输 UUID 反推或重新读一遍目录。
+    pub fn resume_recoverable_send_offer(
+        &mut self,
+        session_id: SessionId,
+        transfer_id: Uuid,
+        point: ResumePoint,
+    ) -> Result<FileOffer, TransferError> {
+        self.resume_recoverable_send_inner(session_id, transfer_id, point)
+    }
+
+    /// 恢复发送的内部实现；返回的 offer 绑定本次恢复的源挂载与摘要。
+    fn resume_recoverable_send_inner(
+        &mut self,
+        session_id: SessionId,
+        transfer_id: Uuid,
+        point: ResumePoint,
+    ) -> Result<FileOffer, TransferError> {
         let grant = match self.sessions.get(&session_id) {
             Some(session) => session.grant.clone(),
             None => return Err(TransferError::SessionClosed),
@@ -1947,17 +2325,7 @@ impl TransferService {
                 });
             }
         };
-        let source = match resolve_within(mount.root(), &record.source_path, ResolveMode::Existing)
-        {
-            Ok(ResolvedPath::Existing(source)) => source,
-            Ok(ResolvedPath::Missing(_)) => {
-                return Err(TransferError::PathRejected {
-                    reason: "source file no longer exists",
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let mut file = File::open(&source).map_err(TransferError::io)?;
+        let mut file = open_shared_file(mount.root(), mount.identity(), &record.source_path)?;
         let metadata = file.metadata().map_err(TransferError::io)?;
         if !metadata.is_file() || metadata.len() != record.offer.byte_len {
             return Err(TransferError::InvalidState {
@@ -1991,8 +2359,9 @@ impl TransferService {
                 reason: "transfer id is already in use",
             });
         }
+        let offer = transfer.offer.clone();
         session.outgoing.insert(transfer_id, transfer);
-        Ok(())
+        Ok(offer)
     }
 
     /// 删除一条恢复记录的暂存目录，返回删除的文件数量。

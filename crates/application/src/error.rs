@@ -106,6 +106,9 @@ pub enum ServiceErrorCode {
     GuestChannelUnavailable,
     /// 来宾通道拒绝了请求（凭证错误、撤销、版本/能力不匹配等）。
     GuestPairingFailed,
+    /// 共享目录请求被拒绝：路径是链接/重解析点、身份变化、确认请求失效，
+    /// 或没有经过本地用户确认。没有写入或改变任何授权。
+    SharedFolderRejected,
     /// P21b 停机一致性快照被阻断：机器未停机、安装未完成，或安装/运行进程事实
     /// 无法证明已退出。没有任何内容被写入。
     SnapshotBlocked,
@@ -170,6 +173,7 @@ impl ServiceErrorCode {
             Self::GuestNotRunning => "TAOVM_APP_GUEST_NOT_RUNNING",
             Self::GuestChannelUnavailable => "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
             Self::GuestPairingFailed => "TAOVM_APP_GUEST_PAIRING_FAILED",
+            Self::SharedFolderRejected => "TAOVM_APP_SHARED_FOLDER_REJECTED",
             Self::SnapshotBlocked => "TAOVM_APP_SNAPSHOT_BLOCKED",
             Self::SnapshotFailed => "TAOVM_APP_SNAPSHOT_FAILED",
             Self::SnapshotVerifyFailed => "TAOVM_APP_SNAPSHOT_VERIFY_FAILED",

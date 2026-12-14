@@ -69,8 +69,10 @@
 - 指纹 = SPKI SHA-256；配对前可用 `host_fingerprint` 预先固定，配对后固定宿主指纹 + UUID；
   来宾由宿主目标/注册表约束。
 - 帧：4 字节大端长度 + JSON，64 KiB 上限；半帧超时保留缓冲。
-- 可选能力 `clipboard_text`、`clipboard_image`、`clipboard_files`、`file_transfer`
-  由两端显式声明才进入交集。**产品宿主适配器当前不声明这些能力**，数据面接线属于 P13。
+- 可选能力 `clipboard_text`、`clipboard_image`、`clipboard_files`、`file_transfer`、
+  `shared_folders` 由两端显式声明才进入交集。产品宿主按配置声明：文本需窄适配器
+  就绪；共享服务启用时声明 `shared_folders`/`file_transfer`，但初始记录为空，
+  协商成功不代表任何宿主目录可访问。图片/文件剪贴板仍不进入产品默认路径。
 - 不支持 TLS 会话恢复/0-RTT。
 
 ## 5. 消息
@@ -158,7 +160,14 @@ sealed = XChaCha20-Poly1305(key, nonce=random 24B, aad, plaintext = run_secret 3
   "transfer": {
     "staging_root": "<隔离暂存目录>",
     "source_root": "<来宾只读源目录>",
-    "plan": [{ "op": "open_data" }, { "op": "send_text", "text": "..." }]
+    "download_root": "<可选：取回宿主共享文件的来宾落点>",
+    "plan": [
+      { "op": "open_data" },
+      { "op": "list_share", "mount_index": 0, "path": "文档" },
+      { "op": "fetch_share", "mount_index": 0, "path": "文档/说明.txt" },
+      { "op": "resume_fetch", "path": "文档/说明.txt" },
+      { "op": "send_text", "text": "..." }
+    ]
   },
   "store": {
     "kind": "platform",
@@ -178,7 +187,7 @@ sealed = XChaCha20-Poly1305(key, nonce=random 24B, aad, plaintext = run_secret 3
 | `renew_identity_days` | 否 | 启动期同钥续期 1..=3650 天 |
 | `host_fingerprint` | 否 | 64 位十六进制；给出后证书不一致会在提交配对证明前停止 |
 | `reset_guest_identity` | 否 | 删除来宾本地身份与配对记录后重新配对（默认 `false`；只影响本地状态） |
-| `transfer` | 否 | 显式启用隔离数据面；缺省完全关闭 |
+| `transfer` | 否 | 显式启用隔离数据面；缺省完全关闭。共享目录计划只使用宿主公布的挂载序号与相对路径，不接受宿主路径；`fetch_share` 需要 `download_root`；`resume_fetch` 用于取回方向断线续传并核对摘要 |
 | `store` | 是 | `platform`（产品）或 `memory`（测试）；`protected_file` 仅测试构建 |
 
 **不存在 `run_secret`、`token`、`pairing_code`、`mode`、`generation` 字段**；携带任一字段会因

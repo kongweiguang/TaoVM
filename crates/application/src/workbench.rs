@@ -1113,6 +1113,82 @@ pub trait WorkbenchBackend: Send + Sync {
         confirmation: crate::SshConfirmation,
     ) -> Result<crate::SshConnectionView, ServiceError>;
 
+    /// 共享目录页快照。
+    ///
+    /// 合同：只读台账与机器配置；配置里的路径只作为候选显示，不代表已授权。
+    /// 实现不得在这里自动批准、挂载或访问目录。
+    fn shared_folders(
+        &self,
+        _id: MachineId,
+    ) -> Result<crate::shares::SharedFolderView, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SharedFolderRejected,
+            "当前入口未接入共享目录",
+        ))
+    }
+
+    /// 登记一次待确认请求；返回一次性请求标识，尚未授权任何访问。
+    fn share_prepare(
+        &self,
+        _id: MachineId,
+        _host_path: &str,
+        _label: &str,
+    ) -> Result<crate::shares::SharedFolderApprovalView, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SharedFolderRejected,
+            "当前入口未接入共享目录",
+        ))
+    }
+
+    /// 用户确认后保存并同步数据面；`allow_write` 必须来自用户显式勾选。
+    fn share_confirm(
+        &self,
+        _id: MachineId,
+        _request_id: &str,
+        _allow_write: bool,
+    ) -> Result<crate::shares::SharedFolderView, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SharedFolderRejected,
+            "当前入口未接入共享目录",
+        ))
+    }
+
+    /// 拒绝一次待确认请求。
+    fn share_decline(
+        &self,
+        _id: MachineId,
+        _request_id: &str,
+    ) -> Result<crate::shares::SharedFolderView, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SharedFolderRejected,
+            "当前入口未接入共享目录",
+        ))
+    }
+
+    /// 撤销一条共享；运行中的通道必须立即失去该目录。
+    fn share_revoke(
+        &self,
+        _id: MachineId,
+        _share_id: &str,
+    ) -> Result<crate::shares::SharedFolderView, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SharedFolderRejected,
+            "当前入口未接入共享目录",
+        ))
+    }
+
+    /// 用户对身份恢复的历史记录再次确认。
+    fn share_revalidate(
+        &self,
+        _id: MachineId,
+        _share_id: &str,
+    ) -> Result<crate::shares::SharedFolderView, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::SharedFolderRejected,
+            "当前入口未接入共享目录",
+        ))
+    }
+
     /// 来宾互通快照（只读，唯一的例外是清理失效通道）。
     ///
     /// 合同：读机器记录与通道状态；不启动虚拟机、不开启通道、不生成配对码、

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -76,6 +77,8 @@ pub(crate) struct IncomingRecovery {
     pub(crate) next_seq: u64,
     pub(crate) partial_digest: Digest,
     pub(crate) mount_id: MountId,
+    /// 进入恢复区的时间；配额满时优先淘汰最旧记录，而不是拒绝新记录。
+    pub(crate) retained_at: Instant,
 }
 
 /// 发送端恢复记录。
@@ -87,6 +90,8 @@ pub(crate) struct OutgoingRecovery {
     pub(crate) sent_bytes: u64,
     pub(crate) sent_seq: u64,
     pub(crate) mount_id: MountId,
+    /// 进入恢复区的时间；配额满时优先淘汰最旧记录。
+    pub(crate) retained_at: Instant,
 }
 
 /// 一条恢复记录。
@@ -116,6 +121,14 @@ impl Recoverable {
         match self {
             Self::Incoming(record) => record.identity,
             Self::Outgoing(record) => record.identity,
+        }
+    }
+
+    /// 进入恢复区的时间，用于有界淘汰。
+    pub(crate) fn retained_at(&self) -> Instant {
+        match self {
+            Self::Incoming(record) => record.retained_at,
+            Self::Outgoing(record) => record.retained_at,
         }
     }
 

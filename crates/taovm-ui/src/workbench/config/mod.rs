@@ -172,7 +172,9 @@ impl FieldId {
                 "只在 NAT 下生效，且只绑定宿主回环地址。宿主端口固定、不可重复；启动前会用真实绑定检查冲突。"
             }
             Self::Clipboard => "保存剪贴板策略；实际复制粘贴需要 Tools 与已安装的系统。",
-            Self::Shares => "已有共享可以移除。添加目录需要系统目录选择器，当前版本暂不可用。",
+            Self::Shares => {
+                "在「共享」页选择目录、确认权限或撤销访问；这里移除只改配置，不会撤销已确认的共享。"
+            }
             Self::Tools => "下次启动生效。实际安装与配对需要来宾会话，当前只能保存意图。",
             Self::Firmware => "固件由运行环境管理，不能直接改写；需要重新选择运行环境。",
         }
@@ -805,4 +807,20 @@ fn set_input(
     cx: &mut Context<Workbench>,
 ) {
     input.update(cx, |state, cx| state.set_value(value, window, cx));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 配置分类不能再声称共享新增不可用：应指向真实的「共享」页并说明移除配置
+    /// 不会撤销已确认授权。
+    #[test]
+    fn shares_config_help_points_to_the_live_shares_page() {
+        let help = FieldId::Shares.help();
+        assert!(help.contains("「共享」页"));
+        assert!(help.contains("不会撤销"));
+        assert!(!help.contains("暂不可用"));
+        assert!(!help.contains("目录选择器"));
+    }
 }

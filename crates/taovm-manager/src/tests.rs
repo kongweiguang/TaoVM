@@ -5153,7 +5153,13 @@ fn dropping_the_channel_host_releases_the_loopback_port() {
     let service =
         GuestChannelService::new(settings, Arc::new(PlatformStoreFactory::new(channel_root)))
             .expect("channel service");
-    let host = crate::guest::ManagerGuestHost::new(service);
+    let staging = root.0.join("share-staging");
+    std::fs::create_dir_all(&staging).expect("share staging");
+    let shares = Arc::new(taovm_application::SharedFolderService::new(
+        Arc::new(crate::shares::ShareRecordFile::in_root(&root.0)),
+        staging,
+    ));
+    let host = crate::guest::ManagerGuestHost::new(service, shares);
     let machine = MachineId::new_v4();
     let credential =
         taovm_application::GuestRunCredential::new(1, [0x31u8; 32]).expect("credential");

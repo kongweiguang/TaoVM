@@ -20,6 +20,7 @@ mod installation;
 mod interop;
 // P20c：Ubuntu 安装/试用面板（状态 + 动作 + 卡片渲染）。
 mod overview;
+mod shares;
 mod shell;
 mod sidebar;
 /// P21b 快照页：只读一致性事实、创建/重试/校验与取消。
@@ -161,6 +162,7 @@ pub(super) enum DetailTab {
     Overview,
     Config,
     Connection,
+    Shares,
     Snapshots,
     Activity,
     Interop,
@@ -168,10 +170,11 @@ pub(super) enum DetailTab {
 
 impl DetailTab {
     /// 标签顺序与设计稿一致，左右键切换依赖该数组。
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Overview,
         Self::Config,
         Self::Connection,
+        Self::Shares,
         Self::Snapshots,
         Self::Activity,
         Self::Interop,
@@ -183,6 +186,7 @@ impl DetailTab {
             Self::Overview => "概览",
             Self::Config => "配置",
             Self::Connection => "连接",
+            Self::Shares => "共享",
             Self::Snapshots => "快照",
             Self::Activity => "活动",
             Self::Interop => "互通",
@@ -364,6 +368,8 @@ pub struct Workbench {
     interop: interop::InteropPanel,
     /// 连接页取景器：只在用户打开连接页或点击按钮时读取与检测。
     connection: connection::ConnectionPanel,
+    /// 共享目录取景器：只在打开共享页或点击按钮时读取/确认/撤销。
+    shares: shares::SharesPanel,
     /// 快照页取景器：只在打开快照标签时读取，创建/校验在后台执行。
     snapshots: snapshots::SnapshotsPanel,
     toast: Option<Toast>,
@@ -658,6 +664,7 @@ impl Workbench {
             ubuntu: ubuntu::UbuntuPanel::default(),
             interop: interop::InteropPanel::default(),
             connection: connection::ConnectionPanel::default(),
+            shares: shares::SharesPanel::default(),
             snapshots: snapshots::SnapshotsPanel::new(window, cx),
             toast: None,
             toast_generation: 0,

@@ -22,17 +22,24 @@
 ## 2. 能力
 
 P12 新增可选能力名：`clipboard_text`、`clipboard_image`、`clipboard_files`、
-`file_transfer`。基础能力仍是必需项；传输能力必须两端都显式声明才进入交集。
-未协商的图片/文件操作返回 `unsupported_capability`，不会静默放开。
+`file_transfer`、`shared_folders`。基础能力仍是必需项；传输能力必须两端都显式
+声明才进入交集。未协商的图片/文件/共享目录操作返回 `unsupported_capability`，
+不会静默放开。
+
+`shared_folders`（P14e）只表示两端都实现了“列举已批准共享、按挂载 UUID 取回
+文件”的规则；是否有目录可访问仍由宿主逐次授权检查，协商成功不等于任何宿主
+目录已共享。
 
 宿主用 `HostAuthority::with_capabilities(...)` 设置声明；来宾用
 `GuestClient::set_capabilities(...)` 设置。默认 `implemented()` 只包含基础能力。
-产品宿主适配器（`taovm-guest-host`）默认不声明任何传输能力；只有显式配置
+产品宿主适配器（`taovm-guest-host`）默认不声明传输能力。显式配置
 `GuestChannelSettings::with_text_sync(...)` 且启动时系统适配器 `readiness`
-为 `Ready`，才声明 `clipboard_text` 并创建 P13 数据面。`clipboard_image`、
-`clipboard_files`、`file_transfer` 仍只能通过显式能力配置用于隔离验收，
-产品宿主不声明。`taovm-tools` 需要显式提供 `transfer` 对象才会启用数据面；
-两端都缺省关闭，不存在隐式开放共享目录、系统剪贴板或文件能力的路径。
+为 `Ready` 时声明 `clipboard_text`；显式配置
+`GuestChannelSettings::with_shares(...)` 时声明 `shared_folders` 与
+`file_transfer`，但初始记录为空，协商成功不代表任何宿主目录可访问。
+`clipboard_image`、`clipboard_files` 仍只能通过显式能力配置用于隔离验收。
+`taovm-tools` 需要显式提供 `transfer` 对象才会启用数据面；两端都缺省关闭，
+不存在隐式开放共享目录、系统剪贴板或文件能力的路径。
 
 ## 3. 数据帧
 
@@ -46,7 +53,9 @@ GuestRequest:
   file_offer{offer}
   file_chunk{chunk}
   file_finish{transfer_id}
-  resume{transfer_id}
+  share_list{mount_id,path?}
+  share_fetch{mount_id,path,guest_mount}
+  resume{transfer_id,point?}
   cancel{transfer_id}
   poll{ack}
 
@@ -55,7 +64,10 @@ HostReply:
   file_accept{accept}
   chunk_ack{ack}
   commit{receipt}
+  share_listing{listing}
+  share_queued{transfer_id}
   resume_point{point}
+  resume_queued{transfer_id}
   cancelled{cancelled,removed_staging}
   action{action}
   error{code}
@@ -67,6 +79,11 @@ HostReply:
 `idle`。挂载动作只公布已批准挂载的 UUID，不公布宿主路径；来宾收到 `mounts`
 后用 `GuestAck::Mounts` 回报自己已批准的挂载 UUID，宿主用
 `HostTransferState::guest_mounts` 读取并通过 `queue_host_file_to_guest` 构造目的地。
+
+P14e 共享目录同样只使用 UUID 与相对路径：`share_list` 返回`ShareListing`，
+`share_fetch` 把文件排入既有宿主动作 FIFO；它只表示受理，来宾必须继续 Poll
+处理 offer/分块/提交。宿主可用 `HostTransferState::install_share_records` 在运行中
+同步已确认集合；移除记录会取消在途传输并清理恢复暂存，下一次 Poll 重新公布挂载。
 剪贴板文件提交后宿主发送 `send_files` 引用，图片发送 `send_image` 引用，不会只把
 文件留在暂存。
 
@@ -223,6 +240,7 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
       {"op": "open_data"},
       {"op": "receive_host"},
       {"op": "resume_file"},
+      {"op": "resume_fetch", "path": "文档/说明.txt"},
       {"op": "close_data"}
     ]
   }
@@ -243,13 +261,22 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
   `finish_file` → CommitReceipt → `confirm_commit` → `send_image` → ClipboardOffer →
   回执。图片/文件策略默认关闭，测试显式打开。
 - 文件：`begin_send` 到宿主挂载 → offer/accept → 分块/ack → finish/commit。
+- 共享目录：`list_share` → `ShareListing`；`fetch_share` → `ShareQueued` →
+  Poll/offer/分块/提交。只读共享可列举/取回，上传得到 `access_denied`；
+  同名目标得到 `already_exists`，原文件不变。
 - 断线续传：部分分块后关闭 P12/P13 会话；恢复区按配额保留一条共享文件；
   新 P12 会话中 P13 会话标识改变，来宾 `resume_file` 发送 `resume` 请求，
   宿主 `resume_recoverable_receive` 返回 `ResumePoint`，来宾
   `resume_recoverable_send` 后从下一块继续；旧连接/旧会话标识的迟到帧返回
   `session_mismatch`，不能复用。
+- 宿主→来宾取回续传：来宾 `resume_fetch` 先恢复本端接收暂存，再把接收点放入
+  `resume{point}`；宿主识别 `Outgoing` 记录后恢复发送并回 `resume_queued`，
+  来宾继续 Poll 分块/提交。宿主拒绝时来宾取消本端已恢复的接收暂存。
+- 恢复配额：满额时淘汰最旧记录并清理其暂存，新记录不再直接丢弃；恢复目录带
+  `.taovm-owned` 标记，启动只清理带标记且目录内只含标记/part 的遗留目录。
 - 取消：来宾 `cancel_file` 删除本端暂存并发送 `cancel`；宿主取消对应接收，
-  不产生目标文件或恢复记录。
+  同时按 transfer id 移除宿主动作队列中的 File 任务，后续文本/文件动作继续
+  FIFO；不产生目标文件或恢复记录。
 - 撤销：P12 撤销关闭连接；宿主 `revoke_guest` 调用
   `TransferService::revoke_machine` 清除会话与恢复区；旧来宾无法重新建立会话。
   产品入口在收到 `revoke` 控制指令后显式调用该清理，并输出
@@ -294,6 +321,9 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 9. 连续入队两条宿主动作，迟到回执不删除第二条；
 10. 旧 TCP 未关闭时新会话立即 Resume；
 11. 旧 TCP 未关闭时新会话立即 Cancel 恢复记录。
+12. P14e 共享目录：真实回环 TLS 上列举、宿主→来宾取回、来宾→宿主写入、
+    只读拒绝、同名不覆盖与运行中撤销；线上列表不含宿主路径；取回方向断线续传；
+    请求式 Cancel 清理宿主动作队列后，后续文件仍可交付。
 12. P13b 文本同步：宿主配置假适配器后，在真实回环 TLS 上双向发送中文/多行/
     emoji；锁屏与失焦返回拒绝且不写宿主；宿主持久文本在锁屏时取消；撤销解绑
     数据面；适配器权限缺失时不协商 `clipboard_text`、不报告就绪、不写入；

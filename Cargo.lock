@@ -6684,6 +6684,9 @@ dependencies = [
  "taovm-apps-host",
  "taovm-apps-protocol",
  "taovm-domain",
+ "taovm-transfer",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -6860,6 +6863,7 @@ name = "taovm-manager"
 version = "0.1.0"
 dependencies = [
  "fs2",
+ "guest-protocol",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6880,6 +6884,7 @@ dependencies = [
  "taovm-stambha",
  "taovm-transfer",
  "taovm-transfer-session",
+ "tempfile",
  "uuid",
  "zip",
 ]
@@ -6957,6 +6962,7 @@ dependencies = [
  "taovm-secure-store",
  "taovm-transfer",
  "taovm-transfer-session",
+ "tempfile",
  "time",
  "uuid",
  "zeroize",
@@ -6974,6 +6980,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

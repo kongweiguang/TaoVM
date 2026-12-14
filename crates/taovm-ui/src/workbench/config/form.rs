@@ -3,6 +3,7 @@
 //! Config form rendering. The editor state and persistence path stay in the
 //! parent module; this file only maps fields to controls and effects.
 
+use super::super::DetailTab;
 use super::{ConfigCategory, ConfigEditor, FieldId, Workbench};
 use crate::{
     components,
@@ -746,12 +747,20 @@ impl Workbench {
                     );
                 }
                 shares = shares.child(
-                    Button::new("share-add")
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("移除这里只改配置，不会撤销已确认的共享。"),
+                );
+                shares = shares.child(
+                    Button::new("share-open-page")
                         .secondary()
                         .small()
-                        .label("添加共享目录")
-                        .disabled(true)
-                        .tooltip("需要系统目录选择器；当前版本暂不可用"),
+                        .label("前往「共享」页添加")
+                        .tooltip("在「共享」页选择目录并确认；检查目录不等于授权")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_tab(DetailTab::Shares, window, cx);
+                        })),
                 );
                 shares.into_any_element()
             }

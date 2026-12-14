@@ -809,9 +809,10 @@ fn disconnect_retains_mount_transfer_until_cancelled() {
     assert_eq!(report.retained_recoverable_transfers, 1);
     assert_eq!(report.aborted_transfers, 0);
     assert_eq!(count_files(&shares.pair.guest_staging.join("sessions")), 0);
+    // 恢复目录含 part 与服务写入的所有权标记，两个普通文件。
     assert_eq!(
         count_files(&shares.pair.guest_staging.join("recoverable")),
-        1
+        2
     );
     assert!(!shares.guest_share.join("disconnect.txt").exists());
 

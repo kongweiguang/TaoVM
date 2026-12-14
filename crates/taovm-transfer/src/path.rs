@@ -156,7 +156,7 @@ impl std::fmt::Debug for FileName {
 /// 规则同时覆盖 Windows 与 macOS 的限制：禁止控制字符、`: * ? " < > |`、
 /// 结尾点/空格和 Windows 设备名。这样同一份传输在两个方向都不会因为文件系统
 /// 语义差异落到意外位置。
-fn validate_component(component: &str) -> Result<(), TransferError> {
+pub(crate) fn validate_component(component: &str) -> Result<(), TransferError> {
     if component.is_empty() {
         return Err(TransferError::PathRejected {
             reason: "empty path component",
@@ -239,11 +239,119 @@ pub(crate) enum ResolveMode {
     Create,
 }
 
+/// 文件系统对象身份：卷/设备号 + 文件索引/inode。
+///
+/// 授权与访问都绑定这组值，而不是路径字符串。目录被重命名、替换成同名目录
+/// 或换成链接时，身份会变化，旧授权因此失效；路径只作为本地定位信息，不进入
+/// 通道。Windows 上卷序列号与文件索引来自打开前的元数据；调用方在真正使用
+/// 句柄前还要复核一次。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathIdentity {
+    /// 卷序列号（Windows）或设备号（Unix）。
+    pub volume: u64,
+    /// 文件索引（Windows）或 inode（Unix）。
+    pub file: u64,
+    /// 创建时间（Windows FILETIME/Unix 纳秒）；防止文件索引被立即复用。
+    ///
+    /// 旧记录没有该字段时按 0 读取；当前平台无法提供创建时间时也是 0，
+    /// 此时仍以卷/索引为主，且不会把“未知”伪装成已知。
+    #[serde(default)]
+    pub created: u64,
+}
+
+impl PathIdentity {
+    /// 打开路径本身并读取身份；不跟随符号链接/重解析点。
+    ///
+    /// 为什么 Windows 走句柄而不是 `symlink_metadata`：std 的稳定 API 不提供
+    /// 卷序列号与文件索引，而路径比较无法识别“同名但已被替换的目录”。
+    /// 平台没有稳定身份时返回拒绝，而不是退回路径比较。
+    pub(crate) fn of_path(path: &Path) -> Result<Self, TransferError> {
+        #[cfg(windows)]
+        {
+            let file = crate::win_file_identity::open_no_follow(path).map_err(TransferError::io)?;
+            Self::of_file(&file)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::symlink_metadata(path).map_err(TransferError::io)?;
+            Self {
+                volume: metadata.dev(),
+                file: metadata.ino(),
+                created: unix_created(&metadata),
+            }
+            .ensure_usable()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = path;
+            Err(TransferError::PathRejected {
+                reason: "filesystem identity is unavailable",
+            })
+        }
+    }
+
+    /// 从已打开句柄读取身份；打开后的文件不会因路径替换而变成另一个对象。
+    pub(crate) fn of_file(file: &std::fs::File) -> Result<Self, TransferError> {
+        #[cfg(windows)]
+        {
+            let info =
+                crate::win_file_identity::file_information(file).map_err(TransferError::io)?;
+            if info.reparse {
+                return Err(TransferError::PathRejected {
+                    reason: "symbolic link or reparse point is not allowed",
+                });
+            }
+            Self {
+                volume: info.volume,
+                file: info.file,
+                created: info.created,
+            }
+            .ensure_usable()
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata().map_err(TransferError::io)?;
+            Self {
+                volume: metadata.dev(),
+                file: metadata.ino(),
+                created: unix_created(&metadata),
+            }
+            .ensure_usable()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = file;
+            Err(TransferError::PathRejected {
+                reason: "filesystem identity is unavailable",
+            })
+        }
+    }
+
+    /// 拒绝全零身份：部分网络盘/虚拟盘会返回 0/0，此时卷/索引比较会把
+    /// 两个不同目录误认为同一个。平台不能提供稳定身份时必须 fail closed。
+    fn ensure_usable(self) -> Result<Self, TransferError> {
+        if self.volume == 0 && self.file == 0 {
+            return Err(TransferError::PathRejected {
+                reason: "filesystem identity is unavailable",
+            });
+        }
+        Ok(self)
+    }
+
+    /// 供界面/诊断展示的短标签；不包含宿主路径。
+    pub fn label(self) -> String {
+        format!("{:x}:{:x}", self.volume, self.file)
+    }
+}
+
 /// 解析结果。
 #[derive(Debug)]
 pub(crate) enum ResolvedPath {
-    /// 已存在的普通文件。
-    Existing(PathBuf),
+    /// 已存在的普通文件及其核对时的身份。
+    Existing(PathBuf, PathIdentity),
     /// 不存在、可以排他创建的目标。
     Missing(PathBuf),
 }
@@ -297,7 +405,8 @@ pub(crate) fn resolve_within(
                             reason: "target is not a regular file",
                         });
                     }
-                    return Ok(ResolvedPath::Existing(current));
+                    let identity = PathIdentity::of_path(&current)?;
+                    return Ok(ResolvedPath::Existing(current, identity));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -315,6 +424,105 @@ pub(crate) fn resolve_within(
     Err(TransferError::PathRejected {
         reason: "path must not be empty",
     })
+}
+
+/// 在挂载根内解析一个目录，并返回其身份。
+///
+/// `None` 表示挂载根本身。逐段拒绝链接/重解析点，最后一段必须是真实目录；
+/// 调用方在读取目录前后各核对一次根身份，避免目录被整体替换后继续列出
+/// 另一个目录。
+pub(crate) fn resolve_directory_within(
+    root: &Path,
+    relative: Option<&RelativePath>,
+) -> Result<(PathBuf, PathIdentity), TransferError> {
+    let root_metadata = std::fs::symlink_metadata(root).map_err(TransferError::io)?;
+    if is_link_or_reparse(&root_metadata) || !root_metadata.is_dir() {
+        return Err(TransferError::PathRejected {
+            reason: "mount root is no longer a real directory",
+        });
+    }
+    let mut current = root.to_path_buf();
+    if let Some(relative) = relative {
+        for component in relative.components() {
+            current.push(component);
+            let metadata = std::fs::symlink_metadata(&current).map_err(TransferError::io)?;
+            if is_link_or_reparse(&metadata) {
+                return Err(TransferError::PathRejected {
+                    reason: "symbolic link or reparse point is not allowed",
+                });
+            }
+            if !metadata.is_dir() {
+                return Err(TransferError::PathRejected {
+                    reason: "path component is not a directory",
+                });
+            }
+        }
+    }
+    let metadata = std::fs::symlink_metadata(&current).map_err(TransferError::io)?;
+    if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+        return Err(TransferError::PathRejected {
+            reason: "target is not a real directory",
+        });
+    }
+    let identity = PathIdentity::of_path(&current)?;
+    Ok((current, identity))
+}
+
+/// 复核目录身份；列出/读取共享目录前后都调用。
+pub(crate) fn verify_directory_identity(
+    path: &Path,
+    expected: PathIdentity,
+) -> Result<(), TransferError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(TransferError::io)?;
+    if is_link_or_reparse(&metadata) || !metadata.is_dir() {
+        return Err(TransferError::PathRejected {
+            reason: "shared directory is no longer a real directory",
+        });
+    }
+    if PathIdentity::of_path(path)? != expected {
+        return Err(TransferError::PathRejected {
+            reason: "shared directory identity changed",
+        });
+    }
+    Ok(())
+}
+
+/// 判断普通文件是否有多个硬链接。
+///
+/// 共享目录内出现硬链接时，路径检查无法证明目标文件没有同时出现在目录外；
+/// 因此对文件访问采取保守拒绝。目录的连接数包含子目录，不能用于同样判断。
+pub(crate) fn reject_hard_linked_file(file: &std::fs::File) -> Result<(), TransferError> {
+    #[cfg(windows)]
+    {
+        let info = crate::win_file_identity::file_information(file).map_err(TransferError::io)?;
+        if info.links > 1 {
+            return Err(TransferError::PathRejected {
+                reason: "hard-linked file is not allowed",
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(TransferError::io)?;
+        if metadata.nlink() > 1 {
+            return Err(TransferError::PathRejected {
+                reason: "hard-linked file is not allowed",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Unix 创建时间（若平台支持）以纳秒表示；不支持时为 0。
+#[cfg(unix)]
+fn unix_created(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
 
 /// 校验并规范化一个用户批准的目录。
@@ -454,7 +662,7 @@ mod tests {
         let existing = RelativePath::parse("dir/file.txt").unwrap();
         assert!(matches!(
             resolve_within(base.path(), &existing, ResolveMode::Existing).unwrap(),
-            ResolvedPath::Existing(_)
+            ResolvedPath::Existing(_, _)
         ));
         let missing = RelativePath::parse("dir/new.txt").unwrap();
         assert!(matches!(

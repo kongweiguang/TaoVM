@@ -129,9 +129,10 @@ fn cross_connection_resume_revalidates_and_completes() {
     assert_eq!(guest_report.retained_recoverable_transfers, 1);
     assert_eq!(count_files(&shares.pair.host_staging), 0);
     assert_eq!(count_files(&shares.pair.guest_staging.join("sessions")), 0);
+    // 恢复目录含 part 与服务写入的所有权标记，两个普通文件。
     assert_eq!(
         count_files(&shares.pair.guest_staging.join("recoverable")),
-        1
+        2
     );
     assert!(!shares.guest_share.join("recover.bin").exists());
 
@@ -575,9 +576,10 @@ fn recovery_quota_is_bounded() {
     assert_eq!(report.retained_recoverable_transfers, 1);
     assert_eq!(report.aborted_transfers, 1);
     assert!(report.removed_staging_files >= 1);
+    // 恢复目录含 part 与服务写入的所有权标记，两个普通文件。
     assert_eq!(
         count_files(&shares.pair.guest_staging.join("recoverable")),
-        1
+        2
     );
     let _ = shares.pair.guest.shutdown();
 }
@@ -651,4 +653,48 @@ fn shutdown_clears_own_staging() {
     assert!(report.removed_staging_files >= 1);
     assert_eq!(count_files(&shares.pair.guest_staging), 0);
     assert!(!shares.guest_share.join("shutdown.bin").exists());
+}
+
+/// 启动只清理带本服务所有权标记的恢复目录；无标记目录必须保留。
+#[test]
+fn startup_cleans_only_owned_recovery_directories() {
+    let base = tempfile::Builder::new()
+        .prefix("taovm-recovery-owner-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let staging = base.path().join("staging");
+    std::fs::create_dir(&staging).unwrap();
+    let recoverable = staging.join("recoverable");
+    std::fs::create_dir(&recoverable).unwrap();
+
+    let owned = recoverable.join(Uuid::new_v4().to_string());
+    std::fs::create_dir(&owned).unwrap();
+    std::fs::write(
+        owned.join(".taovm-owned"),
+        format!(
+            "taovm-transfer-recovery-v1\n{}\n",
+            owned.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::write(owned.join("part"), b"partial").unwrap();
+
+    let unmarked = recoverable.join(Uuid::new_v4().to_string());
+    std::fs::create_dir(&unmarked).unwrap();
+    std::fs::write(unmarked.join("user-content.txt"), b"keep me").unwrap();
+
+    let service = taovm_transfer::TransferService::new(taovm_transfer::ServiceConfig {
+        staging_root: staging,
+        limits: TransferLimits::default(),
+    })
+    .unwrap();
+    assert!(
+        !owned.exists(),
+        "owned recovery directory must be reclaimed"
+    );
+    assert!(
+        unmarked.join("user-content.txt").exists(),
+        "unmarked content must never be cleaned"
+    );
+    drop(service);
 }
