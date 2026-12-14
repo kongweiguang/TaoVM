@@ -350,6 +350,39 @@ fn progress_bytes(processed: u64, total: Option<u64>) -> String {
     }
 }
 
+/// Whether the retry button may run: all three shared confirmations, the exact
+/// attempt confirmation, and no running task are required. Extracted so tests
+/// can assert the same gate the view uses instead of only checking labels.
+fn retry_action_ready(consent_ready: bool, retry_confirmed: bool, running: bool) -> bool {
+    consent_ready && retry_confirmed && !running
+}
+
+/// Why a destructive retry button is disabled. The text names every unmet
+/// confirmation (three shared items plus the exact attempt) so a click is never
+/// silently ignored.
+fn retry_block_reason(
+    missing: &[&str],
+    retry_confirmed: bool,
+    running: bool,
+    next_attempt: u32,
+) -> String {
+    if running {
+        return "后台安装任务正在运行；结束后再重新确认重试。".to_owned();
+    }
+    let mut reasons = Vec::new();
+    if !missing.is_empty() {
+        reasons.push(format!("还需逐项确认：{}", missing.join("、")));
+    }
+    if !retry_confirmed {
+        reasons.push(format!("还需勾选第 {next_attempt} 次尝试的风险确认"));
+    }
+    if reasons.is_empty() {
+        format!("三项授权与第 {next_attempt} 次尝试均已确认；点击后开始本次重试。")
+    } else {
+        format!("不能重试：{}", reasons.join("；"))
+    }
+}
+
 /// One progress line. Serial percent and byte progress are separate facts; the
 /// line never invents a percentage when only one of them is known.
 fn progress_line(progress: &RestoreInstallProgress) -> String {
@@ -1116,12 +1149,19 @@ impl Workbench {
                 {
                     body = body.child(self.render_retry_controls(*offer, cx));
                 } else {
+                    let reason = if status.may_launch
+                        && status.preparation_state == RestorePreparationState::Current
+                    {
+                        "运行环境尚未就绪；先处理上方绑定与校验，再回到本卡片重新确认重试。"
+                    } else {
+                        "需要先处理进程对账或机器变更，当前不能确认重试。"
+                    };
                     body = body.child(
                         div()
                             .text_size(px(11.5))
                             .line_height(px(17.))
                             .text_color(cx.theme().danger)
-                            .child("需要先处理进程对账或机器变更，当前不能确认重试。"),
+                            .child(reason),
                     );
                 }
             } else if status.start_allowed() {
@@ -1151,49 +1191,30 @@ impl Workbench {
         Some(body.into_any_element())
     }
 
-    /// Three explicit confirmations plus one start button. The confirmation is
-    /// cleared by the view when the request starts; it is not a saved setting.
-    fn render_install_authorization(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Shared three-item consent block used by initial install and every retry.
+    /// It always reads the current per-machine draft and never auto-checks a box;
+    /// the caller decides which action becomes available after all three are set.
+    fn render_consent_controls(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.installation;
-        let mut body = v_flex()
-            .w_full()
-            .gap_2()
-            .p_2()
-            .rounded(px(6.))
-            .bg(cx.theme().warning.alpha(0.06))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_semibold()
-                    .text_color(cx.theme().warning)
-                    .child("本次安装需要你逐项确认（仅对这台机器、本次运行有效）"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(16.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "将使用已绑定的现有 IPSW 和单独的新系统盘；不会覆盖原盘、已有恢复目录或旧客户端数据。Apple 条款与授权需你自行确认，制作/恢复可能联网使用 Apple 签名服务。",
-                    ),
-            );
+        let consent = panel.current_consent();
         let items = [
             (
                 "install-consent-terms",
                 "我已自行确认 Apple 授权与条款",
-                panel.current_consent().apple_terms,
+                consent.apple_terms,
             ),
             (
                 "install-consent-network",
                 "允许本次联网使用 Apple 签名服务",
-                panel.current_consent().network_signing,
+                consent.network_signing,
             ),
             (
                 "install-consent-source",
                 "我确认所选 IPSW 与运行环境来源可信",
-                panel.current_consent().trusted_source,
+                consent.trusted_source,
             ),
         ];
+        let mut body = v_flex().w_full().gap_2();
         for (id, label, selected) in items {
             body = body.child(
                 Button::new(id)
@@ -1217,7 +1238,39 @@ impl Workbench {
                     })),
             );
         }
-        let ready = panel.current_consent().all();
+        body.into_any_element()
+    }
+
+    /// Three explicit confirmations plus one start button. The confirmation is
+    /// cleared by the view when the request starts; it is not a saved setting.
+    fn render_install_authorization(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel = &self.installation;
+        let consent = panel.current_consent();
+        let missing = consent.missing();
+        let ready = consent.all();
+        let mut body = v_flex()
+            .w_full()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .bg(cx.theme().warning.alpha(0.06))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_semibold()
+                    .text_color(cx.theme().warning)
+                    .child("本次安装需要你逐项确认（仅对这台机器、本次运行有效）"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "将使用已绑定的现有 IPSW 和单独的新系统盘；不会覆盖原盘、已有恢复目录或旧客户端数据。Apple 条款与授权需你自行确认，制作/恢复可能联网使用 Apple 签名服务。提交后三项确认立即清空；重试时必须重新逐项确认。",
+                    ),
+            )
+            .child(self.render_consent_controls(cx));
         body = body.child(
             h_flex()
                 .w_full()
@@ -1227,11 +1280,19 @@ impl Workbench {
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if ready {
-                            "三项已确认；点击后由后台执行介质制作与恢复监督。"
+                        .line_height(px(16.))
+                        .text_color(if ready {
+                            cx.theme().muted_foreground
                         } else {
-                            "三项全部确认前不能制作介质或启动恢复。"
+                            cx.theme().warning
+                        })
+                        .child(if ready {
+                            "三项已确认；点击后由后台执行介质制作与恢复监督。".to_owned()
+                        } else {
+                            format!(
+                                "确认不全，不能开始安装；还需逐项确认：{}",
+                                missing.join("、")
+                            )
                         }),
                 )
                 .child(
@@ -1240,7 +1301,11 @@ impl Workbench {
                         .small()
                         .label("开始安装")
                         .disabled(!ready)
-                        .tooltip("先重新核对实际摘要、官方来源、受信运行时、WHPX 临时分区与空间")
+                        .tooltip(if ready {
+                            "先重新核对实际摘要、官方来源、受信运行时、WHPX 临时分区与空间"
+                        } else {
+                            "三项授权确认不全；需要用户逐项勾选后才可开始"
+                        })
                         .on_click(cx.listener(|this, _, _window, cx| {
                             let Some(machine) = this.selected_machine() else {
                                 return;
@@ -1252,8 +1317,10 @@ impl Workbench {
         body.into_any_element()
     }
 
-    /// Destructive retry is a separate, explicit confirmation bound to the
-    /// persisted next attempt. It never auto-runs after a failure.
+    /// Destructive retry reuses the same three-item consent UI and additionally
+    /// requires an explicit confirmation for this exact offer (preparation
+    /// revision, phase and next attempt). It never auto-runs or inherits the
+    /// previous confirmation; incomplete input disables the button with a reason.
     fn render_retry_controls(
         &self,
         offer: RestoreRetryOffer,
@@ -1261,6 +1328,16 @@ impl Workbench {
     ) -> AnyElement {
         let panel = &self.installation;
         let label = offer.confirm_label();
+        let consent = panel.current_consent();
+        let missing = consent.missing();
+        let consent_ready = consent.all();
+        let retry_confirmed = panel.current_retry_confirmed(offer);
+        let running = panel
+            .current_install()
+            .map(|task| task.status)
+            .unwrap_or(TaskStatus::Idle)
+            == TaskStatus::Running;
+        let ready = retry_action_ready(consent_ready, retry_confirmed, running);
         let mut body = v_flex()
             .w_full()
             .gap_2()
@@ -1272,7 +1349,7 @@ impl Workbench {
                     .text_size(px(11.5))
                     .font_semibold()
                     .text_color(cx.theme().danger)
-                    .child("恢复未完成，需要你显式决定是否重试"),
+                    .child("恢复未完成；本次重试需要重新逐项确认"),
             )
             .child(
                 div()
@@ -1280,11 +1357,12 @@ impl Workbench {
                     .line_height(px(16.))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
-                        "{} 第 {} 次尝试失败或未确认；重试可能再次擦写系统盘。不会自动重跑。",
+                        "{} 第 {} 次尝试失败或未确认；重试可能再次擦写系统盘。上次提交后三项确认已清空，本次必须重新勾选，并另行确认本尝试号。",
                         offer.phase.label(),
                         offer.next_attempt.saturating_sub(1)
                     )),
-            );
+            )
+            .child(self.render_consent_controls(cx));
         if panel
             .current_install()
             .map(|task| task.status)
@@ -1303,18 +1381,20 @@ impl Workbench {
                 Button::new("restore-retry-confirm")
                     .ghost()
                     .compact()
-                    .selected(panel.current_retry_confirmed())
+                    .selected(retry_confirmed)
                     .label(format!(
-                        "{} 我已理解可能再次擦写系统盘",
-                        if panel.current_retry_confirmed() {
-                            "☑"
-                        } else {
-                            "☐"
-                        }
+                        "{} 我确认重试 {} 第 {} 次尝试（可能再次擦写系统盘）",
+                        if retry_confirmed { "☑" } else { "☐" },
+                        offer.phase.label(),
+                        offer.next_attempt
                     ))
-                    .on_click(cx.listener(|this, _, _window, cx| {
+                    .on_click(cx.listener(move |this, _, _window, cx| {
                         if let Some(view) = this.installation.current_view_mut() {
-                            view.retry_confirmed = !view.retry_confirmed;
+                            view.retry_confirmed_for = if view.retry_confirmed_for == Some(offer) {
+                                None
+                            } else {
+                                Some(offer)
+                            };
                         }
                         cx.notify();
                     })),
@@ -1328,22 +1408,26 @@ impl Workbench {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("旧页面/旧尝试号会被状态机拒绝，不会执行第二次破坏性写入。"),
+                            .line_height(px(16.))
+                            .text_color(if ready {
+                                cx.theme().muted_foreground
+                            } else {
+                                cx.theme().warning
+                            })
+                            .child(retry_block_reason(
+                                &missing,
+                                retry_confirmed,
+                                running,
+                                offer.next_attempt,
+                            )),
                     )
                     .child(
                         Button::new("restore-retry-start")
                             .primary()
                             .small()
                             .label(label)
-                            .disabled(
-                                !panel.current_retry_confirmed()
-                                    || panel
-                                        .current_install()
-                                        .map(|task| task.status)
-                                        .unwrap_or(TaskStatus::Idle)
-                                        == TaskStatus::Running,
-                            )
+                            .disabled(!ready)
+                            .tooltip("必须重新确认三项授权并确认当前尝试号后才可重试")
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 let Some(machine) = this.selected_machine() else {
                                     return;
@@ -2349,6 +2433,27 @@ mod tests {
         panel.selected = Some(id);
         panel.ensure_view(id).status.value = Some(install_status);
         assert!(next_step(&panel, &status).contains("重试"));
+    }
+
+    /// 重试必须同时满足共享三项授权与具体尝试号确认；按钮禁用原因明示缺项。
+    #[test]
+    fn retry_requires_shared_consent_and_attempt_confirmation() {
+        assert!(!retry_action_ready(false, false, false));
+        assert!(!retry_action_ready(true, false, false));
+        assert!(!retry_action_ready(true, true, true));
+        assert!(retry_action_ready(true, true, false));
+
+        let missing = retry_block_reason(&["Apple 授权与条款"], false, false, 3);
+        assert!(missing.contains("Apple 授权与条款"));
+        assert!(missing.contains("第 3 次"));
+        assert!(missing.contains("不能重试"));
+
+        let ready = retry_block_reason(&[], true, false, 3);
+        assert!(ready.contains("均已确认"));
+        assert!(!ready.contains("不能重试"));
+
+        let running = retry_block_reason(&[], true, true, 3);
+        assert!(running.contains("正在运行"));
     }
 
     /// The compact launch line lists only the conditions that are actually

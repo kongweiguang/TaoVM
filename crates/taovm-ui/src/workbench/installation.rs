@@ -19,7 +19,7 @@ use std::time::Duration;
 use taovm_application::CancelToken;
 use taovm_application::install::{
     InstallConsent, RestoreInstallObserver, RestoreInstallProgress, RestoreInstallRequest,
-    RestoreInstallResult, RestoreInstallStatus,
+    RestoreInstallResult, RestoreInstallStatus, RestoreRetryOffer,
 };
 use taovm_application::restore::{
     RestoreMode, RestorePreflightRequest, RestorePreflightResult, RestorePreparationState,
@@ -77,9 +77,25 @@ pub(super) struct ConsentDraft {
 }
 
 impl ConsentDraft {
-    /// 三项都勾选才允许点击开始；后端仍会再次校验。
+    /// 三项都勾选才允许点击开始；与 `missing` 共享同一判定，避免两处组合
+    /// 条件漂移。后端仍会再次校验。
     pub(super) fn all(self) -> bool {
-        self.apple_terms && self.network_signing && self.trusted_source
+        self.missing().is_empty()
+    }
+
+    /// 当前尚未确认的项目，供界面明确提示禁用原因，避免静默失败。
+    pub(super) fn missing(self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.apple_terms {
+            missing.push("Apple 授权与条款");
+        }
+        if !self.network_signing {
+            missing.push("联网使用签名服务");
+        }
+        if !self.trusted_source {
+            missing.push("IPSW 与运行环境来源可信");
+        }
+        missing
     }
 
     /// 转成应用层值；未齐时也保留真实布尔值，便于后端给出明确拒绝而不是
@@ -218,7 +234,9 @@ pub(super) struct MachineInstallView {
     pub prepare_progress: Option<Arc<PrepareProgressSnapshot>>,
     pub diskless: Task<DisklessCheckResult>,
     pub consent: ConsentDraft,
-    pub retry_confirmed: bool,
+    /// 已确认的重试提议（含准备修订、阶段、尝试号）。状态刷新、切机、
+    /// 运行时变化或新目标都会清空；不能把上次勾选用到新尝试上。
+    pub retry_confirmed_for: Option<RestoreRetryOffer>,
     pub abandon: Task<RestoreInstallStatus>,
     pub abandon_confirmed: bool,
 }
@@ -324,9 +342,11 @@ impl InstallationPanel {
             .unwrap_or_default()
     }
 
-    /// 当前机器的重试二次确认。
-    pub(super) fn current_retry_confirmed(&self) -> bool {
-        self.current_view().is_some_and(|view| view.retry_confirmed)
+    /// 当前机器是否已对“这一份具体重试提议”做过二次确认。
+    pub(super) fn current_retry_confirmed(&self, offer: RestoreRetryOffer) -> bool {
+        self.current_view()
+            .and_then(|view| view.retry_confirmed_for)
+            .is_some_and(|confirmed| confirmed == offer)
     }
 
     /// 当前机器的放弃启动确认。
@@ -353,7 +373,7 @@ impl InstallationPanel {
             && let Some(view) = self.sessions.get_mut(&previous)
         {
             view.consent = ConsentDraft::default();
-            view.retry_confirmed = false;
+            view.retry_confirmed_for = None;
             view.abandon_confirmed = false;
         }
         self.selected = Some(id);
@@ -368,7 +388,7 @@ impl InstallationPanel {
         // Restore the per-machine mode and in-flight tasks; a running preflight,
         // prepare or diskless check must survive A -> B -> A.
         view.consent = ConsentDraft::default();
-        view.retry_confirmed = false;
+        view.retry_confirmed_for = None;
         view.abandon_confirmed = false;
     }
 }
@@ -425,11 +445,15 @@ impl Workbench {
         {
             return;
         }
-        let generation = self
-            .installation
-            .ensure_view(id)
-            .status
-            .begin(CancelToken::new());
+        let generation = {
+            let view = self.installation.ensure_view(id);
+            // 刷新状态开始即作废旧授权/重试与放弃批准；即使读取失败，旧确认
+            // 也不能在目标可能已变化时继续使用。
+            view.consent = ConsentDraft::default();
+            view.retry_confirmed_for = None;
+            view.abandon_confirmed = false;
+            view.status.begin(CancelToken::new())
+        };
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -445,7 +469,7 @@ impl Workbench {
                 // A refreshed status invalidates one-shot confirmations; the
                 // user must re-check the currently displayed values.
                 view.consent = ConsentDraft::default();
-                view.retry_confirmed = false;
+                view.retry_confirmed_for = None;
                 view.abandon_confirmed = false;
                 let persisted_mode = view
                     .status
@@ -471,7 +495,7 @@ impl Workbench {
         if let Some(view) = self.installation.sessions.get_mut(&machine.id()) {
             view.status = Task::default();
             view.consent = ConsentDraft::default();
-            view.retry_confirmed = false;
+            view.retry_confirmed_for = None;
             view.abandon_confirmed = false;
         }
         self.request_restore_status(machine.id(), cx);
@@ -485,6 +509,15 @@ impl Workbench {
         let generation = self.installation.runtime_generation;
         self.installation.runtime_loading = true;
         self.installation.runtime_error = None;
+        if self.installation.runtime_status_for == Some(id)
+            && let Some(view) = self.installation.sessions.get_mut(&id)
+        {
+            // Runtime facts are being re-read; old consent/retry/abandon approvals
+            // must not survive a possible runtime change.
+            view.consent = ConsentDraft::default();
+            view.retry_confirmed_for = None;
+            view.abandon_confirmed = false;
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -594,7 +627,15 @@ impl Workbench {
                 match result {
                     Ok(_) => {
                         this.installation.runtime_status = None;
+                        if let Some(view) = this.installation.sessions.get_mut(&id) {
+                            // 运行时绑定改变后，之前的确认与旧恢复状态都不能复用。
+                            view.consent = ConsentDraft::default();
+                            view.retry_confirmed_for = None;
+                            view.abandon_confirmed = false;
+                            view.status = Task::default();
+                        }
                         this.reload_machines(cx, Some(id));
+                        this.request_restore_status(id, cx);
                         this.show_toast("已绑定运行环境；系统仍未安装", super::ToastKind::Info, cx);
                     }
                     Err(error) => {
@@ -822,7 +863,9 @@ impl Workbench {
         if status.preparation_state != RestorePreparationState::Current {
             return;
         }
-        if status.retry.is_some() && !view.retry_confirmed {
+        if let Some(offer) = status.retry
+            && view.retry_confirmed_for != Some(offer)
+        {
             return;
         }
         let consent = view.consent.consent();
@@ -842,7 +885,7 @@ impl Workbench {
             view.install.error = None;
             view.progress = Some(progress.clone());
             view.consent = ConsentDraft::default();
-            view.retry_confirmed = false;
+            view.retry_confirmed_for = None;
             view.abandon_confirmed = false;
             view.install.begin(cancel.clone())
         };
@@ -958,7 +1001,7 @@ impl Workbench {
                         view.status.value = Some(status);
                     }
                     view.consent = ConsentDraft::default();
-                    view.retry_confirmed = false;
+                    view.retry_confirmed_for = None;
                     view.abandon_confirmed = false;
                     cx.notify();
                 }
@@ -1182,12 +1225,62 @@ mod tests {
     #[test]
     fn consent_draft_requires_all_items() {
         assert!(!ConsentDraft::default().all());
+        assert_eq!(ConsentDraft::default().missing().len(), 3);
+        let partial = ConsentDraft {
+            apple_terms: true,
+            network_signing: false,
+            trusted_source: true,
+        };
+        assert!(!partial.all());
+        assert_eq!(partial.missing(), vec!["联网使用签名服务"]);
         let full = ConsentDraft {
             apple_terms: true,
             network_signing: true,
             trusted_source: true,
         };
         assert!(full.all());
+        assert!(full.missing().is_empty());
         assert!(full.consent().all_confirmed());
+    }
+
+    /// 重试二次确认绑定到具体 offer；尝试号/修订变化或切机后旧确认都不可复用，
+    /// 三项授权也在离开/返回时清空。
+    #[test]
+    fn retry_confirmation_is_offer_specific_and_cleared_on_switch() {
+        use taovm_application::RestoreInstallPhase;
+        let offer = RestoreRetryOffer {
+            phase: RestoreInstallPhase::Restore,
+            next_attempt: 3,
+            preparation_revision: 5,
+        };
+        let changed_attempt = RestoreRetryOffer {
+            next_attempt: 4,
+            ..offer
+        };
+        let changed_revision = RestoreRetryOffer {
+            preparation_revision: 6,
+            ..offer
+        };
+        let first = MachineId::new_v4();
+        let second = MachineId::new_v4();
+        let mut panel = InstallationPanel::default();
+        panel.select_machine(first);
+        {
+            let view = panel.ensure_view(first);
+            view.consent = ConsentDraft {
+                apple_terms: true,
+                network_signing: true,
+                trusted_source: true,
+            };
+            view.retry_confirmed_for = Some(offer);
+        }
+        assert!(panel.current_retry_confirmed(offer));
+        assert!(!panel.current_retry_confirmed(changed_attempt));
+        assert!(!panel.current_retry_confirmed(changed_revision));
+
+        panel.select_machine(second);
+        panel.select_machine(first);
+        assert_eq!(panel.current_consent(), ConsentDraft::default());
+        assert!(!panel.current_retry_confirmed(offer));
     }
 }
