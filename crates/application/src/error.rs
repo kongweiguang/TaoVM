@@ -97,6 +97,9 @@ pub enum ServiceErrorCode {
     ConsoleInputRejected,
     /// 控制台取帧/截图失败；通道可能仍在，允许用户显式重试。
     ConsoleCaptureFailed,
+    /// 连接区域的输入被拒绝：地址、端口、用户、私钥路径或指纹不合法，或主机指纹
+    /// 变化没有得到两个显式确认。没有写入记录。
+    SshRequestRejected,
     /// 来宾配对需要已观测运行的虚拟机；非运行状态一律拒绝。
     GuestNotRunning,
     /// 来宾通道不可用：没有运行会话、后端未提供运行秘密、安全存储或监听失败。
@@ -152,6 +155,7 @@ impl ServiceErrorCode {
             Self::ConsoleUnavailable => "TAOVM_APP_CONSOLE_UNAVAILABLE",
             Self::ConsoleInputRejected => "TAOVM_APP_CONSOLE_INPUT_REJECTED",
             Self::ConsoleCaptureFailed => "TAOVM_APP_CONSOLE_CAPTURE_FAILED",
+            Self::SshRequestRejected => "TAOVM_APP_SSH_REQUEST_REJECTED",
             Self::GuestNotRunning => "TAOVM_APP_GUEST_NOT_RUNNING",
             Self::GuestChannelUnavailable => "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
             Self::GuestPairingFailed => "TAOVM_APP_GUEST_PAIRING_FAILED",

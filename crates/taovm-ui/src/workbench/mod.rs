@@ -11,6 +11,7 @@
 //! delivers a result into a dead view.
 
 mod config;
+mod connection;
 mod dialogs;
 pub(crate) mod images;
 mod installation;
@@ -106,6 +107,7 @@ impl WorkspacePage {
 pub(super) enum DetailTab {
     Overview,
     Config,
+    Connection,
     Snapshots,
     Activity,
     Interop,
@@ -113,9 +115,10 @@ pub(super) enum DetailTab {
 
 impl DetailTab {
     /// 标签顺序与设计稿一致，左右键切换依赖该数组。
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Overview,
         Self::Config,
+        Self::Connection,
         Self::Snapshots,
         Self::Activity,
         Self::Interop,
@@ -126,6 +129,7 @@ impl DetailTab {
         match self {
             Self::Overview => "概览",
             Self::Config => "配置",
+            Self::Connection => "连接",
             Self::Snapshots => "快照",
             Self::Activity => "活动",
             Self::Interop => "互通",
@@ -273,6 +277,8 @@ pub struct Workbench {
     installation: installation::InstallationPanel,
     /// 互通页取景器：只在用户打开互通页或执行互通动作时使用。
     interop: interop::InteropPanel,
+    /// 连接页取景器：只在用户打开连接页或点击按钮时读取与检测。
+    connection: connection::ConnectionPanel,
     toast: Option<Toast>,
     toast_generation: u64,
     pref_save_in_flight: bool,
@@ -493,6 +499,7 @@ impl Workbench {
             config_focus_pending: false,
             installation: installation::InstallationPanel::default(),
             interop: interop::InteropPanel::default(),
+            connection: connection::ConnectionPanel::default(),
             toast: None,
             toast_generation: 0,
             pref_save_in_flight: false,

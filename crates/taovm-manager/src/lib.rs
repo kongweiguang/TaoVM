@@ -20,6 +20,7 @@ pub mod paths;
 pub mod preferences;
 mod restore;
 mod runtime;
+mod ssh;
 
 #[cfg(test)]
 mod tests;
@@ -282,6 +283,13 @@ impl Manager {
         }
 
         let guest = build_guest_service(&data_root, store.clone(), Arc::new(guest_credentials))?;
+        // P14c 连接区域：每机一份 SSH 连接记录与单点服务检测。记录文件在数据根内，
+        // 检测适配器只连用户在表单里填写的单个端点。
+        let ssh = Arc::new(taovm_application::SshConnectionService::new(
+            Arc::new(ssh::SshRecordFile::in_root(&data_root)),
+            Arc::new(ssh::TcpSshProbe::default()),
+            Arc::new(SystemClock),
+        ));
         let backend = Arc::new(ManagerBackend {
             service,
             store,
@@ -296,6 +304,7 @@ impl Manager {
             coordination: Mutex::new(()),
             guest,
             runtime_engine: runtime_engine.clone(),
+            ssh,
             network_scope,
         });
         // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
@@ -401,6 +410,8 @@ pub struct ManagerBackend {
     /// 来宾互通用例：只在用户打开互通页或点击按钮时读取/启动通道；启停/观察/
     /// 恢复时也会用它按代次收敛旧监听与旧秘密。
     guest: Arc<GuestInteropService>,
+    /// P14c：每机 SSH 连接记录与单点检测。会话事实只在内存里，不落盘。
+    ssh: Arc<taovm_application::SshConnectionService>,
     /// 正常运行引擎；控制台路由与引擎端口共用同一份会话表。
     runtime_engine: Arc<WorkbenchEngine>,
     /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
@@ -1260,6 +1271,51 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// 来宾互通快照：只读机器记录与通道内存状态，不启动任何东西。
+    /// 回环转发报告：只读 + 现场取证，不拿计划/ACK 充当监听。
+    fn port_forward_report(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::PortForwardReportView, ServiceError> {
+        ManagerBackend::port_forward_report(self, id)
+    }
+
+    /// 连接区域快照：只读，地址来源靠引擎确认或用户显式声明。
+    fn ssh_connection(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        ManagerBackend::ssh_connection(self, id)
+    }
+
+    /// 保存连接表单；指纹替换的两个确认由应用层裁决。
+    fn save_ssh_connection(
+        &self,
+        id: MachineId,
+        draft: taovm_application::ConnectionDraft,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        ManagerBackend::save_ssh_connection(self, id, draft)
+    }
+
+    /// 保存并检测一次 SSH 应答；取消时结果不落盘。
+    fn probe_ssh_connection(
+        &self,
+        id: MachineId,
+        draft: taovm_application::ConnectionDraft,
+        cancel: &CancelToken,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        ManagerBackend::probe_ssh_connection(self, id, draft, cancel)
+    }
+
+    /// 记录一次用户确认（地址归属 / 指纹匹配 / 登录 / 清除登录）。
+    fn confirm_ssh_connection(
+        &self,
+        id: MachineId,
+        draft: taovm_application::ConnectionDraft,
+        confirmation: taovm_application::SshConfirmation,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        ManagerBackend::confirm_ssh_connection(self, id, draft, confirmation)
+    }
+
     fn guest_interop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
         self.guest.snapshot(id)
     }

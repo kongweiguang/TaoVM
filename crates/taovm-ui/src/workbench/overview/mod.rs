@@ -71,6 +71,11 @@ impl Workbench {
             if self.tab == DetailTab::Interop {
                 self.ensure_interop_status(&machine, cx);
             }
+            // 连接页同样是“读取即取证”：转发报告与连接视图必须现场刷新，
+            // 不能把上次启动的结论留给新一轮运行。
+            if self.tab == DetailTab::Connection {
+                self.ensure_connection_view(&machine, window, cx);
+            }
         }
 
         let selected = self.selected_machine();
@@ -509,6 +514,7 @@ impl Workbench {
         let body = match self.tab {
             DetailTab::Overview => self.render_overview(machine, cx, metrics),
             DetailTab::Config => self.render_config(machine, cx, metrics),
+            DetailTab::Connection => self.render_connection(machine, cx),
             DetailTab::Snapshots => self.render_snapshots(cx),
             DetailTab::Activity => self.render_activity(machine, cx),
             DetailTab::Interop => self.render_interop(machine, cx),

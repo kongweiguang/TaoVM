@@ -28,7 +28,8 @@ pub use capability::{
 };
 pub use config::{
     ChangeEffect, ChangeOutcome, ClipboardPolicy, ConfigChange, ConfigField, ConfigValue,
-    DisplayMode, MachineName, MachineSpec, NetworkMode, PendingChanges, SharedFolder,
+    DisplayMode, LOOPBACK_FORWARD_HOST, MachineName, MachineSpec, NetworkMode, PendingChanges,
+    PortForward, SharedFolder,
 };
 pub use error::{DomainError, DomainResult, ErrorCode};
 pub use guest::{GuestArch, GuestFamily, GuestProfile, HostPlatform, SupportLevel};

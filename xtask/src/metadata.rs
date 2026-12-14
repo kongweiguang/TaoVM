@@ -64,6 +64,12 @@ pub struct Target {
     pub kind: Vec<String>,
     #[serde(default)]
     pub name: String,
+    /// Absolute source path Cargo resolved for this target. The architecture
+    /// gate uses it to bound the `unsafe` scan to real project sources: a
+    /// custom build script or an out-of-tree target path must be scanned, while
+    /// runtime copies under the package root must not.
+    #[serde(default)]
+    pub src_path: PathBuf,
 }
 
 /// The resolve graph, which carries the enabled feature set per package.

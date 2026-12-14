@@ -31,10 +31,12 @@
 use crate::cancel::InstallCancelToken;
 use crate::driver::{DriverSpawn, MachineDriver};
 use crate::error::{Result, blocked};
+use crate::forward::{LiveFacts, system_listener_ownership};
 use crate::plan::{
     BootPlanner, CONSOLE_DEVICE_ID, FinalBootPlan, LaunchResources,
     finalize_boot_plan_with_resources,
 };
+use crate::ports::{PortLease, PortReservations, SystemLoopbackProbe};
 use crate::reconcile::{InstallProcessGate, install_process_gate};
 use crate::supervise::{ensure_uefi_vars_for, qemu_share_dir_for};
 use crate::trust::{RuntimeTrust, TrustedRuntime, ensure_record_matches, verify_trusted_runtime};
@@ -49,6 +51,7 @@ use taovm_console::{ConsoleHub, ConsoleOptions, ScreendumpLimits};
 use taovm_images::{CancelToken as ImageCancelToken, NoopProgress};
 use taovm_restore::command::{LaunchPhase, ProcessCommand, QemuRequirements, RuntimeCommandPaths};
 use taovm_restore::layout::RecoveryLayout;
+use taovm_restore::network::{LoopbackForward, LoopbackPortProbe, NetworkPlan};
 use taovm_restore::state::{InstallRecord, LaunchPermit, LaunchSpec, Stage};
 use taovm_restore::store::RecoveryRunLock;
 use taovm_restore::time::Timestamp;
@@ -159,6 +162,11 @@ pub struct RunPreflight {
     whpx_ready: bool,
     /// 本次启动实际使用的资源（来自用户已保存的最新配置）。
     resources: LaunchResources,
+    /// 本次启动的网络计划（P04 投影里的附着方式 + 用户显式配置的转发）。
+    ///
+    /// 为什么在预检里就确定：启动计划（argv）必须与“写进运行证据的那份规则”
+    /// 来自同一份投影；否则启动后记录的规则和实际 argv 可能不同。
+    network: NetworkPlan,
     /// 只有真正启动时才持有 recovery 排它锁；只读预检不占锁。
     _permission: Option<RecoveryRunLock>,
 }
@@ -300,7 +308,17 @@ pub struct RunLaunchReport {
     pub args_sha256: String,
     pub engine_sha256: String,
     pub console_device: Option<String>,
+    /// 本次启动写进 argv 的回环转发规则。它只是“要求了什么”，不是“已在监听”：
+    /// 真实监听必须由 [`RuntimeEngine::forward_report`] 现场取证。
+    pub port_forwards: Vec<LoopbackForward>,
 }
+
+/// 转发报告的类型与判定在 [`crate::forward`]。这里只保留引擎侧的取证与入口，
+/// 避免“证据组合”与“系统调用”混在同一个文件里。
+pub use crate::forward::{
+    ForwardEvidence, ForwardEvidenceSource, ForwardReport, ForwardReportState, ForwardRuleReport,
+    ListenerOwner, ListenerOwnership,
+};
 
 /// 启动失败。`may_have_started` 决定调用方能否把状态回退成“已关机”。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +385,19 @@ pub struct RunSessionRecord {
     pub engine_sha256: String,
     pub console_device: Option<String>,
     pub started_at: Timestamp,
+    /// 本次启动真正带上的回环转发规则（来自启动时的网络计划）。
+    ///
+    /// 为什么不从当前配置反推：配置可以改，argv 不会变。`#[serde(default)]`
+    /// 让缺少该字段的旧许可仍能读入；调用方必须把空列表当成“本记录没有转发证据”，
+    /// 而不是“没有转发”。
+    #[serde(default)]
+    pub port_forwards: Vec<LoopbackForward>,
+    /// 写许可前是否真的做过“每个宿主端口可独占绑定”的检查。
+    ///
+    /// 这是“启动那一刻没人监听”的证据：没有它，报告只能把归属链条列为缺失，
+    /// 而不能把监听归到本次启动。旧许可缺该字段时为 false。
+    #[serde(default)]
+    pub port_check_passed: bool,
     /// 最近一次记录的时间；只用于诊断。
     pub updated_at: Timestamp,
     /// 终态原因；`None` 表示仍可能运行。
@@ -466,6 +497,18 @@ pub struct RuntimeEngine {
     /// 与启动时间能证明这台机器的系统盘是否仍被旧 QEMU 占用。测试注入合成事实，
     /// 因而不依赖本机是否恰好存在同名进程。生产固定使用 `probe_process`。
     process_probe: Arc<RunProcessProbe>,
+    /// 进程内的回环端口预留账本。
+    ///
+    /// 为什么需要：真实独占绑定只能证明“此刻没人监听”，两个并发启动可以先后探测
+    /// 成功、再由 QEMU 抢同一个端口；失败发生在 spawn 之后，已经写下启动许可。
+    /// 账本把“探测成功”与“本次启动拥有该端口”绑在同一处。
+    ports: Arc<PortReservations>,
+    /// 回环端口探测（真实独占绑定）。测试注入假实现，因而不绑定任何端口。
+    port_probe: Arc<dyn LoopbackPortProbe>,
+    /// 监听归属查询。生产装配在 Windows 上读系统 IPv4 TCP 监听表（单一平台模块），
+    /// 其它宿主返回“不可用”；测试注入确定性答案验证判定分支。报告只把它当作一条
+    /// 现场事实：归属核对成功也不能把重开后的 `Observed` 升成 `Confirmed`。
+    ownership: Arc<dyn ListenerOwnership>,
 }
 
 /// 同映像进程扫描函数；返回候选时必须包含“只按名称命中”的项。
@@ -502,6 +545,9 @@ impl RuntimeEngine {
             terminal_observer: Mutex::new(None),
             process_scan: Arc::new(taovm_stambha::process::processes_with_image),
             process_probe: Arc::new(taovm_stambha::process::probe_process),
+            ports: PortReservations::shared(),
+            port_probe: Arc::new(SystemLoopbackProbe),
+            ownership: system_listener_ownership(),
         }
     }
 
@@ -525,6 +571,33 @@ impl RuntimeEngine {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// 替换监听归属查询（仅测试）。
+    ///
+    /// 生产装配没有这条入口：归属事实一旦能被产品代码替换，“已观察到监听”
+    /// 就可能被伪造。
+    #[cfg(test)]
+    pub(crate) fn with_listener_ownership(mut self, ownership: Arc<dyn ListenerOwnership>) -> Self {
+        self.ownership = ownership;
+        self
+    }
+
+    /// 替换端口探测（仅测试）。
+    ///
+    /// 生产装配没有这条入口：端口预检一旦能被产品代码替换，“启动前真实独占绑定”
+    /// 就名存实亡。
+    #[cfg(test)]
+    pub(crate) fn with_port_probe(mut self, probe: Arc<dyn LoopbackPortProbe>) -> Self {
+        self.port_probe = probe;
+        self
+    }
+
+    /// 替换端口账本（仅测试）：验证“同一进程内两台机器抢同一端口”的冲突。
+    #[cfg(test)]
+    pub(crate) fn with_ports(mut self, ports: Arc<PortReservations>) -> Self {
+        self.ports = ports;
+        self
     }
 
     /// 替换适配器工厂。只用于隔离测试与未来已审核引擎；预检、启动计划校验与
@@ -745,6 +818,20 @@ impl RuntimeEngine {
                 "把网络模式改为 NAT；其它模式在后续阶段实现后再提供入口",
             ));
         }
+        // 网络计划只能来自本次启动读到的 P04 投影。它同时排除两件事：
+        // 1. 投影被改成了非 NAT（此时不生成 argv，也不默默按 NAT 启动）；
+        // 2. 投影里有非法/重复的转发规则（P04Binding::read 已在构造时拒绝）。
+        let network = layout.p04().network().clone();
+        if !network.attachment().supports_loopback_forwarding() {
+            return Err(blocked(
+                ErrorCode::Unsupported,
+                format!(
+                    "这台机器的网络配置为{}；当前运行引擎只实现 NAT 环回转发",
+                    network.attachment().describe()
+                ),
+                "在配置页把网络改为 NAT 后再启动；不会用 NAT 代替你选择的网络模式",
+            ));
+        }
 
         let trusted =
             verify_trusted_runtime(&record.source.runtime_dir, &self.trust, &self.data_root)?;
@@ -782,6 +869,7 @@ impl RuntimeEngine {
             qemu_share,
             whpx_ready: request.whpx_ready,
             resources,
+            network,
             _permission: permission,
         })
     }
@@ -854,6 +942,27 @@ impl RuntimeEngine {
         }
 
         let permit_id = Uuid::new_v4();
+        // 端口预检必须发生在写 `Launching` 之前：一旦写出许可，状态就代表“可能已写盘”，
+        // 而可预见的端口冲突不应该留下启动痕迹。顺序是“账本原子占位 → 锁外真实
+        // 独占绑定 → 确认或回滚本次占位”；先占位才能让并发启动在探测窗口里就冲突。
+        let lease = self
+            .ports
+            .reserve(
+                machine_id,
+                request.generation,
+                &preflight.network,
+                RUN_PLAN_PHASE,
+                self.port_probe.as_ref(),
+            )
+            .map_err(|error| RunStartFailure {
+                error,
+                may_have_started: false,
+            })?;
+        let forwards = if NetworkPlan::forwards_in_phase(RUN_PLAN_PHASE) {
+            preflight.network.forwards().to_vec()
+        } else {
+            Vec::new()
+        };
         let now = Timestamp::now();
         let mut record = RunSessionRecord {
             schema_version: RUN_SESSION_SCHEMA,
@@ -873,6 +982,9 @@ impl RuntimeEngine {
             exit_code: None,
             exit_success: None,
             note: None,
+            port_forwards: forwards.clone(),
+            // 走到这里已经完成真实独占绑定探测与预留（见上面的 reserve）。
+            port_check_passed: true,
         };
         write_session_record(&preflight.layout, &record).map_err(|error| RunStartFailure {
             error,
@@ -900,6 +1012,7 @@ impl RuntimeEngine {
             request.generation,
             self.stop_grace,
             self.terminal_observer(),
+            forwards,
         );
         let (ready_tx, ready_rx) = sync_channel(1);
         let thread_session = session.clone();
@@ -917,6 +1030,7 @@ impl RuntimeEngine {
                 thread_record,
                 cancel,
                 ready_tx,
+                lease,
             );
         });
         if let Err(error) = handle {
@@ -1298,6 +1412,9 @@ impl RuntimeEngine {
                         "运行许可缺失：用户确认系统中没有该运行时的 QEMU，且恢复目录未被占用"
                             .to_owned(),
                     ),
+                    // 放弃路径不取证任何转发：空列表代表“本记录没有转发证据”。
+                    port_forwards: Vec::new(),
+                    port_check_passed: false,
                 }
             }
         };
@@ -1325,6 +1442,456 @@ impl RuntimeEngine {
             pid: None,
             detail: Some("已按用户确认写回退出；没有终止任何进程".to_owned()),
         })
+    }
+
+    /// 现场生成一份回环转发报告。
+    ///
+    /// 规则只来自**启动时写入的证据**：受控会话 / 运行许可 / 安装记录。当前配置
+    /// （包括待生效的改动）不参与判定——否则用户删掉一条转发，仍开着的监听就会从
+    /// 界面上消失，而这正是“把配置当监听”的错误。
+    ///
+    /// 证据顺序：受控会话 → 运行许可 → 安装/首次启动记录。每份证据都先核对“记录的
+    /// 进程身份是否仍存活”：必须同时对上 pid 与进程启动时间，且两者来自同一机器、
+    /// 同一代次的同一份记录；只凭 pid 相同不足以认定归属（PID 会被系统复用）。
+    /// 没有控制通道时报告降级为 `Observed` 并列出缺失条件（QEMU 自报、监听归属），
+    /// 由界面显示可证明的事实与处理路径，不猜、不绕过。
+    pub fn forward_report(&self, machine_id: Uuid, generation: u64) -> Result<ForwardReport> {
+        let checked_at = Timestamp::now();
+        let layout = RecoveryLayout::open(&self.machine_dir(machine_id))?;
+        let run_record = read_session_record(&layout)?;
+        let session = self.session_opt(machine_id);
+
+        // 1) 受控会话：代次不一致时仍要展示“本次启动的规则”，但不能把它当答案。
+        if let Some(session) = session.as_ref() {
+            let mut evidence = self.session_evidence(session, run_record.as_ref());
+            if session.generation != generation {
+                return Ok(generation_mismatch_report(
+                    machine_id,
+                    generation,
+                    &evidence,
+                    session.generation,
+                    checked_at,
+                ));
+            }
+            // 会话句柄存在不等于“就是当初那个进程”：还要核对同一份许可里的
+            // 机器/代次/pid/启动时间。只有核对通过才能声称存活。
+            let liveness = self.session_identity(session, run_record.as_ref());
+            let alive = matches!(liveness, SessionIdentity::Live { .. });
+            evidence.identity_verified = alive;
+            let slirp = Some(
+                session
+                    .audit_forwards(CONTROL_TIMEOUT)
+                    .map_err(|error| error.to_string()),
+            );
+            let mut report = crate::forward::build_report(
+                machine_id,
+                generation,
+                Some(&evidence),
+                LiveFacts {
+                    process_alive: alive,
+                    control_channel: true,
+                    slirp,
+                    probe: self.port_probe.as_ref(),
+                    ownership: self.ownership.as_ref(),
+                },
+                checked_at,
+            );
+            match liveness {
+                SessionIdentity::Live { .. } => {}
+                SessionIdentity::Gone { detail } => {
+                    report.facts.push(format!("进程身份已不在：{detail}"))
+                }
+                SessionIdentity::Unknown { detail } => {
+                    // `build_report` 在 `process_alive=false` 时会先判“进程已不在”；
+                    // 身份未知不能这样断言，改成待确认并给出处理路径。
+                    report.state = ForwardReportState::Unconfirmed;
+                    report.detail = format!(
+                        "无法证明受控会话的 QEMU 身份：{detail}；同一个 pid 不能证明还是当初的进程"
+                    );
+                    report
+                        .missing
+                        .push(format!("无法证明受控会话的 QEMU 身份：{detail}"));
+                    report.missing.push(
+                        "先刷新状态；运行许可缺失或不符时，用「放弃未确认运行…」写回退出，或关闭后重新启动以恢复受控会话"
+                            .to_owned(),
+                    );
+                }
+            }
+            return Ok(report);
+        }
+
+        // 2) 运行许可：重开后没有控制通道，但规则、pid 与启动时间都是启动时写的。
+        if let Some(record) = run_record.as_ref() {
+            return Ok(self.report_from_run_permit(machine_id, generation, record, checked_at));
+        }
+
+        // 3) 安装/首次启动阶段的监督会话（P09 到 Ready 后 QEMU 仍可能继续运行）。
+        if let Some(prepared) =
+            taovm_restore::store::read_prepared_state(&self.machine_dir(machine_id))?
+        {
+            return Ok(self.report_from_install(
+                machine_id,
+                generation,
+                &prepared.record,
+                checked_at,
+            ));
+        }
+
+        // 4) 没有任何启动证据：既不能说“未配置转发”，也不能说“没有监听”。
+        Ok(crate::forward::build_report(
+            machine_id,
+            generation,
+            None,
+            LiveFacts {
+                process_alive: false,
+                control_channel: false,
+                slirp: None,
+                probe: self.port_probe.as_ref(),
+                ownership: self.ownership.as_ref(),
+            },
+            checked_at,
+        ))
+    }
+
+    /// 受控会话的权威身份：会话 pid + **同一份**运行许可的启动时间，再用系统
+    /// 进程表核对。
+    ///
+    /// 为什么不能只看“会话还在 `sessions` 里”：句柄存在只证明本进程发起过启动，
+    /// 不证明系统里的 pid 还是当初那个进程，也不证明运行许可没被旧代次覆盖。
+    /// 机器、代次、pid、启动时间任一项不成立都返回 `Unknown`，由报告降为
+    /// `Unconfirmed`，绝不把两个来源的字段拼成一对“看起来可信”的身份。
+    fn session_identity(
+        &self,
+        session: &RunSession,
+        record: Option<&RunSessionRecord>,
+    ) -> SessionIdentity {
+        let pid = session.pid();
+        if pid == 0 {
+            return SessionIdentity::Unknown {
+                detail: "会话尚未记录 QEMU 的 pid（可能仍在启动）".to_owned(),
+            };
+        }
+        let Some(record) = record else {
+            return SessionIdentity::Unknown {
+                detail: "缺少运行许可，无法核对进程身份".to_owned(),
+            };
+        };
+        if record.machine_id != session.machine_id {
+            return SessionIdentity::Unknown {
+                detail: "运行许可属于另一台机器".to_owned(),
+            };
+        }
+        if record.generation != session.generation {
+            return SessionIdentity::Unknown {
+                detail: format!(
+                    "运行许可代次 {} 与会话代次 {} 不一致",
+                    record.generation, session.generation
+                ),
+            };
+        }
+        if record.pid != Some(pid) {
+            return SessionIdentity::Unknown {
+                detail: format!(
+                    "运行许可 pid {} 与会话 pid {pid} 不一致",
+                    record
+                        .pid
+                        .map_or_else(|| "未知".to_owned(), |value| value.to_string())
+                ),
+            };
+        }
+        let Some(start_time) = record.process_start_time else {
+            return SessionIdentity::Unknown {
+                detail: "运行许可缺少进程启动时间，不能排除 PID 复用".to_owned(),
+            };
+        };
+        let identity = classify_identity(pid, Some(start_time), self.process_probe.as_ref());
+        // 与运行许可分支保持同一语义：记录退出但 pid+启动时间仍证明存活是矛盾证据，
+        // 不能因为会话句柄还在就重新声称“已确认”。
+        if record.phase == RunSessionPhase::Exited
+            && matches!(identity, SessionIdentity::Live { .. })
+        {
+            return SessionIdentity::Unknown {
+                detail: "运行许可记录已退出，但 pid 与启动时间仍证明该进程存活；记录与现场矛盾"
+                    .to_owned(),
+            };
+        }
+        identity
+    }
+
+    /// 受控会话的证据：规则来自会话（启动时写进 argv 的那份），身份来自**同一份**
+    /// 运行许可。
+    ///
+    /// 为什么必须按 (机器, 代次, pid) 过滤许可：会话句柄只知道 pid，启动时间只在
+    /// 许可里；把别份许可的启动时间拼到当前 pid 上，会把 PID 复用或旧代次误当成
+    /// 同一次启动。过滤不通过时宁可让启动时间留空，由报告列成缺失，也不猜。
+    fn session_evidence(
+        &self,
+        session: &RunSession,
+        record: Option<&RunSessionRecord>,
+    ) -> ForwardEvidence {
+        let pid = (session.pid() != 0).then_some(session.pid());
+        let matched = record.filter(|record| {
+            pid.is_some()
+                && record.machine_id == session.machine_id
+                && record.generation == session.generation
+                && record.pid == pid
+        });
+        ForwardEvidence {
+            source: ForwardEvidenceSource::RunSession {
+                generation: session.generation,
+            },
+            pid,
+            process_start_time: matched.and_then(|record| record.process_start_time),
+            rules: session.forwards().to_vec(),
+            launcher_checked: matched.is_some_and(|record| record.port_check_passed),
+            identity_verified: false,
+        }
+    }
+
+    /// 由运行许可生成报告（重开后的主路径）。
+    ///
+    /// 三种事实分开：许可记录退出 → 失效；进程被证明不在 → 失效；身份无法证明
+    /// （许可停在 `Launching`、进程表不可读、缺少启动时间）→ 待确认，并提示处理路径。
+    fn report_from_run_permit(
+        &self,
+        machine_id: Uuid,
+        generation: u64,
+        record: &RunSessionRecord,
+        checked_at: Timestamp,
+    ) -> ForwardReport {
+        let source = ForwardEvidenceSource::PersistedRun {
+            generation: record.generation,
+        };
+        // 许可里的规则与身份只属于 `record.generation` 这一次启动；先装成一份
+        // 证据，后续每条分支都引用它，避免“pid 取会话、启动时间取旧许可”。
+        let mut evidence = ForwardEvidence {
+            source,
+            pid: record.pid,
+            process_start_time: record.process_start_time,
+            rules: record.port_forwards.clone(),
+            launcher_checked: record.port_check_passed,
+            identity_verified: false,
+        };
+        // 调用方给了非 0 代次时必须与许可一致：不一致时仍展示许可里的规则，但不能
+        // 把它当作本次请求的事实（否则旧会话的监听会被算到新一次运行上）。
+        if generation != 0 && generation != record.generation {
+            return generation_mismatch_report(
+                machine_id,
+                generation,
+                &evidence,
+                record.generation,
+                checked_at,
+            );
+        }
+        // 身份核对只认 pid + 启动时间；`Exited` 也必须核对，旧客户端/手工编辑/
+        // 写回竞态都可能留下“已退出但进程仍活着”的许可。
+        let liveness = match record.pid {
+            Some(pid) => {
+                classify_identity(pid, record.process_start_time, self.process_probe.as_ref())
+            }
+            None if record.phase == RunSessionPhase::Exited => SessionIdentity::Gone {
+                detail: "运行许可没有记录进程 pid".to_owned(),
+            },
+            None => SessionIdentity::Unknown {
+                detail: "运行许可尚未记录进程 pid（可能在 spawn 与记录之间中断）".to_owned(),
+            },
+        };
+        evidence.identity_verified = matches!(liveness, SessionIdentity::Live { .. });
+        if record.phase == RunSessionPhase::Exited {
+            // “记录退出”不是“进程已结束”的证据：只有核对为 Gone 才允许宣布失效。
+            return match liveness {
+                SessionIdentity::Gone { detail } => {
+                    let mut report = crate::forward::exited_report(
+                        machine_id,
+                        record.generation,
+                        &evidence,
+                        record.exit_reason,
+                        checked_at,
+                    );
+                    report.facts.push(format!("进程身份核对：{detail}"));
+                    report
+                }
+                SessionIdentity::Live { .. } => uninspected_report(
+                    machine_id,
+                    record.generation,
+                    &evidence,
+                    "退出记录矛盾",
+                    "许可记录为已退出，但 pid 与启动时间仍证明该 QEMU 存活；不能把转发当成已失效"
+                        .to_owned(),
+                    vec![
+                        "记录与现场矛盾：先刷新状态，确认该进程的真实状态".to_owned(),
+                        "未核对端口监听、监听归属与 QEMU 自报（不声称已建立或已失效）".to_owned(),
+                    ],
+                    checked_at,
+                ),
+                SessionIdentity::Unknown { detail } => uninspected_report(
+                    machine_id,
+                    record.generation,
+                    &evidence,
+                    "进程身份未核对",
+                    format!("许可记录为已退出，但无法证明进程身份：{detail}"),
+                    vec![
+                        "无法证明该 QEMU 已结束，不能按旧结论释放转发或系统盘".to_owned(),
+                        "未核对端口监听、监听归属与 QEMU 自报（不声称已建立或已失效）".to_owned(),
+                    ],
+                    checked_at,
+                ),
+            };
+        }
+        let alive = matches!(liveness, SessionIdentity::Live { .. });
+        let mut report = crate::forward::build_report(
+            machine_id,
+            record.generation,
+            Some(&evidence),
+            LiveFacts {
+                process_alive: alive,
+                control_channel: false,
+                slirp: None,
+                probe: self.port_probe.as_ref(),
+                ownership: self.ownership.as_ref(),
+            },
+            checked_at,
+        );
+        match liveness {
+            SessionIdentity::Live { .. } => {}
+            SessionIdentity::Gone { detail } => {
+                report.facts.push(format!("进程身份已不在：{detail}"));
+            }
+            SessionIdentity::Unknown { detail } => {
+                // 无法证明身份时不能报“已失效”（可能仍在运行），也不能报“已观察”。
+                report.state = ForwardReportState::Unconfirmed;
+                report.detail =
+                    format!("无法证明运行许可中的 QEMU 身份：{detail}；不能用当前配置或旧结论代替");
+                report.missing.push(
+                    "先刷新状态；确认系统中没有该 QEMU 后，用「放弃未确认运行…」写回退出，或关闭后重新启动以恢复受控会话"
+                        .to_owned(),
+                );
+            }
+        }
+        report
+    }
+
+    /// 由安装记录生成报告（安装后首启阶段的监听取证入口）。
+    ///
+    /// 规则只取 `launched_forwards()`（已 ACK 的那一份）；pid/启动时间取
+    /// `post_install`（优先）或 `restore` 的进程证据。没有控制通道，因此最高
+    /// 只能到 `Observed`，并明确列出缺失的 QEMU 自报与归属查询。
+    fn report_from_install(
+        &self,
+        machine_id: Uuid,
+        generation: u64,
+        record: &taovm_restore::state::InstallRecord,
+        checked_at: Timestamp,
+    ) -> ForwardReport {
+        let rules = record.launched_forwards().to_vec();
+        let stage_attempt = |stage: Stage, attempt: u32| ForwardEvidenceSource::InstallPhase {
+            stage: stage.as_str().to_owned(),
+            attempt,
+        };
+        let (source, process) = match record
+            .post_install
+            .as_ref()
+            .filter(|post| post.qemu_args_sha256.is_some())
+        {
+            Some(post) => (
+                stage_attempt(post.stage, post.attempt),
+                Some(post.process.clone()),
+            ),
+            None => match record
+                .restore
+                .as_ref()
+                .filter(|restore| restore.qemu_args_sha256.is_some())
+            {
+                Some(restore) => (
+                    stage_attempt(Stage::Restoring, restore.attempt),
+                    Some(restore.process.clone()),
+                ),
+                None => (stage_attempt(record.stage, 0), None),
+            },
+        };
+        let (pid, start_time) = match process.as_ref() {
+            Some(taovm_restore::state::ProcessState::Running {
+                pid,
+                process_start_time,
+                ..
+            }) => (Some(*pid), *process_start_time),
+            _ => (None, None),
+        };
+        if rules.is_empty() {
+            // 没有已 ACK 的转发记录：不是“当前配置没有”，而是“这次启动没有证据”。
+            let mut report = crate::forward::build_report(
+                machine_id,
+                generation,
+                None,
+                LiveFacts {
+                    process_alive: false,
+                    control_channel: false,
+                    slirp: None,
+                    probe: self.port_probe.as_ref(),
+                    ownership: self.ownership.as_ref(),
+                },
+                checked_at,
+            );
+            report.detail = format!("安装记录（{}）没有已确认的转发规则", source.label());
+            return report;
+        }
+        let mut evidence = ForwardEvidence {
+            source,
+            pid,
+            process_start_time: start_time,
+            rules,
+            launcher_checked: record.port_check_passed(),
+            identity_verified: false,
+        };
+        if matches!(
+            process,
+            Some(taovm_restore::state::ProcessState::Exited { .. })
+        ) {
+            return crate::forward::exited_report(
+                machine_id, generation, &evidence, None, checked_at,
+            );
+        }
+        let liveness = match (pid, start_time) {
+            (Some(pid), Some(start)) => {
+                classify_identity(pid, Some(start), self.process_probe.as_ref())
+            }
+            _ => SessionIdentity::Unknown {
+                detail: "安装记录没有运行中的进程身份".to_owned(),
+            },
+        };
+        let alive = matches!(liveness, SessionIdentity::Live { .. });
+        evidence.identity_verified = alive;
+        let mut report = crate::forward::build_report(
+            machine_id,
+            generation,
+            Some(&evidence),
+            LiveFacts {
+                process_alive: alive,
+                control_channel: false,
+                slirp: None,
+                probe: self.port_probe.as_ref(),
+                ownership: self.ownership.as_ref(),
+            },
+            checked_at,
+        );
+        match liveness {
+            SessionIdentity::Live { .. } => {}
+            SessionIdentity::Gone { detail } => {
+                // 与运行许可路径一致：把“为什么不是它”写进事实，界面不靠猜。
+                report.facts.push(format!("进程身份已不在：{detail}"));
+            }
+            SessionIdentity::Unknown { detail } => {
+                report.state = ForwardReportState::Unconfirmed;
+                report.detail = format!("无法证明安装阶段 QEMU 的身份：{detail}");
+                report
+                    .missing
+                    .push(format!("无法证明安装阶段 QEMU 的身份：{detail}"));
+                report
+                    .missing
+                    .push("在安装卡片刷新状态，确认该 QEMU 是否仍在运行".to_owned());
+            }
+        }
+        report
     }
 
     /// 当前控制台句柄。只在已确认会话存在时返回；不创建第二路 QMP。
@@ -1475,6 +2042,9 @@ fn supervise(
     mut record: RunSessionRecord,
     cancel: InstallCancelToken,
     ready: SyncSender<std::result::Result<RunLaunchReport, RunStartFailure>>,
+    // 本次启动持有的端口预留；随监督线程存续，线程结束时（含启动失败与异常退出）
+    // 自动释放，不会把“已结束会话”的端口永久占住。
+    _lease: PortLease,
 ) {
     let RunLaunch {
         mut planner,
@@ -1605,6 +2175,7 @@ fn supervise(
         args_sha256: spawn.args_sha256.clone(),
         engine_sha256: preflight.trusted.engine_sha256.clone(),
         console_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+        port_forwards: record.port_forwards.clone(),
     };
     if ready.send(Ok(report)).is_err() {
         // 调用方已经放弃等待（超时）；它已请求停止，这里继续按同一路径清理。
@@ -1625,6 +2196,11 @@ fn supervise(
             if terminal {
                 break;
             }
+        }
+        // 转发取证：向运行中的 QEMU 问它自己建立了哪些 slirp 转发。
+        // 这一步只读命令（`info usernet`），不修改网络，也不建立新连接。
+        if let Some(audit) = session.take_audit() {
+            let _ = audit.reply.send(audit_slirp(&mut *driver));
         }
         if session.stop_requested() {
             let exit = stop_driver(&mut *driver, &session, &cancel, true, session.stop_grace());
@@ -1778,6 +2354,112 @@ fn ensure_console_dir(path: &Path, recovery: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 向运行中的 QEMU 询问它的 slirp 转发表。
+///
+/// 为什么用 HMP 而不是外部命令：`info usernet` 由被询问的那个 QEMU 进程自己执行，
+/// 因此报告天然绑定到该进程（QMP 通道属于它）；相比 netsh/连接列表，它既不需要
+/// 额外权限，也不存在“看到别人的监听却归给本会话”的问题。命令是固定常量，
+/// 不拼接任何用户输入，也不改变网络状态。
+fn audit_slirp(driver: &mut dyn MachineDriver) -> Result<String> {
+    let Some(channel) = driver.console_channel() else {
+        return Err(qmp_unavailable("转发取证"));
+    };
+    let value = channel
+        .execute(
+            "human-monitor-command",
+            Some(serde_json::json!({ "command-line": "info usernet" })),
+        )
+        .map_err(|error| console_error("转发取证", error))?;
+    value.as_str().map(str::to_owned).ok_or_else(|| {
+        blocked(
+            ErrorCode::ProcessFailed,
+            "QEMU 的 usernet 报告不是文本",
+            "稍后重试；不要把空报告当成没有转发",
+        )
+    })
+}
+
+/// 代次不一致时的报告：只列启动证据里的规则，**不**探测端口、**不**声称进程存活。
+///
+/// 为什么不能复用 `build_report`：它需要“进程是否存活”与“端口是否被占用”两类现场
+/// 事实；代次不一致时证据属于另一次启动，任何现场结论都会把旧会话的事实算到当前
+/// 请求上（之前这里硬编码 `process_alive: true`，界面会错误显示“QEMU 仍存活”）。
+/// 因此这里只输出：已知规则（全部标为未取证）、代次不一致、以及尚未核验的项目。
+fn generation_mismatch_report(
+    machine_id: Uuid,
+    generation: u64,
+    evidence: &ForwardEvidence,
+    recorded_generation: u64,
+    checked_at: Timestamp,
+) -> ForwardReport {
+    uninspected_report(
+        machine_id,
+        generation,
+        evidence,
+        "代次不一致",
+        format!(
+            "请求的是代次 {generation}，记录/会话代次为 {recorded_generation}；没有把这次启动的规则当成请求对象，也没有核对该监听"
+        ),
+        vec![
+            format!(
+                "请求代次 {generation} 与记录/会话代次 {recorded_generation} 不一致，未核对进程身份"
+            ),
+            "未核对端口监听、监听归属与 QEMU 自报（不声称已建立或已失效）".to_owned(),
+            "先刷新状态再读取转发报告".to_owned(),
+        ],
+        checked_at,
+    )
+}
+
+/// 只列启动证据、不做现场取证的报告。
+///
+/// 用于“证据还在、但不能拿来核对”的两类情况：代次不一致，以及退出记录与进程
+/// 身份矛盾/无法核对。规则一律标为未取证，避免把旧结论借给当前请求。
+fn uninspected_report(
+    machine_id: Uuid,
+    generation: u64,
+    evidence: &ForwardEvidence,
+    reason: &str,
+    detail: String,
+    missing: Vec<String>,
+    checked_at: Timestamp,
+) -> ForwardReport {
+    ForwardReport {
+        machine_id,
+        generation,
+        source: Some(evidence.source.clone()),
+        pid: evidence.pid,
+        process_start_time: evidence.process_start_time,
+        rules: evidence
+            .rules
+            .iter()
+            .map(|rule| ForwardRuleReport {
+                host_port: rule.host_port(),
+                guest_port: rule.guest_port(),
+                listener_present: false,
+                owner: ListenerOwner::Unavailable(format!("未核验（{reason}）")),
+                qemu_reported: false,
+            })
+            .collect(),
+        facts: vec![evidence.describe()],
+        missing,
+        state: ForwardReportState::Unconfirmed,
+        detail,
+        checked_at,
+    }
+}
+
+/// 运行状态的可读标签；仅用于错误文案。
+fn state_label(state: RunState) -> &'static str {
+    match state {
+        RunState::Starting => "启动中",
+        RunState::Running => "运行中",
+        RunState::Paused => "已暂停",
+        RunState::Exited(_) => "已退出",
+        RunState::Unverified => "未确认",
+    }
 }
 
 /// 执行一条控制命令并返回是否成功。失败原因原样带给调用方，不重试、不推断。
@@ -2202,9 +2884,18 @@ struct PendingControl {
     reply: Option<SyncSender<Result<()>>>,
 }
 
+/// 一次 slirp 转发取证请求。
+///
+/// 为什么要走监督线程：QMP 通道只有一个，且只在监督线程里以 `&mut` 方式持有。
+/// 报告不能自己另开连接，也不能把“计划”当成“监听”。
+struct PendingAudit {
+    reply: SyncSender<Result<String>>,
+}
+
 /// 会话控制队列；`stop_requested` 与队列在同一把锁下，避免“停止后又有暂停”竞态。
 struct SessionControl {
     pending: Option<PendingControl>,
+    audit: Option<PendingAudit>,
     stop_requested: bool,
 }
 
@@ -2220,6 +2911,8 @@ pub struct RunSession {
     work: Condvar,
     started_at: Instant,
     finished: AtomicBool,
+    /// 本次启动写进 argv 的回环转发规则。报告只能引用它，不能拿当前配置反推。
+    forwards: Vec<LoopbackForward>,
     /// 礼貌关机宽限；由引擎配置（测试可缩短），不改变停止顺序。
     stop_grace: Duration,
     /// 终态观察者；只在第一次 `finish` 时被调用一次。
@@ -2235,6 +2928,7 @@ impl RunSession {
         generation: u64,
         stop_grace: Duration,
         terminal_observer: Option<Arc<dyn RunTerminalObserver>>,
+        forwards: Vec<LoopbackForward>,
     ) -> Arc<Self> {
         Arc::new(Self {
             machine_id,
@@ -2244,16 +2938,23 @@ impl RunSession {
             console_session: AtomicU64::new(0),
             control: Mutex::new(SessionControl {
                 pending: None,
+                audit: None,
                 stop_requested: false,
             }),
             state: Mutex::new(RunState::Starting),
             work: Condvar::new(),
             started_at: Instant::now(),
             finished: AtomicBool::new(false),
+            forwards,
             stop_grace,
             terminal_observer,
             terminal_notified: AtomicBool::new(false),
         })
+    }
+
+    /// 本次启动记录的转发规则（空表示没有配置或没有证据）。
+    fn forwards(&self) -> &[LoopbackForward] {
+        &self.forwards
     }
 
     /// 记录真实 PID。
@@ -2448,6 +3149,56 @@ impl RunSession {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .pending
+            .take()
+    }
+
+    /// 提交一次 slirp 转发取证，并等待监督线程把 QEMU 的原始报告带回来。
+    ///
+    /// 不设“降级为成功”：取不到报告就是 `Err`，调用方必须把转发报告标成未确认。
+    fn audit_forwards(&self, timeout: Duration) -> Result<String> {
+        let state = self.current_state();
+        if !matches!(state, RunState::Running | RunState::Paused) {
+            return Err(blocked(
+                ErrorCode::LaunchNotReconciled,
+                format!(
+                    "会话状态为 {}，无法向该 QEMU 取证转发监听",
+                    state_label(state)
+                ),
+                "先刷新状态；只有已确认运行的会话能报告监听",
+            ));
+        }
+        let (reply, receiver) = sync_channel(1);
+        {
+            let mut control = self
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if control.audit.is_some() {
+                return Err(blocked(
+                    ErrorCode::LaunchAlreadyPending,
+                    "已有一个转发取证请求在等待执行",
+                    "等待当前取证完成后再试",
+                ));
+            }
+            control.audit = Some(PendingAudit { reply });
+        }
+        self.work.notify_all();
+        match receiver.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(_) => Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "转发取证未在时限内返回",
+                "稍后重新刷新；不会把超时当成已建立",
+            )),
+        }
+    }
+
+    /// 监督线程取走一次取证请求。
+    fn take_audit(&self) -> Option<PendingAudit> {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .audit
             .take()
     }
 

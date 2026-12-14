@@ -166,6 +166,9 @@ pub struct PreparedInstall {
     host: Option<HostFacts>,
     catalog_trust: CatalogTrustEvidence,
     options: PrepareOptions,
+    /// 宿主回环端口探测。默认使用真实系统探测；隔离测试注入假实现，
+    /// 这样“端口冲突 → 拒绝启动”的分支不需要在测试里打开套接字。
+    port_probe: Arc<dyn taovm_restore::network::LoopbackPortProbe>,
     /// 当前正在监督的阶段，供 Manager 的轻量进度回调读取。使用原子量是因为
     /// 回调在 `drive_until_settled` 借用 `&mut PreparedInstall` 时不能再次借用。
     observed_phase: Arc<AtomicU8>,
@@ -179,6 +182,20 @@ impl PreparedInstall {
         let layout = RecoveryLayout::open(&machine_dir)?;
         request.authorization.ensure_machine(layout.machine_id())?;
         layout.require_fresh()?;
+        // 当前适配器只会生成 NAT user 网络。别的模式必须在写入 recovery 之前
+        // 明确拒绝：装完才发现“配置是桥接、实际跑 NAT”比拒绝更难排查，
+        // 也会让用户在错误地址上找虚拟机。
+        let attachment = layout.p04().network().attachment().clone();
+        if !attachment.supports_loopback_forwarding() {
+            return Err(blocked(
+                ErrorCode::Unsupported,
+                format!(
+                    "当前安装适配器只支持 NAT 网络，机器配置为{}",
+                    attachment.describe()
+                ),
+                "把网络模式改为 NAT 后再开始准备；桥接/仅主机/断开在后续阶段实现后再提供入口",
+            ));
+        }
 
         let binding = layout.p04().record.image.clone().ok_or_else(|| {
             blocked(
@@ -253,6 +270,7 @@ impl PreparedInstall {
             host: Some(request.host),
             catalog_trust: request.catalog_trust,
             options: request.options,
+            port_probe: Arc::new(crate::ports::SystemLoopbackProbe),
             observed_phase: Arc::new(AtomicU8::new(0)),
         };
         let prepare_report = PrepareReport {
@@ -303,6 +321,7 @@ impl PreparedInstall {
                 host,
                 catalog_trust,
                 options,
+                port_probe: Arc::new(crate::ports::SystemLoopbackProbe),
                 observed_phase: Arc::new(AtomicU8::new(0)),
             },
             report,
@@ -372,6 +391,35 @@ impl PreparedInstall {
         ensure_record_matches(self.layout().machine_dir(), self.record(), &trusted)?;
         self.trusted = trusted;
         Ok(())
+    }
+
+    /// 启动前预留本次阶段需要的宿主回环端口。
+    ///
+    /// 为什么在这里重新读一遍 P04 投影：会话可能已打开很久，期间用户可以在配置里
+    /// 改端口。`P04Binding::read` + `verify_unchanged` 要求投影与采纳时逐字节一致，
+    /// 所以这里既能拿到“本次启动真正要执行的计划”，也不会把未重新采纳的新配置
+    /// 静默当成已生效；不一致时直接报 `p04_revision_changed`。
+    ///
+    /// 预留使用**进程级共用账本**：安装路径与正常运行路径共用同一个端口空间，
+    /// 各自一份账本会让两边都探测成功、再各自让 QEMU 抢同一端口。返回的租约必须
+    /// 活到本阶段结束（含失败与异常退出），不能只做一次探测。
+    pub(crate) fn reserve_forward_ports(
+        &self,
+        phase: taovm_restore::command::LaunchPhase,
+    ) -> Result<crate::ports::PortLease> {
+        let layout = RecoveryLayout::open(self.layout().machine_dir())?;
+        layout.p04().verify_unchanged(&self.record().p04)?;
+        crate::ports::PortReservations::shared().reserve_as(
+            crate::ports::ReservationRole::Install,
+            self.layout().machine_id(),
+            self.record()
+                .restore
+                .as_ref()
+                .map_or(0, |restore| u64::from(restore.attempt)),
+            layout.p04().network(),
+            phase,
+            self.port_probe.as_ref(),
+        )
     }
 
     /// 启动前的宿主事实门禁：WHPX、内存余量与数据根空间必须现场成立。

@@ -12,6 +12,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::fsx::{
     canonicalize_existing, ensure_regular_file, is_link_like, is_within, read_json, sha256_file,
 };
+use crate::network::{Attachment, LoopbackForward, NetworkPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -68,6 +69,12 @@ struct P04Spec {
     cpu_count: u16,
     memory_mib: u64,
     disk_gib: u64,
+    /// 网络附着方式。必填且形状固定：缺失时不能默默当成 NAT，那会把“没配置”
+    /// 说成“已选 NAT”，也是桥接被误标的入口。
+    network: Attachment,
+    /// 用户显式配置的环回转发；旧投影没有这个字段，按“没有配置转发”读入。
+    #[serde(default)]
+    port_forwards: Vec<LoopbackForward>,
     #[serde(default)]
     image: Option<P04ImageBinding>,
 }
@@ -134,6 +141,9 @@ pub struct P04Binding {
     pub machine_dir: PathBuf,
     pub data_root: PathBuf,
     pub record: P04BindingRecord,
+    /// 从同一份投影解析出的网络计划。它不是独立事实：投影字节已被
+    /// `projection_sha256` 覆盖，任何改动都会在 `verify_unchanged` 里被发现。
+    network: NetworkPlan,
 }
 
 impl P04Binding {
@@ -384,6 +394,13 @@ impl P04Binding {
             Err(error) => return Err(Error::io(format!("stat {}", recovery.display()), &error)),
         };
 
+        // 网络计划从同一份投影构造。构建失败（未知模式、桥接带转发、重复端口）时直接拒绝：
+        // 一个无法生成 argv 的配置不能进入恢复/启动链，否则只能靠猜参数。
+        let network = NetworkPlan::new(
+            projection.machine.spec.network.clone(),
+            projection.machine.spec.port_forwards.clone(),
+        )?;
+
         let record = P04BindingRecord {
             machine_id,
             revision: projection.machine.revision,
@@ -419,7 +436,15 @@ impl P04Binding {
             machine_dir,
             data_root,
             record,
+            network,
         })
+    }
+
+    /// 本次启动的只读网络计划（附着方式 + 用户显式配置的转发）。
+    ///
+    /// 调用方只能用它在自己的阶段生成/核对 argv；它不代表端口已经在监听。
+    pub fn network(&self) -> &NetworkPlan {
+        &self.network
     }
 
     /// 恢复目录必须尚不存在，且 P04 没有未完成的机器任务；用于首次接入。

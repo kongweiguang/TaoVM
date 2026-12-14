@@ -209,7 +209,10 @@ pub fn synthetic_p04_machine(
                 "cpu_count": 8,
                 "memory_mib": 16384,
                 "disk_gib": 100,
-                "network": "nat",
+                // 投影形状与产品 `machine_projection_bytes` 一致：网络是带 `mode` 的对象，
+                // 不是字符串。写成字符串会让“读不到网络”被误当成合法配置。
+                "network": { "mode": "nat" },
+                "port_forwards": [],
                 "clipboard": "bidirectional",
                 "display": "auto",
                 "shares": [],
@@ -414,6 +417,9 @@ pub fn ack_for(spec: &LaunchSpec, pid: u32) -> LaunchAck {
         qemu_args_sha256: spec.boot_plan_command.fingerprint(),
         qmp_socket: spec.qemu.qmp_socket.clone(),
         process_start_time: None,
+        // 安装器阶段不建立转发；ACK 里出现规则会被 `InstallRecord::validate` 拒绝。
+        port_forwards: Vec::new(),
+        port_check_passed: true,
     }
 }
 

@@ -1502,6 +1502,49 @@ impl WorkbenchBackend for SlowWriteBackend {
     ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
         Err(fake_unused("guest_stop"))
     }
+
+    /// P11c/P14c 的转发报告与连接区域。与上面的约定相同：显式拒绝而不是默认为空，
+    /// 这样假后端永远不会被当成“能报告真实转发/真实 SSH 状态”的实现；今后给
+    /// `WorkbenchBackend` 再加必实现方法时，这个夹具也会在编译期报错。
+    fn port_forward_report(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::PortForwardReportView, ServiceError> {
+        Err(fake_unused("port_forward_report"))
+    }
+
+    fn ssh_connection(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        Err(fake_unused("ssh_connection"))
+    }
+
+    fn save_ssh_connection(
+        &self,
+        _id: MachineId,
+        _draft: taovm_application::ConnectionDraft,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        Err(fake_unused("save_ssh_connection"))
+    }
+
+    fn probe_ssh_connection(
+        &self,
+        _id: MachineId,
+        _draft: taovm_application::ConnectionDraft,
+        _cancel: &CancelToken,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        Err(fake_unused("probe_ssh_connection"))
+    }
+
+    fn confirm_ssh_connection(
+        &self,
+        _id: MachineId,
+        _draft: taovm_application::ConnectionDraft,
+        _confirmation: taovm_application::SshConfirmation,
+    ) -> Result<taovm_application::SshConnectionView, ServiceError> {
+        Err(fake_unused("confirm_ssh_connection"))
+    }
 }
 
 /// Start a host on a fake backend (no manager, no SQLite) and enable the entry.

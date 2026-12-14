@@ -23,6 +23,7 @@ use crate::fsx::{
 };
 use crate::image::IpswIdentity;
 use crate::layout::RecoveryLayout;
+use crate::network::LoopbackForward;
 use crate::p04::P04BindingRecord;
 use crate::runtime::RuntimeIdentity;
 use crate::serial::{SerialFailure, SerialMode, SerialProgress};
@@ -208,6 +209,16 @@ pub struct LaunchAck {
     /// 失败时为 None，此时不能证明 PID 仍属于本机，也不能据此重复开盘。
     #[serde(default)]
     pub process_start_time: Option<u64>,
+    /// 本次启动真正带上的回环转发规则。
+    ///
+    /// 为什么不从当前配置反推：配置可以改，argv 不会变。只有启动时记录下来的这份
+    /// 规则能回答“运行中的会话到底开过哪些转发”；旧记录缺失时为空，代表未知
+    /// 而不是“没有转发”。
+    #[serde(default)]
+    pub port_forwards: Vec<LoopbackForward>,
+    /// 写许可前是否真的对每个宿主端口做过独占绑定检查（本记录只用于取证）。
+    #[serde(default)]
+    pub port_check_passed: bool,
 }
 
 /// 交给 P08 的完整启动描述：先跑 boot-plan，再按 QemuRequirements 改写并启动 QEMU。
@@ -242,6 +253,14 @@ pub struct RestoreAttempt {
     pub last_error: Option<Diagnostic>,
     pub qemu_args_sha256: Option<String>,
     pub qmp_socket: Option<PathBuf>,
+    /// 已确认启动实际使用的回环转发；与 `qemu_args_sha256` 同源，旧记录为空。
+    /// 安装器阶段永远为空，非空说明状态被手改。
+    #[serde(default)]
+    pub port_forwards: Vec<LoopbackForward>,
+    /// 启动前是否做过宿主端口独占绑定检查（安装器阶段无转发时为 true，
+    /// 表示“检查执行且无需检查任何端口”）。
+    #[serde(default)]
+    pub port_check_passed: bool,
 }
 
 /// 完成证据。`promoted=true` 表示已经切换到已安装启动，后续不得再挂安装盘。
@@ -268,6 +287,12 @@ pub struct PostInstallState {
     pub last_error: Option<Diagnostic>,
     pub qemu_args_sha256: Option<String>,
     pub qmp_socket: Option<PathBuf>,
+    /// 已确认启动实际使用的回环转发；与 `qemu_args_sha256` 同源，旧记录为空。
+    #[serde(default)]
+    pub port_forwards: Vec<LoopbackForward>,
+    /// 启动前是否做过宿主端口独占绑定检查。
+    #[serde(default)]
+    pub port_check_passed: bool,
 }
 
 /// 介质制作来源与 IPSW 路径；状态重开后无需再问 UI 要一次。
@@ -1058,12 +1083,42 @@ impl InstallRecord {
                 "restoring stage has no restore attempt",
             ));
         }
+        // 安装器阶段永远不建立回环转发；出现非空规则说明状态被手改过，
+        // 不能把它当成“监听已建立”的证据带进端口/SSH 报告。
+        if self
+            .restore
+            .as_ref()
+            .is_some_and(|restore| !restore.port_forwards.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "restore attempt records loopback forwards, which the installer phase never opens",
+            )
+            .with_remediation(
+                "inspect the state file; do not hand-edit launch evidence or port rules",
+            ));
+        }
         if matches!(self.stage, Stage::FirstBoot | Stage::SetupAssistant)
             && self.post_install.is_none()
         {
             return Err(Error::new(
                 ErrorCode::StateCorrupt,
                 "post-install stage has no post-install state",
+            ));
+        }
+        // 有转发规则却没有“启动前端口检查通过”的记录，说明证据被手改或写回不完整：
+        // 报告无法把监听归到本次启动，必须把状态本身报成损坏而不是默默降级。
+        if self
+            .post_install
+            .as_ref()
+            .is_some_and(|post| !post.port_forwards.is_empty() && !post.port_check_passed)
+        {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "post-install forwards are recorded without the launch-time port check",
+            )
+            .with_remediation(
+                "inspect the state file; do not hand-edit launch evidence or port rules",
             ));
         }
         if let Some(post) = &self.post_install
@@ -1076,6 +1131,43 @@ impl InstallRecord {
             ));
         }
         Ok(())
+    }
+
+    /// 最近一次**已确认**启动实际使用的回环转发规则。
+    ///
+    /// 只返回 `qemu_args_sha256` 存在（即已经 ACK）的那一份：仍在 `Launching` 的
+    /// 会话没有“已建立”的证据，返回空切片，调用方必须把它当成未知而不是
+    /// “没转发”。当前配置与这份规则不同时，说明改动要到下一次启动才生效。
+    pub fn launched_forwards(&self) -> &[LoopbackForward] {
+        if let Some(post) = &self.post_install
+            && post.qemu_args_sha256.is_some()
+        {
+            return &post.port_forwards;
+        }
+        if let Some(restore) = &self.restore
+            && restore.qemu_args_sha256.is_some()
+        {
+            return &restore.port_forwards;
+        }
+        &[]
+    }
+
+    /// 最近一次已确认启动是否记录过“启动前端口检查通过”。
+    ///
+    /// 与 [`Self::launched_forwards`] 一一对应：只有已 ACK 的那一份才能作为
+    /// “启动那一刻端口空闲”的证据；旧记录缺该字段时为 false。
+    pub fn port_check_passed(&self) -> bool {
+        if let Some(post) = &self.post_install
+            && post.qemu_args_sha256.is_some()
+        {
+            return post.port_check_passed;
+        }
+        if let Some(restore) = &self.restore
+            && restore.qemu_args_sha256.is_some()
+        {
+            return restore.port_check_passed;
+        }
+        false
     }
 
     /// 记录已校验介质。相同回执重复记录是幂等的；不同回执拒绝，防止静默换介质。
@@ -1258,6 +1350,8 @@ impl InstallRecord {
             last_error: None,
             qemu_args_sha256: None,
             qmp_socket: None,
+            port_forwards: Vec::new(),
+            port_check_passed: false,
         });
         self.last_error = None;
         self.post_install = None;
@@ -1326,6 +1420,8 @@ impl InstallRecord {
             last_error: None,
             qemu_args_sha256: None,
             qmp_socket: None,
+            port_forwards: Vec::new(),
+            port_check_passed: false,
         });
         self.last_error = None;
         Ok(())
@@ -1385,12 +1481,16 @@ impl InstallRecord {
                 if let Some(restore) = &mut self.restore {
                     restore.qemu_args_sha256 = Some(ack.qemu_args_sha256);
                     restore.qmp_socket = Some(ack.qmp_socket);
+                    restore.port_forwards = ack.port_forwards;
+                    restore.port_check_passed = ack.port_check_passed;
                 }
             }
             Stage::FirstBoot | Stage::SetupAssistant => {
                 if let Some(post) = &mut self.post_install {
                     post.qemu_args_sha256 = Some(ack.qemu_args_sha256);
                     post.qmp_socket = Some(ack.qmp_socket);
+                    post.port_forwards = ack.port_forwards;
+                    post.port_check_passed = ack.port_check_passed;
                 }
             }
             _ => {}
@@ -1820,6 +1920,8 @@ impl InstallRecord {
             last_error: None,
             qemu_args_sha256: None,
             qmp_socket: None,
+            port_forwards: Vec::new(),
+            port_check_passed: false,
         });
         self.last_error = None;
         push_notice(&mut self.notices, "restore_complete_promoted");
@@ -1846,6 +1948,8 @@ impl InstallRecord {
             last_error: None,
             qemu_args_sha256: None,
             qmp_socket: None,
+            port_forwards: Vec::new(),
+            port_check_passed: false,
         });
         self.last_error = None;
         Ok(())

@@ -15,7 +15,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use taovm_application::ServiceErrorCode;
 use taovm_domain::{
     ChangeEffect, ClipboardPolicy, ConfigChange, ConfigField, DisplayMode, Machine, MachineId,
-    MachineName, MachineSpec, NetworkMode, SharedFolder,
+    MachineName, MachineSpec, NetworkMode, PortForward, SharedFolder,
 };
 
 mod form;
@@ -83,6 +83,7 @@ enum FieldId {
     Disk,
     Display,
     Network,
+    PortForwards,
     Clipboard,
     Shares,
     Tools,
@@ -91,7 +92,7 @@ enum FieldId {
 
 impl FieldId {
     /// 所有字段按分类顺序排列，搜索会跨分类匹配。
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Name,
         Self::Description,
         Self::Guest,
@@ -100,6 +101,7 @@ impl FieldId {
         Self::Disk,
         Self::Display,
         Self::Network,
+        Self::PortForwards,
         Self::Clipboard,
         Self::Shares,
         Self::Tools,
@@ -115,6 +117,7 @@ impl FieldId {
             Self::Disk => ConfigCategory::Disk,
             Self::Display => ConfigCategory::Display,
             Self::Network => ConfigCategory::Network,
+            Self::PortForwards => ConfigCategory::Network,
             Self::Clipboard => ConfigCategory::Clipboard,
             Self::Shares => ConfigCategory::Shares,
             Self::Tools => ConfigCategory::Tools,
@@ -134,6 +137,7 @@ impl FieldId {
             Self::Disk => ConfigField::DiskGib,
             Self::Display => ConfigField::Display,
             Self::Network => ConfigField::Network,
+            Self::PortForwards => ConfigField::PortForwards,
             Self::Clipboard => ConfigField::Clipboard,
             Self::Shares => ConfigField::Shares,
             Self::Tools => ConfigField::GuestTools,
@@ -164,6 +168,9 @@ impl FieldId {
                 "运行中的改动在下次启动生效。固定分辨率需在 320×240 至 8192×8192 之间。"
             }
             Self::Network => "桥接必须选择具体网卡；当前不会猜测或静默回退到 NAT。",
+            Self::PortForwards => {
+                "只在 NAT 下生效，且只绑定宿主回环地址。宿主端口固定、不可重复；启动前会用真实绑定检查冲突。"
+            }
             Self::Clipboard => "保存剪贴板策略；实际复制粘贴需要 Tools 与已安装的系统。",
             Self::Shares => "已有共享可以移除。添加目录需要系统目录选择器，当前版本暂不可用。",
             Self::Tools => "下次启动生效。实际安装与配对需要来宾会话，当前只能保存意图。",
@@ -183,6 +190,15 @@ impl FieldId {
     }
 }
 
+/// 一条端口转发的草稿。输入是子实体，聚焦不会重建整页。
+///
+/// 为什么存两个输入而不是直接存 `PortForward`：端口是文本编辑，用户打字过程中
+/// 会出现空串/半截数字，领域值必须等保存时才解析校验。
+struct ForwardDraft {
+    host: Entity<InputState>,
+    guest: Entity<InputState>,
+}
+
 /// A live draft. Inputs are child entities, so focusing a field does not rebuild
 /// the whole workbench and the text caret survives a redraw.
 pub(super) struct ConfigEditor {
@@ -200,6 +216,8 @@ pub(super) struct ConfigEditor {
     display_width: Entity<InputState>,
     display_height: Entity<InputState>,
     network: NetworkMode,
+    /// 端口转发行；空列表表示“没有转发”，不是“未修改”。
+    forwards: Vec<ForwardDraft>,
     clipboard: ClipboardPolicy,
     display_auto: bool,
     shares: Vec<SharedFolder>,
@@ -233,6 +251,14 @@ impl ConfigEditor {
         let display_height = text_input(window, cx, "高", &height.to_string());
         let search = text_input(window, cx, "搜索配置", "");
 
+        let mut forwards = Vec::with_capacity(spec.port_forwards.len());
+        for forward in &spec.port_forwards {
+            forwards.push(ForwardDraft {
+                host: text_input(window, cx, "宿主端口", &forward.host_port().to_string()),
+                guest: text_input(window, cx, "来宾端口", &forward.guest_port().to_string()),
+            });
+        }
+
         let mut editor = Self {
             machine_id: machine.id(),
             base_revision: machine.revision(),
@@ -248,6 +274,7 @@ impl ConfigEditor {
             display_width,
             display_height,
             network: spec.network.clone(),
+            forwards,
             clipboard: spec.clipboard,
             display_auto,
             shares: spec.shares.clone(),
@@ -387,6 +414,34 @@ impl Workbench {
         }
     }
 
+    /// 新增一条空白转发。端口解析与校验统一在保存时进行，这里只追加输入框。
+    ///
+    /// 条目上限来自领域（`MAX_PORT_FORWARDS`）：每条规则都要进入 argv 与启动证据，
+    /// 无上限列表会让命令与证据不可核对。达到上限后按钮禁用，这里再兜底一次。
+    fn add_config_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.config.as_mut() else {
+            return;
+        };
+        if editor.forwards.len() >= MachineSpec::MAX_PORT_FORWARDS {
+            return;
+        }
+        editor.forwards.push(ForwardDraft {
+            host: text_input(window, cx, "宿主端口", ""),
+            guest: text_input(window, cx, "来宾端口", ""),
+        });
+        cx.notify();
+    }
+
+    /// 移除一条转发；只影响草稿，保存后才写入配置。
+    fn remove_config_forward(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut()
+            && index < editor.forwards.len()
+        {
+            editor.forwards.remove(index);
+            cx.notify();
+        }
+    }
+
     /// Restore the reviewed defaults while keeping user identity and shares.
     fn restore_recommended_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.config.as_mut() else {
@@ -401,6 +456,9 @@ impl Workbench {
         set_input(&editor.display_width, "1280", window, cx);
         set_input(&editor.display_height, "800", window, cx);
         editor.network = NetworkMode::Nat;
+        // 恢复推荐配置会切换回 NAT；非 NAT 下的转发本就不合法，旧条目保留下来
+        // 只会让下一次保存悄悄失败，所以这里显式清空并让用户重新确认转发。
+        editor.forwards.clear();
         editor.clipboard = ClipboardPolicy::Bidirectional;
         editor.display_auto = true;
         editor.guest_tools = true;
@@ -444,6 +502,22 @@ impl Workbench {
         })?;
         let disk_gib = parse_u64(editor.disk_gb.read(cx).value().as_str(), "磁盘")?;
 
+        // 转发逐条解析：空行不是“没有转发”，而是输入未完成；重复端口/0 端口由
+        // 领域校验统一拒绝，界面不另写一套规则。
+        let mut port_forwards = Vec::with_capacity(editor.forwards.len());
+        for (index, draft) in editor.forwards.iter().enumerate() {
+            let host = parse_u16(draft.host.read(cx).value().as_str(), "转发宿主端口")?;
+            let guest = parse_u16(draft.guest.read(cx).value().as_str(), "转发来宾端口")?;
+            let forward = PortForward::new(host, guest).map_err(|error| {
+                UiError::new(
+                    "TAOVM_FORM_PORT_FORWARD",
+                    format!("第 {} 条转发：{}", index + 1, error.message()),
+                    error.hint().map(str::to_owned),
+                )
+            })?;
+            port_forwards.push(forward);
+        }
+
         let network = match &editor.network {
             NetworkMode::Bridged { .. } => NetworkMode::bridged(
                 editor.bridge.read(cx).value().to_owned(),
@@ -479,6 +553,7 @@ impl Workbench {
         candidate.memory_mib = memory_mib;
         candidate.disk_gib = disk_gib;
         candidate.network = network.clone();
+        candidate.port_forwards = port_forwards.clone();
         candidate.display = display;
         candidate.clipboard = editor.clipboard;
         candidate.shares = editor.shares.clone();
@@ -510,6 +585,10 @@ impl Workbench {
         }
         if network != base.network {
             changes.push(ConfigChange::network(network));
+        }
+        if editor.forwards.len() != base.port_forwards.len() || port_forwards != base.port_forwards
+        {
+            changes.push(ConfigChange::port_forwards(port_forwards));
         }
         if editor.clipboard != base.clipboard {
             changes.push(ConfigChange::clipboard(editor.clipboard));

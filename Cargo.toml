@@ -154,7 +154,11 @@ thiserror = "2"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny` 而不是 `forbid`：为 P11d 主控批准的单一 Windows 平台模块
+# （`crates/taovm-install/src/listener_windows.rs`，窄 API `GetExtendedTcpTable`）
+# 留一个有名字的例外。该文件用 `#![allow(unsafe_code)]` 显式开启，其余模块没有
+# 这个属性就仍被拒绝；`cargo xtask architecture` 另外检查“除它以外没有 unsafe”。
+unsafe_code = "deny"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]

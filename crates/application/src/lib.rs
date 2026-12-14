@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cancel;
+pub mod connection;
 pub mod console;
 pub mod control;
 pub mod error;
@@ -27,6 +28,14 @@ pub mod workbench;
 mod tests;
 
 pub use cancel::CancelToken;
+pub use connection::{
+    ConnectionDraft, KERMINAL_SSH_URL, MAX_IDENTITY_PATH, MAX_SSH_USERNAME, SSH_LOOPBACK_HOST,
+    SSH_RECORD_SCHEMA, SSH_STANDARD_PORT, SshAddressSource, SshAddressView, SshChecklistId,
+    SshChecklistItem, SshChecklistState, SshConfirmation, SshConnectionContext,
+    SshConnectionService, SshConnectionView, SshEndpoint, SshGuideStep, SshHostKey,
+    SshProbeOutcome, SshProbeRecord, SshProbeView, SshRecord, SshReportedForward,
+    SshServicePersistence, SshStatus, SshStatusView, sanitize_peer_text,
+};
 pub use console::{
     CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP, ConsoleControl, ConsoleControlResult, ConsoleErrorInfo,
     ConsoleFrame, ConsoleFrameInfo, ConsoleModifier, ConsoleNamedKey, ConsolePointerButton,
@@ -67,7 +76,8 @@ pub use install::{
 pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
     MachineOperationLock, MachineRepository, NetworkScope, ObserveRequest, OperationGuard,
-    ProbeRequest, RuntimeRegistry, StartRequest, StoreError, StoreErrorCode,
+    ProbeRequest, RuntimeRegistry, SshRecordStore, SshServiceProbe, StartRequest, StoreError,
+    StoreErrorCode,
 };
 pub use restore::{
     NoopRestorePrepareObserver, RestoreCheck, RestoreCheckStatus, RestoreMode,
@@ -85,6 +95,7 @@ pub use service::{
 };
 pub use workbench::{
     AppearanceMode, DEFAULT_SIDEBAR_WIDTH, EngineAvailability, MAX_SIDEBAR_WIDTH,
-    MIN_SIDEBAR_WIDTH, MachineSort, RAIL_SIDEBAR_WIDTH, WindowGeometry, WorkbenchBackend,
+    MIN_SIDEBAR_WIDTH, MachineSort, PortForwardReportView, PortForwardRuleView,
+    PortForwardStateView, RAIL_SIDEBAR_WIDTH, WindowGeometry, WorkbenchBackend,
     WorkbenchPreferences, WorkspaceDiagnostics,
 };

@@ -16,6 +16,7 @@ use crate::tests::common::{
 };
 use std::sync::atomic::AtomicUsize;
 use taovm_restore::command::{BootPlan, BootPlanExpectation, ProcessCommand};
+use taovm_restore::network::PortAvailability;
 
 /// 测试用适配器工厂：闭包返回计划器/驱动，仍然经过生产预检与最终 argv 校验。
 struct FnFactory<F>(F)
@@ -571,6 +572,8 @@ fn an_unconfirmed_launch_needs_explicit_abandon() {
         exit_code: None,
         exit_success: None,
         note: None,
+        port_forwards: Vec::new(),
+        port_check_passed: false,
     };
     write_session_record(&layout, &record).expect("write launching record");
 
@@ -770,6 +773,8 @@ fn a_vanished_process_without_an_exit_record_is_a_crash() {
         exit_code: None,
         exit_success: None,
         note: None,
+        port_forwards: Vec::new(),
+        port_check_passed: false,
     };
     write_session_record(&layout, &record).expect("write running record");
     let observed = engine
@@ -1463,6 +1468,8 @@ fn an_exited_permit_with_a_live_recorded_process_blocks_start() {
         exit_code: Some(0),
         exit_success: Some(true),
         note: None,
+        port_forwards: Vec::new(),
+        port_check_passed: false,
     };
     write_session_record(&layout, &record).expect("write contradictory exit");
     let engine = engine(&fixture).with_process_probe(Arc::new(|pid: u32| {
@@ -1579,5 +1586,1214 @@ fn a_finished_handshake_failure_can_be_discarded_and_settles_as_exited() {
         RunState::Exited(exit) => assert_eq!(exit.reason, RunExitReason::LaunchFailed),
         other => panic!("unexpected state: {other:?}"),
     }
+    fixture.cleanup();
+}
+
+/// 带转发的 Ready 夹具：其余步骤与 [`ready_fixture`] 完全一致，只让 P04 投影
+/// 多出用户显式配置的转发规则。端口由调用方给出，测试里通常是临时选出的空闲端口。
+fn ready_fixture_forwards(prefix: &str, forwards: &[(u16, u16)]) -> Fixture {
+    let fixture = Fixture::with_qmp_runtime_forwards(prefix, forwards);
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare");
+    crate::media::produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("media");
+    let mut planner = FakeBootPlanner::new();
+    let mut factory = |phase: LaunchPhase| -> Result<Box<dyn MachineDriver>> {
+        let lines = match phase {
+            LaunchPhase::Restore => vec![DEV_COMPLETE],
+            LaunchPhase::FirstBoot => vec![FRAME_READY],
+            LaunchPhase::SetupAssistant => vec![FRAME_READY, DESKTOP_READY],
+        };
+        Ok(Box::new(FakeDriver::new(lines).lines_at_exit()))
+    };
+    let settings = SupervisorSettings {
+        poll_interval: Duration::from_millis(1),
+        qmp_status_every: 0,
+    };
+    let drive = crate::supervise::drive_until_settled(
+        &mut prepared,
+        None,
+        &mut planner,
+        &mut factory,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings,
+    )
+    .expect("drive");
+    assert_eq!(drive.stage, Stage::Ready);
+    drop(prepared);
+    fixture
+}
+
+/// 可在测试中翻转的端口探测替身。
+///
+/// 为什么不直接用真实绑定：夹具 QEMU 不监听任何端口（也不允许真实监听）。
+/// 报告逻辑关心的正是“绑定失败 = 有人在监听”这一事实本身，所以这里只替掉
+/// 事实来源，引擎侧的判定链（pid、代次、规则、两项证据）保持生产实现。
+#[derive(Debug)]
+struct SwitchProbe {
+    in_use: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LoopbackPortProbe for SwitchProbe {
+    fn probe(&self, _host_port: u16) -> PortAvailability {
+        if self.in_use.load(std::sync::atomic::Ordering::SeqCst) {
+            PortAvailability::InUse {
+                detail: "synthetic listener".to_owned(),
+            }
+        } else {
+            PortAvailability::Free
+        }
+    }
+}
+
+/// 只为“本用例真的 spawn 出来的 QEMU”回答存活；安装记录里的旧 PID 一律回答已退出。
+///
+/// 为什么必须区分：同一次 `start` 既要用进程事实证明“安装进程已结束”，又要证明
+/// “刚启动的 QEMU 仍存活”。一个笼统的 Running/NotRunning 会让两条相反的门禁
+/// 其中一条永远错误。
+fn engine_with_forwards_probe(
+    fixture: &Fixture,
+    forwards: &[(u16, u16)],
+    in_use: Arc<std::sync::atomic::AtomicBool>,
+) -> RuntimeEngine {
+    let record = taovm_restore::store::read_prepared_state(&fixture.machine_dir)
+        .expect("state")
+        .expect("prepared")
+        .record;
+    let mut install_pids = Vec::new();
+    for process in [
+        record.restore.as_ref().map(|restore| &restore.process),
+        record
+            .post_install
+            .as_ref()
+            .map(|post_install| &post_install.process),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(pid) = process.pid() {
+            install_pids.push(pid);
+        }
+    }
+    let _ = forwards;
+    RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_stop_grace(Duration::from_millis(300))
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(Arc::new(move |pid: u32| {
+            if install_pids.contains(&pid) {
+                return ProcessProbe::NotRunning;
+            }
+            let identity = ProcessIdentity::capture(pid);
+            if identity.start_time.is_some() {
+                ProcessProbe::Running(identity)
+            } else {
+                ProcessProbe::NotRunning
+            }
+        }))
+        .with_port_probe(Arc::new(SwitchProbe { in_use }))
+        .with_launch_factory(Arc::new(FnFactory(|preflight: &RunPreflight| {
+            Ok(RunLaunch {
+                planner: Box::new(FakeBootPlanner::new()),
+                driver: real_driver(preflight)?,
+            })
+        })))
+}
+
+/// 从系统临时端口拿一个此刻空闲的端口号：只做一次绑定后立即释放，不发起连接。
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    port
+}
+
+/// 读取当前运行许可（测试里用来取会话的真实 pid 与启动时间）。
+fn current_permit(engine: &RuntimeEngine, machine: Uuid) -> RunSessionRecord {
+    engine
+        .session_record(machine)
+        .expect("read permit")
+        .expect("permit exists")
+}
+
+/// 没有配置转发时报告 `NotRequested`：不需要会话，也不能把“没有转发”说成“已建立”。
+#[test]
+fn forward_report_without_rules_is_not_requested() {
+    let fixture = ready_fixture("run-forward-none");
+    let engine = engine(&fixture);
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::NotRequested);
+    assert!(report.rules.is_empty());
+    assert!(!report.is_confirmed());
+    fixture.cleanup();
+}
+
+/// 转发报告的完整判定链：只有“同一会话代次 + 进程身份 + 启动规则 + 端口被占用 +
+/// QEMU 自己报告”才成立；撤掉任一事实都必须降级，不能沿用上一次结论。
+#[test]
+fn forward_report_requires_live_identity_listener_and_qemu_report() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-report", &[(port, 22)]);
+    let in_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = engine_with_forwards_probe(&fixture, &[(port, 22)], in_use.clone());
+    let layout = RecoveryLayout::open(&fixture.machine_dir).expect("layout");
+    let usernet = layout.recovery_dir().join("fixture-usernet.txt");
+
+    let report = engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    assert_eq!(
+        report.port_forwards,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+        "the launch report must carry the rules that were actually written into argv"
+    );
+
+    // 端口尚未被占用：不能把“计划已生成”当成“已在监听”。
+    let pending = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(
+        pending.state,
+        ForwardReportState::Invalidated,
+        "detail: {}",
+        pending.detail
+    );
+    assert!(pending.rules.iter().all(|rule| !rule.listener_present));
+
+    // 端口被占用，但 QEMU 的报告里没有这条规则：报告可读且缺规则 → 监听不是它建立的，
+    // 报告直接失效，而不是“待确认”或“已确认”。
+    in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::write(&usernet, "Hub -1 (stela-net):\r\n").expect("write usernet");
+    let without_rule = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(without_rule.state, ForwardReportState::Invalidated);
+    assert!(without_rule.rules.iter().all(|rule| rule.listener_present));
+
+    // 端口被占用且 QEMU 报告了同一规则：这才成立。
+    // 文本形状来自主控的真实验收证据（`forward-whpx-04.json`）：
+    // “Hub -1”、十六进制 FD `4c8`、目的地址是来宾地址 `10.0.2.15`。
+    std::fs::write(
+        &usernet,
+        format!(
+            "Hub -1 (stela-net):\r\n  Protocol[State]    FD  Source Address  Port   Dest. Address  Port RecvQ SendQ\r\n  TCP[HOST_FORWARD] 4c8       127.0.0.1 {port}       10.0.2.15    22     0     0\r\n"
+        ),
+    )
+    .expect("write usernet");
+    let confirmed = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(confirmed.state, ForwardReportState::Confirmed);
+    assert!(confirmed.rules.iter().all(|rule| rule.qemu_reported));
+    assert_eq!(confirmed.generation, 1);
+    assert_eq!(confirmed.pid, Some(report.pid));
+
+    // QEMU 改报别的监听（例如端口被转发到别处）：结论必须立即失效。
+    std::fs::write(
+        &usernet,
+        "VLAN 0 (stela-net):\n  TCP[HOST_FORWARD]  12  0.0.0.0  2200  0.0.0.0  22  0  0\n",
+    )
+    .expect("write usernet");
+    let withdrawn = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_ne!(withdrawn.state, ForwardReportState::Confirmed);
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    let stopped = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(stopped.state, ForwardReportState::Invalidated);
+    fixture.cleanup();
+}
+
+/// 端口冲突必须在写启动许可之前阻断：这是“启动前真实独占绑定”的产品语义。
+#[test]
+fn a_busy_loopback_port_refuses_the_start_before_writing_a_permit() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-busy", &[(port, 22)]);
+    let in_use = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let engine = engine_with_forwards_probe(&fixture, &[(port, 22)], in_use);
+    let layout = RecoveryLayout::open(&fixture.machine_dir).expect("layout");
+
+    let failure = engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect_err("a busy port must block the start");
+    assert_eq!(failure.error.code(), ErrorCode::PortUnavailable);
+    assert!(!failure.may_have_started);
+    assert!(
+        !layout.recovery_dir().join(RUN_SESSION_FILE).exists(),
+        "a refused start must not leave a launch permit"
+    );
+    assert!(!engine.active_session(fixture.machine_id));
+    fixture.cleanup();
+}
+
+/// 本进程的端口预留账本必须挡住“两台机器抢同一宿主端口”。
+///
+/// 为什么不能只靠真实独占绑定：两个 `start` 可以先后探测到“空闲”，随后由各自的
+/// QEMU 去抢同一个端口；那时启动许可已经写下，失败发生在 spawn 之后。账本把冲突
+/// 提前到写许可之前，错误也变成用户能处理的 `port_unavailable`。
+#[test]
+fn a_port_reserved_by_another_session_blocks_the_second_start() {
+    let port = free_loopback_port();
+    let first = ready_fixture_forwards("run-forward-shared-a", &[(port, 22)]);
+    let second = ready_fixture_forwards("run-forward-shared-b", &[(port, 22)]);
+    let ledger = Arc::new(PortReservations::new());
+    let probe_in_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first_engine = engine_with_forwards_probe(&first, &[(port, 22)], probe_in_use.clone())
+        .with_ports(ledger.clone());
+    let second_engine =
+        engine_with_forwards_probe(&second, &[(port, 22)], probe_in_use).with_ports(ledger.clone());
+
+    first_engine
+        .start(&request(&first, 1), InstallCancelToken::new())
+        .expect("first machine owns the port");
+    let failure = second_engine
+        .start(&request(&second, 1), InstallCancelToken::new())
+        .expect_err("the same host port cannot be forwarded twice");
+    assert_eq!(failure.error.code(), ErrorCode::PortUnavailable);
+    assert!(!failure.may_have_started);
+
+    first_engine.stop(first.machine_id, 1).expect("stop");
+    // 租约随监督线程结束而释放；线程收尾与 `stop` 返回之间有一个极短窗口，
+    // 因此轮询而不是断言瞬时状态。
+    wait_until("port lease release", || {
+        if ledger.reserved_ports().contains(&port) {
+            Err(blocked(
+                ErrorCode::PortUnavailable,
+                "lease still held",
+                "wait",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    first.cleanup();
+    second.cleanup();
+}
+
+/// 写一份“已 ACK 的正常运行许可”，模拟客户端重开后只剩持久化证据的现场。
+///
+/// 这里用测试进程自己的 pid 作为 QEMU pid：它确实存活、启动时间也确实可读，
+/// 因此能覆盖“进程身份仍可核对但没有控制通道”这条路径，而不需要留下一个真实子进程。
+fn write_running_permit(
+    fixture: &Fixture,
+    generation: u64,
+    pid: u32,
+    process_start_time: u64,
+    rules: Vec<LoopbackForward>,
+) {
+    write_run_permit(
+        fixture,
+        generation,
+        RunSessionPhase::Running,
+        pid,
+        Some(process_start_time),
+        rules,
+    );
+}
+
+/// 写一份任意阶段/身份的运行许可。
+///
+/// `process_start_time: None` 模拟旧客户端或中断写入留下的“只有 pid、没有启动
+/// 时间”记录；`RunSessionPhase::Exited` 用来验证“记录退出”不能直接当成“进程已结束”。
+fn write_run_permit(
+    fixture: &Fixture,
+    generation: u64,
+    phase: RunSessionPhase,
+    pid: u32,
+    process_start_time: Option<u64>,
+    rules: Vec<LoopbackForward>,
+) {
+    let layout = RecoveryLayout::open(&fixture.machine_dir).expect("layout");
+    let record = RunSessionRecord {
+        schema_version: RUN_SESSION_SCHEMA,
+        machine_id: fixture.machine_id,
+        generation,
+        phase,
+        permit_id: Uuid::new_v4(),
+        pid: Some(pid),
+        process_start_time,
+        qemu_args_sha256: "a".repeat(64),
+        runtime_manifest_sha256: "b".repeat(64),
+        engine_sha256: "c".repeat(64),
+        console_device: None,
+        started_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
+        exit_reason: None,
+        exit_code: None,
+        exit_success: None,
+        note: None,
+        port_forwards: rules,
+        port_check_passed: true,
+    };
+    write_session_record(&layout, &record).expect("write run permit");
+}
+
+/// 进程身份探测：只把测试进程当作存活，其余（安装夹具 pid 等）都回答已退出。
+fn own_process_only() -> Arc<dyn Fn(u32) -> ProcessProbe + Send + Sync> {
+    let own = std::process::id();
+    Arc::new(move |pid: u32| {
+        if pid == own {
+            ProcessProbe::Running(ProcessIdentity::capture(own))
+        } else {
+            ProcessProbe::NotRunning
+        }
+    })
+}
+
+/// 阻断 1 回归：保存一个“下次启动生效”的删除，不得让已经开着的监听从报告里消失。
+///
+/// 报告的规则必须来自启动记录；如果它去读当前投影，这里会退化成“本次启动未配置转发”。
+#[test]
+fn forward_report_keeps_the_launch_rule_after_a_pending_config_change() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-pending", &[(port, 22)]);
+    let in_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = engine_with_forwards_probe(&fixture, &[(port, 22)], in_use.clone());
+    let layout = RecoveryLayout::open(&fixture.machine_dir).expect("layout");
+    std::fs::write(
+        layout.recovery_dir().join("fixture-usernet.txt"),
+        format!(
+            "Hub -1 (stela-net):\r\n  Protocol[State]    FD  Source Address  Port   Dest. Address  Port RecvQ SendQ\r\n  TCP[HOST_FORWARD] 4c8       127.0.0.1 {port}       10.0.2.15    22     0     0\r\n"
+        ),
+    )
+    .expect("write usernet");
+    let report = engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // 模拟“配置页删除该条并保存”：投影里不再有转发，但本次启动的 argv 不会变。
+    let projection = fixture.machine_dir.join("machine.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&projection).expect("projection")).expect("json");
+    value["machine"]["spec"]["port_forwards"] = serde_json::json!([]);
+    value["machine"]["spec"]["network"] = serde_json::json!({ "mode": "nat" });
+    std::fs::write(&projection, serde_json::to_vec(&value).expect("encode")).expect("write");
+
+    let after = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(
+        after.state,
+        ForwardReportState::Confirmed,
+        "detail: {} missing: {:?}",
+        after.detail,
+        after.missing
+    );
+    assert_eq!(after.rules.len(), 1);
+    assert_eq!(after.rules[0].host_port, port);
+    assert_eq!(after.pid, Some(report.pid));
+    assert_eq!(
+        after.source,
+        Some(ForwardEvidenceSource::RunSession { generation: 1 })
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 代次不一致（运行许可分支）不得声称进程存活或监听已建立。
+///
+/// 回归的是 `report_from_run_permit` 里曾经的 `process_alive: true`：它会把
+/// “QEMU 仍存活”写进 facts，而实际上根本没有核对身份。现在只允许输出已知规则
+/// （全部标为未取证）与“未核对”的原因。
+#[test]
+fn a_permit_generation_mismatch_does_not_claim_anything_unverified() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-permit-mismatch", &[(port, 22)]);
+    let pid = std::process::id();
+    let start = ProcessIdentity::capture(pid)
+        .start_time
+        .expect("the test process must expose a start time");
+    write_running_permit(
+        &fixture,
+        3,
+        pid,
+        start,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    );
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+
+    let report = engine
+        .forward_report(fixture.machine_id, 4)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert!(
+        report
+            .facts
+            .iter()
+            .all(|fact| !fact.contains("存活") && !fact.contains("已退出")),
+        "facts must not claim liveness: {:?}",
+        report.facts
+    );
+    assert!(
+        report
+            .rules
+            .iter()
+            .all(|rule| !rule.listener_present && !rule.qemu_reported),
+        "rules must be marked as not inspected"
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("不一致")),
+        "missing: {:?}",
+        report.missing
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("未核对")),
+        "missing: {:?}",
+        report.missing
+    );
+    fixture.cleanup();
+}
+
+/// 代次不一致（受控会话分支）同样不得声称存活或探测端口。
+#[test]
+fn a_session_generation_mismatch_does_not_claim_anything_unverified() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-session-mismatch", &[(port, 22)]);
+    let engine = engine_with_forwards_probe(
+        &fixture,
+        &[(port, 22)],
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+
+    let report = engine
+        .forward_report(fixture.machine_id, 2)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert!(
+        report
+            .facts
+            .iter()
+            .all(|fact| !fact.contains("存活") && !fact.contains("已退出")),
+        "facts must not claim liveness: {:?}",
+        report.facts
+    );
+    assert!(report.rules.iter().all(|rule| !rule.listener_present));
+    assert!(
+        report.missing.iter().any(|item| item.contains("代次")),
+        "missing: {:?}",
+        report.missing
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 受控会话也必须核对“同一份运行许可”的身份：删掉许可后不能继续声称存活。
+///
+/// 回归的是 `session_evidence` 把会话 pid 与任意一份许可的启动时间直接拼接，
+/// 以及 `forward_report` 对受控会话硬编码 `process_alive: true`。
+#[test]
+fn a_controlled_session_without_a_permit_is_not_claimed_alive() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-session-no-permit", &[(port, 22)]);
+    let in_use = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = engine_with_forwards_probe(&fixture, &[(port, 22)], in_use.clone());
+    let layout = RecoveryLayout::open(&fixture.machine_dir).expect("layout");
+    std::fs::write(
+        layout.recovery_dir().join("fixture-usernet.txt"),
+        format!(
+            "Hub -1 (stela-net):\r\n  Protocol[State]    FD  Source Address  Port   Dest. Address  Port RecvQ SendQ\r\n  TCP[HOST_FORWARD] 4c8       127.0.0.1 {port}       10.0.2.15    22     0     0\r\n"
+        ),
+    )
+    .expect("write usernet");
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    // 启动后再把“端口被占用”的事实打开：启动前的真实绑定检查不能被绕过。
+    in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+    let confirmed = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(
+        confirmed.state,
+        ForwardReportState::Confirmed,
+        "detail: {}",
+        confirmed.detail
+    );
+
+    std::fs::remove_file(layout.recovery_dir().join(RUN_SESSION_FILE)).expect("remove permit");
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert!(!report.is_confirmed());
+    assert!(
+        report.facts.iter().all(|fact| !fact.contains("仍存活")),
+        "facts: {:?}",
+        report.facts
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("运行许可")),
+        "missing: {:?}",
+        report.missing
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 许可里的 pid 与会话 pid 不一致：不得把会话 pid 与那份许可的启动时间拼在一起。
+#[test]
+fn a_controlled_session_rejects_a_permit_for_another_pid() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-session-pid", &[(port, 22)]);
+    let engine = engine_with_forwards_probe(
+        &fixture,
+        &[(port, 22)],
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    let permit = current_permit(&engine, fixture.machine_id);
+    let session_pid = permit.pid.expect("session pid");
+    let own = std::process::id();
+    assert_ne!(own, session_pid, "the fixture QEMU must be a child process");
+    let own_start = ProcessIdentity::capture(own)
+        .start_time
+        .expect("the test process must expose a start time");
+    write_run_permit(
+        &fixture,
+        1,
+        RunSessionPhase::Running,
+        own,
+        Some(own_start),
+        permit.port_forwards.clone(),
+    );
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert_eq!(report.pid, Some(session_pid));
+    assert_eq!(
+        report.process_start_time, None,
+        "must not stitch the session pid to another permit's start time"
+    );
+    assert!(
+        report.facts.iter().all(|fact| !fact.contains("仍存活")),
+        "facts: {:?}",
+        report.facts
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("不一致")),
+        "missing: {:?}",
+        report.missing
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 许可代次与会话代次不一致：不得借用另一代的启动时间，也不得声称存活。
+#[test]
+fn a_controlled_session_rejects_a_permit_from_another_generation() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-session-permit-gen", &[(port, 22)]);
+    let engine = engine_with_forwards_probe(
+        &fixture,
+        &[(port, 22)],
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    let permit = current_permit(&engine, fixture.machine_id);
+    let session_pid = permit.pid.expect("session pid");
+    let session_start = permit.process_start_time.expect("session start time");
+    write_run_permit(
+        &fixture,
+        2,
+        RunSessionPhase::Running,
+        session_pid,
+        Some(session_start),
+        permit.port_forwards.clone(),
+    );
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert_eq!(report.pid, Some(session_pid));
+    assert_eq!(report.process_start_time, None);
+    assert!(
+        report.facts.iter().all(|fact| !fact.contains("仍存活")),
+        "facts: {:?}",
+        report.facts
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("代次")),
+        "missing: {:?}",
+        report.missing
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 同一 pid 的启动时间不同：说明系统已复用该 pid，受控会话也不能声称“就是它”。
+#[test]
+fn a_controlled_session_rejects_a_reused_pid() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-session-reuse", &[(port, 22)]);
+    let engine = engine_with_forwards_probe(
+        &fixture,
+        &[(port, 22)],
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    let permit = current_permit(&engine, fixture.machine_id);
+    let session_pid = permit.pid.expect("session pid");
+    let session_start = permit.process_start_time.expect("session start time");
+    write_run_permit(
+        &fixture,
+        1,
+        RunSessionPhase::Running,
+        session_pid,
+        Some(session_start + 1),
+        permit.port_forwards.clone(),
+    );
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Invalidated);
+    assert!(
+        report
+            .facts
+            .iter()
+            .any(|fact| fact.contains("启动时间与记录不同")),
+        "facts: {:?}",
+        report.facts
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 许可记录已退出、但 pid+启动时间仍证明该进程存活：受控会话也不能据此声称存活。
+#[test]
+fn a_controlled_session_rejects_an_exited_permit_for_a_live_process() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-session-exited-live", &[(port, 22)]);
+    let engine = engine_with_forwards_probe(
+        &fixture,
+        &[(port, 22)],
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    engine
+        .start(&request(&fixture, 1), InstallCancelToken::new())
+        .expect("start");
+    let permit = current_permit(&engine, fixture.machine_id);
+    let session_pid = permit.pid.expect("session pid");
+    let session_start = permit.process_start_time.expect("session start time");
+    write_run_permit(
+        &fixture,
+        1,
+        RunSessionPhase::Exited,
+        session_pid,
+        Some(session_start),
+        permit.port_forwards.clone(),
+    );
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert!(report.detail.contains("矛盾"), "detail: {}", report.detail);
+    assert!(
+        report.facts.iter().all(|fact| !fact.contains("仍存活")),
+        "facts: {:?}",
+        report.facts
+    );
+
+    engine.stop(fixture.machine_id, 1).expect("stop");
+    fixture.cleanup();
+}
+
+/// 重开后的运行许可同样要核对启动时间：pid 被复用时不得报“已观察到监听”。
+#[test]
+fn a_persisted_permit_with_a_reused_pid_is_invalidated() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-permit-reuse", &[(port, 22)]);
+    let own = std::process::id();
+    let own_start = ProcessIdentity::capture(own)
+        .start_time
+        .expect("the test process must expose a start time");
+    write_running_permit(
+        &fixture,
+        1,
+        own,
+        own_start + 1,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    );
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Invalidated);
+    assert!(
+        report
+            .facts
+            .iter()
+            .any(|fact| fact.contains("启动时间与记录不同")),
+        "facts: {:?}",
+        report.facts
+    );
+    fixture.cleanup();
+}
+
+/// 重开后的许可缺少启动时间：不能证明还是当初的进程，只能报待确认。
+#[test]
+fn a_persisted_permit_without_a_start_time_is_unconfirmed() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-permit-no-start", &[(port, 22)]);
+    let own = std::process::id();
+    write_run_permit(
+        &fixture,
+        1,
+        RunSessionPhase::Running,
+        own,
+        None,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    );
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert!(
+        report.facts.iter().all(|fact| !fact.contains("仍存活")),
+        "facts: {:?}",
+        report.facts
+    );
+    assert!(
+        report
+            .missing
+            .iter()
+            .any(|item| item.contains("启动时间") || item.contains("身份")),
+        "missing: {:?}",
+        report.missing
+    );
+    fixture.cleanup();
+}
+
+/// “记录退出”不是“进程已结束”的证据：pid + 启动时间仍证明存活时只能待确认。
+///
+/// 同时钉住代次检查的顺序：请求另一个代次时先报代次不一致，不把旧许可的
+/// “已退出”当成对当前请求的结论。
+#[test]
+fn an_exited_permit_with_a_live_process_is_not_reported_as_released() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-exited-live", &[(port, 22)]);
+    let own = std::process::id();
+    let own_start = ProcessIdentity::capture(own)
+        .start_time
+        .expect("the test process must expose a start time");
+    write_run_permit(
+        &fixture,
+        3,
+        RunSessionPhase::Exited,
+        own,
+        Some(own_start),
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    );
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+
+    let mismatch = engine
+        .forward_report(fixture.machine_id, 4)
+        .expect("report");
+    assert_eq!(mismatch.state, ForwardReportState::Unconfirmed);
+    assert!(
+        mismatch.missing.iter().any(|item| item.contains("不一致")),
+        "missing: {:?}",
+        mismatch.missing
+    );
+    assert!(
+        mismatch
+            .facts
+            .iter()
+            .all(|fact| !fact.contains("已退出") && !fact.contains("仍存活")),
+        "facts: {:?}",
+        mismatch.facts
+    );
+
+    let report = engine
+        .forward_report(fixture.machine_id, 3)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Unconfirmed);
+    assert!(
+        report.detail.contains("已退出") && report.detail.contains("存活"),
+        "detail: {}",
+        report.detail
+    );
+    assert!(
+        report
+            .rules
+            .iter()
+            .all(|rule| rule.owner != ListenerOwner::Recorded),
+        "rules: {:?}",
+        report.rules
+    );
+    fixture.cleanup();
+}
+
+/// 安装阶段的转发同样要核对 pid + 启动时间：复用或缺失都不得报“已观察到监听”。
+#[test]
+fn an_install_phase_forward_needs_a_proven_identity() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-install-identity", &[(port, 22)]);
+    let own = std::process::id();
+    let own_start = ProcessIdentity::capture(own)
+        .start_time
+        .expect("the test process must expose a start time");
+    let mutate = |start_time: Option<u64>| {
+        let mut record = taovm_restore::store::read_prepared_state(&fixture.machine_dir)
+            .expect("state")
+            .expect("prepared")
+            .record;
+        let post = record.post_install.as_mut().expect("post install state");
+        post.process = taovm_restore::state::ProcessState::Running {
+            permit_id: Uuid::new_v4(),
+            pid: own,
+            started_at: Timestamp::now(),
+            process_start_time: start_time,
+        };
+        let revision = record.revision;
+        taovm_restore::store::StateStore::open(&fixture.machine_dir)
+            .expect("store")
+            .commit(&record, revision, Timestamp::now())
+            .expect("commit install record");
+    };
+
+    mutate(Some(own_start + 1));
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+    let reused = engine
+        .forward_report(fixture.machine_id, 0)
+        .expect("report");
+    assert_eq!(reused.state, ForwardReportState::Invalidated);
+    assert!(
+        reused
+            .facts
+            .iter()
+            .any(|fact| fact.contains("启动时间与记录不同")),
+        "facts: {:?}",
+        reused.facts
+    );
+
+    mutate(None);
+    let missing = engine
+        .forward_report(fixture.machine_id, 0)
+        .expect("report");
+    assert_eq!(missing.state, ForwardReportState::Unconfirmed);
+    assert!(
+        missing.missing.iter().any(|item| item.contains("身份")),
+        "missing: {:?}",
+        missing.missing
+    );
+    fixture.cleanup();
+}
+
+/// 阻断 4 回归：重开后只剩运行许可，报告必须给出可证明的事实与缺失条件，
+/// 而不是一句“来源未确认”。
+#[test]
+fn a_reopened_engine_reports_persisted_launch_evidence_as_observed() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-reopen", &[(port, 22)]);
+    let pid = std::process::id();
+    let start = ProcessIdentity::capture(pid)
+        .start_time
+        .expect("the test process must expose a start time");
+    write_running_permit(
+        &fixture,
+        1,
+        pid,
+        start,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    );
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Observed);
+    assert!(report.is_usable());
+    assert_eq!(report.pid, Some(pid));
+    assert_eq!(report.rules.len(), 1);
+    assert_eq!(report.rules[0].host_port, port);
+    assert_eq!(
+        report.source,
+        Some(ForwardEvidenceSource::PersistedRun { generation: 1 })
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("QMP")),
+        "missing: {:?}",
+        report.missing
+    );
+    assert!(
+        report.missing.iter().any(|item| item.contains("监听归属")),
+        "missing: {:?}",
+        report.missing
+    );
+    assert!(
+        report
+            .facts
+            .iter()
+            .any(|item| item.contains("端口") && item.contains("被占用")),
+        "facts: {:?}",
+        report.facts
+    );
+    fixture.cleanup();
+}
+
+/// 归属查询可用且显示端口属于别的进程：必须直接失效，不能“已观察到监听”。
+#[test]
+fn a_foreign_owner_invalidates_the_persisted_report() {
+    #[derive(Debug)]
+    struct OtherOwner(u32);
+    impl ListenerOwnership for OtherOwner {
+        fn owner_of(&self, _host_port: u16) -> std::result::Result<u32, String> {
+            Ok(self.0)
+        }
+    }
+
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-foreign", &[(port, 22)]);
+    let pid = std::process::id();
+    let start = ProcessIdentity::capture(pid)
+        .start_time
+        .expect("the test process must expose a start time");
+    write_running_permit(
+        &fixture,
+        1,
+        pid,
+        start,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    );
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }))
+        .with_listener_ownership(Arc::new(OtherOwner(pid.wrapping_add(4))));
+    let report = engine
+        .forward_report(fixture.machine_id, 1)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Invalidated);
+    assert!(report.detail.contains("其它进程"));
+    fixture.cleanup();
+}
+
+/// 安装/首次启动阶段的转发：规则从安装记录的 ACK 取证，来源标成安装阶段。
+///
+/// 这条路径此前没有任何消费方，导致“安装后首启”的真实监听无法在连接区域取证。
+#[test]
+fn a_live_install_phase_forward_is_reported_from_the_install_record() {
+    let port = free_loopback_port();
+    let fixture = ready_fixture_forwards("run-forward-install", &[(port, 22)]);
+    let pid = std::process::id();
+    let start = ProcessIdentity::capture(pid)
+        .start_time
+        .expect("the test process must expose a start time");
+    let mut record = taovm_restore::store::read_prepared_state(&fixture.machine_dir)
+        .expect("state")
+        .expect("prepared")
+        .record;
+    assert_eq!(
+        record.launched_forwards(),
+        &[LoopbackForward::new(port, 22).expect("forward")],
+        "the install ACK must persist the rules that were written into argv"
+    );
+    assert!(record.port_check_passed());
+    let post = record.post_install.as_mut().expect("post install state");
+    post.process = taovm_restore::state::ProcessState::Running {
+        permit_id: Uuid::new_v4(),
+        pid,
+        started_at: Timestamp::now(),
+        process_start_time: Some(start),
+    };
+    let revision = record.revision;
+    taovm_restore::store::StateStore::open(&fixture.machine_dir)
+        .expect("store")
+        .commit(&record, revision, Timestamp::now())
+        .expect("commit install record");
+
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_scan(Arc::new(|_| {
+            taovm_stambha::process::ImageProcessScan::Processes(Vec::new())
+        }))
+        .with_process_probe(own_process_only())
+        .with_port_probe(Arc::new(SwitchProbe {
+            in_use: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }));
+    let report = engine
+        .forward_report(fixture.machine_id, 0)
+        .expect("report");
+    assert_eq!(report.state, ForwardReportState::Observed);
+    assert!(matches!(
+        report.source,
+        Some(ForwardEvidenceSource::InstallPhase { .. })
+    ));
+    assert_eq!(report.rules[0].host_port, port);
+    assert!(
+        report.missing.iter().any(|item| item.contains("QMP")),
+        "missing: {:?}",
+        report.missing
+    );
+    fixture.cleanup();
+}
+/// 阻断 3 回归：安装路径与正常运行路径必须抢同一本账。
+///
+/// 这里先由“正常运行”的持有者预留端口，再让安装监督走到首次启动（该阶段会建立
+/// 转发）：安装路径必须在写许可之前就报端口冲突，而不是也探测成功、让两个 QEMU
+/// 去抢同一端口。
+#[test]
+fn a_port_reserved_for_a_normal_run_blocks_the_install_phase_launch() {
+    #[derive(Debug)]
+    struct AlwaysFree;
+    impl LoopbackPortProbe for AlwaysFree {
+        fn probe(&self, _host_port: u16) -> PortAvailability {
+            PortAvailability::Free
+        }
+    }
+
+    let port = free_loopback_port();
+    let fixture = Fixture::with_qmp_runtime_forwards("install-forward-shared", &[(port, 22)]);
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare");
+    crate::media::produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("media");
+
+    // 模拟另一条路径（正常运行）已经预留同一端口。
+    let plan = NetworkPlan::new(
+        taovm_restore::network::Attachment::Nat,
+        vec![LoopbackForward::new(port, 22).expect("forward")],
+    )
+    .expect("plan");
+    let lease = PortReservations::shared()
+        .reserve(
+            Uuid::new_v4(),
+            9,
+            &plan,
+            LaunchPhase::SetupAssistant,
+            &AlwaysFree,
+        )
+        .expect("reserve for the other path");
+
+    let mut planner = FakeBootPlanner::new();
+    let mut factory = |phase: LaunchPhase| -> Result<Box<dyn MachineDriver>> {
+        let lines = match phase {
+            LaunchPhase::Restore => vec![DEV_COMPLETE],
+            LaunchPhase::FirstBoot => vec![FRAME_READY],
+            LaunchPhase::SetupAssistant => vec![FRAME_READY, DESKTOP_READY],
+        };
+        Ok(Box::new(FakeDriver::new(lines).lines_at_exit()))
+    };
+    let settings = SupervisorSettings {
+        poll_interval: Duration::from_millis(1),
+        qmp_status_every: 0,
+    };
+    let error = crate::supervise::drive_until_settled(
+        &mut prepared,
+        None,
+        &mut planner,
+        &mut factory,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings,
+    )
+    .expect_err("the install phase must refuse the reserved port");
+    assert_eq!(error.code(), ErrorCode::PortUnavailable);
+    assert!(error.diagnostic.message.contains(&port.to_string()));
+    // 被拒绝的阶段不得留下启动证据：首次启动没有 ACK，也没有转发记录。
+    let record = taovm_restore::store::read_prepared_state(&fixture.machine_dir)
+        .expect("state")
+        .expect("prepared")
+        .record;
+    assert_eq!(record.stage, Stage::FirstBoot);
+    let post = record.post_install.as_ref().expect("post install state");
+    assert!(post.qemu_args_sha256.is_none());
+    assert!(post.port_forwards.is_empty());
+
+    drop(lease);
+    drop(prepared);
     fixture.cleanup();
 }

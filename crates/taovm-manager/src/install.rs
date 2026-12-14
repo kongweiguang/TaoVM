@@ -1377,6 +1377,8 @@ mod tests {
             last_error: None,
             qemu_args_sha256: None,
             qmp_socket: None,
+            port_forwards: Vec::new(),
+            port_check_passed: false,
         });
         let offer = retry_offer(&record, &NextAction::RetryRestore).expect("offer");
         assert_eq!(offer.phase, RestoreInstallPhase::Restore);

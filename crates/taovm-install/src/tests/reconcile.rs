@@ -247,6 +247,9 @@ fn orphan_running_is_reported_without_killing_by_pid() {
                     std::process::id(),
                 )
                 .start_time,
+                // 安装器阶段不建立转发；ACK 里出现规则会被 InstallRecord::validate 拒绝。
+                port_forwards: Vec::new(),
+                port_check_passed: true,
             })
             .expect("ack");
     }

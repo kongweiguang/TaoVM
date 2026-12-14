@@ -640,6 +640,21 @@ pub fn finalize_boot_plan_with_resources(
         qemu_share.as_deref(),
         &resources,
     )?;
+    // 自证网络槽：重建出的 `-netdev` 必须与计划逐字相同（不是子集），
+    // 因此“用户配置了什么”与“将要执行的 argv”不会因后续修改而产生分叉。
+    // 端口转发是否真的建立仍由 QEMU 运行时决定，这一段只证明 argv 与计划一致。
+    let netdev = args
+        .windows(2)
+        .find(|pair| pair[0] == "-netdev")
+        .map(|pair| pair[1].as_str())
+        .ok_or_else(|| {
+            blocked(
+                ErrorCode::InvalidInput,
+                "rebuilt QEMU plan is missing -netdev",
+                "rebuild from the reviewed network plan; never launch without the controlled user network",
+            )
+        })?;
+    layout.p04().network().expect_netdev_value(phase, netdev)?;
     Ok(FinalBootPlan {
         phase,
         exe_path: raw.exe_path,
@@ -869,14 +884,13 @@ fn parse_qemu_plan(
         ));
     }
     let netdev = optional("-netdev")?;
-    if let Some(netdev) = netdev
-        && netdev != "user,id=stela-net"
-    {
-        return Err(blocked(
-            ErrorCode::InvalidInput,
-            "QEMU -netdev must be user,id=stela-net",
-            "only the controlled user network is allowed",
-        ));
+    // 网络槽：期待值只来自本次启动的已核对计划（P04 投影里的附着方式 + 用户显式
+    // 配置的转发）。`allow_netdev_value` 先按最小语法解析再逐条比对，因此通配地址
+    // （`tcp::2200-:22`）、`0.0.0.0`、UDP、显式来宾地址、端口区间和计划外的多余
+    // 规则都会在启动前变成具体原因，而不是到 QEMU 启动失败时才知道。
+    // 允许子集是因为参考实现的 boot-plan 不输出 -netdev；重建时按计划补齐。
+    if let Some(netdev) = netdev {
+        layout.p04().network().allow_netdev_value(phase, netdev)?;
     }
     let qemu_share_raw = optional("-L")?;
     let _qemu_share_validated = match (qemu_share_raw, qemu_share) {
@@ -1092,9 +1106,11 @@ impl ParsedQemu {
             "-device".to_owned(),
             "nvme,drive=guest,serial=STELAANS".to_owned(),
         ]);
+        // 网络同样从计划重建，而不是沿用第三方参数：安装器阶段不建立转发，
+        // 已安装系统启动时按用户配置追加回环 hostfwd。
         args.extend([
             "-netdev".to_owned(),
-            "user,id=stela-net".to_owned(),
+            layout.p04().network().netdev_value(phase)?,
             "-device".to_owned(),
             "virtio-net-pci,netdev=stela-net,romfile=".to_owned(),
         ]);

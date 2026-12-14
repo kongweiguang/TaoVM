@@ -117,6 +117,27 @@ fn main() {
                 write_line(&mut stdout, &response.to_string());
                 std::process::exit(0);
             }
+            Some("human-monitor-command") => {
+                // P11c 夹具：只回应只读的 `info usernet`，内容取自工作目录下的
+                // `fixture-usernet.txt`（缺失即空文本）。测试可以改这个文件来模拟
+                // “QEMU 报告转发表变化”，不需要真实 QEMU 或真实端口。
+                let command = value
+                    .get("arguments")
+                    .and_then(|arguments| arguments.get("command-line"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if command == "info usernet" {
+                    let text = std::fs::read_to_string("fixture-usernet.txt").unwrap_or_default();
+                    let response = serde_json::json!({"return": text, "id": id});
+                    write_line(&mut stdout, &response.to_string());
+                } else {
+                    let response = serde_json::json!({
+                        "error": {"class": "CommandNotFound", "desc": "fixture"},
+                        "id": id
+                    });
+                    write_line(&mut stdout, &response.to_string());
+                }
+            }
             Some("query-status") => {
                 let active = running.load(Ordering::SeqCst);
                 let response = serde_json::json!({

@@ -194,6 +194,10 @@ pub fn run_phase_with_console(
     ensure_next_action_matches(prepared, phase, retry)?;
     prepared.ensure_launch_host()?;
     prepared.refresh_trust()?;
+    // 端口预留必须在 `begin_launch` 之前，且必须**占位**（不只探测）：一旦写出
+    // Launching，状态就代表“可能已写盘”；而预留活到本阶段结束，安装路径与正常
+    // 运行路径因此共用同一个端口空间。安装器阶段不转发，租约为空。
+    let port_lease = prepared.reserve_forward_ports(phase)?;
     prepared.set_observed_phase(match phase {
         LaunchPhase::Restore => crate::ObservedPhase::Restore,
         LaunchPhase::FirstBoot => crate::ObservedPhase::FirstBoot,
@@ -261,7 +265,20 @@ pub fn run_phase_with_console(
         // 记录 PID 的启动时间；读取失败保持 None，之后对账会把它当成“无法证明”
         // 而不是“已退出”或“仍可启动”。
         process_start_time: taovm_stambha::process::ProcessIdentity::capture(spawn.pid).start_time,
+        // 记录本次真正写入 argv 的转发规则：重开之后可以用它回答“运行中的会话
+        // 开过哪些转发”，而不是拿新配置反推。安装器阶段始终为空。
+        port_forwards: if taovm_restore::network::NetworkPlan::forwards_in_phase(phase) {
+            prepared.layout().p04().network().forwards().to_vec()
+        } else {
+            Vec::new()
+        },
+        // 走到这里说明上面的预留（真实独占绑定）已通过；这是报告“启动前端口空闲”
+        // 的证据。安装器阶段没有端口，同样算“检查完成”。
+        port_check_passed: true,
     };
+    // 租约必须活过 spawn 与控制循环：提前丢弃会让另一个会话在“端口已探测通过、
+    // 尚未真正监听”的窗口里抢到它。
+    let _port_lease = port_lease;
     if let Err(error) = crate::driver::validate_qmp_socket(prepared.layout(), &ack.qmp_socket) {
         let _ = driver.terminate();
         return Err(abort_launch_error(prepared, error));

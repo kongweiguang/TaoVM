@@ -381,6 +381,7 @@ fn spec_value(spec: &MachineSpec, field: ConfigField) -> String {
         ConfigField::MemoryMib => memory_gib_label(spec.memory_mib),
         ConfigField::DiskGib => format!("{} GB", spec.disk_gib),
         ConfigField::Network => network_label(&spec.network),
+        ConfigField::PortForwards => forwards_label(&spec.port_forwards),
         ConfigField::Clipboard => spec.clipboard.label().to_owned(),
         ConfigField::Display => display_label(spec.display),
         ConfigField::Shares => shares_label(&spec.shares),
@@ -404,6 +405,7 @@ fn change_value(change: &ConfigChange) -> String {
         (ConfigValue::Count(value), ConfigField::DiskGib) => format!("{value} GB"),
         (ConfigValue::Count(value), _) => value.to_string(),
         (ConfigValue::Network(mode), _) => network_label(mode),
+        (ConfigValue::PortForwards(forwards), _) => forwards_label(forwards),
         (ConfigValue::Clipboard(policy), _) => policy.label().to_owned(),
         (ConfigValue::Display(mode), _) => display_label(*mode),
         (ConfigValue::Shares(shares), _) => shares_label(shares),
@@ -424,6 +426,21 @@ fn text_or_placeholder(text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// 端口转发对照只列“宿主 → 来宾”端口对。
+///
+/// 为什么要显式写出 `127.0.0.1`：配置里没有宿主地址字段（地址固定为回环），
+/// 对照表若只写端口，用户会误以为它可能是对外监听。
+fn forwards_label(forwards: &[taovm_domain::PortForward]) -> String {
+    if forwards.is_empty() {
+        return "未配置端口转发".to_owned();
+    }
+    forwards
+        .iter()
+        .map(|forward| format!("127.0.0.1:{}→{}", forward.host_port(), forward.guest_port()))
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 /// 共享目录对照只列挂载名：路径过长会挤掉“当前/待应用”两列的比较意义。
@@ -452,7 +469,7 @@ fn tools_label(enabled: bool) -> String {
 /// “哪些项能热更新”只能来自领域契约：视图若自建第二张表，就会在某个字段改效果
 /// 时静默说错话。空分组不返回，界面只展示实际存在的分类。
 pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
-    const EDITABLE: [ConfigField; 13] = [
+    const EDITABLE: [ConfigField; 14] = [
         ConfigField::Name,
         ConfigField::Description,
         ConfigField::Guest,
@@ -460,6 +477,7 @@ pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
         ConfigField::MemoryMib,
         ConfigField::DiskGib,
         ConfigField::Network,
+        ConfigField::PortForwards,
         ConfigField::Clipboard,
         ConfigField::Display,
         ConfigField::Shares,

@@ -622,6 +622,77 @@ impl Workbench {
                 }
                 segments.into_any_element()
             }
+            FieldId::PortForwards => {
+                let mut controls = v_flex().w_full().max_w(px(420.)).items_end().gap_2();
+                if editor.forwards.is_empty() {
+                    controls = controls.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("未配置端口转发；默认不开放任何入站端口"),
+                    );
+                }
+                for (index, forward) in editor.forwards.iter().enumerate() {
+                    controls = controls.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .rounded(px(7.))
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("127.0.0.1 :"),
+                            )
+                            .child(Input::new(&forward.host).small().w(px(84.)))
+                            .child(suffix(cx, "→ 来宾"))
+                            .child(Input::new(&forward.guest).small().w(px(84.)))
+                            .child(div().flex_1())
+                            .child(
+                                Button::new(format!("forward-remove-{index}"))
+                                    .ghost()
+                                    .compact()
+                                    .icon(IconName::Delete)
+                                    .tooltip("移除端口转发")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.remove_config_forward(index, cx)
+                                    })),
+                            ),
+                    );
+                }
+                let at_limit =
+                    editor.forwards.len() >= taovm_domain::MachineSpec::MAX_PORT_FORWARDS;
+                controls = controls.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("forward-add")
+                                .secondary()
+                                .small()
+                                .label("添加端口转发")
+                                .disabled(at_limit)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_config_forward(window, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if matches!(editor.network, NetworkMode::Nat) {
+                                    "宿主端口固定且不能重复；启动前会真实绑定检查冲突"
+                                } else {
+                                    "当前网络模式不支持转发；改回 NAT 后再配置"
+                                }),
+                        ),
+                );
+                controls.into_any_element()
+            }
             FieldId::Shares => {
                 let mut shares = v_flex().w_full().max_w(px(420.)).items_end().gap_2();
                 if editor.shares.is_empty() {

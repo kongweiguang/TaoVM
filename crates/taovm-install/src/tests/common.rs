@@ -46,7 +46,7 @@ pub struct Fixture {
 impl Fixture {
     /// 生成完整但完全合成的 P04 机器、受信运行时副本和最小 IPSW。
     pub fn new(prefix: &str) -> Self {
-        Self::build(prefix, None)
+        Self::build(prefix, None, &[])
     }
 
     /// 与 [`Self::new`] 相同，但把运行时里的 QEMU 换成真实可执行的 QMP 夹具。
@@ -54,11 +54,18 @@ impl Fixture {
     /// 为什么需要：P10c 的正常运行引擎会真正 spawn 子进程并走 QMP；合成文本
     /// 文件只能证明拒绝路径。夹具仍是临时文件，不加载固件/磁盘。
     pub fn with_qmp_runtime(prefix: &str) -> Self {
-        Self::build(prefix, Some(qemu_fixture_exe()))
+        Self::build(prefix, Some(qemu_fixture_exe()), &[])
+    }
+
+    /// QMP 夹具 + 显式配置的环回转发，用于验证启动参数、运行证据与转发报告。
+    ///
+    /// 端口由调用方给出（测试里通常取一个临时空闲端口），不写死任何真实服务端口。
+    pub fn with_qmp_runtime_forwards(prefix: &str, forwards: &[(u16, u16)]) -> Self {
+        Self::build(prefix, Some(qemu_fixture_exe()), forwards)
     }
 
     /// 构建夹具；`qemu_override` 只影响 QEMU 文件内容。
-    fn build(prefix: &str, qemu_override: Option<PathBuf>) -> Self {
+    fn build(prefix: &str, qemu_override: Option<PathBuf>, forwards: &[(u16, u16)]) -> Self {
         let root = std::env::temp_dir().join(format!("taovm-p09c-{prefix}-{}", Uuid::new_v4()));
         let data_root = root.join("data");
         let machine_id = Uuid::new_v4();
@@ -148,6 +155,7 @@ impl Fixture {
             &ipsw_path,
             &ipsw_sha,
             ipsw_bytes.len() as u64,
+            forwards,
         );
 
         let space = SpacePolicy {
@@ -317,6 +325,7 @@ fn write_machine(
     ipsw_path: &Path,
     ipsw_sha: &str,
     ipsw_bytes: u64,
+    forwards: &[(u16, u16)],
 ) {
     let id = machine_id.hyphenated().to_string();
     std::fs::write(
@@ -349,6 +358,16 @@ fn write_machine(
                 "cpu_count": 4,
                 "memory_mib": 16384,
                 "disk_gib": 100,
+                // 网络必须是带 mode 的对象（与产品投影一致）；旧夹具缺这个字段
+                // 时无法证明“用户选的是 NAT”，不能默认为 NAT。
+                "network": { "mode": "nat" },
+                "port_forwards": forwards
+                    .iter()
+                    .map(|(host, guest)| serde_json::json!({
+                        "host_port": host,
+                        "guest_port": guest,
+                    }))
+                    .collect::<Vec<_>>(),
                 "image": {
                     "reference_id": 1,
                     "content_sha256": ipsw_sha,

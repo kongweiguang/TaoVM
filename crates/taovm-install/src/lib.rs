@@ -1,5 +1,5 @@
 // @author kongweiguang
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! TaoVM P09c/P09d：可被 Manager 接入的合法全新恢复后端适配器。
 //!
@@ -12,6 +12,9 @@
 //! 安全边界：
 //! - 不提供 CLI、任意命令或任意程序入口；所有外部程序来自 P09 固定 argv 或
 //!   受信副本内的固定路径。
+//! - `unsafe` 只在唯一的 Windows 平台模块 `listener_windows` 内开启（主控批准的
+//!   窄 API `GetExtendedTcpTable`），其余代码由这里的 `deny(unsafe_code)` 与
+//!   workspace lint 共同禁止；架构门禁另外钉住“仅此一个文件出现 unsafe”。
 //! - 用户授权必须由调用层显式传入；适配器不会从环境、旧状态或“没有拒绝”推断
 //!   授权。缺少授权、运行时/清单/锁/摘要/固件不符时一律拒绝。
 //! - 不修改 P04 投影、SQLite、UI 或 Manager；不删除用户数据；失败现场只重命名
@@ -28,8 +31,14 @@ pub mod cancel;
 pub mod driver;
 pub mod error;
 mod exec;
+pub mod forward;
+/// 唯一的平台专属模块：窄 API 监听归属查询。其它平台不编译它，也就不会
+/// 多出第二条 `unsafe` 路径。
+#[cfg(windows)]
+mod listener_windows;
 pub mod media;
 pub mod plan;
+pub mod ports;
 pub mod prepare;
 pub mod reconcile;
 pub mod runtime;
@@ -45,16 +54,21 @@ pub use plan::{
     BootPlanner, FinalBootPlan, LaunchResources, finalize_boot_plan,
     finalize_boot_plan_with_resources,
 };
+pub use ports::{
+    PortLease, PortReservations, ReservationRole, SystemLoopbackProbe, ensure_forward_ports,
+    ensure_forward_ports_with,
+};
 pub use prepare::{OpenReport, PrepareOptions, PrepareReport, PrepareRequest, PreparedInstall};
 pub use reconcile::{
     InstallProcessGate, KnownProcessOwner, Reconciliation, abandon_unreconciled_launch,
     install_process_gate, reconcile,
 };
 pub use runtime::{
-    ControlHandle, LaunchFactory, RUN_SESSION_FILE, RUN_SESSION_SCHEMA, RunConsole, RunExit,
-    RunExitReason, RunLaunch, RunLaunchReport, RunObservation, RunPreflightSummary, RunRequest,
-    RunSession, RunSessionPhase, RunSessionRecord, RunStartFailure, RunState, RuntimeEngine,
-    SessionEvidence,
+    ControlHandle, ForwardEvidence, ForwardEvidenceSource, ForwardReport, ForwardReportState,
+    ForwardRuleReport, LaunchFactory, ListenerOwner, ListenerOwnership, RUN_SESSION_FILE,
+    RUN_SESSION_SCHEMA, RunConsole, RunExit, RunExitReason, RunLaunch, RunLaunchReport,
+    RunObservation, RunPreflightSummary, RunRequest, RunSession, RunSessionPhase, RunSessionRecord,
+    RunStartFailure, RunState, RuntimeEngine, SessionEvidence,
 };
 pub use supervise::{
     DriveReport, PhaseOutcome, PhaseReport, SupervisorSettings, drive_until_settled,

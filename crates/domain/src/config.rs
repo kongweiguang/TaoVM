@@ -167,12 +167,108 @@ impl NetworkMode {
             Self::Disconnected => "断开",
         }
     }
+
+    /// 只有 NAT 有经过核对的环回转发路径（QEMU user 网络 + hostfwd）。
+    ///
+    /// 桥接/仅主机/断开的转发入口在后续阶段实现，不能在这里返回 true：那会让
+    /// 配置保存通过、启动时才失败，或者更糟——按 NAT 建网却告诉用户“桥接”。
+    pub const fn supports_loopback_forwarding(&self) -> bool {
+        matches!(self, Self::Nat)
+    }
 }
 
 impl fmt::Display for NetworkMode {
     /// 统一以稳定文本输出，日志、错误与界面依赖该形式，不随内部结构变化。
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.label())
+    }
+}
+
+/// 环回端口转发的固定宿主地址。
+///
+/// 不是可配置项：当前后端只生成 QEMU user 网络的环回转发，宿主侧固定绑定
+/// 127.0.0.1。把地址做成字段会让人以为可以填 0.0.0.0，而那会把来宾端口暴露到
+/// 整个局域网——正是本阶段明确不允许的监听面。
+///
+/// 运行时层（`taovm-restore::network`）有一份同值的常量，因为该层不依赖领域层；
+/// 两处都由独立测试钉住，任何一方被改成别的地址都会在启动计划核对时失败。
+pub const LOOPBACK_FORWARD_HOST: &str = "127.0.0.1";
+
+/// 一台虚拟机上的一条“宿主回环端口 → 来宾端口”TCP 转发。
+///
+/// 为什么没有协议字段：QEMU 的 `hostfwd` 也能做 UDP，但当前只核对并报告 TCP；
+/// 增加协议字段会让“能保存但没验证”的组合进入启动计划。
+///
+/// 字段私有：构造与反序列化走同一个校验器，手改记录不能塞进 0 端口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PortForward {
+    host_port: u16,
+    guest_port: u16,
+}
+
+/// 反序列化复用构造校验：0 端口不能通过手改 JSON 进入领域。
+impl<'de> Deserialize<'de> for PortForward {
+    /// 与 `MachineName` 一样走同一套校验器，避免“存储数据比用户输入宽松”。
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            host_port: u16,
+            guest_port: u16,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Self::new(raw.host_port, raw.guest_port).map_err(serde::de::Error::custom)
+    }
+}
+
+impl PortForward {
+    /// 构造一条环回 TCP 转发。
+    ///
+    /// 拒绝 0：QEMU 会把宿主端口 0 解释为“由系统选一个空闲端口”，真实端点只能
+    /// 事后从后端查出。转发端点必须是用户能写进 SSH 命令的值，所以这里拒绝
+    /// 不可预测的端口，而不是启动后再猜。
+    pub fn new(host_port: u16, guest_port: u16) -> DomainResult<Self> {
+        if host_port == 0 {
+            return Err(
+                DomainError::new(ErrorCode::InvalidNetwork, "宿主端口不能为 0")
+                    .with_hint("填写 1 至 65535 之间的固定端口；端口转发不会使用系统随机端口"),
+            );
+        }
+        if guest_port == 0 {
+            return Err(
+                DomainError::new(ErrorCode::InvalidNetwork, "来宾端口不能为 0")
+                    .with_hint("填写来宾系统实际监听的端口，例如 SSH 的 22"),
+            );
+        }
+        Ok(Self {
+            host_port,
+            guest_port,
+        })
+    }
+
+    /// 宿主侧端口；只读，修改必须重新构造。
+    pub const fn host_port(self) -> u16 {
+        self.host_port
+    }
+
+    /// 来宾侧端口；只读，修改必须重新构造。
+    pub const fn guest_port(self) -> u16 {
+        self.guest_port
+    }
+
+    /// QEMU slirp 规则文本，供计划核对与证据输出使用。
+    ///
+    /// 宿主地址写死回环：`tcp::2200-:22` 这种省略地址的写法在 QEMU 里表示监听
+    /// 所有接口，必须从源头避免。
+    pub fn qemu_rule(self) -> String {
+        format!(
+            "tcp:{}:{}-:{}",
+            LOOPBACK_FORWARD_HOST, self.host_port, self.guest_port
+        )
     }
 }
 
@@ -290,6 +386,12 @@ pub struct MachineSpec {
     pub memory_mib: u64,
     pub disk_gib: u64,
     pub network: NetworkMode,
+    /// 用户显式配置的环回 TCP 转发；默认为空，不隐式开启 SSH 或任何端口。
+    ///
+    /// `skip_serializing_if` 让未配置的机器与原记录逐字节一致；`default` 让 P04
+    /// 旧记录仍能读入，不因为新增字段破坏既有持久化。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_forwards: Vec<PortForward>,
     pub clipboard: ClipboardPolicy,
     pub display: DisplayMode,
     pub shares: Vec<SharedFolder>,
@@ -313,6 +415,9 @@ impl MachineSpec {
     /// This is a hard refusal, not an advisory.
     pub const MACOS_MIN_MEMORY_MIB: u64 = 12_288;
     pub const MAX_SHARES: usize = 32;
+    /// 转发条目上限。每条规则都要进入 argv 与启动证据，条目过多既难核对，
+    /// 也会让命令与证据文本变得不可读。
+    pub const MAX_PORT_FORWARDS: usize = 16;
 
     /// Recommended defaults from the plan: do not exhaust the host. macOS needs
     /// an explicit memory choice because the default is below its minimum.
@@ -325,6 +430,7 @@ impl MachineSpec {
             memory_mib: 8_192,
             disk_gib: 64,
             network: NetworkMode::Nat,
+            port_forwards: Vec::new(),
             clipboard: ClipboardPolicy::Bidirectional,
             display: DisplayMode::Auto,
             shares: Vec::new(),
@@ -355,6 +461,12 @@ impl MachineSpec {
     /// 链式构造；最终必须经过 MachineSpec::validate。
     pub fn with_network(mut self, network: NetworkMode) -> Self {
         self.network = network;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_port_forwards(mut self, port_forwards: Vec<PortForward>) -> Self {
+        self.port_forwards = port_forwards;
         self
     }
 
@@ -467,6 +579,7 @@ impl MachineSpec {
         }
 
         self.network.validate()?;
+        self.validate_port_forwards()?;
         self.display.validate()?;
         self.firmware.validate()?;
 
@@ -516,9 +629,56 @@ impl MachineSpec {
 
         Ok(())
     }
-}
 
-/// Settings that can be edited after creation.
+    /// 校验用户显式配置的环回转发列表。
+    ///
+    /// 三条规则：只允许 NAT、条目数有上限、宿主端口与来宾端口各自不能重复。
+    /// 为什么在领域层就拒绝非 NAT：桥接/仅主机/断开还没有被真实 argv 支持，
+    /// 如果这里放行、后端再默默建一个 NAT 网络，就是把“桥接”误标成“NAT”，
+    /// 用户看到的地址与真实监听面都不对。宁可现在就给明确原因。
+    fn validate_port_forwards(&self) -> DomainResult<()> {
+        if self.port_forwards.is_empty() {
+            return Ok(());
+        }
+        if !self.network.supports_loopback_forwarding() {
+            return Err(DomainError::new(
+                ErrorCode::InvalidNetwork,
+                format!(
+                    "端口转发只在 NAT 模式下可用，当前网络为{}",
+                    self.network.label()
+                ),
+            )
+            .with_hint("把网络模式改为 NAT；桥接/仅主机/断开的转发入口在后续阶段实现"));
+        }
+        if self.port_forwards.len() > Self::MAX_PORT_FORWARDS {
+            return Err(DomainError::new(
+                ErrorCode::InvalidNetwork,
+                format!("端口转发最多 {} 条", Self::MAX_PORT_FORWARDS),
+            ));
+        }
+        let mut host_ports = Vec::with_capacity(self.port_forwards.len());
+        let mut guest_ports = Vec::with_capacity(self.port_forwards.len());
+        for forward in &self.port_forwards {
+            if host_ports.contains(&forward.host_port()) {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidNetwork,
+                    format!("宿主端口 {} 重复", forward.host_port()),
+                )
+                .with_hint("同一个宿主端口只能转发到一个来宾端口"));
+            }
+            if guest_ports.contains(&forward.guest_port()) {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidNetwork,
+                    format!("来宾端口 {} 重复", forward.guest_port()),
+                )
+                .with_hint("同一个来宾端口只能被一条宿主端口占用"));
+            }
+            host_ports.push(forward.host_port());
+            guest_ports.push(forward.guest_port());
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigField {
@@ -533,6 +693,8 @@ pub enum ConfigField {
     Display,
     Shares,
     GuestTools,
+    /// 宿主回环端口转发列表。改动只影响下一次启动的 argv，因此为“下次启动生效”。
+    PortForwards,
     Firmware,
     /// Install-medium binding. Only editable while the machine is stopped; the
     /// value is a catalog snapshot, not a path to a file.
@@ -554,6 +716,7 @@ impl ConfigField {
             Self::Display => "显示",
             Self::Shares => "共享目录",
             Self::GuestTools => "TaoVM Tools",
+            Self::PortForwards => "端口转发",
             Self::Firmware => "固件",
             Self::Image => "安装镜像",
         }
@@ -569,7 +732,8 @@ impl ConfigField {
             | Self::Network
             | Self::Display
             | Self::Shares
-            | Self::GuestTools => ChangeEffect::NextStart,
+            | Self::GuestTools
+            | Self::PortForwards => ChangeEffect::NextStart,
             Self::Firmware => ChangeEffect::RequiresStopped,
             Self::Image => ChangeEffect::RequiresStopped,
             Self::Guest => ChangeEffect::Immutable,
@@ -610,6 +774,8 @@ pub enum ConfigValue {
     Clipboard(ClipboardPolicy),
     Display(DisplayMode),
     Shares(Vec<SharedFolder>),
+    /// 环回转发列表；空列表表示“没有转发”，不是“未修改”。
+    PortForwards(Vec<PortForward>),
     Toggle(bool),
     Firmware(FirmwareSelection),
     Guest(GuestProfile),
@@ -684,6 +850,14 @@ impl ConfigChange {
         Self::new(ConfigField::GuestTools, ConfigValue::Toggle(enabled))
     }
 
+    /// 构造转发变更；候选配置保存时会重新校验 NAT、条目上限与端口重复。
+    pub fn port_forwards(forwards: Vec<PortForward>) -> Self {
+        Self::new(
+            ConfigField::PortForwards,
+            ConfigValue::PortForwards(forwards),
+        )
+    }
+
     /// 构造固件选择变更；重绑仍需要关机与显式策略。
     pub fn firmware(selection: FirmwareSelection) -> Self {
         Self::new(ConfigField::Firmware, ConfigValue::Firmware(selection))
@@ -735,6 +909,9 @@ impl ConfigChange {
             }
             (ConfigField::Shares, ConfigValue::Shares(shares)) => {
                 next.shares = shares.clone();
+            }
+            (ConfigField::PortForwards, ConfigValue::PortForwards(forwards)) => {
+                next.port_forwards = forwards.clone();
             }
             (ConfigField::GuestTools, ConfigValue::Toggle(enabled)) => {
                 next.guest_tools = *enabled;
@@ -1000,5 +1177,80 @@ mod tests {
             .apply_to(&with_image)
             .expect("clear image");
         assert!(cleared.image.is_none());
+    }
+
+    /// 转发条目本身就是校验边界：0 端口、非 NAT、重复端口都必须在这里被拒，
+    /// 而不是留到 argv 生成阶段才发现“配置无法执行”。
+    #[test]
+    fn port_forwards_require_nat_and_unique_fixed_ports() {
+        assert!(PortForward::new(0, 22).is_err());
+        assert!(PortForward::new(2_200, 0).is_err());
+        let one = PortForward::new(2_200, 22).expect("forward");
+        assert_eq!(one.qemu_rule(), "tcp:127.0.0.1:2200-:22");
+
+        let nat = spec(GuestFamily::Macos).with_port_forwards(vec![one]);
+        nat.validate(HostPlatform::WindowsX64)
+            .expect("nat forwards are valid");
+
+        // 桥接下的转发在保存阶段就被拒绝，不会先存下来再默默按 NAT 启动。
+        let bridged = nat
+            .clone()
+            .with_network(NetworkMode::bridged("以太网").expect("bridge"));
+        assert_eq!(
+            bridged
+                .validate(HostPlatform::WindowsX64)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidNetwork
+        );
+
+        let duplicate_host = nat
+            .clone()
+            .with_port_forwards(vec![one, PortForward::new(2_200, 5_900).expect("forward")]);
+        assert!(duplicate_host.validate(HostPlatform::WindowsX64).is_err());
+
+        let duplicate_guest = nat
+            .clone()
+            .with_port_forwards(vec![one, PortForward::new(2_201, 22).expect("forward")]);
+        assert!(duplicate_guest.validate(HostPlatform::WindowsX64).is_err());
+    }
+
+    /// 手改的 JSON 不能绕过同一个校验器；未配置转发的旧记录仍能读入。
+    #[test]
+    fn port_forward_deserialization_is_strict_and_backward_compatible() {
+        assert!(serde_json::from_str::<PortForward>(r#"{"host_port":0,"guest_port":22}"#).is_err());
+        assert!(
+            serde_json::from_str::<PortForward>(
+                r#"{"host_port":2200,"guest_port":22,"protocol":"udp"}"#
+            )
+            .is_err()
+        );
+        let forward: PortForward =
+            serde_json::from_str(r#"{"host_port":2200,"guest_port":22}"#).expect("forward");
+        assert_eq!(forward.host_port(), 2_200);
+
+        let legacy: MachineSpec = serde_json::from_value(serde_json::json!({
+            "name": "旧记录",
+            "description": "",
+            "guest": spec(GuestFamily::Macos).guest,
+            "cpu_count": 8,
+            "memory_mib": 16384,
+            "disk_gib": 100,
+            "network": {"mode": "nat"},
+            "clipboard": "bidirectional",
+            "display": {"mode": "auto"},
+            "shares": [],
+            "guest_tools": true,
+            "firmware": {"source": "runtime_default"},
+        }))
+        .expect("legacy spec");
+        assert!(legacy.port_forwards.is_empty());
+
+        // 字段分类是“下次启动生效”：修改转发不需要关机，也不会需要重装。
+        assert_eq!(ConfigField::PortForwards.effect(), ChangeEffect::NextStart);
+        let changed = ConfigChange::port_forwards(vec![forward])
+            .apply_to(&legacy)
+            .expect("apply");
+        assert_eq!(changed.port_forwards, vec![forward]);
     }
 }

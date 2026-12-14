@@ -16,6 +16,7 @@ pub mod error;
 pub mod fsx;
 pub mod image;
 pub mod layout;
+pub mod network;
 pub mod orchestrator;
 pub mod p04;
 pub mod preflight;
@@ -28,6 +29,10 @@ pub mod time;
 
 pub use command::LaunchPhase;
 pub use error::{Diagnostic, Error, ErrorCode, Result};
+pub use network::{
+    Attachment, ForwardCapability, LoopbackForward, LoopbackPortProbe, NetworkPlan,
+    PortAvailability,
+};
 pub use orchestrator::Orchestrator;
 pub use p04::{P04Binding, P04BindingRecord};
 pub use preflight::{

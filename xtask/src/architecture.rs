@@ -447,6 +447,17 @@ const PLATFORM_PACKAGES: [&str; 9] = [
 ];
 const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 
+/// 唯一允许出现 `unsafe` 的源码：主控批准的窄 API `GetExtendedTcpTable` 模块。
+///
+/// 为什么用源码扫描而不是只依赖 lint：workspace lint 已从 `forbid` 降为 `deny`，
+/// 目的是让模块内的 `#![allow(unsafe_code)]` 生效；如果没有这条门禁，任何人都可以用
+/// 同一个属性把例外搬到别的文件，而在清单里看不出来。扫描只认 `unsafe` 这个单词的
+/// 语义用法，注释里提到它不算（文档要能解释边界）。
+const APPROVED_UNSAFE_SOURCE: &str = "crates/taovm-install/src/listener_windows.rs";
+
+/// 例外模块必须显式携带的属性；文件级扫描无法替代它。
+const UNSAFE_ALLOW_ATTRIBUTE: &str = "#![allow(unsafe_code)]";
+
 /// Packages that would pull a browser engine into the native shell. P03 does
 /// not embed a WebView, so both direct and transitive appearances are failures.
 const FORBIDDEN_PACKAGES: [&str; 7] = [
@@ -539,6 +550,9 @@ pub struct DependencyModel {
 pub struct TargetModel {
     pub kind: Vec<String>,
     pub name: String,
+    /// Cargo-declared source file. Kept so the `unsafe` gate can scan custom
+    /// build scripts and targets outside the conventional source directories.
+    pub src_path: PathBuf,
 }
 
 /// One package in the resolved graph.
@@ -611,6 +625,7 @@ impl WorkspaceModel {
                     .map(|target| TargetModel {
                         kind: target.kind.clone(),
                         name: target.name.clone(),
+                        src_path: target.src_path.clone(),
                     })
                     .collect(),
                 dependencies: package
@@ -1244,6 +1259,193 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
 
     let config = std::fs::read_to_string(model.root.join(".cargo/config.toml")).unwrap_or_default();
     violations.extend(cargo_config_violations(&config));
+    check_unsafe_sources(model, violations);
+}
+
+/// 扫描本仓库工作区包的 Cargo 源，只允许唯一已批准模块使用 `unsafe`。
+///
+/// 为什么在架构门禁里做：`deny(unsafe_code)` 只能阻止“未显式放行”的代码，
+/// 无法阻止有人在新文件顶部再写一行 `#![allow(unsafe_code)]`。这里把例外钉成
+/// 一个固定路径，新增用途必须先改计划与这条规则。
+///
+/// 为什么不能直接从 `crates/` 递归：测试会在包根下生成临时副本（例如
+/// `crates/taovm-stambha/tmp/tests/real-copy-*/...`），那不是本仓库的源，
+/// 也不属于任何 Cargo target。扫描边界改为每个包的 `src/tests/examples/benches`
+/// 子树加上 Cargo 声明的 `src_path`（build 脚本、自定义 target）。这样仍然覆盖
+/// 真实产品模块、测试、examples、build 脚本、xtask 与嵌套源码；包根下其它目录
+/// 不参与，也不需要按目录名“跳过 tmp”（`src/tmp` 里的真实源码仍会被扫到）。
+fn check_unsafe_sources(model: &WorkspaceModel, violations: &mut Vec<String>) {
+    let mut files = BTreeSet::new();
+    for package in &model.packages {
+        // 只扫本仓库的工作区包；注册表依赖与仓库外的路径不属于本仓库门禁。
+        if package.source.is_some() || !package.manifest_path.starts_with(&model.root) {
+            continue;
+        }
+        for root in project_source_roots(package) {
+            files.extend(rust_source_files(&root));
+        }
+    }
+    for file in files {
+        if !file.starts_with(&model.root) {
+            continue;
+        }
+        let relative = slash_path(&model.root, &file);
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            violations.push(format!("源码 `{relative}` 无法读取"));
+            continue;
+        };
+        violations.extend(unsafe_source_violations(&relative, &content));
+    }
+}
+
+/// 一个包的 Cargo 源边界。
+///
+/// `src/tests/examples/benches` 覆盖常规模块与集成测试；每个 target 的
+/// `src_path` 补齐 `build.rs`、自定义 bin/example/test 路径。返回的是扫描根，
+/// 不是过滤器：根目录下的任意嵌套（包括名字叫 `tmp` 的目录）都仍属项目源码。
+fn project_source_roots(package: &PackageModel) -> Vec<PathBuf> {
+    let Some(manifest_dir) = package.manifest_path.parent() else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for directory in ["src", "tests", "examples", "benches"] {
+        roots.push(manifest_dir.join(directory));
+    }
+    for target in &package.targets {
+        if target.src_path.as_os_str().is_empty() {
+            continue;
+        }
+        roots.push(target.src_path.clone());
+    }
+    roots
+}
+
+/// 把“目录根或单个已声明源文件”统一成 `.rs` 文件列表。
+///
+/// 为什么不只接受目录：`build.rs` 与自定义 target 是文件而不是目录，
+/// `rust_sources` 对文件调用 `read_dir` 只会得到空列表，门禁会静默漏掉它们。
+fn rust_source_files(path: &Path) -> Vec<PathBuf> {
+    if path.is_file() {
+        return if path.extension().is_some_and(|ext| ext == "rs") {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+    rust_sources(path)
+}
+
+/// 纯函数：报告某个源码文件里越过例外的 `unsafe` 用法。
+///
+/// 只扫描去注释后的行；`PathUnsafe`、`path_unsafe` 这类标识符因大小写或下划线
+/// 相邻不构成单词边界，不会被误报。
+fn unsafe_source_violations(relative: &str, content: &str) -> Vec<String> {
+    let approved = relative == APPROVED_UNSAFE_SOURCE;
+    let mut violations = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        // 先去掉行注释，再遮住字符串/字符字面量：错误文本里写 “unsafe path”
+        // 是给人看的说明，不是语言用法；不这样做规则会把正常文案当违规。
+        let code = strip_literals(strip_line_comment(line));
+        if !contains_word(&code, "unsafe") {
+            continue;
+        }
+        if approved {
+            continue;
+        }
+        violations.push(format!(
+            "`{relative}` 第 {} 行使用 `unsafe`：只允许 `{APPROVED_UNSAFE_SOURCE}`（主控批准的窄 API 模块）",
+            index + 1
+        ));
+    }
+    if approved
+        && !content
+            .lines()
+            .any(|line| line.trim() == UNSAFE_ALLOW_ATTRIBUTE)
+    {
+        violations.push(format!(
+            "`{APPROVED_UNSAFE_SOURCE}` 缺少 `{UNSAFE_ALLOW_ATTRIBUTE}`：例外必须显式写出，不能靠放宽 workspace lint 隐式生效"
+        ));
+    }
+    violations
+}
+
+/// 把字符串与字符字面量遮成空串，只保留代码骨架。
+///
+/// 为什么不用正则：xtask 不依赖额外 crate，而且这条规则只需区分“关键字的语言用法”
+/// 与“说明文案里的同名单词”。生命周期 `'a` 没有闭合引号，按原字符保留，不会
+/// 吞掉同一行后续代码。
+fn strip_literals(line: &str) -> String {
+    let characters: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '"' => {
+                out.push('"');
+                index += 1;
+                while index < characters.len() {
+                    let value = characters[index];
+                    index += 1;
+                    if value == '\\' {
+                        index += 1;
+                    } else if value == '"' {
+                        break;
+                    }
+                }
+            }
+            '\'' => {
+                let escaped = characters.get(index + 1) == Some(&'\\');
+                let close = if escaped {
+                    characters.get(index + 3) == Some(&'\'')
+                } else {
+                    characters.get(index + 2) == Some(&'\'')
+                };
+                if close {
+                    out.push('\'');
+                    out.push('\'');
+                    index += if escaped { 4 } else { 3 };
+                } else {
+                    out.push('\'');
+                    index += 1;
+                }
+            }
+            value => {
+                out.push(value);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 判断去注释后的代码行是否含独立单词，避免把 `PathUnsafe`/`path_unsafe`
+/// 误当成语言关键字。
+fn contains_word(code: &str, word: &str) -> bool {
+    let mut start = 0;
+    while let Some(found) = code[start..].find(word) {
+        let begin = start + found;
+        let end = begin + word.len();
+        let before = code[..begin].chars().next_back();
+        let after = code[end..].chars().next();
+        let boundary = |character: Option<char>| {
+            character.is_none_or(|value| !value.is_alphanumeric() && value != '_')
+        };
+        if boundary(before) && boundary(after) {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// 相对仓库根的 `/` 分隔路径，用于稳定报错文本。
+fn slash_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Parse the root manifest instead of searching for `[patch` text. Comments,
@@ -1314,6 +1516,7 @@ mod tests {
             targets: vec![TargetModel {
                 kind: vec!["lib".to_owned()],
                 name: name.replace('-', "_"),
+                src_path: test_root().join("registry").join(name).join("src/lib.rs"),
             }],
             dependencies: Vec::new(),
             features: features
@@ -1340,6 +1543,7 @@ mod tests {
             targets: vec![TargetModel {
                 kind: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
                 name: name.replace('-', "_"),
+                src_path: test_root().join("crates").join(name).join("src/lib.rs"),
             }],
             dependencies,
             features: Vec::new(),
@@ -1699,6 +1903,203 @@ version = "0.1.0"
     }
 
     #[test]
+    /// 除了主控批准的单一模块，其它源码出现 `unsafe` 一律阻断。
+    ///
+    /// 注释、文档与 `PathUnsafe`/`path_unsafe` 这类标识符不是语言用法，不能误报，
+    /// 否则解释边界本身就会变成违规。
+    fn unsafe_is_confined_to_the_approved_module() {
+        let foreign = unsafe_source_violations(
+            "crates/taovm-ui/src/lib.rs",
+            "fn f() { unsafe { touch(); } }\n",
+        );
+        assert!(!foreign.is_empty(), "外部模块的 unsafe 应被拒绝");
+
+        let commented = unsafe_source_violations(
+            "crates/taovm-ui/src/lib.rs",
+            "// unsafe 只在已批准模块内允许\n//! unsafe 不是这里的用法\n",
+        );
+        assert!(commented.is_empty(), "{commented:?}");
+
+        let identifiers = unsafe_source_violations(
+            "crates/taovm-stambha/src/error.rs",
+            "Error::PathUnsafe { .. }\npath_unsafe\n",
+        );
+        assert!(identifiers.is_empty(), "{identifiers:?}");
+
+        let messages = unsafe_source_violations(
+            "crates/taovm-download/src/error.rs",
+            "    #[error(\"unsafe download target {path}\")]\n",
+        );
+        assert!(messages.is_empty(), "{messages:?}");
+
+        // 例外是“这一个文件”，不是“这个 crate”：同目录新增模块即使带 allow
+        // 属性也必须被拒绝，新增用途只能走单独审查。
+        let sibling = unsafe_source_violations(
+            "crates/taovm-install/src/listener_helper.rs",
+            "#![allow(unsafe_code)]\nunsafe { }\n",
+        );
+        assert!(!sibling.is_empty(), "新增模块必须单独审查：{sibling:?}");
+    }
+
+    /// 回归主控 CI 的失败形状：扫描必须按 Cargo 源边界，而不是递归包根。
+    ///
+    /// 测试会在 `crates/taovm-stambha/tmp/tests/real-copy-*/...` 下生成第三方
+    /// 源码副本；它不是本仓库的 Cargo 源，不能参与 `unsafe` 门禁。反过来，
+    /// `src` 内嵌套的 `tmp`、`tests`/`examples`、声明过的 build 脚本与自定义
+    /// target 都是真实项目源，必须继续被扫描。
+    #[test]
+    fn unsafe_scan_follows_cargo_sources_not_package_roots() {
+        let root = test_root().join("unsafe-scan-fixture-v1");
+        let install_dir = root.join("crates/taovm-install");
+        let write = |relative: &str, content: &str| {
+            let path = install_dir.join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create fixture dir");
+            std::fs::write(&path, content).expect("write fixture");
+        };
+        write("src/lib.rs", "#![deny(unsafe_code)]\n");
+        write(
+            "src/listener_windows.rs",
+            "#![allow(unsafe_code)]\nunsafe { }\n",
+        );
+        write("src/listener_helper.rs", "unsafe { }\n");
+        write("src/nested/tmp/helper.rs", "unsafe { }\n");
+        write("tests/support/mod.rs", "unsafe { }\n");
+        write("examples/demo.rs", "unsafe { }\n");
+        write("build.rs", "unsafe { }\n");
+        write("tools/gen.rs", "unsafe { }\n");
+        write(
+            "tmp/tests/real-copy-1/licenses/cargo/objc2-foundation-0.3.2/src/copying.rs",
+            "unsafe { }\n",
+        );
+
+        let install = PackageModel {
+            name: "taovm-install".to_owned(),
+            version: "0.1.0".to_owned(),
+            edition: "2024".to_owned(),
+            manifest_path: install_dir.join("Cargo.toml"),
+            source: None,
+            targets: vec![
+                TargetModel {
+                    kind: vec!["lib".to_owned()],
+                    name: "taovm_install".to_owned(),
+                    src_path: install_dir.join("src/lib.rs"),
+                },
+                TargetModel {
+                    kind: vec!["custom-build".to_owned()],
+                    name: "build-script-build".to_owned(),
+                    src_path: install_dir.join("build.rs"),
+                },
+                TargetModel {
+                    kind: vec!["bin".to_owned()],
+                    name: "generate".to_owned(),
+                    src_path: install_dir.join("tools/gen.rs"),
+                },
+            ],
+            dependencies: Vec::new(),
+            features: Vec::new(),
+        };
+
+        let xtask_dir = root.join("xtask");
+        let xtask_source = xtask_dir.join("src/lib.rs");
+        std::fs::create_dir_all(xtask_source.parent().expect("parent")).expect("xtask dir");
+        std::fs::write(&xtask_source, "unsafe { }\n").expect("xtask source");
+        let xtask = PackageModel {
+            name: "xtask".to_owned(),
+            version: "0.1.0".to_owned(),
+            edition: "2024".to_owned(),
+            manifest_path: xtask_dir.join("Cargo.toml"),
+            source: None,
+            targets: vec![TargetModel {
+                kind: vec!["lib".to_owned()],
+                name: "xtask".to_owned(),
+                src_path: xtask_source.clone(),
+            }],
+            dependencies: Vec::new(),
+            features: Vec::new(),
+        };
+
+        // 注册表来源的包即使副本落在仓库根下，也不属于本仓库门禁。
+        let vendor_dir = root.join("vendor/objc2-foundation");
+        let vendor_source = vendor_dir.join("src/lib.rs");
+        std::fs::create_dir_all(vendor_source.parent().expect("parent")).expect("vendor dir");
+        std::fs::write(&vendor_source, "unsafe { }\n").expect("vendor source");
+        let vendor = PackageModel {
+            name: "objc2-foundation".to_owned(),
+            version: "0.3.2".to_owned(),
+            edition: "2021".to_owned(),
+            manifest_path: vendor_dir.join("Cargo.toml"),
+            source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
+            targets: vec![TargetModel {
+                kind: vec!["lib".to_owned()],
+                name: "objc2_foundation".to_owned(),
+                src_path: vendor_source,
+            }],
+            dependencies: Vec::new(),
+            features: Vec::new(),
+        };
+
+        let mut model = base_model();
+        model.root = root;
+        model.packages = vec![install, xtask, vendor];
+        let mut violations = Vec::new();
+        check_unsafe_sources(&model, &mut violations);
+
+        for expected in [
+            "crates/taovm-install/src/listener_helper.rs",
+            "crates/taovm-install/src/nested/tmp/helper.rs",
+            "crates/taovm-install/tests/support/mod.rs",
+            "crates/taovm-install/examples/demo.rs",
+            "crates/taovm-install/build.rs",
+            "crates/taovm-install/tools/gen.rs",
+            "xtask/src/lib.rs",
+        ] {
+            assert!(
+                violations
+                    .iter()
+                    .any(|violation| violation.contains(expected)),
+                "missing violation for {expected}: {violations:#?}"
+            );
+        }
+        assert!(
+            violations
+                .iter()
+                .all(|violation| !violation.contains("tmp/tests/real-copy")),
+            "runtime copies must not be scanned: {violations:#?}"
+        );
+        assert!(
+            violations.iter().all(|violation| !violation
+                .starts_with("`crates/taovm-install/src/listener_windows.rs`")),
+            "the approved module must stay allowed: {violations:#?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .all(|violation| !violation.contains("vendor/objc2-foundation")),
+            "registry sources must not be scanned: {violations:#?}"
+        );
+    }
+
+    #[test]
+    /// 例外必须是一个显式、可见的属性：把 `allow(unsafe_code)` 删掉后再靠放宽
+    /// workspace lint 隐式编译，同样要让门禁失败。
+    fn approved_module_requires_the_explicit_allow_attribute() {
+        let without_attribute =
+            unsafe_source_violations(APPROVED_UNSAFE_SOURCE, "unsafe extern \"system\" {}\n");
+        assert!(
+            without_attribute
+                .iter()
+                .any(|violation| violation.contains(UNSAFE_ALLOW_ATTRIBUTE)),
+            "{without_attribute:?}"
+        );
+
+        let with_attribute = unsafe_source_violations(
+            APPROVED_UNSAFE_SOURCE,
+            "#![allow(unsafe_code)]\nunsafe extern \"system\" {}\n",
+        );
+        assert!(with_attribute.is_empty(), "{with_attribute:?}");
+    }
+
+    #[test]
     /// The alias has to be present as TOML data; mentioning it in a comment
     /// must not satisfy the gate anymore.
     fn commented_xtask_alias_is_rejected() {
@@ -1963,6 +2364,7 @@ xtask = "run -p other --"
             targets: vec![TargetModel {
                 kind: vec!["lib".to_owned()],
                 name: "shared_ui".to_owned(),
+                src_path: outside.join("src/lib.rs"),
             }],
             dependencies: Vec::new(),
             features: Vec::new(),
@@ -2016,6 +2418,7 @@ xtask = "run -p other --"
         host.targets = vec![TargetModel {
             kind: vec!["bin".to_owned()],
             name: "taovm_host".to_owned(),
+            src_path: test_root().join("crates/taovm-host/src/main.rs"),
         }];
         assert_violation(&model, "`taovm-host` 必须是 lib target");
         assert_violation(&model, "`taovm-host` 不应提供 bin target");
@@ -2215,6 +2618,7 @@ xtask = "run -p other --"
         ui.targets.push(TargetModel {
             kind: vec!["bin".to_owned()],
             name: "taovm-ui-bin".to_owned(),
+            src_path: test_root().join("crates/taovm-ui/src/main.rs"),
         });
         assert_violation(&model, "`taovm-ui` 不应提供 bin target");
     }

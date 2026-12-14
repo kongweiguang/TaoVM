@@ -45,13 +45,16 @@ impl LaunchPhase {
 
 /// P08 启动 QEMU 前必须落实的恢复期设备约束。数据化描述让 P08 可以独立实现
 /// 参数改写，也便于在主控验收时逐项核对，而不是把规则藏在注释里。
+///
+/// 网络不在这里列字段：`-netdev` 的值只能来自本次启动已核对的 P04 投影
+/// （`RecoveryLayout::p04().network()`），否则就会出现“需求里说开、计划里另一套”
+/// 的第二份真相。切换只要写一个布尔值就能把监听面打开，这正是不能保留它的原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QemuRequirements {
     pub phase: LaunchPhase,
     pub display_none: bool,
     pub hosted_gpu: bool,
     pub no_reboot: bool,
-    pub stela_net: bool,
     pub media_bus: String,
     pub qmp_socket: PathBuf,
 }
@@ -65,7 +68,6 @@ impl QemuRequirements {
             display_none: true,
             hosted_gpu: !matches!(phase, LaunchPhase::Restore),
             no_reboot: matches!(phase, LaunchPhase::Restore),
-            stela_net: true,
             media_bus: "nvme".to_string(),
             qmp_socket: qmp_socket.to_path_buf(),
         }

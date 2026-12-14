@@ -81,6 +81,11 @@ pub enum ErrorCode {
     ProcessTimeout,
     SerialUnreadable,
     Cancelled,
+    /// 宿主回环端口被占用或状态无法确认；只在建立端口转发前使用。
+    ///
+    /// 单独一个错误码是因为调用方必须把它当成“明确未执行”：可以换端口重试，
+    /// 不能归入“引擎失败/未知”而把机器留在启动意图里。
+    PortUnavailable,
     Unsupported,
 }
 
@@ -153,6 +158,7 @@ impl ErrorCode {
             Self::ProcessTimeout => "process_timeout",
             Self::SerialUnreadable => "serial_unreadable",
             Self::Cancelled => "cancelled",
+            Self::PortUnavailable => "port_unavailable",
             Self::Unsupported => "unsupported",
         }
     }

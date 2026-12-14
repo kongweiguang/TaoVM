@@ -387,3 +387,32 @@ pub trait Clock: Send + Sync {
     /// 统一时间来源；领域层不直接读系统时钟。
     fn now(&self) -> Timestamp;
 }
+
+/// 每台虚拟机一份 SSH 连接记录。
+///
+/// 只存已校验的地址、用户、私钥路径、指纹与服务持久性声明，不存密码或会话事实。
+/// 读取缺失返回 `None`，读取不得创建文件；写入必须原子替换，不能留下半份 JSON。
+pub trait SshRecordStore: Send + Sync {
+    /// 读取一台机器的记录；没有记录时返回 `None`。
+    fn load(&self, machine: MachineId) -> Result<Option<crate::connection::SshRecord>, StoreError>;
+    /// 覆盖写入一台机器的记录；同目录临时文件加重命名保证原子性。
+    fn save(
+        &self,
+        machine: MachineId,
+        record: &crate::connection::SshRecord,
+    ) -> Result<(), StoreError>;
+}
+
+/// 单次、有界、无认证的 SSH 服务探测。
+///
+/// 约束来自计划 §5.6 与技术验证清单 H2/H4：只连接调用方给出的单个端点，
+/// 不扫描网段、不做端口枚举；只读取对端首行，不发送任何字节，因此不会触发
+/// 认证或密码尝试；观察取消令牌时必须尽快返回 `Cancelled`，由上层决定不落盘。
+pub trait SshServiceProbe: Send + Sync {
+    /// 检测一个已校验的端点；网络失败是结果而不是错误，实现不得 panic。
+    fn probe(
+        &self,
+        endpoint: &crate::connection::SshEndpoint,
+        cancel: &CancelToken,
+    ) -> crate::connection::SshProbeOutcome;
+}

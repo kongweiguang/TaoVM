@@ -309,6 +309,80 @@ impl WorkbenchPreferences {
     }
 }
 
+/// 一条回环转发规则的现场取证行。
+///
+/// `listener_present`（端口确实被占用）与 `qemu_reported`（运行中的 QEMU 自己
+/// 报告了这条 hostfwd）是两个独立事实；两者都成立才能把监听归属于本次会话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardRuleView {
+    pub host_port: u16,
+    pub guest_port: u16,
+    pub listener_present: bool,
+    pub qemu_reported: bool,
+}
+
+/// 转发报告状态。`Confirmed` 只代表“受控会话已确认监听”，不代表 SSH 可以登录；
+/// `Observed` 表示失去控制通道后由启动证据 + 进程身份 + 端口占用共同支撑的观察，
+/// **仅用于展示事实与缺项**：不得当作受控会话确认，也不得让 SSH 进入就绪。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortForwardStateView {
+    NotRequested,
+    Confirmed,
+    Observed,
+    Unconfirmed,
+    Invalidated,
+}
+
+impl PortForwardStateView {
+    /// 稳定的界面文本；不用于持久化或分支判断。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotRequested => "本次启动未配置转发",
+            Self::Confirmed => "已确认监听",
+            Self::Observed => "已观察到监听",
+            Self::Unconfirmed => "待确认",
+            Self::Invalidated => "已失效",
+        }
+    }
+
+    /// 只有已确认的状态才允许被界面说成“已建立”。
+    pub const fn is_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed)
+    }
+
+    /// 报告是否包含可监听的取证事实（供界面展示）。**不**表示 SSH 可登录，
+    /// 也**不**表示来源已被受控会话确认。
+    pub const fn is_usable(self) -> bool {
+        matches!(self, Self::Confirmed | Self::Observed)
+    }
+}
+
+/// 面向前端的回环转发报告。字段全部是取证事实：`pid` 与 `process_start_time`
+/// 证明归属到具体进程，`generation` 证明归属到受控运行代次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardReportView {
+    pub machine_id: MachineId,
+    pub generation: u64,
+    /// 启动证据来源的标签（运行会话/运行许可/安装阶段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start_time: Option<u64>,
+    pub rules: Vec<PortForwardRuleView>,
+    /// 可证明的事实（逐条）。
+    #[serde(default)]
+    pub facts: Vec<String>,
+    /// 缺失的条件（逐条）：界面必须展示，不能吞掉。
+    #[serde(default)]
+    pub missing: Vec<String>,
+    pub state: PortForwardStateView,
+    pub detail: String,
+    pub checked_at: taovm_domain::Timestamp,
+}
+
 /// Read-only storage facts the diagnostics panel may show. Absolute paths and
 /// credentials are deliberately absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,6 +955,51 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         request: &ImageDownloadRequest,
     ) -> Result<Option<PreservedDownload>, ServiceError>;
+
+    /// 回环转发报告（只读、要现场取证）。
+    ///
+    /// 合同：不得拿启动计划、ACK 或当前配置充当“已在监听”。实现必须按**启动时
+    /// 写入的证据**（受控会话 / 运行许可 / 安装记录）核对规则，并用真实独占绑定 +
+    /// 进程身份确认监听；失去控制通道时返回 `Observed` 并列出 `missing`（仅供展示，
+    /// **不得**用于确认 SSH 来源），进程退出、监听消失或端口被其它进程占用时返回
+    /// `Invalidated`。`Confirmed` 也不等于 SSH 可登录。
+    fn port_forward_report(&self, id: MachineId) -> Result<PortForwardReportView, ServiceError>;
+
+    /// 读取连接区域的只读快照。
+    ///
+    /// 合同：只读，不检测、不写记录。只有**受控会话确认**（`Confirmed`）的转发才能
+    /// 进入 `reported_forwards`；`Observed` 不得用于确认 NAT 来源。地址来源未确认时
+    /// 状态停在“来源未确认”并给出未核验项目，不能因为本机端口恰好应答就说成可用。
+    fn ssh_connection(&self, id: MachineId) -> Result<crate::SshConnectionView, ServiceError>;
+
+    /// 保存连接表单。指纹替换必须由应用层裁决两个独立确认，适配器不得旁路。
+    fn save_ssh_connection(
+        &self,
+        id: MachineId,
+        draft: crate::ConnectionDraft,
+    ) -> Result<crate::SshConnectionView, ServiceError>;
+
+    /// 保存并检测一次 SSH 服务应答。
+    ///
+    /// 合同：在后台执行器调用；只连接用户为这台来宾填写的单个端点，不扫描网段、
+    /// 不发送任何字节；取消时结果不落盘。没有已验证的地址来源时不建立连接。
+    fn probe_ssh_connection(
+        &self,
+        id: MachineId,
+        draft: crate::ConnectionDraft,
+        cancel: &CancelToken,
+    ) -> Result<crate::SshConnectionView, ServiceError>;
+
+    /// 记录一次用户确认（地址归属、指纹匹配、登录成功或清除登录）。
+    ///
+    /// 合同：确认只是用户声明，TaoVM 不代为握手/登录；登录确认必须建立在本次
+    /// 会话的指纹匹配之上。会话事实不落盘，重启即失效。
+    fn confirm_ssh_connection(
+        &self,
+        id: MachineId,
+        draft: crate::ConnectionDraft,
+        confirmation: crate::SshConfirmation,
+    ) -> Result<crate::SshConnectionView, ServiceError>;
 
     /// 来宾互通快照（只读，唯一的例外是清理失效通道）。
     ///
