@@ -1,0 +1,28 @@
+# @author kongweiguang
+#
+# 来宾剪贴板与文件数据面的状态机与限额。它不打开网络、不写系统剪贴板，
+# 只把「授权、限额、去重、取消与恢复」做成可单测的纯逻辑。
+
+[package]
+name = "taovm-transfer"
+description = "TaoVM 来宾剪贴板与文件传输数据面（有界、可取消、可恢复）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

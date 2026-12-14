@@ -12,6 +12,15 @@ members = [
     "crates/taovm-console",
     "crates/taovm-restore",
     "crates/taovm-install",
+    # P12 guest channel: protocol, guest data plane and the two guest-facing
+    # binaries. They are separate crates because the guest tool ships separately
+    # from the desktop app and must not link GPUI or the storage layer.
+    "crates/guest-protocol",
+    "crates/taovm-transfer",
+    "crates/taovm-transfer-session",
+    "crates/taovm-tools",
+    "crates/taovm-guest-host",
+    "crates/taovm-secure-store",
     "crates/taovm-desktop",
     "crates/taovm-manager",
     "crates/taovm-ui",
@@ -47,8 +56,42 @@ taovm-stambha = { path = "crates/taovm-stambha" }
 taovm-console = { path = "crates/taovm-console" }
 taovm-restore = { path = "crates/taovm-restore" }
 taovm-install = { path = "crates/taovm-install" }
+# The host pairing adapter is the only crate allowed to open a listener; the
+# application layer talks to it through a port so a use case cannot bind a socket.
+taovm-guest-host = { path = "crates/taovm-guest-host" }
+# 平台安全存储（Windows DPAPI）由宿主适配器与来宾工具共用；它只实现
+# `guest-protocol` 的 `SecureStore` 端口，不包含任何明文回退。
+taovm-secure-store = { path = "crates/taovm-secure-store" }
+guest-protocol = { path = "crates/guest-protocol" }
+taovm-transfer = { path = "crates/taovm-transfer" }
+taovm-transfer-session = { path = "crates/taovm-transfer-session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# P12 pairing authenticates with TLS 1.3 mutual certificates and channel-bound
+# HMACs. Every crate below is an established implementation: rustls/ring for the
+# handshake, rcgen only for the self-signed machine certificate, and RustCrypto
+# primitives for HKDF/HMAC/XChaCha20-Poly1305. No hand-rolled cipher is allowed.
+base64 = "0.22"
+chacha20poly1305 = { version = "0.11", features = ["alloc", "zeroize"] }
+hkdf = "0.12"
+hmac = "0.12"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+subtle = "2.6"
+# Certificate facts are parsed with the same DER reader the isolated P12 review
+# used; `verify` adds the self-signature check instead of trusting the chain.
+x509-parser = { version = "0.18", features = ["verify"] }
+zeroize = { version = "1", features = ["derive"] }
+# Protocol timestamps are wall-clock Unix milliseconds; the domain keeps its own
+# `Timestamp`, so this dependency never enters domain or application code.
+time = { version = "0.3", default-features = false, features = ["std"] }
+# Temporary directories in tests only: the guest data-plane tests must not touch
+# a shared path, and none of this is linked into the shipped desktop binary.
+tempfile = "3"
+# Sealing guest identities uses the OS keystore. DPAPI is the Windows adapter;
+# there is deliberately no portable fallback that would write a plaintext key.
+windows-dpapi = "0.2"
 # The host probe hashes runtime manifests and firmware files. `sha2` is the
 # RustCrypto implementation (Apache-2.0/MIT) already present in the lock through
 # other dependencies; pinning the same 0.10 line avoids a second impl.

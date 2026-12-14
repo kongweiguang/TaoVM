@@ -19,7 +19,7 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 14] = [
+const EXPECTED_MEMBERS: [&str; 20] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
@@ -30,12 +30,21 @@ const EXPECTED_MEMBERS: [&str; 14] = [
     "taovm-restore",
     "taovm-install",
     "taovm-host",
+    // P12 guest channel: the protocol crate is shared by the guest tool and the
+    // host adapter; the data-plane crates are guest-facing; `taovm-guest-host`
+    // is the only crate allowed to open a listener.
+    "guest-protocol",
+    "taovm-transfer",
+    "taovm-transfer-session",
+    "taovm-tools",
+    "taovm-guest-host",
+    "taovm-secure-store",
     "taovm-manager",
     "taovm-desktop",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 24] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 34] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -65,6 +74,9 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 24] = [
     ("taovm-install", "taovm-console"),
     // P09 reuses P07's BuildManifest reader and never copies IPSW parsing.
     ("taovm-restore", "taovm-images"),
+    // P12: the assembly layer is the only place that knows both the application
+    // port and the adapter that binds a listener. The UI never sees the adapter.
+    ("taovm-manager", "taovm-guest-host"),
     ("taovm-ui", "taovm-application"),
     ("taovm-ui", "taovm-domain"),
     ("taovm-application", "taovm-domain"),
@@ -73,6 +85,20 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 24] = [
     // The probe adapter implements the report contract; the dependency points at
     // the application layer, never at storage or the UI.
     ("taovm-host", "taovm-application"),
+    // Guest tool: protocol plus the opt-in data plane, no storage or UI.
+    ("taovm-tools", "guest-protocol"),
+    ("taovm-tools", "taovm-transfer"),
+    ("taovm-tools", "taovm-transfer-session"),
+    // Data plane wiring only depends on the authenticated session facts.
+    ("taovm-transfer-session", "guest-protocol"),
+    ("taovm-transfer-session", "taovm-transfer"),
+    // The host adapter uses the protocol authority; it must never depend on the
+    // application layer, storage, the UI or an engine.
+    ("taovm-guest-host", "guest-protocol"),
+    // Platform keystore adapter shared by the host service and the guest tool.
+    ("taovm-secure-store", "guest-protocol"),
+    ("taovm-guest-host", "taovm-secure-store"),
+    ("taovm-tools", "taovm-secure-store"),
 ];
 const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
 const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-infrastructure"];
@@ -80,7 +106,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 10] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 16] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -135,6 +161,8 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 10] = [
             "taovm-stambha",
             "taovm-restore",
             "taovm-install",
+            // 来宾配对适配器只由装配层引入，应用层经端口调用。
+            "taovm-guest-host",
             // Managed copies stream and hash next to the catalog and keep a
             // free-space reserve; these stay adapter concerns, not layer deps.
             "sha2",
@@ -179,6 +207,89 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 10] = [
             "taovm-restore",
             "taovm-stambha",
         ],
+    ),
+    // P12 protocol: cryptography is limited to reviewed implementations. This
+    // crate never opens a listener by itself (the host adapter does), so it has
+    // no platform package.
+    (
+        "guest-protocol",
+        &[
+            "chacha20poly1305",
+            "hkdf",
+            "hmac",
+            "rcgen",
+            "ring",
+            "rustls",
+            "serde",
+            "serde_json",
+            "sha2",
+            "subtle",
+            "thiserror",
+            "time",
+            "uuid",
+            "x509-parser",
+            "zeroize",
+        ],
+    ),
+    // Data plane: pure state machine and limits. No network, no clipboard handle.
+    (
+        "taovm-transfer",
+        &[
+            "base64",
+            "serde",
+            "serde_json",
+            "sha2",
+            "subtle",
+            "thiserror",
+            "uuid",
+        ],
+    ),
+    // Data plane wiring: authenticated facts in, bounded frames out.
+    (
+        "taovm-transfer-session",
+        &[
+            "guest-protocol",
+            "serde",
+            "serde_json",
+            "taovm-transfer",
+            "thiserror",
+            "uuid",
+        ],
+    ),
+    // Guest tool: no UI, no storage layer; platform keystore is shared with the
+    // host adapter and contains no plaintext fallback.
+    (
+        "taovm-tools",
+        &[
+            "guest-protocol",
+            "serde",
+            "serde_json",
+            "taovm-secure-store",
+            "taovm-transfer",
+            "taovm-transfer-session",
+            "time",
+            "uuid",
+            "zeroize",
+        ],
+    ),
+    // Host pairing adapter: the only crate that binds a loopback listener; the OS
+    // keystore is used through taovm-secure-store, and fs2 provides the per-machine
+    // owner lock that excludes offline revoke from a running channel.
+    (
+        "taovm-guest-host",
+        &[
+            "fs2",
+            "guest-protocol",
+            "sha2",
+            "taovm-secure-store",
+            "uuid",
+            "zeroize",
+        ],
+    ),
+    // Platform keystore adapter; it must never depend on the UI or storage layers.
+    (
+        "taovm-secure-store",
+        &["guest-protocol", "sha2", "windows-dpapi", "zeroize"],
     ),
 ];
 
@@ -232,9 +343,12 @@ const LAYER_FORBIDDEN_IMPORTS: [(&str, &[&str]); 3] = [
 
 /// Platform crates are reserved for the desktop adapter. Domain, application and
 /// infrastructure must stay portable so the same logic runs on Windows and macOS.
-const PLATFORM_PACKAGES: [&str; 8] = [
+const PLATFORM_PACKAGES: [&str; 9] = [
     "windows",
     "windows-sys",
+    // DPAPI is a Windows-only keystore API; it belongs to the host adapter and
+    // must never reach domain, application or infrastructure.
+    "windows-dpapi",
     "objc2",
     "cocoa",
     "gtk",
@@ -257,7 +371,7 @@ const FORBIDDEN_PACKAGES: [&str; 7] = [
 ];
 
 /// The UI crate must stay platform-neutral. Platform APIs belong to desktop.
-const UI_FORBIDDEN_DIRECT: [&str; 8] = PLATFORM_PACKAGES;
+const UI_FORBIDDEN_DIRECT: [&str; 9] = PLATFORM_PACKAGES;
 
 /// Imports the view layer must never contain. The probe adapter is a workspace
 /// crate, so the dependency-edge rule alone would allow `taovm-ui -> taovm-host`.
@@ -592,6 +706,11 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-restore",
         "taovm-install",
         "taovm-host",
+        "guest-protocol",
+        "taovm-transfer",
+        "taovm-transfer-session",
+        "taovm-guest-host",
+        "taovm-secure-store",
     ] {
         if !has_kind(name, "lib") {
             violations.push(format!("`{name}` 必须是 lib target"));
@@ -601,6 +720,14 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
                 "`{name}` 不应提供 bin target；入口保持 desktop/CLI/MCP 三处"
             ));
         }
+    }
+    // The guest tool is the one extra entry point in the workspace: it ships into
+    // the guest and must not be linkable as a library by the desktop layers.
+    if !has_kind("taovm-tools", "bin") {
+        violations.push("`taovm-tools` 必须提供 bin target".to_owned());
+    }
+    if has_kind("taovm-tools", "lib") {
+        violations.push("`taovm-tools` 不应提供 lib target；宿主侧经端口调用".to_owned());
     }
 }
 
@@ -976,6 +1103,12 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/taovm-install/src/lib.rs",
         "crates/taovm-download/src/lib.rs",
         "crates/taovm-host/src/lib.rs",
+        "crates/guest-protocol/src/lib.rs",
+        "crates/taovm-transfer/src/lib.rs",
+        "crates/taovm-transfer-session/src/lib.rs",
+        "crates/taovm-tools/src/main.rs",
+        "crates/taovm-guest-host/src/lib.rs",
+        "crates/taovm-secure-store/src/lib.rs",
         "crates/taovm-manager/src/lib.rs",
         "crates/taovm-ui/src/lib.rs",
         "crates/taovm-desktop/src/main.rs",
@@ -1159,6 +1292,62 @@ mod tests {
                     dependency("taovm-stambha", "stambha"),
                     dependency("taovm-restore", "restore"),
                     dependency("taovm-install", "install"),
+                    dependency("taovm-guest-host", "guest_host"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "guest-protocol",
+                vec![
+                    dependency("rustls", "rustls"),
+                    dependency("rcgen", "rcgen"),
+                    dependency("x509-parser", "x509"),
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-transfer",
+                vec![
+                    dependency("base64", "base64"),
+                    dependency("serde", "serde"),
+                    dependency("uuid", "uuid"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-transfer-session",
+                vec![
+                    dependency("guest-protocol", "protocol"),
+                    dependency("taovm-transfer", "transfer"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-tools",
+                vec![
+                    dependency("guest-protocol", "protocol"),
+                    dependency("taovm-secure-store", "secure_store"),
+                    dependency("taovm-transfer", "transfer"),
+                    dependency("taovm-transfer-session", "transfer_session"),
+                ],
+                &["bin"],
+            ),
+            workspace_package(
+                "taovm-guest-host",
+                vec![
+                    dependency("fs2", "fs2"),
+                    dependency("guest-protocol", "protocol"),
+                    dependency("taovm-secure-store", "secure_store"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-secure-store",
+                vec![
+                    dependency("guest-protocol", "protocol"),
+                    dependency("windows-dpapi", "dpapi"),
                 ],
                 &["lib"],
             ),

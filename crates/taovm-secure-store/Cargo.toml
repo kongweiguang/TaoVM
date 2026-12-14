@@ -1,0 +1,28 @@
+# @author kongweiguang
+#
+# 平台安全存储适配器：宿主配对服务与来宾 Tools 共用同一份实现。
+# Windows 使用 DPAPI；其他平台明确不可用，不提供明文或仅 ACL 的回退。
+
+[package]
+name = "taovm-secure-store"
+description = "TaoVM 平台安全存储适配器（Windows DPAPI）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+guest-protocol.workspace = true
+# 槽位名哈希只用于生成稳定的文件名；哈希不是安全边界，文件名本身不包含秘密。
+sha2.workspace = true
+# 解密结果与临时明文缓冲区在释放时清零。
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# DPAPI 是计划指定的 Windows 凭据保护方式。用它而不是"文件权限 + 自造密钥"，
+# 是因为后者在一个用户态进程被读取时就等于明文。
+windows-dpapi.workspace = true
+
+[lints]
+workspace = true

@@ -11,6 +11,7 @@
 pub mod cancel;
 pub mod console;
 pub mod error;
+pub mod guest;
 pub mod host;
 pub mod image;
 pub mod image_download;
@@ -31,6 +32,14 @@ pub use console::{
     ConsoleScreenshot, ConsoleSessionStatus, ConsoleStrokeKey,
 };
 pub use error::{ServiceError, ServiceErrorCode};
+pub use guest::{
+    GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestBootstrapStep, GuestChannelError,
+    GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
+    GuestInteropService, GuestInteropSnapshot, GuestPairedIdentity, GuestPairingCode,
+    GuestPairingStarted, GuestPairingWindow, GuestRevokeOutcome, GuestRevokeResult,
+    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestStepState,
+    RunSessionCredentialLedger, RunSessionCredentialQuery, RunSessionCredentialSink,
+};
 pub use image::{
     ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
     ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView, ImageMachineUsage,

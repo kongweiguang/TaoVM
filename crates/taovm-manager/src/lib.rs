@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod console;
+mod guest;
 mod image_download;
 pub mod images;
 pub mod install;
@@ -31,22 +32,25 @@ use std::{
 };
 use taovm_application::{
     CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus,
-    ControlResult, CreateMachineRequest, DisklessCheckResult, ImageDownloadObserver,
+    ControlResult, CreateMachineRequest, DisklessCheckResult, GuestInteropService,
+    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, ImageDownloadObserver,
     ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
     ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
     ObservationResult, OperationResult, PreservedDownload, RestoreInstallObserver,
     RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
-    RestorePrepareObserver, RestorePrepareResult, RuntimeImportRequest, RuntimeInspection,
-    RuntimeRegistration, ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    RestorePrepareObserver, RestorePrepareResult, RunSessionCredentialLedger,
+    RunSessionCredentialSink, RuntimeImportRequest, RuntimeInspection, RuntimeRegistration,
+    ServiceError, ServiceErrorCode, StartResult, StoreError, UpdateResult, WorkbenchBackend,
+    WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
-    ClientHolder, ClientKind, ConfigChange, ConfigField, ConfigValue, HostPlatform, Machine,
-    MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
+    ClientHolder, ClientKind, ConfigChange, ConfigField, ConfigValue, HostPlatform, LifecycleState,
+    Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
 };
+use taovm_guest_host::{GuestChannelService, GuestChannelSettings, PlatformStoreFactory};
 use taovm_infrastructure::{FileOperationLock, NoEngine, SqliteStore, SystemClock};
 
 /// Fatal startup failure. The desktop entry prints this and exits non-zero before
@@ -111,6 +115,8 @@ impl From<ServiceError> for ManagerError {
 pub struct Manager {
     backend: Arc<ManagerBackend>,
     data_root: PathBuf,
+    /// 引擎交付运行秘密的账本；与后端共用同一实例，供未来引擎适配器接线。
+    run_credentials: Arc<RunSessionCredentialLedger>,
 }
 
 impl Manager {
@@ -134,6 +140,10 @@ impl Manager {
             Arc::new(FileOperationLock::new(store.data_root().clone())),
             host,
         ));
+
+        // 运行秘密账本：引擎适配器在会话开始/结束时调用 sink；产品当前仍是
+        // `NoEngine`，所以配对前会因“没有交付的运行秘密”而阻断。
+        let ledger = Arc::new(RunSessionCredentialLedger::new());
 
         let recovery = service
             .recover(&CancelToken::new())
@@ -167,6 +177,7 @@ impl Manager {
             notices.push(format!("恢复跳过了损坏或有冲突的记录：{}", issue.message));
         }
 
+        let guest = build_guest_service(&data_root, store.clone(), ledger.clone())?;
         let backend = Arc::new(ManagerBackend {
             service,
             store,
@@ -179,8 +190,13 @@ impl Manager {
             active_installs: install::sessions(),
             active_downloads: Arc::new(Mutex::new(Vec::new())),
             coordination: Mutex::new(()),
+            guest,
         });
-        Ok(Self { backend, data_root })
+        Ok(Self {
+            backend,
+            data_root,
+            run_credentials: ledger,
+        })
     }
 
     /// Backend shared by the main window and child windows.
@@ -203,6 +219,39 @@ impl Manager {
     pub fn data_root(&self) -> &PathBuf {
         &self.data_root
     }
+
+    /// 引擎交付运行秘密的窄接口。
+    ///
+    /// 只应由引擎适配器在会话开始（`begin`）与结束（`end`）时调用；UI、CLI、
+    /// MCP 不得持有它。当前引擎是 `NoEngine`，不会交付任何秘密，配对因此保持
+    /// 禁用；这条接口就是接入真实引擎的唯一入口。
+    pub fn run_session_credential_sink(&self) -> Arc<dyn RunSessionCredentialSink> {
+        self.run_credentials.clone()
+    }
+}
+
+// In `Manager::open` above the guest service is built before the backend; the
+// helper stays next to the assembly so the data-root layout and the port wiring
+// cannot drift apart.
+fn build_guest_service(
+    data_root: &Path,
+    store: Arc<SqliteStore>,
+    ledger: Arc<RunSessionCredentialLedger>,
+) -> Result<Arc<GuestInteropService>, ManagerError> {
+    let settings = GuestChannelSettings::in_data_root(data_root);
+    // 通道根目录同时是每台机器的平台安全存储目录的父目录（`guest/<uuid>/`）。
+    let channel_root = settings.channel_root.clone();
+    let channels =
+        GuestChannelService::new(settings, Arc::new(PlatformStoreFactory::new(channel_root)))
+            .map_err(|error| {
+                ManagerError::new(error.to_string(), error.hint().map(str::to_owned))
+            })?;
+    let credentials = crate::guest::ManagerRunCredentials::new(store.clone(), ledger);
+    Ok(Arc::new(GuestInteropService::new(
+        store,
+        Arc::new(crate::guest::ManagerGuestHost::new(channels)),
+        Arc::new(credentials),
+    )))
 }
 
 /// Concrete backend. It is public so tests can inspect startup notices without
@@ -228,6 +277,8 @@ pub struct ManagerBackend {
     /// 安装完成自己的检查并插入，两边就同时写同一个卷。本锁只包住这条短临界区，
     /// 不跨越任何 I/O 或哈希；获取顺序固定为 gate → installs/downloads，不会反向。
     coordination: Mutex<()>,
+    /// 来宾互通用例：只在用户打开互通页或点击按钮时读取/启动通道。
+    guest: Arc<GuestInteropService>,
 }
 
 /// One download or managed copy that is currently writing to disk.
@@ -275,6 +326,23 @@ impl ManagerBackend {
     /// hold a stale view while a binding is created or removed.
     pub(crate) fn machine_list_for_usage(&self) -> Result<Vec<Machine>, ServiceError> {
         Ok(self.service.list_machines_report()?.machines)
+    }
+
+    /// 机器是否仍处于能拥有来宾通道的状态；读不到记录时返回 `None`。
+    ///
+    /// 只在停止请求被拒绝后使用：调用方仅当结果为 `Some(false)`（确认机器已
+    /// 不在运行/暂停）时才继续处理遗留通道；`None` 表示无法确认，按“可能仍在
+    /// 跑”处理，避免一次瞬时读失败就把一台正在运行的机器对应的通道关掉。
+    fn machine_running_state(&self, id: MachineId) -> Option<bool> {
+        self.machine_list_for_usage()
+            .ok()
+            .and_then(|machines| machines.into_iter().find(|machine| machine.id() == id))
+            .map(|machine| {
+                matches!(
+                    machine.state(),
+                    LifecycleState::Running | LifecycleState::Paused
+                )
+            })
     }
 
     /// Volume the machine database and every installation write to.
@@ -507,13 +575,45 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// Stop requires a generation so a stale window cannot stop a later boot.
+    ///
+    /// 来宾通道跟随虚拟机停止：机器已经不在运行时，继续抱着监听与会话会让
+    /// 界面显示“已连接”（应用用例对非运行状态也做了同样的抑制，这里是实际
+    /// 关掉端口与会话线程的地方）。
+    ///
+    /// 通道关不掉必须让调用方知道：这里不能吞掉 `channel_busy`。调用顺序仍是
+    /// 先停机器再停通道，所以错误文案要说清“虚拟机已停止、互通仍需处理”，并
+    /// 指向仍在持有端口的另一个 TaoVM 进程。
+    ///
+    /// 重复 stop（机器已不在运行）也在同一路径处理：只有确认机器已不在运行/
+    /// 暂停时才关闭遗留通道；停止被引擎拒绝但机器仍在跑时，关掉它正在用的
+    /// 通道会造成真正的断连。读不到记录时按“可能仍在跑”处理。
     fn stop_machine(
         &self,
         id: MachineId,
         expected_generation: u64,
     ) -> Result<ControlResult, ServiceError> {
-        self.service
+        match self
+            .service
             .stop_machine(id, expected_generation, Self::holder()?, &Self::cancel())
+        {
+            Ok(result) => {
+                if let Err(error) = self.guest.stop(id) {
+                    return Err(crate::guest::channel_stop_failed(error));
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                // 重复 stop（机器已不在运行）也要把互通说清楚。只有确认机器已不在
+                // 运行/暂停时才触碰通道：停止被引擎拒绝但机器仍在跑时，关掉它正在
+                // 使用的通道会造成真正的断连。读不到记录时按“可能仍在跑”处理。
+                if self.machine_running_state(id) == Some(false)
+                    && let Err(channel_error) = self.guest.stop(id)
+                {
+                    return Err(crate::guest::channel_stop_failed(channel_error));
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Pause hides reservation generation behind the application use case.
@@ -835,6 +935,46 @@ impl WorkbenchBackend for ManagerBackend {
         request: &ImageDownloadRequest,
     ) -> Result<Option<PreservedDownload>, ServiceError> {
         ManagerBackend::preserve_image_download(self, request)
+    }
+
+    /// 来宾互通快照：只读机器记录与通道内存状态，不启动任何东西。
+    fn guest_interop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.snapshot(id)
+    }
+
+    /// 用户主动发起的首次配对。前置条件（已观测运行 + 真实运行秘密）由应用层
+    /// 检查；这里不再放宽。
+    fn guest_begin_pairing(&self, id: MachineId) -> Result<GuestPairingStarted, ServiceError> {
+        self.guest.begin_pairing(id)
+    }
+
+    /// 关闭配对窗口；未启动时返回未启动快照而不是错误。
+    fn guest_cancel_pairing(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.cancel_pairing(id)
+    }
+
+    /// 撤销来宾指纹；返回是否实际移除（已撤销时为 no-op 结果）。
+    fn guest_revoke(
+        &self,
+        id: MachineId,
+        fingerprint: &str,
+    ) -> Result<GuestRevokeResult, ServiceError> {
+        self.guest.revoke(id, fingerprint)
+    }
+
+    /// 断线重连：恢复监听并沿用当前运行绑定。
+    fn guest_reconnect(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.reconnect(id)
+    }
+
+    /// 停止通道；持久身份保留。
+    fn guest_stop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.stop(id)
+    }
+
+    /// 重置本机通道身份；需要用户确认，且通道必须先停止。
+    fn guest_reset_identity(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.reset_identity(id)
     }
 }
 

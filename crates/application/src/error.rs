@@ -92,6 +92,12 @@ pub enum ServiceErrorCode {
     ConsoleInputRejected,
     /// 控制台取帧/截图失败；通道可能仍在，允许用户显式重试。
     ConsoleCaptureFailed,
+    /// 来宾配对需要已观测运行的虚拟机；非运行状态一律拒绝。
+    GuestNotRunning,
+    /// 来宾通道不可用：没有运行会话、后端未提供运行秘密、安全存储或监听失败。
+    GuestChannelUnavailable,
+    /// 来宾通道拒绝了请求（凭证错误、撤销、版本/能力不匹配等）。
+    GuestPairingFailed,
     Internal,
 }
 
@@ -139,6 +145,9 @@ impl ServiceErrorCode {
             Self::ConsoleUnavailable => "TAOVM_APP_CONSOLE_UNAVAILABLE",
             Self::ConsoleInputRejected => "TAOVM_APP_CONSOLE_INPUT_REJECTED",
             Self::ConsoleCaptureFailed => "TAOVM_APP_CONSOLE_CAPTURE_FAILED",
+            Self::GuestNotRunning => "TAOVM_APP_GUEST_NOT_RUNNING",
+            Self::GuestChannelUnavailable => "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
+            Self::GuestPairingFailed => "TAOVM_APP_GUEST_PAIRING_FAILED",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

@@ -30,6 +30,8 @@ taovm-infrastructure.workspace = true
 taovm-stambha.workspace = true
 taovm-restore.workspace = true
 taovm-install.workspace = true
+# 来宾配对适配器：唯一会绑定回环监听的组件，只由装配层引入。
+taovm-guest-host.workspace = true
 
 [dev-dependencies]
 # Manager tests build a tiny synthetic IPSW and exercise corrupted catalog/machine

@@ -1,0 +1,27 @@
+# @author kongweiguang
+#
+# 把数据面接到已认证的 P12 会话上。该层只接受认证后的会话事实（会话标识、
+# 能力交集），不接受对端自报的机器或代次。
+
+[package]
+name = "taovm-transfer-session"
+description = "TaoVM 认证通道上的剪贴板与文件传输接线"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+guest-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+taovm-transfer.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

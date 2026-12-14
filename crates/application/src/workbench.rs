@@ -15,6 +15,7 @@
 
 use crate::cancel::CancelToken;
 use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
+use crate::guest::{GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult};
 use crate::host::{HostProbeRequest, HostReport};
 use crate::image::{
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
@@ -676,6 +677,45 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         request: &ImageDownloadRequest,
     ) -> Result<Option<PreservedDownload>, ServiceError>;
+
+    /// 来宾互通快照（只读，唯一的例外是清理失效通道）。
+    ///
+    /// 合同：读机器记录与通道状态；不启动虚拟机、不开启通道、不生成配对码、
+    /// 不写密钥存储。通道绑定的运行代次与当前已确认会话不符（或机器已不在
+    /// 运行/暂停）时，实现应关闭这条旧通道；关不掉时不得把它的监听/会话/
+    /// 配对窗口当成现状。未运行或没有运行会话时，快照用 blockers 与
+    /// bootstrap 步骤说明原因，不得返回一个看似可用的通道。
+    fn guest_interop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 用户主动发起的首次配对（或重新生成配对码）。
+    ///
+    /// 合同：只能在你已观测运行的虚拟机上执行；运行秘密必须来自真实运行会话，
+    /// 实现不得自行生成。返回的配对码只在界面显示一次，不进入日志、文件或命令行。
+    fn guest_begin_pairing(&self, id: MachineId) -> Result<GuestPairingStarted, ServiceError>;
+
+    /// 关闭当前配对窗口；通道未启动时视为空操作。
+    fn guest_cancel_pairing(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 撤销一个已配对的来宾指纹。撤销写持久注册表；失败不得当作已撤销。
+    ///
+    /// 对已撤销指纹必须返回 `AlreadyRevoked` 状态，界面不得提示成功。
+    fn guest_revoke(
+        &self,
+        id: MachineId,
+        fingerprint: &str,
+    ) -> Result<GuestRevokeResult, ServiceError>;
+
+    /// 断线重连：恢复回环监听。已配对来宾用同一持久身份重建会话，不需要重新配对。
+    fn guest_reconnect(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 重置本机通道身份与配对记录（用户确认后的恢复路径）。
+    ///
+    /// 合同：通道运行中必须拒绝；重置后所有来宾需要重新用一次性码配对。
+    /// 实现不得因此放宽任何认证要求。
+    fn guest_reset_identity(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 停止来宾通道。不删除持久身份与配对记录；重新启动后可继续使用。
+    fn guest_stop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
 }
 
 #[cfg(test)]

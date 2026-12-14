@@ -14,6 +14,7 @@ mod config;
 mod dialogs;
 pub(crate) mod images;
 mod installation;
+mod interop;
 mod overview;
 mod shell;
 mod sidebar;
@@ -218,6 +219,8 @@ pub struct Workbench {
     rename_error: Option<UiError>,
     config: Option<ConfigEditor>,
     installation: installation::InstallationPanel,
+    /// 互通页取景器：只在用户打开互通页或执行互通动作时使用。
+    interop: interop::InteropPanel,
     toast: Option<Toast>,
     toast_generation: u64,
     pref_save_in_flight: bool,
@@ -413,6 +416,7 @@ impl Workbench {
             rename_error: None,
             config: None,
             installation: installation::InstallationPanel::default(),
+            interop: interop::InteropPanel::default(),
             toast: None,
             toast_generation: 0,
             pref_save_in_flight: false,

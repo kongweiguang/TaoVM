@@ -1,0 +1,2212 @@
+// @author kongweiguang
+
+//! 产品宿主配对服务（P12c）。
+//!
+//! 这个 crate 是产品里**唯一**会绑定监听的来宾协作适配器，负责把
+//! [`guest_protocol::host::HostAuthority`] 接到真实运行会话与平台安全存储上。
+//!
+//! 授权模型（不可放宽的约束）：
+//!
+//! 1. **只在回环监听。** `127.0.0.1` 是写死的，没有"允许局域网/桥接地址"的
+//!    开关。来宾要通过 NAT 端口转发或宿主的受限转发访问回环端口，不能直接
+//!    从局域网打到宿主。
+//! 2. **运行秘密只来自真实运行会话。** 服务不生成、不缓存、不持久化
+//!    `run_secret`；调用方每次启动都必须从 application 端口拿到它。没有真实
+//!    后端会话时，上层根本拿不到凭据，配对保持"未就绪"，而不是伪造一个绑定。
+//! 3. **持久身份只进平台安全存储。** Windows 使用 DPAPI 用户范围；没有平台
+//!    安全存储时服务直接报"不可用"，不退回明文文件。
+//! 4. **目标机器就是这台虚拟机的 UUID。** 配对注册表只接受该 UUID 的身份，
+//!    其他机器即使在窗口期内也无法被登记。
+//! 5. **只暴露配对/连接状态。** 剪贴板与文件数据面（P13）尚未接入，因此这里
+//!    不声明任何传输能力；工具端即使启用也会因能力交集缺失而被拒绝，不会
+//!    出现"界面上写了可传输、实际收到数据帧就断线"的状态。
+//!
+//! 线程模型：一个每机器一个的 accept 线程 + 每连接一个 serve 线程。停止时置
+//! 停止标志并 join；单次会话会在心跳轮询切片（≤500ms）内退出。握手阶段的
+//! 等待受 `handshake_timeout` 限制，所以 `stop` 的最坏耗时以该超时为上限，
+//! 调用方应放在后台执行器上。
+//!
+//! 注册表一致性：已配对来宾的列表与撤销**不依赖**运行中的通道。适配器在
+//! 通道未启动时直接从平台安全存储读取注册表（离线视图），并用每台机器的
+//! owner 锁与 `start` 互斥；运行中的通道则通过 `HostAuthority` 的内存状态
+//! 撤销。这样应用重启后仍能看见并撤销既有配对，而不会把陈旧内存当成事实。
+
+pub use taovm_secure_store::{HOST_UUID_SLOT, PlatformSecretStore, is_platform_unsupported};
+
+/// 通道数据根的目录名；每台虚拟机在 `<数据根>/guest/<uuid>/` 下拥有独立身份。
+pub const CHANNEL_DIR: &str = "guest";
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
+
+use fs2::FileExt;
+use guest_protocol::crypto::RunSecret;
+use guest_protocol::error::ProtocolError;
+use guest_protocol::host::{
+    HostAuthority, HostRegistryFile, PairedGuestRecord, ServeOutcome, ServeReport,
+};
+use guest_protocol::identity::{Fingerprint, IdentityRole, identity_slot};
+use guest_protocol::pairing::PairingToken;
+use guest_protocol::secure_store::{SecureStore, StoreError};
+use guest_protocol::session::ChannelPolicy;
+use guest_protocol::wire::unix_ms_now;
+use guest_protocol::{SessionDataContext, SessionObserver};
+use uuid::Uuid;
+
+/// 锁中毒恢复：一个持有者的 panic 不应让整个通道永久不可用。
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 打开平台安全存储的工厂端口。
+///
+/// 端口存在的原因：应用层用例必须能在没有安全存储的平台上返回明确阻断原因，
+/// 而不是直接得到一个文件路径实现；测试也只注入内存工厂，不触碰真实系统。
+pub trait SecretStoreFactory: Send + Sync {
+    /// 为某台虚拟机打开（必要时创建）专属存储。同一机器的多次调用必须
+    /// 指向同一目录，否则重启后身份会"丢失"。
+    fn open(&self, machine: Uuid) -> Result<Box<dyn SecureStore>, StoreError>;
+}
+
+/// 产品工厂：每台虚拟机一个平台安全存储目录。
+#[derive(Debug, Clone)]
+pub struct PlatformStoreFactory {
+    channel_root: PathBuf,
+}
+
+impl PlatformStoreFactory {
+    /// 以数据根下的 `guest/` 目录作为通道根。
+    pub fn new(channel_root: impl Into<PathBuf>) -> Self {
+        Self {
+            channel_root: channel_root.into(),
+        }
+    }
+}
+
+impl SecretStoreFactory for PlatformStoreFactory {
+    /// 机器 UUID 只以规范形式作为目录名，避免调用方传路径片段。
+    fn open(&self, machine: Uuid) -> Result<Box<dyn SecureStore>, StoreError> {
+        let root = self.channel_root.join(machine.hyphenated().to_string());
+        Ok(Box::new(PlatformSecretStore::open(root)?))
+    }
+}
+
+/// 每台机器一份的通道 owner 锁。
+///
+/// 持有者代表"这台机器的通道与注册表内存状态"；`start` 与离线撤销都必须在
+/// 该锁内进行，否则关闭的注册表可能覆盖运行中通道的配对变更。锁是 OS 文件锁，
+/// 进程崩溃时由操作系统释放，不需要超时或 PID 清理。
+struct ChannelOwnerLock {
+    _file: std::fs::File,
+}
+
+impl ChannelOwnerLock {
+    /// 尝试获取独占锁；已被另一个通道/实例持有时返回可重试错误。
+    fn try_acquire(root: &Path) -> Result<Self, GuestHostError> {
+        std::fs::create_dir_all(root).map_err(|_| GuestHostError::store_failed())?;
+        let path = root.join("channel.owner.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|_| GuestHostError::store_failed())?;
+        file.try_lock_exclusive()
+            .map_err(|_| GuestHostError::channel_busy())?;
+        Ok(Self { _file: file })
+    }
+}
+
+/// 通道设置。
+#[derive(Debug, Clone)]
+pub struct GuestChannelSettings {
+    /// 通道根目录，通常是 `<数据根>/guest`；每台机器在其中拥有自己的子目录。
+    pub channel_root: PathBuf,
+    /// 协议策略（心跳、握手/帧超时、配对窗口与并发上限）。
+    pub policy: ChannelPolicy,
+}
+
+impl GuestChannelSettings {
+    /// 在数据根下建立默认设置。策略使用协议库审核过的默认值，不在产品里
+    /// 另设一套"更宽松"的时间参数。
+    pub fn in_data_root(data_root: impl AsRef<std::path::Path>) -> Self {
+        Self {
+            channel_root: data_root.as_ref().join(CHANNEL_DIR),
+            policy: ChannelPolicy::DEFAULT,
+        }
+    }
+}
+
+/// 本次运行的绑定参数：宿主权威代次与运行秘密。
+///
+/// 秘密不实现 `Clone`，`Debug` 固定打码，离开作用域即清零。它不写入磁盘，
+/// 也不出现在错误、日志或界面文本中。
+pub struct RunBinding {
+    generation: u64,
+    secret: [u8; 32],
+}
+
+impl RunBinding {
+    /// 构造绑定参数；代次 0 没有语义（域里运行代次从 1 开始）。
+    pub fn new(generation: u64, secret: [u8; 32]) -> Result<Self, GuestHostError> {
+        if generation == 0 {
+            return Err(GuestHostError::invalid_input(
+                "运行代次必须大于 0",
+                "运行代次来自真实运行会话；不要自行构造",
+            ));
+        }
+        Ok(Self { generation, secret })
+    }
+
+    /// 宿主权威运行代次。
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 交给协议库的运行秘密副本；原缓冲区随 `self` 一起清零。
+    fn secret_bytes(&self) -> [u8; 32] {
+        self.secret
+    }
+
+    /// 运行绑定摘要：`SHA-256(domain || generation || secret)`。
+    ///
+    /// 适配器只保留摘要，不保留秘密；用它判断“同代次是否仍是同一次运行”。
+    /// 域分隔前缀避免与其他 SHA-256 用途互换。
+    fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"taovm-run-binding-v1");
+        hasher.update(self.generation.to_be_bytes());
+        hasher.update(self.secret);
+        hasher.finalize().into()
+    }
+}
+
+impl fmt::Debug for RunBinding {
+    /// 只输出代次，绝不输出秘密。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RunBinding")
+            .field("generation", &self.generation)
+            .field("secret", &"«redacted»")
+            .finish()
+    }
+}
+
+impl Drop for RunBinding {
+    /// 绑定参数只在启动通道的瞬间存在，用完立即清零。
+    fn drop(&mut self) {
+        self.secret.fill(0);
+    }
+}
+
+/// 监听状态。`Failed` 保留原因，界面必须显示它而不是回到"未启动"。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenerState {
+    /// 尚未为这台机器启动通道。
+    Stopped,
+    /// 正在回环地址上监听。
+    Listening(SocketAddr),
+    /// 绑定失败或 accept 线程因错误退出。
+    Failed(String),
+}
+
+/// 配对窗口摘要（不含凭证）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairingWindowView {
+    /// 距离过期的毫秒数。
+    pub expires_in_ms: u64,
+    /// 剩余失败额度。
+    pub attempts_left: u32,
+}
+
+/// 一次性配对码。
+///
+/// `code_hex` 是 64 位十六进制凭证；`grouped()` 只用于显示可读性。
+/// `Debug` 固定打码：它仍然是能完成配对的秘密，只是必须让用户看到一次。
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingOffer {
+    /// 规范十六进制形式（无分隔符）。
+    pub code_hex: String,
+    /// 窗口剩余毫秒。
+    pub expires_in_ms: u64,
+    /// 剩余失败额度。
+    pub attempts_left: u32,
+}
+
+impl PairingOffer {
+    /// 四位一组、`-` 分隔的展示形式；用户输入时需去掉分隔符。
+    pub fn grouped(&self) -> String {
+        let mut grouped = String::with_capacity(self.code_hex.len() + self.code_hex.len() / 4);
+        for (index, chunk) in self.code_hex.as_bytes().chunks(4).enumerate() {
+            if index > 0 {
+                grouped.push('-');
+            }
+            grouped.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        }
+        grouped
+    }
+}
+
+impl fmt::Debug for PairingOffer {
+    /// 只显示窗口信息，避免配对码被调试输出或日志记录。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PairingOffer")
+            .field("code", &"«redacted»")
+            .field("expires_in_ms", &self.expires_in_ms)
+            .field("attempts_left", &self.attempts_left)
+            .finish()
+    }
+}
+
+/// 已配对来宾（持久记录视图）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedGuestView {
+    /// 来宾机器 UUID，等于本虚拟机 UUID。
+    pub machine_uuid: Uuid,
+    /// 来宾证书指纹（SPKI SHA-256，小写十六进制）。
+    pub fingerprint: String,
+    /// 配对标识。
+    pub pairing_id: Uuid,
+    /// 配对时间（Unix 毫秒）。
+    pub paired_at_unix_ms: u64,
+    /// 配对时协商的协议主/次版本。
+    pub protocol_major: u16,
+    /// 配对时协商的协议次版本。
+    pub protocol_minor: u16,
+    /// 配对时协商的能力名。
+    pub capabilities: Vec<String>,
+}
+
+/// 一条连接（进行中或最近结束）的已认证事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSessionView {
+    /// P12 会话标识。
+    pub session_id: Uuid,
+    /// 对端机器 UUID。
+    pub peer_machine_uuid: Uuid,
+    /// 对端证书指纹。
+    pub peer_fingerprint: String,
+    /// 协商后协议主版本。
+    pub protocol_major: u16,
+    /// 协商后协议次版本。
+    pub protocol_minor: u16,
+    /// 协商后的能力交集。
+    pub capabilities: Vec<String>,
+    /// 宿主本次运行代次。
+    pub host_generation: u64,
+    /// 会话建立时间（Unix 毫秒）。
+    pub opened_at_unix_ms: u64,
+    /// 会话结束时间；仍在进行时为 `None`。
+    pub closed_at_unix_ms: Option<u64>,
+    /// 关闭原因码；仍在进行时为 `None`。
+    pub close_reason: Option<&'static str>,
+    /// 本次会话收到的心跳数；进行中为 0。
+    pub heartbeats: u64,
+}
+
+impl ChannelSessionView {
+    /// 是否仍在进行。
+    pub fn is_open(&self) -> bool {
+        self.closed_at_unix_ms.is_none()
+    }
+}
+
+/// 最近一次失败：稳定码 + 用户下一步动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelFailureView {
+    /// 协议或适配器稳定错误码（例如 `run_binding_mismatch`）。
+    pub code: String,
+    /// 给用户的下一步动作。
+    pub action: String,
+    /// 发生时间（Unix 毫秒）。
+    pub at_unix_ms: u64,
+}
+
+/// 一台机器的通道状态快照。所有字段都是"已经发生的事实"，没有推断值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestHostStatus {
+    /// 监听状态。
+    pub listener: ListenerState,
+    /// 本通道宿主身份 UUID。
+    pub host_uuid: Option<Uuid>,
+    /// 宿主权威运行代次。
+    pub run_generation: Option<u64>,
+    /// 当前配对窗口。
+    pub pairing: Option<PairingWindowView>,
+    /// 已配对来宾；通道未启动时来自平台安全存储的离线视图。
+    pub paired_guests: Vec<PairedGuestView>,
+    /// 进行中或最近结束的会话。
+    pub session: Option<ChannelSessionView>,
+    /// 最近一次失败。
+    pub last_failure: Option<ChannelFailureView>,
+    /// 离线读取注册表失败的原因（安全存储不可用/记录损坏）；
+    /// 有值时 `paired_guests` 不能当成"没有配对"来展示。
+    pub registry_error: Option<String>,
+}
+
+impl GuestHostStatus {
+    /// 未启动时的状态：不包含任何"已配对/已连接"的推断。
+    pub fn stopped() -> Self {
+        Self {
+            listener: ListenerState::Stopped,
+            host_uuid: None,
+            run_generation: None,
+            pairing: None,
+            paired_guests: Vec::new(),
+            session: None,
+            last_failure: None,
+            registry_error: None,
+        }
+    }
+
+    /// 判断是否在监听（供适配器内部与测试使用）。
+    pub fn is_listening(&self) -> bool {
+        matches!(self.listener, ListenerState::Listening(_))
+    }
+}
+
+/// 适配器错误。`code` 稳定，`message`/`hint` 面向用户且不含秘密。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestHostError {
+    code: &'static str,
+    message: String,
+    hint: Option<String>,
+}
+
+impl GuestHostError {
+    /// 构造带稳定码的错误。
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    /// 附加下一步动作。
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// 该机器还没有启动通道。
+    pub fn not_started() -> Self {
+        Self::new("channel_not_started", "来宾通道尚未在这台虚拟机上启动")
+            .with_hint("先让虚拟机处于已观测的运行状态，再由用户发起配对")
+    }
+
+    /// 通道存在但没有可用的监听地址。
+    pub fn not_listening() -> Self {
+        Self::new("channel_not_listening", "来宾通道当前没有监听地址")
+            .with_hint("查看通道错误后重试启动；不会回退到非回环监听")
+    }
+
+    /// 平台没有安全存储实现。
+    pub fn store_unavailable() -> Self {
+        Self::new(
+            "secure_store_unavailable",
+            "当前平台没有可用的系统安全存储适配",
+        )
+        .with_hint("Windows 使用 DPAPI；macOS Keychain 适配尚未接入，配对保持未就绪")
+    }
+
+    /// 安全存储读写出错（文件损坏、权限或解封失败）。
+    pub fn store_failed() -> Self {
+        Self::new("secure_store_failed", "持久身份或配对记录无法读写")
+            .with_hint("检查数据目录权限；损坏的身份需要重新配对，不会被静默覆盖")
+    }
+
+    /// 本机通道 UUID 槽无法读取（跨机/跨用户复制数据根后 DPAPI 无法解密）。
+    pub fn host_uuid_corrupt() -> Self {
+        Self::new(
+            "host_uuid_corrupt",
+            "本机通道 UUID 槽无法解密或格式无效",
+        )
+        .with_hint("常见于数据根来自另一台机器或另一个 Windows 用户；确认后重置本机通道身份（会删除宿主身份与配对记录），再重新配对")
+    }
+
+    /// 离线读取/修改配对注册表失败。
+    pub fn registry_failed(code: &str) -> Self {
+        Self::new("registry_failed", format!("配对注册表不可用：{code}"))
+            .with_hint("检查数据目录与安全存储；损坏时可在确认后重置本机通道身份")
+    }
+
+    /// 打开宿主权威失败（证书或注册表不满足约束）。
+    pub fn open_failed(detail: &'static str) -> Self {
+        Self::new("channel_open_failed", format!("无法建立宿主权威：{detail}"))
+            .with_hint("删除损坏的本机通道身份后重新配对；不要手工编辑密封文件")
+    }
+
+    /// 宿主身份槽不见了，但已配对记录仍在。
+    ///
+    /// 这种情况下不能新建身份：旧来宾钉住的是旧指纹，新身份会让它们全部
+    /// 无法连接，而界面却看不到任何变化。只能由用户确认后显式重置。
+    pub fn identity_missing() -> Self {
+        Self::new(
+            "host_identity_missing",
+            "本机宿主身份缺失，但仍有已配对来宾记录",
+        )
+        .with_hint(
+            "确认后重置本机通道身份（会删除宿主身份与全部配对记录），再用新配对码重新配对；TaoVM 不会自动生成新身份",
+        )
+    }
+
+    /// 绑定回环端口失败。
+    pub fn bind_failed() -> Self {
+        Self::new("listener_bind_failed", "无法在回环地址上监听")
+            .with_hint("检查本机端口资源与安全软件；TaoVM 不会改为对局域网监听")
+    }
+
+    /// 通道或注册表正被另一个通道/实例占用。
+    pub fn channel_busy() -> Self {
+        Self::new(
+            "channel_busy",
+            "这台虚拟机的通道或注册表正被另一个运行中的通道占用",
+        )
+        .with_hint("先停止那个通道，或等当前操作结束后重试")
+    }
+
+    /// 重置本机通道身份前必须先停止通道。
+    pub fn reset_requires_stop() -> Self {
+        Self::new(
+            "reset_requires_stop",
+            "通道仍在运行，不能在此刻重置本机身份",
+        )
+        .with_hint("先停止通道；重置会让所有已配对来宾需要重新配对")
+    }
+
+    /// 重置本机通道身份失败。
+    pub fn reset_failed(code: &str) -> Self {
+        Self::new("reset_failed", format!("无法重置本机通道身份：{code}"))
+            .with_hint("检查数据目录权限与安全存储状态后重试")
+    }
+
+    /// 配对窗口无法开启。
+    pub fn pairing_failed(code: &str) -> Self {
+        Self::new("pairing_failed", format!("配对窗口无法开启：{code}"))
+            .with_hint("重新生成配对码；协议错误码见通道最后错误")
+    }
+
+    /// 撤销失败。
+    pub fn revoke_failed(code: &str) -> Self {
+        Self::new("revoke_failed", format!("撤销来宾失败：{code}"))
+            .with_hint("刷新状态；只能撤销本机已登记的来宾指纹")
+    }
+
+    /// 入参不合法。
+    pub fn invalid_input(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self::new("invalid_input", message).with_hint(hint)
+    }
+
+    /// 稳定错误码。
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// 面向用户的说明。
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// 可执行的下一步。
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// 从协议错误折叠为适配器错误；保留协议码，供界面显示"最后错误"。
+    fn from_protocol(error: &ProtocolError) -> Self {
+        Self::new(
+            "protocol_rejected",
+            format!("协议层拒绝了本次请求：{}", error.code()),
+        )
+        .with_hint(error.user_action())
+    }
+}
+
+impl fmt::Display for GuestHostError {
+    /// 稳定码 + 用户文本，便于日志与界面复用同一形式。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)?;
+        if let Some(hint) = &self.hint {
+            write!(formatter, "（{hint}）")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for GuestHostError {}
+
+/// 进行中的会话（尚未结束）。
+struct LiveSession {
+    view: ChannelSessionView,
+}
+
+/// 每台机器的会话监视：只记录已认证事实。
+#[derive(Default)]
+struct Monitor {
+    live: Option<LiveSession>,
+    last_session: Option<ChannelSessionView>,
+    last_failure: Option<ChannelFailureView>,
+}
+
+/// 会话观察者：先记录"连接已建立"，再把关闭原因补进报告记录的同一行。
+struct ChannelObserver {
+    monitor: Arc<Mutex<Monitor>>,
+}
+
+impl SessionObserver for ChannelObserver {
+    /// 记录协商结果；这些字段都来自 P12 认证与协商，不来自对端自报。
+    fn on_open(&mut self, context: &SessionDataContext) {
+        let mut monitor = lock(&self.monitor);
+        monitor.live = Some(LiveSession {
+            view: ChannelSessionView {
+                session_id: context.session_id,
+                peer_machine_uuid: context.peer.machine_uuid,
+                peer_fingerprint: context.peer.fingerprint.as_str().to_owned(),
+                protocol_major: context.protocol.major,
+                protocol_minor: context.protocol.minor,
+                capabilities: context.capabilities.clone(),
+                host_generation: context.host_generation,
+                opened_at_unix_ms: unix_ms_now(),
+                closed_at_unix_ms: None,
+                close_reason: None,
+                heartbeats: 0,
+            },
+        });
+    }
+
+    /// 会话结束时先释放"进行中"状态；关闭原因由随后的 `ServeReport` 补上，
+    /// 因为协议层在 `on_close` 时不提供原因。
+    fn on_close(&mut self) {
+        let mut monitor = lock(&self.monitor);
+        if let Some(mut live) = monitor.live.take() {
+            live.view.closed_at_unix_ms = Some(unix_ms_now());
+            monitor.last_session = Some(live.view);
+        }
+    }
+}
+
+/// 一台机器的通道。
+struct Channel {
+    host_uuid: Uuid,
+    run_generation: u64,
+    /// 运行绑定的摘要（`SHA-256(domain || generation || secret)`）。
+    ///
+    /// 不存秘密本体：只用来判断“同代次是否仍是同一次运行”。代次相同但秘密
+    /// 不同（旧库恢复/引擎复用代次）必须重建通道，否则会静默保留旧绑定，
+    /// 让来宾把运行绑定错误当成身份/权限问题。
+    binding_digest: [u8; 32],
+    /// 持有到通道结束；与离线撤销/另一实例的启动互斥。
+    _owner: ChannelOwnerLock,
+    authority: Arc<HostAuthority>,
+    stop: Arc<AtomicBool>,
+    listener_addr: Option<SocketAddr>,
+    listener_error: Arc<Mutex<Option<String>>>,
+    accept: Option<JoinHandle<()>>,
+    monitor: Arc<Mutex<Monitor>>,
+}
+
+impl Channel {
+    /// 把内部状态折叠成界面可用的快照。
+    fn status(&self) -> GuestHostStatus {
+        let listener_error = lock(&self.listener_error).clone();
+        let listener = match (listener_error, self.listener_addr) {
+            (Some(error), _) => ListenerState::Failed(error),
+            (None, Some(addr)) => ListenerState::Listening(addr),
+            (None, None) => ListenerState::Failed("监听地址不可用".to_owned()),
+        };
+        let monitor = lock(&self.monitor);
+        let session = monitor
+            .live
+            .as_ref()
+            .map(|live| live.view.clone())
+            .or_else(|| monitor.last_session.clone());
+        GuestHostStatus {
+            listener,
+            host_uuid: Some(self.host_uuid),
+            run_generation: Some(self.run_generation),
+            pairing: self.authority.pairing_info().map(|info| PairingWindowView {
+                expires_in_ms: info.expires_in_ms,
+                attempts_left: info.attempts_left,
+            }),
+            paired_guests: self
+                .authority
+                .paired_guest_records()
+                .into_iter()
+                .map(paired_guest_view)
+                .collect(),
+            session,
+            last_failure: monitor.last_failure.clone(),
+            registry_error: None,
+        }
+    }
+
+    /// 停止监听并等待线程退出。
+    ///
+    /// `stop` 的代价有上界：accept 线程每 10ms 检查标志，会话线程在每个心跳
+    /// 轮询切片（≤500ms）检查标志，握手阶段受 `handshake_timeout` 限制。
+    /// 通道一拆除，owner 锁与内存注册表一起释放；之后的状态必须重新从
+    /// 安全存储读取。
+    fn shutdown(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.authority.disarm_pairing();
+        if let Some(handle) = self.accept {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 配对注册记录 → 视图。
+fn paired_guest_view(record: PairedGuestRecord) -> PairedGuestView {
+    PairedGuestView {
+        machine_uuid: record.guest.machine_uuid,
+        fingerprint: record.guest.fingerprint.as_str().to_owned(),
+        pairing_id: record.pairing_id,
+        paired_at_unix_ms: record.paired_at_unix_ms,
+        protocol_major: record.protocol.major,
+        protocol_minor: record.protocol.minor,
+        capabilities: record.capabilities,
+    }
+}
+
+/// 会话报告 → 结束态视图。
+///
+/// 成功配对不是数据会话，不产生连接行；否则界面会把"刚配对"显示成
+/// "有一条连接已结束"。
+fn session_from_report(report: &ServeReport, opened_at_unix_ms: u64) -> Option<ChannelSessionView> {
+    let peer = report.peer.as_ref()?;
+    let session_id = report.session_id?;
+    let protocol = report.protocol?;
+    let reason = match report.outcome {
+        ServeOutcome::SessionClosed { reason } => reason.code(),
+        ServeOutcome::Paired { .. } => return None,
+    };
+    Some(ChannelSessionView {
+        session_id,
+        peer_machine_uuid: peer.machine_uuid,
+        peer_fingerprint: peer.fingerprint.as_str().to_owned(),
+        protocol_major: protocol.major,
+        protocol_minor: protocol.minor,
+        capabilities: report.capabilities.clone(),
+        host_generation: report.host_generation,
+        opened_at_unix_ms,
+        closed_at_unix_ms: Some(unix_ms_now()),
+        close_reason: Some(reason),
+        heartbeats: report.heartbeats,
+    })
+}
+
+/// 一条连接的完整处理：认证、会话、记录。
+///
+/// 失败原因写入监视器而不是只留在日志里：界面要显示"最后错误"，
+/// 而且 `busy`、`run_binding_mismatch`、`pairing_token_mismatch` 的处理方式
+/// 完全不同。
+fn serve_connection(
+    authority: Arc<HostAuthority>,
+    tcp: TcpStream,
+    stop: Arc<AtomicBool>,
+    monitor: Arc<Mutex<Monitor>>,
+) {
+    let mut observer = ChannelObserver {
+        monitor: Arc::clone(&monitor),
+    };
+    let result = authority.serve_with_observer(tcp, stop, &mut observer);
+    match result {
+        Ok(report) => {
+            let mut guard = lock(&monitor);
+            guard.last_failure = None;
+            // 打开时间由 `on_open` 记录；这里只拿同一会话的那一行进行补全，
+            // 不能用"此刻"覆盖，否则界面上的连接时长会偏差一次会话。
+            let opened_at = guard
+                .last_session
+                .as_ref()
+                .filter(|session| report.session_id == Some(session.session_id))
+                .map(|session| session.opened_at_unix_ms)
+                .unwrap_or_else(unix_ms_now);
+            if let Some(view) = session_from_report(&report, opened_at) {
+                guard.last_session = Some(view);
+            }
+        }
+        Err(error) => {
+            let mut guard = lock(&monitor);
+            // 认证失败但会话已建立（例如撤销）时，保留结束态会话行。
+            if let Some(mut live) = guard.live.take() {
+                live.view.closed_at_unix_ms = Some(unix_ms_now());
+                guard.last_session = Some(live.view);
+            }
+            guard.last_failure = Some(ChannelFailureView {
+                code: error.code().to_owned(),
+                action: error.user_action().to_owned(),
+                at_unix_ms: unix_ms_now(),
+            });
+        }
+    }
+}
+
+/// 每台机器一个的绝对路径读取：宿主 UUID 只在这里生成一次。
+/// 身份槽缺失时是否必须中止启动。
+///
+/// 只有“已有配对记录、但宿主身份槽不见了”才报错：
+/// - 身份已在：交由 `HostAuthority::open` 做完整校验（角色、机器 UUID、证书、
+///   密钥一致性）；损坏或过期都是显式失败，不会走新建分支。
+/// - 身份缺失且没有任何配对：首次启动，可以安全地建立新身份。
+/// - 身份缺失但仍有已配对来宾：新建身份会换掉宿主指纹，所有旧来宾都连不上，
+///   而用户看不到任何提示。必须显式重置，不能静默重建。
+///
+/// 注册表本身读不出来时由 `HostRegistryFile::open` 返回明确错误，同样不新建。
+fn ensure_identity_recoverable(
+    store: &mut dyn SecureStore,
+    machine: Uuid,
+) -> Result<(), GuestHostError> {
+    let identity_present = store
+        .get(identity_slot(IdentityRole::Host))
+        .map_err(store_error)?
+        .is_some();
+    if identity_present {
+        return Ok(());
+    }
+    let registry = HostRegistryFile::open(store, machine)
+        .map_err(|error| GuestHostError::registry_failed(error.code()))?;
+    if registry.guests().is_empty() {
+        return Ok(());
+    }
+    Err(GuestHostError::identity_missing())
+}
+
+fn load_or_create_host_uuid(store: &mut dyn SecureStore) -> Result<Uuid, GuestHostError> {
+    match store.get(HOST_UUID_SLOT) {
+        Ok(Some(bytes)) => {
+            // 槽位内容存在但格式不对：也是“本机通道 UUID 不可用”，
+            // 必须指向重置入口，而不是笼统的存储错误。
+            let bytes: [u8; 16] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| GuestHostError::host_uuid_corrupt())?;
+            let uuid = Uuid::from_bytes(bytes);
+            if uuid.is_nil() {
+                return Err(GuestHostError::host_uuid_corrupt());
+            }
+            Ok(uuid)
+        }
+        Ok(None) => {
+            let uuid = Uuid::new_v4();
+            store
+                .put(HOST_UUID_SLOT, uuid.as_bytes())
+                .map_err(|_| GuestHostError::store_failed())?;
+            Ok(uuid)
+        }
+        // DPAPI 密封数据随数据根换机/换用户后无法解密。不能把它折叠成
+        // `secure_store_failed`：用户需要的是“重置本机通道身份”这一条路径。
+        Err(guest_protocol::secure_store::StoreError::Decrypt) => {
+            Err(GuestHostError::host_uuid_corrupt())
+        }
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// 存储错误 → 适配器错误，区分"平台未适配"与"记录损坏"。
+fn store_error(error: guest_protocol::secure_store::StoreError) -> GuestHostError {
+    if is_platform_unsupported(&error) {
+        GuestHostError::store_unavailable()
+    } else {
+        GuestHostError::store_failed()
+    }
+}
+
+/// 宿主来宾配对服务。
+///
+/// 一个进程一个实例即可；每台虚拟机拥有独立通道、独立宿主身份与独立配对
+/// 注册表，避免同一实例的来宾身份跨机器串用。
+pub struct GuestChannelService {
+    settings: GuestChannelSettings,
+    stores: Arc<dyn SecretStoreFactory>,
+    channels: Mutex<BTreeMap<Uuid, Channel>>,
+}
+
+impl fmt::Debug for GuestChannelService {
+    /// 不输出通道内容或存储实现细节。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = lock(&self.channels).len();
+        formatter
+            .debug_struct("GuestChannelService")
+            .field("channel_root", &self.settings.channel_root)
+            .field("policy", &self.settings.policy)
+            .field("channels", &count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuestChannelService {
+    /// 构造服务；此时不绑定端口、不读取存储。
+    pub fn new(
+        settings: GuestChannelSettings,
+        stores: Arc<dyn SecretStoreFactory>,
+    ) -> Result<Self, GuestHostError> {
+        settings.policy.validate().map_err(|error| {
+            GuestHostError::invalid_input(error.to_string(), "使用协议库默认策略")
+        })?;
+        Ok(Self {
+            settings,
+            stores,
+            channels: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// 当前策略。
+    pub fn policy(&self) -> ChannelPolicy {
+        self.settings.policy
+    }
+
+    /// 只读状态查询。
+    ///
+    /// 通道未启动时**不返回空内存快照**，而是从平台安全存储读取已配对来宾
+    /// （离线视图）；安全存储不可用或记录损坏时通过 `registry_error` 明确说明，
+    /// 不把“读不到”展示成“没有配对”。
+    pub fn status(&self, machine: Uuid) -> GuestHostStatus {
+        let channels = lock(&self.channels);
+        match channels.get(&machine) {
+            Some(channel) => channel.status(),
+            None => self.offline_status(machine),
+        }
+    }
+
+    /// 离线状态：只读注册表，不绑定端口、不打开宿主权威。
+    fn offline_status(&self, machine: Uuid) -> GuestHostStatus {
+        let mut status = GuestHostStatus::stopped();
+        match self.open_registry(machine) {
+            Ok(registry) => {
+                status.paired_guests = registry
+                    .guests()
+                    .into_iter()
+                    .map(paired_guest_view)
+                    .collect();
+            }
+            Err(error) => {
+                status.registry_error = Some(format!("{}（{}）", error.message(), error.code()));
+            }
+        }
+        status
+    }
+
+    /// 打开持久注册表的离线视图；不需要运行秘密或宿主证书。
+    fn open_registry(&self, machine: Uuid) -> Result<HostRegistryFile, GuestHostError> {
+        let mut store = self.stores.open(machine).map_err(store_error)?;
+        HostRegistryFile::open(&mut *store, machine)
+            .map_err(|error| GuestHostError::registry_failed(error.code()))
+    }
+
+    /// 以本次运行会话的绑定启动通道。
+    ///
+    /// 幂等规则：同一机器、同一运行代次**且同一运行秘密**且监听正常时直接返回
+    /// 现有状态，不清空配对窗口、不打断已建立会话。代次或秘密任一不同（旧库
+    /// 恢复/引擎复用代次/真正的重启）都重建通道，因为旧的运行绑定已经无效。
+    pub fn start(
+        &self,
+        machine: Uuid,
+        binding: RunBinding,
+    ) -> Result<GuestHostStatus, GuestHostError> {
+        if machine.is_nil() {
+            return Err(GuestHostError::invalid_input(
+                "虚拟机 UUID 不能为空",
+                "使用已保存的虚拟机记录",
+            ));
+        }
+        let binding_digest = binding.digest();
+        let mut channels = lock(&self.channels);
+        if let Some(existing) = channels.get(&machine) {
+            let healthy = lock(&existing.listener_error).is_none()
+                && existing.listener_addr.is_some()
+                && existing.run_generation == binding.generation()
+                && existing.binding_digest == binding_digest;
+            if healthy {
+                return Ok(existing.status());
+            }
+        }
+        if let Some(channel) = channels.remove(&machine) {
+            channel.shutdown();
+        }
+
+        // 先在通道根目录上取得 owner 锁，再打开存储：这样离线撤销不可能在
+        // “读取注册表”与“建立通道”之间插入，反之亦然。
+        let machine_root = self
+            .settings
+            .channel_root
+            .join(machine.hyphenated().to_string());
+        let owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        let mut store = self.stores.open(machine).map_err(store_error)?;
+        // 先确认注册表与身份槽的关系，再允许任何新建：`HostAuthority::open`
+        // 会在身份槽缺失时生成新身份，这一步必须放在它之前。
+        ensure_identity_recoverable(&mut *store, machine)?;
+        let host_uuid = load_or_create_host_uuid(&mut *store)?;
+        let authority = HostAuthority::open(
+            host_uuid,
+            machine,
+            binding.generation(),
+            RunSecret::from_bytes(binding.secret_bytes()),
+            store,
+            self.settings.policy,
+        )
+        .map_err(|error| match error {
+            ProtocolError::Store { .. } => GuestHostError::store_failed(),
+            other => GuestHostError::open_failed(other.code()),
+        })?;
+
+        // 监听地址写死为 IPv4 回环；没有可注入的绑定地址，因此不存在
+        // "误配成 0.0.0.0" 的路径。
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| GuestHostError::bind_failed())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|_| GuestHostError::bind_failed())?;
+        if !addr.ip().is_loopback() {
+            return Err(GuestHostError::bind_failed());
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| GuestHostError::bind_failed())?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener_error = Arc::new(Mutex::new(None));
+        let monitor = Arc::new(Mutex::new(Monitor::default()));
+        let authority = Arc::new(authority);
+        let accept = spawn_acceptor(
+            listener,
+            Arc::clone(&authority),
+            Arc::clone(&stop),
+            Arc::clone(&monitor),
+            Arc::clone(&listener_error),
+        )?;
+        let channel = Channel {
+            host_uuid,
+            run_generation: binding.generation(),
+            binding_digest,
+            _owner: owner,
+            authority,
+            stop,
+            listener_addr: Some(addr),
+            listener_error,
+            accept: Some(accept),
+            monitor,
+        };
+        let status = channel.status();
+        channels.insert(machine, channel);
+        Ok(status)
+    }
+
+    /// 开启（或重新生成）一次性配对窗口，返回给用户显示的配对码。
+    ///
+    /// 重新生成会立即作废上一个码；调用方必须是用户的显式动作。
+    pub fn begin_pairing(&self, machine: Uuid) -> Result<PairingOffer, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        if channel.listener_addr.is_none() || lock(&channel.listener_error).is_some() {
+            return Err(GuestHostError::not_listening());
+        }
+        let token = PairingToken::generate()
+            .map_err(|error| GuestHostError::pairing_failed(error.code()))?;
+        let info = channel
+            .authority
+            .arm_pairing(token.clone())
+            .map_err(|error| GuestHostError::pairing_failed(error.code()))?;
+        Ok(PairingOffer {
+            code_hex: token.to_hex(),
+            expires_in_ms: info.expires_in_ms,
+            attempts_left: info.attempts_left,
+        })
+    }
+
+    /// 关闭当前配对窗口并丢弃内存中的凭证。
+    pub fn cancel_pairing(&self, machine: Uuid) -> Result<(), GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        channel.authority.disarm_pairing();
+        Ok(())
+    }
+
+    /// 撤销某个来宾指纹。返回是否确实移除了配对记录。
+    ///
+    /// 两条路径都写同一份持久注册表：
+    /// - 通道运行中：通过 `HostAuthority` 的内存注册表撤销（先落盘后提交），
+    ///   这样运行中的服务不会用旧内存覆盖变更；
+    /// - 通道未启动：在 owner 锁内直接读写存储（离线撤销），因此应用重启后
+    ///   仍可撤销，且与并发 `start` 互斥。
+    pub fn revoke(&self, machine: Uuid, fingerprint: &str) -> Result<bool, GuestHostError> {
+        let fingerprint = Fingerprint::from_hex(fingerprint).map_err(|_| {
+            GuestHostError::invalid_input(
+                "来宾指纹必须是 64 位小写十六进制",
+                "指纹来自已配对记录列表，不要手工输入",
+            )
+        })?;
+        let channels = lock(&self.channels);
+        if let Some(channel) = channels.get(&machine) {
+            let report = channel.authority.revoke(&fingerprint).map_err(|error| {
+                if matches!(error, ProtocolError::IdentityUnknown) {
+                    GuestHostError::revoke_failed("identity_unknown")
+                } else {
+                    GuestHostError::from_protocol(&error)
+                }
+            })?;
+            return Ok(report.was_paired);
+        }
+        // 离线路径：与 start 使用同一把 owner 锁。另一个实例正在运行通道时
+        // 拒绝离线写入，避免两边各自的注册表副本互相覆盖。
+        let machine_root = self
+            .settings
+            .channel_root
+            .join(machine.hyphenated().to_string());
+        let _owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        let mut store = self.stores.open(machine).map_err(store_error)?;
+        let mut registry = HostRegistryFile::open(&mut *store, machine)
+            .map_err(|error| GuestHostError::registry_failed(error.code()))?;
+        let report = registry
+            .revoke(&mut *store, &fingerprint)
+            .map_err(|error| {
+                if matches!(error, ProtocolError::IdentityUnknown) {
+                    GuestHostError::revoke_failed("identity_unknown")
+                } else {
+                    GuestHostError::from_protocol(&error)
+                }
+            })?;
+        Ok(report.was_paired)
+    }
+
+    /// 重置本机通道身份与配对注册表（用户确认后的破坏性操作）。
+    ///
+    /// 只删除本机的宿主身份与配对记录：来宾必须重新配对。它用于宿主身份
+    /// 损坏、数据根被替换等无法自愈的情况，**不**降低任何认证要求——新的
+    /// 身份仍需一次性凭证才能建立配对。通道运行中拒绝执行，必须先停止。
+    pub fn reset_local_identity(&self, machine: Uuid) -> Result<GuestHostStatus, GuestHostError> {
+        if machine.is_nil() {
+            return Err(GuestHostError::invalid_input(
+                "虚拟机 UUID 不能为空",
+                "使用已保存的虚拟机记录",
+            ));
+        }
+        let channels = lock(&self.channels);
+        if channels.contains_key(&machine) {
+            return Err(GuestHostError::reset_requires_stop());
+        }
+        let machine_root = self
+            .settings
+            .channel_root
+            .join(machine.hyphenated().to_string());
+        let _owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        let mut store = self.stores.open(machine).map_err(store_error)?;
+        // 重置必须清除**全部**本机通道状态，尤其是 UUID 槽：跨机/跨用户
+        // 复制数据根后该槽无法解密，只删身份与注册表会让后续 start 卡在
+        // `secure_store_failed`，而提示却要求“重新配对”。删除槽位不需要解密，
+        // 所以即使密封数据已不可读，重置也能恢复可用状态。
+        for slot in [
+            guest_protocol::identity::identity_slot(guest_protocol::identity::IdentityRole::Host),
+            HOST_UUID_SLOT,
+        ] {
+            store
+                .remove(slot)
+                .map_err(|_| GuestHostError::reset_failed("identity_remove_failed"))?;
+        }
+        guest_protocol::host::HostRegistryFile::reset(&mut *store)
+            .map_err(|error| GuestHostError::reset_failed(error.code()))?;
+        Ok(self.offline_status(machine))
+    }
+
+    /// 停止通道：关闭监听、退出会话线程、丢弃配对窗口。
+    ///
+    /// 不删除持久身份与配对记录；重新启动（同一运行会话）后它们仍然有效。
+    ///
+    /// 本进程没有该通道时必须验证 owner 锁：否则第二个实例会把“别人的通道
+    /// 仍在监听”报告成“已停止”。锁由持有通道的进程掌握，取不到就是
+    /// `channel_busy`，不能伪装成功。
+    pub fn stop(&self, machine: Uuid) -> Result<GuestHostStatus, GuestHostError> {
+        let channel = lock(&self.channels).remove(&machine);
+        if let Some(channel) = channel {
+            channel.shutdown();
+            return Ok(GuestHostStatus::stopped());
+        }
+        let machine_root = self
+            .settings
+            .channel_root
+            .join(machine.hyphenated().to_string());
+        // 从未启动过的机器没有任何文件：直接报告已停止，不为一次 stop 新建目录
+        // 或锁文件。已启动过的机器才有 `channel.owner.lock`。
+        if !machine_root.exists() {
+            return Ok(GuestHostStatus::stopped());
+        }
+        let _owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        Ok(GuestHostStatus::stopped())
+    }
+
+    /// 仅当通道仍绑定到 `expected_generation` 时停止它。
+    ///
+    /// 查找、代次比较与移除在同一把 `channels` 锁内完成：`start` 替换或重建
+    /// 通道也持同一把锁，所以“读到旧代次”与“移除”之间不可能插入新一代，
+    /// 被移除的就是刚刚比较过的那条通道（实例）。代次不匹配或没有通道时
+    /// 返回 `false`，不做任何修改。
+    ///
+    /// 线程 join 在锁外执行，避免为了一台机器的清理阻塞其他机器的状态查询。
+    pub fn stop_if_generation(&self, machine: Uuid, expected_generation: u64) -> bool {
+        // 比较与移除必须在同一个锁作用域内完成：`start` 也在这把锁里替换
+        // 通道，因此中间不可能插入新一代。
+        let mut channels = lock(&self.channels);
+        let still_matches = channels
+            .get(&machine)
+            .is_some_and(|channel| channel.run_generation == expected_generation);
+        let channel = if still_matches {
+            channels.remove(&machine)
+        } else {
+            None
+        };
+        // 先释放锁再 join 线程，避免为了一台机器的清理阻塞其他机器。
+        drop(channels);
+        let Some(channel) = channel else {
+            return false;
+        };
+        channel.shutdown();
+        true
+    }
+
+    /// 停止所有通道；进程退出前调用。
+    pub fn shutdown(&self) {
+        let channels = {
+            let mut guard = lock(&self.channels);
+            std::mem::take(&mut *guard)
+        };
+        for (_, channel) in channels {
+            channel.shutdown();
+        }
+    }
+
+    /// 当前是否正在为某台机器监听。
+    pub fn is_listening(&self, machine: Uuid) -> bool {
+        self.status(machine).is_listening()
+    }
+}
+impl Drop for GuestChannelService {
+    /// 析构时尽力关闭监听与线程，避免测试或命令行进程遗留后台套接字。
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// 启动 accept 线程。
+///
+/// 线程在被置停止标志后退出，并 join 它创建的会话线程；会话线程的退出由
+/// 协议层的轮询切片与超时保证，因此这里不需要额外的杀线程手段。
+/// 线程创建失败必须作为启动错误返回：否则界面会显示"正在监听"而实际上
+/// 没有任何线程接受连接。
+fn spawn_acceptor(
+    listener: TcpListener,
+    authority: Arc<HostAuthority>,
+    stop: Arc<AtomicBool>,
+    monitor: Arc<Mutex<Monitor>>,
+    listener_error: Arc<Mutex<Option<String>>>,
+) -> Result<JoinHandle<()>, GuestHostError> {
+    thread::Builder::new()
+        .name("taovm-guest-accept".to_owned())
+        .spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((tcp, _peer)) => {
+                        workers.retain(|handle| !handle.is_finished());
+                        let worker_authority = Arc::clone(&authority);
+                        let worker_stop = Arc::clone(&stop);
+                        let worker_monitor = Arc::clone(&monitor);
+                        match thread::Builder::new()
+                            .name("taovm-guest-serve".to_owned())
+                            .spawn(move || {
+                                serve_connection(
+                                    worker_authority,
+                                    tcp,
+                                    worker_stop,
+                                    worker_monitor,
+                                );
+                            }) {
+                            Ok(handle) => workers.push(handle),
+                            Err(_) => {
+                                // 无法创建线程时立即关闭这条连接；不能悄悄排队，
+                                // 否则界面会显示"正在连接"而实际没有任何处理者。
+                                *lock(&listener_error) =
+                                    Some("无法创建会话线程，已拒绝新连接".to_owned());
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => {
+                        *lock(&listener_error) = Some(format!("监听失败：{}", error.kind()));
+                        break;
+                    }
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        })
+        .map_err(|_| {
+            GuestHostError::new("channel_thread_failed", "无法创建通道监听线程")
+                .with_hint("查看系统资源与安全软件限制后重试")
+        })
+}
+
+/// 未使用的空闲等待常量：测试辅助的超时统一放这里，避免各用例硬编码不一致。
+#[cfg(test)]
+const TEST_WAIT: Duration = Duration::from_secs(8);
+
+/// 轮询等待某个条件成立；只用在本进程内的线程状态观察上。
+#[cfg(test)]
+fn wait_until(label: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TEST_WAIT;
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use guest_protocol::capability::{Capability, CapabilityOffer};
+    use guest_protocol::guest::{GuestClient, GuestSession};
+    use guest_protocol::identity::{Identity, IdentityRole, PeerIdentity};
+    use guest_protocol::secure_store::{MemorySecureStore, StoreError};
+    use guest_protocol::session::HeartbeatPolicy;
+    use std::path::PathBuf;
+
+    /// 对端指纹文本；只用于断言配对记录与连接行指向同一身份。
+    fn peer_fingerprint(peer: &PeerIdentity) -> String {
+        peer.fingerprint.as_str().to_owned()
+    }
+
+    /// 进程内安全存储工厂：测试不碰 DPAPI、也不写用户目录。
+    #[derive(Clone, Default)]
+    struct MemoryStores {
+        inner: Arc<Mutex<BTreeMap<Uuid, Arc<Mutex<MemorySecureStore>>>>>,
+    }
+
+    /// 单个槽位的句柄，实现 `SecureStore` 以便交给协议层。
+    struct MemoryStoreHandle {
+        inner: Arc<Mutex<MemorySecureStore>>,
+    }
+
+    impl SecureStore for MemoryStoreHandle {
+        fn get(&mut self, slot: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, StoreError> {
+            lock(&self.inner).get(slot)
+        }
+
+        fn put(&mut self, slot: &str, value: &[u8]) -> Result<(), StoreError> {
+            lock(&self.inner).put(slot, value)
+        }
+
+        fn remove(&mut self, slot: &str) -> Result<(), StoreError> {
+            lock(&self.inner).remove(slot)
+        }
+    }
+
+    impl MemoryStores {
+        /// 取某台机器的共享存储句柄；测试包装器也用它。
+        fn handle(&self, machine: Uuid) -> Arc<Mutex<MemorySecureStore>> {
+            let mut guard = lock(&self.inner);
+            guard
+                .entry(machine)
+                .or_insert_with(|| Arc::new(Mutex::new(MemorySecureStore::new())))
+                .clone()
+        }
+    }
+
+    impl SecretStoreFactory for MemoryStores {
+        fn open(&self, machine: Uuid) -> Result<Box<dyn SecureStore>, StoreError> {
+            Ok(Box::new(MemoryStoreHandle {
+                inner: self.handle(machine),
+            }))
+        }
+    }
+
+    /// 模拟“数据根来自另一台机器/另一 Windows 用户”：UUID 槽读取返回
+    /// `Decrypt`；删除该槽位后恢复正常（真实 DPAPI 删除文件后即如此）。
+    struct CorruptUuidStores {
+        inner: MemoryStores,
+        corrupt: Arc<Mutex<bool>>,
+    }
+
+    impl CorruptUuidStores {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStores::default(),
+                corrupt: Arc::new(Mutex::new(true)),
+            }
+        }
+    }
+
+    struct CorruptUuidHandle {
+        inner: Arc<Mutex<MemorySecureStore>>,
+        corrupt: Arc<Mutex<bool>>,
+    }
+
+    impl SecureStore for CorruptUuidHandle {
+        fn get(&mut self, slot: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, StoreError> {
+            if slot == HOST_UUID_SLOT && *lock(&self.corrupt) {
+                return Err(StoreError::Decrypt);
+            }
+            lock(&self.inner).get(slot)
+        }
+
+        fn put(&mut self, slot: &str, value: &[u8]) -> Result<(), StoreError> {
+            if slot == HOST_UUID_SLOT {
+                *lock(&self.corrupt) = false;
+            }
+            lock(&self.inner).put(slot, value)
+        }
+
+        fn remove(&mut self, slot: &str) -> Result<(), StoreError> {
+            if slot == HOST_UUID_SLOT {
+                *lock(&self.corrupt) = false;
+            }
+            lock(&self.inner).remove(slot)
+        }
+    }
+
+    impl SecretStoreFactory for CorruptUuidStores {
+        fn open(&self, machine: Uuid) -> Result<Box<dyn SecureStore>, StoreError> {
+            Ok(Box::new(CorruptUuidHandle {
+                inner: self.inner.handle(machine),
+                corrupt: Arc::clone(&self.corrupt),
+            }))
+        }
+    }
+
+    /// 永远报告"平台无安全存储"的工厂，用于验证阻断路径。
+    struct UnsupportedStores;
+
+    impl SecretStoreFactory for UnsupportedStores {
+        fn open(&self, _machine: Uuid) -> Result<Box<dyn SecureStore>, StoreError> {
+            Err(StoreError::Io {
+                kind: std::io::ErrorKind::Unsupported,
+            })
+        }
+    }
+
+    /// 测试通道根目录；服务本身不使用它（存储由工厂提供），但设置必须真实。
+    fn channel_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("taovm-guest-host-{label}-{}", Uuid::new_v4()))
+    }
+
+    /// 测试通道设置：同一个值可被两个服务实例共享（模拟重启/第二个实例）。
+    fn settings(label: &str) -> GuestChannelSettings {
+        GuestChannelSettings {
+            channel_root: channel_root(label),
+            policy: ChannelPolicy {
+                // 测试用更短的心跳，避免 join 等待拖慢用例；仍在协议允许范围内。
+                heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+                ..ChannelPolicy::DEFAULT
+            },
+        }
+    }
+
+    /// 以显式设置构造服务。
+    fn service_with_settings(
+        settings: GuestChannelSettings,
+        stores: Arc<dyn SecretStoreFactory>,
+    ) -> GuestChannelService {
+        GuestChannelService::new(settings, stores).unwrap()
+    }
+
+    /// 构造服务；使用默认策略，与产品一致。
+    fn service_with(label: &str, stores: Arc<dyn SecretStoreFactory>) -> GuestChannelService {
+        service_with_settings(settings(label), stores)
+    }
+
+    /// 来宾客户端（进程内），使用与宿主相同的运行秘密才能通过运行绑定。
+    fn guest(
+        target: Uuid,
+        addr: SocketAddr,
+        generation_secret: [u8; 32],
+        optional: &[Capability],
+    ) -> GuestClient {
+        let identity = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let mut client = GuestClient::new(
+            identity,
+            Box::new(MemorySecureStore::new()),
+            addr,
+            RunSecret::from_bytes(generation_secret),
+            test_policy(),
+        )
+        .unwrap();
+        let offer = CapabilityOffer::implemented().with_optional(optional);
+        client.set_capabilities(offer).unwrap();
+        client
+    }
+
+    /// 来宾侧测试策略：短心跳，仍在协议允许范围内。
+    fn test_policy() -> ChannelPolicy {
+        ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+            ..ChannelPolicy::DEFAULT
+        }
+    }
+
+    /// 来宾的持久存储；多个客户端共享它才能模拟“重启后同一身份”。
+    fn guest_store() -> Arc<Mutex<MemorySecureStore>> {
+        Arc::new(Mutex::new(MemorySecureStore::new()))
+    }
+
+    /// 用同一持久存储打开来宾客户端：身份从存储加载，配对记录保留。
+    ///
+    /// 只有这样才能验证“同代次换秘密”与“重启后仍已配对”这类真实语义；
+    /// 每次新建身份会掩盖旧绑定被复用的问题。
+    fn guest_from(
+        store: &Arc<Mutex<MemorySecureStore>>,
+        target: Uuid,
+        addr: SocketAddr,
+        generation_secret: [u8; 32],
+    ) -> GuestClient {
+        let mut handle = MemoryStoreHandle {
+            inner: Arc::clone(store),
+        };
+        let identity = guest_protocol::identity::load_or_create_identity(
+            &mut handle,
+            IdentityRole::Guest,
+            target,
+        )
+        .unwrap();
+        GuestClient::new(
+            identity,
+            Box::new(handle),
+            addr,
+            RunSecret::from_bytes(generation_secret),
+            test_policy(),
+        )
+        .unwrap()
+    }
+
+    /// 启动通道并取出监听地址；失败直接用 panic 给出明确原因。
+    fn listening(service: &GuestChannelService, machine: Uuid, binding: RunBinding) -> SocketAddr {
+        let status = service.start(machine, binding).unwrap();
+        match status.listener {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening, got {other:?}"),
+        }
+    }
+
+    /// 从配对码还原协议令牌；同时验证展示用分隔符不影响规范形式。
+    fn token_from(offer: &PairingOffer) -> PairingToken {
+        assert_eq!(offer.code_hex.len(), 64);
+        assert!(offer.code_hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        PairingToken::from_hex(&offer.code_hex).unwrap()
+    }
+
+    #[test]
+    fn pairing_offer_groups_without_changing_the_secret() {
+        let offer = PairingOffer {
+            code_hex: "abcdef0123456789".repeat(4),
+            expires_in_ms: 1,
+            attempts_left: 1,
+        };
+        let grouped = offer.grouped();
+        assert!(grouped.contains('-'));
+        assert_eq!(grouped.replace('-', ""), offer.code_hex);
+        // 调试输出不得包含配对码本体。
+        let rendered = format!("{offer:?}");
+        assert!(rendered.contains("redacted"));
+        assert!(!rendered.contains("abcdef"));
+    }
+
+    #[test]
+    fn start_binds_loopback_and_reports_generation() {
+        let service = service_with("loopback", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [7u8; 32];
+        let status = service
+            .start(machine, RunBinding::new(4, secret).unwrap())
+            .unwrap();
+        let ListenerState::Listening(addr) = status.listener else {
+            panic!("expected a listening channel, got {:?}", status.listener);
+        };
+        assert!(addr.ip().is_loopback(), "listener must stay on loopback");
+        assert_eq!(status.run_generation, Some(4));
+        assert!(status.host_uuid.is_some());
+        assert!(status.paired_guests.is_empty());
+        assert!(status.pairing.is_none());
+        // 未开启窗口时不允许未知证书进入握手。
+        service.stop(machine).unwrap();
+    }
+
+    #[test]
+    fn unsupported_platform_store_blocks_start() {
+        let service = service_with("nostore", Arc::new(UnsupportedStores));
+        let error = service
+            .start(Uuid::new_v4(), RunBinding::new(1, [1u8; 32]).unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "secure_store_unavailable");
+        assert!(service.status(Uuid::new_v4()).paired_guests.is_empty());
+    }
+
+    #[test]
+    fn pairing_grants_identity_and_connection_reports_capabilities() {
+        let stores = Arc::new(MemoryStores::default());
+        let service = service_with("pair", stores.clone());
+        let machine = Uuid::new_v4();
+        let secret = [9u8; 32];
+        let status = service
+            .start(machine, RunBinding::new(2, secret).unwrap())
+            .unwrap();
+        let addr = match status.listener {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening, got {other:?}"),
+        };
+
+        // 未开窗口时未知身份无法完成 TLS：身份未固定就不接受。
+        // 宿主必须把拒绝原因记录下来，而不是静默丢弃连接。
+        let mut unpaired = guest(
+            machine,
+            addr,
+            secret,
+            &[Capability::ClipboardText, Capability::FileTransfer],
+        );
+        let denied = unpaired.pair(&PairingToken::generate().unwrap());
+        assert!(denied.is_err(), "untrusted peer must not pair");
+        wait_until("denial recorded", || {
+            service.status(machine).last_failure.is_some()
+        });
+        assert_eq!(
+            service.status(machine).last_failure.unwrap().code,
+            "secure_channel_failed"
+        );
+
+        // 用户主动开始配对，得到一次性码。
+        let offer = service.begin_pairing(machine).unwrap();
+        assert!(service.status(machine).pairing.is_some());
+        unpaired.pair(&token_from(&offer)).unwrap();
+        let paired = service.status(machine);
+        assert!(paired.pairing.is_none(), "token must be consumed");
+        assert_eq!(paired.paired_guests.len(), 1);
+        assert_eq!(paired.paired_guests[0].machine_uuid, machine);
+        assert_eq!(
+            paired.paired_guests[0].fingerprint,
+            peer_fingerprint(&unpaired.identity().peer_identity())
+        );
+
+        // 已配对来宾建立会话；界面必须看到这一条连接的协商结果。
+        let mut session = unpaired.open_session().unwrap();
+        wait_until("session opened", || {
+            service
+                .status(machine)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_open())
+        });
+        let live = service.status(machine).session.unwrap();
+        assert_eq!(live.protocol_major, 3);
+        assert_eq!(live.protocol_minor, 0);
+        assert_eq!(
+            live.capabilities,
+            Capability::CORE
+                .iter()
+                .map(|capability| capability.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(live.peer_machine_uuid, machine);
+        assert!(live.close_reason.is_none());
+        session.ping(1).unwrap();
+        session.wait_pong(1).unwrap();
+        session.close().unwrap();
+
+        wait_until("session closed", || {
+            service
+                .status(machine)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.closed_at_unix_ms.is_some())
+        });
+        let closed = service.status(machine).session.unwrap();
+        assert_eq!(closed.close_reason, Some("client_closed"));
+        assert!(closed.heartbeats >= 1);
+    }
+
+    #[test]
+    fn guest_cannot_negotiate_transfer_capabilities_before_p13() {
+        let service = service_with("nocaps", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [3u8; 32];
+        let addr = match service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap()
+            .listener
+        {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening, got {other:?}"),
+        };
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[Capability::ClipboardText, Capability::FileTransfer],
+        );
+        client.pair(&token_from(&offer)).unwrap();
+        let session = client
+            .open_session()
+            .expect("core capabilities still negotiate");
+        assert!(
+            !session
+                .capabilities()
+                .iter()
+                .any(|name| name == "clipboard_text" || name == "file_transfer"),
+            "host must not advertise transfer capabilities: {:?}",
+            session.capabilities()
+        );
+    }
+
+    #[test]
+    fn wrong_run_secret_is_rejected_and_recorded() {
+        let service = service_with("runbinding", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let host_secret = [5u8; 32];
+        let addr = match service
+            .start(machine, RunBinding::new(1, host_secret).unwrap())
+            .unwrap()
+            .listener
+        {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening, got {other:?}"),
+        };
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut stale = guest(machine, addr, [6u8; 32], &[]);
+        let error = stale.pair(&token_from(&offer)).unwrap_err();
+        assert_eq!(error.code(), "run_binding_mismatch");
+        wait_until("failure recorded", || {
+            service
+                .status(machine)
+                .last_failure
+                .as_ref()
+                .is_some_and(|failure| failure.code == "run_binding_mismatch")
+        });
+        // 运行绑定失败不创建配对记录。
+        assert!(service.status(machine).paired_guests.is_empty());
+    }
+
+    #[test]
+    fn revoke_closes_session_and_blocks_reconnect() {
+        let service = service_with("revoke", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [11u8; 32];
+        let addr = match service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap()
+            .listener
+        {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening, got {other:?}"),
+        };
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[]);
+        client.pair(&token_from(&offer)).unwrap();
+        let fingerprint = peer_fingerprint(&client.identity().peer_identity());
+        let mut session = client.open_session().unwrap();
+        session.ping(1).unwrap();
+        session.wait_pong(1).unwrap();
+
+        assert!(service.revoke(machine, &fingerprint).unwrap());
+        wait_until("revoked session closed", || {
+            service
+                .status(machine)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.close_reason == Some("revoked"))
+        });
+        assert!(service.status(machine).paired_guests.is_empty());
+
+        // 同一个来宾不能重新建立会话；已撤销指纹仍可完成 TLS，以便返回
+        // 明确原因，而不是被当成网络故障。
+        let error = client.open_session().unwrap_err();
+        assert_eq!(error.code(), "identity_revoked");
+        // 重新配对需要新的窗口与用户确认；同一密钥重新配对会清除撤销标记。
+        let second = service.begin_pairing(machine).unwrap();
+        client.pair(&token_from(&second)).unwrap();
+        assert_eq!(service.status(machine).paired_guests.len(), 1);
+    }
+
+    #[test]
+    fn stop_closes_listener_and_start_is_idempotent() {
+        let service = service_with("stop", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [13u8; 32];
+        let first = service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap();
+        let ListenerState::Listening(addr) = first.listener else {
+            panic!("expected listening");
+        };
+        service.begin_pairing(machine).unwrap();
+        let again = service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap();
+        assert_eq!(again.listener, ListenerState::Listening(addr));
+        assert!(again.pairing.is_some(), "idempotent start keeps the window");
+
+        service.stop(machine).unwrap();
+        assert_eq!(service.status(machine), GuestHostStatus::stopped());
+        assert!(service.status(machine).pairing.is_none());
+        let connect = TcpStream::connect_timeout(&addr, Duration::from_millis(300));
+        assert!(connect.is_err(), "listener must be closed after stop");
+
+        // 新代次重新启动后，旧配对窗口与旧会话都不复存在。
+        let restarted = service
+            .start(machine, RunBinding::new(2, secret).unwrap())
+            .unwrap();
+        assert_eq!(restarted.run_generation, Some(2));
+        assert!(restarted.pairing.is_none());
+    }
+
+    #[test]
+    fn invalid_inputs_are_rejected_without_starting() {
+        let service = service_with("invalid", Arc::new(MemoryStores::default()));
+        assert_eq!(
+            service.begin_pairing(Uuid::new_v4()).unwrap_err().code(),
+            "channel_not_started"
+        );
+        assert_eq!(
+            service
+                .start(Uuid::nil(), RunBinding::new(1, [0u8; 32]).unwrap())
+                .unwrap_err()
+                .code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            RunBinding::new(0, [0u8; 32]).unwrap_err().code(),
+            "invalid_input"
+        );
+        let machine = Uuid::new_v4();
+        service
+            .start(machine, RunBinding::new(1, [2u8; 32]).unwrap())
+            .unwrap();
+        assert_eq!(
+            service
+                .revoke(machine, "not-a-fingerprint")
+                .unwrap_err()
+                .code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            service
+                .revoke(machine, &"ab".repeat(32))
+                .unwrap_err()
+                .code(),
+            "revoke_failed"
+        );
+    }
+
+    #[test]
+    fn binding_debug_never_prints_the_secret() {
+        let binding = RunBinding::new(3, [0x42u8; 32]).unwrap();
+        let rendered = format!("{binding:?}");
+        assert!(rendered.contains("redacted"));
+        assert!(!rendered.contains("42"));
+        assert!(!rendered.contains("66"));
+    }
+
+    /// 会话对象 drop 必须让通道结束，而不是留下一个挂起的连接行。
+    #[test]
+    fn dropping_session_closes_channel() {
+        let service = service_with("drop", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [17u8; 32];
+        let addr = match service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap()
+            .listener
+        {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening, got {other:?}"),
+        };
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[]);
+        client.pair(&token_from(&offer)).unwrap();
+        {
+            let _session: GuestSession = client.open_session().unwrap();
+        }
+        wait_until("session closed after drop", || {
+            service
+                .status(machine)
+                .session
+                .as_ref()
+                .is_some_and(|session| session.closed_at_unix_ms.is_some())
+        });
+    }
+    /// 同代次换秘密（旧库恢复/引擎复用代次）必须重建绑定，不能复用旧通道。
+    #[test]
+    fn same_generation_with_a_new_secret_rebinds_the_channel() {
+        let service = service_with("rebinding", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let first_secret = [21u8; 32];
+        let second_secret = [22u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(5, first_secret).unwrap());
+
+        let offer = service.begin_pairing(machine).unwrap();
+        let store = guest_store();
+        let mut client = guest_from(&store, machine, addr, first_secret);
+        client.pair(&token_from(&offer)).unwrap();
+        let mut session = client.open_session().unwrap();
+        session.run_heartbeats(1).unwrap();
+        drop(session);
+
+        // 同一代次、不同秘密：这已经是另一次运行，必须重建。
+        let rebound = service
+            .start(machine, RunBinding::new(5, second_secret).unwrap())
+            .unwrap();
+        assert_eq!(rebound.run_generation, Some(5));
+        assert!(
+            rebound.pairing.is_none(),
+            "rebinding must drop the previous pairing window"
+        );
+        let addr = match rebound.listener {
+            ListenerState::Listening(addr) => addr,
+            other => panic!("expected listening after rebind, got {other:?}"),
+        };
+
+        // 旧秘密不能再拿到通道：这是运行绑定错误，不是身份问题。
+        let mut stale = guest_from(&store, machine, addr, first_secret);
+        assert_eq!(
+            stale.open_session().unwrap_err().code(),
+            "run_binding_mismatch"
+        );
+
+        // 新秘密沿用同一持久身份与会话登记，不需要重新配对。
+        let mut current = guest_from(&store, machine, addr, second_secret);
+        let mut session = current.open_session().unwrap();
+        session.run_heartbeats(1).unwrap();
+    }
+
+    /// 停止通道后，已配对来宾必须仍能从安全存储列出并撤销。
+    #[test]
+    fn stopped_channel_still_lists_and_revokes_pairings() {
+        let service = service_with("offline", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [31u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let store = guest_store();
+        let mut client = guest_from(&store, machine, addr, secret);
+        client.pair(&token_from(&offer)).unwrap();
+        let fingerprint = peer_fingerprint(&client.identity().peer_identity());
+
+        service.stop(machine).unwrap();
+        let offline = service.status(machine);
+        assert_eq!(offline.listener, ListenerState::Stopped);
+        assert!(offline.registry_error.is_none());
+        assert_eq!(offline.paired_guests.len(), 1);
+        assert_eq!(offline.paired_guests[0].fingerprint, fingerprint);
+
+        assert!(service.revoke(machine, &fingerprint).unwrap());
+        assert!(service.status(machine).paired_guests.is_empty());
+
+        // 重新启动不能“复活”已撤销记录。
+        let addr = listening(&service, machine, RunBinding::new(2, secret).unwrap());
+        assert!(service.status(machine).paired_guests.is_empty());
+        let mut revoked = guest_from(&store, machine, addr, secret);
+        assert_eq!(
+            revoked.open_session().unwrap_err().code(),
+            "identity_revoked"
+        );
+    }
+
+    /// 应用重启（服务实例重建）后，注册表必须来自持久存储而不是内存。
+    #[test]
+    fn registry_survives_a_service_restart() {
+        let stores = Arc::new(MemoryStores::default());
+        let settings = settings("restart");
+        let machine = Uuid::new_v4();
+        let secret = [33u8; 32];
+        let fingerprint;
+        {
+            let service = service_with_settings(settings.clone(), stores.clone());
+            let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+            let offer = service.begin_pairing(machine).unwrap();
+            let store = guest_store();
+            let mut client = guest_from(&store, machine, addr, secret);
+            client.pair(&token_from(&offer)).unwrap();
+            fingerprint = peer_fingerprint(&client.identity().peer_identity());
+        }
+        // 上一个实例已释放通道与 owner 锁；这里没有任何内存状态可复用。
+        let restarted = service_with_settings(settings, stores);
+        let status = restarted.status(machine);
+        assert_eq!(status.listener, ListenerState::Stopped);
+        assert!(status.registry_error.is_none());
+        assert_eq!(status.paired_guests.len(), 1);
+        assert_eq!(status.paired_guests[0].fingerprint, fingerprint);
+        assert!(restarted.revoke(machine, &fingerprint).unwrap());
+        assert!(restarted.status(machine).paired_guests.is_empty());
+    }
+
+    /// 撤销/重置与运行中的通道互斥；另一个实例只能得到 `channel_busy`。
+    #[test]
+    fn offline_writes_are_excluded_while_a_channel_owns_the_machine() {
+        let stores = Arc::new(MemoryStores::default());
+        let settings = settings("exclusive");
+        let machine = Uuid::new_v4();
+        let owner = service_with_settings(settings.clone(), stores.clone());
+        listening(&owner, machine, RunBinding::new(1, [37u8; 32]).unwrap());
+
+        let second = service_with_settings(settings, stores);
+        assert_eq!(
+            second.revoke(machine, &"ab".repeat(32)).unwrap_err().code(),
+            "channel_busy"
+        );
+        assert_eq!(
+            second.reset_local_identity(machine).unwrap_err().code(),
+            "channel_busy"
+        );
+        // 同一个实例在通道运行中必须先停止才能重置。
+        assert_eq!(
+            owner.reset_local_identity(machine).unwrap_err().code(),
+            "reset_requires_stop"
+        );
+    }
+
+    /// 离线读取失败必须显式报错，不能把“读不到”展示成“没有配对”。
+    #[test]
+    fn offline_status_reports_store_failure_instead_of_an_empty_list() {
+        let service = service_with("registryerror", Arc::new(UnsupportedStores));
+        let machine = Uuid::new_v4();
+        let status = service.status(machine);
+        assert!(status.paired_guests.is_empty());
+        let error = status
+            .registry_error
+            .expect("registry error must be surfaced");
+        assert!(error.contains("secure_store_unavailable"), "{error}");
+        assert_eq!(
+            service
+                .revoke(machine, &"ab".repeat(32))
+                .unwrap_err()
+                .code(),
+            "secure_store_unavailable"
+        );
+    }
+
+    /// 重置本机身份：清空配对、换掉宿主密钥；旧来宾被拒，新来宾仍需一次性码。
+    #[test]
+    fn reset_identity_forces_re_pairing_without_downgrading_auth() {
+        let service = service_with("reset", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [41u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let host_uuid = service.status(machine).host_uuid;
+        let offer = service.begin_pairing(machine).unwrap();
+        let store = guest_store();
+        let mut client = guest_from(&store, machine, addr, secret);
+        client.pair(&token_from(&offer)).unwrap();
+        assert_eq!(service.status(machine).paired_guests.len(), 1);
+
+        // 运行中拒绝重置。
+        assert_eq!(
+            service.reset_local_identity(machine).unwrap_err().code(),
+            "reset_requires_stop"
+        );
+        service.stop(machine).unwrap();
+        let reset = service.reset_local_identity(machine).unwrap();
+        assert!(reset.paired_guests.is_empty());
+        // UUID 槽必须一起删除：换机/换用户后它无法解密，留着会让后续 start 失败。
+        assert_ne!(
+            reset.host_uuid, host_uuid,
+            "reset must rotate the channel UUID"
+        );
+
+        // 重新启动后宿主身份已变化；旧来宾的固定指纹不再匹配。
+        let secret = [42u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(2, secret).unwrap());
+        let mut stale = guest_from(&store, machine, addr, secret);
+        assert_eq!(
+            stale.open_session().unwrap_err().code(),
+            "host_identity_mismatch"
+        );
+
+        // 重新配对仍需用户开启窗口并输入一次性码。
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut renewed = guest_from(&store, machine, addr, secret);
+        renewed.pair(&token_from(&offer)).unwrap();
+        assert_eq!(service.status(machine).paired_guests.len(), 1);
+    }
+
+    /// 跨机/跨用户复制数据根后 UUID 槽无法解密：start 必须指向重置入口，
+    /// 且重置后必须能真正重建（删槽不需要解密）。
+    #[test]
+    fn unreadable_host_uuid_slot_points_to_reset_and_reset_recovers() {
+        let service = service_with("uuid-corrupt", Arc::new(CorruptUuidStores::new()));
+        let machine = Uuid::new_v4();
+        let secret = [61u8; 32];
+        let error = service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "host_uuid_corrupt");
+        assert!(
+            error
+                .hint()
+                .is_some_and(|hint| hint.contains("重置本机通道身份")),
+            "hint must point at the reset path: {error}"
+        );
+
+        // 只删身份/注册表不够；重置必须能删掉不可解密的 UUID 槽。
+        let reset = service.reset_local_identity(machine).unwrap();
+        assert!(reset.paired_guests.is_empty());
+        assert!(reset.registry_error.is_none());
+
+        let started = service
+            .start(machine, RunBinding::new(1, secret).unwrap())
+            .unwrap();
+        assert_eq!(started.run_generation, Some(1));
+        assert!(matches!(started.listener, ListenerState::Listening(_)));
+        service.stop(machine).unwrap();
+    }
+
+    /// 宿主身份槽丢失但配对记录仍在：不得静默新建身份。
+    ///
+    /// 新建身份会换掉宿主指纹，旧来宾全部连不上，而界面不会显示任何变化。
+    /// 唯一恢复路径是显式重置，重置后仍需要新的一次性配对码。
+    #[test]
+    fn missing_identity_with_pairings_requires_reset() {
+        let stores = Arc::new(MemoryStores::default());
+        let service = service_with("identity-missing", stores.clone());
+        let machine = Uuid::new_v4();
+        let secret = [71u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let guest_storage = guest_store();
+        let mut client = guest_from(&guest_storage, machine, addr, secret);
+        client.pair(&token_from(&offer)).unwrap();
+        assert_eq!(service.status(machine).paired_guests.len(), 1);
+        service.stop(machine).unwrap();
+
+        // 只删宿主身份，保留 `pairing.host.v1`。
+        let shared = stores.handle(machine);
+        lock(&shared)
+            .remove(identity_slot(IdentityRole::Host))
+            .unwrap();
+
+        let error = service
+            .start(machine, RunBinding::new(2, [72u8; 32]).unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "host_identity_missing");
+        assert!(
+            error
+                .hint()
+                .is_some_and(|hint| hint.contains("重置本机通道身份")),
+            "hint must point at the reset path: {error}"
+        );
+        // 没有生成新身份：身份槽仍然是空的。
+        assert!(
+            lock(&shared)
+                .get(identity_slot(IdentityRole::Host))
+                .unwrap()
+                .is_none(),
+            "a new host identity must not be created silently"
+        );
+
+        // 显式重置后可以重新建立通道，但仍需重新配对。
+        let reset = service.reset_local_identity(machine).unwrap();
+        assert!(reset.paired_guests.is_empty());
+        let status = service
+            .start(machine, RunBinding::new(3, [73u8; 32]).unwrap())
+            .unwrap();
+        assert!(matches!(status.listener, ListenerState::Listening(_)));
+        assert!(status.paired_guests.is_empty());
+        service.stop(machine).unwrap();
+    }
+
+    /// 损坏的身份记录也是显式失败：不得用新身份覆盖它。
+    #[test]
+    fn corrupt_identity_is_not_silently_rebuilt() {
+        let stores = Arc::new(MemoryStores::default());
+        let service = service_with("identity-corrupt", stores.clone());
+        let machine = Uuid::new_v4();
+        let status = service
+            .start(machine, RunBinding::new(1, [74u8; 32]).unwrap())
+            .unwrap();
+        assert!(matches!(status.listener, ListenerState::Listening(_)));
+        service.stop(machine).unwrap();
+
+        let shared = stores.handle(machine);
+        lock(&shared)
+            .put(identity_slot(IdentityRole::Host), b"not a record")
+            .unwrap();
+        let error = service
+            .start(machine, RunBinding::new(2, [75u8; 32]).unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "secure_store_failed");
+        let stored = lock(&shared)
+            .get(identity_slot(IdentityRole::Host))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &*stored, b"not a record",
+            "the corrupt slot must be left in place for an explicit reset"
+        );
+    }
+
+    /// 第二个实例停止别人的通道：必须返回 `channel_busy`，不能假成功。
+    #[test]
+    fn stop_from_another_instance_reports_channel_busy() {
+        let shared_settings = GuestChannelSettings::in_data_root(channel_root("busy-stop"));
+        let owner =
+            service_with_settings(shared_settings.clone(), Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let _addr = listening(&owner, machine, RunBinding::new(1, [76u8; 32]).unwrap());
+        let second = service_with_settings(shared_settings, Arc::new(MemoryStores::default()));
+
+        let error = second.stop(machine).unwrap_err();
+        assert_eq!(error.code(), "channel_busy");
+        // A 仍在监听：B 的成功提示不能出现。
+        assert!(owner.is_listening(machine));
+
+        owner.stop(machine).unwrap();
+        assert!(!owner.is_listening(machine));
+        // 通道真的停了以后，第二个实例的 stop 不再是 busy。
+        second.stop(machine).unwrap();
+    }
+
+    /// 只停止仍绑定到预期代次的通道；被新一代替换后不得误关。
+    ///
+    /// 回归点：应用用例读到 g1 后用不带代次的 `stop` 清理，若中间已经有 g2，
+    /// 就会把新通道一起关掉。窄操作必须在同一把锁里比较代次与实例后再移除。
+    #[test]
+    fn stop_if_generation_only_closes_the_matching_run() {
+        let service = service_with("stop-generation", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let _addr = listening(&service, machine, RunBinding::new(5, [81u8; 32]).unwrap());
+
+        // 代次不符：不动通道。
+        assert!(!service.stop_if_generation(machine, 4));
+        assert!(service.is_listening(machine));
+
+        // 同机新一代替换（重连/重新配对）；旧代次的清理不能关掉它。
+        let _new = listening(&service, machine, RunBinding::new(6, [82u8; 32]).unwrap());
+        assert!(!service.stop_if_generation(machine, 5));
+        assert!(service.is_listening(machine));
+        assert_eq!(service.status(machine).run_generation, Some(6));
+
+        // 匹配代次才真正停止；之后再调用是 false，不是错误。
+        assert!(service.stop_if_generation(machine, 6));
+        assert!(!service.is_listening(machine));
+        assert!(!service.stop_if_generation(machine, 6));
+    }
+}

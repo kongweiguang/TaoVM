@@ -50,6 +50,11 @@ impl Workbench {
             && let Some(machine) = self.selected_machine()
         {
             self.ensure_installation_status(&machine, cx);
+            // Interop state is read from the mutable render path too: the page
+            // renders a snapshot, it must not start a channel from a pure view.
+            if self.tab == DetailTab::Interop {
+                self.ensure_interop_status(&machine, cx);
+            }
         }
 
         let selected = self.selected_machine();
@@ -950,8 +955,9 @@ fn display_label(display: DisplayMode) -> String {
 }
 
 /// Wall-clock millis for relative labels. The UI's clock is only used for
-/// presentation; persisted timestamps remain the domain values.
-fn now() -> Timestamp {
+/// presentation; persisted timestamps remain the domain values. It is shared
+/// with the interop page so both pages show the same "now".
+pub(super) fn now() -> Timestamp {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)

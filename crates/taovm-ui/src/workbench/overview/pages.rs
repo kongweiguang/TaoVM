@@ -55,120 +55,718 @@ impl Workbench {
         .into_any_element()
     }
 
-    /// Host interop page. Each capability is reported separately; no fixed
-    /// "everything unavailable" banner hides the parts that are real.
+    /// Host interop page. Every fact comes from the application snapshot: real VM
+    /// state, real listener, per-connection negotiated capabilities and the last
+    /// error. Nothing here pretends a VM is running or that a listener exists
+    /// before the user started one.
     pub(super) fn render_interop(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
-        let spec = machine.spec();
-        let tools_status = if spec.guest_tools {
-            "已请求在安装后引导 Tools；尚未安装或配对"
-        } else {
-            "未启用 Tools 引导"
+        use super::super::interop::{
+            InteropConfirm, PairingCodeState, capability_label, channel_state_label,
+            close_reason_label, pairing_countdown, short_fingerprint,
         };
-        let shares = if spec.shares.is_empty() {
-            "未配置共享目录".to_owned()
-        } else {
-            spec.shares
-                .iter()
-                .map(|share| {
-                    format!(
-                        "{} · {} · {}",
-                        share.guest_name,
-                        if share.read_only { "只读" } else { "读写" },
-                        share.host_path
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+        use taovm_application::GuestStepState;
+
+        let snapshot = self.interop_snapshot().cloned();
+        let code_state = self.interop_code_state();
+        let error = self.interop_error().cloned();
+        let confirm = self.interop_confirm().cloned();
+        let loading = self.interop_loading();
+        let busy = self.busy.is_some();
+
+        // Capability chips keep the raw protocol names visible in the tooltip; the
+        // label explains what the capability means today.
+        let chips = |names: &[String], cx: &Context<Self>| {
+            let mut row = h_flex().flex_wrap().gap_1p5();
+            for name in names {
+                let label = capability_label(name);
+                row = row.child(
+                    div()
+                        .id(format!("interop-cap-{name}"))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(9999.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .aria_label(name.clone())
+                        .child(label),
+                );
+            }
+            row
         };
-        let card = |title: &'static str, status: &'static str, body: String| {
-            components::card(cx).child(
+
+        let state_chip = |state: GuestStepState, cx: &Context<Self>| {
+            let (color, background) = match state {
+                GuestStepState::Ready => (cx.theme().success, cx.theme().success.alpha(0.12)),
+                GuestStepState::NeedsUser => (cx.theme().ring, cx.theme().accent),
+                GuestStepState::Unavailable => (cx.theme().danger, cx.theme().danger.alpha(0.10)),
+                GuestStepState::Unverified => (cx.theme().warning, cx.theme().warning.alpha(0.14)),
+            };
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded(px(9999.))
+                .bg(background)
+                .text_size(px(11.))
+                .text_color(color)
+                .child(state.label())
+        };
+
+        let mut page = v_flex().w_full().gap_4();
+
+        // Header: the only primary action on this page is starting pairing, and
+        // it is disabled until the application says the preconditions hold.
+        let can_begin = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.can_begin_pairing);
+        let window_open = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.channel.pairing.is_some());
+        let begin_label = if window_open {
+            "重新生成配对码"
+        } else {
+            "开始首次配对"
+        };
+        let begin = Button::new("interop-begin")
+            .primary()
+            .small()
+            .label(begin_label)
+            .disabled(!can_begin || busy || loading)
+            .on_click(cx.listener(|this, _, _, cx| this.interop_begin_pairing(cx)));
+        let refresh = Button::new("interop-refresh")
+            .ghost()
+            .small()
+            .icon(IconName::RefreshCw)
+            .label("刷新")
+            .disabled(loading)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_interop(cx)));
+        page = page.child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(div().text_size(px(16.)).font_semibold().child("宿主互通"))
+                .child(h_flex().gap_2().child(refresh).child(begin)),
+        );
+
+        // Errors stay on the page with their wire code and hint.
+        if let Some(error) = error {
+            page = page.child(
                 v_flex()
-                    .p_4()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().danger.alpha(0.35))
+                    .bg(cx.theme().danger.alpha(0.08))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(cx.theme().danger)
+                            .child(error.message.clone()),
+                    )
+                    .when_some(error.hint.clone(), |this, hint| {
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(hint),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_family("Cascadia Mono")
+                            .text_color(cx.theme().muted_foreground)
+                            .child(error.code.to_string()),
+                    ),
+            );
+        }
+
+        // Inline confirmation: destructive actions never fire from a single click.
+        if let Some(confirm) = confirm {
+            let (title, body, action_label) = match &confirm {
+                InteropConfirm::Revoke { short, .. } => (
+                    "撤销这个来宾身份？".to_owned(),
+                    format!(
+                        "指纹 {short} 将立即失效，已建立的连接会被关闭；重新使用需要新的配对码与用户确认。"
+                    ),
+                    "确认撤销",
+                ),
+                InteropConfirm::StopChannel => (
+                    "停止来访通道？".to_owned(),
+                    "监听与会话会关闭；持久身份与已配对记录保留，下次运行可重新连接。".to_owned(),
+                    "确认停止",
+                ),
+                InteropConfirm::ResetIdentity => (
+                    "重置本机通道身份？".to_owned(),
+                    "宿主身份与全部配对记录会被删除，所有来宾必须用新的配对码重新配对。这不会放宽认证要求，也不会删除虚拟机或磁盘。"
+                        .to_owned(),
+                    "确认重置",
+                ),
+            };
+            page = page.child(
+                v_flex()
                     .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().warning.alpha(0.45))
+                    .bg(cx.theme().warning.alpha(0.08))
+                    .child(div().text_size(px(12.)).font_semibold().child(title))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(body),
+                    )
                     .child(
                         h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(13.)).font_semibold().child(title))
+                            .gap_2()
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(9999.))
-                                    .bg(cx.theme().muted)
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(status),
+                                Button::new("interop-confirm")
+                                    .secondary()
+                                    .small()
+                                    .label(action_label)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.interop_confirm_action(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("interop-dismiss")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.interop_dismiss_confirm(cx)
+                                    })),
                             ),
+                    ),
+            );
+        }
+
+        let Some(snapshot) = snapshot else {
+            page = page.child(components::notice_panel(
+                cx,
+                if loading {
+                    "正在读取互通状态…"
+                } else {
+                    "还没有互通状态"
+                },
+                "互通状态来自应用层快照：未启动通道时这里不会显示“已监听”或“已配对”。",
+            ));
+            return page.into_any_element();
+        };
+
+        // 1) Real status. The VM state is the domain state, not an inference.
+        let channel = &snapshot.channel;
+        let address = channel.address.clone().unwrap_or_else(|| "—".to_owned());
+        let generation = channel
+            .run_generation
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "—".to_owned());
+        let host_identity = channel
+            .host_uuid
+            .as_deref()
+            .map(short_fingerprint)
+            .unwrap_or_else(|| "—".to_owned());
+        let evidence = if snapshot.observation_confirmed {
+            "引擎已确认运行会话"
+        } else {
+            "运行会话未确认"
+        };
+        let mut status_card = v_flex()
+            .p_4()
+            .gap_2()
+            .child(components::card_header(cx, "状态"))
+            .child(components::info_row(
+                cx,
+                "虚拟机",
+                snapshot.lifecycle.label(),
+                false,
+            ))
+            .child(components::info_row(cx, "运行证据", evidence, false))
+            .child(components::info_row(
+                cx,
+                "来访通道",
+                channel_state_label(channel),
+                false,
+            ))
+            .child(components::info_row(cx, "监听地址", address, true))
+            .child(components::info_row(cx, "运行代次", generation, true))
+            .child(components::info_row(cx, "通道身份", host_identity, true));
+        // 离线读取注册表失败时必须说明“列表可能不完整”，不能默默显示 0 条。
+        if let Some(error) = &channel.registry_error {
+            status_card = status_card.child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(cx.theme().danger.alpha(0.08))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().danger)
+                            .child("配对记录读取失败，下面的列表可能不完整。"),
+                    )
+                    .child(
+                        div()
+                            .font_family("Cascadia Mono")
+                            .text_size(px(10.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(error.clone()),
+                    ),
+            );
+        }
+        status_card = status_card.child(
+            h_flex().gap_2().child(
+                Button::new("interop-reset")
+                    .ghost()
+                    .small()
+                    .label("重置本机通道身份…")
+                    // 通道运行中不允许重置；先停止，避免在会话进行中换键。
+                    .disabled(busy || channel.listening)
+                    .on_click(cx.listener(|this, _, _, cx| this.interop_ask_reset(cx))),
+            ),
+        );
+        page = page.child(components::card(cx).child(status_card));
+
+        // 2) Why pairing cannot start. Each blocker carries the next step.
+        if !snapshot.blockers.is_empty() {
+            let mut list = v_flex().gap_2();
+            for blocker in &snapshot.blockers {
+                list = list.child(Self::blocker_row(cx, blocker));
+            }
+            page = page.child(
+                components::card(cx).child(
+                    v_flex()
+                        .p_4()
+                        .gap_2()
+                        .child(components::card_header(cx, "现在不能配对的原因"))
+                        .child(list),
+                ),
+            );
+        }
+
+        // 3) Pairing window and the one-time code.
+        let mut pairing = v_flex()
+            .p_4()
+            .gap_2()
+            .child(components::card_header(cx, "首次配对"));
+        match (&code_state, &channel.pairing) {
+            (PairingCodeState::Active { code, seconds_left }, _) => {
+                pairing = pairing
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("把下面的配对码输入来宾中 TaoVM Tools 的配对提示（输入时去掉分隔符）。它只显示这一次。"),
+                    )
+                    .child(
+                        div()
+                            .id("interop-pairing-code")
+                            .w_full()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(cx.theme().muted)
+                            .font_family("Cascadia Mono")
+                            .text_size(px(13.))
+                            .text_color(cx.theme().foreground)
+                            .aria_label(code.grouped.clone())
+                            .child(code.grouped.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
-                            .line_height(px(17.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(body),
-                    ),
-            )
-        };
+                            .child(format!(
+                                "剩余 {seconds_left} 秒 · 还可失败 {} 次",
+                                code.attempts_left
+                            )),
+                    );
+            }
+            (PairingCodeState::Expired, _) => {
+                pairing = pairing.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child("配对码已过期。请重新生成；过期的配对码不再显示，也不能使用。"),
+                );
+            }
+            (PairingCodeState::None, Some(window)) => {
+                pairing = pairing
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("配对窗口已开启，但配对码只显示一次；离开页面后请重新生成。"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(pairing_countdown(window)),
+                    );
+            }
+            (PairingCodeState::None, None) => {
+                pairing = pairing.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("未开启配对窗口。配对由你在这里主动开始；TaoVM 不会自动开放监听或自动信任未知证书。"),
+                );
+            }
+        }
+        if channel.pairing.is_some() {
+            pairing = pairing.child(
+                h_flex().gap_2().child(
+                    Button::new("interop-cancel-pairing")
+                        .secondary()
+                        .small()
+                        .label("取消配对窗口")
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.interop_cancel_pairing(cx))),
+                ),
+            );
+        }
+        page = page.child(components::card(cx).child(pairing));
 
-        let tools = card(
-            "TaoVM Tools",
-            "暂不可用",
-            format!(
-                "{tools_status}。Tools 安装与配对暂不可用，剪贴板、\
-                 文件共享和 SSH 都不会因为保存了配置而变成可用。"
-            ),
-        );
-        let clipboard = card(
-            "剪贴板",
-            "暂不可用",
-            format!(
-                "当前配置：{}。需要 Tools 与已安装的系统；当前不会同步剪贴板内容。",
-                spec.clipboard.label()
-            ),
-        );
-        let shared = card(
-            "共享文件夹",
-            "暂不可用",
-            format!(
-                "{shares}\n添加共享目录需要系统目录选择器，当前版本暂不可用；已有条目可在配置页移除。"
-            ),
-        );
-        let ssh = card(
-            "SSH 与 Kerminal",
-            "暂不可用",
-            "远程登录、密钥与 Kerminal 联动属于后续版本。当前不能复制连接命令或验证登录。"
-                .to_owned(),
-        );
-
-        let action = Button::new("interop-tools")
-            .secondary()
-            .small()
-            .label("安装 Tools…")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_limitation(
-                    "TaoVM Tools 暂不可用",
-                    "Tools 安装需要已安装的系统和受信任的配对流程。当前版本不会复制安装命令，\
-                     也不会显示假的“已安装”状态。",
-                    window,
-                    cx,
+        // 4) Connection facts: negotiated capabilities and the last error belong
+        // to one real connection; the page never reports the "latest" set as if
+        // it applied to every connection.
+        let mut connection = v_flex()
+            .p_4()
+            .gap_2()
+            .child(components::card_header(cx, "连接"));
+        match &channel.session {
+            Some(session) => {
+                let title = if session.is_open() {
+                    "当前连接"
+                } else {
+                    "最近一条连接"
+                };
+                connection = connection
+                    .child(div().text_size(px(12.)).font_semibold().child(title))
+                    .child(components::info_row(
+                        cx,
+                        "对端机器",
+                        short_fingerprint(&session.peer_machine_uuid),
+                        true,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "对端指纹",
+                        short_fingerprint(&session.peer_fingerprint),
+                        true,
+                    ))
+                    .child(components::info_row(cx, "协议", &session.protocol, true))
+                    .child(components::info_row(
+                        cx,
+                        "宿主代次",
+                        session.host_generation.to_string(),
+                        true,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        if session.is_open() {
+                            "建立"
+                        } else {
+                            "结束"
+                        },
+                        self.interop_connection_time(session.opened_at, session.closed_at),
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "心跳",
+                        session.heartbeats.to_string(),
+                        true,
+                    ));
+                if let Some(reason) = &session.close_reason {
+                    connection = connection.child(components::info_row(
+                        cx,
+                        "关闭原因",
+                        format!("{reason} · {}", close_reason_label(reason)),
+                        false,
+                    ));
+                }
+                connection = connection.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("这条连接协商到的能力"),
+                        )
+                        .child(chips(&session.capabilities, cx)),
+                );
+            }
+            None => {
+                connection = connection.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("还没有连接记录。来宾完成配对后，这里会显示这条连接的协议版本与协商能力。"),
+                );
+            }
+        }
+        if let Some(failure) = &channel.last_failure {
+            connection = connection
+                .child(
+                    div()
+                        .mt_2()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("最后错误"),
                 )
-            }));
+                .child(
+                    div()
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(cx.theme().danger.alpha(0.08))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family("Cascadia Mono")
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().danger)
+                                        .child(failure.code.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(failure.action.clone()),
+                                ),
+                        ),
+                );
+        }
+        // Reconnect / stop paths act on real state only.
+        let mut actions = h_flex().gap_2();
+        let not_listening = !channel.listening || channel.listener_error.is_some();
+        if not_listening {
+            actions = actions.child(
+                Button::new("interop-reconnect")
+                    .secondary()
+                    .small()
+                    .label("重新连接（恢复监听）")
+                    .disabled(!can_begin || busy || loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.interop_reconnect(cx))),
+            );
+        } else {
+            actions = actions.child(
+                Button::new("interop-stop")
+                    .ghost()
+                    .small()
+                    .label("停止通道")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.interop_ask_stop(cx))),
+            );
+        }
+        connection = connection.child(actions);
+        page = page.child(components::card(cx).child(connection));
 
+        // 5) Paired guests with revoke path.
+        let mut guests = v_flex()
+            .p_4()
+            .gap_2()
+            .child(components::card_header(cx, "已配对的来宾"));
+        if channel.paired_guests.is_empty() {
+            guests = guests.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("尚未配对任何来宾。配对需要来宾中已运行的 TaoVM Tools 与你手上的一次性配对码。"),
+            );
+        } else {
+            for guest in &channel.paired_guests {
+                let fingerprint = guest.fingerprint.clone();
+                guests = guests.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_3()
+                        .p_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_family("Cascadia Mono")
+                                        .text_size(px(11.5))
+                                        .child(short_fingerprint(&guest.fingerprint)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "协议 {} · 配对于 {}",
+                                            guest.protocol,
+                                            crate::model::relative_time(guest.paired_at, now())
+                                        )),
+                                )
+                                .child(chips(&guest.capabilities, cx)),
+                        )
+                        .child(
+                            Button::new(format!("interop-revoke-{fingerprint}"))
+                                .secondary()
+                                .small()
+                                .label("撤销")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.interop_ask_revoke(fingerprint.clone(), cx)
+                                })),
+                        ),
+                );
+            }
+        }
+        page = page.child(components::card(cx).child(guests));
+
+        // 6) Install guidance without SSH. Steps marked unavailable/unverified
+        // are exactly the parts this snapshot does not provide.
+        let mut steps = v_flex().gap_2();
+        for (index, step) in snapshot.bootstrap.steps.iter().enumerate() {
+            steps = steps.child(
+                h_flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .rounded(px(10.))
+                            .bg(cx.theme().muted)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .child((index + 1).to_string()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_medium()
+                                            .child(step.title.clone()),
+                                    )
+                                    .child(state_chip(step.state, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(step.detail.clone()),
+                            ),
+                    ),
+            );
+        }
+        page = page.child(
+            components::card(cx).child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .child(components::card_header(
+                        cx,
+                        format!(
+                            "首次安装与配对（{} · 不依赖 SSH）",
+                            snapshot.bootstrap.family.label()
+                        ),
+                    ))
+                    .child(steps),
+            ),
+        );
+
+        // 7) Boundaries stay visible: loopback only, no transfer capability yet.
+        let mut notes = v_flex().gap_1();
+        for note in &snapshot.notes {
+            notes = notes.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("· {note}")),
+            );
+        }
+        page = page.child(
+            components::card(cx).child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .child(components::card_header(cx, "边界与说明"))
+                    .child(notes)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "虚拟机 {} · {}",
+                                machine.name().as_str(),
+                                machine.state().label()
+                            )),
+                    ),
+            ),
+        );
+
+        page.into_any_element()
+    }
+
+    /// One blocker row: stable code, user-facing reason and the next step.
+    fn blocker_row(cx: &Context<Self>, blocker: &taovm_application::GuestBlocker) -> AnyElement {
         v_flex()
-            .w_full()
-            .gap_4()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .bg(cx.theme().warning.alpha(0.08))
             .child(
                 h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_size(px(16.)).font_semibold().child("宿主互通"))
-                    .child(action),
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .size(px(13.))
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().foreground)
+                            .child(blocker.message.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Cascadia Mono")
+                            .text_size(px(10.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(blocker.code.as_str()),
+                    ),
             )
-            .child(tools)
-            .child(clipboard)
-            .child(shared)
-            .child(ssh)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(blocker.hint.clone()),
+            )
             .into_any_element()
     }
 

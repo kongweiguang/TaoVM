@@ -1,0 +1,33 @@
+# @author kongweiguang
+#
+# 来宾侧进程。它与会话管理器分开打包、分开启动：来宾崩溃不能带走宿主，
+# 宿主退出也必须让来宾按稳定错误码结束。秘密（配对凭证、运行秘密、测试
+# 存储主密钥）只从 stdin 读取，命令行只放非敏感参数。
+
+[package]
+name = "taovm-tools"
+description = "TaoVM Tools：来宾侧配对/连接进程与可选隔离数据面"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+guest-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+taovm-secure-store.workspace = true
+taovm-transfer.workspace = true
+taovm-transfer-session.workspace = true
+time.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[features]
+# 仅在开发/测试时可开启：引入 `guest-protocol` 的测试专用文件存储。
+# 默认关闭，产品构建不包含这个夹具。
+test-store = ["guest-protocol/test-store"]
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+# @author kongweiguang
+#
+# 产品宿主配对服务：唯一会绑定监听的来宾协作适配器。
+# 只依赖协议库与平台安全存储，不依赖 UI、存储层或引擎。
+
+[package]
+name = "taovm-guest-host"
+description = "TaoVM 宿主侧来宾配对服务：回环监听、运行绑定与平台安全存储"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 平台安全存储（DPAPI）由独立适配器提供，宿主与来宾工具共用同一份实现。
+taovm-secure-store.workspace = true
+guest-protocol.workspace = true
+# 每台机器的 owner 锁使用操作系统文件锁；进程崩溃时由 OS 释放，不依赖超时。
+fs2.workspace = true
+# 运行绑定摘要只用于判断同代次是否仍是同一次运行，不保存秘密本体。
+sha2.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
