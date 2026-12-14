@@ -1,0 +1,2246 @@
+// @author kongweiguang
+
+//! End-to-end tests for the local control channel.
+//!
+//! These tests use the real manager assembly, the real SQLite store inside a
+//! temporary data root, the real Windows named pipe and the real dispatch path.
+//! Only two things are substituted: the console is driven through
+//! [`HostConsole`] instead of a terminal, and the output sink collects lines
+//! instead of printing them. That is the same code path a user's `taovm-cli host`
+//! window runs.
+//!
+//! Nothing here touches `%LOCALAPPDATA%`, an existing virtual machine or any
+//! system setting: every path is created under the process temp directory and
+//! removed at the end.
+
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use taovm_application::{
+    CancelToken, ControlResult, MachineList, ObservationResult, OperationResult, ServiceError,
+    ServiceErrorCode, StartResult, StoreError, UpdateResult, WorkbenchBackend,
+    WorkbenchPreferences, WorkspaceDiagnostics,
+    host::{HostProbeRequest, HostReport},
+};
+use taovm_control::{
+    self, ClientIdentity, ControlClient, ControlError, ControlOp, HostConsole, HostOptions,
+    IdentityOptions, ManagerHost, codes, identity, pipe, wire,
+};
+use taovm_domain::{
+    GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
+    MachineSpec, NetworkMode, SharedFolder, Timestamp,
+};
+use taovm_manager::Manager;
+
+/// Temporary root for one test. Only this directory tree is removed on drop.
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    /// Unique path under the process temp directory.
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "taovm-p15-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp root");
+        Self(path)
+    }
+
+    /// Draw directory for the host to own; the test never writes outside it.
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    /// Per-identity directory. Separate names keep identities apart without
+    /// sharing one mutable home between test cases.
+    fn home(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempRoot {
+    /// Test cleanup only; never called by product code.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Collected host output, so assertions can look for the pairing notice.
+type Lines = Arc<Mutex<Vec<String>>>;
+
+/// Sink that stores the host's console output for assertions.
+///
+/// Shared by every in-process host so tests can look for the exact lines a user
+/// would see (pairing notices, cancellation, revocation failures).
+fn output_sink(lines: Lines) -> taovm_control::server::Output {
+    Arc::new(move |line: &str| {
+        lines.lock().expect("output sink").push(line.to_owned());
+    })
+}
+
+/// Host handles plus the task running the accept loop.
+struct Hosted {
+    manager: Manager,
+    console: HostConsole,
+    task: tokio::task::JoinHandle<Result<(), ControlError>>,
+}
+
+/// Open a manager and start the host in the background, then enable the entry.
+///
+/// The host claims the pipe in `open` but only accepts connections once `run`
+/// starts, so this waits for one refused/authorized round trip before returning.
+async fn start_host(root: &TempRoot) -> Hosted {
+    start_host_inner(root, true).await
+}
+
+/// Same as [`start_host`] but leaves the AI entry closed, which is the state
+/// every host starts in.
+async fn start_host_closed(root: &TempRoot) -> Hosted {
+    start_host_inner(root, false).await
+}
+
+/// Start the host with the entry in the requested state.
+///
+/// `enable` is a parameter (not a follow-up assignment) so a test cannot forget
+/// it, and the closed-entry test gets the same startup path as every other test.
+async fn start_host_inner(root: &TempRoot, enable: bool) -> Hosted {
+    let manager = Manager::open(root.data()).expect("open manager");
+    let options = HostOptions {
+        data_root: root.data(),
+        notices: manager.startup_notices(),
+        output: output_sink(Arc::new(Mutex::new(Vec::new()))),
+    };
+    let host = ManagerHost::open(options, manager.backend()).expect("open host");
+    let console = host.console();
+    let task = tokio::spawn(host.run());
+    wait_until_listening(root).await;
+    if enable {
+        console.enable();
+    }
+    Hosted {
+        manager,
+        console,
+        task,
+    }
+}
+
+/// Wait for the accept loop by sending one request and accepting every answer
+/// that proves the channel is up (authorized, unpaired or entry closed).
+async fn wait_until_listening(root: &TempRoot) {
+    let probe = client_for(root, "ready-probe", identity::KIND_MCP).expect("probe client");
+    for _ in 0..80 {
+        match probe
+            .call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+        {
+            Ok(_) => return,
+            Err(error)
+                if matches!(
+                    error.code(),
+                    codes::PAIRING_REQUIRED | codes::AI_CONTROL_STOPPED
+                ) =>
+            {
+                return;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
+}
+
+/// Load or create an identity without opening a client (used by raw-frame tests).
+fn create_identity(
+    root: &TempRoot,
+    name: &str,
+    kind: &str,
+) -> Result<ClientIdentity, ControlError> {
+    ClientIdentity::load_or_create(&IdentityOptions::new(
+        root.home(name),
+        kind,
+        identity::LABEL_MCP,
+    ))
+}
+
+/// Build a client for a named identity home under the test root.
+fn client_for(root: &TempRoot, name: &str, kind: &str) -> Result<ControlClient, ControlError> {
+    let identity = create_identity(root, name, kind)?;
+    ControlClient::new(&root.data(), identity, Duration::from_secs(20))
+}
+
+/// Pair one identity, driving the user's approval through the console API.
+async fn pair_identity(
+    root: &TempRoot,
+    console: &HostConsole,
+    name: &str,
+    kind: &str,
+) -> Result<ControlClient, ControlError> {
+    let client = client_for(root, name, kind)?;
+    let pairing_client = client_for(root, name, kind)?;
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let pairing = tokio::spawn(async move {
+        pairing_client
+            .pair(|code| {
+                let _ = code_tx.send(code.to_owned());
+            })
+            .await
+    });
+    let code = tokio::time::timeout(Duration::from_secs(10), code_rx.recv())
+        .await
+        .expect("pairing code arrives")
+        .expect("pairing code");
+    let report = console.approve(&code);
+    assert!(report.contains("已批准"), "approval report: {report}");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), pairing)
+        .await
+        .expect("pair future finishes")
+        .expect("pair task")?;
+    assert_eq!(outcome, taovm_control::PairOutcome::Paired);
+    Ok(client)
+}
+
+/// Stop the host and wait for its loop to finish.
+async fn stop_host(host: Hosted) {
+    let Hosted {
+        manager,
+        console,
+        task,
+    } = host;
+    let _ = console.request_shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    drop(manager);
+}
+
+/// Nobody paired: reads and the capability probe must be refused before the
+/// manager touches any machine data or starts a system query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unpaired_client_is_refused_before_any_data_is_read() {
+    let root = TempRoot::new("unpaired");
+    let host = start_host(&root).await;
+
+    let client = client_for(&root, "stranger", identity::KIND_MCP).expect("client");
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::PAIRING_REQUIRED);
+    assert!(
+        error
+            .hint()
+            .is_some_and(|hint| hint.contains("taovm-cli pair"))
+    );
+    assert!(error.is_authorization());
+
+    // A probe would take seconds and read the host; it must be refused before
+    // reaching the manager, not merely hidden by the caller.
+    let started = Instant::now();
+    let error = client
+        .call(ControlOp::HostCapabilities, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::PAIRING_REQUIRED);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    stop_host(host).await;
+}
+
+/// One approval must survive a host restart, and re-running `pair` must be a
+/// no-op rather than a second grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_time_pairing_persists_across_a_host_restart() {
+    let root = TempRoot::new("pairing");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-a", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    // Re-running `pair` with an authorized identity is a no-op, not a second grant.
+    assert_eq!(
+        client
+            .pair(|_| panic!("an already paired client must not receive a new code"))
+            .await
+            .expect("already paired"),
+        taovm_control::PairOutcome::AlreadyPaired
+    );
+
+    let listed = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .expect("paired client can list");
+    assert_eq!(listed["count"], json!(0));
+
+    stop_host(host).await;
+
+    // Restart on the same data root: the DPAPI-protected grant must still work.
+    let host = start_host(&root).await;
+    let listed = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .expect("grant survives a host restart");
+    assert_eq!(listed["count"], json!(0));
+
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("status");
+    assert_eq!(status["authorization"]["scope"], json!("all_machines"));
+    assert_eq!(status["clients"].as_array().map(Vec::len), Some(1));
+
+    stop_host(host).await;
+}
+
+/// Creation, editing and listing go through the real use cases; start/pause/stop
+/// must refuse truthfully for a machine that has no runtime, and must leave the
+/// record stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_management_uses_the_real_use_cases() {
+    let root = TempRoot::new("machines");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-b", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    let created = client
+        .call(
+            ControlOp::VmCreate,
+            json!({
+                "name": "Ubuntu 开发",
+                "guest_family": "linux",
+                "cpu_count": 4,
+                "memory_mib": 4096,
+                "disk_gib": 64,
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("create");
+    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+    assert_eq!(created["spec"]["name"], json!("Ubuntu 开发"));
+    assert_eq!(created["observed"]["state"], json!("STOPPED"));
+
+    // Duplicate names are refused by the application use case, not by the CLI.
+    let duplicate = client
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "ubuntu 开发", "guest_family": "linux"}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), "TAOVM_APP_NAME_CONFLICT");
+
+    let detail = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("get");
+    assert_eq!(detail["id"], json!(vm_id));
+
+    let updated = client
+        .call(
+            ControlOp::VmUpdate,
+            json!({"vm_id": vm_id, "memory_mib": 6144, "description": "用于构建"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("update");
+    assert_eq!(updated["machine"]["spec"]["memory_mib"], json!(6144));
+    assert_eq!(updated["machine"]["spec"]["description"], json!("用于构建"));
+    assert!(
+        updated["outcomes"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["applied"] == json!(true)))
+    );
+
+    // A fresh machine has no runtime bound, so the use case refuses before any
+    // engine call. What the hint says about the engine must match the engine that is
+    // actually wired: since P10d the Windows x64 build has the real adapter, and a
+    // refusal must then come from the machine's own prerequisites instead of
+    // claiming "运行引擎不可用". On a host without an adapter the gap is appended.
+    let engine_available = client
+        .call(ControlOp::HostInfo, json!({}), CancelToken::new())
+        .await
+        .expect("host info")["engine"]["available"]
+        == json!(true);
+    let start_error = client
+        .call(
+            ControlOp::VmStart,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            start_error.code(),
+            "TAOVM_APP_RUNTIME_UNAVAILABLE" | "TAOVM_APP_ENGINE_UNAVAILABLE"
+        ),
+        "unexpected start refusal: {start_error}"
+    );
+    let hint = start_error.hint().unwrap_or_default();
+    if engine_available {
+        assert!(
+            !hint.contains("运行引擎不可用"),
+            "the refusal must not blame a missing engine when one is wired: {start_error}"
+        );
+    } else {
+        assert!(
+            hint.contains("运行引擎不可用"),
+            "the refusal must name the missing engine: {start_error}"
+        );
+    }
+    let after = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("get after start");
+    assert_eq!(after["observed"]["state"], json!("STOPPED"));
+
+    // Pause and stop require a live session; this machine was never started.
+    for op in [ControlOp::VmPause, ControlOp::VmStop] {
+        let error = client
+            .call(op, json!({"vm_id": vm_id}), CancelToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            "TAOVM_APP_INVALID_STATE",
+            "{op:?} must refuse without a session"
+        );
+    }
+
+    let tasks = client
+        .call(ControlOp::TaskList, Value::Null, CancelToken::new())
+        .await
+        .expect("task list");
+    assert_eq!(tasks["count"], json!(0));
+
+    let missing = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": uuid::Uuid::new_v4().hyphenated().to_string()}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), "TAOVM_APP_NOT_FOUND");
+
+    // Unknown argument fields are rejected instead of ignored.
+    let bad_args = client
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "x", "guest_family": "linux", "shares": []}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_args.code(), codes::INVALID_REQUEST);
+
+    stop_host(host).await;
+}
+
+/// Revoking one identity must not disable another, and a revoked identity must be
+/// able to come back through a fresh user approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn takeover_and_revocation_are_enforced_per_client() {
+    let root = TempRoot::new("authorization");
+    let host = start_host(&root).await;
+    let mcp = pair_identity(&root, &host.console, "mcp-c", identity::KIND_MCP)
+        .await
+        .expect("pair mcp");
+    let cli = pair_identity(&root, &host.console, "cli-c", identity::KIND_CLI)
+        .await
+        .expect("pair cli");
+
+    // The user takes over: reads still work, writes are refused.
+    let report = host.console.takeover();
+    assert!(report.contains("已接管"));
+    let error = mcp
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "暂停期间", "guest_family": "windows"}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::AI_CONTROL_STOPPED);
+    assert!(
+        mcp.call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+            .is_ok(),
+        "reads stay available while the user holds control"
+    );
+    host.console.resume_control();
+    let created = mcp
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "恢复后", "guest_family": "windows"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("write after resume");
+    assert_eq!(created["spec"]["guest"]["family"], json!("windows"));
+
+    // Revoking the MCP identity leaves the CLI identity authorized.
+    let clients = host.console.clients_text();
+    assert!(clients.contains("已配对客户端（2）"), "clients: {clients}");
+    let mcp_id = mcp.identity().client_id().to_owned();
+    let report = host.console.revoke(&mcp_id);
+    assert!(report.contains("已撤销"), "revoke: {report}");
+
+    let error = mcp
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::AUTHORIZATION_REVOKED);
+    assert!(
+        cli.call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+            .is_ok(),
+        "another paired client keeps its own grant"
+    );
+
+    // A revoked identity can ask for pairing again; only a new user approval
+    // clears the marker. Before that, a plain call keeps saying "revoked".
+    let (code_tx, mut code_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let pairing = {
+        let client = client_for(&root, "mcp-c", identity::KIND_MCP).expect("client");
+        tokio::spawn(async move {
+            client
+                .pair(|code| {
+                    let _ = code_tx.send(code.to_owned());
+                })
+                .await
+        })
+    };
+    let code = tokio::time::timeout(Duration::from_secs(10), code_rx.recv())
+        .await
+        .expect("re-pairing code arrives")
+        .expect("re-pairing code");
+    let report = host.console.approve(&code);
+    assert!(report.contains("已批准"), "{report}");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), pairing)
+        .await
+        .expect("re-pairing finishes")
+        .expect("re-pairing task")
+        .expect("re-pairing succeeds");
+    assert_eq!(outcome, taovm_control::PairOutcome::Paired);
+    assert!(
+        mcp.call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+            .is_ok(),
+        "an approved re-pairing restores access"
+    );
+    assert!(
+        host.console.clients_text().contains(&mcp_id),
+        "the revocation marker was cleared: {}",
+        host.console.clients_text()
+    );
+
+    stop_host(host).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_capability_probe_is_cancellable_and_leaves_the_host_usable() {
+    let root = TempRoot::new("cancel");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-d", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    // Fire after the probe has certainly started (the real probe runs two
+    // PowerShell scripts and takes seconds on this host).
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        trigger.cancel();
+    });
+    let started = Instant::now();
+    let error = client
+        .call(ControlOp::HostCapabilities, Value::Null, cancel)
+        .await
+        .expect_err("a cancelled probe must not report success");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code(), codes::CANCELLED);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancellation must not wait for the probe to finish: {elapsed:?}"
+    );
+
+    // The connection and the host survive a cancellation.
+    let listed = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .expect("host still serves requests");
+    assert_eq!(listed["count"], json!(0));
+
+    stop_host(host).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_manager_on_the_same_root_is_refused() {
+    let root = TempRoot::new("instance");
+    let host = start_host(&root).await;
+    let error = match Manager::open(root.data()) {
+        Ok(_) => panic!("a second manager must not open the same data root"),
+        Err(error) => error,
+    };
+    assert!(error.message().contains("已有 TaoVM 管理器"), "{error}");
+    stop_host(host).await;
+}
+
+/// One raw, already-connected pipe session used to exercise protocol edges that
+/// the typed client cannot produce (unknown operations, replayed sequences,
+/// oversized frames, replayed pairing messages).
+struct RawConnection {
+    reader: tokio::io::BufReader<tokio::io::ReadHalf<pipe::PipeClient>>,
+    writer: tokio::io::WriteHalf<pipe::PipeClient>,
+    /// The user-scoped token for this data root, used to build the channel proof
+    /// exactly like the product client does.
+    channel_token: Vec<u8>,
+}
+
+impl RawConnection {
+    /// Connect to the host for this data root. The identity is presented in
+    /// [`Self::hello`], not here.
+    async fn connect(root: &TempRoot) -> Self {
+        let control_dir = pipe::control_dir(&root.data());
+        let token = pipe::read_channel_token(&control_dir).expect("channel token");
+        let name = pipe::pipe_name(&root.data(), &token).expect("pipe name");
+        let stream = pipe::connect_client_pipe(&name).await.expect("connect");
+        let (read_half, write_half) = tokio::io::split(stream);
+        Self {
+            reader: tokio::io::BufReader::new(read_half),
+            writer: write_half,
+            channel_token: token.to_vec(),
+        }
+    }
+
+    /// Send one greeting for `identity` and return the server's answer.
+    async fn hello(&mut self, identity: &ClientIdentity) -> (String, wire::ServerFrame) {
+        let nonce = wire::fresh_nonce().expect("nonce");
+        let channel_proof = pipe::channel_proof(&self.channel_token, identity.client_id(), &nonce)
+            .expect("channel proof");
+        wire::write_frame(
+            &mut self.writer,
+            &wire::ClientFrame::Hello {
+                v: wire::PROTOCOL_VERSION,
+                client_id: identity.client_id().to_owned(),
+                client_nonce: nonce.clone(),
+                label: "raw".to_owned(),
+                kind: identity.kind().to_owned(),
+                channel_proof,
+            },
+        )
+        .await
+        .expect("hello");
+        let answer = self.recv().await.expect("handshake answer");
+        (nonce, answer)
+    }
+
+    /// Complete the challenge/auth exchange.
+    async fn authenticate(&mut self, identity: &ClientIdentity, nonce: &str, server_nonce: &str) {
+        let secret = identity.secret_bytes().expect("secret");
+        let proof =
+            wire::auth_proof(&secret, identity.client_id(), nonce, server_nonce).expect("proof");
+        wire::write_frame(&mut self.writer, &wire::ClientFrame::Auth { proof })
+            .await
+            .expect("auth");
+        assert!(matches!(
+            self.recv().await.expect("ready"),
+            wire::ServerFrame::Ready { .. }
+        ));
+    }
+
+    /// Send a frame.
+    async fn send(&mut self, frame: &wire::ClientFrame) {
+        wire::write_frame(&mut self.writer, frame)
+            .await
+            .expect("send frame");
+    }
+
+    /// Receive one frame; `None` means the manager closed the connection.
+    async fn recv(&mut self) -> Option<wire::ServerFrame> {
+        wire::read_frame::<_, _>(&mut self.reader)
+            .await
+            .expect("read frame")
+    }
+}
+
+/// Wire-level edges: unknown operations, replayed sequences, oversized frames and
+/// a replayed pairing message. Each of these must be refused without taking the
+/// manager down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_protocol_edges_are_refused_without_taking_the_host_down() {
+    let root = TempRoot::new("wire-edges");
+    let host = start_host(&root).await;
+    pair_identity(&root, &host.console, "mcp-f", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let paired = ClientIdentity::load(&root.home("mcp-f"))
+        .expect("load identity")
+        .expect("identity");
+
+    // 1. A destructive operation is not in the catalogue, so it cannot be routed.
+    let mut raw = RawConnection::connect(&root).await;
+    let (nonce, answer) = raw.hello(&paired).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Challenge { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    raw.authenticate(&paired, &nonce, &server_nonce).await;
+    raw.send(&wire::ClientFrame::Request {
+        n: 1,
+        op: "vm_delete".to_owned(),
+        args: json!({ "vm_id": uuid::Uuid::new_v4().hyphenated().to_string() }),
+    })
+    .await;
+    match raw.recv().await.expect("response") {
+        wire::ServerFrame::Response { ok, error, .. } => {
+            assert!(!ok);
+            assert_eq!(
+                error.expect("unknown operation error").code(),
+                codes::UNKNOWN_OPERATION
+            );
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    // 2. Sequence numbers must increase, so a captured request cannot be replayed.
+    raw.send(&wire::ClientFrame::Request {
+        n: 1,
+        op: "vm_list".to_owned(),
+        args: Value::Null,
+    })
+    .await;
+    match raw.recv().await.expect("bye") {
+        wire::ServerFrame::Bye { error } => assert_eq!(error.code(), codes::BAD_FRAME),
+        other => panic!("a replayed sequence must close the connection: {other:?}"),
+    }
+
+    // 3. An oversized frame is refused before parsing; the connection closes and
+    //    the manager keeps serving other clients.
+    let mut oversized = RawConnection::connect(&root).await;
+    let (nonce, answer) = oversized.hello(&paired).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Challenge { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    oversized.authenticate(&paired, &nonce, &server_nonce).await;
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let mut huge = vec![b'x'; wire::MAX_FRAME_BYTES + 1024];
+        huge.push(b'\n');
+        oversized
+            .writer
+            .write_all(&huge)
+            .await
+            .expect("write oversized frame");
+        oversized.writer.flush().await.expect("flush");
+    }
+    match oversized.recv().await.expect("refusal frame") {
+        wire::ServerFrame::Bye { error } => assert_eq!(error.code(), codes::FRAME_TOO_LARGE),
+        other => panic!("an oversized frame must be refused: {other:?}"),
+    }
+    let client = client_for(&root, "mcp-f", identity::KIND_MCP).expect("client");
+    assert!(
+        client
+            .call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+            .is_ok(),
+        "the manager must keep serving after a refused frame"
+    );
+
+    // 4. A pairing message bound to another connection (stale server nonce) is
+    //    refused, so a captured pairing cannot be replayed later.
+    let stranger_identity =
+        create_identity(&root, "stranger", identity::KIND_CLI).expect("identity");
+    let mut fresh = RawConnection::connect(&root).await;
+    let (_nonce, answer) = fresh.hello(&stranger_identity).await;
+    assert!(matches!(answer, wire::ServerFrame::Unpaired { .. }));
+    fresh
+        .send(&wire::ClientFrame::Pair {
+            server_nonce: "00".repeat(32),
+            client_id: stranger_identity.client_id().to_owned(),
+            secret: stranger_identity.secret_hex().to_owned(),
+            label: "replay".to_owned(),
+            kind: "cli".to_owned(),
+        })
+        .await;
+    match fresh.recv().await.expect("bye") {
+        wire::ServerFrame::Bye { error } => assert_eq!(error.code(), codes::BAD_FRAME),
+        other => panic!("a stale pairing message must be refused: {other:?}"),
+    }
+
+    stop_host(host).await;
+}
+
+/// Only one pairing request may wait for the user; the second is refused so the
+/// console prompt and the code space stay unambiguous.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_pending_pairing_is_refused() {
+    let root = TempRoot::new("pairing-busy");
+    let host = start_host(&root).await;
+
+    let first = create_identity(&root, "first", identity::KIND_MCP).expect("first identity");
+    let mut first_raw = RawConnection::connect(&root).await;
+    let (_nonce, answer) = first_raw.hello(&first).await;
+    let first_server_nonce = match answer {
+        wire::ServerFrame::Unpaired { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    first_raw
+        .send(&wire::ClientFrame::Pair {
+            server_nonce: first_server_nonce,
+            client_id: first.client_id().to_owned(),
+            secret: first.secret_hex().to_owned(),
+            label: "first".to_owned(),
+            kind: "mcp".to_owned(),
+        })
+        .await;
+    match first_raw.recv().await.expect("pending") {
+        wire::ServerFrame::PairPending { code, .. } => assert_eq!(code.len(), 9),
+        other => panic!("unexpected pairing answer: {other:?}"),
+    }
+
+    // A second client cannot open a second pending request: one user decision at
+    // a time keeps the console unambiguous and the code space bounded.
+    let second_identity =
+        create_identity(&root, "second", identity::KIND_MCP).expect("second identity");
+    let mut second_raw = RawConnection::connect(&root).await;
+    let (_nonce, answer) = second_raw.hello(&second_identity).await;
+    let second_server_nonce = match answer {
+        wire::ServerFrame::Unpaired { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    second_raw
+        .send(&wire::ClientFrame::Pair {
+            server_nonce: second_server_nonce,
+            client_id: second_identity.client_id().to_owned(),
+            secret: second_identity.secret_hex().to_owned(),
+            label: "second".to_owned(),
+            kind: "mcp".to_owned(),
+        })
+        .await;
+    match second_raw.recv().await.expect("busy") {
+        wire::ServerFrame::Bye { error } => assert_eq!(error.code(), codes::PAIRING_BUSY),
+        other => panic!("a second pending pairing must be refused: {other:?}"),
+    }
+
+    // The user declines the first request; the waiting client learns the verdict.
+    let report = host.console.deny();
+    assert!(report.contains("已拒绝"), "{report}");
+    match first_raw.recv().await.expect("verdict") {
+        wire::ServerFrame::PairState {
+            state: taovm_control::PairState::Denied,
+        } => {}
+        other => panic!("unexpected verdict: {other:?}"),
+    }
+
+    stop_host(host).await;
+}
+
+/// Wrong codes are counted; three of them invalidate the request and the waiting
+/// client learns why (PAIRING_FAILED), not just "denied".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairing_code_attempts_are_limited() {
+    let root = TempRoot::new("pairing-attempts");
+    let host = start_host(&root).await;
+
+    let identity = create_identity(&root, "limited", identity::KIND_CLI).expect("identity");
+    let mut raw = RawConnection::connect(&root).await;
+    let (_nonce, answer) = raw.hello(&identity).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Unpaired { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    raw.send(&wire::ClientFrame::Pair {
+        server_nonce,
+        client_id: identity.client_id().to_owned(),
+        secret: identity.secret_hex().to_owned(),
+        label: "limited".to_owned(),
+        kind: "cli".to_owned(),
+    })
+    .await;
+    let code = match raw.recv().await.expect("pending") {
+        wire::ServerFrame::PairPending { code, .. } => code,
+        other => panic!("unexpected pairing answer: {other:?}"),
+    };
+    assert_eq!(code.len(), 9);
+
+    // Three wrong codes invalidate the request. The manager keeps working: the
+    // pending slot is released and a later approval has nothing to approve.
+    for attempt in 1..=3 {
+        let report = host.console.approve("AAAA-AAAA");
+        if attempt < 3 {
+            assert!(report.contains("配对码不正确"), "{report}");
+        } else {
+            assert!(report.contains("请求已作废"), "{report}");
+        }
+    }
+    assert!(host.console.approve(&code).contains("没有等待批准"));
+
+    match raw.recv().await.expect("verdict") {
+        wire::ServerFrame::PairState {
+            state: taovm_control::PairState::Denied,
+        } => {}
+        other => panic!("unexpected verdict: {other:?}"),
+    }
+    match raw.recv().await.expect("bye") {
+        wire::ServerFrame::Bye { error } => assert_eq!(error.code(), codes::PAIRING_FAILED),
+        other => panic!("unexpected close: {other:?}"),
+    }
+
+    stop_host(host).await;
+}
+
+/// Backend used to test cancellation of a write without an engine.
+///
+/// It performs exactly the sequence the real use case performs: enter the work,
+/// check the caller's token, and only then commit. Two signals remove every timing
+/// assumption from the tests:
+///
+/// * `started` fires once the request is inside the backend (so the test can act
+///   while the request is provably in flight, instead of sleeping);
+/// * the backend then blocks until the test releases it, so the in-flight entry
+///   cannot disappear before the test observes it, and the commit decision stays
+///   deterministic.
+///
+/// A bounded wait replaces an unbounded one so a panicking test cannot leave a
+/// blocking thread behind and hang the runtime shutdown.
+struct SlowWriteBackend {
+    committed: Arc<Mutex<bool>>,
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// Test-side handles for one [`SlowWriteBackend`].
+struct SlowWriteControl {
+    committed: Arc<Mutex<bool>>,
+    started: tokio::sync::mpsc::UnboundedReceiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl SlowWriteControl {
+    /// Wait until the write has entered the backend.
+    ///
+    /// This is the synchronization point the disconnect test needs: only after
+    /// it returns is the request certainly dispatched and registered, so closing
+    /// the connection cannot race with the handshake or the request read.
+    async fn wait_started(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), self.started.recv())
+            .await
+            .expect("the write must reach the backend")
+            .expect("started signal channel is open");
+    }
+
+    /// Let the backend continue to its token check.
+    fn release(&self) {
+        let _ = self.release.send(());
+    }
+}
+
+/// Build a backend plus the control handles for one test.
+///
+/// The release channel is bounded by a timeout inside the backend. A test that
+/// panics before releasing therefore delays cleanup by at most that timeout
+/// instead of blocking the tokio runtime forever.
+fn slow_write_backend() -> (Arc<SlowWriteBackend>, SlowWriteControl) {
+    let committed = Arc::new(Mutex::new(false));
+    let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    (
+        Arc::new(SlowWriteBackend {
+            committed: committed.clone(),
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        }),
+        SlowWriteControl {
+            committed,
+            started: started_rx,
+            release: release_tx,
+        },
+    )
+}
+
+impl SlowWriteBackend {
+    /// Announce the entry, wait for the test to act, then honour the token before
+    /// committing. The wait is a real use-case pause (not a sleep used as
+    /// synchronization): the test decides when the backend may proceed, and the
+    /// token decides whether it may commit.
+    fn finish_write(&self, cancel: &CancelToken) -> Result<(), ServiceError> {
+        let _ = self.started.send(());
+        if let Ok(release) = self.release.lock() {
+            // The sender is dropped when the test ends; either outcome is fine, the
+            // token check below is what matters. The timeout only prevents an
+            // abandoned blocking thread from hanging runtime shutdown.
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        }
+        cancel.check()?;
+        *self.committed.lock().expect("committed flag") = true;
+        Ok(())
+    }
+}
+
+/// Error returned by fake methods this test does not exercise.
+///
+/// Returning an explicit "not used" error keeps a wrong call visible instead of
+/// silently pretending to succeed.
+fn fake_unused(method: &str) -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::Internal,
+        format!("fake backend: {method} is not used by this test"),
+    )
+}
+
+impl WorkbenchBackend for SlowWriteBackend {
+    /// The fake backend reports platform facts the channel echoes back; no machine
+    /// state is involved.
+    fn host_platform(&self) -> HostPlatform {
+        HostPlatform::WindowsX64
+    }
+
+    /// Not displayed by these tests; a fixed label is enough.
+    fn data_root_display(&self) -> String {
+        "[fake]".to_owned()
+    }
+
+    /// No recovery findings in a fake host.
+    fn startup_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Empty list: these tests only exercise write cancellation.
+    fn list_machines(&self) -> Result<MachineList, ServiceError> {
+        Ok(MachineList::default())
+    }
+
+    /// The write under test: enter, wait for the test, check the token, commit.
+    fn create_machine_cancellable(
+        &self,
+        spec: MachineSpec,
+        cancel: &CancelToken,
+    ) -> Result<Machine, ServiceError> {
+        self.finish_write(cancel)?;
+        Machine::create(
+            MachineId::new_v4(),
+            spec,
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(1),
+        )
+        .map_err(ServiceError::from)
+    }
+
+    fn rename_machine(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _name: MachineName,
+    ) -> Result<UpdateResult, ServiceError> {
+        Err(fake_unused("rename_machine"))
+    }
+
+    fn update_config_cancellable(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _changes: Vec<taovm_domain::ConfigChange>,
+        _cancel: &CancelToken,
+    ) -> Result<UpdateResult, ServiceError> {
+        Err(fake_unused("update_config_cancellable"))
+    }
+
+    fn start_machine_cancellable(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _holder: taovm_domain::ClientHolder,
+        _cancel: &CancelToken,
+    ) -> Result<StartResult, ServiceError> {
+        Err(fake_unused("start_machine_cancellable"))
+    }
+
+    fn stop_machine_cancellable(
+        &self,
+        _id: MachineId,
+        _expected_generation: u64,
+        _holder: taovm_domain::ClientHolder,
+        _cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        Err(fake_unused("stop_machine_cancellable"))
+    }
+
+    fn pause_machine_cancellable(
+        &self,
+        _id: MachineId,
+        _holder: taovm_domain::ClientHolder,
+        _cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        Err(fake_unused("pause_machine_cancellable"))
+    }
+
+    fn resume_machine_cancellable(
+        &self,
+        _id: MachineId,
+        _holder: taovm_domain::ClientHolder,
+        _cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        Err(fake_unused("resume_machine_cancellable"))
+    }
+
+    fn observe_machine(&self, _id: MachineId) -> Result<ObservationResult, ServiceError> {
+        Err(fake_unused("observe_machine"))
+    }
+
+    fn request_cancel_operation_cancellable(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _operation: taovm_domain::OperationId,
+        _cancel: &CancelToken,
+    ) -> Result<OperationResult, ServiceError> {
+        Err(fake_unused("request_cancel_operation_cancellable"))
+    }
+
+    fn load_preferences(&self) -> Result<WorkbenchPreferences, StoreError> {
+        Ok(WorkbenchPreferences::default())
+    }
+
+    fn save_preferences(&self, _preferences: &WorkbenchPreferences) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn diagnostics(&self) -> Result<WorkspaceDiagnostics, StoreError> {
+        Ok(WorkspaceDiagnostics {
+            schema_version: 1,
+            journal_mode: "wal".to_owned(),
+            machine_count: 0,
+            runtime_count: 0,
+            quick_check: "ok".to_owned(),
+        })
+    }
+
+    fn probe_host_environment(
+        &self,
+        _request: HostProbeRequest,
+        _cancel: &CancelToken,
+    ) -> Result<HostReport, ServiceError> {
+        Err(fake_unused("probe_host_environment"))
+    }
+
+    // P08/P09/P07 surfaces are not exercised by this fake. They are explicit
+    // refusals instead of plausible answers, so a future test cannot mistake a
+    // default for a real capability.
+    fn inspect_runtime_source(
+        &self,
+        _source_dir: &str,
+    ) -> Result<taovm_application::RuntimeInspection, ServiceError> {
+        Err(fake_unused("inspect_runtime_source"))
+    }
+
+    fn import_runtime(
+        &self,
+        _request: taovm_application::RuntimeImportRequest,
+        _cancel: &CancelToken,
+    ) -> Result<taovm_application::RuntimeRegistration, ServiceError> {
+        Err(fake_unused("import_runtime"))
+    }
+
+    fn registered_runtimes(
+        &self,
+    ) -> Result<Vec<taovm_application::RuntimeRegistration>, ServiceError> {
+        Err(fake_unused("registered_runtimes"))
+    }
+
+    fn machine_runtime_status(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::MachineRuntimeStatus, ServiceError> {
+        Err(fake_unused("machine_runtime_status"))
+    }
+
+    fn bind_machine_runtime(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _runtime_id: taovm_domain::RuntimeId,
+        _user_firmware_path: Option<String>,
+        _allow_rebind: bool,
+    ) -> Result<Machine, ServiceError> {
+        Err(fake_unused("bind_machine_runtime"))
+    }
+
+    fn run_diskless_qmp_check(
+        &self,
+        _id: MachineId,
+        _cancel: &CancelToken,
+    ) -> Result<taovm_application::DisklessCheckResult, ServiceError> {
+        Err(fake_unused("run_diskless_qmp_check"))
+    }
+
+    fn restore_preflight(
+        &self,
+        _request: taovm_application::RestorePreflightRequest,
+        _cancel: &CancelToken,
+    ) -> Result<taovm_application::RestorePreflightResult, ServiceError> {
+        Err(fake_unused("restore_preflight"))
+    }
+
+    fn prepare_restore(
+        &self,
+        _request: taovm_application::RestorePreflightRequest,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn taovm_application::RestorePrepareObserver>,
+    ) -> Result<taovm_application::RestorePrepareResult, ServiceError> {
+        Err(fake_unused("prepare_restore"))
+    }
+
+    fn restore_preparation(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::RestorePreparationStatus, ServiceError> {
+        Err(fake_unused("restore_preparation"))
+    }
+
+    fn restore_install_status(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::RestoreInstallStatus, ServiceError> {
+        Err(fake_unused("restore_install_status"))
+    }
+
+    fn run_restore_install(
+        &self,
+        _request: taovm_application::RestoreInstallRequest,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn taovm_application::RestoreInstallObserver>,
+    ) -> Result<taovm_application::RestoreInstallResult, ServiceError> {
+        Err(fake_unused("run_restore_install"))
+    }
+
+    fn abandon_restore_launch(
+        &self,
+        _request: taovm_application::RestoreLaunchAbandonRequest,
+        _cancel: &CancelToken,
+    ) -> Result<taovm_application::RestoreInstallStatus, ServiceError> {
+        Err(fake_unused("abandon_restore_launch"))
+    }
+
+    fn image_library(&self) -> Result<taovm_application::ImageLibraryView, ServiceError> {
+        Err(fake_unused("image_library"))
+    }
+
+    fn image_usage(&self) -> Result<Vec<taovm_application::ImageUsage>, ServiceError> {
+        Err(fake_unused("image_usage"))
+    }
+
+    fn import_image(
+        &self,
+        _request: taovm_application::ImageImportRequest,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn taovm_application::ImageImportObserver>,
+    ) -> Result<taovm_application::ImageImportResult, ServiceError> {
+        Err(fake_unused("import_image"))
+    }
+
+    fn scan_image_directory(
+        &self,
+        _directory: &str,
+    ) -> Result<taovm_application::ImageScanResult, ServiceError> {
+        Err(fake_unused("scan_image_directory"))
+    }
+
+    fn relocate_image(
+        &self,
+        _reference_id: i64,
+        _new_path: &str,
+    ) -> Result<taovm_application::ImageRecord, ServiceError> {
+        Err(fake_unused("relocate_image"))
+    }
+
+    fn verify_image(
+        &self,
+        _reference_id: i64,
+        _expected_sha256: Option<String>,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn taovm_application::ImageImportObserver>,
+    ) -> Result<taovm_application::ImageRecord, ServiceError> {
+        Err(fake_unused("verify_image"))
+    }
+
+    fn remove_image(&self, _reference_id: i64) -> Result<(), ServiceError> {
+        Err(fake_unused("remove_image"))
+    }
+
+    /// P10d/P12/P13/P14 surfaces. This fake predates them and is only used for
+    /// cancellation and handshake tests, so every one is an explicit refusal. They
+    /// are implemented rather than defaulted so a future test cannot mistake a
+    /// default for a real capability, and so adding a required method to the trait
+    /// breaks this fake at compile time instead of silently changing behaviour.
+    fn network_scope(&self) -> taovm_application::NetworkScope {
+        taovm_application::NetworkScope::nat_only()
+    }
+
+    fn restart_machine(&self, _id: MachineId) -> Result<ControlResult, ServiceError> {
+        Err(fake_unused("restart_machine"))
+    }
+
+    fn recover_machine(&self, _id: MachineId) -> Result<Machine, ServiceError> {
+        Err(fake_unused("recover_machine"))
+    }
+
+    fn abandon_unconfirmed_run(
+        &self,
+        _id: MachineId,
+        _confirmed: bool,
+    ) -> Result<Machine, ServiceError> {
+        Err(fake_unused("abandon_unconfirmed_run"))
+    }
+
+    fn console_status(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::ConsoleSessionStatus, ServiceError> {
+        Err(fake_unused("console_status"))
+    }
+
+    fn console_frame(
+        &self,
+        _id: MachineId,
+        _expected_session: u64,
+        _after_seq: u64,
+        _timeout_ms: u64,
+    ) -> Result<Option<taovm_application::ConsoleFrame>, ServiceError> {
+        Err(fake_unused("console_frame"))
+    }
+
+    fn console_control(
+        &self,
+        _id: MachineId,
+        _expected_session: u64,
+        _control: taovm_application::ConsoleControl,
+    ) -> Result<taovm_application::ConsoleControlResult, ServiceError> {
+        Err(fake_unused("console_control"))
+    }
+
+    fn console_request_stop(
+        &self,
+        _id: MachineId,
+        _expected_session: u64,
+    ) -> Result<taovm_application::ConsoleSessionStatus, ServiceError> {
+        Err(fake_unused("console_request_stop"))
+    }
+
+    fn image_download_partial(
+        &self,
+        _request: &taovm_application::ImageDownloadRequest,
+    ) -> Result<Option<u64>, ServiceError> {
+        Err(fake_unused("image_download_partial"))
+    }
+
+    fn image_download_status(
+        &self,
+        _request: &taovm_application::ImageDownloadRequest,
+    ) -> Result<Option<taovm_application::ImageDownloadStatus>, ServiceError> {
+        Err(fake_unused("image_download_status"))
+    }
+
+    fn download_image(
+        &self,
+        _request: &taovm_application::ImageDownloadRequest,
+        _pause: &CancelToken,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn taovm_application::ImageDownloadObserver>,
+    ) -> Result<taovm_application::ImageDownloadOutcome, ServiceError> {
+        Err(fake_unused("download_image"))
+    }
+
+    fn discard_image_download(
+        &self,
+        _request: &taovm_application::ImageDownloadRequest,
+    ) -> Result<(), ServiceError> {
+        Err(fake_unused("discard_image_download"))
+    }
+
+    fn preserve_image_download(
+        &self,
+        _request: &taovm_application::ImageDownloadRequest,
+    ) -> Result<Option<taovm_application::PreservedDownload>, ServiceError> {
+        Err(fake_unused("preserve_image_download"))
+    }
+
+    fn guest_interop(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_interop"))
+    }
+
+    fn guest_begin_pairing(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestPairingStarted, ServiceError> {
+        Err(fake_unused("guest_begin_pairing"))
+    }
+
+    fn guest_cancel_pairing(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_cancel_pairing"))
+    }
+
+    fn guest_revoke(
+        &self,
+        _id: MachineId,
+        _fingerprint: &str,
+    ) -> Result<taovm_application::GuestRevokeResult, ServiceError> {
+        Err(fake_unused("guest_revoke"))
+    }
+
+    fn guest_reconnect(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_reconnect"))
+    }
+
+    fn guest_reset_identity(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_reset_identity"))
+    }
+
+    fn guest_stop(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_stop"))
+    }
+}
+
+/// Start a host on a fake backend (no manager, no SQLite) and enable the entry.
+///
+/// Returns the collected console lines as well: the disconnect test waits for the
+/// "request is still running after the client left" line, which is the
+/// deterministic proof that the server already cancelled the token before the
+/// fake backend is released.
+async fn start_backend_host(
+    root: &TempRoot,
+    backend: Arc<dyn WorkbenchBackend>,
+) -> (
+    HostConsole,
+    tokio::task::JoinHandle<Result<(), ControlError>>,
+    Lines,
+) {
+    std::fs::create_dir_all(root.data()).expect("create data root");
+    let lines: Lines = Arc::new(Mutex::new(Vec::new()));
+    let options = HostOptions {
+        data_root: root.data(),
+        notices: Vec::new(),
+        output: output_sink(lines.clone()),
+    };
+    let host = ManagerHost::open(options, backend).expect("open host");
+    let console = host.console();
+    let task = tokio::spawn(host.run());
+    wait_until_listening(root).await;
+    console.enable();
+    (console, task, lines)
+}
+
+/// Stop a fake-backend host and wait for its accept loop to finish.
+async fn stop_backend_host(
+    task: tokio::task::JoinHandle<Result<(), ControlError>>,
+    console: &HostConsole,
+) {
+    let _ = console.request_shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+}
+
+/// Wait until the console printed a line containing `needle`.
+///
+/// Used instead of a sleep where the test needs a *fact* (the server cancelled the
+/// token) rather than an elapsed duration. The timeout is only a failure bound.
+async fn wait_for_line(lines: &Lines, needle: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if lines
+            .lock()
+            .expect("console lines")
+            .iter()
+            .any(|line| line.contains(needle))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "console never printed {needle:?}: {:?}",
+        lines.lock().expect("console lines")
+    );
+}
+
+/// Arguments for the fake write; the fake ignores the contents, the request must
+/// only decode as a valid `vm_create`.
+fn create_args(name: &str) -> serde_json::Value {
+    taovm_control::encode(&taovm_control::CreateVmArgs {
+        name: name.to_owned(),
+        guest_family: "linux".to_owned(),
+        guest_arch: None,
+        description: None,
+        cpu_count: None,
+        memory_mib: None,
+        disk_gib: None,
+    })
+}
+
+/// Poll the in-flight counter instead of asserting on a fixed sleep: a slow CI
+/// machine must not turn a correct behaviour into a flaky failure.
+async fn wait_for_inflight(console: &HostConsole, expected: usize, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if console.inflight_count() == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        console.inflight_count(),
+        expected,
+        "in-flight requests did not reach the expected count"
+    );
+}
+
+/// The AI entry must start closed and only open on the user's command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entry_is_closed_until_the_user_enables_it() {
+    let root = TempRoot::new("closed-entry");
+    let host = start_host_closed(&root).await;
+    let client = client_for(&root, "mcp-closed", identity::KIND_MCP).expect("client");
+
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::AI_CONTROL_STOPPED);
+    assert!(error.hint().is_some_and(|hint| hint.contains("enable")));
+
+    // Pairing is refused too: a closed entry cannot be talked into a grant.
+    let error = client
+        .pair(|_| panic!("a closed entry must not issue a pairing code"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::AI_CONTROL_STOPPED);
+
+    host.console.enable();
+    // Still unpaired, but now the answer is about pairing rather than the entry.
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::PAIRING_REQUIRED);
+
+    let paired = pair_identity(&root, &host.console, "mcp-closed", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    assert!(
+        paired
+            .call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+            .is_ok()
+    );
+
+    // Closing the entry cuts off even an already authorized client, and enabling
+    // again restores it: the grant itself is unchanged.
+    assert!(host.console.disable().contains("已关闭"));
+    let error = paired
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::AI_CONTROL_STOPPED);
+    host.console.enable();
+    assert!(
+        paired
+            .call(ControlOp::VmList, Value::Null, CancelToken::new())
+            .await
+            .is_ok()
+    );
+
+    stop_host(host).await;
+}
+
+/// Revoking must reach an in-flight write and stop it before the commit.
+///
+/// Synchronization is by fact, not by duration: the backend reports that the
+/// write entered, the test revokes, and only then lets the backend reach its
+/// token check. If the token did not arrive, the fake would commit and the
+/// assertion would fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_cancels_a_write_before_it_commits() {
+    let root = TempRoot::new("write-revoke");
+    let (backend, mut control) = slow_write_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "cli-write", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let client_id = client.identity().client_id().to_owned();
+
+    let call = tokio::spawn(async move {
+        client
+            .call(
+                ControlOp::VmCreate,
+                create_args("取消测试"),
+                CancelToken::new(),
+            )
+            .await
+    });
+    // The write is inside the backend and blocked there: the entry exists now.
+    control.wait_started().await;
+    assert_eq!(console.inflight_count(), 1, "the write must be tracked");
+
+    let report = console.revoke(&client_id);
+    assert!(report.contains("已撤销"), "{report}");
+    // `revoke` cancels the token before it returns, so releasing now provably
+    // exercises "cancelled before commit".
+    control.release();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call finishes after the cancel")
+        .expect("call task");
+    assert_eq!(outcome.unwrap_err().code(), codes::CANCELLED);
+    assert!(
+        !*control.committed.lock().expect("committed flag"),
+        "a revoked write must not commit"
+    );
+    wait_for_inflight(&console, 0, Duration::from_secs(2)).await;
+
+    stop_backend_host(task, &console).await;
+}
+
+/// A connection that disappears during a write leaves the request tracked until
+/// the use case finishes, and the write cannot commit afterwards.
+///
+/// The previous version dropped the connection and then asserted an in-flight
+/// count, but the request could already have observed the cancellation at its
+/// dispatch entry and left the tracking set before the first poll — the window was
+/// unobservable, not the behaviour wrong. The fix is to synchronize on the facts:
+/// the backend announces its entry, the console announces the cancel, and only
+/// then is the backend released. No sleeps and no weaker assertion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnect_during_a_write_keeps_it_tracked_and_does_not_commit() {
+    let root = TempRoot::new("write-indoubt");
+    let (backend, mut control) = slow_write_backend();
+    let (console, task, lines) = start_backend_host(&root, backend).await;
+    pair_identity(&root, &console, "raw-write", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let identity = ClientIdentity::load(&root.home("raw-write"))
+        .expect("load identity")
+        .expect("identity");
+
+    let mut raw = RawConnection::connect(&root).await;
+    let (nonce, answer) = raw.hello(&identity).await;
+    let server_nonce = match answer {
+        wire::ServerFrame::Challenge { server_nonce, .. } => server_nonce,
+        other => panic!("unexpected handshake: {other:?}"),
+    };
+    raw.authenticate(&identity, &nonce, &server_nonce).await;
+    raw.send(&wire::ClientFrame::Request {
+        n: 1,
+        op: "vm_create".to_owned(),
+        args: create_args("断开测试"),
+    })
+    .await;
+
+    // The request is dispatched and blocked inside the backend: closing the
+    // connection now cannot race with the request read or the handshake.
+    control.wait_started().await;
+    assert_eq!(console.inflight_count(), 1, "the write must be tracked");
+    drop(raw);
+
+    // The server records the disconnect *and* cancels the token before printing
+    // this line, so waiting for it is the deterministic proof that the release
+    // below exercises a real cancellation.
+    wait_for_line(
+        &lines,
+        "客户端断开时 vm_create 仍在执行",
+        Duration::from_secs(10),
+    )
+    .await;
+    assert_eq!(
+        console.inflight_count(),
+        1,
+        "the request must stay tracked after its connection closed"
+    );
+    control.release();
+
+    wait_for_inflight(&console, 0, Duration::from_secs(10)).await;
+    assert!(
+        !*control.committed.lock().expect("committed flag"),
+        "a disconnected write must not commit"
+    );
+
+    stop_backend_host(task, &console).await;
+}
+
+/// Host paths and share paths must not reach the AI channel, even though the
+/// workbench stores them. The machine is created with the workbench path (the
+/// control channel cannot express a share), and a bridged adapter is refused at
+/// save time on a host whose engine only supports NAT — which is the stronger
+/// version of the same rule. The view-level redaction of a stored bridge is
+/// covered by `machine_view_hides_a_bridged_adapter_and_share_paths` in the
+/// library tests, where a legacy record can be built directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_views_hide_host_paths_and_adapter_names() {
+    let root = TempRoot::new("redaction");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-redact", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    // Seed through the real manager API (the workbench path), not the control
+    // channel: the control channel cannot even express a share.
+    let name = MachineName::parse("共享").expect("name");
+    let spec = MachineSpec::new(
+        name,
+        GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64),
+    )
+    .with_shares(vec![
+        SharedFolder::new("docs", r"C:\Users\secret\dropbox", false).expect("share"),
+    ]);
+    let machine = host
+        .manager
+        .backend()
+        .create_machine(spec)
+        .expect("seed machine");
+
+    let detail = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": machine.id().canonical()}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_get");
+    let text = serde_json::to_string(&detail).expect("serialize view");
+    assert!(!text.contains("secret"), "share path leaked: {text}");
+    assert_eq!(detail["spec"]["shares"][0]["guest_name"], json!("docs"));
+    assert_eq!(detail["spec"]["shares"][0]["host_path_hidden"], json!(true));
+    assert_eq!(detail["spec"]["shares"][0]["host_path"], Value::Null);
+
+    // The list view never contained them either.
+    let listed = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .expect("vm_list");
+    let listed_text = serde_json::to_string(&listed).expect("serialize list");
+    assert!(!listed_text.contains("secret"));
+
+    // A bridged adapter cannot be stored while the wired engine only supports NAT:
+    // the refusal happens in the application layer, before any host string is
+    // persisted.
+    let bridge = MachineSpec::new(
+        MachineName::parse("桥接").expect("name"),
+        GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64),
+    )
+    .with_network(NetworkMode::bridged(r"\Device\NPF_{SENSITIVE-GUID}").expect("bridge"));
+    let refused = host.manager.backend().create_machine(bridge).unwrap_err();
+    assert_eq!(
+        refused.code(),
+        taovm_application::ServiceErrorCode::NetworkUnsupported
+    );
+    assert!(!refused.message().contains("SENSITIVE-GUID"));
+
+    stop_host(host).await;
+}
+
+/// Shrinking a disk needs a separate user confirmation, so the control channel
+/// refuses it; growing stays available.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disk_shrink_is_refused_but_growth_is_allowed() {
+    let root = TempRoot::new("disk");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-disk", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    let created = client
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "磁盘测试", "guest_family": "linux", "disk_gib": 64}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("create");
+    let vm_id = created["id"].as_str().expect("id").to_owned();
+
+    let error = client
+        .call(
+            ControlOp::VmUpdate,
+            json!({"vm_id": vm_id, "disk_gib": 32}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::NOT_PERMITTED);
+    assert!(error.hint().is_some_and(|hint| hint.contains("缩小")));
+    let unchanged = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("get");
+    assert_eq!(unchanged["spec"]["disk_gib"], json!(64));
+
+    let grown = client
+        .call(
+            ControlOp::VmUpdate,
+            json!({"vm_id": vm_id, "disk_gib": 128}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("growth");
+    assert_eq!(grown["machine"]["spec"]["disk_gib"], json!(128));
+
+    stop_host(host).await;
+}
+
+/// Pipe naming is stable for one data root and token, distinct between roots and
+/// distinct between tokens.
+#[test]
+fn pipe_name_is_derived_from_the_data_root_and_token() {
+    let root = TempRoot::new("pipe");
+    std::fs::create_dir_all(root.data()).unwrap();
+    let token = pipe::ensure_channel_token(&pipe::control_dir(&root.data())).expect("token");
+    let first = pipe::pipe_name(&root.data(), &token).expect("pipe name");
+    let second = pipe::pipe_name(&root.data(), &token).expect("pipe name");
+    assert_eq!(first, second);
+    assert!(first.starts_with(r"\\.\pipe\taovm-control-"));
+    let other = TempRoot::new("pipe-other");
+    std::fs::create_dir_all(other.data()).unwrap();
+    assert_ne!(first, pipe::pipe_name(&other.data(), &token).unwrap());
+    // A different token (another Windows user / regenerated token) must never
+    // produce the same name for the same root.
+    let rotated = [7u8; pipe::CHANNEL_TOKEN_BYTES];
+    assert_ne!(first, pipe::pipe_name(&root.data(), &rotated).unwrap());
+}
+
+/// The desktop embeds the host on its own thread. This test proves the embedded
+/// service reports the closed entry, flips it on request and stops cleanly,
+/// without a second process or a terminal.
+#[tokio::test]
+async fn desktop_control_service_reports_entry_and_stops_cleanly() {
+    use taovm_application::LocalControlHost as _;
+    use taovm_control::ControlService;
+
+    let root = TempRoot::new("service");
+    std::fs::create_dir_all(root.data()).expect("create data root");
+    let (backend, _control) = slow_write_backend();
+    let lines: Lines = Arc::new(Mutex::new(Vec::new()));
+    let service = ControlService::start(
+        HostOptions {
+            data_root: root.data(),
+            notices: Vec::new(),
+            output: output_sink(lines.clone()),
+        },
+        backend,
+    )
+    .expect("start service");
+
+    let snapshot = service.snapshot();
+    assert!(snapshot.is_running(), "{snapshot:?}");
+    assert!(!snapshot.enabled);
+    assert_eq!(snapshot.status_label(), "已关闭");
+
+    let feedback = service.enable();
+    assert!(feedback.ok, "{}", feedback.message);
+    assert!(service.snapshot().enabled);
+    assert_eq!(service.snapshot().status_label(), "已启用");
+    assert!(
+        lines
+            .lock()
+            .expect("lines")
+            .iter()
+            .any(|line| line.contains("已启用 AI 控制入口"))
+    );
+
+    service.shutdown();
+    assert!(!service.is_running());
+    let stopped = service.snapshot();
+    assert!(!stopped.is_running());
+    assert!(stopped.status_label().contains("未启动"), "{stopped:?}");
+}
+
+/// Shutdown must not depend on an unfinished accept loop or pipe I/O.
+///
+/// Regression for the hang where `shutdown()` joined a host thread that never
+/// observed the request: the test calls it immediately after start (before the
+/// host thread could have subscribed to the shutdown signal) and requires it to
+/// return quickly. A second call is a no-op.
+#[tokio::test]
+async fn desktop_service_shutdown_is_bounded_when_called_immediately() {
+    use taovm_control::ControlService;
+
+    let root = TempRoot::new("service-immediate");
+    std::fs::create_dir_all(root.data()).expect("create data root");
+    let (backend, _control) = slow_write_backend();
+    let service = ControlService::start(
+        HostOptions {
+            data_root: root.data(),
+            notices: Vec::new(),
+            output: Arc::new(|_line: &str| {}),
+        },
+        backend,
+    )
+    .expect("start service");
+
+    let service = Arc::new(service);
+    let worker_service = service.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let worker = std::thread::spawn(move || {
+        worker_service.shutdown();
+        let _ = done_tx.send(());
+    });
+    // Do not call `shutdown` directly on the test thread: if the regression comes
+    // back, an unbounded join would hang the whole test binary again. The helper
+    // thread plus timeout makes the failure fast and observable.
+    let first = match done_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(()) => started.elapsed(),
+        Err(_) => panic!("shutdown did not return within 3 s"),
+    };
+    worker.join().expect("shutdown thread");
+    assert!(
+        first < std::time::Duration::from_secs(2),
+        "shutdown took {first:?}; it must not wait for accept/pipe I/O"
+    );
+    assert!(!service.is_running());
+    // Calling it again is a no-op, not a second wait.
+    service.shutdown();
+}
+
+/// End of the user channel must stop the host: grants stay on disk, but keeping
+/// the entry enabled would leave clients authorized with no place to revoke them.
+#[tokio::test]
+async fn console_eof_stops_the_host_and_closes_the_pipe() {
+    let root = TempRoot::new("console-eof");
+    let host = start_host(&root).await;
+    assert!(host.console.status_text().contains("AI 控制入口：已启用"));
+
+    let mut lines: Vec<String> = Vec::new();
+    host.console
+        .serve_user_channel(tokio::io::BufReader::new(&b""[..]), |line| {
+            lines.push(line.to_owned())
+        })
+        .await;
+    assert!(
+        lines.iter().any(|line| line.contains("输入已结束")),
+        "EOF notice missing: {lines:?}"
+    );
+
+    // The host must stop on its own; no join is performed by the test before this
+    // timeout, so an unfixed signal path fails fast instead of hanging the suite.
+    let stopped = tokio::time::timeout(Duration::from_secs(2), host.task).await;
+    let stopped = stopped.expect("host must stop after the user channel ends");
+    stopped.expect("host task").expect("host result");
+
+    // The pipe is gone: a fresh client can no longer reach an enabled entry.
+    let client = client_for(&root, "after-eof", identity::KIND_CLI).expect("client");
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::MANAGER_UNAVAILABLE);
+    drop(host.manager);
+}
+
+/// The settings page builds its MCP snippet from the running binary's directory
+/// and the **canonical absolute** data root the host serves. A non-default root
+/// (including spaces and Chinese characters) must appear in the copied config;
+/// otherwise the client would target the default pipe and every call would fail
+/// with `MANAGER_UNAVAILABLE`. The pairing hint must quote the same root.
+#[tokio::test]
+async fn client_config_from_a_non_default_root_contains_that_root() {
+    let root = TempRoot::new("中文 空格 数据根");
+    let host = start_host(&root).await;
+    let canonical = pipe::canonical_root(&root.data()).expect("canonical root");
+    let config = host.console.client_config();
+    assert_eq!(config.data_root, canonical.display().to_string());
+    let parsed: serde_json::Value = serde_json::from_str(&config.json).expect("valid json");
+    let args = parsed["mcpServers"]["taovm"]["args"]
+        .as_array()
+        .expect("args array");
+    assert!(
+        args.iter()
+            .any(|arg| arg == &serde_json::json!("--data-root")),
+        "missing --data-root: {args:?}"
+    );
+    assert!(
+        args.iter()
+            .any(|arg| arg == &serde_json::json!(config.data_root)),
+        "data root not in args: {args:?}"
+    );
+
+    let pair_hint = host.console.pair_hint();
+    assert_eq!(pair_hint, pipe::cli_pair_hint(&canonical));
+    assert!(
+        pair_hint.contains(&format!("\"{}\"", canonical.display())),
+        "pair hint must quote the canonical root: {pair_hint}"
+    );
+    stop_host(host).await;
+}
+
+/// Install status is read-only and must not smuggle host paths into an AI
+/// transcript. A machine without a prepared recovery is a normal state.
+#[tokio::test]
+async fn install_status_is_read_only_and_hides_host_paths() {
+    let root = TempRoot::new("install-status");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-install", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let created = client
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "安装状态机", "guest_family": "macos", "memory_mib": 12288}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("create");
+    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+
+    let status = client
+        .call(
+            ControlOp::InstallStatus,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("install status");
+    assert_eq!(status["vm_id"], json!(vm_id));
+    assert_eq!(status["status"]["recovery_exists"], json!(false));
+    assert_eq!(status["status"]["stage_label"], json!("尚未准备"));
+    assert_eq!(status["status"]["active"], json!(false));
+    let text = status.to_string();
+    assert!(!text.contains("path"), "status leaked a path field: {text}");
+    assert!(
+        !text.contains(&root.data().display().to_string()),
+        "status leaked the data root: {text}"
+    );
+
+    // A missing machine is a normal not-found error, not a status for another id.
+    let missing = client
+        .call(
+            ControlOp::InstallStatus,
+            json!({"vm_id": taovm_domain::MachineId::new_v4().canonical()}),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), "TAOVM_APP_NOT_FOUND");
+
+    stop_host(host).await;
+}
+
+/// A caller that cannot prove the user's DPAPI channel token is refused before any
+/// challenge, and the refusal does not disclose whether AI control is enabled. It is
+/// the protocol-level identity constraint: another Windows account cannot produce
+/// this proof even if it reaches the pipe.
+#[tokio::test]
+async fn wrong_user_channel_proof_is_refused_before_the_entry_state() {
+    let root = TempRoot::new("channel-proof");
+    let host = start_host(&root).await;
+    let identity = create_identity(&root, "foreign-user", identity::KIND_CLI).expect("identity");
+    let mut raw = RawConnection::connect(&root).await;
+    let nonce = wire::fresh_nonce().expect("nonce");
+    raw.send(&wire::ClientFrame::Hello {
+        v: wire::PROTOCOL_VERSION,
+        client_id: identity.client_id().to_owned(),
+        client_nonce: nonce,
+        label: "其他账户".to_owned(),
+        kind: identity.kind().to_owned(),
+        // A proof that is well-formed but computed without the token.
+        channel_proof: "00".repeat(32),
+    })
+    .await;
+    match raw.recv().await.expect("bye") {
+        wire::ServerFrame::Bye { error } => {
+            assert_eq!(error.code(), codes::CHANNEL_USER_MISMATCH);
+            // Must not leak "enabled" (or pairing state) to an unproven caller.
+            let text = error.render();
+            assert!(!text.contains("已启用"), "{text}");
+        }
+        other => panic!("expected bye, got {other:?}"),
+    }
+
+    // The host keeps serving callers that can prove the same user.
+    let client = client_for(&root, "same-user", identity::KIND_CLI).expect("client");
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::PAIRING_REQUIRED);
+    stop_host(host).await;
+}
+
+/// A version-1 hello is refused with the documented protocol error (the added
+/// `channel_proof` field is defaulted so the version check runs first), and the
+/// host keeps serving clients that speak the current version.
+#[tokio::test]
+async fn old_protocol_version_is_refused_with_protocol_mismatch() {
+    let root = TempRoot::new("protocol-v1");
+    let host = start_host(&root).await;
+    let identity = create_identity(&root, "v1-client", identity::KIND_CLI).expect("identity");
+    let mut raw = RawConnection::connect(&root).await;
+    raw.send(&wire::ClientFrame::Hello {
+        v: 1,
+        client_id: identity.client_id().to_owned(),
+        client_nonce: wire::fresh_nonce().expect("nonce"),
+        label: "旧客户端".to_owned(),
+        kind: identity.kind().to_owned(),
+        channel_proof: String::new(),
+    })
+    .await;
+    match raw.recv().await.expect("bye") {
+        wire::ServerFrame::Bye { error } => {
+            assert_eq!(error.code(), codes::PROTOCOL_MISMATCH);
+        }
+        other => panic!("expected bye, got {other:?}"),
+    }
+    let client = client_for(&root, "current-client", identity::KIND_CLI).expect("client");
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::PAIRING_REQUIRED);
+    stop_host(host).await;
+}
+
+/// Pairing hints must name the canonical root with quoting: the user copies the
+/// command into another shell/cwd, and a bare or relative path would select the
+/// wrong manager (or split on spaces/Chinese characters).
+#[tokio::test]
+async fn pairing_hint_carries_the_canonical_root() {
+    let root = TempRoot::new("配对 提示 数据根");
+    let host = start_host(&root).await;
+    let canonical = pipe::canonical_root(&root.data()).expect("canonical");
+    let client = client_for(&root, "hint-client", identity::KIND_CLI).expect("client");
+    assert_eq!(client.pair_hint(), pipe::cli_pair_hint(&canonical));
+
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::PAIRING_REQUIRED);
+    let hint = error.hint().expect("pairing hint");
+    assert!(
+        hint.contains(&format!("\"{}\"", canonical.display())),
+        "hint must quote the canonical root: {hint}"
+    );
+    assert!(hint.starts_with("由用户确认一次"));
+    stop_host(host).await;
+}
+
+/// A relative `--data-root` must be canonicalized before it is written into the
+/// client config or a pairing hint. Otherwise a client started from another cwd
+/// reads a different root and cannot reach this manager.
+#[tokio::test]
+async fn relative_root_is_canonicalized_for_config_and_pairing_hint() {
+    let root = TempRoot::new("相对 数据根");
+    std::fs::create_dir_all(root.data()).expect("data dir");
+    let cwd = std::env::current_dir().expect("cwd");
+    let Some(relative) = relative_to(&cwd, &root.data()) else {
+        // Different volumes cannot be expressed relative on Windows; the product
+        // case is a same-volume relative root, which this test covers.
+        eprintln!("skip: test root is on another volume");
+        return;
+    };
+    assert!(relative.is_relative(), "{relative:?}");
+    let canonical = pipe::canonical_root(&root.data()).expect("canonical");
+
+    let (backend, _control) = slow_write_backend();
+    let host = ManagerHost::open(
+        HostOptions {
+            data_root: relative,
+            notices: Vec::new(),
+            output: Arc::new(|_line: &str| {}),
+        },
+        backend,
+    )
+    .expect("open host with a relative root");
+    let config = host.console().client_config();
+    assert_eq!(config.data_root, canonical.display().to_string());
+    let parsed: serde_json::Value = serde_json::from_str(&config.json).expect("valid json");
+    let args = parsed["mcpServers"]["taovm"]["args"]
+        .as_array()
+        .expect("args array");
+    assert!(
+        args.iter()
+            .any(|arg| arg == &serde_json::json!(config.data_root)),
+        "config must contain the canonical root: {args:?}"
+    );
+    let pair_hint = host.console().pair_hint();
+    assert!(
+        pair_hint.contains(&format!("\"{}\"", canonical.display())),
+        "pair hint must quote the canonical root: {pair_hint}"
+    );
+    let _ = host.console().request_shutdown();
+    drop(host);
+}
+
+/// Relative path from `cwd` to `target`, both absolute and on one volume.
+fn relative_to(cwd: &std::path::Path, target: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cwd_components: Vec<_> = cwd.components().collect();
+    let target_components: Vec<_> = target.components().collect();
+    if cwd_components.first() != target_components.first() {
+        return None;
+    }
+    let common = cwd_components
+        .iter()
+        .zip(&target_components)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = std::path::PathBuf::new();
+    for _ in common..cwd_components.len() {
+        out.push("..");
+    }
+    for component in &target_components[common..] {
+        out.push(component.as_os_str());
+    }
+    Some(out)
+}
+
+/// When the manager is gone, the hint must name this client's canonical root
+/// (quoted) so the user can restart the exact manager, not the default one.
+#[tokio::test]
+async fn manager_unavailable_hint_names_the_canonical_root() {
+    let root = TempRoot::new("管理器 提示 中文 空格");
+    let host = start_host(&root).await;
+    let canonical = pipe::canonical_root(&root.data()).expect("canonical");
+    let client = client_for(&root, "manager-hint", identity::KIND_CLI).expect("client");
+    stop_host(host).await;
+
+    let error = client
+        .call(ControlOp::VmList, Value::Null, CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), codes::MANAGER_UNAVAILABLE);
+    let hint = error.hint().expect("manager hint");
+    assert!(
+        hint.contains(&format!("\"{}\"", canonical.display())),
+        "hint must quote the canonical root: {hint}"
+    );
+}

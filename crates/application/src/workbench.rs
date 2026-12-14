@@ -44,7 +44,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use taovm_domain::{
-    HostPlatform, Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
+    ClientHolder, ClientKind, HostPlatform, Machine, MachineId, MachineName, MachineSpec,
+    OperationId, RuntimeId,
 };
 
 /// Defaults from the reviewed interaction spec. They live here so the wizard,
@@ -319,6 +320,48 @@ pub struct WorkspaceDiagnostics {
     pub quick_check: String,
 }
 
+/// Whether a virtualization engine is wired in this build and reachable now.
+///
+/// Capability discovery (CLI/MCP) needs this as a fact with a reason, not as a
+/// boolean inferred from the host platform: "Windows x64 could run QEMU" and
+/// "TaoVM can start a machine here" are different statements. Keeping it in the
+/// application layer lets the desktop, CLI and MCP entry points report the same
+/// answer from the same probe.
+///
+/// Since P10d the engine probe is machine-scoped (it reads the install/runtime
+/// evidence of one machine), so this build-level answer names the adapter that is
+/// wired and leaves the per-machine gates to `start`/`observe`. It must never be
+/// used to skip those gates: `available: true` only means "this build can drive an
+/// engine", not "this machine can start now".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineAvailability {
+    pub available: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl EngineAvailability {
+    /// Build an "unavailable" answer with an actionable next step. Implementations
+    /// must name what is missing instead of returning a bare `false`.
+    pub fn unavailable(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            message: message.into(),
+            hint: Some(hint.into()),
+        }
+    }
+}
+
+/// The desktop's lease identity, used by the provided convenience methods.
+///
+/// The label is a constant, so a failure would mean the domain's label rules
+/// changed unexpectedly; it is still returned as an error rather than panicking
+/// inside a library trait method.
+fn desktop_holder() -> Result<ClientHolder, ServiceError> {
+    ClientHolder::new(ClientKind::Desktop, "TaoVM 工作台").map_err(ServiceError::from)
+}
+
 /// The one backend contract the native workbench consumes.
 ///
 /// Every mutation must go through the application use cases; implementations
@@ -347,7 +390,24 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// Create a persisted machine configuration. Creation does not install or
     /// start anything.
-    fn create_machine(&self, spec: MachineSpec) -> Result<Machine, ServiceError>;
+    ///
+    /// Desktop convenience: it supplies a fresh (never cancelled) token. Entry
+    /// points that accept user cancellation must call
+    /// [`Self::create_machine_cancellable`] so the token actually reaches the use
+    /// case and is checked before the insert commits.
+    fn create_machine(&self, spec: MachineSpec) -> Result<Machine, ServiceError> {
+        self.create_machine_cancellable(spec, &CancelToken::new())
+    }
+
+    /// Create with the caller's cancellation token.
+    ///
+    /// The application checks the token before the record is inserted, so a cancel
+    /// that arrives first cannot leave a half-created machine.
+    fn create_machine_cancellable(
+        &self,
+        spec: MachineSpec,
+        cancel: &CancelToken,
+    ) -> Result<Machine, ServiceError>;
 
     /// Rename is immediate and can happen while a machine runs.
     fn rename_machine(
@@ -364,6 +424,17 @@ pub trait WorkbenchBackend: Send + Sync {
         id: MachineId,
         expected_revision: u64,
         changes: Vec<taovm_domain::ConfigChange>,
+    ) -> Result<UpdateResult, ServiceError> {
+        self.update_config_cancellable(id, expected_revision, changes, &CancelToken::new())
+    }
+
+    /// Edit with the caller's cancellation token (checked before the save).
+    fn update_config_cancellable(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        changes: Vec<taovm_domain::ConfigChange>,
+        cancel: &CancelToken,
     ) -> Result<UpdateResult, ServiceError>;
 
     /// Start a saved machine. The manager wires the reviewed normal-run engine on
@@ -373,6 +444,28 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         id: MachineId,
         expected_revision: u64,
+    ) -> Result<StartResult, ServiceError> {
+        self.start_machine_cancellable(
+            id,
+            expected_revision,
+            desktop_holder()?,
+            &CancelToken::new(),
+        )
+    }
+
+    /// Holder- and token-aware start used by the CLI, MCP and any other
+    /// non-desktop caller.
+    ///
+    /// The lease records who asked for the run, so an MCP-triggered boot must not
+    /// be attributed to the workbench. The token reaches the use case, which
+    /// checks it before persisting the start intent, so cancelling before the
+    /// commit really stops the start.
+    fn start_machine_cancellable(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError>;
 
     /// Stop a running/paused machine; only an engine-confirmed observation can
@@ -381,13 +474,49 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         id: MachineId,
         expected_generation: u64,
+    ) -> Result<ControlResult, ServiceError> {
+        self.stop_machine_cancellable(
+            id,
+            expected_generation,
+            desktop_holder()?,
+            &CancelToken::new(),
+        )
+    }
+
+    /// Holder- and token-aware stop. See [`Self::start_machine_cancellable`].
+    fn stop_machine_cancellable(
+        &self,
+        id: MachineId,
+        expected_generation: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
     ) -> Result<ControlResult, ServiceError>;
 
     /// Pause a running machine; no optimistic state change.
-    fn pause_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
+    fn pause_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
+        self.pause_machine_cancellable(id, desktop_holder()?, &CancelToken::new())
+    }
+
+    /// Holder- and token-aware pause. See [`Self::start_machine_cancellable`].
+    fn pause_machine_cancellable(
+        &self,
+        id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError>;
 
     /// Resume a paused machine; no optimistic state change.
-    fn resume_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
+    fn resume_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
+        self.resume_machine_cancellable(id, desktop_holder()?, &CancelToken::new())
+    }
+
+    /// Holder- and token-aware resume. See [`Self::start_machine_cancellable`].
+    fn resume_machine_cancellable(
+        &self,
+        id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError>;
 
     /// Reboot the guest inside the running session.
     ///
@@ -425,6 +554,22 @@ pub trait WorkbenchBackend: Send + Sync {
         id: MachineId,
         expected_revision: u64,
         operation: OperationId,
+    ) -> Result<OperationResult, ServiceError> {
+        self.request_cancel_operation_cancellable(
+            id,
+            expected_revision,
+            operation,
+            &CancelToken::new(),
+        )
+    }
+
+    /// Task-cancel request with the caller's cancellation token.
+    fn request_cancel_operation_cancellable(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        operation: OperationId,
+        cancel: &CancelToken,
     ) -> Result<OperationResult, ServiceError>;
 
     /// Load persisted workbench preferences; missing files use defaults.
@@ -436,6 +581,22 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// Real storage diagnostics for the diagnostics panel.
     fn diagnostics(&self) -> Result<WorkspaceDiagnostics, crate::StoreError>;
+
+    /// Report whether a virtualization engine is wired and reachable in this
+    /// build.
+    ///
+    /// The default answer is "unavailable" on purpose: a new implementation must
+    /// opt in with a real adapter before capability discovery can advertise the
+    /// engine. The message and hint are shown verbatim by the CLI and by MCP tool
+    /// results, so they must name the missing piece without exposing host paths or
+    /// credentials. This is a build-level fact only; the per-machine gates stay in
+    /// `start`/`observe` and are never derived from this value.
+    fn engine_availability(&self) -> EngineAvailability {
+        EngineAvailability::unavailable(
+            "当前构建未接入运行引擎",
+            "需要引擎适配器才能启动或控制虚拟机；现在只能读写配置与任务记录",
+        )
+    }
 
     /// Read-only inspection of one explicitly selected runtime directory.
     ///

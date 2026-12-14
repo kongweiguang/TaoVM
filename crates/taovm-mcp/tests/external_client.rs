@@ -1,0 +1,1318 @@
+// @author kongweiguang
+
+//! External-client verification for the P15b control plane (protocol v2).
+//!
+//! This harness spawns the real executables and talks to them the way a user and
+//! an AI client would: a manager host with a console on stdin, `taovm-cli` as a
+//! separate process, and `taovm-mcp` over JSON-RPC on stdio. It is the only test
+//! that crosses the process boundary; the in-process suite cannot prove that the
+//! shipped binaries, their CLI parsing, stdio framing and shutdown behave together.
+//!
+//! Everything runs against a fresh data root and two independent client homes under
+//! the process temp directory. Every child is started by this test, every wait is
+//! bounded, and every child is reaped through its own handle (never by name) even
+//! when an assertion panics. Pairing codes are read only to type them into the
+//! manager console; transcripts are redacted before they are printed, so a failing
+//! run does not leave a usable code in the log.
+//!
+//! Run `cargo build -p taovm-cli -p taovm-mcp` first, then
+//! `cargo test --locked -p taovm-mcp --test external_client -- --nocapture`.
+//! The implementer session executed it once against this harness's own temp root;
+//! the main controller can rerun the same command. It never uses the user's data
+//! root, client homes or grants.
+//!
+//! Covered here (all real processes):
+//!
+//! * refusal without authorization, for the CLI and for MCP tool calls;
+//! * one-time pairing driven by the console, including "already paired";
+//! * authorization surviving a manager restart;
+//! * machine create/get/update/list/start/pause through the CLI and MCP;
+//! * image library and install status read-only queries (empty / no recovery);
+//! * the honest engine refusal and the invalid-state refusal;
+//! * a long capability probe cancelled by an MCP `notifications/cancelled`;
+//! * user takeover, revocation and refusal for both entry points;
+//! * a second manager on the same data root being refused;
+//! * shutdown releasing the instance lock and pipe for a fresh manager;
+//! * unknown/destructive tools being rejected.
+
+#![cfg(windows)]
+
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Per-command deadline for a CLI invocation. A command that hangs is killed and
+/// fails the test instead of stalling the harness.
+const CLI_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline for one write to a child's stdin. Messages are small; a blocked write
+/// means the child stopped reading, which must fail the test instead of hanging it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Replace every canonical UUID in text with `<id>`.
+///
+/// The harness must not print temporary client or machine identities, including in
+/// failure diagnostics. This is a plain scanner (no regex dependency): a UUID is 36
+/// characters with hyphens at 8/13/18/23 and hex digits elsewhere, bounded by
+/// non-alphanumeric characters.
+fn redact_ids(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let fits = index + 36 <= chars.len();
+        if fits
+            && chars[index..index + 36]
+                .iter()
+                .enumerate()
+                .all(|(offset, character)| {
+                    if matches!(offset, 8 | 13 | 18 | 23) {
+                        *character == '-'
+                    } else {
+                        character.is_ascii_hexdigit()
+                    }
+                })
+            && (index == 0 || !chars[index - 1].is_ascii_alphanumeric())
+            && (index + 36 == chars.len() || !chars[index + 36].is_ascii_alphanumeric())
+        {
+            out.push_str("<id>");
+            index += 36;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// `CREATE_NO_WINDOW`: keeps hosted child processes from flashing a console
+/// window during an automated run. It does not change their behaviour.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A spawned process with line-reader threads.
+struct Session {
+    name: &'static str,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<String>,
+    errors_rx: mpsc::Receiver<String>,
+    collected: Arc<Mutex<Vec<String>>>,
+    errors: Arc<Mutex<Vec<String>>>,
+    /// Values that must never appear in printed transcripts (pairing codes).
+    secrets: Arc<Mutex<Vec<String>>>,
+}
+
+impl Session {
+    /// Spawn with piped stdio and start the reader threads.
+    fn spawn(name: &'static str, exe: &Path, args: &[String]) -> Session {
+        let mut command = Command::new(exe);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().unwrap_or_else(|error| {
+            panic!("failed to start {} ({}): {error}", name, exe.display())
+        });
+        let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
+        let stdin = child.stdin.take();
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let secrets = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        let (error_tx, error_rx) = mpsc::channel();
+        {
+            let collected = collected.clone();
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    collected.lock().expect("stdout").push(line.clone());
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        {
+            let errors = errors.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    errors.lock().expect("stderr").push(line.clone());
+                    let _ = error_tx.send(line);
+                }
+            });
+        }
+        Session {
+            name,
+            child,
+            stdin,
+            lines: rx,
+            errors_rx: error_rx,
+            collected,
+            errors,
+            secrets,
+        }
+    }
+
+    /// Write one console/JSON-RPC line to the child's stdin with a bounded wait.
+    ///
+    /// `ChildStdin` has no write timeout. The write runs on a helper thread and the
+    /// caller waits at most [`WRITE_TIMEOUT`]; on timeout the child is killed by
+    /// `Drop`, which unblocks the writer. The line is never echoed in a failure.
+    fn send(&mut self, line: &str) {
+        let stdin = self
+            .stdin
+            .take()
+            .unwrap_or_else(|| panic!("{} has no stdin", self.name));
+        let (done_tx, done_rx) = mpsc::channel();
+        let text = line.to_owned();
+        let writer = thread::spawn(move || {
+            let mut stdin = stdin;
+            let ok = writeln!(stdin, "{text}").is_ok() && stdin.flush().is_ok();
+            let _ = done_tx.send(ok);
+            stdin
+        });
+        match done_rx.recv_timeout(WRITE_TIMEOUT) {
+            Ok(true) => {
+                self.stdin = Some(writer.join().expect("stdin writer"));
+            }
+            Ok(false) => panic!("write to {} failed", self.name),
+            Err(_) => panic!("write to {} timed out after {WRITE_TIMEOUT:?}", self.name),
+        }
+    }
+
+    /// Remember a value that must be redacted from every printed transcript.
+    fn register_secret(&self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let mut secrets = self.secrets.lock().expect("secrets");
+        if !secrets.iter().any(|existing| existing == value) {
+            secrets.push(value.to_owned());
+        }
+    }
+
+    /// Redact registered values and canonical UUIDs from one line.
+    fn redact(&self, line: &str) -> String {
+        let secrets = self.secrets.lock().expect("secrets");
+        let redacted = secrets.iter().fold(line.to_owned(), |text, secret| {
+            text.replace(secret, "<已隐去>")
+        });
+        redact_ids(&redacted)
+    }
+
+    /// Redacted stdout transcript.
+    fn transcript(&self) -> Vec<String> {
+        self.collected
+            .lock()
+            .expect("stdout")
+            .iter()
+            .map(|line| self.redact(line))
+            .collect()
+    }
+
+    /// Redacted stderr transcript.
+    fn error_transcript(&self) -> Vec<String> {
+        self.errors
+            .lock()
+            .expect("stderr")
+            .iter()
+            .map(|line| self.redact(line))
+            .collect()
+    }
+
+    /// Wait for a line containing `needle`, returning it (unredacted for parsing).
+    fn wait_for(&mut self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "{} did not print {needle:?} within {:?}\nstdout: {:?}\nstderr: {:?}",
+                    self.name,
+                    timeout,
+                    self.transcript(),
+                    self.error_transcript(),
+                );
+            }
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "{} exited before printing {needle:?}\nstdout: {:?}\nstderr: {:?}",
+                    self.name,
+                    self.transcript(),
+                    self.error_transcript(),
+                ),
+            }
+        }
+    }
+
+    /// Wait for a redacted stderr line containing `needle`.
+    fn wait_for_stderr(&mut self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "{} did not write {needle:?} to stderr within {:?}\nstderr: {:?}",
+                    self.name,
+                    timeout,
+                    self.error_transcript(),
+                );
+            }
+            match self.errors_rx.recv_timeout(remaining) {
+                Ok(line) if line.contains(needle) => return self.redact(&line),
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "{} exited before writing {needle:?} to stderr\nstderr: {:?}",
+                    self.name,
+                    self.error_transcript(),
+                ),
+            }
+        }
+    }
+
+    /// Read JSON lines until a message with the expected `id` arrives.
+    fn wait_json(&mut self, id: u64, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "{} did not answer request {id} within {:?}\nstdout: {:?}\nstderr: {:?}",
+                    self.name,
+                    timeout,
+                    self.transcript(),
+                    self.error_transcript(),
+                );
+            }
+            match self.lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    let value: Value = match serde_json::from_str(&line) {
+                        Ok(value) => value,
+                        Err(error) => panic!(
+                            "{} wrote a non-JSON line to stdout ({error}): {}",
+                            self.name,
+                            self.redact(&line)
+                        ),
+                    };
+                    if value.get("id").and_then(Value::as_u64) == Some(id) {
+                        return value;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "{} exited before answering request {id}\nstderr: {:?}",
+                    self.name,
+                    self.error_transcript()
+                ),
+            }
+        }
+    }
+
+    /// Stop the process and report its exit status. A hung child is killed after
+    /// the grace period so a failing assertion cannot hang the whole run.
+    fn finish(mut self, grace: Duration) -> ExitStatus {
+        let started = Instant::now();
+        loop {
+            match self.child.try_wait().expect("try_wait") {
+                Some(status) => return status,
+                None if started.elapsed() < grace => thread::sleep(Duration::from_millis(25)),
+                None => {
+                    let _ = self.child.kill();
+                    return self.child.wait().expect("wait after kill");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Session {
+    /// Never leave a manager or MCP process behind, even when an assertion panics.
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// One isolated verification root.
+struct VerifyRoot(PathBuf);
+
+impl VerifyRoot {
+    /// Fresh directory under the process temp directory.
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "taovm-p15-external-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&path).expect("create verification root");
+        Self(path)
+    }
+
+    /// Data root owned by this run; the harness only writes below it.
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    /// Per-identity directory.
+    fn home(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for VerifyRoot {
+    /// Remove only the directory this run created.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Locate `taovm-cli.exe` next to the test binary's `target/debug` directory.
+///
+/// There is deliberately no environment override: the harness accepts only the
+/// executable built from this workspace, never an arbitrary program path.
+fn cli_exe() -> PathBuf {
+    let current = std::env::current_exe().expect("test executable path");
+    // .../target/debug/deps/external_client-<hash>.exe
+    let debug = current
+        .parent()
+        .and_then(Path::parent)
+        .expect("target debug directory")
+        .to_path_buf();
+    let candidate = debug.join("taovm-cli.exe");
+    assert!(
+        candidate.is_file(),
+        "taovm-cli.exe not found at {}; run `cargo build -p taovm-cli -p taovm-mcp` first",
+        candidate.display()
+    );
+    candidate
+}
+
+/// Run the CLI to completion with a bounded wait, returning (status, stdout, stderr).
+///
+/// `Command::output()` has no deadline; a hung client would stall the harness. This
+/// helper drains both pipes on reader threads, polls the child, and kills it on
+/// timeout so the test fails fast and leaves no process behind.
+fn run_cli(exe: &Path, args: &[&str]) -> (ExitStatus, String, String) {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().expect("run taovm-cli");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    let stdout_reader = thread::spawn(move || {
+        let mut text = String::new();
+        let mut reader = stdout;
+        let _ = reader.read_to_string(&mut text);
+        text
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut text = String::new();
+        let mut reader = stderr;
+        let _ = reader.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                panic!("taovm-cli timed out after {CLI_TIMEOUT:?}: {args:?}");
+            }
+        }
+    };
+    (
+        status,
+        stdout_reader.join().unwrap_or_default(),
+        stderr_reader.join().unwrap_or_default(),
+    )
+}
+
+/// Start the headless manager host.
+fn start_host(root: &VerifyRoot) -> Session {
+    let exe = cli_exe();
+    let mut host = Session::spawn(
+        "host",
+        &exe,
+        &[
+            "host".to_owned(),
+            "--data-root".to_owned(),
+            root.data().display().to_string(),
+        ],
+    );
+    host.wait_for("本地控制通道已就绪", Duration::from_secs(30));
+    host
+}
+
+/// Pair one client identity: the client prints the code, the "user" types it into
+/// the manager console.
+///
+/// The code is never printed by this harness; it is registered as a secret so a
+/// later failure transcript is redacted. `kind` selects the CLI or MCP identity,
+/// and each uses its own client home.
+fn pair_identity(host: &mut Session, root: &VerifyRoot, home: &Path, kind: &str) {
+    let exe = cli_exe();
+    let mut pair = Session::spawn(
+        "pair",
+        &exe,
+        &[
+            "pair".to_owned(),
+            "--kind".to_owned(),
+            kind.to_owned(),
+            "--data-root".to_owned(),
+            root.data().display().to_string(),
+            "--client-home".to_owned(),
+            home.display().to_string(),
+        ],
+    );
+    let line = pair.wait_for("配对码：", Duration::from_secs(20));
+    let code = line
+        .split('：')
+        .nth(1)
+        .map(str::trim)
+        .filter(|code| code.len() == 9)
+        .unwrap_or_else(|| panic!("unexpected pairing line"))
+        .to_owned();
+    pair.register_secret(&code);
+    host.register_secret(&code);
+    println!("[evidence] 客户端已显示配对码（已隐去）");
+    host.send(&code);
+    pair.wait_for("配对已批准", Duration::from_secs(20));
+    println!("[evidence] 配对已批准（标识与码已隐去）");
+    let status = pair.finish(Duration::from_secs(10));
+    assert!(status.success(), "pairing client must exit 0");
+}
+
+/// Parse the `data` member of a CLI `--json` envelope, asserting success.
+fn cli_json(exe: &Path, args: &[&str]) -> Value {
+    let (status, stdout, stderr) = run_cli(exe, args);
+    assert!(
+        status.success(),
+        "command {:?} failed: {}\n{}",
+        args,
+        redact_ids(&stderr),
+        redact_ids(&stdout)
+    );
+    let envelope: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("non-JSON CLI output ({error}): {}", redact_ids(&stdout)));
+    assert_eq!(envelope["ok"], json!(true), "envelope: {envelope}");
+    envelope["data"].clone()
+}
+
+/// Parse the `error` member of a CLI `--json` envelope, asserting refusal and the
+/// expected exit code.
+fn cli_error(exe: &Path, args: &[&str], expected_code: u16) -> Value {
+    let (status, stdout, stderr) = run_cli(exe, args);
+    assert_eq!(
+        status.code(),
+        Some(i32::from(expected_code)),
+        "unexpected exit for {:?}: {}{}",
+        args,
+        redact_ids(&stderr),
+        redact_ids(&stdout)
+    );
+    let envelope: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("non-JSON CLI output ({error}): {}", redact_ids(&stdout)));
+    envelope["error"].clone()
+}
+
+/// End-to-end verification of the two real executables against one isolated root.
+///
+/// Runs the manager host, the CLI and the MCP server as separate processes, all
+/// created by this test; children are only ever stopped through the handles held
+/// here, never by name. The final restart proves shutdown released the data root.
+#[test]
+fn external_cli_and_mcp_flow() {
+    let root = VerifyRoot::new();
+    let data = root.data();
+    let cli_home = root.home("cli-home");
+    let mcp_home = root.home("mcp-home");
+    let data_arg = data.display().to_string();
+    let cli_home_arg = cli_home.display().to_string();
+    let mcp_home_arg = mcp_home.display().to_string();
+    let exe = cli_exe();
+
+    // 1. No manager: the CLI must fail clearly and must not serve a second manager
+    //    from the default location.
+    let (status, _, stderr) = run_cli(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+        ],
+    );
+    assert_eq!(status.code(), Some(1), "no manager: {stderr}");
+    assert!(stderr.contains("MANAGER_UNAVAILABLE"), "{stderr}");
+
+    // 2. Manager up but the AI entry is closed by default: the CLI is refused with
+    //    exit code 2; merely starting the manager must not authorize a client.
+    let mut host = start_host(&root);
+    let error = cli_error(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        2,
+    );
+    assert_eq!(error["code"], json!("AI_CONTROL_STOPPED"), "{error}");
+
+    // The user opens the entry in the manager window; only then can pairing start.
+    host.send("enable");
+    host.wait_for("已启用 AI 控制入口", Duration::from_secs(10));
+    let error = cli_error(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        2,
+    );
+    assert_eq!(error["code"], json!("PAIRING_REQUIRED"), "{error}");
+
+    // 3. A second manager on the same root must be refused before serving.
+    let mut second = Session::spawn(
+        "second-host",
+        &exe,
+        &[
+            "host".to_owned(),
+            "--data-root".to_owned(),
+            data_arg.clone(),
+        ],
+    );
+    second.wait_for_stderr("已有 TaoVM 管理器", Duration::from_secs(20));
+    let stderr = second.error_transcript();
+    let status = second.finish(Duration::from_secs(10));
+    assert!(
+        status.code().is_some_and(|code| code != 0),
+        "the second manager must exit non-zero"
+    );
+    assert!(
+        stderr.iter().any(|line| line.contains("只允许一个管理器")),
+        "stderr: {stderr:?}"
+    );
+
+    // 4. One-time pairing, then an idempotent repeat.
+    pair_identity(&mut host, &root, &cli_home, "cli");
+    let (status, stdout, _) = run_cli(
+        &exe,
+        &[
+            "pair",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+        ],
+    );
+    assert!(status.success(), "repeat pairing must be a no-op: {stdout}");
+    assert!(stdout.contains("此前已配对"), "{stdout}");
+
+    // 5. Machine management through the CLI.
+    let created = cli_json(
+        &exe,
+        &[
+            "vm",
+            "create",
+            "--name",
+            "外部验证 Linux",
+            "--guest",
+            "linux",
+            "--cpu",
+            "2",
+            "--memory-mib",
+            "2048",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+    let listed = cli_json(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(listed["count"], json!(1));
+    assert_eq!(listed["machines"][0]["name"], json!("外部验证 Linux"));
+
+    let detail = cli_json(
+        &exe,
+        &[
+            "vm",
+            "get",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(detail["observed"]["state"], json!("STOPPED"));
+
+    let updated = cli_json(
+        &exe,
+        &[
+            "vm",
+            "update",
+            &vm_id,
+            "--memory-mib",
+            "3072",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(updated["machine"]["spec"]["memory_mib"], json!(3072));
+
+    // 6. Image library and install status remain read-only and bounded.
+    let images = cli_json(
+        &exe,
+        &[
+            "image",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(images["count"], json!(0), "{images}");
+
+    // P09 install/recovery is macOS ARM64-only. A Linux machine must receive the
+    // real refusal, not a fabricated "not prepared" status.
+    let not_supported = cli_error(
+        &exe,
+        &[
+            "install",
+            "status",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        1,
+    );
+    assert_eq!(
+        not_supported["code"],
+        json!("TAOVM_APP_RESTORE_PREFLIGHT_FAILED"),
+        "{not_supported}"
+    );
+    assert!(
+        not_supported["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("macOS ARM64")),
+        "{not_supported}"
+    );
+
+    // A macOS ARM64 machine without a recovery directory is the supported case:
+    // status succeeds and reports "not prepared" without starting anything.
+    let mac = cli_json(
+        &exe,
+        &[
+            "vm",
+            "create",
+            "--name",
+            "外部验证 macOS",
+            "--guest",
+            "macos",
+            "--cpu",
+            "4",
+            "--memory-mib",
+            "12288",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    let mac_id = mac["id"].as_str().expect("macOS machine id").to_owned();
+    let install = cli_json(
+        &exe,
+        &[
+            "install",
+            "status",
+            &mac_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(install["status"]["recovery_exists"], json!(false));
+    assert_eq!(install["status"]["stage_label"], json!("尚未准备"));
+    assert_eq!(install["status"]["active"], json!(false));
+    let install_text = install.to_string();
+    assert!(
+        !install_text.contains("host_path"),
+        "install status leaked a path field: {}",
+        redact_ids(&install_text)
+    );
+
+    // 7. The start refusal and invalid lifecycle states are reported truthfully.
+    //
+    // The wire answer must agree with the engine that is actually wired: this build
+    // wires the reviewed adapter on Windows x64, so a machine without a runtime is
+    // refused by its own prerequisite instead of being told the engine is missing.
+    let status = cli_json(
+        &exe,
+        &[
+            "status",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    let engine_available = status["engine"]["available"] == json!(true);
+    let start_error = cli_error(
+        &exe,
+        &[
+            "vm",
+            "start",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        1,
+    );
+    assert!(
+        matches!(
+            start_error["code"].as_str(),
+            Some("TAOVM_APP_RUNTIME_UNAVAILABLE") | Some("TAOVM_APP_ENGINE_UNAVAILABLE")
+        ),
+        "{start_error}"
+    );
+    let hint = start_error["hint"].as_str().unwrap_or_default();
+    if engine_available {
+        assert!(!hint.contains("运行引擎不可用"), "{start_error}");
+    } else {
+        assert!(hint.contains("运行引擎不可用"), "{start_error}");
+    }
+    let pause_error = cli_error(
+        &exe,
+        &[
+            "vm",
+            "pause",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        1,
+    );
+    assert_eq!(pause_error["code"], json!("TAOVM_APP_INVALID_STATE"));
+
+    let tasks = cli_json(
+        &exe,
+        &[
+            "task",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(tasks["count"], json!(0), "{tasks}");
+
+    // 8. Human output exists alongside --json.
+    let (status, human, _) = run_cli(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+        ],
+    );
+    assert!(status.success());
+    assert!(human.contains("外部验证 Linux"), "{}", redact_ids(&human));
+    assert!(human.contains("已关机"), "{}", redact_ids(&human));
+    println!("[evidence] 人类输出 vm list 成功");
+
+    let (status, human, _) = run_cli(
+        &exe,
+        &[
+            "vm",
+            "get",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+        ],
+    );
+    assert!(status.success());
+    assert!(human.contains("外部验证 Linux"), "{}", redact_ids(&human));
+    assert!(human.contains("处理器：2 核"), "{}", redact_ids(&human));
+    assert!(
+        human.contains("运行时绑定：未绑定"),
+        "{}",
+        redact_ids(&human)
+    );
+    println!("[evidence] 人类输出 vm get 成功");
+
+    let (status, human, _) = run_cli(
+        &exe,
+        &[
+            "status",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+        ],
+    );
+    assert!(status.success());
+    assert!(
+        human.contains("已配对客户端：1 个"),
+        "{}",
+        redact_ids(&human)
+    );
+    assert!(
+        human.contains("授权范围：all_machines"),
+        "{}",
+        redact_ids(&human)
+    );
+    // The engine line names whatever adapter this build wires. On Windows x64 that
+    // is the reviewed normal-run engine, so the line must not claim it is missing.
+    assert!(
+        human.contains("运行引擎：") && !human.contains("运行引擎：不可用"),
+        "{}",
+        redact_ids(&human)
+    );
+    println!("[evidence] 人类输出 status 成功");
+
+    // 9. MCP: unpaired identity is refused at call time, discovery still works.
+    let mut mcp = Session::spawn(
+        "mcp",
+        Path::new(env!("CARGO_BIN_EXE_taovm-mcp")),
+        &[
+            "--data-root".to_owned(),
+            data_arg.clone(),
+            "--client-home".to_owned(),
+            mcp_home_arg.clone(),
+        ],
+    );
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "p15-external-verifier", "version": "1"}
+        }
+    });
+    mcp.send(&init.to_string());
+    let answer = mcp.wait_json(1, Duration::from_secs(20));
+    assert_eq!(
+        answer["result"]["serverInfo"]["name"],
+        json!("taovm"),
+        "{answer}"
+    );
+    mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+
+    mcp.send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+    let tools = mcp.wait_json(2, Duration::from_secs(20));
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names.len(), 16, "{names:?}");
+    for expected in [
+        "host_info",
+        "host_capabilities",
+        "vm_list",
+        "vm_get",
+        "vm_create",
+        "vm_update",
+        "vm_start",
+        "vm_stop",
+        "vm_pause",
+        "vm_resume",
+        "task_list",
+        "task_get",
+        "task_cancel",
+        "image_list",
+        "install_status",
+        "control_status",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing tool {expected}: {names:?}"
+        );
+    }
+    // Destructive and consent-bound tools are absent by construction.
+    for withheld in [
+        "vm_delete",
+        "vm_clone",
+        "share_mount",
+        "guest_exec",
+        "install_start",
+        "install_retry",
+        "install_cancel",
+    ] {
+        assert!(!names.contains(&withheld), "{withheld} must not be listed");
+    }
+
+    let call = |id: u64, name: &str, args: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    mcp.send(&call(3, "vm_list", json!({})).to_string());
+    let refused = mcp.wait_json(3, Duration::from_secs(20));
+    assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("PAIRING_REQUIRED")),
+        "{refused}"
+    );
+
+    // 10. Pair the MCP identity separately, then call real tools.
+    pair_identity(&mut host, &root, &mcp_home, "mcp");
+    mcp.send(&call(4, "host_info", json!({})).to_string());
+    let info = mcp.wait_json(4, Duration::from_secs(20));
+    let info_text = info["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        info_text.contains("\"available\": true"),
+        "Windows x64 wires the reviewed run engine: {}",
+        redact_ids(info_text)
+    );
+    assert!(
+        info_text.contains("运行引擎已接入"),
+        "{}",
+        redact_ids(info_text)
+    );
+    println!("[evidence] MCP host_info 成功（标识已隐去）");
+
+    mcp.send(&call(5, "vm_list", json!({})).to_string());
+    let listed = mcp.wait_json(5, Duration::from_secs(20));
+    assert_eq!(
+        listed["result"]["isError"],
+        json!(false),
+        "{}",
+        redact_ids(&listed.to_string())
+    );
+
+    mcp.send(&call(6, "image_list", json!({})).to_string());
+    let images = mcp.wait_json(6, Duration::from_secs(20));
+    assert_eq!(images["result"]["isError"], json!(false), "{images}");
+    assert!(
+        images["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("\"count\": 0")),
+        "{images}"
+    );
+
+    mcp.send(&call(7, "install_status", json!({"vm_id": mac_id})).to_string());
+    let install = mcp.wait_json(7, Duration::from_secs(20));
+    assert_eq!(
+        install["result"]["isError"],
+        json!(false),
+        "{}",
+        redact_ids(&install.to_string())
+    );
+    assert!(
+        install["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("尚未准备")),
+        "{}",
+        redact_ids(&install.to_string())
+    );
+
+    // MCP must return the same P09 guest refusal for a Linux machine instead of a
+    // fabricated status.
+    mcp.send(&call(15, "install_status", json!({"vm_id": vm_id})).to_string());
+    let not_supported = mcp.wait_json(15, Duration::from_secs(20));
+    assert_eq!(
+        not_supported["result"]["isError"],
+        json!(true),
+        "{not_supported}"
+    );
+    assert!(
+        not_supported["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("TAOVM_APP_RESTORE_PREFLIGHT_FAILED")),
+        "{not_supported}"
+    );
+
+    mcp.send(&call(8, "vm_start", json!({"vm_id": vm_id})).to_string());
+    let started = mcp.wait_json(8, Duration::from_secs(20));
+    assert_eq!(started["result"]["isError"], json!(true), "{started}");
+    let started_text = started["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    // The refusal must name the machine's own gap (no bound runtime/install), not a
+    // missing engine: this host wires the reviewed engine and the tool result is the
+    // use case's own error.
+    assert!(
+        started_text.contains("TAOVM_APP_RUNTIME_UNAVAILABLE")
+            || started_text.contains("TAOVM_APP_ENGINE_UNAVAILABLE"),
+        "{}",
+        redact_ids(started_text)
+    );
+    assert!(
+        !started_text.contains("运行引擎不可用"),
+        "{}",
+        redact_ids(started_text)
+    );
+    println!("[evidence] MCP vm_start 返回真实拒绝（未伪造运行状态）");
+
+    // 11. A destructive tool name is a protocol error, not a tool result.
+    mcp.send(&call(9, "vm_delete", json!({"vm_id": vm_id})).to_string());
+    let unknown = mcp.wait_json(9, Duration::from_secs(20));
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("未知工具")),
+        "{unknown}"
+    );
+
+    // 12. Long probe cancelled through the MCP notification.
+    //
+    // The MCP SDK deliberately drops the response of a cancelled request, so the
+    // observable proof is on the manager side: it prints "已收到取消请求", which can
+    // only happen if the notification reached the in-flight use case. The probe
+    // takes about six seconds on this host, so a notice within three seconds
+    // cannot be a completed probe.
+    let sent_cancel = Instant::now();
+    mcp.send(&call(10, "host_capabilities", json!({})).to_string());
+    mcp.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10,"reason":"verification"}}"#);
+    let notice = host.wait_for("已收到取消请求", Duration::from_secs(10));
+    assert!(notice.contains("host_capabilities"), "{notice}");
+    println!(
+        "[evidence] 管理器取消记录：{notice}（{:?}）",
+        sent_cancel.elapsed()
+    );
+    assert!(
+        sent_cancel.elapsed() < Duration::from_secs(3),
+        "cancellation took {:?}; the probe was not interrupted",
+        sent_cancel.elapsed()
+    );
+
+    // 13. The manager keeps serving after a cancellation.
+    mcp.send(&call(11, "control_status", json!({})).to_string());
+    let status = mcp.wait_json(11, Duration::from_secs(20));
+    assert_eq!(status["result"]["isError"], json!(false), "{status}");
+    // A second capability probe is accepted only because the first one released
+    // the single probe slot; a still-running probe would answer BUSY. Retry the
+    // transient BUSY instead of assuming the slot was already free.
+    let probe_deadline = Instant::now() + Duration::from_secs(60);
+    let mut probe_id = 100u64;
+    loop {
+        mcp.send(&call(probe_id, "host_capabilities", json!({})).to_string());
+        let probe = mcp.wait_json(probe_id, Duration::from_secs(120));
+        if probe["result"]["isError"] == json!(false) {
+            break;
+        }
+        let text = probe["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("BUSY") && Instant::now() < probe_deadline,
+            "second capability probe did not recover from cancellation: {probe}"
+        );
+        thread::sleep(Duration::from_millis(500));
+        probe_id += 1;
+    }
+
+    // 14. Restart the manager: the entry is closed again and both identities keep
+    //     their grants once the user enables it.
+    host.send("quit");
+    let status = host.finish(Duration::from_secs(20));
+    assert!(status.success(), "host must exit cleanly on quit");
+    let mut host = start_host(&root);
+    let closed = cli_error(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        2,
+    );
+    assert_eq!(closed["code"], json!("AI_CONTROL_STOPPED"), "{closed}");
+    host.send("enable");
+    host.wait_for("已启用 AI 控制入口", Duration::from_secs(10));
+    let listed = cli_json(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(listed["count"], json!(2));
+    mcp.send(&call(13, "vm_list", json!({})).to_string());
+    let after_restart = mcp.wait_json(13, Duration::from_secs(20));
+    assert!(
+        after_restart["result"]["isError"] == json!(false),
+        "{}",
+        redact_ids(&after_restart.to_string())
+    );
+
+    // 15. User takeover: writes are refused, reads still work.
+    host.send("takeover");
+    host.wait_for("已接管控制", Duration::from_secs(10));
+    let paused = cli_error(
+        &exe,
+        &[
+            "vm",
+            "create",
+            "--name",
+            "接管期间",
+            "--guest",
+            "windows",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        2,
+    );
+    assert_eq!(paused["code"], json!("AI_CONTROL_STOPPED"), "{paused}");
+    let listed = cli_json(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        listed["count"],
+        json!(2),
+        "reads stay available: {}",
+        redact_ids(&listed.to_string())
+    );
+    host.send("resume");
+    host.wait_for("已恢复 AI 控制", Duration::from_secs(10));
+
+    // 16. Revocation applies to both entry points immediately.
+    host.send("revoke all");
+    host.wait_for("已撤销", Duration::from_secs(10));
+    let revoked = cli_error(
+        &exe,
+        &[
+            "vm",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        2,
+    );
+    assert_eq!(revoked["code"], json!("AUTHORIZATION_REVOKED"), "{revoked}");
+    mcp.send(&call(14, "vm_list", json!({})).to_string());
+    let mcp_revoked = mcp.wait_json(14, Duration::from_secs(20));
+    assert_eq!(
+        mcp_revoked["result"]["isError"],
+        json!(true),
+        "{mcp_revoked}"
+    );
+    assert!(
+        mcp_revoked["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("AUTHORIZATION_REVOKED")),
+        "{mcp_revoked}"
+    );
+
+    // 17. Shutdown releases the data root: a fresh manager starts on the same
+    //     paths, then stops cleanly. This is the final "shutdown release" check.
+    host.send("quit");
+    let status = host.finish(Duration::from_secs(20));
+    assert!(status.success(), "host must exit cleanly on quit");
+    let mut restarted = start_host(&root);
+    restarted.send("quit");
+    let status = restarted.finish(Duration::from_secs(20));
+    assert!(status.success(), "the restarted host must exit cleanly");
+}

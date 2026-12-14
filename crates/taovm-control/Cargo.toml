@@ -1,0 +1,37 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "TaoVM 本地受限控制通道：IPC、配对、授权、操作目录与桌面控制宿主"
+
+# One implementation shared by the desktop (host), the CLI and the MCP server.
+# Keeping the protocol out of a binary crate is what lets the settings page own
+# the same channel without linking a command-line entry point.
+[lib]
+name = "taovm_control"
+path = "src/lib.rs"
+
+[dependencies]
+getrandom.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+taovm-application.workspace = true
+taovm-domain.workspace = true
+taovm-manager.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-dpapi.workspace = true
+
+[lints]
+workspace = true

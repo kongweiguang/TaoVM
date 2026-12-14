@@ -31,6 +31,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use taovm_application::ControlChannelState;
 
 impl Workbench {
     fn render_title_bar(&self, cx: &mut Context<Self>, metrics: LayoutMetrics) -> impl IntoElement {
@@ -119,9 +120,31 @@ impl Workbench {
         )
     }
 
-    /// Status bar: real counts only. MCP is reported as not enabled because no
-    /// service exists in this build; it is still clickable so the reason is
-    /// reachable.
+    /// Status-bar tooltip: the exact reason when the channel is down, and the
+    /// authorization state otherwise. Never says a client is connected just
+    /// because the channel is open.
+    pub(super) fn control_tooltip(&self) -> String {
+        match &self.control_snapshot.channel {
+            ControlChannelState::Unavailable { message, hint } => {
+                format!("本地控制通道未启动：{message}（{hint}）")
+            }
+            ControlChannelState::Running => {
+                if self.control_snapshot.paused {
+                    "用户已接管：AI 写入暂停，读取仍可用；点击查看授权与客户端".to_owned()
+                } else if self.control_snapshot.enabled {
+                    format!(
+                        "控制通道已启用，已配对 {} 个客户端；点击管理授权",
+                        self.control_snapshot.paired_clients
+                    )
+                } else {
+                    "AI 控制入口默认关闭；点击在设置中启用并逐个配对客户端".to_owned()
+                }
+            }
+        }
+    }
+
+    /// Status bar: real counts only. The control entry is reported by its actual
+    /// state and stays clickable so the reason for a stopped channel is reachable.
     fn render_status_bar(
         &self,
         cx: &mut Context<Self>,
@@ -177,8 +200,8 @@ impl Workbench {
                             .ghost()
                             .compact()
                             .text_size(px(11.5))
-                            .label("MCP 未启用")
-                            .tooltip("本地 MCP 服务暂不可用；点击查看原因")
+                            .label(self.control_status_label())
+                            .tooltip(self.control_tooltip())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_settings(
                                     crate::settings::SettingsSection::Mcp,

@@ -162,6 +162,9 @@ impl Workbench {
         // to retype them after every restart.
         let backend = self.backend.clone();
         let host_probe = self.preferences.host_probe.clone();
+        // The settings page is the user channel for AI control. It gets the
+        // desktop's local control host, not a second pipe or a second registry.
+        let control = self.control.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 settings::SettingsView::new(
@@ -174,6 +177,7 @@ impl Workbench {
                         notices,
                         parent_window,
                         backend,
+                        control,
                         host_probe_request: host_probe,
                     },
                 )

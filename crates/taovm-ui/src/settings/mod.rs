@@ -21,11 +21,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::sync::Arc;
+use std::time::Duration;
 use taovm_application::host::HostProbeRequest;
 use taovm_application::runtime::RuntimeImportRequest;
-use taovm_application::{CancelToken, WorkbenchBackend};
+use taovm_application::{CancelToken, ControlFeedback, LocalControlHost, WorkbenchBackend};
 use taovm_domain::HostPlatform;
 
+mod control;
 mod host_environment;
 mod runtime_setup;
 mod sections;
@@ -138,6 +140,9 @@ pub struct SettingsSeed {
     pub notices: Vec<String>,
     pub parent_window: AnyWindowHandle,
     pub backend: Arc<dyn WorkbenchBackend>,
+    /// User channel of the local AI control host. Missing pipe/secret code never
+    /// enters the view: every action goes through this contract.
+    pub control: Arc<dyn LocalControlHost>,
     pub host_probe_request: HostProbeRequest,
 }
 
@@ -153,11 +158,24 @@ pub struct SettingsView {
     focus_handle: FocusHandle,
     clear_search_pending: bool,
     backend: Arc<dyn WorkbenchBackend>,
+    /// Local control host; the MCP page and the status bar read the same object.
+    control: Arc<dyn LocalControlHost>,
+    control_page: control::ControlPageState,
+    /// Cached client snippet: computing it checks the sibling executable on disk,
+    /// which must not happen on every render.
+    client_config: taovm_application::ControlClientConfig,
+    /// Pairing code typed by the user. It is never filled from the client and is
+    /// cleared after a completed approval.
+    pair_code_input: Entity<InputState>,
+    /// Set after a successful approval so the next frame clears the code field
+    /// without this module needing the window handle.
+    clear_pair_code_pending: bool,
     host_probe: host_environment::HostEnvironmentState,
     runtime_setup: runtime_setup::RuntimeSetupState,
     runtime_dir_input: Entity<InputState>,
     firmware_input: Entity<InputState>,
     _search_subscription: Subscription,
+    _pair_code_subscription: Subscription,
 }
 
 impl SettingsView {
@@ -172,9 +190,18 @@ impl SettingsView {
             notices,
             parent_window,
             backend,
+            control,
             host_probe_request,
         } = seed;
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
+        // The pairing code is typed by the user. It is deliberately a plain input
+        // that is cleared after approval: the client's own window shows the code,
+        // and prefilling it would turn "user confirms" into a click-through.
+        let pair_code_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 ABCD-EFGH（显示在客户端窗口）")
+        });
+        let control_snapshot = control.snapshot();
+        let client_config = control.client_config();
         let runtime_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("例如 D:\\TaoVM\\runtimes\\stambha-hosted\\preview.3")
@@ -197,6 +224,17 @@ impl SettingsView {
                 }
             },
         );
+        let pair_code_subscription = cx.subscribe_in(
+            &pair_code_input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } => this.approve_pairing(cx),
+                // The approve button is disabled until a code is present, so the
+                // frame has to follow the field.
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
         let focus_handle = cx.focus_handle();
         let initial_focus = focus_handle.clone();
         window.defer(cx, move |window, cx| {
@@ -209,6 +247,14 @@ impl SettingsView {
         window.defer(cx, move |_window, cx| {
             if let Some(this) = probe_weak.upgrade() {
                 this.update(cx, |this, cx| this.maybe_start_probe(cx));
+            }
+        });
+        // The MCP page shows pairing requests that arrive while it is open, so a
+        // slow poll starts with the window instead of only on section entry.
+        let control_weak = cx.entity().downgrade();
+        window.defer(cx, move |_window, cx| {
+            if let Some(this) = control_weak.upgrade() {
+                this.update(cx, |this, cx| this.start_control_poll(cx));
             }
         });
         let parent_for_close = parent_window;
@@ -241,11 +287,20 @@ impl SettingsView {
             focus_handle,
             clear_search_pending: false,
             backend,
+            control,
+            control_page: control::ControlPageState {
+                snapshot: control_snapshot,
+                ..control::ControlPageState::default()
+            },
+            client_config,
+            pair_code_input,
+            clear_pair_code_pending: false,
             host_probe: host_environment::HostEnvironmentState::default(),
             runtime_setup: runtime_setup::RuntimeSetupState::default(),
             runtime_dir_input,
             firmware_input,
             _search_subscription: subscription,
+            _pair_code_subscription: pair_code_subscription,
         }
     }
 
@@ -387,6 +442,153 @@ impl SettingsView {
         }
     }
 
+    /// Refresh the AI-control snapshot once and repaint on a real change.
+    ///
+    /// Called before every render of the MCP page and by the slow poll, so a
+    /// pairing request that arrived while another category was open is visible as
+    /// soon as the user switches back. Reading the snapshot never opens the pipe.
+    pub(super) fn refresh_control(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.control.snapshot();
+        if self.control_page.apply_snapshot(snapshot) {
+            cx.notify();
+        }
+    }
+
+    /// Poll the control host while the settings window is open.
+    ///
+    /// One second is short enough that a pairing request appears while the user is
+    /// still looking at the client's code window, and long enough that an idle
+    /// settings window costs nothing measurable (a few mutex reads). The loop ends
+    /// when the view is gone.
+    pub(super) fn start_control_poll(&mut self, cx: &mut Context<Self>) {
+        self.refresh_control(cx);
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let snapshot = control.snapshot();
+                let alive = this.update(cx, |this, cx| {
+                    if this.control_page.apply_snapshot(snapshot) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Store one action result and refresh the snapshot it may have changed.
+    fn apply_control_feedback(&mut self, feedback: ControlFeedback, cx: &mut Context<Self>) {
+        self.control_page.apply_feedback(feedback);
+        self.refresh_control(cx);
+        cx.notify();
+    }
+
+    /// Run one control action that only touches in-memory flags (enable, disable,
+    /// takeover, resume). It is called directly because these are lock/store
+    /// operations, not file writes.
+    fn run_control_toggle(
+        &mut self,
+        action: fn(&dyn LocalControlHost) -> ControlFeedback,
+        cx: &mut Context<Self>,
+    ) {
+        let feedback = action(self.control.as_ref());
+        self.apply_control_feedback(feedback, cx);
+    }
+
+    /// Run one control action that may write the protected authorization file on a
+    /// background executor, so the window never waits on DPAPI or disk I/O.
+    fn run_control_io<F>(&mut self, action: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(Arc<dyn LocalControlHost>) -> ControlFeedback + Send + 'static,
+    {
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let feedback = cx.background_spawn(async move { action(control) }).await;
+            let _ = this.update(cx, |this, cx| this.apply_control_feedback(feedback, cx));
+        })
+        .detach();
+    }
+
+    /// Open the AI entry after the user explicitly asked for it.
+    pub(super) fn enable_control(&mut self, cx: &mut Context<Self>) {
+        self.run_control_toggle(|control| control.enable(), cx);
+    }
+
+    /// Close the entry; already issued requests are cancelled before committing.
+    pub(super) fn disable_control(&mut self, cx: &mut Context<Self>) {
+        self.run_control_toggle(|control| control.disable(), cx);
+    }
+
+    /// One-click stop: pause AI writes and cancel in-flight requests.
+    pub(super) fn takeover_control(&mut self, cx: &mut Context<Self>) {
+        self.run_control_toggle(|control| control.takeover(), cx);
+    }
+
+    /// Resume AI writes after a takeover.
+    pub(super) fn resume_control(&mut self, cx: &mut Context<Self>) {
+        self.run_control_toggle(|control| control.resume_control(), cx);
+    }
+
+    /// Approve the pending pairing with the code the user typed in this window.
+    ///
+    /// The code is read from the input at the moment of the click; it is never
+    /// taken from a client message or the host snapshot.
+    pub(super) fn approve_pairing(&mut self, cx: &mut Context<Self>) {
+        let code = self.pair_code_input.read(cx).value().trim().to_owned();
+        if !control::can_approve(&self.control_page.snapshot, &code) {
+            return;
+        }
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            let feedback = cx
+                .background_spawn(async move { control.approve_pairing(&code) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let ok = feedback.ok;
+                this.apply_control_feedback(feedback, cx);
+                if ok {
+                    // Clearing needs the window handle, so it is deferred to the
+                    // next render. A wrong code stays visible for correction.
+                    this.clear_pair_code_pending = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Decline the pending pairing.
+    pub(super) fn deny_pairing_control(&mut self, cx: &mut Context<Self>) {
+        self.run_control_io(|control| control.deny_pairing(), cx);
+    }
+
+    /// Revoke one client's long-term grant.
+    pub(super) fn revoke_client_control(&mut self, client_id: String, cx: &mut Context<Self>) {
+        self.run_control_io(move |control| control.revoke_client(&client_id), cx);
+    }
+
+    /// First click arms the revoke-all confirmation; the second performs it.
+    pub(super) fn revoke_all_control(&mut self, cx: &mut Context<Self>) {
+        if !self.control_page.revoke_all_armed {
+            self.control_page.revoke_all_armed = true;
+            cx.notify();
+            return;
+        }
+        self.run_control_io(|control| control.revoke_all(), cx);
+    }
+
+    /// Drop the armed revoke-all confirmation without changing any grant.
+    pub(super) fn cancel_revoke_all(&mut self, cx: &mut Context<Self>) {
+        if self.control_page.revoke_all_armed {
+            self.control_page.revoke_all_armed = false;
+            cx.notify();
+        }
+    }
+
     /// Select a category from another window, such as the status-bar MCP entry.
     /// Clear the search on the next frame so the requested category is visible
     /// and start the host probe when this category needs it.
@@ -394,6 +596,11 @@ impl SettingsView {
         self.section = section;
         self.clear_search_pending = true;
         self.maybe_start_probe(cx);
+        // Switching to the MCP page must show the current pairing request instead
+        // of waiting up to a second for the poll.
+        if section == SettingsSection::Mcp {
+            self.refresh_control(cx);
+        }
     }
 
     /// 当前搜索词；空值表示按分类显示。
@@ -407,6 +614,9 @@ impl SettingsView {
         self.search
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.maybe_start_probe(cx);
+        if section == SettingsSection::Mcp {
+            self.refresh_control(cx);
+        }
         cx.notify();
     }
 
@@ -560,6 +770,10 @@ impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.clear_search_pending) {
             self.search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        if std::mem::take(&mut self.clear_pair_code_pending) {
+            self.pair_code_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
         // First-frame probe start happens in the deferred callback registered by

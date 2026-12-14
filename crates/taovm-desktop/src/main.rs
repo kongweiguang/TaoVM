@@ -16,7 +16,9 @@ use gpui_kit::{
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
-use taovm_application::{WindowGeometry, WorkbenchPreferences};
+use std::sync::Arc;
+use taovm_application::{LocalControlHost, WindowGeometry, WorkbenchPreferences};
+use taovm_control::{ControlService, HostOptions, UnavailableControlHost};
 use taovm_manager::Manager;
 use taovm_manager::paths::default_data_root;
 use taovm_ui::workbench::PreferencesSnapshot;
@@ -160,6 +162,13 @@ fn window_options(cx: &App, preferences: &WorkbenchPreferences) -> WindowOptions
 struct MainWindow(Option<WindowId>);
 impl Global for MainWindow {}
 
+/// The manager must outlive `run_app`'s setup so the data-root instance lock is
+/// held for the whole process. The backend alone does not own it: dropping the
+/// `Manager` early (as the P05 entry did) released the lock and let a second
+/// manager bind the control pipe for the same data root.
+struct ManagerLease(#[allow(dead_code)] Manager);
+impl Global for ManagerLease {}
+
 struct WindowLifecycle {
     _subscription: Subscription,
     _quit_subscription: Subscription,
@@ -182,6 +191,12 @@ fn print_check(command: &Command) {
         "layout: sidebar 204-320 px, rail 58 px, detail stacks below 1150 px, rail below 900 px"
     );
     println!("shortcuts: {}", shortcuts::summary());
+    println!(
+        "AI control: 默认关闭；由工作台托管本地控制通道，可在 设置 → AI 与 MCP 中启用并逐个配对客户端"
+    );
+    println!(
+        "MCP: taovm-mcp --stdio 经本机命名管道调用同一管理器；本检查不启动通道、不配对、不调用客户端"
+    );
     println!(
         "desktop: 安装阶段与正常运行共用的 QMP screendump 单帧窗口；关闭窗口不停止虚拟机，正常运行的启停/暂停/重启在机器页"
     );
@@ -245,7 +260,30 @@ fn run_app(root: PathBuf) {
         }
     };
     let initial_appearance = appearance::AppearancePreference::from_stored(preferences.appearance);
-    drop(manager);
+    // Start the control host before the window so the CLI/MCP can already find it,
+    // and keep the entry closed: running the workbench is not consent to AI
+    // control. A startup failure does not stop the workbench; the settings page
+    // shows the reason and the rest of the app keeps working.
+    let control_options = HostOptions::with_output(
+        manager.data_root().clone(),
+        manager.startup_notices(),
+        |line| eprintln!("[control] {line}"),
+    );
+    let control_service = match ControlService::start(control_options, backend.clone()) {
+        Ok(service) => Some(Arc::new(service)),
+        Err(error) => {
+            notices.push(format!("本地控制通道未启动：{}", error.render()));
+            None
+        }
+    };
+    let control: Arc<dyn LocalControlHost> = match control_service.clone() {
+        Some(service) => service,
+        None => Arc::new(UnavailableControlHost::new(
+            "本地控制通道未能启动",
+            "查看启动提示，修复数据目录或占用同名通道的程序后重新打开工作台",
+            manager.data_root(),
+        )),
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -254,6 +292,9 @@ fn run_app(root: PathBuf) {
             appearance::init_with(cx, initial_appearance);
             cx.bind_keys(Workbench::key_bindings());
             cx.set_global(MainWindow(None));
+            // The data-root instance lock lives as long as this global. The pipe
+            // host and every client call depend on there being exactly one owner.
+            cx.set_global(ManagerLease(manager));
 
             let closed_subscription = cx.on_window_closed(|cx, window_id| {
                 if cx
@@ -269,14 +310,24 @@ fn run_app(root: PathBuf) {
             // shutdown; the UI thread never opens or locks the file. Generation
             // checks in the store make an older in-flight write harmless.
             let backend_for_quit = backend.clone();
+            let control_for_quit = control_service.clone();
             let quit_subscription = cx.on_app_quit(move |cx| {
                 let snapshot = cx.try_global::<PreferencesSnapshot>().cloned();
                 let backend = backend_for_quit.clone();
+                let control = control_for_quit.clone();
                 let async_cx = cx.to_async();
                 async move {
                     if let Some(snapshot) = snapshot {
                         let _ = async_cx
                             .background_spawn(async move { backend.save_preferences(&snapshot.0) })
+                            .await;
+                    }
+                    // Stop accepting, cancel in-flight requests and join the host
+                    // thread. Doing this before GPUI tears down the window keeps a
+                    // half-open pipe from outliving the process.
+                    if let Some(control) = control {
+                        let _ = async_cx
+                            .background_spawn(async move { control.shutdown() })
                             .await;
                     }
                 }
@@ -287,6 +338,7 @@ fn run_app(root: PathBuf) {
             });
 
             let backend_for_window = backend.clone();
+            let control_for_window = control.clone();
             let preferences_for_window = preferences.clone();
             let notices_for_window = notices.clone();
             let opened =
@@ -296,6 +348,7 @@ fn run_app(root: PathBuf) {
                             window,
                             cx,
                             backend_for_window,
+                            control_for_window,
                             host,
                             preferences_for_window,
                             notices_for_window,

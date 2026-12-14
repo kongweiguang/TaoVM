@@ -10,6 +10,7 @@
 
 pub mod cancel;
 pub mod console;
+pub mod control;
 pub mod error;
 pub mod guest;
 pub mod host;
@@ -30,6 +31,10 @@ pub use console::{
     CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP, ConsoleControl, ConsoleControlResult, ConsoleErrorInfo,
     ConsoleFrame, ConsoleFrameInfo, ConsoleModifier, ConsoleNamedKey, ConsolePointerButton,
     ConsoleScreenshot, ConsoleSessionStatus, ConsoleStrokeKey,
+};
+pub use control::{
+    ControlChannelState, ControlClientConfig, ControlFeedback, ControlHostSnapshot,
+    LocalControlHost, PairedClientInfo, PendingPairingInfo,
 };
 pub use error::{ServiceError, ServiceErrorCode};
 pub use guest::{
@@ -80,7 +85,7 @@ pub use service::{
     StartResult, UpdateResult,
 };
 pub use workbench::{
-    AppearanceMode, DEFAULT_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort,
-    RAIL_SIDEBAR_WIDTH, WindowGeometry, WorkbenchBackend, WorkbenchPreferences,
-    WorkspaceDiagnostics,
+    AppearanceMode, DEFAULT_SIDEBAR_WIDTH, EngineAvailability, MAX_SIDEBAR_WIDTH,
+    MIN_SIDEBAR_WIDTH, MachineSort, RAIL_SIDEBAR_WIDTH, WindowGeometry, WorkbenchBackend,
+    WorkbenchPreferences, WorkspaceDiagnostics,
 };

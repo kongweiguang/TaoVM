@@ -28,17 +28,20 @@ use crate::engine::{WorkbenchEngine, map_run_error};
 use crate::images::{ImageWorkspace, current_binding_in};
 use crate::paths::{VolumeKey, volume_key};
 use crate::preferences::PreferencesFile;
+use fs2::FileExt;
 use std::{
+    fs::{File, OpenOptions},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use taovm_application::{
     CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus,
-    ControlResult, CreateMachineRequest, DisklessCheckResult, GuestInteropService,
-    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, ImageDownloadObserver,
-    ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
-    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
-    ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
+    ControlResult, CreateMachineRequest, DisklessCheckResult, EngineAvailability,
+    GuestInteropService, GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult,
+    ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
+    ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
+    ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
     ObservationResult, OperationResult, PreservedDownload, RestoreInstallObserver,
     RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
@@ -53,7 +56,7 @@ use taovm_domain::{
     Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
 };
 use taovm_guest_host::{GuestChannelService, GuestChannelSettings, PlatformStoreFactory};
-use taovm_infrastructure::{FileOperationLock, NoEngine, SqliteStore, SystemClock};
+use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
 
 /// Fatal startup failure. The desktop entry prints this and exits non-zero before
 /// opening a window, so a broken data root cannot look like an empty workbench.
@@ -112,25 +115,97 @@ impl From<ServiceError> for ManagerError {
     }
 }
 
+/// One manager per data root, enforced with an OS file lock.
+///
+/// The control channel (P15b) routes every CLI/MCP request into exactly one
+/// process, so two managers opening the same `state.db` would either interleave
+/// use cases or let a client talk to a manager the user is not looking at. The
+/// lock is an advisory OS lock instead of a PID file: the operating system
+/// releases it when the process exits, including a crash, so no stale-lock
+/// timeout is needed. The lock file itself is never deleted, because unlinking a
+/// lock that another process may be waiting on would allow a second owner.
+struct ManagerInstance {
+    file: File,
+}
+
+impl ManagerInstance {
+    /// Try once, never wait: a busy data root is reported as a startup failure
+    /// the supervisor can show, not as a silent second manager.
+    ///
+    /// Windows reports a held byte-range lock as `ERROR_LOCK_VIOLATION` (33) and
+    /// Unix as `EWOULDBLOCK`; neither is an I/O fault, so both are mapped to the
+    /// "already running" message instead of a generic open error.
+    fn acquire(data: &DataRoot) -> Result<Self, ManagerError> {
+        let path = data.locks_dir().join("manager-instance.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| {
+                ManagerError::new(
+                    format!("无法打开管理器实例锁：{error}"),
+                    Some("确认数据目录可写后重试".to_owned()),
+                )
+            })?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Self { file }),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(33)
+                    || error.raw_os_error() == Some(11) =>
+            {
+                Err(ManagerError::new(
+                    "该数据目录已有 TaoVM 管理器在运行",
+                    Some(
+                        "同一个数据目录只允许一个管理器；先关闭正在运行的工作台或管理器，再重试"
+                            .to_owned(),
+                    ),
+                ))
+            }
+            Err(error) => Err(ManagerError::new(
+                format!("无法占用管理器实例锁：{error}"),
+                Some("关闭占用该文件的程序后重试".to_owned()),
+            )),
+        }
+    }
+}
+
+impl Drop for ManagerInstance {
+    /// Unlock before the handle closes so the intent is explicit; closing the
+    /// file would also release the lock.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Open manager. The backend is `Arc`-shared with child windows (wizard and
 /// settings) so they all use the same service and preferences path.
 pub struct Manager {
     backend: Arc<ManagerBackend>,
     data_root: PathBuf,
+    /// Held for the whole lifetime of this manager; see [`ManagerInstance`].
+    _instance: ManagerInstance,
     /// 引擎交付运行秘密的账本；与后端共用同一实例，供未来引擎适配器接线。
     run_credentials: Arc<RunSessionCredentialLedger>,
 }
 
 impl Manager {
-    /// Open the data root, repair derived projections, and run machine recovery.
+    /// Open the data root, claim it for this process, repair derived projections,
+    /// and run machine recovery.
     ///
-    /// Recovery converts active sessions to "waiting for observation" and
-    /// interrupts running tasks. It never starts an engine or auto-continues a
-    /// task, which is what makes opening the workbench safe.
+    /// The instance lock is taken before SQLite is opened so a second manager
+    /// fails with a clear message instead of racing storage writes. Recovery
+    /// converts active sessions to "waiting for observation" and interrupts
+    /// running tasks. It never starts an engine or auto-continues a task, which
+    /// is what makes opening the workbench safe.
     pub fn open(data_root: PathBuf) -> Result<Self, ManagerError> {
         let host = current_host_platform()?;
+        let root = DataRoot::open(&data_root).map_err(ManagerError::from)?;
+        let instance = ManagerInstance::acquire(&root)?;
         let (store, projection_report) =
-            SqliteStore::open_with_recovery(&data_root).map_err(ManagerError::from)?;
+            SqliteStore::open_with_recovery(root.root()).map_err(ManagerError::from)?;
         let store = Arc::new(store);
         let data_root = store.data_root().root().to_path_buf();
 
@@ -228,6 +303,7 @@ impl Manager {
         Ok(Self {
             backend,
             data_root,
+            _instance: instance,
             run_credentials: ledger,
         })
     }
@@ -524,18 +600,25 @@ impl WorkbenchBackend for ManagerBackend {
     /// A binding is checked against the live catalog and refreshed from it before
     /// the insert. This is the cross-store guard: a wizard that stayed open while
     /// the reference was removed or re-imported cannot create a machine pointing
-    /// at content the user did not choose.
-    fn create_machine(&self, mut spec: MachineSpec) -> Result<Machine, ServiceError> {
+    /// at content the user did not choose. The caller's token is forwarded
+    /// unchanged: the use case checks it before the insert, so a cancellation
+    /// that arrives first prevents the commit.
+    fn create_machine_cancellable(
+        &self,
+        mut spec: MachineSpec,
+        cancel: &CancelToken,
+    ) -> Result<Machine, ServiceError> {
         let Some(binding) = spec.image.clone() else {
             return self
                 .service
-                .create_machine(CreateMachineRequest::new(spec), &Self::cancel());
+                .create_machine(CreateMachineRequest::new(spec), cancel);
         };
         let guest = spec.guest;
         // Hold the catalog write lock across the binding validation and the
         // state.db insert. Remove/import-replace use the same short lock, so they
         // cannot interleave between "reference is valid" and "machine is saved".
         self.images.with_catalog_write_guard(|catalog| {
+            cancel.check()?;
             let fresh = current_binding_in(catalog, &binding)?;
             if !fresh.supports(guest) {
                 return Err(ServiceError::new(
@@ -551,7 +634,7 @@ impl WorkbenchBackend for ManagerBackend {
             }
             spec.image = Some(fresh);
             self.service
-                .create_machine(CreateMachineRequest::new(spec.clone()), &Self::cancel())
+                .create_machine(CreateMachineRequest::new(spec.clone()), cancel)
         })
     }
 
@@ -569,12 +652,14 @@ impl WorkbenchBackend for ManagerBackend {
 
     /// Batch config edit; the domain decides pending vs applied. An explicit image
     /// change is validated against the live catalog under the same short write
-    /// lock as create/remove, so a stop-only rebind cannot race a removal.
-    fn update_config(
+    /// lock as create/remove, so a stop-only rebind cannot race a removal. The
+    /// caller's token is forwarded so a cancelled edit stops before the save.
+    fn update_config_cancellable(
         &self,
         id: MachineId,
         expected_revision: u64,
         mut changes: Vec<ConfigChange>,
+        cancel: &CancelToken,
     ) -> Result<UpdateResult, ServiceError> {
         self.ensure_no_install_session(id, "修改配置")?;
         let image_index = changes
@@ -583,7 +668,7 @@ impl WorkbenchBackend for ManagerBackend {
         let Some(index) = image_index else {
             return self
                 .service
-                .update_config(id, expected_revision, changes, &Self::cancel());
+                .update_config(id, expected_revision, changes, cancel);
         };
         let image = match &changes[index].value {
             ConfigValue::Image(image) => image.clone(),
@@ -592,7 +677,7 @@ impl WorkbenchBackend for ManagerBackend {
             _ => {
                 return self
                     .service
-                    .update_config(id, expected_revision, changes, &Self::cancel());
+                    .update_config(id, expected_revision, changes, cancel);
             }
         };
         let Some(binding) = image else {
@@ -601,7 +686,7 @@ impl WorkbenchBackend for ManagerBackend {
             // catalog lock.
             return self
                 .service
-                .update_config(id, expected_revision, changes, &Self::cancel());
+                .update_config(id, expected_revision, changes, cancel);
         };
         let machine = self.service.get_machine(id)?;
         if machine.state().is_active() {
@@ -638,15 +723,17 @@ impl WorkbenchBackend for ManagerBackend {
     ///
     /// 互通收敛：每次启动尝试后都按机器当前代次清理上一代的监听与秘密（不要求
     /// 先打开互通页），失败不回滚启动事实，旧监听会由互通页继续报阻断。
-    fn start_machine(
+    fn start_machine_cancellable(
         &self,
         id: MachineId,
         expected_revision: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError> {
         self.ensure_no_install_session(id, "启动虚拟机")?;
-        let result =
-            self.service
-                .start_machine(id, expected_revision, Self::holder()?, &Self::cancel());
+        let result = self
+            .service
+            .start_machine(id, expected_revision, holder, cancel);
         self.reconcile_guest_generation(id);
         result
     }
@@ -668,14 +755,16 @@ impl WorkbenchBackend for ManagerBackend {
     /// 重复 stop（机器已不在运行）也在同一路径处理：只有确认机器已不在运行/
     /// 暂停时才收敛通道；停止被引擎拒绝但机器仍在跑时，关掉它正在用的通道会
     /// 造成真正的断连。读不到记录时按“可能仍在跑”处理。
-    fn stop_machine(
+    fn stop_machine_cancellable(
         &self,
         id: MachineId,
         expected_generation: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
     ) -> Result<ControlResult, ServiceError> {
         match self
             .service
-            .stop_machine(id, expected_generation, Self::holder()?, &Self::cancel())
+            .stop_machine(id, expected_generation, holder, cancel)
         {
             Ok(result) => {
                 self.ensure_guest_reconciled(id)?;
@@ -694,15 +783,23 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// Pause hides reservation generation behind the application use case.
-    fn pause_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
-        self.service
-            .pause_machine(id, Self::holder()?, &Self::cancel())
+    fn pause_machine_cancellable(
+        &self,
+        id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        self.service.pause_machine(id, holder, cancel)
     }
 
     /// Resume uses the same holder and generation rules as pause.
-    fn resume_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
-        self.service
-            .resume_machine(id, Self::holder()?, &Self::cancel())
+    fn resume_machine_cancellable(
+        &self,
+        id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        self.service.resume_machine(id, holder, cancel)
     }
 
     /// 来宾重启保持同一会话/代次；失败时不回退成已关机。
@@ -802,14 +899,15 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// Request cancellation only; the task remains running until a checkpoint.
-    fn request_cancel_operation(
+    fn request_cancel_operation_cancellable(
         &self,
         id: MachineId,
         expected_revision: u64,
         operation: OperationId,
+        cancel: &CancelToken,
     ) -> Result<OperationResult, ServiceError> {
         self.service
-            .request_cancel_operation(id, expected_revision, operation, &Self::cancel())
+            .request_cancel_operation(id, expected_revision, operation, cancel)
     }
 
     /// Missing preferences are first-run defaults; corrupt files report an error.
@@ -836,6 +934,16 @@ impl WorkbenchBackend for ManagerBackend {
             runtime_count: diagnostics.runtime_count,
             quick_check: diagnostics.quick_check,
         })
+    }
+
+    /// 报告构建层面接了什么引擎，而不从宿主矩阵推测。
+    ///
+    /// `NoEngine` 与真实引擎用不同的可用文案：前者说明“没有引擎”，后者说明
+    /// “Windows x64 已接入，但每台机器仍需运行时/介质/安装证据”。两者都不自
+    /// 行断言某台机器现在可以启动；那个判断只在 `start`/`observe` 的用例门禁
+    /// 里发生，因此 CLI/MCP 无法借这条查询绕过预检。
+    fn engine_availability(&self) -> EngineAvailability {
+        self.service.engine().availability()
     }
 
     /// Read-only runtime inspection. Nothing is copied or registered.

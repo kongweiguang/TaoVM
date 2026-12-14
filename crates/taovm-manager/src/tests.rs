@@ -25,8 +25,9 @@ use taovm_application::{
 };
 use taovm_domain::{
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
-    ImageTrust, MachineName, MachineSpec, NetworkMode, RuntimeApiVersion, RuntimeChannel,
-    RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
+    HostPlatform, ImageTrust, MachineName, MachineSpec, NetworkMode, RuntimeApiVersion,
+    RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex,
+    Timestamp,
 };
 
 /// P10 stop test channel：只回答 query-mice；不启动进程、不写用户数据。
@@ -1392,25 +1393,28 @@ fn damaged_machine_record_blocks_reference_removal() {
     assert!(source.exists());
 }
 
-// Create + remove across two managers must be serialized by the catalog write
-// lock: either the machine exists and the reference exists, or neither does.
+// Create + remove on one data root must be serialized by the catalog write lock:
+// either the machine exists and the reference exists, or neither does.
+//
+// P15b adds a single-manager-per-data-root instance lock, so two managers can no
+// longer coexist on one root (covered by second_manager_on_the_same_root_is_refused).
+// The remaining race is between requests inside that one manager, which is what
+// this test exercises with two threads on one backend.
 #[test]
-fn create_and_remove_across_managers_have_no_toctou_window() {
+fn create_and_remove_through_one_manager_have_no_toctou_window() {
     let root = TempRoot::new("image-toctou");
     let data_root = root.0.join("data");
     let source = root.0.join("source").join("image.ipsw");
     synthetic_ipsw(&source, "27.2.1", "26B131", &["Mac14,2"]);
-    let manager_a = Manager::open(data_root.clone()).unwrap();
-    let manager_b = Manager::open(data_root.clone()).unwrap();
-    let backend_a = manager_a.backend();
-    let backend_b = manager_b.backend();
-    let imported = import_image(backend_a.as_ref(), &source);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
     let binding = imported.record.binding.clone().unwrap();
     let reference_id = binding.reference_id;
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
 
     let (create_ok, remove_ok) = std::thread::scope(|scope| {
-        let create_backend = backend_a.clone();
+        let create_backend = backend.clone();
         let create_binding = binding.clone();
         let create_barrier = barrier.clone();
         let create = scope.spawn(move || {
@@ -1422,7 +1426,7 @@ fn create_and_remove_across_managers_have_no_toctou_window() {
                 ))
                 .is_ok()
         });
-        let remove_backend = backend_b.clone();
+        let remove_backend = backend.clone();
         let remove_barrier = barrier.clone();
         let remove = scope.spawn(move || {
             remove_barrier.wait();
@@ -1438,8 +1442,8 @@ fn create_and_remove_across_managers_have_no_toctou_window() {
         "create and remove must not both succeed"
     );
 
-    let machines = backend_a.list_machines().unwrap().machines;
-    let images = backend_a.image_library().unwrap().images;
+    let machines = backend.list_machines().unwrap().machines;
+    let images = backend.image_library().unwrap().images;
     let machine_bound = machines.iter().any(|machine| {
         machine
             .spec()
@@ -3873,4 +3877,62 @@ fn an_unverifiable_partial_is_preserved_aside_instead_of_deleted() {
     assert!(!dir.join("image.ipsw.part.json").exists());
     assert!(!dir.join("image.ipsw").exists());
     assert!(backend.image_library().unwrap().images.is_empty());
+}
+
+/// A second manager on the same data root must fail before it opens SQLite, and
+/// the lock must be released when the first manager is dropped. This is the
+/// guarantee the CLI/MCP control channel relies on: one manager per data root.
+///
+/// Why this is a manager test and not a control test: the lock belongs to the
+/// manager, so the CLI, the MCP host and the desktop all inherit it without each
+/// entry point inventing its own "am I the only one" rule.
+#[test]
+fn second_manager_on_the_same_root_is_refused() {
+    let root = TempRoot::new("instance");
+    let first = Manager::open(root.0.clone()).unwrap();
+    let error = match Manager::open(root.0.clone()) {
+        Ok(_) => panic!("a second manager on the same root must be refused"),
+        Err(error) => error,
+    };
+    assert!(error.message().contains("已有 TaoVM 管理器"), "{error}");
+    assert!(
+        error
+            .hint()
+            .is_some_and(|hint| hint.contains("只允许一个管理器")),
+        "{error}"
+    );
+    drop(first);
+    let second = Manager::open(root.0.clone()).expect("the lock must be released on drop");
+    assert!(
+        second
+            .data_root()
+            .to_string_lossy()
+            .contains("taovm-p05-instance")
+    );
+}
+
+/// Capability discovery must describe the adapter that is actually wired.
+///
+/// Why the branch: since P10d the manager wires the real normal-run engine on
+/// Windows x64 and `NoEngine` elsewhere, so a single hard-coded expectation would
+/// either hide a regression on Windows or claim an engine on a host that has none.
+/// Both branches assert a reason and a next step, not just a boolean.
+#[test]
+fn engine_availability_reports_the_wired_adapter() {
+    let root = TempRoot::new("engine");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let availability = backend.engine_availability();
+    if backend.host_platform() == HostPlatform::WindowsX64 {
+        assert!(availability.available, "{availability:?}");
+        assert!(availability.message.contains("运行引擎已接入"));
+        assert!(availability.hint.is_none());
+    } else {
+        assert!(!availability.available, "{availability:?}");
+        assert!(availability.message.contains("尚未接入运行引擎"));
+        assert!(
+            availability.hint.is_some(),
+            "an unavailable engine needs a hint"
+        );
+    }
 }

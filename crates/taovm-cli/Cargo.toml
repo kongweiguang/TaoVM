@@ -1,0 +1,29 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+description = "TaoVM 本地命令行：经受限本地通道操作管理器"
+
+[lib]
+name = "taovm_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "taovm-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+taovm-application.workspace = true
+taovm-control.workspace = true
+taovm-manager.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

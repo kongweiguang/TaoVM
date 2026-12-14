@@ -1,0 +1,918 @@
+// @author kongweiguang
+
+//! Operation dispatch: the only place that maps a control request to a manager
+//! use case.
+//!
+//! Every write goes through `WorkbenchBackend`, which the manager implements with
+//! `MachineService` and the SQLite repository. Nothing here touches `state.db`,
+//! `machine.json` or the filesystem, so CLI/MCP actions cannot bypass validation,
+//! compare-and-swap revisions or lifecycle rules.
+//!
+//! Two policies live here as well, because both entry points must share them:
+//!
+//! * **Read-only while the user has taken over.** Mutations answer
+//!   `AI_CONTROL_STOPPED` instead of proceeding.
+//! * **Truthful capabilities.** Start/stop answers come from the engine gateway;
+//!   without an engine the caller receives the adapter's own refusal, never a
+//!   simulated success.
+
+use crate::{
+    args, codes,
+    registry::{ClientRegistry, PublicClient},
+    wire::{ControlError, ControlOp, WITHHELD_OPS},
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use taovm_application::{
+    CancelToken, EngineAvailability, MachineList, ServiceErrorCode, WorkbenchBackend,
+};
+use taovm_domain::{
+    ClientHolder, ClientKind, ConfigChange, FirmwareSelection, GuestArch, GuestFamily,
+    GuestProfile, MachineId, MachineName, MachineSpec, NetworkMode, Operation, OperationId,
+    OperationStatus, SupportLevel,
+};
+
+/// Caller identity for one request. Authorization was decided at the handshake;
+/// this value only feeds the lease label and the response metadata.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub client_id: String,
+    pub label: String,
+    pub kind: ClientKind,
+    pub paired_at_ms: i64,
+}
+
+/// Everything one dispatch needs. Built per request so a cancellation, a
+/// takeover or a revocation applied meanwhile is observed by the next request.
+pub struct DispatchContext {
+    pub backend: Arc<dyn WorkbenchBackend>,
+    pub registry: Arc<Mutex<ClientRegistry>>,
+    pub caller: Caller,
+    pub cancel: CancelToken,
+    /// Whether the user enabled the control entry. Dispatch refuses everything
+    /// when it is closed, in addition to the server's handshake check: two
+    /// independent gates keep a bug in one from opening the entry by accident.
+    pub enabled: bool,
+    /// `true` when the user took over: mutations are refused, reads still work.
+    pub paused: bool,
+    /// One permit: only one long host probe may run at a time across clients.
+    pub probe_gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl DispatchContext {
+    /// Enforce the request-level rules: the entry must be open, work that was
+    /// cancelled must stop, and writes are refused while the user holds control.
+    fn guard(&self, op: ControlOp) -> Result<(), ControlError> {
+        self.cancel.check()?;
+        if !self.enabled {
+            return Err(
+                ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口未启用")
+                    .with_hint("请本机用户在 TaoVM 设置 → AI 与 MCP 中启用控制通道"),
+            );
+        }
+        if self.paused && !op.is_read_only() {
+            return Err(ControlError::new(
+                codes::AI_CONTROL_STOPPED,
+                "用户已接管控制，AI 写入动作暂时停止",
+            )
+            .with_hint("等待用户在管理器中恢复控制；读取类操作仍可使用"));
+        }
+        Ok(())
+    }
+
+    /// Holder for lifecycle use cases. Uses the name approved at pairing time,
+    /// not a per-request value, so the audit trail cannot be renamed later.
+    fn holder(&self) -> Result<ClientHolder, ControlError> {
+        ClientHolder::new(self.caller.kind, self.caller.label.clone())
+            .map_err(|error| ControlError::invalid(error.message().to_owned()))
+    }
+
+    /// Public snapshot of paired clients for `control_status`.
+    fn clients(&self) -> Vec<PublicClient> {
+        self.registry
+            .lock()
+            .map(|registry| registry.public_list())
+            .unwrap_or_default()
+    }
+}
+
+/// Run one operation. Errors are values, not panics: a broken record or a refused
+/// action must still produce a structured answer for the caller.
+pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Value, ControlError> {
+    ctx.guard(op)?;
+    match op {
+        ControlOp::HostInfo => host_info(ctx),
+        ControlOp::HostCapabilities => host_capabilities(ctx),
+        ControlOp::ControlStatus => control_status(ctx),
+        ControlOp::VmList => {
+            let list = ctx.backend.list_machines()?;
+            machine_list_json(ctx, &list)
+        }
+        ControlOp::VmGet => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            Ok(machine_view(&machine))
+        }
+        ControlOp::VmCreate => {
+            let request: args::CreateVmArgs = args::decode(args)?;
+            let spec = build_spec(&request)?;
+            let machine = ctx.backend.create_machine_cancellable(spec, &ctx.cancel)?;
+            Ok(machine_view(&machine))
+        }
+        ControlOp::VmUpdate => {
+            let request: args::UpdateVmArgs = args::decode(args)?;
+            if !request.has_change() {
+                return Err(ControlError::invalid(
+                    "没有需要修改的字段；共享目录与固件修改不在控制接口范围内",
+                ));
+            }
+            let id = parse_machine_id(&request.vm_id)?;
+            // Shrinking a disk can destroy data, so it needs a separate user
+            // confirmation that this channel cannot give. Growing is allowed
+            // because it is additive; neither reaches a real disk without an
+            // engine.
+            if let Some(disk_gib) = request.disk_gib {
+                let current = find_machine(ctx, &request.vm_id)?;
+                if disk_gib < current.spec().disk_gib {
+                    return Err(ControlError::new(
+                        codes::NOT_PERMITTED,
+                        format!(
+                            "磁盘容量不能从 {} GiB 缩小到 {disk_gib} GiB",
+                            current.spec().disk_gib
+                        ),
+                    )
+                    .with_hint(
+                        "缩小磁盘可能丢失数据，必须由用户在管理器中单独确认；控制接口只允许增大",
+                    ));
+                }
+            }
+            let revision = match request.expected_revision {
+                Some(revision) => revision,
+                None => current_revision(ctx, id)?,
+            };
+            let changes = build_changes(&request)?;
+            let result =
+                ctx.backend
+                    .update_config_cancellable(id, revision, changes, &ctx.cancel)?;
+            Ok(json!({
+                "machine": machine_view(&result.machine),
+                "outcomes": result.outcomes,
+            }))
+        }
+        ControlOp::VmStart => {
+            let request: args::StartVmArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let revision = match request.expected_revision {
+                Some(revision) => revision,
+                None => current_revision(ctx, id)?,
+            };
+            let result =
+                ctx.backend
+                    .start_machine_cancellable(id, revision, ctx.holder()?, &ctx.cancel);
+            match result {
+                // A start can be refused before the engine is consulted (no pinned
+                // runtime, pending observation, …). Appending the engine answer
+                // to the hint keeps "why can no VM start here" visible without
+                // rewriting the use case's own code.
+                Ok(value) => Ok(json!({
+                    "machine": machine_view(&value.machine),
+                    "generation": value.generation,
+                    "applied_pending": value.applied_pending,
+                })),
+                Err(error) => Err(annotate_engine_gap(ctx, error.into())),
+            }
+        }
+        ControlOp::VmStop => {
+            let request: args::StopVmArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let generation = match request.expected_generation {
+                Some(generation) => generation,
+                None => match find_machine(ctx, &request.vm_id)?.session_generation() {
+                    Some(generation) => generation,
+                    None => {
+                        return Err(ControlError::new(
+                            ServiceErrorCode::InvalidState.as_str(),
+                            "该虚拟机没有可停止的运行会话",
+                        )
+                        .with_hint("先用 vm_get 查看状态；未接入引擎时不会有运行会话"));
+                    }
+                },
+            };
+            let result =
+                ctx.backend
+                    .stop_machine_cancellable(id, generation, ctx.holder()?, &ctx.cancel)?;
+            Ok(json!({"machine": machine_view(&result.machine)}))
+        }
+        ControlOp::VmPause => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let result = ctx
+                .backend
+                .pause_machine_cancellable(id, ctx.holder()?, &ctx.cancel)?;
+            Ok(json!({"machine": machine_view(&result.machine)}))
+        }
+        ControlOp::VmResume => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let result = ctx
+                .backend
+                .resume_machine_cancellable(id, ctx.holder()?, &ctx.cancel)?;
+            Ok(json!({"machine": machine_view(&result.machine)}))
+        }
+        ControlOp::TaskList => {
+            let request: args::TaskListArgs = args::decode(args)?;
+            task_list(ctx, request.vm_id.as_deref())
+        }
+        ControlOp::TaskGet => {
+            let request: args::TaskRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let task = find_task(&machine, &request.task_id)?;
+            Ok(json!({
+                "vm_id": machine.id().canonical(),
+                "vm_name": machine.name().as_str(),
+                "task": task,
+            }))
+        }
+        ControlOp::TaskCancel => {
+            let request: args::TaskCancelArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            let task = parse_operation_id(&request.task_id)?;
+            let revision = match request.expected_revision {
+                Some(revision) => revision,
+                None => current_revision(ctx, id)?,
+            };
+            // A cancel request is a request, not a state assertion: the domain
+            // still refuses an unknown or already-finished task. One retry on a
+            // concurrent edit keeps "someone renamed it meanwhile" from surfacing
+            // as a spurious conflict.
+            let result = match ctx.backend.request_cancel_operation_cancellable(
+                id,
+                revision,
+                task,
+                &ctx.cancel,
+            ) {
+                Ok(result) => result,
+                Err(error) if error.code() == ServiceErrorCode::StaleRevision => {
+                    let retry_revision = current_revision(ctx, id)?;
+                    ctx.backend.request_cancel_operation_cancellable(
+                        id,
+                        retry_revision,
+                        task,
+                        &ctx.cancel,
+                    )?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            Ok(json!({
+                "machine": machine_view(&result.machine),
+                "operation": result.operation,
+            }))
+        }
+        // P07 catalog, redacted: a reference path is user host context and must
+        // not enter an AI transcript. The id is enough to act, and the workbench
+        // remains the place where the original path is shown.
+        ControlOp::ImageList => image_list(ctx),
+        // P09 recovery status, read-only. It reports the persisted stage, the
+        // process reconciliation result and the safe next step; it never starts
+        // media creation, a QEMU process or a destructive retry.
+        ControlOp::InstallStatus => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let status = ctx.backend.restore_install_status(machine.id())?;
+            Ok(json!({
+                "vm_id": machine.id().canonical(),
+                "vm_name": machine.name().as_str(),
+                "status": status,
+            }))
+        }
+    }
+}
+
+/// Redacted machine view returned by every machine-returning operation.
+///
+/// The raw aggregate is deliberately not serialized to the AI channel: it carries
+/// `shares[].host_path`, a bridged adapter name and pending-change values, which
+/// are host context like the data-root path that `host_info` already withholds.
+/// The view keeps everything an operator needs to decide the next step (state,
+/// resources, pending fields, tasks) and replaces host-specific strings with
+/// explicit "hidden" markers so a caller can tell the difference from "unset".
+pub(crate) fn machine_view(machine: &taovm_domain::Machine) -> Value {
+    let spec = machine.spec();
+    let network = match &spec.network {
+        NetworkMode::Nat => json!({"mode": "nat"}),
+        NetworkMode::Bridged { .. } => {
+            json!({"mode": "bridged", "interface_hidden": true})
+        }
+        NetworkMode::HostOnly => json!({"mode": "host_only"}),
+        NetworkMode::Disconnected => json!({"mode": "disconnected"}),
+    };
+    let shares: Vec<Value> = spec
+        .shares
+        .iter()
+        .map(|share| {
+            json!({
+                "guest_name": share.guest_name,
+                "read_only": share.read_only,
+                // The absolute host path never enters the control channel or an AI
+                // transcript; the user sees it in the workbench.
+                "host_path_hidden": true,
+            })
+        })
+        .collect();
+    // Pending changes keep the field and its effect but drop the value: a queued
+    // share or network edit carries the same host strings.
+    let pending: Vec<Value> = machine
+        .pending()
+        .changes()
+        .iter()
+        .map(|change| {
+            json!({
+                "field": change.field,
+                "effect": change.field.effect(),
+            })
+        })
+        .collect();
+    let firmware = match &spec.firmware {
+        FirmwareSelection::RuntimeDefault => json!({"kind": "runtime_default"}),
+        // A user override label may name a local file, so only its kind is shown.
+        FirmwareSelection::UserOverride { .. } => json!({"kind": "user_override"}),
+    };
+    // A bound install medium is part of the configuration an operator needs, but
+    // its absolute path is not: the catalog snapshot is reduced to display facts
+    // and the digest stays a content identity.
+    let image = match &spec.image {
+        Some(image) => json!({
+            "reference_id": image.reference_id,
+            "display_name": image.display_name,
+            "family": image.family.as_str(),
+            "platform": image.platform,
+            "product_version": image.product_version,
+            "product_build": image.product_build,
+            "architectures": image.architectures.iter().map(|arch| arch.as_str()).collect::<Vec<_>>(),
+            "size_bytes": image.size_bytes,
+            "trust": image.trust.as_str(),
+            "host_path_hidden": true,
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "id": machine.id().canonical(),
+        "name": machine.name().as_str(),
+        "state": machine.state().as_str(),
+        "state_label": machine.state().label(),
+        "revision": machine.revision(),
+        "generation": machine.generation(),
+        "spec": {
+            "name": spec.name.as_str(),
+            "description": spec.description,
+            "guest": {
+                "family": spec.guest.family.as_str(),
+                "arch": spec.guest.arch.as_str(),
+                "label": spec.guest.to_string(),
+            },
+            "cpu_count": spec.cpu_count,
+            "memory_mib": spec.memory_mib,
+            "disk_gib": spec.disk_gib,
+            "network": network,
+            "clipboard": spec.clipboard,
+            "display": spec.display,
+            "shares": shares,
+            "guest_tools": spec.guest_tools,
+            "firmware": firmware,
+            "image": image,
+        },
+        "pending": {"changes": pending},
+        "observed": {
+            "state": machine.state().as_str(),
+            "since_ms": machine.observed().since().millis(),
+            "detail": machine.observed().detail(),
+        },
+        "runtime_bound": machine.runtime().is_some(),
+        "operations": machine.operations().collect::<Vec<_>>(),
+        "created_at_ms": machine.created_at().millis(),
+        "updated_at_ms": machine.updated_at().millis(),
+    })
+}
+
+/// Append the engine gap to a refusal hint.
+///
+/// Only when the engine is actually unavailable: with a real adapter the hint is
+/// left untouched, because the use case's message is the complete answer.
+fn annotate_engine_gap(ctx: &DispatchContext, error: ControlError) -> ControlError {
+    let engine = ctx.backend.engine_availability();
+    if engine.available {
+        return error;
+    }
+    let mut hint = error.hint().unwrap_or_default().to_owned();
+    if !hint.is_empty() {
+        hint.push('；');
+    }
+    hint.push_str("运行引擎不可用：");
+    hint.push_str(&engine.message);
+    if let Some(next) = &engine.hint {
+        hint.push('（');
+        hint.push_str(next);
+        hint.push('）');
+    }
+    error.with_hint(hint)
+}
+
+/// Static facts about this manager. Deliberately contains no absolute paths: the
+/// response is written to AI transcripts, and a data-root path is user context.
+fn host_info(ctx: &DispatchContext) -> Result<Value, ControlError> {
+    let storage = ctx.backend.diagnostics().map_err(ControlError::from)?;
+    let engine = ctx.backend.engine_availability();
+    Ok(json!({
+        "server": {
+            "name": "taovm-manager-host",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::wire::PROTOCOL_VERSION,
+        },
+        "host_platform": platform_json(ctx.backend.host_platform()),
+        "storage": {
+            "schema_version": storage.schema_version,
+            "journal_mode": storage.journal_mode,
+            "machine_count": storage.machine_count,
+            "runtime_count": storage.runtime_count,
+            "quick_check": storage.quick_check,
+        },
+        "engine": engine_json(&engine),
+        "control": {
+            "enabled": ctx.enabled,
+            "paused": ctx.paused,
+            "scope": "all_machines",
+            "paired_clients": ctx.clients().len(),
+        },
+        "caller": caller_json(ctx),
+    }))
+}
+
+/// Real, read-only capability measurement.
+///
+/// This is the one operation that can take seconds: it runs the same host probe
+/// the workbench uses (fixed read-only scripts, no caller-supplied paths). It is
+/// cancellable, bounded by the request deadline, and serialized by the probe gate
+/// so several clients cannot multiply the work.
+fn host_capabilities(ctx: &DispatchContext) -> Result<Value, ControlError> {
+    let permit = ctx.probe_gate.try_acquire().map_err(|_| {
+        ControlError::new(codes::BUSY, "已有一次宿主探测在进行中")
+            .with_hint("等待当前探测结束后重试；控制通道不并发运行系统查询")
+            .retryable(true)
+    })?;
+    let report = ctx
+        .backend
+        .probe_host_environment(
+            taovm_application::host::HostProbeRequest::default(),
+            &ctx.cancel,
+        )
+        .map_err(ControlError::from)?;
+    drop(permit);
+    let engine = ctx.backend.engine_availability();
+    Ok(json!({
+        "engine": engine_json(&engine),
+        "host": report,
+        "authorization": authorization_json(ctx),
+        "capabilities": capability_json(ctx),
+        "withheld": withheld_json(),
+    }))
+}
+
+/// Authorization and discovery answer for the current caller.
+fn control_status(ctx: &DispatchContext) -> Result<Value, ControlError> {
+    Ok(json!({
+        "server": {
+            "name": "taovm-manager-host",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::wire::PROTOCOL_VERSION,
+        },
+        "host_platform": platform_json(ctx.backend.host_platform()),
+        "engine": engine_json(&ctx.backend.engine_availability()),
+        "control": {"enabled": ctx.enabled, "paused": ctx.paused},
+        "caller": caller_json(ctx),
+        "authorization": authorization_json(ctx),
+        "clients": ctx.clients(),
+        "capabilities": capability_json(ctx),
+        "withheld": withheld_json(),
+    }))
+}
+
+/// Per-machine summary used by `vm_list`.
+///
+/// The full aggregate can be large (tasks, lease, runtime locks), so the list view
+/// returns what an operator or AI needs to choose a target and asks for `vm_get`
+/// when details matter. That keeps every response inside the frame bound.
+fn machine_list_json(ctx: &DispatchContext, list: &MachineList) -> Result<Value, ControlError> {
+    let host = ctx.backend.host_platform();
+    let machines: Vec<Value> = list
+        .machines
+        .iter()
+        .map(|machine| {
+            let spec = machine.spec();
+            let (queued, running, interrupted) = task_counts(machine);
+            json!({
+                "id": machine.id().canonical(),
+                "name": machine.name().as_str(),
+                "state": machine.state().as_str(),
+                "state_label": machine.state().label(),
+                "guest": {
+                    "family": spec.guest.family.as_str(),
+                    "arch": spec.guest.arch.as_str(),
+                    "label": spec.guest.to_string(),
+                },
+                "cpu_count": spec.cpu_count,
+                "memory_mib": spec.memory_mib,
+                "disk_gib": spec.disk_gib,
+                "revision": machine.revision(),
+                "generation": machine.generation(),
+                "pending_changes": machine.pending().len(),
+                "tasks": {
+                    "queued": queued,
+                    "running": running,
+                    "interrupted": interrupted,
+                    "total": machine.operations().count(),
+                },
+                "runtime_bound": machine.runtime().is_some(),
+                "support": support_json(host.support_level(spec.guest)),
+                "created_at_ms": machine.created_at().millis(),
+                "updated_at_ms": machine.updated_at().millis(),
+            })
+        })
+        .collect();
+    let issues: Vec<Value> = list
+        .issues
+        .iter()
+        .map(|issue| {
+            json!({
+                "vm_id": issue.machine_id.map(|id| id.canonical()),
+                "message": issue.message,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "count": machines.len(),
+        "machines": machines,
+        "issues": issues,
+    }))
+}
+
+/// Task counts by coarse bucket. `Interrupted` is separate because recovery turns
+/// running tasks into that state and the caller must see it rather than "running".
+fn task_counts(machine: &taovm_domain::Machine) -> (usize, usize, usize) {
+    let mut queued = 0;
+    let mut running = 0;
+    let mut interrupted = 0;
+    for operation in machine.operations() {
+        match operation.status() {
+            OperationStatus::Queued => queued += 1,
+            OperationStatus::Running => running += 1,
+            OperationStatus::Interrupted => interrupted += 1,
+            _ => {}
+        }
+    }
+    (queued, running, interrupted)
+}
+
+/// List tasks across machines, or only the requested one.
+fn task_list(ctx: &DispatchContext, vm_id: Option<&str>) -> Result<Value, ControlError> {
+    let machines: Vec<taovm_domain::Machine> = match vm_id {
+        Some(raw) => vec![find_machine(ctx, raw)?],
+        None => ctx.backend.list_machines()?.machines,
+    };
+    let mut tasks = Vec::new();
+    let mut total = 0usize;
+    for machine in &machines {
+        for operation in machine.operations() {
+            total += 1;
+            tasks.push(task_json(machine, operation));
+        }
+    }
+    Ok(json!({"count": total, "tasks": tasks}))
+}
+
+/// One task with its owning machine, so the caller can act without a second
+/// lookup and without mixing task ids from two machines.
+fn task_json(machine: &taovm_domain::Machine, operation: &Operation) -> Value {
+    json!({
+        "vm_id": machine.id().canonical(),
+        "vm_name": machine.name().as_str(),
+        "task": operation,
+    })
+}
+
+/// Image catalog without host paths.
+///
+/// Shape follows the same rule as [`machine_view`]: identity, size, trust and
+/// usage are what a caller needs to choose or explain a medium; the absolute path
+/// stays in the workbench because it is user host context.
+fn image_list(ctx: &DispatchContext) -> Result<Value, ControlError> {
+    let library = ctx.backend.image_library()?;
+    let usage = ctx.backend.image_usage()?;
+    Ok(image_list_json(&library, &usage))
+}
+
+/// Pure redaction step for the image catalog.
+///
+/// Split from [`image_list`] so the "no host path, no secret" property can be
+/// asserted without a manager, SQLite or the filesystem. Any new field added to
+/// the response has to pass through this function, which is the one place that
+/// decides what leaves the channel.
+pub(crate) fn image_list_json(
+    library: &taovm_application::ImageLibraryView,
+    usage: &[taovm_application::ImageUsage],
+) -> Value {
+    let mut users = std::collections::BTreeMap::new();
+    for entry in usage {
+        let names = entry
+            .machines
+            .iter()
+            .map(|machine| {
+                json!({
+                    "vm_id": machine.machine_id.canonical(),
+                    "vm_name": machine.name,
+                })
+            })
+            .collect::<Vec<_>>();
+        users.insert(entry.reference_id, names);
+    }
+    let images: Vec<Value> = library
+        .images
+        .iter()
+        .map(|image| {
+            let used_by = users.get(&image.reference_id).cloned().unwrap_or_default();
+            json!({
+                "reference_id": image.reference_id,
+                "display_name": image.display_name,
+                "format": image.format_label,
+                "origin": image.origin_label,
+                "platform": image.platform,
+                "product_version": image.product_version,
+                "product_build": image.product_build,
+                "architectures": image.architectures.iter().map(|arch| arch.as_str()).collect::<Vec<_>>(),
+                "size_bytes": image.size_bytes,
+                "trust": image.trust.as_str(),
+                "trust_label": image.trust.label(),
+                "presence": image.presence,
+                "presence_label": image.presence.label(),
+                "in_use": !used_by.is_empty(),
+                "used_by": used_by,
+                "host_path_hidden": true,
+            })
+        })
+        .collect();
+    let issues: Vec<Value> = library
+        .issues
+        .iter()
+        .map(|issue| {
+            json!({
+                "reference_id": issue.reference_id,
+                "message": issue.message,
+            })
+        })
+        .collect();
+    json!({
+        "count": images.len(),
+        "images": images,
+        "issues": issues,
+    })
+}
+
+/// Resolve a machine by id through the list API.
+///
+/// The backend contract has no single-record read; using the list keeps one
+/// source of truth (including decode issues) instead of adding a second path that
+/// could disagree about a damaged record.
+fn find_machine(
+    ctx: &DispatchContext,
+    raw_id: &str,
+) -> Result<taovm_domain::Machine, ControlError> {
+    let id = parse_machine_id(raw_id)?;
+    let list = ctx.backend.list_machines()?;
+    let damaged = list.issues.iter().any(|issue| issue.machine_id == Some(id));
+    list.machines
+        .into_iter()
+        .find(|machine| machine.id() == id)
+        .ok_or_else(|| {
+            let error = ControlError::new(
+                ServiceErrorCode::NotFound.as_str(),
+                format!("找不到虚拟机 {raw_id}"),
+            );
+            if damaged {
+                error.with_hint("该记录存在但无法解码；在管理器诊断中查看并修复")
+            } else {
+                error.with_hint("用 vm_list 列出可用标识")
+            }
+        })
+}
+
+/// Current revision of one machine, used when the caller omits the CAS guard.
+fn current_revision(ctx: &DispatchContext, id: MachineId) -> Result<u64, ControlError> {
+    let list = ctx.backend.list_machines()?;
+    list.machines
+        .into_iter()
+        .find(|machine| machine.id() == id)
+        .map(|machine| machine.revision())
+        .ok_or_else(|| {
+            ControlError::new(
+                ServiceErrorCode::NotFound.as_str(),
+                format!("找不到虚拟机 {id}"),
+            )
+            .with_hint("用 vm_list 列出可用标识")
+        })
+}
+
+/// Build a machine spec from the documented create fields.
+fn build_spec(request: &args::CreateVmArgs) -> Result<MachineSpec, ControlError> {
+    let family = parse_family(&request.guest_family)?;
+    let arch = match request.guest_arch.as_deref() {
+        Some(raw) => parse_arch(raw)?,
+        None => default_arch(family),
+    };
+    let name = MachineName::parse(&request.name)
+        .map_err(|error| ControlError::invalid(error.message().to_owned()))?;
+    let mut spec = MachineSpec::new(name, GuestProfile::new(family, arch));
+    if let Some(description) = &request.description {
+        spec = spec.with_description(description.clone());
+    }
+    if let Some(cpu_count) = request.cpu_count {
+        spec = spec.with_cpu_count(cpu_count);
+    }
+    if let Some(memory_mib) = request.memory_mib {
+        spec = spec.with_memory_mib(memory_mib);
+    }
+    if let Some(disk_gib) = request.disk_gib {
+        spec = spec.with_disk_gib(disk_gib);
+    }
+    Ok(spec)
+}
+
+/// Build the ordered change list. Order follows the caller's fields but is
+/// irrelevant to the domain: changes apply atomically.
+fn build_changes(request: &args::UpdateVmArgs) -> Result<Vec<ConfigChange>, ControlError> {
+    let mut changes = Vec::new();
+    if let Some(name) = &request.name {
+        let parsed = MachineName::parse(name)
+            .map_err(|error| ControlError::invalid(error.message().to_owned()))?;
+        changes.push(ConfigChange::name(parsed));
+    }
+    if let Some(description) = &request.description {
+        changes.push(ConfigChange::description(description.clone()));
+    }
+    if let Some(cpu_count) = request.cpu_count {
+        changes.push(ConfigChange::cpu_count(cpu_count));
+    }
+    if let Some(memory_mib) = request.memory_mib {
+        changes.push(ConfigChange::memory_mib(memory_mib));
+    }
+    if let Some(disk_gib) = request.disk_gib {
+        changes.push(ConfigChange::disk_gib(disk_gib));
+    }
+    Ok(changes)
+}
+
+/// Find one task inside a machine, refusing an id that belongs elsewhere.
+fn find_task<'a>(
+    machine: &'a taovm_domain::Machine,
+    raw_id: &str,
+) -> Result<&'a Operation, ControlError> {
+    let id = parse_operation_id(raw_id)?;
+    machine.operation(id).ok_or_else(|| {
+        ControlError::new(
+            ServiceErrorCode::NotFound.as_str(),
+            format!("虚拟机「{}」没有任务 {raw_id}", machine.name()),
+        )
+        .with_hint("用 task_list 查看该虚拟机当前的任务标识")
+    })
+}
+
+/// Parse a canonical machine id, turning the domain error into a request error.
+fn parse_machine_id(raw: &str) -> Result<MachineId, ControlError> {
+    MachineId::parse(raw).map_err(|error| {
+        ControlError::invalid(error.message().to_owned()).with_hint("使用 vm_list 返回的原始标识")
+    })
+}
+
+/// Parse a canonical task id (machine-scoped, never a path fragment).
+fn parse_operation_id(raw: &str) -> Result<OperationId, ControlError> {
+    OperationId::parse(raw).map_err(|error| {
+        ControlError::invalid(error.message().to_owned())
+            .with_hint("使用 task_list 返回的原始任务标识")
+    })
+}
+
+/// Map a guest family string; unknown values are refused, never defaulted.
+fn parse_family(raw: &str) -> Result<GuestFamily, ControlError> {
+    match raw {
+        "macos" => Ok(GuestFamily::Macos),
+        "windows" => Ok(GuestFamily::Windows),
+        "linux" => Ok(GuestFamily::Linux),
+        other => Err(ControlError::invalid(format!("不支持的系统类型 `{other}`"))
+            .with_hint("使用 macos、windows 或 linux")),
+    }
+}
+
+/// Map an architecture string. The aliases exist for CLI convenience only; the
+/// canonical values are what the field documents.
+fn parse_arch(raw: &str) -> Result<GuestArch, ControlError> {
+    match raw {
+        "aarch64" | "arm64" => Ok(GuestArch::Aarch64),
+        "x86_64" | "x64" => Ok(GuestArch::X86_64),
+        other => Err(ControlError::invalid(format!("不支持的架构 `{other}`"))
+            .with_hint("使用 aarch64 或 x86_64")),
+    }
+}
+
+/// First-class architecture per family; macOS is ARM64-only by product decision.
+fn default_arch(family: GuestFamily) -> GuestArch {
+    match family {
+        GuestFamily::Macos => GuestArch::Aarch64,
+        GuestFamily::Windows | GuestFamily::Linux => GuestArch::X86_64,
+    }
+}
+
+/// Platform label. This is the domain matrix entry, not a capability claim.
+fn platform_json(platform: taovm_domain::HostPlatform) -> Value {
+    json!({"label": platform.label()})
+}
+
+/// Engine availability as a reason-bearing object: callers must see why, not a
+/// bare `false`.
+fn engine_json(engine: &EngineAvailability) -> Value {
+    json!({
+        "available": engine.available,
+        "message": engine.message,
+        "hint": engine.hint,
+    })
+}
+
+/// Support level with a stable code and the user-facing label.
+fn support_json(level: SupportLevel) -> Value {
+    json!({
+        "code": match level {
+            SupportLevel::Supported => "supported",
+            SupportLevel::Experimental => "experimental",
+            SupportLevel::Planned => "planned",
+            SupportLevel::Unsupported => "unsupported",
+        },
+        "label": level.label(),
+    })
+}
+
+/// Caller identity echoed for audit. Contains the approved label and id only.
+fn caller_json(ctx: &DispatchContext) -> Value {
+    json!({
+        "client_id": ctx.caller.client_id,
+        "label": ctx.caller.label,
+        "kind": match ctx.caller.kind {
+            ClientKind::Cli => "cli",
+            ClientKind::Mcp => "mcp",
+            ClientKind::Desktop => "desktop",
+            ClientKind::Manager => "manager",
+        },
+    })
+}
+
+/// Authorization facts for this caller (scope, timestamp, revocation rule).
+fn authorization_json(ctx: &DispatchContext) -> Value {
+    json!({
+        "scope": "all_machines",
+        "long_term": true,
+        "client_id": ctx.caller.client_id,
+        "label": ctx.caller.label,
+        "paired_at_ms": ctx.caller.paired_at_ms,
+        "revocation": "用户在管理器中执行 revoke 后立即失效",
+    })
+}
+
+/// Operation catalogue with availability computed from the current gates, so a
+/// client can explain a refusal without guessing.
+fn capability_json(ctx: &DispatchContext) -> Value {
+    let paused = ctx.paused;
+    let enabled = ctx.enabled;
+    Value::Array(
+        ControlOp::ALL
+            .iter()
+            .map(|op| {
+                json!({
+                    "op": op.wire(),
+                    "summary": op.summary(),
+                    "read_only": op.is_read_only(),
+                    "needs_user_confirmation": op.needs_user_confirmation(),
+                    // The entry must be enabled and, while the user holds control,
+                    // only reads are available.
+                    "available_now": enabled && (!paused || op.is_read_only()),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Actions the interface deliberately does not offer, each with the rule that
+/// governs it. Discovery states the boundary instead of hiding it.
+fn withheld_json() -> Value {
+    Value::Array(
+        WITHHELD_OPS
+            .iter()
+            .map(|(op, reason)| json!({"op": op, "reason": reason}))
+            .collect(),
+    )
+}

@@ -45,8 +45,9 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use taovm_application::{
-    LoadIssue, RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry,
-    WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
+    ControlChannelState, ControlHostSnapshot, LoadIssue, LocalControlHost, RestoreInstallStatus,
+    ServiceError, ServiceErrorCode, WindowGeometry, WorkbenchBackend, WorkbenchPreferences,
+    suggested_file_name,
 };
 use taovm_domain::{HostPlatform, Machine, MachineId};
 
@@ -203,6 +204,12 @@ impl Global for PreferencesSnapshot {}
 /// The only main-window view.
 pub struct Workbench {
     backend: Arc<dyn WorkbenchBackend>,
+    /// User channel of the local AI control host. The view only reads snapshots and
+    /// calls the user actions; the pipe and secrets stay in the desktop entry.
+    control: Arc<dyn LocalControlHost>,
+    /// Last control snapshot, refreshed by a slow poll so the status bar cannot
+    /// show "未启用" after the user enabled it in the settings window.
+    control_snapshot: ControlHostSnapshot,
     host: HostPlatform,
     startup_notices: Vec<String>,
     focus_handle: FocusHandle,
@@ -273,12 +280,14 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
         backend: Arc<dyn WorkbenchBackend>,
+        control: Arc<dyn LocalControlHost>,
         host: HostPlatform,
         mut preferences: WorkbenchPreferences,
         startup_notices: Vec<String>,
     ) -> Self {
         preferences.normalize();
         appearance::sync_system_appearance(window.appearance(), cx);
+        let control_snapshot = control.snapshot();
 
         let focus_handle = cx.focus_handle();
         let list_focus = cx.focus_handle();
@@ -411,6 +420,8 @@ impl Workbench {
 
         Self {
             backend,
+            control,
+            control_snapshot,
             host,
             startup_notices,
             focus_handle,
@@ -506,6 +517,56 @@ impl Workbench {
         }
         self.started = true;
         self.reload_machines(cx, None);
+        self.start_control_poll(cx);
+    }
+
+    /// Keep the status bar in step with the control channel.
+    ///
+    /// The settings window owns enable/pair/revoke; the status bar must show the
+    /// result without a manual refresh. The loop only reads a few locked fields
+    /// (it never opens the pipe, writes a file or awaits a client) and notifies
+    /// solely on a real change, so an idle workbench does not re-render every tick.
+    fn start_control_poll(&mut self, cx: &mut Context<Self>) {
+        let control = self.control.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Two seconds is below the time a person needs to read the status
+                // bar after changing it, and far above any measurable cost.
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let snapshot = control.snapshot();
+                let alive = this.update(cx, |this, cx| {
+                    if this.control_snapshot != snapshot {
+                        this.control_snapshot = snapshot;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Status-bar label for the control channel. "未启动", "已关闭", "已启用" and
+    /// "已接管" are separate user decisions and must not collapse into one word.
+    ///
+    /// Why the same words as the settings card: the status bar and the page are
+    /// two views of one host, so a user comparing them must not see two different
+    /// vocabularies for the same state.
+    pub(super) fn control_status_label(&self) -> &'static str {
+        match self.control_snapshot.channel {
+            ControlChannelState::Unavailable { .. } => "MCP 控制通道未启动",
+            ControlChannelState::Running => {
+                if self.control_snapshot.paused {
+                    "AI 已接管"
+                } else if self.control_snapshot.enabled {
+                    "MCP 已启用"
+                } else {
+                    "MCP 未启用"
+                }
+            }
+        }
     }
 
     /// Bindings are registered by the desktop entry before opening the window.

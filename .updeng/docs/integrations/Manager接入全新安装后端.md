@@ -118,8 +118,14 @@ let result: RestoreInstallResult =
 - 管理器在任务期间拒绝改名、改配置、启动、绑定运行时、准备恢复、无盘检查与绑定镜像的移除/重定位/重新校验。
 - 不持久化 Apple 账号、令牌或凭据；结果只保留阶段、PID、退出码、哈希与清理状态。
 
-## 8. 已验证与未验证
+## 8. 控制通道中的接入边界（P15b）
 
-已运行：`taovm-install` 70 项、`taovm-manager` 51 项、`taovm-ui` 55 项、`taovm-stambha`/`taovm-restore`/`taovm-application`/`taovm-desktop`/`xtask` 相关测试，`cargo fmt --all -- --check`、workspace clippy `-D warnings` 与 `cargo xtask architecture`。本轮返工未重新运行完整 `cargo xtask ci`；由主控复跑。
+- `WorkbenchBackend::restore_install_status` 经控制通道映射为只读 `install_status`（参数 `vm_id`）；返回阶段、介质回执、对账结果与下一步，不返回恢复目录或媒体路径。
+- `run_restore_install`、`abandon_restore_launch` 与破坏性重试 **不** 映射为控制操作：控制通道无法表达逐项授权与具体尝试号确认；`install_start`/`install_retry` 不在目录内。
+- 控制通道与桌面共用同一个管理器实例（数据根实例锁），且恢复目录 OS 锁仍按机器互斥：同一机器不可能同时由 CLI/MCP 和界面启动两个安装。
+
+## 9. 已验证与未验证
+
+已运行：`taovm-install` 70 项、`taovm-manager` 51 项、`taovm-ui` 55 项、`taovm-stambha`/`taovm-restore`/`taovm-application`/`taovm-desktop`/`xtask` 相关测试，`cargo fmt --all -- --check`、workspace clippy `-D warnings` 与 `cargo xtask architecture`。本轮返工未重新运行完整 `cargo xtask ci`；由主控复跑。P15b 已把 `install_status` 接成只读控制操作（见上文）；全仓 `cargo test --workspace` 1249 项通过，`cargo xtask ci` 未在本阶段执行。
 
 未验证：真实介质制作、真实 QEMU/WHPX/首帧/设置助理、真实 Apple 签名、原生窗口在 790×600/1280×800 下的布局与取消时序。接入方不得把单元测试或合成夹具当作真实安装已成功。

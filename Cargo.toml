@@ -23,6 +23,9 @@ members = [
     "crates/taovm-secure-store",
     "crates/taovm-desktop",
     "crates/taovm-manager",
+    "crates/taovm-control",
+    "crates/taovm-cli",
+    "crates/taovm-mcp",
     "crates/taovm-ui",
     "xtask",
 ]
@@ -43,6 +46,9 @@ gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_kit = { package = "gpui-kit", version = "=0.11.0", default-features = false, features = ["component", "assets"] }
 taovm-ui = { path = "crates/taovm-ui" }
 taovm-manager = { path = "crates/taovm-manager" }
+taovm-control = { path = "crates/taovm-control" }
+taovm-cli = { path = "crates/taovm-cli" }
+taovm-mcp = { path = "crates/taovm-mcp" }
 taovm-host = { path = "crates/taovm-host" }
 taovm-domain = { path = "crates/domain" }
 taovm-application = { path = "crates/application" }
@@ -109,6 +115,27 @@ fs2 = "0.4"
 # Hard-link identity for the writable system disk. `same-file` compares volume
 # serial + file index on Windows through open handles, rather than timestamps.
 same-file = "1.0"
+# P15 entry points. Clap builds the human CLI surface, Tokio drives the local
+# control channel (named pipe, cancellation, request deadlines). RMCP is the
+# reviewed MCP SDK already used by the neighbouring Kerminal project, pinned to
+# the same 3.x line that the isolated P15b verification exercised.
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "io-std",
+    "sync",
+    "time",
+    "signal",
+] }
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "transport-io"] }
+# Pairing secrets and the per-user channel token come from the OS CSPRNG and are
+# wiped on drop. `hmac`/`subtle`/`zeroize`/`windows-dpapi` are already declared
+# above for the P12 guest channel; the control plane reuses those lines instead
+# of pinning a second implementation.
+getrandom = "0.3"
 # IPSW inspection reads only the ZIP central directory and one manifest entry.
 # The pure-Rust zlib backend avoids a second native compression library, and the
 # plist reader never writes a plist back. Both are pinned at the versions

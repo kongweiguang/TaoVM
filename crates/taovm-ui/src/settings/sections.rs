@@ -4,6 +4,7 @@
 //! each category can be reviewed without the shell and navigation code.
 
 use super::SettingsView;
+use super::control;
 use super::host_environment::{self, ProbeStatus, Row, RowTone};
 use crate::{
     appearance::{self, AppearancePreference},
@@ -471,111 +472,459 @@ impl SettingsView {
         )
     }
 
-    /// MCP is not enabled in this build. Every control is disabled with a reason.
+    /// AI 与 MCP: the real user channel of the local control host.
+    ///
+    /// Every control here is a real action on the desktop-owned host. Nothing is
+    /// enabled just because the build contains the feature: the entry starts
+    /// closed and a client still needs a one-time code that the user types in this
+    /// window. When the channel could not start, the page prints the reason and
+    /// disables the actions instead of pretending they worked.
     pub(super) fn render_mcp(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
+        let snapshot = &self.control_page.snapshot;
+        let mut body = v_flex()
             .w_full()
             .gap_4()
             .child(section_heading(
                 cx,
                 "AI 与 MCP",
-                "本地 MCP 服务、配对与工具调用暂不可用；当前未启用。",
+                "本地 MCP 服务经受限命名管道操作同一管理器。入口默认关闭；启用后仍需逐个客户端配对。",
             ))
-            .child(components::notice_panel(
+            .child(self.render_control_channel(cx, snapshot))
+            .child(self.render_control_pairing(cx, snapshot))
+            .child(self.render_control_clients(cx, snapshot))
+            .child(self.render_control_client_config(cx))
+            .child(self.render_control_boundaries(cx));
+        if !snapshot.is_running() {
+            body = body.child(components::notice_panel(
                 cx,
-                "MCP 未启用",
-                "没有本地服务进程、握手或受信任客户端列表。状态栏显示“MCP 未启用”，\
-                 不会显示绿色已连接。",
-            ))
+                "控制通道未启动",
+                "AI 与 MCP 控件仍然可见，但不会修改任何状态。授权记录保存在数据目录中，\
+                 关闭并重新打开工作台可再次尝试启动通道。",
+            ));
+        }
+        body.into_any_element()
+    }
+
+    /// Channel card: state, counters and the four user decisions.
+    pub(super) fn render_control_channel(
+        &self,
+        cx: &mut Context<Self>,
+        snapshot: &taovm_application::ControlHostSnapshot,
+    ) -> AnyElement {
+        let running = snapshot.is_running();
+        let mut controls = h_flex().flex_wrap().gap_2().child(
+            Button::new("control-enable")
+                .secondary()
+                .small()
+                .label("启用 AI 控制")
+                .disabled(!control::can_enable(snapshot))
+                .tooltip(if !running {
+                    "控制通道未启动，无法启用"
+                } else if snapshot.enabled {
+                    "入口已经启用"
+                } else {
+                    "打开入口；不会因此授权任何客户端"
+                })
+                .on_click(cx.listener(|this, _, _window, cx| this.enable_control(cx))),
+        );
+        controls = controls.child(
+            Button::new("control-disable")
+                .secondary()
+                .small()
+                .label("关闭入口")
+                .disabled(!control::can_disable(snapshot))
+                .tooltip("关闭入口并请求取消在途请求；已配对授权保留")
+                .on_click(cx.listener(|this, _, _window, cx| this.disable_control(cx))),
+        );
+        controls = controls.child(
+            Button::new("control-takeover")
+                .secondary()
+                .small()
+                .label("一键停止 AI 控制")
+                .disabled(!control::can_takeover(snapshot))
+                .tooltip("暂停 AI 写入并请求取消在途请求；读取类操作仍可用")
+                .on_click(cx.listener(|this, _, _window, cx| this.takeover_control(cx))),
+        );
+        controls = controls.child(
+            Button::new("control-resume")
+                .secondary()
+                .small()
+                .label("恢复 AI 控制")
+                .disabled(!control::can_resume(snapshot))
+                .tooltip("恢复写入；入口仍需处于启用状态")
+                .on_click(cx.listener(|this, _, _window, cx| this.resume_control(cx))),
+        );
+
+        let mut card = v_flex()
+            .p_4()
+            .gap_3()
             .child(
-                components::card(cx).child(
-                    v_flex()
-                        .p_4()
-                        .gap_3()
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .child("本地控制通道"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(9999.))
+                            .bg(cx.theme().muted)
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(snapshot.status_label()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(control::channel_detail(snapshot)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "通道只在本机：Windows 命名管道，按数据目录派生名称，不监听任何 TCP 端口；\
+                         配对密钥由 Windows DPAPI 按当前用户保护。",
+                    ),
+            )
+            .child(controls);
+        if let Some(feedback) = &self.control_page.feedback {
+            card = card.child(components::notice_panel(
+                cx,
+                if feedback.ok {
+                    "操作已生效"
+                } else {
+                    "操作未生效"
+                },
+                feedback.message.clone(),
+            ));
+        }
+        components::card(cx).child(card).into_any_element()
+    }
+
+    /// Pairing card: one pending request, one code field, no implicit approval.
+    pub(super) fn render_control_pairing(
+        &self,
+        cx: &mut Context<Self>,
+        snapshot: &taovm_application::ControlHostSnapshot,
+    ) -> AnyElement {
+        let mut card = v_flex()
+            .p_4()
+            .gap_3()
+            .child(div().text_size(px(12.)).font_semibold().child("配对客户端"));
+        match &snapshot.pending_pairing {
+            Some(pending) => {
+                let code = self.pair_code_input.read(cx).value().trim().to_owned();
+                card = card
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().foreground)
+                            .child(format!(
+                                "{}（{}）请求长期操作全部现有和新建虚拟机，剩余 {} 秒。",
+                                pending.label, pending.kind, pending.expires_in_seconds
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.pair_code_input).small())),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("control-approve")
+                                    .primary()
+                                    .small()
+                                    .label("批准配对")
+                                    .disabled(!control::can_approve(snapshot, &code))
+                                    .tooltip("核对客户端窗口中的配对码后批准；批准后该客户端可操作全部虚拟机")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.approve_pairing(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("control-deny")
+                                    .secondary()
+                                    .small()
+                                    .label("拒绝")
+                                    .disabled(!control::can_deny(snapshot))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.deny_pairing_control(cx)
+                                    })),
+                            ),
+                    );
+            }
+            None => {
+                card = card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(12.)).font_semibold().child("本地服务"))
+                            "当前没有等待批准的配对请求。在客户端运行 taovm-cli pair --kind mcp，\
+                             把客户端窗口显示的配对码输入这里并批准；客户端不能自行批准。",
+                        ),
+                );
+            }
+        }
+        components::card(cx).child(card).into_any_element()
+    }
+
+    /// Paired clients: one grant covers all machines; revocation is immediate.
+    pub(super) fn render_control_clients(
+        &self,
+        cx: &mut Context<Self>,
+        snapshot: &taovm_application::ControlHostSnapshot,
+    ) -> AnyElement {
+        let mut list = v_flex().w_full().gap_1();
+        if snapshot.clients.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("尚无已配对客户端。"),
+            );
+        } else {
+            for client in &snapshot.clients {
+                let client_id = client.client_id.clone();
+                let revoke_id = client.client_id.clone();
+                list = list.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(cx.theme().border.alpha(0.55))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.))
+                                        .child(format!("{}（{}）", client.label, client.kind)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("暂不可用"),
+                                        .child(client_id),
                                 ),
                         )
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("mcp-enable")
-                                        .secondary()
-                                        .small()
-                                        .label("启用本地 MCP")
-                                        .disabled(true)
-                                        .tooltip("本地 MCP 服务暂不可用"),
-                                )
-                                .child(
-                                    Button::new("mcp-copy")
-                                        .secondary()
-                                        .small()
-                                        .label("复制配置")
-                                        .disabled(true)
-                                        .tooltip("没有服务程序路径，不能生成配置"),
-                                )
-                                .child(
-                                    Button::new("mcp-pair")
-                                        .secondary()
-                                        .small()
-                                        .label("配对客户端")
-                                        .disabled(true)
-                                        .tooltip("启用服务后才能配对"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "操作记录为空。长期授权、撤销授权与破坏性动作的单独确认\
-                                     都要等服务与权限模型准备好后再提供。",
-                                ),
+                            Button::new(format!("control-revoke-{revoke_id}"))
+                                .secondary()
+                                .small()
+                                .label("撤销")
+                                .disabled(!control::can_revoke(snapshot, &revoke_id))
+                                .tooltip("立即撤销该客户端；在途请求在提交前停止")
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.revoke_client_control(revoke_id.clone(), cx)
+                                })),
                         ),
-                ),
+                );
+            }
+        }
+        let mut footer = h_flex().gap_2();
+        if snapshot.clients.is_empty() {
+            footer = footer.child(
+                Button::new("control-revoke-all")
+                    .secondary()
+                    .small()
+                    .label("撤销全部授权")
+                    .disabled(true)
+                    .tooltip("没有已配对客户端"),
+            );
+        } else if self.control_page.revoke_all_armed {
+            footer = footer
+                .child(
+                    Button::new("control-revoke-all-armed")
+                        .primary()
+                        .small()
+                        .label("确认撤销全部授权")
+                        .on_click(cx.listener(|this, _, _window, cx| this.revoke_all_control(cx))),
+                )
+                .child(
+                    Button::new("control-revoke-all-cancel")
+                        .secondary()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _window, cx| this.cancel_revoke_all(cx))),
+                );
+        } else {
+            footer = footer.child(
+                Button::new("control-revoke-all")
+                    .secondary()
+                    .small()
+                    .label("撤销全部授权")
+                    .on_click(cx.listener(|this, _, _window, cx| this.revoke_all_control(cx))),
+            );
+        }
+        components::card(cx)
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .child("已配对客户端"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} 个", snapshot.paired_clients)),
+                            ),
+                    )
+                    .child(list)
+                    .child(footer)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "撤销立即生效：在途请求在提交前停止，下一次调用需要重新配对。\
+                                 一次批准覆盖全部现有和新建虚拟机，不区分目录或机器。",
+                            ),
+                    ),
             )
             .into_any_element()
     }
 
+    /// Client configuration snippet. Copied to the clipboard, never fetched.
+    pub(super) fn render_control_client_config(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = vec![
+            fact_row(
+                cx,
+                "数据根",
+                self.client_config.data_root.clone(),
+                "复制的配置会带上同一数据根；管道名由数据根与当前 Windows 用户的通道令牌派生。",
+            ),
+            fact_row_mono(
+                cx,
+                "MCP 配置片段",
+                self.client_config.json.clone(),
+                "粘贴到客户端的 mcpServers 配置中；标准输出只承载 MCP 协议帧。",
+            ),
+        ];
+        match &self.client_config.command {
+            Some(command) => rows.push(fact_row(
+                cx,
+                "服务程序",
+                command.clone(),
+                "与本工作台同目录的 taovm-mcp。",
+            )),
+            None => rows.push(fact_row(
+                cx,
+                "服务程序",
+                "未找到 taovm-mcp",
+                "该构建未输出 MCP 服务程序；配置片段中的路径需要换成实际安装位置。",
+            )),
+        }
+        section(
+            cx,
+            "连接本地客户端",
+            "客户端以 stdio 启动 taovm-mcp；它本身不是第二个管理器，每次调用都经本机通道确认授权。",
+            rows,
+        )
+    }
+
+    /// Permission boundary: what a grant covers and what it never covers.
+    pub(super) fn render_control_boundaries(&self, cx: &mut Context<Self>) -> AnyElement {
+        section(
+            cx,
+            "权限与边界",
+            "授权覆盖虚拟机配置、电源请求、任务与能力查询；高影响动作仍由用户单独确认。",
+            vec![
+                fact_row(
+                    cx,
+                    "授权范围",
+                    "全部现有和新建虚拟机",
+                    "一次批准不按机器区分；撤销同样按客户端生效。",
+                ),
+                fact_row(
+                    cx,
+                    "授权时效",
+                    "长期（重开工作台仍有效）",
+                    "入口每次启动默认关闭，需要再次显式启用。",
+                ),
+                fact_row(
+                    cx,
+                    "一键停止",
+                    "暂停 AI 写入并取消在途请求",
+                    "读取类操作仍可用；已提交的写入不会被伪装成取消。",
+                ),
+                fact_row(
+                    cx,
+                    "需要用户单独确认",
+                    "删除、覆盖写、缩小磁盘、新增共享目录、安装与破坏性重试、恢复/放弃待确认状态",
+                    "这些动作不在控制接口目录内；控制通道无法代替用户接受条款或判断进程是否仍在运行。",
+                ),
+                fact_row(
+                    cx,
+                    "不提供",
+                    "任意宿主命令、来宾命令、截图与键鼠",
+                    "来宾命令、截图与键鼠属于 P16；任意宿主命令永不提供。",
+                ),
+            ],
+        )
+    }
+
     /// Privacy facts. No fake key-store toggle.
     pub(super) fn render_privacy(&self, cx: &mut Context<Self>) -> AnyElement {
+        let control = &self.control_page.snapshot;
         section(
             cx,
             "安全与隐私",
             "凭据、诊断包与操作记录必须来自实际功能；当前没有需要隐藏的凭据。",
             vec![
-                disabled_row(
+                fact_row(
                     cx,
-                    "系统密钥库",
-                    "暂不可用",
-                    "凭据存储会在需要时使用宿主密钥库。",
+                    "配对密钥",
+                    "Windows DPAPI（当前用户）",
+                    "客户端身份、已配对记录都由 DPAPI 保护；密钥不出现在命令行、日志或明文配置中。",
                 ),
                 fact_row(
                     cx,
-                    "操作记录",
-                    "空",
-                    "没有 MCP 或来宾操作，因此没有可显示的历史。",
+                    "AI 授权",
+                    format!("{} 个已配对客户端", control.paired_clients),
+                    "在“AI 与 MCP”中逐个批准或撤销；每次调用都重新认证。",
                 ),
                 disabled_row(
                     cx,
-                    "清除授权",
-                    "没有授权可清除",
-                    "尚无 MCP 授权；Tools 配对的撤销在虚拟机「互通」页。",
+                    "操作记录",
+                    "暂不可用",
+                    "控制通道只保留当前连接与在途请求计数，没有持久化操作审计。",
                 ),
                 disabled_row(
                     cx,
                     "导出诊断包",
                     "暂不可用",
-                    "当前诊断只包含存储计数与恢复提示。",
+                    "当前诊断只包含存储计数、恢复提示与控制通道状态。",
                 ),
             ],
         )
@@ -911,8 +1260,8 @@ impl SettingsView {
                         .child(fact_row_inner(
                             cx,
                             "当前可用功能",
-                            "配置存储、工作台、全新安装与正常运行",
-                            "快照、剪贴板/文件传输与 MCP 仍未接入。",
+                            "配置存储、工作台、全新安装与正常运行、本地 CLI/MCP 控制",
+                            "快照、剪贴板、文件传输与单应用窗口仍未接入；AI 控制入口默认关闭。",
                         ))
                         .child(fact_row_inner(
                             cx,

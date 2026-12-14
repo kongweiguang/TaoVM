@@ -1,0 +1,2002 @@
+// @author kongweiguang
+
+//! The headless manager host: one owner per data root, one authenticated channel.
+//!
+//! Shape of a connection:
+//!
+//! 1. `hello` (client id + nonce + display label) → `challenge` (fresh server
+//!    nonce) → `auth` (HMAC proof) → `ready`, or `unpaired` + a one-time pairing
+//!    that only the local user can approve in [`crate::console`].
+//! 2. Requests are sequential and numbered. A running request can be cancelled by
+//!    a `cancel` frame, a client disconnect, the request deadline, a manager
+//!    takeover or a revocation; each of those sets the use case's cancellation
+//!    token instead of killing the process.
+//!
+//! Deliberate limits: bounded frames, bounded connection count, bounded pairing
+//! attempts, one pending pairing at a time and one host probe at a time. All of
+//! them are constants in [`crate::wire`] so the documented interface and the
+//! implementation cannot drift.
+
+use crate::{
+    ConsoleCommand, codes,
+    dispatch::{Caller, DispatchContext, dispatch},
+    pipe::{self, PipeServer},
+    registry::{ClientRecord, ClientRegistry, now_ms},
+    secret,
+    wire::{
+        ClientFrame, ControlError, ControlOp, HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_CONNECTIONS,
+        MAX_REQUEST_TIMEOUT, PAIRING_MAX_ATTEMPTS, PAIRING_POLL, PAIRING_TTL, PROTOCOL_VERSION,
+        PairState, ServerFrame, auth_proof, fresh_nonce, is_nonce, normalize_label,
+        parse_client_kind, proof_matches, read_frame, write_frame,
+    },
+};
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use taovm_application::{
+    CancelToken, ControlChannelState, ControlClientConfig, ControlFeedback, ControlHostSnapshot,
+    PairedClientInfo, PendingPairingInfo, WorkbenchBackend,
+};
+use taovm_domain::ClientKind;
+use tokio::{
+    io::{AsyncBufRead, AsyncWrite, BufReader},
+    sync::{Semaphore, watch},
+    time::timeout,
+};
+use zeroize::Zeroizing;
+
+/// Text sink for user-facing host output. The CLI prints to stdout; automated
+/// verification collects the same lines so it can assert on notices without a TTY.
+pub type Output = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Startup inputs for one host.
+#[derive(Clone)]
+pub struct HostOptions {
+    pub data_root: PathBuf,
+    /// Startup findings from the manager (recovery repairs, busy sessions). Shown
+    /// once and kept in `status`, never sent to clients verbatim.
+    pub notices: Vec<String>,
+    pub output: Output,
+}
+
+impl HostOptions {
+    /// Build options with a stdout sink. Used by `taovm-cli host`.
+    pub fn to_stdout(data_root: PathBuf, notices: Vec<String>) -> Self {
+        Self {
+            data_root,
+            notices,
+            output: Arc::new(|line: &str| println!("{line}")),
+        }
+    }
+
+    /// Build options with a caller-provided sink. The desktop collects the same
+    /// lines into its diagnostics log instead of a terminal; a control action that
+    /// failed still has to leave a trace the user can read.
+    pub fn with_output(
+        data_root: PathBuf,
+        notices: Vec<String>,
+        output: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            data_root,
+            notices,
+            output: Arc::new(output),
+        }
+    }
+}
+
+/// Snapshot of what the manager knows, for `status` output and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostReportSummary {
+    pub pipe: String,
+    pub data_root: PathBuf,
+    pub paired_clients: usize,
+    /// False on every host start until the user enables AI control.
+    pub enabled: bool,
+    pub paused: bool,
+    pub connections: usize,
+    pub pending_pairing: Option<String>,
+    pub started_at_ms: i64,
+}
+
+/// One long-term grant ready to be shown to the user.
+#[derive(Debug)]
+struct PendingPairing {
+    client_id: String,
+    label: String,
+    kind: String,
+    secret: Zeroizing<String>,
+    code: Zeroizing<String>,
+    expires_at: Instant,
+    attempts: u32,
+}
+
+/// What a waiting connection learns about its pending pairing.
+#[derive(Debug)]
+enum PairingVerdict {
+    Pending,
+    Approved,
+    Denied { code: &'static str, message: String },
+    Expired,
+}
+
+#[derive(Debug)]
+enum PairingState {
+    Idle,
+    Pending(PendingPairing),
+    /// Decision recorded for the connection that owns `client_id`; cleared when
+    /// that connection observes it. `code` distinguishes "the user declined" from
+    /// "the code was wrong too many times", which are different problems for the
+    /// person standing at the manager window.
+    Decided {
+        client_id: String,
+        decision: PairState,
+        code: &'static str,
+        message: String,
+    },
+}
+
+/// One in-flight request, tracked so revocation/takeover can cancel it.
+struct InFlight {
+    client_id: String,
+    sequence: u64,
+    cancel: CancelToken,
+}
+
+/// Authenticated caller of one connection.
+#[derive(Debug, Clone)]
+struct Session {
+    client_id: String,
+    label: String,
+    kind: ClientKind,
+    paired_at_ms: i64,
+}
+
+/// State shared by the accept loop, connections and the console.
+struct Shared {
+    backend: Arc<dyn WorkbenchBackend>,
+    registry: Arc<Mutex<ClientRegistry>>,
+    pairing: Mutex<PairingState>,
+    paused: Mutex<bool>,
+    /// Whether the local control entry is open.
+    ///
+    /// Closed on every host start: running the manager is not the same as
+    /// enabling AI control, and the plan requires the user to enable it explicitly
+    /// before the first pairing. A closed entry refuses every connection with
+    /// `AI_CONTROL_STOPPED`, including pairing, so "default closed" is real rather
+    /// than a UI-only hint.
+    enabled: Mutex<bool>,
+    inflight: Mutex<Vec<InFlight>>,
+    probe_gate: Arc<Semaphore>,
+    shutdown: watch::Sender<bool>,
+    connections: AtomicUsize,
+    data_root: PathBuf,
+    pipe: String,
+    /// Per-user DPAPI channel token. Used to verify the client's channel proof;
+    /// it is never written to a response or log.
+    channel_token: Zeroizing<Vec<u8>>,
+    started_at_ms: i64,
+    notices: Vec<String>,
+    output: Output,
+    /// First fatal error (accept loop) so `run` can return it after shutdown.
+    fatal: Mutex<Option<ControlError>>,
+}
+
+impl Shared {
+    /// Emit one user-facing line. Output failures are impossible by type, so this
+    /// is not fallible.
+    fn say(&self, line: impl AsRef<str>) {
+        (self.output)(line.as_ref());
+    }
+
+    /// Whether the user has taken over control.
+    fn is_paused(&self) -> bool {
+        self.paused.lock().map(|value| *value).unwrap_or(false)
+    }
+
+    /// Whether the control entry is open. A poisoned lock counts as closed: the
+    /// safe answer is always "refuse", never "allow".
+    fn is_enabled(&self) -> bool {
+        self.enabled.lock().map(|value| *value).unwrap_or(false)
+    }
+
+    /// Open or close the control entry and return the previous value.
+    fn set_enabled(&self, enabled: bool) -> bool {
+        match self.enabled.lock() {
+            Ok(mut value) => {
+                let previous = *value;
+                *value = enabled;
+                previous
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Registry lookup used for per-request authorization checks.
+    fn authorization(&self, client_id: &str) -> ClientAuthorization {
+        match self.registry.lock() {
+            Ok(registry) => match registry.get(client_id) {
+                Some(record) => ClientAuthorization::Paired {
+                    label: record.label.clone(),
+                    kind: record.kind.clone(),
+                    paired_at_ms: record.paired_at_ms,
+                },
+                None if registry.is_revoked(client_id) => ClientAuthorization::Revoked,
+                None => ClientAuthorization::Unknown,
+            },
+            // A poisoned registry means a panic happened while holding it; the
+            // safe answer is "no authorization", never "allow".
+            Err(_) => ClientAuthorization::Unknown,
+        }
+    }
+
+    /// Track a running request so a later revocation or takeover can cancel it.
+    fn register_inflight(&self, client_id: &str, sequence: u64, cancel: &CancelToken) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.push(InFlight {
+                client_id: client_id.to_owned(),
+                sequence,
+                cancel: cancel.clone(),
+            });
+        }
+    }
+
+    /// Remove a finished request. Matching on client + sequence avoids removing a
+    /// newer request from the same client.
+    fn unregister_inflight(&self, client_id: &str, sequence: u64) {
+        if let Ok(mut guard) = self.inflight.lock() {
+            guard.retain(|entry| !(entry.client_id == client_id && entry.sequence == sequence));
+        }
+    }
+
+    /// Cancel every running request; returns how many were signalled.
+    fn cancel_all_inflight(&self) -> usize {
+        match self.inflight.lock() {
+            Ok(guard) => {
+                for entry in guard.iter() {
+                    entry.cancel.cancel();
+                }
+                guard.len()
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Cancel the running requests of one client (revocation).
+    fn cancel_client_inflight(&self, client_id: &str) -> usize {
+        match self.inflight.lock() {
+            Ok(guard) => {
+                let mut count = 0;
+                for entry in guard.iter().filter(|entry| entry.client_id == client_id) {
+                    entry.cancel.cancel();
+                    count += 1;
+                }
+                count
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Number of requests still tracked, including ones that outlived their
+    /// connection while the use case finishes.
+    fn inflight_count(&self) -> usize {
+        self.inflight.lock().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Current pairing state for `client_id`.
+    ///
+    /// Expiry is evaluated here so a client that keeps polling learns the verdict
+    /// without the console having to run: the deadline belongs to the protocol,
+    /// not to whether a user is looking at the window.
+    fn pairing_verdict(&self, client_id: &str) -> PairingVerdict {
+        let mut guard = match self.pairing.lock() {
+            Ok(guard) => guard,
+            Err(_) => return PairingVerdict::Expired,
+        };
+        match &mut *guard {
+            PairingState::Idle => PairingVerdict::Expired,
+            PairingState::Decided {
+                client_id: owner,
+                decision,
+                code,
+                message,
+            } => {
+                if owner != client_id {
+                    return PairingVerdict::Denied {
+                        code: codes::PAIRING_DENIED,
+                        message: "配对请求已被新的请求取代".to_owned(),
+                    };
+                }
+                let decision = *decision;
+                let code = *code;
+                let message = message.clone();
+                *guard = PairingState::Idle;
+                match decision {
+                    PairState::Approved => PairingVerdict::Approved,
+                    PairState::Denied => PairingVerdict::Denied { code, message },
+                    PairState::Expired | PairState::Pending => PairingVerdict::Expired,
+                }
+            }
+            PairingState::Pending(pending) => {
+                if pending.client_id != client_id {
+                    return PairingVerdict::Denied {
+                        code: codes::PAIRING_DENIED,
+                        message: "配对请求已被新的请求取代".to_owned(),
+                    };
+                }
+                if Instant::now() >= pending.expires_at {
+                    *guard = PairingState::Decided {
+                        client_id: client_id.to_owned(),
+                        decision: PairState::Expired,
+                        code: codes::PAIRING_EXPIRED,
+                        message: "配对窗口已结束".to_owned(),
+                    };
+                    return PairingVerdict::Expired;
+                }
+                PairingVerdict::Pending
+            }
+        }
+    }
+
+    /// Drop a pending pairing owned by a disconnected client so it cannot be
+    /// approved after the requester is gone (which would leave a grant nobody
+    /// holds and make the approval ambiguous).
+    fn abandon_pairing(&self, client_id: &str) {
+        if let Ok(mut guard) = self.pairing.lock()
+            && let PairingState::Pending(pending) = &*guard
+            && pending.client_id == client_id
+        {
+            *guard = PairingState::Idle;
+        }
+    }
+}
+
+/// Result of the per-request authorization check.
+enum ClientAuthorization {
+    Paired {
+        label: String,
+        kind: String,
+        paired_at_ms: i64,
+    },
+    Revoked,
+    Unknown,
+}
+
+/// The running host handle. Owning it owns the pipe name and the console API.
+pub struct ManagerHost {
+    shared: Arc<Shared>,
+    pipe: String,
+    listener: Option<PipeServer>,
+}
+
+impl ManagerHost {
+    /// Open the control directory, load approvals, claim the pipe name.
+    ///
+    /// Claiming the pipe here (not in `run`) means a second host for the same data
+    /// root fails immediately, before it prints a success line. The caller must
+    /// already hold the manager's data-root instance lock: that lock is what makes
+    /// token creation single-writer in the product. The backend is the manager's
+    /// own `WorkbenchBackend`, so every request reaches the real use cases rather
+    /// than a second implementation.
+    pub fn open(
+        options: HostOptions,
+        backend: Arc<dyn WorkbenchBackend>,
+    ) -> Result<Self, ControlError> {
+        // The token is created (or read) before the pipe is claimed: it is part of
+        // the name, and a token owned by another Windows user must stop startup
+        // instead of producing a name that account might share.
+        let canonical = pipe::canonical_root(&options.data_root)?;
+        let control_dir = pipe::control_dir(&canonical);
+        let registry = ClientRegistry::open(&control_dir)?;
+        let token = pipe::ensure_channel_token(&control_dir)?;
+        let pipe = pipe::pipe_name(&canonical, &token)?;
+        let listener = pipe::bind_server_pipe(&pipe)?;
+        let shared = Arc::new(Shared {
+            backend,
+            registry: Arc::new(Mutex::new(registry)),
+            pairing: Mutex::new(PairingState::Idle),
+            paused: Mutex::new(false),
+            enabled: Mutex::new(false),
+            inflight: Mutex::new(Vec::new()),
+            probe_gate: Arc::new(Semaphore::new(1)),
+            shutdown: watch::channel(false).0,
+            connections: AtomicUsize::new(0),
+            data_root: canonical.clone(),
+            pipe: pipe.clone(),
+            channel_token: token,
+            started_at_ms: now_ms(),
+            notices: options.notices,
+            output: options.output,
+            fatal: Mutex::new(None),
+        });
+        Ok(Self {
+            shared,
+            pipe,
+            listener: Some(listener),
+        })
+    }
+
+    /// Console API used by the CLI input loop and by automated verification.
+    pub fn console(&self) -> HostConsole {
+        HostConsole {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Pipe name the host claimed (diagnostics only).
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe
+    }
+
+    /// Snapshot for `status`.
+    pub fn summary(&self) -> HostReportSummary {
+        let pending = self
+            .shared
+            .pairing
+            .lock()
+            .ok()
+            .and_then(|guard| match &*guard {
+                PairingState::Pending(pending) => Some(pending.label.clone()),
+                _ => None,
+            });
+        HostReportSummary {
+            pipe: self.pipe.clone(),
+            data_root: self.shared.data_root.clone(),
+            paired_clients: self
+                .shared
+                .registry
+                .lock()
+                .map(|registry| registry.len())
+                .unwrap_or(0),
+            paused: self.shared.is_paused(),
+            enabled: self.shared.is_enabled(),
+            connections: self.shared.connections.load(Ordering::SeqCst),
+            pending_pairing: pending,
+            started_at_ms: self.shared.started_at_ms,
+        }
+    }
+
+    /// Startup banner: what is served, where, and how to approve a client.
+    pub fn announce(&self) {
+        let shared = &self.shared;
+        shared.say("TaoVM 本地控制通道已就绪（无界面管理器）");
+        shared.say(format!("  数据目录：{}", shared.data_root.display()));
+        shared.say(format!("  通道：{}", self.pipe));
+        shared.say("  AI 控制入口：默认关闭；确认要允许 AI 操作后在本窗口执行 enable");
+        shared.say(format!(
+            "  授权：{} 个已配对客户端；范围为全部现有和新建虚拟机",
+            self.summary().paired_clients
+        ));
+        for notice in &shared.notices {
+            shared.say(format!("  启动检查：{notice}"));
+        }
+        shared.say(
+            "  命令：enable · disable · status · clients · revoke <客户端标识|all> · takeover · resume · quit",
+        );
+        shared.say(format!(
+            "  配对：先 enable，再让客户端运行 {}，把对方显示的配对码输入本窗口（{} 秒内有效）",
+            pipe::cli_pair_hint(&shared.data_root),
+            PAIRING_TTL.as_secs()
+        ));
+    }
+
+    /// Serve until the user quits (console command, Ctrl+C) or a fatal pipe error.
+    ///
+    /// Shutdown order matters: stop accepting, cancel in-flight work, give
+    /// connections a bounded grace period, then return. Dropping the `Manager`
+    /// happens in the caller after this returns, so the instance lock is released
+    /// last.
+    pub async fn run(self) -> Result<(), ControlError> {
+        let shared = self.shared.clone();
+        // The watcher only sets the shared flag; the teardown order stays in one
+        // place (`run_until_shutdown`) so the desktop and the CLI cannot diverge.
+        let watcher = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                shared.say("收到中断信号，正在关闭控制通道…");
+                let _ = shared.shutdown.send_replace(true);
+            }
+        });
+        let result = self.run_until_shutdown().await;
+        watcher.abort();
+        result
+    }
+
+    /// Serve until shutdown is requested through the console/handle.
+    ///
+    /// The desktop embeds this host in its own thread, where Ctrl+C is not a
+    /// shutdown command (the window is the UI). Splitting the loop keeps the CLI
+    /// behaviour above unchanged while giving the desktop a signal-free entry.
+    pub async fn run_until_shutdown(mut self) -> Result<(), ControlError> {
+        let listener = self
+            .listener
+            .take()
+            .ok_or_else(|| ControlError::new(codes::INTERNAL, "控制通道已经启动"))?;
+        let shared = self.shared.clone();
+        let accept = tokio::spawn(accept_loop(shared.clone(), listener, self.pipe.clone()));
+        let mut shutdown = shared.shutdown.subscribe();
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            if shutdown.changed().await.is_err() {
+                break;
+            }
+        }
+        // Stop accepting immediately, but do not wait for a blocked `connect()` or
+        // for connection I/O to finish: shutdown must not depend on an unfinished
+        // pipe operation. Aborting the accept task and letting the runtime close
+        // the instances is the documented order.
+        accept.abort();
+        let _ = accept.await;
+        // Cancel in-flight requests so a write stops before it commits. Their
+        // tasks may still be finishing; they are not awaited here.
+        let cancelled = shared.cancel_all_inflight();
+        if cancelled > 0 {
+            shared.say(format!(
+                "已请求取消 {cancelled} 个在途请求（写入在提交前停止）"
+            ));
+        }
+        if shared.connections.load(Ordering::SeqCst) > 0 {
+            shared.say("仍有连接未结束：立即关闭通道，客户端会看到通道已关闭");
+        }
+        if let Some(fatal) = shared.fatal.lock().ok().and_then(|guard| guard.clone()) {
+            return Err(fatal);
+        }
+        shared.say("本地控制通道已关闭；数据库和授权记录已保存在数据目录中");
+        Ok(())
+    }
+}
+
+/// Console commands available to the local user. This is the "user channel" that
+/// pairs, revokes and takes over; clients (including MCP) can never invoke it.
+#[derive(Clone)]
+pub struct HostConsole {
+    shared: Arc<Shared>,
+}
+
+impl HostConsole {
+    /// Multi-line status text.
+    pub fn status_text(&self) -> String {
+        let summary = HostReportSummary {
+            pipe: self.shared.pipe.clone(),
+            data_root: self.shared.data_root.clone(),
+            paired_clients: self
+                .shared
+                .registry
+                .lock()
+                .map(|registry| registry.len())
+                .unwrap_or(0),
+            paused: self.shared.is_paused(),
+            enabled: self.shared.is_enabled(),
+            connections: self.shared.connections.load(Ordering::SeqCst),
+            pending_pairing: self
+                .shared
+                .pairing
+                .lock()
+                .ok()
+                .and_then(|guard| match &*guard {
+                    PairingState::Pending(pending) => Some(pending.label.clone()),
+                    _ => None,
+                }),
+            started_at_ms: self.shared.started_at_ms,
+        };
+        let mut text = String::new();
+        text.push_str(&format!("数据目录：{}\n", summary.data_root.display()));
+        text.push_str(&format!("通道：{}\n", summary.pipe));
+        text.push_str(&format!(
+            "AI 控制入口：{}\n",
+            if summary.enabled {
+                "已启用"
+            } else {
+                "已关闭（执行 enable 后客户端才能配对或调用）"
+            }
+        ));
+        text.push_str(&format!("已配对客户端：{}\n", summary.paired_clients));
+        text.push_str(&format!(
+            "AI 控制：{}\n",
+            if summary.paused {
+                "已由用户接管（写入动作暂停）"
+            } else {
+                "正常"
+            }
+        ));
+        text.push_str(&format!("当前连接：{}\n", summary.connections));
+        text.push_str(&format!("在途请求：{}\n", self.inflight_count()));
+        match summary.pending_pairing {
+            Some(label) => text.push_str(&format!("等待批准的配对：{label}\n")),
+            None => text.push_str("等待批准的配对：无\n"),
+        }
+        text.push_str(&format!("启动时间（Unix 毫秒）：{}", summary.started_at_ms));
+        text
+    }
+
+    /// Number of requests still tracked. Exposed for `status` and tests: a
+    /// request that outlived its connection stays here until its use case
+    /// finishes, which is what makes revoke/takeover able to stop it.
+    pub fn inflight_count(&self) -> usize {
+        self.shared.inflight_count()
+    }
+
+    /// Paired clients, one per line, ids and labels only.
+    pub fn clients_text(&self) -> String {
+        let clients = self
+            .shared
+            .registry
+            .lock()
+            .map(|registry| registry.public_list())
+            .unwrap_or_default();
+        if clients.is_empty() {
+            return "尚无已配对客户端".to_owned();
+        }
+        let mut text = format!("已配对客户端（{}）：", clients.len());
+        for client in clients {
+            text.push_str(&format!(
+                "\n  {}  {}（{}）  配对于 {}",
+                client.client_id, client.label, client.kind, client.paired_at_ms
+            ));
+        }
+        text
+    }
+
+    /// Approve a pending pairing by the code shown on the client. Wrong codes are
+    /// counted; after [`PAIRING_MAX_ATTEMPTS`] the request is discarded so the code
+    /// space cannot be brute-forced within the window.
+    pub fn approve(&self, entered: &str) -> String {
+        self.approve_outcome(entered)
+            .unwrap_or_else(|message| message)
+    }
+
+    /// Approval with a machine-readable outcome, so the settings page can style a
+    /// refusal instead of parsing the message it just rendered.
+    pub fn approve_feedback(&self, entered: &str) -> ControlFeedback {
+        match self.approve_outcome(entered) {
+            Ok(message) => ControlFeedback::ok(message),
+            Err(message) => ControlFeedback::refused(message),
+        }
+    }
+
+    /// Shared approval implementation. `Err` carries the exact user text, never a
+    /// secret; the success path is the same text the CLI prints.
+    fn approve_outcome(&self, entered: &str) -> Result<String, String> {
+        let mut guard = match self.shared.pairing.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err("授权状态不可用，请重启管理器".to_owned()),
+        };
+        let PairingState::Pending(pending) = &mut *guard else {
+            return Err("当前没有等待批准的配对请求".to_owned());
+        };
+        if Instant::now() >= pending.expires_at {
+            let client_id = pending.client_id.clone();
+            *guard = PairingState::Decided {
+                client_id,
+                decision: PairState::Expired,
+                code: codes::PAIRING_EXPIRED,
+                message: "配对窗口已结束".to_owned(),
+            };
+            return Err("配对窗口已结束，请让客户端重新发起配对".to_owned());
+        }
+        if !secret::codes_match(&pending.code, entered) {
+            pending.attempts += 1;
+            if pending.attempts >= PAIRING_MAX_ATTEMPTS {
+                let message = "配对码连续错误，请求已作废".to_owned();
+                let client_id = pending.client_id.clone();
+                *guard = PairingState::Decided {
+                    client_id,
+                    decision: PairState::Denied,
+                    code: codes::PAIRING_FAILED,
+                    message: message.clone(),
+                };
+                return Err(format!("{message}；请让客户端重新发起配对"));
+            }
+            let remaining = PAIRING_MAX_ATTEMPTS - pending.attempts;
+            return Err(format!("配对码不正确（还可尝试 {remaining} 次）"));
+        }
+
+        // Copy what is needed and publish the approval only after the registry
+        // write succeeded. Ordering matters: the waiting connection reloads its
+        // record as soon as it observes `Approved`, so publishing first would
+        // let it see "approved but not stored".
+        let client_id = pending.client_id.clone();
+        let label = pending.label.clone();
+        let kind = pending.kind.clone();
+        let secret = pending.secret.clone();
+        let record = match ClientRecord::new(&client_id, &label, &kind, &secret, now_ms()) {
+            Ok(record) => record,
+            Err(error) => {
+                let message = error.message().to_owned();
+                *guard = PairingState::Decided {
+                    client_id,
+                    decision: PairState::Denied,
+                    code: codes::PAIRING_FAILED,
+                    message,
+                };
+                return Err(format!("无法保存授权：{}", error.render()));
+            }
+        };
+        let inserted = match self.shared.registry.lock() {
+            Ok(mut registry) => registry.insert(record),
+            Err(_) => Err(ControlError::new(codes::INTERNAL, "授权状态不可用")),
+        };
+        match inserted {
+            Ok(()) => {
+                *guard = PairingState::Decided {
+                    client_id: client_id.clone(),
+                    decision: PairState::Approved,
+                    code: codes::PAIRING_DENIED,
+                    message: String::new(),
+                };
+                drop(guard);
+                self.shared.say(format!(
+                    "已批准客户端 {label}（{kind}）长期操作全部虚拟机；撤销使用 revoke {client_id}"
+                ));
+                Ok(format!("已批准 {label}（{client_id}）"))
+            }
+            Err(error) => {
+                *guard = PairingState::Decided {
+                    client_id,
+                    decision: PairState::Denied,
+                    code: codes::PAIRING_FAILED,
+                    message: error.message().to_owned(),
+                };
+                Err(format!("无法批准配对：{}", error.render()))
+            }
+        }
+    }
+
+    /// Decline the pending pairing.
+    pub fn deny(&self) -> String {
+        self.deny_outcome().unwrap_or_else(|message| message)
+    }
+
+    /// Denial with a structured outcome for the settings page.
+    pub fn deny_feedback(&self) -> ControlFeedback {
+        match self.deny_outcome() {
+            Ok(message) => ControlFeedback::ok(message),
+            Err(message) => ControlFeedback::refused(message),
+        }
+    }
+
+    /// Shared decline implementation.
+    fn deny_outcome(&self) -> Result<String, String> {
+        let mut guard = match self.shared.pairing.lock() {
+            Ok(guard) => guard,
+            Err(_) => return Err("授权状态不可用，请重启管理器".to_owned()),
+        };
+        let PairingState::Pending(pending) = &*guard else {
+            return Err("当前没有等待批准的配对请求".to_owned());
+        };
+        let client_id = pending.client_id.clone();
+        let label = pending.label.clone();
+        *guard = PairingState::Decided {
+            client_id,
+            decision: PairState::Denied,
+            code: codes::PAIRING_DENIED,
+            message: "用户拒绝了配对请求".to_owned(),
+        };
+        Ok(format!("已拒绝 {label} 的配对请求"))
+    }
+
+    /// Open the control entry. Pairing and calls are refused until this runs.
+    ///
+    /// Nothing is persisted: a later host start is closed again, so a forgotten
+    /// `enable` cannot leave the AI entry open across sessions.
+    pub fn enable(&self) -> String {
+        let was_enabled = self.shared.set_enabled(true);
+        let text = if was_enabled {
+            "AI 控制入口已经启用（无需重复操作）".to_owned()
+        } else {
+            "已启用 AI 控制入口；仍需逐个客户端由用户输入配对码授权".to_owned()
+        };
+        self.shared.say(&text);
+        text
+    }
+
+    /// Close the control entry, cancelling in-flight work. Existing grants stay
+    /// on disk but cannot be used until the user enables the entry again.
+    pub fn disable(&self) -> String {
+        let was_enabled = self.shared.set_enabled(false);
+        let cancelled = self.shared.cancel_all_inflight();
+        let text = if was_enabled {
+            format!("AI 控制入口已关闭；已请求取消 {cancelled} 个在途请求（写入在提交前停止）")
+        } else {
+            "AI 控制入口本就关闭".to_owned()
+        };
+        self.shared.say(&text);
+        text
+    }
+
+    /// Revoke one client or every client.
+    ///
+    /// Revocation removes the secret and cancels in-flight work immediately; the
+    /// connection is closed by its own loop because the next authorization check
+    /// fails. A later reconnect can still request pairing, and a new approval
+    /// clears the revocation marker.
+    ///
+    /// A failed write is reported as a failure: the registry keeps the previous
+    /// state in memory and on disk, so the console must not claim "revoked".
+    pub fn revoke(&self, target: &str) -> String {
+        self.revoke_outcome(target).1
+    }
+
+    /// Revocation with a structured outcome for the settings page.
+    pub fn revoke_feedback(&self, target: &str) -> ControlFeedback {
+        let (ok, message) = self.revoke_outcome(target);
+        if ok {
+            ControlFeedback::ok(message)
+        } else {
+            ControlFeedback::refused(message)
+        }
+    }
+
+    /// Shared revocation implementation. The second value is the exact user
+    /// text; the flag says whether the grant file was actually replaced.
+    fn revoke_outcome(&self, target: &str) -> (bool, String) {
+        let removed_ids = match self.shared.registry.lock() {
+            Ok(mut registry) => {
+                if target == "all" {
+                    match registry.revoke_all() {
+                        Ok(0) => return (false, "当前没有已配对客户端".to_owned()),
+                        Ok(count) => return (true, self.after_revoke(None, count)),
+                        Err(error) => {
+                            return (
+                                false,
+                                format!(
+                                    "撤销失败，授权未被修改（内存与磁盘保持一致）：{}",
+                                    error.render()
+                                ),
+                            );
+                        }
+                    }
+                }
+                match registry.revoke(target) {
+                    Ok(true) => vec![target.to_owned()],
+                    Ok(false) => return (false, format!("没有找到客户端 {target}")),
+                    Err(error) => {
+                        return (
+                            false,
+                            format!(
+                                "撤销失败，授权未被修改（内存与磁盘保持一致）：{}",
+                                error.render()
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(_) => return (false, "授权状态不可用，请重启管理器".to_owned()),
+        };
+        (true, self.after_revoke(Some(&removed_ids), 1))
+    }
+
+    /// Shared post-revoke step: cancel the affected requests and report it.
+    fn after_revoke(&self, removed_ids: Option<&[String]>, removed: usize) -> String {
+        let cancelled = match removed_ids {
+            Some(ids) => ids
+                .iter()
+                .map(|id| self.shared.cancel_client_inflight(id))
+                .sum(),
+            None => self.shared.cancel_all_inflight(),
+        };
+        let text = format!(
+            "已撤销 {removed} 个客户端的授权；已请求取消 {cancelled} 个在途请求。重新配对需要用户再次确认"
+        );
+        self.shared.say(&text);
+        text
+    }
+
+    /// Pause AI writes and cancel in-flight requests (the user takes over).
+    pub fn takeover(&self) -> String {
+        if let Ok(mut paused) = self.shared.paused.lock() {
+            *paused = true;
+        }
+        let cancelled = self.shared.cancel_all_inflight();
+        let text = format!(
+            "已接管控制：AI 写入动作暂停，已请求取消 {cancelled} 个在途请求（写入在提交前停止）；读取仍可用"
+        );
+        self.shared.say(&text);
+        text
+    }
+
+    /// Resume AI writes after a takeover.
+    pub fn resume_control(&self) -> String {
+        if let Ok(mut paused) = self.shared.paused.lock() {
+            *paused = false;
+        }
+        let text = "已恢复 AI 控制（授权范围保持不变）".to_owned();
+        self.shared.say(&text);
+        text
+    }
+
+    /// Ask the host loop to stop.
+    pub fn request_shutdown(&self) -> String {
+        self.shared.say("收到关闭请求，正在关闭控制通道…");
+        let _ = self.shared.shutdown.send_replace(true);
+        "正在关闭控制通道".to_owned()
+    }
+
+    /// Run the terminal user channel until `quit` or end of input.
+    ///
+    /// End of input means the user channel is gone: the grant database stays on
+    /// disk, but nobody can approve a pairing, revoke a grant or take over through
+    /// this host any more. Keeping the entry enabled would leave already-paired
+    /// clients able to call with no local place to stop them, so EOF requests
+    /// shutdown and the host stops accepting. This also covers `host` started
+    /// without a console (stdin already closed): no user channel, no host.
+    ///
+    /// Returns `true` when the user typed `quit`; both paths end the run loop.
+    pub async fn serve_user_channel<R, F>(&self, input: R, mut output: F) -> bool
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+        F: FnMut(&str),
+    {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut lines = input.lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => match crate::console::parse(&line) {
+                    Ok(None) => {}
+                    Ok(Some(command)) => {
+                        let quit = command == ConsoleCommand::Quit;
+                        output(&self.execute(command));
+                        if quit {
+                            return true;
+                        }
+                    }
+                    Err(message) => output(&message),
+                },
+                Ok(None) => {
+                    output("输入已结束：用户通道消失，正在关闭控制通道（授权记录仍保留在磁盘上）");
+                    let _ = self.request_shutdown();
+                    return false;
+                }
+                Err(error) => {
+                    output(&format!("读取用户输入失败：{error}；正在关闭控制通道"));
+                    let _ = self.request_shutdown();
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Human text for a pending pairing (used after the notice).
+    pub fn pending_notice(&self) -> Option<String> {
+        self.shared
+            .pairing
+            .lock()
+            .ok()
+            .and_then(|guard| match &*guard {
+                PairingState::Pending(pending) => Some(format!(
+                    "配对请求：{}（自报类型 {}）已连接到管理器；请核对客户端显示的配对码后输入",
+                    pending.label, pending.kind
+                )),
+                _ => None,
+            })
+    }
+
+    /// Structured state for the native settings page and the status bar.
+    ///
+    /// The channel is "running" here by construction: this console only exists
+    /// while the host thread owns the pipe. The service wrapper overrides the
+    /// state when the thread died, so a dead host cannot look alive.
+    pub fn snapshot(&self) -> ControlHostSnapshot {
+        let now = Instant::now();
+        let (pending_pairing, clients) =
+            match (self.shared.pairing.lock(), self.shared.registry.lock()) {
+                (Ok(pairing), Ok(registry)) => {
+                    let pending = match &*pairing {
+                        PairingState::Pending(pending) if pending.expires_at > now => {
+                            Some(PendingPairingInfo {
+                                label: pending.label.clone(),
+                                kind: pending.kind.clone(),
+                                // Round up so a visible "1 秒" never means "already
+                                // expired" to the person reading it.
+                                expires_in_seconds: (pending.expires_at - now).as_secs().max(1),
+                            })
+                        }
+                        _ => None,
+                    };
+                    let clients = registry
+                        .public_list()
+                        .into_iter()
+                        .map(|client| PairedClientInfo {
+                            client_id: client.client_id,
+                            label: client.label,
+                            kind: client.kind,
+                            paired_at_ms: client.paired_at_ms,
+                        })
+                        .collect::<Vec<_>>();
+                    (pending, clients)
+                }
+                // A poisoned lock means a panic while holding it. The page must show
+                // "nothing known" rather than an invented client list.
+                _ => (None, Vec::new()),
+            };
+        ControlHostSnapshot {
+            channel: ControlChannelState::Running,
+            enabled: self.shared.is_enabled(),
+            paused: self.shared.is_paused(),
+            connections: self.shared.connections.load(Ordering::SeqCst),
+            inflight: self.shared.inflight_count(),
+            paired_clients: clients.len(),
+            pending_pairing,
+            clients,
+        }
+    }
+
+    /// Enable with a structured outcome.
+    pub fn enable_feedback(&self) -> ControlFeedback {
+        ControlFeedback::ok(self.enable())
+    }
+
+    /// Disable with a structured outcome.
+    pub fn disable_feedback(&self) -> ControlFeedback {
+        ControlFeedback::ok(self.disable())
+    }
+
+    /// One-click stop with a structured outcome.
+    pub fn takeover_feedback(&self) -> ControlFeedback {
+        ControlFeedback::ok(self.takeover())
+    }
+
+    /// Resume with a structured outcome.
+    pub fn resume_feedback(&self) -> ControlFeedback {
+        ControlFeedback::ok(self.resume_control())
+    }
+
+    /// Client snippet for a local MCP client.
+    ///
+    /// The snippet always carries the data root the host actually serves. The pipe
+    /// name is derived from that root and the user-scoped token, so a snippet
+    /// without it would silently target the default root and every tool call would
+    /// fail with `MANAGER_UNAVAILABLE` for an isolated or portable data directory.
+    pub fn client_config(&self) -> ControlClientConfig {
+        client_config_for_executable(std::env::current_exe().ok(), &self.shared.data_root)
+    }
+
+    /// `taovm-cli pair` invocation for this manager's canonical root.
+    ///
+    /// Shared by the startup banner and the pairing-expiry/retry hints so a user
+    /// copying a hint always gets the same data root the manager serves. The path is
+    /// quoted, which keeps spaces and Chinese characters intact.
+    pub fn pair_hint(&self) -> String {
+        crate::pipe::cli_pair_hint(&self.shared.data_root)
+    }
+
+    /// Run a parsed console command. Shared by the CLI loop and tests so the
+    /// text users see is the text tests assert on.
+    pub fn execute(&self, command: ConsoleCommand) -> String {
+        match command {
+            ConsoleCommand::Status => self.status_text(),
+            ConsoleCommand::Clients => self.clients_text(),
+            ConsoleCommand::Approve(code) => self.approve(&code),
+            ConsoleCommand::Deny => self.deny(),
+            ConsoleCommand::Enable => self.enable(),
+            ConsoleCommand::Disable => self.disable(),
+            ConsoleCommand::Revoke(target) => self.revoke(&target),
+            ConsoleCommand::Takeover => self.takeover(),
+            ConsoleCommand::Resume => self.resume_control(),
+            ConsoleCommand::Quit => self.request_shutdown(),
+            ConsoleCommand::Help => console_help(),
+        }
+    }
+}
+
+/// Console help text. Kept next to the parser so a new command cannot be added
+/// without documenting it.
+pub fn console_help() -> String {
+    [
+        "控制通道命令：",
+        "  enable              打开 AI 控制入口（每次启动默认关闭）",
+        "  disable             关闭入口并请求取消在途请求（授权保留）",
+        "  status              显示数据目录、入口、连接、授权与接管状态",
+        "  clients             列出已配对客户端",
+        "  revoke <id|all>     撤销一个或全部客户端授权（立即生效）",
+        "  takeover            用户接管：暂停 AI 写入并请求取消在途请求",
+        "  resume              恢复 AI 写入（入口仍需处于 enable）",
+        "  <配对码>            批准等待中的配对请求（配对码显示在客户端窗口）",
+        "  deny                拒绝等待中的配对请求",
+        "  quit                关闭管理器",
+    ]
+    .join("\n")
+}
+
+/// Executable name of the local MCP server next to the desktop/CLI binary.
+const MCP_EXECUTABLE: &str = if cfg!(windows) {
+    "taovm-mcp.exe"
+} else {
+    "taovm-mcp"
+};
+
+/// Build the MCP client snippet for the directory of the running binary.
+///
+/// Why derive it at runtime instead of storing an install path: the desktop, CLI
+/// and MCP server are built as siblings, and a path recorded at build time would
+/// be wrong for a portable/relocated build. A missing sibling is reported as an
+/// explicit placeholder rather than a plausible-looking path that cannot launch.
+///
+/// Why always pass `--data-root`: the control pipe name is derived from the data
+/// root, so a snippet without it only works for the platform default. For an
+/// isolated `--data-dir`/`--data-root` run the copied configuration would connect
+/// to nothing.
+pub fn client_config_for_executable(
+    current: Option<PathBuf>,
+    data_root: &Path,
+) -> ControlClientConfig {
+    let candidate = current
+        .as_ref()
+        .and_then(|path| path.parent())
+        .map(|dir| dir.join(MCP_EXECUTABLE));
+    let command = candidate.filter(|path| path.is_file());
+    let command_text = command
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| format!("<TaoVM 安装目录>\\{MCP_EXECUTABLE}"));
+    let root = crate::pipe::canonical_root(data_root).unwrap_or_else(|_| {
+        // The directory may be gone (a stale startup failure). Still avoid handing
+        // another process a relative path: resolve it against this process's cwd,
+        // which is the only working directory known here.
+        if data_root.is_absolute() {
+            data_root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(data_root))
+                .unwrap_or_else(|_| data_root.to_path_buf())
+        }
+    });
+    let root_text = root.display().to_string();
+    let document = json!({
+        "mcpServers": {
+            "taovm": {
+                "command": command_text,
+                "args": ["--stdio", "--data-root", root_text],
+            }
+        }
+    });
+    ControlClientConfig {
+        command: command.as_ref().map(|path| path.display().to_string()),
+        data_root: root_text,
+        json: serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_owned()),
+    }
+}
+
+/// Accept loop. Owns the listening instance and creates the next one after each
+/// accepted connection so a new client never waits for a running request.
+async fn accept_loop(
+    shared: Arc<Shared>,
+    mut listener: PipeServer,
+    pipe_name: String,
+) -> Result<(), ControlError> {
+    let mut shutdown = shared.shutdown.subscribe();
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+            connected = listener.connect() => {
+                if let Err(error) = connected {
+                    let failure = ControlError::new(
+                        codes::MANAGER_UNAVAILABLE,
+                        format!("控制通道接受连接失败：{error}"),
+                    );
+                    record_fatal(&shared, &failure);
+                    return Err(failure);
+                }
+                // Create the next instance before handing this one to a task, so
+                // a second client does not have to wait for a running request.
+                let next = match pipe::bind_next_server_pipe(&pipe_name) {
+                    Ok(next) => next,
+                    Err(error) => {
+                        record_fatal(&shared, &error);
+                        return Err(error);
+                    }
+                };
+                let previous = std::mem::replace(&mut listener, next);
+                let current = shared.connections.fetch_add(1, Ordering::SeqCst);
+                if current >= MAX_CONNECTIONS {
+                    shared.connections.fetch_sub(1, Ordering::SeqCst);
+                    shared.say(format!(
+                        "拒绝新连接：同时连接数已达 {MAX_CONNECTIONS} 上限"
+                    ));
+                    // Dropping the connected instance closes it without frames,
+                    // which the client reports as "manager closed the channel".
+                    continue;
+                }
+                let task = shared.clone();
+                tokio::spawn(async move {
+                    handle_connection(previous, task).await;
+                });
+            }
+        }
+    }
+}
+
+/// Record the first fatal accept error so `run` can return it after shutdown.
+fn record_fatal(shared: &Shared, error: &ControlError) {
+    shared.say(format!("控制通道停止接受连接：{}", error.render()));
+    if let Ok(mut guard) = shared.fatal.lock()
+        && guard.is_none()
+    {
+        *guard = Some(error.clone());
+    }
+    let _ = shared.shutdown.send_replace(true);
+}
+
+/// One connection: handshake, optional pairing, then sequential requests.
+///
+/// The connection counter is incremented by the accept loop (before the task is
+/// spawned) and decremented here, so the limit reflects accepted connections
+/// rather than only the ones that have finished their handshake.
+async fn handle_connection(stream: PipeServer, shared: Arc<Shared>) {
+    let (read_half, write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+    let mut writer = write_half;
+    match session(&mut reader, &mut writer, shared.clone()).await {
+        Ok(()) => {}
+        Err(error) => {
+            // Client-facing failures are expected (unauthorized, malformed, closed
+            // by peer). Only surface them when they carry information the user
+            // needs; a clean EOF is not noise.
+            if error.code() != codes::BAD_FRAME {
+                shared.say(format!("连接结束：{}", error.render()));
+            }
+        }
+    }
+    shared.connections.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Read one frame with a deadline. `Ok(None)` is a clean disconnect.
+async fn read_timed<T, R>(reader: &mut R, limit: Duration) -> Result<Option<T>, ControlError>
+where
+    T: serde::de::DeserializeOwned,
+    R: AsyncBufRead + Unpin,
+{
+    match timeout(limit, read_frame(reader)).await {
+        Ok(result) => result,
+        Err(_) => Err(ControlError::new(codes::TIMEOUT, "等待对端消息超时")
+            .with_hint("重新发起请求；管理器会关闭长时间空闲的连接")),
+    }
+}
+
+/// Send a `bye` frame and return the error. Clients show the structured error
+/// instead of a bare "connection closed".
+async fn fail<W>(writer: &mut W, error: ControlError) -> ControlError
+where
+    W: AsyncWrite + Unpin,
+{
+    let _ = write_frame(
+        writer,
+        &ServerFrame::Bye {
+            error: error.clone(),
+        },
+    )
+    .await;
+    error
+}
+
+/// Run the handshake. Returns an authenticated session; the pairing branch stays
+/// on the same connection until the user decides.
+async fn session<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    shared: Arc<Shared>,
+) -> Result<(), ControlError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Some(ClientFrame::Hello {
+        v,
+        client_id,
+        client_nonce,
+        label,
+        kind,
+        channel_proof,
+    }) = read_timed(reader, HANDSHAKE_TIMEOUT).await?
+    else {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "连接必须先发送 hello"),
+        )
+        .await);
+    };
+    if v != PROTOCOL_VERSION {
+        return Err(fail(
+            writer,
+            ControlError::new(
+                codes::PROTOCOL_MISMATCH,
+                format!("协议版本 {v} 与服务端 {PROTOCOL_VERSION} 不一致"),
+            ),
+        )
+        .await);
+    }
+    let Some(client_id) = crate::wire::canonical_client_id(&client_id) else {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "客户端标识必须是规范 UUID"),
+        )
+        .await);
+    };
+    if !is_nonce(&client_nonce) {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "客户端随机数格式不正确"),
+        )
+        .await);
+    }
+    if parse_client_kind(&kind).is_none() {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "客户端类型必须是 cli 或 mcp"),
+        )
+        .await);
+    }
+    // User identity gate before anything else: the client must prove it can
+    // decrypt this Windows user's DPAPI channel token. Another account cannot
+    // produce this proof even if it reaches the pipe, and it must not learn
+    // whether the entry is enabled from the failure.
+    let expected_channel =
+        crate::pipe::channel_proof(&shared.channel_token, &client_id, &client_nonce)?;
+    if !proof_matches(&expected_channel, &channel_proof) {
+        return Err(fail(
+            writer,
+            ControlError::new(
+                codes::CHANNEL_USER_MISMATCH,
+                "客户端无法证明与本管理器属于同一 Windows 用户",
+            )
+            .with_hint(
+                "通道令牌由创建数据根的用户通过 DPAPI 保护；请用同一 Windows 账户启动客户端，\
+                 或检查是否连接了另一个用户的数据根",
+            ),
+        )
+        .await);
+    }
+    let label = normalize_label(&label);
+    let server_nonce = fresh_nonce()?;
+
+    // Default closed: running the manager does not open the AI entry. Checking
+    // here (after our hello, before any challenge) gives the client a precise
+    // error it can show the user instead of a dropped pipe.
+    if !shared.is_enabled() {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口未启用")
+                .with_hint(
+                    "请本机用户在 TaoVM 设置 → AI 与 MCP 中启用控制通道（或 taovm-cli host 窗口执行 enable）；启用后仍需逐个客户端配对",
+                ),
+        )
+        .await);
+    }
+
+    match shared.authorization(&client_id) {
+        ClientAuthorization::Paired {
+            label,
+            kind,
+            paired_at_ms,
+        } => {
+            write_frame(
+                writer,
+                &ServerFrame::Challenge {
+                    server_nonce: server_nonce.clone(),
+                    protocol: PROTOCOL_VERSION,
+                },
+            )
+            .await?;
+            let Some(ClientFrame::Auth { proof }) = read_timed(reader, HANDSHAKE_TIMEOUT).await?
+            else {
+                return Err(
+                    fail(writer, ControlError::new(codes::BAD_FRAME, "期望认证消息")).await,
+                );
+            };
+            let secret = {
+                let registry = shared
+                    .registry
+                    .lock()
+                    .map_err(|_| ControlError::new(codes::INTERNAL, "授权状态不可用"))?;
+                let record = registry
+                    .get(&client_id)
+                    .ok_or_else(|| ControlError::new(codes::PAIRING_REQUIRED, "客户端未配对"))?;
+                record.secret_bytes()?
+            };
+            let expected = auth_proof(&secret, &client_id, &client_nonce, &server_nonce)?;
+            if !proof_matches(&expected, &proof) {
+                return Err(fail(
+                    writer,
+                    ControlError::new(codes::PAIRING_REQUIRED, "配对凭据校验失败")
+                        .with_hint("客户端身份文件与管理器记录不一致；撤销后重新配对"),
+                )
+                .await);
+            }
+            write_frame(
+                writer,
+                &ServerFrame::Ready {
+                    client_id: client_id.clone(),
+                },
+            )
+            .await?;
+            let session = Session {
+                client_id,
+                label,
+                kind: parse_client_kind(&kind)
+                    .ok_or_else(|| ControlError::new(codes::INTERNAL, "客户端类型无效"))?,
+                paired_at_ms,
+            };
+            request_loop(reader, writer, &shared, session).await
+        }
+        // A revoked client is not dead-ended: it can ask for pairing again, and a
+        // new user approval clears the marker. The `revoked` flag lets a plain
+        // call report the precise reason instead of "never paired".
+        ClientAuthorization::Revoked => {
+            write_frame(
+                writer,
+                &ServerFrame::Unpaired {
+                    reason: "授权已被用户撤销；重新批准后可继续".to_owned(),
+                    server_nonce: server_nonce.clone(),
+                    revoked: true,
+                },
+            )
+            .await?;
+            pairing_phase(
+                reader,
+                writer,
+                &shared,
+                &client_id,
+                &label,
+                &kind,
+                &server_nonce,
+            )
+            .await
+        }
+        ClientAuthorization::Unknown => {
+            write_frame(
+                writer,
+                &ServerFrame::Unpaired {
+                    reason: "本客户端尚未配对".to_owned(),
+                    server_nonce: server_nonce.clone(),
+                    revoked: false,
+                },
+            )
+            .await?;
+            pairing_phase(
+                reader,
+                writer,
+                &shared,
+                &client_id,
+                &label,
+                &kind,
+                &server_nonce,
+            )
+            .await
+        }
+    }
+}
+
+/// One-time pairing on the same connection.
+///
+/// The pending request is tied to this connection: if it disconnects, the entry
+/// is dropped and the code cannot be approved later. Approval writes the registry
+/// (one grant for all current and future machines) and the connection continues as
+/// an authenticated session without reconnecting.
+#[allow(clippy::too_many_arguments)]
+async fn pairing_phase<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    shared: &Arc<Shared>,
+    client_id: &str,
+    label: &str,
+    kind: &str,
+    server_nonce: &str,
+) -> Result<(), ControlError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Some(ClientFrame::Pair {
+        server_nonce: echoed,
+        client_id: pair_id,
+        secret,
+        // The hello frame's label is used (normalized once); the pairing message
+        // repeats it only so a human can compare both sides when debugging.
+        label: _repeated_label,
+        kind: pair_kind,
+    }) = read_timed(reader, PAIRING_TTL).await?
+    else {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::PAIRING_REQUIRED, "等待配对请求失败").with_hint(format!(
+                "客户端运行 {} 重新发起配对",
+                pipe::cli_pair_hint(&shared.data_root)
+            )),
+        )
+        .await);
+    };
+    if echoed != server_nonce || pair_id != client_id {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "配对消息与本连接不一致")
+                .with_hint("重新发起配对；过期的配对消息不会被接受"),
+        )
+        .await);
+    }
+    if pair_kind != kind {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "配对消息中的客户端类型不一致"),
+        )
+        .await);
+    }
+    let Some(secret_bytes) = secret::from_hex(&secret) else {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "配对密钥格式不正确"),
+        )
+        .await);
+    };
+    if secret_bytes.len() != secret::SECRET_BYTES {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "配对密钥长度不正确"),
+        )
+        .await);
+    }
+
+    let code = secret::new_pairing_code()?;
+    // Decide under the lock, but never await while holding it: a mutex guard is
+    // not `Send`, and holding it across the acknowledgement would also stall the
+    // console while a pipe write is blocked.
+    let busy = {
+        let mut guard = shared
+            .pairing
+            .lock()
+            .map_err(|_| ControlError::new(codes::INTERNAL, "授权状态不可用"))?;
+        if matches!(*guard, PairingState::Pending(_)) {
+            true
+        } else {
+            *guard = PairingState::Pending(PendingPairing {
+                client_id: client_id.to_owned(),
+                label: normalize_label(label),
+                kind: kind.to_owned(),
+                secret: Zeroizing::new(secret),
+                code: code.clone(),
+                expires_at: Instant::now() + PAIRING_TTL,
+                attempts: 0,
+            });
+            false
+        }
+    };
+    if busy {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::PAIRING_BUSY, "已有另一个配对请求等待用户批准")
+                .with_hint("等用户在管理器中处理当前请求后再配对"),
+        )
+        .await);
+    }
+    write_frame(
+        writer,
+        &ServerFrame::PairPending {
+            code: code.to_string(),
+            expires_in_ms: PAIRING_TTL.as_millis() as u64,
+        },
+    )
+    .await?;
+    shared.say(format!(
+        "配对请求：{label}（自报类型 {kind}）请求长期操作全部虚拟机；请在客户端查看配对码后输入本窗口"
+    ));
+
+    let deadline = Instant::now() + PAIRING_TTL;
+    loop {
+        // The user may disable the entry while a pairing request is waiting.
+        if !shared.is_enabled() {
+            shared.abandon_pairing(client_id);
+            return Err(fail(
+                writer,
+                ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口已由用户关闭")
+                    .with_hint("重新 enable 后再发起配对"),
+            )
+            .await);
+        }
+        match shared.pairing_verdict(client_id) {
+            PairingVerdict::Pending => {}
+            PairingVerdict::Approved => {
+                write_frame(
+                    writer,
+                    &ServerFrame::PairState {
+                        state: PairState::Approved,
+                    },
+                )
+                .await?;
+                // Reload the approved record so the session uses the name the
+                // user actually saw, not the per-request claim.
+                let session = match shared.authorization(client_id) {
+                    ClientAuthorization::Paired {
+                        label,
+                        kind,
+                        paired_at_ms,
+                    } => Session {
+                        client_id: client_id.to_owned(),
+                        label,
+                        kind: parse_client_kind(&kind)
+                            .ok_or_else(|| ControlError::new(codes::INTERNAL, "客户端类型无效"))?,
+                        paired_at_ms,
+                    },
+                    _ => {
+                        return Err(fail(
+                            writer,
+                            ControlError::new(codes::AUTHORIZATION_REVOKED, "配对在批准后立即失效"),
+                        )
+                        .await);
+                    }
+                };
+                return request_loop(reader, writer, shared, session).await;
+            }
+            PairingVerdict::Denied { code, message } => {
+                let _ = write_frame(
+                    writer,
+                    &ServerFrame::PairState {
+                        state: PairState::Denied,
+                    },
+                )
+                .await;
+                shared.say(format!("配对未通过：{message}"));
+                return Err(fail(writer, ControlError::new(code, message)).await);
+            }
+            PairingVerdict::Expired => {
+                let _ = write_frame(
+                    writer,
+                    &ServerFrame::PairState {
+                        state: PairState::Expired,
+                    },
+                )
+                .await;
+                shared.say("配对请求超时，已作废");
+                return Err(fail(
+                    writer,
+                    ControlError::new(codes::PAIRING_EXPIRED, "配对窗口已结束").with_hint(format!(
+                        "重新运行 {}，并在两分钟内由用户在管理器窗口输入配对码",
+                        pipe::cli_pair_hint(&shared.data_root)
+                    )),
+                )
+                .await);
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = write_frame(
+                writer,
+                &ServerFrame::PairState {
+                    state: PairState::Expired,
+                },
+            )
+            .await;
+            shared.abandon_pairing(client_id);
+            return Err(fail(
+                writer,
+                ControlError::new(codes::PAIRING_EXPIRED, "配对窗口已结束"),
+            )
+            .await);
+        }
+        // Read the client's poll (or notice a disconnect), then loop. The polling
+        // interval bounds how quickly the user's decision reaches the client.
+        match read_timed(reader, PAIRING_POLL).await {
+            Ok(Some(ClientFrame::PairPoll)) => {}
+            Ok(Some(_)) => {
+                shared.abandon_pairing(client_id);
+                return Err(fail(
+                    writer,
+                    ControlError::new(codes::BAD_FRAME, "配对期间只接受 pair_poll"),
+                )
+                .await);
+            }
+            Ok(None) => {
+                shared.abandon_pairing(client_id);
+                return Err(ControlError::new(codes::BAD_FRAME, "客户端在配对期间断开"));
+            }
+            Err(error) if error.code() == codes::TIMEOUT => {}
+            Err(error) => {
+                shared.abandon_pairing(client_id);
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Sequential request loop. Only one request runs at a time; the reader is used
+/// concurrently to observe `cancel` for that request.
+async fn request_loop<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    shared: &Arc<Shared>,
+    session: Session,
+) -> Result<(), ControlError>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut next_sequence: u64 = 1;
+    loop {
+        let frame = match read_timed(reader, IDLE_TIMEOUT).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Ok(()),
+            Err(error) if error.code() == codes::TIMEOUT => {
+                return Err(fail(writer, error).await);
+            }
+            Err(error) => return Err(fail(writer, error).await),
+        };
+        let (n, op, args) = match frame {
+            ClientFrame::Request { n, op, args } => (n, op, args),
+            // A stray cancel with no running request is harmless; acknowledging
+            // nothing keeps the client's state machine simple.
+            ClientFrame::Cancel { .. } => continue,
+            _ => {
+                return Err(fail(
+                    writer,
+                    ControlError::new(codes::BAD_FRAME, "认证后只接受 request 或 cancel"),
+                )
+                .await);
+            }
+        };
+        if n != next_sequence {
+            return Err(fail(
+                writer,
+                ControlError::new(
+                    codes::BAD_FRAME,
+                    format!("请求序号不连续：期望 {next_sequence}，收到 {n}"),
+                )
+                .with_hint("同一连接上的请求序号必须从 1 开始逐次递增，防止重放"),
+            )
+            .await);
+        }
+        next_sequence += 1;
+
+        // The user may close the entry while a connection is open. Closing the
+        // connection (instead of silently serving reads) keeps "entry closed"
+        // unambiguous for the client.
+        if !shared.is_enabled() {
+            return Err(fail(
+                writer,
+                ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口已由用户关闭")
+                    .with_hint("请用户在 TaoVM 设置 → AI 与 MCP 中重新启用，然后重新连接"),
+            )
+            .await);
+        }
+
+        // Revocation may have happened while this connection was idle.
+        let authorization = shared.authorization(&session.client_id);
+        let (label, kind, paired_at_ms) = match authorization {
+            ClientAuthorization::Paired {
+                label,
+                kind,
+                paired_at_ms,
+            } => (label, kind, paired_at_ms),
+            ClientAuthorization::Revoked | ClientAuthorization::Unknown => {
+                shared.abandon_pairing(&session.client_id);
+                return Err(fail(
+                    writer,
+                    ControlError::new(codes::AUTHORIZATION_REVOKED, "该客户端的授权已被用户撤销"),
+                )
+                .await);
+            }
+        };
+        let session = Session {
+            client_id: session.client_id.clone(),
+            label,
+            kind: parse_client_kind(&kind)
+                .ok_or_else(|| ControlError::new(codes::INTERNAL, "客户端类型无效"))?,
+            paired_at_ms,
+        };
+
+        let Some(operation) = ControlOp::parse(&op) else {
+            write_frame(
+                writer,
+                &ServerFrame::Response {
+                    n,
+                    ok: false,
+                    data: json!(null),
+                    error: Some(
+                        ControlError::new(
+                            codes::UNKNOWN_OPERATION,
+                            format!("不支持的操作 `{op}`"),
+                        )
+                        .with_hint("用 control_status 查看可用操作；破坏性、共享目录与任意命令不在控制接口范围内"),
+                    ),
+                },
+            )
+            .await?;
+            continue;
+        };
+
+        let reply = run_request(reader, shared, &session, n, operation, args).await;
+        match reply {
+            RequestReply::Done(outcome) => {
+                let (ok, data, error) = match outcome {
+                    Ok(value) => (true, value, None),
+                    Err(error) => (false, json!(null), Some(error)),
+                };
+                write_frame(writer, &ServerFrame::Response { n, ok, data, error }).await?;
+            }
+            RequestReply::InDoubt(error) => {
+                // The use case is still finishing after we stopped waiting. Report
+                // the timeout/cancel, then close the connection: allowing another
+                // write here would permit two commits in unknown order, and the
+                // request stays tracked so revoke/takeover can still stop it.
+                let _ = write_frame(
+                    writer,
+                    &ServerFrame::Response {
+                        n,
+                        ok: false,
+                        data: json!(null),
+                        error: Some(error.clone()),
+                    },
+                )
+                .await;
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// How a request ended relative to this connection.
+enum RequestReply {
+    /// The use case returned; the connection may serve the next request.
+    Done(Result<serde_json::Value, ControlError>),
+    /// We stopped waiting (deadline, disconnect, protocol violation). The use case
+    /// may still be running, so the connection must close and the in-flight entry
+    /// stays registered until the task actually finishes.
+    InDoubt(ControlError),
+}
+
+/// Execute one request on the blocking pool and watch for cancellation.
+///
+/// The manager API is synchronous by design (see `WorkbenchBackend`), so the call
+/// runs on `spawn_blocking`. While it runs, the connection keeps reading: a
+/// `cancel` frame, a disconnect or the deadline sets the shared token, which the
+/// use case checks at its next safe point (the host probe checks between scripts
+/// and hashing chunks).
+async fn run_request<R>(
+    reader: &mut R,
+    shared: &Arc<Shared>,
+    session: &Session,
+    sequence: u64,
+    operation: ControlOp,
+    args: serde_json::Value,
+) -> RequestReply
+where
+    R: AsyncBufRead + Unpin,
+{
+    let cancel = CancelToken::new();
+    shared.register_inflight(&session.client_id, sequence, &cancel);
+    let context = DispatchContext {
+        backend: shared.backend.clone(),
+        registry: shared.registry.clone(),
+        caller: Caller {
+            client_id: session.client_id.clone(),
+            label: session.label.clone(),
+            kind: session.kind,
+            paired_at_ms: session.paired_at_ms,
+        },
+        cancel: cancel.clone(),
+        enabled: shared.is_enabled(),
+        paused: shared.is_paused(),
+        probe_gate: shared.probe_gate.clone(),
+    };
+
+    let work = tokio::task::spawn_blocking(move || dispatch(operation, args, &context));
+    let deadline = tokio::time::Instant::now() + MAX_REQUEST_TIMEOUT;
+    let mut work = work;
+    // `Some(error)` means we stopped waiting while the use case may still run.
+    let mut stopped_early: Option<ControlError> = None;
+    let outcome: Result<serde_json::Value, ControlError> = loop {
+        tokio::select! {
+            joined = &mut work => {
+                break match joined {
+                    Ok(Ok(value)) => Ok(value),
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(ControlError::new(
+                        codes::INTERNAL,
+                        format!("请求执行任务异常终止：{error}"),
+                    )),
+                };
+            }
+            next = read_timed(reader, MAX_REQUEST_TIMEOUT) => {
+                match next {
+                    Ok(Some(ClientFrame::Cancel { n })) if n == sequence => {
+                        cancel.cancel();
+                        // Recorded for the user: "one-click stop AI control" needs
+                        // evidence of what was stopped. The MCP SDK drops the
+                        // response for a cancelled request, so this console line is
+                        // the observable confirmation that the token was set while
+                        // the use case was still running.
+                        shared.say(format!(
+                            "已收到取消请求：{}（序号 {sequence}）",
+                            operation.wire()
+                        ));
+                        // Keep waiting for the use case to observe the token and
+                        // return its own error, so the client sees the real state.
+                    }
+                    Ok(Some(ClientFrame::Cancel { n })) => {
+                        cancel.cancel();
+                        let error = ControlError::new(
+                            codes::BAD_FRAME,
+                            format!("取消消息引用了不存在的请求 {n}"),
+                        );
+                        stopped_early = Some(error.clone());
+                        break Err(error);
+                    }
+                    Ok(Some(_)) => {
+                        cancel.cancel();
+                        let error = ControlError::new(
+                            codes::BAD_FRAME,
+                            "上一请求未完成时不能发送新请求",
+                        );
+                        stopped_early = Some(error.clone());
+                        break Err(error);
+                    }
+                    Ok(None) => {
+                        cancel.cancel();
+                        let error = ControlError::new(
+                            codes::CANCELLED,
+                            "客户端在执行过程中断开，请求已取消",
+                        );
+                        shared.say(format!(
+                            "客户端断开时 {} 仍在执行，已请求取消并保留跟踪",
+                            operation.wire()
+                        ));
+                        stopped_early = Some(error.clone());
+                        break Err(error);
+                    }
+                    Err(error) => {
+                        cancel.cancel();
+                        stopped_early = Some(error.clone());
+                        break Err(error);
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                cancel.cancel();
+                let error = ControlError::new(
+                    codes::TIMEOUT,
+                    format!(
+                        "请求超过 {} 秒服务端上限，已请求取消",
+                        MAX_REQUEST_TIMEOUT.as_secs()
+                    ),
+                )
+                .with_hint("长任务应通过 task_cancel 管理；控制通道不等待无界操作");
+                shared.say(format!(
+                    "请求 {} 超过服务端时限，已请求取消并保留跟踪",
+                    operation.wire()
+                ));
+                stopped_early = Some(error.clone());
+                break Err(error);
+            }
+        }
+    };
+
+    match stopped_early {
+        // The use case returned: the entry can leave the in-flight set now.
+        None => {
+            shared.unregister_inflight(&session.client_id, sequence);
+            RequestReply::Done(outcome)
+        }
+        // The use case may still be running. Keep the in-flight entry (so revoke
+        // and takeover can still cancel it) and unregister only after the blocking
+        // task actually finishes. The caller closes the connection.
+        Some(error) => {
+            let reaper = shared.clone();
+            let client_id = session.client_id.clone();
+            tokio::spawn(async move {
+                let _ = work.await;
+                reaper.unregister_inflight(&client_id, sequence);
+            });
+            RequestReply::InDoubt(error)
+        }
+    }
+}

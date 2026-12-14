@@ -28,6 +28,16 @@ impl EngineGateway for NoEngine {
     fn network_scope(&self) -> NetworkScope {
         NetworkScope::unrestricted()
     }
+
+    /// 占位引擎在构建层面也不可用：CLI/MCP 的能力发现必须说明“这台机器没有接
+    /// 引擎”，而不是只靠一次机器范围探测失败去猜。文案沿用适配器长期使用的
+    /// 拒绝原因，使用户在设置页、命令行与 MCP 结果里看到同一句话。
+    fn availability(&self) -> taovm_application::EngineAvailability {
+        taovm_application::EngineAvailability::unavailable(
+            UNAVAILABLE,
+            "接入运行引擎前，只能读写配置与任务记录",
+        )
+    }
     /// 占位引擎只返回不可用；真实能力必须由后续适配器提供。参数保留是为了让
     /// 上层在探测失败时区分“没有引擎”和“这台机器不满足条件”，而不是把二者
     /// 都压成同一个不可用结论。

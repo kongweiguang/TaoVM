@@ -1,0 +1,851 @@
+// @author kongweiguang
+
+//! Human and JSON rendering for CLI results.
+//!
+//! Human output answers "what happened, to which machine, what state is it in" and
+//! never hides a reason: unavailable engine, pending changes and damaged records
+//! are printed as facts. `--json` prints one envelope so a script can branch on
+//! `ok`/`error.code` without parsing prose.
+//!
+//! This module is intentionally pure (`Value` → `String`), which keeps the entry
+//! point testable without a manager and keeps formatting out of the control plane.
+
+use serde_json::Value;
+use taovm_control::{ControlError, ControlOp};
+
+/// `{"ok":true,"data":…}` for `--json`.
+pub fn json_success(data: &Value) -> String {
+    serde_json::to_string(&serde_json::json!({"ok": true, "data": data}))
+        .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+}
+
+/// `{"ok":false,"error":{…}}` for `--json`.
+pub fn json_failure(error: &ControlError) -> String {
+    serde_json::to_string(&serde_json::json!({"ok": false, "error": error}))
+        .unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+}
+
+/// Human error text for stderr: code, message and the next step.
+pub fn human_error(error: &ControlError) -> String {
+    match error.hint() {
+        Some(hint) => format!(
+            "失败（{}）：{}\n处理建议：{}",
+            error.code(),
+            error.message(),
+            hint
+        ),
+        None => format!("失败（{}）：{}", error.code(), error.message()),
+    }
+}
+
+/// Human summary for one operation.
+pub fn summarize(op: ControlOp, data: &Value) -> String {
+    match op {
+        ControlOp::VmList => vm_list(data),
+        ControlOp::VmGet => vm_detail(data),
+        ControlOp::VmCreate => machine_change(data, "已创建虚拟机配置（未安装、未启动）"),
+        ControlOp::VmUpdate => update_detail(data),
+        ControlOp::VmStart => machine_change(data, "已请求启动"),
+        ControlOp::VmStop => machine_change(data, "已请求关机"),
+        ControlOp::VmPause => machine_change(data, "已请求暂停"),
+        ControlOp::VmResume => machine_change(data, "已请求继续"),
+        ControlOp::TaskList => task_list(data),
+        ControlOp::TaskGet => task_detail(data),
+        ControlOp::TaskCancel => task_cancel(data),
+        ControlOp::HostInfo => host_info(data),
+        ControlOp::HostCapabilities => capabilities(data),
+        ControlOp::ControlStatus => control_status(data),
+        ControlOp::ImageList => image_list(data),
+        ControlOp::InstallStatus => install_status(data),
+    }
+}
+
+/// Table of machines. Uses the full id on its own line so a copy-paste target
+/// cannot be confused by a shortened prefix.
+fn vm_list(data: &Value) -> String {
+    let machines = data
+        .get("machines")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if machines.is_empty() {
+        let mut text = "还没有虚拟机；用 vm create 创建配置".to_owned();
+        text.push_str(&issues_text(data));
+        return text;
+    }
+    let mut text = format!("共 {} 台虚拟机：", machines.len());
+    for machine in &machines {
+        text.push_str(&format!(
+            "\n  {}  {}\n    {} · {} · {} 核 / {} MiB / {} GiB · 修订 {} · 支持级别 {}",
+            machine.get("name").and_then(Value::as_str).unwrap_or("?"),
+            machine
+                .get("state_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            machine
+                .get("guest")
+                .and_then(|guest| guest.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            machine.get("id").and_then(Value::as_str).unwrap_or("?"),
+            machine
+                .get("cpu_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            machine
+                .get("memory_mib")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            machine.get("disk_gib").and_then(Value::as_u64).unwrap_or(0),
+            machine.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            machine
+                .get("support")
+                .and_then(|support| support.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+        ));
+        let pending = machine
+            .get("pending_changes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if pending > 0 {
+            text.push_str(&format!(" · {pending} 项待下次启动生效"));
+        }
+        if let Some(tasks) = machine.get("tasks")
+            && tasks.get("total").and_then(Value::as_u64).unwrap_or(0) > 0
+        {
+            text.push_str(&format!(
+                " · 任务 {} 个（排队 {} / 运行 {} / 中断 {}）",
+                tasks.get("total").and_then(Value::as_u64).unwrap_or(0),
+                tasks.get("queued").and_then(Value::as_u64).unwrap_or(0),
+                tasks.get("running").and_then(Value::as_u64).unwrap_or(0),
+                tasks
+                    .get("interrupted")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ));
+        }
+    }
+    text.push_str(&issues_text(data));
+    text
+}
+
+/// Damaged records are listed, never silently filtered out.
+fn issues_text(data: &Value) -> String {
+    let issues = data
+        .get("issues")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if issues.is_empty() {
+        return String::new();
+    }
+    let mut text = format!("\n注意：{} 条记录无法读取：", issues.len());
+    for issue in issues {
+        text.push_str(&format!(
+            "\n  {}  {}",
+            issue.get("vm_id").and_then(Value::as_str).unwrap_or("?"),
+            issue.get("message").and_then(Value::as_str).unwrap_or("?"),
+        ));
+    }
+    text
+}
+
+/// Full machine record: the fields an operator checks before changing anything.
+fn vm_detail(data: &Value) -> String {
+    let spec = data.get("spec").unwrap_or(data);
+    let mut text = String::new();
+    text.push_str(&format!(
+        "虚拟机：{}\n  标识：{}\n  状态：{}\n  系统：{} {}\n  处理器：{} 核\n  内存：{} MiB\n  磁盘：{} GiB\n  网络：{}\n  修订：{}\n  代次：{}\n  运行时绑定：{}",
+        spec.get("name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("id").and_then(Value::as_str).unwrap_or("?"),
+        observed_label(data),
+        spec.get("guest")
+            .and_then(|guest| guest.get("family"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        spec.get("guest")
+            .and_then(|guest| guest.get("arch"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        spec.get("cpu_count").and_then(Value::as_u64).unwrap_or(0),
+        spec.get("memory_mib").and_then(Value::as_u64).unwrap_or(0),
+        spec.get("disk_gib").and_then(Value::as_u64).unwrap_or(0),
+        spec.get("network")
+            .and_then(|network| network.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        data.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        if data
+            .get("runtime_bound")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "已绑定"
+        } else {
+            "未绑定（未安装运行时）"
+        },
+    ));
+    if let Some(pending) = data
+        .get("pending")
+        .and_then(|pending| pending.get("changes"))
+        && pending.as_array().is_some_and(|items| !items.is_empty())
+    {
+        text.push_str(&format!(
+            "\n  待下次启动生效：{} 项",
+            pending.as_array().map(Vec::len).unwrap_or(0)
+        ));
+    }
+    let operations = data
+        .get("operations")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if operations > 0 {
+        text.push_str(&format!(
+            "\n  任务记录：{operations} 个（用 task list 查看）"
+        ));
+    }
+    text
+}
+
+/// Create/start/stop/pause/resume share one shape: a message plus the machine.
+fn machine_change(data: &Value, headline: &str) -> String {
+    let machine = data.get("machine").unwrap_or(data);
+    let mut text = format!(
+        "{headline}：{}\n  标识：{}\n  当前状态：{}",
+        machine.get("name").and_then(Value::as_str).unwrap_or("?"),
+        machine.get("id").and_then(Value::as_str).unwrap_or("?"),
+        observed_label(machine),
+    );
+    if let Some(applied) = data
+        .get("applied_pending")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    {
+        text.push_str(&format!("\n  本次生效的待改项：{}", applied.len()));
+    }
+    if let Some(generation) = data.get("generation").and_then(Value::as_u64) {
+        text.push_str(&format!("\n  运行代次：{generation}"));
+    }
+    text
+}
+
+/// Update result: which fields applied now and which wait for the next start.
+fn update_detail(data: &Value) -> String {
+    let mut text = machine_change(data, "已保存虚拟机配置修改");
+    if let Some(outcomes) = data.get("outcomes").and_then(Value::as_array) {
+        for outcome in outcomes {
+            text.push_str(&format!(
+                "\n  · {}：{}（{}）",
+                outcome.get("field").and_then(Value::as_str).unwrap_or("?"),
+                if outcome
+                    .get("applied")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "已生效"
+                } else {
+                    "已记录待生效"
+                },
+                outcome.get("effect").and_then(Value::as_str).unwrap_or("?"),
+            ));
+        }
+    }
+    text
+}
+
+/// Tasks across machines, or one machine's tasks.
+fn task_list(data: &Value) -> String {
+    let tasks = data
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if tasks.is_empty() {
+        return "没有任务记录".to_owned();
+    }
+    let mut text = format!("共 {} 个任务：", tasks.len());
+    for entry in &tasks {
+        let task = entry.get("task").unwrap_or(&Value::Null);
+        text.push_str(&format!(
+            "\n  {}  {}  {}（{}）  {}%",
+            entry.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+            task.get("id").and_then(Value::as_str).unwrap_or("?"),
+            task.get("status").and_then(Value::as_str).unwrap_or("?"),
+            task.get("stage").and_then(Value::as_str).unwrap_or("?"),
+            task.get("progress").and_then(Value::as_u64).unwrap_or(0),
+        ));
+    }
+    text
+}
+
+/// One task with kind/stage/status/progress for `task get`.
+fn task_detail(data: &Value) -> String {
+    let task = data.get("task").unwrap_or(&Value::Null);
+    format!(
+        "任务：{}\n  虚拟机：{}（{}）\n  类型：{}\n  阶段：{}\n  状态：{}\n  进度：{}%\n  可取消：{}",
+        task.get("id").and_then(Value::as_str).unwrap_or("?"),
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("vm_id").and_then(Value::as_str).unwrap_or("?"),
+        task.get("kind").and_then(Value::as_str).unwrap_or("?"),
+        task.get("stage").and_then(Value::as_str).unwrap_or("?"),
+        task.get("status").and_then(Value::as_str).unwrap_or("?"),
+        task.get("progress").and_then(Value::as_u64).unwrap_or(0),
+        task.get("cancellable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )
+}
+
+/// Cancellation acknowledgement: reports the recorded intent and the resulting
+/// status, never "cancelled and finished".
+fn task_cancel(data: &Value) -> String {
+    let task = data.get("operation").unwrap_or(&Value::Null);
+    format!(
+        "已记录取消意图：任务 {} 现在为 {}；执行器会在安全检查点停止",
+        task.get("id").and_then(Value::as_str).unwrap_or("?"),
+        task.get("status").and_then(Value::as_str).unwrap_or("?"),
+    )
+}
+
+/// Image catalog summary. The absolute path is not part of the answer; the id,
+/// trust state and usage are what a caller needs to pick or explain a medium.
+fn image_list(data: &Value) -> String {
+    let images = data
+        .get("images")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if images.is_empty() {
+        return "镜像库为空；在管理器 → 镜像库中导入本地镜像".to_owned();
+    }
+    let mut text = format!("镜像库：{} 个引用", images.len());
+    for image in &images {
+        let architectures = image
+            .get("architectures")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "\n  #{} {}  {} {}  {}  {}",
+            image
+                .get("reference_id")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            image
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            image
+                .get("product_version")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            architectures,
+            image
+                .get("trust_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            image
+                .get("presence_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+        ));
+        if image
+            .get("in_use")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let names = image
+                .get("used_by")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("vm_name").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
+                .unwrap_or_default();
+            text.push_str(&format!(" · 被 {names} 使用"));
+        }
+    }
+    let issues = data
+        .get("issues")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if issues > 0 {
+        text.push_str(&format!("\n注意：{issues} 条镜像记录无法读取"));
+    }
+    text
+}
+
+/// Install/recovery status. It never says "已安装"; the stage and the next action
+/// are the state machine's own words.
+fn install_status(data: &Value) -> String {
+    let status = data.get("status").unwrap_or(&Value::Null);
+    let mut text = format!(
+        "虚拟机：{}（{}）\n恢复目录：{}\n阶段：{}\n安装状态：{}\n下一步：{}",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("vm_id").and_then(Value::as_str).unwrap_or("?"),
+        if status
+            .get("recovery_exists")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "已准备"
+        } else {
+            "未准备"
+        },
+        status
+            .get("stage_label")
+            .and_then(Value::as_str)
+            .unwrap_or("未开始"),
+        status
+            .get("installation_label")
+            .and_then(Value::as_str)
+            .unwrap_or("未知"),
+        status
+            .get("next_action")
+            .and_then(Value::as_str)
+            .unwrap_or("无"),
+    );
+    text.push_str(&format!(
+        "\n进程对账：{}\n可重新启动/继续：{}",
+        status
+            .get("reconciliation_detail")
+            .and_then(Value::as_str)
+            .unwrap_or("无"),
+        if status
+            .get("may_launch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "是"
+        } else {
+            "否（需先处理对账结果）"
+        },
+    ));
+    if status
+        .get("active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        text.push_str("\n本进程内安装任务：运行中（可在机器页面取消）");
+    }
+    if let Some(retry) = status.get("retry").filter(|value| !value.is_null()) {
+        text.push_str(&format!(
+            "\n重试提议：第 {} 次{}（需用户确认，可能再次擦写系统盘）",
+            retry
+                .get("next_attempt")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            retry.get("phase").and_then(Value::as_str).unwrap_or("?"),
+        ));
+    }
+    text.push_str("\n控制接口不提供 install_start/install_retry：安装与破坏性重试必须由用户在机器页面逐项确认");
+    text
+}
+
+/// Manager and authorization overview. No host paths: they belong to the manager
+/// window, not to a transcript.
+fn host_info(data: &Value) -> String {
+    let engine = data.get("engine").unwrap_or(&Value::Null);
+    let mut text = format!(
+        "管理器：{} {}（协议 {}）\n宿主：{}\n存储：{} 台虚拟机，schema {}，{}，quick_check {}",
+        data.get("server")
+            .and_then(|server| server.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("server")
+            .and_then(|server| server.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("server")
+            .and_then(|server| server.get("protocol"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        data.get("host_platform")
+            .and_then(|platform| platform.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("storage")
+            .and_then(|storage| storage.get("machine_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        data.get("storage")
+            .and_then(|storage| storage.get("schema_version"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        data.get("storage")
+            .and_then(|storage| storage.get("journal_mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("storage")
+            .and_then(|storage| storage.get("quick_check"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+    );
+    text.push_str(&format!("\n运行引擎：{}", engine_line(engine)));
+    text.push_str(&format!(
+        "\nAI 控制入口：{}\nAI 控制：{}（授权范围：{}）",
+        entry_line(data.get("control").unwrap_or(&Value::Null)),
+        if data
+            .get("control")
+            .and_then(|control| control.get("paused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "用户已接管，写入暂停"
+        } else {
+            "正常"
+        },
+        data.get("control")
+            .and_then(|control| control.get("scope"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+    ));
+    text
+}
+
+/// Capability answer: engine truth plus the measured probe headline.
+fn capabilities(data: &Value) -> String {
+    let mut text = format!(
+        "运行引擎：{}",
+        engine_line(data.get("engine").unwrap_or(&Value::Null))
+    );
+    if let Some(report) = data.get("host") {
+        let state = report
+            .get("host")
+            .and_then(|host| host.get("state"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let duration = report
+            .get("duration_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        text.push_str(&format!(
+            "\n宿主探测：{}（{} ms）",
+            probe_state_label(state),
+            duration
+        ));
+        if let Some(reason) = report
+            .get("host")
+            .and_then(|host| host.get("reason"))
+            .and_then(Value::as_str)
+        {
+            text.push_str(&format!("\n  原因：{reason}"));
+        }
+        if let Some(advisories) = report.get("advisories").and_then(Value::as_array)
+            && !advisories.is_empty()
+        {
+            text.push_str(&format!("\n兼容性建议：{} 条", advisories.len()));
+            for advisory in advisories.iter().take(5) {
+                text.push_str(&format!(
+                    "\n  · [{}] {}",
+                    advisory
+                        .get("severity")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    advisory
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                ));
+            }
+        }
+    }
+    if let Some(caps) = data.get("capabilities").and_then(Value::as_array) {
+        text.push_str(&format!("\n可用操作：{} 个", caps.len()));
+    }
+    if let Some(withheld) = data.get("withheld").and_then(Value::as_array)
+        && !withheld.is_empty()
+    {
+        text.push_str(&format!(
+            "\n按设计不提供：{} 项（见 --json 明细）",
+            withheld.len()
+        ));
+    }
+    text
+}
+
+/// Authorization overview for `status`.
+fn control_status(data: &Value) -> String {
+    let mut text = String::new();
+    text.push_str(&format!(
+        "管理器：{} {}（协议 {}）\n宿主：{}\n运行引擎：{}",
+        data.get("server")
+            .and_then(|server| server.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("server")
+            .and_then(|server| server.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("server")
+            .and_then(|server| server.get("protocol"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        data.get("host_platform")
+            .and_then(|platform| platform.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        engine_line(data.get("engine").unwrap_or(&Value::Null)),
+    ));
+    text.push_str(&format!(
+        "\nAI 控制入口：{}\nAI 控制：{}\n本次调用：{}（{}）\n授权范围：{}",
+        entry_line(data.get("control").unwrap_or(&Value::Null)),
+        if data
+            .get("control")
+            .and_then(|control| control.get("paused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "用户已接管（写入暂停）"
+        } else {
+            "正常"
+        },
+        data.get("caller")
+            .and_then(|caller| caller.get("label"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("caller")
+            .and_then(|caller| caller.get("client_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        data.get("authorization")
+            .and_then(|auth| auth.get("scope"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+    ));
+    if let Some(clients) = data.get("clients").and_then(Value::as_array) {
+        text.push_str(&format!("\n已配对客户端：{} 个", clients.len()));
+        for client in clients {
+            text.push_str(&format!(
+                "\n  {}  {}（{}）",
+                client
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+                client.get("label").and_then(Value::as_str).unwrap_or("?"),
+                client.get("kind").and_then(Value::as_str).unwrap_or("?"),
+            ));
+        }
+    }
+    if let Some(caps) = data.get("capabilities").and_then(Value::as_array) {
+        text.push_str(&format!("\n可用操作：{} 个", caps.len()));
+    }
+    text
+}
+
+/// One line describing whether the AI entry is open.
+///
+/// The entry state is shown separately from the takeover state: "closed" and
+/// "paused" are different user decisions, and collapsing them would hide why a
+/// call was refused.
+fn entry_line(control: &Value) -> &'static str {
+    if control
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "已启用"
+    } else {
+        "已关闭（需在管理器窗口执行 enable）"
+    }
+}
+
+/// Engine line for human output: keeps the adapter's own message and hint so a
+/// user sees why an action is unavailable.
+fn engine_line(engine: &Value) -> String {
+    let available = engine
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let message = engine
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("未报告");
+    if available {
+        message.to_string()
+    } else {
+        let hint = engine.get("hint").and_then(Value::as_str).unwrap_or("");
+        if hint.is_empty() {
+            format!("不可用：{message}")
+        } else {
+            format!("不可用：{message}（{hint}）")
+        }
+    }
+}
+
+/// Human lifecycle label for either a full record (`observed.state`) or a list
+/// summary (`state`). Unknown codes are passed through rather than guessed.
+fn observed_label(machine: &Value) -> String {
+    machine
+        .get("observed")
+        .and_then(|observed| observed.get("state"))
+        .and_then(Value::as_str)
+        .or_else(|| machine.get("state").and_then(Value::as_str))
+        .map(|state| match state {
+            "STOPPED" => "已关机".to_owned(),
+            "STARTING" => "正在启动".to_owned(),
+            "RUNNING" => "运行中".to_owned(),
+            "PAUSING" => "正在暂停".to_owned(),
+            "PAUSED" => "已暂停".to_owned(),
+            "RESUMING" => "正在继续".to_owned(),
+            "STOPPING" => "正在关机".to_owned(),
+            "UNKNOWN" => "状态待确认".to_owned(),
+            "CRASHED" => "异常退出".to_owned(),
+            other => other.to_owned(),
+        })
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// Probe state label from the report's stable codes.
+fn probe_state_label(state: &str) -> &'static str {
+    match state {
+        "available" => "已完成",
+        "unavailable" => "不可用",
+        "unknown" => "未确认",
+        _ => "未知",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The `--json` envelope is the scripting contract: one line, `ok`, and
+    /// either `data` or a structured `error`. A prose-only failure would force
+    /// scripts to parse Chinese messages.
+    #[test]
+    fn json_envelopes_carry_data_or_structured_error() {
+        let success = json_success(&json!({"count": 0}));
+        let parsed: Value = serde_json::from_str(&success).expect("valid json");
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(parsed["data"]["count"], json!(0));
+
+        let error = ControlError::new("PAIRING_REQUIRED", "尚未配对")
+            .with_hint("运行 taovm-cli pair")
+            .retryable(false);
+        let failure = json_failure(&error);
+        let parsed: Value = serde_json::from_str(&failure).expect("valid json");
+        assert_eq!(parsed["ok"], json!(false));
+        assert_eq!(parsed["error"]["code"], json!("PAIRING_REQUIRED"));
+        assert_eq!(parsed["error"]["hint"], json!("运行 taovm-cli pair"));
+
+        assert!(human_error(&error).contains("PAIRING_REQUIRED"));
+        assert!(human_error(&error).contains("处理建议"));
+    }
+
+    /// An empty catalog must say where to add images instead of printing an empty
+    /// table with a zero count.
+    #[test]
+    fn image_list_messages_keep_empty_and_redacted_states_distinct() {
+        let empty = summarize(ControlOp::ImageList, &json!({"count": 0, "images": []}));
+        assert!(empty.contains("镜像库为空"));
+
+        let one = summarize(
+            ControlOp::ImageList,
+            &json!({
+                "count": 1,
+                "images": [{
+                    "reference_id": 3,
+                    "display_name": "mac.ipsw",
+                    "product_version": "27.2.1",
+                    "architectures": ["arm64"],
+                    "trust_label": "已计算 SHA-256",
+                    "presence_label": "可用",
+                    "in_use": true,
+                    "used_by": [{"vm_name": "开发机"}]
+                }]
+            }),
+        );
+        assert!(one.contains("mac.ipsw"));
+        assert!(one.contains("被 开发机 使用"));
+    }
+
+    /// Install status must state the control boundary; a caller who reads "尚未准备"
+    /// must not conclude the CLI can start the install.
+    #[test]
+    fn install_status_repeats_the_confirmation_boundary() {
+        let text = summarize(
+            ControlOp::InstallStatus,
+            &json!({
+                "vm_id": "11111111-1111-4111-8111-111111111111",
+                "vm_name": "安装机",
+                "status": {
+                    "recovery_exists": false,
+                    "stage_label": "尚未准备",
+                    "installation_label": "未安装",
+                    "next_action": "先在机器页面准备恢复目录",
+                    "reconciliation_detail": "尚无恢复目录",
+                    "may_launch": false,
+                    "active": false
+                }
+            }),
+        );
+        assert!(text.contains("尚未准备"));
+        assert!(text.contains("需先处理对账结果"));
+        assert!(text.contains("不提供 install_start"));
+    }
+
+    /// Human machine output names the id and state; the engine gap is passed
+    /// through instead of being replaced by a generic "failed".
+    #[test]
+    fn machine_and_engine_messages_keep_the_real_reason() {
+        let list = summarize(
+            ControlOp::VmList,
+            &json!({
+                "machines": [{
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "name": "开发机",
+                    "state_label": "已关机",
+                    "guest": {"label": "macOS ARM64"},
+                    "cpu_count": 8,
+                    "memory_mib": 16384,
+                    "disk_gib": 100,
+                    "revision": 2,
+                    "support": {"label": "实验性"},
+                    "pending_changes": 1,
+                    "tasks": {"total": 0, "queued": 0, "running": 0, "interrupted": 0}
+                }],
+                "issues": []
+            }),
+        );
+        assert!(list.contains("开发机"));
+        assert!(list.contains("11111111-1111-4111-8111-111111111111"));
+        assert!(list.contains("1 项待下次启动生效"));
+
+        let info = summarize(
+            ControlOp::HostInfo,
+            &json!({
+                "server": {"name": "taovm-manager-host", "version": "0.1.0", "protocol": 2},
+                "host_platform": {"label": "Windows x64"},
+                "storage": {
+                    "machine_count": 0,
+                    "schema_version": 1,
+                    "journal_mode": "wal",
+                    "quick_check": "ok"
+                },
+                "engine": {
+                    "available": false,
+                    "message": "尚未接入运行引擎",
+                    "hint": "接入运行引擎前，只能读写配置与任务记录"
+                },
+                "control": {"enabled": false, "paused": false, "scope": "all_machines"}
+            }),
+        );
+        assert!(info.contains("尚未接入运行引擎"));
+        assert!(info.contains("已关闭"));
+    }
+}

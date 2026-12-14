@@ -1,0 +1,837 @@
+// @author kongweiguang
+
+//! Unit tests for the control plane's building blocks.
+//!
+//! End-to-end behaviour (real pipe, real manager, pairing approval, revocation)
+//! lives in `tests/control_channel.rs`; these tests stay small and deterministic
+//! so a failure points at one rule.
+
+use super::*;
+
+#[test]
+fn auth_proof_binds_both_nonces_and_client() {
+    let secret = secret::from_hex(&"11".repeat(32)).unwrap();
+    let proof = wire::auth_proof(&secret, "client-a", "n1", "n2").unwrap();
+    assert_eq!(proof.len(), 64);
+    assert!(wire::proof_matches(&proof, &proof));
+    // A different nonce, client or secret must not verify.
+    assert!(!wire::proof_matches(
+        &proof,
+        &wire::auth_proof(&secret, "client-b", "n1", "n2").unwrap()
+    ));
+    assert!(!wire::proof_matches(
+        &proof,
+        &wire::auth_proof(&secret, "client-a", "n1", "n3").unwrap()
+    ));
+    let other = secret::from_hex(&"22".repeat(32)).unwrap();
+    assert!(!wire::proof_matches(
+        &proof,
+        &wire::auth_proof(&other, "client-a", "n1", "n2").unwrap()
+    ));
+}
+
+#[test]
+fn pairing_codes_are_typed_friendly_and_single_shape() {
+    let code = secret::new_pairing_code().unwrap();
+    assert_eq!(code.len(), 9);
+    assert_eq!(code.chars().nth(4), Some('-'));
+    assert!(
+        code.chars()
+            .all(|character| { character == '-' || matches!(character, 'A'..='Z' | '2'..='9') })
+    );
+    // Ambiguous glyphs are excluded so a code cannot be misread.
+    for forbidden in ['I', 'O', '0', '1'] {
+        assert!(!code.contains(forbidden));
+    }
+    assert!(secret::codes_match(
+        &code,
+        &code.to_lowercase().replace('-', " ")
+    ));
+    assert!(!secret::codes_match(&code, "AAAA-AAAA"));
+}
+
+#[test]
+fn hex_round_trips_and_rejects_odd_input() {
+    let bytes = [0u8, 1, 0xfe, 0xff];
+    let text = secret::to_hex(&bytes);
+    assert_eq!(text, "0001feff");
+    assert_eq!(secret::from_hex(&text).unwrap().as_slice(), &bytes);
+    assert!(secret::from_hex("abc").is_none());
+    assert!(secret::from_hex("gg").is_none());
+    assert!(secret::from_hex("").is_none());
+}
+
+#[test]
+fn labels_are_bounded_and_control_characters_removed() {
+    let label = wire::normalize_label("  TaoVM\u{0}\n  MCP   服务  ");
+    assert_eq!(label, "TaoVM MCP 服务");
+    let long = "名".repeat(200);
+    assert_eq!(
+        wire::normalize_label(&long).chars().count(),
+        wire::MAX_LABEL_CHARS
+    );
+    assert_eq!(wire::normalize_label("\u{7}"), "未命名客户端");
+}
+
+#[test]
+fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
+    assert_eq!(ControlOp::ALL.len(), 16);
+    for op in ControlOp::ALL {
+        assert_eq!(ControlOp::parse(op.wire()), Some(op));
+        // Exposed operations are never destructive: those actions stay absent.
+        assert!(!op.needs_user_confirmation());
+    }
+    for withheld in [
+        "vm_delete",
+        "install_start",
+        "install_retry",
+        "install_cancel",
+        "vm_clone",
+        "share_mount",
+        "guest_exec",
+        "file_read",
+        "host_command",
+    ] {
+        assert!(
+            ControlOp::parse(withheld).is_none(),
+            "{withheld} must not be reachable"
+        );
+    }
+    assert_eq!(ControlOp::parse("VM_LIST"), None);
+}
+
+#[test]
+fn read_only_set_matches_the_takeover_rule() {
+    let mut read_only = 0;
+    for op in ControlOp::ALL {
+        if op.is_read_only() {
+            read_only += 1;
+            assert!(
+                matches!(
+                    op,
+                    ControlOp::HostInfo
+                        | ControlOp::HostCapabilities
+                        | ControlOp::ControlStatus
+                        | ControlOp::VmList
+                        | ControlOp::VmGet
+                        | ControlOp::TaskList
+                        | ControlOp::TaskGet
+                        | ControlOp::ImageList
+                        | ControlOp::InstallStatus
+                ),
+                "{op:?} unexpectedly read-only"
+            );
+        }
+    }
+    assert_eq!(read_only, 9);
+}
+
+#[test]
+fn identity_round_trips_through_dpapi_and_stays_bounded() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-identity-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let created = identity::ClientIdentity::load_or_create(&IdentityOptions::new(
+        root.clone(),
+        identity::KIND_CLI,
+        identity::LABEL_CLI,
+    ))
+    .expect("create identity");
+    assert_eq!(created.kind(), "cli");
+    assert_eq!(created.secret_hex().len(), 64);
+
+    let loaded = identity::ClientIdentity::load(&root)
+        .expect("load identity")
+        .expect("exists");
+    assert_eq!(loaded.client_id(), created.client_id());
+    assert_eq!(loaded.secret_hex(), created.secret_hex());
+
+    // The file is protected: it must not contain the secret in plaintext.
+    let raw = std::fs::read(root.join(identity::IDENTITY_FILE)).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains(created.secret_hex()));
+    assert!(!text.contains(created.client_id()));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn registry_insert_revoke_and_capacity() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-registry-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut registry = ClientRegistry::open(&root).expect("open registry");
+    assert!(registry.is_empty());
+
+    let client_id = uuid::Uuid::new_v4().hyphenated().to_string();
+    let secret_hex = "ab".repeat(32);
+    let record =
+        registry::ClientRecord::new(&client_id, "MCP 测试", "mcp", &secret_hex, 1).expect("record");
+    registry.insert(record).expect("insert");
+    assert_eq!(registry.len(), 1);
+    assert!(registry.get(&client_id).is_some());
+
+    // Duplicate approval is refused instead of silently replacing the secret.
+    let duplicate =
+        registry::ClientRecord::new(&client_id, "MCP 测试", "mcp", &secret_hex, 2).expect("record");
+    assert_eq!(
+        registry.insert(duplicate).unwrap_err().code(),
+        codes::PAIRING_BUSY
+    );
+
+    assert!(registry.revoke(&client_id).unwrap());
+    assert!(registry.is_revoked(&client_id));
+    assert!(registry.get(&client_id).is_none());
+    assert!(!registry.revoke(&client_id).unwrap());
+    drop(registry);
+
+    // The revocation marker must survive a restart so the client learns why it
+    // was refused instead of looking unpaired.
+    let reopened = ClientRegistry::open(&root).expect("reopen");
+    assert!(reopened.is_revoked(&client_id));
+    assert!(reopened.is_empty());
+
+    // A re-approved client clears the marker.
+    let mut reopened = reopened;
+    reopened
+        .insert(
+            registry::ClientRecord::new(&client_id, "MCP 测试", "mcp", &secret_hex, 3)
+                .expect("record"),
+        )
+        .expect("re-insert");
+    assert!(!reopened.is_revoked(&client_id));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn registry_file_is_not_plaintext_and_refuses_links() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-registry-protect-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut registry = ClientRegistry::open(&root).expect("open registry");
+    let secret_hex = "cd".repeat(32);
+    registry
+        .insert(
+            registry::ClientRecord::new(
+                &uuid::Uuid::new_v4().hyphenated().to_string(),
+                "CLI",
+                "cli",
+                &secret_hex,
+                1,
+            )
+            .expect("record"),
+        )
+        .expect("insert");
+    let bytes = std::fs::read(root.join(registry::CLIENTS_FILE)).unwrap();
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains(&secret_hex),
+        "the secret must be inside the DPAPI blob"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn console_parser_rejects_unknown_words_and_accepts_codes() {
+    assert_eq!(console::parse("  ").unwrap(), None);
+    assert_eq!(
+        console::parse("status").unwrap(),
+        Some(ConsoleCommand::Status)
+    );
+    assert_eq!(
+        console::parse("enable").unwrap(),
+        Some(ConsoleCommand::Enable)
+    );
+    assert_eq!(
+        console::parse("disable").unwrap(),
+        Some(ConsoleCommand::Disable)
+    );
+    assert_eq!(
+        console::parse("revoke all").unwrap(),
+        Some(ConsoleCommand::Revoke("all".to_owned()))
+    );
+    assert_eq!(
+        console::parse("ABCD-EFGH").unwrap(),
+        Some(ConsoleCommand::Approve("ABCD-EFGH".to_owned()))
+    );
+    assert!(console::parse("revoke").is_err());
+    assert!(console::parse("please-pair").is_err());
+    assert!(console::parse("ABCD-EFGH extra").is_err());
+}
+
+/// The MCP entry must not reuse the CLI identity: one pairing would otherwise
+/// authorize both surfaces and one revocation would disable both.
+#[test]
+fn identity_home_is_bound_to_one_client_kind() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-identity-kind-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let cli = ClientIdentity::load_or_create(&IdentityOptions::new(
+        root.clone(),
+        identity::KIND_CLI,
+        identity::LABEL_CLI,
+    ))
+    .expect("create cli identity");
+    let error = ClientIdentity::load_or_create(&IdentityOptions::new(
+        root.clone(),
+        identity::KIND_MCP,
+        identity::LABEL_MCP,
+    ))
+    .expect_err("an MCP client must not adopt a CLI identity");
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
+    assert!(error.message().contains("cli"), "{error}");
+
+    // Reopening with the same kind keeps the same identity.
+    let again = ClientIdentity::load_or_create(&IdentityOptions::new(
+        root.clone(),
+        identity::KIND_CLI,
+        identity::LABEL_CLI,
+    ))
+    .expect("reopen cli identity");
+    assert_eq!(again.client_id(), cli.client_id());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A failed authorization write must not change memory or disk.
+///
+/// The destination is made read-only so the atomic replace fails. Insert must
+/// leave no record behind (otherwise the secret could authenticate while the
+/// console said "approval failed"), and revoke must leave the grant in place
+/// (otherwise the console would claim a revocation that a restart undoes).
+#[cfg(windows)]
+#[test]
+// On Windows this clears the read-only *attribute* (the fault we injected). The
+// lint exists because on Unix the same call would make the file world-writable;
+// this test is compiled for Windows only, where the semantics differ.
+#[allow(clippy::permissions_set_readonly_false)]
+fn failed_registry_write_keeps_memory_and_disk_in_agreement() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-registry-fault-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut registry = ClientRegistry::open(&root).expect("open registry");
+    let first_id = uuid::Uuid::new_v4().hyphenated().to_string();
+    let secret_hex = "ef".repeat(32);
+    registry
+        .insert(
+            registry::ClientRecord::new(&first_id, "已配对", "cli", &secret_hex, 1)
+                .expect("record"),
+        )
+        .expect("first insert");
+
+    let path = root.join(registry::CLIENTS_FILE);
+    let writable = std::fs::metadata(&path).expect("metadata").permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&path, read_only).expect("make read-only");
+
+    let second_id = uuid::Uuid::new_v4().hyphenated().to_string();
+    let insert_error = registry
+        .insert(
+            registry::ClientRecord::new(&second_id, "未保存", "mcp", &secret_hex, 2)
+                .expect("record"),
+        )
+        .expect_err("the write must fail while the file is read-only");
+    assert_eq!(insert_error.code(), codes::INTERNAL);
+    assert!(
+        registry.get(&second_id).is_none(),
+        "a failed write must not publish the grant in memory"
+    );
+
+    let revoke_error = registry
+        .revoke(&first_id)
+        .expect_err("revoking must fail while the file is read-only");
+    assert_eq!(revoke_error.code(), codes::INTERNAL);
+    assert!(
+        registry.get(&first_id).is_some(),
+        "a failed revoke must keep the grant in memory"
+    );
+
+    // The file still matches the last successful write, not the failed attempts.
+    let reopened = ClientRegistry::open(&root).expect("reopen registry");
+    assert!(reopened.get(&first_id).is_some());
+    assert!(reopened.get(&second_id).is_none());
+    assert!(!reopened.is_revoked(&first_id));
+
+    let mut restore = std::fs::metadata(&path).expect("metadata").permissions();
+    restore.set_readonly(false);
+    std::fs::set_permissions(&path, restore).expect("restore writable");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn error_codes_classify_authorization_failures() {
+    for code in [
+        codes::PAIRING_REQUIRED,
+        codes::AUTHORIZATION_REVOKED,
+        codes::AI_CONTROL_STOPPED,
+        codes::PAIRING_DENIED,
+        codes::PAIRING_EXPIRED,
+        codes::PAIRING_BUSY,
+        codes::PAIRING_FAILED,
+    ] {
+        assert!(
+            ControlError::new(code, "x").is_authorization(),
+            "{code} must map to the authorization exit code"
+        );
+    }
+    assert!(!ControlError::new(codes::INVALID_REQUEST, "x").is_authorization());
+    assert!(!ControlError::new("TAOVM_APP_ENGINE_UNAVAILABLE", "x").is_authorization());
+}
+
+/// The catalog response must never carry a host path. The id, display facts and
+/// trust state are what a caller needs to choose a medium; the absolute path is
+/// user host context and stays in the workbench.
+#[test]
+fn image_list_redacts_the_host_path() {
+    use serde_json::json;
+    use taovm_application::{
+        ImageLibraryView, ImageMachineUsage, ImagePresence, ImageRecord, ImageUsage,
+    };
+    use taovm_domain::{ImageArch, ImageTrust};
+
+    let path = "D:\\Users\\someone\\Images\\mac.ipsw";
+    let library = ImageLibraryView {
+        images: vec![ImageRecord {
+            reference_id: 7,
+            content_sha256: "a".repeat(64),
+            path: path.to_owned(),
+            display_name: "mac.ipsw".to_owned(),
+            format_label: "IPSW".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "macOS".to_owned(),
+            product_version: "27.2.1".to_owned(),
+            product_build: "26B131".to_owned(),
+            architectures: vec![ImageArch::Arm64],
+            size_bytes: 1024,
+            trust: ImageTrust::Unverified,
+            verified_at: None,
+            source_reference: None,
+            builtin_reference_known: false,
+            last_seen_at: 1,
+            presence: ImagePresence::Present,
+            binding: None,
+        }],
+        issues: Vec::new(),
+    };
+    let machine_id = taovm_domain::MachineId::new_v4();
+    let usage = vec![ImageUsage {
+        reference_id: 7,
+        machines: vec![ImageMachineUsage {
+            machine_id,
+            name: "开发机".to_owned(),
+        }],
+    }];
+
+    let value = crate::dispatch::image_list_json(&library, &usage);
+    let text = value.to_string();
+    assert!(!text.contains(path), "host path leaked: {text}");
+    assert!(!text.contains("Users"), "host path fragment leaked: {text}");
+    assert_eq!(value["images"][0]["host_path_hidden"], json!(true));
+    assert_eq!(value["images"][0]["in_use"], json!(true));
+    assert_eq!(
+        value["images"][0]["used_by"][0]["vm_id"],
+        json!(machine_id.canonical())
+    );
+    assert_eq!(value["count"], json!(1));
+}
+
+/// A bound install medium is visible as display facts, never as a path or a raw
+/// spec serialization.
+#[test]
+fn machine_view_hides_the_image_path() {
+    use serde_json::json;
+    use taovm_domain::{
+        GuestArch, GuestFamily, GuestProfile, HostPlatform, ImageArch, ImageBinding, ImageTrust,
+        Machine, MachineId, MachineName, MachineSpec, Timestamp,
+    };
+
+    let path = "D:\\Users\\someone\\Images\\mac.ipsw";
+    let binding = ImageBinding {
+        reference_id: 7,
+        content_sha256: "b".repeat(64),
+        path: path.to_owned(),
+        display_name: "mac.ipsw".to_owned(),
+        family: GuestFamily::Macos,
+        platform: "macOS".to_owned(),
+        product_version: "27.2.1".to_owned(),
+        product_build: "26B131".to_owned(),
+        architectures: vec![ImageArch::Arm64],
+        size_bytes: 1024,
+        trust: ImageTrust::Unverified,
+    };
+    let spec = MachineSpec::new(
+        MachineName::parse("镜像测试").expect("name"),
+        GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+    )
+    .with_memory_mib(12_288)
+    .with_image(binding);
+    let machine = Machine::create(
+        MachineId::new_v4(),
+        spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .expect("create");
+
+    let value = crate::dispatch::machine_view(&machine);
+    let text = value.to_string();
+    assert!(!text.contains(path), "image path leaked: {text}");
+    assert_eq!(value["spec"]["image"]["host_path_hidden"], json!(true));
+    assert_eq!(value["spec"]["image"]["display_name"], json!("mac.ipsw"));
+    assert_eq!(value["spec"]["image"]["trust"], json!("unverified"));
+}
+
+/// The settings page builds its MCP snippet from the running binary's directory.
+/// A present sibling must produce a launchable command; a missing one must say so
+/// instead of inventing a path that cannot work.
+#[test]
+fn client_config_prefers_the_sibling_executable_and_marks_absence() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-client-config-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("temp dir");
+    let desktop = root.join("taovm-desktop.exe");
+    std::fs::write(&desktop, b"").expect("write placeholder");
+    let sibling = root.join("taovm-mcp.exe");
+    std::fs::write(&sibling, b"").expect("write placeholder");
+
+    let found = crate::server::client_config_for_executable(Some(desktop.clone()), &root);
+    let command = found.command.expect("sibling is present");
+    assert!(command.ends_with("taovm-mcp.exe"), "{command}");
+    let json: serde_json::Value = serde_json::from_str(&found.json).expect("valid json");
+    assert_eq!(
+        json["mcpServers"]["taovm"]["args"],
+        serde_json::json!(["--stdio", "--data-root", found.data_root])
+    );
+    assert_eq!(
+        json["mcpServers"]["taovm"]["command"],
+        serde_json::json!(command)
+    );
+
+    std::fs::remove_file(&sibling).expect("remove sibling");
+    let missing = crate::server::client_config_for_executable(Some(desktop), &root);
+    assert!(missing.command.is_none());
+    assert!(missing.json.contains("TaoVM 安装目录"), "{}", missing.json);
+    // The root is present even when the executable is missing: a user can fix the
+    // path but must never silently point at another manager.
+    assert!(missing.json.contains("--data-root"), "{}", missing.json);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A channel that never started must refuse actions with the recorded reason and
+/// still offer the client snippet; the settings page has no other object to call.
+#[test]
+fn unavailable_control_host_refuses_actions_with_the_reason() {
+    use taovm_application::LocalControlHost as _;
+    let host = crate::service::UnavailableControlHost::new(
+        "通道被占用",
+        "关闭占用同名通道的程序后重新打开工作台",
+        &std::env::temp_dir(),
+    );
+    let snapshot = host.snapshot();
+    assert!(!snapshot.is_running());
+    assert_eq!(snapshot.status_label(), "控制通道未启动");
+    let feedback = host.enable();
+    assert!(!feedback.ok);
+    assert!(
+        feedback.message.contains("通道被占用"),
+        "{}",
+        feedback.message
+    );
+    assert!(!host.approve_pairing("ABCD-EFGH").ok);
+    assert!(!host.revoke_all().ok);
+    assert!(!host.takeover().ok);
+    assert!(!host.client_config().json.is_empty());
+}
+
+/// The channel token is DPAPI-protected, stable across reads and required to
+/// derive the pipe name. A missing token is "start the manager first"; a token
+/// that cannot be decrypted (another Windows account) is a refusal, not a default.
+#[test]
+fn channel_token_is_user_protected_and_required() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-channel-token-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    let control = crate::pipe::control_dir(&root);
+
+    let first = crate::pipe::ensure_channel_token(&control).expect("create token");
+    let second = crate::pipe::ensure_channel_token(&control).expect("reuse token");
+    assert_eq!(first.as_slice(), second.as_slice());
+    assert_eq!(first.len(), crate::pipe::CHANNEL_TOKEN_BYTES);
+
+    // The raw file is a DPAPI blob: the token bytes must not appear in it.
+    let path = crate::pipe::channel_token_path(&control);
+    let raw = std::fs::read(&path).expect("token file");
+    assert!(raw.len() > first.len());
+    assert!(
+        !raw.windows(first.len())
+            .any(|window| window == first.as_slice()),
+        "token must not be stored in plaintext"
+    );
+
+    // Same token => same name; different token => different name.
+    let name = crate::pipe::pipe_name(&root, &first).expect("name");
+    assert_eq!(
+        name,
+        crate::pipe::pipe_name(&root, &second).expect("name again")
+    );
+    assert_ne!(
+        name,
+        crate::pipe::pipe_name(&root, &[9u8; crate::pipe::CHANNEL_TOKEN_BYTES]).expect("rotated")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A client that starts before the manager has no token to derive a name from.
+/// It must say "start the manager", not guess the default root's name.
+#[test]
+fn client_without_a_channel_token_reports_manager_unavailable() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-channel-missing-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    let error = crate::pipe::read_channel_token(&crate::pipe::control_dir(&root))
+        .expect_err("missing token");
+    assert_eq!(error.code(), codes::MANAGER_UNAVAILABLE);
+    assert!(
+        error
+            .hint()
+            .is_some_and(|hint| hint.contains("先启动管理器"))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A blob protected for another purpose (or a truncated token) is refused instead
+/// of being re-derived or silently rotated.
+#[test]
+fn malformed_channel_token_is_refused() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-channel-malformed-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let control = crate::pipe::control_dir(&root);
+    crate::secret::ensure_real_dir(&control).expect("control dir");
+    // Written with the same entropy so only the length check can reject it.
+    crate::secret::write_protected(
+        &crate::pipe::channel_token_path(&control),
+        b"short",
+        b"taovm.control.channel.v1",
+    )
+    .expect("write malformed token");
+    let error = crate::pipe::read_channel_token(&control).expect_err("short token");
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The channel refuses names outside this product's local pipe namespace, so a
+/// misconfigured or hostile caller cannot redirect the client at a remote pipe.
+#[cfg(windows)]
+#[test]
+fn non_local_channel_names_are_refused() {
+    let error = crate::pipe::bind_server_pipe(r"\\server\pipe\taovm-control-x")
+        .expect_err("remote names must be refused");
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
+    assert!(error.message().contains("本机"));
+}
+
+/// Concurrent first use must create exactly one identity. Two MCP `tools/call`
+/// tasks can load the identity at the same time; without the process lock each
+/// could save a different client id and one approval would appear to vanish.
+#[test]
+fn concurrent_first_use_creates_one_identity() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-identity-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    let ids = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_index| {
+                let home = root.clone();
+                scope.spawn(move || {
+                    let identity = ClientIdentity::load_or_create(&IdentityOptions::new(
+                        home,
+                        identity::KIND_MCP,
+                        "并发客户端",
+                    ))
+                    .expect("load or create");
+                    identity.client_id().to_owned()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(ids.len(), 8);
+    for id in &ids {
+        assert_eq!(id, &ids[0], "concurrent first use produced different ids");
+    }
+
+    // A later load returns the same identity, and no temporary sibling was left.
+    let loaded = ClientIdentity::load(&root)
+        .expect("load")
+        .expect("identity exists");
+    assert_eq!(loaded.client_id(), ids[0]);
+    let leftovers: Vec<String> = std::fs::read_dir(&root)
+        .expect("read dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The channel proof is bound to the token, the client id and the fresh nonce, so
+/// a recorded proof cannot be reused for another connection or another identity.
+#[test]
+fn channel_proof_binds_token_client_and_nonce() {
+    let token = [3u8; crate::pipe::CHANNEL_TOKEN_BYTES];
+    let proof = crate::pipe::channel_proof(&token, "client-a", "n1").expect("proof");
+    assert_eq!(
+        proof,
+        crate::pipe::channel_proof(&token, "client-a", "n1").expect("proof")
+    );
+    assert_ne!(
+        proof,
+        crate::pipe::channel_proof(&token, "client-b", "n1").expect("proof")
+    );
+    assert_ne!(
+        proof,
+        crate::pipe::channel_proof(&token, "client-a", "n2").expect("proof")
+    );
+    assert_ne!(
+        proof,
+        crate::pipe::channel_proof(&[4u8; crate::pipe::CHANNEL_TOKEN_BYTES], "client-a", "n1")
+            .expect("proof")
+    );
+    assert!(crate::wire::proof_matches(&proof, &proof));
+    assert!(!crate::wire::proof_matches(&proof, &"00".repeat(32)));
+}
+
+/// Concurrent protected writes must each use a distinct temporary sibling. With a
+/// pid-only temporary name, two writers in one process truncate the same file and
+/// one rename can fail (or publish a half-written payload). The destination may
+/// legitimately be replaced several times; what must hold is that every writer
+/// succeeds, the final file decrypts to one complete payload, and no temporary
+/// file is left behind.
+#[test]
+fn concurrent_protected_writes_use_distinct_temporary_files() {
+    let root = std::env::temp_dir().join(format!(
+        "taovm-p15-secret-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&root).expect("temp root");
+    let path = root.join("clients.bin");
+
+    std::thread::scope(|scope| {
+        for index in 0..8u8 {
+            let path = path.clone();
+            scope.spawn(move || {
+                let payload = [index; 32];
+                crate::secret::write_protected(&path, &payload, b"taovm.test.secret.v1")
+                    .expect("concurrent write");
+            });
+        }
+    });
+
+    let payload = crate::secret::read_protected(&path, b"taovm.test.secret.v1")
+        .expect("read")
+        .expect("file exists");
+    assert_eq!(payload.len(), 32);
+    let leftovers: Vec<String> = std::fs::read_dir(&root)
+        .expect("read dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Command hints quote a root only when it needs quoting (spaces, Chinese, a
+/// literal quote); a plain path stays readable and avoids the trailing-backslash
+/// quoting edge case. The same helper is used for MCP args and pairing hints.
+#[test]
+fn command_hints_quote_spaces_and_chinese() {
+    let path = std::path::Path::new(r"C:\Users\测试 用户\TaoVM 数据");
+    let quoted = crate::pipe::quoted_data_root(path);
+    assert_eq!(quoted, format!("\"{}\"", path.display()));
+    let hint = crate::pipe::cli_pair_hint(path);
+    assert!(hint.starts_with("taovm-cli pair --data-root "));
+    assert!(hint.contains(&quoted), "{hint}");
+
+    let plain = std::path::Path::new(r"C:\TaoVM\data");
+    assert_eq!(crate::pipe::quoted_data_root(plain), r"C:\TaoVM\data");
+}
+
+/// A machine record can still carry a bridged adapter and a host share path (a
+/// record written by an older build, another host, or before the engine narrowed
+/// the supported network scope). The control channel must never echo those host
+/// strings, so this is asserted on the view itself rather than through a create
+/// call that may now refuse the network mode.
+#[test]
+fn machine_view_hides_a_bridged_adapter_and_share_paths() {
+    use serde_json::json;
+    use taovm_domain::{
+        GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
+        MachineSpec, NetworkMode, SharedFolder, Timestamp,
+    };
+
+    let adapter = r"\Device\NPF_{SENSITIVE-GUID}";
+    let share = r"C:\Users\secret\dropbox";
+    let spec = MachineSpec::new(
+        MachineName::parse("共享与桥接").expect("name"),
+        GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64),
+    )
+    .with_network(NetworkMode::bridged(adapter).expect("bridge"))
+    .with_shares(vec![
+        SharedFolder::new("docs", share, false).expect("share"),
+    ]);
+    let machine = Machine::create(
+        MachineId::new_v4(),
+        spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .expect("create");
+
+    let value = crate::dispatch::machine_view(&machine);
+    let text = value.to_string();
+    assert!(!text.contains("SENSITIVE-GUID"), "adapter leaked: {text}");
+    assert!(!text.contains("secret"), "share path leaked: {text}");
+    assert_eq!(value["spec"]["network"]["mode"], json!("bridged"));
+    assert_eq!(value["spec"]["network"]["interface_hidden"], json!(true));
+    assert_eq!(value["spec"]["shares"][0]["guest_name"], json!("docs"));
+    assert_eq!(value["spec"]["shares"][0]["host_path_hidden"], json!(true));
+    assert_eq!(
+        value["spec"]["shares"][0]["host_path"],
+        serde_json::Value::Null
+    );
+}

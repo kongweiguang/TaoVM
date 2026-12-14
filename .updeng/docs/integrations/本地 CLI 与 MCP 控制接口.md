@@ -1,0 +1,310 @@
+<!-- @author kongweiguang -->
+
+# 本地 CLI 与 MCP 控制接口（P15b）
+
+面向外部接入方：只读本文件即可编写调用方，不需要读内部代码。文中区分**已在本次隔离副本内以合成单进程用例验证**与**未覆盖**（见第 11 节）。产品行为与授权规则见[本地控制与配对](../business/本地控制与配对.md)。
+
+## 1. 双方职责
+
+| 一方 | 负责 | 不负责 |
+|---|---|---|
+| 管理器宿主（桌面工作台；或 `taovm-cli host`） | 独占数据根、打开 SQLite、执行用例、配对/撤销/接管、关闭通道 | 不向调用方暴露任意命令或文件路径 |
+| `taovm-cli` 客户端命令 | 组装参数、显示结果、按退出码报告 | 不打开数据库、不写 `machine.json`、不启动第二个管理器 |
+| `taovm-mcp` | MCP stdio 协议适配、工具目录、参数校验、取消桥接 | 不自配对、不绕过授权、不直接读写存储 |
+| 调用方（人/AI 客户端） | 运行命令或 MCP 客户端、在设置页确认配对 | 不能自行批准、不能撤销他人授权之外的边界 |
+
+三者共用同一份 `WorkbenchBackend` 用例；不存在“CLI 自己一套、MCP 自己一套”的业务路径。
+
+## 2. 前置条件
+
+1. 本机构建产物：`taovm-desktop.exe`、`taovm-cli.exe`、`taovm-mcp.exe`（`cargo build -p taovm-desktop -p taovm-cli -p taovm-mcp`）。
+2. 一个数据根。默认 `%LOCALAPPDATA%\TaoVM`；隔离联调必须显式 `--data-root <目录>`（仅 CLI/MCP 参数；桌面用 `--data-dir`），该目录由本次运行独占。
+3. 启动管理器：优先直接打开桌面工作台；无界面环境用 `taovm-cli host --data-root <目录>`。**同一数据目录同一时间只允许一个管理器**（OS 实例锁）；第二个进程启动即失败并提示先关闭已有管理器，桌面已持有实例锁时 `host` 也会失败。
+4. **AI 控制入口默认关闭**：桌面启动后不配对也不接受调用。用户在“设置 → AI 与 MCP”中点击“启用 AI 控制”才打开；`taovm-cli host` 模式在终端执行 `enable`。该状态不持久化，每次启动都重新关闭。`disable` 可随时关闭入口并请求取消在途请求（已配对授权保留）。
+5. 通道只在本机：Windows 命名管道 `\.\pipe\taovm-control-<摘要>`，不监听任何 TCP 端口。通道名由“数据根规范化路径 + 当前用户的 DPAPI 通道令牌”派生；令牌位于 `<数据根>\control\channel.token`，客户端必须能解开它才能得到名称。每个管道实例显式要求 `PIPE_REJECT_REMOTE_CLIENTS`；非 `\\.\pipe\taovm-control-` 名称被显式拒绝。
+6. **用户身份约束**：每次连接先提交 `channel_proof = HMAC-SHA256(通道令牌, 域 || client_id || client_nonce)`，服务端在发送 challenge 前验证。另一个 Windows 账户既无法解密令牌（也派生不出名称），也无法伪造该证明；即使枚举到名称，服务端会返回 `CHANNEL_USER_MISMATCH` 且不泄露入口状态。
+7. DACL 仍是 Windows 为当前用户创建管道时的默认值（创建者、管理员、`SYSTEM`）。本阶段不写 `unsafe`、不构建自定义安全描述符，因此不宣称 DACL 已加固；可执行的用户约束是令牌 + 通道证明 + 默认 DACL + 用户批准。第二 Windows 账户的真实负向测试不在本轮验收内（见第 11 节）。
+8. 关闭行为：请求关闭后立即停止接受并取消在途令牌，**不等待未结束的 accept 或管道读写**；桌面宿主最多等待 2 秒后脱离线程。`taovm-cli host` 的 stdin 结束（EOF）会主动请求关闭，不会留下“入口仍启用但无法撤销”的宿主。
+
+## 3. 连接与消息约束
+
+- 每行一个 JSON 对象（UTF-8，`\n` 结尾）。单条消息上限 **131072 字节**；超限由服务端在解析前拒绝并返回 `FRAME_TOO_LARGE` 后关闭连接。
+- 握手阶段每步限时 **10 秒**；认证后连接空闲 **300 秒** 关闭；单个请求服务端上限 **90 秒**；取消后的应答宽限 **2 秒**。
+- 同时连接上限 **8**；长期配对客户端上限 **16**；等待用户批准的配对请求同一时间只有 **1 个**（第二个返回 `PAIRING_BUSY`）。
+- 一连接同时只有一个请求。请求序号 `n` 从 1 开始逐次递增；重复或回退的序号返回 `BAD_FRAME` 并关闭连接（防重放）。
+- 协议版本 `2`（新增 `hello.channel_proof`）；版本不一致在认证前返回 `PROTOCOL_MISMATCH`。
+
+## 4. 认证与配对
+
+### 4.1 身份
+
+客户端首次运行即生成并保存：`client_id`（规范小写 UUID）、256 位随机密钥、显示名、类型（`cli`/`mcp`）。文件为 `<客户端目录>/identity.bin`，内容经 DPAPI 保护；密钥不出现在命令行、日志或明文配置中。
+
+**CLI 与 MCP 使用各自独立的默认身份目录**：`%LOCALAPPDATA%\TaoVM\control\cli` 与 `…\control\mcp`。一个已存在的身份文件不能被另一种类型复用（会报 `INVALID_REQUEST`），因此一次配对不会同时授权两个入口，一次撤销也不会同时禁用两个入口。配对 MCP 身份时使用 `taovm-cli pair --kind mcp`（默认使用 MCP 身份目录）；联调时可以用 `--client-home` 指向其他目录，但同一目录只能属于一种类型。
+
+### 4.2 认证（每次连接）
+
+```text
+C → S  {"t":"hello","v":2,"client_id":"<uuid>","client_nonce":"<64 hex>","label":"…","kind":"cli|mcp","channel_proof":"<64 hex>"}
+S → C  {"t":"challenge","server_nonce":"<64 hex>","protocol":2}
+C → S  {"t":"auth","proof":"<64 hex>"}
+S → C  {"t":"ready","client_id":"<uuid>"}
+```
+
+`channel_proof = HMAC-SHA256(channel_token, "taovm.control.channel.v1" || 0x00 || client_id || 0x00 || client_nonce)`。令牌不传输；服务端在发送 challenge 前验证，失败返回 `CHANNEL_USER_MISMATCH` 并关闭连接，不泄露入口是否启用。
+
+`proof = HMAC-SHA256(secret, "taovm.control.auth.v1" || 0x00 || client_id || 0x00 || client_nonce || 0x00 || server_nonce)`。
+`server_nonce` 每次连接重新生成，因此录制下来的 proof 不能重放。入口关闭时服务端在任何认证前返回 `BYE AI_CONTROL_STOPPED`（但通道证明先于入口检查）。未配对时服务端返回 `{"t":"unpaired","reason":"…","server_nonce":"…","revoked":false}`；授权被撤销过时 `revoked` 为 `true`（普通调用报 `AUTHORIZATION_REVOKED`，但仍可重新发起配对）。
+
+### 4.3 一次性配对
+
+配对必须由本机用户完成，客户端不能自行批准：
+
+```text
+C → S  {"t":"pair","server_nonce":"<本连接收到的 nonce>","client_id":"…","secret":"<64 hex>","label":"…","kind":"cli|mcp"}
+S → C  {"t":"pair_pending","code":"ABCD-EFGH","expires_in_ms":120000}
+C → S  {"t":"pair_poll"}                    # 约每 250ms 一次
+S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
+```
+
+- 客户端把 `code` 显示给本机用户（`taovm-cli pair --data-root "<规范绝对路径>"` 打印；MCP 服务不配对）。
+- 配对提示（启动横幅、过期/重试、客户端 `PAIRING_REQUIRED`）均带管理器实际数据根的 `--data-root`，路径为规范绝对路径，含空格/中文时加引号，不会被拆开。
+- 用户在**桌面设置页“AI 与 MCP”**（或 `host` 终端）输入该码后，服务端保存配对记录并把该连接升级为已认证会话；之后的调用无需重连。
+- 配对码一次性、120 秒有效、连续输错 3 次即作废；配对请求与发起连接绑定，客户端断开即作废，旧码不会被事后批准。
+- 已配对客户端再次 `pair` 返回“此前已配对”，不产生第二个授权。
+- 撤销后的客户端可以重新发起配对：普通调用返回 `AUTHORIZATION_REVOKED`（而不是“未配对”），用户批准新配对后撤销标记被清除，调用恢复。
+- 入口被 `disable` 关闭时，任何配对请求都返回 `AI_CONTROL_STOPPED`。
+
+### 4.4 长期授权范围
+
+一次批准覆盖**全部现有和新建虚拟机**（`authorization.scope = "all_machines"`, `long_term = true`），重启管理器后仍有效（但入口每次启动默认关闭，需再次 `enable`）。授权按客户端身份区分：撤销 A 不影响 B。用户可随时：（设置页）逐项撤销、撤销全部、一键停止 AI 控制（接管）、恢复 AI 控制、关闭/启用入口。
+
+授权记录的写入顺序是“先落盘、后发布到内存”：保存失败时内存与磁盘都保持原状，管理器报告失败，不会出现“显示批准失败但密钥已可认证”或“显示已撤销但重启后复活”的情况。
+
+## 5. 操作目录
+
+所有操作都要已认证。入口关闭时所有请求返回 `AI_CONTROL_STOPPED`；用户接管期间写操作返回 `AI_CONTROL_STOPPED`，读取类仍可用。
+
+| 操作 | 只读 | 参数 | `data` 主要内容 |
+|---|---|---|---|
+| `host_info` | 是 | 无 | `server`、`host_platform`、`storage`、`engine`、`control.enabled/paused`、`caller` |
+| `host_capabilities` | 是 | 无 | `engine`、`host`（真实只读探测报告，会启动 PowerShell）、`authorization`、`capabilities`、`withheld` |
+| `control_status` | 是 | 无 | `control.enabled/paused`、`caller`、`authorization`、`clients`、`capabilities`、`withheld` |
+| `vm_list` | 是 | 无 | `count`、`machines[]`（摘要）、`issues[]` |
+| `vm_get` | 是 | `vm_id` | 裁剪视图：`id`/`name`/`state`/`revision`/`generation`/`spec`/`pending`/`observed`/`runtime_bound`/`operations` |
+| `vm_create` | 否 | `name`、`guest_family`、可选 `guest_arch`/`description`/`cpu_count`/`memory_mib`/`disk_gib` | 同上裁剪视图 |
+| `vm_update` | 否 | `vm_id`、可选 `name`/`description`/`cpu_count`/`memory_mib`/`disk_gib`/`expected_revision` | `machine`（裁剪视图）、`outcomes[]`（`field`/`effect`/`applied`） |
+| `vm_start` | 否 | `vm_id`、可选 `expected_revision` | 成功时 `machine`/`generation`/`applied_pending` |
+| `vm_stop` | 否 | `vm_id`、可选 `expected_generation` | `machine`（裁剪视图） |
+| `vm_pause` / `vm_resume` | 否 | `vm_id` | `machine`（裁剪视图） |
+| `task_list` | 是 | 可选 `vm_id` | `count`、`tasks[]`（含 `vm_id`/`vm_name`/`task`） |
+| `task_get` | 是 | `vm_id`、`task_id` | 同上单条 |
+| `task_cancel` | 否 | `vm_id`、`task_id`、可选 `expected_revision` | `machine`、`operation` |
+| `image_list` | 是 | 无 | `count`、`images[]`（`reference_id`/`display_name`/`format`/`trust`/`presence`/`in_use`/`used_by`/`host_path_hidden`）、`issues[]` |
+| `install_status` | 是 | `vm_id` | `vm_id`、`vm_name`、`status`（阶段、介质回执、`reconciliation`、`may_launch`、`retry`、`active`、`next_action`） |
+
+字段语义：
+
+- 名称按领域规则去首尾空白、1–64 字符、不区分大小写唯一；重名返回 `TAOVM_APP_NAME_CONFLICT`。
+- `guest_family` 取 `macos|windows|linux`；`guest_arch` 取 `aarch64|x86_64`，省略时 macOS 为 `aarch64`、其余为 `x86_64`。macOS + `x86_64` 由领域拒绝；macOS ARM 的内存下限由领域校验（当前至少 12288 MiB），低于下限返回 `TAOVM_APP_INVALID_REQUEST`。
+- 省略 `expected_revision`/`expected_generation` 时管理器先读当前值再执行用例；用例仍做 CAS 校验，并发修改会返回 `TAOVM_APP_STALE_REVISION`（`task_cancel` 会重读一次并重试）。
+- `vm_list` 返回摘要以保持响应有界；`vm_get` 返回裁剪视图。
+- **敏感信息不进控制通道**：裁剪视图不包含共享目录的 `host_path`、桥接网卡名称、待生效变更的值、运行时安装路径和安装镜像的 `path`。`shares[]` 只给 `guest_name`/`read_only`/`host_path_hidden: true`，桥接网络只给 `mode: "bridged"`/`interface_hidden: true`，镜像只给 `host_path_hidden: true`。
+- `image_list` 的 `trust` 区分“已计算 SHA-256”“导入/校验时摘要一致”“内置 Apple 参考记录一致”；`presence` 区分可用/缺失/已变化/不可读。删除、重定位、重新校验只在管理器中提供。
+- `install_status` 只读：`status.installation_label` 不会把恢复准备写成“已安装”；`may_launch=false` 时必须先处理对账，控制接口不会重新提交安装或破坏性重试。
+- `vm_update.disk_gib` **只允许增大**；小于当前值返回 `NOT_PERMITTED`（缩小磁盘可能丢失数据，必须由用户在管理器中单独确认）。
+- `task_cancel` 只记录取消意图；执行器在安全检查点停止，不返回“已取消完成”。
+- 未知字段一律拒绝（`INVALID_REQUEST`），不会被忽略。
+
+`install_status` 的**恢复阶段只适用于 macOS ARM64**：P09 的恢复布局会拒绝其他系统，控制通道原样返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`，消息给出实际系统（例如 `P09 only adopts macOS ARM64 machines, got linux x86_64`）；不会伪造“尚未准备”。macOS ARM64 且无 recovery 时才是 `recovery_exists=false`。
+
+明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`vm_clone`、`share_mount`、`guest_exec`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。
+
+## 6. 响应与错误
+
+服务端应答：
+
+```json
+{"t":"response","n":1,"ok":true,"data":{…}}
+{"t":"response","n":2,"ok":false,"data":null,"error":{"code":"…","message":"…","hint":"…","retryable":false}}
+{"t":"bye","error":{"code":"…","message":"…","hint":null,"retryable":false}}
+```
+
+| 错误码 | 含义 | 处理 |
+|---|---|---|
+| `PAIRING_REQUIRED` | 未配对 | 用户运行 `taovm-cli pair --data-root "<规范绝对路径>"`，并在设置页输入配对码 |
+| `AUTHORIZATION_REVOKED` | 已被撤销（或撤销后重放） | 需用户重新批准 |
+| `AI_CONTROL_STOPPED` | 入口已关闭，或用户已接管（写操作）；或入口关闭时无法配对 | 请用户启用 / 恢复；读取在接管期间仍可用 |
+| `PAIRING_BUSY` / `PAIRING_DENIED` / `PAIRING_EXPIRED` / `PAIRING_FAILED` | 配对未成：已有待批准请求 / 用户拒绝 / 超时 / 配对码连续错误或授权无法保存 | 重新发起配对，由用户决定 |
+| `INVALID_REQUEST` | 参数/字段/取值不允许 | 按 `hint` 修正；不要重试同一参数 |
+| `NOT_PERMITTED` | 需要用户单独确认的动作（如缩小磁盘） | 在管理器中由用户确认；控制接口不提供绕过 |
+| `UNKNOWN_OPERATION` | 操作不在目录内 | 用 `control_status` 查看可用操作 |
+| `FRAME_TOO_LARGE` / `BAD_FRAME` | 消息超限或格式/序号错误 | 修正客户端；连接已关闭 |
+| `PROTOCOL_MISMATCH` | 协议版本不一致 | 升级到同一版本 |
+| `CHANNEL_USER_MISMATCH` | 客户端无法证明能解开当前用户的通道令牌（另一个 Windows 账户、错误的数根或令牌已轮换） | 用创建该数据根的账户启动客户端；不要重试同一身份 |
+| `TIMEOUT` / `CANCELLED` | 超过时限或已取消 | 用读取类操作复核状态；不要盲目重放写操作 |
+| `MANAGER_UNAVAILABLE` | 没有该数据根的管理器 | 先打开桌面工作台或启动 `taovm-cli host` |
+| `BUSY` | 已有一次宿主探测在跑 | 稍后重试（`retryable: true`） |
+| `TAOVM_APP_*` | 应用用例的稳定错误码 | 例如 `TAOVM_APP_ENGINE_UNAVAILABLE`、`TAOVM_APP_RUNTIME_UNAVAILABLE`、`TAOVM_APP_INVALID_STATE`、`TAOVM_APP_NOT_FOUND`、`TAOVM_APP_STALE_REVISION`、`TAOVM_APP_IMAGE_STALE` |
+
+引擎边界：`host_info`/`control_status`/`host_capabilities` 的 `engine` 对象报告本构建接了什么适配器。Windows x64 自 P10d 起装配真实运行引擎，因此 `available=true`、`message` 说明“仍需通过每台机器的运行时/介质/安装证据检查”；其他宿主或未接适配器时为 `false` 并给出原因。`available=true` **不代表**任何一台机器现在能启动：`vm_start` 仍由用例的机器级预检决定；未绑定运行时时先拒绝为 `TAOVM_APP_RUNTIME_UNAVAILABLE`。只有引擎在构建层不可用时，拒绝的 `hint` 才会追加“运行引擎不可用：…”。所有情况都不会把机器改成运行中。
+
+## 7. CLI
+
+```text
+taovm-cli [--data-root DIR] [--client-home DIR] [--json] [--timeout-ms MS] <命令>
+
+host                                  启动无界面管理器（独占数据根，入口默认关闭）
+pair [--kind cli|mcp]                 一次性配对，打印配对码供用户在设置页输入
+status                                管理器、入口、授权、接管状态
+vm list | get <id> | create | update | start | stop | pause | resume
+task list [--vm <id>] | get <vm> <task> | cancel <vm> <task>
+image list                            镜像库引用、可信状态与占用（不含宿主路径）
+install status <vm>                   安装/恢复阶段与重开对账结果（只读）
+```
+
+- `vm create --name <名称> --guest <macos|windows|linux> [--arch …] [--cpu N] [--memory-mib N] [--disk-gib N]`。
+- `vm update <id> [--name …] [--description …] [--cpu N] [--memory-mib N] [--disk-gib N] [--revision N]`；`--disk-gib` 只能增大，缩小返回 `NOT_PERMITTED`。
+- `vm start <id> [--revision N]`；`vm stop <id> [--generation N]`。
+- `--timeout-ms` 是客户端时限（上限 90000）。到时客户端发送一次取消并等待 2 秒；若操作已完成则返回真实结果，否则报 `TIMEOUT` 并提示可能仍在收尾。Ctrl+C 走同一取消路径。写操作也会收到同一个取消令牌，并在提交前检查，所以“取消成功”意味着尚未提交（已提交则返回真实结果）。
+- `--json` 输出单行信封：`{"ok":true,"data":…}` / `{"ok":false,"error":{…}}`。
+- 退出码：`0` 成功；`2` 授权类拒绝（入口未启用、未配对、已撤销、被接管、配对失败）；`1` 其他失败。
+
+示例：
+
+```text
+> taovm-cli vm list --data-root D:\tmp\taovm-verify --client-home D:\tmp\taovm-verify\cli
+失败（AI_CONTROL_STOPPED）：AI 控制入口未启用
+处理建议：请本机用户在 TaoVM 设置 → AI 与 MCP 中启用控制通道
+
+> taovm-cli vm list …（已 enable、未配对）
+失败（PAIRING_REQUIRED）：该客户端尚未与管理器配对
+处理建议：由用户确认一次：先运行 taovm-cli pair，再把客户端显示的配对码输入 TaoVM 设置 → AI 与 MCP
+
+> taovm-cli install status <id>
+虚拟机：macOS 安装机（…）
+恢复目录：未准备
+阶段：尚未准备
+安装状态：未安装（恢复准备不等于安装完成）
+下一步：…
+进程对账：尚无恢复目录
+可重新启动/继续：否（需先处理对账结果）
+控制接口不提供 install_start/install_retry：安装与破坏性重试必须由用户在机器页面逐项确认
+```
+
+## 8. MCP
+
+客户端配置（路径按安装位置替换）：
+
+```json
+{
+  "mcpServers": {
+    "taovm": {
+      "command": "C:\\path\\to\\taovm-mcp.exe",
+      "args": ["--stdio", "--data-root", "D:\\TaoVM-data"]
+    }
+  }
+}
+```
+
+设置页“连接本地客户端”会按当前构件目录生成同一条片段并支持复制；**片段总是带 `pipe::canonical_root` 生成的规范绝对路径 `--data-root`**（即使管理器以相对路径启动，也会先转成绝对路径）。管道名由数据根与用户令牌派生，省略该参数或写相对路径只会连接到另一个根（通常是默认根），在隔离/便携数据根下会导致全部工具 `MANAGER_UNAVAILABLE`。找不到同目录的 `taovm-mcp` 时显示占位路径，而不是一个看起来可用但无法启动的路径。
+
+- stdio 只承载 MCP 帧，诊断写 stderr。
+- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 16 个工具（名称与操作名一致），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。
+- `tools/list` 不要求已配对（不暴露机器数据）；`tools/call` 才校验入口与授权。入口关闭时工具结果 `isError=true`，文本以 `AI_CONTROL_STOPPED:` 开头并提示用户在设置页启用；未配对时以 `PAIRING_REQUIRED:` 开头并给出用户操作步骤。
+- 工具返回的机器数据是裁剪视图（不含共享宿主路径、网卡名、待生效值、镜像路径）；磁盘缩小会被 `NOT_PERMITTED` 拒绝。
+- 工具结果统一为 `{"ok":true,"data":…}` / `{"ok":false,"error":{…}}`，同时放在文本块与 `structuredContent`，调用方无需解析自然语言。
+- 未知工具（含 `vm_delete`、`install_start` 等）返回 JSON-RPC 错误 `-32601` 并列出可用工具。
+- 取消：发送 `notifications/cancelled`（`requestId` 为对应请求 id）。MCP SDK 按规范丢弃被取消请求的响应；设置页/管理器窗口会打印 `已收到取消请求：<操作>`，可用后续读取请求确认服务仍在运行。
+- 单次调用默认时限 60 秒（`--timeout-ms` 可调）。`host_capabilities` 运行一次真实只读宿主探测（固定脚本、不接受调用方提供的路径），通常数秒，可能返回 `BUSY`；该工具会启动 PowerShell。
+
+## 9. 设置页用户通道
+
+“设置 → AI 与 MCP”：
+
+```text
+状态：控制通道未启动（原因）/ 已关闭 / 已启用 / 已接管
+动作：启用 AI 控制 · 关闭入口 · 一键停止 AI 控制 · 恢复 AI 控制
+配对：<名称>（<类型>）请求长期操作全部现有和新建虚拟机，剩余 N 秒
+      [配对码输入]  [批准配对] [拒绝]
+客户端：<名称>（<类型>）<client_id>  [撤销]
+      [撤销全部授权]（第一次点击武装，第二次执行）
+连接本地客户端：<规范绝对数据根> / <JSON 片段> [复制]
+权限与边界：授权范围 / 授权时效 / 一键停止 / 需单独确认 / 不提供
+```
+
+所有动作都有结果提示；不可用的按钮同时显示原因。页面每秒读取一次状态（只读快照，不打开管道），只在真实变化时重绘。`taovm-cli host` 终端是同一用户通道的另一切面：stdin 结束（EOF）会请求关闭控制通道，不会留下无法撤销的已启用宿主。
+
+## 10. 联调步骤与预期状态
+
+在隔离目录内（所有路径都在本次临时目录）：
+
+1. `cargo build -p taovm-desktop -p taovm-cli -p taovm-mcp`。
+2. 新数据根 + 新客户端目录执行 `taovm-cli vm list` → 退出码 1、`MANAGER_UNAVAILABLE`（尚未生成通道令牌或没有管理器）；不产生任何授权或机器记录。
+3. 打开 `taovm-desktop --data-dir <新目录>`（或启动 `taovm-cli host --data-root <新目录>`），`vm list` → 退出码 2、`AI_CONTROL_STOPPED`（入口默认关闭）；在设置页启用后再次 `vm list` → 退出码 2、`PAIRING_REQUIRED`。设置页复制的配置包含 `--data-root <新目录>`。
+4. 第二个管理器（`host --data-root <同一目录>`）→ 立即失败，stderr 含“已有 TaoVM 管理器”。
+5. `taovm-cli pair --data-root "<规范绝对路径>"` → 客户端打印 `配对码：XXXX-XXXX`；在设置页输入该码 → 客户端输出“配对已批准”，授权数 +1。再次 `pair` → “此前已配对”。设置页与客户端提示中的 `--data-root` 使用同一规范绝对路径（可含空格/中文）。
+6. `vm create`/`vm list`/`vm get`/`vm update` 成功；`vm update --disk-gib <更小值>` → `NOT_PERMITTED`；`vm start` 在未绑定运行时/未完成安装时返回 `TAOVM_APP_RUNTIME_UNAVAILABLE` 且状态仍为 `STOPPED`（引擎在构建层不可用时为 `TAOVM_APP_ENGINE_UNAVAILABLE` 并附带原因）；`vm pause`/`vm stop` 返回 `TAOVM_APP_INVALID_STATE`；`task list` 为 0；`image list` 返回镜像库（无引用时为 0）。`install status` 对 macOS ARM64 无恢复机器返回 `recovery_exists=false`，对 Linux/Windows 返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`（P09 仅接受 macOS ARM64）且不启动任何东西。
+7. 启动 `taovm-mcp`，`initialize` → `tools/list`（16 个）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`；用 `taovm-cli pair --kind mcp` 单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用。
+8. `tools/call host_capabilities` 后立刻发 `notifications/cancelled` → 管理器输出 `已收到取消请求：host_capabilities`；随后任意读取请求正常返回。
+9. 关闭并重开工作台 → 入口重新关闭（需再次启用），两个客户端仍可调用（授权持久化），机器记录保留。
+10. 设置页“一键停止 AI 控制” → 写入返回 `AI_CONTROL_STOPPED`、读取仍成功；恢复后写入恢复。关闭入口后连读取也拒绝，重新启用后恢复。
+11. 设置页“撤销全部授权” → CLI 退出码 2 / `AUTHORIZATION_REVOKED`，MCP 工具 `isError=true`；同一身份再次 `pair` 并经用户批准后可恢复调用。
+
+## 11. 已验证范围与待确认
+
+**本次在隔离副本与本仓内实际执行（Windows 11 x64，含外部 EXE 与真实 PowerShell 探测）**：
+
+- 真实管理器 + 真实 SQLite + 真实命名管道的 25 项控制端到端用例（入口默认关闭/启用、配对与重启持久、机器增改查、裁剪视图、磁盘缩小、接管/撤销隔离、协议边界、第二管理器拒绝、桌面宿主服务启停且立即关闭 2 秒内返回、stdin EOF 后宿主停止且管道关闭、非默认数据根（含空格/中文）的复制配置与配对提示使用规范绝对路径、相对数据根规范化为绝对路径、错误通道证明在入口状态披露前被拒、`install_status` 只读与无路径、引擎可用性与拒绝原因一致）。
+- 控制面 26 项库内用例（proof/配对码/DPAPI 身份并发首用/注册表故障注入/通道令牌与证明/镜像与机器视图裁剪（含旧记录中的桥接网卡名）/命令提示引号）；CLI 输出 4 项与 MCP 目录/参数/信封 5 项纯逻辑用例。
+- `cargo test --offline --workspace` 共 1249 项通过、0 失败、6 项 ignored。
+
+以下已写入测试且本次已执行：
+
+- `long_capability_probe_is_cancellable_and_leaves_the_host_usable`：经产品宿主探测真实启动 PowerShell，取消在 1 秒内到达。
+- `crates/taovm-mcp/tests/external_client.rs`（1 项，Windows-only，真实 `taovm-cli.exe host` + CLI 配对 + `taovm-mcp` stdio）：`cargo test --offline -p taovm-mcp --test external_client -- --nocapture`，**1 项通过，约 11 秒**；只使用测试自建临时数据根与两个临时 client home，输出已隐去码和标识。
+- 仍未执行：桌面设置页的真实窗口视觉、键盘焦点、DPI 与浅深色；需要实机截图验收。
+
+未覆盖（不在本次验收，不得视为可用）：
+
+- 运行引擎接入后的真实启动/停止/暂停/恢复仍需一台已 `Ready` 并绑定运行时的机器；本轮外部用例的机器均未绑定运行时，只验证了拒绝分支。任务执行与真正的长任务取消（当前 `task_cancel` 无任务可取消）仍未验证。
+- 安装执行与破坏性重试（必须由用户在机器页面确认）；安装任务的取消也只在页面提供，控制面未暴露 `install_cancel`。
+- macOS/Linux：控制通道只有 Windows 命名管道实现，其他平台明确返回“仅 Windows 提供”，不会退回无保护文件或明文密钥。
+- 第二 Windows 账户的管道负向测试（需要第二个本地账户；本轮未执行）；自定义 DACL 未实现。可执行的用户约束是 DPAPI 通道令牌 + 连接时的通道证明 + 默认 DACL + 用户批准；不把默认 DACL 写成已加固。
+- 同 Windows 用户的其他进程被视为同一信任域（DPAPI 用户范围），未宣称能防御同用户恶意进程。配对密钥在本次配对消息中经本机管道传输；通道要求同一用户的令牌证明与默认 DACL，未额外做管道内加密，也不把它描述为跨用户安全通道。
+
+## 12. 与 P10 / P12 的对接点
+
+- **P10（桌面、图形与生命周期）**：屏幕帧、键鼠与显示窗口接入后，按工具组新增操作并沿用同一授权/接管门；控制通道禁止传输连续高帧率视频，画面走本地共享内存或纹理路径。会话代次变化、画面过期或用户接管时，服务端必须释放已按下的按键与鼠标并拒绝旧输入。
+- **P12（TaoVM Tools 配对）**：来宾通道是独立授权域。可复用“一次性配对码 + 用户批准 + 长期信任 + 撤销标记”的规则与界面文案，但密钥存储与传输独立，来宾侧不得留下明文长期凭据；本机控制通道的授权不能替代来宾配对。
+- **P16（来宾命令/文件/截图）**：每个能力单独入目录、单独标注只读/破坏性与确认要求；不得用一个通用“调用用例”的逃生口。
+- **P21（打包）**：`client_config` 从运行目录推导 `taovm-mcp` 路径；安装器调整目录后必须同步推导并做真实路径验收。
+
+## 13. 外部客户端回归（已在隔离临时根执行，主控可复跑）
+
+`crates/taovm-mcp/tests/external_client.rs` 验证真实可执行文件之间的 P15b v2 链路。它不模拟任何协议层，只通过子进程的标准输入/输出观察行为：
+
+1. 临时根内启动 `taovm-cli.exe host --data-root <临时根>`；入口默认关闭、`enable`、第二管理器拒绝。
+2. CLI 首次配对（临时 `--client-home`）；重复配对幂等。
+3. CLI 创建/查询/修改/启动/暂停、任务列表；`vm start` 返回机器自身的前置条件拒绝（未绑定运行时/未完成安装，不声称引擎不可用）。
+4. CLI `image list`（空库）与 `install status`：Linux 机器得到 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`（P09 仅接受 macOS ARM64）；再创建 macOS ARM64 机器（12 GiB 内存），其 `install status` 成功返回 `recovery_exists=false`、`stage_label=尚未准备`。
+5. `taovm-mcp.exe --data-root <临时根> --client-home <另一临时目录>`：stdio `initialize → tools/list`（16 个）→ 未配对 `tools/call` 被拒 → 单独配对 MCP 身份 → `host_info`/`vm_list`/`image_list`/`install_status`/`vm_start` 真实结果 → 未知/破坏性工具被拒。MCP 的 `install_status` 对 Linux 返回同样的 P09 限制，对 macOS 返回成功的未准备状态。
+6. MCP `notifications/cancelled` 取消长探测，随后再次探测（对 BUSY 有有限重试）。
+7. 用户接管（写拒绝、读可用）、`revoke all`（CLI `AUTHORIZATION_REVOKED`、MCP `isError`）、管理器重启后授权仍在、最终退出并再次启动以证明实例锁与管道已释放。
+
+运行前置：
+
+```powershell
+cargo build -p taovm-cli -p taovm-mcp
+cargo test --locked -p taovm-mcp --test external_client -- --nocapture
+```
+
+安全与可靠性约束：
+
+- 所有数据根和两个 `--client-home` 都建在本次 `%TEMP%` 子目录下；不读取默认数据根、真实用户虚拟机和授权记录。
+- 只接受本 workspace 构建的 `target/debug/taovm-cli.exe` 与 `CARGO_BIN_EXE_taovm-mcp`，没有环境变量或命令行覆盖任意程序路径。
+- 每个等待都有上限（CLI 30 s、主机启动 30 s、MCP 20 s/120 s、退出宽限 10–20 s）；CLI 超时会被终止并失败，子进程只在自身句柄上 `kill/wait`，panic 时 `Drop` 兜底，不按进程名操作。
+- 配对码只用于一次控制台输入；测试日志只打印“已显示配对码（已隐去）”，所有 panic transcript 通过注册 secret 替换为 `<已隐去>`，不记录码或凭证。
+- 主机 `quit` 后再次启动并退出，验证释放；临时目录在 `Drop` 中仅删除本次创建的子目录。
+- `host_capabilities` 会启动产品自己的固定 PowerShell 探测（非测试进程），因此该用例需要允许此行为的执行环境；本会话已用隔离临时根执行并通过，主控可在同一命令下复跑。
+

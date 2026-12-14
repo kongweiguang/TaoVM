@@ -16,6 +16,8 @@ path = "src/main.rs"
 gpui.workspace = true
 gpui_kit.workspace = true
 taovm-application.workspace = true
+# The desktop owns the local control host; the CLI and MCP server are clients.
+taovm-control.workspace = true
 taovm-manager.workspace = true
 taovm-ui.workspace = true
 

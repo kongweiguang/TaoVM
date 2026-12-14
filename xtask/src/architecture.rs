@@ -19,7 +19,7 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 20] = [
+const EXPECTED_MEMBERS: [&str; 23] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
@@ -40,15 +40,30 @@ const EXPECTED_MEMBERS: [&str; 20] = [
     "taovm-guest-host",
     "taovm-secure-store",
     "taovm-manager",
+    "taovm-control",
     "taovm-desktop",
+    "taovm-cli",
+    "taovm-mcp",
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 34] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 43] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
     ("taovm-desktop", "taovm-domain"),
+    // P15b: the desktop process owns the local control host (settings page),
+    // while the CLI and the MCP server are clients of the same channel. The
+    // control plane is the only path an external process takes to the manager.
+    ("taovm-desktop", "taovm-control"),
+    ("taovm-control", "taovm-manager"),
+    ("taovm-control", "taovm-application"),
+    ("taovm-control", "taovm-domain"),
+    ("taovm-cli", "taovm-control"),
+    ("taovm-cli", "taovm-manager"),
+    ("taovm-cli", "taovm-application"),
+    ("taovm-mcp", "taovm-control"),
+    ("taovm-mcp", "taovm-application"),
     ("taovm-manager", "taovm-application"),
     ("taovm-manager", "taovm-domain"),
     ("taovm-manager", "taovm-infrastructure"),
@@ -106,7 +121,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 16] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
     ("taovm-domain", &["serde", "uuid"]),
     ("taovm-application", &["serde", "taovm-domain"]),
     (
@@ -297,6 +312,53 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 16] = [
     (
         "taovm-secure-store",
         &["guest-protocol", "sha2", "windows-dpapi", "zeroize"],
+    ),
+    // P15b control plane: protocol, DPAPI-protected secrets, named pipe and the
+    // desktop host thread. It may call the manager/application use cases but has
+    // no GPUI, no SQLite and no engine adapter of its own.
+    (
+        "taovm-control",
+        &[
+            "getrandom",
+            "hmac",
+            "serde",
+            "serde_json",
+            "sha2",
+            "subtle",
+            "taovm-application",
+            "taovm-domain",
+            "taovm-manager",
+            "tokio",
+            "uuid",
+            "zeroize",
+            "windows-dpapi",
+        ],
+    ),
+    // The CLI is an adapter: clap for the surface, tokio for the channel and the
+    // manager only to host the headless entry. It never touches SQLite directly.
+    (
+        "taovm-cli",
+        &[
+            "clap",
+            "serde_json",
+            "taovm-application",
+            "taovm-control",
+            "taovm-manager",
+            "tokio",
+        ],
+    ),
+    // The MCP server reuses the control client and speaks RMCP over stdio; it has
+    // no lib target and no storage/engine dependency of its own.
+    (
+        "taovm-mcp",
+        &[
+            "clap",
+            "rmcp",
+            "serde_json",
+            "taovm-application",
+            "taovm-control",
+            "tokio",
+        ],
     ),
 ];
 
@@ -701,6 +763,27 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         violations
             .push("`taovm-manager` 不应提供 bin target；入口保持 desktop/CLI/MCP 三处".to_owned());
     }
+    if !has_kind("taovm-control", "lib") {
+        violations.push("`taovm-control` 必须是 lib target".to_owned());
+    }
+    if has_kind("taovm-control", "bin") {
+        violations.push(
+            "`taovm-control` 不应提供 bin target；桌面、CLI 与 MCP 三处入口共享该库".to_owned(),
+        );
+    }
+    // P15b entry points: the CLI exposes a lib (output rendering) and a bin; the
+    // MCP adapter is a binary only and must not grow a second library copy of the
+    // control protocol.
+    if !has_kind("taovm-cli", "lib") || !has_kind("taovm-cli", "bin") {
+        violations.push("`taovm-cli` 必须同时提供 lib 与 bin target".to_owned());
+    }
+    if !has_kind("taovm-mcp", "bin") {
+        violations.push("`taovm-mcp` 必须提供 bin target".to_owned());
+    }
+    if has_kind("taovm-mcp", "lib") {
+        violations
+            .push("`taovm-mcp` 不应提供 lib target；控制协议由 taovm-control 共享".to_owned());
+    }
     if !has_kind("xtask", "bin") {
         violations.push("`xtask` 必须提供 bin target".to_owned());
     }
@@ -718,6 +801,7 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-transfer-session",
         "taovm-guest-host",
         "taovm-secure-store",
+        "taovm-control",
     ] {
         if !has_kind(name, "lib") {
             violations.push(format!("`{name}` 必须是 lib target"));
@@ -1117,6 +1201,10 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/taovm-guest-host/src/lib.rs",
         "crates/taovm-secure-store/src/lib.rs",
         "crates/taovm-manager/src/lib.rs",
+        "crates/taovm-control/src/lib.rs",
+        "crates/taovm-cli/src/lib.rs",
+        "crates/taovm-cli/src/main.rs",
+        "crates/taovm-mcp/src/main.rs",
         "crates/taovm-ui/src/lib.rs",
         "crates/taovm-desktop/src/main.rs",
         "xtask/src/main.rs",
@@ -1291,6 +1379,9 @@ mod tests {
                 vec![
                     dependency("serde", "serde"),
                     dependency("serde_json", "json"),
+                    // P15b added the data-root instance lock; `fs2` is the same OS
+                    // advisory-lock crate the per-machine locks already use.
+                    dependency("fs2", "fs2"),
                     dependency("taovm-domain", "domain"),
                     dependency("taovm-application", "application"),
                     dependency("taovm-infrastructure", "infra"),
@@ -1302,6 +1393,56 @@ mod tests {
                     dependency("taovm-guest-host", "guest_host"),
                 ],
                 &["lib"],
+            ),
+            // P15b control plane: lib only, and the exact dependency set the real
+            // `taovm-control/Cargo.toml` declares. The synthetic model must mirror
+            // the shipped manifests, otherwise the target/dependency checks pass
+            // here while the real gate fails.
+            workspace_package(
+                "taovm-control",
+                vec![
+                    dependency("getrandom", "getrandom"),
+                    dependency("hmac", "hmac"),
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("sha2", "sha2"),
+                    dependency("subtle", "subtle"),
+                    dependency("taovm-application", "application"),
+                    dependency("taovm-domain", "domain"),
+                    dependency("taovm-manager", "manager"),
+                    dependency("tokio", "tokio"),
+                    dependency("uuid", "uuid"),
+                    dependency("zeroize", "zeroize"),
+                    dependency("windows-dpapi", "windows-dpapi"),
+                ],
+                &["lib"],
+            ),
+            // The CLI ships a library for output formatting and a binary; the MCP
+            // adapter is binary-only. These kinds are what `check_targets`
+            // enforces on the real metadata.
+            workspace_package(
+                "taovm-cli",
+                vec![
+                    dependency("clap", "clap"),
+                    dependency("serde_json", "json"),
+                    dependency("taovm-application", "application"),
+                    dependency("taovm-control", "control"),
+                    dependency("taovm-manager", "manager"),
+                    dependency("tokio", "tokio"),
+                ],
+                &["lib", "bin"],
+            ),
+            workspace_package(
+                "taovm-mcp",
+                vec![
+                    dependency("clap", "clap"),
+                    dependency("rmcp", "rmcp"),
+                    dependency("serde_json", "json"),
+                    dependency("taovm-application", "application"),
+                    dependency("taovm-control", "control"),
+                    dependency("tokio", "tokio"),
+                ],
+                &["bin"],
             ),
             workspace_package(
                 "guest-protocol",

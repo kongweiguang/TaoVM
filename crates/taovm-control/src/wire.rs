@@ -1,0 +1,722 @@
+// @author kongweiguang
+
+//! Wire format and operation catalogue for the local control channel.
+//!
+//! Design constraints, in order of importance:
+//!
+//! 1. **Bounded.** Every frame is one JSON line capped at [`MAX_FRAME_BYTES`];
+//!    the server closes a connection instead of buffering an unbounded stream.
+//! 2. **Explicit.** The client id is a canonical UUID and the operation name is
+//!    matched against [`ControlOp::ALL`]; an unknown operation is refused rather
+//!    than routed to a "closest" handler.
+//! 3. **Replay resistant.** Authentication proves knowledge of the paired secret
+//!    over a fresh server nonce per connection, and pairing codes are single use
+//!    with a short lifetime (see [`server`](crate::server)).
+//! 4. **Parseable by both sides.** The same types are used by the CLI, the MCP
+//!    server and the manager host, so a field cannot be renamed on one side only.
+
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::Sha256;
+use std::{fmt, time::Duration};
+use subtle::ConstantTimeEq;
+use taovm_application::{ServiceError, ServiceErrorCode, StoreError};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Protocol revision. Bumped whenever an existing frame changes meaning; a
+/// mismatch is refused before authentication so an older client cannot half-work.
+///
+/// Version 2 adds the user-channel proof in `hello`: the client proves it can
+/// decrypt this Windows user's DPAPI channel token. That is a real identity
+/// constraint independent of the pipe DACL.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Largest accepted frame including the trailing newline.
+///
+/// 128 KiB holds a machine list with dozens of machines and their task records
+/// while staying far below anything that would let a client exhaust the host's
+/// memory one line at a time.
+pub const MAX_FRAME_BYTES: usize = 128 * 1024;
+
+/// Maximum display label length the manager will store or echo.
+pub const MAX_LABEL_CHARS: usize = 96;
+
+/// How long a pending pairing may wait for the user to type the code.
+pub const PAIRING_TTL: Duration = Duration::from_secs(120);
+
+/// Wrong codes accepted before the pending request is discarded.
+pub const PAIRING_MAX_ATTEMPTS: u32 = 3;
+
+/// Deadline for the hello/challenge/auth exchange.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a pairing client asks the manager whether the user approved.
+pub const PAIRING_POLL: Duration = Duration::from_millis(250);
+
+/// Default caller deadline for one operation.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard server-side cap for one operation, including the read-only host probe.
+pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Time a client waits for the server's acknowledgement after sending cancel.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Concurrent connections the manager accepts.
+pub const MAX_CONNECTIONS: usize = 8;
+
+/// Long-term paired clients (existing and future machines share one grant).
+pub const MAX_PAIRED_CLIENTS: usize = 16;
+
+/// Revocation markers kept so a revoked client is told why it was refused
+/// instead of looking like a client that was never paired.
+pub const MAX_REVOCATION_MARKERS: usize = 32;
+
+/// A connection with no frame for this long is closed and its request cancelled.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Stable error codes crossing the wire. Values are part of the documented
+/// interface; changing one is a breaking change for scripts.
+pub mod codes {
+    /// Request shape or field values were rejected.
+    pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
+    /// The client presented no identity the manager knows.
+    pub const PAIRING_REQUIRED: &str = "PAIRING_REQUIRED";
+    /// The user revoked this client's long-term authorization.
+    pub const AUTHORIZATION_REVOKED: &str = "AUTHORIZATION_REVOKED";
+    /// The user took over; write actions are paused until control resumes.
+    pub const AI_CONTROL_STOPPED: &str = "AI_CONTROL_STOPPED";
+    /// Another pairing request is already waiting for the user.
+    pub const PAIRING_BUSY: &str = "PAIRING_BUSY";
+    /// The user declined the pairing request.
+    pub const PAIRING_DENIED: &str = "PAIRING_DENIED";
+    /// The pairing window elapsed before the user approved.
+    pub const PAIRING_EXPIRED: &str = "PAIRING_EXPIRED";
+    /// Too many wrong codes for the pending request.
+    pub const PAIRING_FAILED: &str = "PAIRING_FAILED";
+    /// Paired clients or connection slots are exhausted.
+    pub const LIMIT_REACHED: &str = "LIMIT_REACHED";
+    /// Frame or handshake message could not be parsed.
+    pub const BAD_FRAME: &str = "BAD_FRAME";
+    /// Frame exceeded the bounded message size.
+    pub const FRAME_TOO_LARGE: &str = "FRAME_TOO_LARGE";
+    /// The caller's deadline elapsed; the server was asked to cancel.
+    pub const TIMEOUT: &str = "TIMEOUT";
+    /// The request was cancelled before it committed.
+    pub const CANCELLED: &str = "CANCELLED";
+    /// No manager is listening for this data root.
+    pub const MANAGER_UNAVAILABLE: &str = "MANAGER_UNAVAILABLE";
+    /// The operation name is not part of the documented catalogue.
+    pub const UNKNOWN_OPERATION: &str = "UNKNOWN_OPERATION";
+    /// A deliberately unsupported action (destructive, new-share, disk shrink) was
+    /// asked for. Requires a separate user confirmation outside this channel.
+    pub const NOT_PERMITTED: &str = "NOT_PERMITTED";
+    /// Storage or engine failure that is neither a request nor a permission issue.
+    pub const INTERNAL: &str = "INTERNAL";
+    /// One long read-only measurement is already running.
+    pub const BUSY: &str = "BUSY";
+    /// Client and server protocol revisions differ.
+    pub const PROTOCOL_MISMATCH: &str = "PROTOCOL_MISMATCH";
+    /// The caller could not prove it can decrypt this user's channel token.
+    /// Another Windows account (or a client pointed at a different user's data
+    /// root) is refused here, before the entry state is revealed.
+    pub const CHANNEL_USER_MISMATCH: &str = "CHANNEL_USER_MISMATCH";
+}
+
+/// One structured failure crossing the control channel.
+///
+/// `code` is the stable machine-readable value; `message` is shown to the user
+/// and must not contain secrets or absolute host paths. `hint` names the next
+/// step, and `retryable` is only set when repeating the request can plausibly
+/// succeed (same rule as [`ServiceError`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlError {
+    code: String,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+    #[serde(default)]
+    retryable: bool,
+}
+
+impl ControlError {
+    /// Build an error with the documented code table in mind. Callers should use
+    /// the [`codes`] constants instead of literals so scripts and docs agree.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            hint: None,
+            retryable: false,
+        }
+    }
+
+    /// Attach the next step a user can take. Hints never repeat the message.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    /// Mark a failure as safe to repeat.
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    /// Stable code used by scripts, MCP error text and tests.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// User-visible explanation.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Optional next step.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// Whether repeating the same request may succeed.
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
+    }
+
+    /// Whether this failure is about authorization rather than execution. The
+    /// CLI maps these to exit code 2 so scripts can tell "not allowed" apart from
+    /// "the manager rejected the value".
+    pub fn is_authorization(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            codes::PAIRING_REQUIRED
+                | codes::AUTHORIZATION_REVOKED
+                | codes::AI_CONTROL_STOPPED
+                | codes::PAIRING_BUSY
+                | codes::PAIRING_DENIED
+                | codes::PAIRING_EXPIRED
+                | codes::PAIRING_FAILED
+        )
+    }
+
+    /// Render `code: message (hint)` for human output. Secrets are never part of
+    /// an error by construction; this only joins the structured fields.
+    pub fn render(&self) -> String {
+        match &self.hint {
+            Some(hint) => format!("{}: {}（{}）", self.code, self.message, hint),
+            None => format!("{}: {}", self.code, self.message),
+        }
+    }
+
+    /// Reject a request field with a next step; shared by dispatch and MCP
+    /// argument decoding so both surfaces phrase the same problem the same way.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_REQUEST, message)
+    }
+}
+
+impl fmt::Display for ControlError {
+    /// CLI output and MCP tool text use the rendered form.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.render())
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl From<ServiceError> for ControlError {
+    /// Application errors already carry a stable wire code (`ENGINE_UNAVAILABLE`,
+    /// `INVALID_STATE`, …); they are forwarded unchanged so the CLI, MCP and the
+    /// workbench describe one failure with one vocabulary.
+    ///
+    /// Cancellation is the one exception: the application reports
+    /// `TAOVM_APP_CANCELLED`, while the control channel documents `CANCELLED` for
+    /// "stopped before it committed", so callers can check one code regardless of
+    /// whether the cancel came from a token, a deadline or the user.
+    fn from(error: ServiceError) -> Self {
+        let code = if error.code() == ServiceErrorCode::Cancelled {
+            codes::CANCELLED.to_owned()
+        } else {
+            error.wire_code().to_owned()
+        };
+        Self {
+            code,
+            message: error.message().to_owned(),
+            hint: error.hint().map(str::to_owned),
+            retryable: error.is_retryable(),
+        }
+    }
+}
+
+impl From<StoreError> for ControlError {
+    /// Storage categories are kept in the message; the wire code stays generic
+    /// because scripts act on `INTERNAL`/retry, not on SQLite specifics.
+    fn from(error: StoreError) -> Self {
+        Self {
+            code: codes::INTERNAL.to_owned(),
+            message: error.message().to_owned(),
+            hint: error.hint().map(str::to_owned),
+            retryable: error.is_transient(),
+        }
+    }
+}
+
+impl From<taovm_manager::ManagerError> for ControlError {
+    /// Manager startup failures (busy data root, corrupt authorization file) are
+    /// not request errors; the host prints them and exits non-zero.
+    fn from(error: taovm_manager::ManagerError) -> Self {
+        Self {
+            code: codes::MANAGER_UNAVAILABLE.to_owned(),
+            message: error.message().to_owned(),
+            hint: error.hint().map(str::to_owned),
+            retryable: false,
+        }
+    }
+}
+
+/// Operations an authenticated client may ask for.
+///
+/// This list *is* the permission boundary: there is no generic "call use case"
+/// escape hatch, so a tool that is not here cannot be reached over the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ControlOp {
+    HostInfo,
+    HostCapabilities,
+    ControlStatus,
+    VmList,
+    VmGet,
+    VmCreate,
+    VmUpdate,
+    VmStart,
+    VmStop,
+    VmPause,
+    VmResume,
+    TaskList,
+    TaskGet,
+    TaskCancel,
+    ImageList,
+    InstallStatus,
+}
+
+impl ControlOp {
+    /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
+    /// this array, so a tool cannot exist on one surface only.
+    pub const ALL: [Self; 16] = [
+        Self::HostInfo,
+        Self::HostCapabilities,
+        Self::ControlStatus,
+        Self::VmList,
+        Self::VmGet,
+        Self::VmCreate,
+        Self::VmUpdate,
+        Self::VmStart,
+        Self::VmStop,
+        Self::VmPause,
+        Self::VmResume,
+        Self::TaskList,
+        Self::TaskGet,
+        Self::TaskCancel,
+        Self::ImageList,
+        Self::InstallStatus,
+    ];
+
+    /// Wire name. These names are also the MCP tool names and the CLI verbs.
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::HostInfo => "host_info",
+            Self::HostCapabilities => "host_capabilities",
+            Self::ControlStatus => "control_status",
+            Self::VmList => "vm_list",
+            Self::VmGet => "vm_get",
+            Self::VmCreate => "vm_create",
+            Self::VmUpdate => "vm_update",
+            Self::VmStart => "vm_start",
+            Self::VmStop => "vm_stop",
+            Self::VmPause => "vm_pause",
+            Self::VmResume => "vm_resume",
+            Self::TaskList => "task_list",
+            Self::TaskGet => "task_get",
+            Self::TaskCancel => "task_cancel",
+            Self::ImageList => "image_list",
+            Self::InstallStatus => "install_status",
+        }
+    }
+
+    /// Parse an exact wire name. No case folding, aliases or prefixes: an
+    /// imported client must use the documented spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|op| op.wire() == value)
+    }
+
+    /// Read-only operations stay available while the user has taken over, so an
+    /// AI can still observe but not change anything.
+    pub const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::HostInfo
+                | Self::HostCapabilities
+                | Self::ControlStatus
+                | Self::VmList
+                | Self::VmGet
+                | Self::TaskList
+                | Self::TaskGet
+                | Self::ImageList
+                | Self::InstallStatus
+        )
+    }
+
+    /// Operations that spawn a long read-only measurement and therefore take a
+    /// global slot. Starting the probe twice would multiply PowerShell work
+    /// without adding information.
+    pub const fn is_long_read(self) -> bool {
+        matches!(self, Self::HostCapabilities)
+    }
+
+    /// Whether the action would need a separate confirmation in the workbench
+    /// (destructive actions, new shares). All currently exposed operations are
+    /// false; the flag exists so discovery can state the rule and so adding a
+    /// destructive operation later cannot default to "allowed".
+    pub const fn needs_user_confirmation(self) -> bool {
+        false
+    }
+
+    /// One-line description used by `control_status`, `host_capabilities` and
+    /// the MCP tool catalogue.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::HostInfo => "管理器、平台与授权概况（不含主机路径）",
+            Self::HostCapabilities => "只读宿主能力探测与工具能力清单（可能耗时数秒）",
+            Self::ControlStatus => "当前授权、用户接管状态与已配对客户端",
+            Self::VmList => "列出全部虚拟机与损坏记录",
+            Self::VmGet => "读取一台虚拟机的完整记录",
+            Self::VmCreate => "按名称与系统类型创建虚拟机配置（不安装、不启动）",
+            Self::VmUpdate => "修改名称、描述、处理器、内存或磁盘（磁盘只能增大；不含共享与固件）",
+            Self::VmStart => "请求启动虚拟机；预检不足时返回结构化拒绝，不伪造运行状态",
+            Self::VmStop => "请求正常关机；必须匹配运行代次",
+            Self::VmPause => "请求暂停运行中的虚拟机",
+            Self::VmResume => "请求继续已暂停的虚拟机",
+            Self::TaskList => "列出任务及状态，可按虚拟机过滤",
+            Self::TaskGet => "读取单个任务的阶段、进度与取消状态",
+            Self::TaskCancel => "记录取消意图，由执行器在安全检查点停止",
+            Self::ImageList => "列出镜像库引用、可信状态与占用情况（不含宿主路径）",
+            Self::InstallStatus => {
+                "读取安装/恢复阶段、重开对账结果与安全下一步（只读；仅 macOS ARM64 有 P09 阶段，其他系统返回稳定拒绝）"
+            }
+        }
+    }
+}
+
+/// Operations that are intentionally absent from the catalogue.
+///
+/// They are listed in discovery so a caller learns the rule instead of guessing,
+/// but sending one is refused as an unknown operation.
+pub const WITHHELD_OPS: [(&str, &str); 11] = [
+    (
+        "vm_delete",
+        "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
+    ),
+    (
+        "install_start",
+        "安装必须先由用户在机器页面逐项确认 Apple 授权、联网与镜像来源；控制接口不代替用户接受条款",
+    ),
+    (
+        "install_retry",
+        "破坏性重试会再次擦写系统盘，必须由用户在当前页面确认具体尝试号",
+    ),
+    (
+        "install_cancel",
+        "安装任务的取消只在机器页面提供：管理器尚未向控制面暴露安装会话的取消句柄",
+    ),
+    ("vm_clone", "克隆会新增磁盘占用，按计划属于后续阶段"),
+    (
+        "share_mount",
+        "新增宿主共享目录必须由用户单独确认，控制通道不提供",
+    ),
+    (
+        "guest_exec",
+        "任意来宾命令需要 Tools 与配对通道（P16），当前不提供",
+    ),
+    ("file_read", "任意宿主或来宾文件读写不开放，当前不提供"),
+    (
+        "host_command",
+        "任意宿主命令执行永不提供，无论客户端是否已配对",
+    ),
+    (
+        "vm_recover",
+        "恢复待确认的状态需要用户判断虚拟机是否仍在运行；正在执行的引擎会话不能被 AI 抢占",
+    ),
+    (
+        "vm_abandon",
+        "放弃未确认运行需要用户显式确认进程已不在；控制接口不提供这类声明",
+    ),
+];
+
+/// Client greeting. `label` and `kind` are self-reported and only used for
+/// display/audit; they never grant access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello {
+        v: u32,
+        client_id: String,
+        client_nonce: String,
+        label: String,
+        kind: String,
+        /// HMAC over the current Windows user's channel token, the client id and
+        /// the fresh client nonce. It proves possession of the DPAPI-protected
+        /// token without sending it; the manager checks it before any challenge.
+        /// Defaulted so a version-1 client still parses far enough to receive
+        /// `PROTOCOL_MISMATCH` instead of a generic frame error.
+        #[serde(default)]
+        channel_proof: String,
+    },
+    Auth {
+        proof: String,
+    },
+    Pair {
+        server_nonce: String,
+        client_id: String,
+        secret: String,
+        label: String,
+        kind: String,
+    },
+    PairPoll,
+    Request {
+        n: u64,
+        op: String,
+        #[serde(default)]
+        args: Value,
+    },
+    Cancel {
+        n: u64,
+    },
+}
+
+/// Server answer. `Response` is always tied to the request sequence number so a
+/// delayed reply cannot be mistaken for the answer to a newer request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Challenge {
+        server_nonce: String,
+        protocol: u32,
+    },
+    Unpaired {
+        reason: String,
+        /// Echoed so the pairing message can bind to this connection only. A
+        /// stale or replayed `pair` frame carries a different nonce and is refused.
+        server_nonce: String,
+        /// True when a previous grant was revoked. The client may still pair, but a
+        /// plain call must say "revoked" rather than "never paired" so the user
+        /// knows an approval decision was undone.
+        #[serde(default)]
+        revoked: bool,
+    },
+    PairPending {
+        code: String,
+        expires_in_ms: u64,
+    },
+    PairState {
+        state: PairState,
+    },
+    Ready {
+        client_id: String,
+    },
+    Response {
+        n: u64,
+        ok: bool,
+        #[serde(default)]
+        data: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<ControlError>,
+    },
+    Bye {
+        error: ControlError,
+    },
+}
+
+/// Progress of a one-time pairing request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairState {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+/// Domain separation for the authentication proof. Including it prevents a proof
+/// computed for another purpose from being replayed here.
+const AUTH_DOMAIN: &[u8] = b"taovm.control.auth.v1";
+
+/// Compute the proof the client sends after the server challenge.
+///
+/// The secret never crosses the wire during normal operation: both sides derive
+/// the same MAC over the client id and both nonces. The server nonce is fresh per
+/// connection, so a recorded proof cannot be replayed.
+pub fn auth_proof(
+    secret: &[u8],
+    client_id: &str,
+    client_nonce: &str,
+    server_nonce: &str,
+) -> Result<String, ControlError> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
+        .map_err(|_| ControlError::new(codes::INTERNAL, "无法初始化配对校验"))?;
+    mac.update(AUTH_DOMAIN);
+    for part in [client_id, client_nonce, server_nonce] {
+        mac.update(b"\0");
+        mac.update(part.as_bytes());
+    }
+    Ok(crate::secret::to_hex(&mac.finalize().into_bytes()))
+}
+
+/// Constant-time comparison of two hex proofs. Length differences are rejected
+/// first because `ct_eq` requires equal lengths.
+pub fn proof_matches(expected: &str, actual: &str) -> bool {
+    expected.len() == actual.len() && bool::from(expected.as_bytes().ct_eq(actual.as_bytes()))
+}
+
+/// Read one frame. `Ok(None)` means the peer closed the connection cleanly.
+///
+/// The size cap is enforced before deserialization so an oversized line cannot
+/// allocate a huge buffer or reach the parser. `read_until` is cancel-safe, which
+/// matters because the request loop reads the next frame concurrently with a
+/// running request to observe `cancel`.
+pub async fn read_frame<T, R>(reader: &mut R) -> Result<Option<T>, ControlError>
+where
+    T: serde::de::DeserializeOwned,
+    R: AsyncBufRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    loop {
+        let read = reader
+            .read_until(b'\n', &mut buffer)
+            .await
+            .map_err(|error| {
+                ControlError::new(codes::BAD_FRAME, format!("读取控制通道失败：{error}"))
+            })?;
+        if read == 0 {
+            // A clean EOF between frames is a normal client disconnect. EOF in
+            // the middle of a frame is a truncated message and must not be
+            // parsed as if the missing bytes were absent.
+            if buffer.is_empty() {
+                return Ok(None);
+            }
+            return Err(ControlError::new(
+                codes::BAD_FRAME,
+                "消息在换行前结束，连接已关闭",
+            ));
+        }
+        if buffer.len() > MAX_FRAME_BYTES {
+            return Err(ControlError::new(
+                codes::FRAME_TOO_LARGE,
+                format!("单条消息超过 {MAX_FRAME_BYTES} 字节上限"),
+            )
+            .with_hint("缩小请求内容；控制通道不传输大文件"));
+        }
+        if buffer.ends_with(b"\n") {
+            break;
+        }
+        // The peer is mid-frame. Keep reading; `read_until` blocks until more
+        // bytes arrive or the connection ends.
+    }
+    let mut body = &buffer[..buffer.len() - 1];
+    if let Some(stripped) = body.strip_suffix(b"\r") {
+        body = stripped;
+    }
+    serde_json::from_slice(body).map(Some).map_err(|error| {
+        ControlError::new(codes::BAD_FRAME, format!("消息格式不正确：{error}"))
+            .with_hint("控制通道使用每行一个 JSON 对象；字段名与协议版本必须匹配")
+    })
+}
+
+/// Write one frame and flush it. A frame above the cap is refused locally so a
+/// bug cannot produce a message the peer must reject after buffering it.
+pub async fn write_frame<T, W>(writer: &mut W, frame: &T) -> Result<(), ControlError>
+where
+    T: Serialize,
+    W: AsyncWrite + Unpin,
+{
+    let mut bytes = serde_json::to_vec(frame)
+        .map_err(|error| ControlError::new(codes::INTERNAL, format!("序列化消息失败：{error}")))?;
+    if bytes.len() + 1 > MAX_FRAME_BYTES {
+        return Err(
+            ControlError::new(codes::FRAME_TOO_LARGE, "响应超过控制通道的消息上限")
+                .with_hint("用 vm_get 逐个读取，或减少列表中的记录数量"),
+        );
+    }
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.map_err(|error| {
+        ControlError::new(
+            codes::MANAGER_UNAVAILABLE,
+            format!("写入控制通道失败：{error}"),
+        )
+    })?;
+    writer.flush().await.map_err(|error| {
+        ControlError::new(
+            codes::MANAGER_UNAVAILABLE,
+            format!("刷新控制通道失败：{error}"),
+        )
+    })
+}
+
+/// Normalize a self-reported label before display or storage: control characters
+/// removed, whitespace collapsed, length bounded in characters (not bytes).
+pub fn normalize_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_LABEL_CHARS * 4));
+    let mut pending_space = false;
+    let mut chars = 0usize;
+    for character in raw.chars() {
+        if character.is_control() {
+            continue;
+        }
+        if character.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if chars >= MAX_LABEL_CHARS {
+            break;
+        }
+        out.push(character);
+        chars += 1;
+    }
+    if out.is_empty() {
+        "未命名客户端".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Which entry point is talking. Stored with the pairing so the manager can show
+/// and audit the holder kind without trusting a per-request claim.
+pub fn parse_client_kind(raw: &str) -> Option<taovm_domain::ClientKind> {
+    match raw {
+        "cli" => Some(taovm_domain::ClientKind::Cli),
+        "mcp" => Some(taovm_domain::ClientKind::Mcp),
+        _ => None,
+    }
+}
+
+/// Canonical lowercase-hyphenated UUID check for client ids and machine ids.
+/// Reusing the domain parser keeps one definition of "canonical".
+pub fn canonical_client_id(raw: &str) -> Option<String> {
+    let uuid = uuid::Uuid::try_parse(raw).ok()?;
+    let canonical = uuid.hyphenated().to_string();
+    (canonical == raw).then_some(canonical)
+}
+
+/// A 32-byte nonce rendered as 64 hex characters.
+pub fn fresh_nonce() -> Result<String, ControlError> {
+    let bytes = crate::secret::random_bytes::<32>()?;
+    Ok(crate::secret::to_hex(&bytes))
+}
+
+/// True when a nonce field has the expected shape. Checked before any HMAC work.
+pub fn is_nonce(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|byte| byte.is_ascii_hexdigit())
+}

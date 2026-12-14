@@ -325,6 +325,21 @@ pub struct ProbeRequest {
 pub trait EngineGateway: Send + Sync {
     /// 引擎支持的网络范围；配置保存会用它在写入前阻断未支持的网络模式。
     fn network_scope(&self) -> NetworkScope;
+
+    /// Build-level availability of this adapter, as shown by CLI/MCP discovery.
+    ///
+    /// This is deliberately separate from [`Self::probe`]: the capability probe is
+    /// machine-scoped (it reads one machine's install/runtime evidence), while
+    /// discovery needs "is an engine wired here at all". A default answer is
+    /// required so a new adapter cannot be silently reported as ready; an adapter
+    /// that can really run machines overrides it. It never bypasses the
+    /// per-machine gates — `start` still consults `probe`.
+    fn availability(&self) -> crate::workbench::EngineAvailability {
+        crate::workbench::EngineAvailability::unavailable(
+            "当前构建未接入运行引擎",
+            "接入运行引擎前只能读写配置与任务记录",
+        )
+    }
     /// Machine-scoped capability report. Absence of `MachineStart` keeps
     /// `Machine::begin_start` from reserving a generation, so an adapter that
     /// cannot prove the install/binding chain never starts a process.

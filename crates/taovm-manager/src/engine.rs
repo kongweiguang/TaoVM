@@ -23,8 +23,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use taovm_application::{
-    CancelToken, ControlRequest, EngineError, EngineErrorCode, EngineGateway, NetworkScope,
-    ObserveRequest, ProbeRequest, ServiceError, ServiceErrorCode, StartRequest,
+    CancelToken, ControlRequest, EngineAvailability, EngineError, EngineErrorCode, EngineGateway,
+    NetworkScope, ObserveRequest, ProbeRequest, ServiceError, ServiceErrorCode, StartRequest,
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
@@ -293,6 +293,27 @@ impl EngineGateway for WorkbenchEngine {
     /// NAT；桥接/仅主机/断开在后续阶段实现前必须保存阶段就阻断。
     fn network_scope(&self) -> NetworkScope {
         self.supported_networks()
+    }
+
+    /// 构建层面已接入真实引擎；但不等于“任何机器都能启动”。
+    ///
+    /// 把两者分开报给 CLI/MCP：能力发现说“引擎已接入（Windows x64 验收范围）”，
+    /// 每台机器的运行时、介质与回复安装证据仍由 `probe`/`start` 逐项门禁，失败
+    /// 时由用例给出具体原因。不适用的宿主仍报不可用，避免在 macOS/Linux 上把
+    /// 引擎说成可用。
+    fn availability(&self) -> EngineAvailability {
+        if !self.host_supported() {
+            return EngineAvailability::unavailable(
+                "当前宿主不在已验收的运行引擎范围内",
+                "运行引擎只在 Windows x64 上验收；其他宿主需要单独实现与验收",
+            );
+        }
+        EngineAvailability {
+            available: true,
+            message: "运行引擎已接入（Windows x64）；每台机器仍需通过运行时、介质与安装证据检查"
+                .to_owned(),
+            hint: None,
+        }
     }
 
     /// 机器级能力探测；失败也返回报告（见 [`Self::capability_report`]）。
