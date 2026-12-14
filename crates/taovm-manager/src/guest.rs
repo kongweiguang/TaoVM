@@ -30,7 +30,7 @@ use taovm_application::{
     RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{
-    ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
+    ClipboardPolicy as DomainClipboardPolicy, GuestFamily, LifecycleState, MachineId, Timestamp,
 };
 use taovm_guest_host::{
     AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, FileOperationView, FileOutcome,
@@ -250,6 +250,13 @@ pub(crate) struct ManagerGuestHost {
     /// 与 `ManagerBackend` 共享的受控 Ubuntu Tools 登记；每次启动/重连据此
     /// 重新计算传输模式，避免停止通道后重连丢失 guestfwd 或把模式残留到直连。
     ubuntu_tools_sessions: UbuntuToolsSessions,
+    /// 机器仓储；宿主要在受理命令前按来宾系统家族选择可信只读诊断策略。
+    ///
+    /// 通道服务使用跨家族只读诊断并集来创建执行面；真正的家族准入由本层在提交
+    /// 前完成，避免 Windows 来宾接收 Unix 诊断名或反之。保留可选是为了让只做
+    /// 通道生命周期测试的旧构造仍可编译；产品装配必须通过 [`Self::with_machines`]
+    /// 注入仓储，未注入时仅走通道服务的基础策略复核。
+    machines: Option<Arc<dyn MachineRepository>>,
 }
 
 impl ManagerGuestHost {
@@ -263,7 +270,17 @@ impl ManagerGuestHost {
             service,
             shares,
             ubuntu_tools_sessions,
+            machines: None,
         }
+    }
+
+    /// 注入机器仓储，使受理前能按来宾系统家族选择产品诊断策略。
+    ///
+    /// 生产装配必须调用；缺少仓储时无法知道来宾家族，只能退回通道服务的并集
+    /// 策略，不能用于产品授权判断。
+    pub(crate) fn with_machines(mut self, machines: Arc<dyn MachineRepository>) -> Self {
+        self.machines = Some(machines);
+        self
     }
 
     /// 读取本机已确认的共享记录；台账错误必须阻止通道启动，不能退化成
@@ -679,7 +696,8 @@ impl GuestChannelHost for ManagerGuestHost {
         guest_exec_status(self.service.exec_status(id.as_uuid()))
     }
 
-    /// 受理命令：请求先换算成规则层 DTO，错误按适配器稳定码上抛。
+    /// 受理命令：请求先换算成规则层 DTO，再按来宾系统家族做产品策略复核，
+    /// 最后交给共享通道执行面排队；策略错码沿用规则层稳定码。
     fn exec_submit(
         &self,
         id: MachineId,
@@ -687,6 +705,7 @@ impl GuestChannelHost for ManagerGuestHost {
         owner: &str,
     ) -> Result<GuestExecTerminal, GuestChannelError> {
         let request = guest_exec_request(request)?;
+        self.validate_product_exec(id, &request)?;
         self.service
             .exec_submit(id.as_uuid(), request, owner)
             .map(guest_exec_terminal)
@@ -1206,6 +1225,38 @@ impl GuestChannelHost for ManagerGuestHost {
 }
 
 impl ManagerGuestHost {
+    /// 受理前按来宾系统家族做产品策略复核。
+    ///
+    /// 为什么在这里而不是只靠通道服务：通道服务全局只保留跨家族只读诊断并集，
+    /// 否则无法同时服务 Linux/macOS/Windows 通道；真正对单台机器生效的允许列表
+    /// 必须由本层读取机器家族后选择，确保 Windows 不接受 Unix 诊断名、Unix 不
+    /// 接受 Windows-only 诊断名，且仍然拒绝 shell/提权/脚本扩展。
+    fn validate_product_exec(
+        &self,
+        id: MachineId,
+        request: &ExecRequest,
+    ) -> Result<(), GuestChannelError> {
+        let Some(machines) = &self.machines else {
+            // 仅旧测试构造未注入仓储；产品装配（build_guest_service）总会注入。
+            return Ok(());
+        };
+        let machine = machines
+            .load(id)
+            .map_err(|_| channel_error(GuestHostError::exec_rejected("exec_invalid_state")))?;
+        let Some(machine) = machine else {
+            return Err(channel_error(GuestHostError::exec_not_connected()));
+        };
+        let policy = product_exec_policy(machine.spec().guest.family);
+        policy
+            .validate_request(request)
+            .map(|_| ())
+            .map_err(|error| {
+                channel_error(
+                    GuestHostError::exec_rejected(error.code()).with_hint(error.user_action()),
+                )
+            })
+    }
+
     /// 受理/控制类动作成功后取回终端视图；终端必须仍然存在（按规则层，它
     /// 刚被操作过，不会在同一把锁内被淘汰）。
     fn exec_terminal(
@@ -1220,16 +1271,73 @@ impl ManagerGuestHost {
     }
 }
 
-/// 产品执行策略：只放行只读诊断类命令，不含 shell、不含提权、不含文件写入。
+/// Linux 来宾的可信只读诊断程序；全部为裸名，协议输入不靠绝对路径。
+///
+/// 与 Linux 只读介质模板保持一致：`sw_vers` 只属于 macOS，不放进 Linux 名单；
+/// 不含 shell、提权或可能修改系统状态的程序。
+const LINUX_PRODUCT_EXEC_PROGRAMS: [&str; 7] =
+    ["uname", "whoami", "id", "pwd", "echo", "df", "uptime"];
+
+/// macOS 来宾的可信只读诊断程序；在 Unix 基础集合上增加 `sw_vers`。
+const MACOS_PRODUCT_EXEC_PROGRAMS: [&str; 8] = [
+    "uname", "sw_vers", "whoami", "id", "pwd", "echo", "df", "uptime",
+];
+
+/// Windows 来宾的产品允许程序：只保留可信本机 `whoami` 与 `hostname`。
+///
+/// 两者在 `product_exec_policy` 里额外要求空参数列表：任何 `/option`、远程查询
+/// 或写主机名参数都拒绝。协议仍传裸名（Windows 执行器只在解析阶段补 `.exe`）；
+/// 不引入 `systeminfo`/`tasklist`/`netstat` 等工具，不包含 `echo` 等 shell 内建，
+/// 也不放开 `cmd`/`powershell`。
+const WINDOWS_PRODUCT_EXEC_PROGRAMS: [&str; 2] = ["whoami", "hostname"];
+
+/// 按来宾系统家族取固定只读诊断名单。
+///
+/// 每个家族只拿自己的裸程序名集合；返回静态切片避免调用方改写授权。策略
+/// 构造器固定不开启 shell 解释器，也不提权。
+fn product_exec_programs(family: GuestFamily) -> &'static [&'static str] {
+    match family {
+        GuestFamily::Linux => &LINUX_PRODUCT_EXEC_PROGRAMS,
+        GuestFamily::Macos => &MACOS_PRODUCT_EXEC_PROGRAMS,
+        GuestFamily::Windows => &WINDOWS_PRODUCT_EXEC_PROGRAMS,
+    }
+}
+
+/// 产品执行策略：按来宾系统家族只放行可信只读诊断命令。
 ///
 /// 为什么由装配层给出固定集合而不是“常用命令全放开”：允许哪些程序是授权
 /// 决定，不能由默认配置悄悄决定。本阶段还没有面向用户的允许列表编辑界面，
 /// 所以这里取一个最小可解释的只读诊断集合；其它程序一律拒绝，用户需要更多
-/// 命令时由后续配置界面显式添加（见 P16 设计文档的待确认项）。
-pub(crate) fn product_exec_policy() -> ExecPolicy {
-    ExecPolicy::restricted(&[
-        "uname", "sw_vers", "whoami", "id", "pwd", "echo", "df", "uptime",
-    ])
+/// 命令时由后续配置界面显式添加（见 P16 设计文档的待确认项）。名单维持裸名
+/// 作为协议输入，Unix 不剥除 `.exe`；不含 shell、不含提权、不含文件写入。
+pub(crate) fn product_exec_policy(family: GuestFamily) -> ExecPolicy {
+    let programs = product_exec_programs(family);
+    let policy = ExecPolicy::restricted(programs);
+    if family == GuestFamily::Windows {
+        // 只收窄 Windows 产品策略：whoami/hostname 只允许无参数本机查询；
+        // Linux/macOS 保持既有允许列表与参数行为不变。
+        policy.with_no_arguments(programs)
+    } else {
+        policy
+    }
+}
+
+/// 通道服务使用的跨家族只读诊断并集策略。
+///
+/// 为什么需要并集：`GuestChannelService` 的通道设置在进程级共享，无法在创建时
+/// 知道每台机器的来宾家族；`ManagerGuestHost::validate_product_exec` 会在提交时
+/// 按机器家族再次校验。这里只合并各家族已有的只读诊断裸名，不加入 shell、提权
+/// 或其它程序，也不改变限额。
+pub(crate) fn product_exec_channel_policy() -> ExecPolicy {
+    let mut programs: Vec<&'static str> = Vec::new();
+    for family in [GuestFamily::Linux, GuestFamily::Macos, GuestFamily::Windows] {
+        for program in product_exec_programs(family) {
+            if !programs.iter().any(|existing| existing == program) {
+                programs.push(*program);
+            }
+        }
+    }
+    ExecPolicy::restricted(&programs)
 }
 
 /// 应用层请求 → 规则层请求；`request_id` 只接受 UUID（幂等键的线上形状）。
@@ -2163,35 +2271,68 @@ mod tests {
         assert!(!mapped.is_retryable());
     }
 
-    /// 产品执行策略只放行只读诊断类命令；提权、shell 与任意其它程序全部拒绝。
+    /// 产品执行策略按来宾系统家族只放行可信只读诊断裸名；不开启 shell、不提权，
+    /// Unix 不剥除 `.exe`，Windows 也不把裸名与显式 `.exe` 名单混为一谈。
     ///
     /// 允许列表是装配层的显式决定：改动这里等于放宽 AI 在来宾里的权限，
     /// 应同时更新文档与验收。
     #[test]
-    fn product_exec_policy_is_a_narrow_read_only_allow_list() {
-        let policy = product_exec_policy();
-        assert!(policy.validate().is_ok());
-        for allowed in [
-            "uname", "sw_vers", "whoami", "id", "pwd", "echo", "df", "uptime",
-        ] {
-            assert!(policy.program_allowed(allowed), "{allowed}");
+    fn product_exec_policy_selects_family_allowlist_without_shell() {
+        let linux = product_exec_policy(GuestFamily::Linux);
+        let macos = product_exec_policy(GuestFamily::Macos);
+        let windows = product_exec_policy(GuestFamily::Windows);
+        for policy in [&linux, &macos, &windows] {
+            assert!(policy.validate().is_ok());
+            assert!(!policy.allow_shell_interpreters);
+        }
+        for allowed in ["uname", "whoami", "id", "pwd", "echo", "df", "uptime"] {
+            assert!(linux.program_allowed(allowed), "linux {allowed}");
+            assert!(macos.program_allowed(allowed), "macos {allowed}");
+        }
+        assert!(macos.program_allowed("sw_vers"));
+        assert!(!linux.program_allowed("sw_vers"));
+        for allowed in ["whoami", "hostname"] {
+            assert!(windows.program_allowed(allowed), "windows {allowed}");
         }
         for denied in [
-            "sudo",
+            "uname",
+            "sw_vers",
+            "id",
+            "pwd",
+            "echo",
+            "df",
+            "uptime",
+            "systeminfo",
+            "tasklist",
+            "netstat",
+            "ipconfig",
+            "powershell",
+            "cmd",
+            "reg",
+            "sc",
+        ] {
+            assert!(!windows.program_allowed(denied), "windows {denied}");
+        }
+        for denied in [
+            "whoami.exe",
+            "whoami.cmd",
             "runas.exe",
-            "sh",
             "bash.exe",
+            "sh",
             "python3",
             "cat",
             "rm",
             "curl",
             "dd",
         ] {
-            assert!(
-                !policy.program_allowed(denied),
-                "{denied} must not be allowed"
-            );
+            for policy in [&linux, &macos, &windows] {
+                assert!(!policy.program_allowed(denied), "{denied}");
+            }
         }
+        let explicit_exe = ExecPolicy::restricted(&["whoami.exe"]);
+        assert!(explicit_exe.program_allowed("whoami.exe"));
+        assert!(!explicit_exe.program_allowed("whoami"));
+
         // 逐项验证拒绝原因：提权/shell 是专门的原因码，其余是“不在允许列表”。
         let request = |program: &str| taovm_guest_host::ExecRequest {
             request_id: None,
@@ -2205,23 +2346,140 @@ mod tests {
             mode: ExecMode::OneShot,
         };
         assert_eq!(
-            policy
-                .validate_request(&request("sudo"))
+            windows
+                .validate_request(&request("runas"))
                 .unwrap_err()
                 .code(),
             "exec_elevation_denied"
         );
         assert_eq!(
-            policy
-                .validate_request(&request("bash.exe"))
+            windows
+                .validate_request(&request("powershell"))
                 .unwrap_err()
                 .code(),
             "exec_shell_denied"
         );
         assert_eq!(
-            policy.validate_request(&request("cat")).unwrap_err().code(),
+            windows
+                .validate_request(&request("uname"))
+                .unwrap_err()
+                .code(),
             "exec_program_not_allowed"
         );
-        assert!(policy.validate_request(&request("uname")).is_ok());
+        assert!(windows.validate_request(&request("hostname")).is_ok());
+        assert!(linux.validate_request(&request("uname")).is_ok());
+        let with_args = |program: &str, args: &[&str]| taovm_guest_host::ExecRequest {
+            request_id: None,
+            program: program.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_ms: None,
+            max_output_bytes: None,
+            label: None,
+            mode: ExecMode::OneShot,
+        };
+        for (program, args) in [
+            ("whoami", vec!["/all"]),
+            ("hostname", vec!["remote-host"]),
+            ("whoami", vec!["--help"]),
+        ] {
+            assert_eq!(
+                windows
+                    .validate_request(&with_args(program, &args))
+                    .unwrap_err()
+                    .code(),
+                "exec_invalid_request",
+                "{program} {args:?}"
+            );
+        }
+        // Linux/macOS 保持原有参数行为，不因 Windows 的无参数收窄而被连带改变。
+        assert!(linux.validate_request(&with_args("uname", &["-a"])).is_ok());
+        assert!(
+            macos
+                .validate_request(&with_args("sw_vers", &["-productVersion"]))
+                .is_ok()
+        );
+
+        let channel = product_exec_channel_policy();
+        for allowed in ["uname", "sw_vers", "whoami", "hostname"] {
+            assert!(channel.program_allowed(allowed), "{allowed}");
+        }
+        for denied in ["systeminfo", "tasklist", "netstat", "cmd", "runas"] {
+            assert!(!channel.program_allowed(denied), "{denied}");
+        }
+    }
+
+    /// 宿主提交入口必须按机器记录的来宾家族选择策略：Windows 来宾拒绝 Unix
+    /// 诊断名，正确的 Windows 裸名才进入通道执行面（未启动会话时得到
+    /// `exec_not_connected`，证明未在家族准入阶段被误拒）。
+    #[test]
+    fn manager_guest_host_enforces_product_policy_by_guest_family() {
+        use taovm_application::GuestChannelHost;
+
+        let base = tempfile::Builder::new()
+            .prefix("taovm-manager-family-")
+            .tempdir()
+            .unwrap();
+        let mut settings = taovm_guest_host::GuestChannelSettings::in_data_root(base.path());
+        settings = settings.with_exec(taovm_guest_host::ExecSettings::new(
+            product_exec_channel_policy(),
+        ));
+        let channel_root = settings.channel_root.clone();
+        let service = taovm_guest_host::GuestChannelService::new(
+            settings,
+            Arc::new(taovm_guest_host::PlatformStoreFactory::new(channel_root)),
+        )
+        .unwrap();
+        let shares = Arc::new(taovm_application::SharedFolderService::new(
+            Arc::new(crate::shares::ShareRecordFile::in_root(base.path())),
+            base.path().join("share-staging"),
+        ));
+        let machine = Machine::create(
+            MachineId::new_v4(),
+            MachineSpec::new(
+                MachineName::parse("Windows 家族策略").unwrap(),
+                GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64),
+            ),
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+        let id = machine.id();
+        let host = ManagerGuestHost::new(service, shares, UbuntuToolsSessions::new())
+            .with_machines(Arc::new(OneMachine {
+                machine: Mutex::new(Some(machine)),
+            }));
+        let request = |program: &str| GuestExecRequest {
+            request_id: None,
+            program: program.to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_ms: None,
+            max_output_bytes: None,
+            label: None,
+            mode: GuestExecMode::OneShot,
+        };
+        let error =
+            GuestChannelHost::exec_submit(&host, id, request("uname"), "owner").unwrap_err();
+        assert_eq!(error.code(), "exec_rejected");
+        assert!(
+            error.message().contains("exec_program_not_allowed"),
+            "{}",
+            error.message()
+        );
+        let mut with_args = request("whoami");
+        with_args.args = vec!["/all".to_owned()];
+        let error = GuestChannelHost::exec_submit(&host, id, with_args, "owner").unwrap_err();
+        assert_eq!(error.code(), "exec_rejected");
+        assert!(
+            error.message().contains("exec_invalid_request"),
+            "{}",
+            error.message()
+        );
+        let error =
+            GuestChannelHost::exec_submit(&host, id, request("whoami"), "owner").unwrap_err();
+        assert_eq!(error.code(), "exec_not_connected");
     }
 }

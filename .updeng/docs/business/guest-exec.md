@@ -68,11 +68,13 @@
 
 未实现 / 未验证：
 
-- 真实来宾（macOS / Windows / Linux 客体）上的命令执行：`SystemRunner` 已实现
-  结构化 `Command` 派生与非阻塞 stdin，但**未在真实来宾验收**；离线测试只用脚本化
-  固定夹具，测试构建里执行器拒绝派生。
+- 真实来宾 VM（macOS / Windows / Linux 客体）上的命令执行：`SystemRunner` 已实现
+  结构化 `Command` 派生与非阻塞 stdin，以及三平台固定受信系统目录解析；Windows
+  宿主上用非测试隔离探针只运行系统自带 `whoami` 验证真实输出，但**尚未在真实来宾
+  VM 验收**；离线测试只用脚本化固定夹具，测试构建里执行器拒绝派生。macOS 仅逻辑
+  测试，真实解析/执行需 macOS 来宾与 Tools 实机另验。
 - UI 展示执行面（互通页/概览页未接线；后端已有 `guest_exec_status` 等查询）。
-- 产品允许列表的用户编辑/持久化：装配层当前固定为只读诊断程序集合（见 §2）。
+- 产品允许列表的用户编辑/持久化：装配层当前按来宾系统家族固定为只读诊断程序集合（见 §2），协议输入维持裸程序名。
 - 伪终端（PTY）、窗口尺寸、信号选择、交互式全屏程序；仅普通管道 stdin/stdout/stderr。
 - 跨会话恢复终端、按命令二次确认、多客户端共享写入租约。
 
@@ -83,13 +85,13 @@
 | 只在来宾普通账户权限下执行 | 执行器直接派生进程，不切换用户、不请求提权 | `policy::tests::elevation_is_denied_by_name`、`guest::tests::local_policy_rejects_programs_the_host_should_not_have_sent` |
 | 不提供宿主任意命令 | 宿主侧只有 `ExecPlane` 队列；源码断言扫描 `taovm-guest-host`；控制面 `host_command` 永远 withheld | `taovm-guest-host::exec::tests::host_adapter_never_spawns_processes`、`taovm-control` 目录测试 |
 | 不解释 shell | 程序与参数分离；`sudo`/`su`/`doas`/`pkexec`/`runas`… 永远拒绝；`sh`/`bash`/`zsh`/`cmd`/`powershell`/`pwsh`/`wsl`… 默认拒绝，显式开启才放行 | `shell_requires_explicit_policy`、`exec_config_is_explicit_and_strict` |
-| 名单归一化 | 程序名按 basename、小写、去 `.exe` 后比较（所有平台一致）：`runas.exe`、`bash.exe`、`C:\...\runas.exe` 不能绕过 | `elevation_is_denied_by_name`、`shell_requires_explicit_policy` |
+| 提权/shell 身份归一化 | 提权与 shell 拒绝按 basename、小写、去 `.exe` 后判定（所有平台一致）：`runas.exe`、`bash.exe`、`C:\...\runas.exe` 不能绕过；允许列表本身不做 `.exe` 归一化 | `elevation_is_denied_by_name`、`shell_requires_explicit_policy`、`allowlist_matches_exact_names_and_rejects_script_extensions` |
 | 默认拒绝一切程序 | `ExecPolicy` 允许列表默认为空；产品装配层显式给出只读诊断集合 | `default_policy_denies_every_program`、`product_exec_policy_is_a_narrow_read_only_allow_list` |
 | 环境变量值不上线 | 请求只带变量**名**；值来自来宾自己的环境 | `environment_names_are_allowlisted_by_shape_and_denylist` |
 | 加载器注入被拒 | `LD_PRELOAD`、`DYLD_INSERT_LIBRARIES`、`NODE_OPTIONS` 等名称拒绝 | 同上 |
 | 按客户端归属 | 终端记录 `owner`；写入/关闭/取消校验调用方；幂等重试也要求同一调用方 | `only_the_creating_client_may_operate_a_terminal`、`terminal_ownership_is_recorded_and_reuse_is_refused` |
-| 产品允许列表 | 只含只读诊断命令：`uname`、`sw_vers`、`whoami`、`id`、`pwd`、`echo`、`df`、`uptime`（`manager/guest.rs`）；Linux 只读介质模板显式给出 `uname/whoami/id/pwd/echo/df/uptime` 且禁止 shell | `product_exec_policy_is_a_narrow_read_only_allow_list`、`linux_media_config_templates_are_valid_and_non_secret` |
-| Linux 可信程序解析 | 只从规范化后的 `/usr/bin`、`/bin`、`/usr/sbin`、`/sbin` 解析，拒绝受信目录外绝对路径/改名符号链接，子进程 PATH 固定 | `trusted_program_resolution_ignores_foreign_paths_and_rejects_aliases` |
+| 产品允许列表（按来宾系统家族） | `manager/guest.rs` 按 `GuestFamily` 选择裸名只读诊断：Linux `uname/whoami/id/pwd/echo/df/uptime`；macOS 另加 `sw_vers`；Windows 只保留可信本机 `whoami`/`hostname` 且强制空参数（任何 `/option` 或远程/写主机名参数均拒绝），不引入 `systeminfo`/`tasklist`/`netstat`。宿主在受理前按机器记录家族复核，通道服务只持跨家族只读并集；不开启 shell、不提权、不含 `.cmd`/`.bat` 等脚本扩展；Windows 执行器仅解析阶段为裸名补 `.exe`，Unix 不剥除 `.exe` | `product_exec_policy_selects_family_allowlist_without_shell`、`manager_guest_host_enforces_product_policy_by_guest_family`、`allowlist_matches_exact_names_and_rejects_script_extensions`、`no_argument_programs_reject_any_argv_only_for_listed_names`、`linux_media_config_templates_are_valid_and_non_secret` |
+| 受信程序解析（Linux/macOS/Windows） | 只从固定受信系统目录（Linux/macOS：`/usr/bin`、`/bin`、`/usr/sbin`、`/sbin`；Windows：OS 安装根 `System32`/`SysWOW64`）解析为规范化完整文件路径，不读 PATH/当前目录；拒绝受信目录外绝对路径、改名/链接别名、脚本/启动器扩展名（`.cmd`/`.bat` 等）与 Windows 重解析点（逐级检查从盘根 `C:\` 后开始，不对 `C:` 盘符前缀做 `symlink_metadata`）；Unix 不剥除/不补 `.exe`；子进程 PATH 固定 | `trusted_program_resolution_ignores_foreign_paths_and_rejects_aliases`、`macos_resolution_rule_matches_linux_fixed_directories`、`windows_resolution_rejects_foreign_whoami_and_reparse_points`、`allowlist_matches_exact_names_and_rejects_script_extensions` |
 | Linux 私有传输目录 | staging/download 必须为当前用户有效 uid 所有且 0700；链接、组/其他权限、他用户预建可写父目录或不可信关键祖先拒绝 | `private_transfer_directory_mode_requires_exact_0700`、`linux_directory_chain_requires_owned_final_and_safe_ancestors`、`effective_uid_parser_uses_second_uid_field` |
 | 策略与提交互斥有序 | 控制面 `ControlPolicy` FIFO 闸门覆盖撤销/禁用/接管/恢复与停止扫描，以及执行面提交/写入的活策略复核与后端调用；停止扫描后无新提交或新终端 | `revoke_and_disable_wait_for_inflight_exec_submit_and_write`、`takeover_waits_for_inflight_exec_submit_and_write` |
 | 未派发/在途启动处理 | 终端被停止后，未派发的 Start 被丢弃；已派发未确认的 Start 在迟到确认后立即收到 Cancel；停止后只保留取消动作 | `cancelling_a_queued_terminal_discards_its_undelivered_start`、`stopping_a_dispatched_start_sends_cancel_after_the_late_ack` |
@@ -199,7 +201,7 @@
 
 - 每个受理的命令写一条审计：创建者、程序、参数、工作目录、标签、模式、最终相位、
   退出码、stdout/stderr 字节数、是否截断、时间戳。
-- 脱敏规则：秘密开关（`--password`、`--token`、`--api-key`…）连同值替换成 `***`；
+- 脱敏规则：秘密开关（`--password`、`--token`、`--api-key`、Windows `/p`、`/pass`、`/rp`、`-p` 等，支持 `=`、`:` 与空白分隔）连同值替换成 `***`；终端视图与审计使用同一套规则，
   看不出来的值按形状替换（`Bearer`、`sk-`、32 位以上十六进制、40 位以上混合
   base64、URL userinfo）；**自由文本（标签、工作目录）里嵌的凭据形状同样整段遮掉**
   （`token sk-…`、`Authorization: Bearer …`、`api_key=…`）；控制字符换空格；
@@ -217,7 +219,7 @@
 | 宿主适配器 | `crates/taovm-guest-host/src/exec.rs` | 围栏绑定、`exec_poll` 路由、归属校验、状态/受理/取消/接管/审计 |
 | 来宾工具 | `crates/taovm-tools/src/system_runner.rs` + `main.rs` + `agent.rs` | 非阻塞 stdin 的真实执行器；交互式与后台代理在既有会话循环内共用同一 P12 会话轮询执行面；配置节 `exec` |
 | 应用层 | `crates/application/src/guest.rs` + `workbench.rs` | 执行面 DTO、`GuestChannelHost` 执行端口、用例前置条件与接管/撤销/恢复用例、`WorkbenchBackend` 默认拒绝 |
-| 装配 | `crates/taovm-manager/src/guest.rs` + `lib.rs` | 类型换算、产品允许列表 `product_exec_policy`、`with_exec` 启用、后端转发 |
+| 装配 | `crates/taovm-manager/src/guest.rs` + `lib.rs` | 类型换算、按 `GuestFamily` 选择产品允许列表 `product_exec_policy`、通道只读并集、`with_exec` 启用、后端转发 |
 | 控制面 | `crates/taovm-control/src/{admission,wire,args,dispatch,server}.rs` | 5 个操作、参数结构、应答分层、FIFO 策略闸门与接管/撤销/恢复钩子 |
 | 入口 | `crates/taovm-cli/src/{main,output}.rs`、`crates/taovm-mcp/src/main.rs` | `vm exec` / `vm terminal-*`、工具 schema/描述/校验、退出码 |
 

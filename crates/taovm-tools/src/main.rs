@@ -308,7 +308,8 @@ impl fmt::Debug for AppsConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct ExecConfig {
-    /// 允许执行的程序 basename。
+    /// 允许执行的程序 basename（按统一规则去 `.exe` 比较；执行器仍只接受固定
+    /// 受信系统目录中的规范化完整路径，脚本/启动器扩展名即使写入也不会执行）。
     allowed_programs: Vec<String>,
     /// 显式允许 shell 解释器；默认拒绝（结构化请求不解释 shell）。
     #[serde(default)]
@@ -330,6 +331,9 @@ fn default_exec_idle_ms() -> u64 {
 
 impl ExecConfig {
     /// 由配置构造执行策略；允许列表为空时仍然构造成功，但任何命令都会被拒。
+    ///
+    /// 这里只生成名字/限额规则，不读取 PATH/当前目录；可执行文件解析交给
+    /// `SystemRunner` 的固定系统目录解析器，并且两端使用同一份策略复核。
     fn policy(&self) -> ExecPolicy {
         let programs: Vec<&str> = self.allowed_programs.iter().map(String::as_str).collect();
         ExecPolicy::restricted(&programs).with_shell_interpreters(self.allow_shell_interpreters)
@@ -1483,7 +1487,10 @@ fn run_apps_session(client: &mut GuestClient, config: &AppsConfig) -> Result<(),
 /// [`GuestExecHost`] 会在把计划交给执行器前用这里的 `ExecPolicy` 再校验一次。
 /// 三个入口（独立 exec 会话、共享 transfer 会话、后台 agent）都经
 /// [`build_exec_host`] 创建宿主后，就不会出现某条路径漏绑策略或绕过校验；
-/// 测试构建里 `SystemRunner` 自己还会拒绝派生，保证测试不运行真实命令。
+/// 策略通过后，`SystemRunner` 还会把裸名/绝对路径解析到固定受信系统目录的
+/// 规范化完整文件路径（Windows/macOS/Linux 同一规则），拒绝 PATH/当前目录、
+/// 外部绝对路径、脚本扩展与重解析点；测试构建里 `SystemRunner` 自己还会拒绝
+/// 派生，保证测试不运行真实命令。
 fn build_exec_host(fence: ExecFence, config: &ExecConfig) -> Result<GuestExecHost, ToolError> {
     GuestExecHost::new(fence, config.policy(), Box::new(SystemRunner::new()))
         .map_err(ToolError::from)
@@ -3592,6 +3599,39 @@ mod tests {
         assert!(config().transfer.is_none());
         assert!(config().exec.is_none());
         assert_eq!(config().reconnect_attempts, 0);
+    }
+
+    /// 配置生成的策略与来宾执行器共用同一名字边界：允许列表按精确 basename
+    /// 匹配（Unix 不剥除 `.exe`，协议使用裸名），脚本扩展名在受理前拒绝，
+    /// 避免 Windows 经 `.cmd`/`.bat` 进入 shell 语义。
+    #[test]
+    fn exec_policy_matches_names_exactly_and_rejects_script_extensions() {
+        let config = ExecConfig {
+            allowed_programs: vec!["whoami".to_owned()],
+            allow_shell_interpreters: false,
+            max_polls: None,
+            idle_ms: 100,
+        };
+        let policy = config.policy();
+        assert!(policy.program_allowed("whoami"));
+        assert!(!policy.program_allowed("whoami.exe"));
+        for program in ["whoami.cmd", "whoami.bat", "C:\\Temp\\whoami.cmd"] {
+            assert!(!policy.program_allowed(program), "{program}");
+            let error = policy
+                .validate_request(&ExecRequest {
+                    request_id: None,
+                    program: program.to_owned(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: Vec::new(),
+                    timeout_ms: None,
+                    max_output_bytes: None,
+                    label: None,
+                    mode: ExecMode::OneShot,
+                })
+                .unwrap_err();
+            assert_eq!(error.code(), codes::INVALID_REQUEST, "{program}");
+        }
     }
 
     /// 命令配置必须显式、严格：未知字段拒绝，允许列表为空就什么都不允许。

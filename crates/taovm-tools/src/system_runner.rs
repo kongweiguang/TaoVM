@@ -20,10 +20,9 @@
 //!   脚本化执行器验证了协议与状态机。
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io::{Read, Write};
-#[cfg(any(target_os = "linux", test))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
@@ -71,12 +70,88 @@ const BASELINE_ENV: &[&str] = &[
 ///
 /// 不读取 PATH、不信任当前目录或可写下载目录：同一 basename 只会在这些目录中
 /// 解析，且显式绝对路径也只能落在这些目录内，避免白名单被同名可执行文件绕过。
-#[cfg(target_os = "linux")]
 const LINUX_TRUSTED_PROGRAM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
+/// macOS 使用与 Linux 相同的固定系统目录集合；`/usr/local/bin` 等可写目录不在内。
+const MACOS_TRUSTED_PROGRAM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
 /// 子进程的固定 PATH；即使诊断程序自身需要查找辅助程序，也不会看到可写目录。
-#[cfg(target_os = "linux")]
 const LINUX_TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// macOS 子进程也只看固定系统目录，不使用登录 shell 或 Homebrew 注入的 PATH。
+const MACOS_TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// 执行器解析程序时采用的平台规则；抽成枚举是为了在 Windows 上也能独立验证
+/// macOS 的固定目录/路径规则，而不必真的在 macOS 上派生进程。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgramPlatform {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl ProgramPlatform {
+    /// 当前编译目标的平台规则。
+    fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+
+    /// 该平台唯一允许解析可执行文件的固定目录。
+    ///
+    /// Windows 只从 OS 安装根的 `System32`/`SysWOW64` 解析：这两个目录由
+    /// 操作系统安装决定且普通用户不可写，不读取 PATH、当前目录或可写下载目录。
+    /// macOS 与 Linux 共用 `/usr/bin`、`/bin`、`/usr/sbin`、`/sbin`。
+    fn trusted_dirs(self) -> Vec<PathBuf> {
+        match self {
+            Self::Linux => LINUX_TRUSTED_PROGRAM_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            Self::MacOs => MACOS_TRUSTED_PROGRAM_DIRS
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            Self::Windows => windows_trusted_program_dirs(),
+        }
+    }
+
+    /// 子进程的固定 PATH；不让子进程再从可写目录查找辅助程序。
+    fn trusted_path(self, dirs: &[PathBuf]) -> OsString {
+        match self {
+            Self::Linux => OsString::from(LINUX_TRUSTED_PATH),
+            Self::MacOs => OsString::from(MACOS_TRUSTED_PATH),
+            Self::Windows => std::env::join_paths(dirs.iter()).unwrap_or_default(),
+        }
+    }
+}
+
+/// 计算 Windows 的固定受信系统目录。
+///
+/// 只接受绝对的 OS 安装根（`SystemRoot`，缺失时退回 `WINDIR`），再拼出
+/// `System32` 与 `SysWOW64`；环境变量给出相对路径或缺失时返回空列表，让执行器
+/// 失败关闭。绝不把 PATH 或当前目录并入候选集。
+fn windows_trusted_program_dirs() -> Vec<PathBuf> {
+    let Some(root) = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return Vec::new();
+    };
+    let system32 = root.join("System32");
+    let syswow64 = root.join("SysWOW64");
+    if system32 == syswow64 {
+        vec![system32]
+    } else {
+        vec![system32, syswow64]
+    }
+}
 
 /// 真实执行器。
 #[derive(Debug, Default)]
@@ -101,16 +176,9 @@ impl ProcessRunner for SystemRunner {
                 reason: "system runner is disabled in test builds",
             });
         }
-        #[cfg(target_os = "linux")]
-        let program = {
-            let trusted_dirs: Vec<PathBuf> = LINUX_TRUSTED_PROGRAM_DIRS
-                .iter()
-                .map(PathBuf::from)
-                .collect();
-            resolve_trusted_program(&plan.program, &trusted_dirs)?
-        };
-        #[cfg(not(target_os = "linux"))]
-        let program = PathBuf::from(&plan.program);
+        let platform = ProgramPlatform::current();
+        let trusted_dirs = platform.trusted_dirs();
+        let program = resolve_trusted_program(&plan.program, &trusted_dirs)?;
         let mut command = Command::new(program);
         command.args(&plan.args);
         if let Some(cwd) = &plan.cwd {
@@ -130,9 +198,9 @@ impl ProcessRunner for SystemRunner {
                 command.env(name, value);
             }
         }
-        // Linux 上把 PATH 固定为受信系统目录，防止子进程从可写目录查找同名程序。
-        #[cfg(target_os = "linux")]
-        command.env("PATH", LINUX_TRUSTED_PATH);
+        // 所有平台都把子进程 PATH 固定为受信系统目录，防止子进程从可写目录查找
+        // 同名辅助程序；Windows 同时仍以解析出的完整规范路径派生。
+        command.env("PATH", platform.trusted_path(&trusted_dirs));
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -166,29 +234,98 @@ impl ProcessRunner for SystemRunner {
 
 /// 解析受信系统可执行文件：裸名只查 `trusted_dirs`，绝对路径必须位于其中。
 ///
-/// 解析全部基于真实文件系统后取 `canonicalize`：拒绝相对路径、目录、非普通文件、
-/// 指向受信目录外的符号链接以及 canonical basename 与请求不一致的别名；不读取
-/// 环境 PATH。这样模板里的只读诊断白名单不会被执行同名文件绕过。
-#[cfg(any(target_os = "linux", test))]
+/// 这是所有平台共用的可独立测试解析器（Linux/macOS/Windows 只改变固定目录与
+/// 扩展名规则），约束如下：
+/// - 不读取 PATH、当前目录或请求自带的工作目录；裸名只在固定受信目录查找。
+/// - 绝对路径必须 canonicalize 到受信目录的直接子文件，最终路径以规范化完整
+///   文件路径返回，杜绝“同名绝对路径”指向用户可写文件。
+/// - Windows 只接受 `.exe`（裸名自动补 `.exe`），拒绝脚本/启动器扩展名、续流
+///   冒号、尾部点号以及指向重解析点的目录/文件；macOS 与 Windows 都拒绝最终
+///   目标是符号链接/重解析点，避免目录内链接把程序改指向别处。
+/// - 拒绝相对路径、父段、目录、非普通文件、canonical basename 与请求不一致的
+///   别名；Unix 还要求可执行位。
 fn resolve_trusted_program(
+    program: &str,
+    trusted_dirs: &[PathBuf],
+) -> Result<PathBuf, RunnerError> {
+    resolve_trusted_program_for(ProgramPlatform::current(), program, trusted_dirs)
+}
+
+/// 以显式平台规则解析受信程序；独立测试可传入合成受信目录与平台枚举。
+///
+/// 目录与文件判定都基于真实文件系统并返回 canonical 路径；任何一步不满足
+/// 约束都统一返回稳定的“非受信系统可执行程序”失败，`SystemRunner` 绝不回退到
+/// `Command::new(plan.program)` 的 PATH/当前目录解析。
+pub(crate) fn resolve_trusted_program_for(
+    platform: ProgramPlatform,
     program: &str,
     trusted_dirs: &[PathBuf],
 ) -> Result<PathBuf, RunnerError> {
     let failed = || RunnerError::Failed {
         reason: "program is not a trusted system executable",
     };
-    if program.is_empty()
-        || program.contains('\0')
-        || program.trim() != program
-        || (!cfg!(windows) && program.contains('\\'))
-    {
+    if program.is_empty() || program.contains('\0') || program.trim() != program {
         return Err(failed());
     }
-    let mut canonical_dirs = Vec::new();
+    // 非 Windows 上反斜杠是合法文件名字符但会与策略层跨平台 basename 规则混淆；
+    // Windows 测试宿主上运行 macOS 逻辑测试时保留宿主路径分隔符。
+    if !cfg!(windows) && program.contains('\\') {
+        return Err(failed());
+    }
+    if program.ends_with('/') || program.ends_with('\\') {
+        return Err(failed());
+    }
+    if program.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(failed());
+    }
+    let requested_name = program_basename(program).ok_or_else(failed)?;
+    if taovm_guest_exec::policy::has_blocked_program_extension(program) {
+        return Err(failed());
+    }
+
+    // Windows 只允许无后缀（自动补 `.exe`）或 `.exe`，并拒绝尾点/冒号造成的
+    // Win32 名字折叠或 NTFS 备用数据流；其他平台保留原名字进行精确比较。
+    let mut expected_name = requested_name.to_owned();
+    if platform == ProgramPlatform::Windows {
+        if requested_name.ends_with('.')
+            || requested_name.ends_with(' ')
+            || requested_name.contains(':')
+        {
+            return Err(failed());
+        }
+        if let Some(dot) = requested_name.rfind('.') {
+            let stem = &requested_name[..dot];
+            let extension = &requested_name[dot + 1..];
+            if stem.is_empty() || !extension.eq_ignore_ascii_case("exe") {
+                return Err(failed());
+            }
+        } else {
+            expected_name.push_str(".exe");
+        }
+    }
+    if program.starts_with("//") || program.starts_with("\\\\") {
+        // UNC 路径可能触发网络解析，而且固定受信目录都是本地系统目录；直接拒绝。
+        if platform == ProgramPlatform::Windows {
+            return Err(failed());
+        }
+    }
+
+    let mut canonical_dirs: Vec<PathBuf> = Vec::new();
     for dir in trusted_dirs {
+        if platform == ProgramPlatform::Windows
+            && (path_has_link_or_reparse_component(platform, dir)
+                || std::fs::symlink_metadata(dir)
+                    .is_ok_and(|metadata| is_link_or_reparse(&metadata)))
+        {
+            continue;
+        }
         if let Ok(canonical) = std::fs::canonicalize(dir)
-            && canonical.is_dir()
-            && !canonical_dirs.contains(&canonical)
+            && let Ok(metadata) = std::fs::metadata(&canonical)
+            && metadata.is_dir()
+            && !(platform == ProgramPlatform::Windows && is_link_or_reparse(&metadata))
+            && !canonical_dirs
+                .iter()
+                .any(|existing| paths_equal(platform, existing, &canonical))
         {
             canonical_dirs.push(canonical);
         }
@@ -196,19 +333,43 @@ fn resolve_trusted_program(
     if canonical_dirs.is_empty() {
         return Err(failed());
     }
+
     let is_trusted_file = |candidate: &Path| -> Option<PathBuf> {
+        // Linux 保持既有的符号链接语义（canonical 后再核对父目录/basename）；
+        // Windows 与 macOS 先看最终组件自身，符号链接/重解析点直接拒绝，避免
+        // 目录内链接或 junction 把同名程序重定向到别处。
+        if platform != ProgramPlatform::Linux {
+            if platform == ProgramPlatform::Windows
+                && path_has_link_or_reparse_component(platform, candidate)
+            {
+                return None;
+            }
+            let metadata = std::fs::symlink_metadata(candidate).ok()?;
+            if is_link_or_reparse(&metadata) {
+                return None;
+            }
+            if platform == ProgramPlatform::Windows && !metadata.is_file() {
+                return None;
+            }
+        }
         let canonical = std::fs::canonicalize(candidate).ok()?;
-        if !canonical.is_file() {
+        let metadata = std::fs::metadata(&canonical).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        if platform != ProgramPlatform::Linux && is_link_or_reparse(&metadata) {
             return None;
         }
         let parent = canonical.parent()?;
-        if !canonical_dirs.iter().any(|dir| dir == parent) {
+        if !canonical_dirs
+            .iter()
+            .any(|dir| paths_equal(platform, dir, parent))
+        {
             return None;
         }
         #[cfg(unix)]
-        {
+        if platform != ProgramPlatform::Windows {
             use std::os::unix::fs::PermissionsExt;
-            let metadata = std::fs::metadata(&canonical).ok()?;
             if metadata.permissions().mode() & 0o111 == 0 {
                 return None;
             }
@@ -217,29 +378,166 @@ fn resolve_trusted_program(
     };
 
     let path = Path::new(program);
-    if path.is_absolute() {
-        let requested_name = path
+    if is_absolute_for(platform, program) {
+        // Windows 显式无后缀路径与裸名一致补 `.exe`，这样 `System32\whoami`
+        // 与 `System32\whoami.exe` 落到同一个规范化完整文件；外部目录仍会被
+        // 受信父目录检查拒绝。
+        let candidate = if platform == ProgramPlatform::Windows
+            && !expected_name.eq_ignore_ascii_case(requested_name)
+        {
+            path.with_file_name(&expected_name)
+        } else {
+            path.to_path_buf()
+        };
+        let canonical = is_trusted_file(&candidate).ok_or_else(failed)?;
+        let canonical_name = canonical
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(failed)?;
-        let canonical = is_trusted_file(path).ok_or_else(failed)?;
-        if canonical.file_name().and_then(|name| name.to_str()) != Some(requested_name) {
+        if !program_name_matches(platform, &expected_name, canonical_name) {
             return Err(failed());
         }
         return Ok(canonical);
     }
-    if program.contains('/') {
+    if program.contains('/') || program.contains('\\') {
         return Err(failed());
     }
+    if platform == ProgramPlatform::Windows && program.contains(':') {
+        return Err(failed());
+    }
+    let lookup_name = if platform == ProgramPlatform::Windows {
+        expected_name.as_str()
+    } else {
+        requested_name
+    };
     for dir in &canonical_dirs {
-        let candidate = dir.join(program);
-        if let Some(canonical) = is_trusted_file(&candidate)
-            && canonical.file_name().and_then(|name| name.to_str()) == Some(program)
-        {
-            return Ok(canonical);
+        let candidate = dir.join(lookup_name);
+        if let Some(canonical) = is_trusted_file(&candidate) {
+            let canonical_name = canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if program_name_matches(platform, lookup_name, canonical_name) {
+                return Ok(canonical);
+            }
         }
     }
     Err(failed())
+}
+
+/// 取程序路径最后一段；尾部带分隔符的路径不是可执行文件，返回 `None`。
+///
+/// 同时接受 `/` 与 `\` 以便 Windows 规则在逻辑测试里独立于宿主分隔符验证。
+fn program_basename(program: &str) -> Option<&str> {
+    if program.ends_with('/') || program.ends_with('\\') {
+        return None;
+    }
+    program
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+}
+
+/// 判断路径在给定平台规则下是否为绝对路径。
+///
+/// Windows 只认盘符绝对路径（`C:\` 或 `C:/`），UNC 与根相对路径都不进入受信
+/// 解析；Unix/macOS 使用宿主 `Path::is_absolute` 并兼容 POSIX 根路径，便于在
+/// Windows 宿主上对固定目录规则做逻辑测试。
+fn is_absolute_for(platform: ProgramPlatform, program: &str) -> bool {
+    match platform {
+        ProgramPlatform::Windows => {
+            let bytes = program.as_bytes();
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+        }
+        ProgramPlatform::Linux | ProgramPlatform::MacOs => {
+            program.starts_with('/') || Path::new(program).is_absolute()
+        }
+    }
+}
+
+/// 跨平台比较两个 canonical 路径；Windows 文件系统与路径大小写不敏感。
+fn paths_equal(platform: ProgramPlatform, left: &Path, right: &Path) -> bool {
+    if platform == ProgramPlatform::Windows {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+/// 比较请求归一化后的文件名与 canonical 文件名。
+///
+/// Windows 大小写不敏感（`WHOAMI.EXE` 与 `whoami.exe` 同一文件）；Unix/macOS
+/// 保持字节精确，避免允许列表里的 `uname` 被执行成另一个大小写文件。
+fn program_name_matches(platform: ProgramPlatform, expected: &str, actual: &str) -> bool {
+    if platform == ProgramPlatform::Windows {
+        expected.eq_ignore_ascii_case(actual)
+    } else {
+        expected == actual
+    }
+}
+
+/// 路径任一级组件是否为符号链接或 Windows 重解析点。
+///
+/// 仅对 Windows 规则检查每一级已存在组件：即使最终文件本身是普通文件，
+/// 中间目录若是 junction 也可能把请求路径重定向到别处；逐级用
+/// `symlink_metadata` 检查避免 `canonicalize` 先把链接跟丢。
+/// 关键约束：`Component::Prefix`（如 `C:`）本身是盘符相对路径，会按进程当前
+/// 目录解析；绝不能对它调用 `symlink_metadata`，只从 `RootDir`（`C:\`）之后的
+/// 组件开始检查，否则从联接 cwd 启动时所有系统命令都会被误判为落在重解析点。
+fn path_has_link_or_reparse_component(platform: ProgramPlatform, path: &Path) -> bool {
+    if platform != ProgramPlatform::Windows {
+        return false;
+    }
+    let mut current = PathBuf::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                continue;
+            }
+            std::path::Component::RootDir => {
+                current.push(component.as_os_str());
+                rooted = true;
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => return true,
+            std::path::Component::Normal(part) => {
+                if !rooted {
+                    return true;
+                }
+                current.push(part);
+            }
+        }
+        if std::fs::symlink_metadata(&current).is_ok_and(|metadata| is_link_or_reparse(&metadata)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 是否为符号链接或 Windows 重解析点（junction、mount point 等）。
+///
+/// 先看 `FileType::is_symlink()`，再用 `MetadataExt::file_attributes()` 检查
+/// `FILE_ATTRIBUTE_REPARSE_POINT`：Rust 的 `is_symlink` 不覆盖所有重解析标签，
+/// 只有两者都查才能拒绝 junction 之类的目录重定向。
+fn is_link_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// 起一个读取线程，把管道内容搬进通道；线程在 EOF 或读错误时结束。
@@ -520,7 +818,6 @@ mod tests {
 
     /// 受信解析只查 fixed trusted dirs，忽略任何外来 PATH/同名文件，并拒绝
     /// 受信目录外的绝对路径、相对路径和缺失程序；用合成临时目录在宿主验证。
-    #[cfg(any(target_os = "linux", test))]
     #[test]
     fn trusted_program_resolution_ignores_foreign_paths_and_rejects_aliases() {
         let base = tempfile::Builder::new()
@@ -531,8 +828,16 @@ mod tests {
         let foreign = base.path().join("foreign-bin");
         std::fs::create_dir_all(&trusted).unwrap();
         std::fs::create_dir_all(&foreign).unwrap();
-        let trusted_tool = trusted.join("diagnostic");
-        let foreign_tool = foreign.join("diagnostic");
+        // Windows 执行器只接受 `.exe` 文件；夹具按宿主规则命名，Linux/macOS
+        // 保留原来的无后缀可执行文件，既有 Linux 回归断言不变。
+        let fixture_name = if cfg!(windows) {
+            "diagnostic.exe"
+        } else {
+            "diagnostic"
+        };
+        let requested_name = "diagnostic";
+        let trusted_tool = trusted.join(fixture_name);
+        let foreign_tool = foreign.join(fixture_name);
         std::fs::write(&trusted_tool, b"trusted").unwrap();
         std::fs::write(&foreign_tool, b"foreign").unwrap();
         // Linux 上真实解析器要求可执行位；夹具显式设为 0755，保证该测试在
@@ -549,7 +854,7 @@ mod tests {
         }
 
         let resolved =
-            resolve_trusted_program("diagnostic", std::slice::from_ref(&trusted)).unwrap();
+            resolve_trusted_program(requested_name, std::slice::from_ref(&trusted)).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&trusted_tool).unwrap());
         let explicit = resolve_trusted_program(
             trusted_tool.to_str().unwrap(),
@@ -699,5 +1004,240 @@ mod tests {
         };
         assert_eq!(resolved_exit(Some(7), true, &mut drain), None);
         assert_eq!(resolved_exit(Some(7), false, &mut drain), Some(7));
+    }
+
+    /// 平台固定目录与路径形状规则不需要真实派生即可验证：Windows 拒绝脚本
+    /// 扩展/UNC/尾部点/备用数据流，Linux 与 macOS 共享四个固定系统目录。
+    #[test]
+    fn platform_fixed_dirs_and_rejected_shapes_are_explicit() {
+        let macos_dirs: Vec<PathBuf> = ProgramPlatform::MacOs.trusted_dirs();
+        assert_eq!(
+            macos_dirs,
+            ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+                .map(PathBuf::from)
+                .to_vec()
+        );
+        assert_eq!(
+            ProgramPlatform::MacOs.trusted_path(&macos_dirs),
+            OsString::from(MACOS_TRUSTED_PATH)
+        );
+        let linux_dirs: Vec<PathBuf> = ProgramPlatform::Linux.trusted_dirs();
+        assert_eq!(linux_dirs, macos_dirs);
+
+        for platform in [
+            ProgramPlatform::Linux,
+            ProgramPlatform::MacOs,
+            ProgramPlatform::Windows,
+        ] {
+            for program in [
+                "",
+                "./whoami",
+                "../whoami",
+                "sub/whoami",
+                "whoami.cmd",
+                "whoami.CMD",
+                "whoami.bat",
+                "whoami.ps1",
+                "whoami.com",
+                "whoami.cmd.",
+            ] {
+                assert!(
+                    resolve_trusted_program_for(platform, program, &[]).is_err(),
+                    "{platform:?} must reject {program:?}"
+                );
+            }
+        }
+        for program in [
+            "whoami.",
+            "whoami:stream",
+            "\\\\server\\share\\whoami.exe",
+            "//server/share/whoami.exe",
+        ] {
+            assert!(
+                resolve_trusted_program_for(ProgramPlatform::Windows, program, &[]).is_err(),
+                "{program}"
+            );
+        }
+    }
+
+    /// macOS 固定目录规则在宿主上做逻辑验证：同一解析器只查传入的固定目录，
+    /// 拒绝外部绝对路径、相对路径与脚本扩展；真实 macOS 来宾执行另行验收。
+    #[test]
+    fn macos_resolution_rule_matches_linux_fixed_directories() {
+        let base = tempfile::Builder::new()
+            .prefix("taovm-runner-macos-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let trusted = base.path().join("trusted-bin");
+        let foreign = base.path().join("foreign-bin");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+        let trusted_tool = trusted.join("diagnostic");
+        let exe_tool = trusted.join("diagnostic.exe");
+        let foreign_tool = foreign.join("diagnostic");
+        let script_tool = trusted.join("diagnostic.cmd");
+        std::fs::write(&trusted_tool, b"trusted").unwrap();
+        std::fs::write(&exe_tool, b"different exe file").unwrap();
+        std::fs::write(&foreign_tool, b"foreign").unwrap();
+        std::fs::write(&script_tool, b"script").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&trusted_tool, &exe_tool, &foreign_tool, &script_tool] {
+                let mut permissions = std::fs::metadata(path).unwrap().permissions();
+                permissions.set_mode(0o755);
+                std::fs::set_permissions(path, permissions).unwrap();
+            }
+        }
+
+        // macOS 与 Linux 共用同一固定目录与解析规则；在任一宿主上都能用合成
+        // 目录验证两者对裸名、受信绝对路径、外部路径/脚本/相对路径的结论一致。
+        for platform in [ProgramPlatform::MacOs, ProgramPlatform::Linux] {
+            let resolved =
+                resolve_trusted_program_for(platform, "diagnostic", std::slice::from_ref(&trusted))
+                    .unwrap();
+            // Unix 不剥除也不补 `.exe`：同目录存在 diagnostic.exe 时，裸名仍只
+            // 命中 diagnostic；显式 .exe 请求才落到另一个 exact 文件。
+            assert_eq!(resolved, std::fs::canonicalize(&trusted_tool).unwrap());
+            assert_eq!(
+                resolve_trusted_program_for(
+                    platform,
+                    "diagnostic.exe",
+                    std::slice::from_ref(&trusted),
+                )
+                .unwrap(),
+                std::fs::canonicalize(&exe_tool).unwrap()
+            );
+            let explicit = resolve_trusted_program_for(
+                platform,
+                trusted_tool.to_str().unwrap(),
+                std::slice::from_ref(&trusted),
+            )
+            .unwrap();
+            assert_eq!(explicit, resolved);
+            assert!(
+                resolve_trusted_program_for(
+                    platform,
+                    foreign_tool.to_str().unwrap(),
+                    std::slice::from_ref(&trusted),
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_trusted_program_for(
+                    platform,
+                    "diagnostic.cmd",
+                    std::slice::from_ref(&trusted),
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_trusted_program_for(
+                    platform,
+                    "./diagnostic",
+                    std::slice::from_ref(&trusted),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    /// Windows 规则独立回归：同名假 `whoami.exe` 放在外部临时目录时，裸名仍只
+    /// 命中受信目录里的文件，任何外部绝对路径/脚本扩展/重解析点都拒绝。
+    /// 本测试只做解析不派生进程；真实执行由非测试隔离探针验证。
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolution_rejects_foreign_whoami_and_reparse_points() {
+        let base = tempfile::Builder::new()
+            .prefix("taovm-runner-windows-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let trusted = base.path().join("trusted-bin");
+        let foreign = base.path().join("foreign-bin");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+        let trusted_tool = trusted.join("whoami.exe");
+        let foreign_tool = foreign.join("whoami.exe");
+        let script_tool = trusted.join("whoami.cmd");
+        let batch_tool = trusted.join("whoami.bat");
+        std::fs::write(&trusted_tool, b"trusted").unwrap();
+        std::fs::write(&foreign_tool, b"foreign").unwrap();
+        std::fs::write(&script_tool, b"script").unwrap();
+        std::fs::write(&batch_tool, b"batch").unwrap();
+
+        let resolved = resolve_trusted_program_for(
+            ProgramPlatform::Windows,
+            "whoami",
+            std::slice::from_ref(&trusted),
+        )
+        .unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&trusted_tool).unwrap());
+        let explicit = resolve_trusted_program_for(
+            ProgramPlatform::Windows,
+            trusted_tool.to_str().unwrap(),
+            std::slice::from_ref(&trusted),
+        )
+        .unwrap();
+        assert_eq!(explicit, resolved);
+        assert!(
+            resolve_trusted_program_for(
+                ProgramPlatform::Windows,
+                foreign_tool.to_str().unwrap(),
+                std::slice::from_ref(&trusted),
+            )
+            .is_err()
+        );
+        for program in ["whoami.cmd", "whoami.bat", "whoami.COM"] {
+            assert!(
+                resolve_trusted_program_for(
+                    ProgramPlatform::Windows,
+                    program,
+                    std::slice::from_ref(&trusted),
+                )
+                .is_err(),
+                "{program}"
+            );
+        }
+
+        // 固定系统目录必须真实包含系统自带的 whoami.exe；不读取 PATH/当前目录。
+        let system_dirs = ProgramPlatform::Windows.trusted_dirs();
+        assert!(!system_dirs.is_empty());
+        for dir in &system_dirs {
+            assert!(dir.is_absolute());
+            let name = dir.file_name().and_then(|name| name.to_str()).unwrap();
+            assert!(name.eq_ignore_ascii_case("System32") || name.eq_ignore_ascii_case("SysWOW64"));
+        }
+        let system = resolve_trusted_program_for(ProgramPlatform::Windows, "whoami", &system_dirs)
+            .expect("system whoami.exe must resolve without spawning");
+        assert!(
+            system
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("whoami.exe"))
+        );
+        assert!(
+            resolve_trusted_program_for(
+                ProgramPlatform::Windows,
+                foreign_tool.to_str().unwrap(),
+                &system_dirs,
+            )
+            .is_err()
+        );
+
+        // 若当前账户能创建符号链接/重解析点，解析器必须拒绝它指向的受信目录内
+        // 同名目标；无权限创建时仍由 Windows 属性的 `is_link_or_reparse` 分支保障。
+        let link_tool = trusted.join("linked.exe");
+        let real_tool = trusted.join("real.exe");
+        std::fs::write(&real_tool, b"real").unwrap();
+        if std::os::windows::fs::symlink_file(&real_tool, &link_tool).is_ok() {
+            assert!(
+                resolve_trusted_program_for(
+                    ProgramPlatform::Windows,
+                    "linked",
+                    std::slice::from_ref(&trusted),
+                )
+                .is_err()
+            );
+        }
     }
 }

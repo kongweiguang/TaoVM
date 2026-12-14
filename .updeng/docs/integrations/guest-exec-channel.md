@@ -152,7 +152,22 @@ MCP / CLI / 界面。本文自包含，不需要读内部代码即可开发与�
 }
 ```
 
-- `program`：程序名或**绝对**路径；相对路径、含 `..` 的路径拒绝。
+- `program`：程序名或**绝对**路径；相对路径、含 `..` 的路径拒绝；Windows 脚本/
+  启动器扩展名（`.cmd`/`.bat`/`.ps1`/`.vbs`/`.lnk` 等）一律拒绝。允许列表按
+  basename 精确匹配（Windows 大小写不敏感；所有平台都不剥离 `.exe`，Unix 上
+  `whoami` 与 `whoami.exe` 是两个不同名字），协议输入优先使用裸程序名。宿主按
+  来宾系统家族选择固定只读诊断名单：Linux 为 `uname/whoami/id/pwd/echo/df/uptime`，
+  macOS 增加 `sw_vers`，Windows 只保留可信本机 `whoami`/`hostname` 且只允许空参数
+  （任何 `/option`、远程查询或写主机名参数都以 `exec_invalid_request` 拒绝），
+  不引入 `systeminfo`/`tasklist`/`netstat`；均不开启 shell、不提权、不含可改写系统
+  的参数型工具。来宾执行器只从固定受信系统
+  目录解析可执行文件：Linux/macOS 为 `/usr/bin`、`/bin`、`/usr/sbin`、`/sbin`，
+  Windows 为 OS 安装根的 `System32`、`SysWOW64`。裸名只查这些目录（仅 Windows
+  解析阶段自动补 `.exe`，Unix 不补也不剥）；绝对路径必须 canonicalize 到这些目录
+  的直接子文件，并落到规范化完整文件路径；不读取 `PATH`、当前目录或请求 `cwd`，
+  拒绝外部绝对路径、脚本扩展名、目录/非普通文件、改名别名链接与 Windows 重解析点
+  （macOS 同样拒绝最终目标符号链接；Windows 重解析点逐级检查从盘根 `C:\` 之后
+  才调用，绝不把 `C:` 前缀当作盘符相对路径）。子进程 `PATH` 也固定为受信系统目录。
 - `args[]`：逐项传递，不做 shell 展开；不含 NUL。
 - `env[]`：只允许变量**名**（`[A-Za-z_][A-Za-z0-9_]*`），值不上线。
 - `cwd`：绝对路径，无 `..`，≤ 1024 字节。
@@ -295,7 +310,9 @@ queued ──(来宾 applied)──> running ──> exited（退出码可能非
 
 脱敏：
 
-- 秘密开关连同值替换为 `***`（`--password`、`--token`、`--api-key` 等）。
+- 秘密开关连同值替换为 `***`（`--password`、`--token`、`--api-key`、Windows `/p`、
+  `/password`、`/passwd`、`/pass`、`/pw`、`/pwd`、`/rp`、`-p` 等；支持 `=`、`:`
+  与空白分隔，终端视图与审计共用同一规则）。
 - 名字看不出来的值按形状替换（`Bearer …`、`sk-…`、≥32 位十六进制、≥40 位混合
   base64、URL userinfo）。
 - 控制字符 → 空格；超长 → 64 字符 + `…`（不留原始长度）。
@@ -413,11 +430,26 @@ CLI 退出码（`vm exec` / `vm terminal-create`）：`0` 已终局且成功；`
 启动被丢弃、已派发启动在迟到确认后补取消；工具回归证明交互式、共享数据面与 `--agent`
 共用策略绑定宿主，`SystemRunner` 不会先于策略校验接触计划。续接批准视图携带协商能力，
 UI 用例验证含/不含/空能力三种披露与按钮文案。
+
+受信程序解析与平台策略（P16 policy 收紧，续派修正）：独立可测的解析器单测覆盖
+Linux/macOS 固定目录规则、Windows 固定 `System32`/`SysWOW64` 规则、外部同名假
+`whoami.exe` 与外部绝对路径拒绝、相对/父段/脚本扩展拒绝、Unix 不剥除/不补 `.exe`、
+Windows 重解析点（含盘根组件遍历）拒绝；宿主产品策略按来宾系统家族选择只读诊断
+裸名并拒绝跨家族程序，仍未开启 shell 或提权；测试构建仍由 `SystemRunner` 自身拒绝
+派生。Windows 宿主上用非测试
+隔离探针只运行系统自带 `whoami`（临时目录同名假文件只作为 cwd/PATH 干扰且从不运行，
+不修改宿主环境变量，输出仅记录退出码与脱敏摘要）验证走系统程序真实输出；Linux
+既有解析逻辑与单测保留（本轮在 Windows 上以跨平台逻辑回归验证，未在 Linux 客体
+复跑）；macOS 本机只做逻辑测试，真实 macOS 来宾解析/执行需可用 macOS 来宾与 Tools
+实机另验。
 控制面与入口：`taovm-control` 集成测试验证五个操作在发现清单中、参数形状严格、
 未运行虚拟机被应用层拒绝、只读终端列表可用、接管后写拒绝/读允许、恢复后重新可达；
 `taovm-mcp` 外部客户端测试用真实 MCP 进程调用 `guest_exec` 到达应用层并得到
 `TAOVM_APP_NOT_FOUND`（未执行任何命令）。
 
-待确认：真实来宾（macOS/Windows/Linux）上的执行器行为、PTY/信号、真实 NAT 转发、
-真实虚拟机上经 MCP/CLI 执行固定命令的端到端路径、允许列表的用户配置界面。
-本文示例是按实现推导的结构示例，不是真实来宾的实测抓包。
+待确认：真实来宾 VM（macOS/Windows/Linux 客体）上的执行器行为、PTY/信号、真实 NAT
+转发、真实虚拟机上经 MCP/CLI 执行固定命令的端到端路径、允许列表的用户配置界面；
+其中 Windows 宿主上的受信解析与非测试 `whoami` 隔离运行只证明同一平台路径规则和
+真实系统程序输出，不等同于 Windows 11 来宾 VM 内验收；macOS 真实解析/执行仍需在
+可用 macOS 来宾与 Tools 上另验。本文示例是按实现推导的结构示例，不是真实来宾的
+实测抓包。

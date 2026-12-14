@@ -734,7 +734,9 @@ fn build_guest_service(
     }
     // 来宾命令执行面：由装配层显式给出允许列表（只读诊断命令），未配置即不
     // 声明 `guest_exec`，控制面与 MCP 也拿不到执行能力。
-    settings = settings.with_exec(ExecSettings::new(crate::guest::product_exec_policy()));
+    settings = settings.with_exec(ExecSettings::new(
+        crate::guest::product_exec_channel_policy(),
+    ));
     // 来宾文件面：宿主只排队，不持有任何根路径；根由来宾 Tools 配置显式授权。
     settings = settings.with_files(FileSettings::new());
     // 通道根目录同时是每台机器的平台安全存储目录的父目录（`guest/<uuid>/`）。
@@ -751,12 +753,11 @@ fn build_guest_service(
         None => channels,
     };
     Ok(Arc::new(GuestInteropService::new(
-        store,
-        Arc::new(crate::guest::ManagerGuestHost::new(
-            channels,
-            shares,
-            ubuntu_tools_sessions,
-        )),
+        store.clone(),
+        Arc::new(
+            crate::guest::ManagerGuestHost::new(channels, shares, ubuntu_tools_sessions)
+                .with_machines(store),
+        ),
         credentials,
     )))
 }

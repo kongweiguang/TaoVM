@@ -53,6 +53,37 @@ const SHELL_PROGRAMS: [&str; 12] = [
     "wsl",
 ];
 
+/// Windows 脚本与启动器扩展名；即使它们出现在允许列表里也不得执行。
+///
+/// CreateProcess 之外的 shell/文件关联会把 `.cmd`/`.bat` 等重新解释成脚本，
+/// 破坏“程序 + 参数数组、不经过 shell”的边界。这里对所有平台都做同一形状
+/// 拒绝，宿主与来宾得到的结论一致；真正的固定系统目录解析由来宾执行器负责。
+const BLOCKED_PROGRAM_EXTENSIONS: [&str; 23] = [
+    "bat",
+    "cmd",
+    "com",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "msi",
+    "msp",
+    "lnk",
+    "scr",
+    "pif",
+    "cpl",
+    "reg",
+    "inf",
+    "url",
+    "appref-ms",
+];
+
 /// 禁止透传的环境变量名：加载器注入与解释器启动钩子。
 ///
 /// 比较时统一转大写，覆盖 Windows 的大小写不敏感环境与 Unix 的全大写约定。
@@ -101,6 +132,12 @@ pub struct ExecPlan {
 pub struct ExecPolicy {
     /// 允许的程序名（按 basename 比较）；空表示拒绝全部。
     pub allowed_programs: Vec<String>,
+    /// 只允许无参数运行的程序名（按 basename 精确匹配，规则同允许列表）。
+    ///
+    /// 这不是默认限制，而是给产品策略留的窄口：Windows 的 whoami/hostname
+    /// 只能作为无参数本机查询，不能通过 `/option` 或远程参数扩大行为范围；
+    /// Linux/macOS 的既有允许列表不设置此项以保持原有行为。
+    pub no_arguments_programs: Vec<String>,
     /// 是否允许 shell 解释器。
     pub allow_shell_interpreters: bool,
     /// 并发终端上限。
@@ -156,6 +193,7 @@ impl ExecPolicy {
                 .iter()
                 .map(|program| program.to_ascii_lowercase())
                 .collect(),
+            no_arguments_programs: Vec::new(),
             allow_shell_interpreters: false,
             max_terminals: 4,
             max_argv: 64,
@@ -173,6 +211,18 @@ impl ExecPolicy {
             max_read_chunks: 64,
             max_payload_bytes: crate::request::PAYLOAD_BUDGET_BYTES,
         }
+    }
+
+    /// 要求指定程序只能以空参数列表执行；用于收窄产品策略而不是放宽授权。
+    ///
+    /// 名称按与允许列表相同的 basename 精确匹配规则保存；大小写差异在 Windows
+    /// 上忽略、在 Unix 上保持精确，避免把另一个同名文件误当成受限程序。
+    pub fn with_no_arguments(mut self, programs: &[&str]) -> Self {
+        self.no_arguments_programs = programs
+            .iter()
+            .map(|program| program.to_ascii_lowercase())
+            .collect();
+        self
     }
 
     /// 显式允许 shell 解释器；调用方必须是用户的显式选择。
@@ -308,6 +358,11 @@ impl ExecPolicy {
         if !self.program_allowed(&program) {
             return Err(ExecError::ProgramNotAllowed { program });
         }
+        if self.program_requires_no_arguments(&program) && !plan.args.is_empty() {
+            return Err(ExecError::InvalidRequest {
+                reason: "program does not accept arguments",
+            });
+        }
         if plan.args.len() > self.max_argv {
             return Err(ExecError::InvalidRequest {
                 reason: "too many arguments",
@@ -344,15 +399,38 @@ impl ExecPolicy {
 
     /// 程序是否在允许列表内。
     ///
-    /// 比较 basename，因此 `/usr/bin/git` 与 `git` 等价。Windows 上大小写不敏感，
-    /// 其他平台按字节比较：在大小写敏感的文件系统上把 `LS` 当成 `ls` 放行，
-    /// 就等于允许了一个不同的可执行文件。
+    /// 名单按 basename 精确比较：Unix 保留大小写精确比较，Windows 大小写不敏感；
+    /// 两边都不剥除 `.exe`。协议请求使用裸程序名，Windows 执行器只在解析阶段把
+    /// 裸名映射到受信目录中的 `.exe` 文件；显式请求 `whoami.exe` 必须由允许列表
+    /// 也显式写出同名项，避免 Linux/macOS 上“允许 whoami 却执行另一个 whoami.exe”
+    /// 或策略通过而解析器拒绝的不一致。脚本/启动器扩展名无论是否写入允许列表都
+    /// 直接拒绝：否则显式列出的 `.cmd`/`.bat` 仍会落回 shell 语义。这里只做
+    /// 名字规则，绝对路径必须由来宾执行器解析到固定受信系统目录内。
     pub fn program_allowed(&self, program: &str) -> bool {
-        if self.allowed_programs.is_empty() {
+        if self.allowed_programs.is_empty()
+            || has_blocked_program_extension(program)
+            || basename(program).ends_with('.')
+        {
             return false;
         }
+        self.program_in_list(&self.allowed_programs, program)
+    }
+
+    /// 程序是否被要求只能无参数运行。
+    ///
+    /// 与允许列表共享同一名字匹配规则，策略校验顺序保证只有已放行的程序才会
+    /// 到达这里；参数非空统一返回 `exec_invalid_request`，不静默丢弃参数。
+    fn program_requires_no_arguments(&self, program: &str) -> bool {
+        self.program_in_list(&self.no_arguments_programs, program)
+    }
+
+    /// 按平台规则在名字列表中精确匹配 basename。
+    ///
+    /// 抽成私有 helper 让允许列表与无参数限制使用同一结论，避免 Windows
+    /// 大小写或 Unix `.exe` 语义出现两套判定。
+    fn program_in_list(&self, programs: &[String], program: &str) -> bool {
         let name = basename(program);
-        self.allowed_programs.iter().any(|allowed| {
+        programs.iter().any(|allowed| {
             let allowed_name = basename(allowed);
             if cfg!(windows) {
                 allowed_name.eq_ignore_ascii_case(name)
@@ -406,10 +484,48 @@ fn basename(program: &str) -> &str {
         .unwrap_or(program)
 }
 
+/// 取出程序名去掉可选 `.exe` 后缀的身份形式。
+///
+/// 仅用于提权/shell 身份拒绝（`runas.exe`、`bash.exe` 等必须在所有平台
+/// 与无后缀写法同判）；绝不能用于允许列表匹配，否则 Unix 会把 `whoami` 与
+/// 另一个文件 `whoami.exe` 混为一谈。
+fn strip_exe_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() > 4
+        && bytes[bytes.len() - 4] == b'.'
+        && bytes[bytes.len() - 3].eq_ignore_ascii_case(&b'e')
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'x')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b'e')
+    {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// 是否使用 Windows 脚本/启动器扩展名。
+///
+/// 规则层与执行器共用这一判定：策略层在受理前拒绝，执行器解析器在落到真实
+/// 文件前再拒绝一次，防止任何一侧漏掉 `.cmd`/`.bat` 之类的 shell 语义入口。
+/// 尾部多余的点也折叠后再判扩展名，避免 `whoami.cmd.` 这类 Windows 别名绕过。
+pub fn has_blocked_program_extension(program: &str) -> bool {
+    let name = basename(program).trim_end_matches('.');
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let extension = extension.to_ascii_lowercase();
+    BLOCKED_PROGRAM_EXTENSIONS.contains(&extension.as_str())
+}
+
 /// 程序名或绝对路径的形状校验。
 ///
 /// 相对路径（`./run.sh`、`../x`）一律拒绝：相对路径的解析依赖工作目录，而工作
-/// 目录本身来自请求，两者组合可以让“允许列表里的 git”变成另一个文件。
+/// 目录本身来自请求，两者组合可以让“允许列表里的 git”变成另一个文件。脚本/
+/// 启动器扩展名与尾部点号同样在这里拒绝，避免进入执行器前就把结构化 argv 交给
+/// shell 或 Windows 文件关联。
 fn validate_program(program: &str, max_bytes: usize) -> Result<String, ExecError> {
     if program.is_empty() {
         return Err(ExecError::InvalidRequest {
@@ -449,6 +565,11 @@ fn validate_program(program: &str, max_bytes: usize) -> Result<String, ExecError
     if program == "." || program == ".." {
         return Err(ExecError::InvalidRequest {
             reason: "program must not be a relative segment",
+        });
+    }
+    if basename(program).ends_with('.') || has_blocked_program_extension(program) {
+        return Err(ExecError::InvalidRequest {
+            reason: "program must not use a script or launcher extension",
         });
     }
     Ok(program.to_owned())
@@ -525,10 +646,7 @@ fn validate_label(label: &str) -> Result<String, ExecError> {
 /// 同一份测试与同一条请求在 Windows/macOS 上得到相同结论。
 fn normalized_program_name(program: &str) -> String {
     let name = basename(program).to_ascii_lowercase();
-    match name.strip_suffix(".exe") {
-        Some(stripped) if !stripped.is_empty() => stripped.to_owned(),
-        _ => name,
-    }
+    strip_exe_suffix(&name).to_owned()
 }
 
 /// 是否为提权辅助程序。
@@ -762,6 +880,56 @@ mod tests {
             assert!(policy.program_allowed("UNAME"));
         } else {
             assert!(!policy.program_allowed("UNAME"));
+        }
+    }
+
+    /// 允许列表按精确名字匹配且拒绝脚本/启动器扩展。
+    ///
+    /// Unix 不剥除 `.exe`；裸名 `whoami` 与 `whoami.exe` 是不同允许项，不能
+    /// 在只有 `whoami` 名单时跨平台放行另一个文件。`.cmd`/`.bat` 等即使被显式
+    /// 写进允许列表也必须拒绝，否则请求会绕过结构化 argv 进入 shell 语义。
+    #[test]
+    fn allowlist_matches_exact_names_and_rejects_script_extensions() {
+        let bare = ExecPolicy::restricted(&["whoami", "whoami.cmd", "payload.bat", "tool.ps1"]);
+        assert!(bare.program_allowed("whoami"));
+        assert!(!bare.program_allowed("whoami.exe"));
+        assert!(!bare.program_allowed("/usr/bin/whoami.exe"));
+        assert!(!bare.program_allowed("C:\\Windows\\System32\\whoami.exe"));
+        if cfg!(windows) {
+            assert!(bare.program_allowed("WHOAMI"));
+            assert!(!bare.program_allowed("WHOAMI.EXE"));
+        }
+
+        let explicit_exe = ExecPolicy::restricted(&["whoami.exe"]);
+        assert!(explicit_exe.program_allowed("whoami.exe"));
+        assert!(explicit_exe.program_allowed("C:\\Windows\\System32\\whoami.exe"));
+        assert!(!explicit_exe.program_allowed("whoami"));
+
+        for program in [
+            "whoami.cmd",
+            "WHOAMI.CMD",
+            "C:\\Temp\\whoami.cmd",
+            "payload.bat",
+            "tool.ps1",
+            "whoami.cmd.",
+        ] {
+            assert!(!bare.program_allowed(program), "{program}");
+            let error = bare.validate_request(&request(program, &[])).unwrap_err();
+            assert_eq!(error.code(), codes::INVALID_REQUEST, "{program}");
+        }
+    }
+
+    /// 无参数限制只拒绝指定程序的任何 argv，不把其它程序也连带收窄。
+    #[test]
+    fn no_argument_programs_reject_any_argv_only_for_listed_names() {
+        let policy = ExecPolicy::restricted(&["whoami", "uname"]).with_no_arguments(&["whoami"]);
+        assert!(policy.validate_request(&request("whoami", &[])).is_ok());
+        assert!(policy.validate_request(&request("uname", &["-a"])).is_ok());
+        for args in [&["/all"][..], &["--help"][..], &[" "][..]] {
+            let error = policy
+                .validate_request(&request("whoami", args))
+                .unwrap_err();
+            assert_eq!(error.code(), codes::INVALID_REQUEST, "{args:?}");
         }
     }
 }

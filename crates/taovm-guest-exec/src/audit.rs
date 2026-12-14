@@ -9,8 +9,9 @@
 //! 1. **只记结构，不记值。** 环境变量只记名字（值根本不上线），stdin 内容
 //!    完全不进审计——调用方写进终端的内容同样可能含有密码。
 //! 2. **按名字与形状双重脱敏。** 名字命中（`--password`、`--token`、
-//!    `--api-key`…）时连同值一起替换；名字看不出来时，形状像凭据的值（Bearer、
-//!    `sk-`、32 位以上十六进制、URL 里的 userinfo）也替换。
+//!    `--api-key`、Windows `/p`、`/pass`、`/rp` 等）时连同值一起替换；分隔符
+//!    支持 `=`、`:` 与空白；名字看不出来时，形状像凭据的值（Bearer、`sk-`、
+//!    32 位以上十六进制、URL 里的 userinfo）也替换。
 //! 3. **脱敏不可逆、不留长度。** 替换成固定的 `***`，不做部分保留，也不因
 //!    原值长短改变输出，避免通过长度推断秘密。
 //!
@@ -31,10 +32,20 @@ use crate::terminal::{TerminalPhase, TerminalView};
 pub const MASK: &str = "***";
 
 /// 名字看起来像凭据的参数前缀（去掉前导 `-`、`/`，小写，`-` 归一为 `_`）。
-const SECRET_FLAG_STEMS: [&str; 18] = [
+///
+/// 包含 Windows 常见的 `/p`、`/pw`、`/pass`、`/pwd`、`/passwd`、`/password`、
+/// `/rp`（以及对应的 `-` 前缀形式）；宁可多遮也不漏掉密码参数。
+const SECRET_FLAG_STEMS: [&str; 26] = [
     "password",
     "passwd",
     "passphrase",
+    "pass",
+    "passcode",
+    "p",
+    "pw",
+    "pwd",
+    "rp",
+    "pword",
     "secret",
     "token",
     "access_token",
@@ -46,6 +57,7 @@ const SECRET_FLAG_STEMS: [&str; 18] = [
     "authorization",
     "credential",
     "credentials",
+    "cred",
     "private_key",
     "secret_key",
     "cookie",
@@ -230,13 +242,26 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
 }
 
 /// 单个参数的脱敏；返回是否是一个“后面还要跟值”的秘密开关。
+///
+/// 分隔符形式覆盖 Unix 的 `--password=…`/`-password:…` 与 Windows 常用的
+/// `/p:…`、`/p=…`、`/password:…`；也处理单个参数内以空白分隔的 `/p value`
+/// 形式，避免 argv 被调用方提前拼成整串时漏遮。
 fn redact_single(arg: &str) -> (String, bool) {
-    // `--token=abc` / `-password:abc` / `/api-key:abc`。
+    // `--token=abc` / `-password:abc` / `/api-key:abc` / `/p:abc`。
     if let Some(index) = arg.find(['=', ':']) {
         let (name, remainder) = arg.split_at(index);
         let value = &remainder[1..];
         if is_secret_flag(name) && !value.is_empty() {
             return (format!("{}{MASK}", &arg[..=index]), false);
+        }
+    }
+    // 单个参数里用空白分隔：`/p synthetic-value`、`--password synthetic-value`。
+    if let Some(index) = arg.find(char::is_whitespace) {
+        let (name, remainder) = arg.split_at(index);
+        let trimmed = remainder.trim_start();
+        if name.starts_with(['-', '/']) && is_secret_flag(name) && !trimmed.is_empty() {
+            let whitespace = &remainder[..remainder.len() - trimmed.len()];
+            return (format!("{name}{whitespace}{MASK}"), false);
         }
     }
     if is_secret_flag(arg) {
@@ -249,6 +274,9 @@ fn redact_single(arg: &str) -> (String, bool) {
 }
 
 /// 名字是否为秘密开关：去掉前导 `-`/`/`，`-` 归一为 `_` 后与名单比较。
+///
+/// 接受无前缀的名字用于 `name=value` 形式；自由文本里的普通单词另由
+/// `contains_secret_shape` 要求 `-`/`/` 前缀，避免把“token count”误判成凭据。
 fn is_secret_flag(arg: &str) -> bool {
     let trimmed = arg.trim_start_matches(['-', '/']);
     if trimmed.is_empty() {
@@ -340,12 +368,25 @@ fn contains_secret_shape(value: &str) -> bool {
     {
         return true;
     }
-    value.split_whitespace().any(|token| {
-        looks_like_secret(token)
-            || token
-                .split_once(['=', ':'])
-                .is_some_and(|(name, rest)| is_secret_flag(name) && !rest.trim().is_empty())
-    })
+    let mut expects_value = false;
+    for token in value.split_whitespace() {
+        if expects_value {
+            return true;
+        }
+        if looks_like_secret(token) {
+            return true;
+        }
+        if let Some((name, rest)) = token.split_once(['=', ':']) {
+            if is_secret_flag(name) && !rest.trim().is_empty() {
+                return true;
+            }
+        } else if token.starts_with(['-', '/']) && is_secret_flag(token) {
+            // 只有带开关前缀的独立 token 才期待下一个词，普通“token count 3”
+            // 仍保持可见；Windows `/p synthetic` 会在下一轮命中并整段遮盖。
+            expects_value = true;
+        }
+    }
+    false
 }
 /// 展示用文本：控制字符换空格，超长截断。
 ///
@@ -420,6 +461,57 @@ mod tests {
         assert_eq!(redacted[0], MASK);
     }
 
+    /// Windows 密码开关及 `/p`、`/pass`、`/rp`、`-p` 与 `:`/`=`/空白分隔形式。
+    ///
+    /// 全部使用合成值，不依赖真实凭据；同时验证终端视图与审计共用的参数脱敏。
+    #[test]
+    fn windows_password_flags_and_delimiters_are_masked() {
+        let args = vec![
+            "/p".to_owned(),
+            "synthetic-pass-one".to_owned(),
+            "/p:synthetic-pass-two".to_owned(),
+            "/p=synthetic-pass-three".to_owned(),
+            "/password:synthetic-pass-four".to_owned(),
+            "/password=synthetic-pass-five".to_owned(),
+            "/passwd:synthetic-pass-six".to_owned(),
+            "/pass:synthetic-pass-seven".to_owned(),
+            "/pw=synthetic-pass-eight".to_owned(),
+            "/pwd:synthetic-pass-nine".to_owned(),
+            "/rp".to_owned(),
+            "synthetic-pass-ten".to_owned(),
+            "-p".to_owned(),
+            "synthetic-pass-eleven".to_owned(),
+            "--password:synthetic-pass-twelve".to_owned(),
+            "/P:SYNTHETIC-PASS-THIRTEEN".to_owned(),
+            "/p synthetic-pass-fourteen".to_owned(),
+        ];
+        let redacted = redact_args(&args);
+        assert_eq!(
+            redacted,
+            vec![
+                "/p",
+                MASK,
+                "/p:***",
+                "/p=***",
+                "/password:***",
+                "/password=***",
+                "/passwd:***",
+                "/pass:***",
+                "/pw=***",
+                "/pwd:***",
+                "/rp",
+                MASK,
+                "-p",
+                MASK,
+                "--password:***",
+                "/P:***",
+                "/p ***",
+            ]
+        );
+        let joined = redacted.join(" ").to_ascii_lowercase();
+        assert!(!joined.contains("synthetic-pass"), "{joined}");
+    }
+
     /// 自由文本里的凭据形状同样被遮：标签/路径是整句话，不能只看前缀。
     #[test]
     fn free_text_with_secret_shapes_is_masked() {
@@ -428,6 +520,10 @@ mod tests {
             "Authorization: Bearer abcdef",
             "api_key=0123456789abcdef0123456789abcdef",
             "https://user:pw@example.invalid/x",
+            "runas /p synthetic-pass-value",
+            "cmd /p:synthetic-pass-value",
+            "schtasks /rp synthetic-pass-value",
+            "-p synthetic-pass-value",
         ] {
             assert_eq!(redact_value(sample), MASK, "{sample}");
         }
@@ -470,6 +566,21 @@ mod tests {
         assert!(!json.contains("sk-secret-value"), "{json}");
         assert!(!json.contains("user:pw"), "{json}");
         assert!(json.contains("curl"));
+
+        // Windows 密码开关同样不得出现在审计 JSON；cwd 里的整句形式也不得漏出。
+        let windows_view = TerminalView::fixture_for_audit(
+            "runas",
+            &[
+                "/p",
+                "synthetic-audit-password",
+                "/password:synthetic-audit-two",
+            ],
+            Some("runas /p synthetic-audit-cwd"),
+        );
+        let _ = log.record_command(&windows_view);
+        let json = serde_json::to_string(&log.recent(8)).unwrap();
+        assert!(!json.contains("synthetic-audit"), "{json}");
+        assert!(json.contains("/p"), "{json}");
     }
 
     /// 有界日志淘汰最旧条目，且淘汰后的状态更新不会被写到别的条目上。

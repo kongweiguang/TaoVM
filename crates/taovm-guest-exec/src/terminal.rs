@@ -693,4 +693,41 @@ mod tests {
         assert_eq!(view.program, "uname");
         assert_eq!(view.args, vec!["-a".to_owned()]);
     }
+
+    /// 终端视图与审计共用脱敏：Windows `/p` 及其分隔符/空白形式不泄露合成密码。
+    #[test]
+    fn terminal_views_mask_windows_password_flags_and_delimiters() {
+        let mut windows_plan = plan(ExecMode::OneShot);
+        windows_plan.args = vec![
+            "/p".to_owned(),
+            "synthetic-view-password".to_owned(),
+            "/p:synthetic-view-two".to_owned(),
+            "/password=synthetic-view-three".to_owned(),
+            "/rp".to_owned(),
+            "synthetic-view-four".to_owned(),
+            "/p synthetic-view-five".to_owned(),
+        ];
+        windows_plan.label = Some("runas /p synthetic-view-label".to_owned());
+        windows_plan.cwd = Some("/tmp/runas /p synthetic-view-cwd".to_owned());
+        let mut terminal = Terminal::new(Uuid::from_u128(10), fence(), windows_plan, 0);
+        terminal.confirm_started(1).unwrap();
+
+        let view = terminal.view();
+        assert_eq!(
+            view.args,
+            vec![
+                "/p",
+                "***",
+                "/p:***",
+                "/password=***",
+                "/rp",
+                "***",
+                "/p ***",
+            ]
+        );
+        assert_eq!(view.label.as_deref(), Some("***"));
+        assert_eq!(view.cwd.as_deref(), Some("***"));
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("synthetic-view"), "{json}");
+    }
 }
