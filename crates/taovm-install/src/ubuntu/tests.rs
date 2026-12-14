@@ -191,6 +191,66 @@ fn trial_session_starts_observes_and_stops() {
     assert!(snapshot.disk.is_none());
 }
 
+/// QMP `stop`/`cont` 已被引擎确认后，`observe()` 必须报告 Paused/Running；
+/// 否则 manager 控制返回后的状态、界面按钮和资源监控 paused 会一直停在运行中。
+#[test]
+fn pause_and_resume_update_observed_session_state() {
+    let root = TempRoot::new("pause-resume");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let iso = synthetic_iso(root.path(), b"synthetic ubuntu iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso,
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("trial start");
+    let running = engine.observe(machine_id).unwrap().expect("observation");
+    assert!(matches!(running.state, RunState::Running));
+
+    engine
+        .pause(machine_id, report.session)
+        .expect("pause confirmed by QMP");
+    let paused = engine.observe(machine_id).unwrap().expect("observation");
+    assert_eq!(paused.generation, report.session);
+    assert!(
+        matches!(paused.state, RunState::Paused),
+        "pause must be observable immediately after control returns: {:?}",
+        paused.state
+    );
+
+    engine
+        .resume(machine_id, report.session)
+        .expect("resume confirmed by QMP");
+    let resumed = engine.observe(machine_id).unwrap().expect("observation");
+    assert_eq!(resumed.generation, report.session);
+    assert!(
+        matches!(resumed.state, RunState::Running),
+        "resume must be observable immediately after control returns: {:?}",
+        resumed.state
+    );
+
+    let exit = engine.stop(machine_id, report.session).expect("stop");
+    assert!(exit.reclaimed);
+}
+
 /// 验收根以 Windows verbatim 形式传入时，Install 仍必须算出运行时相对路径；
 /// 状态页与启动面对的是同一份 `<data-root>/runtimes/...` 副本，不能一个成功一个拒绝。
 #[cfg(windows)]

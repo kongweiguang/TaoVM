@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use taovm_console::{
@@ -110,16 +110,96 @@ enum UbuntuCommandKind {
     Resume,
 }
 
-/// 一条待执行控制。
+/// 一条待执行控制。`id` 用于超时路径原子撤销尚未被监督线程取走的请求，
+/// 并区分“排队未发送”与“已发送但结果未知”。
 struct PendingControl {
+    id: u64,
     kind: UbuntuCommandKind,
     reply: Option<std::sync::mpsc::SyncSender<Result<()>>>,
 }
 
-/// 会话控制队列；`stop_requested` 与队列在同一把锁下，避免“停止后又有暂停”竞态。
+/// 一条控制请求完成后的结算方式。
+///
+/// 为什么要区分“未执行”与“结果不确定”：QMP 明确拒绝/未发出可以证明状态未变；
+/// 已发出但超时或查询失败则不能假装成功或失败，必须保留“状态待核实”直到下一次
+/// 已确认结果或终态覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlResolution {
+    Confirmed,
+    NotApplied,
+    Uncertain,
+}
+
+/// 会话控制队列；`stop_requested`、待执行请求与当前执行中的请求都在同一把锁下，
+/// 保证停止优先和超时撤销都是原子判断；该锁从不嵌套状态锁，避免新增锁序。
 struct SessionControl {
     pending: Option<PendingControl>,
+    in_flight: Option<u64>,
+    next_request_id: u64,
     stop_requested: bool,
+    /// 已发送但未取得可证明反馈的控制请求；存在时 `observe()` 明确报告状态待核实。
+    unverified: Option<u64>,
+}
+
+/// `Exited` 与 `Unverified` 都是不可再改写的会话终态；判断只在状态锁内/状态快照上做。
+fn state_is_terminal(state: &crate::runtime::RunState) -> bool {
+    matches!(
+        state,
+        crate::runtime::RunState::Exited(_) | crate::runtime::RunState::Unverified
+    )
+}
+
+/// 已结束会话拒绝暂停/继续的明确原因：正常退出与未确认退出分开，不能用
+/// “正在停止”误导调用方。
+fn control_terminal_error(state: &crate::runtime::RunState) -> taovm_restore::Error {
+    if matches!(state, crate::runtime::RunState::Unverified) {
+        blocked(
+            ErrorCode::LaunchNotReconciled,
+            "会话已结束且退出状态未确认，不能暂停或继续",
+            "先刷新状态并确认没有残留进程，再重新启动这台机器",
+        )
+    } else {
+        blocked(
+            ErrorCode::StageTransitionInvalid,
+            "会话已结束，不能暂停或继续",
+            "重新启动后在运行中的会话上操作",
+        )
+    }
+}
+
+/// 停止期间的拒绝：`canceled` 区分“新提交被拒”与“已排队请求被停止取消未执行”。
+fn control_stopping_error(canceled: bool) -> taovm_restore::Error {
+    if canceled {
+        blocked(
+            ErrorCode::MachineBusy,
+            "会话正在停止，排队的控制命令已取消未执行",
+            "等待关机完成后重新启动",
+        )
+    } else {
+        blocked(
+            ErrorCode::MachineBusy,
+            "会话正在停止，控制命令未提交",
+            "等待关机完成后重新启动",
+        )
+    }
+}
+
+/// 控制请求仍在队列中等待时超时：已原子撤销，明确未发送给引擎，后续不会迟到执行。
+fn control_queued_timeout_error() -> taovm_restore::Error {
+    blocked(
+        ErrorCode::ProcessTimeout,
+        "控制命令排队超时，未发送给引擎并已取消",
+        "引擎未执行该命令；等待当前操作结束后再试",
+    )
+}
+
+/// 控制命令已被取走/发送但等待确认超时：不能宣称未执行，明确标记状态待核实。
+fn control_sent_timeout_error() -> taovm_restore::Error {
+    blocked(
+        ErrorCode::ProcessTimeout,
+        "控制命令已发送但未在等待上限内确认，状态待核实",
+        "不要重复发送同一命令；刷新状态观察引擎实际结果",
+    )
 }
 
 /// 一次 Ubuntu 运行会话。字段用锁/原子量暴露给界面、停止路径与监督线程。
@@ -154,7 +234,10 @@ impl UbuntuSession {
             console_session: AtomicU64::new(0),
             control: Mutex::new(SessionControl {
                 pending: None,
+                in_flight: None,
+                next_request_id: 1,
                 stop_requested: false,
+                unverified: None,
             }),
             state: Mutex::new(crate::runtime::RunState::Starting),
             work: Condvar::new(),
@@ -207,22 +290,94 @@ impl UbuntuSession {
             .store(session.unwrap_or(0), Ordering::SeqCst);
     }
 
-    /// 设置状态并通知等待者。
-    fn set_state(&self, next: crate::runtime::RunState) {
-        *self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = next;
-        self.work.notify_all();
+    /// 设置非终态并通知等待者；已进入 `Exited`/`Unverified` 后拒绝覆盖，
+    /// 这样控制命令或迟到的监督写回都不能把已结束会话改回活动态。
+    fn set_state(&self, next: crate::runtime::RunState) -> bool {
+        let changed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if state_is_terminal(&state) || state_is_terminal(&next) {
+                false
+            } else {
+                *state = next;
+                true
+            }
+        };
+        if changed {
+            self.work.notify_all();
+        }
+        changed
     }
 
-    /// 记录终态；只写一次，避免退出后被控制命令改写。
-    fn finish(&self, exit: crate::runtime::RunState) {
-        *self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = exit;
-        self.finished.store(true, Ordering::SeqCst);
+    /// 读取当前终态快照；只在状态锁内判断，不与其他锁嵌套。
+    fn terminal_state(&self) -> Option<crate::runtime::RunState> {
+        let state = self.state();
+        state_is_terminal(&state).then_some(state)
+    }
+
+    /// 把已经由 QMP 确认的控制结果写回内存会话状态，必须在回复控制调用方之前执行。
+    ///
+    /// 为什么不能只依赖 QMP 回复：`pause`/`resume` 调用方随后立刻通过 `observe()`
+    /// 构造界面与资源监控看到的会话视图；若内存状态不跟着切换，`observe()` 会一直
+    /// 返回 `Running`，导致“暂停成功但界面/指标仍显示运行中”。只在确认成功（Ok）
+    /// 且会话尚未进入终态时切换；被拒绝、失败或已结束的会话都保持原状态，不能用
+    /// 乐观写入覆盖终态或伪造成功。
+    fn record_confirmed_control(&self, kind: UbuntuCommandKind, outcome: &Result<()>) -> bool {
+        if outcome.is_err() {
+            return false;
+        }
+        self.set_state(match kind {
+            UbuntuCommandKind::Pause => crate::runtime::RunState::Paused,
+            UbuntuCommandKind::Resume => crate::runtime::RunState::Running,
+        })
+    }
+
+    /// 记录终态；只接受第一个终态并在同一状态锁内设置 finished，重复/迟到的
+    /// 终态写入被忽略，避免已结束会话被改写成另一终态或活动态。
+    fn finish(&self, terminal: crate::runtime::RunState) -> bool {
+        debug_assert!(
+            state_is_terminal(&terminal),
+            "finish only accepts terminal states"
+        );
+        let changed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if state_is_terminal(&state) || !state_is_terminal(&terminal) {
+                false
+            } else {
+                *state = terminal.clone();
+                self.finished.store(true, Ordering::SeqCst);
+                true
+            }
+        };
+        if changed {
+            self.work.notify_all();
+            self.reject_pending_after_finish(&terminal);
+        }
+        changed
+    }
+
+    /// 终态成立后清掉已排队但未取走的控制并立即回复终态错误；当前执行中的
+    /// 请求属于监督线程自身，不在此锁内等待，避免引入新的锁序或阻塞。
+    fn reject_pending_after_finish(&self, terminal: &crate::runtime::RunState) {
+        {
+            let mut control = self
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            control.unverified = None;
+            if let Some(request) = control.pending.take()
+                && let Some(reply) = request.reply
+            {
+                // 队列容量为 1 且没有其它发送者：在锁内回复不会阻塞，也消除
+                // “已清队列但错误尚未入通道”与超时分支之间的判断窗口。
+                let _ = reply.send(Err(control_terminal_error(terminal)));
+            }
+        }
         self.work.notify_all();
     }
 
@@ -238,12 +393,23 @@ impl UbuntuSession {
         ))
     }
 
-    /// 请求停止（幂等）。
+    /// 请求停止（幂等）。停止优先：在同一控制锁下置位并取走排队请求，原子地
+    /// 取消尚未发送的控制并立即回复错误，防止停止后仍向 QMP 发送暂停/继续。
     fn request_stop(&self) {
-        self.control
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .stop_requested = true;
+        {
+            let mut control = self
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            control.stop_requested = true;
+            if let Some(request) = control.pending.take()
+                && let Some(reply) = request.reply
+            {
+                // 锁内回复保证超时分支要么先撤销队列项、要么看到取消错误，
+                // 不会把“停止已取消未发送”误判成“已发送待核实”。
+                let _ = reply.send(Err(control_stopping_error(true)));
+            }
+        }
         self.work.notify_all();
     }
 
@@ -282,20 +448,26 @@ impl UbuntuSession {
         }
     }
 
-    /// 提交一条控制命令并等待监督线程确认。
+    /// 提交一条控制命令并等待监督线程确认；生产等待上限固定为 `CONTROL_TIMEOUT`。
     fn control(&self, kind: UbuntuCommandKind) -> Result<()> {
+        self.control_with_timeout(kind, CONTROL_TIMEOUT)
+    }
+
+    /// 提交控制并等待指定上限。超时后按请求标识原子判断：仍留在队列则撤销
+    /// 并明确未发送；已被监督线程取走则标记“已发送、状态待核实”，不能悄悄
+    /// 让迟到结果覆盖未确认语义，也不能隐瞒随后真正确认的引擎状态。
+    fn control_with_timeout(&self, kind: UbuntuCommandKind, timeout: Duration) -> Result<()> {
+        if self.is_finished() {
+            return Err(control_terminal_error(&self.state()));
+        }
         let (sender, receiver) = sync_channel(1);
-        {
+        let id = {
             let mut control = self
                 .control
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             if control.stop_requested {
-                return Err(blocked(
-                    ErrorCode::MachineBusy,
-                    "会话正在停止，控制命令未提交",
-                    "等待关机完成后重新启动",
-                ));
+                return Err(control_stopping_error(false));
             }
             if control.pending.is_some() {
                 return Err(blocked(
@@ -304,29 +476,135 @@ impl UbuntuSession {
                     "等待上一条命令完成后再试",
                 ));
             }
+            let id = control.next_request_id;
+            control.next_request_id = control.next_request_id.saturating_add(1);
             control.pending = Some(PendingControl {
+                id,
                 kind,
                 reply: Some(sender),
             });
-        }
+            id
+        };
         self.work.notify_all();
-        match receiver.recv_timeout(CONTROL_TIMEOUT) {
+        // 入队后复核终态：若监督线程已结束但清队列发生在入队前，这里撤销自己的
+        // 待处理项并报终态错误，避免空等到超时。
+        if let Some(terminal) = self.terminal_state() {
+            let canceled = {
+                let mut control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if control
+                    .pending
+                    .as_ref()
+                    .is_some_and(|request| request.id == id)
+                {
+                    control.pending = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if canceled {
+                return Err(control_terminal_error(&terminal));
+            }
+        }
+        match receiver.recv_timeout(timeout) {
             Ok(result) => result,
-            Err(_) => Err(blocked(
-                ErrorCode::ProcessTimeout,
-                "控制命令未在等待上限内确认",
-                "先刷新状态；引擎可能已退出，重开对账会给出结论",
-            )),
+            Err(RecvTimeoutError::Disconnected) => {
+                let mut control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if control.in_flight == Some(id) {
+                    control.unverified = Some(id);
+                }
+                Err(blocked(
+                    ErrorCode::ProcessFailed,
+                    "控制命令通道已关闭，结果未确认",
+                    "刷新状态；不要重复发送同一命令",
+                ))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let queued_canceled = {
+                    let mut control = self
+                        .control
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if control
+                        .pending
+                        .as_ref()
+                        .is_some_and(|request| request.id == id)
+                    {
+                        control.pending = None;
+                        Some(true)
+                    } else if control.in_flight == Some(id) {
+                        control.unverified = Some(id);
+                        Some(false)
+                    } else {
+                        None
+                    }
+                };
+                match queued_canceled {
+                    Some(true) => Err(control_queued_timeout_error()),
+                    Some(false) => Err(control_sent_timeout_error()),
+                    None => match receiver.try_recv() {
+                        Ok(result) => result,
+                        Err(_) => Err(control_sent_timeout_error()),
+                    },
+                }
+            }
         }
     }
 
-    /// 取出待执行控制；停止请求优先由调用方单独检查。
+    /// 取出待执行控制并登记为当前执行中；停止请求优先，停止标志置位后不再
+    /// 取走任何排队控制（排队项已由 `request_stop` 原子清除并回复错误）。
     fn take_request(&self) -> Option<PendingControl> {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if control.stop_requested {
+            return None;
+        }
+        let request = control.pending.take()?;
+        control.in_flight = Some(request.id);
+        Some(request)
+    }
+
+    /// 监督线程完成一次取走的控制后结算：清除执行中登记，并按结果决定是否
+    /// 保留/清除“状态待核实”标记；本函数只碰控制锁，不嵌套状态锁。
+    fn complete_request(&self, id: u64, resolution: ControlResolution) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if control.in_flight == Some(id) {
+            control.in_flight = None;
+        }
+        match resolution {
+            ControlResolution::Confirmed => {
+                control.unverified = None;
+            }
+            ControlResolution::NotApplied => {
+                if control.unverified == Some(id) {
+                    control.unverified = None;
+                }
+            }
+            ControlResolution::Uncertain => {
+                control.unverified = Some(id);
+            }
+        }
+    }
+
+    /// 是否有已发送但结果未确认的控制；只读控制锁，供 `observe()` 明确报告
+    /// “状态待核实”，避免把最后已知状态伪装成已确认事实。
+    fn control_unverified(&self) -> bool {
         self.control
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .pending
-            .take()
+            .unverified
+            .is_some()
     }
 
     /// 等待下一次唤醒，不做忙轮询。
@@ -1344,7 +1622,8 @@ fn supervise(
         }));
         return;
     }
-    if let Err(error) = apply_control(&mut channel, UbuntuCommandKind::Resume) {
+    let resume_attempt = apply_control(&mut channel, UbuntuCommandKind::Resume);
+    if let Err(error) = resume_attempt.result {
         let exit = terminate_process(&mut process, &canceller);
         let reclaimed = exit.reclaimed;
         let detail = if reclaimed {
@@ -1430,19 +1709,11 @@ fn supervise(
         session.request_stop();
     }
 
-    // 主循环：控制台取帧/输入、串行控制、停止、进程退出。
+    // 主循环：控制台取帧/输入、停止优先、串行控制、进程退出。
     loop {
         session.console.serve(&mut channel, Instant::now());
-        if let Some(request) = session.take_request() {
-            let outcome = apply_control(&mut channel, request.kind);
-            let terminal = matches!(session.state(), crate::runtime::RunState::Exited(_));
-            if let Some(reply) = request.reply {
-                let _ = reply.send(outcome);
-            }
-            if terminal {
-                break;
-            }
-        }
+        // 停止优先：先检查停止请求，排队中的控制在同一控制锁内已被取消，
+        // 避免停止标志置位后仍发送 stop/cont 或拖延回收。
         if session.stop_requested() {
             let exit = stop_process(&mut process, &mut channel, &canceller, session.stop_grace);
             let reclaimed = exit.reclaimed;
@@ -1468,6 +1739,38 @@ fn supervise(
                 session.console.end_session("停止未确认回收");
             }
             break;
+        }
+        if let Some(request) = session.take_request() {
+            // 取走后、发送前再次让停止优先：若停止请求刚好插入，撤销尚未发送的
+            // 控制并立即回复错误，不向 QMP 产生暂停/继续副作用。
+            if session.stop_requested() {
+                session.complete_request(request.id, ControlResolution::NotApplied);
+                if let Some(reply) = request.reply {
+                    let _ = reply.send(Err(control_stopping_error(true)));
+                }
+                continue;
+            }
+            let attempt = apply_control(&mut channel, request.kind);
+            let succeeded = attempt.result.is_ok();
+            // 先落内存状态再回复：控制调用返回后紧接的 `observe()` 必须已经看到
+            // Paused/Running，否则 manager 状态、界面与资源监控仍会显示旧状态。
+            // 终态保护在状态锁内，迟到/重复的确认不能覆盖已结束会话。
+            let _ = session.record_confirmed_control(request.kind, &attempt.result);
+            let resolution = if succeeded {
+                ControlResolution::Confirmed
+            } else if attempt.uncertain {
+                ControlResolution::Uncertain
+            } else {
+                ControlResolution::NotApplied
+            };
+            session.complete_request(request.id, resolution);
+            let terminal = state_is_terminal(&session.state());
+            if let Some(reply) = request.reply {
+                let _ = reply.send(attempt.result);
+            }
+            if terminal {
+                break;
+            }
         }
         match process.try_wait() {
             Ok(Some(exit_info)) => {
@@ -1749,32 +2052,83 @@ fn attach_console(
         })
 }
 
-/// 执行一条串行控制：必须由 QMP 回复确认，未确认按未执行处理。
-fn apply_control(channel: &mut UbuntuQmpChannel, kind: UbuntuCommandKind) -> Result<()> {
+/// 一次控制尝试的结果与不确定性标记。
+///
+/// 区分 QMP 明确未发出/被拒绝（状态未变）与已发送却未拿到可证明反馈（状态
+/// 待核实）；后者不能被当作成功或“未执行”，必须保留给查询与后续处理。
+struct ControlAttempt {
+    result: Result<()>,
+    uncertain: bool,
+}
+
+/// 执行一条串行控制：必须由 QMP 回复确认；明确未发出/被拒绝与已发送未确认
+/// 分开报告，后者标记 uncertain 供会话层保留“状态待核实”。
+fn apply_control(channel: &mut UbuntuQmpChannel, kind: UbuntuCommandKind) -> ControlAttempt {
     let command = match kind {
         UbuntuCommandKind::Pause => "stop",
         UbuntuCommandKind::Resume => "cont",
     };
-    channel
-        .qmp()
-        .execute(command)
-        .map_err(|error| map_stambha(command, error))?;
-    let status = channel
-        .qmp()
-        .query_status()
-        .map_err(|error| map_stambha("query-status", error))?;
+    if let Err(error) = channel.qmp().execute(command) {
+        let uncertain = !matches!(
+            error.code(),
+            "qmp_not_sent" | "qmp_command_rejected" | "qmp_unsupported"
+        );
+        let timed_out = error.is_timeout();
+        let detail = map_stambha(command, error);
+        let result = if uncertain {
+            Err(blocked(
+                if timed_out {
+                    ErrorCode::ProcessTimeout
+                } else {
+                    ErrorCode::ProcessFailed
+                },
+                format!("控制命令已发送但未确认，状态待核实：{detail}"),
+                "不要重复发送同一命令；刷新状态观察引擎实际结果",
+            ))
+        } else {
+            Err(detail)
+        };
+        return ControlAttempt { result, uncertain };
+    }
+    let status = match channel.qmp().query_status() {
+        Ok(status) => status,
+        Err(error) => {
+            // 控制命令已被 QMP 接受，随后状态查询失败或连接异常：命令可能已生效，
+            // 不能按未执行处理，也不能伪造确认。
+            let timed_out = error.is_timeout();
+            let detail = map_stambha("query-status", error);
+            return ControlAttempt {
+                result: Err(blocked(
+                    if timed_out {
+                        ErrorCode::ProcessTimeout
+                    } else {
+                        ErrorCode::ProcessFailed
+                    },
+                    format!("控制命令已确认但状态查询失败，状态待核实：{detail}"),
+                    "不要重复发送同一命令；稍后刷新状态确认引擎实际结果",
+                )),
+                uncertain: true,
+            };
+        }
+    };
     let expected_running = matches!(kind, UbuntuCommandKind::Resume);
     if status.running != expected_running {
-        return Err(blocked(
-            ErrorCode::StageTransitionInvalid,
-            format!(
-                "引擎未确认状态变化：期望 running={expected_running}，实际 {}",
-                status.running
-            ),
-            "刷新状态；不要重复发送同一条控制命令",
-        ));
+        return ControlAttempt {
+            result: Err(blocked(
+                ErrorCode::StageTransitionInvalid,
+                format!(
+                    "引擎未确认状态变化：期望 running={expected_running}，实际 {}",
+                    status.running
+                ),
+                "刷新状态；不要重复发送同一条控制命令",
+            )),
+            uncertain: false,
+        };
     }
-    Ok(())
+    ControlAttempt {
+        result: Ok(()),
+        uncertain: false,
+    }
 }
 
 /// 停止路径：礼貌关机 → quit → 句柄终止；只有回收事实才报告成功。
@@ -2344,6 +2698,9 @@ fn console_detail(session: &UbuntuSession) -> Option<String> {
         crate::runtime::RunState::Unverified => {
             Some("无法证明进程已退出；请先在系统中确认".to_owned())
         }
+        _ if session.control_unverified() => {
+            Some("控制命令已发送但未确认，状态待核实；请刷新观察引擎实际结果".to_owned())
+        }
         _ if session.console_session() == 0 => {
             Some("控制台尚未绑定；画面来自 QMP screendump".to_owned())
         }
@@ -2436,6 +2793,298 @@ mod tests {
     use super::*;
     use crate::ubuntu::UbuntuLaunchEvidence;
     use taovm_stambha::process::{ProcessIdentity, ProcessProbe};
+
+    /// 测试用会话：已进入 Running 且控制台已绑定，不启动任何进程。
+    fn test_session() -> Arc<UbuntuSession> {
+        let session = UbuntuSession::prepare(
+            Uuid::nil(),
+            1,
+            UbuntuMode::Continue,
+            Duration::from_millis(10),
+        );
+        assert!(session.set_state(crate::runtime::RunState::Running));
+        session.set_console_session(Some(1));
+        session
+    }
+
+    /// 构造一个确定的正常退出终态。
+    fn exited_state() -> crate::runtime::RunState {
+        crate::runtime::RunState::Exited(crate::runtime::RunExit {
+            code: Some(0),
+            success: true,
+            terminated: false,
+            reason: crate::runtime::RunExitReason::GuestShutdown,
+            waited_ms: 0,
+            reclaimed: true,
+        })
+    }
+
+    /// 测试用拒绝错误。
+    fn failed_control() -> Result<()> {
+        Err(blocked(
+            ErrorCode::StageTransitionInvalid,
+            "fixture rejected control",
+            "刷新状态",
+        ))
+    }
+
+    /// 有界等待控制请求进入队列；确定性地等到状态就绪，不依赖固定睡眠。
+    fn wait_until_pending(session: &UbuntuSession) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = session
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pending
+                .is_some();
+            if pending {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "control request was not enqueued"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// 有界等待监督线程取走控制请求并返回它，模拟 QMP 已发送阶段。
+    fn take_request_when_ready(session: &UbuntuSession) -> PendingControl {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(request) = session.take_request() {
+                return request;
+            }
+            assert!(Instant::now() < deadline, "control request was not taken");
+            std::thread::yield_now();
+        }
+    }
+
+    /// 已确认的暂停/继续必须切换会话内存状态；失败的命令不能改变原状态，
+    /// 否则 `observe()` 会把失败包装成成功或让界面一直停在运行中。
+    #[test]
+    fn confirmed_controls_update_session_state() {
+        let session = test_session();
+        assert!(!session.record_confirmed_control(UbuntuCommandKind::Pause, &failed_control()));
+        assert!(matches!(session.state(), crate::runtime::RunState::Running));
+
+        assert!(session.record_confirmed_control(UbuntuCommandKind::Pause, &Ok(())));
+        assert!(matches!(session.state(), crate::runtime::RunState::Paused));
+        assert!(!session.record_confirmed_control(UbuntuCommandKind::Resume, &failed_control()));
+        assert!(matches!(session.state(), crate::runtime::RunState::Paused));
+        assert!(session.record_confirmed_control(UbuntuCommandKind::Resume, &Ok(())));
+        assert!(matches!(session.state(), crate::runtime::RunState::Running));
+    }
+
+    /// 终态只写一次：`Exited`/`Unverified` 都拒绝迟到的状态切换、控制确认与
+    /// 第二个终态，避免已结束会话被改回活动态或另一种终态。
+    #[test]
+    fn terminal_state_is_write_once_and_rejects_late_confirmations() {
+        let session = test_session();
+        assert!(session.finish(exited_state()));
+        assert!(session.is_finished());
+        assert!(matches!(
+            session.state(),
+            crate::runtime::RunState::Exited(_)
+        ));
+        assert!(!session.set_state(crate::runtime::RunState::Paused));
+        assert!(!session.record_confirmed_control(UbuntuCommandKind::Pause, &Ok(())));
+        assert!(!session.finish(crate::runtime::RunState::Unverified));
+        assert!(matches!(
+            session.state(),
+            crate::runtime::RunState::Exited(_)
+        ));
+
+        let unverified = test_session();
+        assert!(unverified.finish(crate::runtime::RunState::Unverified));
+        assert!(!unverified.set_state(crate::runtime::RunState::Running));
+        assert!(!unverified.record_confirmed_control(UbuntuCommandKind::Resume, &Ok(())));
+        assert!(!unverified.finish(exited_state()));
+        assert!(matches!(
+            unverified.state(),
+            crate::runtime::RunState::Unverified
+        ));
+    }
+
+    /// 停止请求必须原子取消尚未取走的排队控制并立即回复错误；停止后、终态后
+    /// 的新控制都要直接拒绝，终态错误不能伪装成“正在停止”。
+    #[test]
+    fn stop_cancels_pending_control_and_terminal_rejects_new_control() {
+        let session = test_session();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                session.control_with_timeout(UbuntuCommandKind::Pause, Duration::from_secs(5))
+            })
+        };
+        wait_until_pending(&session);
+        session.request_stop();
+        let error = waiter
+            .join()
+            .expect("control thread")
+            .expect_err("queued control must be canceled by stop");
+        assert_eq!(error.code(), ErrorCode::MachineBusy);
+        assert!(error.to_string().contains("已取消未执行"), "{error}");
+        assert!(session.take_request().is_none());
+        {
+            let control = session
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert!(control.pending.is_none());
+            assert!(control.in_flight.is_none());
+        }
+
+        let stopping = session
+            .control_with_timeout(UbuntuCommandKind::Resume, Duration::from_millis(20))
+            .expect_err("stopping session rejects control");
+        assert_eq!(stopping.code(), ErrorCode::MachineBusy);
+        assert!(stopping.to_string().contains("正在停止"), "{stopping}");
+
+        assert!(session.finish(exited_state()));
+        let ended = session
+            .control_with_timeout(UbuntuCommandKind::Pause, Duration::from_millis(20))
+            .expect_err("ended session rejects control");
+        assert_eq!(ended.code(), ErrorCode::StageTransitionInvalid);
+        assert!(ended.to_string().contains("会话已结束"), "{ended}");
+    }
+
+    /// 终态写入必须立即拒绝并回复等待中的排队控制，不能让调用方空等到超时。
+    #[test]
+    fn finish_rejects_waiting_control_with_terminal_error() {
+        let session = test_session();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                session.control_with_timeout(UbuntuCommandKind::Resume, Duration::from_secs(5))
+            })
+        };
+        wait_until_pending(&session);
+        assert!(session.finish(exited_state()));
+        let error = waiter
+            .join()
+            .expect("control thread")
+            .expect_err("terminal session rejects queued control");
+        assert_eq!(error.code(), ErrorCode::StageTransitionInvalid);
+        assert!(error.to_string().contains("会话已结束"), "{error}");
+        assert!(session.take_request().is_none());
+    }
+
+    /// 仍留在队列、从未被监督线程取走的控制超时后必须原子撤销：调用方得到
+    /// 明确“未发送并已取消”，状态不变且之后 `take_request` 取不到它。
+    #[test]
+    fn queued_control_timeout_cancels_without_execution() {
+        let session = test_session();
+        let error = session
+            .control_with_timeout(UbuntuCommandKind::Pause, Duration::from_millis(25))
+            .expect_err("queued control must time out");
+        assert_eq!(error.code(), ErrorCode::ProcessTimeout);
+        let text = error.to_string();
+        assert!(text.contains("未发送") && text.contains("已取消"), "{text}");
+        assert!(session.take_request().is_none());
+        assert!(matches!(session.state(), crate::runtime::RunState::Running));
+        assert!(!session.control_unverified());
+        assert!(console_detail(&session).is_none());
+    }
+
+    /// 已被取走（已发送）的控制超时：首次观测必须明确“状态待核实”且不伪造
+    /// 新状态；监督线程迟到拿到 QMP 确认后必须更新实际状态并清除待核实，
+    /// 不能因为调用方已超时就把真实变化藏起来。
+    #[test]
+    fn sent_control_timeout_marks_unverified_and_late_confirmation_is_visible() {
+        let session = test_session();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                session.control_with_timeout(UbuntuCommandKind::Pause, Duration::from_millis(250))
+            })
+        };
+        let request = take_request_when_ready(&session);
+        let error = waiter
+            .join()
+            .expect("control thread")
+            .expect_err("sent control timeout");
+        assert_eq!(error.code(), ErrorCode::ProcessTimeout);
+        let text = error.to_string();
+        assert!(
+            text.contains("已发送") && text.contains("状态待核实"),
+            "{text}"
+        );
+        assert!(matches!(session.state(), crate::runtime::RunState::Running));
+        assert!(session.control_unverified());
+        assert!(
+            console_detail(&session)
+                .as_deref()
+                .is_some_and(|detail| detail.contains("状态待核实")),
+            "observe must expose pending verification"
+        );
+
+        assert!(session.record_confirmed_control(UbuntuCommandKind::Pause, &Ok(())));
+        session.complete_request(request.id, ControlResolution::Confirmed);
+        if let Some(reply) = request.reply {
+            let _ = reply.send(Ok(()));
+        }
+        assert!(matches!(session.state(), crate::runtime::RunState::Paused));
+        assert!(!session.control_unverified());
+        assert!(console_detail(&session).is_none());
+    }
+
+    /// 已发送但 QMP 结果不确定时保留待核实标记；只有已确认结果或同一请求被
+    /// 证明未执行才清除它，避免旧的未知状态被新错误掩盖。
+    #[test]
+    fn uncertain_control_keeps_verification_marker_until_resolved() {
+        let session = test_session();
+        {
+            let mut control = session
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            control.in_flight = Some(7);
+        }
+        session.complete_request(7, ControlResolution::Uncertain);
+        assert!(session.control_unverified());
+        session.complete_request(8, ControlResolution::NotApplied);
+        assert!(session.control_unverified());
+        session.complete_request(7, ControlResolution::NotApplied);
+        assert!(!session.control_unverified());
+        session.complete_request(7, ControlResolution::Uncertain);
+        session.complete_request(9, ControlResolution::Confirmed);
+        assert!(!session.control_unverified());
+    }
+
+    /// 控制执行期间进程进入终态：迟到的 QMP 成功不能覆盖终态，等待方也必须
+    /// 收到明确的结束结果，而不是把会话重新当成活动态。
+    #[test]
+    fn terminal_finish_wins_over_late_control_confirmation() {
+        let session = test_session();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || {
+                session.control_with_timeout(UbuntuCommandKind::Pause, Duration::from_secs(5))
+            })
+        };
+        let request = take_request_when_ready(&session);
+        assert!(session.finish(exited_state()));
+        assert!(!session.record_confirmed_control(request.kind, &Ok(())));
+        session.complete_request(request.id, ControlResolution::Confirmed);
+        if let Some(reply) = request.reply {
+            let _ = reply.send(Err(blocked(
+                ErrorCode::StageTransitionInvalid,
+                "会话已结束，不能暂停或继续",
+                "重新启动后在运行中的会话上操作",
+            )));
+        }
+        let error = waiter
+            .join()
+            .expect("control thread")
+            .expect_err("late control rejected");
+        assert_eq!(error.code(), ErrorCode::StageTransitionInvalid);
+        assert!(matches!(
+            session.state(),
+            crate::runtime::RunState::Exited(_)
+        ));
+    }
 
     /// 构造一份许可，测试只改关心的字段。
     fn record(mode: UbuntuMode) -> UbuntuRunRecord {
