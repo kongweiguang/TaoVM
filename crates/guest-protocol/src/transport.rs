@@ -8,7 +8,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -17,7 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::crypto::EXPORTER_LABEL;
-use crate::error::{ProtocolError, ProtocolResult};
+use crate::error::{CloseReason, ProtocolError, ProtocolResult};
 use crate::identity::CertificateFacts;
 use crate::wire::{ALPN_PROTOCOL, MAX_FRAME_BYTES};
 
@@ -40,10 +41,363 @@ const REJECTION_DRAIN_LIMIT: usize = 3 * (LENGTH_PREFIX + MAX_FRAME_BYTES);
 /// 上界把最坏情况收敛到 1 秒，到期就关闭（拒绝帧在进入收尾前已写出并刷新）。
 const REJECTION_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
 
+/// 持久宿主流等待下一次握手时的空闲读切片。
+///
+/// QEMU guestfwd chardev 在虚拟机启动时就连接宿主，真正配对可能发生在冷启后的
+/// 数十秒；因此不能在“尚无 TLS 首字节”时套用 `handshake_timeout` 并反复断开，
+/// 否则 chardev 重连窗口会丢掉来宾的 ClientHello。这里用短切片轮询停止标志，
+/// 既保留冷启等待能力，又保证 `stop` 不会无限阻塞。
+const PERSISTENT_IDLE_POLL: Duration = Duration::from_millis(100);
+
+/// 未认证预连接在尚无任何字节时允许占用单机预连接槽位的总上限。
+///
+/// 必须大于 `handshake_timeout` 以容忍真实冷启动（超过 10 秒）后才有 ClientHello，
+/// 但不允许本机空闲连接无限占用准入槽位与 worker 线程；超时后关闭该连接，让
+/// 真正等待的 QEMU chardev 或下一次连接可以重新进入。
+const PERSISTENT_PRECONNECT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 两次 TLS 会话之间最多跳过的旧记录数。
+///
+/// 同一 guestfwd chardev 流里，上一会话遗留的 Close/close_notify 或拒绝前的
+/// 在途记录都属于非 Handshake 外层类型；跳过它们才能定位下一次 ClientHello，
+/// 但必须有上界，避免无意义字节流让连接永远停在重同步阶段。
+const MAX_STALE_TLS_RECORDS: usize = 8;
+
+/// 单条 TLS 记录允许的最大密文长度（TLS 1.3 上限约 16640，留出余量）。
+const TLS_RECORD_MAX_PAYLOAD: usize = 16 * 1024 + 2048;
+
+/// 恢复锁中毒后的内部状态；单连接 worker 持有互斥时 panic 不应让整个通道永久卡死。
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 持久宿主流的已读原始 TLS 记录缓冲。
+///
+/// 必须按 TLS 记录边界交付给 rustls：直接让 `StreamOwned` 从 TCP 读会一次
+/// 预读到下一条记录，旧会话丢弃时就会吞掉下一次 ClientHello。`delivered`
+/// 记录当前首条记录已交付的负载偏移，超时后保留半条记录以便同一会话继续。
+#[derive(Default)]
+struct PersistentReadState {
+    pending: Vec<u8>,
+    delivered: usize,
+}
+
+/// 解析 TLS 记录头并给出外层类型与负载长度。
+///
+/// 长度上限先于分配校验，异常字节只作为协议错误拒绝；头尚未收齐时返回
+/// `None`，让空闲等待可以保留半条记录继续轮询而不是丢掉字节。
+fn tls_record_header(pending: &[u8]) -> io::Result<Option<(u8, usize)>> {
+    if pending.len() < 5 {
+        return Ok(None);
+    }
+    let content_type = pending[0];
+    if !(20..=23).contains(&content_type) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid tls record type",
+        ));
+    }
+    let payload_len = u16::from_be_bytes([pending[3], pending[4]]) as usize;
+    if payload_len > TLS_RECORD_MAX_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls record too large",
+        ));
+    }
+    Ok(Some((content_type, payload_len)))
+}
+
+/// 一条可跨多次 TLS 会话复用的宿主侧 TCP 字节流。
+///
+/// QEMU 的 `guestfwd=...-chardev:` 把来宾 TCP 连接挂到同一条持久 chardev 上，
+/// 该 chardev 在虚拟机启动时就提前连到宿主，而且来宾关闭自己的 TCP 不会向宿主
+/// 转发 FIN。宿主必须把它当作可串行重开 TLS 会话的字节流，而不是“一次连接
+/// 一次 TLS”：否则提前连接会在冷启期间被握手超时反复断开，配对后紧接着的新
+/// 会话也会落进重连窗口。
+///
+/// 每条记录按边界读取并保留未消费的后续字节，避免旧 rustls 会话预读吞掉下一次
+/// ClientHello；任何等待都不改变认证/白名单语义。
+pub(crate) struct PersistentServerStream {
+    tcp: Arc<TcpStream>,
+    read: Mutex<PersistentReadState>,
+    preconnect_idle_timeout: Duration,
+}
+
+impl PersistentServerStream {
+    /// 包装已接受的 TCP；保持阻塞模式并启用小包低延迟。
+    pub(crate) fn new(tcp: TcpStream) -> io::Result<Self> {
+        Self::new_inner(tcp, PERSISTENT_PRECONNECT_IDLE_TIMEOUT)
+    }
+
+    /// 测试用：构造带指定空闲总上限的持久流，验证超时关闭而不必等待两分钟。
+    #[cfg(test)]
+    pub(crate) fn with_preconnect_idle_timeout(
+        tcp: TcpStream,
+        preconnect_idle_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::new_inner(tcp, preconnect_idle_timeout)
+    }
+
+    /// 统一构造持久流，避免生产默认值与测试覆盖参数各自维护一套状态。
+    fn new_inner(tcp: TcpStream, preconnect_idle_timeout: Duration) -> io::Result<Self> {
+        tcp.set_nonblocking(false)?;
+        let _ = tcp.set_nodelay(true);
+        Ok(Self {
+            tcp: Arc::new(tcp),
+            read: Mutex::new(PersistentReadState::default()),
+            preconnect_idle_timeout,
+        })
+    }
+
+    /// 判断缓冲开头是否已有一条完整 TLS 记录，返回其外层类型与总长度。
+    fn completed_first_record(pending: &[u8]) -> io::Result<Option<(u8, usize)>> {
+        match tls_record_header(pending)? {
+            Some((content_type, payload_len)) => {
+                let total = 5 + payload_len;
+                if pending.len() >= total {
+                    Ok(Some((content_type, total)))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// 从当前首条完整记录向调用方交付字节，保持记录边界且不回退已交付偏移。
+    fn deliver_record(state: &mut PersistentReadState, total: usize, buffer: &mut [u8]) -> usize {
+        let offset = state.delivered.min(total);
+        let room = total - offset;
+        let copied = room.min(buffer.len());
+        buffer[..copied].copy_from_slice(&state.pending[offset..offset + copied]);
+        state.delivered += copied;
+        if state.delivered == total {
+            state.pending.drain(..total);
+            state.delivered = 0;
+        }
+        copied
+    }
+
+    /// 从记录缓冲交付一段原始 TLS 记录字节（含 5 字节头）。
+    ///
+    /// 每次调用最多完成一次底层 `read` 或跨到一条记录末尾：若一条大记录只读到
+    /// 半条就返回 `WouldBlock` 并把原始字节留在 `pending`，让外层可在每个切片
+    /// 检查停止标志与总 deadline，避免慢速持续滴水把 worker/stop 无限拖住。
+    fn read_payload(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut state = lock(&self.read);
+        if let Some((_, total)) = Self::completed_first_record(&state.pending)? {
+            return Ok(Self::deliver_record(&mut state, total, buffer));
+        }
+        let mut chunk = [0u8; 4096];
+        match (&*self.tcp).read(&mut chunk) {
+            Ok(0) => {
+                if state.pending.is_empty() {
+                    return Ok(0);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated tls record",
+                ));
+            }
+            Ok(read) => state.pending.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "interrupted"));
+            }
+            Err(error) => return Err(error),
+        }
+        if let Some((_, total)) = Self::completed_first_record(&state.pending)? {
+            return Ok(Self::deliver_record(&mut state, total, buffer));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "tls record incomplete",
+        ))
+    }
+
+    /// 在会话边界等待下一次 TLS ClientHello，并跳过旧会话遗留记录。
+    ///
+    /// 无字节空闲最多等待 `preconnect_idle_timeout`（冷启超过 10 秒仍可握手，但
+    /// 不会无限占用槽位）；一旦收到首字节，半条记录补全、旧记录丢弃与后续 TLS
+    /// 握手共用同一个 `handshake_timeout` 总 deadline。每轮最多做一次短读并
+    /// 检查停止标志，因此 `stop` 与异常关闭都有上界。
+    pub(crate) fn wait_for_client_hello(
+        &self,
+        stop: &AtomicBool,
+        handshake_timeout: Duration,
+    ) -> ProtocolResult<Option<Instant>> {
+        let mut discarded = 0usize;
+        // 会话边界上已预读的旧非 Handshake 记录（例如上一条会话遗留的 Close/
+        // close_notify）在进入空闲等待前先有界清掉；它们不是新会话首字节，
+        // 不能让正常空闲重连被 handshake deadline 立刻关闭。
+        {
+            let mut state = lock(&self.read);
+            loop {
+                match Self::completed_first_record(&state.pending)? {
+                    Some((content_type, total)) if content_type != 0x16 => {
+                        state.pending.drain(..total);
+                        state.delivered = 0;
+                        discarded += 1;
+                        if discarded > MAX_STALE_TLS_RECORDS {
+                            return Err(ProtocolError::ProtocolViolation {
+                                reason: "too many stale tls records before handshake",
+                            });
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let idle_deadline = Instant::now() + self.preconnect_idle_timeout;
+        let mut handshake_deadline = if lock(&self.read).pending.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + handshake_timeout)
+        };
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let now = Instant::now();
+            let deadline = match handshake_deadline {
+                Some(deadline) => {
+                    if now >= deadline {
+                        return Err(ProtocolError::Timeout { stage: "handshake" });
+                    }
+                    deadline
+                }
+                None => {
+                    if now >= idle_deadline {
+                        return Ok(None);
+                    }
+                    idle_deadline
+                }
+            };
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(PERSISTENT_IDLE_POLL)
+                .max(Duration::from_millis(1));
+            self.tcp
+                .set_read_timeout(Some(slice))
+                .map_err(ProtocolError::from)?;
+            self.tcp
+                .set_write_timeout(Some(slice))
+                .map_err(ProtocolError::from)?;
+            let mut state = lock(&self.read);
+            match Self::completed_first_record(&state.pending) {
+                Ok(Some((content_type, total))) => {
+                    if handshake_deadline.is_none() {
+                        handshake_deadline = Some(Instant::now() + handshake_timeout);
+                    }
+                    if content_type == 0x16 {
+                        if state.delivered != 0 {
+                            return Err(ProtocolError::Tls {
+                                stage: "record",
+                                detail: "partial handshake record from previous session".to_owned(),
+                            });
+                        }
+                        return Ok(handshake_deadline);
+                    }
+                    state.pending.drain(..total);
+                    state.delivered = 0;
+                    discarded += 1;
+                    if discarded > MAX_STALE_TLS_RECORDS {
+                        return Err(ProtocolError::ProtocolViolation {
+                            reason: "too many stale tls records before handshake",
+                        });
+                    }
+                }
+                Ok(None) => {
+                    let mut chunk = [0u8; 4096];
+                    match (&*self.tcp).read(&mut chunk) {
+                        Ok(0) => {
+                            if state.pending.is_empty() {
+                                return Ok(None);
+                            }
+                            return Err(ProtocolError::PeerClosed);
+                        }
+                        Ok(read) => {
+                            state.pending.extend_from_slice(&chunk[..read]);
+                            if handshake_deadline.is_none() && read > 0 {
+                                handshake_deadline = Some(Instant::now() + handshake_timeout);
+                            }
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(error) => return Err(ProtocolError::from(error)),
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Err(ProtocolError::Tls {
+                        stage: "record",
+                        detail: "invalid tls record framing".to_owned(),
+                    });
+                }
+                Err(error) => return Err(ProtocolError::from(error)),
+            }
+        }
+    }
+
+    /// 当前是否卡在一条未读完整的 TLS 记录中或已有半条记录交给 rustls。
+    ///
+    /// 会话失败后若已读入/交付半条记录，继续复用同一字节流会把下一条记录边界
+    /// 错位；调用方应关闭底层 TCP，让 QEMU chardev 以重连获得干净流。
+    pub(crate) fn has_partial_record(&self) -> bool {
+        let state = lock(&self.read);
+        if state.delivered != 0 {
+            return true;
+        }
+        if state.pending.is_empty() {
+            return false;
+        }
+        match tls_record_header(&state.pending) {
+            Ok(Some((_, payload_len))) => state.pending.len() < 5 + payload_len,
+            Ok(None) => true,
+            Err(_) => true,
+        }
+    }
+}
+
+/// 把持久流的 TLS 记录缓冲接到 rustls 的 `StreamOwned`。
+struct PersistentServerSocket {
+    stream: Arc<PersistentServerStream>,
+}
+
+impl Read for PersistentServerSocket {
+    /// 每次最多交付一条 TLS 记录负载，防止 rustls 预读下一次会话的记录。
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.read_payload(buffer)
+    }
+}
+
+impl Write for PersistentServerSocket {
+    /// 写方向直接落到同一条持久 TCP 流，握手与会话数据共用该连接。
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let mut tcp = self.stream.tcp.as_ref();
+        tcp.write(buffer)
+    }
+
+    /// 刷新持久 TCP 流；TLS 记录已在 `write` 前由 rustls 组装完成。
+    fn flush(&mut self) -> io::Result<()> {
+        let mut tcp = self.stream.tcp.as_ref();
+        tcp.flush()
+    }
+}
+
 /// TLS 通道，按方向持有对应的 rustls 状态机。
 enum TlsStream {
     Client(StreamOwned<ClientConnection, TcpStream>),
     Server(StreamOwned<ServerConnection, TcpStream>),
+    PersistentServer(StreamOwned<ServerConnection, PersistentServerSocket>),
 }
 
 impl TlsStream {
@@ -52,6 +406,7 @@ impl TlsStream {
         match self {
             Self::Client(stream) => &stream.sock,
             Self::Server(stream) => &stream.sock,
+            Self::PersistentServer(stream) => stream.sock.stream.tcp.as_ref(),
         }
     }
 
@@ -71,6 +426,16 @@ impl TlsStream {
 
     /// 完成握手直到状态机不再需要 IO。
     fn complete_handshake(&mut self) -> ProtocolResult<()> {
+        self.complete_handshake_once()
+            .map_err(|error| map_handshake_error(&error))
+    }
+
+    /// 推进一次握手 IO，保留原始 IO 错误种类供持久流循环做有界重试。
+    ///
+    /// 直接/客户端路径仍由 [`Self::complete_handshake`] 一次性映射；持久流需要
+    /// 区分超时切片（`WouldBlock`/`TimedOut`，可继续并检查停止/deadline）与真实
+    /// TLS 校验失败，不能把切片超时当成交互握手失败而提前丢弃状态。
+    fn complete_handshake_once(&mut self) -> io::Result<()> {
         let result = match self {
             Self::Client(stream) => {
                 let StreamOwned { conn, sock } = stream;
@@ -80,10 +445,12 @@ impl TlsStream {
                 let StreamOwned { conn, sock } = stream;
                 conn.complete_io(sock)
             }
+            Self::PersistentServer(stream) => {
+                let StreamOwned { conn, sock } = stream;
+                conn.complete_io(sock)
+            }
         };
-        result
-            .map(|_| ())
-            .map_err(|error| map_handshake_error(&error))
+        result.map(|_| ())
     }
 
     /// 握手是否仍在进行。
@@ -91,6 +458,7 @@ impl TlsStream {
         match self {
             Self::Client(stream) => stream.conn.is_handshaking(),
             Self::Server(stream) => stream.conn.is_handshaking(),
+            Self::PersistentServer(stream) => stream.conn.is_handshaking(),
         }
     }
 
@@ -99,6 +467,7 @@ impl TlsStream {
         match self {
             Self::Client(stream) => stream.conn.alpn_protocol(),
             Self::Server(stream) => stream.conn.alpn_protocol(),
+            Self::PersistentServer(stream) => stream.conn.alpn_protocol(),
         }
     }
 
@@ -112,6 +481,11 @@ impl TlsStream {
                     .export_keying_material(&mut output, EXPORTER_LABEL, None)
             }
             Self::Server(stream) => {
+                stream
+                    .conn
+                    .export_keying_material(&mut output, EXPORTER_LABEL, None)
+            }
+            Self::PersistentServer(stream) => {
                 stream
                     .conn
                     .export_keying_material(&mut output, EXPORTER_LABEL, None)
@@ -136,6 +510,10 @@ impl TlsStream {
                 .conn
                 .peer_certificates()
                 .map(|chain| chain.iter().map(|cert| cert.as_ref().to_vec()).collect()),
+            Self::PersistentServer(stream) => stream
+                .conn
+                .peer_certificates()
+                .map(|chain| chain.iter().map(|cert| cert.as_ref().to_vec()).collect()),
         }
     }
 
@@ -143,13 +521,24 @@ impl TlsStream {
     ///
     /// 先刷完 TLS 记录再 shutdown 写方向：内核会先送出已排队字节再发 FIN，
     /// 对端因此可判定“本端不会再说话”，下一步的读空才有确定的终点。
+    ///
+    /// 持久 guestfwd 流不能写 close_notify：QEMU 没有把来宾逻辑 TCP 的关闭
+    /// 转发给宿主，写出的 close_notify 在无来宾连接时可能留在 chardev 缓冲里，
+    /// 被下一条来宾连接当成握手首记录而打坏新会话。这里只丢弃本端状态。
     fn finish_writes(&mut self) {
         match self {
-            Self::Client(stream) => stream.conn.send_close_notify(),
-            Self::Server(stream) => stream.conn.send_close_notify(),
+            Self::Client(stream) => {
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+                let _ = stream.sock.shutdown(Shutdown::Write);
+            }
+            Self::Server(stream) => {
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+                let _ = stream.sock.shutdown(Shutdown::Write);
+            }
+            Self::PersistentServer(_) => {}
         }
-        let _ = self.flush();
-        let _ = self.socket().shutdown(Shutdown::Write);
     }
 
     /// 读空并丢弃对端已写入的入站字节，最多 `limit` 字节、最多
@@ -193,7 +582,10 @@ impl TlsStream {
         let _ = self.socket().shutdown(Shutdown::Both);
     }
 
-    /// 发送 close_notify 并关闭套接字。
+    /// 关闭 TLS 会话状态。
+    ///
+    /// 普通客户端/单会话宿主仍发送 close_notify 并关闭套接字；持久宿主流只释放
+    /// 本会话状态，不写 close_notify 也不关闭共享 TCP（见 `finish_writes` 说明）。
     fn shutdown(&mut self) {
         match self {
             Self::Client(stream) => {
@@ -206,6 +598,7 @@ impl TlsStream {
                 let _ = stream.flush();
                 let _ = stream.sock.shutdown(Shutdown::Both);
             }
+            Self::PersistentServer(_) => {}
         }
     }
 }
@@ -216,6 +609,7 @@ impl Read for TlsStream {
         match self {
             Self::Client(stream) => stream.read(buffer),
             Self::Server(stream) => stream.read(buffer),
+            Self::PersistentServer(stream) => stream.read(buffer),
         }
     }
 }
@@ -226,6 +620,7 @@ impl Write for TlsStream {
         match self {
             Self::Client(stream) => stream.write(buffer),
             Self::Server(stream) => stream.write(buffer),
+            Self::PersistentServer(stream) => stream.write(buffer),
         }
     }
 
@@ -234,6 +629,7 @@ impl Write for TlsStream {
         match self {
             Self::Client(stream) => stream.flush(),
             Self::Server(stream) => stream.flush(),
+            Self::PersistentServer(stream) => stream.flush(),
         }
     }
 }
@@ -303,12 +699,88 @@ impl TlsChannel {
         Ok(channel)
     }
 
+    /// 在持久宿主流上完成下一次 TLS 会话握手。
+    ///
+    /// 调用前必须已通过 `wait_for_client_hello` 等到完整 ClientHello 记录并取得
+    /// 从首字节起算的总 deadline；这里沿用同一 deadline 与短 IO 切片完成标准
+    /// 双向证书校验与 ALPN，切片间检查 `stop` 保证关闭有界。握手失败只丢弃本次
+    /// rustls 状态，不改变认证策略也不关闭共享 TCP。
+    pub(crate) fn accept_persistent(
+        stream: Arc<PersistentServerStream>,
+        config: Arc<ServerConfig>,
+        stop: &AtomicBool,
+        handshake_deadline: Instant,
+        io_timeout: Duration,
+    ) -> ProtocolResult<Self> {
+        let connection = ServerConnection::new(config).map_err(|error| ProtocolError::Tls {
+            stage: "server-init",
+            detail: error.to_string(),
+        })?;
+        let mut channel = Self {
+            stream: TlsStream::PersistentServer(StreamOwned::new(
+                connection,
+                PersistentServerSocket { stream },
+            )),
+            io_timeout,
+            rx_buffer: Vec::new(),
+        };
+        channel.finish_handshake_persistent(stop, handshake_deadline)?;
+        Ok(channel)
+    }
+
     /// 完成握手并验证 ALPN。
     ///
     /// ALPN 不一致说明对端不是同一条协作通道（例如普通 HTTPS），即使证书
     /// 有效也不能继续，否则后续帧语义没有保证。
     fn finish_handshake(&mut self) -> ProtocolResult<()> {
         self.stream.complete_handshake()?;
+        self.verify_handshake_complete()
+    }
+
+    /// 持久流握手循环：每轮最多等待一个短切片，在切片间检查停止与总期限。
+    ///
+    /// 为什么不能直接复用一次性 `complete_io`：持久连接在握手期可能无数据或被
+    /// 对端半包滴灌；短切片重试让 `stop` 在一个切片内生效，并让“首字节起算的
+    /// 总握手 deadline”同时覆盖半包补齐与所有记录等待。
+    fn finish_handshake_persistent(
+        &mut self,
+        stop: &AtomicBool,
+        handshake_deadline: Instant,
+    ) -> ProtocolResult<()> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
+            }
+            let now = Instant::now();
+            if now >= handshake_deadline {
+                return Err(ProtocolError::Timeout { stage: "handshake" });
+            }
+            let slice = handshake_deadline
+                .saturating_duration_since(now)
+                .min(PERSISTENT_IDLE_POLL)
+                .max(Duration::from_millis(1));
+            self.stream.set_read_timeout(Some(slice))?;
+            self.stream.set_write_timeout(Some(slice))?;
+            match self.stream.complete_handshake_once() {
+                Ok(()) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(map_handshake_error(&error)),
+            }
+        }
+        self.verify_handshake_complete()
+    }
+
+    /// 校验握手已结束且 ALPN 与协作通道一致，再恢复会话 IO 超时。
+    fn verify_handshake_complete(&mut self) -> ProtocolResult<()> {
         if self.stream.is_handshaking() {
             return Err(ProtocolError::Tls {
                 stage: "handshake",
@@ -383,22 +855,20 @@ impl TlsChannel {
         self.stream.shutdown();
     }
 
-    /// 送出拒绝帧之后收尾关闭。
+    /// 拒绝后的收尾。
     ///
-    /// 为什么不能直接关套接字：`busy` 这类拒绝在读取来宾首帧之前就判定，
-    /// 此时内核接收队列里通常已有对端发出的 Hello/SessionOpen。带着未读的
-    /// 入站数据关闭套接字会让操作系统发 RST 并丢弃刚写出的拒绝帧，来宾只
-    /// 看到干净 EOF，把可重试的 `busy` 误判成不可重试的
-    /// `peer_rejected_channel`，进而给出“重新配对”的错误建议。
-    ///
-    /// 这里按正常 FIN 序列收尾：先 close_notify + 半关闭写方向，再把对端已
-    /// 发出的字节读空（字节数与总耗时都有上限），最后关闭。这样拒绝原因
-    /// 一定先于连接结束送达，且不依赖对端配合或调度时序。总耗时上界防止
-    /// 慢速对端每送一个字节就重新计时，把收尾和连接槽位无限拖长。
+    /// 持久 guestfwd 流只保留已经 flush 的协议拒绝帧，不写 close_notify、
+    /// 不读空/关闭共享 TCP：旧会话的入站残余记录由下一次会话前的重同步跳过，
+    /// 下一次来宾连接可以继续使用同一 chardev；异常传输失败则由上层关闭 TCP。
     pub(crate) fn close_after_rejection(&mut self) {
-        self.stream.finish_writes();
-        self.stream.discard_inbound(REJECTION_DRAIN_LIMIT);
-        self.stream.close_socket();
+        match &mut self.stream {
+            TlsStream::PersistentServer(_) => {}
+            TlsStream::Client(_) | TlsStream::Server(_) => {
+                self.stream.finish_writes();
+                self.stream.discard_inbound(REJECTION_DRAIN_LIMIT);
+                self.stream.close_socket();
+            }
+        }
     }
 }
 
@@ -955,5 +1425,173 @@ mod tests {
             elapsed < Duration::from_millis(600),
             "peer reset did not end the rejection close promptly: {elapsed:?}"
         );
+    }
+
+    /// 回归：持久预连接空闲等待与首字节后的半包等待都必须有总上界。
+    ///
+    /// 空闲不按 10 秒握手超时断开（合法冷启可超过 10 秒），但受独立预连接
+    /// 总上限约束；一旦有半条记录，补全期限从首字节起算，不能靠滴灌永久占用。
+    #[test]
+    fn persistent_preconnect_idle_and_partial_record_are_bounded() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream as StdTcpStream};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = StdTcpStream::connect(addr).unwrap();
+        let (server_tcp, _) = listener.accept().unwrap();
+        let stream = PersistentServerStream::with_preconnect_idle_timeout(
+            server_tcp,
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let idle = stream
+            .wait_for_client_hello(&stop, Duration::from_secs(10))
+            .unwrap();
+        assert!(idle.is_none(), "idle preconnect must expire cleanly");
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = StdTcpStream::connect(addr).unwrap();
+        let (server_tcp, _) = listener.accept().unwrap();
+        let stream = PersistentServerStream::new(server_tcp).unwrap();
+        // 声明 16 KiB 负载却只发 1 字节；从首字节起必须在 handshake_timeout 内收敛。
+        client
+            .write_all(&[0x16, 0x03, 0x03, 0x40, 0x00, 0x01])
+            .unwrap();
+        let started = Instant::now();
+        let result = stream.wait_for_client_hello(&stop, Duration::from_millis(180));
+        assert!(matches!(
+            result,
+            Err(ProtocolError::Timeout { stage: "handshake" })
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(client);
+    }
+
+    /// 回归：持续丢弃旧非 Handshake 记录也不能推迟首字节后的总 deadline。
+    #[test]
+    fn persistent_stale_records_trickle_hits_total_deadline() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream as StdTcpStream};
+        use std::thread;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = StdTcpStream::connect(addr).unwrap();
+        let (server_tcp, _) = listener.accept().unwrap();
+        let stream = PersistentServerStream::new(server_tcp).unwrap();
+        let stop = AtomicBool::new(false);
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let writer_flag = Arc::clone(&writer_stop);
+        let writer = thread::spawn(move || {
+            for _ in 0..30 {
+                if writer_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                if client
+                    .write_all(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00])
+                    .is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(35));
+            }
+        });
+        let started = Instant::now();
+        let result = stream.wait_for_client_hello(&stop, Duration::from_millis(220));
+        writer_stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(ProtocolError::Timeout { stage: "handshake" })
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// 回归：收到完整 ClientHello 进入 TLS 握手后，stop 仍必须在一个切片内退出。
+    #[test]
+    fn persistent_handshake_stop_is_bounded_after_client_hello() {
+        use crate::identity::{Identity, IdentityRole};
+        use crate::tls::{self, ClientPeerPolicy, ServerPeerPolicy};
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream as StdTcpStream};
+        use std::thread;
+
+        struct CaptureIo(Vec<u8>);
+        impl std::io::Read for CaptureIo {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl std::io::Write for CaptureIo {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.0.extend_from_slice(buffer);
+                Ok(buffer.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let host = Identity::generate(IdentityRole::Host, uuid::Uuid::new_v4()).unwrap();
+        let guest = Identity::generate(IdentityRole::Guest, uuid::Uuid::new_v4()).unwrap();
+        let server_config =
+            tls::server_config(&host, ServerPeerPolicy::AnyValidSelfSigned).unwrap();
+        let client_config =
+            tls::client_config(&guest, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("taovm-guest-test").unwrap();
+        let mut connection = ClientConnection::new(client_config, server_name).unwrap();
+        let mut capture = CaptureIo(Vec::new());
+        let _ = connection.complete_io(&mut capture);
+        assert!(!capture.0.is_empty(), "client hello must be captured");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = StdTcpStream::connect(addr).unwrap();
+        let (server_tcp, _) = listener.accept().unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(&capture.0).unwrap();
+        let stream = Arc::new(PersistentServerStream::new(server_tcp).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let deadline = stream
+            .wait_for_client_hello(&stop, Duration::from_secs(5))
+            .unwrap()
+            .expect("client hello must be ready");
+        let stop_timer = Arc::clone(&stop);
+        let timer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            stop_timer.store(true, Ordering::SeqCst);
+        });
+        // 服务端处理 ClientHello 后停在等待客户端后续 flight 的握手阶段；计时器
+        // 置停止后必须在一个 100ms 轮询切片附近返回，不能等待握手总超时。
+        let started = Instant::now();
+        let result = TlsChannel::accept_persistent(
+            stream,
+            server_config,
+            stop.as_ref(),
+            deadline,
+            Duration::from_secs(2),
+        );
+        timer.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(ProtocolError::Closed(CloseReason::ServerShutdown))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "handshake stop took {:?}",
+            started.elapsed()
+        );
+        drop(client);
     }
 }

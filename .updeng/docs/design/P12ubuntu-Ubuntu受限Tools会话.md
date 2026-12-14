@@ -64,6 +64,31 @@ Tools；试用、安装以及未启用 Tools 的 Continue 继续保持 `-nic non
    移除/取消校验，启动中或会话活动/未确认时拒绝修改且不结束任何进程；移除/撤销
    配对/关机/重启仍走原有通道与领域清理，每台机器选择与监听互不串用。
 
+8. **提前连接的 chardev 与串行 TLS 会话（握手超时根治）**：QEMU `guestfwd`
+   chardev 在虚拟机启动时即连接固定宿主端口，且不向宿主转发来宾逻辑 TCP 的 FIN；
+   旧实现按一次 accept 一次 TLS 处理，会在冷启空闲 10 秒后反复以 `timeout` 断开，
+   并要求配对后立刻新建的下一条 socket 等待 QEMU 重连，Guest 的 ClientHello 因此
+   丢失。仅本进程已登记的受控 Ubuntu Continue+Tools 运行代次使用 guestfwd
+   持久传输：管理器与宿主适配器共享 `(machine, generation)` 登记表，每次启动/
+   重连都按该权威运行事实显式选择 `GuestChannelTransport::Guestfwd`；停止通道后
+   重连仍命中同一受控代次而保持 guestfwd，停机、启动失败清理、新代次、普通直连
+   与其它机器回退 `Direct`。`prepare_listener` 只预留固定端口，不再单独决定
+   传输模式；同代次/同秘密通道若模式变化会关闭并重建。直连保持原样。guestfwd
+   单通道准入限额为 1；尚无首字节时以
+   100ms 切片等待并受 120 秒空闲总上限约束（合法冷启超过 10 秒仍可握手，超时/
+   EOF/停止会关闭连接释放槽位，不会无限占用）。首字节后的半包补齐、旧非
+   Handshake 记录跳过（最多 8 条）与 TLS 握手共用同一 `handshake_timeout` 总
+   deadline；所有 IO 切片检查停止，配对登记前再次检查 stop，关闭与配对中止均有界。
+   看到 ClientHello 后才按实时配对窗口选 TLS 策略并完成原证书、ALPN、Hello、
+   运行证明、一次性码与撤销校验。TLS 记录按边界缓冲；配对成功、`ClientClosed`、
+   协议拒绝、正常 TLS 关闭与流对齐的 TLS 握手期拒绝（首次未开窗被拒后同流第二次
+   重试可成功）保持流可复用且不写 close_notify/不关闭共享 TCP；流不对齐或其它
+   错误/超时关闭 TCP 让 chardev 重连清场。不改变 `restrict=on`、固定端点/端口、
+   TLS/白名单、运行秘密或确认流程；单条 guestfwd 流不支持 SLIRP 并发复用，Tools
+   配对与会话保持串行。回归覆盖“启动 → 停止通道 → 同代次重连仍为 guestfwd →
+   再停止 → 新代次/失败清理回退 Direct”，以及其它机器不串用。Linux 控制台配对
+   提示为简洁 ASCII，避免纯文本控制台无 CJK 字库时中文乱码。
+
 ## 待主控验证
 
 - 由主控另审并运行工作区中的一次性无盘隔离探针（本任务不运行 QEMU），确认
@@ -80,3 +105,7 @@ Tools；试用、安装以及未启用 Tools 的 Continue 继续保持 `-nic non
   离线/交叉编译检查，但真实 Linux 来宾的 keyring 配额/权限/重启生命周期与
   `/dev/tty` 一次性码输入仍未实机验证；本任务的真实 Ubuntu 验收仍只能用显式
   `store.kind=memory` 做一次性检查，不能表述为 Linux 持久化已验收。
+- 新增离线回归覆盖了 QEMU chardev 会在真实链路呈现的“提前连接/冷启空闲、
+  协议拒绝后重试、配对结束立即在同一条原始 TCP 上开会话、心跳与关闭”模式，
+  以及 `stop` 不被空闲等待阻塞；这些仍是回环/合成证据，不替代真实 QEMU 参数、
+  SLIRP `restrict=on` 与真实 Ubuntu 来宾验收。

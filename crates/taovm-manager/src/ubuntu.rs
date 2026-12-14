@@ -258,44 +258,27 @@ impl ManagerBackend {
 
     /// 是否存在该机器任一已登记的 Continue+Tools 会话（启动/运行/收尾）。
     pub(crate) fn has_any_ubuntu_tools_session(&self, id: MachineId) -> bool {
-        self.ubuntu_tools_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains_key(&id)
+        self.ubuntu_tools_sessions.contains_machine(id)
     }
 
     /// 登记一台已接入受限 Tools 与领域授权的 Ubuntu Continue 会话。
     ///
     /// 必须在引擎真正启动前登记，这样启动过程中立刻退出/失败触发终态回调
-    /// 时不会漏掉授权废止。同一机器替换旧登记。
+    /// 时不会漏掉授权废止。同一机器替换旧登记；该登记同时是 `ManagerGuestHost`
+    /// 每次选择 guestfwd 传输模式的权威运行事实。
     pub(crate) fn register_ubuntu_tools_session(&self, id: MachineId, session: u64) {
-        self.ubuntu_tools_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .insert(id, session);
+        self.ubuntu_tools_sessions.register(id, session);
     }
 
     /// 会话是否仍登记为受限 Tools 路径；用于暂停/继续等只在托管会话上更新领域。
     pub(crate) fn has_ubuntu_tools_session(&self, id: MachineId, session: u64) -> bool {
-        self.ubuntu_tools_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .get(&id)
-            == Some(&session)
+        self.ubuntu_tools_sessions.is_registered(id, session)
     }
 
     /// 仅当登记仍匹配该代次时移除并返回 true；迟到/未登记的终态不会影响授权。
+    /// 移除后宿主通道下一次重连只能回退 Direct，不会残留 guestfwd 模式。
     pub(crate) fn take_ubuntu_tools_session(&self, id: MachineId, session: u64) -> bool {
-        let mut sessions = self
-            .ubuntu_tools_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if sessions.get(&id) == Some(&session) {
-            sessions.remove(&id);
-            true
-        } else {
-            false
-        }
+        self.ubuntu_tools_sessions.take(id, session)
     }
 
     /// 返回当前阻止安全快照/恢复/删除的 Ubuntu 事实；没有阻断时为 `None`。
@@ -2071,8 +2054,46 @@ fn short(value: &str) -> &str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// 回归：启动失败清理会移除受控登记，后续重连/普通直连立即回退 Direct；
+    /// 迟到旧代次失败不能误删同机新代次，避免模式残留或误降级。
+    #[test]
+    fn guestfwd_transport_failure_cleanup_falls_back_to_direct() {
+        let root = tempfile::Builder::new()
+            .prefix("taovm-ubuntu-route-failure-")
+            .tempdir()
+            .unwrap();
+        let manager = crate::Manager::open(root.path().to_path_buf()).unwrap();
+        let backend = manager.backend_handle();
+        let id = MachineId::new_v4();
+        backend.register_ubuntu_tools_session(id, 5);
+        assert_eq!(
+            backend.ubuntu_tools_sessions.channel_transport(id, 5),
+            taovm_guest_host::GuestChannelTransport::Guestfwd
+        );
+        backend.handle_ubuntu_start_failure(id, 5, false, "合成启动失败");
+        assert_eq!(
+            backend.ubuntu_tools_sessions.channel_transport(id, 5),
+            taovm_guest_host::GuestChannelTransport::Direct,
+            "failure cleanup must remove guestfwd eligibility for the failed run"
+        );
+
+        backend.register_ubuntu_tools_session(id, 6);
+        backend.handle_ubuntu_start_failure(id, 5, false, "迟到旧代次失败");
+        assert_eq!(
+            backend.ubuntu_tools_sessions.channel_transport(id, 6),
+            taovm_guest_host::GuestChannelTransport::Guestfwd,
+            "a late failure for an old generation must not remove the new run"
+        );
+        backend.handle_ubuntu_start_failure(id, 6, true, "本代次失败");
+        assert_eq!(
+            backend.ubuntu_tools_sessions.channel_transport(id, 6),
+            taovm_guest_host::GuestChannelTransport::Direct
+        );
+    }
 
     /// 应用层与执行适配器的磁盘容量范围必须一致，否则界面会接受一个后端拒绝的值。
     #[test]

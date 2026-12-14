@@ -1710,10 +1710,11 @@ fn run_guest_ops_plan(
 ///
 /// 明确不读 stdin：stdin 承载配置，常被重定向；从环境变量或参数读取会让
 /// 秘密进入进程表与 shell 历史。没有可用终端时返回稳定阻断原因，
-/// 而不是退化成可见输入。
+/// 而不是退化成可见输入。提示语保持简洁纯 ASCII：Linux 纯文本控制台通常没有
+/// 完整 CJK 点阵字库，中文提示会显示为乱码；这里不让显示编码问题影响秘密输入。
 fn read_pairing_code() -> Result<Zeroizing<String>, ToolError> {
     let code = rpassword::prompt_password_with_config(
-        "TaoVM 配对码（输入时不回显，回车确认）：",
+        "TaoVM pairing code (hidden input, Enter): ",
         rpassword::ConfigBuilder::new().build(),
     )
     .map_err(|_| ToolError::Input {

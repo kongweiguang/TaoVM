@@ -100,7 +100,22 @@
   一次性验收可用显式 `memory`，但必须注明不验证重启持久化）。
   `protected_file` 只在 `test-store` feature（开发/测试构建）里存在，发布构建直接拒绝。
 - 来宾工具需要控制终端才能配对（`rpassword` 直接打开 tty，不经过 stdin/stdout）。
-  没有终端时返回 `protected_input_required`，不会退化成可见输入或读配置文件。
+  交互式提示使用简洁 ASCII `TaoVM pairing code (hidden input, Enter): `，避免
+  Linux 纯文本控制台缺少 CJK 字库时中文乱码。没有终端时返回
+  `protected_input_required`，不会退化成可见输入或读配置文件。
+- 宿主 `taovm-guest-host`、`taovm-manager` 与 `guest-protocol` 仅对本进程已登记
+  受控的 Ubuntu Continue+Tools `(machine, generation)` 使用 guestfwd 串行 TLS
+  会话（直连保持原样）：管理器与宿主适配器共享登记表，每次启动/重连都按权威
+  运行事实重新选择模式，停止通道后同代次重连仍为 guestfwd；停机、启动失败
+  清理、新代次、普通直连与其它机器回退 Direct，`prepare_listener` 只预留端口。
+  尚无首字节的空闲等待以
+  100ms 切片检查停止并受 120 秒总上限约束，读到 ClientHello 后按实时配对窗口
+  选择 TLS 策略；首字节后的半包补齐、旧记录丢弃（最多 8 条）与握手共用
+  `handshake_timeout` 总 deadline，停止/关闭有界且配对登记前检查 stop。按 TLS
+  记录边界缓冲，流对齐的协议拒绝、`PeerClosed` 与 TLS 握手期拒绝保留流供重试，
+  流不对齐或其它 TLS/IO/超时错误关闭 TCP 让 QEMU 重连。该复用不弱化 TLS/ALPN/
+  Hello/运行证明/撤销校验，也不支持单条 guestfwd 流并发多路复用；Tools 配对与会话
+  保持串行。真实 QEMU `restrict=on` 与 Ubuntu 来宾链路仍待实机验收。
 
 ## 4. 传输与信任
 
@@ -320,8 +335,9 @@ sealed = XChaCha20-Poly1305(key, nonce=随机 24B, aad, plaintext = 当前 run_s
 | `apps` | 否 | 显式启用应用助手中继；与 `transfer`/`exec`/`agent` 同处一份配置时附着在同一条已认证会话上，不另开连接、不取代其他数据面；`--apps` 单独模式只启用中继。`apps.max_polls` 仅用于有界验收（省略即随会话持续轮询）；配置不接受 helper 路径/参数 |
 
 **不存在 `run_secret`、`token`、`pairing_code`、`mode`、`generation` 字段**；携带任一字段会因
-未知字段被拒绝。一次性配对码只在启动后由用户从控制终端输入（无回显）；输入允许带
-分组 `-` 与空白，工具去掉后严格校验 64 位十六进制。
+未知字段被拒绝。一次性配对码只在启动后由用户从控制终端输入（无回显）；交互提示
+使用简洁 ASCII `TaoVM pairing code (hidden input, Enter): `，避免 Linux 纯文本
+控制台中文乱码；输入允许带分组 `-` 与空白，工具去掉后严格校验 64 位十六进制。
 
 启动形态：无参数（交互式配对）、`--agent`（后台入口）或 `--apps`（仅应用助手中继循环，或与显式 `transfer`/`exec` 配置组合）。其他参数与组合一律拒绝，
 避免秘密进入进程表。两种形态都从 stdin 读同一份**不含秘密**的配置；launchd 用
@@ -621,8 +637,10 @@ P12/P20 A（Ubuntu 受限 Tools 接线，离线/合成）新增覆盖：
   显式代次与终态观察者恰好触发一次；Continue+Tools 报告记录宿主端口且证据写明
   固定配置与隔离效果未验。
 - `taovm-guest-host`：预绑定监听只显示持久端口、无 HostAuthority 不能配对；
-  `start` 接管同一监听；预绑定期间重置/端口冲突拒绝；`release_prepared_listener`
-  立即释放端口且持久端口仍可复用；原有固定端口跨重启/换代/避让/占用阻断回归保持。
+  显式传输模式接管同一监听；预绑定期间重置/端口冲突拒绝；`release_prepared_listener`
+  立即释放端口且持久端口仍可复用；原有固定端口跨重启/换代/避让/占用阻断回归保持；
+  传输模式不缓存在服务里，停止通道/新代次/模式切换时由调用方重算，普通 `start`
+  保持 Direct 与原握手超时。
 - `taovm-tools`：`ubuntu_guestfwd` 只允许 `10.0.2.100:47823`（或回环）；
   其它地址、其它端口与 `10.0.2.2` 一律拒绝。
 - `taovm-application` / `taovm-manager`：新建 Ubuntu x64 默认关闭 Tools 与
@@ -632,7 +650,9 @@ P12/P20 A（Ubuntu 受限 Tools 接线，离线/合成）新增覆盖：
   回收；迟到旧代次观测不复活；待生效配置投影驱动实际启动并在 `confirm_running`
   提交；重开领域 Unknown 按 Ubuntu 许可对账出 Crashed/Stopped/保持 Unknown，
   `observe_machine`/`recover_machine`/`abandon_unconfirmed_run` 均可收尾；
-  Ubuntu 快照端点仅在同时启用两项时固定为 `10.0.2.100:47823` 且保持未验证。
+  Ubuntu 快照端点仅在同时启用两项时固定为 `10.0.2.100:47823` 且保持未验证；
+  共享受控登记表只在精确 `(machine, generation)` 命中时选择 guestfwd，停止
+  通道后重连仍保持 guestfwd，启动失败清理/新代次/普通直连/其它机器回退 Direct。
 
 P12h 新增覆盖（真实回环 TCP + rustls + 受保护存储替身，不使用外网）：
 

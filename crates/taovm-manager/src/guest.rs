@@ -13,7 +13,8 @@
 //!   存活证明；没有引擎确认时这里返回明确的阻断（fail closed）。
 //! - 持久身份与配对注册表在适配器里经平台安全存储保存；本层不读写密钥文件。
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use uuid::Uuid;
 
@@ -33,9 +34,9 @@ use taovm_domain::{
 };
 use taovm_guest_host::{
     AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, FileOperationView, FileOutcome,
-    FileRequest, FileWaitTicket, GuestChannelService, GuestHostError, GuestHostStatus,
-    ListenerState, OutputPage, OutputStream, PairingOffer, TerminalPhase, TerminalView,
-    generate_run_secret,
+    FileRequest, FileWaitTicket, GuestChannelService, GuestChannelTransport, GuestHostError,
+    GuestHostStatus, ListenerState, OutputPage, OutputStream, PairingOffer, TerminalPhase,
+    TerminalView, generate_run_secret,
 };
 use taovm_transfer::ClipboardDirection;
 use taovm_transfer_session::{ImageSyncStatus, TextSyncStatus};
@@ -176,20 +177,93 @@ impl GuestRunCredentials for ManagerRunCredentials {
     }
 }
 
+/// 当前进程已登记的受控 Ubuntu Continue+Tools 会话（机器 → 运行代次）。
+///
+/// 为什么与 `ManagerGuestHost` 共享而不是读取配置或上一次通道状态：停止通道
+/// 后重连仍必须使用 guestfwd，但停机、启动失败、新代次、普通直连和其它机器
+/// 又必须立即回退直连。只有真正完成受控登记且代次精确匹配的运行才有资格；
+/// 每次启动/重连重新查表，锁只保护短临界区，不跨任何 I/O。
+#[derive(Clone, Default)]
+pub(crate) struct UbuntuToolsSessions {
+    generations: Arc<Mutex<BTreeMap<MachineId, u64>>>,
+}
+
+impl UbuntuToolsSessions {
+    /// 构造空登记表；管理器装配与测试夹具共用同一结构。
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 锁中毒恢复：单个持有者 panic 不能永久阻断其它机器的通道路由。
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<MachineId, u64>> {
+        self.generations
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// 是否存在该机器任一登记代次（含启动/运行/收尾）。
+    pub(crate) fn contains_machine(&self, id: MachineId) -> bool {
+        self.lock().contains_key(&id)
+    }
+
+    /// 登记受控 Ubuntu Continue+Tools 会话；同机新代次替换旧登记，避免残留。
+    pub(crate) fn register(&self, id: MachineId, generation: u64) {
+        self.lock().insert(id, generation);
+    }
+
+    /// 精确代次查询；仅登记代次可用于暂停/继续等托管会话更新。
+    pub(crate) fn is_registered(&self, id: MachineId, generation: u64) -> bool {
+        self.lock().get(&id) == Some(&generation)
+    }
+
+    /// 仅当登记仍匹配该代次时移除并返回 true；迟到终态/失败不会误删新代次。
+    pub(crate) fn take(&self, id: MachineId, generation: u64) -> bool {
+        let mut sessions = self.lock();
+        if sessions.get(&id) == Some(&generation) {
+            sessions.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 根据当前受控登记返回本次请求的通道模式；未登记、旧代次、其它机器
+    /// 或非法代次 0 一律 fail closed 为 `Direct`。
+    pub(crate) fn channel_transport(
+        &self,
+        id: MachineId,
+        generation: u64,
+    ) -> GuestChannelTransport {
+        if generation != 0 && self.is_registered(id, generation) {
+            GuestChannelTransport::Guestfwd
+        } else {
+            GuestChannelTransport::Direct
+        }
+    }
+}
+
 /// 宿主通道端口的产品实现：只做类型换算与错误归类。
 pub(crate) struct ManagerGuestHost {
     service: GuestChannelService,
     /// 共享目录授权台账；启动通道时读取已确认记录，运行中变更时同步。
     shares: Arc<taovm_application::SharedFolderService>,
+    /// 与 `ManagerBackend` 共享的受控 Ubuntu Tools 登记；每次启动/重连据此
+    /// 重新计算传输模式，避免停止通道后重连丢失 guestfwd 或把模式残留到直连。
+    ubuntu_tools_sessions: UbuntuToolsSessions,
 }
 
 impl ManagerGuestHost {
-    /// 用适配器服务构造端口；服务本身在构造时不绑定端口。
+    /// 用适配器服务、共享台账与会话登记构造端口；构造时不绑定端口。
     pub(crate) fn new(
         service: GuestChannelService,
         shares: Arc<taovm_application::SharedFolderService>,
+        ubuntu_tools_sessions: UbuntuToolsSessions,
     ) -> Self {
-        Self { service, shares }
+        Self {
+            service,
+            shares,
+            ubuntu_tools_sessions,
+        }
     }
 
     /// 读取本机已确认的共享记录；台账错误必须阻止通道启动，不能退化成
@@ -298,6 +372,8 @@ impl GuestChannelHost for ManagerGuestHost {
     }
 
     /// 启动通道；运行凭据由应用用例提供，适配器不持久化它。
+    /// 传输模式每次按当前 `(machine, generation)` 受控登记重新计算，避免旧模式
+    /// 残留到停机、失败、普通直连或其它机器。
     fn start(
         &self,
         id: MachineId,
@@ -307,20 +383,26 @@ impl GuestChannelHost for ManagerGuestHost {
             taovm_guest_host::RunBinding::new(credential.generation(), credential.expose_secret())
                 .map_err(channel_error)?;
         let records = self.share_records(id)?;
+        let transport = self
+            .ubuntu_tools_sessions
+            .channel_transport(id, credential.generation());
         self.service
-            .start_with_shares(
+            .start_with_shares_and_transport(
                 id.as_uuid(),
                 binding,
                 taovm_transfer::ClipboardPolicy::default(),
                 &records,
                 &[],
+                transport,
             )
             .map(channel_status)
             .map_err(channel_error)
     }
 
     /// 把领域方向换算成数据面方向；关闭仍保留文本能力声明，但协调器拒绝
-    /// 收发并由状态报告 `direction_disabled`。
+    /// 收发并由状态报告 `direction_disabled`。默认不启用图片，经选项入口启动。
+    /// 首次启动与停止通道后的重连都走选项入口：按共享受控登记重算传输模式，
+    /// 保证同一 Ubuntu Tools 运行代次重连仍为 guestfwd，登记清除后立即回退直连。
     fn start_with_clipboard(
         &self,
         id: MachineId,
@@ -332,6 +414,9 @@ impl GuestChannelHost for ManagerGuestHost {
     }
 
     /// 产品适配器把领域方向与独立的图片开关换算成数据面策略；图片默认关闭。
+    /// 传输模式同样按当前 `(machine, generation)` 受控登记重算，与图片开关
+    /// 独立：保留 P13 图片策略，同时确保停止通道后重连仍为 guestfwd、登记清除
+    /// 后立即回退 Direct。
     fn start_with_clipboard_options(
         &self,
         id: MachineId,
@@ -344,13 +429,17 @@ impl GuestChannelHost for ManagerGuestHost {
             taovm_guest_host::RunBinding::new(credential.generation(), credential.expose_secret())
                 .map_err(channel_error)?;
         let records = self.share_records(id)?;
+        let transport = self
+            .ubuntu_tools_sessions
+            .channel_transport(id, credential.generation());
         self.service
-            .start_with_shares(
+            .start_with_shares_and_transport(
                 id.as_uuid(),
                 binding,
                 transfer_clipboard_policy(clipboard, images),
                 &records,
                 avoided_ports,
+                transport,
             )
             .map(channel_status)
             .map_err(channel_error)
@@ -1529,6 +1618,7 @@ mod tests {
                 heartbeats: 0,
             }),
             last_failure: None,
+            transport: Some(GuestChannelTransport::Direct),
             registry_error: None,
         };
         let converted = channel_status(status);
@@ -1585,6 +1675,160 @@ mod tests {
             channel_status(status).registry_error.as_deref(),
             Some("配对注册表不可用：secure_store_unavailable")
         );
+    }
+
+    /// 构造使用真实 `GuestChannelService` 与共享受控登记表的端口夹具。
+    fn manager_guest_host(
+        label: &str,
+    ) -> (tempfile::TempDir, ManagerGuestHost, UbuntuToolsSessions) {
+        let dir = tempfile::Builder::new().prefix(label).tempdir().unwrap();
+        let settings = taovm_guest_host::GuestChannelSettings::in_data_root(dir.path());
+        let channel_root = settings.channel_root.clone();
+        let service = GuestChannelService::new(
+            settings,
+            Arc::new(taovm_guest_host::PlatformStoreFactory::new(channel_root)),
+        )
+        .unwrap();
+        let staging = dir.path().join("share-staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let shares = Arc::new(taovm_application::SharedFolderService::new(
+            Arc::new(crate::shares::ShareRecordFile::in_root(dir.path())),
+            staging,
+        ));
+        let sessions = UbuntuToolsSessions::new();
+        (
+            dir,
+            ManagerGuestHost::new(service, shares, sessions.clone()),
+            sessions,
+        )
+    }
+
+    /// 回归：停止通道→重连必须从共享的受控 Ubuntu Tools 登记重算出 guestfwd，
+    /// 不能因缺少预绑定监听而退化为单会话直连；新代次、失败清理、普通直连与
+    /// 其它机器都必须只得到各自权威事实对应的模式，不能残留或串机。
+    #[test]
+    fn guestfwd_transport_reconnect_and_generation_follow_registered_run() {
+        let (_dir, host, sessions) = manager_guest_host("guestfwd-reconnect-route");
+        let machine = uuid_value();
+        let other = uuid_value();
+        let credential1 = || GuestRunCredential::new(1, [0x71u8; 32]).unwrap();
+        let credential2 = || GuestRunCredential::new(2, [0x72u8; 32]).unwrap();
+        sessions.register(machine, 1);
+        sessions.register(other, 1);
+
+        let first = GuestChannelHost::start_with_clipboard(
+            &host,
+            machine,
+            &credential1(),
+            DomainClipboardPolicy::Disabled,
+            &[],
+        )
+        .unwrap();
+        let port = first.listener_port.unwrap();
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Guestfwd)
+        );
+
+        // 用户只停止通道（虚拟机仍受控运行）：登记保留，重连必须恢复 guestfwd。
+        GuestChannelHost::stop(&host, machine).unwrap();
+        assert_eq!(host.service.status(machine.as_uuid()).transport, None);
+        let reconnected = GuestChannelHost::start_with_clipboard(
+            &host,
+            machine,
+            &credential1(),
+            DomainClipboardPolicy::Disabled,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reconnected.listener_port, Some(port));
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Guestfwd),
+            "reconnect after stop must keep guestfwd from the authoritative run fact"
+        );
+        GuestChannelHost::stop(&host, machine).unwrap();
+
+        // 清理旧登记后的新代次：普通 start 必须回退 Direct。
+        assert!(sessions.take(machine, 1));
+        let _ = GuestChannelHost::start(&host, machine, &credential2()).unwrap();
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Direct)
+        );
+        GuestChannelHost::stop(&host, machine).unwrap();
+
+        // 新代次登记生效后显式标记为 guestfwd；同代次/同秘密替换 Direct 通道。
+        sessions.register(machine, 2);
+        let _ = GuestChannelHost::start_with_clipboard(
+            &host,
+            machine,
+            &credential2(),
+            DomainClipboardPolicy::Disabled,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Guestfwd)
+        );
+        GuestChannelHost::stop(&host, machine).unwrap();
+
+        // 失败/终态清理移除登记后，即使同代次同秘密重连也只能回到 Direct。
+        assert!(sessions.take(machine, 2));
+        let _ = GuestChannelHost::start_with_clipboard(
+            &host,
+            machine,
+            &credential2(),
+            DomainClipboardPolicy::Disabled,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Direct)
+        );
+        GuestChannelHost::stop(&host, machine).unwrap();
+
+        // 另一台机器自己的登记仍独立生效；未登记的这台机器保持 Direct。
+        let other_credential = GuestRunCredential::new(1, [0x73u8; 32]).unwrap();
+        let _ = GuestChannelHost::start(&host, other, &other_credential).unwrap();
+        assert_eq!(
+            host.service.status(other.as_uuid()).transport,
+            Some(GuestChannelTransport::Guestfwd)
+        );
+        GuestChannelHost::stop(&host, other).unwrap();
+        let _ = GuestChannelHost::start_with_clipboard(
+            &host,
+            machine,
+            &credential1(),
+            DomainClipboardPolicy::Disabled,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Direct)
+        );
+        GuestChannelHost::stop(&host, machine).unwrap();
+
+        // P13 图片开关与传输模式相互独立：登记命中时带图片选项启动仍走 guestfwd。
+        sessions.register(machine, 1);
+        let image_credential = GuestRunCredential::new(1, [0x74u8; 32]).unwrap();
+        let _ = GuestChannelHost::start_with_clipboard_options(
+            &host,
+            machine,
+            &image_credential,
+            DomainClipboardPolicy::Bidirectional,
+            true,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            host.service.status(machine.as_uuid()).transport,
+            Some(GuestChannelTransport::Guestfwd)
+        );
+        GuestChannelHost::stop(&host, machine).unwrap();
     }
 
     /// 单机仓储：只保存一台测试机器。

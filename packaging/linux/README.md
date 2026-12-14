@@ -95,7 +95,9 @@ pwsh -NoProfile -File packaging\linux\verify-media.ps1 `
 ## 来宾终端配对与配置
 
 `taovm-tools` 交互式入口只从控制终端无回显读取一次性配对码（`/dev/tty`），
-配置从 stdin 读入且严格拒绝 `run_secret`/`token`/`pairing_code` 等秘密字段。
+提示语为简洁 ASCII `TaoVM pairing code (hidden input, Enter): `，避免 Linux 纯文本
+控制台缺少 CJK 字库时显示乱码。配置从 stdin 读入且严格拒绝
+`run_secret`/`token`/`pairing_code` 等秘密字段。
 Linux 平台存储使用内核用户 keyring 的 TaoVM 专用槽位：
 
 - 不可用（容器/seccomp/权限/内核禁用）时返回 `secure_store_unavailable`，在配对前
@@ -107,7 +109,9 @@ Linux 平台存储使用内核用户 keyring 的 TaoVM 专用槽位：
   尚未验证，因此本介质只声明交互式终端配对与只读诊断能力。
 
 示例模板只使用 `peer_transport: "ubuntu_guestfwd"` 与固定端点
-`peer: "10.0.2.100:47823"`（与任务 A 启动模板同步）；`guestfwd + restrict=on`
+`peer: "10.0.2.100:47823"`（与任务 A 启动模板同步）；宿主只对本进程已登记受控的
+Ubuntu Continue+Tools 运行代次按每次启动/重连重算 guestfwd（停止通道后同代次
+重连仍保持，停机/失败清理/新代次/直连回退 Direct）。`guestfwd + restrict=on`
 与固定端口时序尚未在真实 QEMU/来宾上验收，不得把模板存在当作网络可用。
 Linux 执行器只从受信系统目录解析只读诊断程序，不信任 PATH/下载目录；
 staging/download 目录必须为当前有效 uid 所有且 0700 的私有目录，并核对关键祖先

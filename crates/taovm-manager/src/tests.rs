@@ -807,6 +807,69 @@ fn ubuntu_tools_route_requires_explicit_channel_opt_in() {
     ));
 }
 
+/// 回归：共享的受控登记表只有精确 `(machine, generation)` 命中时才把通道
+/// 标为 guestfwd；未登记、换代、其它机器、失败/终态移除后都必须回退 Direct，
+/// 且迟到旧代次的失败/移除不能删掉同机新登记。
+#[test]
+fn guestfwd_transport_registration_is_confined_to_exact_controlled_run() {
+    let root = TempRoot::new("ubuntu-tools-route-registration");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let one = taovm_domain::MachineId::new_v4();
+    let other = taovm_domain::MachineId::new_v4();
+    use taovm_guest_host::GuestChannelTransport;
+
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 5),
+        GuestChannelTransport::Direct
+    );
+    backend.register_ubuntu_tools_session(one, 5);
+    assert!(backend.has_ubuntu_tools_session(one, 5));
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 5),
+        GuestChannelTransport::Guestfwd
+    );
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 6),
+        GuestChannelTransport::Direct
+    );
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(other, 5),
+        GuestChannelTransport::Direct
+    );
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 0),
+        GuestChannelTransport::Direct
+    );
+
+    // 迟到/不匹配代次的终态或失败清理不碰当前登记。
+    assert!(!backend.take_ubuntu_tools_session(one, 6));
+    assert!(backend.has_ubuntu_tools_session(one, 5));
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 5),
+        GuestChannelTransport::Guestfwd
+    );
+
+    // 匹配终结后立即回退 Direct；同机新登记替换旧代次。
+    assert!(backend.take_ubuntu_tools_session(one, 5));
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 5),
+        GuestChannelTransport::Direct
+    );
+    backend.register_ubuntu_tools_session(one, 7);
+    backend.register_ubuntu_tools_session(one, 8);
+    assert!(!backend.has_ubuntu_tools_session(one, 7));
+    assert!(backend.has_ubuntu_tools_session(one, 8));
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 7),
+        GuestChannelTransport::Direct
+    );
+    assert_eq!(
+        backend.ubuntu_tools_sessions.channel_transport(one, 8),
+        GuestChannelTransport::Guestfwd
+    );
+}
+
 /// 待生效配置投影必须驱动下一次实际启动与领域提交，且待生效关闭 Tools 时
 /// Continue 不再接入受限通道。
 #[test]
@@ -6569,7 +6632,11 @@ fn dropping_the_channel_host_releases_the_loopback_port() {
         Arc::new(crate::shares::ShareRecordFile::in_root(&root.0)),
         staging,
     ));
-    let host = crate::guest::ManagerGuestHost::new(service, shares);
+    let host = crate::guest::ManagerGuestHost::new(
+        service,
+        shares,
+        crate::guest::UbuntuToolsSessions::new(),
+    );
     let machine = MachineId::new_v4();
     let credential =
         taovm_application::GuestRunCredential::new(1, [0x31u8; 32]).expect("credential");

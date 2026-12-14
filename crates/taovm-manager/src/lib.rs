@@ -573,6 +573,10 @@ impl Manager {
             share_staging,
         ));
         let apps_relay = taovm_apps_host::AppsRelayHub::new();
+        // 受控 Ubuntu Continue+Tools 登记必须在后端与宿主通道适配器之间共享：
+        // 停止通道后的重连要靠同一份权威运行事实证明仍属 guestfwd，停机/失败/
+        // 新代次/普通直连则必须在每次启动时重新判定并自然失效。
+        let ubuntu_tools_sessions = crate::guest::UbuntuToolsSessions::new();
         let guest = build_guest_service(
             &data_root,
             store.clone(),
@@ -580,6 +584,7 @@ impl Manager {
             text_clipboard,
             shares.clone(),
             Some(apps_relay.clone()),
+            ubuntu_tools_sessions.clone(),
         )?;
         // P14c 连接区域：每机一份 SSH 连接记录与单点服务检测。记录文件在数据根内，
         // 检测适配器只连用户在表单里填写的单个端点。
@@ -613,7 +618,7 @@ impl Manager {
             run_authority: run_authority_port,
             ubuntu_writers: Mutex::new(std::collections::BTreeSet::new()),
             ubuntu_locks: Mutex::new(std::collections::BTreeMap::new()),
-            ubuntu_tools_sessions: Mutex::new(std::collections::BTreeMap::new()),
+            ubuntu_tools_sessions,
             ubuntu_starting: Mutex::new(std::collections::BTreeSet::new()),
             ubuntu_tools_media_locks: Mutex::new(std::collections::BTreeMap::new()),
             machine_locks,
@@ -705,6 +710,7 @@ fn build_guest_service(
     text_clipboard: Option<SharedTextClipboard>,
     shares: Arc<SharedFolderService>,
     apps_relay: Option<taovm_apps_host::AppsRelayHub>,
+    ubuntu_tools_sessions: crate::guest::UbuntuToolsSessions,
 ) -> Result<Arc<GuestInteropService>, ManagerError> {
     let mut settings =
         GuestChannelSettings::in_data_root(data_root).with_shares(ShareServiceSettings {
@@ -746,7 +752,11 @@ fn build_guest_service(
     };
     Ok(Arc::new(GuestInteropService::new(
         store,
-        Arc::new(crate::guest::ManagerGuestHost::new(channels, shares)),
+        Arc::new(crate::guest::ManagerGuestHost::new(
+            channels,
+            shares,
+            ubuntu_tools_sessions,
+        )),
         credentials,
     )))
 }
@@ -809,7 +819,9 @@ pub struct ManagerBackend {
     /// 当前本进程已接入领域授权与受限 Tools 通道的 Ubuntu Continue 会话。
     /// 只有登记在此表中的会话终态才会废止运行授权；试用/安装以及未启用
     /// Tools 的旧路径不上报，避免代次水位误伤其它路径。
-    ubuntu_tools_sessions: Mutex<std::collections::BTreeMap<MachineId, u64>>,
+    /// 与 `ManagerGuestHost` 共享同一登记表，用作每次启动/重连选择传输模式的
+    /// 权威运行事实：精确匹配 `(machine, generation)` 才使用 guestfwd。
+    ubuntu_tools_sessions: crate::guest::UbuntuToolsSessions,
     /// 本进程内正在执行 Ubuntu 启动（领域已预留 Starting 但引擎尚未返回）的机器。
     /// 状态刷新/观测/恢复必须识别该预留，不能把正在启动的会话当作重启遗留回滚。
     ubuntu_starting: Mutex<std::collections::BTreeSet<MachineId>>,

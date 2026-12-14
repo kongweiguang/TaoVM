@@ -113,9 +113,9 @@ use std::time::Instant;
 use fs2::FileExt;
 use guest_protocol::capability::{Capability, CapabilityOffer};
 use guest_protocol::crypto::RunSecret;
-use guest_protocol::error::ProtocolError;
+use guest_protocol::error::{CloseReason, ProtocolError};
 use guest_protocol::host::{
-    HostAuthority, HostRegistryFile, PairedGuestRecord, ServeOutcome, ServeReport,
+    HostAuthority, HostConnection, HostRegistryFile, PairedGuestRecord, ServeOutcome, ServeReport,
 };
 use guest_protocol::identity::{Fingerprint, IdentityRole, identity_slot};
 use guest_protocol::pairing::PairingToken;
@@ -587,6 +587,20 @@ pub struct ChannelFailureView {
     pub at_unix_ms: u64,
 }
 
+/// 宿主通道的传输模式。
+///
+/// 为什么把传输模式作为显式输入而不是从预绑定标记或上一次通道状态推断：
+/// 停止通道后重新连接必须仍按当前受控运行代次恢复 guestfwd；但停机、启动失败、
+/// 新代次、普通直连以及其它机器又绝不能沿用旧模式。调用方每次启动/重连都要
+/// 从权威运行事实重新判定后传入，服务不在机器上保留模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestChannelTransport {
+    /// 普通直连：一次 accept 只服务一次 TLS 会话，宿主发送 close_notify 并释放 TCP。
+    Direct,
+    /// Ubuntu Continue guestfwd：同一条原始 TCP 上按 TLS 记录边界串行复用会话。
+    Guestfwd,
+}
+
 /// 一台机器的通道状态快照。所有字段都是"已经发生的事实"，没有推断值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestHostStatus {
@@ -623,6 +637,8 @@ pub struct GuestHostStatus {
     pub session: Option<ChannelSessionView>,
     /// 最近一次失败。
     pub last_failure: Option<ChannelFailureView>,
+    /// 当前运行通道的传输模式；未启动/离线快照为 `None`。
+    pub transport: Option<GuestChannelTransport>,
     /// 离线读取注册表失败的原因（安全存储不可用/记录损坏）；
     /// 有值时 `paired_guests` 不能当成"没有配对"来展示。
     pub registry_error: Option<String>,
@@ -644,6 +660,7 @@ impl GuestHostStatus {
             paired_guests: Vec::new(),
             session: None,
             last_failure: None,
+            transport: None,
             registry_error: None,
         }
     }
@@ -1205,6 +1222,8 @@ struct Channel {
     /// 宿主身份指纹；与宿主证书同一份身份，供界面展示给用户核对。
     host_fingerprint: String,
     run_generation: u64,
+    /// 本次通道显式选择的传输模式；模式变化时必须重建而不是复用旧通道。
+    transport: GuestChannelTransport,
     /// 运行绑定的摘要（`SHA-256(domain || generation || secret)`）。
     ///
     /// 不存秘密本体：只用来判断“同代次是否仍是同一次运行”。代次相同但秘密
@@ -1281,6 +1300,7 @@ impl Channel {
                 .collect(),
             session,
             last_failure: monitor.last_failure.clone(),
+            transport: Some(self.transport),
             registry_error: None,
         }
     }
@@ -1407,12 +1427,28 @@ fn session_from_report(report: &ServeReport, opened_at_unix_ms: u64) -> Option<C
     })
 }
 
-/// 一条连接的完整处理：认证、会话、记录。
+/// 按传输模式分派连接处理：只有 Ubuntu guestfwd 预绑定通道使用持久流。
 ///
-/// 失败原因写入监视器而不是只留在日志里：界面要显示"最后错误"，
-/// 而且 `busy`、`run_binding_mismatch`、`pairing_token_mismatch` 的处理方式
-/// 完全不同。
+/// 普通直连（含既有 macOS/Linux 非 guestfwd 回环通道）保持一次 accept 一次
+/// TLS 会话与宿主关闭连接的原语义；不能因为 guestfwd 需要跨会话复用就改变
+/// 其它通道的收尾、准入或重试行为。
 fn serve_connection(
+    authority: Arc<HostAuthority>,
+    tcp: TcpStream,
+    stop: Arc<AtomicBool>,
+    monitor: Arc<Mutex<Monitor>>,
+    planes: DataPlanes,
+    guestfwd: bool,
+) {
+    if guestfwd {
+        serve_connection_guestfwd(authority, tcp, stop, monitor, planes);
+    } else {
+        serve_connection_direct(authority, tcp, stop, monitor, planes);
+    }
+}
+
+/// 直连路径保持原实现：单次 TLS 会话结束后由宿主关闭 TCP 并释放准入槽位。
+fn serve_connection_direct(
     authority: Arc<HostAuthority>,
     tcp: TcpStream,
     stop: Arc<AtomicBool>,
@@ -1461,6 +1497,119 @@ fn serve_connection(
                 action: error.user_action().to_owned(),
                 at_unix_ms: unix_ms_now(),
             });
+        }
+    }
+}
+
+/// 在 Ubuntu guestfwd 的单条原始 TCP 上串行服务多次 TLS 会话。
+///
+/// QEMU guestfwd chardev 会在虚拟机启动时提前连接，并在来宾完成一次配对后
+/// 立刻用新的来宾逻辑 TCP 发起会话，而 guestfwd 不把来宾 TCP FIN 转发给宿主。
+/// 因此这条固定预绑定通道把一次 accept 当作持久 byte stream：空闲等待与
+/// 首字节后的握手都有总 deadline，配对成功或 `ClientClosed` 结束后保留同一
+/// 字节流等待下一次 ClientHello；协议级拒绝、正常 TLS 关闭以及 TLS 握手期
+/// 的证书/策略拒绝（如第二次重试前首次未开配对窗口）在流仍对齐时保持可复用，
+/// 不让 QEMU chardev 落入重连窗口；其它错误或超时关闭底层 TCP 清场。
+fn serve_connection_guestfwd(
+    authority: Arc<HostAuthority>,
+    tcp: TcpStream,
+    stop: Arc<AtomicBool>,
+    monitor: Arc<Mutex<Monitor>>,
+    planes: DataPlanes,
+) {
+    let connection = match HostConnection::new(tcp) {
+        Ok(connection) => connection,
+        Err(error) => {
+            let mut guard = lock(&monitor);
+            guard.last_failure = Some(ChannelFailureView {
+                code: error.code().to_owned(),
+                action: error.user_action().to_owned(),
+                at_unix_ms: unix_ms_now(),
+            });
+            return;
+        }
+    };
+    let mut observer = ChannelObserver {
+        monitor: Arc::clone(&monitor),
+    };
+    // 数据面只在显式启用文本同步且系统适配器就绪时存在；否则处理器仍只
+    // 观察事实，应用帧按协议错误关闭。
+    let mut handler = ChannelHandler {
+        observer: &mut observer,
+        data: planes.text.clone().map(HostDataHandler::new),
+        exec: planes.exec.clone().map(exec::HostExecHandler::new),
+        files: planes.files.clone().map(files::HostFileHandler::new),
+        apps: None,
+        apps_hub: planes.apps.clone(),
+    };
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let result = authority.serve_with_data_next(&connection, Arc::clone(&stop), &mut handler);
+        let stream_aligned = connection.can_continue_after_error();
+        match result {
+            Ok(Some(report)) => {
+                let keep_transport = matches!(
+                    report.outcome,
+                    ServeOutcome::Paired { .. }
+                        | ServeOutcome::SessionClosed {
+                            reason: CloseReason::ClientClosed
+                        }
+                );
+                let mut guard = lock(&monitor);
+                guard.last_failure = None;
+                // 打开时间由 `on_open` 记录；这里只拿同一会话的那一行进行补全，
+                // 不能用"此刻"覆盖，否则界面上的连接时长会偏差一次会话。
+                let opened_at = guard
+                    .last_session
+                    .as_ref()
+                    .filter(|session| report.session_id == Some(session.session_id))
+                    .map(|session| session.opened_at_unix_ms)
+                    .unwrap_or_else(unix_ms_now);
+                if let Some(view) = session_from_report(&report, opened_at) {
+                    guard.last_session = Some(view);
+                }
+                drop(guard);
+                if !keep_transport {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let stopping = stop.load(Ordering::Relaxed);
+                let shutdown_by_stop = stopping
+                    && matches!(&error, ProtocolError::Closed(CloseReason::ServerShutdown));
+                // 直连/协议拒绝/TLS 握手期拒绝只要流仍停在记录边界就可继续
+                // 复用；超时、半包或其它 IO/TLS 记录错误关闭 TCP 由 QEMU 重连。
+                let keep_transport = !stopping
+                    && stream_aligned
+                    && matches!(
+                        &error,
+                        ProtocolError::Denied(_)
+                            | ProtocolError::PeerClosed
+                            | ProtocolError::Tls {
+                                stage: "handshake",
+                                ..
+                            }
+                    );
+                if !shutdown_by_stop {
+                    let mut guard = lock(&monitor);
+                    // 认证失败但会话已建立（例如撤销）时，保留结束态会话行。
+                    if let Some(mut live) = guard.live.take() {
+                        live.view.closed_at_unix_ms = Some(unix_ms_now());
+                        guard.last_session = Some(live.view);
+                    }
+                    guard.last_failure = Some(ChannelFailureView {
+                        code: error.code().to_owned(),
+                        action: error.user_action().to_owned(),
+                        at_unix_ms: unix_ms_now(),
+                    });
+                }
+                if shutdown_by_stop || !keep_transport {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1794,8 +1943,10 @@ impl GuestChannelService {
     ///
     /// 约束：只绑定 `127.0.0.1`，端口固定且不在本次配置转发避让列表里；
     /// 该监听尚未安装 `HostAuthority`，不能接受或认证任何来宾，只用于让 QEMU
-    /// guestfwd chardev 有一个确定且不可被抢走的连接目标。调用方必须在 QEMU
-    /// 启动失败/取消时调用 [`Self::release_prepared_listener`]，避免持锁空闲。
+    /// guestfwd chardev 有一个确定且不可被抢走的连接目标。预绑定只解决端口时序，
+    /// 不自行决定传输模式；接管方必须在 `start_with_*` 中按当前受控运行事实显式
+    /// 传入 `GuestChannelTransport::Guestfwd`，停止后重连也重新传入。调用方必须在
+    /// QEMU 启动失败/取消时调用 [`Self::release_prepared_listener`]，避免持锁空闲。
     pub fn prepare_listener(
         &self,
         machine: Uuid,
@@ -2549,11 +2700,13 @@ impl GuestChannelService {
             .map_err(|error| GuestHostError::registry_failed(error.code()))
     }
 
-    /// 以本次运行会话的绑定启动通道。
+    /// 以本次运行会话的绑定启动普通直连通道。
     ///
     /// 幂等规则：同一机器、同一运行代次**且同一运行秘密**且监听正常时直接返回
     /// 现有状态，不清空配对窗口、不打断已建立会话。代次或秘密任一不同（旧库
     /// 恢复/引擎复用代次/真正的重启）都重建通道，因为旧的运行绑定已经无效。
+    /// 该兼容入口默认 `Direct`；Ubuntu guestfwd 必须走显式传输模式入口，避免
+    /// 停止通道后的重连从预绑定或配置猜测模式。
     pub fn start(
         &self,
         machine: Uuid,
@@ -2580,11 +2733,12 @@ impl GuestChannelService {
         self.start_with_shares(machine, binding, text_policy, &[], avoided_ports)
     }
 
-    /// 启动通道并安装已由本地用户确认的共享目录记录。
+    /// 启动普通直连通道并安装已由本地用户确认的共享目录记录。
     ///
     /// 共享能力只在 `GuestChannelSettings::shares` 显式配置时声明；记录为空
     /// 仍表示服务已启用但不共享任何目录。记录在监听建立前安装，失败即拒绝
     /// 启动，不会出现“界面显示共享已开启、来宾查询却访问失败”的半状态。
+    /// 既有调用保持 `Direct` 语义；Ubuntu guestfwd 使用显式传输入口。
     pub fn start_with_shares(
         &self,
         machine: Uuid,
@@ -2592,6 +2746,49 @@ impl GuestChannelService {
         text_policy: ClipboardPolicy,
         shares: &[ShareRecord],
         avoided_ports: &[u16],
+    ) -> Result<GuestHostStatus, GuestHostError> {
+        self.start_with_shares_and_transport(
+            machine,
+            binding,
+            text_policy,
+            shares,
+            avoided_ports,
+            GuestChannelTransport::Direct,
+        )
+    }
+
+    /// 以显式传输模式启动通道；仅需默认策略的测试夹具可走该入口。
+    pub fn start_with_transport(
+        &self,
+        machine: Uuid,
+        binding: RunBinding,
+        transport: GuestChannelTransport,
+    ) -> Result<GuestHostStatus, GuestHostError> {
+        self.start_with_shares_and_transport(
+            machine,
+            binding,
+            ClipboardPolicy::default(),
+            &[],
+            &[],
+            transport,
+        )
+    }
+
+    /// 启动通道并安装共享记录，同时按调用方给出的当前运行事实选择传输模式。
+    ///
+    /// 为什么模式必须由调用方在每次启动/重连时传入：停止通道只关闭监听与会话，
+    /// 不能让服务把 guestfwd 当成永久属性；服务也不读取机器配置或界面状态。
+    /// 停机、启动失败清理、新代次、普通直连与其它机器都必须自然回退 `Direct`。
+    /// 已有同代次/同秘密通道若传输模式不同（例如登记刚被清除或新登记生效），
+    /// 必须关闭并按新模式重建，不能复用旧模式及其准入上限。
+    pub fn start_with_shares_and_transport(
+        &self,
+        machine: Uuid,
+        binding: RunBinding,
+        text_policy: ClipboardPolicy,
+        shares: &[ShareRecord],
+        avoided_ports: &[u16],
+        transport: GuestChannelTransport,
     ) -> Result<GuestHostStatus, GuestHostError> {
         if machine.is_nil() {
             return Err(GuestHostError::invalid_input(
@@ -2622,6 +2819,7 @@ impl GuestChannelService {
                 && existing.listener_addr.is_some()
                 && existing.run_generation == binding.generation()
                 && existing.binding_digest == binding_digest
+                && existing.transport == transport
                 && existing.text_policy == expected_text_policy
                 // 执行策略变化（允许列表/限额）必须重建通道：不能让界面显示新的
                 // 允许列表、实际仍在用旧的。
@@ -2651,8 +2849,10 @@ impl GuestChannelService {
         }
 
         // 先接管启动前预绑定的端口；没有预留时才按旧路径自行取 owner 锁与
-        // 绑定端口。无论哪条路径，写出监听前都只使用 127.0.0.1 与固定端口。
+        // 绑定端口。传输模式只取本次显式参数，不能由预绑定是否存在推断：
+        // 停止通道后的重连没有 prepared，但仍必须按受控运行事实恢复 guestfwd。
         let prepared = lock(&self.prepared).remove(&machine);
+        let guestfwd_transport = transport == GuestChannelTransport::Guestfwd;
         let machine_root = self
             .settings
             .channel_root
@@ -2817,9 +3017,14 @@ impl GuestChannelService {
         let stop = Arc::new(AtomicBool::new(false));
         let listener_error = Arc::new(Mutex::new(None));
         let monitor = Arc::new(Mutex::new(Monitor::default()));
-        // 准入上限直接取协议策略：与 `serve_inner` 的 busy 判断同源，不在产品里
-        // 另设一个更大的“隐藏上限”。
-        let admission = Admission::new(self.settings.policy.max_concurrent_connections);
+        // 准入上限取协议策略；Ubuntu guestfwd 的单个 chardev 只允许一条持久
+        // 连接（串行复用），因此单独收紧为 1，避免本机空闲连接占满 4 个槽位。
+        let admission_limit = if guestfwd_transport {
+            1
+        } else {
+            self.settings.policy.max_concurrent_connections
+        };
+        let admission = Admission::new(admission_limit);
         // 指纹来自即将装入通道的同一份宿主身份；在 `Arc` 包装前提取，避免
         // 从注册表或界面输入推断“宿主是谁”。
         let host_fingerprint = authority.identity().fingerprint().as_str().to_owned();
@@ -2831,6 +3036,7 @@ impl GuestChannelService {
             Arc::clone(&monitor),
             Arc::clone(&listener_error),
             Arc::clone(&admission),
+            guestfwd_transport,
             DataPlanes {
                 text: data.clone(),
                 exec: exec.clone(),
@@ -2842,6 +3048,7 @@ impl GuestChannelService {
             host_uuid,
             host_fingerprint,
             run_generation: binding.generation(),
+            transport,
             binding_digest,
             _owner: owner,
             authority,
@@ -3084,6 +3291,7 @@ impl GuestChannelService {
     /// 停止通道：关闭监听、退出会话线程、丢弃配对窗口。
     ///
     /// 不删除持久身份与配对记录；重新启动（同一运行会话）后它们仍然有效。
+    /// 传输模式不缓存在服务里，重连时由调用方按当前受控运行事实重新显式选择。
     ///
     /// 本进程没有该通道时必须验证 owner 锁：否则第二个实例会把“别人的通道
     /// 仍在监听”报告成“已停止”。锁由持有通道的进程掌握，取不到就是
@@ -3182,6 +3390,7 @@ impl Drop for GuestChannelService {
 /// 协议层的轮询切片与超时保证，因此这里不需要额外的杀线程手段。
 /// 线程创建失败必须作为启动错误返回：否则界面会显示"正在监听"而实际上
 /// 没有任何线程接受连接。
+#[allow(clippy::too_many_arguments)]
 fn spawn_acceptor(
     listener: TcpListener,
     authority: Arc<HostAuthority>,
@@ -3189,6 +3398,7 @@ fn spawn_acceptor(
     monitor: Arc<Mutex<Monitor>>,
     listener_error: Arc<Mutex<Option<String>>>,
     admission: Arc<Admission>,
+    guestfwd: bool,
     planes: DataPlanes,
 ) -> Result<JoinHandle<()>, GuestHostError> {
     thread::Builder::new()
@@ -3222,6 +3432,7 @@ fn spawn_acceptor(
                                     worker_stop,
                                     worker_monitor,
                                     worker_planes,
+                                    guestfwd,
                                 );
                             }) {
                             Ok(handle) => workers.push(handle),
@@ -3533,6 +3744,42 @@ mod tests {
             ListenerState::Listening(addr) => addr,
             other => panic!("expected listening, got {other:?}"),
         }
+    }
+
+    /// 按 Ubuntu Continue 的真实顺序先预绑定固定端口再显式以 guestfwd 启动。
+    fn listening_guestfwd(
+        service: &GuestChannelService,
+        machine: Uuid,
+        binding: RunBinding,
+    ) -> SocketAddr {
+        let port = service.prepare_listener(machine, &[]).unwrap();
+        let status = service
+            .start_with_transport(machine, binding, GuestChannelTransport::Guestfwd)
+            .unwrap();
+        match status.listener {
+            ListenerState::Listening(addr) => {
+                assert_eq!(addr.port(), port);
+                addr
+            }
+            other => panic!("expected listening, got {other:?}"),
+        }
+    }
+
+    /// 读取当前运行通道的传输模式，供路由回归直接断言，不经过任何界面推断。
+    fn live_transport(
+        service: &GuestChannelService,
+        machine: Uuid,
+    ) -> Option<GuestChannelTransport> {
+        lock(&service.channels)
+            .get(&machine)
+            .map(|channel| channel.transport)
+    }
+
+    /// 读取当前运行通道的准入上限；guestfwd 必须为 1，直连保持协议策略值。
+    fn live_admission_limit(service: &GuestChannelService, machine: Uuid) -> Option<usize> {
+        lock(&service.channels)
+            .get(&machine)
+            .map(|channel| channel.admission.limit)
     }
 
     /// 从配对码还原协议令牌；同时验证展示用分隔符不影响规范形式。
@@ -4375,6 +4622,180 @@ mod tests {
         assert!(service.admitted_connections(machine).unwrap() <= 1);
     }
 
+    /// 回归：QEMU guestfwd chardev 在虚拟机冷启时就提前连入宿主。
+    ///
+    /// 尚无 TLS 首字节的空闲连接不能按 `handshake_timeout` 反复超时断开，否则
+    /// chardev 重连间隙会吞掉来宾稍后发出的 ClientHello；同时它仍占准入槽位，
+    /// 且释放连接后槽位必须归还。
+    #[test]
+    fn idle_preconnected_stream_waits_past_handshake_timeout_without_failure() {
+        let settings = GuestChannelSettings {
+            channel_root: channel_root("idle-preconnect"),
+            policy: ChannelPolicy {
+                heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+                handshake_timeout: Duration::from_millis(150),
+                frame_timeout: Duration::from_millis(500),
+                max_concurrent_connections: 2,
+                ..ChannelPolicy::DEFAULT
+            },
+            text_sync: None,
+            shares: None,
+            exec: None,
+            files: None,
+        };
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let addr = listening_guestfwd(&service, machine, RunBinding::new(1, [0x62u8; 32]).unwrap());
+
+        let idle = TcpStream::connect(addr).unwrap();
+        wait_until("idle preconnection admitted", || {
+            service.admitted_connections(machine) == Some(1)
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            service.admitted_connections(machine),
+            Some(1),
+            "idle preconnection must stay available while waiting for the first TLS record"
+        );
+        assert!(
+            service.status(machine).last_failure.is_none(),
+            "idle preconnection must not be recorded as a handshake timeout: {:?}",
+            service.status(machine).last_failure
+        );
+        drop(idle);
+        wait_until("idle preconnection released", || {
+            service.admitted_connections(machine) == Some(0)
+        });
+        service.stop(machine).unwrap();
+    }
+
+    /// 回归：传输模式不寄存在服务里，必须由调用方按当前受控运行事实每次传入。
+    /// 同一运行代次停止通道后重连仍显式恢复 guestfwd；新代次与兼容入口保持
+    /// Direct；同代次模式变化必须重建通道而不能复用旧模式及其准入上限。
+    #[test]
+    fn guestfwd_transport_is_recomputed_across_stop_reconnect_and_new_generation() {
+        let service = service_with("transport-reconnect", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x68u8; 32];
+        let binding = || RunBinding::new(1, secret).unwrap();
+        let first = service
+            .start_with_transport(machine, binding(), GuestChannelTransport::Guestfwd)
+            .unwrap();
+        let port = first.listener_port.unwrap();
+        assert_eq!(first.transport, Some(GuestChannelTransport::Guestfwd));
+        assert_eq!(live_admission_limit(&service, machine), Some(1));
+
+        // 停止通道：服务不保留模式/准入；同代次重连必须重新显式选择 guestfwd。
+        service.stop(machine).unwrap();
+        assert_eq!(service.status(machine).transport, None);
+        let reconnected = service
+            .start_with_transport(machine, binding(), GuestChannelTransport::Guestfwd)
+            .unwrap();
+        assert_eq!(
+            reconnected.transport,
+            Some(GuestChannelTransport::Guestfwd),
+            "stop -> reconnect must restore guestfwd on the same fixed port"
+        );
+        assert_eq!(reconnected.listener_port, Some(port));
+        assert_eq!(
+            live_transport(&service, machine),
+            Some(GuestChannelTransport::Guestfwd)
+        );
+        assert_eq!(live_admission_limit(&service, machine), Some(1));
+        service.stop(machine).unwrap();
+
+        // 新代次走兼容 start：保持直连与原策略准入上限，不继承 guestfwd。
+        let policy_limit = service.policy().max_concurrent_connections;
+        let direct = service
+            .start(machine, RunBinding::new(2, [0x69u8; 32]).unwrap())
+            .unwrap();
+        assert_eq!(direct.transport, Some(GuestChannelTransport::Direct));
+        assert_eq!(live_admission_limit(&service, machine), Some(policy_limit));
+        service.stop(machine).unwrap();
+
+        // 同代次/同秘密下新模式必须触发重建，不能复用已存在的 Direct 通道。
+        let switched = service
+            .start_with_transport(machine, binding(), GuestChannelTransport::Guestfwd)
+            .unwrap();
+        assert_eq!(switched.transport, Some(GuestChannelTransport::Guestfwd));
+        assert_eq!(switched.run_generation, Some(1));
+        assert_eq!(live_admission_limit(&service, machine), Some(1));
+        service.stop(machine).unwrap();
+
+        // 反向切换同理：失败清理/登记移除后不能把旧 guestfwd 留给普通直连。
+        let direct_again = service.start(machine, binding()).unwrap();
+        assert_eq!(direct_again.transport, Some(GuestChannelTransport::Direct));
+        assert_eq!(live_admission_limit(&service, machine), Some(policy_limit));
+        service.stop(machine).unwrap();
+    }
+
+    /// 回归：显式/默认 Direct 通道仍按原握手超时关闭空闲 TCP 并归还槽位，
+    /// 不享受 guestfwd 的 120 秒预连接等待；避免持久流改动泄漏到普通直连。
+    #[test]
+    fn guestfwd_transport_default_start_keeps_direct_idle_timeout() {
+        let settings = GuestChannelSettings {
+            channel_root: channel_root("direct-idle-timeout"),
+            policy: ChannelPolicy {
+                heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+                handshake_timeout: Duration::from_millis(150),
+                frame_timeout: Duration::from_millis(500),
+                max_concurrent_connections: 2,
+                ..ChannelPolicy::DEFAULT
+            },
+            text_sync: None,
+            shares: None,
+            exec: None,
+            files: None,
+        };
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let addr = listening(&service, machine, RunBinding::new(1, [0x6au8; 32]).unwrap());
+        let idle = TcpStream::connect(addr).unwrap();
+        wait_until("direct idle handshake times out", || {
+            service.status(machine).last_failure.is_some()
+        });
+        let status = service.status(machine);
+        assert_eq!(status.transport, Some(GuestChannelTransport::Direct));
+        assert_eq!(
+            status
+                .last_failure
+                .as_ref()
+                .map(|failure| failure.code.as_str()),
+            Some("timeout"),
+            "direct idle TCP must hit the normal handshake deadline"
+        );
+        wait_until("direct idle slot released", || {
+            service.admitted_connections(machine) == Some(0)
+        });
+        drop(idle);
+        service.stop(machine).unwrap();
+    }
+
+    /// 回归：空闲提前连接只能受短切片轮询约束，不能把 stop 拖到握手超时。
+    ///
+    /// 使用预绑定 guestfwd 通道与默认 10 秒握手超时；停止置位后空闲 worker
+    /// 必须在一个读切片内退出，且不产生失败的会话记录。
+    #[test]
+    fn idle_preconnected_stream_does_not_block_stop() {
+        let service = service_with("idle-stop", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let addr = listening_guestfwd(&service, machine, RunBinding::new(1, [0x63u8; 32]).unwrap());
+        let idle = TcpStream::connect(addr).unwrap();
+        wait_until("idle preconnection admitted", || {
+            service.admitted_connections(machine) == Some(1)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        service.stop(machine).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop waited on idle handshake timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(service.status(machine).last_failure.is_none());
+        drop(idle);
+    }
+
     /// 焦点在先：宿主在来宾连上之前就报告聚焦，两个方向都必须真实可达。
     ///
     /// 这是 P1 的回归用例。旧实现只在 `TextSync` 已绑定会话时才设数据面焦点，
@@ -5011,9 +5432,13 @@ mod tests {
                 .code(),
             "listener_port_conflicts_with_forward"
         );
-        // start 接管同一个预绑定监听，不会二次绑定同一个端口而失败。
+        // 显式 guestfwd 启动接管同一个预绑定监听，不会二次绑定同一端口而失败。
         let status = service
-            .start(machine, RunBinding::new(1, [7u8; 32]).unwrap())
+            .start_with_transport(
+                machine,
+                RunBinding::new(1, [7u8; 32]).unwrap(),
+                GuestChannelTransport::Guestfwd,
+            )
             .unwrap();
         assert_eq!(status.listener_port, Some(port));
         assert!(status.is_listening());
@@ -5027,7 +5452,11 @@ mod tests {
             .expect("release must drop the prepared listener");
         drop(probe);
         let status = service
-            .start(machine2, RunBinding::new(1, [8u8; 32]).unwrap())
+            .start_with_transport(
+                machine2,
+                RunBinding::new(1, [8u8; 32]).unwrap(),
+                GuestChannelTransport::Guestfwd,
+            )
             .unwrap();
         assert_eq!(status.listener_port, Some(port2));
         service.stop(machine2).unwrap();

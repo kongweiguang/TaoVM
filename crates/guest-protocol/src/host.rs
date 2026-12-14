@@ -49,7 +49,7 @@ use crate::pairing::{
 use crate::secure_store::SecureStore;
 use crate::session::{ChannelPolicy, Phase, PhaseTracker};
 use crate::tls::{self, PeerResolver, ServerPeerPolicy};
-use crate::transport::TlsChannel;
+use crate::transport::{PersistentServerStream, TlsChannel};
 use crate::version::{ProtocolRange, ProtocolVersion};
 use crate::wire::{
     Close, DataFrame, GuestFrame, Hello, HostFrame, Intent, PairingProof, PairingReceipt, Pong,
@@ -1066,6 +1066,64 @@ pub enum ServeOutcome {
     },
 }
 
+/// 宿主监听接受的原始 TCP 字节流。
+///
+/// QEMU 的 guestfwd chardev 在虚拟机启动时就提前连接宿主，并在来宾每次新建
+/// 逻辑 TCP 时复用同一条宿主 TCP；来宾关闭自己的 TCP 也不会转发 FIN。因此
+/// 适配器必须保有一条 `HostConnection`，由 [`HostAuthority::serve_next`] 或
+/// [`HostAuthority::serve_with_data_next`] 在同一字节流上串行处理多次 TLS 会话。
+/// `HostConnection` 不提供认证或跳过 TLS 的入口；每次会话仍执行完整证书校验、
+/// ALPN、Hello 与运行证明/配对证明。
+#[derive(Clone)]
+pub struct HostConnection {
+    stream: Arc<PersistentServerStream>,
+}
+
+impl HostConnection {
+    /// 包装一条已接受的 TCP 连接；保持阻塞模式并建立按 TLS 记录边界读取的缓冲。
+    pub fn new(tcp: std::net::TcpStream) -> ProtocolResult<Self> {
+        let stream = PersistentServerStream::new(tcp).map_err(ProtocolError::from)?;
+        Ok(Self {
+            stream: Arc::new(stream),
+        })
+    }
+
+    /// 等待下一次会话的 ClientHello，空闲期间用切片轮询停止标志。
+    ///
+    /// 真正等待发生在 `HostAuthority::serve*_next` 内部，避免允许调用方跳过
+    /// 首记录检查直接创建 TLS 状态机；返回的 `Instant` 是从首字节/已有缓冲
+    /// 起算的握手总 deadline，供持久 TLS 握手沿用。
+    fn wait_for_client_hello(
+        &self,
+        stop: &AtomicBool,
+        handshake_timeout: Duration,
+    ) -> ProtocolResult<Option<Instant>> {
+        self.stream.wait_for_client_hello(stop, handshake_timeout)
+    }
+
+    /// 上一次会话错误后，当前字节流是否仍停在完整 TLS 记录边界。
+    ///
+    /// 只有返回 `true` 时才能继续在同一连接上等待下一次会话；读到半条记录
+    /// 说明流已无法可靠重同步，调用方应关闭底层 TCP，让 QEMU chardev 重连。
+    pub fn can_continue_after_error(&self) -> bool {
+        !self.stream.has_partial_record()
+    }
+}
+
+/// 一次 `HostAuthority` 服务调用的底层传输来源。
+///
+/// Direct 保留单连接单会话的既有语义（如测试/直接调用）；Persistent 复用一条
+/// `HostConnection` 并在会话之间保留原始未读 TLS 记录，供 QEMU guestfwd chardev
+/// 这类提前连接、串行重开 TLS 的字节流使用。两种路径共用同一套认证、配对与
+/// 会话状态机，不新增绕过授权的入口。
+enum ServerTransport<'a> {
+    Direct(std::net::TcpStream),
+    Persistent {
+        connection: &'a HostConnection,
+        handshake_deadline: Instant,
+    },
+}
+
 /// 宿主配对与连接权威。
 pub struct HostAuthority {
     identity: Arc<Identity>,
@@ -1451,6 +1509,33 @@ impl HostAuthority {
         self.serve_inner(tcp, stop, None)
     }
 
+    /// 在可跨会话复用的宿主连接上等待并处理下一次会话。
+    ///
+    /// 返回 `Ok(None)` 表示停止标志已置位或底层 TCP 干净关闭，尚未进入新的
+    /// TLS 会话；`Ok(Some(report))` 表示完成了一次配对或会话。空闲等待不计入
+    /// 握手超时，但每次真正握手仍受原 `handshake_timeout` 与 `frame_timeout`
+    /// 约束，且配对窗口在会话开始时重新读取，避免把启动时旧策略沿用到配对。
+    pub fn serve_next(
+        &self,
+        connection: &HostConnection,
+        stop: Arc<AtomicBool>,
+    ) -> ProtocolResult<Option<ServeReport>> {
+        let Some(handshake_deadline) =
+            connection.wait_for_client_hello(&stop, self.shared.policy.handshake_timeout)?
+        else {
+            return Ok(None);
+        };
+        self.serve_inner_transport(
+            ServerTransport::Persistent {
+                connection,
+                handshake_deadline,
+            },
+            stop,
+            None,
+        )
+        .map(Some)
+    }
+
     /// 接受一条已配对会话，并把认证后的应用数据交给处理器。
     ///
     /// 处理器只看到 P12 已认证事实与协商能力；数据面不能通过 Hello 自称
@@ -1462,6 +1547,33 @@ impl HostAuthority {
         handler: &mut dyn DataHandler,
     ) -> ProtocolResult<ServeReport> {
         self.serve_inner(tcp, stop, Some(handler))
+    }
+
+    /// 在持久宿主连接上完成下一次会话，并把认证后的数据交给同一处理器。
+    ///
+    /// 处理器只在整个底层 TCP 关闭或停止后释放；单次会话的 `on_open`/`on_close`
+    /// 仍由本次会话边界成对调用。会话失败时调用方按
+    /// [`HostConnection::can_continue_after_error`] 决定继续等待还是关闭 TCP。
+    pub fn serve_with_data_next(
+        &self,
+        connection: &HostConnection,
+        stop: Arc<AtomicBool>,
+        handler: &mut dyn DataHandler,
+    ) -> ProtocolResult<Option<ServeReport>> {
+        let Some(handshake_deadline) =
+            connection.wait_for_client_hello(&stop, self.shared.policy.handshake_timeout)?
+        else {
+            return Ok(None);
+        };
+        self.serve_inner_transport(
+            ServerTransport::Persistent {
+                connection,
+                handshake_deadline,
+            },
+            stop,
+            Some(handler),
+        )
+        .map(Some)
     }
 
     /// 接受一条已配对会话，只把已认证事实告知观察者。
@@ -1482,6 +1594,19 @@ impl HostAuthority {
         &self,
         tcp: std::net::TcpStream,
         stop: Arc<AtomicBool>,
+        handler: Option<&mut dyn DataHandler>,
+    ) -> ProtocolResult<ServeReport> {
+        self.serve_inner_transport(ServerTransport::Direct(tcp), stop, handler)
+    }
+
+    /// 在一次传输上执行完整会话状态机。
+    ///
+    /// Direct 与 Persistent 只在 TLS 接收端和收尾方式不同，认证、Hello/运行证明、
+    /// 配对窗口快照、数据面回调与并发计数完全共用，避免两条路径产生安全语义分叉。
+    fn serve_inner_transport(
+        &self,
+        transport: ServerTransport<'_>,
+        stop: Arc<AtomicBool>,
         mut handler: Option<&mut dyn DataHandler>,
     ) -> ProtocolResult<ServeReport> {
         let active = self
@@ -1501,12 +1626,24 @@ impl HostAuthority {
         };
         let config = tls::server_config(&self.identity, policy)?;
         let mut tracker = PhaseTracker::new();
-        let mut channel = TlsChannel::accept(
-            tcp,
-            config,
-            self.shared.policy.handshake_timeout,
-            self.shared.policy.frame_timeout,
-        )?;
+        let mut channel = match transport {
+            ServerTransport::Direct(tcp) => TlsChannel::accept(
+                tcp,
+                config,
+                self.shared.policy.handshake_timeout,
+                self.shared.policy.frame_timeout,
+            )?,
+            ServerTransport::Persistent {
+                connection,
+                handshake_deadline,
+            } => TlsChannel::accept_persistent(
+                Arc::clone(&connection.stream),
+                config,
+                stop.as_ref(),
+                handshake_deadline,
+                self.shared.policy.frame_timeout,
+            )?,
+        };
         tracker.transition(Phase::TcpConnected)?;
 
         let facts = channel.peer_facts()?;
@@ -1515,7 +1652,11 @@ impl HostAuthority {
             return self.deny(&mut channel, DenialReason::Busy);
         }
 
-        let first: GuestFrame = channel.recv()?;
+        let first: GuestFrame = recv_guest_until_stop(
+            &mut channel,
+            stop.as_ref(),
+            self.shared.policy.frame_timeout,
+        )?;
         let GuestFrame::Hello(hello) = first else {
             return self.deny(&mut channel, DenialReason::MalformedRequest);
         };
@@ -1576,6 +1717,7 @@ impl HostAuthority {
                 peer,
                 protocol,
                 capabilities,
+                stop.as_ref(),
             ),
             crate::wire::Intent::Connect => self.handle_connect(
                 &mut channel,
@@ -1585,7 +1727,7 @@ impl HostAuthority {
                 &exporter,
                 protocol,
                 capabilities,
-                stop,
+                Arc::clone(&stop),
                 handler.take(),
             ),
         }
@@ -1603,6 +1745,15 @@ impl HostAuthority {
         }));
         channel.close_after_rejection();
         Err(ProtocolError::Denied(reason))
+    }
+
+    /// 配对交换的停止闸门：服务停止后立即中止，不再等待下一帧或写入登记。
+    fn stop_requested(stop: &AtomicBool) -> ProtocolResult<()> {
+        if stop.load(Ordering::Relaxed) {
+            Err(ProtocolError::Closed(CloseReason::ServerShutdown))
+        } else {
+            Ok(())
+        }
     }
 
     /// 等发起续接请求的同一连接回执单次确认码，并等待本机用户批准/拒绝。
@@ -1811,6 +1962,7 @@ impl HostAuthority {
     }
 
     /// 完成配对握手。
+    #[allow(clippy::too_many_arguments)]
     fn handle_pair(
         &self,
         channel: &mut TlsChannel,
@@ -1819,7 +1971,9 @@ impl HostAuthority {
         peer: PeerIdentity,
         protocol: ProtocolVersion,
         capabilities: CapabilitySet,
+        stop: &AtomicBool,
     ) -> ProtocolResult<ServeReport> {
+        Self::stop_requested(stop)?;
         let now = Instant::now();
         let (info, unavailable) = {
             let book = lock(&self.shared.pairing);
@@ -1865,13 +2019,19 @@ impl HostAuthority {
             },
         ))?;
 
-        let proof: GuestFrame = match channel.recv() {
-            Ok(proof) => proof,
-            Err(error) => {
-                lock(&self.shared.pairing).consume_attempt();
-                return Err(error);
-            }
-        };
+        let proof: GuestFrame =
+            match recv_guest_until_stop(channel, stop, self.shared.policy.frame_timeout) {
+                Ok(proof) => proof,
+                Err(error)
+                    if matches!(&error, ProtocolError::Closed(CloseReason::ServerShutdown)) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    lock(&self.shared.pairing).consume_attempt();
+                    return Err(error);
+                }
+            };
         let GuestFrame::PairingProof(PairingProof { guest_proof }) = proof else {
             lock(&self.shared.pairing).consume_attempt();
             return self.deny(channel, DenialReason::MalformedRequest);
@@ -1884,6 +2044,7 @@ impl HostAuthority {
             }
         };
 
+        Self::stop_requested(stop)?;
         let exporter = channel.exporter()?;
         let confirmation = {
             let mut pairing = lock(&self.shared.pairing);
@@ -1926,6 +2087,7 @@ impl HostAuthority {
         // - 断线/崩溃发生在回执前时，宿主持久层没有任何变更，界面不会误显示
         //   “已配对”，也不会把我方旧指纹误撤销；
         // - 来宾只有在收到 `pairing_committed` 后才保存本地记录。
+        Self::stop_requested(stop)?;
         channel.send(&HostFrame::PairingGrant(crate::wire::PairingGrant {
             pairing_id,
             host_proof: to_hex(&host_proof),
@@ -1938,13 +2100,18 @@ impl HostAuthority {
             },
         }))?;
 
-        let receipt: GuestFrame = match channel.recv() {
-            Ok(receipt) => receipt,
-            Err(_) => {
-                // 包括帧超时与对端断开：都不能登记。
-                return self.deny(channel, DenialReason::PairingNotConfirmed);
-            }
-        };
+        Self::stop_requested(stop)?;
+        let receipt: GuestFrame =
+            match recv_guest_until_stop(channel, stop, self.shared.policy.frame_timeout) {
+                Ok(receipt) => receipt,
+                Err(ProtocolError::Closed(CloseReason::ServerShutdown)) => {
+                    return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
+                }
+                Err(_) => {
+                    // 包括帧超时与对端断开：都不能登记。
+                    return self.deny(channel, DenialReason::PairingNotConfirmed);
+                }
+            };
         let GuestFrame::PairingReceipt(PairingReceipt { receipt_proof }) = receipt else {
             return self.deny(channel, DenialReason::PairingNotConfirmed);
         };
@@ -1960,6 +2127,7 @@ impl HostAuthority {
             return self.deny(channel, DenialReason::PairingNotConfirmed);
         }
 
+        Self::stop_requested(stop)?;
         if let Err(error) = self.register_guest_confirmed(record, &revocations_before) {
             let reason = error.denial_reason();
             return self.deny(channel, reason);
@@ -2017,7 +2185,11 @@ impl HostAuthority {
             Err(reason) => return self.deny(channel, reason),
         };
 
-        let open = match channel.recv::<GuestFrame>()? {
+        let open = match recv_guest_until_stop(
+            channel,
+            stop.as_ref(),
+            self.shared.policy.frame_timeout,
+        )? {
             GuestFrame::SessionOpen(open) => open,
             _ => {
                 return self.deny(channel, DenialReason::MalformedRequest);
@@ -2336,20 +2508,58 @@ fn close_gracefully(channel: &mut TlsChannel, reason: CloseReason) {
     channel.shutdown();
 }
 
+/// 带停止轮询的来宾帧读取：总等待不超过 `timeout`，每 100ms 切片检查停止。
+///
+/// 配对交换与连接打开阶段可能等待对端帧；固定一次 `frame_timeout` 读取会让
+/// 服务停止被拖到 10 秒，且对端滴灌半帧时无法及时退出。这里保持原总超时语义，
+/// 只把等待拆成有界切片并在每片前检查 `stop`；帧缓冲仍由 `TlsChannel` 保留。
+fn recv_guest_until_stop(
+    channel: &mut TlsChannel,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> ProtocolResult<GuestFrame> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ProtocolError::Timeout { stage: "frame" });
+        }
+        let slice = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100))
+            .max(Duration::from_millis(1));
+        channel.set_io_timeout(slice)?;
+        match channel.recv::<GuestFrame>() {
+            Ok(frame) => {
+                channel.set_io_timeout(timeout)?;
+                return Ok(frame);
+            }
+            Err(ProtocolError::Timeout { stage: "frame" }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::crypto::{
-        GUEST_PROOF_DOMAIN, PairingToken, RunCredentialKey, SealedRunCredential, pairing_proof,
+        EXPORTER_LABEL, GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, PairingToken, RunCredentialKey,
+        SealedRunCredential, pairing_proof, verify_pairing_proof,
     };
     use crate::pairing::{PairingTranscript, PairingTranscriptInput};
     use crate::secure_store::{MemorySecureStore, StoreError};
     use crate::session::HeartbeatPolicy;
     use crate::tls::{self, ClientPeerPolicy};
-    use crate::transport::TlsChannel;
-    use crate::wire::{PairingGrant, PairingProof, PairingReceipt};
+    use crate::transport::{TlsChannel, read_frame_buffered, write_frame};
+    use crate::wire::{Close, PairingGrant, PairingProof, PairingReceipt, Ping, Pong, SessionOpen};
     use rustls::pki_types::ServerName;
+    use rustls::{ClientConnection, StreamOwned};
+    use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
@@ -2673,6 +2883,463 @@ mod tests {
             .unwrap();
             key.open(&self.transcript, &sealed).unwrap()
         }
+    }
+
+    /// 创建一条不在握手失败时 panic 的原始客户端 TLS 状态机。
+    ///
+    /// 与 `open_raw_tls` 相同借用 `&TcpStream`，供“首次未开配对窗口被拒、同一
+    /// 原始 TCP 第二次重试成功”的回归消费 Tls alert 而不断开底层连接。
+    fn raw_tls_stream<'a>(
+        tcp: &'a TcpStream,
+        guest: &Identity,
+    ) -> StreamOwned<ClientConnection, &'a TcpStream> {
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let config = tls::client_config(guest, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let server_name = ServerName::try_from("taovm-guest-test").unwrap();
+        let connection = ClientConnection::new(config, server_name).unwrap();
+        StreamOwned::new(connection, tcp)
+    }
+
+    /// 在一条保持打开的客户端 TCP 上开启一次独立 TLS 会话。
+    ///
+    /// 与 `TlsChannel::connect` 不同，这里借用 `&TcpStream` 且不关闭它，用来模拟
+    /// QEMU guestfwd chardev 在来宾每次新建逻辑 TCP 后复用同一条宿主流。
+    fn open_raw_tls<'a>(
+        tcp: &'a TcpStream,
+        guest: &Identity,
+    ) -> StreamOwned<ClientConnection, &'a TcpStream> {
+        let mut stream = raw_tls_stream(tcp, guest);
+        stream.flush().unwrap();
+        stream
+    }
+
+    /// 在原始 TLS 流上发送一帧，用于同一条 TCP 上的多会话回归。
+    fn raw_send<T: serde::Serialize>(
+        stream: &mut StreamOwned<ClientConnection, &TcpStream>,
+        frame: &T,
+    ) {
+        write_frame(stream, frame).unwrap();
+    }
+
+    /// 从原始 TLS 流接收一帧，保留与生产端相同的长度上限与错误分类。
+    fn raw_recv<T: serde::de::DeserializeOwned>(
+        stream: &mut StreamOwned<ClientConnection, &TcpStream>,
+    ) -> T {
+        read_frame_buffered(stream, &mut Vec::new()).unwrap()
+    }
+
+    /// 导出当前原始客户端 TLS 会话的通道绑定材料。
+    fn raw_exporter(stream: &mut StreamOwned<ClientConnection, &TcpStream>) -> [u8; 32] {
+        let mut output = [0u8; 32];
+        stream
+            .conn
+            .export_keying_material(&mut output, EXPORTER_LABEL, None)
+            .unwrap();
+        output
+    }
+
+    /// 回归：QEMU guestfwd chardev 提前连接、合法冷启超过 10 秒、首次 TLS
+    /// 被拒后第二次重试、拒绝后重试、配对后立即建立会话都在同一 TCP 上完成。
+    ///
+    /// 旧实现把每次 accept 当成一次 TLS：空闲按握手超时断开，配对结束关闭 TCP
+    /// 或写出 close_notify，下一个来宾逻辑连接会落进重连窗口或读到旧记录。这里
+    /// 用真实回环 TCP + 真实 rustls 在一条连接上依次走：
+    /// 1. 连接空置超过默认 10 秒握手超时（模拟冷启时 chardev 已提前连入）；
+    /// 2. 未开配对窗口尝试 TLS，主机以 secure_channel_failed/peer_rejected 拒绝，
+    ///    流仍保持可重试；
+    /// 3. 开窗后用错误配对码得到协议拒绝，流仍可继续；
+    /// 4. 正确配对码完成配对，宿主不关闭 TCP；
+    /// 5. 同一流上新的 TLS 会话带运行证明与配对标识成功建立会话并完成心跳/关闭。
+    #[test]
+    fn persistent_host_connection_survives_idle_rejection_pair_and_session() {
+        let target = Uuid::new_v4();
+        let secret = RunSecret::generate().unwrap();
+        let policy = ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+            handshake_timeout: Duration::from_secs(10),
+            frame_timeout: Duration::from_secs(2),
+            pairing: crate::pairing::PairingPolicy {
+                ttl: Duration::from_secs(60),
+                max_attempts: 3,
+            },
+            max_concurrent_connections: 2,
+        };
+        let authority = Arc::new(
+            HostAuthority::open(
+                Uuid::from_u128(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c836),
+                target,
+                7,
+                secret.clone(),
+                Box::new(FlakyStore::new()),
+                policy,
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rejected_tx, rejected_rx) = std::sync::mpsc::channel();
+        let server_authority = Arc::clone(&authority);
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let connection = HostConnection::new(tcp).unwrap();
+            let unpaired = server_authority.serve_next(&connection, Arc::clone(&server_stop));
+            assert!(matches!(
+                unpaired,
+                Err(ProtocolError::Tls {
+                    stage: "handshake",
+                    ..
+                })
+            ));
+            assert!(connection.can_continue_after_error());
+            rejected_tx.send(()).unwrap();
+            let rejected = server_authority.serve_next(&connection, Arc::clone(&server_stop));
+            assert!(matches!(
+                rejected,
+                Err(ProtocolError::Denied(DenialReason::PairingTokenMismatch))
+            ));
+            assert!(connection.can_continue_after_error());
+            let paired = server_authority
+                .serve_next(&connection, Arc::clone(&server_stop))
+                .unwrap()
+                .expect("pair session");
+            assert!(matches!(paired.outcome, ServeOutcome::Paired { .. }));
+            let session = server_authority
+                .serve_next(&connection, Arc::clone(&server_stop))
+                .unwrap()
+                .expect("connect session");
+            assert!(matches!(
+                session.outcome,
+                ServeOutcome::SessionClosed {
+                    reason: CloseReason::ClientClosed
+                }
+            ));
+            server_authority.paired_guests().len()
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let guest = Identity::generate(IdentityRole::Guest, target).unwrap();
+        // 比默认 10 秒握手超时更长：模拟 QEMU 在来宾冷启前就预连接 chardev。
+        thread::sleep(Duration::from_millis(10_300));
+
+        // 首次 TLS 尝试发生在配对窗口未开启时：主机以 secure_channel_failed 拒绝，
+        // 来宾侧表现为 peer_rejected_channel；消费完 Tls alert 后保持同一 TCP。
+        let mut stream = raw_tls_stream(&tcp, &guest);
+        let handshake = stream.flush();
+        rejected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if handshake.is_ok() {
+            let mut rx = Vec::new();
+            let _ = read_frame_buffered::<_, HostFrame>(&mut stream, &mut rx);
+        }
+        drop(stream);
+
+        let wrong = PairingToken::generate().unwrap();
+        let token = PairingToken::generate().unwrap();
+        authority.arm_pairing(token.clone()).unwrap();
+
+        // 二次重试：错误配对码 → SessionDenied；发送 close_notify 模拟旧来宾逻辑
+        // TCP 关闭，但 QEMU chardev 不向宿主转发 FIN。
+        let mut stream = open_raw_tls(&tcp, &guest);
+        let exporter = raw_exporter(&mut stream);
+        let nonce = to_hex(&random_nonce().unwrap());
+        raw_send(
+            &mut stream,
+            &GuestFrame::Hello(Hello {
+                intent: Intent::Pair,
+                versions: ProtocolRange::CURRENT,
+                capabilities: CapabilityOffer::implemented(),
+                machine_uuid: guest.machine_uuid(),
+                fingerprint: guest.fingerprint().clone(),
+                client_nonce: nonce.clone(),
+                run_proof: None,
+                refresh: None,
+            }),
+        );
+        let challenge = match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::PairingChallenge(challenge) => challenge,
+            other => panic!("expected pairing challenge, got {other:?}"),
+        };
+        let transcript = PairingTranscript::new(PairingTranscriptInput {
+            protocol: challenge.protocol,
+            pairing_id: challenge.pairing_id,
+            session_id: challenge.session_id,
+            host: &challenge.host,
+            guest: &guest.peer_identity(),
+            host_generation: challenge.host_generation,
+            host_nonce: &challenge.host_nonce,
+            guest_nonce: &nonce,
+            capabilities: &challenge.capabilities,
+        });
+        let transcript_bytes = transcript.to_bytes().unwrap();
+        let bad_proof =
+            pairing_proof(&wrong, &exporter, GUEST_PROOF_DOMAIN, &transcript_bytes).unwrap();
+        raw_send(
+            &mut stream,
+            &GuestFrame::PairingProof(PairingProof {
+                guest_proof: to_hex(&bad_proof),
+            }),
+        );
+        match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::SessionDenied(denied) => {
+                assert_eq!(denied.reason, DenialReason::PairingTokenMismatch);
+            }
+            other => panic!("expected pairing denial, got {other:?}"),
+        }
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+        drop(stream);
+
+        // 会话 2：同一配对窗口内正确码配对成功；随后发送协议 Close + close_notify，
+        // 与 `taovm-tools` 配对结束后的行为一致，但不关闭底层 TCP。
+        let mut stream = open_raw_tls(&tcp, &guest);
+        let exporter = raw_exporter(&mut stream);
+        let nonce = to_hex(&random_nonce().unwrap());
+        raw_send(
+            &mut stream,
+            &GuestFrame::Hello(Hello {
+                intent: Intent::Pair,
+                versions: ProtocolRange::CURRENT,
+                capabilities: CapabilityOffer::implemented(),
+                machine_uuid: guest.machine_uuid(),
+                fingerprint: guest.fingerprint().clone(),
+                client_nonce: nonce.clone(),
+                run_proof: None,
+                refresh: None,
+            }),
+        );
+        let challenge = match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::PairingChallenge(challenge) => challenge,
+            other => panic!("expected pairing challenge, got {other:?}"),
+        };
+        let transcript = PairingTranscript::new(PairingTranscriptInput {
+            protocol: challenge.protocol,
+            pairing_id: challenge.pairing_id,
+            session_id: challenge.session_id,
+            host: &challenge.host,
+            guest: &guest.peer_identity(),
+            host_generation: challenge.host_generation,
+            host_nonce: &challenge.host_nonce,
+            guest_nonce: &nonce,
+            capabilities: &challenge.capabilities,
+        });
+        let transcript_bytes = transcript.to_bytes().unwrap();
+        let proof =
+            pairing_proof(&token, &exporter, GUEST_PROOF_DOMAIN, &transcript_bytes).unwrap();
+        raw_send(
+            &mut stream,
+            &GuestFrame::PairingProof(PairingProof {
+                guest_proof: to_hex(&proof),
+            }),
+        );
+        let grant: PairingGrant = match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::PairingGrant(grant) => grant,
+            other => panic!("expected pairing grant, got {other:?}"),
+        };
+        let expected_host =
+            pairing_proof(&token, &exporter, HOST_PROOF_DOMAIN, &transcript_bytes).unwrap();
+        assert!(verify_pairing_proof(
+            &expected_host,
+            &from_hex(&grant.host_proof).unwrap()
+        ));
+        let key = RunCredentialKey::derive(&token, &exporter).unwrap();
+        let sealed = SealedRunCredential::from_hex(
+            &grant.run_credential.nonce,
+            &grant.run_credential.ciphertext,
+        )
+        .unwrap();
+        let decrypted = key.open(&transcript_bytes, &sealed).unwrap();
+        assert_eq!(decrypted.as_bytes(), secret.as_bytes());
+        let receipt = key.receipt(&transcript_bytes, &secret).unwrap();
+        raw_send(
+            &mut stream,
+            &GuestFrame::PairingReceipt(PairingReceipt {
+                receipt_proof: to_hex(&receipt),
+            }),
+        );
+        let committed = match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::PairingCommitted(committed) => committed,
+            other => panic!("expected pairing committed, got {other:?}"),
+        };
+        assert_eq!(committed.pairing_id, challenge.pairing_id);
+        raw_send(
+            &mut stream,
+            &GuestFrame::Close(Close {
+                reason: CloseReason::ClientClosed,
+            }),
+        );
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+        drop(stream);
+
+        // 会话 3：同一原始 TCP 上立即建立运行会话，提交运行证明与配对标识。
+        let mut stream = open_raw_tls(&tcp, &guest);
+        let exporter = raw_exporter(&mut stream);
+        let nonce = to_hex(&random_nonce().unwrap());
+        let transcript = RunProofTranscript {
+            intent: Intent::Connect,
+            machine_uuid: guest.machine_uuid(),
+            client_nonce: nonce.clone(),
+        };
+        let proof = run_proof(&secret, &exporter, &transcript.to_bytes().unwrap()).unwrap();
+        raw_send(
+            &mut stream,
+            &GuestFrame::Hello(Hello {
+                intent: Intent::Connect,
+                versions: ProtocolRange::CURRENT,
+                capabilities: CapabilityOffer::implemented(),
+                machine_uuid: guest.machine_uuid(),
+                fingerprint: guest.fingerprint().clone(),
+                client_nonce: nonce,
+                run_proof: Some(to_hex(&proof)),
+                refresh: None,
+            }),
+        );
+        raw_send(
+            &mut stream,
+            &GuestFrame::SessionOpen(SessionOpen {
+                pairing_id: committed.pairing_id,
+                machine_uuid: guest.machine_uuid(),
+                fingerprint: guest.fingerprint().clone(),
+            }),
+        );
+        match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::SessionAccept(_) => {}
+            other => panic!("expected session accept, got {other:?}"),
+        }
+        raw_send(&mut stream, &GuestFrame::Ping(Ping { seq: 7 }));
+        match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::Pong(Pong { seq }) => assert_eq!(seq, 7),
+            other => panic!("expected pong, got {other:?}"),
+        }
+        raw_send(
+            &mut stream,
+            &GuestFrame::Close(Close {
+                reason: CloseReason::ClientClosed,
+            }),
+        );
+        match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::Close(Close { reason }) => assert_eq!(reason, CloseReason::ClientClosed),
+            other => panic!("expected host close, got {other:?}"),
+        }
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+        drop(stream);
+        drop(tcp);
+        assert_eq!(server.join().unwrap(), 1);
+        assert_eq!(authority.paired_guests().len(), 1);
+    }
+
+    /// 回归：配对交换中置位 `stop` 必须在一个 IO 切片内中止且不得写入注册表。
+    ///
+    /// 旧实现在等待回执时阻塞完整 `frame_timeout`，停止后仍可能完成登记；
+    /// 这里在收到 `pairing_grant` 后不送回执并立即停止，验证服务在短切片内
+    /// 返回停止错误、未产生已配对记录，且未放宽 TLS/令牌认证。
+    #[test]
+    fn persistent_pairing_stop_aborts_before_registration_and_is_bounded() {
+        let target = Uuid::new_v4();
+        let secret = RunSecret::generate().unwrap();
+        let policy = ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+            handshake_timeout: Duration::from_secs(2),
+            frame_timeout: Duration::from_secs(5),
+            pairing: crate::pairing::PairingPolicy {
+                ttl: Duration::from_secs(60),
+                max_attempts: 3,
+            },
+            max_concurrent_connections: 2,
+        };
+        let authority = Arc::new(
+            HostAuthority::open(
+                Uuid::from_u128(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c837),
+                target,
+                7,
+                secret.clone(),
+                Box::new(FlakyStore::new()),
+                policy,
+            )
+            .unwrap(),
+        );
+        let token = PairingToken::generate().unwrap();
+        authority.arm_pairing(token.clone()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server_authority = Arc::clone(&authority);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let connection = HostConnection::new(tcp).unwrap();
+            let outcome = server_authority.serve_next(&connection, server_stop);
+            result_tx.send(outcome).unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let guest = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let mut stream = open_raw_tls(&tcp, &guest);
+        let exporter = raw_exporter(&mut stream);
+        let nonce = to_hex(&random_nonce().unwrap());
+        raw_send(
+            &mut stream,
+            &GuestFrame::Hello(Hello {
+                intent: Intent::Pair,
+                versions: ProtocolRange::CURRENT,
+                capabilities: CapabilityOffer::implemented(),
+                machine_uuid: guest.machine_uuid(),
+                fingerprint: guest.fingerprint().clone(),
+                client_nonce: nonce.clone(),
+                run_proof: None,
+                refresh: None,
+            }),
+        );
+        let challenge = match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::PairingChallenge(challenge) => challenge,
+            other => panic!("expected pairing challenge, got {other:?}"),
+        };
+        let transcript = PairingTranscript::new(PairingTranscriptInput {
+            protocol: challenge.protocol,
+            pairing_id: challenge.pairing_id,
+            session_id: challenge.session_id,
+            host: &challenge.host,
+            guest: &guest.peer_identity(),
+            host_generation: challenge.host_generation,
+            host_nonce: &challenge.host_nonce,
+            guest_nonce: &nonce,
+            capabilities: &challenge.capabilities,
+        });
+        let transcript_bytes = transcript.to_bytes().unwrap();
+        let proof =
+            pairing_proof(&token, &exporter, GUEST_PROOF_DOMAIN, &transcript_bytes).unwrap();
+        raw_send(
+            &mut stream,
+            &GuestFrame::PairingProof(PairingProof {
+                guest_proof: to_hex(&proof),
+            }),
+        );
+        match raw_recv::<HostFrame>(&mut stream) {
+            HostFrame::PairingGrant(_) => {}
+            other => panic!("expected pairing grant before stop, got {other:?}"),
+        }
+        let started = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let outcome = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pairing stop was not bounded");
+        assert!(matches!(
+            outcome,
+            Err(ProtocolError::Closed(CloseReason::ServerShutdown))
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "pairing stop took {:?}",
+            started.elapsed()
+        );
+        assert!(authority.paired_guests().is_empty());
+        server.join().unwrap();
+        drop(stream);
+        drop(tcp);
     }
 
     /// 启动一条真实 TLS 连接并完成到 pairing_grant 的握手。

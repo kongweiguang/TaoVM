@@ -21,6 +21,26 @@ QEMU/EDK2**。主控已在隔离验收环境通过产品 Manager 完成真实 Ub
 互通页主动开启配对并在来宾终端输入一次性码；真实 QEMU `guestfwd` 行为、固定
 只读光驱挂载与真实 Ubuntu 来宾配对尚未运行验收，代码与离线测试通过不代表可用。
 
+本轮继续根治真实 Ubuntu 来宾首次配对的握手超时：QEMU `guestfwd` chardev 会在
+虚拟机启动时提前连接固定宿主端口，且来宾关闭逻辑 TCP 不向宿主转发 FIN；只有
+本进程已登记的受控 Ubuntu Continue+Tools `(machine, generation)` 使用
+`HostConnection` 串行复用 TLS 会话。管理器与宿主适配器共享该登记表，每次
+启动/重连都按当前受控运行事实显式选择模式：停止通道后同代次重连仍保持
+guestfwd，`prepare_listener` 只解决固定端口时序；停机、启动失败清理、新代次、
+普通直连与其它机器都回退 Direct，同代次/同秘密模式变化会重建通道。直连保持
+原有单次连接/宿主关闭语义。未认证
+空闲以 100ms 切片等待并受 120 秒总上限约束（冷启超过 10 秒仍可握手，超时/EOF/
+停止后关闭并释放唯一准入槽位）；首字节后的半包补齐、旧记录丢弃（最多 8 条）
+与 TLS 握手共用 `handshake_timeout` 总 deadline；每个切片与配对登记前检查停止
+标志，关闭与配对中止有界。读到 ClientHello 后才按实时配对窗口选择
+`AnyValidSelfSigned`/`Known` 并保持全部证书、ALPN、Hello/运行证明、一次性码与
+撤销校验；按 TLS 记录边界缓冲，流对齐的协议拒绝、`PeerClosed` 与 TLS 握手期
+拒绝可继续重试（首次未开窗被拒后同流第二次重试可成功），流不对齐或其它错误
+关闭 TCP 由 QEMU 重连清场。单条 guestfwd 流不能被 SLIRP 并发复用，Tools 配对
+与会话保持串行；Linux 纯文本控制台配对提示改为简洁 ASCII
+`TaoVM pairing code (hidden input, Enter): `。这些改动仍受 `restrict=on`、固定
+端点/端口、TLS/白名单与一次性码约束，离线回归通过不等于真实 QEMU/来宾已验收。
+
 ## 1. 入口与可做/不可做
 
 概览页的 Ubuntu 卡片是唯一动作入口（`WorkbenchBackend::ubuntu_install_status`
@@ -198,7 +218,21 @@ Tools ISO 时上述两行完全不出现（不隐式挂载），试用/安装也
 其中 `<固定宿主端口>` 由宿主 `GuestChannelService` 在启动前预绑定并持久化
 （只绑 `127.0.0.1`，避开这台机器配置的端口转发；预绑定监听尚未安装宿主权威与
 配对窗口）；不允许 `hostfwd`、别的 guestfwd 地址/端口、别的 chardev 主机或重放
-任意网络参数。固定 virtio 网卡使用固定 MAC 保持来宾硬件身份稳定，空 `romfile=`
+任意网络参数。QEMU chardev 在虚拟机启动时就会提前连接该端口；只有本进程已
+登记受控的 Ubuntu Continue+Tools 运行代次显式选择 guestfwd 传输，并在每次
+停止通道后的同代次重连重新核对登记（停机/失败清理后立即回退 Direct）；该通道
+对持久字节流按串行 TLS 会话处理：未认证空闲以 100ms 切片
+等待并受 120 秒总上限约束（冷启超过 10 秒仍可握手，超时关闭并释放唯一槽位），
+首字节后半包补齐、旧记录跳过与 TLS 握手共用 `handshake_timeout` 总期限，停止/
+关闭有界；读到首个 ClientHello 后才按实时配对窗口套用 TLS 策略。配对成功或
+`ClientClosed` 不写 close_notify、不关闭共享 TCP，下一次来宾逻辑 TCP（`open_session`）
+可在同一流立即握手；旧会话残留的非 Handshake 记录由下一次会话前有界重同步跳过。
+协议级拒绝、正常 TLS 关闭与流对齐的 TLS 握手期拒绝保留流可重试（首次未开窗
+被拒后的同流第二次重试可成功）；流不对齐或 TLS/IO/超时错误关闭 TCP，让
+`reconnect-ms=1000` 重连丢弃可能残留的半会话或服务端告警记录。Linux 纯文本
+控制台配对提示固定为简洁 ASCII
+`TaoVM pairing code (hidden input, Enter): `。直连通道不受此持久化影响，仍由宿主
+按单次会话关闭 TCP。固定 virtio 网卡使用固定 MAC 保持来宾硬件身份稳定，空 `romfile=`
 显式禁用网卡与网络启动 ROM（不引用 `pxe-virtio.rom`/`efi-virtio.rom`，不引入
 外部固件）；默认 Linux x64 配置仍是「断开」网络，只有主动启用受限通道的 Continue
 才带这张网卡。生成后会按白名单再
@@ -407,6 +441,19 @@ P12/P20 A/C 本轮在隔离副本只跑离线定向测试（不运行真实 QEMU
   `cargo fmt --all -- --check` 与 `cargo clippy --locked --offline -j 2 --workspace
   --all-targets -- -D warnings`、`cargo xtask architecture` 通过。
 
+本轮路线修复独立审查返工离线复核（仍不运行真实 QEMU/GUI、不联网）：
+`cargo test --locked --offline -j 2 -p guest-protocol -p taovm-guest-host -p taovm-tools`
+通过：`guest-protocol` 94 项单元 + 43 项 loopback、`taovm-guest-host` 72 项、
+`taovm-tools` 71 项；新增回归覆盖超过 10 秒冷启空闲后握手、首次未开窗 TLS
+拒绝后同一流第二次重试成功（主机 `secure_channel_failed`/来宾
+`peer_rejected_channel` 路径仍不绕过认证）、配对交换中 stop 在一秒内中止且不
+登记、首字节半包/旧记录滴灌总 deadline、首条完整 ClientHello 后握手 stop
+有界，以及原有空闲不记超时与停止上界；`cargo test --locked --offline -j 2 -p
+taovm-ui --lib ubuntu` 7 项通过，`cargo fmt --all -- --check` 与
+`cargo clippy --locked --offline -j 2 -p guest-protocol -p taovm-guest-host -p
+taovm-tools -p taovm-ui --all-targets -- -D warnings` 通过。本轮未运行 workspace
+全量检查与真实来宾验收。
+
 此前基线记录（主控/前轮）：`cargo fmt --all -- --check`、
 `cargo clippy --workspace --all-targets --offline -- -D warnings`、
 `cargo xtask architecture`、各包定向测试与真实 Ubuntu 安装/冷启动验收。
@@ -437,7 +484,12 @@ P12/P20 A/C 本轮在隔离副本只跑离线定向测试（不运行真实 QEMU
   产品启动共用同一 schema 2 完整校验）及 `cargo xtask linux-media` 提供；
   详见 [Linux Tools 与只读介质](LinuxTools与只读介质.md)。
 - Ubuntu Continue+Tools 固定 `guestfwd + restrict=on` 与只读介质挂载仅通过参数白名单、
-  预绑定端口时序、领域授权与合成/回环回归。真实 QEMU 是否接受 `guestfwd/restrict/
+  预绑定端口时序、领域授权与合成/回环回归；宿主路由回归覆盖停止通道→同代次
+  重连仍为 guestfwd、停机/失败清理/新代次/普通直连/其它机器回退 Direct；
+  持久流回归覆盖 QEMU chardev 提前连接的空闲冷启等待、协议拒绝后重试、配对
+  结束立即在同一条原始 TCP 上重新握手建立会话/心跳/关闭，以及停止不被空闲
+  等待阻塞；这些回环证据不替代
+  真实 QEMU 参数、真实 QEMU 是否接受 `guestfwd/restrict/
   ipv6=off/channel` 与固定只读光驱组合、是否只通指定宿主回环端口并阻断外网/LAN/其它
   宿主服务、真实 Ubuntu 来宾能否挂载 Rock Ridge、经该端点完成 TLS 配对与 `guest_exec`、
   关机/重启后监听与授权是否清理干净，均未实测；验收探针与真实来宾验证由主控独立进行。

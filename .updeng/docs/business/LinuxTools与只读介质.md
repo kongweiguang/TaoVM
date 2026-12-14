@@ -15,6 +15,16 @@ Linux 平台安全存储与只读介质制作/校验；后续整合已把同一�
   `/dev/tty`），配置只从 stdin 读取且严格拒绝 `run_secret`/`token`/
   `pairing_code` 等秘密字段；没有终端会在认证前以
   `protected_input_required` 失败，不回退到可见输入、参数、环境变量或文件。
+  终端提示固定为简洁 ASCII `TaoVM pairing code (hidden input, Enter): `，
+  不依赖 Linux 纯文本控制台的 CJK 字库，避免中文提示乱码影响秘密输入。
+  宿主侧只对本进程已登记的受控 Ubuntu Continue+Tools 运行代次使用同一 TCP 上的
+  串行 TLS 会话；管理器与宿主适配器共享 `(machine, generation)` 登记，每次启动/
+  重连都按当前受控事实显式选择（停止通道后同代次重连仍为 guestfwd，停机/失败
+  清理/新代次/普通直连/其它机器回退 Direct，`prepare_listener` 只预留端口）。
+  单通道准入 1、未认证空闲 120 秒总上限且 100ms 切片检查停止、首字节后半包/
+  丢弃记录/握手共用 handshake_timeout 总期限、停止在配对登记前有界生效；
+  协议/TLS 握手期拒绝可同流重试。直连保持原样，该路线已补真实回环/合成
+  回归（含停止通道后重连与模式回退），但真实 QEMU/SLIRP 验收仍待主控执行。
 - `peer_transport` 仅新增并接受 `ubuntu_guestfwd`：除回环外只允许固定端点
   **`10.0.2.100:47823`**（与任务 A 启动模板同步，别名或端口不符一律拒绝）；
   旧的 `guestfwd` 配置名、`10.0.2.2`、其他 `10.0.2.x`/端口、局域网/公网/未指定

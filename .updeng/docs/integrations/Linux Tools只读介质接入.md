@@ -126,7 +126,15 @@ ISO 挂载后可用系统工具独立核对：
   外不得组/其他可写，直接父目录须属于当前用户或 root 粘滞共享目录；不满足时工具
   以 `transfer_directory_insecure` 拒绝。
 - 一次性配对码只由交互式终端在 `/dev/tty` 无回显输入；不能写进配置、参数、
-  环境变量、命令行或日志。Linux `--agent` 依赖的系统剪贴板与跨重启恢复尚未
+  环境变量、命令行或日志。提示语固定为简洁 ASCII `TaoVM pairing code
+  (hidden input, Enter): `，避免 Linux 纯文本控制台中文乱码；只有本进程已登记
+  受控的 Ubuntu Continue+Tools 运行代次使用串行 TLS 会话复用（每次启动/重连按
+  共享 `(machine, generation)` 登记重算，停止通道后同代次重连仍为 guestfwd，
+  停机/失败清理/新代次/普通直连/其它机器回退 Direct；准入 1、未认证空闲 120 秒总上限、
+  首字节后含半包/丢弃记录/握手共用 handshake_timeout 总期限、停止与登记有界），
+  直连保持原样；流对齐的协议拒绝、`PeerClosed` 与 TLS 握手期拒绝可同流重试，
+  流不对齐或其它错误关闭 TCP 由 QEMU 重连，仍要求完整 TLS/配对校验。
+  Linux `--agent` 依赖的系统剪贴板与跨重启恢复尚未
   验证，本契约不承诺其可用。
 
 ## 4. 产品整合接口与实测边界
