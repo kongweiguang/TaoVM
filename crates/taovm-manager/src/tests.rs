@@ -1169,10 +1169,30 @@ fn synthetic_ubuntu_iso(path: &PathBuf, release_line: &str, efi_file: &str) {
         put_record(pvd, 156, 20, 224, true, &[0]);
     }
     {
-        let terminator = &mut image[17 * BLOCK..18 * BLOCK];
+        // El Torito EFI boot record at sector 17, terminator at 18, catalog at
+        // 19. Directory data starts at 20; a valid EFI catalog entry is required
+        // for the reader to prove UEFI bootability.
+        let boot = &mut image[17 * BLOCK..18 * BLOCK];
+        boot[0] = 0;
+        boot[1..6].copy_from_slice(b"CD001");
+        boot[6] = 1;
+        boot[7..7 + 23].copy_from_slice(b"EL TORITO SPECIFICATION");
+        boot[71..75].copy_from_slice(&19_u32.to_le_bytes());
+        let terminator = &mut image[18 * BLOCK..19 * BLOCK];
         terminator[0] = 255;
         terminator[1..6].copy_from_slice(b"CD001");
         terminator[6] = 1;
+        let catalog = &mut image[19 * BLOCK..20 * BLOCK];
+        catalog[0] = 1;
+        catalog[1] = 0xEF;
+        catalog[4..14].copy_from_slice(b"TaoVM test");
+        catalog[30] = 0x55;
+        catalog[31] = 0xAA;
+        let sum = catalog[..32].chunks_exact(2).fold(0_u16, |acc, pair| {
+            acc.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]))
+        });
+        catalog[28..30].copy_from_slice(&0_u16.wrapping_sub(sum).to_le_bytes());
+        catalog[32] = 0x88;
     }
 
     // Root directory at sector 20.
@@ -1273,6 +1293,158 @@ fn synthetic_ubuntu_iso(path: &PathBuf, release_line: &str, efi_file: &str) {
     image[EFI_LBA * BLOCK..EFI_LBA * BLOCK + 512].fill(4);
     image[ISOLINUX_LBA * BLOCK..ISOLINUX_LBA * BLOCK + 512].fill(5);
 
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, &image).unwrap();
+}
+
+/// Builds one tiny structurally valid Windows 11 ISO for adapter tests. The WIM
+/// XML is UTF-16LE at offset 208 and the EFI boot catalog/file prove UEFI.
+fn synthetic_windows_iso(path: &PathBuf, arch_code: u32, build: u32) {
+    const BLOCK: usize = 2048;
+    fn both_u32(target: &mut [u8], offset: usize, value: u32) {
+        target[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        target[offset + 4..offset + 8].copy_from_slice(&value.to_be_bytes());
+    }
+    fn both_u16(target: &mut [u8], offset: usize, value: u16) {
+        target[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        target[offset + 2..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    fn record_len(name: &str) -> usize {
+        let raw = 33 + name.len();
+        raw + (raw % 2)
+    }
+    fn put_record(
+        target: &mut [u8],
+        position: usize,
+        lba: u32,
+        size: u32,
+        is_dir: bool,
+        name: &[u8],
+    ) -> usize {
+        let unpadded = 33 + name.len();
+        let length = unpadded + (unpadded % 2);
+        let record = &mut target[position..position + length];
+        record.fill(0);
+        record[0] = u8::try_from(length).expect("record length");
+        both_u32(record, 2, lba);
+        both_u32(record, 10, size);
+        record[18..25].copy_from_slice(&[124, 1, 1, 0, 0, 0, 0]);
+        record[25] = if is_dir { 0x02 } else { 0x00 };
+        both_u16(record, 28, 1);
+        record[32] = u8::try_from(name.len()).expect("name length");
+        record[33..33 + name.len()].copy_from_slice(name);
+        position + length
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\"?><WIM><IMAGE INDEX=\"1\"><NAME>Windows 11 Pro</NAME><WINDOWS><ARCH>{arch_code}</ARCH><EDITIONID>Professional</EDITIONID><INSTALLATIONTYPE>Client</INSTALLATIONTYPE><PRODUCTTYPE>WinNT</PRODUCTTYPE><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>{build}</BUILD><UBR>1742</UBR></VERSION></WINDOWS></IMAGE></WIM>"
+    );
+    let mut xml_bytes = vec![0xFF, 0xFE];
+    for unit in xml.encode_utf16() {
+        xml_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut wim = vec![0_u8; 208 + xml_bytes.len()];
+    wim[0..8].copy_from_slice(b"MSWIM\0\0\0");
+    wim[8..12].copy_from_slice(&208_u32.to_le_bytes());
+    wim[12..16].copy_from_slice(&0x0001_0D00_u32.to_le_bytes());
+    wim[40..42].copy_from_slice(&1_u16.to_le_bytes());
+    wim[42..44].copy_from_slice(&1_u16.to_le_bytes());
+    wim[44..48].copy_from_slice(&1_u32.to_le_bytes());
+    let xml_size = u64::try_from(xml_bytes.len()).expect("xml size");
+    wim[72..80].copy_from_slice(&xml_size.to_le_bytes());
+    wim[80..88].copy_from_slice(&208_u64.to_le_bytes());
+    wim[88..96].copy_from_slice(&xml_size.to_le_bytes());
+    wim[208..].copy_from_slice(&xml_bytes);
+
+    let install_lba = 24_usize;
+    let install_sectors = wim.len().div_ceil(BLOCK);
+    let efi_lba = install_lba + install_sectors;
+    let total_sectors = efi_lba + 1;
+    let mut image = vec![0_u8; total_sectors * BLOCK];
+    {
+        let pvd = &mut image[16 * BLOCK..17 * BLOCK];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[40..51].copy_from_slice(b"WINDOWS 11 ");
+        both_u32(pvd, 80, u32::try_from(total_sectors).expect("sectors"));
+        both_u16(pvd, 120, 1);
+        both_u16(pvd, 124, 1);
+        both_u16(pvd, 128, 2048);
+        put_record(pvd, 156, 20, 160, true, &[0]);
+    }
+    {
+        let boot = &mut image[17 * BLOCK..18 * BLOCK];
+        boot[0] = 0;
+        boot[1..6].copy_from_slice(b"CD001");
+        boot[6] = 1;
+        boot[7..7 + 23].copy_from_slice(b"EL TORITO SPECIFICATION");
+        boot[71..75].copy_from_slice(&19_u32.to_le_bytes());
+        let catalog = &mut image[19 * BLOCK..20 * BLOCK];
+        catalog[0] = 1;
+        catalog[1] = 0xEF;
+        catalog[4..14].copy_from_slice(b"TaoVM test");
+        catalog[30] = 0x55;
+        catalog[31] = 0xAA;
+        let sum = catalog[..32].chunks_exact(2).fold(0_u16, |acc, pair| {
+            acc.wrapping_add(u16::from_le_bytes([pair[0], pair[1]]))
+        });
+        catalog[28..30].copy_from_slice(&0_u16.wrapping_sub(sum).to_le_bytes());
+        catalog[32] = 0x88;
+    }
+    {
+        let term = &mut image[18 * BLOCK..19 * BLOCK];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 1;
+    }
+    let root_size =
+        u32::try_from(34 + 34 + record_len("SOURCES") + record_len("EFI")).expect("root size");
+    let sources_size = u32::try_from(34 + 34 + record_len("INSTALL.WIM;1")).expect("sources size");
+    let efi_size = u32::try_from(34 + 34 + record_len("BOOT")).expect("efi size");
+    let boot_size = u32::try_from(34 + 34 + record_len("BOOTX64.EFI;1")).expect("boot size");
+    {
+        let dir = &mut image[20 * BLOCK..21 * BLOCK];
+        let mut position = put_record(dir, 0, 20, root_size, true, &[0]);
+        position = put_record(dir, position, 20, root_size, true, &[1]);
+        position = put_record(dir, position, 21, sources_size, true, b"SOURCES");
+        put_record(dir, position, 22, efi_size, true, b"EFI");
+    }
+    {
+        let dir = &mut image[21 * BLOCK..22 * BLOCK];
+        let mut position = put_record(dir, 0, 21, sources_size, true, &[0]);
+        position = put_record(dir, position, 20, root_size, true, &[1]);
+        put_record(
+            dir,
+            position,
+            u32::try_from(install_lba).expect("install lba"),
+            u32::try_from(wim.len()).expect("wim len"),
+            false,
+            b"INSTALL.WIM;1",
+        );
+    }
+    {
+        let dir = &mut image[22 * BLOCK..23 * BLOCK];
+        let mut position = put_record(dir, 0, 22, efi_size, true, &[0]);
+        position = put_record(dir, position, 20, root_size, true, &[1]);
+        put_record(dir, position, 23, boot_size, true, b"BOOT");
+    }
+    {
+        let dir = &mut image[23 * BLOCK..24 * BLOCK];
+        let mut position = put_record(dir, 0, 23, boot_size, true, &[0]);
+        position = put_record(dir, position, 22, efi_size, true, &[1]);
+        put_record(
+            dir,
+            position,
+            u32::try_from(efi_lba).expect("efi lba"),
+            512,
+            false,
+            b"BOOTX64.EFI;1",
+        );
+    }
+    image[install_lba * BLOCK..install_lba * BLOCK + wim.len()].copy_from_slice(&wim);
+    image[efi_lba * BLOCK..efi_lba * BLOCK + 512].fill(4);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
@@ -1655,6 +1827,244 @@ fn stopped_machine_can_rebind_and_clear_image_to_release_references() {
     assert!(cleared.machine.spec().image.is_none());
     backend.remove_image(second_binding.reference_id).unwrap();
     assert!(second.exists());
+}
+
+// P20win: Windows 11 x64 ISO recognition, binding, persisted WIM/EFI evidence,
+// read-only preflight gaps (preview.3 EDK2 is not Windows firmware), and the
+// authorization-before-read gate.
+#[test]
+fn windows_iso_binds_windows_machine_and_preflight_lists_verified_component_gaps() {
+    use taovm_application::host::{FirmwareMode, Outcome, TpmFacts};
+    use taovm_application::{
+        WindowsComponentEvidence, WindowsHostFacts, WindowsInstallAuthorization,
+        WindowsInstallRequest, WindowsPreflightInput,
+    };
+    let root = TempRoot::new("windows-iso-bind");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("windows-11.iso");
+    synthetic_windows_iso(&source, 9, 26100);
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let concrete = manager.backend_handle();
+    let imported = import_image(backend.as_ref(), &source);
+    assert_eq!(
+        imported.record.container,
+        taovm_application::ImageContainer::Iso
+    );
+    assert_eq!(imported.record.platform, "Windows");
+    assert_eq!(imported.record.product_version, "Windows 11");
+    assert_eq!(imported.record.product_build, "26100.1742");
+    assert_eq!(imported.record.architecture_label(), "x86_64");
+    assert_eq!(imported.record.trust, taovm_domain::ImageTrust::Unverified);
+    let media = imported
+        .record
+        .windows_media
+        .as_ref()
+        .expect("windows media");
+    assert_eq!(media.format_label, "WIM");
+    assert_eq!(media.entry, "SOURCES/INSTALL.WIM");
+    assert_eq!(media.edition, "Windows 11 Pro");
+    assert!(media.is_windows_11);
+    assert_eq!(
+        imported.record.efi_boot_file.as_deref(),
+        Some("EFI/BOOT/BOOTX64.EFI")
+    );
+    assert_eq!(imported.record.boot_label().as_deref(), Some("UEFI"));
+    assert!(imported.record.rootfs_label().is_none());
+    assert!(
+        imported
+            .record
+            .windows_label()
+            .is_some_and(|label| label.contains("WIM") && label.contains("Windows 11 Pro"))
+    );
+    let binding = imported.record.binding.clone().expect("Windows binding");
+    assert_eq!(binding.family, GuestFamily::Windows);
+    assert_eq!(binding.architectures, vec![taovm_domain::ImageArch::X86_64]);
+    assert!(imported.record.is_selectable());
+
+    let machine = backend
+        .create_machine(with_binding(
+            spec(GuestFamily::Windows, "Windows 11 预检"),
+            binding.clone(),
+        ))
+        .unwrap();
+    let host = WindowsHostFacts {
+        firmware_mode: FirmwareMode::Uefi,
+        secure_boot: Outcome::available(true),
+        tpm: Outcome::available(TpmFacts {
+            present: true,
+            enabled: Some(true),
+            activated: Some(true),
+            spec_version: Some("2.0".to_owned()),
+            ready: true,
+            is_2_0: true,
+        }),
+        cpu_logical_threads: Some(16),
+        physical_available_mib: Some(16 * 1024),
+        commit_available_mib: Some(24 * 1024),
+        commit_limit_mib: Some(32 * 1024),
+        data_disk_free_bytes: Some(512 * 1024 * 1024 * 1024),
+        whpx_api_present: Some(true),
+        whpx_optional_feature: Some(taovm_application::host::FeatureState::Enabled),
+        note: None,
+    };
+    let result = concrete
+        .windows_preflight_with_facts(
+            &machine,
+            host.clone(),
+            WindowsComponentEvidence::none(),
+            None,
+        )
+        .unwrap();
+    assert!(result.supported);
+    assert!(result.image_ready);
+    assert!(!result.installable);
+    assert!(result.configuration_only);
+    assert!(result.installation_label.contains("未安装"));
+    assert_eq!(
+        result.image_digest_state,
+        taovm_application::WindowsImageDigestState::LocalDigest
+    );
+    assert!(result.image_trust_label.contains("已有本地"));
+    assert!(!result.image_trust_label.contains("已计算"));
+    for gap in &result.gaps {
+        assert!(!gap.next_step.contains("登记"), "{}", gap.next_step);
+        assert!(!gap.next_step.contains("注册"), "{}", gap.next_step);
+        assert!(!gap.next_step.contains("导入"), "{}", gap.next_step);
+    }
+    // The imported ISO has only a local-streamed SHA-256 (Unverified), so the
+    // source gate fails independently of the missing verified components.
+    let source = result
+        .checks
+        .iter()
+        .find(|check| check.id == "WIN-005")
+        .expect("source check");
+    assert_eq!(source.status, taovm_application::WindowsCheckStatus::Fail);
+    assert!(source.summary.contains("本地 SHA-256"));
+    assert!(result.gaps.iter().any(|gap| gap.id == "WIN-030"
+        && gap.summary.contains("preview.3")
+        && gap.summary.contains("EDK2")));
+    assert!(result.gaps.iter().any(|gap| gap.id == "WIN-031"));
+    assert!(result.gaps.iter().any(|gap| gap.id == "WIN-032"));
+    assert!(result.gaps.iter().any(|gap| gap.id == "WIN-040"));
+    // Complete authorization does not fill missing verified components.
+    let authorized = concrete
+        .windows_preflight_with_facts(
+            &machine,
+            host,
+            WindowsComponentEvidence::none(),
+            Some(WindowsInstallAuthorization::new(true, true, true)),
+        )
+        .unwrap();
+    assert!(authorized.install_authorized);
+    assert!(!authorized.installable);
+    assert!(!authorized.prerequisites_met);
+    let input = WindowsPreflightInput {
+        machine_id: machine.id(),
+        guest: machine.spec().guest,
+        host_platform: taovm_domain::HostPlatform::WindowsX64,
+        cpu_count: machine.spec().cpu_count,
+        memory_mib: machine.spec().memory_mib,
+        disk_gib: machine.spec().disk_gib,
+        image: None,
+        host: WindowsHostFacts::unmeasured("unused"),
+        components: WindowsComponentEvidence::none(),
+    };
+    let no_image = taovm_application::evaluate_windows_preflight(&input, None);
+    assert!(!no_image.installable);
+    assert_eq!(
+        no_image.image_digest_state,
+        taovm_application::WindowsImageDigestState::NotSelected
+    );
+    assert!(no_image.image_trust_label.contains("未选择"));
+    assert!(!no_image.image_trust_label.contains("已计算"));
+
+    // Missing authorization is rejected before reading even a nonexistent machine.
+    let error = backend
+        .start_windows_install(WindowsInstallRequest {
+            machine_id: taovm_domain::MachineId::new_v4(),
+            expected_revision: 0,
+            authorization: WindowsInstallAuthorization::new(true, true, false),
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::WindowsInstallAuthorizationRequired
+    );
+    assert!(error.message().contains("授权"), "{error}");
+    assert!(
+        error
+            .hint()
+            .is_some_and(|hint| hint.contains("不会绕过") || hint.contains("不会要求")),
+        "{error}"
+    );
+
+    // Reopen persists the same WIM/EFI facts and machine binding.
+    drop(manager);
+    let reopened = Manager::open(data_root).unwrap();
+    let backend = reopened.backend();
+    let library = backend.image_library().unwrap();
+    let persisted = library
+        .images
+        .iter()
+        .find(|record| record.reference_id == binding.reference_id)
+        .expect("Windows ISO persists");
+    assert_eq!(persisted.product_version, "Windows 11");
+    assert!(persisted.windows_media.is_some());
+    assert_eq!(
+        persisted.efi_boot_file.as_deref(),
+        Some("EFI/BOOT/BOOTX64.EFI")
+    );
+}
+
+/// A pre-cancelled Windows preflight returns Cancelled without probing the host
+/// or writing anything; switching/retrying UI requests shares this token path.
+#[test]
+fn windows_preflight_cancellable_honors_pre_cancel() {
+    let root = TempRoot::new("windows-preflight-cancel");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "Windows 取消预检"))
+        .unwrap();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = backend
+        .windows_preflight_cancellable(machine.id(), &cancel)
+        .expect_err("cancelled token must stop before probing");
+    assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+}
+
+/// Non-bindable Windows media stays visible with a Windows-specific reason, and
+/// a non-Windows machine's Windows preflight fails closed without probing.
+#[test]
+fn windows_arm64_media_is_unbindable_and_non_windows_preflight_is_unsupported() {
+    let root = TempRoot::new("windows-arm64-unbindable");
+    let data_root = root.0.join("data");
+    let source = root.0.join("source").join("windows-arm64.iso");
+    synthetic_windows_iso(&source, 12, 26100);
+    let manager = Manager::open(data_root).unwrap();
+    let backend = manager.backend();
+    let imported = import_image(backend.as_ref(), &source);
+    assert!(imported.record.binding.is_none());
+    assert!(imported.record.windows_media.is_some());
+    assert!(!imported.record.is_selectable());
+    assert!(
+        imported
+            .record
+            .bind_note
+            .as_deref()
+            .is_some_and(|note| note.contains("x86_64") || note.contains("Windows 11"))
+    );
+    let linux = backend
+        .create_machine(spec(GuestFamily::Linux, "非 Windows 预检"))
+        .unwrap();
+    let result = backend.windows_preflight(linux.id()).unwrap();
+    assert!(!result.supported);
+    assert!(!result.installable);
+    assert!(!result.prerequisites_met);
+    assert!(result.blocker.is_some());
 }
 
 // P20a: a Ubuntu ISO is recognised from its content, binds a Linux machine,
@@ -3013,6 +3423,7 @@ fn host_report_maps_physical_commit_whpx_api_and_feature_separately() {
         },
         runtime: None,
         firmware: Vec::new(),
+        platform_security: Outcome::unknown("synthetic"),
         advisories: Vec::new(),
         notes: Vec::new(),
     };

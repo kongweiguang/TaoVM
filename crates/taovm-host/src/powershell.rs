@@ -30,6 +30,17 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 单个输出流最多保留 1 MiB；超出部分继续读取但丢弃，避免子进程因管道写满阻塞。
 const OUTPUT_CAP: usize = 1024 * 1024;
 
+/// Windows CreateProcess 命令行上限（UTF-16 码元）。`-EncodedCommand` 的
+/// UTF-16LE+Base64 文本会让脚本膨胀约 2.67 倍；超过上限时 CreateProcess 失败，
+/// 整个脚本分区都会无故降级为 Unknown。
+const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_767;
+/// 固定脚本在 Windows 上的安全预算：为可执行文件路径、引号和固定开关预留
+/// 足够余量；超过预算的脚本必须在 spawn 前明确失败，而不是让整次探测失灵。
+const WINDOWS_COMMAND_LINE_SAFE_LIMIT: usize = 30_000;
+/// `-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
+/// -EncodedCommand <arg>` 与引号/空格的安全估算。
+const POWERSHELL_ARGUMENT_OVERHEAD_CHARS: usize = 128;
+
 /// 成功执行的脚本输出。`host` 记录实际使用的 PowerShell 可执行文件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScriptOutput {
@@ -297,6 +308,17 @@ pub(crate) fn run_script(
 
     let encoded = encode_utf16le_base64(script);
     let host_label = host.display_path();
+    let estimated_chars = estimated_command_line_chars(&host.path, &encoded);
+    const {
+        assert!(WINDOWS_COMMAND_LINE_SAFE_LIMIT < WINDOWS_COMMAND_LINE_LIMIT);
+    }
+    if estimated_chars > WINDOWS_COMMAND_LINE_SAFE_LIMIT {
+        return Err(ScriptFailure::TooLarge {
+            host: host_label,
+            chars: estimated_chars,
+            limit: WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+        });
+    }
     let mut command = Command::new(&host.path);
     command
         .arg("-NoLogo")
@@ -336,6 +358,13 @@ pub(crate) fn run_script(
 pub(crate) enum ScriptFailure {
     /// `pwsh.exe` 与 `powershell.exe` 都不存在。
     NotFound,
+    /// `-EncodedCommand` 加上解释器路径后的命令行超过 Windows 安全预算；
+    /// 在 spawn 前拒绝，避免 CreateProcess 失败吞掉整个探测分区。
+    TooLarge {
+        host: String,
+        chars: usize,
+        limit: usize,
+    },
     Spawn {
         host: String,
         message: String,
@@ -357,6 +386,14 @@ impl fmt::Display for ScriptFailure {
         match self {
             Self::NotFound => formatter.write_str(
                 "未在受信任的系统位置找到 PowerShell 7 或 Windows PowerShell 5.1；不会按当前目录、PATH 或应用别名搜索",
+            ),
+            Self::TooLarge {
+                host,
+                chars,
+                limit,
+            } => write!(
+                formatter,
+                "{host} 的脚本编码后命令行约 {chars} 字符，超过 Windows 安全上限 {limit}；请拆分固定脚本"
             ),
             Self::Spawn { host, message } => write!(formatter, "无法启动 {host}: {message}"),
             Self::Io { host, message } => write!(formatter, "{host} 输出读取失败: {message}"),
@@ -483,6 +520,17 @@ fn read_capped(mut reader: impl Read) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&stored).into_owned())
 }
 
+/// 估算 PowerShell 命令行长度（UTF-16 码元）：解释器路径 + 固定开关 + Base64。
+/// 不需要真正启动进程即可在测试与运行前拒绝超长脚本。
+fn estimated_command_line_chars(host_path: &Path, encoded: &str) -> usize {
+    host_path
+        .to_string_lossy()
+        .encode_utf16()
+        .count()
+        .saturating_add(POWERSHELL_ARGUMENT_OVERHEAD_CHARS)
+        .saturating_add(encoded.len())
+}
+
 /// 把脚本编码成 PowerShell `-EncodedCommand` 需要的 UTF-16LE Base64。
 fn encode_utf16le_base64(script: &str) -> String {
     let mut bytes = Vec::with_capacity(script.len().saturating_mul(2));
@@ -519,11 +567,13 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        RawStorePackage, STORE_DISCOVERY_SCRIPT, ScriptFailure, ScriptHost, base64_encode,
-        discover_script_host, encode_utf16le_base64, msi_candidates, parse_store_discovery,
+        RawStorePackage, STORE_DISCOVERY_SCRIPT, ScriptFailure, ScriptHost,
+        WINDOWS_COMMAND_LINE_SAFE_LIMIT, base64_encode, discover_script_host,
+        encode_utf16le_base64, estimated_command_line_chars, msi_candidates, parse_store_discovery,
         run_script, store_host_from_packages, windows_powershell_51,
     };
     use crate::CancelToken;
+    use crate::script::{SECURITY_SCRIPT, SYSTEM_SCRIPT, VULKAN_SCRIPT};
     use crate::test_support::TempDir;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -630,6 +680,47 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "超时后应立即返回"
         );
+    }
+
+    /// 所有固定脚本经 UTF-16LE+Base64 编码后都必须留在 Windows 命令行安全预算内；
+    /// 用最长的官方 Store 路径估算，避免再次出现整段系统事实无法启动。
+    #[test]
+    fn fixed_scripts_fit_windows_command_line_limit() {
+        let host_path = Path::new(
+            "C:\\Program Files\\WindowsApps\\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\\pwsh.exe",
+        );
+        for (name, script) in [
+            ("system", SYSTEM_SCRIPT),
+            ("security", SECURITY_SCRIPT),
+            ("vulkan", VULKAN_SCRIPT),
+            ("store-discovery", STORE_DISCOVERY_SCRIPT),
+        ] {
+            let encoded = encode_utf16le_base64(script);
+            let chars = estimated_command_line_chars(host_path, &encoded);
+            assert!(
+                chars <= WINDOWS_COMMAND_LINE_SAFE_LIMIT,
+                "{name} 脚本编码后命令行 {chars} 超过安全上限 {WINDOWS_COMMAND_LINE_SAFE_LIMIT}"
+            );
+        }
+    }
+
+    /// 超长脚本必须在 spawn 前明确返回 TooLarge，而不是让 CreateProcess 失败；
+    /// 测试使用不存在的解释器路径，确保没有真正启动进程。
+    #[test]
+    fn oversized_script_is_refused_before_spawn() {
+        let host = ScriptHost {
+            path: PathBuf::from("C:\\definitely-missing\\pwsh.exe"),
+            kind: PowerShellHost::Pwsh7Msi,
+        };
+        let cancel = CancelToken::new();
+        let result = run_script(
+            &host,
+            &"X".repeat(50_000),
+            &[],
+            Duration::from_secs(5),
+            &cancel,
+        );
+        assert!(matches!(result, Err(ScriptFailure::TooLarge { .. })));
     }
 
     /// 预先取消时不应启动任何子进程：无论是选择解释器还是运行脚本。

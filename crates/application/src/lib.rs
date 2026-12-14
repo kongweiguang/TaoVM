@@ -31,6 +31,7 @@ pub mod snapshot;
 // P20c：Ubuntu x64 安装/试用。只暴露用户可感知的动作与事实；没有“已安装”字段，
 // 因为产品无法从镜像/退出码证明来宾安装完成。
 pub mod ubuntu;
+pub mod windows;
 pub mod workbench;
 
 #[cfg(test)]
@@ -91,7 +92,7 @@ pub use image::{
     ImageBootModes, ImageContainer, ImageImportObserver, ImageImportPhase, ImageImportProgress,
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryIssue, ImageLibraryView,
     ImageMachineUsage, ImagePresence, ImageRecord, ImageScanCandidate, ImageScanResult,
-    ImageSourceReference, ImageUsage, NoopImageObserver, OFFICIAL_IMAGE_SOURCES,
+    ImageSourceReference, ImageUsage, ImageWindowsMedia, NoopImageObserver, OFFICIAL_IMAGE_SOURCES,
     OfficialImageSource,
 };
 pub use image_download::{
@@ -156,6 +157,15 @@ pub use taovm_domain::MachineId;
 pub use ubuntu::{
     MAX_UBUNTU_DISK_GIB, MIN_UBUNTU_DISK_GIB, UbuntuInstallGateway, UbuntuInstallStatus,
     UbuntuMode, UbuntuSessionView, UbuntuStartRequest,
+};
+pub use windows::{
+    WINDOWS_11_MIN_CPU, WINDOWS_11_MIN_DISK_GIB, WINDOWS_11_MIN_MEMORY_MIB,
+    WINDOWS_HOST_DISK_HEADROOM_GIB, WINDOWS_HOST_MEMORY_MARGIN_MIB, WindowsCheck,
+    WindowsCheckStatus, WindowsComponentEvidence, WindowsGap, WindowsHostFacts,
+    WindowsImageDigestState, WindowsImageEvidence, WindowsInstallAuthorization,
+    WindowsInstallRequest, WindowsPreflightInput, WindowsPreflightResult,
+    evaluate_windows_preflight, windows_digest_state, windows_digest_state_from_binding,
+    windows_trust_label,
 };
 pub use workbench::{
     AppearanceMode, DEFAULT_SIDEBAR_WIDTH, EngineAvailability, MAX_SIDEBAR_WIDTH,

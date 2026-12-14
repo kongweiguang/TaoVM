@@ -67,8 +67,9 @@ Blocked`，页头、卡片、桌面预览与右键菜单共用同一入口，不
 - 卡片不出现内部阶段代号，也不复用 macOS 恢复链的术语（“介质回执”“恢复”
   “首启”“设置助理”等）；没有右栏时也不会写“右侧”。
 
-非 Linux x86_64 的机器不进入这条路径：Windows 来宾与 Linux ARM64 的卡片显示
-“不可用”并说明原因，`ubuntu_install_status` 返回 `supported=false`。
+非 Linux x86_64 的机器不进入这条路径：Linux ARM64 的卡片显示“不可用”并说明原因，
+`ubuntu_install_status` 返回 `supported=false`；Windows 11 x64 使用独立的只读预检卡片
+（见[Windows 11 来宾预检](Windows11来宾预检.md)），同样 `supported=false` 且不启用 Ubuntu 安装链。
 
 ## 2. 启动前复核（每次启动都重新做）
 

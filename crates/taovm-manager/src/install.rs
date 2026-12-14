@@ -1288,6 +1288,9 @@ pub(crate) fn macos_only_status_error(family: taovm_domain::GuestFamily) -> Serv
         taovm_domain::GuestFamily::Linux => {
             "Ubuntu 安装与试用在概览的安装卡片里；这里只读取 macOS 恢复状态"
         }
+        taovm_domain::GuestFamily::Windows => {
+            "Windows 11 只在概览提供只读预检与建机配置；缺少经核验的 UEFI/Secure Boot/TPM 2.0 组件，仅保存配置不等于可安装"
+        }
         _ => "该系统的安装执行尚未接入；请在概览里查看可用入口",
     };
     ServiceError::new(

@@ -208,12 +208,23 @@ pub struct HostReport {
     pub memory: Outcome<MemoryFacts>,
     pub data_disk: Outcome<DiskFacts>,
     pub whpx: Outcome<WhpxFacts>,
+    /// Read-only host firmware/Secure Boot/TPM facts collected by the fixed
+    /// probe script. Missing in older reports decodes as `Unknown`, never as
+    /// an available capability. These are host facts; they do not prove that a
+    /// guest firmware/TPM component is verified.
+    #[serde(default = "unobserved_platform_security")]
+    pub platform_security: Outcome<PlatformSecurityFacts>,
     pub graphics: GraphicsFacts,
     pub network: NetworkFacts,
     pub runtime: Option<RuntimeReport>,
     pub firmware: Vec<FirmwareReport>,
     pub advisories: Vec<Advisory>,
     pub notes: Vec<String>,
+}
+
+/// Default for reports produced before the platform-security section existed.
+fn unobserved_platform_security() -> Outcome<PlatformSecurityFacts> {
+    Outcome::unknown("未提供平台安全探测结果")
 }
 
 impl HostReport {
@@ -260,6 +271,21 @@ impl HostReport {
         });
         view.whpx = redact_outcome(view.whpx, |whpx| {
             whpx.note = whpx.note.as_deref().map(mask_absolute_paths);
+        });
+        view.platform_security = redact_outcome(view.platform_security, |security| {
+            security.note = security.note.as_deref().map(mask_absolute_paths);
+            for outcome in [&mut security.secure_boot] {
+                match outcome {
+                    Outcome::Available { .. } => {}
+                    Outcome::Unavailable { reason } | Outcome::Unknown { reason } => {
+                        *reason = mask_absolute_paths(reason);
+                    }
+                }
+            }
+            if let Outcome::Unavailable { reason } | Outcome::Unknown { reason } = &mut security.tpm
+            {
+                *reason = mask_absolute_paths(reason);
+            }
         });
         view.graphics.adapters = redact_outcome(view.graphics.adapters, |_| {});
         view.graphics.vulkan_loader = redact_outcome(view.graphics.vulkan_loader, |loader| {
@@ -545,6 +571,68 @@ pub struct WhpxFacts {
     /// CPU firmware switch from `Win32_Processor.VirtualizationFirmwareEnabled`.
     pub virtualization_firmware_enabled: Option<bool>,
     /// Evidence conflict or API error, preserved verbatim for diagnostics.
+    pub note: Option<String>,
+}
+
+/// Host firmware mode measured by `GetFirmwareType` (or derived from the same
+/// system query). It is a host fact and never a claim about a guest firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmwareMode {
+    Uefi,
+    Bios,
+    Unknown,
+}
+
+impl FirmwareMode {
+    /// 界面与诊断共用的稳定中文标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Uefi => "UEFI",
+            Self::Bios => "BIOS / Legacy",
+            Self::Unknown => "未知",
+        }
+    }
+}
+
+/// Host TPM facts from the read-only `Win32_Tpm` CIM class. Missing individual
+/// fields remain `None`; `ready` requires measured enabled+activated=true and
+/// `is_2_0` only accepts a reported specification token equal to `2.0`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TpmFacts {
+    pub present: bool,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub activated: Option<bool>,
+    #[serde(default)]
+    pub spec_version: Option<String>,
+    pub ready: bool,
+    pub is_2_0: bool,
+}
+
+impl TpmFacts {
+    /// Compact display text; never upgrades an unknown version to 2.0.
+    pub fn version_label(&self) -> String {
+        if !self.present {
+            return "未检测到".to_owned();
+        }
+        match self.spec_version.as_deref() {
+            Some(version) if !version.trim().is_empty() => version.trim().to_owned(),
+            _ => "版本未知".to_owned(),
+        }
+    }
+}
+
+/// Host UEFI/Secure Boot/TPM facts. Secure Boot is an `Outcome<bool>` because
+/// "not supported on legacy firmware" is not the same as "disabled"; TPM is
+/// an `Outcome<TpmFacts>` so a failed query is not mistaken for absence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformSecurityFacts {
+    pub firmware_mode: FirmwareMode,
+    pub secure_boot: Outcome<bool>,
+    pub tpm: Outcome<TpmFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -884,6 +972,7 @@ mod tests {
             },
             runtime: None,
             firmware: Vec::new(),
+            platform_security: Outcome::unknown("未测"),
             advisories: vec![Advisory {
                 severity: AdvisorySeverity::Blocking,
                 code: "disk.below_restore_minimum".to_owned(),
@@ -1000,6 +1089,7 @@ mod tests {
             },
             runtime: None,
             firmware: Vec::new(),
+            platform_security: Outcome::unknown("见 C:\\Windows\\System32 安全探测"),
             advisories: vec![Advisory {
                 severity: AdvisorySeverity::Info,
                 code: "test".to_owned(),
@@ -1038,6 +1128,13 @@ mod tests {
         assert!(view.notes.iter().any(|note| note.contains("<路径>")));
         assert!(!view.memory.reason().unwrap_or_default().contains("C:\\"));
         assert!(!view.whpx.reason().unwrap_or_default().contains("C:\\"));
+        assert!(
+            !view
+                .platform_security
+                .reason()
+                .unwrap_or_default()
+                .contains("C:\\")
+        );
         assert!(!view.advisories[0].message.contains("C:\\"));
         assert!(
             view.advisories[0]

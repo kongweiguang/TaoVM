@@ -430,14 +430,22 @@ impl ManagerBackend {
                 firmware_matches: false,
                 firmware_label: "不适用".to_owned(),
                 ready: false,
-                blockers: vec![format!(
-                    "{} 运行环境与安装执行尚未接入",
-                    machine.spec().guest.family.label()
-                )],
-                notes: vec![
+                blockers: vec![if machine.spec().guest.family == GuestFamily::Windows {
+                    "Windows 11 x64 运行环境与安装执行尚未接入；缺少经核验的 UEFI、Secure Boot 与 TPM 2.0 组件"
+                        .to_owned()
+                } else {
+                    format!(
+                        "{} 运行环境与安装执行尚未接入",
+                        machine.spec().guest.family.label()
+                    )
+                }],
+                notes: vec![if machine.spec().guest.family == GuestFamily::Windows {
+                    "Windows 11 只支持镜像识别、建机绑定与只读预检；preview.3 仅包含用于 Ubuntu 的 EDK2，不能冒用为经核验的 Windows 固件；不会把仅保存配置称为可安装"
+                        .to_owned()
+                } else {
                     "当前版本只支持 macOS ARM64 与 Linux x86_64 的运行环境；其它组合尚未接入"
-                        .to_owned(),
-                ],
+                        .to_owned()
+                }],
             });
         }
         let firmware_label = firmware_label(&machine.spec().firmware);
@@ -602,11 +610,16 @@ impl ManagerBackend {
         let machine = self.service.get_machine(id)?;
         let linux = crate::ubuntu::supports_guest(&machine);
         if machine.spec().guest.family != GuestFamily::Macos && !linux {
+            let hint = if machine.spec().guest.family == GuestFamily::Windows {
+                "Windows 11 需要经核验的 UEFI/Secure Boot/TPM 2.0 组件；preview.3 仅包含用于 Ubuntu 的 EDK2，不能复用。请在概览运行 Windows 11 只读预检查看缺口与下一步"
+            } else {
+                "其它系统目前只支持镜像识别、校验与建机绑定；不要绑定 Stambha"
+            };
             return Err(ServiceError::new(
                 ServiceErrorCode::InvalidRequest,
                 "运行环境与安装执行只支持 macOS ARM64 与 Linux x86_64",
             )
-            .with_hint("其它系统目前只支持镜像识别、校验与建机绑定；不要绑定 Stambha"));
+            .with_hint(hint));
         }
         if user_firmware_path
             .as_deref()

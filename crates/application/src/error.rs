@@ -85,6 +85,12 @@ pub enum ServiceErrorCode {
     /// The user did not confirm all three media items, or the live catalog source
     /// is not the reviewed Apple digest/URL pair. Nothing was executed.
     RestoreInstallAuthorizationRequired,
+    /// The caller did not confirm all three Windows install authorization items.
+    /// Nothing was read, probed or written before this refusal.
+    WindowsInstallAuthorizationRequired,
+    /// Windows install prerequisites are not met (verified components, host
+    /// facts, resources or execution adapter). Nothing was executed or written.
+    WindowsInstallBlocked,
     /// A persisted launch/unknown process must be reconciled, another install
     /// session owns the recovery, or the machine changed after preparation.
     RestoreInstallBlocked,
@@ -168,6 +174,10 @@ impl ServiceErrorCode {
             Self::RestoreInstallAuthorizationRequired => {
                 "TAOVM_APP_RESTORE_INSTALL_AUTHORIZATION_REQUIRED"
             }
+            Self::WindowsInstallAuthorizationRequired => {
+                "TAOVM_APP_WINDOWS_INSTALL_AUTHORIZATION_REQUIRED"
+            }
+            Self::WindowsInstallBlocked => "TAOVM_APP_WINDOWS_INSTALL_BLOCKED",
             Self::RestoreInstallBlocked => "TAOVM_APP_RESTORE_INSTALL_BLOCKED",
             Self::RestoreInstallFailed => "TAOVM_APP_RESTORE_INSTALL_FAILED",
             Self::ConsoleUnavailable => "TAOVM_APP_CONSOLE_UNAVAILABLE",

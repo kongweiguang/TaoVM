@@ -26,6 +26,8 @@ mod sidebar;
 /// P21b 快照页：只读一致性事实、创建/重试/校验与取消。
 mod snapshots;
 mod ubuntu;
+// P20win：Windows 11 x64 只读预检与授权门禁卡片。
+mod windows;
 
 use crate::{
     actions::{
@@ -377,6 +379,8 @@ pub struct Workbench {
     installation: installation::InstallationPanel,
     /// Ubuntu 安装/试用面板；事实都来自应用层状态，界面不自行推断。
     ubuntu: ubuntu::UbuntuPanel,
+    /// Windows 11 x64 只读预检面板；不把仅保存配置显示成可安装。
+    windows: windows::WindowsPanel,
     /// 互通页取景器：只在用户打开互通页或执行互通动作时使用。
     interop: interop::InteropPanel,
     /// 连接页取景器：只在用户打开连接页或点击按钮时读取与检测。
@@ -746,6 +750,7 @@ impl Workbench {
             config_focus_pending: false,
             installation: installation::InstallationPanel::default(),
             ubuntu: ubuntu::UbuntuPanel::default(),
+            windows: windows::WindowsPanel::default(),
             interop: interop::InteropPanel::default(),
             connection: connection::ConnectionPanel::default(),
             shares: shares::SharesPanel::default(),
@@ -1098,7 +1103,18 @@ impl Workbench {
 
     /// Called by the wizard after a successful save. The record is already in
     /// SQLite; this only updates the view and reloads the authoritative list.
-    pub(crate) fn on_machine_created(&mut self, machine: Machine, cx: &mut Context<Self>) {
+    ///
+    /// Narrow (790×600) windows keep the sidebar as an overlay drawer; after a
+    /// successful creation that navigates to the new machine overview, collapse
+    /// only that open drawer so the overview is visible. Wide-window sidebar
+    /// preferences, other selection state and the dirty-draft protection above
+    /// stay untouched.
+    pub(crate) fn on_machine_created(
+        &mut self,
+        machine: Machine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.invalidate_list_requests();
         self.replace_machine(machine.clone());
         self.image_rebind_open = false;
@@ -1125,6 +1141,16 @@ impl Workbench {
         self.config = None;
         self.rename = None;
         self.rename_error = None;
+        let narrow = crate::model::LayoutMetrics::for_size(window.bounds().size).narrow;
+        if crate::model::collapse_narrow_sidebar_after_create(
+            narrow,
+            self.preferences.sidebar_collapsed,
+        ) {
+            self.preferences.sidebar_collapsed = true;
+            self.search_focus_pending = false;
+            self.sidebar_restore_list_focus = false;
+            self.focus_sidebar_toggle(window, cx);
+        }
         self.persist_preferences(cx);
         let preferred = Some(machine.id());
         self.reload_machines(cx, preferred);

@@ -1,7 +1,7 @@
 <!-- @author kongweiguang -->
 # taovm-images（本地镜像识别与引用库）
 
-TaoVM 的本地镜像识别与引用库，实现 **IPSW 主链与 Ubuntu ISO 链**。两条链的读取器、元数据和信任链完全分开，只共享引用库的 SHA-256 内容身份与引用保护。它不依赖 UI、GPUI、Tokio、用户主目录或产品 `state.db`；调用方传入数据根与文件路径，并在自己的工作线程运行它。
+TaoVM 的本地镜像识别与引用库，实现 **IPSW 主链与 ISO 链（Ubuntu、Windows 11）**。各链的读取器、元数据和信任链完全分开，只共享引用库的 SHA-256 内容身份与引用保护。它不依赖 UI、GPUI、Tokio、用户主目录或产品 `state.db`；调用方传入数据根与文件路径，并在自己的工作线程运行它。
 
 产品接线：`taovm-manager::images` 是唯一打开本 crate 的适配器，通过 `taovm-application::WorkbenchBackend` 暴露给原生工作台与建机向导。UI 不链接本 crate；导入、哈希与 ZIP 解析都在 GPUI 后台执行器上运行。
 
@@ -12,12 +12,13 @@ TaoVM 的本地镜像识别与引用库，实现 **IPSW 主链与 Ubuntu ISO 链
 - 从 IPSW 的 ZIP 内部读取根 `BuildManifest.plist`，不落盘解压。
 - 从清单而不是文件名识别产品版本、Build、支持机型与适用架构。
 - 从 Ubuntu ISO 的第 16 扇区主卷描述符、目录记录、`/.disk/info` 发布记录、casper 组件与 El Torito 启动目录识别版本、架构与 BIOS/UEFI；live 根文件系统要求每个 `CASPER/*.SQUASHFS` 组件是真实 SquashFS 4.0（魔数/版本/块大小/压缩号/表/长度），且总 `bytes_used` ≥ 1 MiB；存在 `casper/SHA256SUMS` 时按 Rock Ridge 名称核对组件覆盖（不重算摘要）。不按产品文件名硬编码，不挂载、不解压、不执行镜像。
+- 从 Windows 11 ISO 的 `SOURCES/INSTALL.WIM` 或 `INSTALL.ESD` 读取 208 字节 WIM 头与未压缩 XML 资源（UTF-16LE/UTF-8，有界且支持 multi-extent 大 install.wim），解析版本/架构/版本列表；要求 UEFI 启动目录与 EFI 启动文件（`EFI/BOOT/BOOTX64.EFI` 或 `efisys.bin`），仅当全部镜像是 Windows 11 Client x86_64 时可绑定；EFI 证据不代表固件或 Secure Boot 已核验。ISO 永不匹配内置 Apple 参考记录。
 - 按内容探测容器：ZIP→IPSW、第 16 扇区 `CD001`→ISO、gzip/xz/zstd/bzip2/7z/rar→明确拒绝。
 - 限制 ZIP 条目数、条目名长度、路径穿越、重复条目、清单解压大小、压缩比、模型数量和字段长度。
-- 限制 ISO 卷描述符数量、目录数、条目数、深度、目录字节与元数据大小；both-endian 字段必须一致，extent 必须位于声明卷内。
+- 限制 ISO 卷描述符数量、目录数、条目数、深度、目录字节、元数据大小与 WIM XML 字节；both-endian 字段必须一致，extent 必须位于声明卷内；multi-extent 文件要求同名分段连续、尾段闭合、目录不得多段。
 - 支持 ZIP64（真实 25.6 GB UniversalMac IPSW 的中央目录偏移超过 4 GiB）。
 - 流式 SHA-256，有界缓冲、进度回调、取消令牌；检测读取期间文件增长/缩短/身份变化。
-- `ImageInspector` 契约与可序列化容器事实（`ImageFacts::{Ipsw, Iso}`）；旧 IPSW 行 JSON 形状不变。ISO 事实带 `facts_revision`（当前 2）与 `rootfs` 证据；旧版本写入的空架构/缺少根文件系统证据行会在重新导入同一路径时重新哈希、重新识别并修复共享内容行。
+- `ImageInspector` 契约与可序列化容器事实（`ImageFacts::{Ipsw, Iso}`）；旧 IPSW 行 JSON 形状不变。ISO 事实带 `facts_revision`（当前 3）、`rootfs` 证据与 `windows`（WIM/ESD）证据；旧版本写入的空架构/缺少根文件系统证据/缺少 Windows 事实的行会在重新导入同一路径时重新哈希、重新识别并修复共享内容行。
 - 独立 `images/catalog.sqlite` 引用库：按 SHA-256 去重、重开持久化、移位重定位、仅移除引用、显式重新校验。
 - 容忍损坏行：`list_references_tolerant` 返回健康引用与带 `ref_id` 的 `ReferenceIssue`，损坏行不会被静默丢弃，可按 id 移除。
 - 跨库检查钩子：`ImportOptions::commit_check` 在替换事务内运行调用方检查；`remove_reference_checked` 在删除事务内运行同一类检查；`with_write_guard` 提供不含长哈希的短写锁，供“校验引用后写机器库”使用。
@@ -227,7 +228,7 @@ cargo run -p taovm-manager --example import_image -- `
 - 返工新增：损坏行容忍列表与按 id 移除、检查拒绝时回滚、同路径双写收敛、写锁阻塞移除直到释放、
   导入/移除并发无孤儿内容、提交前 usage 检查、同内容异身份导入刷新身份、重定位路径冲突与事务串行。
 
-- 合成 ISO（21 项集成测试）：卷描述符/目录记录/El Torito 校验、版本与架构只来自 `/.disk/info`、文件名不参与、arm64/UEFI、Ubuntu Server 拆分 squashfs、SquashFS 4.0 头/表/长度与 1 MiB 下限、无效组件/超长 `bytes_used`、`SHA256SUMS` 名称覆盖与不匹配、Rock Ridge `NM`、非 Ubuntu/非 UTF-8 降级、缺 casper、架构与 EFI 矛盾、截断/both-endian/坏启动目录/重复目录 extent 拒绝、条目/深度/元数据上限、预取消、同摘要去重与重开、期望摘要只记为非官方、ISO 不被 Apple 表升级。
+- 合成 ISO（33 项集成测试）：卷描述符/目录记录/El Torito 校验、版本与架构只来自 `/.disk/info`、文件名不参与、arm64/UEFI、Ubuntu Server 拆分 squashfs、SquashFS 4.0 头/表/长度与 1 MiB 下限、无效组件/超长 `bytes_used`、`SHA256SUMS` 名称覆盖与不匹配、Rock Ridge `NM`、非 Ubuntu/非 UTF-8 降级、缺 casper、架构与 EFI 矛盾、截断/both-endian/坏启动目录/重复目录 extent 拒绝、条目/深度/元数据上限、预取消、同摘要去重与重开、期望摘要只记为非官方、ISO 不被 Apple 表升级；Windows 11 WIM/ESD 识别、EFISYS.BIN 证据、Windows 10/Server/arm64 不可绑定、BIOS-only+EFI 文件不可绑定（必须 El Torito EFI+文件）、损坏 WIM 降级不编造版本、multi-extent 跨段读取、WIM XML 上限拒绝、混合 Ubuntu/Windows 冲突不可绑定、严格 XML 结构边界（多根/嵌套/重复/注释/DOCTYPE 等）与 WIM 1.12 拒绝；标准 WIM 元数据（CREATIONTIME/LASTMODIFICATIONTIME 的 HIGHPART/LOWPART、LANGUAGES 的 LANGUAGE/DEFAULT、显示/版本附加字段与未知嵌套节点）安全跳过并成功识别绑定。
 - 引用库 ISO：旧 `facts_revision` 空架构/无根文件系统记录重新导入时重新哈希+识别并修复内容行；两个同摘要引用同时修复。
 - ISO 单元测试：发布记录语法、架构词映射、目录名规范化与跳过规则、both-endian 校验、El Torito 多分节解析与校验和。
 - 容器探测：ZIP/ISO 按内容识别、gzip/xz/zstd/bzip2/7z 明确拒绝、未知内容不猜测。

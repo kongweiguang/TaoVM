@@ -14,12 +14,13 @@ use std::fs;
 use std::path::Path;
 
 use common::{
-    ISO_DATA_START, IsoNode, iso_dir, iso_file, sha256, squashfs_bytes, unique_dir, write_file,
-    write_test_iso,
+    ISO_DATA_START, IsoNode, iso_dir, iso_file, iso_multi_extent_file, sha256, squashfs_bytes,
+    unique_dir, write_file, write_test_iso,
 };
 use taovm_images::{
     AppleReference, Architecture, CancelToken, ImageCatalog, ImageError, ImageFormat,
     ImportOptions, InspectOptions, IsoInspector, IsoLimits, IsoMetadata, Sha256Digest, TrustState,
+    WindowsWimKind,
 };
 
 /// Inspects one fixture with default limits.
@@ -613,6 +614,643 @@ fn limits_are_enforced() {
 }
 
 /// A pre-cancelled token stops inspection before any read.
+/// Builds one Windows WIM XML document with explicit image fields. The XML is
+/// encoded as UTF-16LE + BOM by [`wim_bytes`], matching real Windows media.
+fn windows_xml(images: &[(&str, u32, u32, &str, &str, &str)]) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?><WIM>");
+    for (index, (name, arch, build, installation_type, product_type, edition_id)) in
+        images.iter().enumerate()
+    {
+        xml.push_str(&format!(
+            "<IMAGE INDEX=\"{}\"><NAME>{name}</NAME><WINDOWS><ARCH>{arch}</ARCH><EDITIONID>{edition_id}</EDITIONID><INSTALLATIONTYPE>{installation_type}</INSTALLATIONTYPE><PRODUCTTYPE>{product_type}</PRODUCTTYPE><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>{build}</BUILD><UBR>1742</UBR></VERSION></WINDOWS></IMAGE>",
+            index + 1
+        ));
+    }
+    xml.push_str("</WIM>");
+    xml
+}
+
+/// Builds a bounded WIM container whose XML resource is UTF-16LE and stored
+/// directly at offset 208 (no compression, matching the supported path).
+fn wim_bytes(xml: &str, declared_images: u32) -> Vec<u8> {
+    let mut xml_bytes = vec![0xFF, 0xFE];
+    for unit in xml.encode_utf16() {
+        xml_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut bytes = vec![0_u8; 208 + xml_bytes.len()];
+    bytes[0..8].copy_from_slice(b"MSWIM\0\0\0");
+    bytes[8..12].copy_from_slice(&208_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&0x0001_0D00_u32.to_le_bytes());
+    bytes[40..42].copy_from_slice(&1_u16.to_le_bytes());
+    bytes[42..44].copy_from_slice(&1_u16.to_le_bytes());
+    bytes[44..48].copy_from_slice(&declared_images.to_le_bytes());
+    let xml_size = u64::try_from(xml_bytes.len()).expect("xml size");
+    bytes[72..80].copy_from_slice(&xml_size.to_le_bytes());
+    bytes[80..88].copy_from_slice(&208_u64.to_le_bytes());
+    bytes[88..96].copy_from_slice(&xml_size.to_le_bytes());
+    bytes[208..].copy_from_slice(&xml_bytes);
+    bytes
+}
+
+/// Builds a Windows-install ISO tree with an install volume and UEFI files.
+fn windows_tree(
+    install_name: &'static str,
+    install: Vec<u8>,
+    efi_children: Vec<IsoNode>,
+) -> Vec<IsoNode> {
+    vec![
+        iso_dir("SOURCES", vec![iso_file(install_name, install)]),
+        iso_dir("EFI", efi_children),
+    ]
+}
+
+/// Content-based Windows 11 x64 recognition: WIM XML version/architecture,
+/// edition label, EFI boot evidence and digest-independent binding eligibility.
+#[test]
+fn windows_11_wim_iso_is_recognized_from_content() {
+    let directory = unique_dir("iso-windows-wim");
+    let xml = windows_xml(&[
+        ("Windows 11 Home", 9, 26100, "Client", "WinNT", "Core"),
+        (
+            "Windows 11 Pro",
+            9,
+            26100,
+            "Client",
+            "WinNT",
+            "Professional",
+        ),
+    ]);
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        wim_bytes(&xml, 2),
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    let path = write_test_iso(
+        &directory.join("debian-renamed.iso"),
+        "WINDOWS 11",
+        tree,
+        Some(EFI_ONLY),
+    );
+    let metadata = inspect(&path).expect("valid synthetic Windows ISO");
+    assert_eq!(metadata.platform, "Windows");
+    assert_eq!(metadata.product_version, "Windows 11");
+    assert_eq!(metadata.product_build, "26100.1742");
+    assert_eq!(metadata.architectures, vec![Architecture::X86_64]);
+    assert!(metadata.boot.uefi);
+    assert_eq!(
+        metadata.efi_boot_file.as_deref(),
+        Some("EFI/BOOT/BOOTX64.EFI")
+    );
+    assert!(metadata.is_windows());
+    assert!(metadata.is_windows_11());
+    assert!(!metadata.is_ubuntu());
+    assert!(metadata.bindable(), "{:?}", metadata.warnings);
+    assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
+    let windows = metadata.windows.as_ref().expect("windows facts");
+    assert_eq!(windows.kind, WindowsWimKind::Wim);
+    assert_eq!(windows.entry, "SOURCES/INSTALL.WIM");
+    assert_eq!(windows.image_count, 2);
+    assert_eq!(windows.editions.len(), 2);
+    assert_eq!(windows.edition(), "Windows 11 Home");
+    assert_eq!(windows.version.build, 26100);
+    assert_eq!(windows.version.ubr, Some(1742));
+    assert_eq!(windows.architecture, Architecture::X86_64);
+    assert_eq!(metadata.display_name, "Windows 11 · 2 个版本 (26100.1742)");
+    assert_eq!(metadata.facts_revision, taovm_images::ISO_FACTS_REVISION);
+}
+
+/// ESD media uses the same WIM header/XML container; the tree entry records the
+/// ESD variant without claiming a different crypto path or extracting anything.
+#[test]
+fn windows_11_esd_iso_is_recognized_and_uses_efisys_boot_file() {
+    let directory = unique_dir("iso-windows-esd");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        22631,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let tree = windows_tree(
+        "INSTALL.ESD;1",
+        wim_bytes(&xml, 1),
+        vec![iso_dir(
+            "MICROSOFT",
+            vec![iso_dir(
+                "BOOT",
+                vec![iso_file("EFISYS.BIN;1", vec![0_u8; 512])],
+            )],
+        )],
+    );
+    let path = write_test_iso(
+        &directory.join("win11.esd.iso"),
+        "ESD",
+        tree,
+        Some(EFI_ONLY),
+    );
+    let metadata = inspect(&path).expect("valid synthetic ESD ISO");
+    let windows = metadata.windows.as_ref().expect("windows facts");
+    assert_eq!(windows.kind, WindowsWimKind::Esd);
+    assert_eq!(windows.entry, "SOURCES/INSTALL.ESD");
+    assert_eq!(metadata.product_version, "Windows 11");
+    assert_eq!(metadata.product_build, "22631.1742");
+    assert_eq!(
+        metadata.efi_boot_file.as_deref(),
+        Some("EFI/MICROSOFT/BOOT/EFISYS.BIN")
+    );
+    assert!(metadata.bindable(), "{:?}", metadata.warnings);
+    assert_eq!(metadata.display_name, "Windows 11 Pro (22631.1742)");
+}
+
+/// A WIM whose install volume is not a Windows 11 x64 client image stays
+/// readable but is never offered for binding.
+#[test]
+fn windows_non_11_or_wrong_architecture_is_not_bindable() {
+    let directory = unique_dir("iso-windows-reject");
+    for (label, arch, build, installation_type, product_type, expected_platform) in [
+        ("arm64", 12, 26100, "Client", "WinNT", "Windows"),
+        ("server", 9, 26100, "Server", "ServerNT", "Windows"),
+        ("win10", 9, 19045, "Client", "WinNT", "Windows"),
+    ] {
+        let xml = windows_xml(&[(
+            "Windows Test",
+            arch,
+            build,
+            installation_type,
+            product_type,
+            "Test",
+        )]);
+        let tree = windows_tree(
+            "INSTALL.WIM;1",
+            wim_bytes(&xml, 1),
+            vec![iso_dir(
+                "BOOT",
+                vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+            )],
+        );
+        let path = write_test_iso(
+            &directory.join(format!("{label}.iso")),
+            "WIN",
+            tree,
+            Some(EFI_ONLY),
+        );
+        let metadata = inspect(&path).expect("structurally valid ISO");
+        assert_eq!(metadata.platform, expected_platform);
+        assert!(!metadata.bindable(), "{label} must not be bindable");
+        assert!(!metadata.warnings.is_empty(), "{label} needs a warning");
+    }
+}
+
+/// EFI bootability requires BOTH a validated El Torito EFI entry and a non-empty
+/// EFI boot file. A file name alone or a catalog entry alone is not proof.
+#[test]
+fn windows_bios_only_or_missing_efi_file_is_not_bindable() {
+    let directory = unique_dir("iso-windows-bios");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        wim_bytes(&xml, 1),
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    // A BIOS-only El Torito catalog cannot be turned into UEFI by adding a
+    // BOOTX64.EFI file to the directory tree.
+    let path = write_test_iso(&directory.join("bios.iso"), "WIN", tree, Some(&[0x00]));
+    let no_efi = windows_tree(
+        "INSTALL.WIM;1",
+        wim_bytes(&xml, 1),
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("README.TXT;1", b"no efi".to_vec())],
+        )],
+    );
+    let no_efi_path = write_test_iso(&directory.join("no-efi.iso"), "WIN", no_efi, Some(&[0x00]));
+    let metadata = inspect(&path).expect("valid ISO with BIOS catalog + EFI file");
+    assert!(!metadata.boot.uefi, "file alone must not prove UEFI boot");
+    assert_eq!(
+        metadata.efi_boot_file.as_deref(),
+        Some("EFI/BOOT/BOOTX64.EFI"),
+        "the file observation is still recorded for diagnostics"
+    );
+    assert!(
+        !metadata.bindable(),
+        "BIOS-only catalog must stay unbindable"
+    );
+    assert!(
+        metadata
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("EFI")),
+        "{:?}",
+        metadata.warnings
+    );
+    let blocked = inspect(&no_efi_path).expect("valid ISO without EFI");
+    assert!(!blocked.boot.uefi);
+    assert!(!blocked.bindable());
+    assert!(
+        blocked
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("EFI"))
+    );
+}
+
+/// A mixed ISO carrying both a complete Ubuntu live tree and a valid Windows 11
+/// install volume must report the conflict and never become bindable as Windows.
+#[test]
+fn mixed_ubuntu_and_windows_iso_is_a_binding_conflict() {
+    let directory = unique_dir("iso-mixed-ubuntu-windows");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let tree = vec![
+        iso_dir(".DISK", vec![iso_file("INFO.;1", UBUNTU_AMD64_RELEASE)]),
+        iso_dir(
+            "CASPER",
+            vec![
+                iso_file("VMLINUZ.;1", vec![1_u8; 64]),
+                iso_file("INITRD.;1", vec![2_u8; 64]),
+                iso_file("FILESYSTEM.SQUASHFS;1", squashfs_bytes(1_100_000)),
+            ],
+        ),
+        iso_dir(
+            "SOURCES",
+            vec![iso_file("INSTALL.WIM;1", wim_bytes(&xml, 1))],
+        ),
+        iso_dir(
+            "EFI",
+            vec![iso_dir(
+                "BOOT",
+                vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+            )],
+        ),
+    ];
+    let path = write_test_iso(&directory.join("mixed.iso"), "MIXED", tree, Some(EFI_ONLY));
+    let metadata = inspect(&path).expect("structurally valid mixed ISO");
+    assert!(metadata.windows.is_some(), "Windows evidence was parsed");
+    assert!(
+        metadata.is_ubuntu(),
+        "Ubuntu evidence must also be collected"
+    );
+    assert_eq!(metadata.platform, "ISO 9660（证据冲突）");
+    assert!(!metadata.bindable(), "mixed evidence must not be bindable");
+    assert!(
+        metadata
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("both Ubuntu") && warning.contains("Windows")),
+        "{:?}",
+        metadata.warnings
+    );
+}
+
+/// Malformed XML structures must fail closed: trailing roots, nested/misplaced
+/// structures, duplicate used fields, comments and DOCTYPE never yield parsed
+/// windows facts or a bindable row. Unrelated well-formed metadata is covered by
+/// the standard-structure compatibility test below instead.
+#[test]
+fn windows_xml_structure_is_fail_closed() {
+    let directory = unique_dir("iso-windows-xml-structure");
+    let base = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let image_block = format!(
+        "<IMAGE INDEX=\"2\"><NAME>Extra</NAME>{}</IMAGE>",
+        base.split_once("<IMAGE INDEX=\"1\">")
+            .expect("image start")
+            .1
+            .split_once("</IMAGE>")
+            .expect("image end")
+            .0
+    );
+    let nested_image = base.replace("</NAME>", &format!("</NAME>{image_block}"));
+    let malformed = [
+        (
+            "trailing-root",
+            format!("{base}<IMAGE INDEX=\"2\"></IMAGE>"),
+        ),
+        (
+            "leading-image",
+            format!("<IMAGE INDEX=\"1\"></IMAGE>{base}"),
+        ),
+        (
+            "nested-windows",
+            base.replace("<WINDOWS>", "<WINDOWS><WINDOWS>")
+                .replace("</WINDOWS>", "</WINDOWS></WINDOWS>"),
+        ),
+        (
+            "duplicate-name",
+            base.replace(
+                "<NAME>Windows 11 Pro</NAME>",
+                "<NAME>Windows 11 Pro</NAME><NAME>Other</NAME>",
+            ),
+        ),
+        (
+            "duplicate-arch",
+            base.replace("<ARCH>9</ARCH>", "<ARCH>9</ARCH><ARCH>9</ARCH>"),
+        ),
+        (
+            "duplicate-version",
+            base.replace(
+                "<WINDOWS>",
+                "<WINDOWS><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>1</BUILD></VERSION>",
+            ),
+        ),
+        (
+            "nested-name",
+            base.replace(
+                "<NAME>Windows 11 Pro</NAME>",
+                "<NAME><X>Windows 11 Pro</X></NAME>",
+            ),
+        ),
+        ("nested-image", nested_image),
+        ("mismatched-close", base.replace("</WINDOWS>", "</WINDOW>")),
+        (
+            "comment",
+            base.replace("<WINDOWS>", "<!--hidden--><WINDOWS>"),
+        ),
+        ("doctype", format!("<!DOCTYPE WIM>{base}")),
+    ];
+    for (label, xml) in malformed {
+        let tree = windows_tree(
+            "INSTALL.WIM;1",
+            wim_bytes(&xml, 1),
+            vec![iso_dir(
+                "BOOT",
+                vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+            )],
+        );
+        let path = write_test_iso(
+            &directory.join(format!("xml-{label}.iso")),
+            "WIN",
+            tree,
+            Some(EFI_ONLY),
+        );
+        let metadata = inspect(&path).expect("structural ISO remains readable");
+        assert!(metadata.windows.is_none(), "{label} must not parse");
+        assert_eq!(metadata.platform, "Windows（未识别版本）", "{label}");
+        assert!(!metadata.bindable(), "{label} must not bind");
+        assert!(
+            metadata
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Windows install")),
+            "{label}: {:?}",
+            metadata.warnings
+        );
+    }
+}
+
+/// WIM version uses major in bits 16..31, minor in bits 8..15 and patch in
+/// bits 0..7; obsolete 1.12 must be rejected instead of masked as >= 1.13.
+#[test]
+fn windows_wim_version_1_12_is_rejected() {
+    let directory = unique_dir("iso-windows-wim-version");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let mut old = wim_bytes(&xml, 1);
+    old[12..16].copy_from_slice(&0x0001_0C00_u32.to_le_bytes());
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        old,
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    let path = write_test_iso(&directory.join("old.iso"), "WIN", tree, Some(EFI_ONLY));
+    let metadata = inspect(&path).expect("structural ISO remains readable");
+    assert!(metadata.windows.is_none(), "WIM 1.12 must not be accepted");
+    assert!(!metadata.bindable());
+    assert!(
+        metadata
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Windows install"))
+    );
+}
+
+/// Representative standard WIM metadata: CREATIONTIME/LASTMODIFICATIONTIME have
+/// nested HIGHPART/LOWPART, LANGUAGES carries LANGUAGE plus DEFAULT, plus extra
+/// display/root/version metadata and a future nested node. The reader must use
+/// only its required fields and safely skip unrelated well-formed nodes.
+#[test]
+fn windows_xml_accepts_standard_wim_metadata_and_skips_unrelated_nodes() {
+    let directory = unique_dir("iso-windows-xml-standard");
+    let base = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let xml = base
+        .replace(
+            "<WIM>",
+            "<WIM><TOTALBYTES>123456789</TOTALBYTES><UNRELATEDROOT><X>meta</X></UNRELATEDROOT>",
+        )
+        .replace(
+            "<IMAGE INDEX=\"1\">",
+            "<IMAGE INDEX=\"1\"><DESCRIPTION>Windows 11 Pro</DESCRIPTION><DIRCOUNT>123</DIRCOUNT><FILECOUNT>456</FILECOUNT><TOTALBYTES>789</TOTALBYTES><HARDLINKBYTES>10</HARDLINKBYTES><CREATIONTIME><HIGHPART>0x01D9</HIGHPART><LOWPART>0x12345678</LOWPART></CREATIONTIME><LASTMODIFICATIONTIME><HIGHPART>0x01D9</HIGHPART><LOWPART>0x9ABCDEF0</LOWPART></LASTMODIFICATIONTIME><DISPLAYNAME>Windows 11 Pro</DISPLAYNAME><DISPLAYDESCRIPTION>desc</DISPLAYDESCRIPTION><FLAGS>0</FLAGS><EXTRA><NESTED>x</NESTED></EXTRA>",
+        )
+        .replace(
+            "<EDITIONID>Professional</EDITIONID>",
+            "<EDITIONID>Professional</EDITIONID><PRODUCTNAME>Microsoft Windows Operating System</PRODUCTNAME><PRODUCTSUITE>Terminal Server</PRODUCTSUITE><COMPANY>Microsoft Corporation</COMPANY><LANGUAGES><LANGUAGE>en-US</LANGUAGE><LANGUAGE>zh-CN</LANGUAGE><DEFAULT>en-US</DEFAULT></LANGUAGES><EXTRAWINDOWS>x</EXTRAWINDOWS>",
+        )
+        .replace(
+            "<UBR>1742</UBR>",
+            "<UBR>1742</UBR><SPBUILD>1</SPBUILD><SPLEVEL>0</SPLEVEL><REVISION>0</REVISION><EXTRAVERSION>future</EXTRAVERSION>",
+        )
+        .replace("</WIM>", "<EXTRA>root metadata</EXTRA></WIM>");
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        wim_bytes(&xml, 1),
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    let path = write_test_iso(&directory.join("standard.iso"), "WIN", tree, Some(EFI_ONLY));
+    let metadata = inspect(&path).expect("standard WIM XML should be accepted");
+    let windows = metadata.windows.as_ref().expect("windows facts");
+    assert_eq!(metadata.platform, "Windows");
+    assert_eq!(metadata.product_version, "Windows 11");
+    assert_eq!(metadata.product_build, "26100.1742");
+    assert_eq!(windows.edition(), "Windows 11 Pro");
+    assert_eq!(windows.architecture, Architecture::X86_64);
+    assert!(metadata.bindable(), "{:?}", metadata.warnings);
+    assert!(metadata.warnings.is_empty(), "{:?}", metadata.warnings);
+}
+
+/// Real WIM XML commonly carries TOTALBYTES and LANGUAGES lists; bounded known
+/// metadata must still parse while the stricter structural checks stay active.
+#[test]
+fn windows_xml_accepts_known_optional_metadata() {
+    let directory = unique_dir("iso-windows-xml-optional");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )])
+    .replace("<WIM>", "<WIM><TOTALBYTES>123456</TOTALBYTES>")
+    .replace(
+        "<EDITIONID>Professional</EDITIONID>",
+        "<EDITIONID>Professional</EDITIONID><LANGUAGES><LANGUAGE>en-US</LANGUAGE></LANGUAGES>",
+    );
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        wim_bytes(&xml, 1),
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    let path = write_test_iso(&directory.join("optional.iso"), "WIN", tree, Some(EFI_ONLY));
+    let metadata = inspect(&path).expect("valid optional metadata ISO");
+    assert!(metadata.windows.is_some(), "{:?}", metadata.warnings);
+    assert!(metadata.bindable(), "{:?}", metadata.warnings);
+}
+
+/// Broken WIM header/XML degrades to an explicit non-bindable Windows label
+/// rather than rejecting an otherwise structurally valid ISO or guessing facts.
+#[test]
+fn broken_windows_metadata_degrades_without_fabricating_versions() {
+    let directory = unique_dir("iso-windows-broken");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let mut bad_xml = wim_bytes(&xml, 1);
+    // Point the XML resource beyond the install volume.
+    bad_xml[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        bad_xml,
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    let path = write_test_iso(&directory.join("broken.iso"), "WIN", tree, Some(EFI_ONLY));
+    let metadata = inspect(&path).expect("valid ISO with broken WIM metadata");
+    assert_eq!(metadata.platform, "Windows（未识别版本）");
+    assert!(metadata.windows.is_none());
+    assert!(!metadata.bindable());
+    assert!(metadata.product_version.is_empty());
+    assert!(metadata.product_build.is_empty());
+    assert!(
+        metadata
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Windows install"))
+    );
+}
+
+/// Real Windows install volumes exceed the 32-bit ISO record limit; the reader
+/// must follow multi-extent records across segment boundaries and still read the
+/// WIM XML without treating the segments as duplicate directory entries.
+#[test]
+fn windows_multi_extent_install_wim_is_read_safely() {
+    let directory = unique_dir("iso-windows-multi-extent");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let wim = wim_bytes(&xml, 1);
+    let split = 300_usize.min(wim.len());
+    let segments = vec![wim[..split].to_vec(), wim[split..].to_vec()];
+    let tree = vec![
+        iso_dir(
+            "SOURCES",
+            vec![iso_multi_extent_file("INSTALL.WIM;1", segments)],
+        ),
+        iso_dir(
+            "EFI",
+            vec![iso_dir(
+                "BOOT",
+                vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+            )],
+        ),
+    ];
+    let path = write_test_iso(&directory.join("multi.iso"), "WIN", tree, Some(EFI_ONLY));
+    let metadata = inspect(&path).expect("multi-extent install.wim");
+    let windows = metadata.windows.as_ref().expect("windows facts");
+    assert_eq!(windows.version.build, 26100);
+    assert_eq!(metadata.product_version, "Windows 11");
+    assert!(metadata.bindable(), "{:?}", metadata.warnings);
+}
+
+/// The XML metadata read has an explicit byte cap; exceeding it rejects the
+/// import instead of allocating an unbounded buffer.
+#[test]
+fn windows_wim_xml_limit_is_enforced() {
+    let directory = unique_dir("iso-windows-limit");
+    let xml = windows_xml(&[(
+        "Windows 11 Pro",
+        9,
+        26100,
+        "Client",
+        "WinNT",
+        "Professional",
+    )]);
+    let tree = windows_tree(
+        "INSTALL.WIM;1",
+        wim_bytes(&xml, 1),
+        vec![iso_dir(
+            "BOOT",
+            vec![iso_file("BOOTX64.EFI;1", vec![0_u8; 512])],
+        )],
+    );
+    let path = write_test_iso(&directory.join("limit.iso"), "WIN", tree, Some(EFI_ONLY));
+    let limits = IsoLimits {
+        max_wim_xml_bytes: 32,
+        ..IsoLimits::default()
+    };
+    let error = inspect_with(&path, limits).expect_err("XML cap must reject");
+    assert!(matches!(error, ImageError::IsoLimit { .. }), "{error}");
+}
+
 #[test]
 fn cancellation_is_observed_before_reading() {
     let cancel = CancelToken::new();

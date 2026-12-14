@@ -400,6 +400,13 @@ pub(crate) fn format_image_bytes(bytes: u64) -> String {
 /// the imported content, and the presence badge tells the user what to do next.
 pub(crate) fn trust_label(record: &ImageRecord) -> String {
     let iso = record.container == ImageContainer::Iso;
+    if iso && record.trust == taovm_domain::ImageTrust::ReferenceVerified {
+        return if record.presence != ImagePresence::Present {
+            "不适用于 ISO（内置 Apple 参考记录仅适用于 IPSW）；当前文件不可用".to_owned()
+        } else {
+            "不适用于 ISO（内置 Apple 参考记录仅适用于 IPSW）".to_owned()
+        };
+    }
     if record.presence != ImagePresence::Present {
         return match record.trust {
             taovm_domain::ImageTrust::ReferenceVerified => {
@@ -1995,7 +2002,7 @@ impl Workbench {
             self.images.scan_error = Some(UiError::new(
                 "TAOVM_IMAGE_PATH",
                 "先填写或选择镜像文件",
-                Some("支持 Apple IPSW 与 Ubuntu ISO；文件不会被复制或修改"),
+                Some("支持 Apple IPSW、Ubuntu ISO 与 Windows 11 ISO；文件不会被复制或修改"),
             ));
             cx.notify();
             return;
@@ -2681,7 +2688,7 @@ impl Workbench {
                 (
                     "镜像库为空",
                     "导入本地 IPSW/ISO 作为只读引用，或粘贴 HTTPS 地址下载后自动入库。\
-                     TaoVM 读取镜像内部元数据（IPSW 清单 / ISO 卷与发布记录）识别版本与架构，\
+                     TaoVM 读取镜像内部元数据（IPSW 清单 / ISO 卷与发布记录 / Windows WIM/ESD XML）识别版本与架构，\
                      并流式计算 SHA-256；默认只引用原文件；\
                      需要时可在导入面板勾选复制到托管目录，原文件不移动、不删除。\
                      下载直接连到地址提供方，不经过 TaoVM 服务器。",
@@ -2822,10 +2829,12 @@ impl Workbench {
                         .line_height(px(17.))
                         .text_color(cx.theme().muted_foreground)
                         .child(
-                            "按内容识别 Apple IPSW（ZIP + BuildManifest.plist）或\
-                             Ubuntu ISO（第 16 扇区 ISO 9660 卷描述符 + /.disk/info）。\
-                         版本、Build 与架构只从清单读取，不按文件名猜测；\
-                         默认文件留在原位置，只记录引用与 SHA-256；勾选托管复制时另行写入数据根托管目录。",
+                            "按内容识别 Apple IPSW（ZIP + BuildManifest.plist）或 ISO 9660 安装镜像：\
+                             Ubuntu（/.disk/info + casper）或 Windows 11（sources/install.wim 或\
+                             install.esd 的 WIM 头/XML 与 EFI 启动证据）。版本、Build/版本戳与架构\
+                             只从镜像内容读取，不按文件名猜测；Windows 仅只读解析，不挂载、不解压、\
+                             不执行介质；默认文件留在原位置，只记录引用与 SHA-256；勾选托管复制时\
+                             另行写入数据根托管目录。",
                         ),
                 )
                 .child(
@@ -3730,6 +3739,32 @@ impl Workbench {
                                 .child(label),
                         )
                     })
+                    .when_some(record.windows_label(), |this, label| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .text_color(if record.is_selectable() {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    cx.theme().warning
+                                })
+                                .child(label),
+                        )
+                    })
+                    .when_some(record.efi_evidence_label(), |this, label| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .text_color(if record.efi_boot_file.is_some() {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    cx.theme().warning
+                                })
+                                .child(label),
+                        )
+                    })
                     .when_some(record.bind_note.clone(), |this, note| {
                         this.child(
                             div()
@@ -3944,6 +3979,8 @@ mod tests {
             boot: None,
             rootfs_verified: false,
             rootfs_manifest_checked: false,
+            windows_media: None,
+            efi_boot_file: None,
             bind_note: None,
             verified_at: None,
             source_reference: None,
@@ -3989,6 +4026,64 @@ mod tests {
             }),
             rootfs_verified: true,
             rootfs_manifest_checked: false,
+            windows_media: None,
+            efi_boot_file: None,
+            bind_note: None,
+            verified_at: None,
+            source_reference: None,
+            builtin_reference_known: false,
+            last_seen_at: 0,
+            presence,
+            binding: Some(binding),
+        }
+    }
+
+    /// Build a Windows 11 x64 ISO record for applicability and wording tests.
+    fn windows_iso_record(arch: ImageArch, presence: ImagePresence) -> ImageRecord {
+        let binding = ImageBinding {
+            reference_id: 11,
+            content_sha256: "c".repeat(64),
+            path: "D:\\images\\windows-11.iso".to_owned(),
+            display_name: "windows-11.iso".to_owned(),
+            family: GuestFamily::Windows,
+            platform: "Windows".to_owned(),
+            product_version: "Windows 11".to_owned(),
+            product_build: "26100.1742".to_owned(),
+            architectures: vec![arch],
+            size_bytes: 6_000_000_000,
+            trust: ImageTrust::Unverified,
+        };
+        ImageRecord {
+            reference_id: 11,
+            content_sha256: binding.content_sha256.clone(),
+            path: binding.path.clone(),
+            display_name: binding.display_name.clone(),
+            container: taovm_application::ImageContainer::Iso,
+            format_label: "ISO 9660".to_owned(),
+            origin_label: "本地文件".to_owned(),
+            platform: "Windows".to_owned(),
+            product_version: "Windows 11".to_owned(),
+            product_build: "26100.1742".to_owned(),
+            architectures: vec![arch],
+            size_bytes: binding.size_bytes,
+            trust: ImageTrust::Unverified,
+            boot: Some(taovm_application::ImageBootModes {
+                bios: true,
+                uefi: true,
+            }),
+            rootfs_verified: false,
+            rootfs_manifest_checked: false,
+            windows_media: Some(taovm_application::ImageWindowsMedia {
+                format_label: "WIM".to_owned(),
+                entry: "SOURCES/INSTALL.WIM".to_owned(),
+                edition: "Windows 11 Pro".to_owned(),
+                edition_count: 1,
+                image_count: 1,
+                version: "Windows 11".to_owned(),
+                build: "26100.1742".to_owned(),
+                is_windows_11: true,
+            }),
+            efi_boot_file: Some("EFI/BOOT/BOOTX64.EFI".to_owned()),
             bind_note: None,
             verified_at: None,
             source_reference: None,
@@ -4296,7 +4391,7 @@ mod tests {
         let unverified = trust_label(&iso);
         assert!(unverified.contains("未与官方校验值比对"), "{unverified}");
         assert!(!unverified.contains("Apple"), "{unverified}");
-        assert!(!unverified.contains("内置"), "{unverified}");
+        assert!(!unverified.contains("内置 Apple"), "{unverified}");
 
         iso.trust = ImageTrust::VerifiedDigest;
         let verified = trust_label(&iso);
@@ -4332,6 +4427,79 @@ mod tests {
                 .is_some_and(|label| label.contains("未通过"))
         );
         assert_eq!(iso.boot_label().as_deref(), Some("BIOS + UEFI"));
+    }
+
+    /// Windows 11 x64 ISO is offered only to Windows x64, shows WIM and EFI
+    /// evidence separately, and never shows a SquashFS failure or Apple claim.
+    #[test]
+    fn windows_iso_is_offered_only_to_windows_x64_with_media_evidence() {
+        let iso = windows_iso_record(ImageArch::X86_64, ImagePresence::Present);
+        assert!(iso.is_selectable());
+        assert_eq!(iso.boot_label().as_deref(), Some("BIOS + UEFI"));
+        assert!(
+            iso.rootfs_label().is_none(),
+            "Windows must not show SquashFS"
+        );
+        let windows = iso.windows_label().expect("windows media label");
+        assert!(windows.contains("WIM"), "{windows}");
+        assert!(windows.contains("SOURCES/INSTALL.WIM"), "{windows}");
+        assert!(windows.contains("Windows 11 Pro"), "{windows}");
+        let efi = iso.efi_evidence_label().expect("EFI evidence label");
+        assert!(efi.contains("UEFI") && efi.contains("BOOTX64.EFI"), "{efi}");
+        let mut file_only = iso.clone();
+        file_only.boot = Some(taovm_application::ImageBootModes {
+            bios: true,
+            uefi: false,
+        });
+        let file_only_label = file_only.efi_evidence_label().expect("diagnostic label");
+        assert!(
+            file_only_label.contains("仅发现 EFI 文件"),
+            "{file_only_label}"
+        );
+        assert!(
+            !file_only_label.contains("UEFI（El Torito"),
+            "{file_only_label}"
+        );
+        assert!(
+            file_only_label.contains("未发现 El Torito EFI"),
+            "{file_only_label}"
+        );
+        let trust = trust_label(&iso);
+        assert!(trust.contains("未与官方校验值比对"), "{trust}");
+        assert!(!trust.contains("内置 Apple"), "{trust}");
+
+        let records = vec![iso.clone()];
+        assert_eq!(
+            applicable_images(
+                &records,
+                GuestProfile::new(GuestFamily::Windows, GuestArch::X86_64)
+            )
+            .len(),
+            1
+        );
+        assert!(
+            applicable_images(
+                &records,
+                GuestProfile::new(GuestFamily::Windows, GuestArch::Aarch64)
+            )
+            .is_empty()
+        );
+        assert!(
+            applicable_images(
+                &records,
+                GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64)
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            filter_images(&records, "", ImageFamilyFilter::Windows).len(),
+            1
+        );
+        let mut forged = iso;
+        forged.trust = ImageTrust::ReferenceVerified;
+        let forged_label = trust_label(&forged);
+        assert!(forged_label.contains("不适用于 ISO"), "{forged_label}");
+        assert!(!forged_label.contains("已核对"), "{forged_label}");
     }
 
     /// An unbindable ISO carries a concrete reason instead of becoming silently

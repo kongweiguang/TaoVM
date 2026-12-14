@@ -192,7 +192,12 @@ impl WizardView {
         let disk_gb = text_input(window, cx, "GB", &disk_value);
         let bridge = text_input(window, cx, "网卡名称", "");
         let network = resolved.network.clone();
-        let local_path = text_input(window, cx, "本地 IPSW 或 ISO 的绝对路径", "");
+        let local_path = text_input(
+            window,
+            cx,
+            "本地 IPSW、Ubuntu 或 Windows 11 ISO 的绝对路径",
+            "",
+        );
         let focus_handle = cx.focus_handle();
 
         let subscription = cx.subscribe_in(
@@ -563,6 +568,19 @@ impl WizardView {
         applicable_images(&self.images, GuestProfile::new(self.family, self.arch))
     }
 
+    /// Windows install-volume evidence of the selected image, taken from the
+    /// live catalog row; `None` when the selection is not a Windows ISO.
+    fn selected_image_windows_media(&self) -> Option<String> {
+        let selected = self.selected_image.as_ref()?;
+        self.images
+            .iter()
+            .find(|record| {
+                record.reference_id == selected.reference_id
+                    && record.content_sha256 == selected.content_sha256
+            })
+            .and_then(|record| record.windows_label())
+    }
+
     /// Boot modes of the selected image, taken from the live catalog row.
     ///
     /// The machine binding snapshot deliberately carries no boot field (it is a
@@ -615,7 +633,9 @@ impl WizardView {
                     _ => Some(UiError::new(
                         "TAOVM_WIZARD_IMAGE_LOCAL",
                         "先导入并选择一个本地镜像",
-                        Some("选择 IPSW 或 ISO 后点击“导入并选择”；也可以改为稍后安装"),
+                        Some(
+                            "选择 IPSW、Ubuntu 或 Windows 11 ISO 后点击“导入并选择”；也可以改为稍后安装",
+                        ),
                     )),
                 }
             }
@@ -632,7 +652,7 @@ impl WizardView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 IPSW 或 ISO 安装镜像".into()),
+            prompt: Some("选择 IPSW、Ubuntu 或 Windows 11 ISO 安装镜像".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = receiver.await;
@@ -679,7 +699,7 @@ impl WizardView {
             self.error = Some(UiError::new(
                 "TAOVM_WIZARD_IMAGE_PATH",
                 "先选择或填写镜像文件",
-                Some("支持 Apple IPSW 与 Ubuntu ISO；文件不会被复制或修改"),
+                Some("支持 Apple IPSW、Ubuntu ISO 与 Windows 11 ISO；文件不会被复制或修改"),
             ));
             cx.notify();
             return;
@@ -1048,23 +1068,36 @@ impl WizardView {
             detail: match (&self.image_source, &self.selected_image) {
                 (ImageSource::Later, _) => "未选择镜像；本次只保存配置，不安装系统".to_owned(),
                 (_, Some(binding)) => format!(
-                    "{} · {} · {} · {}{}",
+                    "{} · {} · {} · {}{}{}",
                     binding.display_name,
                     binding.product_version,
                     binding.product_build,
                     binding.trust.label(),
                     self.selected_image_boot()
                         .map(|boot| format!(" · {boot} 启动"))
+                        .unwrap_or_default(),
+                    self.selected_image_windows_media()
+                        .map(|media| format!(" · {media}"))
                         .unwrap_or_default()
                 ),
                 _ => "尚未选择或导入可用的镜像".to_owned(),
             },
         });
-        checks.push(Check {
-            label: "运行环境",
-            level: CheckLevel::Warn,
-            detail: "尚未配置；保存后虚拟机保持已关机，安装或启动前需要先配置运行环境".to_owned(),
-        });
+        if self.family == GuestFamily::Windows {
+            checks.push(Check {
+                label: "Windows 11 安装前置",
+                level: CheckLevel::Warn,
+                detail: "仅保存配置，不安装系统；Windows 11 x64 需要经核验的 UEFI 固件、Secure Boot 与 TPM 2.0 组件。当前 preview.3 仅含 Ubuntu EDK2，不能冒用为 Windows 固件；概览预检会列出缺口与下一步，不会把仅配置称可安装"
+                    .to_owned(),
+            });
+        } else {
+            checks.push(Check {
+                label: "运行环境",
+                level: CheckLevel::Warn,
+                detail: "尚未配置；保存后虚拟机保持已关机，安装或启动前需要先配置运行环境"
+                    .to_owned(),
+            });
+        }
         checks.push(Check {
             label: "目标磁盘",
             level: CheckLevel::Pass,
@@ -1116,8 +1149,13 @@ impl WizardView {
                     Ok(machine) => {
                         this.saved = true;
                         if let Some(parent) = this.parent.upgrade() {
-                            parent.update(cx, |workbench, cx| {
-                                workbench.on_machine_created(machine, cx)
+                            // Use the main window handle so the success callback can
+                            // inspect the actual 790×600 width and collapse only its
+                            // narrow overlay drawer; the wizard window is closing.
+                            let _ = this.parent_window.update(cx, |_, main_window, app_cx| {
+                                parent.update(app_cx, |workbench, cx| {
+                                    workbench.on_machine_created(machine, main_window, cx)
+                                });
                             });
                         }
                         let _ = this

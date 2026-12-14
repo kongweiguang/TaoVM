@@ -1151,6 +1151,7 @@ mod tests {
             },
             runtime: None,
             firmware: Vec::new(),
+            platform_security: Outcome::unknown("未测"),
             advisories: Vec::new(),
             notes: Vec::new(),
         }

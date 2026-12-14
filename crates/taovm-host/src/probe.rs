@@ -13,8 +13,8 @@ use crate::firmware::inspect_firmware;
 use crate::powershell::{ScriptFailure, discover_script_host, run_script};
 use crate::runtime::inspect_runtime;
 use crate::script::{
-    SYSTEM_SCRIPT, VULKAN_SCRIPT, map_system, map_vulkan, parse_system, parse_vulkan,
-    unmeasured_snapshot,
+    SECURITY_SCRIPT, SYSTEM_SCRIPT, VULKAN_SCRIPT, map_security, map_system, map_vulkan,
+    parse_security, parse_system, parse_vulkan, unmeasured_snapshot,
 };
 use crate::{DiskSource, HostReport, Outcome, REPORT_SCHEMA};
 use std::ffi::OsStr;
@@ -198,6 +198,27 @@ impl HostProbe {
                 }
             };
 
+            // 平台安全脚本独立运行：它的失败只把 platform_security 降级为
+            // Unknown，不覆盖已取得的系统/内存/数据盘事实。
+            let command_timeout = self.command_timeout(deadline, "运行平台安全脚本")?;
+            snapshot.platform_security =
+                match run_script(host, SECURITY_SCRIPT, &[], command_timeout, cancel) {
+                    Ok(output) => match parse_security(&output.stdout) {
+                        Ok(raw) => map_security(&raw),
+                        Err(reason) => {
+                            let detail = with_stderr(&reason, &output.stderr);
+                            notes.push(format!("平台安全 JSON 无法使用: {detail}"));
+                            Outcome::unknown(detail)
+                        }
+                    },
+                    Err(ScriptFailure::Cancelled) => return Err(ProbeError::Cancelled),
+                    Err(failure) => {
+                        let reason = failure.to_string();
+                        notes.push(format!("平台安全脚本失败: {reason}"));
+                        Outcome::unknown(reason)
+                    }
+                };
+
             let command_timeout = self.command_timeout(deadline, "运行 Vulkan 枚举脚本")?;
             vulkan_result = match run_script(host, VULKAN_SCRIPT, &[], command_timeout, cancel) {
                 Ok(output) => parse_vulkan(&output.stdout)
@@ -257,6 +278,7 @@ impl HostProbe {
             memory: snapshot.memory,
             data_disk: snapshot.disk,
             whpx: snapshot.whpx,
+            platform_security: snapshot.platform_security,
             graphics: snapshot.graphics,
             network: snapshot.network,
             runtime,
@@ -365,6 +387,7 @@ fn base_notes() -> Vec<String> {
         "只读探测：未请求管理员权限、未安装驱动、未启动虚拟机、未执行运行时或固件中的任何二进制。".to_owned(),
         "PowerShell 只从受信任的 MSI/官方商店安装或系统自带 5.1 启动；不使用 PATH、当前工作目录或应用执行别名。".to_owned(),
         "WHPX 仅调用 WHvGetCapability(HypervisorPresent)；API 成功不等于虚拟机可启动。".to_owned(),
+        "平台安全只读查询固件类型、Secure Boot 与 TPM 状态；宿主事实不代表来宾固件或组件已经核验。".to_owned(),
         "Vulkan 仅创建实例并枚举物理设备，未创建逻辑设备、未渲染；不证明 vGPU/Metal2Vulkan 可启动 macOS。".to_owned(),
         "NAT 使用 QEMU 用户态网络，不依赖宿主网卡或 Npcap；本次未建立网络，连通性未验证。".to_owned(),
         "报告不主动采集主机名、用户名、MAC、IP、网关、DNS、凭据或卷序列号；显式传入资产只保留末级名称与哈希。".to_owned(),

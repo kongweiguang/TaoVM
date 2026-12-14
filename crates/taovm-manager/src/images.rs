@@ -182,7 +182,7 @@ impl ImageWorkspace {
             ContainerKind::Unknown => {
                 return Err(image_rejected(
                     "无法识别镜像容器：既不是 Apple IPSW，也不是 ISO 9660",
-                    "TaoVM 按文件内容识别，不按扩展名猜测；请选择 IPSW 或 Ubuntu ISO",
+                    "TaoVM 按文件内容识别，不按扩展名猜测；请选择 IPSW、Ubuntu ISO 或 Windows 11 ISO",
                 ));
             }
         };
@@ -722,6 +722,20 @@ pub(crate) fn record_from_reference_with_references(
         .iso()
         .and_then(|iso| iso.rootfs.as_ref())
         .is_some_and(|rootfs| rootfs.manifest_checked);
+    let windows_media = metadata
+        .iso()
+        .and_then(|iso| iso.windows.as_ref())
+        .map(|media| taovm_application::ImageWindowsMedia {
+            format_label: media.kind.label().to_owned(),
+            entry: media.entry.clone(),
+            edition: media.edition().to_owned(),
+            edition_count: u32::try_from(media.editions.len()).unwrap_or(u32::MAX),
+            image_count: media.image_count,
+            version: media.product_version.clone(),
+            build: media.build_label(),
+            is_windows_11: media.is_windows_11,
+        });
+    let efi_boot_file = metadata.iso().and_then(|iso| iso.efi_boot_file.clone());
     let (trust, matched) = reconcile_trust(reference, references);
     let source_reference = if trust == ImageTrust::ReferenceVerified {
         matched.map(|record| taovm_application::ImageSourceReference {
@@ -762,6 +776,8 @@ pub(crate) fn record_from_reference_with_references(
         boot,
         rootfs_verified,
         rootfs_manifest_checked,
+        windows_media,
+        efi_boot_file,
         bind_note,
         verified_at: reference.verified_at,
         source_reference,
@@ -791,6 +807,40 @@ fn bind_note_for(reference: &CatalogReference) -> Option<String> {
 
 /// Concise Chinese reason for an ISO that cannot be bound.
 fn iso_bind_note(iso: &taovm_images::IsoMetadata) -> String {
+    let windows_candidate = iso.windows.is_some() || iso.platform.starts_with("Windows");
+    if windows_candidate {
+        if iso
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("both Ubuntu live-media and Windows"))
+        {
+            return "ISO 同时包含 Ubuntu 与 Windows 安装证据，证据冲突，不能用于建机".to_string();
+        }
+        if iso.windows.is_none() {
+            return "Windows 安装卷不是受支持的 WIM/ESD，或版本/架构元数据无法确认".to_string();
+        }
+        let media = iso.windows.as_ref().expect("checked above");
+        if !media.is_windows_11 || !media.is_client {
+            return format!(
+                "不是受支持的 Windows 11 客户端安装卷（识别为 {}）",
+                media.product_version
+            );
+        }
+        if media.architecture != taovm_images::Architecture::X86_64 {
+            return "Windows 11 x64 只接受 x86_64 安装卷；该镜像不是 x86_64".to_string();
+        }
+        if !iso.boot.uefi || iso.efi_boot_file.is_none() {
+            return "未发现可验证的 Windows UEFI/EFI 启动文件或启动目录".to_string();
+        }
+        if iso
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("EFI boot file"))
+        {
+            return "Windows 安装卷架构与 EFI 启动文件不一致".to_string();
+        }
+        return "Windows 安装镜像未通过识别检查，不能用于建机".to_string();
+    }
     if iso
         .warnings
         .iter()
@@ -818,9 +868,10 @@ fn iso_bind_note(iso: &taovm_images::IsoMetadata) -> String {
             .iter()
             .any(|warning| warning.contains("Ubuntu release record"));
         return if foreign {
-            "未识别为受支持的 Ubuntu 安装镜像：发布记录不是 Ubuntu 记录".to_string()
+            "未识别为受支持的 Ubuntu 或 Windows 11 安装镜像：发布记录不是 Ubuntu 记录".to_string()
         } else {
-            "未识别为受支持的 Ubuntu 安装镜像：缺少 /.disk/info 或 casper 启动组件".to_string()
+            "未识别为受支持的 Ubuntu 或 Windows 11 安装镜像：缺少 /.disk/info、casper 或 Windows 安装卷证据"
+                .to_string()
         };
     }
     if iso
@@ -846,9 +897,9 @@ fn iso_bind_note(iso: &taovm_images::IsoMetadata) -> String {
 /// Build an install-medium snapshot, or `None` when the container/platform
 /// cannot map to a supported guest family.
 ///
-/// IPSW maps to macOS and ISO maps to Linux only after the Ubuntu evidence is
-/// complete. The two mappings are explicit; nothing is inferred from a display
-/// string or a file extension.
+/// IPSW maps to macOS; ISO maps to Linux only for complete Ubuntu evidence and
+/// to Windows only for a complete Windows 11 x64 client ISO with UEFI boot
+/// evidence. Nothing is inferred from a display string or file extension.
 fn binding_from_reference(
     reference: &CatalogReference,
     references: &[taovm_images::AppleReference],
@@ -856,10 +907,17 @@ fn binding_from_reference(
     let family = match reference.format {
         taovm_images::ImageFormat::Ipsw => GuestFamily::Macos,
         taovm_images::ImageFormat::Iso => {
-            if !reference.metadata.iso().is_some_and(|iso| iso.bindable()) {
+            let iso = reference.metadata.iso()?;
+            if !iso.bindable() {
                 return None;
             }
-            GuestFamily::Linux
+            if iso.windows.is_some() {
+                GuestFamily::Windows
+            } else if iso.is_ubuntu() {
+                GuestFamily::Linux
+            } else {
+                return None;
+            }
         }
         _ => return None,
     };
@@ -1199,7 +1257,7 @@ pub(crate) fn map_image_error(error: ImageError) -> ServiceError {
         ),
         _ => image_rejected(
             format!("不是可用的安装镜像：{message}"),
-            "当前支持包含 BuildManifest.plist 的 Apple IPSW 与 ISO 9660 的 Ubuntu 安装镜像；原文件不会被修改；托管复制是否发生取决于导入选项",
+            "当前支持包含 BuildManifest.plist 的 Apple IPSW 与 ISO 9660 的 Ubuntu / Windows 11 安装镜像；原文件不会被修改；托管复制是否发生取决于导入选项",
         ),
     }
 }

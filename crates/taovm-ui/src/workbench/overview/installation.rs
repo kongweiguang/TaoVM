@@ -521,8 +521,11 @@ impl Workbench {
         machine: &Machine,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Linux x86_64 有自己的安装漏斗（Ubuntu）。它不复用 P09 的恢复状态、
-        // 介质或授权文案，也不显示任何 macOS 术语。
+        // Linux x86_64 有自己的安装漏斗（Ubuntu），Windows 只有只读预检与显式
+        // 授权门禁；两者都不复用 P09 的恢复状态、介质或 Apple 授权文案。
+        if machine.spec().guest.family == taovm_domain::GuestFamily::Windows {
+            return self.render_windows_installation(machine, cx);
+        }
         match super::super::installation_chain_for(machine.spec().guest.family) {
             Some(super::super::InstallChain::Ubuntu) => {
                 return self.render_ubuntu_installation(machine, cx);

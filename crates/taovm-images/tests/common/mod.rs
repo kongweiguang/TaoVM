@@ -402,6 +402,10 @@ pub enum IsoNodeKind {
     Dir(Vec<IsoNode>),
     /// A regular file with its bytes.
     File(Vec<u8>),
+    /// A file represented by consecutive ISO 9660 multi-extent records. Each
+    /// segment is laid out contiguously like a real large `install.wim`; the
+    /// directory records mark every segment except the last with flag `0x80`.
+    MultiExtentFile(Vec<Vec<u8>>),
 }
 
 /// Builds a directory node.
@@ -417,6 +421,15 @@ pub fn iso_file(name: &'static str, data: impl Into<Vec<u8>>) -> IsoNode {
     IsoNode {
         name,
         kind: IsoNodeKind::File(data.into()),
+    }
+}
+
+/// Builds a multi-extent regular-file node from ordered segment bytes.
+pub fn iso_multi_extent_file(name: &'static str, segments: Vec<Vec<u8>>) -> IsoNode {
+    assert!(!segments.is_empty(), "fixture needs at least one segment");
+    IsoNode {
+        name,
+        kind: IsoNodeKind::MultiExtentFile(segments),
     }
 }
 
@@ -584,10 +597,17 @@ struct PlacedIsoNode {
     kind: PlacedIsoKind,
 }
 
+/// One placed segment of a multi-extent file.
+struct PlacedSegment {
+    lba: u64,
+    data: Vec<u8>,
+}
+
 /// Placed kind, mirroring [`IsoNodeKind`] with fixed extents.
 enum PlacedIsoKind {
     Dir(Vec<PlacedIsoNode>),
     File(Vec<u8>),
+    MultiExtentFile(Vec<PlacedSegment>),
 }
 
 /// Assigns contiguous extents to a node and its children.
@@ -619,6 +639,26 @@ fn place_node(node: &IsoNode, next_lba: &mut u64) -> PlacedIsoNode {
                 kind: PlacedIsoKind::File(data.clone()),
             }
         }
+        IsoNodeKind::MultiExtentFile(segments) => {
+            let mut placed_segments = Vec::with_capacity(segments.len());
+            let mut total_size = 0_u64;
+            for data in segments {
+                let size = u64::try_from(data.len()).expect("file segment size");
+                let lba = *next_lba;
+                *next_lba += size.div_ceil(2048);
+                total_size += size;
+                placed_segments.push(PlacedSegment {
+                    lba,
+                    data: data.clone(),
+                });
+            }
+            PlacedIsoNode {
+                name: node.name,
+                lba: placed_segments[0].lba,
+                size: total_size,
+                kind: PlacedIsoKind::MultiExtentFile(placed_segments),
+            }
+        }
     }
 }
 
@@ -634,7 +674,13 @@ fn directory_data_len(children: &[IsoNode]) -> u64 {
     advance_directory(&mut offset, 34);
     advance_directory(&mut offset, 34);
     for child in children {
-        advance_directory(&mut offset, padded_record_len(child.name.len()));
+        let records = match &child.kind {
+            IsoNodeKind::MultiExtentFile(segments) => segments.len(),
+            _ => 1,
+        };
+        for _ in 0..records {
+            advance_directory(&mut offset, padded_record_len(child.name.len()));
+        }
     }
     offset
 }
@@ -660,36 +706,77 @@ fn write_directory(image: &mut [u8], node: &PlacedIsoNode, parent_lba: u64, pare
     write_record(image, position, parent_lba, parent_size, true, &[1_u8]);
     position += 34;
     for child in children {
-        let length = usize::try_from(padded_record_len(child.name.len())).expect("record length");
-        let in_sector = (position - start) % 2048;
-        if in_sector + length > 2048 {
-            position += 2048 - in_sector;
-        }
-        write_record(
-            image,
-            position,
-            child.lba,
-            child.size,
-            matches!(child.kind, PlacedIsoKind::Dir(_)),
-            child.name.as_bytes(),
-        );
-        position += length;
-        if let PlacedIsoKind::Dir(_) = child.kind {
-            write_directory(image, child, node.lba, node.size);
-        } else if let PlacedIsoKind::File(data) = &child.kind {
-            let file_start = u64_to_usize(child.lba) * 2048;
-            image[file_start..file_start + data.len()].copy_from_slice(data);
+        match &child.kind {
+            PlacedIsoKind::MultiExtentFile(segments) => {
+                for (index, segment) in segments.iter().enumerate() {
+                    let length = usize::try_from(padded_record_len(child.name.len()))
+                        .expect("record length");
+                    let in_sector = (position - start) % 2048;
+                    if in_sector + length > 2048 {
+                        position += 2048 - in_sector;
+                    }
+                    write_record_flags(
+                        image,
+                        position,
+                        segment.lba,
+                        u64::try_from(segment.data.len()).expect("segment size"),
+                        false,
+                        index + 1 < segments.len(),
+                        child.name.as_bytes(),
+                    );
+                    position += length;
+                    let file_start = u64_to_usize(segment.lba) * 2048;
+                    image[file_start..file_start + segment.data.len()]
+                        .copy_from_slice(&segment.data);
+                }
+            }
+            _ => {
+                let length =
+                    usize::try_from(padded_record_len(child.name.len())).expect("record length");
+                let in_sector = (position - start) % 2048;
+                if in_sector + length > 2048 {
+                    position += 2048 - in_sector;
+                }
+                write_record(
+                    image,
+                    position,
+                    child.lba,
+                    child.size,
+                    matches!(child.kind, PlacedIsoKind::Dir(_)),
+                    child.name.as_bytes(),
+                );
+                position += length;
+                if let PlacedIsoKind::Dir(_) = child.kind {
+                    write_directory(image, child, node.lba, node.size);
+                } else if let PlacedIsoKind::File(data) = &child.kind {
+                    let file_start = u64_to_usize(child.lba) * 2048;
+                    image[file_start..file_start + data.len()].copy_from_slice(data);
+                }
+            }
         }
     }
 }
 
-/// Writes one ISO 9660 directory record.
+/// Writes one ISO 9660 directory record without the multi-extent flag.
 fn write_record(
     image: &mut [u8],
     position: usize,
     extent_lba: u64,
     size: u64,
     is_dir: bool,
+    name: &[u8],
+) {
+    write_record_flags(image, position, extent_lba, size, is_dir, false, name);
+}
+
+/// Writes one ISO 9660 directory record with optional multi-extent flag.
+fn write_record_flags(
+    image: &mut [u8],
+    position: usize,
+    extent_lba: u64,
+    size: u64,
+    is_dir: bool,
+    multi_extent: bool,
     name: &[u8],
 ) {
     let unpadded = 33 + name.len();
@@ -700,7 +787,7 @@ fn write_record(
     put_both_u32(record, 2, u32::try_from(extent_lba).expect("extent"));
     put_both_u32(record, 10, u32::try_from(size).expect("size"));
     record[18..25].copy_from_slice(&[124, 1, 1, 0, 0, 0, 0]);
-    record[25] = if is_dir { 0x02 } else { 0x00 };
+    record[25] = (if is_dir { 0x02 } else { 0x00 }) | (if multi_extent { 0x80 } else { 0x00 });
     put_both_u16(record, 28, 1);
     record[32] = u8::try_from(name.len()).expect("name length");
     record[33..33 + name.len()].copy_from_slice(name);

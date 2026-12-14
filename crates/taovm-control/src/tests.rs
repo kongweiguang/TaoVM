@@ -552,6 +552,8 @@ fn image_list_redacts_the_host_path() {
             boot: None,
             rootfs_verified: false,
             rootfs_manifest_checked: false,
+            windows_media: None,
+            efi_boot_file: None,
             bind_note: None,
             verified_at: None,
             source_reference: None,

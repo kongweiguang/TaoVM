@@ -36,7 +36,9 @@ impl WizardView {
             GuestFamily::Windows | GuestFamily::Linux => "x64；ARM64 未验证",
         };
         let detail = match family {
-            GuestFamily::Windows => "适用于 Windows 10/11；ARM64 目标尚未验证。",
+            GuestFamily::Windows => {
+                "Windows 11 x64：支持只读 ISO 识别、建机配置与预检；安装组件未接入，仅保存配置不等于可安装。"
+            }
             GuestFamily::Macos => "仅提供 ARM64；Windows 宿主上的安装仍属实验性。",
             GuestFamily::Linux => "适用于常见发行版；ARM64 目标尚未验证。",
         };
@@ -306,7 +308,23 @@ impl WizardView {
                                                 .map(|boot| format!(" · {boot}"))
                                                 .unwrap_or_default()
                                         )),
-                                ),
+                                )
+                                .when_some(record.windows_label(), |this, label| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(label),
+                                    )
+                                })
+                                .when_some(record.efi_evidence_label(), |this, label| {
+                                    this.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(label),
+                                    )
+                                }),
                         )
                         .child(
                             Button::new(format!("wizard-image-choose-{}", record.reference_id))
@@ -546,7 +564,7 @@ impl WizardView {
                         ImageSource::LocalFile,
                         self.image_source == ImageSource::LocalFile,
                         cx,
-                        "选择一个本地 IPSW 或 ISO；识别、哈希、取消与失败重试都在后台执行。",
+                        "选择一个本地 IPSW、Ubuntu 或 Windows 11 ISO；识别、哈希、取消与失败重试都在后台执行。",
                     ))
                     .when(self.image_source == ImageSource::LocalFile, |this| {
                         this.child(local_body)
@@ -571,7 +589,8 @@ impl WizardView {
                             .text_color(cx.theme().muted_foreground)
                             .child(
                                 "系统家族与具体版本分开。版本、Build、架构与 SHA-256 只来自镜像内容；\
-                                 不会按文件名猜测，也不会显示未实际导入的版本。",
+                                 不会按文件名猜测，也不会显示未实际导入的版本。Windows 11 ISO 展示\
+                                 WIM/ESD 版本、架构与 EFI 启动证据；只读解析，不挂载、不执行介质。",
                             ),
                     ),
             )
@@ -615,8 +634,9 @@ impl WizardView {
             .child(components::notice_panel(
                 cx,
                 "这一步不会安装系统",
-                "保存后虚拟机保持已关机，并记录所选的镜像引用。安装系统需要运行环境；\
-                 本阶段不会写入磁盘或启动虚拟机。",
+                "保存后虚拟机保持已关机，并记录所选的镜像引用。Windows 11 还要求 UEFI、\
+                 Secure Boot、TPM 2.0 的已核验组件与显式授权；缺少组件时预检会列出缺口与下一步，\
+                 不会把仅保存配置称为可安装。本阶段不会写入磁盘、读取或执行镜像。",
             ))
             .into_any_element()
     }
@@ -944,6 +964,9 @@ impl WizardView {
                     },
                     true,
                 ))
+                .when_some(self.selected_image_windows_media(), |this, media| {
+                    this.child(components::info_row(cx, "Windows 证据", media, true))
+                })
                 .child(components::info_row(
                     cx,
                     "数据目录",

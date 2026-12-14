@@ -68,6 +68,8 @@ impl Workbench {
             self.ensure_installation_status(&machine, cx);
             // Ubuntu 状态：只读，不创建磁盘或进程；只在 Linux 机器上发起。
             self.ensure_ubuntu_status(&machine, cx);
+            // Windows 11 只读预检：不执行介质、不读镜像内容；只在 Windows 机器上发起。
+            self.ensure_windows_status(&machine, cx);
             // Interop state is read from the mutable render path too: the page
             // renders a snapshot, it must not start a channel from a pure view.
             if self.tab == DetailTab::Interop {
@@ -108,7 +110,7 @@ impl Workbench {
                 .render_page_header(
                     "镜像库",
                     "本地 IPSW/ISO 默认引用原文件：按内容识别版本与架构、计算 SHA-256、去重与重新定位；\
-                     需要时另选复制到托管目录，原文件不移动、不删除。",
+                     Windows 11 ISO 只读解析 WIM/ESD 与 EFI 启动证据；需要时另选复制到托管目录，原文件不移动、不删除。",
                     cx,
                 )
                 .into_any_element(),
@@ -296,6 +298,8 @@ impl Workbench {
             })
         } else if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
             self.ubuntu_reason()
+        } else if machine.spec().guest.family == taovm_domain::GuestFamily::Windows {
+            self.windows_reason()
         } else {
             format!(
                 "当前版本对 {} 只支持镜像识别、校验与建机绑定；请到概览的安装卡片处理",
@@ -870,14 +874,41 @@ impl Workbench {
                         cx,
                         "镜像校验",
                         match &spec.image {
+                            Some(binding) if binding.family == taovm_domain::GuestFamily::Macos => {
+                                match binding.trust {
+                                    taovm_domain::ImageTrust::Unverified => "已记录摘要".to_owned(),
+                                    taovm_domain::ImageTrust::VerifiedDigest => {
+                                        "已比对提供的摘要".to_owned()
+                                    }
+                                    taovm_domain::ImageTrust::ReferenceVerified => {
+                                        "内置 Apple 参考记录一致".to_owned()
+                                    }
+                                }
+                            }
+                            Some(binding)
+                                if binding.family == taovm_domain::GuestFamily::Windows =>
+                            {
+                                taovm_application::windows_digest_state_from_binding(Some(binding))
+                                    .label()
+                                    .to_owned()
+                            }
                             Some(binding) => match binding.trust {
-                                taovm_domain::ImageTrust::Unverified => "已记录摘要",
-                                taovm_domain::ImageTrust::VerifiedDigest => "已比对提供的摘要",
+                                taovm_domain::ImageTrust::Unverified => {
+                                    "已有本地 SHA-256（未与官方校验值比对）".to_owned()
+                                }
+                                taovm_domain::ImageTrust::VerifiedDigest => {
+                                    "导入/校验时摘要一致（非官方来源）".to_owned()
+                                }
                                 taovm_domain::ImageTrust::ReferenceVerified => {
-                                    "内置 Apple 参考记录一致"
+                                    "不适用于 ISO；需在镜像库重新校验".to_owned()
                                 }
                             },
-                            None => "—",
+                            None if spec.guest.family == taovm_domain::GuestFamily::Windows => {
+                                taovm_application::WindowsImageDigestState::NotSelected
+                                    .label()
+                                    .to_owned()
+                            }
+                            None => "—".to_owned(),
                         },
                         false,
                     ))

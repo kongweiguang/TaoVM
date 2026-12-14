@@ -284,6 +284,12 @@ pub fn selection_after_create(
     }
 }
 
+/// 窄窗建机成功后是否收起遮罩式侧栏：只处理“窄窗且抽屉当前展开”这一
+/// 情形；宽窗的侧栏偏好、其它选择状态与未保存草稿保护都不在这里改动。
+pub fn collapse_narrow_sidebar_after_create(narrow: bool, already_collapsed: bool) -> bool {
+    narrow && !already_collapsed
+}
+
 /// 键盘/菜单移动的插入下标（含被移动项的可见坐标，“放到哪一项之前”）。
 ///
 /// 返回 `None` 表示已在可见首尾或该机器不在可见列表中：键盘移动不得把焦点
@@ -1081,6 +1087,15 @@ mod tests {
             selection_after_create(Some(current), created, false),
             Some(created)
         );
+    }
+
+    /// 窄窗建机成功才收起遮罩抽屉；宽窗侧栏偏好和已收起状态保持原样。
+    #[test]
+    fn narrow_creation_only_collapses_an_open_overlay_drawer() {
+        assert!(collapse_narrow_sidebar_after_create(true, false));
+        assert!(!collapse_narrow_sidebar_after_create(true, true));
+        assert!(!collapse_narrow_sidebar_after_create(false, false));
+        assert!(!collapse_narrow_sidebar_after_create(false, true));
     }
 
     /// Close ordering: busy/wizard outrank a dirty draft, and only a clean view

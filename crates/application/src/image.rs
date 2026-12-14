@@ -115,6 +115,29 @@ impl ImageBootModes {
     }
 }
 
+/// Windows install-volume evidence attached to one ISO row. These fields come
+/// from bounded WIM/ESD header and XML reads; they are media facts, not a
+/// claim that Secure Boot, firmware or the image signature has been verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageWindowsMedia {
+    /// `WIM` or `ESD` from the ISO tree entry.
+    pub format_label: String,
+    /// Normalized ISO tree entry that supplied the metadata.
+    pub entry: String,
+    /// First edition name from the WIM XML.
+    pub edition: String,
+    /// Number of distinct edition names in the install volume.
+    pub edition_count: u32,
+    /// Number of images declared by the WIM header/XML.
+    pub image_count: u32,
+    /// Marketing version label (`Windows 11`, `Windows 10`, `Windows Server`).
+    pub version: String,
+    /// Build label including UBR when present (`26100.1742`).
+    pub build: String,
+    /// True only when every image is a Windows 11 client image.
+    pub is_windows_11: bool,
+}
+
 /// One catalog reference with its derived presence and bindable snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRecord {
@@ -150,6 +173,12 @@ pub struct ImageRecord {
     /// the validated components by name. Digest contents were not recomputed.
     #[serde(default)]
     pub rootfs_manifest_checked: bool,
+    /// Windows install-volume evidence for an ISO row, when present.
+    #[serde(default)]
+    pub windows_media: Option<ImageWindowsMedia>,
+    /// Normalized EFI boot file proven in an ISO tree, when any.
+    #[serde(default)]
+    pub efi_boot_file: Option<String>,
     /// Why this row cannot be bound to a machine, when it cannot. It is display
     /// text derived from library facts, never a guess. A `None` here with
     /// `binding == None` means the container does not map to a family.
@@ -207,10 +236,15 @@ impl ImageRecord {
         self.boot.map(ImageBootModes::label)
     }
 
-    /// Rootfs evidence line for ISO rows, kept separate from catalog trust and
-    /// boot-mode evidence. `None` for formats without a live rootfs.
+    /// Rootfs evidence line for Ubuntu ISO rows, kept separate from catalog
+    /// trust and boot-mode evidence. `None` for formats without a live rootfs
+    /// and for Windows media so a WIM/ESD row never shows a misleading SquashFS
+    /// failure.
     pub fn rootfs_label(&self) -> Option<String> {
-        if self.container != ImageContainer::Iso {
+        if self.container != ImageContainer::Iso
+            || self.windows_media.is_some()
+            || self.platform.starts_with("Windows")
+        {
             return None;
         }
         Some(if self.rootfs_verified {
@@ -222,6 +256,42 @@ impl ImageRecord {
         } else {
             "根文件系统：未通过 SquashFS 核对".to_owned()
         })
+    }
+
+    /// Windows install-volume evidence line, separate from digest trust and
+    /// boot evidence. `None` for formats without Windows install-media facts.
+    pub fn windows_label(&self) -> Option<String> {
+        let media = self.windows_media.as_ref()?;
+        Some(format!(
+            "Windows 安装卷：{}（{}）· {} · {} 个版本",
+            media.format_label, media.entry, media.edition, media.edition_count
+        ))
+    }
+
+    /// EFI boot evidence line for an ISO row. It reports proven El Torito EFI
+    /// plus tree file evidence only; a file name without an EFI boot catalog is
+    /// explicitly described as insufficient, and this never claims Secure Boot
+    /// or firmware validity.
+    pub fn efi_evidence_label(&self) -> Option<String> {
+        if self.container != ImageContainer::Iso {
+            return None;
+        }
+        let boot_uefi = self.boot.is_some_and(|boot| boot.uefi);
+        if boot_uefi {
+            return Some(match self.efi_boot_file.as_ref() {
+                Some(file) => format!("EFI 启动证据：UEFI（El Torito + 启动文件）· {file}"),
+                None => "EFI 启动证据：El Torito EFI 已发现，但缺少 EFI 启动文件".to_owned(),
+            });
+        }
+        if let Some(file) = self.efi_boot_file.as_ref() {
+            return Some(format!(
+                "EFI 启动证据：仅发现 EFI 文件（{file}），未发现 El Torito EFI 启动入口"
+            ));
+        }
+        if self.windows_media.is_some() {
+            return Some("EFI 启动证据：未发现 El Torito EFI 启动入口或 EFI 启动文件".to_owned());
+        }
+        None
     }
 
     /// Path for display only. Windows canonicalisation returns a verbatim
@@ -567,6 +637,8 @@ mod tests {
             boot: None,
             rootfs_verified: false,
             rootfs_manifest_checked: false,
+            windows_media: None,
+            efi_boot_file: None,
             bind_note: None,
             verified_at: None,
             source_reference: None,
@@ -620,6 +692,8 @@ mod tests {
             boot: None,
             rootfs_verified: false,
             rootfs_manifest_checked: false,
+            windows_media: None,
+            efi_boot_file: None,
             bind_note: None,
             verified_at: None,
             source_reference: None,
@@ -674,6 +748,8 @@ mod tests {
             }),
             rootfs_verified: true,
             rootfs_manifest_checked: false,
+            windows_media: None,
+            efi_boot_file: None,
             bind_note: None,
             verified_at: None,
             source_reference: None,

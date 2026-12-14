@@ -61,6 +61,8 @@ use crate::{
 };
 // Ubuntu 执行契约：界面只拿到可执行动作与事实，不接触 QEMU、磁盘或 QMP。
 use crate::ubuntu::{UbuntuInstallStatus, UbuntuStartRequest};
+// Windows 11 x64 只读预检与显式授权契约。
+use crate::windows::{WindowsInstallRequest, WindowsPreflightResult};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use taovm_domain::{
@@ -1094,6 +1096,55 @@ pub trait WorkbenchBackend: Send + Sync {
             crate::ServiceErrorCode::InvalidRequest,
             "当前构建未接入 Ubuntu 安装执行",
         ))
+    }
+
+    // ---- Windows 11 x64 预检与授权门禁（P20win） ----
+    //
+    // 默认实现返回不可用/授权门禁错误；只有真实适配器显式覆盖才能给出预检
+    // 结果。生产装配当前没有经核验的 Windows 固件/Secure Boot/TPM 2.0 组件，
+    // 也没有安装执行器，因此结果必须明确说明缺口且 `installable=false`。
+
+    /// 只读 Windows 11 x64 预检：读取机器、镜像库元数据与宿主事实，不写盘、
+    /// 不读取或执行镜像内容；宿主探测只启动固定的只读 PowerShell/Vulkan
+    /// 子进程。返回显式缺口与下一步。
+    fn windows_preflight(&self, id: MachineId) -> Result<WindowsPreflightResult, ServiceError> {
+        Ok(WindowsPreflightResult::unavailable(
+            id,
+            "当前构建未接入 Windows 11 x64 只读预检",
+        ))
+    }
+
+    /// 可取消的只读预检。默认实现只做取消检查后转发；支持后台探测的适配器
+    /// 必须把令牌继续传给探测子进程，避免切机/重试留下并行旧任务。
+    fn windows_preflight_cancellable(
+        &self,
+        id: MachineId,
+        cancel: &CancelToken,
+    ) -> Result<WindowsPreflightResult, ServiceError> {
+        cancel.check()?;
+        self.windows_preflight(id)
+    }
+
+    /// 请求开始 Windows 11 安装。缺任何授权项时必须在读取机器/探测宿主之前
+    /// 返回专属授权错误；即使授权齐全，只要缺少经核验组件或执行适配器也必须
+    /// 阻断，不能把已保存配置当作可安装。
+    fn start_windows_install(
+        &self,
+        request: WindowsInstallRequest,
+    ) -> Result<WindowsPreflightResult, ServiceError> {
+        let missing = request.authorization.missing_items();
+        if !missing.is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::WindowsInstallAuthorizationRequired,
+                "尚未确认本次 Windows 安装授权，未开始安装",
+            )
+            .with_hint(format!("请逐项确认：{}", missing.join("；"))));
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::WindowsInstallBlocked,
+            "当前构建未接入 Windows 11 安装执行；仅保存配置不等于可安装",
+        )
+        .with_hint("查看只读预检中的缺口与下一步；不会绕过 Secure Boot、TPM 2.0 或授权"))
     }
 
     /// Run one read-only host probe with the caller's explicit assets.

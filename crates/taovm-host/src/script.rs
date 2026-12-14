@@ -2,15 +2,19 @@
 
 //! 固定 PowerShell 脚本与原始结果解析。
 //!
-//! 脚本只使用系统自带只读接口（CIM、注册表、文件版本信息）以及两个明确的能力
-//! 查询：`WHvGetCapability(HypervisorPresent)` 和 Vulkan 物理设备枚举。所有路径
-//! 都由 Rust 通过环境变量传入，脚本不做字符串拼接执行，也不运行运行时或固件中的
-//! 任何二进制。每个分区独立 try/catch，单点失败只降级为 `Unknown`。
+//! 脚本只使用系统自带只读接口（CIM、注册表、文件版本信息）以及几个明确的能力
+//! 查询：`WHvGetCapability(HypervisorPresent)`、`GetFirmwareType`、
+//! `Confirm-SecureBootUEFI`（失败时读取只读状态键）、`Win32_Tpm` 与 Vulkan 物理设备枚举。
+//! 所有路径都由 Rust 通过环境变量传入，脚本不做字符串拼接执行，也不运行运行时或
+//! 固件中的任何二进制。系统事实、平台安全和 Vulkan 是独立固定脚本，分别运行在子进程
+//! 中：每个分区独立 try/catch，单点失败只降级为 `Unknown`；拆分还让每个
+//! `-EncodedCommand` 保持在 Windows 命令行长度上限内。
 
 use crate::{
-    BridgeFacts, CpuFacts, DiskFacts, DiskSource, FeatureState, GpuAdapter, GpuKind, GraphicsFacts,
-    HostFacts, MemoryFacts, NatFacts, NetworkFacts, NicFacts, NpcapFacts, Outcome, PowerShellHost,
-    VulkanDevice, VulkanFacts, VulkanLoader, WhpxFacts,
+    BridgeFacts, CpuFacts, DiskFacts, DiskSource, FeatureState, FirmwareMode, GpuAdapter, GpuKind,
+    GraphicsFacts, HostFacts, MemoryFacts, NatFacts, NetworkFacts, NicFacts, NpcapFacts, Outcome,
+    PlatformSecurityFacts, PowerShellHost, TpmFacts, VulkanDevice, VulkanFacts, VulkanLoader,
+    WhpxFacts,
 };
 use serde::{Deserialize, Deserializer};
 
@@ -228,6 +232,86 @@ try {
 $result | ConvertTo-Json -Depth 8 -Compress
 "#;
 
+/// 平台固件 / Secure Boot / TPM 独立只读脚本。
+///
+/// 为什么不并回 SYSTEM_SCRIPT：Windows CreateProcess 的命令行上限是 32767 个
+/// UTF-16 字符，`-EncodedCommand` 使用 UTF-16LE+Base64 后会放大约 2.67 倍；
+/// 并入后会超过上限导致整个系统事实脚本无法启动。独立进程还让这一分区故障
+/// 只降级为 Unknown，不影响 CPU/内存/数据盘等既有事实。
+pub(crate) const SECURITY_SCRIPT: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+$WarningPreference = 'SilentlyContinue'
+$InformationPreference = 'SilentlyContinue'
+try {
+    $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    [Console]::OutputEncoding = $utf8
+    $OutputEncoding = $utf8
+} catch { }
+$security = [ordered]@{
+    firmware = 'unknown'
+    firmware_error = $null
+    secure_boot = $null
+    secure_boot_error = $null
+    tpm = $null
+    tpm_error = $null
+}
+try {
+    $code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class TaoVmFirmwareProbe {
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern bool GetFirmwareType(out uint firmwareType);
+    public static uint FirmwareType() {
+        uint value = 0;
+        if (!GetFirmwareType(out value)) { return 0; }
+        return value;
+    }
+}
+'@
+    Add-Type -TypeDefinition $code -Language CSharp -ErrorAction Stop
+    $firmwareType = [TaoVmFirmwareProbe]::FirmwareType()
+    if ($firmwareType -eq 1) { $security.firmware = 'bios' }
+    elseif ($firmwareType -eq 2) { $security.firmware = 'uefi' }
+} catch { $security.firmware_error = $_.Exception.Message }
+try {
+    if ($security.firmware -eq 'uefi') {
+        $secureBoot = $null
+        try {
+            $secureBoot = [bool](Confirm-SecureBootUEFI -ErrorAction Stop)
+        } catch {
+            $state = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction Stop
+            if ($null -ne $state.UEFISecureBootEnabled) {
+                $secureBoot = ([uint32]$state.UEFISecureBootEnabled -ne 0)
+            } else { throw }
+        }
+        $security.secure_boot = $secureBoot
+    } elseif ($security.firmware -eq 'bios') {
+        $security.secure_boot_error = '宿主为 BIOS/Legacy 固件，Secure Boot 不可用'
+    } else {
+        $security.secure_boot_error = '无法确认宿主固件类型'
+    }
+} catch { $security.secure_boot_error = $_.Exception.Message }
+try {
+    $tpm = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftTpm' -ClassName Win32_Tpm -ErrorAction Stop
+    if ($null -eq $tpm) {
+        $security.tpm = [ordered]@{ present = $false; enabled = $null; activated = $null; spec_version = $null }
+    } else {
+        $enabled = $null
+        if ($null -ne $tpm.IsEnabled_InitialValue) { $enabled = [bool]$tpm.IsEnabled_InitialValue }
+        $activated = $null
+        if ($null -ne $tpm.IsActivated_InitialValue) { $activated = [bool]$tpm.IsActivated_InitialValue }
+        $security.tpm = [ordered]@{
+            present = $true
+            enabled = $enabled
+            activated = $activated
+            spec_version = [string]$tpm.SpecVersion
+        }
+    }
+} catch { $security.tpm_error = $_.Exception.Message }
+[ordered]@{ ok = $true; data = $security } | ConvertTo-Json -Depth 8 -Compress
+"#;
+
 /// Vulkan 枚举脚本。放在独立进程里，驱动异常或卡住只影响这一个分区。
 pub(crate) const VULKAN_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -414,6 +498,38 @@ pub(crate) struct RawSystemFacts {
     pub npcap: RawSection<RawNpcap>,
     #[serde(default)]
     pub nics: RawSection<Vec<RawNic>>,
+    /// Platform firmware/Secure Boot/TPM facts. Older fixtures omit this
+    /// section and decode as an explicit Unknown result.
+    #[serde(default)]
+    pub security: RawSection<RawSecurity>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct RawSecurity {
+    #[serde(default)]
+    pub firmware: Option<String>,
+    #[serde(default)]
+    pub firmware_error: Option<String>,
+    #[serde(default)]
+    pub secure_boot: Option<bool>,
+    #[serde(default)]
+    pub secure_boot_error: Option<String>,
+    #[serde(default)]
+    pub tpm: Option<RawTpm>,
+    #[serde(default)]
+    pub tpm_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RawTpm {
+    #[serde(default)]
+    pub present: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub activated: Option<bool>,
+    #[serde(default)]
+    pub spec_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -623,6 +739,7 @@ pub(crate) struct SystemSnapshot {
     pub memory: Outcome<MemoryFacts>,
     pub disk: Outcome<DiskFacts>,
     pub whpx: Outcome<WhpxFacts>,
+    pub platform_security: Outcome<PlatformSecurityFacts>,
     pub graphics: GraphicsFacts,
     pub network: NetworkFacts,
 }
@@ -634,6 +751,18 @@ pub(crate) fn parse_system(text: &str) -> Result<RawSystemFacts, String> {
         format!(
             "系统事实 JSON 解析失败: {error}; 输出片段: {}",
             snippet(text, 240)
+        )
+    })
+}
+
+/// 解析独立平台安全脚本输出；输出形状是一个 `RawSection`，与系统事实脚本的
+/// 顶层容器分开，因此安全脚本失败不会影响其他分区。
+pub(crate) fn parse_security(text: &str) -> Result<RawSection<RawSecurity>, String> {
+    let json = extract_json(text);
+    serde_json::from_str(json).map_err(|error| {
+        format!(
+            "平台安全 JSON 解析失败: {error}; 输出片段: {}",
+            snippet(text, 200)
         )
     })
 }
@@ -665,6 +794,7 @@ pub(crate) fn map_system(
         memory: map_memory(&raw.memory),
         disk: map_disk(&raw.disk, source),
         whpx: map_whpx(raw, virtualization),
+        platform_security: map_security(&raw.security),
         graphics: map_graphics(raw),
         network: map_network(raw),
     }
@@ -678,6 +808,7 @@ pub(crate) fn unmeasured_snapshot(reason: &str) -> SystemSnapshot {
         memory: Outcome::unknown(reason),
         disk: Outcome::unknown(reason),
         whpx: Outcome::unknown(reason),
+        platform_security: Outcome::unknown(reason),
         graphics: GraphicsFacts {
             adapters: Outcome::unknown(reason),
             vulkan_loader: Outcome::unknown(reason),
@@ -1045,6 +1176,95 @@ fn whpx_note(
     None
 }
 
+/// 平台固件 / Secure Boot / TPM 事实映射。每一项独立三态：未报告的旧夹具
+/// 或查询失败保持 Unknown，BIOS 主机的 Secure Boot 记为 Unavailable 而不是
+/// “已禁用”；TPM 只要缺 enabled/activated 任一为真就不算 ready。
+pub(crate) fn map_security(section: &RawSection<RawSecurity>) -> Outcome<PlatformSecurityFacts> {
+    let data = match section_value(section, "平台安全") {
+        Ok(data) => data,
+        Err(reason) => return Outcome::unknown(reason),
+    };
+    let firmware_mode = match data.firmware.as_deref().map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("uefi") => FirmwareMode::Uefi,
+        Some(value) if value.eq_ignore_ascii_case("bios") => FirmwareMode::Bios,
+        _ => FirmwareMode::Unknown,
+    };
+    let mut notes = Vec::new();
+    if let Some(error) = data
+        .firmware_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        notes.push(format!("固件类型查询失败：{}", snippet(error, 160)));
+    }
+    let secure_boot = match data.secure_boot {
+        Some(value) => Outcome::available(value),
+        None if firmware_mode == FirmwareMode::Bios => {
+            Outcome::unavailable("宿主为 BIOS/Legacy 固件，Secure Boot 不可用")
+        }
+        None => {
+            let reason = data
+                .secure_boot_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("Secure Boot 状态未知：{}", snippet(value, 160)))
+                .unwrap_or_else(|| "Secure Boot 状态未报告".to_owned());
+            notes.push(reason.clone());
+            Outcome::unknown(reason)
+        }
+    };
+    let tpm = match &data.tpm {
+        Some(raw) => {
+            let present = raw.present.unwrap_or(false);
+            let spec_version = raw
+                .spec_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let is_2_0 = spec_version.as_deref().is_some_and(|version| {
+                version
+                    .split([',', ';', ' '])
+                    .any(|part| part.trim() == "2.0")
+            });
+            let ready = present && raw.enabled == Some(true) && raw.activated == Some(true);
+            Outcome::available(TpmFacts {
+                present,
+                enabled: raw.enabled,
+                activated: raw.activated,
+                spec_version,
+                ready,
+                is_2_0,
+            })
+        }
+        None => match data
+            .tpm_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(error) => {
+                let reason = format!("TPM 查询失败：{}", snippet(error, 160));
+                notes.push(reason.clone());
+                Outcome::unknown(reason)
+            }
+            None => Outcome::unavailable("未报告 TPM 信息"),
+        },
+    };
+    Outcome::available(PlatformSecurityFacts {
+        firmware_mode,
+        secure_boot,
+        tpm,
+        note: if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("；"))
+        },
+    })
+}
+
 /// 图形事实：GPU 列表、Vulkan loader、Vulkan 枚举各自独立降级。
 fn map_graphics(raw: &RawSystemFacts) -> GraphicsFacts {
     let adapters = match section_value(&raw.gpus, "显示适配器") {
@@ -1311,7 +1531,10 @@ fn feature_state(install_state: Option<u32>) -> FeatureState {
 
 #[cfg(test)]
 mod tests {
-    use super::{SYSTEM_SCRIPT, VULKAN_SCRIPT, map_system, parse_system, parse_vulkan};
+    use super::{
+        SECURITY_SCRIPT, SYSTEM_SCRIPT, VULKAN_SCRIPT, map_security, map_system, parse_security,
+        parse_system, parse_vulkan,
+    };
     use crate::{DiskSource, Outcome, PowerShellHost};
 
     /// 脚本必须保持固定内容：不包含用户路径占位符或 shell 插值入口。
@@ -1320,6 +1543,11 @@ mod tests {
         assert!(SYSTEM_SCRIPT.contains("TAOVM_PROBE_DATA_DIR"));
         assert!(!SYSTEM_SCRIPT.contains("${"));
         assert!(!SYSTEM_SCRIPT.contains("Invoke-Expression"));
+        assert!(SECURITY_SCRIPT.contains("TaoVmFirmwareProbe"));
+        assert!(SECURITY_SCRIPT.contains("Confirm-SecureBootUEFI"));
+        assert!(SECURITY_SCRIPT.contains("Win32_Tpm"));
+        assert!(!SECURITY_SCRIPT.contains("${"));
+        assert!(!SECURITY_SCRIPT.contains("Invoke-Expression"));
         assert!(VULKAN_SCRIPT.contains("vkEnumeratePhysicalDevices"));
         assert!(!VULKAN_SCRIPT.contains("Invoke-Expression"));
     }
@@ -1391,6 +1619,12 @@ mod tests {
                 .as_deref()
                 .is_some_and(|note| note.contains("Disabled"))
         );
+        // 旧夹具与拆分后的 SYSTEM_SCRIPT 都没有 security 分区：平台安全只能是
+        // Unknown，且不得影响 CPU/内存/数据盘等其他分区。
+        assert!(matches!(
+            snapshot.platform_security,
+            Outcome::Unknown { .. }
+        ));
 
         let gpus = snapshot.graphics.adapters.value().expect("gpus");
         assert_eq!(gpus.len(), 3);
@@ -1447,6 +1681,44 @@ mod tests {
             DiskSource::Explicit,
         );
         assert!(matches!(snapshot.whpx, Outcome::Unknown { .. }));
+    }
+
+    /// Security facts map firmware mode, Secure Boot and TPM independently;
+    /// a BIOS host reports Secure Boot as Unavailable, not disabled, and a TPM
+    /// only becomes ready/2.0 from measured fields.
+    #[test]
+    fn maps_platform_security_facts_without_upgrading_unknown() {
+        let text = r#"{"ok":true,"data":{"firmware":"uefi","secure_boot":true,"tpm":{"present":true,"enabled":true,"activated":true,"spec_version":"2.0, 1.2"}}}"#;
+        let raw = parse_security(text).expect("security JSON");
+        let mapped = map_security(&raw);
+        let security = mapped.value().expect("security");
+        assert_eq!(security.firmware_mode, crate::FirmwareMode::Uefi);
+        assert_eq!(security.secure_boot, Outcome::available(true));
+        let tpm = security.tpm.value().expect("tpm");
+        assert!(tpm.present && tpm.ready && tpm.is_2_0);
+        assert_eq!(tpm.version_label(), "2.0, 1.2");
+
+        let bios = parse_security(
+            r#"{"ok":true,"data":{"firmware":"bios","secure_boot":null,"secure_boot_error":"非 UEFI"}}"#,
+        )
+        .expect("BIOS JSON");
+        let mapped = map_security(&bios);
+        let security = mapped.value().expect("security");
+        assert_eq!(security.firmware_mode, crate::FirmwareMode::Bios);
+        assert!(matches!(security.secure_boot, Outcome::Unavailable { .. }));
+        assert!(matches!(security.tpm, Outcome::Unavailable { .. }));
+
+        let legacy = parse_system(r#"{"os":{"ok":true,"data":{"caption":"Windows 11"}}}"#)
+            .expect("legacy JSON");
+        let snapshot = map_system(
+            &legacy,
+            Some(("pwsh.exe", PowerShellHost::Pwsh7Store)),
+            DiskSource::Explicit,
+        );
+        assert!(matches!(
+            snapshot.platform_security,
+            Outcome::Unknown { .. }
+        ));
     }
 
     /// 兼容 BOM 与前后提示文本。

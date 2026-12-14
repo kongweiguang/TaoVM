@@ -28,6 +28,8 @@ mod shares;
 // P20c：Ubuntu x64 安装/试用适配器；只在装配层出现，界面经应用层契约调用。
 mod ssh;
 mod ubuntu;
+// P20win：Windows 11 x64 只读预检与授权门禁；不执行介质、不复用未验证固件。
+mod windows;
 
 /// P21b 停机一致性快照适配器：只读来源核对、独立复制、列举与校验。
 mod snapshot;
@@ -68,7 +70,8 @@ use taovm_application::{
     SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotReadiness,
     SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
     StartResult, StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    WindowsInstallRequest, WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences,
+    WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -1658,6 +1661,30 @@ impl WorkbenchBackend for ManagerBackend {
         confirmed: bool,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
         ManagerBackend::abandon_ubuntu(self, id, session, confirmed)
+    }
+
+    /// P20win：Windows 11 x64 只读预检。只读取机器记录、镜像库元数据与只读宿主
+    /// 探测事实，不执行介质、不读用户镜像内容、不写盘。
+    fn windows_preflight(&self, id: MachineId) -> Result<WindowsPreflightResult, ServiceError> {
+        ManagerBackend::windows_preflight(self, id)
+    }
+
+    /// P20win：可取消的只读预检，取消令牌继续传给 HostProbe 子进程。
+    fn windows_preflight_cancellable(
+        &self,
+        id: MachineId,
+        cancel: &CancelToken,
+    ) -> Result<WindowsPreflightResult, ServiceError> {
+        ManagerBackend::windows_preflight_cancellable(self, id, cancel)
+    }
+
+    /// P20win：Windows 11 安装授权门禁。授权缺失在任何读取/探测/写入之前拒绝；
+    /// 授权齐全后仍补齐经核验组件与执行适配器门禁。
+    fn start_windows_install(
+        &self,
+        request: WindowsInstallRequest,
+    ) -> Result<WindowsPreflightResult, ServiceError> {
+        ManagerBackend::start_windows_install(self, request)
     }
 
     /// Read-only host probe. The caller runs this on a background executor; the
