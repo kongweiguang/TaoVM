@@ -34,10 +34,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use taovm_application::{
-    CancelToken, Clock, ServiceErrorCode, SnapshotCloneReport, SnapshotCloneRequest,
-    SnapshotCreateRequest, SnapshotEntry, SnapshotObserver, SnapshotOrigin, SnapshotPhase,
-    SnapshotProgress, SnapshotRunId, SnapshotRunOutcome, SnapshotService, SnapshotTaskKind,
-    SnapshotTaskStatus, normalize_snapshot_label,
+    ActivityEvent, ActivityKind, CancelToken, Clock, ServiceErrorCode, SnapshotCloneReport,
+    SnapshotCloneRequest, SnapshotCreateRequest, SnapshotEntry, SnapshotObserver, SnapshotOrigin,
+    SnapshotPhase, SnapshotProgress, SnapshotRunId, SnapshotRunOutcome, SnapshotService,
+    SnapshotTaskKind, SnapshotTaskStatus, normalize_snapshot_label,
 };
 use taovm_domain::{MachineId, Timestamp};
 
@@ -159,6 +159,12 @@ pub(crate) struct SnapshotRuns {
     /// 本进程内的运行序号。受理时分配，`running` 与 `last_run` 用它对齐。
     next_id: AtomicU64,
     clock: Arc<dyn Clock>,
+    /// 活动写入回调；不持有登记表锁时调用，避免 SQLite I/O 阻塞快照状态查询。
+    activity: Option<Arc<dyn Fn(ActivityEvent) + Send + Sync>>,
+    /// 跨开始/终态活动的顺序锁：终态先拿它再拿登记表锁，开始事件在登记后拿它
+    /// 写库，保证旧运行终态一定落在新运行开始事件之前。只串行化活动写入，
+    /// 不覆盖任何 SQLite 调用之外的临界区，也不进入全局协调锁。
+    activity_order: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for SnapshotRuns {
@@ -178,6 +184,7 @@ impl std::fmt::Debug for SnapshotRuns {
 
 impl SnapshotRuns {
     /// 绑定一个时钟用于“受理时刻”与“结束时刻”。构造不创建线程，也不碰磁盘。
+    #[cfg(test)]
     pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             registry: Mutex::new(Registry {
@@ -186,7 +193,33 @@ impl SnapshotRuns {
             }),
             next_id: AtomicU64::new(1),
             clock,
+            activity: None,
+            activity_order: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// 带活动回调的构造：管理器把同一次运行的开始与终态写进同一 SQLite；
+    /// 测试与旧调用继续使用无回调的 `new`，不被迫依赖存储。
+    pub(crate) fn new_with_activity(
+        clock: Arc<dyn Clock>,
+        activity: Arc<dyn Fn(ActivityEvent) + Send + Sync>,
+    ) -> Self {
+        Self {
+            registry: Mutex::new(Registry {
+                runs: BTreeMap::new(),
+                last: BTreeMap::new(),
+            }),
+            next_id: AtomicU64::new(1),
+            clock,
+            activity: Some(activity),
+            activity_order: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// 共享活动顺序锁的句柄；管理器在工作线程启动前用它记录开始事件，
+    /// 不把 SQLite 写入放进全局协调锁。
+    pub(crate) fn activity_order(&self) -> Arc<Mutex<()>> {
+        self.activity_order.clone()
     }
 
     /// 同一瞬间的运行与终态。
@@ -291,6 +324,13 @@ impl SnapshotRuns {
         ))
     }
 
+    /// 把事件交给已装配的活动回调；没有回调时静默忽略（测试替身）。
+    fn emit_activity(&self, event: ActivityEvent) {
+        if let Some(activity) = &self.activity {
+            activity(event);
+        }
+    }
+
     /// 记录终态并撤销登记。成功、失败、取消三条路径都走这里。
     ///
     /// 原子性：移除运行与写终态在同一个临界区里，读者不会看到“运行已消失、终态还没写”
@@ -300,6 +340,12 @@ impl SnapshotRuns {
     /// 如果一个旧守卫（或一个晚到的完成）带着已不存在的 `task_id` 进来，它既不会
     /// 移除新运行，也不会用旧结局覆盖新状态。
     fn finish_product(&self, product: RunProduct<'_>, machine_id: MachineId, owner: Owner) {
+        // 先持有活动顺序锁再移除运行：新运行只能在本运行离开登记表后登记，
+        // 因而它的开始事件必然排在本次终态之后；写库时登记表锁已释放。
+        let _activity_order = self
+            .activity_order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut registry = self
             .registry
             .lock()
@@ -316,6 +362,21 @@ impl SnapshotRuns {
             return;
         };
         let finished_at = self.clock.now();
+        let activity_event = match &product {
+            RunProduct::Snapshot(Ok(_)) => {
+                ActivityEvent::new(machine_id, ActivityKind::SnapshotCreated)
+            }
+            RunProduct::Clone(Ok(_)) => {
+                ActivityEvent::new(machine_id, ActivityKind::SnapshotCloned)
+            }
+            RunProduct::Snapshot(Err(error)) | RunProduct::Clone(Err(error)) => {
+                if error.code() == ServiceErrorCode::Cancelled {
+                    ActivityEvent::new(machine_id, ActivityKind::SnapshotCancelled)
+                } else {
+                    ActivityEvent::from_error(machine_id, ActivityKind::SnapshotFailed, error)
+                }
+            }
+        };
         let outcome = match product {
             RunProduct::Snapshot(Ok(entry)) => SnapshotRunOutcome::succeeded(
                 running.task_id,
@@ -362,6 +423,8 @@ impl SnapshotRuns {
             }
         };
         registry.last.insert(machine_id, outcome);
+        drop(registry);
+        self.emit_activity(activity_event);
     }
 
     /// 测试与旧调用使用的快照完成入口；保留原来的形状，内部转成产品事件。
@@ -490,11 +553,24 @@ impl SnapshotRuns {
     /// 门禁（一致性、空间、快照数量上限）在适配器里、真正写盘之前执行；它们被拒时
     /// 不会写任何磁盘记录，所以结果写进 `last`（进程事实）。客户端看到的是失败原因，
     /// 而不是一个假装在跑的任务。
+    #[cfg(test)]
     pub(crate) fn start(
         self: &Arc<Self>,
         service: Arc<SnapshotService>,
         request: SnapshotCreateRequest,
         client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        self.start_gated(service, request, client, None)
+    }
+
+    /// 带开始闸门的受理：工作线程先等管理器在全局协调锁外写完开始事件再
+    /// 真正进入适配器，既避免锁内 SQLite I/O，也避免开始/终态顺序颠倒。
+    pub(crate) fn start_gated(
+        self: &Arc<Self>,
+        service: Arc<SnapshotService>,
+        request: SnapshotCreateRequest,
+        client: Option<String>,
+        start_gate: Option<std::sync::mpsc::Receiver<()>>,
     ) -> Result<SnapshotTaskStatus, ServiceError> {
         let machine_id = request.machine_id;
         let cancel = CancelToken::new();
@@ -513,6 +589,11 @@ impl SnapshotRuns {
         let spawned = std::thread::Builder::new()
             .name("taovm-snapshot".to_owned())
             .spawn(move || {
+                if let Some(gate) = start_gate
+                    && gate.recv().is_err()
+                {
+                    return;
+                }
                 // 守卫随线程存活：线程结束（成功/失败/取消/panic 展开）都会撤销登记；
                 // 正常路径把结果写回登记表，panic 路径至少不会留下“在跑”的假状态。
                 let mut reservation = reservation;
@@ -535,11 +616,23 @@ impl SnapshotRuns {
     ///
     /// 与 `start` 共用同一张登记表：同一台来源机器不会同时拍快照又克隆；取消/接管/撤销
     /// 也走同一套所有权检查。克隆结果不是 `SnapshotEntry`，所以终态单独构造。
+    #[cfg(test)]
     pub(crate) fn start_clone(
         self: &Arc<Self>,
         service: Arc<SnapshotService>,
         request: SnapshotCloneRequest,
         client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        self.start_clone_gated(service, request, client, None)
+    }
+
+    /// 带开始闸门的克隆受理；同 `start_gated`，把开始事件写入放到协调锁外。
+    pub(crate) fn start_clone_gated(
+        self: &Arc<Self>,
+        service: Arc<SnapshotService>,
+        request: SnapshotCloneRequest,
+        client: Option<String>,
+        start_gate: Option<std::sync::mpsc::Receiver<()>>,
     ) -> Result<SnapshotTaskStatus, ServiceError> {
         let machine_id = request.source_machine_id;
         let cancel = CancelToken::new();
@@ -559,6 +652,11 @@ impl SnapshotRuns {
         let spawned = std::thread::Builder::new()
             .name("taovm-clone".to_owned())
             .spawn(move || {
+                if let Some(gate) = start_gate
+                    && gate.recv().is_err()
+                {
+                    return;
+                }
                 let mut reservation = reservation;
                 let result = service.clone_from_snapshot(
                     &worker_request,
@@ -798,6 +896,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("终态在 2 秒内没有出现");
+    }
+
+    /// 带闸门的控制入口受理在开始事件写入前不会进入适配器，避免开始/终态乱序。
+    #[test]
+    fn gated_start_waits_for_start_event_signal() {
+        let (runs, service, entered, release) = harness();
+        let machine = MachineId::new_v4();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let status = runs
+            .start_gated(
+                service.clone(),
+                SnapshotCreateRequest::new(machine),
+                Some("client-a".to_owned()),
+                Some(start_rx),
+            )
+            .unwrap();
+        assert!(
+            entered
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "worker must wait for the start-event gate"
+        );
+        assert!(runs.observe(machine).unwrap().running.is_some());
+        start_tx.send(()).unwrap();
+        entered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker enters after the gate is signalled");
+        release.send(()).unwrap();
+        let outcome = wait_finished(&runs, machine);
+        assert_eq!(outcome.task_id, status.task_id);
     }
 
     /// 受理只报告“已受理”，不伪造进度；同一台机器第二次受理被拒绝。

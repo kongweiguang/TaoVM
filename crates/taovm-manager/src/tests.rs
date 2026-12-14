@@ -20,14 +20,15 @@ use taovm_application::install::{
     InstallConsent, NoopRestoreInstallObserver, RestoreInstallRequest, RestoreInstallStatus,
 };
 use taovm_application::{
-    AppearanceMode, BindRuntimeRequest, DownloadReuseReason, ImageDownloadOutcome,
-    ImageDownloadRequest, MachineSort, NoopDownloadObserver, ServiceErrorCode,
+    ActivityKind, AppearanceMode, BindRuntimeRequest, DownloadReuseReason, ImageDownloadOutcome,
+    ImageDownloadRequest, MachineRepository, MachineSort, NoopDownloadObserver, ServiceErrorCode,
 };
 use taovm_domain::{
+    CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
-    HostPlatform, ImageTrust, MachineName, MachineSpec, NetworkMode, RuntimeApiVersion,
-    RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex,
-    Timestamp,
+    HostPlatform, ImageTrust, MachineName, MachineSpec, NetworkMode, RebindPolicy,
+    RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion,
+    Sha256Hex, Timestamp,
 };
 
 /// P10 stop test channel：只回答 query-mice；不启动进程、不写用户数据。
@@ -5739,5 +5740,377 @@ fn resource_metrics_require_a_verified_identity_and_do_not_survive_exit() {
         backend.machine_metrics(machine.id()).unwrap(),
         None,
         "an exited engine must not keep its last values"
+    );
+}
+
+/// 同一管理器执行真实动作：按机器记录时间线、只存稳定码并在重开后读回。
+#[test]
+fn activity_records_real_actions_per_machine_and_survives_reopen() {
+    let root = TempRoot::new("activity-actions");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let mac = backend
+        .create_machine(spec(GuestFamily::Macos, "活动 macOS"))
+        .unwrap();
+    let windows = backend
+        .create_machine(spec(GuestFamily::Windows, "活动 Windows"))
+        .unwrap();
+
+    let start_error = backend
+        .start_machine(mac.id(), mac.revision())
+        .expect_err("未安装机器不能启动");
+    assert!(!start_error.message().is_empty());
+    let install_error = backend
+        .run_restore_install(
+            RestoreInstallRequest::new(
+                mac.id(),
+                taovm_application::RestoreMode::Standard,
+                InstallConsent::new(false, false, false),
+                None,
+            ),
+            &CancelToken::new(),
+            Arc::new(NoopRestoreInstallObserver),
+        )
+        .expect_err("未确认授权不能开始安装");
+    assert!(!install_error.message().is_empty());
+    backend
+        .rename_machine(
+            windows.id(),
+            windows.revision(),
+            MachineName::parse("活动 Windows 改名").unwrap(),
+        )
+        .unwrap();
+
+    // 后台快照受理后由真实适配器门禁失败；开始与失败终态都要落到同一时间线。
+    let snapshot = backend
+        .snapshot_start_task(SnapshotCreateRequest::new(mac.id()), None)
+        .expect("快照任务应先被受理");
+    assert_eq!(snapshot.machine_id, mac.id());
+    let mut finished = false;
+    for _ in 0..200 {
+        if backend
+            .snapshot_observation(mac.id())
+            .unwrap()
+            .last
+            .is_some()
+        {
+            finished = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(finished, "后台快照应在 2 秒内写入失败终态");
+
+    let mac_activity = backend.machine_activity(mac.id()).unwrap();
+    assert!(
+        mac_activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::MachineCreated)
+    );
+    assert!(
+        mac_activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::PowerFailed)
+    );
+    assert!(
+        mac_activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::InstallFailed)
+    );
+    assert!(
+        mac_activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::SnapshotStarted)
+    );
+    assert!(
+        mac_activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::SnapshotFailed)
+    );
+    let started_index = mac_activity
+        .iter()
+        .position(|entry| entry.kind == ActivityKind::SnapshotStarted)
+        .unwrap();
+    let failed_index = mac_activity
+        .iter()
+        .position(|entry| entry.kind == ActivityKind::SnapshotFailed)
+        .unwrap();
+    assert!(
+        failed_index < started_index,
+        "terminal event must be newer than start event: {mac_activity:#?}"
+    );
+    assert!(
+        mac_activity.iter().any(|entry| entry
+            .detail_code
+            .as_deref()
+            .is_some_and(|code| code.starts_with("TAOVM_APP_"))),
+        "failure must keep only a stable wire code"
+    );
+    assert!(
+        mac_activity
+            .iter()
+            .all(|entry| entry.machine_id == Some(mac.id()))
+    );
+    let serialized = serde_json::to_string(&mac_activity).unwrap();
+    assert!(!serialized.contains(root.0.to_string_lossy().as_ref()));
+    assert!(!serialized.contains("三项明确确认"));
+    assert!(!serialized.contains("启动虚拟机不可用"));
+
+    let windows_activity = backend.machine_activity(windows.id()).unwrap();
+    assert!(
+        windows_activity
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::ConfigUpdated)
+    );
+    assert!(
+        windows_activity
+            .iter()
+            .all(|entry| entry.machine_id == Some(windows.id()))
+    );
+    assert!(
+        windows_activity
+            .iter()
+            .all(|entry| entry.kind != ActivityKind::PowerFailed)
+    );
+
+    drop(manager);
+    let reopened = Manager::open(root.0.clone()).unwrap();
+    let backend = reopened.backend();
+    let reopened_mac = backend.machine_activity(mac.id()).unwrap();
+    assert!(
+        reopened_mac
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::PowerFailed)
+    );
+    assert!(
+        reopened_mac
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::SnapshotFailed)
+    );
+    let reopened_windows = backend.machine_activity(windows.id()).unwrap();
+    assert!(
+        reopened_windows
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::ConfigUpdated)
+    );
+}
+
+/// Manager 侧活动读取失败同样不透传数据根路径或 SQLite 原文。
+#[test]
+fn manager_activity_read_error_is_redacted() {
+    let root = TempRoot::new("activity-read-error");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "读错脱敏"))
+        .unwrap();
+    let connection = rusqlite::Connection::open(root.0.join("state.db")).unwrap();
+    connection.execute_batch("DROP TABLE events;").unwrap();
+    let error = backend.machine_activity(machine.id()).unwrap_err();
+    let combined = format!(
+        "{} {} {} {}",
+        error.wire_code(),
+        error.message(),
+        error.hint().unwrap_or_default(),
+        error
+    );
+    assert!(!combined.contains("taovm-p05-"), "{combined}");
+    assert!(
+        !combined.contains(root.0.to_string_lossy().as_ref()),
+        "{combined}"
+    );
+    assert!(!combined.contains("state.db"), "{combined}");
+    assert!(!combined.contains("no such table"), "{combined}");
+    assert!(!combined.contains("events"), "{combined}");
+}
+
+/// 无效机器请求失败后不得写入活动或挤占全局事件配额。
+#[test]
+fn invalid_machine_requests_do_not_add_activity() {
+    let root = TempRoot::new("activity-invalid-machine");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let real = backend
+        .create_machine(spec(GuestFamily::Windows, "真实机器"))
+        .unwrap();
+    let unknown = MachineId::new_v4();
+    let total = |root: &std::path::Path| -> i64 {
+        rusqlite::Connection::open(root.join("state.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = total(&root.0);
+    let _ = backend.start_machine(unknown, 1);
+    let _ = backend.observe_machine(unknown);
+    let _ = backend.pause_machine(unknown);
+    let _ = backend.resume_machine(unknown);
+    let _ = backend.restart_machine(unknown);
+    assert_eq!(total(&root.0), before);
+    assert!(backend.machine_activity(unknown).unwrap().is_empty());
+    assert!(
+        backend
+            .machine_activity(real.id())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::MachineCreated)
+    );
+}
+
+/// 安装准备（重算 IPSW、创建 recovery）也记录开始/失败/取消。
+#[test]
+fn prepare_restore_records_start_failure_and_cancel() {
+    let root = TempRoot::new("activity-prepare");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let mac = backend
+        .create_machine(spec(GuestFamily::Macos, "准备任务机"))
+        .unwrap();
+    let request = || taovm_application::RestorePreflightRequest {
+        machine_id: mac.id(),
+        mode: taovm_application::RestoreMode::Standard,
+    };
+
+    let failed = backend.prepare_restore(
+        request(),
+        &CancelToken::new(),
+        Arc::new(taovm_application::NoopRestorePrepareObserver),
+    );
+    assert!(failed.is_err());
+    let activity = backend.machine_activity(mac.id()).unwrap();
+    assert!(activity.iter().any(|entry| {
+        entry.kind == ActivityKind::InstallStarted
+            && entry.detail_code.as_deref() == Some("PREPARE")
+    }));
+    assert!(activity.iter().any(|entry| {
+        entry.kind == ActivityKind::InstallFailed
+            && entry
+                .detail_code
+                .as_deref()
+                .is_some_and(|code| code.starts_with("TAOVM_APP_"))
+    }));
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let cancelled = backend.prepare_restore(
+        request(),
+        &cancel,
+        Arc::new(taovm_application::NoopRestorePrepareObserver),
+    );
+    assert!(cancelled.is_err());
+    let activity = backend.machine_activity(mac.id()).unwrap();
+    assert_eq!(
+        activity.first().unwrap().kind,
+        ActivityKind::InstallCancelled
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|entry| entry.kind == ActivityKind::InstallStarted
+                && entry.detail_code.as_deref() == Some("PREPARE"))
+            .count(),
+        1,
+        "pre-cancelled prepare must not record a start"
+    );
+}
+
+/// 重开管理器时活动的持久化会话进入待确认，并记录一条“接管”事件。
+#[test]
+fn manager_open_records_takeover_for_unconfirmed_session() {
+    let root = TempRoot::new("activity-takeover");
+    let machine = Machine::create(
+        MachineId::new_v4(),
+        spec(GuestFamily::Macos, "接管测试机"),
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    let runtime = RuntimeDescriptor {
+        id: RuntimeId::new_v4(),
+        kind: RuntimeKind::Stambha,
+        version: RuntimeVersion::parse("preview.3").unwrap(),
+        build: "c3f40085".to_owned(),
+        api: RuntimeApiVersion::parse("0.1.0").unwrap(),
+        channel: RuntimeChannel::Alpha,
+        manifest_sha256: Sha256Hex::parse(&"4".repeat(64)).unwrap(),
+        install_rel: "stambha/preview.3".to_owned(),
+        verified: true,
+        registered_at: Timestamp::from_millis(1),
+    };
+    let mut machine = machine;
+    machine
+        .bind_runtime(
+            &runtime,
+            FirmwareSelection::RuntimeDefault,
+            FirmwareDigests {
+                edk2_code: digest("edk2"),
+                edk2_vars: None,
+                boot_efi: None,
+            },
+            RebindPolicy::refuse(),
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+    let source = CapabilitySource::new("stambha", "preview.3").unwrap();
+    machine
+        .set_capabilities(
+            CapabilityReport::from_engine(
+                source,
+                vec![CapabilityEntry {
+                    id: CapabilityId::MachineStart,
+                    status: CapabilityStatus::available("测试引擎自检通过").unwrap(),
+                }],
+            )
+            .unwrap(),
+            Timestamp::from_millis(3),
+        )
+        .unwrap();
+    let revision = machine.revision();
+    let holder = ClientHolder::new(ClientKind::Desktop, "重开接管测试").unwrap();
+    machine
+        .begin_start(holder, revision, Timestamp::from_millis(4))
+        .unwrap();
+    {
+        let store = SqliteStore::open(root.0.clone()).unwrap();
+        store.insert(&machine, &CancelToken::new()).unwrap();
+    }
+
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let activity = manager
+        .backend_handle()
+        .machine_activity(machine.id())
+        .unwrap();
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|entry| entry.kind == ActivityKind::Takeover)
+            .count(),
+        1,
+        "first reopen must record one takeover: {activity:#?}"
+    );
+    let current = manager
+        .backend()
+        .list_machines()
+        .unwrap()
+        .machines
+        .into_iter()
+        .find(|candidate| candidate.id() == machine.id())
+        .unwrap();
+    assert_eq!(current.state(), LifecycleState::Unknown);
+    drop(manager);
+
+    // 已是 Unknown 的机器再次重开不应重复写“已接管运行会话”。
+    let reopened = Manager::open(root.0.clone()).unwrap();
+    let again = reopened
+        .backend_handle()
+        .machine_activity(machine.id())
+        .unwrap();
+    assert_eq!(
+        again
+            .iter()
+            .filter(|entry| entry.kind == ActivityKind::Takeover)
+            .count(),
+        1,
+        "second reopen must not duplicate takeover: {again:#?}"
     );
 }

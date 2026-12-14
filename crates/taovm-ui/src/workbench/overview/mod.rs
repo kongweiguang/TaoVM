@@ -89,6 +89,10 @@ impl Workbench {
             if self.tab == DetailTab::Snapshots {
                 self.ensure_snapshot_status(&machine, cx);
             }
+            // 活动页只读 SQLite 时间线；同样在后台执行并带代次，切机器旧响应丢弃。
+            if self.tab == DetailTab::Activity {
+                self.ensure_activity_status(&machine, cx);
+            }
         }
 
         let selected = self.selected_machine();

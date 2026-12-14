@@ -3,6 +3,7 @@
 //! Detail pages beyond the overview: snapshots, activity, host interop,
 //! image library and task center. They only render snapshots and limitations.
 
+use super::super::activity::{self, ActivityFilter};
 use super::super::interop::refresh_exec_disclosure;
 use super::super::snapshots;
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, now};
@@ -551,21 +552,326 @@ impl Workbench {
         row.child(actions).into_any_element()
     }
 
-    /// Activity page: no persisted event reader exists in the UI API, so the page
-    /// says exactly that rather than inventing a timeline. The previous copy
-    /// claimed records would appear once the system ran, which was not true:
-    /// nothing in this build writes or reads a machine event stream.
+    /// 按机器活动页：真实 SQLite 时间线、按日期分组、分类筛选、刷新与打开日志。
+    ///
+    /// 空态区分“从未有活动”和“当前分类无匹配”；读取失败保留旧列表并给出
+    /// 重试按钮，绝不让错误伪装成“没有记录”。时间线只显示应用层封闭事件
+    /// 的中文摘要与稳定结果码，不渲染数据库原始 detail。
     pub(super) fn render_activity(&self, machine: &Machine, cx: &mut Context<Self>) -> AnyElement {
-        components::empty_state(
-            cx,
-            IconName::Inbox,
-            "还没有活动记录",
-            format!(
-                "「{}」的电源、配置与任务变更目前不会在这里汇总：本版本还没有事件读取用例，\
-                 记录只在机器快照里保留最新状态。",
-                machine.name().as_str()
-            ),
-            None,
+        let panel = &self.activity;
+        let current = now();
+        let total = panel.entries.as_ref().map(Vec::len).unwrap_or(0);
+        let visible = panel.visible_entries();
+        let visible_records: Vec<_> = visible.into_iter().cloned().collect();
+        let mut body = v_flex().w_full().gap_3();
+
+        let mut filters = h_flex()
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted)
+            .flex_wrap();
+        for filter in ActivityFilter::ALL {
+            let selected = panel.filter == filter;
+            filters = filters.child(
+                Button::new(format!("activity-filter-{}", filter.label()))
+                    .small()
+                    .compact()
+                    .selected(selected)
+                    .when(selected, |this| this.primary().font_semibold())
+                    .when(!selected, |this| {
+                        this.ghost().text_color(cx.theme().muted_foreground)
+                    })
+                    .label(filter.label())
+                    .accessibility_label(format!("筛选活动：{}", filter.label()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activity.filter = filter;
+                        cx.notify();
+                    })),
+            );
+        }
+        let refresh = Button::new("activity-refresh")
+            .ghost()
+            .small()
+            .icon(IconName::RefreshCw)
+            .label("刷新")
+            .disabled(panel.loading)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_activity(cx)));
+        let open_log = Button::new("activity-open-log")
+            .secondary()
+            .small()
+            .icon(IconName::ExternalLink)
+            .label("打开日志")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let Some(machine) = this.selected_machine() else {
+                    return;
+                };
+                this.open_activity_log_dialog(&machine, window, cx);
+            }));
+
+        let heading = v_flex()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .child("活动记录"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(activity::activity_count_label(
+                        panel.filter,
+                        visible_records.len(),
+                        total,
+                    )),
+            );
+        body = body.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(heading)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(filters)
+                        .child(refresh)
+                        .child(open_log),
+                ),
+        );
+
+        if let Some(error) = panel.error.clone() {
+            let retry = Button::new("activity-retry")
+                .secondary()
+                .small()
+                .label("重试")
+                .disabled(panel.loading)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_activity(cx)));
+            let banner = h_flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().danger.alpha(0.35))
+                .bg(cx.theme().danger.alpha(0.08))
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .size(px(15.))
+                        .text_color(cx.theme().danger),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_semibold()
+                                .text_color(cx.theme().danger)
+                                .child("活动记录读取失败"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(error.message.clone()),
+                        )
+                        .when_some(error.hint.clone(), |this, hint| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(hint),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_family("Cascadia Mono")
+                                .text_color(cx.theme().muted_foreground)
+                                .child(error.code.clone()),
+                        ),
+                )
+                .child(retry);
+            body = body.child(banner);
+        }
+
+        if panel.loading && panel.entries.is_none() {
+            body = body.child(
+                components::card(cx).child(
+                    v_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_8()
+                        .child(
+                            Icon::new(IconName::Loader)
+                                .size(px(20.))
+                                .text_color(cx.theme().ring),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("正在读取活动记录…"),
+                        ),
+                ),
+            );
+            return body.into_any_element();
+        }
+
+        let Some(entries) = panel.entries.as_ref() else {
+            return body.into_any_element();
+        };
+        if entries.is_empty() {
+            let action = Button::new("activity-empty-refresh")
+                .secondary()
+                .small()
+                .label("刷新")
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_activity(cx)));
+            return body
+                .child(
+                    components::card(cx).child(components::empty_state(
+                        cx,
+                        IconName::Inbox,
+                        "还没有活动记录",
+                        format!(
+                            "「{}」的真实动作会记录在这里：启动、停止、安装/试用任务、快照、异常与接管。",
+                            machine.name().as_str()
+                        ),
+                        Some(action.into_any_element()),
+                    )),
+                )
+                .into_any_element();
+        }
+        if visible_records.is_empty() {
+            let action = Button::new("activity-show-all")
+                .secondary()
+                .small()
+                .label("查看全部")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.activity.filter = ActivityFilter::All;
+                    cx.notify();
+                }));
+            return body
+                .child(components::card(cx).child(components::empty_state(
+                    cx,
+                    IconName::Inbox,
+                    "该分类暂无记录",
+                    "切换到“全部”查看其他类型的记录。",
+                    Some(action.into_any_element()),
+                )))
+                .into_any_element();
+        }
+
+        let groups = activity::group_by_day(&visible_records, current);
+        let mut timeline = v_flex().w_full().gap_2();
+        for group in groups {
+            let mut section = v_flex().w_full().gap_0p5();
+            section = section.child(
+                div()
+                    .px_1()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .text_size(px(11.))
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(group.label),
+            );
+            for entry in group.entries {
+                let (color, background) = match entry.severity() {
+                    taovm_application::ActivitySeverity::Error => {
+                        (cx.theme().danger, cx.theme().danger.alpha(0.10))
+                    }
+                    taovm_application::ActivitySeverity::Warning => {
+                        (cx.theme().warning, cx.theme().warning.alpha(0.14))
+                    }
+                    taovm_application::ActivitySeverity::Success => {
+                        (cx.theme().success, cx.theme().success.alpha(0.12))
+                    }
+                    taovm_application::ActivitySeverity::Info => {
+                        (cx.theme().ring, cx.theme().accent)
+                    }
+                };
+                let mut text = v_flex().flex_1().min_w(px(0.)).gap_0p5().child(
+                    div()
+                        .text_size(px(12.))
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(entry.label()),
+                );
+                if let Some(code) = entry.detail_code.clone() {
+                    text = text.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .font_family("Cascadia Mono")
+                            .text_color(cx.theme().muted_foreground)
+                            .child(code),
+                    );
+                }
+                section = section.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_3()
+                        .px_2()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border.alpha(0.55))
+                        .child(
+                            div()
+                                .size(px(22.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .bg(background)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(activity::activity_icon(entry.kind))
+                                        .size(px(12.))
+                                        .text_color(color),
+                                ),
+                        )
+                        .child(text)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(model::relative_time(entry.at, current)),
+                        ),
+                );
+            }
+            timeline = timeline.child(section);
+        }
+        body =
+            body.child(components::card(cx).child(v_flex().w_full().px_3().py_2().child(timeline)));
+        body.child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .text_color(cx.theme().muted_foreground)
+                .child("只读时间线；不含剪贴板、路径、命令行、密钥或错误原文。"),
         )
         .into_any_element()
     }

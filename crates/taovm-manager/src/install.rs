@@ -31,7 +31,7 @@ use taovm_application::install::{
     RestorePhaseSummary, RestoreReconciliationKind, RestoreRetryConfirmation, RestoreRetryOffer,
 };
 use taovm_application::restore::{RestoreMode, RestorePreparationState};
-use taovm_application::{CancelToken, ServiceError, ServiceErrorCode};
+use taovm_application::{ActivityKind, CancelToken, ServiceError, ServiceErrorCode};
 use taovm_domain::{Machine, MachineId};
 use taovm_images::{Progress, ProgressPhase, ProgressSink};
 use taovm_install::console::ConsoleHub;
@@ -634,6 +634,9 @@ impl ManagerBackend {
 
         let progress = Arc::new(InstallProgressCell::new(observer));
         let (guard, active) = self.begin_install_session(request.machine_id, progress.clone())?;
+        // 只有真正取得安装会话后才记录“已开始”；预检/授权被拒的尝试由外层
+        // 包装器只记失败，不把未开始的请求画成已开始。
+        self.record_activity(request.machine_id, ActivityKind::InstallStarted);
         let install_cancel = InstallCancelToken::new();
         // 桌面窗口的“停止任务”使用同一个取消令牌；它只请求 P09 的正常停止
         // 路径，不直接发送 quit，也不按 PID 操作进程。

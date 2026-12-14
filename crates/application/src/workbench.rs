@@ -13,6 +13,7 @@
 //! background executor, so making every method async would force a runtime into
 //! the CLI and MCP entry points without adding a capability.
 
+use crate::activity::ActivityRecord;
 use crate::app_control::{
     AppAttachCommand, AppControlOutcome, AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome,
     AppWindowRecord, HostWindowPull,
@@ -611,6 +612,14 @@ pub trait WorkbenchBackend: Send + Sync {
     /// Healthy records plus per-record decode issues; corruption must stay
     /// visible instead of being filtered out by the view.
     fn list_machines(&self) -> Result<MachineList, ServiceError>;
+
+    /// 按机器读取持久化活动时间线（新到旧，已裁剪上限）。
+    ///
+    /// 默认返回空列表，让仅用于视图测试的替身后端无需实现未接入的存储；
+    /// 真实管理器覆盖本方法并读取 SQLite 中的 `events` 表。
+    fn machine_activity(&self, _id: MachineId) -> Result<Vec<ActivityRecord>, ServiceError> {
+        Ok(Vec::new())
+    }
 
     /// Create a persisted machine configuration. Creation does not install or
     /// start anything.

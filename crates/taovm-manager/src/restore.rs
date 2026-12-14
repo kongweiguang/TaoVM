@@ -22,7 +22,7 @@ use taovm_application::restore::{
     RestorePreparationState, RestorePreparationStatus, RestorePrepareObserver, RestorePreparePhase,
     RestorePrepareResult,
 };
-use taovm_application::{CancelToken, ServiceError, ServiceErrorCode};
+use taovm_application::{ActivityKind, CancelToken, ServiceError, ServiceErrorCode};
 use taovm_domain::{ImageBinding, Machine, MachineId};
 use taovm_images::{
     CancelToken as ImageCancelToken, FnProgress, HashOptions, ImageError, ProgressPhase,
@@ -735,6 +735,9 @@ impl ManagerBackend {
     ) -> Result<RestorePrepareResult, ServiceError> {
         cancel.check()?;
         self.ensure_no_install_session(request.machine_id, "准备恢复目录")?;
+        // 预检前的取消/并发拒绝不记“已开始”；进入准备流程后记录开始，后续
+        // 成功、失败、取消由 Manager 包装器补齐为同一任务时间线。
+        self.record_activity_code(request.machine_id, ActivityKind::InstallStarted, "PREPARE");
         let machine = self.service.get_machine(request.machine_id)?;
         let image = self.current_image_for(&machine)?;
         observer.observe(

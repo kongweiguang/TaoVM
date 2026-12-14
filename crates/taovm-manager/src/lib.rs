@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod activity;
 pub mod apps;
 mod console;
 mod engine;
@@ -50,28 +51,28 @@ use std::{
     sync::{Arc, Mutex},
 };
 use taovm_application::{
-    AppAttachCommand, AppControlOutcome, AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome,
-    AppWindowRecord, CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame,
-    ConsoleSessionStatus, ControlResult, CreateMachineRequest, DisklessCheckResult,
-    EngineAvailability, GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus,
-    GuestExecTerminal, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
-    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowPull, ImageDownloadObserver,
-    ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
-    ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
-    ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
-    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
-    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
-    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
-    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
-    SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
-    ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
-    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotEntry,
-    SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotReadiness,
-    SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace,
-    StartResult, StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult,
-    WindowsInstallRequest, WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences,
-    WorkspaceDiagnostics,
+    ActivityEvent, ActivityKind, ActivityRecord, AppAttachCommand, AppControlOutcome,
+    AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome, AppWindowRecord, CancelToken,
+    ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus, ControlResult,
+    CreateMachineRequest, DisklessCheckResult, EngineAvailability, GuestExecAuditEntry,
+    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestInteropService,
+    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, HostShortcut, HostShortcutExport,
+    HostWindowPull, ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest,
+    ImageDownloadStatus, ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary,
+    ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus,
+    MachineService, ObservationResult, OperationGuard, OperationResult, PreservedDownload,
+    RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
+    RestoreLaunchAbandonRequest, RestorePreflightRequest, RestorePreflightResult,
+    RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer,
+    RunSessionAuthority, RuntimeImportRequest, RuntimeInspection, RuntimeRegistration,
+    ServiceError, ServiceErrorCode, SharedFolderApprovalView, SharedFolderChange,
+    SharedFolderService, SharedFolderView, ShortcutDispatch, SnapshotCloneObserver,
+    SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest, SnapshotCloneStatus,
+    SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotOrigin, SnapshotReadiness, SnapshotRunId, SnapshotService, SnapshotTaskStatus,
+    SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError, UbuntuInstallStatus,
+    UbuntuStartRequest, UpdateResult, WindowsInstallRequest, WindowsPreflightResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -362,11 +363,39 @@ impl Manager {
         let snapshots = Arc::new(SnapshotService::new(snapshot_store, Arc::new(SystemClock)));
         // P21b：控制通道不能在一次 30 秒请求里跑完一张整盘副本，因此后台任务另记一张
         // 进程内登记表；它与上面同一个 `SnapshotService`，所以同机单飞仍然只有一份事实。
-        let snapshot_runs = Arc::new(snapshot::tasks::SnapshotRuns::new(Arc::new(SystemClock)));
+        let snapshot_runs = Arc::new(snapshot::tasks::SnapshotRuns::new_with_activity(
+            Arc::new(SystemClock),
+            activity::store_activity_sink(store.clone()),
+        ));
 
         let recovery = service
             .recover(&CancelToken::new())
             .map_err(ManagerError::from)?;
+        // 重开管理器时把恢复出来的活动会话与中断任务写入同一时间线：这是真实
+        // 的“接管”事实，且写入失败不能阻断启动。
+        for entry in &recovery.entries {
+            // 只在本次恢复真的把一个非 Unknown 活动状态转成待确认时记录“接管”。
+            // 已处于 Unknown 的机器再次重开时仅清除失效会话标记，不再重复写事件
+            // 挤掉真实历史。
+            let newly_unconfirmed = entry.outcome.changed
+                && entry.outcome.needs_observation()
+                && entry
+                    .outcome
+                    .previous_state
+                    .is_some_and(|state| state != LifecycleState::Unknown);
+            if newly_unconfirmed {
+                activity::record_activity_in_store(
+                    store.as_ref(),
+                    ActivityEvent::new(entry.machine_id, ActivityKind::Takeover),
+                );
+            }
+            if entry.outcome.interrupted_operations > 0 {
+                activity::record_activity_in_store(
+                    store.as_ref(),
+                    ActivityEvent::new(entry.machine_id, ActivityKind::TaskInterrupted),
+                );
+            }
+        }
         // 被恢复置为“待观测”的机器可能还抱着上一代（或已失效）的互通监听与
         // 运行秘密；打开工作台时就按代次收敛一次，不要求用户先打开互通页。
         let stale_guest_machines: Vec<MachineId> = recovery
@@ -387,10 +416,16 @@ impl Manager {
                     taovm_application::Clock::now(&SystemClock).millis(),
                 ),
             ) {
-                Ok(true) => notices.push(format!(
-                    "「{}」上次从快照克隆时被中断；目标机器与已写出的内容已保留，可检查后重新克隆",
-                    machine.name().as_str()
-                )),
+                Ok(true) => {
+                    activity::record_activity_in_store(
+                        store.as_ref(),
+                        ActivityEvent::new(machine.id(), ActivityKind::TaskInterrupted),
+                    );
+                    notices.push(format!(
+                        "「{}」上次从快照克隆时被中断；目标机器与已写出的内容已保留，可检查后重新克隆",
+                        machine.name().as_str()
+                    ));
+                }
                 Ok(false) => {}
                 // 收敛失败不能把整个工作台堵在启动阶段：保留原现场并在启动通知里
                 // 说明；目标机器的启动门禁仍会按 running 现场拒绝启动。
@@ -1067,6 +1102,11 @@ impl WorkbenchBackend for ManagerBackend {
         self.service.list_machines_report()
     }
 
+    /// 按机器读取活动时间线；SQLite 只返回映射后的安全类型与稳定结果码。
+    fn machine_activity(&self, id: MachineId) -> Result<Vec<ActivityRecord>, ServiceError> {
+        self.store.machine_activity(id).map_err(ServiceError::from)
+    }
+
     /// Persist a new machine configuration. No installation task is created.
     ///
     /// A binding is checked against the live catalog and refreshed from it before
@@ -1117,9 +1157,14 @@ impl WorkbenchBackend for ManagerBackend {
         expected_revision: u64,
         name: MachineName,
     ) -> Result<UpdateResult, ServiceError> {
-        self.ensure_no_install_session(id, "重命名")?;
-        self.service
-            .rename_machine(id, expected_revision, name, &Self::cancel())
+        let result = self.ensure_no_install_session(id, "重命名").and_then(|()| {
+            self.service
+                .rename_machine(id, expected_revision, name, &Self::cancel())
+        });
+        if let Err(error) = &result {
+            self.record_activity_error(id, ActivityKind::ConfigFailed, error);
+        }
+        result
     }
 
     /// Batch config edit; the domain decides pending vs applied. An explicit image
@@ -1133,60 +1178,66 @@ impl WorkbenchBackend for ManagerBackend {
         mut changes: Vec<ConfigChange>,
         cancel: &CancelToken,
     ) -> Result<UpdateResult, ServiceError> {
-        self.ensure_no_install_session(id, "修改配置")?;
-        let image_index = changes
-            .iter()
-            .rposition(|change| change.field == ConfigField::Image);
-        let Some(index) = image_index else {
-            return self
-                .service
-                .update_config(id, expected_revision, changes, cancel);
-        };
-        let image = match &changes[index].value {
-            ConfigValue::Image(image) => image.clone(),
-            // Let the application/domain report the type mismatch instead of
-            // guessing here.
-            _ => {
+        let result = (|| -> Result<UpdateResult, ServiceError> {
+            self.ensure_no_install_session(id, "修改配置")?;
+            let image_index = changes
+                .iter()
+                .rposition(|change| change.field == ConfigField::Image);
+            let Some(index) = image_index else {
                 return self
                     .service
                     .update_config(id, expected_revision, changes, cancel);
-            }
-        };
-        let Some(binding) = image else {
-            // Clearing a binding needs no catalog read; remove can only proceed
-            // after this state.db write is visible, and its check runs under the
-            // catalog lock.
-            return self
-                .service
-                .update_config(id, expected_revision, changes, cancel);
-        };
-        let machine = self.service.get_machine(id)?;
-        if machine.state().is_active() {
-            return Err(ServiceError::new(
-                ServiceErrorCode::InvalidState,
-                "虚拟机运行中不能更换安装镜像",
-            )
-            .with_hint("先正常关机，再更换或移除安装镜像"));
-        }
-        let guest = machine.spec().guest;
-        let service = self.service.clone();
-        self.images.with_catalog_write_guard(move |catalog| {
-            let fresh = current_binding_in(catalog, &binding)?;
-            if !fresh.supports(guest) {
+            };
+            let image = match &changes[index].value {
+                ConfigValue::Image(image) => image.clone(),
+                // Let the application/domain report the type mismatch instead of
+                // guessing here.
+                _ => {
+                    return self
+                        .service
+                        .update_config(id, expected_revision, changes, cancel);
+                }
+            };
+            let Some(binding) = image else {
+                // Clearing a binding needs no catalog read; remove can only proceed
+                // after this state.db write is visible, and its check runs under the
+                // catalog lock.
+                return self
+                    .service
+                    .update_config(id, expected_revision, changes, cancel);
+            };
+            let machine = self.service.get_machine(id)?;
+            if machine.state().is_active() {
                 return Err(ServiceError::new(
-                    ServiceErrorCode::ImageStaleBinding,
-                    format!(
-                        "镜像「{}」不适用于 {} {}",
-                        fresh.display_name,
-                        guest.family,
-                        guest.arch.label()
-                    ),
+                    ServiceErrorCode::InvalidState,
+                    "虚拟机运行中不能更换安装镜像",
                 )
-                .with_hint("选择与系统家族和架构匹配的镜像"));
+                .with_hint("先正常关机，再更换或移除安装镜像"));
             }
-            changes[index] = ConfigChange::image(Some(fresh));
-            service.update_config(id, expected_revision, changes, &CancelToken::new())
-        })
+            let guest = machine.spec().guest;
+            let service = self.service.clone();
+            self.images.with_catalog_write_guard(move |catalog| {
+                let fresh = current_binding_in(catalog, &binding)?;
+                if !fresh.supports(guest) {
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::ImageStaleBinding,
+                        format!(
+                            "镜像「{}」不适用于 {} {}",
+                            fresh.display_name,
+                            guest.family,
+                            guest.arch.label()
+                        ),
+                    )
+                    .with_hint("选择与系统家族和架构匹配的镜像"));
+                }
+                changes[index] = ConfigChange::image(Some(fresh));
+                service.update_config(id, expected_revision, changes, &CancelToken::new())
+            })
+        })();
+        if let Err(error) = &result {
+            self.record_activity_error(id, ActivityKind::ConfigFailed, error);
+        }
+        result
     }
 
     /// 丢弃待生效更改。与修改配置共用同一道安装会话门禁：安装/恢复正在写这台机器
@@ -1197,9 +1248,16 @@ impl WorkbenchBackend for ManagerBackend {
         id: MachineId,
         expected_revision: u64,
     ) -> Result<UpdateResult, ServiceError> {
-        self.ensure_no_install_session(id, "放弃待应用更改")?;
-        self.service
-            .discard_pending(id, expected_revision, &Self::cancel())
+        let result = self
+            .ensure_no_install_session(id, "放弃待应用更改")
+            .and_then(|()| {
+                self.service
+                    .discard_pending(id, expected_revision, &Self::cancel())
+            });
+        if let Err(error) = &result {
+            self.record_activity_error(id, ActivityKind::ConfigFailed, error);
+        }
+        result
     }
 
     /// Start is refused by the machine-scoped capability gate before any process
@@ -1219,13 +1277,22 @@ impl WorkbenchBackend for ManagerBackend {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError> {
-        self.ensure_no_snapshot_run(id, "启动虚拟机")?;
-        self.ensure_clone_complete(id, "启动虚拟机")?;
-        self.ensure_no_install_session(id, "启动虚拟机")?;
-        let result = self
-            .service
-            .start_machine(id, expected_revision, holder, cancel);
-        self.reconcile_guest_generation(id);
+        let result = (|| -> Result<StartResult, ServiceError> {
+            self.ensure_no_snapshot_run(id, "启动虚拟机")?;
+            self.ensure_clone_complete(id, "启动虚拟机")?;
+            self.ensure_no_install_session(id, "启动虚拟机")?;
+            let result = self
+                .service
+                .start_machine(id, expected_revision, holder, cancel);
+            self.reconcile_guest_generation(id);
+            result
+        })();
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerStarted,
+            ActivityKind::PowerFailed,
+            &result,
+        );
         result
     }
 
@@ -1258,16 +1325,26 @@ impl WorkbenchBackend for ManagerBackend {
             .stop_machine(id, expected_generation, holder, cancel)
         {
             Ok(result) => {
-                self.ensure_guest_reconciled(id)?;
+                // 虚拟机已真实停止：先记电源终态，再收敛来宾通道。通道收敛失败
+                // 是互通异常，不把它误写成“电源操作失败”。
+                self.record_activity(id, ActivityKind::PowerStopped);
+                if let Err(error) = self.ensure_guest_reconciled(id) {
+                    self.record_activity_error(id, ActivityKind::Anomaly, &error);
+                    return Err(error);
+                }
                 Ok(result)
             }
             Err(error) => {
                 // 重复 stop（机器已不在运行）也要把互通说清楚。只有确认机器已不在
                 // 运行/暂停时才触碰通道：停止被引擎拒绝但机器仍在跑时，关掉它正在
                 // 使用的通道会造成真正的断连。读不到记录时按“可能仍在跑”处理。
-                if self.machine_running_state(id) == Some(false) {
-                    self.ensure_guest_reconciled(id)?;
+                if self.machine_running_state(id) == Some(false)
+                    && let Err(reconcile_error) = self.ensure_guest_reconciled(id)
+                {
+                    self.record_activity_error(id, ActivityKind::Anomaly, &reconcile_error);
+                    return Err(reconcile_error);
                 }
+                self.record_activity_error(id, ActivityKind::PowerFailed, &error);
                 Err(error)
             }
         }
@@ -1286,6 +1363,12 @@ impl WorkbenchBackend for ManagerBackend {
         if result.is_ok() {
             let _ = self.guest.text_suspend(id, true);
         }
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerPaused,
+            ActivityKind::PowerFailed,
+            &result,
+        );
         result
     }
 
@@ -1300,13 +1383,27 @@ impl WorkbenchBackend for ManagerBackend {
         if result.is_ok() {
             let _ = self.guest.text_suspend(id, false);
         }
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerResumed,
+            ActivityKind::PowerFailed,
+            &result,
+        );
         result
     }
 
     /// 来宾重启保持同一会话/代次；失败时不回退成已关机。
     fn restart_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
-        self.service
-            .restart_machine(id, Self::holder()?, &Self::cancel())
+        let result = self
+            .service
+            .restart_machine(id, Self::holder()?, &Self::cancel());
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerRestarted,
+            ActivityKind::PowerFailed,
+            &result,
+        );
+        result
     }
 
     /// Reconcile with the engine; no engine means a structured unavailable error.
@@ -1316,6 +1413,13 @@ impl WorkbenchBackend for ManagerBackend {
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError> {
         let result = self.service.observe_machine(id, &Self::cancel());
         self.reconcile_guest_generation(id);
+        match &result {
+            Ok(observed) if observed.state == LifecycleState::Crashed => {
+                self.record_activity_code(id, ActivityKind::Anomaly, "STATE_CRASHED");
+            }
+            Err(error) => self.record_activity_error(id, ActivityKind::Anomaly, error),
+            _ => {}
+        }
         result
     }
 
@@ -1344,24 +1448,31 @@ impl WorkbenchBackend for ManagerBackend {
     /// 的会话先丢弃，再释放应用层意图与租约，最后按许可 + 进程身份观测：能证明
     /// 已退出就结算到 Stopped/Crashed；证明不了就保持待确认并提示关闭 QEMU。
     fn recover_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
-        self.ensure_no_install_session(id, "恢复状态")?;
-        let runtime = self.runtime_engine().runtime();
-        if runtime.active_session(id.as_uuid()) && !runtime.discard_finished_session(id.as_uuid()) {
-            return Err(ServiceError::new(
-                ServiceErrorCode::InvalidState,
-                "引擎仍在执行这台机器的操作，不能抢占恢复",
-            )
-            .with_hint("等当前操作确认或超时后再刷新；正在执行的会话不会因为恢复而被释放"));
-        }
-        self.service.recover_machine(id, &Self::cancel())?;
-        let observed = self.service.observe_machine(id, &Self::cancel());
-        self.reconcile_guest_generation(id);
-        match observed {
-            Ok(result) => Ok(result.machine),
-            Err(error) => {
-                Err(error.with_hint("已释放待确认状态；按提示刷新，或在系统中关闭该 QEMU 后再对账"))
+        let result = (|| -> Result<Machine, ServiceError> {
+            self.ensure_no_install_session(id, "恢复状态")?;
+            let runtime = self.runtime_engine().runtime();
+            if runtime.active_session(id.as_uuid())
+                && !runtime.discard_finished_session(id.as_uuid())
+            {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    "引擎仍在执行这台机器的操作，不能抢占恢复",
+                )
+                .with_hint("等当前操作确认或超时后再刷新；正在执行的会话不会因为恢复而被释放"));
             }
-        }
+            self.service.recover_machine(id, &Self::cancel())?;
+            let observed = self.service.observe_machine(id, &Self::cancel());
+            self.reconcile_guest_generation(id);
+            match observed {
+                Ok(result) => Ok(result.machine),
+                Err(error) => {
+                    Err(error
+                        .with_hint("已释放待确认状态；按提示刷新，或在系统中关闭该 QEMU 后再对账"))
+                }
+            }
+        })();
+        self.record_activity_result(id, ActivityKind::Takeover, ActivityKind::Anomaly, &result);
+        result
     }
 
     /// 用户显式放弃无法证明的运行许可。
@@ -1377,44 +1488,50 @@ impl WorkbenchBackend for ManagerBackend {
         id: MachineId,
         confirmed: bool,
     ) -> Result<Machine, ServiceError> {
-        if !confirmed {
-            return Err(ServiceError::new(
-                ServiceErrorCode::InvalidRequest,
-                "放弃未确认运行需要用户显式确认",
-            )
-            .with_hint("先在任务管理器确认没有该运行时的 QEMU 进程，再勾选确认"));
-        }
-        self.ensure_no_install_session(id, "放弃未确认运行")?;
-        let runtime = self.runtime_engine().runtime();
-        if runtime.active_session(id.as_uuid()) && !runtime.discard_finished_session(id.as_uuid()) {
-            return Err(ServiceError::new(
-                ServiceErrorCode::InvalidState,
-                "引擎仍在执行这台机器的操作，不能用放弃绕过",
-            )
-            .with_hint("先等待当前操作确认；有控制句柄时使用机器页的「关机」"));
-        }
-        let machine = self.service.get_machine(id)?;
-        if !machine.state().is_active() {
-            return Err(ServiceError::new(
-                ServiceErrorCode::InvalidState,
-                format!("虚拟机{}，没有需要放弃的运行许可", machine.state().label()),
-            )
-            .with_hint("先刷新状态；已结算的机器不需要放弃"));
-        }
-        // 写入的退出事实必须能在当前会话代次上被观测；没有会话时用机器最近代次。
-        let generation = machine
-            .session_generation()
-            .unwrap_or_else(|| machine.generation());
-        self.runtime_engine()
-            .runtime()
-            .abandon_unconfirmed(id.as_uuid(), generation, true)
-            .map_err(map_run_error)?;
-        // 释放意图/租约，让权威观测能写入终态。
-        self.service.recover_machine(id, &Self::cancel())?;
-        let observed = self.service.observe_machine(id, &Self::cancel())?.machine;
-        // 放弃是“确认进程已不在”的写回，同样要清掉该代次的旧监听与秘密。
-        self.reconcile_guest_generation(id);
-        Ok(observed)
+        let result = (|| -> Result<Machine, ServiceError> {
+            if !confirmed {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidRequest,
+                    "放弃未确认运行需要用户显式确认",
+                )
+                .with_hint("先在任务管理器确认没有该运行时的 QEMU 进程，再勾选确认"));
+            }
+            self.ensure_no_install_session(id, "放弃未确认运行")?;
+            let runtime = self.runtime_engine().runtime();
+            if runtime.active_session(id.as_uuid())
+                && !runtime.discard_finished_session(id.as_uuid())
+            {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    "引擎仍在执行这台机器的操作，不能用放弃绕过",
+                )
+                .with_hint("先等待当前操作确认；有控制句柄时使用机器页的「关机」"));
+            }
+            let machine = self.service.get_machine(id)?;
+            if !machine.state().is_active() {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    format!("虚拟机{}，没有需要放弃的运行许可", machine.state().label()),
+                )
+                .with_hint("先刷新状态；已结算的机器不需要放弃"));
+            }
+            // 写入的退出事实必须能在当前会话代次上被观测；没有会话时用机器最近代次。
+            let generation = machine
+                .session_generation()
+                .unwrap_or_else(|| machine.generation());
+            self.runtime_engine()
+                .runtime()
+                .abandon_unconfirmed(id.as_uuid(), generation, true)
+                .map_err(map_run_error)?;
+            // 释放意图/租约，让权威观测能写入终态。
+            self.service.recover_machine(id, &Self::cancel())?;
+            let observed = self.service.observe_machine(id, &Self::cancel())?.machine;
+            // 放弃是“确认进程已不在”的写回，同样要清掉该代次的旧监听与秘密。
+            self.reconcile_guest_generation(id);
+            Ok(observed)
+        })();
+        self.record_activity_result(id, ActivityKind::Takeover, ActivityKind::Anomaly, &result);
+        result
     }
 
     /// Request cancellation only; the task remains running until a checkpoint.
@@ -1425,8 +1542,16 @@ impl WorkbenchBackend for ManagerBackend {
         operation: OperationId,
         cancel: &CancelToken,
     ) -> Result<OperationResult, ServiceError> {
-        self.service
-            .request_cancel_operation(id, expected_revision, operation, cancel)
+        let result =
+            self.service
+                .request_cancel_operation(id, expected_revision, operation, cancel);
+        self.record_activity_result(
+            id,
+            ActivityKind::TaskCancelled,
+            ActivityKind::Anomaly,
+            &result,
+        );
+        result
     }
 
     /// Missing preferences are first-run defaults; corrupt files report an error.
@@ -1536,7 +1661,20 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
         observer: std::sync::Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError> {
-        ManagerBackend::prepare_restore(self, request, cancel, observer)
+        let machine_id = request.machine_id;
+        let result = ManagerBackend::prepare_restore(self, request, cancel, observer);
+        match &result {
+            Ok(_) => {
+                self.record_activity_code(machine_id, ActivityKind::InstallFinished, "PREPARED");
+            }
+            Err(error) if error.code() == ServiceErrorCode::Cancelled => {
+                self.record_activity(machine_id, ActivityKind::InstallCancelled);
+            }
+            Err(error) => {
+                self.record_activity_error(machine_id, ActivityKind::InstallFailed, error);
+            }
+        }
+        result
     }
 
     /// Read-only existing preparation for the machine overview. No lock is taken
@@ -1561,7 +1699,31 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
         observer: Arc<dyn RestoreInstallObserver>,
     ) -> Result<RestoreInstallResult, ServiceError> {
-        ManagerBackend::run_restore_install(self, request, cancel, observer)
+        let machine_id = request.machine_id;
+        let result = ManagerBackend::run_restore_install(self, request, cancel, observer);
+        match &result {
+            Ok(value) if value.cancelled => {
+                self.record_activity(machine_id, ActivityKind::InstallCancelled);
+            }
+            Ok(value) if value.fault.is_some() => {
+                self.record_activity_code(machine_id, ActivityKind::InstallFailed, "FAULT");
+            }
+            Ok(value) if value.retry_required => {
+                self.record_activity_code(
+                    machine_id,
+                    ActivityKind::InstallFailed,
+                    "RETRY_REQUIRED",
+                );
+            }
+            Ok(_) => self.record_activity(machine_id, ActivityKind::InstallFinished),
+            Err(error) if error.code() == ServiceErrorCode::Cancelled => {
+                self.record_activity(machine_id, ActivityKind::InstallCancelled);
+            }
+            Err(error) => {
+                self.record_activity_error(machine_id, ActivityKind::InstallFailed, error);
+            }
+        }
+        result
     }
 
     /// Explicit abandonment of a launch permit that cannot be proven. It writes
@@ -1572,7 +1734,15 @@ impl WorkbenchBackend for ManagerBackend {
         request: RestoreLaunchAbandonRequest,
         cancel: &CancelToken,
     ) -> Result<RestoreInstallStatus, ServiceError> {
-        ManagerBackend::abandon_restore_launch(self, request, cancel)
+        let machine_id = request.machine_id;
+        let result = ManagerBackend::abandon_restore_launch(self, request, cancel);
+        self.record_activity_result(
+            machine_id,
+            ActivityKind::Takeover,
+            ActivityKind::Anomaly,
+            &result,
+        );
+        result
     }
 
     /// P10：读取同一台机器的 QMP 控制台状态；没有活动会话时给出原因。
@@ -1623,7 +1793,15 @@ impl WorkbenchBackend for ManagerBackend {
         &self,
         request: UbuntuStartRequest,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
-        ManagerBackend::start_ubuntu(self, request)
+        let id = request.machine_id;
+        let result = ManagerBackend::start_ubuntu(self, request);
+        self.record_activity_result(
+            id,
+            ActivityKind::InstallStarted,
+            ActivityKind::InstallFailed,
+            &result,
+        );
+        result
     }
 
     /// P20c：停止 Ubuntu 会话并等待退出事实。
@@ -1632,7 +1810,14 @@ impl WorkbenchBackend for ManagerBackend {
         id: MachineId,
         session: u64,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
-        ManagerBackend::stop_ubuntu(self, id, session)
+        let result = ManagerBackend::stop_ubuntu(self, id, session);
+        self.record_activity_result(
+            id,
+            ActivityKind::InstallFinished,
+            ActivityKind::InstallFailed,
+            &result,
+        );
+        result
     }
 
     /// P20c：暂停 Ubuntu 会话（同一 QMP 通道）。
@@ -1641,7 +1826,14 @@ impl WorkbenchBackend for ManagerBackend {
         id: MachineId,
         session: u64,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
-        ManagerBackend::pause_ubuntu(self, id, session)
+        let result = ManagerBackend::pause_ubuntu(self, id, session);
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerPaused,
+            ActivityKind::PowerFailed,
+            &result,
+        );
+        result
     }
 
     /// P20c：继续 Ubuntu 会话。
@@ -1650,7 +1842,14 @@ impl WorkbenchBackend for ManagerBackend {
         id: MachineId,
         session: u64,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
-        ManagerBackend::resume_ubuntu(self, id, session)
+        let result = ManagerBackend::resume_ubuntu(self, id, session);
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerResumed,
+            ActivityKind::PowerFailed,
+            &result,
+        );
+        result
     }
 
     /// P20c：用户确认进程已不在后放弃无法证明的许可。
@@ -1660,7 +1859,9 @@ impl WorkbenchBackend for ManagerBackend {
         session: u64,
         confirmed: bool,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
-        ManagerBackend::abandon_ubuntu(self, id, session, confirmed)
+        let result = ManagerBackend::abandon_ubuntu(self, id, session, confirmed);
+        self.record_activity_result(id, ActivityKind::Takeover, ActivityKind::Anomaly, &result);
+        result
     }
 
     /// P20win：Windows 11 x64 只读预检。只读取机器记录、镜像库元数据与只读宿主
@@ -2028,22 +2229,39 @@ impl WorkbenchBackend for ManagerBackend {
     ) -> Result<SnapshotEntry, ServiceError> {
         let machine_id = request.machine_id;
         let progress = Arc::new(snapshot::tasks::ProgressCell::default());
-        let (mut reservation, _status) = {
+        let begun = {
             // 临界区只包含“查安装 + 登记”，不包含任何磁盘 I/O。
             let _gate = self
                 .coordination
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.ensure_snapshot_source_quiet(machine_id)?;
-            self.snapshot_runs.begin(
-                machine_id,
-                SnapshotOrigin::Desktop,
-                None,
-                &request,
-                cancel,
-                progress.clone(),
-            )?
+            match self.ensure_snapshot_source_quiet(machine_id) {
+                Ok(()) => self.snapshot_runs.begin(
+                    machine_id,
+                    SnapshotOrigin::Desktop,
+                    None,
+                    &request,
+                    cancel,
+                    progress.clone(),
+                ),
+                Err(error) => Err(error),
+            }
         };
+        let (mut reservation, _status) = match begun {
+            Ok(begun) => begun,
+            Err(error) => {
+                self.record_activity_error(machine_id, ActivityKind::SnapshotFailed, &error);
+                return Err(error);
+            }
+        };
+        {
+            // 与后台运行的终态共用活动顺序锁，旧终态一定先于新开始写入。
+            let order = self.snapshot_runs.activity_order();
+            let _order = order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.record_activity(machine_id, ActivityKind::SnapshotStarted);
+        }
         // 界面自己的进度观察者与登记表共用同一帧：控制通道因此能看到工作台正在
         // 复制到哪里，而不是只看到一句“正在创建”。
         let tee = Arc::new(TeeSnapshotObserver {
@@ -2065,8 +2283,22 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
         observer: Arc<dyn SnapshotObserver>,
     ) -> Result<SnapshotVerifyReport, ServiceError> {
-        self.snapshots
-            .verify(id, snapshot, cancel, observer.as_ref())
+        let result = self
+            .snapshots
+            .verify(id, snapshot, cancel, observer.as_ref());
+        match &result {
+            Ok(report) if report.ok => {
+                self.record_activity(id, ActivityKind::SnapshotVerified);
+            }
+            Ok(_) => {
+                self.record_activity_code(id, ActivityKind::SnapshotFailed, "VERIFY_FAILED");
+            }
+            Err(error) if error.code() == ServiceErrorCode::Cancelled => {
+                self.record_activity(id, ActivityKind::SnapshotCancelled);
+            }
+            Err(error) => self.record_activity_error(id, ActivityKind::SnapshotFailed, error),
+        }
+        result
     }
 
     /// 只读克隆判定：不创建机器、不写快照。
@@ -2090,22 +2322,38 @@ impl WorkbenchBackend for ManagerBackend {
     ) -> Result<SnapshotCloneReport, ServiceError> {
         let source = request.source_machine_id;
         let progress = Arc::new(snapshot::tasks::ProgressCell::default());
-        let (mut reservation, _status) = {
+        let begun = {
             let _gate = self
                 .coordination
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.ensure_snapshot_source_quiet(source)?;
-            self.snapshot_runs.begin_run(
-                source,
-                taovm_application::SnapshotTaskKind::Clone,
-                SnapshotOrigin::Desktop,
-                None,
-                request.name.as_deref(),
-                cancel,
-                progress.clone(),
-            )?
+            match self.ensure_snapshot_source_quiet(source) {
+                Ok(()) => self.snapshot_runs.begin_run(
+                    source,
+                    taovm_application::SnapshotTaskKind::Clone,
+                    SnapshotOrigin::Desktop,
+                    None,
+                    request.name.as_deref(),
+                    cancel,
+                    progress.clone(),
+                ),
+                Err(error) => Err(error),
+            }
         };
+        let (mut reservation, _status) = match begun {
+            Ok(begun) => begun,
+            Err(error) => {
+                self.record_activity_error(source, ActivityKind::SnapshotFailed, &error);
+                return Err(error);
+            }
+        };
+        {
+            let order = self.snapshot_runs.activity_order();
+            let _order = order
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.record_activity(source, ActivityKind::SnapshotStarted);
+        }
         let tee = Arc::new(TeeCloneObserver {
             first: observer,
             second: progress as Arc<dyn SnapshotCloneObserver>,
@@ -2144,17 +2392,42 @@ impl WorkbenchBackend for ManagerBackend {
         request: SnapshotCreateRequest,
         client: Option<String>,
     ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let machine_id = request.machine_id;
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
         // 为什么把登记也放进同一个临界区：只查不登记会留下一个窗口——快照这边
         // 刚确认“没有安装任务”，安装那边就在两步之间完成自己的检查并登记，两边
-        // 各自都看到“对方不在”却同时开始。`start` 只做内存登记与线程创建，不碰
-        // 任何磁盘 I/O，因此可以安全地放在这把短锁里。
-        let _gate = self
-            .coordination
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_snapshot_source_quiet(request.machine_id)?;
-        self.snapshot_runs
-            .start(self.snapshots.clone(), request, client)
+        // 各自都看到“对方不在”却同时开始。Gated start 只做内存登记和创建工作线程，
+        // 工作线程在闸门外等待；SQLite 开始事件在释放此锁后写入。
+        let result = {
+            let _gate = self
+                .coordination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match self.ensure_snapshot_source_quiet(machine_id) {
+                Ok(()) => self.snapshot_runs.start_gated(
+                    self.snapshots.clone(),
+                    request,
+                    client,
+                    Some(start_rx),
+                ),
+                Err(error) => Err(error),
+            }
+        };
+        match &result {
+            Ok(_) => {
+                let order = self.snapshot_runs.activity_order();
+                let _order = order
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.record_activity(machine_id, ActivityKind::SnapshotStarted);
+                // 开始事件写完后才放行工作线程；即使写库失败也放行，避免挂死线程。
+                let _ = start_tx.send(());
+            }
+            Err(error) => {
+                self.record_activity_error(machine_id, ActivityKind::SnapshotFailed, error);
+            }
+        }
+        result
     }
 
     /// 控制通道受理从已核验快照克隆成新机器。
@@ -2166,13 +2439,37 @@ impl WorkbenchBackend for ManagerBackend {
         request: SnapshotCloneRequest,
         client: Option<String>,
     ) -> Result<SnapshotTaskStatus, ServiceError> {
-        let _gate = self
-            .coordination
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_snapshot_source_quiet(request.source_machine_id)?;
-        self.snapshot_runs
-            .start_clone(self.snapshots.clone(), request, client)
+        let source = request.source_machine_id;
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let result = {
+            let _gate = self
+                .coordination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match self.ensure_snapshot_source_quiet(source) {
+                Ok(()) => self.snapshot_runs.start_clone_gated(
+                    self.snapshots.clone(),
+                    request,
+                    client,
+                    Some(start_rx),
+                ),
+                Err(error) => Err(error),
+            }
+        };
+        match &result {
+            Ok(_) => {
+                let order = self.snapshot_runs.activity_order();
+                let _order = order
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.record_activity(source, ActivityKind::SnapshotStarted);
+                let _ = start_tx.send(());
+            }
+            Err(error) => {
+                self.record_activity_error(source, ActivityKind::SnapshotFailed, error);
+            }
+        }
+        result
     }
 
     /// 控制入口取消：只取消同一客户端受理、且调用方刚观察到的那一条运行。

@@ -27,9 +27,11 @@ use std::{
     time::{Duration, Instant},
 };
 use taovm_application::{
-    BindRuntimeRequest, CancelToken, ControlRequest, CreateMachineRequest, EngineError,
-    EngineErrorCode, EngineGateway, MachineRepository, MachineService, NetworkScope,
-    ObserveRequest, ProbeRequest, RuntimeRegistry, ServiceErrorCode, StartRequest, StoreErrorCode,
+    ActivityEvent, ActivityKind, BindRuntimeRequest, CancelToken, ControlRequest,
+    CreateMachineRequest, EngineError, EngineErrorCode, EngineGateway,
+    MAX_ACTIVITY_EVENTS_PER_MACHINE, MAX_ACTIVITY_EVENTS_TOTAL, MachineRepository, MachineService,
+    NetworkScope, ObserveRequest, ProbeRequest, RuntimeRegistry, ServiceErrorCode, StartRequest,
+    StoreErrorCode,
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
@@ -137,6 +139,29 @@ fn bind(mut machine: Machine, runtime: &RuntimeDescriptor) -> Machine {
 /// 测试直接检查数据库，绕过仓储以验证落盘事实。
 fn raw(root: &Path) -> Connection {
     Connection::open(root.join("state.db")).unwrap()
+}
+
+/// 直接插入旧事件用于验证各写入路径都会触发同一上限裁剪。
+fn seed_raw_events(root: &Path, count: usize, machine_id: Option<&str>, at_base: i64) {
+    let connection = raw(root);
+    let transaction = connection.unchecked_transaction().unwrap();
+    for index in 0..count {
+        transaction
+            .execute(
+                "INSERT INTO events (at, machine_id, kind, detail) VALUES (?1, ?2, 'power_started', '')",
+                params![at_base - index as i64, machine_id],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+}
+
+/// 当前 events 表总行数，供全局上限断言复用。
+fn event_total(root: &Path) -> usize {
+    let count: i64 = raw(root)
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .unwrap();
+    count as usize
 }
 
 /// 测试定位 machine.json 投影。
@@ -1184,4 +1209,469 @@ fn projection_tracks_the_latest_revision() {
     let lock_doc: serde_json::Value =
         serde_json::from_slice(&fs::read(lock_file(temp.path(), id)).unwrap()).unwrap();
     assert_eq!(lock_doc["revision"].as_u64(), Some(latest.revision()));
+}
+
+/// 活动记录按机器隔离、新到旧排序、带稳定码并在关闭重开后仍可读。
+#[test]
+fn activity_is_machine_scoped_ordered_and_survives_reopen() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let first = new_machine("活动机一");
+    let second = new_machine("活动机二");
+    store.insert(&first, &CancelToken::new()).unwrap();
+    store.insert(&second, &CancelToken::new()).unwrap();
+    store
+        .record_activity(&ActivityEvent::new(first.id(), ActivityKind::PowerStarted))
+        .unwrap();
+    store
+        .record_activity(&ActivityEvent::with_detail_code(
+            first.id(),
+            ActivityKind::SnapshotCreated,
+            "OK",
+        ))
+        .unwrap();
+    store
+        .record_activity(&ActivityEvent::new(second.id(), ActivityKind::PowerStarted))
+        .unwrap();
+
+    let first_entries = store.machine_activity(first.id()).unwrap();
+    assert!(
+        first_entries
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::MachineCreated)
+    );
+    assert!(
+        first_entries
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::PowerStarted)
+    );
+    assert_eq!(
+        first_entries.first().unwrap().kind,
+        ActivityKind::SnapshotCreated
+    );
+    assert_eq!(
+        first_entries.first().unwrap().detail_code.as_deref(),
+        Some("OK")
+    );
+    assert!(
+        first_entries
+            .iter()
+            .all(|entry| entry.machine_id == Some(first.id()))
+    );
+    let second_entries = store.machine_activity(second.id()).unwrap();
+    assert!(
+        second_entries
+            .iter()
+            .all(|entry| entry.kind != ActivityKind::SnapshotCreated)
+    );
+    assert_eq!(
+        second_entries.first().unwrap().kind,
+        ActivityKind::PowerStarted
+    );
+
+    drop(store);
+    let reopened = SqliteStore::open(temp.path()).unwrap();
+    let entries = reopened.machine_activity(first.id()).unwrap();
+    assert_eq!(entries.first().unwrap().kind, ActivityKind::SnapshotCreated);
+    assert_eq!(entries.first().unwrap().detail_code.as_deref(), Some("OK"));
+}
+
+/// 单机与全局存储都有界：超限时在同一事务里裁掉最旧记录并保留最新记录。
+#[test]
+fn activity_storage_is_bounded_per_machine_and_total() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let machine = new_machine("有界活动");
+    store.insert(&machine, &CancelToken::new()).unwrap();
+    for index in 0..(MAX_ACTIVITY_EVENTS_PER_MACHINE + 12) {
+        store
+            .record_activity(&ActivityEvent::with_detail_code(
+                machine.id(),
+                ActivityKind::PowerStarted,
+                format!("CODE_{index}"),
+            ))
+            .unwrap();
+    }
+    let entries = store.machine_activity(machine.id()).unwrap();
+    assert_eq!(entries.len(), MAX_ACTIVITY_EVENTS_PER_MACHINE);
+    assert_eq!(
+        entries.first().unwrap().detail_code.as_deref(),
+        Some(format!("CODE_{}", MAX_ACTIVITY_EVENTS_PER_MACHINE + 11).as_str())
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.detail_code.as_deref() != Some("CODE_0"))
+    );
+
+    // 直接塞入超过全局上限的旧事件，再追加一条新事件，验证全局裁剪与旧数据兼容。
+    let other = new_machine("全局上限");
+    store.insert(&other, &CancelToken::new()).unwrap();
+    {
+        let connection = raw(temp.path());
+        let transaction = connection.unchecked_transaction().unwrap();
+        for index in 0..(MAX_ACTIVITY_EVENTS_TOTAL + 40) {
+            transaction
+                .execute(
+                    "INSERT INTO events (at, machine_id, kind, detail) VALUES (?1, ?2, ?3, ?4)",
+                    params![index as i64, other.id().canonical(), "power_started", ""],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+    store
+        .record_activity(&ActivityEvent::new(
+            machine.id(),
+            ActivityKind::PowerStopped,
+        ))
+        .unwrap();
+    let total: i64 = raw(temp.path())
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .unwrap();
+    assert!(total as usize <= MAX_ACTIVITY_EVENTS_TOTAL, "total={total}");
+    let latest = store.machine_activity(machine.id()).unwrap();
+    assert_eq!(latest.first().unwrap().kind, ActivityKind::PowerStopped);
+}
+
+/// 旧事件行可读、不报错；任何历史原始 detail（路径/错误原文）都不会回到界面值。
+#[test]
+fn legacy_activity_rows_are_safe_and_do_not_fail_reading() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let machine = new_machine("旧事件");
+    store.insert(&machine, &CancelToken::new()).unwrap();
+    {
+        let connection = raw(temp.path());
+        connection
+            .execute_batch(&format!(
+                "INSERT INTO events (at, machine_id, kind, detail) VALUES
+                    (10, '{}', 'machine_updated', 'revision 1 → 2'),
+                    (11, '{}', 'projection_pending', 'C:\\Users\\secret\\vm.qcow2 raw error /home/me'),
+                    (12, '{}', 'future_event_kind', 'qemu -drive file=C:/secret'),
+                    (13, NULL, 'runtime_registered', 'preview.3');",
+                machine.id().canonical(),
+                machine.id().canonical(),
+                machine.id().canonical()
+            ))
+            .unwrap();
+    }
+    let entries = store.machine_activity(machine.id()).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::ConfigUpdated)
+    );
+    let pending = entries
+        .iter()
+        .find(|entry| entry.kind == ActivityKind::ProjectionPending)
+        .unwrap();
+    assert_eq!(pending.detail_code, None);
+    let unknown = entries
+        .iter()
+        .find(|entry| entry.kind == ActivityKind::Unknown)
+        .unwrap();
+    assert_eq!(unknown.detail_code, None);
+    let serialized = serde_json::to_string(&entries).unwrap();
+    assert!(!serialized.contains("secret"));
+    assert!(!serialized.contains("raw error"));
+    assert!(!serialized.contains("qemu"));
+    assert_eq!(store.diagnostics().unwrap().schema_version, SCHEMA_VERSION);
+
+    // 打开旧库不执行全表清洗/擦除：历史行仍保留（供追溯/兼容），但读取值继续
+    // 脱敏，旧路径与原文不会返回界面。物理 WAL/空闲页清理不属于本阶段。
+    let before_details: Vec<String> = {
+        let connection = raw(temp.path());
+        let mut statement = connection.prepare("SELECT detail FROM events").unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    drop(store);
+    let reopened = SqliteStore::open(temp.path()).unwrap();
+    let after_details: Vec<String> = {
+        let connection = raw(temp.path());
+        let mut statement = connection.prepare("SELECT detail FROM events").unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        after_details, before_details,
+        "opening must not rewrite history"
+    );
+    assert!(
+        after_details
+            .iter()
+            .any(|detail| detail.contains("raw error")),
+        "legacy row remains in storage without open-time erasure"
+    );
+    let after_reopen = reopened.machine_activity(machine.id()).unwrap();
+    let serialized_after = serde_json::to_string(&after_reopen).unwrap();
+    assert!(!serialized_after.contains("secret"));
+    assert!(!serialized_after.contains("raw error"));
+    assert!(!serialized_after.contains("qemu"));
+    assert!(
+        after_reopen
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::ProjectionPending)
+    );
+    assert!(
+        after_reopen
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::Unknown)
+    );
+}
+
+/// 不存在的机器或无效 UUID 请求不写入活动、不占用单机/全局配额，也不裁掉真实记录。
+#[test]
+fn unknown_machine_activity_is_a_noop_and_does_not_evict_real_events() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let machine = new_machine("有效机器");
+    store.insert(&machine, &CancelToken::new()).unwrap();
+    store
+        .record_activity(&ActivityEvent::new(
+            machine.id(),
+            ActivityKind::PowerStarted,
+        ))
+        .unwrap();
+    let total_before = event_total(temp.path());
+    let unknown = MachineId::new_v4();
+    for _ in 0..(MAX_ACTIVITY_EVENTS_TOTAL + 25) {
+        store
+            .record_activity(&ActivityEvent::new(unknown, ActivityKind::PowerFailed))
+            .unwrap();
+    }
+    assert_eq!(event_total(temp.path()), total_before);
+    assert!(store.machine_activity(unknown).unwrap().is_empty());
+    let real = store.machine_activity(machine.id()).unwrap();
+    assert!(
+        real.iter()
+            .any(|entry| entry.kind == ActivityKind::PowerStarted)
+    );
+    assert!(
+        real.iter()
+            .all(|entry| entry.machine_id == Some(machine.id()))
+    );
+}
+
+/// 所有事件写入路径（创建、配置保存、运行时登记、投影告警）都走同一上限裁剪。
+#[test]
+fn all_event_write_paths_are_bounded() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let bounded_machine = new_machine("配置上限");
+    let id = bounded_machine.id();
+    store.insert(&bounded_machine, &CancelToken::new()).unwrap();
+
+    // 1) save 的 machine_updated：单机已塞满上限，再保存一次配置应触发单机裁剪。
+    seed_raw_events(
+        temp.path(),
+        MAX_ACTIVITY_EVENTS_PER_MACHINE + 10,
+        Some(id.canonical().as_str()),
+        -10,
+    );
+    let mut updated = bounded_machine.clone();
+    updated
+        .apply_changes(
+            vec![ConfigChange::description("边界配置")],
+            Timestamp::from_millis(1000),
+        )
+        .unwrap();
+    store
+        .save(&updated, bounded_machine.revision(), &CancelToken::new())
+        .unwrap();
+    let machine_count: i64 = raw(temp.path())
+        .query_row(
+            "SELECT count(*) FROM events WHERE machine_id = ?1",
+            params![id.canonical()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(machine_count as usize, MAX_ACTIVITY_EVENTS_PER_MACHINE);
+    assert!(
+        store
+            .machine_activity(id)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::ConfigUpdated)
+    );
+
+    // 2) insert 的 machine_created：整表超限后插入新机器仍保持全局有界。
+    seed_raw_events(
+        temp.path(),
+        MAX_ACTIVITY_EVENTS_TOTAL + 30,
+        Some(MachineId::new_v4().canonical().as_str()),
+        -100_000,
+    );
+    let inserted = new_machine("创建上限");
+    store.insert(&inserted, &CancelToken::new()).unwrap();
+    assert_eq!(event_total(temp.path()), MAX_ACTIVITY_EVENTS_TOTAL);
+    assert!(
+        store
+            .machine_activity(inserted.id())
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::MachineCreated)
+    );
+
+    // 3) register 的 runtime_registered：全局超限后登记运行时仍保持有界。
+    seed_raw_events(temp.path(), MAX_ACTIVITY_EVENTS_TOTAL + 30, None, -200_000);
+    store
+        .register(descriptor("preview.4", "bound0001"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(event_total(temp.path()), MAX_ACTIVITY_EVENTS_TOTAL);
+    let runtime_events: i64 = raw(temp.path())
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind = 'runtime_registered'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(runtime_events, 1);
+
+    // 4) write_projections 的 projection_pending：同一保存路径也被裁剪。
+    let projection_machine = new_machine("投影上限");
+    store
+        .insert(&projection_machine, &CancelToken::new())
+        .unwrap();
+    seed_raw_events(
+        temp.path(),
+        MAX_ACTIVITY_EVENTS_TOTAL + 30,
+        Some(projection_machine.id().canonical().as_str()),
+        -300_000,
+    );
+    let mut projection_update = projection_machine.clone();
+    projection_update
+        .apply_changes(
+            vec![ConfigChange::description("投影边界")],
+            Timestamp::from_millis(2000),
+        )
+        .unwrap();
+    store.fail_next_projection();
+    store
+        .save(
+            &projection_update,
+            projection_machine.revision(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(event_total(temp.path()), MAX_ACTIVITY_EVENTS_TOTAL);
+    let pending: i64 = raw(temp.path())
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind = 'projection_pending'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1);
+}
+
+/// 单条事件列值损坏（含非法 UTF-8）不阻塞整台机器的活动读取。
+#[test]
+fn corrupt_event_row_does_not_break_machine_activity() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let machine = new_machine("损坏事件");
+    let id = machine.id();
+    store.insert(&machine, &CancelToken::new()).unwrap();
+    store
+        .record_activity(&ActivityEvent::new(id, ActivityKind::PowerStarted))
+        .unwrap();
+    {
+        let connection = raw(temp.path());
+        connection
+            .execute(
+                "UPDATE events SET kind = CAST(x'FFFE' AS TEXT), detail = CAST(x'FFFD' AS TEXT) WHERE machine_id = ?1 AND kind = 'machine_created'",
+                params![id.canonical()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE events SET detail = CAST(x'FFFD' AS TEXT) WHERE machine_id = ?1 AND kind = 'power_started'",
+                params![id.canonical()],
+            )
+            .unwrap();
+    }
+    let entries = store.machine_activity(id).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::Unknown && entry.detail_code.is_none()),
+        "corrupt kind must degrade to Unknown: {entries:#?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == ActivityKind::PowerStarted && entry.detail_code.is_none()),
+        "corrupt detail must be dropped without hiding the row: {entries:#?}"
+    );
+}
+
+/// 活动读/写失败的错误形状不含数据根路径或 SQLite 原文，便于界面安全展示。
+#[test]
+fn activity_errors_do_not_expose_paths_or_sqlite_text() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let machine = new_machine("错误脱敏");
+    let id = machine.id();
+    store.insert(&machine, &CancelToken::new()).unwrap();
+    raw(temp.path())
+        .execute_batch("DROP TABLE events;")
+        .unwrap();
+
+    let read = store.machine_activity(id).unwrap_err();
+    let write = store
+        .record_activity(&ActivityEvent::new(id, ActivityKind::PowerStopped))
+        .unwrap_err();
+    for error in [&read, &write] {
+        let combined = format!(
+            "{} {} {}",
+            error.message(),
+            error.hint().unwrap_or_default(),
+            error
+        );
+        assert!(!combined.contains("taovm-store-"), "{combined}");
+        assert!(!combined.contains("state.db"), "{combined}");
+        assert!(!combined.contains("no such table"), "{combined}");
+        assert!(!combined.contains("events"), "{combined}");
+    }
+    assert!(read.message().contains("读取活动记录失败"));
+    assert!(write.message().contains("写入活动记录失败"));
+}
+
+/// 投影失败事件只写入稳定错误码，不含数据目录绝对路径。
+#[test]
+fn projection_failure_event_does_not_store_paths() {
+    let temp = TempRoot::new();
+    let store = SqliteStore::open(temp.path()).unwrap();
+    let machine = new_machine("投影事件");
+    let id = machine.id();
+    store.insert(&machine, &CancelToken::new()).unwrap();
+    let revision = machine.revision();
+    let mut updated = machine.clone();
+    updated
+        .apply_changes(
+            vec![ConfigChange::description("触发投影失败")],
+            Timestamp::from_millis(50),
+        )
+        .unwrap();
+    store.fail_next_projection();
+    store.save(&updated, revision, &CancelToken::new()).unwrap();
+    let detail: String = raw(temp.path())
+        .query_row(
+            "SELECT detail FROM events WHERE machine_id = ?1 AND kind = 'projection_pending' ORDER BY id DESC LIMIT 1",
+            params![id.canonical()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let root = temp.path().to_string_lossy();
+    assert!(!detail.contains(root.as_ref()), "detail={detail}");
+    assert!(!detail.contains("taovm-store-"), "detail={detail}");
+    assert_eq!(detail, "INJECTED");
 }

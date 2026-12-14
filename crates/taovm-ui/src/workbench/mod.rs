@@ -10,6 +10,7 @@
 //! and every callback updates through a weak entity so closing the window never
 //! delivers a result into a dead view.
 
+mod activity;
 mod apps;
 mod config;
 mod connection;
@@ -389,6 +390,8 @@ pub struct Workbench {
     shares: shares::SharesPanel,
     /// 快照页取景器：只在打开快照标签时读取，创建/校验在后台执行。
     snapshots: snapshots::SnapshotsPanel,
+    /// 活动页取景器：按机器读取 SQLite 中的真实活动时间线。
+    activity: activity::ActivityPanel,
     /// P11 资源监控：关闭闸门与当前选中机器的最近一次真实采样（后端缓存）。
     /// 没有有效会话时样本保持 `None`，卡片显示原因而不是 0；关窗后晚到的
     /// 在途采样结果会被拒绝回写。
@@ -755,6 +758,7 @@ impl Workbench {
             connection: connection::ConnectionPanel::default(),
             shares: shares::SharesPanel::default(),
             snapshots: snapshots::SnapshotsPanel::new(window, cx),
+            activity: activity::ActivityPanel::default(),
             metrics: crate::model::MetricsPanelState::new(),
             metrics_expanded,
             toast: None,
@@ -1511,6 +1515,10 @@ impl Workbench {
             // 资源卡只在概览可见时更新；回到概览时先取一次已缓存的真实值。
             self.pull_metrics_view(cx);
         }
+        if tab == DetailTab::Activity {
+            // 离开再回到活动页时重新读取，才能看到刚发生的启停/安装/快照。
+            self.activity.mark_stale();
+        }
         cx.notify();
     }
 
@@ -1578,6 +1586,8 @@ impl Workbench {
         let previous_selection = self.selected;
         self.machines = list.machines;
         self.load_issues = list.issues;
+        // 机器列表刷新通常跟在一个真实动作之后；活动页若正在显示，应在下一帧重读。
+        self.activity.mark_stale();
         let selected = preferred
             .filter(|id| self.machines.iter().any(|machine| machine.id() == *id))
             .or_else(|| restored_selection(&self.machines, self.selected))

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod app_control;
 pub mod app_shortcuts;
 pub mod apps;
@@ -37,6 +38,11 @@ pub mod workbench;
 #[cfg(test)]
 mod tests;
 
+pub use activity::{
+    ActivityCategory, ActivityEvent, ActivityKind, ActivityLog, ActivityRecord, ActivitySeverity,
+    MAX_ACTIVITY_DETAIL_CODE_CHARS, MAX_ACTIVITY_EVENTS_PER_MACHINE, MAX_ACTIVITY_EVENTS_TOTAL,
+    bounded_activity_limit, ensure_activity_bounds, sanitize_activity_detail_code,
+};
 pub use app_control::{
     AppAttachCommand, AppControlOutcome, AppControlStatus, AppOpenCommand, AppOpenStepKind,
     AppWindowFocusCommand, AppWindowIdentity, AppWindowOutcome, AppWindowRecord,

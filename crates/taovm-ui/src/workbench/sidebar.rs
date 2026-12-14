@@ -1374,6 +1374,7 @@ pub(super) fn machine_menu(
     let stop_weak = weak.clone();
     let observe_weak = weak.clone();
     let abandon_weak = weak.clone();
+    let activity_weak = weak.clone();
 
     let mut menu = menu
         .item(if console_active {
@@ -1538,7 +1539,11 @@ pub(super) fn machine_menu(
             "删除虚拟机",
             "删除需要独立确认与磁盘清理设计",
         ))
-        .item(disabled_menu_item("查看日志", "配置运行环境后才有日志"))
+        .item(
+            PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
+                let _ = activity_weak.update(cx, |this, cx| this.open_activity_for(id, window, cx));
+            }),
+        )
         .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
 }
 
@@ -1580,6 +1585,7 @@ fn ubuntu_machine_menu(
     let favorite_weak = weak.clone();
     let up_weak = weak.clone();
     let down_weak = weak.clone();
+    let activity_weak = weak.clone();
 
     let mut menu = menu.item(if active && console_ready {
         PopupMenuItem::new("打开控制台").on_click(move |_, window, cx| {
@@ -1746,6 +1752,10 @@ fn ubuntu_machine_menu(
             "删除虚拟机",
             "删除需要独立确认与磁盘清理设计",
         ))
-        .item(disabled_menu_item("查看日志", "配置运行环境后才有日志"))
+        .item(
+            PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
+                let _ = activity_weak.update(cx, |this, cx| this.open_activity_for(id, window, cx));
+            }),
+        )
         .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
 }

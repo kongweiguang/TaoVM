@@ -23,6 +23,7 @@ use crate::{
 };
 use rusqlite::{
     Connection, ErrorCode as SqliteCode, OptionalExtension, TransactionBehavior, params,
+    types::ValueRef,
 };
 use std::{
     collections::BTreeMap,
@@ -31,8 +32,10 @@ use std::{
     time::Duration,
 };
 use taovm_application::{
-    CancelToken, LoadIssue, LoadedMachines, MachineRepository, RuntimeRegistry, StoreError,
-    StoreErrorCode,
+    ActivityEvent, ActivityKind, ActivityLog, ActivityRecord, CancelToken, LoadIssue,
+    LoadedMachines, MAX_ACTIVITY_EVENTS_PER_MACHINE, MAX_ACTIVITY_EVENTS_TOTAL, MachineRepository,
+    RuntimeRegistry, StoreError, StoreErrorCode, bounded_activity_limit, ensure_activity_bounds,
+    sanitize_activity_detail_code,
 };
 use taovm_domain::{
     Machine, MachineId, RuntimeApiVersion, RuntimeCatalog, RuntimeChannel, RuntimeDescriptor,
@@ -215,6 +218,133 @@ impl SqliteStore {
         Ok(report)
     }
 
+    /// 追加一条安全活动，并在同一事务内裁剪到单机与全局上限。
+    ///
+    /// 为什么写在这里：只复用现有 `events` 表、不新增 schema 版本或表结构，旧库
+    /// 无需迁移即可继续打开。调用方仍需把失败视为非关键（管理器忽略写入错误），
+    /// 避免审计写入失败反向阻断启停、安装或快照本身。
+    pub fn record_activity(&self, event: &ActivityEvent) -> Result<(), StoreError> {
+        ensure_activity_bounds()?;
+        let detail = event
+            .detail_code()
+            .and_then(sanitize_activity_detail_code)
+            .unwrap_or_default();
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| map_activity_sqlite("开始活动记录事务", error))?;
+        let machine_key = event.machine_id().canonical();
+        // 只给已存在的机器记录活动：无效 UUID / 已不存在机器的请求是 no-op，
+        // 不占用单机或全局配额，避免刷请求把真实事件裁掉。旧库中已存在的历史
+        // 事件仍保留可读，不在这里删除。
+        let exists = transaction
+            .query_row(
+                "SELECT 1 FROM machines WHERE id = ?1",
+                params![machine_key],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|error| map_activity_sqlite("检查活动机器", error))?;
+        if exists.is_none() {
+            return Ok(());
+        }
+        insert_event(
+            &transaction,
+            Timestamp::from_millis(now_millis()),
+            Some(event.machine_id()),
+            event.kind().as_str(),
+            &detail,
+        )
+        .map_err(|error| map_activity_sqlite("写入活动记录", error))?;
+        transaction
+            .commit()
+            .map_err(|error| map_activity_sqlite("提交活动记录", error))?;
+        Ok(())
+    }
+
+    /// 读取一台机器的活动时间线（新到旧），返回条数按上限裁剪。
+    ///
+    /// 旧版事件只映射为固定类型，原始 `detail` 永不外泄：历史行里可能含有旧
+    /// 实现写入的路径或错误原文。无法解析的 machine_id 或未知事件类型都不会让
+    /// 整页读取失败。
+    pub fn machine_activity(&self, id: MachineId) -> Result<Vec<ActivityRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, at, machine_id, kind, detail FROM events
+                 WHERE machine_id = ?1
+                 ORDER BY at DESC, id DESC LIMIT ?2",
+            )
+            .map_err(|error| map_activity_sqlite("读取活动记录", error))?;
+        let rows = statement
+            .query_map(
+                params![id.canonical(), bounded_activity_limit() as i64],
+                |row| {
+                    // 逐行容错：单条列值损坏（例如非 UTF-8 的 TEXT）不能被 `?`
+                    // 放大成整台机器读取失败；无法解码的 id/at 跳过该行，坏 kind
+                    // 退化为 Unknown，坏 detail 视为无结果码。
+                    let Ok(ValueRef::Integer(entry_id)) = row.get_ref(0) else {
+                        return Ok(None);
+                    };
+                    let Ok(ValueRef::Integer(at)) = row.get_ref(1) else {
+                        return Ok(None);
+                    };
+                    let machine_id = match row.get_ref(2) {
+                        Ok(ValueRef::Text(bytes)) => std::str::from_utf8(bytes)
+                            .ok()
+                            .and_then(|value| MachineId::parse(value).ok()),
+                        _ => None,
+                    };
+                    let (kind, detail) = match row.get_ref(3) {
+                        Ok(ValueRef::Text(bytes)) => match std::str::from_utf8(bytes) {
+                            Ok(kind_text) => {
+                                let kind = ActivityKind::from_stored(kind_text);
+                                let detail = match row.get_ref(4) {
+                                    Ok(ValueRef::Text(bytes)) => {
+                                        std::str::from_utf8(bytes).ok().map(str::to_owned)
+                                    }
+                                    _ => None,
+                                };
+                                (kind, detail)
+                            }
+                            Err(_) => (ActivityKind::Unknown, None),
+                        },
+                        _ => (ActivityKind::Unknown, None),
+                    };
+                    Ok(Some((entry_id, at, machine_id, kind, detail)))
+                },
+            )
+            .map_err(|error| map_activity_sqlite("读取活动记录", error))?;
+        let mut records = Vec::new();
+        for row in rows {
+            let Some((entry_id, at, machine_id, kind, detail)) =
+                row.map_err(|error| map_activity_sqlite("读取活动记录", error))?
+            else {
+                continue;
+            };
+            let detail_code = if matches!(
+                kind,
+                ActivityKind::MachineCreated
+                    | ActivityKind::ConfigUpdated
+                    | ActivityKind::RuntimeRegistered
+                    | ActivityKind::ProjectionPending
+                    | ActivityKind::Unknown
+            ) {
+                None
+            } else {
+                detail.as_deref().and_then(sanitize_activity_detail_code)
+            };
+            records.push(ActivityRecord {
+                id: entry_id,
+                at: Timestamp::from_millis(at),
+                machine_id,
+                kind,
+                detail_code,
+            });
+        }
+        Ok(records)
+    }
+
     /// 诊断只暴露模式、计数与完整性，不含路径或凭据。
     pub fn diagnostics(&self) -> Result<StoreDiagnostics, StoreError> {
         let guard = self.lock()?;
@@ -303,17 +433,19 @@ impl SqliteStore {
                 Timestamp::from_millis(now_millis()),
                 Some(machine.id()),
                 "projection_pending",
-                "注入的写入失败：数据库已提交，投影待修复",
+                "INJECTED",
             );
             return;
         }
         if let Err(error) = write_machine_projections(&self.data, machine) {
+            // 旧实现把 error.to_string() 写进审计表，其中可能带绝对路径；新写入
+            // 只保留稳定错误码，界面读取旧行时也绝不回显原始 detail。
             let _ = insert_event(
                 connection,
                 Timestamp::from_millis(now_millis()),
                 Some(machine.id()),
                 "projection_pending",
-                &error.to_string(),
+                &format!("{:?}", error.code()),
             );
         }
     }
@@ -337,6 +469,18 @@ impl SqliteStore {
             })?);
         }
         Ok(machines)
+    }
+}
+
+impl ActivityLog for SqliteStore {
+    /// 活动仓储端口实现：写入失败交给调用方决定是否忽略，不在这里重试。
+    fn record_activity(&self, event: &ActivityEvent) -> Result<(), StoreError> {
+        SqliteStore::record_activity(self, event)
+    }
+
+    /// 活动仓储端口实现：只返回经白名单映射后的安全事件。
+    fn machine_activity(&self, id: MachineId) -> Result<Vec<ActivityRecord>, StoreError> {
+        SqliteStore::machine_activity(self, id)
     }
 }
 
@@ -486,6 +630,25 @@ impl MachineRepository for SqliteStore {
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
+            // 只有期望配置/待生效/名称确实变化时才写配置事件；启停、观测和
+            // 任务进度同样会 save，把它们都记成“配置已保存”会淹没按机器时间线。
+            // 旧实现写入的 machine_updated 行仍保留并可按旧事件兼容读取。
+            let previous_payload: Option<String> = transaction
+                .query_row(
+                    "SELECT payload FROM machines WHERE id = ?1",
+                    params![machine.id().canonical()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| map_sqlite("读取旧记录", &self.data.state_db_path(), error))?;
+            let config_changed = previous_payload
+                .as_deref()
+                .and_then(|payload| serde_json::from_str::<Machine>(payload).ok())
+                .is_none_or(|previous| {
+                    previous.name() != machine.name()
+                        || previous.spec() != machine.spec()
+                        || previous.pending() != machine.pending()
+                });
             let updated = transaction
                 .execute(
                     "UPDATE machines
@@ -539,14 +702,16 @@ impl MachineRepository for SqliteStore {
                     ))
                 };
             }
-            insert_event(
-                &transaction,
-                machine.updated_at(),
-                Some(machine.id()),
-                "machine_updated",
-                &format!("revision {} → {}", expected_revision, machine.revision()),
-            )
-            .map_err(|error| map_sqlite("写入事件", &self.data.state_db_path(), error))?;
+            if config_changed {
+                insert_event(
+                    &transaction,
+                    machine.updated_at(),
+                    Some(machine.id()),
+                    "machine_updated",
+                    &format!("revision {} → {}", expected_revision, machine.revision()),
+                )
+                .map_err(|error| map_sqlite("写入事件", &self.data.state_db_path(), error))?;
+            }
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
@@ -803,7 +968,11 @@ fn parse_channel(value: &str) -> Option<RuntimeChannel> {
     }
 }
 
-/// 事件与状态同事务写入，避免审计缺口。
+/// 事件与状态同事务写入，并立即按单机/全局上限裁剪最旧记录。
+///
+/// 所有事件来源（创建、配置保存、运行时登记、投影告警与活动记录）都必须走这里，
+/// 不能各自执行裸 INSERT，否则任一入口都会绕过“存储有界”的承诺。调用方已在
+/// `BEGIN IMMEDIATE` 写事务中，因此裁剪与插入原子提交。
 fn insert_event(
     connection: &Connection,
     at: Timestamp,
@@ -819,6 +988,27 @@ fn insert_event(
             kind,
             detail
         ],
+    )?;
+    if let Some(machine_id) = machine_id {
+        connection.execute(
+            "DELETE FROM events
+             WHERE machine_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM events WHERE machine_id = ?1
+                   ORDER BY at DESC, id DESC LIMIT ?2
+               )",
+            params![
+                machine_id.canonical(),
+                MAX_ACTIVITY_EVENTS_PER_MACHINE as i64
+            ],
+        )?;
+    }
+    connection.execute(
+        "DELETE FROM events
+         WHERE id NOT IN (
+             SELECT id FROM events ORDER BY at DESC, id DESC LIMIT ?1
+         )",
+        params![MAX_ACTIVITY_EVENTS_TOTAL as i64],
     )?;
     Ok(())
 }
@@ -1010,6 +1200,35 @@ fn is_constraint(error: &rusqlite::Error) -> bool {
         error,
         rusqlite::Error::SqliteFailure(code, _) if code.code == SqliteCode::ConstraintViolation
     )
+}
+
+/// 活动读写失败不携带路径或 SQLite 原文；活动页错误横幅可能直接展示它。
+///
+/// 分类仍保留 Busy/Corrupt/IO，供界面显示稳定错误码与是否可重试；只有自由文本
+/// 被替换为固定中文提示，避免数据库 I/O、权限或表损坏时泄露数据根路径。
+fn map_activity_sqlite(context: &str, error: rusqlite::Error) -> StoreError {
+    if let rusqlite::Error::SqliteFailure(code, _) = &error {
+        match code.code {
+            SqliteCode::DatabaseBusy | SqliteCode::DatabaseLocked => {
+                return StoreError::new(
+                    StoreErrorCode::Busy,
+                    format!("{context}失败：状态数据库被占用"),
+                )
+                .transient()
+                .with_hint("稍后重试；若持续出现，关闭其他 TaoVM 进程");
+            }
+            SqliteCode::NotADatabase | SqliteCode::DatabaseCorrupt => {
+                return StoreError::new(
+                    StoreErrorCode::Corrupt,
+                    format!("{context}失败：状态数据库无法读取"),
+                )
+                .with_hint("保留数据目录并导出诊断；TaoVM 不会覆盖损坏文件");
+            }
+            _ => {}
+        }
+    }
+    StoreError::new(StoreErrorCode::Io, format!("{context}失败"))
+        .with_hint("重试；若持续失败，保留数据目录并导出诊断")
 }
 
 /// Map SQLite failures onto stable categories. Busy/locked are transient; a file
