@@ -56,6 +56,12 @@ const PERSISTENT_IDLE_POLL: Duration = Duration::from_millis(100);
 /// 真正等待的 QEMU chardev 或下一次连接可以重新进入。
 const PERSISTENT_PRECONNECT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// 握手阶段对端关闭在 [`ProtocolError::Tls`] 里的固定说明。
+///
+/// 来宾配对前的有界握手恢复只能识别这一种传输断开；证书、ALPN、策略错误
+/// 即使同样发生在 handshake 阶段也绝不能当作可重试而重复发起连接。
+pub(crate) const HANDSHAKE_PEER_CLOSED_DETAIL: &str = "peer closed during handshake";
+
 /// 两次 TLS 会话之间最多跳过的旧记录数。
 ///
 /// 同一 guestfwd chardev 流里，上一会话遗留的 Close/close_notify 或拒绝前的
@@ -893,7 +899,7 @@ fn map_handshake_error(error: &io::Error) -> ProtocolError {
         | io::ErrorKind::ConnectionAborted
         | io::ErrorKind::ConnectionReset => ProtocolError::Tls {
             stage: "handshake",
-            detail: "peer closed during handshake".to_owned(),
+            detail: HANDSHAKE_PEER_CLOSED_DETAIL.to_owned(),
         },
         _ => ProtocolError::Tls {
             stage: "handshake",

@@ -229,7 +229,11 @@ Tools ISO 时上述两行完全不出现（不隐式挂载），试用/安装也
 可在同一流立即握手；旧会话残留的非 Handshake 记录由下一次会话前有界重同步跳过。
 协议级拒绝、正常 TLS 关闭与流对齐的 TLS 握手期拒绝保留流可重试（首次未开窗
 被拒后的同流第二次重试可成功）；流不对齐或 TLS/IO/超时错误关闭 TCP，让
-`reconnect-ms=1000` 重连丢弃可能残留的半会话或服务端告警记录。Linux 纯文本
+`reconnect-ms=1000` 重连丢弃可能残留的半会话或服务端告警记录。冷启预连接
+达到 120 秒上限后宿主关闭旧 TCP，来宾在 chardev 重连空窗内可能只看到
+`timeout at handshake` 而宿主 `last_failure=null`；配对仅在 TLS 握手建立前、
+尚未发送 Hello/PairingProof 时最多恢复一次（共 2 次握手尝试，间隔 1100ms，
+只识别传输超时/断开），进入配对阶段后绝不自动重试或重复使用码。Linux 纯文本
 控制台配对提示固定为简洁 ASCII
 `TaoVM pairing code (hidden input, Enter): `。直连通道不受此持久化影响，仍由宿主
 按单次会话关闭 TCP。固定 virtio 网卡使用固定 MAC 保持来宾硬件身份稳定，空 `romfile=`
@@ -488,7 +492,8 @@ taovm-tools -p taovm-ui --all-targets -- -D warnings` 通过。本轮未运行 w
   重连仍为 guestfwd、停机/失败清理/新代次/普通直连/其它机器回退 Direct；
   持久流回归覆盖 QEMU chardev 提前连接的空闲冷启等待、协议拒绝后重试、配对
   结束立即在同一条原始 TCP 上重新握手建立会话/心跳/关闭，以及停止不被空闲
-  等待阻塞；这些回环证据不替代
+  等待阻塞；配对前恢复回归覆盖回环断线、首握手超时重试与 PairingProof 发出后
+  不再自动重连/不重复消耗码；这些回环证据不替代
   真实 QEMU 参数、真实 QEMU 是否接受 `guestfwd/restrict/
   ipv6=off/channel` 与固定只读光驱组合、是否只通指定宿主回环端口并阻断外网/LAN/其它
   宿主服务、真实 Ubuntu 来宾能否挂载 Rock Ridge、经该端点完成 TLS 配对与 `guest_exec`、

@@ -35,7 +35,7 @@ use crate::pairing::{PairingTranscript, PairingTranscriptInput};
 use crate::secure_store::SecureStore;
 use crate::session::{ChannelPolicy, HeartbeatPolicy, Phase, PhaseTracker, RetryPolicy};
 use crate::tls::{self, ClientPeerPolicy};
-use crate::transport::TlsChannel;
+use crate::transport::{HANDSHAKE_PEER_CLOSED_DETAIL, TlsChannel};
 use crate::version::{ProtocolRange, ProtocolVersion};
 use crate::wire::{
     Close, DataFrame, GuestFrame, Hello, HostFrame, Intent, PairingChallenge, PairingGrant,
@@ -64,6 +64,21 @@ const RUN_CREDENTIAL_VERSION: u16 = 1;
 
 /// 固定 TLS 服务器名；信任来自证书指纹，主机名不参与判断。
 const TLS_SERVER_NAME: &str = "taovm-host.invalid";
+
+/// 首次配对在发出任何配对协议帧前，最多进行两次 TCP/TLS 握手尝试。
+///
+/// 为什么只在握手前恢复：宿主对 QEMU guestfwd 提前连接最多等待 120 秒，超时后
+/// 关闭旧 TCP，由 chardev 按 `reconnect-ms=1000` 重连；来宾恰在重连空窗发起
+/// TLS 时 ClientHello 可能丢失并以 `timeout at handshake` 结束，此时宿主没有
+/// 会话失败记录。配对码在 TLS 握手完成前不会进入 Hello/PairingProof，因此最多
+/// 一次传输重建不会重复消耗或提交码；进入配对交换后绝不自动重试。
+const PRE_HANDSHAKE_MAX_ATTEMPTS: u32 = 2;
+
+/// 两次预握手尝试之间的固定退避。
+///
+/// 取值覆盖 Ubuntu guestfwd chardev 的 1000ms 重连间隔，避免首次断开后立即
+/// 撞进同一空窗；总耗时仍有固定上界：尝试次数 × handshake_timeout + 退避。
+const PRE_HANDSHAKE_RECOVERY_DELAY: Duration = Duration::from_millis(1_100);
 
 /// 已配对宿主记录。只保存宿主暴露的权威代次下界，不保存来宾代次。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -619,22 +634,54 @@ impl GuestClient {
         map_first_response(result)
     }
 
-    /// 配对主体。
+    /// 建立配对使用的 TCP + TLS 通道；只在任何配对协议帧发送前有限恢复。
+    ///
+    /// 为什么把恢复限制在这里：失败发生在 `TlsChannel::connect` 内时，一次性配对码
+    /// 还没有参与 Hello/PairingProof，宿主也尚未消费任何配对阶段状态；重建 TCP/TLS
+    /// 只是跨过 chardev 重连空窗。返回已建立通道后，配对交换的所有错误直接上浮，
+    /// 绝不重试、不重放码，也不执行任何会话操作。
+    fn connect_pairing_channel(&self) -> ProtocolResult<TlsChannel> {
+        let mut attempt = 1u32;
+        loop {
+            let result = (|| -> ProtocolResult<TlsChannel> {
+                let tcp =
+                    TcpStream::connect_timeout(&self.peer_addr, self.policy.handshake_timeout)?;
+                let _ = tcp.set_nodelay(true);
+                let config =
+                    tls::client_config(&self.identity, ClientPeerPolicy::AnyValidSelfSigned)?;
+                let server_name = ServerName::try_from(TLS_SERVER_NAME).map_err(|_| {
+                    ProtocolError::InvalidInput {
+                        reason: "tls server name rejected",
+                    }
+                })?;
+                TlsChannel::connect(
+                    tcp,
+                    config,
+                    server_name,
+                    self.policy.handshake_timeout,
+                    self.policy.frame_timeout,
+                )
+            })();
+            match result {
+                Ok(channel) => return Ok(channel),
+                Err(error)
+                    if attempt < PRE_HANDSHAKE_MAX_ATTEMPTS
+                        && pre_handshake_recoverable(&error) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(PRE_HANDSHAKE_RECOVERY_DELAY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// 配对主体：先完成有界预握手恢复，再在唯一一条通道上提交配对证明。
+    ///
+    /// 进入 Hello/PairingProof 之后任何失败都直接返回，不自动重试配对；已送到
+    /// 配对阶段的码即使对端已消费或连接中断也不会被第二次发送。
     fn pair_inner(&mut self, token: &PairingToken) -> ProtocolResult<PairingReport> {
-        let tcp = TcpStream::connect_timeout(&self.peer_addr, self.policy.handshake_timeout)?;
-        let _ = tcp.set_nodelay(true);
-        let config = tls::client_config(&self.identity, ClientPeerPolicy::AnyValidSelfSigned)?;
-        let server_name =
-            ServerName::try_from(TLS_SERVER_NAME).map_err(|_| ProtocolError::InvalidInput {
-                reason: "tls server name rejected",
-            })?;
-        let mut channel = TlsChannel::connect(
-            tcp,
-            config,
-            server_name,
-            self.policy.handshake_timeout,
-            self.policy.frame_timeout,
-        )?;
+        let mut channel = self.connect_pairing_channel()?;
         let facts = channel.peer_facts()?;
         if let Some(expected) = &self.expected_host
             && &facts.fingerprint != expected
@@ -1814,6 +1861,37 @@ impl Drop for GuestSession {
     }
 }
 
+/// 判断预握手错误是否只是可重建的传输超时/断开。
+///
+/// 为什么不用 `ProtocolError::retryable()` 直接放行：这里只允许尚未进入配对协议
+/// 的 TCP/TLS 握手失败；证书、ALPN、协议与本地配置错误必须原样失败，不能被恢复
+/// 循环吞掉或放大。`PeerClosed` 与固定握手断开说明只对应连接层中断，不携带授权。
+fn pre_handshake_recoverable(error: &ProtocolError) -> bool {
+    match error {
+        ProtocolError::Timeout { stage: "handshake" } => true,
+        ProtocolError::PeerClosed => true,
+        ProtocolError::Tls {
+            stage: "handshake",
+            detail,
+        } => detail == HANDSHAKE_PEER_CLOSED_DETAIL,
+        ProtocolError::Io { kind } => matches!(
+            kind,
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::NetworkDown
+        ),
+        _ => false,
+    }
+}
+
 /// 把宿主关闭原因映射为来宾错误。
 fn map_close(reason: CloseReason) -> ProtocolError {
     match reason {
@@ -1827,5 +1905,149 @@ fn map_close(reason: CloseReason) -> ProtocolError {
         | CloseReason::HostClosed
         | CloseReason::Superseded
         | CloseReason::Unknown => ProtocolError::Closed(reason),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::tls::ServerPeerPolicy;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    /// 在非阻塞回环监听上等待连接，超时直接失败，避免回归时测试永久挂起。
+    fn accept_with_deadline(listener: &TcpListener, timeout: Duration) -> TcpStream {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _peer)) => return stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for loopback connection"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("listener accept failed: {error}"),
+            }
+        }
+    }
+
+    /// 回归：预握手恢复只允许在 TLS 建立前发生；一旦 PairingProof（已使用
+    /// 一次性配对码）发出，后续断线直接失败，绝不自动重连或重放码。
+    #[test]
+    fn pre_handshake_recovery_never_retries_after_pairing_proof_sent() {
+        let target = Uuid::new_v4();
+        let host_identity = Identity::generate(IdentityRole::Host, Uuid::new_v4()).unwrap();
+        let server_config =
+            tls::server_config(&host_identity, ServerPeerPolicy::AnyValidSelfSigned).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (proof_tx, proof_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let first = accept_with_deadline(&listener, Duration::from_secs(2));
+            let mut channel = TlsChannel::accept(
+                first,
+                server_config,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let hello: GuestFrame = channel.recv().unwrap();
+            assert!(matches!(
+                hello,
+                GuestFrame::Hello(Hello {
+                    intent: Intent::Pair,
+                    ..
+                })
+            ));
+            channel
+                .send(&HostFrame::PairingChallenge(PairingChallenge {
+                    session_id: Uuid::new_v4(),
+                    pairing_id: Uuid::new_v4(),
+                    host: host_identity.peer_identity(),
+                    host_generation: 1,
+                    host_nonce: to_hex(&random_nonce().unwrap()),
+                    protocol: crate::version::CURRENT_VERSION,
+                    capabilities: CapabilityOffer::implemented().advertised,
+                    expires_in_ms: 10_000,
+                }))
+                .unwrap();
+            let proof: GuestFrame = channel.recv().unwrap();
+            assert!(matches!(proof, GuestFrame::PairingProof(_)));
+            proof_tx.send(()).unwrap();
+            // 码已送到配对阶段：断开连接并观察是否出现自动重试的新连接。
+            channel.shutdown();
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((_second, _peer)) => return false,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("listener accept failed: {error}"),
+                }
+            }
+            true
+        });
+        let policy = ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+            handshake_timeout: Duration::from_millis(300),
+            frame_timeout: Duration::from_millis(500),
+            pairing: crate::pairing::PairingPolicy {
+                ttl: Duration::from_secs(5),
+                max_attempts: 3,
+            },
+            max_concurrent_connections: 2,
+        };
+        let identity = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let mut client = GuestClient::new(
+            identity,
+            Box::new(crate::secure_store::MemorySecureStore::new()),
+            addr,
+            policy,
+        )
+        .unwrap();
+        let token = PairingToken::generate().unwrap();
+        let error = client.pair(&token).unwrap_err();
+        proof_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            server.join().unwrap(),
+            "client must not retry after PairingProof was sent: {error}"
+        );
+        assert!(client.paired_host().is_none());
+    }
+
+    /// 预握手恢复只接受传输超时/断开；证书、ALPN 与会话阶段错误绝不能
+    /// 被当作可重试，避免恢复流程放宽认证或重复进入配对阶段。
+    #[test]
+    fn pre_handshake_recovery_rejects_non_transport_errors() {
+        assert!(pre_handshake_recoverable(&ProtocolError::Timeout {
+            stage: "handshake",
+        }));
+        assert!(pre_handshake_recoverable(&ProtocolError::PeerClosed));
+        assert!(pre_handshake_recoverable(&ProtocolError::Tls {
+            stage: "handshake",
+            detail: HANDSHAKE_PEER_CLOSED_DETAIL.to_owned(),
+        }));
+        assert!(pre_handshake_recoverable(&ProtocolError::Io {
+            kind: std::io::ErrorKind::ConnectionReset,
+        }));
+        assert!(!pre_handshake_recoverable(&ProtocolError::Timeout {
+            stage: "frame",
+        }));
+        assert!(!pre_handshake_recoverable(&ProtocolError::Tls {
+            stage: "alpn",
+            detail: "unexpected application protocol".to_owned(),
+        }));
+        assert!(!pre_handshake_recoverable(&ProtocolError::Tls {
+            stage: "handshake",
+            detail: "invalid peer certificate".to_owned(),
+        }));
+        assert!(!pre_handshake_recoverable(&ProtocolError::Denied(
+            DenialReason::IdentityRevoked,
+        )));
     }
 }

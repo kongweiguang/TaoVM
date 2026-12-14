@@ -10,7 +10,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,39 @@ fn policy() -> ChannelPolicy {
             max_attempts: 3,
         },
         max_concurrent_connections: 4,
+    }
+}
+
+/// 预握手恢复测试使用的短握手策略：仍走真实 TLS 握手与生产恢复代码，
+/// 只缩短单次超时，让“首次超时 → 有界恢复”在窄时限内可验证。
+fn recovery_policy() -> ChannelPolicy {
+    ChannelPolicy {
+        heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
+        handshake_timeout: Duration::from_millis(250),
+        frame_timeout: Duration::from_secs(1),
+        pairing: guest_protocol::pairing::PairingPolicy {
+            ttl: Duration::from_secs(10),
+            max_attempts: 3,
+        },
+        max_concurrent_connections: 2,
+    }
+}
+
+/// 在非阻塞回环监听上等待一次连接，超时直接失败，避免恢复回归时测试永久挂起。
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _peer)) => return stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for loopback connection"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("listener accept failed: {error}"),
+        }
     }
 }
 
@@ -1700,6 +1733,110 @@ fn planted_credential_without_a_pairing_record_is_rejected() {
     );
     // 没有凭据就不碰网络：未配对状态不会先建 TCP 再失败。
     assert_eq!(client.open_session().unwrap_err().code(), "not_paired");
+}
+
+/// 回归：冷启动 120 秒预连接空闲关闭后，首次回环连接在 TLS 握手期被断开
+/// 时尚未发送任何配对协议帧；来宾只在握手前有界重建一次传输，随后成功完成
+/// 配对，配对码只由第二次真实连接提交并消费一次。
+#[test]
+fn pre_handshake_recovery_survives_loopback_disconnect() {
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let authority = Arc::new(
+        HostAuthority::open(
+            Uuid::new_v4(),
+            target,
+            1,
+            secret,
+            Box::new(MemorySecureStore::new()),
+            recovery_policy(),
+        )
+        .unwrap(),
+    );
+    let token = PairingToken::generate().unwrap();
+    authority.arm_pairing(token.clone()).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_authority = Arc::clone(&authority);
+    let server = thread::spawn(move || {
+        // 模拟宿主旧预连接被关闭后、下一次 chardev 重连前的断线空窗。
+        let first = accept_with_timeout(&listener, Duration::from_secs(2));
+        drop(first);
+        let second = accept_with_timeout(&listener, Duration::from_secs(4));
+        server_authority.serve(second, Arc::new(AtomicBool::new(false)))
+    });
+
+    let (_store, mut client) = new_unpaired_guest(target, addr, recovery_policy());
+    let started = Instant::now();
+    let report = client.pair(&token).unwrap();
+    assert_eq!(report.host_generation, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "pre-handshake recovery must stay bounded: {:?}",
+        started.elapsed()
+    );
+    let served = server.join().unwrap().unwrap();
+    assert!(matches!(served.outcome, ServeOutcome::Paired { .. }));
+    assert_eq!(authority.paired_guests().len(), 1);
+    assert!(!authority.pairing_accepts_unknown_peer());
+}
+
+/// 回归：首次 TLS 握手在重连空窗内超时（宿主尚未收到任何配对帧、没有失败
+/// 记录）时，来宾在握手前做一次有界恢复，第二次连接成功且配对码只消费一次。
+#[test]
+fn pre_handshake_recovery_survives_timeout() {
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let authority = Arc::new(
+        HostAuthority::open(
+            Uuid::new_v4(),
+            target,
+            1,
+            secret,
+            Box::new(MemorySecureStore::new()),
+            recovery_policy(),
+        )
+        .unwrap(),
+    );
+    let token = PairingToken::generate().unwrap();
+    authority.arm_pairing(token.clone()).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_authority = Arc::clone(&authority);
+    let server = thread::spawn(move || {
+        let first = accept_with_timeout(&listener, Duration::from_secs(2));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = thread::spawn(move || {
+            // 保持第一条连接不回应 TLS，让客户端在 handshake_timeout 后失败并恢复。
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(first);
+        });
+        let second = accept_with_timeout(&listener, Duration::from_secs(4));
+        let result = server_authority.serve(second, Arc::new(AtomicBool::new(false)));
+        let _ = release_tx.send(());
+        let _ = holder.join();
+        result
+    });
+
+    let (_store, mut client) = new_unpaired_guest(target, addr, recovery_policy());
+    let started = Instant::now();
+    let report = client.pair(&token).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(report.host_generation, 1);
+    assert!(
+        elapsed >= recovery_policy().handshake_timeout,
+        "recovery must wait for the first handshake to time out: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "pre-handshake timeout recovery must stay bounded: {elapsed:?}"
+    );
+    let served = server.join().unwrap().unwrap();
+    assert!(matches!(served.outcome, ServeOutcome::Paired { .. }));
+    assert_eq!(authority.paired_guests().len(), 1);
+    assert!(!authority.pairing_accepts_unknown_peer());
 }
 
 /// 宿主暂时不可达（连接被拒）必须保留为可重试的连接错误。

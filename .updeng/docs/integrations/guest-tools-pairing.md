@@ -113,7 +113,11 @@
   选择 TLS 策略；首字节后的半包补齐、旧记录丢弃（最多 8 条）与握手共用
   `handshake_timeout` 总 deadline，停止/关闭有界且配对登记前检查 stop。按 TLS
   记录边界缓冲，流对齐的协议拒绝、`PeerClosed` 与 TLS 握手期拒绝保留流供重试，
-  流不对齐或其它 TLS/IO/超时错误关闭 TCP 让 QEMU 重连。该复用不弱化 TLS/ALPN/
+  流不对齐或其它 TLS/IO/超时错误关闭 TCP 让 QEMU 重连。冷启预连接 120 秒到期后
+  宿主断开旧 TCP，chardev 的 1000ms 重连空窗内首次 TLS 可能以 `timeout at handshake`
+  失败而宿主没有失败记录；来宾只在 TLS 握手完成前（未发送 Hello/PairingProof）
+  最多尝试 2 次，间隔 1100ms，只重试握手超时/对端断开/暂态连接错误；进入配对
+  阶段后绝不自动重试、不重复使用码，也不执行任何操作。该复用不弱化 TLS/ALPN/
   Hello/运行证明/撤销校验，也不支持单条 guestfwd 流并发多路复用；Tools 配对与会话
   保持串行。真实 QEMU `restrict=on` 与 Ubuntu 来宾链路仍待实机验收。
 

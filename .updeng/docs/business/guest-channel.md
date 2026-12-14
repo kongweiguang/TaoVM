@@ -92,6 +92,13 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
   错误关闭底层 TCP，由 `reconnect-ms=1000` 重连丢弃残留半会话/服务端告警记录。
   单条 guestfwd chardev 不能由 SLIRP 多路复用并发的来宾逻辑 TCP；Ubuntu Tools
   的配对与会话串行执行，数据面共用同一条会话，不在该通道上并发开第二条连接。
+  冷启动预连接到达 120 秒上限后宿主关闭旧 TCP，chardev 按 `reconnect-ms=1000`
+  重连；若来宾恰在此空窗内启动 TLS，ClientHello 可能丢失并以 `timeout at handshake`
+  结束而宿主无失败记录。来宾配对只在 TLS 握手尚未完成、任何配对协议帧（Hello/
+  PairingProof）都未发送时做有界恢复：最多 2 次尝试，首次传输失败后间隔 1100ms
+  重建 TCP/TLS；只接受握手超时、对端断开与暂态连接错误，证书/ALPN/策略错误不重试。
+  进入配对阶段后绝不自动重试或复用已提交的码；测试覆盖回环断线、超时重试、
+  以及 PairingProof 发出后不再重连且码只消费一次。
 - **运行秘密由宿主按引擎确认的存活代次签发。** 适配器不生成、不缓存、不持久化
   `run_secret`；应用层的 `RunSecretIssuer` 只在用户开始配对时、且引擎通过
   `RunSessionAuthority::confirm_live` 确认过该代次受控存活时，用系统 CSPRNG 生成
