@@ -5180,3 +5180,114 @@ fn dropping_the_channel_host_releases_the_loopback_port() {
         "dropping the host must close the listener and release its lock: {rebound:?}"
     );
 }
+
+/// P11 资源监控：只从引擎许可里的已核实身份采样真实进程；退出后值必须消失。
+///
+/// 为什么用 Ubuntu 许可做装配层用例：Ubuntu 会话不写领域生命周期，所以这条路径
+/// 恰好能证明“目标来自引擎持久化事实，而不是机器记录的 Running 文案”。本进程
+/// 的 pid + 启动时间就当作引擎进程，采样走真实的 `sysinfo`，不注入假用量。
+#[test]
+fn resource_metrics_require_a_verified_identity_and_do_not_survive_exit() {
+    use taovm_application::{Clock, MetricsReading, MetricsTarget, MetricsUnavailable};
+
+    /// 固定时钟：让身份不符的分支绕过 1 秒节流，不必让测试真的等待。
+    struct FixedClock(Timestamp);
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            self.0
+        }
+    }
+
+    let root = TempRoot::new("resource-metrics");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "资源监控"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+
+    // 引擎许可：Running 且带真实 pid + 启动时间。
+    let identity = taovm_stambha::process::ProcessIdentity::capture(std::process::id());
+    let started = identity
+        .start_time
+        .filter(|value| *value > 0)
+        .expect("the test process must expose a start time");
+    let mut record = taovm_install::ubuntu::UbuntuRunRecord::launch(
+        "permit-metrics".to_owned(),
+        machine.id().to_string(),
+        taovm_install::ubuntu::UbuntuMode::Install,
+        taovm_install::ubuntu::UbuntuLaunchEvidence {
+            args_sha256: "a".repeat(64),
+            engine_sha256: "b".repeat(64),
+            iso_sha256: None,
+            vars_sha256: "d".repeat(64),
+            runtime_manifest_sha256: "e".repeat(64),
+            runtime_rel: "stambha/preview.3".to_owned(),
+            disk_rel: None,
+            disk_gib: None,
+        },
+    );
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    record.pid = Some(std::process::id());
+    record.process_start_time = Some(started);
+    taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
+
+    let targets = backend.metrics_targets();
+    assert_eq!(targets.len(), 1, "only the verified permit is a target");
+    assert_eq!(targets[0].machine_id, machine.id());
+    assert_eq!(targets[0].pid, std::process::id());
+    assert_eq!(targets[0].process_start_time, started);
+
+    backend.refresh_machine_metrics(true).unwrap();
+    let sample = backend
+        .machine_metrics(machine.id())
+        .unwrap()
+        .expect("the running session must produce a real sample");
+    match sample.reading {
+        MetricsReading::Usage { memory_bytes, .. } => {
+            assert!(
+                memory_bytes.is_some_and(|bytes| bytes > 0),
+                "RSS must be a readable OS fact, not a placeholder: {memory_bytes:?}"
+            );
+        }
+        other => panic!("unexpected reading: {other:?}"),
+    }
+
+    // PID 复用：pid 相同、启动时间不同。真实采样器必须拒绝给值，测试用固定时钟
+    // 跳过 1 秒节流，而不是等待真实时间。
+    let runtime =
+        crate::metrics::MetricsRuntime::new(Arc::new(FixedClock(Timestamp::from_millis(10_000))));
+    runtime.sample(
+        true,
+        &[MetricsTarget {
+            machine_id: machine.id(),
+            generation: 0,
+            pid: std::process::id(),
+            process_start_time: started.saturating_add(1),
+            paused: false,
+        }],
+    );
+    let reused = runtime
+        .machine_metrics(machine.id())
+        .expect("the mismatched identity must not erase the reason");
+    assert_eq!(
+        reused.reading,
+        MetricsReading::Unavailable {
+            reason: MetricsUnavailable::IdentityMismatch
+        }
+    );
+
+    // 许可结算为退出后，下一次心跳立即丢掉目标与缓存（不必等到采样间隔）。
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Exited;
+    taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
+    assert!(
+        backend.metrics_targets().is_empty(),
+        "exited is not sampleable"
+    );
+    backend.refresh_machine_metrics(true).unwrap();
+    assert_eq!(
+        backend.machine_metrics(machine.id()).unwrap(),
+        None,
+        "an exited engine must not keep its last values"
+    );
+}

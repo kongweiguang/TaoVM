@@ -29,8 +29,9 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use taovm_application::{
     CancelToken, EngineAvailability, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
-    MachineList, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry,
-    SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus, WorkbenchBackend,
+    METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS, MachineList, MachineMetrics,
+    MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCreateRequest,
+    SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus, WorkbenchBackend,
     app_control::{self, AppControlOutcome, AppWindowRecord, AppWindowRequestView},
     apps::{AppsSnapshot, OpenMode},
 };
@@ -244,6 +245,16 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 .backend
                 .resume_machine_cancellable(id, ctx.holder()?, &ctx.cancel)?;
             Ok(json!({"machine": machine_view(&result.machine)}))
+        }
+        ControlOp::VmMetrics => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let sample = ctx.backend.machine_metrics(machine.id())?;
+            Ok(metrics_view(
+                &machine,
+                sample.as_ref(),
+                crate::registry::now_ms(),
+            ))
         }
         ControlOp::TaskList => {
             let request: args::TaskListArgs = args::decode(args)?;
@@ -813,6 +824,140 @@ pub(crate) fn machine_view(machine: &taovm_domain::Machine) -> Value {
         "operations": machine.operations().collect::<Vec<_>>(),
         "created_at_ms": machine.created_at().millis(),
         "updated_at_ms": machine.updated_at().millis(),
+    })
+}
+
+/// 一台机器的资源监控应答（只读）。
+///
+/// 形状是刻意设计的：
+/// - `available` + `reason`/`reason_code` 回答“有没有可归属的数值”；没有时
+///   `metrics` 里**不出现** CPU/内存/I/O 字段，而不是填 0。这样调用方无法把
+///   "没有会话"误读成"引擎空闲"。
+/// - 有会话但进程已退出或 pid 被复用（`Unavailable`）时保留 pid/代次/采样
+///   时间与原因，不保留最后一次读数。
+/// - `age_ms` 让调用方判断新鲜度：采样只在工作台窗口打开时进行（前台 1 秒、
+///   后台 5 秒），关闭窗口即停止；这不是持续推流。
+/// - 不返回命令行、宿主路径或来宾数据。
+pub(crate) fn metrics_view(
+    machine: &taovm_domain::Machine,
+    sample: Option<&MachineMetrics>,
+    now_ms: i64,
+) -> Value {
+    use serde_json::Map;
+
+    let linux = machine.spec().guest.family == GuestFamily::Linux;
+    let domain_active = matches!(
+        machine.state(),
+        taovm_domain::LifecycleState::Running | taovm_domain::LifecycleState::Paused
+    );
+    let mut available = false;
+    let mut reason: Option<String> = None;
+    let mut reason_code: Option<&'static str> = None;
+    let mut metrics = Value::Null;
+    if let Some(sample) = sample {
+        let age_ms = now_ms.saturating_sub(sample.sampled_at.millis()).max(0);
+        let mut object = Map::new();
+        object.insert("pid".to_owned(), json!(sample.pid));
+        object.insert("generation".to_owned(), json!(sample.generation));
+        object.insert("paused".to_owned(), json!(sample.paused));
+        object.insert(
+            "sampled_at_ms".to_owned(),
+            json!(sample.sampled_at.millis()),
+        );
+        object.insert("age_ms".to_owned(), json!(age_ms));
+        match &sample.reading {
+            MetricsReading::Usage {
+                cpu_percent,
+                memory_bytes,
+                disk_read_bytes,
+                disk_written_bytes,
+                cpu_history,
+            } => {
+                available = true;
+                // 浮点只用于展示，保留两位小数，避免 12.300000190... 进入 AI 记录。
+                object.insert(
+                    "cpu_percent".to_owned(),
+                    cpu_percent
+                        .map(|value| json!((f64::from(value) * 100.0).round() / 100.0))
+                        .unwrap_or(Value::Null),
+                );
+                object.insert(
+                    "cpu_history_percent".to_owned(),
+                    json!(
+                        cpu_history
+                            .iter()
+                            .map(|value| (f64::from(*value) * 100.0).round() / 100.0)
+                            .collect::<Vec<_>>()
+                    ),
+                );
+                object.insert("memory_bytes".to_owned(), json!(memory_bytes));
+                object.insert("disk_read_bytes".to_owned(), json!(disk_read_bytes));
+                object.insert("disk_written_bytes".to_owned(), json!(disk_written_bytes));
+                if memory_bytes.is_none()
+                    || disk_read_bytes.is_none()
+                    || disk_written_bytes.is_none()
+                {
+                    object.insert(
+                        "counter_note".to_owned(),
+                        json!("为 null 的计数器表示系统没有提供可读值；不显示 0 B 或推测值"),
+                    );
+                }
+                if cpu_percent.is_none() {
+                    object.insert(
+                        "cpu_note".to_owned(),
+                        json!(
+                            "这是该进程的第一个采样点，没有可比的 CPU 区间；下一次采样后给出百分比"
+                        ),
+                    );
+                }
+            }
+            MetricsReading::Unavailable {
+                reason: unavailable,
+            } => {
+                reason = Some(unavailable.message().to_owned());
+                reason_code = Some(unavailable.code());
+            }
+        }
+        metrics = Value::Object(object);
+    } else if !linux
+        && matches!(
+            machine.state(),
+            taovm_domain::LifecycleState::Stopped | taovm_domain::LifecycleState::Crashed
+        )
+    {
+        reason = Some("虚拟机未运行；没有可归属的引擎进程，不提供资源数值".to_owned());
+        reason_code = Some("not_running");
+    } else {
+        // 包括：Linux 来宾（领域状态不反映 Ubuntu 会话）、启动/停止意图态、
+        // 待观测状态，以及运行中但还没完成首个采样。这里如实合并说明，不猜。
+        reason = Some(
+            "没有可用的采样值：虚拟机可能未运行、尚未完成首个采样，或工作台窗口未打开；资源监控只在工作台窗口打开时进行".to_owned(),
+        );
+        reason_code = Some("no_sample");
+    }
+    json!({
+        "vm_id": machine.id().canonical(),
+        "vm_name": machine.name().as_str(),
+        "state": machine.state().as_str(),
+        "state_label": machine.state().label(),
+        // Ubuntu 会话不写领域生命周期：有真实采样但领域状态仍是已关机时，
+        // 必须明确说明这不是矛盾的“已关机却有占用”。
+        "state_note": if linux && sample.is_some() && !domain_active {
+            Some("Ubuntu 会话不写领域生命周期；资源值来自运行许可与已核实的进程身份")
+        } else {
+            None
+        },
+        "session_generation": machine.session_generation(),
+        "available": available,
+        "reason": reason,
+        "reason_code": reason_code,
+        "metrics": metrics,
+        "sampling": {
+            "source": "workbench_sampler",
+            "foreground_interval_ms": METRICS_FOREGROUND_INTERVAL_MS,
+            "background_interval_ms": METRICS_BACKGROUND_INTERVAL_MS,
+            "note": "只在工作台窗口打开时采样；窗口关闭即停止。只返回最近一次真实采样，不会为查询临时采样。",
+        },
     })
 }
 

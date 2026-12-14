@@ -75,10 +75,11 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 34 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
-    // P19d 的 5 项应用/窗口。清单长度是刻意断言的：新增一个操作必须同时改文档、
-    // CLI、MCP 目录与测试，不能让“顺手多暴露一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 34);
+    // 35 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
+    // P19d 的 5 项应用/窗口 + P11 的 1 项资源查询。清单长度是刻意断言的：
+    // 新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”
+    // 静默通过。
+    assert_eq!(ControlOp::ALL.len(), 35);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -170,6 +171,7 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::ControlStatus
                         | ControlOp::VmList
                         | ControlOp::VmGet
+                        | ControlOp::VmMetrics
                         | ControlOp::TaskList
                         | ControlOp::TaskGet
                         | ControlOp::ImageList
@@ -189,9 +191,9 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 14 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举 +
-    // P19d 的应用目录与窗口列表。
-    assert_eq!(read_only, 14);
+    // 15 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举 +
+    // P19d 的应用目录与窗口列表 + P11 的资源查询。
+    assert_eq!(read_only, 15);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {
@@ -1196,4 +1198,164 @@ fn redaction_skips_the_frame_payload_but_not_the_metadata() {
     );
     assert_eq!(data["image"]["mime"].as_str(), Some("image/png"));
     assert!(!data["issue"].as_str().unwrap_or("").contains("C:\\data"));
+}
+
+/// 资源查询的应答形状：没有会话时字段缺席，而不是 0；真实采样保留新鲜度与历史。
+///
+/// 这条回归直接锁住“无有效会话不造值”：调用方（AI）只能通过 `available` 与
+/// `reason_code` 判断，不能从数值字段推断引擎状态。
+#[test]
+fn metrics_view_does_not_turn_missing_sessions_into_zero() {
+    use taovm_application::{MachineMetrics, MetricsReading, MetricsUnavailable};
+    use taovm_domain::{
+        GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
+        MachineSpec, Timestamp,
+    };
+
+    fn machine(family: GuestFamily) -> Machine {
+        let mut spec = MachineSpec::new(
+            MachineName::parse("资源").unwrap(),
+            GuestProfile::new(
+                family,
+                match family {
+                    GuestFamily::Macos => GuestArch::Aarch64,
+                    _ => GuestArch::X86_64,
+                },
+            ),
+        );
+        if family == GuestFamily::Macos {
+            spec = spec.with_memory_mib(16_384);
+        }
+        Machine::create(
+            MachineId::new_v4(),
+            spec,
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(1),
+        )
+        .unwrap()
+    }
+
+    let mac = machine(GuestFamily::Macos);
+    let stopped = dispatch::metrics_view(&mac, None, 5_000);
+    assert_eq!(stopped["available"], false);
+    assert_eq!(stopped["reason_code"], "not_running");
+    assert!(
+        stopped["metrics"].is_null(),
+        "no value object without a session"
+    );
+
+    let dead = MachineMetrics {
+        machine_id: mac.id(),
+        generation: 3,
+        pid: 4321,
+        paused: false,
+        sampled_at: Timestamp::from_millis(4_000),
+        reading: MetricsReading::Unavailable {
+            reason: MetricsUnavailable::NotRunning,
+        },
+    };
+    let dead_view = dispatch::metrics_view(&mac, Some(&dead), 5_000);
+    assert_eq!(dead_view["available"], false);
+    assert_eq!(dead_view["reason_code"], "engine_not_running");
+    assert_eq!(dead_view["metrics"]["pid"], 4321);
+    assert_eq!(dead_view["metrics"]["age_ms"], 1_000);
+    assert!(
+        dead_view["metrics"].get("cpu_percent").is_none(),
+        "a dead process must not report 0%: {dead_view}"
+    );
+    assert!(dead_view["metrics"].get("memory_bytes").is_none());
+
+    let live = MachineMetrics {
+        machine_id: mac.id(),
+        generation: 3,
+        pid: 4321,
+        paused: false,
+        sampled_at: Timestamp::from_millis(4_500),
+        reading: MetricsReading::Usage {
+            cpu_percent: Some(12.345),
+            memory_bytes: Some(3 * 1024 * 1024 * 1024),
+            disk_read_bytes: Some(4096),
+            disk_written_bytes: Some(8192),
+            cpu_history: vec![1.0, 12.345],
+        },
+    };
+    let live_view = dispatch::metrics_view(&mac, Some(&live), 5_000);
+    assert_eq!(live_view["available"], true);
+    assert_eq!(live_view["reason"], serde_json::Value::Null);
+    assert_eq!(live_view["metrics"]["paused"], false);
+    // 浮点只保留两位，避免把 f32 的尾数带进 AI 记录。
+    assert_eq!(live_view["metrics"]["cpu_percent"], 12.35);
+    assert_eq!(live_view["metrics"]["cpu_history_percent"][1], 12.35);
+    assert_eq!(live_view["metrics"]["memory_bytes"], 3_221_225_472u64);
+    assert_eq!(live_view["metrics"]["age_ms"], 500);
+    assert_eq!(live_view["sampling"]["source"], "workbench_sampler");
+    assert!(
+        live_view["metrics"].get("counter_note").is_none(),
+        "all counters readable: no note"
+    );
+
+    // 读不到的内存/磁盘计数是 null，不是 0 B；暂停状态随样本一起返回。
+    let unknown_counters = MachineMetrics {
+        paused: true,
+        reading: MetricsReading::Usage {
+            cpu_percent: Some(0.0),
+            memory_bytes: None,
+            disk_read_bytes: None,
+            disk_written_bytes: None,
+            cpu_history: vec![0.0],
+        },
+        ..live.clone()
+    };
+    let unknown_view = dispatch::metrics_view(&mac, Some(&unknown_counters), 5_000);
+    assert_eq!(unknown_view["available"], true);
+    assert_eq!(unknown_view["metrics"]["paused"], true);
+    assert!(unknown_view["metrics"]["memory_bytes"].is_null());
+    assert!(unknown_view["metrics"]["disk_read_bytes"].is_null());
+    assert!(unknown_view["metrics"]["disk_written_bytes"].is_null());
+    assert!(
+        unknown_view["metrics"]["counter_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("null")),
+        "unreadable counters must be explained: {unknown_view}"
+    );
+    // 真实的 0% CPU（第二个采样点）是有效值，不能与“首个点未知”混淆。
+    assert_eq!(unknown_view["metrics"]["cpu_percent"], 0.0);
+
+    // Ubuntu 不写领域生命周期：有采样时状态仍是已关机，必须给出说明。
+    let linux = machine(GuestFamily::Linux);
+    let linux_live = MachineMetrics {
+        machine_id: linux.id(),
+        ..live
+    };
+    let linux_running = dispatch::metrics_view(&linux, Some(&linux_live), 5_000);
+    assert_eq!(linux_running["available"], true);
+    assert!(
+        linux_running["state_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("Ubuntu")),
+        "the domain state and the engine permit must be reconciled in text: {linux_running}"
+    );
+
+    let linux_view = dispatch::metrics_view(&linux, None, 5_000);
+    assert_eq!(linux_view["available"], false);
+    assert_eq!(linux_view["reason_code"], "no_sample");
+    assert!(linux_view["state_note"].is_null());
+}
+
+/// 资源查询是只读操作，参数只有机器标识；未知字段被拒绝。
+#[test]
+fn vm_metrics_is_read_only_and_takes_only_a_machine_id() {
+    assert!(ControlOp::VmMetrics.is_read_only());
+    assert_eq!(ControlOp::VmMetrics.wire(), "vm_metrics");
+    let request = args::decode::<args::VmRefArgs>(serde_json::json!({
+        "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+    }))
+    .unwrap();
+    assert_eq!(request.vm_id, "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d");
+    let error = args::decode::<args::VmRefArgs>(serde_json::json!({
+        "vm_id": "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d",
+        "interval_ms": 1,
+    }))
+    .unwrap_err();
+    assert_eq!(error.code(), codes::INVALID_REQUEST);
 }

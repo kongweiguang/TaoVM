@@ -17,6 +17,9 @@ mod image_download;
 pub mod images;
 pub mod install;
 mod managed;
+// P11 资源监控：引擎已核实身份 → 唯一采样器 → 只读缓存。只在装配层接线，
+// 视图与控制通道都经应用层端口读取纯值。
+mod metrics;
 pub mod paths;
 pub mod preferences;
 mod restore;
@@ -451,6 +454,7 @@ impl Manager {
             snapshots,
             snapshot_runs,
             apps: AppsRuntime::new(&data_root, apps_mode),
+            metrics: metrics::MetricsRuntime::new(Arc::new(SystemClock)),
         });
         // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
         // 废止授权；同一份终态事实同时关闭该代次的旧监听（不依赖界面刷新）。
@@ -617,6 +621,9 @@ pub struct ManagerBackend {
     /// P19b：同一份运行时还保存“第二次启动交接过来、等待用户确认”的快捷方式
     /// 队列；它只排队，从不自行激活。
     apps: AppsRuntime,
+    /// P11 资源监控：本进程唯一的采样器与缓存。采样由工作台心跳驱动，
+    /// 管理器不另起线程；关闭窗口后心跳停止，缓存随进程退出。
+    metrics: metrics::MetricsRuntime,
 }
 
 /// One download or managed copy that is currently writing to disk.
@@ -1246,6 +1253,24 @@ impl WorkbenchBackend for ManagerBackend {
         let result = self.service.observe_machine(id, &Self::cancel());
         self.reconcile_guest_generation(id);
         result
+    }
+
+    /// 资源心跳：在调用方的后台执行器上取目标并采样。
+    ///
+    /// 目标解析会读仓储与引擎许可，采样会读进程表；两者都在锁外完成，
+    /// 避免控制通道的只读查询被一次心跳阻塞。仓储暂时读不到时按“没有目标”
+    /// 处理（下一次心跳再收敛），不会把旧值当成这次的新样本。
+    fn refresh_machine_metrics(&self, foreground: bool) -> Result<(), ServiceError> {
+        self.refresh_metrics(foreground);
+        Ok(())
+    }
+
+    /// 读取缓存并按当前会话代次/状态过滤；不触发采样，不启动进程。
+    fn machine_metrics(
+        &self,
+        id: MachineId,
+    ) -> Result<Option<taovm_application::MachineMetrics>, ServiceError> {
+        self.sampled_metrics(id)
     }
 
     /// 释放无法在界面内结算的意图态，并用权威观测结算。

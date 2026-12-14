@@ -1335,6 +1335,19 @@ impl WorkbenchBackend for SlowWriteBackend {
         Err(fake_unused("observe_machine"))
     }
 
+    /// 资源采样不在该假后端的用例范围：显式返回“未使用”，而不是空缓存
+    /// （空缓存会让 `vm_metrics` 看起来像“没有会话”，掩盖接线遗漏）。
+    fn refresh_machine_metrics(&self, _foreground: bool) -> Result<(), ServiceError> {
+        Err(fake_unused("refresh_machine_metrics"))
+    }
+
+    fn machine_metrics(
+        &self,
+        _id: MachineId,
+    ) -> Result<Option<taovm_application::MachineMetrics>, ServiceError> {
+        Err(fake_unused("machine_metrics"))
+    }
+
     fn request_cancel_operation_cancellable(
         &self,
         _id: MachineId,

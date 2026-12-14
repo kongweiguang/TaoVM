@@ -51,7 +51,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use taovm_application::{
     ControlChannelState, ControlHostSnapshot, HostShortcut, LoadIssue, LocalControlHost,
     RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry, WorkbenchBackend,
@@ -372,6 +376,12 @@ pub struct Workbench {
     shares: shares::SharesPanel,
     /// 快照页取景器：只在打开快照标签时读取，创建/校验在后台执行。
     snapshots: snapshots::SnapshotsPanel,
+    /// P11 资源监控：关闭闸门与当前选中机器的最近一次真实采样（后端缓存）。
+    /// 没有有效会话时样本保持 `None`，卡片显示原因而不是 0；关窗后晚到的
+    /// 在途采样结果会被拒绝回写。
+    metrics: crate::model::MetricsPanelState,
+    /// 资源卡是否展开。初始按窗口尺寸降级，用户切换后写入偏好。
+    metrics_expanded: bool,
     toast: Option<Toast>,
     toast_generation: u64,
     pref_save_in_flight: bool,
@@ -605,9 +615,21 @@ impl Workbench {
             if this.window_active != active {
                 this.window_active = active;
                 this.sync_text_focus(cx);
+                if active {
+                    // 失活期间按后台频率采样；重新聚焦时补一次，避免要等满
+                    // 一个后台间隔才看到接近当前的值。
+                    this.request_metrics_refresh(cx);
+                }
             }
         }));
 
+        let initial_metrics = crate::model::LayoutMetrics::for_size(window.bounds().size);
+        // 只有用户从未选择过时才按窗口尺寸自动折叠（含 150% DPI 下逻辑高度
+        // 低于 780 的情况）；显式选择永远优先，不能被布局重算覆盖。
+        let metrics_expanded = crate::model::metrics_expanded_on_open(
+            preferences.metrics_expanded,
+            initial_metrics.tight || initial_metrics.compact_height,
+        );
         let workbench = Self {
             backend,
             control,
@@ -666,6 +688,8 @@ impl Workbench {
             connection: connection::ConnectionPanel::default(),
             shares: shares::SharesPanel::default(),
             snapshots: snapshots::SnapshotsPanel::new(window, cx),
+            metrics: crate::model::MetricsPanelState::new(),
+            metrics_expanded,
             toast: None,
             toast_generation: 0,
             pref_save_in_flight: false,
@@ -686,6 +710,7 @@ impl Workbench {
             _appearance_subscription: appearance_subscription,
         };
         workbench.start_text_tick(cx);
+        workbench.start_metrics_tick(cx);
         workbench
     }
 
@@ -857,6 +882,154 @@ impl Workbench {
             }
         })
         .detach();
+    }
+
+    /// 资源监控心跳：唯一采样入口，前台 1 秒、后台 5 秒；关窗后退出。
+    ///
+    /// 为什么把采样放在视图：采样只服务于工作台窗口，窗口关闭就应当停止；
+    /// 用 GPUI 的实体弱引用做生命周期边界，比在管理器里另起线程再想办法关掉
+    /// 更直接。每次心跳只调用一次后端的“采样一批”，后台执行器负责真正的
+    /// 进程表读取，UI 线程不阻塞。
+    ///
+    /// 顺序是刻意的：先读一次实体状态（据此得到间隔与前台/后台），再等待，
+    /// 等待后再次检查实体——窗口关闭或实体释放时直接退出，不会在关窗后再采样。
+    fn start_metrics_tick(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let stop = self.metrics.stop_flag();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let step = this
+                    .update(cx, |this, _cx| {
+                        if stop.load(Ordering::Acquire) || this.metrics.is_stopped() {
+                            return None;
+                        }
+                        let foreground = this.window_active;
+                        let interval = if foreground {
+                            taovm_application::METRICS_FOREGROUND_INTERVAL_MS
+                        } else {
+                            taovm_application::METRICS_BACKGROUND_INTERVAL_MS
+                        };
+                        Some((interval.max(250) as u64, foreground))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((interval_ms, foreground)) = step else {
+                    break;
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let sampling = backend.clone();
+                let sampled = cx
+                    .background_spawn(async move { sampling.refresh_machine_metrics(foreground) })
+                    .await;
+                // 采样失败只影响这次的新鲜度；保留上一帧真实读数让用户看到
+                // 它有多旧，不用错误覆盖成“0”。
+                let _ = sampled;
+                // 在途心跳期间关窗：不再读缓存、不再写回，也不进入下一轮。
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let selected = this.update(cx, |this, _| this.selected).ok().flatten();
+                let reading = backend.clone();
+                let sample = cx
+                    .background_spawn(async move {
+                        selected.and_then(|id| reading.machine_metrics(id).ok().flatten())
+                    })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.metrics.is_stopped() {
+                        return;
+                    }
+                    if this.metrics.apply_sample(sample) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() || stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 停止本窗口的资源采样并立即清掉视图样本。
+    ///
+    /// 正常关窗与未保存草稿确认框里的“放弃并退出”共用这个入口：只置停止
+    /// 标记、不等待在途采样；晚到的结果由 `MetricsPanelState::apply_sample`
+    /// 与各任务在写回前的检查拒绝。
+    fn stop_metrics(&mut self) {
+        self.metrics.stop();
+    }
+
+    /// 立即拉一次缓存视图（切换机器/标签、窗口重新获得焦点时用）。
+    ///
+    /// 不触发采样：真正的采样仍由单一心跳负责；这里只让选中机器的卡片
+    /// 尽快显示已有的真实值，并清掉上一台机器的数字。
+    fn pull_metrics_view(&mut self, cx: &mut Context<Self>) {
+        if !self.metrics.sampling_allowed() {
+            return;
+        }
+        let Some(id) = self.selected else {
+            if self.metrics.apply_sample(None) {
+                cx.notify();
+            }
+            return;
+        };
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let sample = cx
+                .background_spawn(async move { backend.machine_metrics(id).ok().flatten() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // 只接受仍然选中、且窗口尚未关闭的机器；乱序返回的旧请求
+                // 或在途读取不能把选择/关闭状态改回去。
+                if this.selected != Some(id) || !this.metrics.sampling_allowed() {
+                    return;
+                }
+                let merged = crate::model::merge_metrics_pull(this.metrics.sample(), sample, id);
+                if this.metrics.apply_sample(merged) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 窗口重新获得焦点时补一次采样，避免最多等一个后台间隔才刷新。
+    fn request_metrics_refresh(&self, cx: &mut Context<Self>) {
+        if !self.metrics.sampling_allowed() {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let sampling = backend.clone();
+            let _ = cx
+                .background_spawn(async move { sampling.refresh_machine_metrics(true) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // 在途采样期间可能已经关窗：结果直接丢弃，不再拉取/回写。
+                if !this.metrics.sampling_allowed() {
+                    return;
+                }
+                this.pull_metrics_view(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 折叠/展开资源卡并持久化。用户选择优先于布局自动折叠。
+    fn toggle_metrics(&mut self, cx: &mut Context<Self>) {
+        self.metrics_expanded = !self.metrics_expanded;
+        if self.preferences.metrics_expanded != Some(self.metrics_expanded) {
+            // `Some` 是显式选择：之后无论窗口多窄/多矮都按它恢复。
+            self.preferences.metrics_expanded = Some(self.metrics_expanded);
+            self.persist_preferences(cx);
+        }
+        cx.notify();
     }
 
     /// Called by the wizard after a successful save. The record is already in
@@ -1212,6 +1385,8 @@ impl Workbench {
         self.rename = None;
         self.rename_error = None;
         self.image_rebind_open = false;
+        // 资源值属于具体机器与代次；先把上一台的数字换成新机器的缓存。
+        self.pull_metrics_view(cx);
         // The app snapshot belongs to one machine. Drop the panel state so the next
         // render loads this machine's launcher instead of showing the previous
         // one's entries while a request is in flight.
@@ -1241,6 +1416,10 @@ impl Workbench {
         self.tab = tab;
         if tab == DetailTab::Config {
             self.ensure_config_editor(window, cx);
+        }
+        if tab == DetailTab::Overview {
+            // 资源卡只在概览可见时更新；回到概览时先取一次已缓存的真实值。
+            self.pull_metrics_view(cx);
         }
         cx.notify();
     }
@@ -1996,6 +2175,9 @@ impl Workbench {
             self.config_has_unsaved_changes(cx),
         ) {
             crate::model::CloseDecision::Allow => {
+                // 关闭主窗口会退出应用；先让采样心跳在下一个检查点停下，并丢掉
+                // 只属于这个窗口的缓存，避免退出过程中再读一次进程表。
+                self.stop_metrics();
                 // Closing the main window quits the app. Stop a settings probe that
                 // may still be waiting on PowerShell or hashing files so quitting
                 // does not leave a child process running behind the UI.
@@ -2113,6 +2295,9 @@ impl Workbench {
                                                         view.cancel_probe(cx);
                                                     });
                                                 }
+                                                // “放弃并退出”绕过了正常关窗路径，
+                                                // 必须同样停掉资源采样心跳并丢弃在途结果。
+                                                this.stop_metrics();
                                                 window.close_dialog(cx);
                                                 cx.quit();
                                             });

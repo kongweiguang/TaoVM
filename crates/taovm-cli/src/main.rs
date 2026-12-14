@@ -178,6 +178,8 @@ enum VmCommand {
     Pause { vm_id: String },
     /// 请求继续
     Resume { vm_id: String },
+    /// 读取引擎进程的 CPU/内存/磁盘 I/O（只读；数据来自工作台后台真实采样）
+    Metrics { vm_id: String },
     /// 读取控制台状态（只读）：会话、启动代次、画面尺寸、帧年龄、用户接管与写入权持有者
     Screen { vm_id: String },
     /// 取一帧控制台画面；给 --out 时写入 PNG 文件
@@ -609,6 +611,12 @@ async fn run_vm(cli: &Cli, command: &VmCommand) -> ExitCode {
                 vm_id: vm_id.clone(),
             });
             run_client(cli, ControlOp::VmPause, args).await
+        }
+        VmCommand::Metrics { vm_id } => {
+            let args = args::encode(&args::VmRefArgs {
+                vm_id: vm_id.clone(),
+            });
+            run_client(cli, ControlOp::VmMetrics, args).await
         }
         VmCommand::Resume { vm_id } => {
             let args = args::encode(&args::VmRefArgs {

@@ -49,6 +49,7 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::VmStop => machine_change(data, "已请求关机"),
         ControlOp::VmPause => machine_change(data, "已请求暂停"),
         ControlOp::VmResume => machine_change(data, "已请求继续"),
+        ControlOp::VmMetrics => vm_metrics(data),
         ControlOp::TaskList => task_list(data),
         ControlOp::TaskGet => task_detail(data),
         ControlOp::TaskCancel => task_cancel(data),
@@ -668,6 +669,98 @@ fn vm_detail(data: &Value) -> String {
         ));
     }
     text
+}
+
+/// 资源监控摘要。只打印真实字段；没有值时只打印原因与新鲜度说明。
+///
+/// 为什么单独写：`vm_metrics` 的“没有数值”是正常结果（未运行/尚未采样/窗口
+/// 未打开），不能走失败路径，也不能打印 0%。
+fn vm_metrics(data: &Value) -> String {
+    let mut text = format!(
+        "虚拟机：{}（{}）",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("vm_id").and_then(Value::as_str).unwrap_or("?")
+    );
+    let available = data
+        .get("available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !available {
+        text.push_str(&format!(
+            "\n资源：无可用采样（{}）",
+            data.get("reason_code")
+                .and_then(Value::as_str)
+                .unwrap_or("no_sample")
+        ));
+        if let Some(reason) = data.get("reason").and_then(Value::as_str) {
+            text.push_str(&format!("\n原因：{reason}"));
+        }
+        return text;
+    }
+    let metrics = data.get("metrics").unwrap_or(&Value::Null);
+    let cpu = metrics
+        .get("cpu_percent")
+        .and_then(Value::as_f64)
+        .map(|value| format!("{value:.1}%"))
+        .unwrap_or_else(|| "—（首个采样点）".to_owned());
+    text.push_str(&format!(
+        "\n处理器：{cpu}（单核口径，可超 100%）\n内存：{}\n磁盘 I/O：读 {} · 写 {}",
+        metrics
+            .get("memory_bytes")
+            .and_then(Value::as_u64)
+            .map(format_bytes)
+            .unwrap_or_else(|| "—".to_owned()),
+        metrics
+            .get("disk_read_bytes")
+            .and_then(Value::as_u64)
+            .map(format_bytes)
+            .unwrap_or_else(|| "—".to_owned()),
+        metrics
+            .get("disk_written_bytes")
+            .and_then(Value::as_u64)
+            .map(format_bytes)
+            .unwrap_or_else(|| "—".to_owned()),
+    ));
+    if let Some(age) = metrics.get("age_ms").and_then(Value::as_i64) {
+        text.push_str(&format!(
+            "\n采样：{} · pid {} · 代次 {}",
+            age_label(age),
+            metrics.get("pid").and_then(Value::as_u64).unwrap_or(0),
+            metrics
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        ));
+    }
+    text
+}
+
+/// 字节数的紧凑人类可读形式（1024 进位，保留一位小数）。
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// 采样年龄。超过一秒不显示“0 秒前”，让用户看到真实的新鲜度。
+fn age_label(millis: i64) -> String {
+    let millis = millis.max(0);
+    if millis < 1_000 {
+        format!("{millis} 毫秒前")
+    } else if millis < 60_000 {
+        format!("{} 秒前", millis / 1_000)
+    } else {
+        format!("{} 分钟前", millis / 60_000)
+    }
 }
 
 /// Create/start/stop/pause/resume share one shape: a message plus the machine.
@@ -1549,5 +1642,83 @@ mod tests {
         );
         assert!(info.contains("尚未接入运行引擎"));
         assert!(info.contains("已关闭"));
+    }
+
+    /// 资源查询摘要：没有数值时只写原因，不打印 0%；有数值时带新鲜度。
+    #[test]
+    fn metrics_summary_keeps_missing_values_visible() {
+        let unavailable = summarize(
+            ControlOp::VmMetrics,
+            &json!({
+                "vm_id": "11111111-1111-4111-8111-111111111111",
+                "vm_name": "开发机",
+                "state": "stopped",
+                "available": false,
+                "reason_code": "not_running",
+                "reason": "虚拟机未运行；没有可归属的引擎进程，不提供资源数值",
+                "metrics": null,
+            }),
+        );
+        assert!(unavailable.contains("开发机"));
+        assert!(unavailable.contains("not_running"));
+        assert!(unavailable.contains("没有可归属的引擎进程"));
+        assert!(!unavailable.contains("0.0%"));
+
+        let live = summarize(
+            ControlOp::VmMetrics,
+            &json!({
+                "vm_id": "11111111-1111-4111-8111-111111111111",
+                "vm_name": "开发机",
+                "state": "running",
+                "available": true,
+                "reason": null,
+                "metrics": {
+                    "pid": 4321,
+                    "generation": 3,
+                    "sampled_at_ms": 1_000,
+                    "age_ms": 800,
+                    "cpu_percent": 12.34,
+                    "cpu_history_percent": [1.0, 12.34],
+                    "memory_bytes": 3_221_225_472u64,
+                    "disk_read_bytes": 4_194_304,
+                    "disk_written_bytes": 2_097_152,
+                },
+            }),
+        );
+        assert!(live.contains("12.3%"), "{live}");
+        assert!(live.contains("3.0 GiB"), "{live}");
+        assert!(live.contains("800 毫秒前"), "{live}");
+        assert!(live.contains("pid 4321"), "{live}");
+
+        // 计数器不可读时显示破折号，不能打印 0 B。
+        let unknown = summarize(
+            ControlOp::VmMetrics,
+            &json!({
+                "vm_id": "11111111-1111-4111-8111-111111111111",
+                "vm_name": "开发机",
+                "state": "running",
+                "available": true,
+                "reason": null,
+                "metrics": {
+                    "pid": 4321,
+                    "generation": 3,
+                    "paused": false,
+                    "sampled_at_ms": 1_000,
+                    "age_ms": 800,
+                    "cpu_percent": 0.0,
+                    "cpu_history_percent": [0.0],
+                    "memory_bytes": null,
+                    "disk_read_bytes": null,
+                    "disk_written_bytes": null,
+                },
+            }),
+        );
+        assert!(unknown.contains("处理器：0.0%"), "{unknown}");
+        assert!(unknown.contains("内存：—"), "{unknown}");
+        assert!(unknown.contains("读 — · 写 —"), "{unknown}");
+        assert!(
+            !unknown.contains("0 B"),
+            "unknown counters must not print 0 B: {unknown}"
+        );
     }
 }

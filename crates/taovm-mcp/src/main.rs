@@ -346,6 +346,7 @@ fn tool_catalog() -> Vec<Tool> {
                     | ControlOp::ControlStatus
                     | ControlOp::VmList
                     | ControlOp::VmGet
+                    | ControlOp::VmMetrics
                     | ControlOp::TaskList
                     | ControlOp::TaskGet
                     | ControlOp::ImageList
@@ -377,6 +378,9 @@ fn tool_description(op: ControlOp) -> String {
         }
         ControlOp::VmUpdate => {
             "。共享目录、固件、删除与缩小磁盘不在此接口范围：这些动作需要用户在管理器中单独确认。"
+        }
+        ControlOp::VmMetrics => {
+            "。只读；返回最近一次真实采样（pid、CPU 单核百分比、内存、磁盘 I/O 与年龄）。没有已核实会话时 `available=false` 并在 `reason` 说明原因，不返回 0 或旧值。采样只在工作台窗口打开时进行（前台 1 秒、后台 5 秒），窗口关闭即停止；本工具不会为查询临时启动采样。首个 CPU 采样点没有区间时 `cpu_percent` 为 null。"
         }
         ControlOp::TaskCancel => "。记录取消意图；执行器在安全检查点停止，不会强杀进程。",
         ControlOp::ImageList => {
@@ -482,7 +486,7 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
         | ControlOp::HostCapabilities
         | ControlOp::ControlStatus
         | ControlOp::VmList => object(json!({}), json!([])),
-        ControlOp::VmGet | ControlOp::VmPause | ControlOp::VmResume => {
+        ControlOp::VmGet | ControlOp::VmPause | ControlOp::VmResume | ControlOp::VmMetrics => {
             object(json!({"vm_id": vm_id}), json!(["vm_id"]))
         }
         ControlOp::VmCreate => object(
@@ -916,7 +920,7 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         | ControlOp::HostCapabilities
         | ControlOp::ControlStatus
         | ControlOp::VmList => args::decode_empty(arguments.clone()),
-        ControlOp::VmGet | ControlOp::VmPause | ControlOp::VmResume => {
+        ControlOp::VmGet | ControlOp::VmPause | ControlOp::VmResume | ControlOp::VmMetrics => {
             args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ())
         }
         ControlOp::VmCreate => args::decode::<args::CreateVmArgs>(arguments.clone()).map(|_| ()),

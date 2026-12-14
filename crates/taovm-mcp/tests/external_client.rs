@@ -1055,10 +1055,10 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 34 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
-    // P19d 的 5 项应用/窗口。这个数字是外部客户端实际看到的目录长度，必须与
-    // `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 34, "{names:?}");
+    // 35 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照 +
+    // P19d 的 5 项应用/窗口 + P11 的 1 项资源查询。这个数字是外部客户端实际看到
+    // 的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
+    assert_eq!(names.len(), 35, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1070,6 +1070,8 @@ fn external_cli_and_mcp_flow() {
         "vm_stop",
         "vm_pause",
         "vm_resume",
+        // P11：真实引擎进程资源采样（只读）。
+        "vm_metrics",
         "task_list",
         "task_get",
         "task_cancel",

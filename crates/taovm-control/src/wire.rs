@@ -357,6 +357,9 @@ pub enum ControlOp {
     VmStop,
     VmPause,
     VmResume,
+    // P11 资源监控：只读查询引擎进程的实际采样值。受信客户端可用它观察运行中的
+    // 机器；没有任何会话时返回明确原因，不用 0 或旧值填充。
+    VmMetrics,
     TaskList,
     TaskGet,
     TaskCancel,
@@ -388,7 +391,7 @@ pub enum ControlOp {
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -400,6 +403,7 @@ impl ControlOp {
         Self::VmStop,
         Self::VmPause,
         Self::VmResume,
+        Self::VmMetrics,
         Self::TaskList,
         Self::TaskGet,
         Self::TaskCancel,
@@ -439,6 +443,7 @@ impl ControlOp {
             Self::VmStop => "vm_stop",
             Self::VmPause => "vm_pause",
             Self::VmResume => "vm_resume",
+            Self::VmMetrics => "vm_metrics",
             Self::TaskList => "task_list",
             Self::TaskGet => "task_get",
             Self::TaskCancel => "task_cancel",
@@ -484,6 +489,7 @@ impl ControlOp {
                 | Self::ControlStatus
                 | Self::VmList
                 | Self::VmGet
+                | Self::VmMetrics
                 | Self::TaskList
                 | Self::TaskGet
                 | Self::ImageList
@@ -562,6 +568,9 @@ impl ControlOp {
             Self::VmStop => "请求正常关机；必须匹配运行代次",
             Self::VmPause => "请求暂停运行中的虚拟机",
             Self::VmResume => "请求继续已暂停的虚拟机",
+            Self::VmMetrics => {
+                "只读查询这台虚拟机引擎进程的 CPU、内存与磁盘 I/O（来自工作台后台真实采样；无会话时返回原因，不给 0）"
+            }
             Self::TaskList => "列出任务及状态，可按虚拟机过滤",
             Self::TaskGet => "读取单个任务的阶段、进度与取消状态",
             Self::TaskCancel => "记录取消意图，由执行器在安全检查点停止",

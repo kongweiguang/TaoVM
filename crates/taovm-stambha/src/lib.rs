@@ -14,7 +14,9 @@
 //! 7. `qmp` —— 有界长度、握手、id 匹配、事件、错误分类的真实 QMP 客户端；
 //! 8. `probe` —— 本次唯一允许的启动：无盘、无网络、无显示的后端探测；
 //! 9. `firmware`、`preview3` —— 官方 EFI/本机 AMD wire3 样本的只读区分，以及
-//!    preview.3 的已核对批准条目。
+//!    preview.3 的已核对批准条目；
+//! 10. `metrics` —— 按已核实的 pid + 启动时间读取 CPU、内存与磁盘 I/O（只读，
+//!     复用 `process` 的身份口径；不决定采样频率）。
 //!
 //! 依赖取舍：SHA-256 用 `sha2`、JSON 用 `serde_json`（重复字段/深度/尾随数据由本 crate
 //! 的 `json::parse_strict` 收紧）、进程身份用 `sysinfo`；本 crate **禁止 unsafe**，
@@ -32,6 +34,7 @@ pub mod integrity;
 pub mod json;
 pub mod lock;
 pub mod manifest;
+pub mod metrics;
 pub mod plan;
 pub mod policy;
 pub mod preview3;

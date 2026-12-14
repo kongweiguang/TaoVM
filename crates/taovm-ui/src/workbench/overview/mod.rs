@@ -1079,34 +1079,7 @@ impl Workbench {
             .into_any_element()
         };
 
-        let resources = components::card(cx)
-            .child(
-                components::card_header(cx, "资源监控").child(components::effect_badge(
-                    cx,
-                    taovm_domain::ChangeEffect::NextStart,
-                )),
-            )
-            .child(
-                v_flex()
-                    .px_4()
-                    .pb_3()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("暂无可显示的资源数据"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "安装系统后可显示资源占用；\
-                                 当前不显示示例数据。",
-                            ),
-                    ),
-            );
+        let resources = self.render_metrics_card(machine, cx, metrics);
 
         let apps = self.render_apps_card(machine, cx);
 
@@ -1143,6 +1116,453 @@ impl Workbench {
                 .into_any_element()
         }
     }
+
+    /// 资源监控卡：三列指标 + CPU 迷你图，紧凑到不抢首屏。
+    ///
+    /// 设计约束（与 DESIGN.md 4.2 一致）：
+    /// - 只显示引擎进程的真实计数，不画来宾内部占用，也不放示例数据；
+    /// - 没有有效会话时只说明原因；首个 CPU 点显示“—”；不可用原因不清空成 0；
+    /// - 窄窗三列改为纵向堆叠，折叠后是一行摘要；折叠状态写回偏好。
+    ///
+    /// 视图不做 I/O：值来自 `self.metrics`（心跳从后端缓存取得），点击
+    /// 只在内存里切换展开状态。
+    fn render_metrics_card(
+        &mut self,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+        metrics: LayoutMetrics,
+    ) -> AnyElement {
+        use taovm_application::MetricsReading;
+
+        let machine_id = machine.id();
+        let spec = machine.spec();
+        let linux = spec.guest.family == taovm_domain::GuestFamily::Linux;
+        // 只接受属于这台机器、当前代次且在运行范围内的采样；上一台/上一代的
+        // 数字即使在心跳间隙也不会被误画到当前页面。
+        //
+        // Ubuntu 会话不写领域生命周期，因此 Linux 来宾不靠 `machine.state()`
+        // 也不靠一次性的 `ubuntu` 面板状态判定：缓存样本只会在后端确认
+        // 许可/引擎仍在运行时存在，会话停止后的下一次心跳会把它清掉。
+        let sample = self.metrics.sample().filter(|sample| {
+            sample.machine_id == machine_id
+                && model::metrics_sample_visible(
+                    linux,
+                    machine.state().is_active(),
+                    machine.session_generation(),
+                    sample.generation,
+                )
+        });
+        let expanded = self.metrics_expanded;
+        let now = now();
+        let foreground = self.window_active;
+        // 暂停事实：正常运行取领域状态；Ubuntu 取引擎观察随样本到达的 paused。
+        let paused = model::metrics_is_paused(
+            machine.state() == taovm_domain::LifecycleState::Paused,
+            sample,
+        );
+        let reading = sample.map(|sample| &sample.reading);
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .pt_3()
+            .pb_1()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child("资源监控"),
+                    )
+                    .child(metrics_badge(
+                        cx,
+                        foreground,
+                        paused,
+                        machine.state().is_active(),
+                        reading,
+                    )),
+            )
+            .child(
+                Button::new(format!("metrics-toggle-{}", machine_id.canonical()))
+                    .ghost()
+                    .compact()
+                    .icon(if expanded {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .accessibility_label(if expanded {
+                        "折叠资源监控"
+                    } else {
+                        "展开资源监控"
+                    })
+                    .tooltip(if expanded {
+                        "折叠为一行摘要；选择会被记住"
+                    } else {
+                        "展开三列指标与迷你图"
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| this.toggle_metrics(cx))),
+            );
+
+        let body = if !expanded {
+            v_flex()
+                .px_4()
+                .pb_3()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(model::metrics_compact_line(sample, now)),
+                )
+                .into_any_element()
+        } else {
+            match reading {
+                Some(MetricsReading::Usage {
+                    cpu_percent,
+                    memory_bytes,
+                    disk_read_bytes,
+                    disk_written_bytes,
+                    cpu_history,
+                }) => {
+                    let memory_fraction = (*memory_bytes)
+                        .map(|bytes| model::metrics_memory_fraction(bytes, spec.memory_mib))
+                        .unwrap_or(0.0);
+                    let memory_value = model::metrics_counter_label(*memory_bytes);
+                    let memory_hint = match memory_bytes {
+                        Some(_) => format!(
+                            "上限 {} · {}%",
+                            model::memory_gib_label(spec.memory_mib),
+                            (memory_fraction * 100.0).round()
+                        ),
+                        None => "系统未提供可读的内存计数".to_owned(),
+                    };
+                    let disk_hint = if disk_read_bytes.is_none() && disk_written_bytes.is_none() {
+                        "系统未提供可读的磁盘 I/O 计数".to_owned()
+                    } else {
+                        format!(
+                            "写 {} · 自引擎启动累计",
+                            model::metrics_counter_label(*disk_written_bytes)
+                        )
+                    };
+                    let cpu = metric_column(
+                        cx,
+                        IconName::Cpu,
+                        "处理器",
+                        model::metrics_cpu_label(*cpu_percent),
+                        format!("{} 核 · 单核口径", spec.cpu_count),
+                        cpu_sparkline(cx, cpu_history, spec.cpu_count),
+                    );
+                    let memory = metric_column(
+                        cx,
+                        IconName::MemoryStick,
+                        "内存",
+                        memory_value,
+                        memory_hint,
+                        memory_meter(cx, memory_fraction),
+                    );
+                    let disk = metric_column(
+                        cx,
+                        IconName::HardDrive,
+                        "磁盘 I/O",
+                        format!("读 {}", model::metrics_counter_label(*disk_read_bytes)),
+                        disk_hint,
+                        disk_meter(cx, *disk_read_bytes, *disk_written_bytes),
+                    );
+                    let columns = if metrics.narrow {
+                        v_flex()
+                            .w_full()
+                            .gap_3()
+                            .child(cpu)
+                            .child(memory)
+                            .child(disk)
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .w_full()
+                            .items_stretch()
+                            .gap_4()
+                            .child(cpu)
+                            .child(metric_divider(cx))
+                            .child(memory)
+                            .child(metric_divider(cx))
+                            .child(disk)
+                            .into_any_element()
+                    };
+                    let sampled_at = sample.map(|value| value.sampled_at).unwrap_or(now);
+                    let pid = sample.map(|value| value.pid).unwrap_or(0);
+                    v_flex()
+                        .w_full()
+                        .px_4()
+                        .pb_3()
+                        .gap_2()
+                        .child(columns)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "采样 {} · pid {pid} · 仅显示引擎进程计数，不读取来宾内部",
+                                    model::metrics_age_label(sampled_at, now),
+                                )),
+                        )
+                        .into_any_element()
+                }
+                Some(MetricsReading::Unavailable { reason }) => v_flex()
+                    .w_full()
+                    .px_4()
+                    .pb_3()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().warning)
+                            .child(reason.message()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("数值已清除；刷新状态后会按新会话重新采样，不会沿用旧读数。"),
+                    )
+                    .into_any_element(),
+                None => v_flex()
+                    .w_full()
+                    .px_4()
+                    .pb_3()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().foreground)
+                            .child(if machine.state().is_active() {
+                                "正在等待首个采样点"
+                            } else {
+                                "暂无可显示的资源数据"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if machine.state().is_active() {
+                                "前台每秒、后台每 5 秒采样；首个采样点不显示 CPU 百分比。"
+                            } else {
+                                "没有已核实的运行会话或尚未完成首个采样；没有有效会话时不显示示例数据。"
+                            }),
+                    )
+                    .into_any_element(),
+            }
+        };
+
+        components::card(cx)
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+}
+
+/// 资源卡的状态徽标：文字必须存在，颜色只作辅助。
+fn metrics_badge(
+    cx: &App,
+    foreground: bool,
+    paused: bool,
+    active: bool,
+    reading: Option<&taovm_application::MetricsReading>,
+) -> Div {
+    use taovm_application::MetricsReading;
+    let (color, text) = match reading {
+        Some(MetricsReading::Usage { .. }) => {
+            let color = if paused {
+                cx.theme().warning
+            } else {
+                cx.theme().success
+            };
+            let cadence = if foreground {
+                "实时 · 1 秒"
+            } else {
+                "后台 · 5 秒"
+            };
+            (
+                color,
+                if paused {
+                    "已暂停 · 仍在采样"
+                } else {
+                    cadence
+                },
+            )
+        }
+        Some(MetricsReading::Unavailable { .. }) => (cx.theme().warning, "无读数"),
+        // 没有样本时不能把“已关机/无会话”说成“等待采样”。
+        None if active => (cx.theme().muted_foreground, "等待采样"),
+        None => (cx.theme().muted_foreground, "无数据"),
+    };
+    h_flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_0p5()
+        .rounded(px(999.))
+        .bg(color.alpha(0.12))
+        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
+        .child(div().text_size(px(11.)).text_color(color).child(text))
+}
+
+/// 一列指标：图标 + 标签、主值、说明与一个 22px 的图形。
+///
+/// 固定图形高度是为了让三列底部对齐；窄窗堆叠时同样保持同一节奏。
+fn metric_column(
+    cx: &App,
+    icon: IconName,
+    label: &'static str,
+    value: String,
+    hint: String,
+    chart: AnyElement,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w(px(120.))
+        .gap_1()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Icon::new(icon)
+                        .size(px(12.))
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(19.))
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(value),
+        )
+        .child(chart)
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .child(hint),
+        )
+}
+
+/// 列间分隔线。宽度固定 1px，不参与平均分配。
+fn metric_divider(cx: &App) -> Div {
+    div().w(px(1.)).flex_shrink_0().bg(cx.theme().border)
+}
+
+/// CPU 迷你图。只用真实采样点；没有历史时画一条基线，不画编造的小柱子。
+fn cpu_sparkline(cx: &App, history: &[f32], vcpus: u16) -> AnyElement {
+    let mut line = h_flex()
+        .w_full()
+        .h(px(22.))
+        .items_end()
+        .gap(px(1.))
+        .overflow_hidden();
+    if history.is_empty() {
+        line = line.child(
+            div()
+                .w_full()
+                .h(px(2.))
+                .rounded(px(1.))
+                .bg(cx.theme().border),
+        );
+    } else {
+        for point in history
+            .iter()
+            .rev()
+            .take(taovm_application::METRICS_HISTORY_LEN)
+            .rev()
+        {
+            let fraction = model::metrics_cpu_fraction(Some(*point), vcpus);
+            line = line.child(
+                div()
+                    .flex_1()
+                    .min_w(px(1.))
+                    .h(px(3.0 + fraction * 19.0))
+                    .rounded(px(1.))
+                    .bg(cx.theme().ring.alpha(0.2 + fraction * 0.65)),
+            );
+        }
+    }
+    line.into_any_element()
+}
+
+/// 内存占比条。没有上限（异常数据）时保持空轨道，不推断容量。
+fn memory_meter(cx: &App, fraction: f32) -> AnyElement {
+    let fraction = fraction.clamp(0.0, 1.0);
+    h_flex()
+        .w_full()
+        .h(px(22.))
+        .items_center()
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(cx.theme().muted)
+                .child(
+                    div()
+                        .h_full()
+                        .w(::gpui::relative(fraction))
+                        .rounded(px(2.))
+                        .bg(if fraction >= 0.9 {
+                            cx.theme().warning
+                        } else {
+                            cx.theme().success
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 累计读写构成条。两段都按真实字节比例分配；总数为 0 或计数不可读时只留空轨道。
+fn disk_meter(cx: &App, read: Option<u64>, written: Option<u64>) -> AnyElement {
+    let read_bytes = read.unwrap_or(0);
+    let written_bytes = written.unwrap_or(0);
+    let total = read_bytes.saturating_add(written_bytes);
+    let read_fraction = if total == 0 {
+        0.0
+    } else {
+        read_bytes as f32 / total as f32
+    };
+    let mut track = h_flex()
+        .w_full()
+        .h(px(4.))
+        .rounded(px(2.))
+        .overflow_hidden()
+        .bg(cx.theme().muted);
+    if total > 0 {
+        track = track
+            .child(
+                div()
+                    .h_full()
+                    .w(::gpui::relative(read_fraction))
+                    .bg(cx.theme().ring),
+            )
+            .child(div().h_full().flex_1().bg(cx.theme().warning.alpha(0.75)));
+    }
+    h_flex()
+        .w_full()
+        .h(px(22.))
+        .items_center()
+        .child(track)
+        .into_any_element()
 }
 
 /// Ubuntu 会话期间的页头状态徽标：领域状态仍是“已关机”，但运行事实必须显示。

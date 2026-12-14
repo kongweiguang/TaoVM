@@ -7,7 +7,11 @@
 //! but it must not reimplement these rules in a callback.
 
 use ::gpui::{Pixels, Size, px};
-use taovm_application::{MachineSort, WorkbenchPreferences};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use taovm_application::{MachineMetrics, MachineSort, MetricsReading, WorkbenchPreferences};
 use taovm_domain::{
     ChangeEffect, ConfigChange, ConfigField, ConfigValue, DisplayMode, Machine, MachineId,
     MachineSpec, NetworkMode, Timestamp,
@@ -659,6 +663,245 @@ pub fn memory_gib_label(mib: u64) -> String {
     }
 }
 
+/// 资源卡的字节文案。
+///
+/// 为什么单独写：进程指标是字节数，卡片空间很小；同一个值在折叠行、三列指标与
+/// 其它界面必须一致。按 1024 进位与 `memory_gib_label` 的 GB 口径保持一致，
+/// 避免同一台机器在“内存”配置行与资源卡显示两种单位。
+pub fn metrics_bytes_label(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("{bytes} B");
+    }
+    // 大数不显示多余小数，小数保留足够精度；单位只有 5 档，不需要科学计数。
+    if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else if value >= 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+/// CPU 文案。`None` 表示该进程的第一个采样点没有区间，显示破折号而不是 0%。
+pub fn metrics_cpu_label(percent: Option<f32>) -> String {
+    match percent.filter(|value| value.is_finite() && *value >= 0.0) {
+        Some(value) if value >= 100.0 => format!("{value:.0}%"),
+        Some(value) => format!("{value:.1}%"),
+        None => "—".to_owned(),
+    }
+}
+
+/// CPU 迷你图高度比例：单核百分比对整机逻辑核数的占比，限制在 0..=1。
+///
+/// 为什么不直接按 100% 归一：一台 8 核虚拟机跑满时进程 CPU 可达 800%，按 100%
+/// 归一会让曲线长期顶格；按 vCPU 总数归一才能看出“还剩多少余量”。
+pub fn metrics_cpu_fraction(percent: Option<f32>, vcpus: u16) -> f32 {
+    let Some(percent) = percent.filter(|value| value.is_finite() && *value >= 0.0) else {
+        return 0.0;
+    };
+    let capacity = 100.0 * f32::from(vcpus.max(1));
+    (percent / capacity).clamp(0.0, 1.0)
+}
+
+/// 可读性未知的计数显示为破折号，而不是 0 B。
+///
+/// `None` 的语义是“系统没提供可读的计数”（见采样适配器）；把它渲染成 0 B
+/// 会让界面看起来像“进程没有任何占用”，与实测事实相反。
+pub fn metrics_counter_label(value: Option<u64>) -> String {
+    value
+        .map(metrics_bytes_label)
+        .unwrap_or_else(|| "—".to_owned())
+}
+
+/// 内存占配置上限的比例；超出上限（来宾超分或统计口径）时仍按满格显示。
+pub fn metrics_memory_fraction(bytes: u64, memory_mib: u64) -> f32 {
+    if memory_mib == 0 {
+        return 0.0;
+    }
+    let capacity = memory_mib.saturating_mul(1024 * 1024);
+    (bytes as f64 / capacity as f64).clamp(0.0, 1.0) as f32
+}
+
+/// 采样年龄。与 `relative_time` 分开：资源值的新鲜度以秒计，不能显示“刚刚”
+/// 而实际是 50 秒前的读数。
+pub fn metrics_age_label(observed_at: Timestamp, now: Timestamp) -> String {
+    let delta = now.millis().saturating_sub(observed_at.millis()).max(0);
+    if delta < 1_000 {
+        "刚刚".to_owned()
+    } else if delta < 60_000 {
+        format!("{} 秒前", delta / 1_000)
+    } else if delta < 3_600_000 {
+        format!("{} 分钟前", delta / 60_000)
+    } else {
+        "1 小时前以上".to_owned()
+    }
+}
+
+/// 折叠成一行时的摘要。没有数值时只写原因，绝不用 0 或旧值填充。
+pub fn metrics_compact_line(metrics: Option<&MachineMetrics>, now: Timestamp) -> String {
+    let Some(metrics) = metrics else {
+        return "暂无采样：虚拟机未运行，或工作台尚未取得首个采样点".to_owned();
+    };
+    match &metrics.reading {
+        MetricsReading::Unavailable { reason } => reason.message().to_owned(),
+        MetricsReading::Usage {
+            cpu_percent,
+            memory_bytes,
+            disk_read_bytes,
+            disk_written_bytes,
+            ..
+        } => format!(
+            "CPU {} · 内存 {} · 磁盘 读 {} / 写 {} · {}",
+            metrics_cpu_label(*cpu_percent),
+            metrics_counter_label(*memory_bytes),
+            metrics_counter_label(*disk_read_bytes),
+            metrics_counter_label(*disk_written_bytes),
+            metrics_age_label(metrics.sampled_at, now),
+        ),
+    }
+}
+
+/// 打开资源卡时的展开状态。
+///
+/// 用户显式选择（`Some`）永远优先，包括窄窗/低高度窗口；只有从未选择过
+/// （旧偏好文件或全新数据根）才按布局自动折叠。把默认值和用户选择分开，
+/// 才能避免“1280×800@150% 下展开一次，下次启动又被强制折叠”的回归。
+pub fn metrics_expanded_on_open(preference: Option<bool>, compact_layout: bool) -> bool {
+    preference.unwrap_or(!compact_layout)
+}
+
+/// 资源卡是否采用这个样本。
+///
+/// - 只接受当前代次（`expected_generation` 为 `None` 表示领域不记录代次，例如 Ubuntu）；
+/// - Linux 来宾不依赖领域生命周期：Ubuntu 会话不写领域状态，样本存在本身就表示
+///   后端仍确认许可/引擎在运行，会话停止后下一次心跳会把样本清掉；
+/// - 其他系统要求领域状态仍在运行范围内。
+///
+/// 这个判定不再读 `ubuntu` 面板的一次性状态；用 CLI/MCP 暂停或来宾自行关机后，
+/// 卡片随缓存的样本（以及随样本到达的 `paused`）变化。
+pub fn metrics_sample_visible(
+    linux: bool,
+    domain_active: bool,
+    expected_generation: Option<u64>,
+    sample_generation: u64,
+) -> bool {
+    let generation_ok =
+        expected_generation.map_or(linux, |generation| generation == sample_generation);
+    (domain_active || linux) && generation_ok
+}
+
+/// 资源卡是否显示“已暂停”。领域状态描述正常运行的暂停；Ubuntu 会话不写领域
+/// 状态，暂停事实来自引擎观察（随缓存样本的 `paused` 字段到达）。
+pub fn metrics_is_paused(domain_paused: bool, sample: Option<&MachineMetrics>) -> bool {
+    domain_paused || sample.is_some_and(|metrics| metrics.paused)
+}
+
+/// 资源卡在窗口层的关闭闸门与最近样本。
+///
+/// 为什么单独成一个类型：心跳任务在后台线程检查停止标记、在 UI 线程写回样本；
+/// 关窗（包括未保存草稿确认框里的“放弃并退出”）后，不仅不再发起新一轮采样，
+/// 已经发起、晚到的在途采样结果也必须被拒绝写入。把这个判断集中在这里，才能
+/// 不用真实窗口就固定“关窗后不可再采样、不可再回写”的行为。
+#[derive(Debug)]
+pub struct MetricsPanelState {
+    stop: Arc<AtomicBool>,
+    sample: Option<MachineMetrics>,
+}
+
+impl Default for MetricsPanelState {
+    /// 新窗口：未停止，还没有任何样本。
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetricsPanelState {
+    /// 创建一个可采样的资源卡状态。
+    pub fn new() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            sample: None,
+        }
+    }
+
+    /// 共享给心跳任务的停止标记（后台线程只读）。
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    /// 是否已请求停止采样（正常关窗或“放弃并退出”）。
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// 关窗：置停止标记并立即清掉视图样本。可重复调用。
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.sample = None;
+    }
+
+    /// 当前样本（只读）；已停止后总是 `None`。
+    pub fn sample(&self) -> Option<&MachineMetrics> {
+        self.sample.as_ref()
+    }
+
+    /// 是否仍允许发起采样/拉取（心跳与聚焦补采在异步调用前后都检查它）。
+    pub fn sampling_allowed(&self) -> bool {
+        !self.is_stopped()
+    }
+
+    /// 应用一次样本或缓存读取结果；已停止时一律拒绝并返回 `false`。
+    /// 返回 `true` 表示值发生变化，调用方需要重绘。
+    pub fn apply_sample(&mut self, sample: Option<MachineMetrics>) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        if self.sample == sample {
+            return false;
+        }
+        self.sample = sample;
+        true
+    }
+}
+
+/// 合并一次“读取缓存”的结果，避免乱序的后台读取把界面状态改回去。
+///
+/// 规则：
+/// - 只接受仍然选中的机器（调用方已按此过滤时返回恒等）；
+/// - 同一台机器的新样本更旧时不覆盖；
+/// - 空的读取结果只在“当前缓存属于另一台机器”时清空，否则保留已有样本，
+///   等下一次心跳给出权威结果。
+///
+/// 为什么需要它：切换机器/标签会立即发起一次缓存读取，而周期心跳也在更新
+/// 同一个字段；先发后到的旧读取可能把新值覆盖成旧值或 `None`。
+pub fn merge_metrics_pull(
+    current: Option<&MachineMetrics>,
+    incoming: Option<MachineMetrics>,
+    selected: MachineId,
+) -> Option<MachineMetrics> {
+    let current = current.filter(|metrics| metrics.machine_id == selected);
+    // 不属于选中机器的读取结果一律丢弃：它只能来自已经过期的请求。
+    let incoming = incoming.filter(|metrics| metrics.machine_id == selected);
+    match (current, incoming) {
+        (Some(existing), Some(new)) => {
+            if existing.sampled_at > new.sampled_at {
+                Some(existing.clone())
+            } else {
+                Some(new)
+            }
+        }
+        (Some(existing), None) => Some(existing.clone()),
+        (None, incoming) => incoming,
+    }
+}
+
 /// File name for compact notices. The view never needs to parse a path to show
 /// which file was dropped; it must not derive version information from it either,
 /// so this helper deliberately returns only the final component.
@@ -1228,5 +1471,249 @@ mod tests {
             relative_time(Timestamp::from_millis(1_000), Timestamp::from_millis(2_000)),
             "刚刚"
         );
+    }
+    /// 资源卡的单位、比例与“无数据”文案。重点锁住两点：
+    /// 1. 首个 CPU 点没有区间时显示“—”，不是 0%；
+    /// 2. 不可用原因不做成数值，折叠行也不能出现 0 B。
+    #[test]
+    fn resource_metric_labels_keep_unknowns_unknown() {
+        assert_eq!(metrics_bytes_label(0), "0 B");
+        assert_eq!(metrics_bytes_label(512), "512 B");
+        assert_eq!(metrics_bytes_label(4 * 1024), "4.00 KB");
+        assert_eq!(metrics_bytes_label(64 * 1024 * 1024), "64.0 MB");
+        assert_eq!(metrics_bytes_label(3 * 1024 * 1024 * 1024), "3.00 GB");
+
+        assert_eq!(metrics_cpu_label(None), "—");
+        assert_eq!(metrics_cpu_label(Some(12.34)), "12.3%");
+        assert_eq!(metrics_cpu_label(Some(213.0)), "213%");
+        assert_eq!(metrics_cpu_label(Some(f32::NAN)), "—");
+        assert_eq!(metrics_cpu_label(Some(-1.0)), "—");
+
+        // 8 核跑满 200% 只占四分之一余量；单核 50% 在 4 核上占八分之一。
+        assert!((metrics_cpu_fraction(Some(200.0), 8) - 0.25).abs() < 1e-6);
+        assert!((metrics_cpu_fraction(Some(50.0), 4) - 0.125).abs() < 1e-6);
+        assert_eq!(metrics_cpu_fraction(Some(900.0), 8), 1.0);
+        assert_eq!(metrics_cpu_fraction(None, 8), 0.0);
+        assert!((metrics_memory_fraction(4 * 1024 * 1024 * 1024, 8_192) - 0.5).abs() < 1e-6);
+        assert_eq!(metrics_memory_fraction(1, 0), 0.0);
+
+        let sampled_at = Timestamp::from_millis(1_000);
+        assert_eq!(
+            metrics_age_label(sampled_at, Timestamp::from_millis(1_500)),
+            "刚刚"
+        );
+        assert_eq!(
+            metrics_age_label(sampled_at, Timestamp::from_millis(9_000)),
+            "8 秒前"
+        );
+        assert_eq!(
+            metrics_age_label(sampled_at, Timestamp::from_millis(121_000)),
+            "2 分钟前"
+        );
+
+        let metrics = MachineMetrics {
+            machine_id: MachineId::new_v4(),
+            generation: 2,
+            pid: 4321,
+            paused: false,
+            sampled_at,
+            reading: MetricsReading::Usage {
+                cpu_percent: Some(24.5),
+                memory_bytes: Some(3 * 1024 * 1024 * 1024),
+                disk_read_bytes: Some(2048),
+                disk_written_bytes: Some(4096),
+                cpu_history: vec![1.0, 24.5],
+            },
+        };
+        let line = metrics_compact_line(Some(&metrics), Timestamp::from_millis(3_000));
+        assert!(line.contains("CPU 24.5%"), "{line}");
+        assert!(line.contains("3.00 GB"), "{line}");
+        assert!(line.contains("2 秒前"), "{line}");
+
+        let unavailable = MachineMetrics {
+            reading: MetricsReading::Unavailable {
+                reason: taovm_application::MetricsUnavailable::IdentityMismatch,
+            },
+            ..metrics
+        };
+        let line = metrics_compact_line(Some(&unavailable), Timestamp::from_millis(3_000));
+        assert!(line.contains("复用"), "{line}");
+        assert!(!line.contains("0 B"), "no placeholder values: {line}");
+        assert!(metrics_compact_line(None, sampled_at).contains("暂无采样"));
+    }
+
+    /// 切换机器/标签会立即读一次缓存，周期心跳也在写同一字段；乱序返回的旧
+    /// 读取不能把新样本改回去，也不能把上一台机器的值留在新页面上。
+    #[test]
+    fn metrics_pulls_merge_without_regressing() {
+        let id = MachineId::new_v4();
+        let other = MachineId::new_v4();
+        let base = MachineMetrics {
+            machine_id: id,
+            generation: 1,
+            pid: 77,
+            paused: false,
+            sampled_at: Timestamp::from_millis(2_000),
+            reading: MetricsReading::Unavailable {
+                reason: taovm_application::MetricsUnavailable::NotRunning,
+            },
+        };
+        let mut older = base.clone();
+        older.sampled_at = Timestamp::from_millis(1_000);
+        let mut newer = base.clone();
+        newer.sampled_at = Timestamp::from_millis(3_000);
+
+        assert_eq!(
+            merge_metrics_pull(Some(&base), Some(older), id)
+                .unwrap()
+                .sampled_at,
+            base.sampled_at,
+            "an older read must not replace a newer sample"
+        );
+        assert_eq!(
+            merge_metrics_pull(Some(&base), Some(newer), id)
+                .unwrap()
+                .sampled_at,
+            Timestamp::from_millis(3_000)
+        );
+        assert!(
+            merge_metrics_pull(Some(&base), None, id).is_some(),
+            "a stale empty read must not clear the current sample"
+        );
+        assert!(
+            merge_metrics_pull(Some(&base), None, other).is_none(),
+            "switching machines must drop the previous value"
+        );
+        let foreign = MachineMetrics {
+            machine_id: other,
+            ..base.clone()
+        };
+        assert!(
+            merge_metrics_pull(None, Some(foreign), id).is_none(),
+            "a result for another machine is not this machine's value"
+        );
+    }
+
+    /// 读不到的内存/磁盘计数显示破折号，折叠行也不能把它们写成 0 B；暂停状态
+    /// 合并领域事实与引擎观察，不依赖一次性 UI 面板状态。
+    #[test]
+    fn unknown_counters_and_paused_state_are_rendered_honestly() {
+        let id = MachineId::new_v4();
+        assert_eq!(metrics_counter_label(None), "—");
+        assert_eq!(metrics_counter_label(Some(0)), "0 B");
+
+        let unknown = MachineMetrics {
+            machine_id: id,
+            generation: 1,
+            pid: 9,
+            paused: false,
+            sampled_at: Timestamp::from_millis(1_000),
+            reading: MetricsReading::Usage {
+                cpu_percent: Some(2.0),
+                memory_bytes: None,
+                disk_read_bytes: None,
+                disk_written_bytes: None,
+                cpu_history: vec![2.0],
+            },
+        };
+        let line = metrics_compact_line(Some(&unknown), Timestamp::from_millis(2_000));
+        assert!(line.contains("CPU 2.0%"), "{line}");
+        assert!(line.contains("内存 —"), "{line}");
+        assert!(line.contains("读 — / 写 —"), "{line}");
+        assert!(
+            !line.contains("0 B"),
+            "unknown counters must not become 0 B: {line}"
+        );
+
+        let mut paused = unknown.clone();
+        paused.paused = true;
+        assert!(
+            metrics_is_paused(false, Some(&paused)),
+            "the engine observation is authoritative when the domain does not track the session"
+        );
+        assert!(metrics_is_paused(true, Some(&unknown)));
+        assert!(!metrics_is_paused(false, Some(&unknown)));
+    }
+
+    /// 资源卡采纳样本的条件：Linux 不靠领域状态（Ubuntu 不写它），但代次必须
+    /// 一致；非 Linux 在停止/崩溃后即使缓存还有旧样本也不能再画。
+    #[test]
+    fn metrics_sample_visibility_follows_lifecycle_without_stale_ui_state() {
+        // Ubuntu 运行中：领域状态仍是已关机（active=false），从未记录代次。
+        assert!(metrics_sample_visible(true, false, None, 0));
+        // 非 Linux 的已关机/崩溃：旧样本不可见。
+        assert!(!metrics_sample_visible(false, false, Some(3), 3));
+        assert!(metrics_sample_visible(false, true, Some(3), 3));
+        // 重启换代：上一代的样本不画到新会话上。
+        assert!(!metrics_sample_visible(false, true, Some(4), 3));
+        assert!(!metrics_sample_visible(false, true, None, 0));
+    }
+
+    /// 用户的显式折叠选择永远优先于布局；只有从未选择过才按窗口自动折叠。
+    #[test]
+    fn metrics_expansion_prefers_an_explicit_user_choice() {
+        // 窄窗/低高度首次打开自动折叠（1280×800@150% 逻辑高 < 780 也属于这一类）。
+        assert!(!metrics_expanded_on_open(None, true));
+        assert!(metrics_expanded_on_open(None, false));
+        // 用户在窄窗里显式展开后，下次启动不被布局覆盖。
+        assert!(metrics_expanded_on_open(Some(true), true));
+        // 用户在宽窗里显式折叠后，下次启动不被布局覆盖。
+        assert!(!metrics_expanded_on_open(Some(false), false));
+    }
+
+    /// 关窗（含“放弃并退出”）后：停止标记对外可见，在途采样/拉取的结果一律
+    /// 拒绝回写，避免关闭中的窗口又出现新的资源值或发起下一轮采样。
+    #[test]
+    fn closed_window_metrics_rejects_late_samples_and_blocks_sampling() {
+        let id = MachineId::new_v4();
+        let sample = MachineMetrics {
+            machine_id: id,
+            generation: 1,
+            pid: 4321,
+            paused: false,
+            sampled_at: Timestamp::from_millis(1_000),
+            reading: MetricsReading::Unavailable {
+                reason: taovm_application::MetricsUnavailable::NotRunning,
+            },
+        };
+        let mut state = MetricsPanelState::new();
+        assert!(state.sampling_allowed());
+        assert!(!state.is_stopped());
+        assert!(
+            state.apply_sample(Some(sample.clone())),
+            "first sample applies"
+        );
+        assert!(
+            !state.apply_sample(Some(sample.clone())),
+            "identical sample needs no redraw"
+        );
+        assert_eq!(state.sample(), Some(&sample));
+
+        // 模拟正常关窗与“放弃并退出”共用的停止入口。
+        state.stop();
+        assert!(state.is_stopped());
+        assert!(
+            !state.sampling_allowed(),
+            "no new beat/pull may start after close"
+        );
+        assert!(
+            state.sample().is_none(),
+            "closing drops the view sample immediately"
+        );
+        // 在途采样晚到：必须被丢弃，且不会重新变成可见/可采样。
+        assert!(
+            !state.apply_sample(Some(sample)),
+            "late in-flight sample is rejected"
+        );
+        assert!(state.sample().is_none());
+        assert!(!state.sampling_allowed());
+        // 心跳任务拿到的共享标记同样为 true。
+        assert!(
+            state.stop_flag().load(std::sync::atomic::Ordering::Acquire),
+            "the background heartbeat must observe the stop"
+        );
+        // 重复关窗是幂等的。
+        state.stop();
+        assert!(state.is_stopped());
     }
 }

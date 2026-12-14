@@ -181,6 +181,12 @@ pub struct WorkbenchPreferences {
     /// partial file is deleted only after its sidecar proves ownership.
     #[serde(default)]
     pub paused_downloads: Vec<PausedDownload>,
+    /// 资源监控卡片是否展开。`None` 表示用户尚未表达偏好：首次打开按窗口尺寸
+    /// 自动折叠（窄窗降级为一行摘要）；`Some(true/false)` 是用户显式选择，
+    /// 之后无论窗口尺寸如何都以它为准。不能用普通布尔值加布局重算来区分
+    /// 默认值和显式展开，那会把窄窗里的用户选择覆盖掉。
+    #[serde(default)]
+    pub metrics_expanded: Option<bool>,
 }
 
 impl Default for WorkbenchPreferences {
@@ -202,6 +208,7 @@ impl Default for WorkbenchPreferences {
             generation: 0,
             host_probe: HostProbeRequest::default(),
             paused_downloads: Vec::new(),
+            metrics_expanded: None,
         }
     }
 }
@@ -637,6 +644,33 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// Reconcile a machine whose state is waiting for engine confirmation.
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError>;
+
+    /// 采样一次所有“有已核实引擎身份”的虚拟机并写回内存缓存。
+    ///
+    /// 契约：
+    /// - 由工作台窗口的心跳在后台执行器调用（前台 1 秒、后台 5 秒）；调用方
+    ///   不保证单飞，实现必须用唯一采样器串行化；
+    /// - `foreground` 只决定节流频率，不决定是否采样；目标集合由实现从引擎
+    ///   持久化事实推出，调用方无法传入“要采哪台机器”，也就无法跳过硬核；
+    /// - 无已核实会话时不采样、不产生值，更不得返回上一台进程的数字；
+    /// - 只写进程内缓存，不落盘、不改机器状态。
+    ///
+    /// 默认实现为空：没有采样适配器的测试替身不应被迫实现一个它不拥有的能力；
+    /// 生产装配必须覆盖它，否则 `machine_metrics` 永远没有值（可见地失败）。
+    fn refresh_machine_metrics(&self, _foreground: bool) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// 读取一台机器最近一次真实采样；没有有效会话或尚未采样时返回 `None`。
+    ///
+    /// 契约：只读缓存，不触发新采样、不启动进程。调用方必须把 `None` 当成
+    /// “没有数据”而不是 0；实现必须按当前会话代次过滤，不能返回上一代的读数。
+    fn machine_metrics(
+        &self,
+        _id: MachineId,
+    ) -> Result<Option<crate::MachineMetrics>, ServiceError> {
+        Ok(None)
+    }
 
     /// 释放一个无法在界面内结算的意图态（启动/暂停/继续/关机等待确认）。
     ///
@@ -1815,6 +1849,32 @@ mod tests {
         assert_eq!(preferences.appearance, AppearanceMode::System);
         assert!(!preferences.sidebar_collapsed);
         assert!(preferences.host_probe.inspects_no_asset());
+        assert_eq!(
+            preferences.metrics_expanded, None,
+            "no explicit choice until the user toggles the card"
+        );
+    }
+
+    /// 旧偏好文件没有 `metrics_expanded` 时必须读成 `None`（由布局自动决定首次
+    /// 展开/折叠），而不是把窄窗用户上次的显式选择误当成默认值再被布局覆盖。
+    #[test]
+    fn metrics_expansion_preference_distinguishes_unset_from_explicit() {
+        let legacy: WorkbenchPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.metrics_expanded, None);
+
+        let mut expanded: WorkbenchPreferences =
+            serde_json::from_str(r#"{"metrics_expanded": true}"#).unwrap();
+        let mut collapsed: WorkbenchPreferences =
+            serde_json::from_str(r#"{"metrics_expanded": false}"#).unwrap();
+        // normalize 不触碰用户的显式选择。
+        expanded.normalize();
+        collapsed.normalize();
+        assert_eq!(expanded.metrics_expanded, Some(true));
+        assert_eq!(collapsed.metrics_expanded, Some(false));
+
+        let explicit_none: WorkbenchPreferences =
+            serde_json::from_str(r#"{"metrics_expanded": null}"#).unwrap();
+        assert_eq!(explicit_none.metrics_expanded, None);
     }
 
     /// A hand-edited preferences file must not leave blank or duplicate probe
