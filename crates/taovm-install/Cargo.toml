@@ -3,7 +3,8 @@
 # 全新恢复执行适配器：把 P09 的 recovery 状态机、P08 的受信运行时副本与
 # QMP 客户端组合成一个可被 Manager 在后台线程调用的后端。
 #
-# 本 crate 只有 lib：不提供 CLI、任意命令入口或 UI 依赖。所有外部程序调用
+# 产品只提供 lib；tests/qemu_fixture.rs 仅作为隔离测试的 example 替身构建，不进入
+# 产品入口，也不提供任意 CLI 命令。所有外部程序调用
 # 都由 taovm-restore 生成的固定 argv 描述驱动，并在执行前重新核对受信副本、
 # 机器目录、运行时锁、介质回执和引导计划。
 
@@ -14,6 +15,9 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+# tests/ 只放 QMP 替身源码；它作为 example 构建到稳定路径，不能被自动发现成
+# 第二个 integration-test 目标（同一文件会触发 Cargo 重复目标警告）。
+autotests = false
 
 [lib]
 name = "taovm_install"
@@ -39,10 +43,11 @@ taovm-stambha.workspace = true
 # Synthetic IPSW fixtures for the isolated unit-test flow; no real image is read.
 zip.workspace = true
 
-[[test]]
+# 只作为稳定路径的 example 构建：测试按当前 profile 的
+# `examples/qemu_fixture<EXE_SUFFIX>` 解析替身，不在 deps/ 中扫描旧哈希产物。
+[[example]]
 name = "qemu_fixture"
 path = "tests/qemu_fixture.rs"
-harness = false
 
 [lints]
 workspace = true

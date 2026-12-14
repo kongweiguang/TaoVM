@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use taovm_restore::ErrorCode;
 use taovm_restore::fsx;
 
-/// 许可 schema；字段语义变化必须递增。
+/// 许可 schema；新增带默认值的可选字段保持旧记录可读，不递增；删除或改变
+/// 已有字段语义才必须递增。
 pub const UBUNTU_SESSION_SCHEMA: u32 = 1;
 /// 许可文件相对机器目录的位置。
 pub const UBUNTU_SESSION_FILE: &str = "ubuntu/session.json";
@@ -86,11 +87,25 @@ pub struct UbuntuRunRecord {
     pub disk_gib: Option<u32>,
     /// 是否已写入“即将 spawn”的意图。
     ///
-    /// 这是崩溃窗口的关键区分：写为 true 之前，进程根本不可能存在，盘可证明
-    /// 未被交付；写为 true 之后（即使尚未记录 PID），QEMU 可能已经启动并写过盘。
-    /// 因此只有 `false` 才能支持无损复用，不得仅凭路径或长度推断。
+    /// 这是崩溃窗口的一个关键区分：写为 true 之前，进程不可能存在；写为 true
+    /// 之后（即使尚未记录 PID），QEMU 可能已经启动。能否无损复用系统盘还要看
+    /// `guest_started`：`Some(false)` 表示仅以 `-S` 暂停启动、从未写 cont 意图，
+    /// 来宾没有执行过；旧许可 `None` 或 `Some(true)` 不能据此推断未运行。
     #[serde(default)]
     pub spawn_intent: bool,
+    /// 来宾是否可能已开始执行固件/安装器。
+    ///
+    /// 新许可以 `-S` 暂停态 spawn，初始化此字段为 `Some(false)`；只有写入
+    /// `cont` 意图前才置 `Some(true)`。因此 `Some(false)` 加进程已回收可以证明
+    /// “来宾没有运行”，允许复用本次创建的自有盘。
+    ///
+    /// 旧许可缺省 `None`：旧版本没有暂停启动保证，不能据此推断来宾未运行，
+    /// 必须按已运行保守处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_started: Option<bool>,
+    /// 启动失败时从引擎 stderr 提取的脱敏原因；旧许可没有该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
     /// 本次尝试开始前，这块盘的可证程度。
     ///
     /// 为什么要固化它：一次失败的 `Continue` 不能在写回失败记录时把“已被安装器
@@ -151,6 +166,8 @@ impl UbuntuRunRecord {
             disk_rel: evidence.disk_rel,
             disk_gib: evidence.disk_gib,
             spawn_intent: false,
+            guest_started: Some(false),
+            failure_detail: None,
             disk_prior: None,
             exit_reason: None,
             exit_success: None,
@@ -227,23 +244,43 @@ impl UbuntuRunRecord {
 
     /// 这块系统盘是否被证明从未交付给任何进程。
     ///
-    /// 只有一种情况可以证明：许可在“即将 spawn”意图写入之前就失败了——没有
-    /// PID、没有 spawn 意图（因此没有 QEMU 进程，也就不可能有任何来宾写入）、
-    /// 阶段已结算或停在启动中。任何已写 spawn 意图或已有 PID 的记录都不能算
-    /// 未使用：QEMU 可能已经引导并写过盘。
+    /// 两种情况可以证明：许可在“即将 spawn”意图写入之前就失败了（没有 PID、没有
+    /// spawn 意图），或新许可在 `-S` 暂停态已经 spawn 但从未写入 `cont` 意图
+    /// （`guest_started=Some(false)`）。旧许可的 `guest_started=None` 没有暂停启动
+    /// 保证，即使失败也不能推断为空盘。
     pub fn disk_provably_unused(&self, disk_rel: &str) -> bool {
         self.disk_provenance(disk_rel) == DiskProvenance::Unused
     }
 
     /// 系统盘内容的可证程度。不从路径、长度或文件名推断：只看许可。
     ///
-    /// 本次尝试只能“升级”归属：记录过 PID → `Used`；写了 spawn 意图 → 至少
-    /// `PossiblyUsed`；其余情况保持意图里记录的 `disk_prior`（缺失 → `Unknown`）。
+    /// 本次尝试在 `guest_started=Some(false)` 时保持意图里记录的 `disk_prior`；
+    /// 写了 `cont` 意图（`Some(true)`）后记录过 PID → `Used`；旧许可没有暂停
+    /// 启动证据，按 PID/意图保守升级；其余情况保持 `disk_prior`。
     pub fn disk_provenance(&self, disk_rel: &str) -> DiskProvenance {
         if self.disk_rel.as_deref() != Some(disk_rel) {
             return DiskProvenance::Unknown;
         }
         let prior = self.disk_prior.unwrap_or(DiskProvenance::Unknown);
+        // 新许可在 `-S` 暂停态启动；未写 `cont` 意图时，来宾没有执行过，
+        // 本次尝试不能把盘升级成已使用。`None` 是旧许可，必须保守按已运行处理。
+        if self.guest_started == Some(false) {
+            return prior;
+        }
+        // 已写 cont 意图：即使随后回收/清掉 PID，来宾也可能已经执行并写盘。
+        if self.guest_started == Some(true) {
+            return DiskProvenance::Used;
+        }
+        // 旧版本没有暂停启动证据：它留下的“启动失败”安装盘既不能证明为空，
+        // 也没有已运行 PID 的明确证据；归为 PossiblyUsed，保留“从系统盘观察”
+        // 的入口，但不允许覆盖重装。已用过（prior=Used）的盘绝不降级。
+        if self.guest_started.is_none()
+            && prior == DiskProvenance::Unused
+            && self.pid.is_some()
+            && self.exit_reason == Some(RunExitReason::LaunchFailed)
+        {
+            return DiskProvenance::PossiblyUsed;
+        }
         if self.pid.is_some() {
             return DiskProvenance::Used;
         }
@@ -510,10 +547,10 @@ mod tests {
         assert!(read_session_record(&machine).is_err());
     }
 
-    /// 只有“spawn 意图写入之前”的记录能证明系统盘未被使用；任何已写意图或
-    /// 已有 PID 的记录都不行（不能凭路径或长度推断）。
+    /// 只有“spawn 意图写入之前”或“新许可暂停启动且未写 cont 意图”能证明系统盘
+    /// 未被使用；旧许可没有该证据，已有 PID/意图仍必须保守处理。
     #[test]
-    fn only_a_pre_spawn_failure_proves_the_disk_unused() {
+    fn only_proven_paused_start_or_pre_spawn_proves_the_disk_unused() {
         let mut record = sample_record();
         record.disk_rel = Some("disks/system.raw".to_owned());
         record.disk_gib = Some(20);
@@ -537,9 +574,14 @@ mod tests {
         record.exit_reason = None;
         assert!(record.disk_provably_unused("disks/system.raw"));
 
-        // 已写 spawn 意图但没有 PID：可能已启动过，内容未知，不得重装。
+        // 新许可已写 spawn 意图，但 `guest_started=Some(false)`：QEMU 以 -S
+        // 暂停启动，未写 cont 意图前来宾不可能执行，盘仍可无损复用。
         record.spawn_intent = true;
         record.phase = UbuntuRunPhase::Running;
+        assert!(record.disk_provably_unused("disks/system.raw"));
+
+        // 旧许可缺省 guest_started=None；同样有 spawn 意图时只能按可能使用。
+        record.guest_started = None;
         assert!(!record.disk_provably_unused("disks/system.raw"));
         assert_eq!(
             record.disk_provenance("disks/system.raw"),
@@ -559,12 +601,31 @@ mod tests {
         assert!(!record.disk_provably_unused("disks/system.raw"));
         record.disk_prior = Some(DiskProvenance::Unused);
 
-        // 已有 PID：肯定被打开过。
+        // 新许可已有 PID 但仍未写 cont 意图：来宾仍未运行，盘保持原归属。
         record.pid = Some(4242);
+        record.guest_started = Some(false);
+        assert_eq!(
+            record.disk_provenance("disks/system.raw"),
+            DiskProvenance::Unused
+        );
+
+        // 已写 cont 意图（guest_started=Some(true)）或旧许可有 PID：已使用。
+        record.guest_started = Some(true);
         assert_eq!(
             record.disk_provenance("disks/system.raw"),
             DiskProvenance::Used
         );
+        record.guest_started = None;
+        assert_eq!(
+            record.disk_provenance("disks/system.raw"),
+            DiskProvenance::PossiblyUsed
+        );
+        record.disk_prior = Some(DiskProvenance::Used);
+        assert_eq!(
+            record.disk_provenance("disks/system.raw"),
+            DiskProvenance::Used
+        );
+        record.disk_prior = Some(DiskProvenance::Unused);
 
         // 路径不同：无法归属。
         assert_eq!(

@@ -35,6 +35,7 @@ use crate::ubuntu::verify::{
 use crate::ubuntu::{UbuntuDiskInfo, UbuntuMode, UbuntuStartReport, UbuntuStartRequest};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -65,7 +66,9 @@ const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
 #[derive(Debug, Clone)]
 pub struct UbuntuStartFailure {
     pub error: taovm_restore::Error,
-    /// true 表示可能已有 QEMU 子进程；上层必须按“未知”处理。
+    /// true 表示可能仍有 QEMU 子进程，或无法确认它已回收；上层必须按“未知”处理。
+    /// 进程已确认回收且 `guest_started=false`（`-S` 后从未写 cont）时为 false，
+    /// 因为此时没有仍可写盘的来宾。
     pub may_have_started: bool,
 }
 
@@ -768,6 +771,8 @@ impl UbuntuEngine {
             record,
             plan,
             runtime,
+            iso: iso_path.clone(),
+            disk: disk_path.clone(),
             canceller: cancel,
         };
         let spawned = std::thread::Builder::new()
@@ -1104,6 +1109,9 @@ struct SupervisorInput {
     record: UbuntuRunRecord,
     plan: UbuntuBootPlan,
     runtime: UbuntuRuntime,
+    /// 仅用于失败诊断脱敏；不参与启动参数生成。
+    iso: Option<PathBuf>,
+    disk: Option<PathBuf>,
     canceller: InstallCancelToken,
 }
 
@@ -1118,9 +1126,16 @@ fn supervise(
         mut record,
         plan,
         runtime,
+        iso,
+        disk,
         canceller,
     } = input;
     let work_dir = machine_dir.join("ubuntu");
+    // 记录 spawn 前的日志长度：失败时只读本次进程新增的 stderr，避免把旧运行的
+    // 错误当成这次的引擎原因。
+    let log_offset = std::fs::metadata(work_dir.join("engine.stderr.log"))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let spec = match EngineSpec::new(
         runtime.engine.clone(),
         plan.args().to_vec(),
@@ -1228,14 +1243,150 @@ fn supervise(
     if let Err(error) = channel.qmp().handshake() {
         let error = map_stambha("QMP 握手", error);
         let exit = terminate_process(&mut process, &canceller);
-        record.phase = UbuntuRunPhase::Exited;
-        record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
-        record.exit_success = Some(false);
-        record.exit_code = exit.code;
-        record.note = Some(format!("QMP 握手失败：{error}"));
-        record.updated_at_ms = now_ms();
-        let _ = write_session_record(&machine_dir, &record);
-        session.finish(crate::runtime::RunState::Exited(exit));
+        let detail = if exit.reclaimed {
+            engine_failure_detail(
+                &mut process,
+                &machine_dir,
+                &runtime,
+                iso.as_deref(),
+                disk.as_deref(),
+                log_offset,
+            )
+        } else {
+            // 进程尚未确认回收时不能 join stderr 线程（可能无限等待）。
+            None
+        };
+        // QEMU 以 `-S` 启动；握手失败发生在写 cont 意图之前，来宾不可能执行。
+        // 只有进程确实回收后才能把 `may_have_started` 降为 false。
+        let may_have_started = !exit.reclaimed;
+        let error = blocked(
+            error.code(),
+            match &detail {
+                Some(detail) => format!("QMP 握手失败：{detail}"),
+                None => format!("QMP 握手失败：{error}"),
+            },
+            "检查运行引擎与启动参数；系统盘不会被清空或覆盖，可安全重试安装",
+        );
+        record.failure_detail = detail;
+        record.note = Some("QMP 握手失败".to_owned());
+        if exit.reclaimed {
+            record.phase = UbuntuRunPhase::Exited;
+            record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+            record.exit_success = Some(false);
+            record.exit_code = exit.code;
+            // 句柄已确认回收且 cont 从未写入：历史 PID 不再需要保留，避免
+            // “PID 读不到启动时间”把可安全重试的暂停失败误判成身份未知。
+            record.pid = None;
+            record.process_start_time = None;
+            record.updated_at_ms = now_ms();
+            let _ = write_session_record(&machine_dir, &record);
+            session.finish(crate::runtime::RunState::Exited(exit));
+        } else {
+            // 无法确认回收时不能写 Exited，否则下一次启动会以为盘已静止。
+            record.phase = UbuntuRunPhase::Running;
+            let _ = write_session_record(&machine_dir, &record);
+            session.finish(crate::runtime::RunState::Unverified);
+        }
+        let _ = ready.send(Err(UbuntuStartFailure {
+            error,
+            may_have_started,
+        }));
+        return;
+    }
+
+    // 先写 `cont` 意图再发送命令：若写盘后进程崩溃，重开只能看到
+    // `guest_started=Some(true)`，必须按“来宾可能已写盘”保守处理。
+    record.guest_started = Some(true);
+    record.updated_at_ms = now_ms();
+    if let Err(error) = write_session_record(&machine_dir, &record) {
+        // 记录未落盘且 cont 尚未发送；来宾仍未运行，恢复为可安全重试的状态。
+        record.guest_started = Some(false);
+        let exit = terminate_process(&mut process, &canceller);
+        let reclaimed = exit.reclaimed;
+        let detail = if reclaimed {
+            engine_failure_detail(
+                &mut process,
+                &machine_dir,
+                &runtime,
+                iso.as_deref(),
+                disk.as_deref(),
+                log_offset,
+            )
+        } else {
+            None
+        };
+        let error = blocked(
+            ErrorCode::ProcessFailed,
+            format!("写来宾启动意图失败：{error}"),
+            "检查机器目录权限；来宾尚未运行，系统盘未被清空或覆盖",
+        );
+        record.failure_detail = detail;
+        record.note = Some("写来宾启动意图失败".to_owned());
+        if reclaimed {
+            record.phase = UbuntuRunPhase::Exited;
+            record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+            record.exit_success = Some(false);
+            record.exit_code = exit.code;
+            // cont 未发送且句柄已回收：历史 PID 不再需要保留。
+            record.pid = None;
+            record.process_start_time = None;
+            record.updated_at_ms = now_ms();
+            let _ = write_session_record(&machine_dir, &record);
+            session.finish(crate::runtime::RunState::Exited(exit));
+        } else {
+            record.phase = UbuntuRunPhase::Running;
+            let _ = write_session_record(&machine_dir, &record);
+            session.finish(crate::runtime::RunState::Unverified);
+        }
+        let _ = ready.send(Err(UbuntuStartFailure {
+            error,
+            may_have_started: !reclaimed,
+        }));
+        return;
+    }
+    if let Err(error) = apply_control(&mut channel, UbuntuCommandKind::Resume) {
+        let exit = terminate_process(&mut process, &canceller);
+        let reclaimed = exit.reclaimed;
+        let detail = if reclaimed {
+            engine_failure_detail(
+                &mut process,
+                &machine_dir,
+                &runtime,
+                iso.as_deref(),
+                disk.as_deref(),
+                log_offset,
+            )
+        } else {
+            None
+        };
+        let error = blocked(
+            error.code(),
+            match &detail {
+                Some(detail) => format!("启动来宾失败：{detail}"),
+                None => format!("启动来宾失败：{error}"),
+            },
+            "来宾可能已经开始执行；系统盘不会被清空或覆盖，请新建虚拟机重装",
+        );
+        record.failure_detail = detail;
+        record.note = Some("启动来宾失败".to_owned());
+        if reclaimed {
+            record.phase = UbuntuRunPhase::Exited;
+            record.exit_reason = Some(crate::runtime::RunExitReason::LaunchFailed);
+            record.exit_success = Some(false);
+            record.exit_code = exit.code;
+            // 句柄已确认回收；清掉历史 PID，避免 PID 被系统复用后
+            // `assess_lease` 误判 Unknown 而永久阻断。`guest_started=true`
+            // 已保留“来宾可能写过盘”的事实，归属仍是 Used。
+            record.pid = None;
+            record.process_start_time = None;
+            record.updated_at_ms = now_ms();
+            let _ = write_session_record(&machine_dir, &record);
+            session.finish(crate::runtime::RunState::Exited(exit));
+        } else {
+            record.phase = UbuntuRunPhase::Running;
+            let _ = write_session_record(&machine_dir, &record);
+            session.finish(crate::runtime::RunState::Unverified);
+        }
         let _ = ready.send(Err(UbuntuStartFailure {
             error,
             may_have_started: true,
@@ -1363,6 +1514,174 @@ fn supervise(
         session.wait_for_work(UBUNTU_IDLE_WAIT);
     }
     session.console.end_session("Ubuntu 会话结束");
+}
+
+/// 从引擎 stderr 提取“最后一段实际原因”，并做安全脱敏。
+///
+/// 为什么必须脱敏：stderr 可能包含本次 argv 里的机器目录、运行时路径、ISO 或
+/// 系统盘绝对路径。界面只应显示原因，不应把用户目录/文件名带进错误摘要。
+/// 只取最后两行、折叠为单行并限长；识别不到的绝对路径也替换为 `<路径>`。
+fn engine_failure_detail(
+    process: &mut EngineProcess,
+    machine_dir: &Path,
+    runtime: &UbuntuRuntime,
+    iso: Option<&Path>,
+    disk: Option<&Path>,
+    log_offset: u64,
+) -> Option<String> {
+    // 调用点都已完成 terminate/exit；等待 stderr 搬运线程结束再读尾部。
+    process.join_log();
+    let raw = read_log_since(process.log_path(), log_offset)?;
+    let mut redactions: Vec<(&Path, &str)> = vec![
+        (machine_dir, "<机器目录>"),
+        (runtime.root.as_path(), "<运行时>"),
+        (runtime.engine.as_path(), "<QEMU>"),
+        (runtime.code.as_path(), "<固件>"),
+        (runtime.vars_template.as_path(), "<固件变量>"),
+    ];
+    if let Some(share) = runtime.share.as_deref() {
+        redactions.push((share, "<QEMU share>"));
+    }
+    if let Some(iso) = iso {
+        redactions.push((iso, "<安装介质>"));
+    }
+    if let Some(disk) = disk {
+        redactions.push((disk, "<系统盘>"));
+    }
+    sanitize_engine_text(&raw, &redactions)
+}
+
+/// 只读取本次进程追加的 stderr 片段（有界），避免旧运行日志冒充本次原因。
+pub(crate) fn read_log_since(path: &Path, offset: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if offset > len {
+        // 日志被外部截断/替换：无法证明这段文本属于本次进程，宁可返回空。
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset.max(len.saturating_sub(8192))))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(8192).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 把引擎 stderr 变成可展示的单行摘要。
+///
+/// 先替换本次已知路径，再清除控制字符/ANSI，最后只保留尾部两行并处理未识别
+/// 的绝对路径。函数是纯函数，便于用合成 stderr 回归“错误摘要能看见原因但不泄漏
+/// 用户路径”。
+pub(crate) fn sanitize_engine_text(raw: &str, redactions: &[(&Path, &str)]) -> Option<String> {
+    let mut text = raw.to_owned();
+    let mut ordered: Vec<(String, &str)> = redactions
+        .iter()
+        .map(|(path, token)| (path.display().to_string(), *token))
+        .filter(|(path, _)| !path.is_empty())
+        .collect();
+    // 长路径先替换，避免机器目录把更具体的固件/磁盘路径切成半截。
+    ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+    for (path, token) in ordered {
+        text = text.replace(&path, token);
+    }
+
+    let mut cleaned = String::with_capacity(text.len());
+    let mut ansi = false;
+    for character in text.chars() {
+        if ansi {
+            if character.is_ascii_alphabetic() {
+                ansi = false;
+            }
+            continue;
+        }
+        if character == '\u{1b}' {
+            ansi = true;
+            continue;
+        }
+        if character.is_control() && character != '\n' && character != '\t' {
+            continue;
+        }
+        cleaned.push(character);
+    }
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(2);
+    let joined = lines[start..].join(" | ");
+    let redacted = redact_absolute_paths(&joined);
+    let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(one_line, 320))
+}
+
+/// 把未识别的 Windows 盘符/UNC/Unix 绝对路径替换为 `<路径>`。
+///
+/// 这是已知路径替换之后的第二道闸：引擎日志还可能打印 DLL、临时文件等
+/// 未传入本次计划的宿主路径。宁可少显示一点文本，也不把用户目录带进摘要。
+fn redact_absolute_paths(input: &str) -> String {
+    let characters: Vec<char> = input.chars().collect();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        let boundary = |previous: char| {
+            !(previous.is_ascii_alphanumeric() || matches!(previous, '_' | '-' | '.' | '/' | '\\'))
+        };
+        let drive = character.is_ascii_alphabetic()
+            && index + 2 < characters.len()
+            && characters[index + 1] == ':'
+            && matches!(characters[index + 2], '\\' | '/');
+        let unc =
+            character == '\\' && index + 1 < characters.len() && characters[index + 1] == '\\';
+        // Unix 路径可能出现在括号/冒号/引号/等号后，例如 `(/home/x)`、`:(/var/x)`；
+        // 不能把普通英文里的 `and/or` 当路径。
+        let unix = character == '/'
+            && index + 1 < characters.len()
+            && !characters[index + 1].is_whitespace()
+            && (index == 0 || boundary(characters[index - 1]));
+        // 已知根目录被替换成占位符后，残留的 `\disks\...` 仍是宿主路径片段；
+        // 只在边界处把它当 rooted path，不能误伤普通转义文本。
+        let rooted = character == '\\'
+            && !unc
+            && index + 1 < characters.len()
+            && !characters[index + 1].is_whitespace()
+            && (index == 0 || boundary(characters[index - 1]));
+        if drive || unc || unix || rooted {
+            output.push_str("<路径>");
+            index += 1;
+            while index < characters.len()
+                && !characters[index].is_whitespace()
+                && !matches!(
+                    characters[index],
+                    '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '；' | '。'
+                )
+            {
+                index += 1;
+            }
+        } else {
+            output.push(character);
+            index += 1;
+        }
+    }
+    output
+}
+
+/// 只按字符截断，避免把一个多字节字符切成非法 UTF-8；超长时保留省略号。
+fn truncate_chars(mut text: String, limit: usize) -> String {
+    if text.chars().count() > limit {
+        text = text.chars().take(limit).collect::<String>();
+        text.push('…');
+    }
+    text
 }
 
 /// 启动阶段失败：写回 `Exited(LaunchFailed)`，让重开对账看到真实原因。

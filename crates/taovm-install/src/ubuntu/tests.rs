@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::cancel::InstallCancelToken;
+use crate::tests::common::qemu_fixture_exe;
 use crate::ubuntu::engine::{UbuntuEngine, UbuntuRuntimeSource};
 use crate::ubuntu::verify::{UbuntuDiskSpec, UbuntuRuntime, verify_capacity};
 use std::path::{Path, PathBuf};
@@ -71,31 +72,6 @@ impl UbuntuRuntimeSource for FakeRuntime {
     ) -> crate::error::Result<UbuntuRuntime> {
         Ok(self.runtime.clone())
     }
-}
-
-/// 找到 `tests/qemu_fixture.rs` 编译出的可执行文件（与 P09/P10 测试同一做法）。
-fn qemu_fixture_exe() -> PathBuf {
-    let current = std::env::current_exe().expect("test exe");
-    let deps = current.parent().expect("deps dir");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(deps)
-        .expect("read deps")
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("qemu_fixture-"))
-        })
-        .filter(|path| {
-            matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                None | Some("exe")
-            )
-        })
-        .collect();
-    candidates.sort();
-    candidates.pop().expect("qemu fixture binary")
 }
 
 /// 构造合成运行时：QEMU 指向夹具，固件文件是小型占位（沙盒不加载它们）。
@@ -283,6 +259,279 @@ fn runtime_rel_still_rejects_a_directory_outside_runtimes() {
     let error = crate::ubuntu::verify::runtime_rel_under(root.path(), &outside)
         .expect_err("outside runtimes must be rejected");
     assert_eq!(error.code(), ErrorCode::RuntimeManifestMissing);
+}
+
+/// 测试必须按当前 profile 的稳定 example 路径定位替身，而不是扫描 deps/ 里的
+/// 旧哈希缓存；否则缓存中较旧的 `qemu_fixture-<hash>.exe` 会缺少新 QMP 命令。
+#[test]
+fn qemu_fixture_resolves_to_stable_profile_example_path() {
+    let exe = qemu_fixture_exe();
+    let expected = format!("qemu_fixture{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(
+        exe.file_name().and_then(|name| name.to_str()),
+        Some(expected.as_str()),
+        "unexpected fixture executable name: {exe:?}"
+    );
+    assert_eq!(
+        exe.parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str()),
+        Some("examples"),
+        "fixture must come from the profile examples directory: {exe:?}"
+    );
+    assert!(exe.is_file(), "fixture example must be built: {exe:?}");
+}
+
+/// 引擎 stderr 可能含 ANSI 控制符和未知宿主路径；展示摘要必须单行、限长、
+/// 保留实际原因并隐藏路径。
+#[test]
+fn engine_failure_text_is_sanitized_and_keeps_the_reason() {
+    let raw = "\u{1b}[31mqemu-system-x86_64: -device ide-hd,drive=disk0: Can't create IDE unit 1; file=C:\\Users\\alice\\secret.iso\u{1b}[0m\r\n";
+    let text = crate::ubuntu::engine::sanitize_engine_text(raw, &[]).expect("sanitized text");
+    assert!(text.contains("Can't create IDE unit 1"), "{text}");
+    assert!(!text.contains("alice"), "path leaked: {text}");
+    assert!(
+        !text.contains('\n') && !text.contains('\r'),
+        "not one line: {text:?}"
+    );
+    assert!(text.chars().count() <= 321);
+}
+
+/// 括号/冒号后的 Unix 路径、已知根目录替换后的残留路径段、重叠已知路径的
+/// 最长优先替换与 320 字截断都必须成立。
+#[test]
+fn engine_failure_text_redacts_bracketed_paths_residuals_and_truncates() {
+    let root = TempRoot::new("sanitize-paths");
+    let machine = root.path().join("machines").join("m");
+    let runtime = root.path().join("runtimes").join("rt");
+    let qemu = runtime
+        .join("qemu")
+        .join("bin")
+        .join("qemu-system-x86_64.exe");
+    let raw = format!(
+        "could not open disk image (/home/alice/a.raw) :(/var/lib/x) file={} exe={}",
+        machine.join("disks").join("system.raw").display(),
+        qemu.display()
+    );
+    let text = crate::ubuntu::engine::sanitize_engine_text(
+        &raw,
+        &[
+            (runtime.as_path(), "<运行时>"),
+            (qemu.as_path(), "<QEMU>"),
+            (machine.as_path(), "<机器目录>"),
+        ],
+    )
+    .expect("sanitized paths");
+    assert!(text.contains("could not open disk image"), "{text}");
+    assert!(
+        text.contains("<QEMU>"),
+        "longest known path must win: {text}"
+    );
+    assert!(!text.contains("alice"), "bracketed path leaked: {text}");
+    assert!(!text.contains("/var/lib"), "colon path leaked: {text}");
+    assert!(
+        !text.contains("system.raw"),
+        "known root residual leaked: {text}"
+    );
+
+    let long = format!(
+        "qemu-system-x86_64: {} file=C:\\Users\\alice\\very\\long.iso",
+        "x".repeat(500)
+    );
+    let truncated = crate::ubuntu::engine::sanitize_engine_text(&long, &[]).unwrap();
+    assert!(
+        truncated.chars().count() <= 321,
+        "{}",
+        truncated.chars().count()
+    );
+    assert!(!truncated.contains("alice"), "{truncated}");
+}
+
+/// 日志被外部截断/替换时 `offset > len` 必须返回空，不能把旧内容当成新原因。
+#[test]
+fn read_log_since_rejects_a_truncated_log() {
+    let root = TempRoot::new("log-offset");
+    let path = root.path().join("engine.stderr.log");
+    std::fs::write(&path, b"new").unwrap();
+    assert!(crate::ubuntu::engine::read_log_since(&path, 10).is_none());
+}
+
+/// QMP 接受握手但拒绝 cont 时：句柄确认回收后仍须清掉历史 PID，避免 PID 被
+/// 复用后 `assess_lease=Unknown` 造成永久死锁；同时保留 guest_started=true，
+/// 系统盘按 Used 保守处理并允许“从系统盘启动”。
+#[test]
+fn cont_failure_clears_reclaimed_pid_and_keeps_disk_used() {
+    let root = TempRoot::new("cont-failure");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let iso = synthetic_iso(root.path(), b"cont failure iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let script = machine_dir.join("ubuntu").join("fixture-script.json");
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(&script, r#"{"reject_cont":true}"#).unwrap();
+
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso,
+                runtime: pin.clone(),
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("rejected cont must fail the launch");
+    assert!(failure.may_have_started, "{failure:?}");
+    assert!(
+        failure.error.to_string().contains("fixture rejected cont"),
+        "{failure:?}"
+    );
+    let snapshot = engine.snapshot(machine_id).unwrap();
+    let record = snapshot.record.expect("failed record");
+    assert_eq!(record.guest_started, Some(true));
+    assert_eq!(
+        record.pid, None,
+        "reclaimed cont failure must clear stale PID"
+    );
+    assert_eq!(record.process_start_time, None);
+    assert_eq!(
+        record.disk_provenance("disks/system.raw"),
+        crate::ubuntu::DiskProvenance::Used
+    );
+
+    // 去掉故障剧本后，同一块盘仍可走 Continue，不能被旧 PID 死锁。
+    std::fs::remove_file(&script).unwrap();
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Continue,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"unused"),
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("continue after cont failure");
+    assert_eq!(report.mode, UbuntuMode::Continue);
+    engine
+        .stop(machine_id, report.session)
+        .expect("stop after continue");
+}
+
+/// QEMU 在 QMP greeting 前因设备创建失败时：记录 `guest_started=false`、保留
+/// 脱敏后的实际 stderr 原因，并允许用同一块本机盘重试；盘不被清空或重建。
+#[test]
+fn failed_paused_start_keeps_disk_retryable_and_reports_sanitized_reason() {
+    let root = TempRoot::new("paused-failure");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let iso = synthetic_iso(root.path(), b"paused failure iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let script = machine_dir.join("ubuntu").join("fixture-script.json");
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let reason = format!(
+        "qemu-system-x86_64: -device ide-hd,bus=ide.0,unit=0,drive=disk0: Can't create IDE unit 1; file={}",
+        iso.path.display()
+    );
+    std::fs::write(
+        &script,
+        serde_json::json!({
+            "fatal_stderr": reason,
+            "fatal_exit_code": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 旧运行留下的 stderr 不能被当成这次失败原因。
+    let stale = "qemu-system-x86_64: stale failure from an older run; C:\\Users\\alice\\old.log\n";
+    std::fs::write(machine_dir.join("ubuntu").join("engine.stderr.log"), stale).unwrap();
+
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: iso.clone(),
+                runtime: pin.clone(),
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("device failure must fail the launch");
+    assert!(
+        failure
+            .error
+            .to_string()
+            .contains("Can't create IDE unit 1"),
+        "actual engine reason must be visible: {failure:?}"
+    );
+    assert!(
+        !failure
+            .error
+            .to_string()
+            .contains(&iso.path.display().to_string()),
+        "known ISO path must be redacted: {failure:?}"
+    );
+    assert!(
+        !failure.may_have_started,
+        "paused guest before cont cannot have started"
+    );
+
+    let snapshot = engine.snapshot(machine_id).unwrap();
+    let record = snapshot.record.expect("failed record");
+    assert_eq!(record.guest_started, Some(false));
+    assert_eq!(record.pid, None, "reclaimed child leaves no stale PID");
+    assert_eq!(
+        record.disk_provenance("disks/system.raw"),
+        crate::ubuntu::DiskProvenance::Unused
+    );
+    let detail = record.failure_detail.expect("failure detail");
+    assert!(detail.contains("Can't create IDE unit 1"), "{detail}");
+    assert!(
+        !detail.contains(&iso.path.display().to_string()),
+        "{detail}"
+    );
+    assert!(!detail.contains("stale failure"), "{detail}");
+
+    let disk = machine_dir.join("disks").join("system.raw");
+    let before = std::fs::metadata(&disk).unwrap();
+    assert_eq!(before.len(), 8 * 1024 * 1024 * 1024);
+
+    // 去掉故障剧本后，同一块盘必须被原样沿用而不是重建/清空。
+    std::fs::remove_file(&script).unwrap();
+    let report = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Install,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso,
+                runtime: pin,
+                whpx_ready: true,
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect("retry after paused failure");
+    let after = std::fs::metadata(&disk).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().ok(), before.modified().ok());
+    assert!(report.disk.is_some());
+    engine
+        .stop(machine_id, report.session)
+        .expect("stop after retry");
 }
 
 /// 旧代次不能停止新会话；没有会话时也不能伪造成“已停止”。

@@ -26,14 +26,17 @@ QEMU/EDK2**。真实 Ubuntu 安装完成、从系统盘首次启动、安装后�
   “从系统盘启动”。
 - **已存在的任何盘都不覆盖。** 系统盘只用 `create_new` 创建一次；已存在时安装
   入口默认拒绝，不会清空、重格式化或换名复用。
-- **spawn 意图写入之前失败才算“未交付”。** 许可在创建任何数据文件之前先写入
-  一条 `Launching` 意图（`spawn_intent=false`），随后才建盘；在真正调用 spawn
-  前再把 `spawn_intent` 置为 `true`。因此：
+- **失败后能否复用系统盘，取决于能否证明来宾没有运行。** 许可在创建任何数据
+  文件之前先写入一条 `Launching` 意图（`spawn_intent=false`），随后才建盘；
+  在真正调用 spawn 前再把 `spawn_intent` 置为 `true`。QEMU 固定以 `-S` 启动，
+  只有 QMP 握手完成、写入 `cont` 意图并确认 `cont` 后才会执行来宾；因此：
   - 停在意图阶段（含崩溃）→ 盘可证明未被任何进程打开，可在标记结束后用原容量
     原样沿用——不打开写入、不截断、不改内容；容量不同则拒绝，不暗中扩容；
-  - 已写 spawn 意图但没有 PID → 可能已启动，内容未知，不再提供重装（仍可从该盘
-    启动以观察）；
-  - 已有 PID → 安装器可能已写入，永不重装。
+  - 新许可已写 spawn 意图、但 `guest_started=false` 且进程已回收（典型是 QEMU
+    设备创建/QMP 握手失败）→ 来宾没有执行过，系统盘仍可同容量原样重试；
+  - 已写 `cont` 意图（`guest_started=true`），或旧许可缺少 `guest_started` 且
+    已有 PID/spawn 意图 → 来宾可能已写入，绝不重装；旧失败记录按“内容未确认”
+    保留，可尝试从系统盘启动观察，或新建虚拟机重装。
 - **创建文件前先持有跨进程机锁并记录意图。** 已存在的任何盘都不覆盖；没有许可时
   不创建数据文件。锁与 P04 的 `FileOperationLock` 使用同一 fs2 机制，锁文件在
   `machines/<uuid>/ubuntu/session.lock`，只保护“读许可 → 写意图 → 建盘/spawn”
@@ -81,8 +84,11 @@ QEMU/EDK2**。真实 Ubuntu 安装完成、从系统盘首次启动、安装后�
    （卷序号 + 文件索引），拒绝同一文件、同一文件的两个路径、硬链接；系统盘必须
    位于本机 `disks/`，ISO 不得位于机器目录内。字符串白名单再严也可能被链接绕过，
    所以这一步独立存在。
-7. **spawn 意图**：真正调用 spawn 前把 `spawn_intent=true` 写回许可（原子替换）。
-   从这里开始即使崩溃，盘也不再被视为空盘。
+7. **spawn 意图与暂停启动**：真正调用 spawn 前把 `spawn_intent=true` 写回许可
+   （原子替换）。QEMU argv 固定带 `-S`，进程先停在复位状态；QMP 握手完成后
+   先把 `guest_started=true` 写入许可（写失败则不发送 `cont`），再发送 `cont`
+   并用 `query-status` 确认运行。这样“已 spawn 但未写 cont 意图”就能证明来宾
+   没有执行过，而不是只凭 QMP 失败猜测空盘。
 8. **宿主**：与 macOS 引擎同一实现（`probe_host_facts`）做一次 WHPX 临时空分区
    自检与提交内存检查；未通过时明确拒绝，不降级到纯软件模拟。
 
@@ -92,17 +98,19 @@ QEMU/EDK2**。真实 Ubuntu 安装完成、从系统盘首次启动、安装后�
 
 ```text
 -machine q35 -accel whpx,kernel-irqchip=off -cpu host
--m <MiB> -smp <N> -nodefaults -display none -monitor none -nic none -qmp stdio
+-m <MiB> -smp <N> -nodefaults -S -display none -monitor none -nic none -qmp stdio
 -boot order=d
 -drive if=pflash,format=raw,unit=0,readonly=on,file=<runtime>/firmware/edk2-code.fd
 -drive if=pflash,format=raw,unit=1,file=<machine>/firmware/uefi-vars.fd
 [-L <runtime>/qemu/share]
--drive file=<iso>,media=cdrom,format=raw,readonly=on,if=none,id=cd0 -device ide-cd,drive=cd0
-[-drive file=<machine>/disks/system.raw,format=raw,if=none,id=disk0 -device ide-hd,drive=disk0]
+-drive file=<iso>,media=cdrom,format=raw,readonly=on,if=none,id=cd0 -device ide-cd,bus=ide.1,unit=0,drive=cd0
+[-drive file=<machine>/disks/system.raw,format=raw,if=none,id=disk0 -device ide-hd,bus=ide.0,unit=0,drive=disk0]
 -device VGA,id=ubuntu-console
 ```
 
-“从系统盘启动”只把 `-boot` 换成 `order=c` 并去掉 CD 两行。生成后会按白名单再
+“从系统盘启动”只把 `-boot` 换成 `order=c` 并去掉 CD 两行；磁盘始终固定在
+`ide.0`，安装介质固定在 `ide.1`，因此安装后继续启动保持同一磁盘拓扑。Q35 的
+IDE 每个 bus 只有一个 unit，不能依赖自动分配。生成后会按白名单再
 解析一遍，并且**按文件角色**校验，而不是只看出现过哪些参数：
 
 - `<runtime>/firmware/edk2-code.fd` 只能是 `pflash,unit=0,readonly=on`；
@@ -194,12 +202,14 @@ P21b/P21c 的停机快照会复制系统盘，P20c 的 Ubuntu 会话会写系统
   `abandon_blocker`。判定不允许时卡片只显示原因（例如“该 PID 仍存在且无法证明
   是当初的 QEMU；先结束该进程”），不显示按钮；该进程结束后刷新会自动结算，
   不需要放弃。
-- **系统盘归属（`DiskProvenance`）**：只看许可里的 `disk_prior`，本次尝试只能
-  升级（记录 PID → `Used`；写 spawn 意图 → 至少 `PossiblyUsed`），不会降级：
-  `Unused`（意图已写、spawn 意图未写、无 PID）→ 可无损重试；
-  `PossiblyUsed`（已写 spawn 意图但无 PID）→ 可尝试从该盘启动，但不重装、不覆盖；
-  `Used`（记录过 PID）→ 正常使用；`Unknown`（无许可、非本盘或无归属记录）→ 既不
-  重装也不启动。
+- **系统盘归属（`DiskProvenance`）**：只看许可里的 `disk_prior` 与本次尝试的
+  阶段，不凭路径/长度推断：
+  `Unused` → 可无损重试；`PossiblyUsed` → 可尝试从该盘启动观察，但不重装、不覆盖；
+  `Used` → 已使用；`Unknown` → 既不重装也不启动。新许可在 `guest_started=false`
+  时保持 `disk_prior`（暂停启动且未写 cont 可证明来宾未运行，即使已记录 PID）；
+  写入 `cont` 意图（`guest_started=true`）即升级为 `Used`；旧许可
+  `guest_started=None` 且已有 PID 也按 `Used` 处理。旧许可缺省 `guest_started=None`，
+  没有暂停启动证据，失败安装盘按“内容未确认”保守处理，不假设为空。
 - **崩溃窗口恢复：** 停在 `Launching`/未写 spawn 意图的机器，确认无同映像进程后
   可以“标记结束”；写回的 `ExplicitAbandon` 仍保持 `Unused`，随后可无损重试。
   已写 spawn 意图的崩溃窗口不能证明未交付，因此不重装；从该盘启动仍是安全入口。
@@ -224,17 +234,21 @@ P21b/P21c 的停机快照会复制系统盘，P20c 的 Ubuntu 会话会写系统
 - `cargo clippy --workspace --all-targets --offline -- -D warnings`
 - `cargo check --workspace --all-targets --offline`
 - `cargo xtask architecture`
-- `cargo test -p taovm-install --offline`：191 项通过、3 项真实夹具默认忽略。Ubuntu
+- `cargo test -p taovm-install --offline`：202 项通过、3 项真实夹具默认忽略。Ubuntu
   部分覆盖：身份判定矩阵（缺启动时间 → 未知）；活 PID + 缺启动时间 → 不写退出、
   拒绝第二次启动与放弃；空盘继续启动拒绝且盘字节不变；盘决定矩阵（新建/沿用/
-  容量不同拒绝）；ISO 伪装硬盘、去除只读、同文件双角色、缺介质/设备、重复设备、
-  未知 `-drive` 键全部拒绝；文件身份闸门（硬链接/同路径/机器内 ISO/旁路盘）；
-  机锁竞争拒绝且释放后可启动；意图写入失败时零盘创建；崩溃窗口（未写 spawn 意图）
-  可标记结束且盘仍可证明未用；Continue 失败不得把已用盘降级成空盘；无 PID 且有
-  同映像进程时预判拒绝。
-- `cargo test -p taovm-manager --lib --offline`：234 项通过、1 项真实 preview.3 忽略
+  容量不同拒绝）；Q35 磁盘/光盘独立 bus 与 `-S` 白名单、三模式拓扑一致；暂停态
+  失败后可证明未运行并复用同一块自有盘；cont 失败清历史 PID 且盘保持 Used；
+  `qemu_fixture` 按当前 profile 的稳定 example 路径解析（不扫描旧 deps 缓存）；
+  引擎 stderr 脱敏（括号/冒号路径、已知根残留、320 字截断）与失败摘要；ISO 伪装硬
+  盘、去除只读、同文件双角色、缺介质/设备、重复设备、未知 `-drive` 键全部拒绝；
+  文件身份闸门（硬链接/同路径/机器内 ISO/旁路盘）；机锁竞争拒绝且释放后可启动；
+  意图写入失败时零盘创建；崩溃窗口（未写 spawn 意图）可标记结束且盘仍可证明未用；
+  Continue 失败不得把已用盘降级成空盘；无 PID 且有同映像进程时预判拒绝。
+- `cargo test -p taovm-manager --lib --offline`：237 项通过、1 项真实 preview.3 忽略
   （新增：盘可重试/已使用/来历不明三态、放弃能力在身份未知时隐藏、同卷互斥与
-  旧登记自动回收、未结算 Ubuntu 许可拦住快照源、每机 OS 锁互斥）。
+  旧登记自动回收、未结算 Ubuntu 许可拦住快照源、每机 OS 锁互斥；状态摘要带
+  脱敏引擎原因）。
 - `cargo test -p taovm-ui --lib --offline`：153 项通过。
 - 其余定向：application 206、control 63、images 117、cli 9、mcp 12（含外部 CLI/MCP
   链路）。

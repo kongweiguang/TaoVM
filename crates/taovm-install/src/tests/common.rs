@@ -283,39 +283,28 @@ fn runtime_files() -> BTreeMap<&'static str, Vec<u8>> {
 /// 夹具运行时中 QEMU 的相对路径；与 `taovm-stambha::manifest::REL_QEMU` 一致。
 pub const QEMU_FIXTURE_REL: &str = "qemu/bin/qemu-system-x86_64.exe";
 
-/// 定位 harness=false 的 `qemu_fixture` 测试二进制（Cargo 在 deps/ 下生成）。
+/// 定位 harness=false 的 `qemu_fixture` 替身可执行文件。
 ///
-/// 为什么取最新构建的：`target/debug/deps` 会保留旧哈希产物，按文件名排序可能
-/// 选中不含新命令的旧二进制，让“新测试”实际跑在旧协议上。
+/// 为什么不扫描 `deps/qemu_fixture-<hash>.exe`：`deps/` 会保留旧构建的多个哈希
+/// 产物，按名字或修改时间选都可能拿到不含新命令（例如 `cont`）的旧二进制；
+/// 缓存复制/还原时 mtime 也不可靠。替身同时声明为 `[[example]]`，Cargo 会在
+/// 当前 profile 下把它写到稳定的 `examples/qemu_fixture<EXE_SUFFIX>`（重建时
+/// 覆盖同一路径），与 test 可执行文件同属一个 profile，跨平台/构建模式一致。
 pub fn qemu_fixture_exe() -> PathBuf {
     let current = std::env::current_exe().expect("test exe");
-    let deps = current.parent().expect("deps dir");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(deps)
-        .expect("read deps")
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("qemu_fixture-"))
-        })
-        .filter(|path| {
-            matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                None | Some("exe")
-            )
-        })
-        .collect();
-    candidates.sort_by_key(|path| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-    candidates
-        .into_iter()
-        .next_back()
-        .expect("qemu_fixture test target must be built (run cargo test, not --lib only)")
+    // target/<profile>/deps/<test>.exe -> target/<profile>/examples/qemu_fixture.exe
+    let profile_dir = current
+        .parent()
+        .and_then(|deps| deps.parent())
+        .expect("target profile directory");
+    let path = profile_dir
+        .join("examples")
+        .join(format!("qemu_fixture{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        path.is_file(),
+        "missing qemu_fixture example binary {path:?}; run `cargo test` for the package so Cargo builds the example target"
+    );
+    path
 }
 
 /// 写最小 P04 marker/投影；字段与 P04 读取器保持一致，不创建 SQLite。

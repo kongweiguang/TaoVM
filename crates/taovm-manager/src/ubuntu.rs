@@ -292,15 +292,29 @@ impl ManagerBackend {
         if let Some(record) = previous {
             status.last_mode = Some(mode_from_engine(record.mode));
             status.last_outcome = last_outcome(record);
-            if status.system_disk_unused {
-                // 只说事实：安装器从未被启动，盘仍是空的；重试不会清空它。
-                status.last_outcome =
-                    Some("上次安装还没开始就失败了；系统盘仍是空的，可用相同容量重试".to_owned());
+            let failure_detail = record
+                .failure_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            if status.system_disk_unused && record.phase == UbuntuRunPhase::Exited {
+                // 只说可证明的事实：来宾尚未运行，盘没有来宾写入；重试不会清空它。
+                status.last_outcome = Some(match failure_detail {
+                    Some(detail) => format!(
+                        "上次安装没有启动成功：{detail}；来宾尚未运行，系统盘没有来宾写入，可用相同容量重试"
+                    ),
+                    None => "上次安装还没开始就失败了；系统盘仍是空的，可用相同容量重试".to_owned(),
+                });
             }
             if provenance == Some(taovm_install::ubuntu::DiskProvenance::PossiblyUsed) {
-                status.last_outcome = Some(
-                    "上次启动结果未确认；系统盘可能已被写入，TaoVM 不会清空或覆盖它".to_owned(),
-                );
+                status.last_outcome = Some(match failure_detail {
+                    Some(detail) => format!(
+                        "上次启动结果未确认：{detail}；系统盘可能已被写入，TaoVM 不会清空或覆盖它"
+                    ),
+                    None => {
+                        "上次启动结果未确认；系统盘可能已被写入，TaoVM 不会清空或覆盖它".to_owned()
+                    }
+                });
             }
         }
         // 会话观测：本进程有会话就取内存事实；否则按许可与进程身份对账。
@@ -786,7 +800,18 @@ fn mode_from_engine(mode: taovm_install::ubuntu::UbuntuMode) -> UbuntuMode {
 fn last_outcome(record: &taovm_install::ubuntu::UbuntuRunRecord) -> Option<String> {
     match record.phase {
         UbuntuRunPhase::Launching => Some("上次启动没有确认到进程，可能仍有残留".to_owned()),
-        UbuntuRunPhase::Running => Some("上次运行没有写回退出记录；需要重新确认".to_owned()),
+        UbuntuRunPhase::Running => {
+            let base = "上次运行没有写回退出记录；需要重新确认".to_owned();
+            match record
+                .failure_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(detail) => Some(format!("{base}：{detail}")),
+                None => Some(base),
+            }
+        }
         UbuntuRunPhase::Exited => {
             let reason = record.exit_reason?;
             Some(match reason {
@@ -800,7 +825,17 @@ fn last_outcome(record: &taovm_install::ubuntu::UbuntuRunRecord) -> Option<Strin
                     format!("上次{}异常退出", record.mode.label())
                 }
                 taovm_install::ubuntu::RunExitReason::LaunchFailed => {
-                    format!("上次{}没有启动成功", record.mode.label())
+                    let base = format!("上次{}没有启动成功", record.mode.label());
+                    // 引擎 stderr 已由安装层脱敏且限长；这里只负责把原因带给用户。
+                    match record
+                        .failure_detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        Some(detail) => format!("{base}：{detail}"),
+                        None => base,
+                    }
                 }
                 taovm_install::ubuntu::RunExitReason::ExplicitAbandon => {
                     format!("上次{}已按你的确认标记为结束", record.mode.label())
@@ -912,5 +947,14 @@ mod tests {
         record.phase = UbuntuRunPhase::Exited;
         record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::UserStop);
         assert_eq!(last_outcome(&record).unwrap(), "上次只读试用已由你停止");
+        record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::LaunchFailed);
+        record.failure_detail = Some(
+            "qemu-system-x86_64: -device ide-hd,drive=disk0: Can't create IDE unit 1".to_owned(),
+        );
+        assert!(
+            last_outcome(&record)
+                .unwrap()
+                .contains("Can't create IDE unit 1")
+        );
     }
 }

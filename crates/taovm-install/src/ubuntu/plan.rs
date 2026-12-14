@@ -12,6 +12,10 @@
 //! `-cpu host`、`-nodefaults`、`-nic none`、`-qmp stdio`、EDK2 code 只读 + vars
 //! 可写、`ide-cd` 读 ISO、`VGA` 单控制台。P20c 只增加一块 `ide-hd` 新盘，并在
 //! “从系统盘启动”时去掉 CD 与 `order=d`。
+//!
+//! Q35 的 IDE 总线每个 bus 只有一个 unit：系统盘固定 `ide.0`，安装介质固定
+//! `ide.1`，安装后继续启动仍在同一磁盘端口，不能依赖自动分配。`-S` 让 QEMU
+//! 在 QMP 握手和显式 `cont` 之前保持暂停；只有确认 `cont` 后才会真正执行来宾。
 
 use crate::error::{Result, blocked};
 use std::path::{Path, PathBuf};
@@ -139,6 +143,9 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
     // `-nodefaults` 去掉默认网卡、串口、显卡与 USB 控制器：本轮两种路径都不接
     // 网络，也不给宿主任何默认设备成为数据通道。
     args.push("-nodefaults".to_owned());
+    // `-S`：来宾先停在复位状态；只有 QMP 握手完成并显式 `cont` 成功后才执行。
+    // 这样启动参数/设备创建失败时能证明“来宾没有跑过”，未交付的自有盘可安全重试。
+    args.push("-S".to_owned());
     push_pair(&mut args, "-display", "none");
     push_pair(&mut args, "-monitor", "none");
     push_pair(&mut args, "-nic", "none");
@@ -174,7 +181,7 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
                 iso.display()
             ),
         );
-        push_pair(&mut args, "-device", "ide-cd,drive=cd0");
+        push_pair(&mut args, "-device", "ide-cd,bus=ide.1,unit=0,drive=cd0");
     }
     if let Some(disk) = &inputs.disk {
         // 显式 `format=raw`：禁止 QEMU 按内容猜格式，避免把镜像里的其它结构当磁盘。
@@ -183,7 +190,7 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
             "-drive",
             &format!("file={},format=raw,if=none,id=disk0", disk.display()),
         );
-        push_pair(&mut args, "-device", "ide-hd,drive=disk0");
+        push_pair(&mut args, "-device", "ide-hd,bus=ide.0,unit=0,drive=disk0");
     }
     push_pair(&mut args, "-device", &format!("VGA,id={CONSOLE_DEVICE_ID}"));
 
@@ -208,6 +215,7 @@ const ALLOWED_SWITCHES: &[&str] = &[
     "-drive",
     "-L",
     "-device",
+    "-S",
 ];
 
 /// 按白名单解析 argv 并核对每个路径来源。
@@ -236,6 +244,7 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
     let mut attached_cd = false;
     let mut attached_disk = false;
     let mut attached_console = false;
+    let mut paused_start = false;
     while index < args.len() {
         let switch = args[index].as_str();
         if !ALLOWED_SWITCHES.contains(&switch) {
@@ -245,9 +254,21 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
                 "只使用本模块的固定模板；不要透传宿主参数",
             ));
         }
-        // `-nodefaults` 是唯一不带取值的开关；不单独处理会让后续每个取值
+        // `-nodefaults`/`-S` 是唯一不带取值的开关；不单独处理会让后续每个取值
         // 被当成开关，把一个合法方案误判成非法。
         if switch == "-nodefaults" {
+            index += 1;
+            continue;
+        }
+        if switch == "-S" {
+            if paused_start {
+                return Err(blocked(
+                    ErrorCode::InvalidInput,
+                    "`-S` 被重复声明",
+                    "启动模板只能有一个暂停启动标记；重新生成启动方案",
+                ));
+            }
+            paused_start = true;
             index += 1;
             continue;
         }
@@ -276,13 +297,13 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
                 check_drive(&fields, inputs, &mut seen)?;
             }
             "-device" => match value.as_str() {
-                "ide-cd,drive=cd0" => {
+                "ide-cd,bus=ide.1,unit=0,drive=cd0" => {
                     if attached_cd {
                         return Err(device_repeat(value));
                     }
                     attached_cd = true;
                 }
-                "ide-hd,drive=disk0" => {
+                "ide-hd,bus=ide.0,unit=0,drive=disk0" => {
                     if attached_disk {
                         return Err(device_repeat(value));
                     }
@@ -353,14 +374,21 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
         return Err(blocked(
             ErrorCode::InvalidInput,
             "光驱设备与安装介质声明不一致",
-            "只读介质的设备只能是 `ide-cd,drive=cd0`",
+            "只读介质的设备只能是 `ide-cd,bus=ide.1,unit=0,drive=cd0`",
         ));
     }
     if attached_disk != seen.contains(&DriveRole::Disk) {
         return Err(blocked(
             ErrorCode::InvalidInput,
             "硬盘设备与系统盘声明不一致",
-            "系统盘的设备只能是 `ide-hd,drive=disk0`",
+            "系统盘的设备只能是 `ide-hd,bus=ide.0,unit=0,drive=disk0`",
+        ));
+    }
+    if !paused_start {
+        return Err(blocked(
+            ErrorCode::InvalidInput,
+            "启动参数缺少暂停启动标记 `-S`",
+            "来宾必须先停在 QMP 握手前；删除该标记会让失败启动无法证明来宾未运行",
         ));
     }
     Ok(())
@@ -646,9 +674,9 @@ mod tests {
         args[drive] = format!("file={iso},format=raw,if=none,id=disk0");
         let device = args
             .iter()
-            .position(|arg| arg == "ide-cd,drive=cd0")
+            .position(|arg| arg == "ide-cd,bus=ide.1,unit=0,drive=cd0")
             .expect("cd device");
-        args[device] = "ide-hd,drive=disk0".to_owned();
+        args[device] = "ide-hd,bus=ide.0,unit=0,drive=disk0".to_owned();
         let error = validate_ubuntu_args(&args, &base).unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidInput);
         assert!(
@@ -710,13 +738,60 @@ mod tests {
         let base = inputs(UbuntuMode::Trial);
         let mut args = build_boot_plan(&base).unwrap().args().to_vec();
         args.push("-device".to_owned());
-        args.push("ide-cd,drive=cd0".to_owned());
+        args.push("ide-cd,bus=ide.1,unit=0,drive=cd0".to_owned());
         assert!(validate_ubuntu_args(&args, &base).is_err());
 
         let mut args = build_boot_plan(&base).unwrap().args().to_vec();
         args.push("-device".to_owned());
         args.push("virtio-blk-pci,drive=cd0".to_owned());
         assert!(validate_ubuntu_args(&args, &base).is_err());
+
+        // 旧的无 bus/unit 形式也不能再被接受：Q35 会把它自动放到 unit 1。
+        let mut args = build_boot_plan(&base).unwrap().args().to_vec();
+        let cd = args
+            .iter()
+            .position(|arg| arg == "ide-cd,bus=ide.1,unit=0,drive=cd0")
+            .expect("cd device");
+        args[cd] = "ide-cd,drive=cd0".to_owned();
+        assert!(validate_ubuntu_args(&args, &base).is_err());
+    }
+
+    /// 暂停启动标记缺失/重复都要拒绝；否则失败启动时无法证明来宾未运行。
+    #[test]
+    fn paused_start_marker_is_mandatory_and_unique() {
+        let base = inputs(UbuntuMode::Trial);
+        let mut missing = build_boot_plan(&base).unwrap().args().to_vec();
+        let marker = missing.iter().position(|arg| arg == "-S").expect("-S");
+        missing.remove(marker);
+        assert!(validate_ubuntu_args(&missing, &base).is_err());
+
+        let mut duplicate = build_boot_plan(&base).unwrap().args().to_vec();
+        duplicate.push("-S".to_owned());
+        assert!(validate_ubuntu_args(&duplicate, &base).is_err());
+    }
+
+    /// 磁盘/光盘不能互换 bus，也不能让两个设备落到同一个 IDE bus。
+    #[test]
+    fn disk_and_medium_buses_are_fixed() {
+        let install = inputs(UbuntuMode::Install);
+        for (from, to) in [
+            (
+                "ide-hd,bus=ide.0,unit=0,drive=disk0",
+                "ide-hd,bus=ide.1,unit=0,drive=disk0",
+            ),
+            (
+                "ide-cd,bus=ide.1,unit=0,drive=cd0",
+                "ide-cd,bus=ide.0,unit=0,drive=cd0",
+            ),
+        ] {
+            let mut args = build_boot_plan(&install).unwrap().args().to_vec();
+            let device = args.iter().position(|arg| arg == from).expect(from);
+            args[device] = to.to_owned();
+            assert!(
+                validate_ubuntu_args(&args, &install).is_err(),
+                "{from} -> {to} must be rejected"
+            );
+        }
     }
 
     /// 未知键（缓存、快照、IO 选项）必须拒绝，不能因为模板里没写就忽略。
@@ -747,7 +822,8 @@ mod tests {
     fn trial_plan_has_no_disk_and_no_network() {
         let plan = build_boot_plan(&inputs(UbuntuMode::Trial)).unwrap();
         let joined = plan.args().join(" ");
-        assert!(joined.contains("media=cdrom"));
+        assert!(joined.contains("ide-cd,bus=ide.1,unit=0,drive=cd0"));
+        assert!(joined.contains("-S"));
         assert!(!joined.contains("disk0"), "{joined}");
         assert!(joined.contains("-nic none"));
         assert!(joined.contains("-boot order=d"));
@@ -760,8 +836,9 @@ mod tests {
     fn install_plan_boots_from_medium_with_one_new_disk() {
         let plan = build_boot_plan(&inputs(UbuntuMode::Install)).unwrap();
         let joined = plan.args().join(" ");
-        assert!(joined.contains("ide-cd,drive=cd0"));
-        assert!(joined.contains("ide-hd,drive=disk0"));
+        assert!(joined.contains("ide-cd,bus=ide.1,unit=0,drive=cd0"));
+        assert!(joined.contains("ide-hd,bus=ide.0,unit=0,drive=disk0"));
+        assert!(joined.contains("-S"));
         assert!(joined.contains("order=d"));
         assert!(!joined.contains(",readonly=on,if=none,id=disk0"));
     }
@@ -774,7 +851,48 @@ mod tests {
         assert!(!joined.contains("cdrom"));
         assert!(!joined.contains("ide-cd"));
         assert!(joined.contains("order=c"));
-        assert!(joined.contains("ide-hd,drive=disk0"));
+        assert!(joined.contains("ide-hd,bus=ide.0,unit=0,drive=disk0"));
+        assert!(joined.contains("-S"));
+    }
+
+    /// Q35 的 IDE 每个 bus 只有一个 unit：磁盘与光盘必须固定在不同 bus，且
+    /// Install/Continue 的磁盘拓扑一致，不能依赖 QEMU 自动选 unit。
+    #[test]
+    fn three_modes_place_disk_and_medium_on_stable_q35_buses() {
+        let trial = build_boot_plan(&inputs(UbuntuMode::Trial)).unwrap();
+        let install = build_boot_plan(&inputs(UbuntuMode::Install)).unwrap();
+        let continue_mode = build_boot_plan(&inputs(UbuntuMode::Continue)).unwrap();
+        for plan in [&trial, &install, &continue_mode] {
+            assert_eq!(
+                plan.args()
+                    .iter()
+                    .filter(|arg| arg.as_str() == "-S")
+                    .count(),
+                1,
+                "paused start must be explicit: {:?}",
+                plan.args()
+            );
+        }
+        let disk = "ide-hd,bus=ide.0,unit=0,drive=disk0";
+        let cd = "ide-cd,bus=ide.1,unit=0,drive=cd0";
+        assert!(install.args().iter().any(|arg| arg == disk));
+        assert!(continue_mode.args().iter().any(|arg| arg == disk));
+        assert!(install.args().iter().any(|arg| arg == cd));
+        assert!(trial.args().iter().any(|arg| arg == cd));
+        assert!(!continue_mode.args().iter().any(|arg| arg == cd));
+        assert!(!trial.args().iter().any(|arg| arg == disk));
+        assert!(
+            !install
+                .args()
+                .iter()
+                .any(|arg| arg.contains("ide.0") && arg.contains("cd0"))
+        );
+        assert!(
+            !install
+                .args()
+                .iter()
+                .any(|arg| arg.contains("ide.1") && arg.contains("disk0"))
+        );
     }
 
     /// 拒绝把宿主任意文件塞进 `-drive`：这是最直接的路径透传口子。

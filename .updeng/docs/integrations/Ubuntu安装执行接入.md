@@ -147,7 +147,9 @@ macOS 正常运行会话。三者共用 `taovm_console::ConsoleHub` 与同一路
 
 - 合成 ISO：写入随机字节并计算真实 SHA-256，验证摘要不符被拒；
 - 合成运行时：`UbuntuEngine::with_test_runtime` 注入 `UbuntuRuntimeSource`，
-  QEMU 指向 `tests/qemu_fixture.rs` 编译出的真实子进程（不是真实 QEMU）；
+  QEMU 指向 `tests/qemu_fixture.rs` 由当前 profile 的 example 目标构建到
+  `examples/qemu_fixture<EXE_SUFFIX>` 的真实子进程（不是真实 QEMU）。测试不扫描
+  `deps/qemu_fixture-<hash>.exe`，避免旧缓存中缺少新 QMP 命令的替身被误选；
 - 覆盖：试用启动→观测→停止、旧会话编号拒绝、无控制台句柄拒绝、WHPX 未确认
   零副作用、容量闸门、已有磁盘不覆盖、从系统盘启动缺盘拒绝、放弃需确认、
   vars 只复制一次且保留来宾写入；

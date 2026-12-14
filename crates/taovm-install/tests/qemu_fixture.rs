@@ -10,6 +10,8 @@
 //!
 //! 剧本文件（可选）：工作目录下的 `fixture-script.json` 可以描述崩溃/自行退出，
 //! 例如 `{"crash_after_ms": 300}` 或 `{"exit_after_ms": 200, "exit_code": 0}`。
+//! `{"fatal_stderr":"...","fatal_exit_code":1}` 会在 QMP greeting 之前写一条
+//! stderr 并退出，用于回归“设备创建失败时状态机仍可安全重试”的路径。
 //! 工作目录由调用方指定（recovery 目录），夹具不会读取用户目录。无参数时立即
 //! 退出，避免 `cargo test` 把它当成长期运行的测试。
 
@@ -22,6 +24,14 @@ fn main() {
         return;
     }
     let script = read_script();
+    if let Some(script) = &script
+        && let Some(line) = &script.fatal_stderr
+    {
+        // 模拟 QEMU 在设备创建阶段失败：先留 stderr，再在 QMP greeting 前退出。
+        eprintln!("{line}");
+        std::process::exit(script.fatal_exit_code);
+    }
+    let reject_cont = script.as_ref().is_some_and(|script| script.reject_cont);
     let running = Arc::new(AtomicBool::new(true));
     spawn_script(script, running.clone());
 
@@ -101,6 +111,15 @@ fn main() {
                 write_line(&mut stdout, &response.to_string());
             }
             Some("cont") => {
+                if reject_cont {
+                    // 模拟 cont 未被 QMP 接受：驱动必须按“来宾可能已运行”保守处理。
+                    let response = serde_json::json!({
+                        "error": {"class": "GenericError", "desc": "fixture rejected cont"},
+                        "id": id
+                    });
+                    write_line(&mut stdout, &response.to_string());
+                    continue;
+                }
                 running.store(true, Ordering::SeqCst);
                 let response = serde_json::json!({"return": {}, "id": id});
                 write_line(&mut stdout, &response.to_string());
@@ -169,26 +188,49 @@ fn main() {
 
 /// 可选剧本：让测试能在不发送 QMP 命令的情况下模拟崩溃/来宾自行退出。
 struct Script {
-    delay_ms: u64,
+    delay_ms: Option<u64>,
     exit_code: i32,
+    fatal_stderr: Option<String>,
+    fatal_exit_code: i32,
+    reject_cont: bool,
 }
 
 /// 读取工作目录下的剧本；缺失或损坏时按“没有剧本”处理（不读取其它路径）。
 fn read_script() -> Option<Script> {
     let text = std::fs::read_to_string("fixture-script.json").ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let fatal_stderr = value
+        .get("fatal_stderr")
+        .and_then(serde_json::Value::as_str)
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned);
+    let reject_cont = value
+        .get("reject_cont")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let delay_ms = value
         .get("crash_after_ms")
         .or_else(|| value.get("exit_after_ms"))
-        .and_then(serde_json::Value::as_u64)?;
+        .and_then(serde_json::Value::as_u64);
+    if fatal_stderr.is_none() && !reject_cont && delay_ms.is_none() {
+        return None;
+    }
     let exit_code = value
         .get("exit_code")
         .and_then(serde_json::Value::as_i64)
         .map(|value| value as i32)
         .unwrap_or(3);
+    let fatal_exit_code = value
+        .get("fatal_exit_code")
+        .and_then(serde_json::Value::as_i64)
+        .map(|value| value as i32)
+        .unwrap_or(1);
     Some(Script {
         delay_ms,
         exit_code,
+        fatal_stderr,
+        fatal_exit_code,
+        reject_cont,
     })
 }
 
@@ -197,8 +239,11 @@ fn spawn_script(script: Option<Script>, _running: Arc<AtomicBool>) {
     let Some(script) = script else {
         return;
     };
+    let Some(delay_ms) = script.delay_ms else {
+        return;
+    };
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(script.delay_ms));
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         std::process::exit(script.exit_code);
     });
 }

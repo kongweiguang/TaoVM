@@ -1927,11 +1927,21 @@ fn ubuntu_status_distinguishes_retryable_disk_from_used_disk() {
     record.phase = taovm_install::ubuntu::UbuntuRunPhase::Exited;
     record.disk_prior = Some(taovm_install::ubuntu::DiskProvenance::Unused);
     record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::LaunchFailed);
+    record.failure_detail =
+        Some("qemu-system-x86_64: -device ide-hd,drive=disk0: Can't create IDE unit 1".to_owned());
     taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
 
     let status = backend.ubuntu_install_status(machine.id()).unwrap();
     assert!(status.system_disk.is_some());
     assert!(status.system_disk_unused);
+    assert!(
+        status
+            .last_outcome
+            .as_deref()
+            .is_some_and(|text| text.contains("Can't create IDE unit 1")),
+        "status must expose the sanitized engine reason: {:?}",
+        status.last_outcome
+    );
     assert_eq!(
         status.system_disk_gib, None,
         "tiny test file is not a real disk"
@@ -1941,6 +1951,7 @@ fn ubuntu_status_distinguishes_retryable_disk_from_used_disk() {
 
     // 有过 PID 的运行 → 盘已被打开，禁止重装；入口保留明确阻断。
     record.pid = Some(4242);
+    record.guest_started = Some(true);
     record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::UserStop);
     taovm_install::ubuntu::write_session_record(&machine_dir, &record).unwrap();
     let status = backend.ubuntu_install_status(machine.id()).unwrap();
