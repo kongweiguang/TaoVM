@@ -310,6 +310,48 @@ pub(crate) fn apply_partition_report(
     }
 }
 
+/// Measure the host facts shared by restore preflight and the normal-run engine.
+///
+/// Why a free function: the run engine adapter has the data root but not the
+/// `ManagerBackend`. Both paths must use the same read-only probe and the same
+/// optional WHPX partition self-check, otherwise “preflight said ready” and
+/// “engine refuses to start” could disagree about the host.
+pub(crate) fn probe_host_facts(
+    data_root: &std::path::Path,
+    cancel: &CancelToken,
+    run_partition_check: bool,
+) -> Result<HostFacts, ServiceError> {
+    let options = taovm_host::ProbeOptions::new().with_data_dir(data_root.to_path_buf());
+    let mut facts = match taovm_host::HostProbe::new(options).probe_with_cancel(cancel) {
+        Ok(report) => host_facts_from_report(&report),
+        Err(taovm_host::ProbeError::Cancelled) => return Err(ServiceError::cancelled()),
+        Err(error) => HostFacts {
+            note: Some(format!("宿主探测失败：{error}")),
+            source: "P06 宿主探测（失败）".to_owned(),
+            ..HostFacts::default()
+        },
+    };
+    if run_partition_check {
+        // Only the explicit P09 preflight/P09d fresh launch and the normal-run
+        // start call this. Normal P06/settings never creates a partition. The
+        // mutex covers only this short probe, not the whole preflight or
+        // installation, so another machine can still preflight/start independently.
+        let _probe = PARTITION_PROBE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let report =
+            taovm_host::whpx_partition_self_check(cancel).map_err(|error| match error {
+                taovm_host::ProbeError::Cancelled => ServiceError::cancelled(),
+                other => ServiceError::new(
+                    ServiceErrorCode::RestorePreflightFailed,
+                    format!("临时分区自检未完成：{other}"),
+                ),
+            })?;
+        apply_partition_report(&mut facts, &report);
+    }
+    Ok(facts)
+}
+
 impl ManagerBackend {
     /// Measure the host facts for a restore preflight.
     ///
@@ -325,35 +367,7 @@ impl ManagerBackend {
         cancel: &CancelToken,
         run_partition_check: bool,
     ) -> Result<HostFacts, ServiceError> {
-        let options = taovm_host::ProbeOptions::new().with_data_dir(self.data_root.clone());
-        let mut facts = match taovm_host::HostProbe::new(options).probe_with_cancel(cancel) {
-            Ok(report) => host_facts_from_report(&report),
-            Err(taovm_host::ProbeError::Cancelled) => return Err(ServiceError::cancelled()),
-            Err(error) => HostFacts {
-                note: Some(format!("宿主探测失败：{error}")),
-                source: "P06 宿主探测（失败）".to_owned(),
-                ..HostFacts::default()
-            },
-        };
-        if run_partition_check {
-            // Only the explicit P09 preflight/P09d fresh launch probe calls this.
-            // Normal P06/settings never creates a partition. The mutex covers only
-            // this short probe, not the whole preflight or installation, so another
-            // machine can still preflight/start independently.
-            let _probe = PARTITION_PROBE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let report =
-                taovm_host::whpx_partition_self_check(cancel).map_err(|error| match error {
-                    taovm_host::ProbeError::Cancelled => ServiceError::cancelled(),
-                    other => ServiceError::new(
-                        ServiceErrorCode::RestorePreflightFailed,
-                        format!("临时分区自检未完成：{other}"),
-                    ),
-                })?;
-            apply_partition_report(&mut facts, &report);
-        }
-        Ok(facts)
+        probe_host_facts(&self.data_root, cancel, run_partition_check)
     }
 
     /// Read back an existing recovery preparation for the overview.

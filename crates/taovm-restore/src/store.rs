@@ -34,6 +34,58 @@ pub const RESTORE_LOCK_SCHEMA: u32 = 1;
 /// P09 状态 schema。
 pub const P09_STATE_SCHEMA: u32 = crate::state::RECORD_SCHEMA_VERSION;
 
+/// 正常运行期间持有的 recovery OS 锁。
+///
+/// 为什么不复用 [`StateStore::open`]：那个入口会读取并修复 P08 锁投影，属于安装
+/// 拥有的写入。正常运行只能“占用同一个 `restore.lock`”，让安装、恢复、对账与
+/// 正常运行在进程间互斥，同时不修改任何安装状态文件。
+///
+/// 锁文件本身已由 P09 在准备阶段以 `create_empty_file_new` 建立；它缺失说明
+/// recovery 不完整，不能新建一个来“看起来可用”。
+pub struct RecoveryRunLock {
+    _file: File,
+}
+
+impl RecoveryRunLock {
+    /// 取得 recovery 的排它锁，不读写任何状态。
+    pub fn acquire(machine_dir: &Path) -> Result<Self> {
+        let layout = RecoveryLayout::open(machine_dir)?;
+        layout.require_existing()?;
+        let path = layout.os_lock_path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            Error::new(
+                ErrorCode::StateMissing,
+                format!("restore OS lock missing: {} ({error})", path.display()),
+            )
+            .with_remediation("prepare the recovery again; do not create a lock by hand")
+        })?;
+        if crate::fsx::is_link_like(&metadata) || !metadata.is_file() {
+            return Err(Error::new(
+                ErrorCode::P04LinkRejected,
+                format!("restore OS lock is a link or non-file: {}", path.display()),
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| Error::io(format!("open {}", path.display()), &error))?;
+        file.try_lock_exclusive().map_err(|error| {
+            Error::new(
+                ErrorCode::MachineBusy,
+                format!(
+                    "machine recovery is locked by another session: {} ({error})",
+                    path.display()
+                ),
+            )
+            .with_remediation(
+                "wait for the install/restore session to finish, or stop the running machine; do not delete restore.lock",
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// P08 可读取的锁文档。字段名对齐 `taovm-stambha/src/lock.rs`：
 /// `schema/runtime/firmware/boot/install`，不允许 P09 自定义另一套键名。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

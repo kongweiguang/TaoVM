@@ -26,12 +26,17 @@ pub enum ServiceErrorCode {
     LeaseConflict,
     CapabilityUnverified,
     RuntimeUnavailable,
+    /// 当前运行引擎不支持该网络模式；应在保存阶段阻断，而不是等到启动。
+    NetworkUnsupported,
     Storage,
     StorageCorrupt,
     StorageBusy,
     EngineUnavailable,
     EngineFailed,
     EngineProtocol,
+    /// 引擎无法从证据证明当前事实（例如重开后找不到绑定进程）。它既不是“仍在
+    /// 运行”也不是“已退出”，必须让状态保持待确认，不能自动收敛为已关机。
+    EngineUnverified,
     ObservationRejected,
     OperationInProgress,
     Cancelled,
@@ -114,12 +119,14 @@ impl ServiceErrorCode {
             Self::LeaseConflict => "TAOVM_APP_LEASE_CONFLICT",
             Self::CapabilityUnverified => "TAOVM_APP_CAPABILITY_UNVERIFIED",
             Self::RuntimeUnavailable => "TAOVM_APP_RUNTIME_UNAVAILABLE",
+            Self::NetworkUnsupported => "TAOVM_APP_NETWORK_UNSUPPORTED",
             Self::Storage => "TAOVM_APP_STORAGE",
             Self::StorageCorrupt => "TAOVM_APP_STORAGE_CORRUPT",
             Self::StorageBusy => "TAOVM_APP_STORAGE_BUSY",
             Self::EngineUnavailable => "TAOVM_APP_ENGINE_UNAVAILABLE",
             Self::EngineFailed => "TAOVM_APP_ENGINE_FAILED",
             Self::EngineProtocol => "TAOVM_APP_ENGINE_PROTOCOL",
+            Self::EngineUnverified => "TAOVM_APP_ENGINE_UNVERIFIED",
             Self::ObservationRejected => "TAOVM_APP_OBSERVATION_REJECTED",
             Self::OperationInProgress => "TAOVM_APP_OPERATION_IN_PROGRESS",
             Self::Cancelled => "TAOVM_APP_CANCELLED",
@@ -342,6 +349,10 @@ impl From<EngineError> for ServiceError {
             crate::ports::EngineErrorCode::Failed => ServiceErrorCode::EngineFailed,
             crate::ports::EngineErrorCode::Protocol => ServiceErrorCode::EngineProtocol,
             crate::ports::EngineErrorCode::Rejected => ServiceErrorCode::ObservationRejected,
+            // Not retryable on its own: repeating the query without new evidence
+            // would return the same answer, so the caller must offer the explicit
+            // recovery entry instead of a silent retry loop.
+            crate::ports::EngineErrorCode::Unverified => ServiceErrorCode::EngineUnverified,
         };
         Self {
             code,

@@ -1,16 +1,30 @@
 // @author kongweiguang
 //!
 //! 独立 QMP child fixture（`harness = false`）。它不启动真实 QEMU，只按 QMP
-//! 行协议回应 greeting / qmp_capabilities / query-status / quit，供
-//! `RealMachineDriver` 的真实子进程/QMP 路径测试使用。无参数时立即退出，避免
-//! `cargo test` 把它当成长期运行的测试。
+//! 行协议回应 greeting / qmp_capabilities / query-status / stop / cont /
+//! system_reset / system_powerdown / quit，供真实子进程/QMP 路径测试使用。
+//!
+//! 为什么默认是「运行中」：P10c 的生命周期测试需要暂停/继续/重启在同一会话内
+//! 观察 running 变化。安装阶段的 QMP 证据测试并不依赖具体状态值，只依赖“引擎
+//! 的回复被解析”。
+//!
+//! 剧本文件（可选）：工作目录下的 `fixture-script.json` 可以描述崩溃/自行退出，
+//! 例如 `{"crash_after_ms": 300}` 或 `{"exit_after_ms": 200, "exit_code": 0}`。
+//! 工作目录由调用方指定（recovery 目录），夹具不会读取用户目录。无参数时立即
+//! 退出，避免 `cargo test` 把它当成长期运行的测试。
 
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn main() {
     if std::env::args().nth(1).is_none() {
         return;
     }
+    let script = read_script();
+    let running = Arc::new(AtomicBool::new(true));
+    spawn_script(script, running.clone());
+
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     write_line(
@@ -81,13 +95,35 @@ fn main() {
                 };
                 write_line(&mut stdout, &response.to_string());
             }
-            Some("system_powerdown") | Some("system_reset") => {
+            Some("stop") => {
+                running.store(false, Ordering::SeqCst);
                 let response = serde_json::json!({"return": {}, "id": id});
                 write_line(&mut stdout, &response.to_string());
             }
+            Some("cont") => {
+                running.store(true, Ordering::SeqCst);
+                let response = serde_json::json!({"return": {}, "id": id});
+                write_line(&mut stdout, &response.to_string());
+            }
+            Some("system_reset") => {
+                // 复位不需要换进程：keep running，与真实 QEMU 的 system_reset 语义一致。
+                running.store(true, Ordering::SeqCst);
+                let response = serde_json::json!({"return": {}, "id": id});
+                write_line(&mut stdout, &response.to_string());
+            }
+            Some("system_powerdown") => {
+                // 来宾接受关机请求后退出；先回包再退出，保证调用方拿到确认。
+                let response = serde_json::json!({"return": {}, "id": id});
+                write_line(&mut stdout, &response.to_string());
+                std::process::exit(0);
+            }
             Some("query-status") => {
+                let active = running.load(Ordering::SeqCst);
                 let response = serde_json::json!({
-                    "return": {"status": "prelaunch", "running": false},
+                    "return": {
+                        "status": if active { "running" } else { "paused" },
+                        "running": active
+                    },
                     "id": id
                 });
                 write_line(&mut stdout, &response.to_string());
@@ -108,6 +144,42 @@ fn main() {
             }
         }
     }
+}
+
+/// 可选剧本：让测试能在不发送 QMP 命令的情况下模拟崩溃/来宾自行退出。
+struct Script {
+    delay_ms: u64,
+    exit_code: i32,
+}
+
+/// 读取工作目录下的剧本；缺失或损坏时按“没有剧本”处理（不读取其它路径）。
+fn read_script() -> Option<Script> {
+    let text = std::fs::read_to_string("fixture-script.json").ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let delay_ms = value
+        .get("crash_after_ms")
+        .or_else(|| value.get("exit_after_ms"))
+        .and_then(serde_json::Value::as_u64)?;
+    let exit_code = value
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64)
+        .map(|value| value as i32)
+        .unwrap_or(3);
+    Some(Script {
+        delay_ms,
+        exit_code,
+    })
+}
+
+/// 按剧本在后台退出；`running` 保留给主循环，剧本线程不共享协议状态。
+fn spawn_script(script: Option<Script>, _running: Arc<AtomicBool>) {
+    let Some(script) = script else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(script.delay_ms));
+        std::process::exit(script.exit_code);
+    });
 }
 
 /// 写一行并立即 flush；QMP 是行协议，缓冲会让握手挂起。

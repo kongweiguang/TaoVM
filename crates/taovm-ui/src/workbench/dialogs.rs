@@ -256,6 +256,65 @@ impl Workbench {
         });
     }
 
+    /// 通用确认对话框。
+    ///
+    /// 为什么需要专用入口而不复用“知道了”提示：放弃未确认运行是不可撤销的状态
+    /// 写回，必须让用户明确读到检查范围后主动确认；默认操作为“取消”。
+    pub(super) fn open_confirmation<F>(
+        &mut self,
+        title: impl Into<SharedString>,
+        body: impl Into<SharedString>,
+        confirm_label: &'static str,
+        on_confirm: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let title = title.into();
+        let body = body.into();
+        let width = dialog_width(window.bounds().size.width, 520.);
+        let weak = cx.entity().downgrade();
+        let on_confirm = std::rc::Rc::new(on_confirm);
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let weak = weak.clone();
+            let on_confirm = on_confirm.clone();
+            dialog.title(title.clone()).width(width).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(body.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("confirm-cancel")
+                                    .secondary()
+                                    .label("取消")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("confirm-ok")
+                                    .primary()
+                                    .label(confirm_label)
+                                    .on_click(move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        let _ = weak.update(cx, |this, cx| {
+                                            on_confirm(this, window, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+        });
+    }
+
     /// Fetch storage diagnostics off the UI thread, then open a dialog with the
     /// result. The busy flag prevents repeated clicks from queuing several reads.
     pub(super) fn open_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,8 +532,9 @@ fn about_content(cx: &App) -> impl IntoElement {
                 .text_color(cx.theme().muted_foreground)
                 .child(
                     "TaoVM 是本地优先的虚拟机工作台。当前版本提供配置存储、工作台、\
-                     主题、建机配置、运行环境绑定与安装监督；桌面窗口是 QMP 单帧观察，\
-                     正常启动引擎、Tools 与 MCP 仍暂不可用。",
+                     主题、建机配置、运行环境绑定、安装监督与正常运行（启动/暂停/继续/重启/关机）；\
+                     桌面窗口是 QMP 单帧观察，不含原生桌面采集；Tools 已支持首次配对与撤销，\
+                     剪贴板/文件传输与 MCP 仍未接入。",
                 ),
         )
         .child(div().h(px(1.)).w_full().bg(cx.theme().border))

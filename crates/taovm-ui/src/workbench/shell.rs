@@ -3,6 +3,13 @@
 //! Window shell rendering: title bar, body layout, status bar and toast.
 //! State transitions and use-case calls remain in the parent module.
 
+/// 窄窗抽屉宽度。
+///
+/// 为什么单独成常量：790×600 是验收最小窗口，此时侧栏变成图标轨 + 抽屉；
+/// 抽屉要能容纳机器名、状态与右键菜单入口。把它固定下来并做下限断言，避免
+/// 后续改布局时把可操作宽度压到不可读。
+pub(super) const NARROW_SIDEBAR_WIDTH: f32 = 236.;
+
 use super::{ToastKind, Workbench, WorkspacePage};
 use crate::{
     PRODUCT_NAME,
@@ -302,12 +309,18 @@ impl Workbench {
 
         let metrics = LayoutMetrics::for_size(window.bounds().size);
 
+        // 选中机器的安装状态与侧栏/详情页的启动入口共用：未安装时入口显示
+        // “去安装”而不是先发起一次注定失败的启动。这里只读缓存，请求在后台。
+        if let Some(machine) = self.selected_machine() {
+            self.ensure_installation_status(&machine, cx);
+        }
+
         let mut body = h_flex().flex_1().min_h_0().w_full().relative();
         if metrics.narrow {
             body = body.child(self.render_sidebar_rail(cx, metrics));
             body = body.child(self.render_workspace(window, cx, metrics));
             if !self.preferences.sidebar_collapsed {
-                let drawer_width = px(236.);
+                let drawer_width = px(NARROW_SIDEBAR_WIDTH);
                 let drawer = div()
                     .absolute()
                     .left_0()

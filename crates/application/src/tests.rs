@@ -10,8 +10,8 @@ use crate::{
     error::ServiceErrorCode,
     ports::{
         Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue,
-        LoadedMachines, MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard,
-        RuntimeRegistry, StartRequest, StoreError, StoreErrorCode,
+        LoadedMachines, MachineOperationLock, MachineRepository, NetworkScope, ObserveRequest,
+        OperationGuard, ProbeRequest, RuntimeRegistry, StartRequest, StoreError, StoreErrorCode,
     },
     service::{AdvanceOperationRequest, BindRuntimeRequest, CreateMachineRequest, MachineService},
 };
@@ -26,11 +26,11 @@ use std::{
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
-    ClientHolder, ClientKind, ConfigChange, EngineObservation, EngineState, FirmwareDigests,
-    FirmwareSelection, GuestArch, GuestFamily, GuestProfile, HostPlatform, LifecycleState, Machine,
-    MachineId, MachineName, MachineSpec, OperationKind, OperationStage, OperationStatus,
-    RuntimeApiVersion, RuntimeCatalog, RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind,
-    RuntimeVersion, Sha256Hex, Timestamp,
+    ClientHolder, ClientKind, ConfigChange, ConfigField, EngineObservation, EngineState,
+    FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile, HostPlatform,
+    LifecycleState, Machine, MachineId, MachineName, MachineSpec, NetworkMode, OperationKind,
+    OperationStage, OperationStatus, RuntimeApiVersion, RuntimeCatalog, RuntimeChannel,
+    RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
 };
 
 /// Strictly increasing timestamps keep persisted `since`/`updated_at` values
@@ -210,6 +210,10 @@ struct FakeEngine {
     stop_observation: Mutex<Option<EngineObservation>>,
     pause_error: Mutex<Option<EngineError>>,
     resume_error: Mutex<Option<EngineError>>,
+    restart_error: Mutex<Option<EngineError>>,
+    restart_observation: Mutex<Option<EngineObservation>>,
+    restart_calls: AtomicUsize,
+    network_scope: Mutex<NetworkScope>,
 }
 
 impl FakeEngine {
@@ -234,7 +238,17 @@ impl FakeEngine {
             stop_observation: Mutex::new(None),
             pause_error: Mutex::new(None),
             resume_error: Mutex::new(None),
+            restart_error: Mutex::new(None),
+            restart_observation: Mutex::new(None),
+            restart_calls: AtomicUsize::new(0),
+            network_scope: Mutex::new(NetworkScope::unrestricted()),
         }
+    }
+
+    /// 声明引擎支持的网络范围；用于验证“保存阶段阻断不支持模式”。
+    fn with_network_scope(self, scope: NetworkScope) -> Self {
+        *self.network_scope.lock().unwrap() = scope;
+        self
     }
 
     /// 测试切换引擎启动行为，覆盖正常与伪观测分支。
@@ -273,6 +287,28 @@ impl FakeEngine {
         *self.resume_error.lock().unwrap() = Some(error);
     }
 
+    /// Make the next restart fail with a caller-chosen category (or an uncertain
+    /// one), so the service must keep the machine running and report the reason.
+    fn fail_next_restart_with(&self, error: EngineError) {
+        *self.restart_error.lock().unwrap() = Some(error);
+    }
+
+    /// 替换探测报告；用于验证“观测到运行中同步刷新控制能力”。
+    fn set_report(&self, report: CapabilityReport) {
+        *self.report.lock().unwrap() = report;
+    }
+
+    /// Make the next restart return a specific observation, including a state
+    /// that cannot prove the guest came back.
+    fn set_next_restart_observation(&self, observation: EngineObservation) {
+        *self.restart_observation.lock().unwrap() = Some(observation);
+    }
+
+    /// Count restart requests; a refused call must not reach the backend.
+    fn restart_calls(&self) -> usize {
+        self.restart_calls.load(Ordering::SeqCst)
+    }
+
     /// 测试预置状态观测，验证恢复后的对账路径。
     fn push_observation(&self, observation: EngineObservation) {
         self.observations.lock().unwrap().push_back(observation);
@@ -285,8 +321,16 @@ impl FakeEngine {
 }
 
 impl EngineGateway for FakeEngine {
-    /// 测试引擎按报告返回探测结果，未验证报告模拟未接引擎。
-    fn probe(&self) -> Result<CapabilityReport, EngineError> {
+    /// 网络范围由用例显式设置（默认不限制，避免影响既有用例）。
+    fn network_scope(&self) -> NetworkScope {
+        *self.network_scope.lock().unwrap()
+    }
+
+    /// 测试引擎按报告返回探测结果；未验证报告模拟未接引擎。
+    ///
+    /// 机器级探测与旧全局探测共用同一报告：这些用例关心的是“报告是否可用”，
+    /// 具体绑定校验由适配器测试覆盖。
+    fn probe(&self, _request: &ProbeRequest) -> Result<CapabilityReport, EngineError> {
         let report = self.report.lock().unwrap().clone();
         if report.source().is_none() {
             return Err(EngineError::unavailable("未注册运行引擎"));
@@ -355,6 +399,23 @@ impl EngineGateway for FakeEngine {
     fn resume(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError> {
         if let Some(error) = self.resume_error.lock().unwrap().take() {
             return Err(error);
+        }
+        Ok(EngineObservation::from_engine(
+            EngineState::Running,
+            request.generation,
+            "fake-engine 0.0.0",
+        ))
+    }
+
+    /// 重启在同一进程/代次内完成：默认报告同代次 Running，可按用例注入
+    /// 错误或不可证明的观测（如 Paused/其他代次）。
+    fn restart(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        self.restart_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.restart_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if let Some(observation) = self.restart_observation.lock().unwrap().take() {
+            return Ok(observation);
         }
         Ok(EngineObservation::from_engine(
             EngineState::Running,
@@ -812,6 +873,339 @@ fn pause_definite_and_resume_unknown_results() {
     assert_eq!(observed.state, LifecycleState::Paused);
 }
 
+/// In-place restart keeps the running session and generation, sends one engine
+/// request, and leaves the machine running on success.
+#[test]
+fn restart_keeps_the_generation_and_never_reboots_via_stop_start() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let restarted = h
+        .service
+        .restart_machine(machine.id(), desktop(), &CancelToken::new())
+        .unwrap();
+    assert_eq!(restarted.machine.state(), LifecycleState::Running);
+    assert_eq!(
+        restarted.machine.session_generation(),
+        Some(started.generation)
+    );
+    assert_eq!(h.engine.restart_calls(), 1);
+    // The engine must not be asked to stop/start again: that would mint a new
+    // generation and turn one action into two transitions.
+    assert_eq!(h.engine.start_calls(), 1);
+}
+
+/// A restart failure leaves the machine running. It must not be rolled back to
+/// Stopped and must not consume the session.
+#[test]
+fn uncertain_restart_failure_keeps_the_machine_running() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    h.engine
+        .fail_next_restart_with(EngineError::new(EngineErrorCode::Failed, "复位未确认"));
+    let error = h
+        .service
+        .restart_machine(machine.id(), desktop(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::EngineFailed);
+    let reloaded = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(reloaded.state(), LifecycleState::Running);
+    assert_eq!(reloaded.session_generation(), Some(started.generation));
+}
+
+/// An observation that does not prove the guest came back is rejected. A
+/// "paused" answer after reset means the machine is not running and the service
+/// must not tell the user the reboot succeeded.
+#[test]
+fn restart_requires_proof_that_the_guest_is_running() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    h.engine
+        .set_next_restart_observation(EngineObservation::from_engine(
+            EngineState::Paused,
+            started.generation,
+            "fake-engine 0.0.0",
+        ));
+    let error = h
+        .service
+        .restart_machine(machine.id(), desktop(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ObservationRejected);
+    assert_eq!(
+        h.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Running
+    );
+}
+
+/// Restart is refused before touching the engine when the machine is not a
+/// verified running session (for example after a client restart).
+#[test]
+fn restart_refuses_an_unverified_session_without_engine_call() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    h.service
+        .recover_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    let error = h
+        .service
+        .restart_machine(machine.id(), desktop(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(h.engine.restart_calls(), 0);
+    assert_eq!(
+        h.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Unknown
+    );
+    assert_eq!(started.generation, 1);
+}
+
+/// 观测到运行中必须同步刷新控制能力：重开后只能观察的会话不能被旧报告继续
+/// 宣称“可暂停/可关机”。
+#[test]
+fn observing_a_running_session_refreshes_control_capabilities() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    assert!(
+        h.service
+            .get_machine(machine.id())
+            .unwrap()
+            .capabilities()
+            .is_available(CapabilityId::MachineStart)
+    );
+    assert!(
+        !h.service
+            .get_machine(machine.id())
+            .unwrap()
+            .capabilities()
+            .status(CapabilityId::MachineStop)
+            .blocking_text()
+            .unwrap_or_default()
+            .contains("控制句柄"),
+        "the pre-observation report must not already claim the handle is gone"
+    );
+
+    // 新一次探测代表“进程仍活着，但本进程没有控制句柄”。
+    let source = CapabilitySource::new("fake-engine", "0.0.0").unwrap();
+    let refreshed = CapabilityReport::from_engine(
+        source,
+        vec![
+            CapabilityEntry {
+                id: CapabilityId::MachineStart,
+                status: CapabilityStatus::available("引擎可用").unwrap(),
+            },
+            CapabilityEntry {
+                id: CapabilityId::MachinePause,
+                status: CapabilityStatus::unavailable(
+                    "重开后没有控制句柄",
+                    Some("在系统中关闭该 QEMU 后刷新".to_owned()),
+                ),
+            },
+            CapabilityEntry {
+                id: CapabilityId::MachineStop,
+                status: CapabilityStatus::unavailable(
+                    "重开后没有控制句柄",
+                    Some("在系统中关闭该 QEMU 后刷新".to_owned()),
+                ),
+            },
+        ],
+    )
+    .unwrap();
+    h.engine.set_report(refreshed);
+    h.engine.push_observation(EngineObservation::from_engine(
+        EngineState::Running,
+        started.generation,
+        "fake-engine 0.0.0",
+    ));
+    let observed = h
+        .service
+        .observe_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    assert_eq!(observed.state, LifecycleState::Running);
+    let stored = h.service.get_machine(machine.id()).unwrap();
+    assert!(
+        !stored
+            .capabilities()
+            .is_available(CapabilityId::MachineStop)
+    );
+    assert!(
+        stored
+            .capabilities()
+            .status(CapabilityId::MachineStop)
+            .blocking_text()
+            .is_some_and(|text| text.contains("控制句柄"))
+    );
+    // 能力刷新不能改变运行会话本身。
+    assert_eq!(stored.session_generation(), Some(started.generation));
+}
+
+/// 引擎不支持的网络模式必须在保存阶段阻断，而不是存完后再到启动时失败。
+#[test]
+fn unsupported_network_modes_are_rejected_at_save() {
+    let h = harness(FakeEngine::capable().with_network_scope(NetworkScope::nat_only()));
+    let machine = h
+        .service
+        .create_machine(CreateMachineRequest::new(spec()), &CancelToken::new())
+        .unwrap();
+
+    let error = h
+        .service
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![ConfigChange::network(NetworkMode::HostOnly)],
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::NetworkUnsupported);
+    assert!(
+        error.hint().unwrap_or_default().contains("NAT"),
+        "hint must point at the supported mode: {:?}",
+        error.hint()
+    );
+    assert_eq!(
+        h.service.get_machine(machine.id()).unwrap().spec().network,
+        NetworkMode::Nat,
+        "a rejected save must not change the stored network"
+    );
+
+    let mut bridged = spec_with("桥接机器");
+    bridged.network = NetworkMode::bridged("以太网").unwrap();
+    let error = h
+        .service
+        .create_machine(CreateMachineRequest::new(bridged), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::NetworkUnsupported);
+    assert!(h.service.list_machines().unwrap().len() == 1);
+}
+
+/// 历史配置里的不支持网络不能被静默保存成新状态，但必须保留“改回 NAT”与
+/// 编辑其它字段的路径，不能要求重装或新建磁盘。
+#[test]
+fn legacy_unsupported_network_can_be_edited_back_to_nat() {
+    let h = harness(FakeEngine::capable().with_network_scope(NetworkScope::nat_only()));
+    let mut legacy_spec = spec_with("历史桥接");
+    legacy_spec.network = NetworkMode::bridged("以太网").unwrap();
+    let legacy = Machine::create(
+        MachineId::new_v4(),
+        legacy_spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    h.store.insert(&legacy, &CancelToken::new()).unwrap();
+
+    // 其它字段仍可保存：不因为旧配置而锁死配置页。
+    let updated = h
+        .service
+        .update_config(
+            legacy.id(),
+            legacy.revision(),
+            vec![ConfigChange::memory_mib(20_480)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(updated.machine.spec().network, legacy.spec().network);
+
+    // 重新保存同一个旧模式不是“新引入”，允许（避免批量编辑时无故失败）。
+    let same = h
+        .service
+        .update_config(
+            legacy.id(),
+            updated.machine.revision(),
+            vec![ConfigChange::network(legacy.spec().network.clone())],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(same.machine.spec().network, legacy.spec().network);
+
+    // 改回 NAT 始终可用。
+    let fixed = h
+        .service
+        .update_config(
+            legacy.id(),
+            same.machine.revision(),
+            vec![ConfigChange::network(NetworkMode::Nat)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(fixed.machine.spec().network, NetworkMode::Nat);
+}
+
+/// 旧版本可能已把一个不支持的桥接网络写进“下次启动生效”的待生效值。
+///
+/// 为什么必须测待生效值：网络是 `NextStart` 字段，运行中的修改先进入 pending。
+/// 只检查“当前 spec”会把历史 pending 当成已解决，下次启动才发现不支持；只检查
+/// “新值”又会把改回 NAT 一并挡住。正确规则是：把待生效投影当作当前有效配置，
+/// 只阻断“新引入的不支持模式”，改回支持模式始终允许。
+#[test]
+fn a_pending_unsupported_network_can_be_reverted_to_nat() {
+    let free = harness(FakeEngine::capable());
+    let machine = ready_machine(&free, spec());
+    let started = start(&free, &machine);
+    // 在不限制网络的引擎上写入待生效的桥接（模拟旧版本或旧数据）。
+    let pending = free
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::network(
+                NetworkMode::bridged("以太网").unwrap(),
+            )],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(
+        pending
+            .machine
+            .pending()
+            .fields()
+            .contains(&ConfigField::Network),
+        "the bridged network must be pending, not silently dropped"
+    );
+
+    // 换成只支持 NAT 的引擎后，同一份数据仍必须能改回 NAT。
+    let restricted_engine =
+        Arc::new(FakeEngine::capable().with_network_scope(NetworkScope::nat_only()));
+    let restricted = Arc::new(MachineService::new(
+        free.store.clone(),
+        free.store.clone(),
+        restricted_engine,
+        Arc::new(StepClock::default()),
+        Arc::new(AlwaysLock),
+        HostPlatform::WindowsX64,
+    ));
+    let current = restricted.get_machine(machine.id()).unwrap();
+    let fixed = restricted
+        .update_config(
+            machine.id(),
+            current.revision(),
+            vec![ConfigChange::network(NetworkMode::Nat)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(fixed.machine.spec().network, NetworkMode::Nat);
+    let projected = fixed
+        .machine
+        .pending()
+        .apply_to(fixed.machine.spec())
+        .unwrap();
+    assert_eq!(projected.network, NetworkMode::Nat);
+    // 再尝试换成不支持模式仍然被阻断。
+    let error = restricted
+        .update_config(
+            machine.id(),
+            fixed.machine.revision(),
+            vec![ConfigChange::network(NetworkMode::HostOnly)],
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::NetworkUnsupported);
+}
+
 /// A conflicting stop observation (engine says still running) rolls back the
 /// intent; it is a definite non-execution, not an unknown result.
 #[test]
@@ -981,7 +1375,11 @@ fn unverified_capabilities_block_start_without_engine_call() {
             &CancelToken::new(),
         )
         .unwrap_err();
-    assert_eq!(error.code(), ServiceErrorCode::CapabilityUnverified);
+    // Start now asks the machine-scoped probe before reserving a generation. An
+    // engine that cannot even answer is reported as unavailable, which is more
+    // precise than the generic "capability unverified" the domain would produce
+    // from an empty report; both prevent any start call.
+    assert_eq!(error.code(), ServiceErrorCode::EngineUnavailable);
     assert_eq!(h.engine.start_calls(), 0);
 }
 
@@ -1362,4 +1760,138 @@ fn operation_cancel_is_deferred_until_a_checkpoint() {
         )
         .unwrap();
     assert_eq!(cancelled.operation.status(), OperationStatus::Cancelled);
+}
+
+/// 来宾在关机宽限内崩溃：引擎给出真实 `Crashed`，服务必须把会话结算为异常
+/// 退出并清除会话/租约，不能把 `Stopping` 留成永久意图。
+#[test]
+fn stop_accepts_a_crashed_engine_result_as_terminal() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    h.engine
+        .set_next_stop_observation(EngineObservation::from_engine(
+            EngineState::Crashed,
+            started.generation,
+            "fake-engine 0.0.0",
+        ));
+    let stopped = h
+        .service
+        .stop_machine(
+            machine.id(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(stopped.machine.state(), LifecycleState::Crashed);
+    assert!(stopped.machine.session().is_none());
+    assert!(
+        stopped.machine.lease().is_none(),
+        "a terminal crash must release the control lease"
+    );
+
+    // 结算后的机器不再被意图态拒绝；后续权威观测可以继续修正为 Stopped。
+    h.engine.push_observation(EngineObservation::from_engine(
+        EngineState::Stopped,
+        0,
+        "fake-engine 0.0.0",
+    ));
+    let observed = h
+        .service
+        .observe_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    assert_eq!(observed.state, LifecycleState::Stopped);
+}
+
+/// 启动在 spawn 后失败（如 QMP 握手失败）：服务保持 Starting；应用层恢复必须
+/// 释放意图与租约，并在可靠退出证据下结算到 Stopped，不能永久卡在意图态。
+#[test]
+fn recover_from_an_uncertain_start_settles_to_stopped() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    h.engine.set_behavior(StartBehavior::Failed);
+    let error = h
+        .service
+        .start_machine(
+            machine.id(),
+            machine.revision(),
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::EngineFailed);
+    let stuck = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(stuck.state(), LifecycleState::Starting);
+    assert!(stuck.session().is_some());
+    assert!(stuck.lease().is_some());
+
+    let recovered = h
+        .service
+        .recover_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    assert!(recovered.outcome.needs_observation());
+    let released = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(released.state(), LifecycleState::Unknown);
+    assert!(
+        released.session().is_some() && !released.session().unwrap().is_verified(),
+        "recovery keeps the reserved generation as unverified so the next observation can match it"
+    );
+    assert!(
+        released.lease().is_none(),
+        "recovery must release the old control lease"
+    );
+    let generation = released.session_generation().expect("reserved generation");
+
+    // 许可已写回 Exited(LaunchFailed) 的引擎会按保留代次报告正常退出。
+    h.engine.push_observation(EngineObservation::from_engine(
+        EngineState::Stopped,
+        generation,
+        "fake-engine 0.0.0",
+    ));
+    let settled = h
+        .service
+        .observe_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    assert_eq!(settled.state, LifecycleState::Stopped);
+    assert!(settled.machine.session().is_none());
+}
+
+/// 暂停与来宾关机竞争导致控制超时：服务保持 Pausing；恢复释放意图后，权威
+/// 观测可以把真实崩溃结算为 Crashed，而不是永久卡在“正在暂停”。
+#[test]
+fn recover_from_an_uncertain_pause_settles_to_crashed() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    h.engine
+        .fail_next_pause_with(EngineError::new(EngineErrorCode::Failed, "control timeout"));
+    let error = h
+        .service
+        .pause_machine(machine.id(), desktop(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::EngineFailed);
+    let stuck = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(stuck.state(), LifecycleState::Pausing);
+    assert!(stuck.lease().is_some());
+
+    h.service
+        .recover_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    let released = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(released.state(), LifecycleState::Unknown);
+    assert!(released.lease().is_none());
+    assert_eq!(started.generation, 1);
+
+    h.engine.push_observation(EngineObservation::from_engine(
+        EngineState::Crashed,
+        started.generation,
+        "fake-engine 0.0.0",
+    ));
+    let settled = h
+        .service
+        .observe_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    assert_eq!(settled.state, LifecycleState::Crashed);
+    assert!(settled.machine.session().is_none());
 }

@@ -183,9 +183,11 @@ fn print_check(command: &Command) {
     );
     println!("shortcuts: {}", shortcuts::summary());
     println!(
-        "desktop: P09 安装期间可打开 QMP screendump 单帧窗口；关闭窗口不停止虚拟机，停止任务才走 P09 取消路径"
+        "desktop: 安装阶段与正常运行共用的 QMP screendump 单帧窗口；关闭窗口不停止虚拟机，正常运行的启停/暂停/重启在机器页"
     );
-    println!("engine: 正常启动引擎尚未接入；桌面观察只在 P09 恢复/首次启动/设置助理监督期间可用");
+    println!(
+        "engine: 已安装到 Ready 的 macOS ARM64 可启动/暂停/继续/重启/关机；其它宿主或来宾保持明确不可用"
+    );
     match command.data_dir.as_ref() {
         Some(path) => println!("data-dir: {}（仅打印，未创建）", path.display()),
         None => match default_data_root() {

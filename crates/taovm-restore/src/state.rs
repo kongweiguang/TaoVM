@@ -646,6 +646,96 @@ impl MediaReceipt {
         Ok(())
     }
 
+    /// 已安装系统的轻量身份检查：boot volume 仍是 receipt 记录的那个普通文件，
+    /// 系统盘仍是 receipt 绑定的文件对象。
+    ///
+    /// 为什么单独提供：正常运行每次启动都要证明“这是当初安装出来的那套介质”，
+    /// 但系统盘在安装后已被来宾写入，不能按初始内容重算哈希；这里只核对硬链接
+    /// 身份与 boot volume 的存在性，内容校验在 spawn 前另行完成。
+    pub fn verify_installed_identity(&self) -> Result<()> {
+        let boot = self
+            .files
+            .iter()
+            .find(|file| file.role == MediaFileRole::BootVolume)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::MediaFileMissing,
+                    "media receipt has no installed boot volume",
+                )
+                .with_remediation("rebuild media with the current recovery preparation")
+            })?;
+        let relative = crate::fsx::safe_relative_path(&boot.relative, "boot volume")?;
+        // Receipt paths are relative to the install directory (the boot volume is a
+        // directory inside it), so the boundary check uses `install_dir` exactly as
+        // `verify_roles` does for the content check.
+        let path = self.install_dir.join(&relative);
+        if !crate::fsx::is_within(&self.install_dir, &path) {
+            return Err(Error::new(
+                ErrorCode::PathEscape,
+                format!(
+                    "boot volume file escapes {}: {}",
+                    self.install_dir.display(),
+                    path.display()
+                ),
+            ));
+        }
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "installed boot volume file is missing: {} ({error})",
+                    path.display()
+                ),
+            )
+            .with_remediation(
+                "restore the boot volume from the user's backup; do not substitute another directory",
+            )
+        })?;
+        if crate::fsx::is_link_like(&metadata) || !metadata.is_file() {
+            return Err(Error::new(
+                ErrorCode::PathConflict,
+                format!(
+                    "installed boot volume file is not a regular file: {}",
+                    path.display()
+                ),
+            )
+            .with_remediation("do not launch from a linked or replaced boot volume"));
+        }
+        // QEMU receives `fat:<boot_volume_path>`, so the directory itself must be a
+        // real directory under the install root; otherwise a junction could point the
+        // guest's boot files at an unrelated host directory.
+        if !crate::fsx::is_within(&self.install_dir, &self.boot_volume_path) {
+            return Err(Error::new(
+                ErrorCode::PathEscape,
+                format!(
+                    "installed boot volume is outside the install directory: {}",
+                    self.boot_volume_path.display()
+                ),
+            ));
+        }
+        let boot_dir = std::fs::symlink_metadata(&self.boot_volume_path).map_err(|error| {
+            Error::new(
+                ErrorCode::MediaFileMissing,
+                format!(
+                    "installed boot volume is missing: {} ({error})",
+                    self.boot_volume_path.display()
+                ),
+            )
+            .with_remediation("restore the boot volume from the user's backup")
+        })?;
+        if crate::fsx::is_link_like(&boot_dir) || !boot_dir.is_dir() {
+            return Err(Error::new(
+                ErrorCode::PathConflict,
+                format!(
+                    "installed boot volume is not a real directory: {}",
+                    self.boot_volume_path.display()
+                ),
+            )
+            .with_remediation("do not launch with a redirected boot volume"));
+        }
+        self.verify_writable_disk()
+    }
+
     /// The installed system disk is writable after restore. Compare its identity
     /// (regular file, not smaller, same creation time when available), never its
     /// content against the immutable media hash.

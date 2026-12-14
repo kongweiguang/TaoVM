@@ -12,6 +12,7 @@
 //! - 失焦、用户接管与旧帧都先停手；后端闸门仍会再次校验，界面不是安全边界；
 //! - 没有画面、通道断开、会话代次变化都显示原因与重试，不伪造“已就绪”。
 
+use crate::workbench::disabled_menu_item;
 use ::gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, FocusHandle, Focusable, ImageSource,
     InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels, Render,
@@ -834,6 +835,8 @@ impl DesktopView {
         let taken_over = self.status.taken_over;
         let attached = self.status.attached;
         let absolute = self.status.absolute_pointer;
+        // 正常运行会话没有“停止任务”；在闭包外先算好，避免捕获 `&self`。
+        let runtime_session = self.status.phase == "运行中";
         let has_frame = self.render.is_some();
         h_flex()
             .h(px(48.))
@@ -980,12 +983,19 @@ impl DesktopView {
                             },
                         ))
                         .item(
-                            PopupMenuItem::new("停止任务…").on_click(move |_, window, cx| {
-                                if let Some(entity) = stop.upgrade() {
-                                    entity
-                                        .update(cx, |view, cx| view.open_stop_confirm(window, cx));
-                                }
-                            }),
+                            // 正常运行会话没有“停止任务”：关机是机器页的生命周期用例。
+                            // 这里显式禁用并指明入口，而不是提供一个会失败的停止按钮。
+                            if runtime_session {
+                                disabled_menu_item("停止任务…", "请回虚拟机页面使用「关机」")
+                            } else {
+                                PopupMenuItem::new("停止任务…").on_click(move |_, window, cx| {
+                                    if let Some(entity) = stop.upgrade() {
+                                        entity.update(cx, |view, cx| {
+                                            view.open_stop_confirm(window, cx)
+                                        });
+                                    }
+                                })
+                            },
                         )
                         .item(
                             PopupMenuItem::new("关闭窗口（不停止虚拟机）").on_click(

@@ -567,6 +567,27 @@ impl Machine {
         Ok(())
     }
 
+    /// Validate that an in-place guest reboot is allowed and return the current
+    /// generation.
+    ///
+    /// Why this is not an intent state: `system_reset` keeps the same QEMU process
+    /// and the same generation. A reset that fails leaves the machine running, so
+    /// the aggregate must not record "restarting" and force a later observation to
+    /// guess whether the reboot happened. The rules (running, verified session,
+    /// lease holder) are centralized here so every entry point applies them once.
+    pub fn ensure_restart_ready(&mut self, lease_id: crate::ids::LeaseId) -> DomainResult<u64> {
+        if self.state() != LifecycleState::Running {
+            return Err(DomainError::new(
+                ErrorCode::InvalidTransition,
+                format!("虚拟机{}时不能重启", self.state().label()),
+            )
+            .with_hint("只有已确认运行中的虚拟机能重启；状态待确认时先刷新状态"));
+        }
+        let generation = self.ensure_verified_session()?;
+        self.ensure_lease(lease_id)?;
+        Ok(generation)
+    }
+
     /// Request shutdown for a running or paused session. The generation guard
     /// prevents a stop intended for a previous boot from hitting a new one.
     pub fn begin_stop(
@@ -639,6 +660,58 @@ impl Machine {
         }
         self.observed.set(
             LifecycleState::Stopped,
+            now,
+            observation.detail().map(str::to_owned),
+        )?;
+        self.session = None;
+        self.lease = None;
+        self.prior_state = None;
+        self.revision += 1;
+        self.touch(now);
+        Ok(())
+    }
+
+    /// Confirm a crash that the engine reported while a stop/pause was in flight.
+    ///
+    /// 为什么需要单独的确认入口：停止用例已把机器置为 `Stopping`，来宾可能在
+    /// 宽限内崩溃。引擎给出的 `Crashed` 是同样可靠的会话终态；若只接受 `Stopped`，
+    /// `Stopping` 会永久保留并拒绝后续观测/控制。这里与关机一样清除会话、租约、
+    /// 待撤销意图，区别只在终态是 `Crashed`，不把崩溃写成正常关机。
+    pub fn confirm_crashed(
+        &mut self,
+        observation: &EngineObservation,
+        now: Timestamp,
+    ) -> DomainResult<()> {
+        let generation = self.session_generation().ok_or_else(|| {
+            DomainError::new(ErrorCode::InvalidTransition, "没有运行会话").with_hint("先启动虚拟机")
+        })?;
+        observation.ensure_verified_for(generation)?;
+        if observation.state() != EngineState::Crashed {
+            return Err(DomainError::new(
+                ErrorCode::ObservationRejected,
+                format!(
+                    "引擎报告「{}」，不能确认异常退出",
+                    observation.state().lifecycle().label()
+                ),
+            ));
+        }
+        if !matches!(
+            self.state(),
+            LifecycleState::Starting
+                | LifecycleState::Running
+                | LifecycleState::Pausing
+                | LifecycleState::Paused
+                | LifecycleState::Resuming
+                | LifecycleState::Stopping
+                | LifecycleState::Unknown
+        ) {
+            return Err(DomainError::new(
+                ErrorCode::InvalidTransition,
+                format!("虚拟机{}时不能确认异常退出", self.state().label()),
+            ));
+        }
+        self.observed.set(
+            LifecycleState::Crashed,
             now,
             observation.detail().map(str::to_owned),
         )?;

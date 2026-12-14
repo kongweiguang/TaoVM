@@ -534,6 +534,14 @@ mod tests {
         assert!(narrow.tight);
         assert!(narrow.compact_height);
         assert!(narrow.very_compact_height);
+
+        // 验收最小窗口 790×600 必须走图标轨 + 抽屉侧栏，且高度进入紧凑区；
+        // 菜单/“去安装/恢复状态”都是弹层，不依赖宽侧栏展开。
+        let minimum = LayoutMetrics::for_size(::gpui::size(px(790.), px(600.)));
+        assert!(minimum.narrow);
+        assert!(minimum.tight);
+        assert!(minimum.compact_height);
+        assert!(minimum.very_compact_height);
     }
 
     /// Formatting is shared by overview and config; the labels must not imply

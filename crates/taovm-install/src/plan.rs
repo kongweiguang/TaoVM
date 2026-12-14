@@ -474,8 +474,44 @@ impl FinalBootPlan {
     }
 }
 
-/// 把 boot-plan 原始输出变成阶段最终计划。`qemu_share` 必须已确认是运行时内
-/// 普通目录；`whpx_ready` 必须为 true，实际 accel 由该事实与原始槽位共同校验。
+/// 本次启动实际使用的 CPU/内存。
+///
+/// 为什么允许与安装记录不同：CPU/内存是用户可改的“下次启动生效”字段，安装
+/// 记录里的资源是首次准备时的快照。磁盘、介质回执、系统身份、运行时/固件绑定
+/// 仍是不可变证据，必须与记录一致；只有这两项可以按最新配置重建启动参数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchResources {
+    pub cpus: u32,
+    pub memory_mib: u64,
+}
+
+impl LaunchResources {
+    /// 安装记录里的资源（P09 阶段使用）。
+    pub fn from_record(record: &InstallRecord) -> Self {
+        Self {
+            cpus: record.resources.cpus,
+            memory_mib: record.resources.memory_mib,
+        }
+    }
+
+    /// 基本合法性：拒绝 0 核与小于最小可用内存的值。
+    /// 上限由领域层的 `MachineSpec::validate(host)` 在保存配置时把关，这里
+    /// 不重复推导宿主矩阵。
+    pub fn validate(&self) -> Result<()> {
+        if self.cpus == 0 || self.memory_mib < 512 {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                format!("启动资源无效：{} 核 / {} MiB", self.cpus, self.memory_mib),
+                "至少 1 核且不少于 512 MiB；在配置页重新保存合法的 CPU/内存",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 把 boot-plan 原始输出变成阶段最终计划。
+///
+/// 默认使用安装记录里的资源：P09 的恢复/首次启动不能凭界面草稿改变来宾规格。
 pub fn finalize_boot_plan(
     layout: &RecoveryLayout,
     record: &InstallRecord,
@@ -485,6 +521,34 @@ pub fn finalize_boot_plan(
     whpx_ready: bool,
     qemu_share: Option<PathBuf>,
 ) -> Result<FinalBootPlan> {
+    finalize_boot_plan_with_resources(
+        layout,
+        record,
+        phase,
+        raw,
+        runtime_root,
+        whpx_ready,
+        qemu_share,
+        LaunchResources::from_record(record),
+    )
+}
+
+/// 与 [`finalize_boot_plan`] 相同，但显式指定本次启动的 CPU/内存。
+///
+/// 正常运行使用本入口：参数必须来自用户已保存的最新配置，而磁盘/介质/运行时
+/// 证据仍由 `record` 校验。两个校验不会混在一起。
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_boot_plan_with_resources(
+    layout: &RecoveryLayout,
+    record: &InstallRecord,
+    phase: LaunchPhase,
+    raw: BootPlan,
+    runtime_root: &Path,
+    whpx_ready: bool,
+    qemu_share: Option<PathBuf>,
+    resources: LaunchResources,
+) -> Result<FinalBootPlan> {
+    resources.validate()?;
     if !whpx_ready {
         return Err(blocked(
             ErrorCode::WhpxUnavailable,
@@ -563,8 +627,9 @@ pub fn finalize_boot_plan(
         phase,
         runtime_root,
         qemu_share.as_deref(),
+        &resources,
     )?;
-    let args = parsed.rebuild(layout, record, phase, qemu_share.as_deref())?;
+    let args = parsed.rebuild(layout, record, phase, qemu_share.as_deref(), &resources)?;
     // 重建结果必须再次通过同一严格解析，证明没有未知项或路径漂移。
     parse_qemu_plan(
         &args,
@@ -573,6 +638,7 @@ pub fn finalize_boot_plan(
         phase,
         runtime_root,
         qemu_share.as_deref(),
+        &resources,
     )?;
     Ok(FinalBootPlan {
         phase,
@@ -611,6 +677,7 @@ fn parse_qemu_plan(
     phase: LaunchPhase,
     runtime_root: &Path,
     qemu_share: Option<&Path>,
+    resources: &LaunchResources,
 ) -> Result<ParsedQemu> {
     if args.is_empty() {
         return Err(blocked(
@@ -748,17 +815,17 @@ fn parse_qemu_plan(
     parse_cpu(single("-cpu")?)?;
     parse_machine(single("-machine")?, phase)?;
     let memory_mib = parse_memory(single("-m")?)?;
-    if memory_mib != record.resources.memory_mib {
+    if memory_mib != resources.memory_mib {
         return Err(blocked(
             ErrorCode::InvalidInput,
             format!(
-                "QEMU -m {memory_mib}M does not match machine memory {}M",
-                record.resources.memory_mib
+                "QEMU -m {memory_mib}M does not match the launch memory {}M",
+                resources.memory_mib
             ),
-            "rebuild from the persisted machine resources; do not boot with another size",
+            "rebuild the plan from the persisted machine resources; do not boot with another size",
         ));
     }
-    let cpus = parse_smp(single("-smp")?, record.resources.cpus)?;
+    let cpus = parse_smp(single("-smp")?, resources.cpus)?;
     let _ = cpus;
 
     if single("-monitor")? != "none" {
@@ -897,6 +964,7 @@ impl ParsedQemu {
         record: &InstallRecord,
         phase: LaunchPhase,
         qemu_share: Option<&Path>,
+        resources: &LaunchResources,
     ) -> Result<Vec<String>> {
         let media = record.media.as_ref().ok_or_else(|| {
             blocked(
@@ -934,12 +1002,12 @@ impl ParsedQemu {
             machine.push_str(",memory-backend=ram");
         }
         args.extend(["-machine".to_owned(), machine]);
-        args.extend(["-m".to_owned(), format!("{}M", record.resources.memory_mib)]);
+        args.extend(["-m".to_owned(), format!("{}M", resources.memory_mib)]);
         args.extend([
             "-smp".to_owned(),
             format!(
                 "cpus={},sockets=1,cores={},threads=1",
-                record.resources.cpus, record.resources.cpus
+                resources.cpus, resources.cpus
             ),
         ]);
         args.extend(["-display".to_owned(), "none".to_owned()]);
@@ -991,7 +1059,7 @@ impl ParsedQemu {
                     "-object".to_owned(),
                     format!(
                         "memory-backend-ram,id=ram,size={}M,share=on",
-                        record.resources.memory_mib
+                        resources.memory_mib
                     ),
                 ]);
                 args.extend([

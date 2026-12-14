@@ -417,7 +417,12 @@ impl SettingsView {
             "宿主互通",
             "每项功能独立报告；没有 Tools 时，工作台仍可管理配置。",
             vec![
-                disabled_row(cx, "TaoVM Tools", "暂不可用", "安装与配对暂不可用。"),
+                disabled_row(
+                    cx,
+                    "TaoVM Tools",
+                    "按机器配置",
+                    "每台机器在详情页的「互通」启用 Tools 并完成首次配对；剪贴板/文件传输未接入。",
+                ),
                 disabled_row(
                     cx,
                     "剪贴板同步",
@@ -560,7 +565,12 @@ impl SettingsView {
                     "空",
                     "没有 MCP 或来宾操作，因此没有可显示的历史。",
                 ),
-                disabled_row(cx, "清除授权", "没有授权可清除", "MCP 与 Tools 暂不可用。"),
+                disabled_row(
+                    cx,
+                    "清除授权",
+                    "没有授权可清除",
+                    "尚无 MCP 授权；Tools 配对的撤销在虚拟机「互通」页。",
+                ),
                 disabled_row(
                     cx,
                     "导出诊断包",
@@ -901,8 +911,8 @@ impl SettingsView {
                         .child(fact_row_inner(
                             cx,
                             "当前可用功能",
-                            "配置存储与工作台",
-                            "虚拟机运行、桌面、Tools、快照与 MCP 暂不可用。",
+                            "配置存储、工作台、全新安装与正常运行",
+                            "快照、剪贴板/文件传输与 MCP 仍未接入。",
                         ))
                         .child(fact_row_inner(
                             cx,

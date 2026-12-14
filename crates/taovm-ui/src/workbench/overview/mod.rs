@@ -7,7 +7,7 @@
 //! an explicit limitation. There are no sample machines, screenshots, progress
 //! bars or resource numbers in this module.
 
-use super::sidebar::machine_menu;
+use super::sidebar::{MachineMenuContext, machine_menu};
 use super::{
     BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage,
     installation::TaskStatus,
@@ -196,29 +196,49 @@ impl Workbench {
         let context_machine = machine.clone();
         let favorite = self.preferences.is_favorite(machine.id());
         let sort = self.preferences.sort;
-        let console_active = self.installation.view(machine.id()).is_some_and(|view| {
-            view.status
-                .value
-                .as_ref()
-                .is_some_and(|status| status.active)
-                || view.install.status == TaskStatus::Running
-        });
         let state = machine.state();
-        let can_start = state.is_settled()
-            && machine.runtime().is_some()
-            && machine
-                .capabilities()
-                .status(taovm_domain::CapabilityId::MachineStart)
-                .is_available();
+        let running = state == taovm_domain::LifecycleState::Running;
+        let paused = state == taovm_domain::LifecycleState::Paused;
+        // 安装会话优先；运行中的机器也可能有可观察的控制台。
+        let console_active = running
+            || paused
+            || self.installation.view(machine.id()).is_some_and(|view| {
+                view.status
+                    .value
+                    .as_ref()
+                    .is_some_and(|status| status.active)
+                    || view.install.status == TaskStatus::Running
+            });
+        // 结构性判断：状态已结算且有运行时锁。真实证据（安装 Ready、介质/运行时
+        // 闸门、WHPX）由引擎在启动前重新探测，界面不替它下结论。
+        let can_start = state.is_settled() && machine.runtime().is_some();
         let needs_observation = state.needs_observation();
-        let blocked_detail = match self.installation.runtime_status.as_ref() {
-            Some(status) if status.ready => {
-                "运行环境已绑定并锁定；当前版本尚未接入启动引擎，系统尚未安装。"
-            }
-            Some(_) => "运行环境需要处理；打开概览查看阻断项。系统尚未安装。",
-            None if machine.runtime().is_some() => "运行环境已绑定；正在读取状态。系统尚未安装。",
-            None => "尚未绑定运行环境；打开概览绑定后再继续。系统尚未安装。",
-        };
+        // 控制能力来自引擎证据：重开后只能观察的会话不能显示可用的“继续”。
+        let can_control = machine
+            .capabilities()
+            .is_available(taovm_domain::CapabilityId::MachinePause);
+        let control_reason = machine
+            .capabilities()
+            .status(taovm_domain::CapabilityId::MachinePause)
+            .blocking_text()
+            .unwrap_or_else(|| "引擎未报告可控制".to_owned());
+        let capability_blocker = machine
+            .capabilities()
+            .status(taovm_domain::CapabilityId::MachineStart)
+            .blocking_text();
+        let blocked_detail: String =
+            capability_blocker.unwrap_or_else(|| match self.installation.runtime_status.as_ref() {
+                Some(status) if status.ready => {
+                    "运行环境已绑定；启动前还会重新核对安装与介质证据。".to_owned()
+                }
+                Some(_) => "运行环境需要处理；打开概览查看阻断项。".to_owned(),
+                None if machine.runtime().is_some() => "运行环境已绑定；正在读取状态。".to_owned(),
+                None => "尚未绑定运行环境；打开概览绑定后再继续。".to_owned(),
+            });
+        let header_machine_id = machine.id();
+        let install_ready = self.install_ready(header_machine_id);
+        let needs_install = state.is_settled() && install_ready == Some(false);
+        let intent = state.is_intent();
         let description = if machine.spec().description.is_empty() {
             format!(
                 "{} {} · 创建于 {}",
@@ -294,6 +314,53 @@ impl Workbench {
                             .icon(IconName::RefreshCw)
                             .label("刷新状态")
                             .on_click(cx.listener(|this, _, _window, cx| this.observe_selected(cx)))
+                    } else if intent {
+                        Button::new("machine-recover")
+                            .secondary()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("恢复状态")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_recover_confirmation(window, cx)
+                            }))
+                    } else if running && console_active {
+                        Button::new("machine-desktop")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Maximize)
+                            .label("打开桌面")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_desktop_id(header_machine_id, window, cx)
+                            }))
+                    } else if paused && can_control {
+                        Button::new("machine-resume")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("继续")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.run_lifecycle(super::LifecycleAction::Resume, cx)
+                            }))
+                    } else if paused {
+                        // 暂停中但没有控制句柄：继续必失败，不把按钮扮成可用。
+                        Button::new("machine-reason")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Info)
+                            .label("查看原因")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_limitation("暂不能继续", &control_reason, window, cx)
+                            }))
+                    } else if needs_install {
+                        // 未安装不直接启动：把用户带到概览的安装与恢复卡片。
+                        Button::new("machine-install")
+                            .secondary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("去安装")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.guide_to_install(header_machine_id, window, cx)
+                            }))
                     } else if can_start {
                         Button::new("machine-start")
                             .secondary()
@@ -308,7 +375,7 @@ impl Workbench {
                             .icon(IconName::Info)
                             .label("查看原因")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_limitation("暂不能启动", blocked_detail, window, cx)
+                                this.open_limitation("暂不能启动", &blocked_detail, window, cx)
                             }))
                     })
                     .when(self.tab != DetailTab::Config, |this| {
@@ -335,10 +402,13 @@ impl Workbench {
                                 menu,
                                 weak.clone(),
                                 &context_machine,
-                                favorite,
-                                sort,
-                                state,
-                                console_active,
+                                MachineMenuContext {
+                                    favorite,
+                                    sort,
+                                    state,
+                                    console_active,
+                                    install_ready,
+                                },
                             )
                         }),
                     ),
@@ -548,7 +618,7 @@ impl Workbench {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(cx.theme().muted_foreground)
-                    .child("创建后可在概览绑定运行环境；系统安装尚未开放。"),
+                    .child("创建后可在概览绑定运行环境并完成全新安装；安装到 Ready 后即可启动。"),
             )
             .child(action)
             .into_any_element()
@@ -669,7 +739,7 @@ impl Workbench {
                         cx,
                         "TaoVM Tools",
                         if spec.guest_tools {
-                            "启用（尚未安装）"
+                            "启用（待来宾安装）"
                         } else {
                             "未启用"
                         },
@@ -896,7 +966,7 @@ impl Workbench {
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "应用发现、独立窗口和 Tools 配对暂不可用；\
+                                "应用发现与独立应用窗口暂未接入；Tools 配对在虚拟机详情页的互通里。\
                                  这里不会放置示例应用图标。",
                             ),
                     ),

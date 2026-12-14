@@ -389,6 +389,24 @@ impl ManagerBackend {
             return Ok(status);
         }
 
+        // 正常运行会话持有 recovery 的 OS 锁；在此调用 reconcile 会得到“另一个
+        // 进程持有”，对用户没有意义。这里直接说明冲突来源，并禁止再次安装。
+        if self
+            .runtime_engine()
+            .runtime()
+            .active_session(machine_id.as_uuid())
+        {
+            status.reconciliation = RestoreReconciliationKind::Unknown;
+            status.reconciliation_detail =
+                "虚拟机正在正常运行；安装/恢复需要独占机器目录".to_owned();
+            status.may_launch = false;
+            status.pending_launch = None;
+            status
+                .notes
+                .push("先关闭虚拟机，再继续安装或恢复；不要并发启动第二个 QEMU".to_owned());
+            return Ok(status);
+        }
+
         // 活跃会话持有 recovery 锁，不能再调用 reconcile；用无锁读取展示当前
         // 持久化阶段，并附上内存中的真实进度。
         if let Some(active) = self.active_install(machine_id) {

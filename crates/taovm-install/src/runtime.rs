@@ -1,0 +1,2433 @@
+// @author kongweiguang
+//!
+//! P10c 正常运行引擎：把「已经安装完成」的 ARM 机器从受信运行时启动、观察、
+//! 控制并回收。
+//!
+//! 为什么不复用安装阶段的监督循环：P09 的 `PreparedInstall` 持有安装状态、
+//! 校验 P04 修订未变，并在结束时推进 `restore-state.json`。正常运行不能写任何
+//! 安装状态，也不能因为用户改过配置就拒绝启动；它需要的是另一组事实：
+//! - 安装确实到达 `Ready`（`Stage::is_terminal_success`）；
+//! - 介质回执仍在，boot volume 与系统盘仍是回执绑定的文件对象；
+//! - 运行时仍是通过批准条目与执行前闸门的受信副本，且与安装记录一致；
+//! - 启动方案由 `stambha-engine boot-plan` 生成并经 `finalize_boot_plan` 严格
+//!   校验（绝不重新挂安装盘，也不要求已退役的 installer）。
+//!
+//! 与 P09 共享的东西刻意保持单一实现：`RealBootPlanner`、`RealMachineDriver`、
+//! `finalize_boot_plan`、NVRAM 身份校验、QMP 客户端与控制台门面。这样“安装时
+//! 能跑的参数/闸门”与“正常运行时能跑的参数/闸门”不会漂移。
+//!
+//! 生命周期语义（不伪造）：
+//! - `start` 先写**启动许可**（`run-session.json` 的 `Launching`），再生成计划、
+//!   spawn、握手；只有 QMP 确认后才写成 `Running` 并登记进程身份。
+//! - 暂停/继续/重启都通过同一路 QMP 串行执行；重启是 `system_reset`，不换代次。
+//! - 停止先礼貌 `system_powerdown`，超时后 `quit`，最后只按 `Child` 句柄终止；
+//!   只有真正回收到退出事实才报告 `Stopped`/`Crashed`。
+//! - 重开客户端后，本进程没有会话时只按持久化许可 + 进程身份对账：能证明是当初
+//!   那个进程就报 `Running`（但**没有控制句柄**，不能假装能停），能证明它已不在
+//!   才报退出；证明不了的一律 `Unverified`，并保留显式“放弃未确认运行”入口。
+//!
+//! 本模块不提供 CLI、不接受任意可执行文件/参数，也不按 PID 操作进程。
+
+use crate::cancel::InstallCancelToken;
+use crate::driver::{DriverSpawn, MachineDriver};
+use crate::error::{Result, blocked};
+use crate::plan::{
+    BootPlanner, CONSOLE_DEVICE_ID, FinalBootPlan, LaunchResources,
+    finalize_boot_plan_with_resources,
+};
+use crate::reconcile::{InstallProcessGate, install_process_gate};
+use crate::supervise::{ensure_uefi_vars_for, qemu_share_dir_for};
+use crate::trust::{RuntimeTrust, TrustedRuntime, ensure_record_matches, verify_trusted_runtime};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use taovm_console::{ConsoleHub, ConsoleOptions, ScreendumpLimits};
+use taovm_images::{CancelToken as ImageCancelToken, NoopProgress};
+use taovm_restore::command::{LaunchPhase, ProcessCommand, QemuRequirements, RuntimeCommandPaths};
+use taovm_restore::layout::RecoveryLayout;
+use taovm_restore::state::{InstallRecord, LaunchPermit, LaunchSpec, Stage};
+use taovm_restore::store::RecoveryRunLock;
+use taovm_restore::time::Timestamp;
+use taovm_restore::{Error, ErrorCode};
+use taovm_stambha::manifest::REL_QEMU;
+use taovm_stambha::process::{ExitInfo, ProcessIdentity, ProcessProbe};
+use uuid::Uuid;
+
+/// 持久化启动许可的 schema。字段含义变化必须递增。
+pub const RUN_SESSION_SCHEMA: u32 = 1;
+/// 运行许可文件名；位于 `machines/<uuid>/recovery/`。
+pub const RUN_SESSION_FILE: &str = "run-session.json";
+/// 许可文件上限；它只保存身份与哈希，不保存日志或凭据。
+const MAX_SESSION_BYTES: u64 = 128 * 1024;
+/// 等待“已启动”确认的上限。boot-plan 自带 2 分钟超时，握手 20 秒，这里再留余量。
+const START_TIMEOUT: Duration = Duration::from_secs(240);
+/// 普通状态/暂停/继续/重启的等待上限。QMP 单命令 5 秒，留出排队与取帧时间。
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+/// 停止的总等待上限：礼貌关机宽限 + quit 宽限 + 句柄终止都包含在内。
+const STOP_TIMEOUT: Duration = Duration::from_secs(150);
+/// 默认礼貌关机宽限。真实来宾关机可能需要一段时间，超时后走 quit。
+const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
+/// 监督循环空闲等待；比忙轮询省 CPU，又能及时响应控制请求。
+const IDLE_WAIT: Duration = Duration::from_millis(100);
+/// 逐字节轮询进程退出的间隔（只在停止路径使用，不进入常规循环）。
+const EXIT_POLL: Duration = Duration::from_millis(25);
+
+/// 正常运行使用“已安装系统”的启动方案。
+///
+/// 这里沿用 `SetupAssistant` 这一档，是因为 preview.3 的 boot-plan 只用“是否
+/// 传 `--boot-volume`”区分安装器与已安装系统；已安装系统的 argv（内置 boot
+/// volume + 系统盘 + 控制台设备）与设置助理阶段完全相同。它是计划形状，不是
+/// 安装状态机阶段：正常运行不会写 `restore-state.json`，也不会重新挂安装盘。
+const RUN_PLAN_PHASE: LaunchPhase = LaunchPhase::SetupAssistant;
+
+/// 一次正常运行前的请求。`machine_id` 用于定位 P04 机器目录；资源与运行时绑定
+/// 必须与安装记录一致，否则启动会与当初安装的引导链不符。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRequest {
+    pub machine_id: Uuid,
+    pub generation: u64,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    /// P04 运行时锁记录的清单摘要（`RuntimeLock::manifest_sha256`）。
+    ///
+    /// 为什么必须传：安装记录描述“当初用哪份副本安装”，P04 锁描述“现在用户
+    /// 选择哪份副本”。两者不同就意味着安装后换绑过运行时，正常运行不能默默用
+    /// 其中一份启动，必须拒绝并要求重新准备。
+    pub runtime_manifest_sha256: String,
+    /// P04 锁里的 EDK2 code 摘要；必须等于安装记录里的同一文件。
+    pub firmware_edk2_code: String,
+    /// P04 锁里的 EDK2 vars 摘要；只在使用默认固件时比较。
+    pub firmware_edk2_vars: Option<String>,
+    /// 当前配置是否选择了 NAT 网络。
+    ///
+    /// 为什么由调用方显式告知：preview.3 的启动计划固定使用 `-netdev user`，桥接/
+    /// 仅主机/断开还没有被重新生成的 argv 支持。默默用 NAT 代替用户选的桥接就是
+    /// 伪造行为，因此这里拒绝而不是降级。
+    pub network_nat: bool,
+    pub whpx_ready: bool,
+}
+
+/// 预检证据摘要。只包含可复核事实，不含用户凭据或绝对路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPreflightSummary {
+    pub machine_id: Uuid,
+    pub display_name: String,
+    pub stage: Stage,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub disk_gib: u64,
+    pub runtime_manifest_sha256: String,
+    pub engine_sha256: String,
+    pub media_receipt_sha256: String,
+    pub installer_retired: bool,
+    pub verified_files: usize,
+}
+
+impl RunPreflightSummary {
+    /// 供能力报告使用的证据文本：写明实际核对过的运行时与介质回执，而不是
+    /// “已就绪”这种无法复核的结论。
+    pub fn evidence(&self) -> String {
+        format!(
+            "stambha 运行时清单 {}… 与 QEMU {}… 已通过执行前闸门；安装阶段 {}；介质回执 {}…；{} 核 / {} MiB；核对文件 {} 个",
+            short_hash(&self.runtime_manifest_sha256),
+            short_hash(&self.engine_sha256),
+            self.stage.as_str(),
+            short_hash(&self.media_receipt_sha256),
+            self.cpus,
+            self.memory_mib,
+            self.verified_files
+        )
+    }
+}
+
+/// 一次请求的完整预检，包含启动计划所需的输入。
+///
+/// 字段私有：外部只能通过 [`RuntimeEngine::preflight`] 拿到摘要，不能自己拼
+/// 一份“看起来合法”的启动输入交给驱动。
+pub struct RunPreflight {
+    machine_id: Uuid,
+    layout: RecoveryLayout,
+    record: InstallRecord,
+    trusted: TrustedRuntime,
+    boot_plan_command: ProcessCommand,
+    boot_plan_expectation: taovm_restore::command::BootPlanExpectation,
+    qemu_share: Option<PathBuf>,
+    whpx_ready: bool,
+    /// 本次启动实际使用的资源（来自用户已保存的最新配置）。
+    resources: LaunchResources,
+    /// 只有真正启动时才持有 recovery 排它锁；只读预检不占锁。
+    _permission: Option<RecoveryRunLock>,
+}
+
+impl RunPreflight {
+    /// 只读摘要，供能力探测与诊断展示。
+    pub fn summary(&self) -> RunPreflightSummary {
+        RunPreflightSummary {
+            machine_id: self.machine_id,
+            display_name: self.record.display_name.clone(),
+            stage: self.record.stage,
+            cpus: self.resources.cpus,
+            memory_mib: self.resources.memory_mib,
+            disk_gib: self.record.resources.disk_gib,
+            runtime_manifest_sha256: self.trusted.manifest_sha256.clone(),
+            engine_sha256: self.trusted.engine_sha256.clone(),
+            media_receipt_sha256: self
+                .record
+                .media
+                .as_ref()
+                .map(|media| media.receipt_sha256.clone())
+                .unwrap_or_default(),
+            installer_retired: self
+                .record
+                .media
+                .as_ref()
+                .is_some_and(|media| media.installer_retired),
+            verified_files: self.trusted.verified_files,
+        }
+    }
+}
+
+/// 退出原因。它与 `ExitInfo` 分开：退出码只能说明进程怎么结束，原因还要结合
+/// “是谁请求停止”才能区分正常关机与异常退出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunExitReason {
+    /// 来宾自行关机/重启后退出。
+    GuestShutdown,
+    /// 用户显式请求停止，最终按句柄回收或礼貌退出。
+    UserStop,
+    /// 没有停止请求，进程以失败状态退出。
+    EngineCrash,
+    /// 启动阶段失败，进程可能根本没建立。
+    LaunchFailed,
+    /// 用户显式确认放弃无法证明的启动许可；不是对进程的终止。
+    ExplicitAbandon,
+}
+
+impl RunExitReason {
+    /// 稳定文本，用于诊断与证据。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GuestShutdown => "guest_shutdown",
+            Self::UserStop => "user_stop",
+            Self::EngineCrash => "engine_crash",
+            Self::LaunchFailed => "launch_failed",
+            Self::ExplicitAbandon => "explicit_abandon",
+        }
+    }
+
+    /// 是否应当把机器记录为“已关机”。启动失败也属于“没有虚拟机在运行”，
+    /// 因此与正常关机同属一个安全终态；只有非停止请求下的非零退出才是异常。
+    pub const fn is_normal_stop(self) -> bool {
+        matches!(
+            self,
+            Self::GuestShutdown | Self::UserStop | Self::ExplicitAbandon | Self::LaunchFailed
+        )
+    }
+}
+
+/// `stop` 等待的终态；超时与“未确认回收”必须分开。
+enum TerminalWait {
+    Exited(RunExit),
+    Unverified,
+    TimedOut,
+}
+
+/// 一次真实退出事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunExit {
+    pub code: Option<i32>,
+    pub success: bool,
+    pub terminated: bool,
+    pub reason: RunExitReason,
+    pub waited_ms: u128,
+    /// 是否真正拿到了“进程已结束”的回收事实（wait 返回退出码，或 terminate
+    /// 成功回收）。
+    ///
+    /// 为什么必须随退出事实一起传递：停止/终止都失败时，进程可能仍活着；
+    /// 那种情况不能写成 `Exited`，否则下一次启动的旧许可检查会把它当成已结束。
+    pub reclaimed: bool,
+}
+
+/// 运行状态：只可能是引擎实际观测到的几种之一。`Starting` 只在本进程内、
+/// 启动确认之前存在；它不会变成持久化的机器状态。
+///
+/// `Unverified` 专门表示“监督线程已结束，但没有拿到进程已退出的可靠事实”：
+/// 进程可能仍在运行。它不是失败退出，也不是已停止，不能写进运行许可的
+/// `Exited`，只能让启动/控制继续按未确认处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Starting,
+    Running,
+    Paused,
+    Unverified,
+    Exited(RunExit),
+}
+
+impl RunState {
+    /// 稳定文本；用于诊断，不用于分支。
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Unverified => "unverified",
+            Self::Exited(_) => "exited",
+        }
+    }
+}
+
+/// 一次观测结果。`pid` 只在能证明时出现。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunObservation {
+    pub machine_id: Uuid,
+    pub generation: u64,
+    pub state: RunState,
+    pub pid: Option<u32>,
+    pub detail: Option<String>,
+}
+
+/// 启动成功后的证据。调用方据此构造引擎观测；`pid`/哈希都是真实执行事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLaunchReport {
+    pub machine_id: Uuid,
+    pub generation: u64,
+    pub pid: u32,
+    pub args_sha256: String,
+    pub engine_sha256: String,
+    pub console_device: Option<String>,
+}
+
+/// 启动失败。`may_have_started` 决定调用方能否把状态回退成“已关机”。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStartFailure {
+    pub error: Error,
+    /// true 表示可能已有 QEMU 子进程；上层必须按“未知”处理，先观测再决策。
+    pub may_have_started: bool,
+}
+
+/// 控制台句柄：门面 + 会话代次。界面用代次绑定帧与输入，旧窗口不能控制新会话。
+#[derive(Clone)]
+pub struct RunConsole {
+    pub session: u64,
+    pub hub: Arc<ConsoleHub>,
+}
+
+/// 适配器工厂：生产返回真实 boot-plan 执行器与真实 QEMU 驱动；测试注入脚本化
+/// 替身。所有工厂产物仍然经过 `finalize_boot_plan` 与驱动内的执行前闸门。
+pub trait LaunchFactory: Send + Sync {
+    /// 为一次启动创建计划器与驱动。驱动必须独占一个进程，不能复用别的会话。
+    fn launch(&self, preflight: &RunPreflight) -> Result<RunLaunch>;
+}
+
+/// 一次启动要用的适配器。
+pub struct RunLaunch {
+    pub planner: Box<dyn BootPlanner + Send>,
+    pub driver: Box<dyn MachineDriver>,
+}
+
+/// 生产适配器。驱动在构造时取受信运行时根与哈希；计划器固定受信 engine。
+pub(crate) struct RealLaunchFactory;
+
+impl LaunchFactory for RealLaunchFactory {
+    fn launch(&self, preflight: &RunPreflight) -> Result<RunLaunch> {
+        let planner = crate::plan::RealBootPlanner::new(preflight.trusted.root.clone())?;
+        let driver = crate::driver::RealMachineDriver::for_layout(
+            &preflight.layout,
+            preflight.trusted.root.clone(),
+            preflight.trusted.engine_sha256.clone(),
+            preflight.trusted.firmware.edk2_code.clone(),
+            preflight.trusted.manifest.clone(),
+        )?;
+        Ok(RunLaunch {
+            planner: Box::new(planner),
+            driver: Box::new(driver),
+        })
+    }
+}
+
+/// 持久化的启动许可。`phase` 是证据的一部分：`Launching` 表示“已授权但未确认
+/// 进程”，`Running` 表示“已记录进程身份”。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSessionRecord {
+    pub schema_version: u32,
+    pub machine_id: Uuid,
+    pub generation: u64,
+    pub phase: RunSessionPhase,
+    pub permit_id: Uuid,
+    pub pid: Option<u32>,
+    /// 进程启动时间（sysinfo 口径）。没有它就无法证明 pid 未被复用。
+    pub process_start_time: Option<u64>,
+    pub qemu_args_sha256: String,
+    pub runtime_manifest_sha256: String,
+    pub engine_sha256: String,
+    pub console_device: Option<String>,
+    pub started_at: Timestamp,
+    /// 最近一次记录的时间；只用于诊断。
+    pub updated_at: Timestamp,
+    /// 终态原因；`None` 表示仍可能运行。
+    pub exit_reason: Option<RunExitReason>,
+    pub exit_code: Option<i32>,
+    pub exit_success: Option<bool>,
+    pub note: Option<String>,
+}
+
+/// 许可阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunSessionPhase {
+    Launching,
+    Running,
+    Exited,
+}
+
+impl RunSessionPhase {
+    /// 稳定文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Launching => "launching",
+            Self::Running => "running",
+            Self::Exited => "exited",
+        }
+    }
+}
+
+/// 从持久化许可与系统进程表得到的事实。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvidence {
+    /// 仍是当初那个进程对象。没有控制句柄，因此只能观察，不能假装能停。
+    Live { pid: u32, identity: ProcessIdentity },
+    /// 能证明绑定的进程已不在（退出或 pid 已被复用）。
+    Gone { detail: String },
+    /// 无法证明：许可未记录进程、进程表不可读、身份字段缺失等。
+    Unknown { detail: String },
+}
+
+/// 控制面证据：本进程到底能不能对这台机器发命令。
+///
+/// 为什么单独暴露：能力报告必须在不承诺控制的情况下说明原因；“观察到运行中”
+/// 不等于“本进程能暂停或关机”。它只读一个小型许可文件并核对进程身份，不做
+/// 运行时哈希或宿主探测。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlHandle {
+    /// 本进程持有同一路 QMP 会话，命令可以执行。
+    InProcess,
+    /// 进程仍被证明是当初那个，但本进程没有控制句柄（重启后常见）。
+    Adopted,
+    /// 许可不完整/进程表不可读，连是否在运行都不能证明。
+    Unconfirmed,
+    /// 没有活动进程；下一次启动会重新取得句柄。
+    None,
+}
+
+/// 正常运行引擎。`sessions` 只保存本进程内的活会话；跨进程事实一律通过
+/// `run-session.json` + 进程身份读取，绝不从内存推断。
+pub struct RuntimeEngine {
+    data_root: PathBuf,
+    trust: RuntimeTrust,
+    factory: Arc<dyn LaunchFactory>,
+    sessions: Mutex<BTreeMap<Uuid, Arc<RunSession>>>,
+    stop_grace: Duration,
+    /// 系统进程表扫描。
+    ///
+    /// 为什么要可注入：放弃未确认许可前的“同映像进程”检查必须 fail closed，
+    /// 而所有测试夹具都叫同一个 QEMU 文件名；并行测试时真实扫描会把无关夹具
+    /// 判成“这台机器仍可能在跑”。P09 在 885fe49 已用同样方式注入扫描，这里
+    /// 沿用同一取舍：生产入口只能用真实扫描，测试注入合成候选，被校验的逻辑
+    ///（锁、许可、归属判定）保持不变。
+    process_scan: Arc<RunProcessScan>,
+    /// 单 PID 身份探测，用于启动前核对安装记录里的 `restore.process` /
+    /// `post_install.process`。
+    ///
+    /// 为什么需要：P09 到 `Ready` 后 QEMU 可能仍在运行，只有安装记录里的 PID
+    /// 与启动时间能证明这台机器的系统盘是否仍被旧 QEMU 占用。测试注入合成事实，
+    /// 因而不依赖本机是否恰好存在同名进程。生产固定使用 `probe_process`。
+    process_probe: Arc<RunProcessProbe>,
+}
+
+/// 同映像进程扫描函数；返回候选时必须包含“只按名称命中”的项。
+type RunProcessScan = dyn Fn(&Path) -> taovm_stambha::process::ImageProcessScan + Send + Sync;
+
+/// 单 PID 身份探测函数。
+type RunProcessProbe = dyn Fn(u32) -> ProcessProbe + Send + Sync;
+
+impl std::fmt::Debug for RuntimeEngine {
+    /// 引擎不打印会话句柄或通道，只报告根目录与是否还有活动会话。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sessions = self
+            .sessions
+            .lock()
+            .map(|sessions| sessions.len())
+            .unwrap_or_default();
+        formatter
+            .debug_struct("RuntimeEngine")
+            .field("data_root", &self.data_root)
+            .field("sessions", &sessions)
+            .finish()
+    }
+}
+
+impl RuntimeEngine {
+    /// 生产构造：内置 preview.3 批准条目与真实适配器。
+    pub fn new(data_root: PathBuf) -> Self {
+        Self {
+            data_root,
+            trust: RuntimeTrust::preview3(),
+            factory: Arc::new(RealLaunchFactory),
+            sessions: Mutex::new(BTreeMap::new()),
+            stop_grace: DEFAULT_STOP_GRACE,
+            process_scan: Arc::new(taovm_stambha::process::processes_with_image),
+            process_probe: Arc::new(taovm_stambha::process::probe_process),
+        }
+    }
+
+    /// 替换适配器工厂。只用于隔离测试与未来已审核引擎；预检、启动计划校验与
+    /// 控制台门面不会被替换。
+    pub fn with_launch_factory(mut self, factory: Arc<dyn LaunchFactory>) -> Self {
+        self.factory = factory;
+        self
+    }
+
+    /// 替换同映像进程扫描（仅测试）。
+    ///
+    /// 生产装配没有这条入口：放弃许可的进程检查一旦能被产品代码替换，fail
+    /// closed 就名存实亡。
+    #[cfg(test)]
+    pub(crate) fn with_process_scan(
+        mut self,
+        scan: Arc<dyn Fn(&Path) -> taovm_stambha::process::ImageProcessScan + Send + Sync>,
+    ) -> Self {
+        self.process_scan = scan;
+        self
+    }
+
+    /// 替换单 PID 身份探测（仅测试）。
+    ///
+    /// 启动前的安装进程门禁依赖“旧 QEMU 是否仍存活”这一事实；测试必须能给出
+    /// 确定答案（存活/已退出/不可读），不能靠本机是否刚好有同名进程。
+    #[cfg(test)]
+    pub(crate) fn with_process_probe(
+        mut self,
+        probe: Arc<dyn Fn(u32) -> ProcessProbe + Send + Sync>,
+    ) -> Self {
+        self.process_probe = probe;
+        self
+    }
+
+    /// 替换批准条目。生产入口不存在该调用；测试用它把合成运行时登记为受信。
+    #[cfg(test)]
+    pub(crate) fn with_trust(mut self, trust: RuntimeTrust) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// 缩短礼貌关机宽限，避免测试等待真实来宾的超时。
+    #[cfg(test)]
+    pub(crate) fn with_stop_grace(mut self, grace: Duration) -> Self {
+        self.stop_grace = grace;
+        self
+    }
+
+    /// 数据根只读访问，供诊断断言使用。
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    /// 机器目录；路径由数据根与 UUID 组成，不接受调用方拼接。
+    fn machine_dir(&self, machine_id: Uuid) -> PathBuf {
+        self.data_root
+            .join("machines")
+            .join(machine_id.hyphenated().to_string())
+    }
+
+    /// 只做只读预检并返回证据摘要。不取锁、不写文件、不启动进程。
+    pub fn preflight(&self, request: &RunRequest) -> Result<RunPreflightSummary> {
+        let preflight = self.inspect(request, false)?;
+        Ok(preflight.summary())
+    }
+
+    /// 完整预检：证据 + 绑定 + 受信运行时 + 启动计划输入，并取得 recovery 排它锁。
+    fn inspect(&self, request: &RunRequest, lock: bool) -> Result<RunPreflight> {
+        let machine_dir = self.machine_dir(request.machine_id);
+        let layout = RecoveryLayout::open(&machine_dir)?;
+        if layout.machine_id() != request.machine_id {
+            return Err(blocked(
+                ErrorCode::P04MachineMismatch,
+                "machine directory UUID does not match the request",
+                "reopen the original machine directory; do not copy recovery files",
+            ));
+        }
+        if taovm_restore::store::read_prepared_state(&machine_dir)?.is_none() {
+            return Err(blocked(
+                ErrorCode::StateMissing,
+                "这台虚拟机还没有已准备的恢复目录",
+                "先完成全新安装；正常运行不会创建或重建恢复目录",
+            ));
+        }
+        // 启动路径先取得 recovery 排它锁，再重新读取权威记录：所有作为启动
+        // 依据的事实（安装阶段、安装进程、启动许可）都来自锁内读取。只靠
+        // `ManagerBackend` 内存里的安装会话不是跨进程互斥。
+        //
+        // 只读预检不持锁，但同样核对记录；把“能预检”当成“可启动”仍由
+        // `start` 的锁内检查把关。
+        let permission = if lock {
+            Some(RecoveryRunLock::acquire(&machine_dir)?)
+        } else {
+            None
+        };
+        let prepared =
+            taovm_restore::store::read_prepared_state(&machine_dir)?.ok_or_else(|| {
+                blocked(
+                    ErrorCode::StateMissing,
+                    "取得 recovery 排它锁后恢复记录消失",
+                    "重新打开安装卡片检查恢复目录；不要手工删除或替换 install.json",
+                )
+            })?;
+        let record = prepared.record;
+        record.validate()?;
+        if !record.stage.is_terminal_success() {
+            return Err(blocked(
+                ErrorCode::RestoreIncomplete,
+                format!(
+                    "安装尚未完成（阶段 {}），不能以正常运行方式启动",
+                    record.stage.as_str()
+                ),
+                "回到安装卡片继续恢复/首次启动；正常运行只接受已到达 Ready 的系统",
+            ));
+        }
+        // P09 到达 Ready 后会让 QEMU 继续运行（首次启动/设置助理）。安装记录里的
+        // `restore.process`/`post_install.process` 是唯一能证明这台机器系统盘是否
+        // 仍被安装阶段 QEMU 占用的权威事实：
+        // - 许可未 ACK、进程仍存活、身份不可读或记录自相矛盾 → 拒绝重开盘；
+        // - 只有“PID 已不在或启动时间不同”这种可靠退出证据才允许继续正常启动；
+        // - 本模块不写安装状态，退出后的安装记录由现有安装卡片对账。
+        match install_process_gate(&record, self.process_probe.as_ref()) {
+            InstallProcessGate::Clear | InstallProcessGate::Exited { .. } => {}
+            InstallProcessGate::Blocked { phase, detail } => {
+                // 这是明确未执行（没有写运行许可、没有 spawn），所以用可回退的
+                // "系统盘被安装阶段占用" 分类；不能用 LaunchNotReconciled，否则
+                // 服务会把机器保持在 Starting，逼用户对一个没开始的会话做对账。
+                return Err(blocked(
+                    ErrorCode::MachineBusy,
+                    format!("{phase}阶段的安装进程事实不能证明系统盘空闲：{detail}"),
+                    "先在安装卡片刷新状态：仍被证明存活的 QEMU 由用户关闭；未确认的启动许可用「放弃未确认启动…」按现有流程写回退出；完成前不要启动第二台共用同一系统盘的 QEMU",
+                ));
+            }
+        }
+        let media = record.media.clone().ok_or_else(|| {
+            blocked(
+                ErrorCode::MediaReceiptMissing,
+                "安装记录没有介质回执，无法证明系统盘身份",
+                "重新准备并完成安装；不要手工编辑 install.json",
+            )
+        })?;
+        media.verify_installed_identity()?;
+
+        // P04 锁与安装记录必须描述同一条引导链：换绑过运行时/固件后，已安装
+        // 的系统没有被重新准备，不能拿新副本“看起来能跑”就启动。
+        if !request
+            .runtime_manifest_sha256
+            .eq_ignore_ascii_case(&record.runtime.manifest_sha256)
+        {
+            return Err(blocked(
+                ErrorCode::RuntimeManifestMismatch,
+                format!(
+                    "P04 绑定运行时清单 {}… 与安装记录 {}… 不一致",
+                    short_hash(&request.runtime_manifest_sha256),
+                    short_hash(&record.runtime.manifest_sha256)
+                ),
+                "恢复原来的运行时绑定，或重新准备这台机器；正常运行不会用未参与安装的副本引导",
+            ));
+        }
+        let recorded_code = record
+            .runtime
+            .file(taovm_restore::runtime::FIRMWARE_CODE)
+            .map(|file| file.sha256.clone())
+            .ok_or_else(|| {
+                blocked(
+                    ErrorCode::RuntimeFileMissing,
+                    "安装记录没有 EDK2 code 摘要",
+                    "重新准备并完成安装",
+                )
+            })?;
+        if !request
+            .firmware_edk2_code
+            .eq_ignore_ascii_case(&recorded_code)
+        {
+            return Err(blocked(
+                ErrorCode::RuntimeHashMismatch,
+                "P04 固件摘要与安装记录不一致",
+                "恢复安装时的固件绑定，或重新准备这台机器",
+            ));
+        }
+        if let Some(vars) = request.firmware_edk2_vars.as_deref() {
+            let recorded_vars = record
+                .runtime
+                .file(taovm_restore::runtime::FIRMWARE_VARS)
+                .map(|file| file.sha256.clone())
+                .ok_or_else(|| {
+                    blocked(
+                        ErrorCode::RuntimeFileMissing,
+                        "安装记录没有 EDK2 vars 摘要",
+                        "重新准备并完成安装",
+                    )
+                })?;
+            if !vars.eq_ignore_ascii_case(&recorded_vars) {
+                return Err(blocked(
+                    ErrorCode::RuntimeHashMismatch,
+                    "P04 固件变量摘要与安装记录不一致",
+                    "恢复安装时的固件绑定，或重新准备这台机器",
+                ));
+            }
+        }
+
+        if request.cpus == 0 || request.memory_mib < 512 {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                format!(
+                    "启动资源无效：{} 核 / {} MiB",
+                    request.cpus, request.memory_mib
+                ),
+                "至少 1 核且不少于 512 MiB；在配置页重新保存合法的 CPU/内存",
+            ));
+        }
+
+        if !request.network_nat {
+            return Err(blocked(
+                ErrorCode::Unsupported,
+                "当前运行引擎只支持 NAT 网络，不能按配置的桥接/仅主机/断开启动",
+                "把网络模式改为 NAT；其它模式在后续阶段实现后再提供入口",
+            ));
+        }
+
+        let trusted =
+            verify_trusted_runtime(&record.source.runtime_dir, &self.trust, &self.data_root)?;
+        ensure_record_matches(&machine_dir, &record, &trusted)?;
+        // 正常运行绝不能重新挂安装器：受信运行时之外，还要确认启动方案只会使用
+        // 已安装的 boot volume 与系统盘。`finalize_boot_plan` 会在生成 argv 后再次
+        // 严格拒绝 installer 槽位，这里提前给出更清楚的原因。
+        if record
+            .media
+            .as_ref()
+            .is_some_and(|media| media.boot_volume_path.as_os_str().is_empty())
+        {
+            return Err(blocked(
+                ErrorCode::MediaFileMissing,
+                "安装记录没有已安装启动卷路径",
+                "重新准备并完成安装；正常运行不会回退到安装器",
+            ));
+        }
+
+        let resources = LaunchResources {
+            cpus: request.cpus,
+            memory_mib: request.memory_mib,
+        };
+        resources.validate()?;
+        let (boot_plan_command, boot_plan_expectation) =
+            run_boot_plan_command(&layout, &record, &trusted, &resources)?;
+        let qemu_share = qemu_share_dir_for(&trusted.root)?;
+        Ok(RunPreflight {
+            machine_id: request.machine_id,
+            layout,
+            record,
+            trusted,
+            boot_plan_command,
+            boot_plan_expectation,
+            qemu_share,
+            whpx_ready: request.whpx_ready,
+            resources,
+            _permission: permission,
+        })
+    }
+
+    /// 启动一台已安装的机器。
+    ///
+    /// 顺序是安全边界的核心：先在磁盘上写 `Launching` 许可，再生成计划/spawn。
+    /// 这样即使进程在 spawn 与记录 PID 之间崩溃，重开时也只会看到“许可未确认”，
+    /// 而不是“从来没有启动过”。
+    pub fn start(
+        &self,
+        request: &RunRequest,
+        cancel: InstallCancelToken,
+    ) -> std::result::Result<RunLaunchReport, RunStartFailure> {
+        // 先查本进程会话，再取 recovery 锁：否则并发启动会先撞上“锁被自己持有”的
+        // `MachineBusy`，把“已有会话”说成“另一个进程占用”。
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if sessions.contains_key(&request.machine_id) {
+                return Err(RunStartFailure {
+                    error: blocked(
+                        ErrorCode::LaunchAlreadyPending,
+                        "这台虚拟机在本进程内已有运行会话",
+                        "等待当前会话结束；不要并发启动第二个 QEMU",
+                    ),
+                    may_have_started: false,
+                });
+            }
+        }
+        let preflight = self
+            .inspect(request, true)
+            .map_err(|error| RunStartFailure {
+                error,
+                may_have_started: false,
+            })?;
+        let machine_id = request.machine_id;
+        let prior = read_session_record(&preflight.layout).map_err(|error| RunStartFailure {
+            error,
+            may_have_started: false,
+        })?;
+        if let Some(prior) = prior {
+            match classify_session(&prior, self.process_probe.as_ref()) {
+                SessionEvidence::Live { pid, .. } => {
+                    return Err(RunStartFailure {
+                        error: blocked(
+                            ErrorCode::LaunchNotReconciled,
+                            format!(
+                                "上次启动的 QEMU（pid {pid}）仍被记录为运行中；本进程没有它的控制句柄"
+                            ),
+                            "先刷新状态确认，并在确认后关闭该进程；TaoVM 不会终止不明身份的进程",
+                        ),
+                        may_have_started: false,
+                    });
+                }
+                SessionEvidence::Unknown { detail } => {
+                    return Err(RunStartFailure {
+                        error: blocked(
+                            ErrorCode::LaunchNotReconciled,
+                            format!("无法确认上次启动的进程：{detail}"),
+                            "先刷新状态；若系统进程表也读不到，不要并发启动，等待可核对后再试",
+                        ),
+                        may_have_started: false,
+                    });
+                }
+                SessionEvidence::Gone { .. } => {}
+            }
+        }
+
+        let permit_id = Uuid::new_v4();
+        let now = Timestamp::now();
+        let mut record = RunSessionRecord {
+            schema_version: RUN_SESSION_SCHEMA,
+            machine_id,
+            generation: request.generation,
+            phase: RunSessionPhase::Launching,
+            permit_id,
+            pid: None,
+            process_start_time: None,
+            qemu_args_sha256: String::new(),
+            runtime_manifest_sha256: preflight.trusted.manifest_sha256.clone(),
+            engine_sha256: preflight.trusted.engine_sha256.clone(),
+            console_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+            started_at: now.clone(),
+            updated_at: now,
+            exit_reason: None,
+            exit_code: None,
+            exit_success: None,
+            note: None,
+        };
+        write_session_record(&preflight.layout, &record).map_err(|error| RunStartFailure {
+            error,
+            may_have_started: false,
+        })?;
+
+        let launch = match self.factory.launch(&preflight) {
+            Ok(launch) => launch,
+            Err(error) => {
+                record.phase = RunSessionPhase::Exited;
+                record.exit_reason = Some(RunExitReason::LaunchFailed);
+                record.exit_success = Some(false);
+                record.note = Some("适配器创建失败；未启动进程".to_owned());
+                record.updated_at = Timestamp::now();
+                let _ = write_session_record(&preflight.layout, &record);
+                return Err(RunStartFailure {
+                    error,
+                    may_have_started: false,
+                });
+            }
+        };
+
+        let session = RunSession::prepare(machine_id, request.generation, self.stop_grace);
+        let (ready_tx, ready_rx) = sync_channel(1);
+        let thread_session = session.clone();
+        let thread_record = record.clone();
+        // 线程创建失败时不能再读 `preflight`（它已被 move 进闭包）；先把 recovery
+        // 路径留下来，写入函数还会校验它确实是 `recovery/`。
+        let recovery_dir = preflight.layout.recovery_dir().to_path_buf();
+        let builder =
+            std::thread::Builder::new().name(format!("taovm-run-{}", short_uuid(machine_id)));
+        let handle = builder.spawn(move || {
+            supervise(
+                thread_session,
+                launch,
+                preflight,
+                thread_record,
+                cancel,
+                ready_tx,
+            );
+        });
+        if let Err(error) = handle {
+            // 线程都没建立时一定没有进程；许可写回退出，避免留下 Launching。
+            let mut record = record;
+            record.phase = RunSessionPhase::Exited;
+            record.exit_reason = Some(RunExitReason::LaunchFailed);
+            record.exit_success = Some(false);
+            record.note = Some(format!("监督线程创建失败：{error}"));
+            record.updated_at = Timestamp::now();
+            let _ = write_session_record_in(&recovery_dir, &record);
+            return Err(RunStartFailure {
+                error: blocked(
+                    ErrorCode::ProcessFailed,
+                    format!("无法创建监督线程：{error}"),
+                    "重启 TaoVM 后重试；没有启动任何 QEMU",
+                ),
+                may_have_started: false,
+            });
+        }
+
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(report)) => {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(machine_id, session);
+                Ok(report)
+            }
+            Ok(Err(failure)) => {
+                // 线程已退出或正在按句柄清理；只有 `may_have_started` 为 false 时
+                // 才能保证没有进程。否则登记会话，让观察去收敛真实状态。
+                if failure.may_have_started {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .insert(machine_id, session);
+                }
+                Err(failure)
+            }
+            Err(_) => {
+                // 超时不是“没启动”：线程仍可能持有子进程。登记会话并要求调用方
+                // 先观测，绝不回退成“已关机”。
+                session.request_stop();
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .insert(machine_id, session);
+                Err(RunStartFailure {
+                    error: blocked(
+                        ErrorCode::ProcessTimeout,
+                        format!("等待引擎确认启动超过 {} 秒", START_TIMEOUT.as_secs()),
+                        "先刷新状态确认；已请求停止，未确认前不会把机器当作已关机",
+                    ),
+                    may_have_started: true,
+                })
+            }
+        }
+    }
+
+    /// 停止一台运行中的机器，返回真实退出事实。
+    pub fn stop(&self, machine_id: Uuid, generation: u64) -> Result<RunExit> {
+        let session = self.session(machine_id)?;
+        session.ensure_generation(generation)?;
+        let status = session.current_state();
+        if let RunState::Exited(exit) = status {
+            self.forget(machine_id);
+            return Ok(exit);
+        }
+        if status == RunState::Unverified {
+            // 监督线程已结束但没拿到回收事实；不能返回假的退出。丢掉内存会话，
+            // 让下一次启动/观测回到许可 + 进程身份：进程仍存活时会被拒绝。
+            self.forget(machine_id);
+            return Err(stop_unconfirmed());
+        }
+        session.request_stop();
+        match session.wait_terminal(STOP_TIMEOUT) {
+            TerminalWait::Exited(exit) => {
+                // 退出事实已写回磁盘；丢掉内存会话，下一次启动才会看到“已结束”而不是
+                // 被自己的旧会话挡住。观察仍可从许可文件得到同一退出记录。
+                self.forget(machine_id);
+                Ok(exit)
+            }
+            TerminalWait::Unverified => {
+                self.forget(machine_id);
+                Err(stop_unconfirmed())
+            }
+            TerminalWait::TimedOut => Err(blocked(
+                ErrorCode::ProcessTimeout,
+                format!(
+                    "已请求停止，但 {} 秒内没有回收到进程退出事实",
+                    STOP_TIMEOUT.as_secs()
+                ),
+                "先刷新状态确认；不要按 PID 结束进程，也不要把未确认当作已关机",
+            )),
+        }
+    }
+
+    /// 暂停。必须在同一 QMP 会话内完成并由 `query-status` 确认。
+    pub fn pause(&self, machine_id: Uuid, generation: u64) -> Result<()> {
+        let session = self.session(machine_id)?;
+        session.ensure_generation(generation)?;
+        session.control(RunCommandKind::Pause)
+    }
+
+    /// 继续。
+    pub fn resume(&self, machine_id: Uuid, generation: u64) -> Result<()> {
+        let session = self.session(machine_id)?;
+        session.ensure_generation(generation)?;
+        session.control(RunCommandKind::Resume)
+    }
+
+    /// 来宾复位（不是换代的停止再启动）。
+    pub fn restart(&self, machine_id: Uuid, generation: u64) -> Result<()> {
+        let session = self.session(machine_id)?;
+        session.ensure_generation(generation)?;
+        session.control(RunCommandKind::Restart)
+    }
+
+    /// 观测当前状态。本进程有会话时问 QMP/看退出记录；否则只按持久化许可与
+    /// 进程身份对账。
+    pub fn observe(&self, machine_id: Uuid, generation: Option<u64>) -> Result<RunObservation> {
+        if let Some(session) = self.session_opt(machine_id) {
+            if let Some(expected) = generation
+                && expected != session.generation
+            {
+                return Err(blocked(
+                    ErrorCode::StageTransitionInvalid,
+                    format!(
+                        "请求观测的是代次 {expected}，当前会话代次为 {}",
+                        session.generation
+                    ),
+                    "重新读取当前会话代次后再查询",
+                ));
+            }
+            let state = session.current_state();
+            if state == RunState::Unverified {
+                // 停止/启动清理未能确认回收：会话已结束，但进程可能仍在运行。
+                // 丢掉内存会话，让观测走“许可 + 进程身份”的权威路径；不能在这里
+                // 返回 Exited，也不能把未知报成已停止。
+                self.forget(machine_id);
+            } else {
+                if state == RunState::Starting {
+                    // 启动许可已写、进程可能正在建立：此时既不能报 Running（QMP 未确认），
+                    // 也不能报 Stopped（可能已经有进程），只能请调用方稍后重新观测。
+                    return Err(blocked(
+                        ErrorCode::LaunchNotReconciled,
+                        "启动尚未确认，本进程还没有可以报告的引擎状态",
+                        "稍后重新刷新状态；不要同时再启动一次",
+                    ));
+                }
+                if matches!(state, RunState::Exited(_)) {
+                    let exit = match &state {
+                        RunState::Exited(exit) => exit.clone(),
+                        _ => unreachable!(),
+                    };
+                    // A recorded exit is reported once more, then forgotten so a later
+                    // start does not inherit a stale session object.
+                    self.forget(machine_id);
+                    return Ok(RunObservation {
+                        machine_id,
+                        generation: session.generation,
+                        state: RunState::Exited(exit),
+                        pid: Some(session.pid()),
+                        detail: Some("引擎已退出；这是最后一次观测".to_owned()),
+                    });
+                }
+                return Ok(RunObservation {
+                    machine_id,
+                    generation: session.generation,
+                    state,
+                    pid: Some(session.pid()),
+                    detail: None,
+                });
+            }
+        }
+        let layout = RecoveryLayout::open(&self.machine_dir(machine_id))?;
+        let Some(record) = read_session_record(&layout)? else {
+            return Err(blocked(
+                ErrorCode::LaunchNotReconciled,
+                "本进程没有这台机器的运行记录，无法证明它当前的状态",
+                "确认没有运行中的 QEMU 后，用机器右键菜单的「放弃未确认运行…」写回退出；否则先关闭占用它的进程",
+            ));
+        };
+        if let Some(expected) = generation
+            && expected != record.generation
+        {
+            return Err(blocked(
+                ErrorCode::StageTransitionInvalid,
+                format!(
+                    "运行记录代次为 {}，与请求的 {expected} 不一致",
+                    record.generation
+                ),
+                "重新读取当前会话代次后再查询",
+            ));
+        }
+        match classify_session(&record, self.process_probe.as_ref()) {
+            SessionEvidence::Live { pid, .. } => {
+                // 没有 P04 会话（调用方传 None）却检测到活进程，说明库记录与实机
+                // 不一致。不能凭空报 Running（领域会拒绝），也不能报 Stopped，
+                // 只能要求用户先核对。
+                if generation.is_none() {
+                    return Err(blocked(
+                        ErrorCode::LaunchNotReconciled,
+                        format!("检测到 pid {pid} 仍与上次启动记录一致，但数据库没有运行会话"),
+                        "先检查系统进程表；不要直接启动第二台，避免并发运行同一个磁盘",
+                    ));
+                }
+                Ok(RunObservation {
+                    machine_id,
+                    generation: record.generation,
+                    state: RunState::Running,
+                    pid: Some(pid),
+                    detail: Some(
+                        "进程身份与上次启动记录一致，但本进程没有控制句柄；只能观察，不能假装能暂停或停止"
+                            .to_owned(),
+                    ),
+                })
+            }
+            SessionEvidence::Gone { detail } => {
+                // 只有许可自己写了 `Exited` 才能引用它的退出原因。许可停在
+                // `Running`/`Launching` 而进程已不在，说明客户端没来得及写回退出
+                // 事实；此时把原因猜成“来宾正常关机”会把崩溃写成干净关机。
+                let (reason, success) = match record.phase {
+                    RunSessionPhase::Exited => {
+                        // 旧/损坏记录可能没有原因：保守按异常退出处理。
+                        let reason = record.exit_reason.unwrap_or(RunExitReason::EngineCrash);
+                        (
+                            reason,
+                            record.exit_success.unwrap_or(reason.is_normal_stop()),
+                        )
+                    }
+                    RunSessionPhase::Launching | RunSessionPhase::Running => {
+                        (RunExitReason::EngineCrash, false)
+                    }
+                };
+                Ok(RunObservation {
+                    machine_id,
+                    // 没有会话的终止事实用代次 0：领域只在无会话时接受 0。
+                    generation: generation.unwrap_or(0),
+                    state: RunState::Exited(RunExit {
+                        code: record.exit_code,
+                        success,
+                        terminated: false,
+                        reason,
+                        waited_ms: 0,
+                        reclaimed: true,
+                    }),
+                    pid: None,
+                    detail: Some(detail),
+                })
+            }
+            SessionEvidence::Unknown { detail } => Err(blocked(
+                ErrorCode::LaunchNotReconciled,
+                format!("无法证明这台机器的运行状态：{detail}"),
+                "先检查系统进程表；确认没有运行中的 QEMU 后，用机器右键菜单的「放弃未确认运行…」写回退出",
+            )),
+        }
+    }
+
+    /// 显式放弃一个无法证明的启动许可。
+    ///
+    /// 只写回“用户确认后认为进程已不在”的证据，绝不终止任何进程。调用方必须
+    /// 先让用户检查系统进程表并显式确认。
+    ///
+    /// 三种“没有可用许可”的事实必须分开：
+    /// - 文件存在且可读：按进程身份判断；
+    /// - 文件**不存在**：可能是从未写入（在 inspect 阶段就被结束）或被删除。
+    ///   这两种情况都不能单独证明“没有启动过”，所以必须先取得 recovery 排它锁
+    ///   （证明没有活动会话）再排除同映像进程，最后才允许显式放弃；
+    /// - 文件**无法读取/损坏**：不当作“不存在”，直接拒绝并保留现场。
+    ///
+    /// `generation` 来自 P04 当前会话，写入的退出事实必须能在该代次上被观测。
+    pub fn abandon_unconfirmed(
+        &self,
+        machine_id: Uuid,
+        generation: u64,
+        confirmed: bool,
+    ) -> Result<RunObservation> {
+        if !confirmed {
+            return Err(blocked(
+                ErrorCode::RetryNotAllowed,
+                "放弃未确认运行需要用户显式确认",
+                "先在任务管理器确认没有该运行时的 QEMU，再使用机器右键菜单的「放弃未确认运行…」",
+            ));
+        }
+        let layout = RecoveryLayout::open(&self.machine_dir(machine_id))?;
+        let prepared = taovm_restore::store::read_prepared_state(&self.machine_dir(machine_id))?
+            .ok_or_else(|| {
+                blocked(
+                    ErrorCode::StateMissing,
+                    "找不到已准备的恢复目录",
+                    "刷新状态；不要手工删除或替换恢复目录",
+                )
+            })?;
+        // 取得排它锁：另一个进程若仍持有 recovery（安装或运行中），它的 QEMU 可能
+        // 就在跑。锁被占时不能放弃，也不能凭“许可文件不存在”推断未启动。
+        let _permission =
+            RecoveryRunLock::acquire(&self.machine_dir(machine_id)).map_err(|error| {
+                blocked(
+                    ErrorCode::MachineBusy,
+                    format!("恢复目录正被另一个会话持有，不能放弃：{error}"),
+                    "关闭占用恢复目录的 TaoVM 会话（或等待安装结束）后重试；不要删除锁文件",
+                )
+            })?;
+        // 即使许可不存在，也要排除仍在运行的同一 QEMU 映像。没有命令行归属证据时
+        // 对任何候选进程 fail closed。
+        ensure_no_run_process(
+            self.process_scan.as_ref(),
+            &prepared.record.source.runtime_dir,
+        )?;
+
+        let now = Timestamp::now();
+        let existing = match read_session_record(&layout) {
+            Ok(record) => record,
+            Err(error) => {
+                // 读不到（损坏/权限/链接）与“缺失”是不同事实：不能把无法读取当成
+                // 可再次开盘。保留现场，让用户/主控检查。
+                return Err(blocked(
+                    error.code(),
+                    format!("运行许可无法读取，不能放弃：{}", error.diagnostic.message),
+                    "不要删除或手改 run-session.json；修复文件权限/内容后再试，必要时保留现场诊断",
+                ));
+            }
+        };
+        let mut updated = match existing {
+            Some(record) => {
+                match classify_session(&record, self.process_probe.as_ref()) {
+                    SessionEvidence::Live { pid, .. } => {
+                        return Err(blocked(
+                            ErrorCode::LaunchNotReconciled,
+                            format!("pid {pid} 仍能证明是当初启动的进程，不能放弃"),
+                            "等待或由用户关闭该进程；TaoVM 不会按 PID 终止",
+                        ));
+                    }
+                    SessionEvidence::Unknown { detail } => {
+                        // 只有“许可未记录进程”时才允许继续；身份缺失/进程表不可读
+                        // 必须保持不解。
+                        if record.pid.is_some() {
+                            return Err(blocked(
+                                ErrorCode::LaunchNotReconciled,
+                                format!("无法确认进程身份，不能放弃：{detail}"),
+                                "稍后重新对账；不要删除 run-session.json 来绕过检查",
+                            ));
+                        }
+                    }
+                    SessionEvidence::Gone { .. } => {}
+                }
+                let mut record = record;
+                record.generation = generation;
+                record
+            }
+            None => {
+                // 许可从未写入或被删除：锁与进程排除都已通过，才允许按用户确认
+                // 创建一条“明确放弃”的退出记录。
+                RunSessionRecord {
+                    schema_version: RUN_SESSION_SCHEMA,
+                    machine_id,
+                    generation,
+                    phase: RunSessionPhase::Launching,
+                    permit_id: Uuid::new_v4(),
+                    pid: None,
+                    process_start_time: None,
+                    qemu_args_sha256: String::new(),
+                    runtime_manifest_sha256: prepared.record.runtime.manifest_sha256.clone(),
+                    engine_sha256: prepared
+                        .record
+                        .runtime
+                        .file(taovm_restore::runtime::QEMU_SYSTEM)
+                        .map(|file| file.sha256.clone())
+                        .unwrap_or_default(),
+                    console_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+                    started_at: now.clone(),
+                    updated_at: now.clone(),
+                    exit_reason: None,
+                    exit_code: None,
+                    exit_success: None,
+                    note: Some(
+                        "运行许可缺失：用户确认系统中没有该运行时的 QEMU，且恢复目录未被占用"
+                            .to_owned(),
+                    ),
+                }
+            }
+        };
+        updated.phase = RunSessionPhase::Exited;
+        updated.exit_reason = Some(RunExitReason::ExplicitAbandon);
+        updated.exit_success = Some(true);
+        updated.exit_code = None;
+        updated.updated_at = now;
+        if updated.note.is_none() {
+            updated.note = Some("用户确认系统中没有该运行时的 QEMU 后放弃未确认启动".to_owned());
+        }
+        write_session_record(&layout, &updated)?;
+        self.forget(machine_id);
+        Ok(RunObservation {
+            machine_id,
+            generation: updated.generation,
+            state: RunState::Exited(RunExit {
+                code: None,
+                success: true,
+                terminated: false,
+                reason: RunExitReason::ExplicitAbandon,
+                waited_ms: 0,
+                reclaimed: true,
+            }),
+            pid: None,
+            detail: Some("已按用户确认写回退出；没有终止任何进程".to_owned()),
+        })
+    }
+
+    /// 当前控制台句柄。只在已确认会话存在时返回；不创建第二路 QMP。
+    pub fn console(&self, machine_id: Uuid) -> Option<RunConsole> {
+        self.session_opt(machine_id).map(|session| RunConsole {
+            session: session.console_session(),
+            hub: session.console.clone(),
+        })
+    }
+
+    /// 是否有本进程内的活动会话（含刚退出但尚未观测的会话）。
+    pub fn active_session(&self, machine_id: Uuid) -> bool {
+        self.session_opt(machine_id).is_some()
+    }
+
+    /// 丢弃已结束（`Exited`/`Unverified`）的内存会话；返回是否移除。
+    ///
+    /// 为什么单独提供：工作台恢复与“放弃未确认运行”只能释放**已结束执行**的
+    /// 会话；引擎仍在启动/控制中的会话必须保留，不能把正在执行的意图抢过来。
+    pub fn discard_finished_session(&self, machine_id: Uuid) -> bool {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if sessions
+            .get(&machine_id)
+            .is_some_and(|session| session.is_finished())
+        {
+            sessions.remove(&machine_id);
+            return true;
+        }
+        false
+    }
+
+    /// 当前控制面证据：本进程有没有可操作句柄。
+    ///
+    /// 不返回错误：读不到许可时按 `Unconfirmed` 处理（宁可不宣称控制，也不能
+    /// 把“不知道”当成可控制）。不启动进程、不做哈希、不扫全表。
+    pub fn control_handle(&self, machine_id: Uuid) -> ControlHandle {
+        if self.session_opt(machine_id).is_some() {
+            return ControlHandle::InProcess;
+        }
+        let Ok(layout) = RecoveryLayout::open(&self.machine_dir(machine_id)) else {
+            return ControlHandle::Unconfirmed;
+        };
+        match read_session_record(&layout) {
+            Ok(None) => ControlHandle::None,
+            Ok(Some(record)) => match classify_session(&record, self.process_probe.as_ref()) {
+                SessionEvidence::Live { .. } => ControlHandle::Adopted,
+                SessionEvidence::Gone { .. } => ControlHandle::None,
+                SessionEvidence::Unknown { .. } => ControlHandle::Unconfirmed,
+            },
+            Err(_) => ControlHandle::Unconfirmed,
+        }
+    }
+
+    /// 读取上次运行许可（只用于状态/诊断，不创建任何文件）。
+    pub fn session_record(&self, machine_id: Uuid) -> Result<Option<RunSessionRecord>> {
+        let layout = RecoveryLayout::open(&self.machine_dir(machine_id))?;
+        read_session_record(&layout)
+    }
+
+    /// 会话查找；锁只保护映射本身。
+    fn session_opt(&self, machine_id: Uuid) -> Option<Arc<RunSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&machine_id)
+            .cloned()
+    }
+
+    /// 取必须存在的会话；缺失时返回结构化错误而不是“已关机”。
+    ///
+    /// 如果许可仍能证明进程存活，但本进程没有句柄，必须明确说“不能控制”。
+    /// 这既不是“没有进程”也不是“可以重试”：若只报一个笼统的“没有会话”，
+    /// 上层会以为再点一次就能关机。
+    fn session(&self, machine_id: Uuid) -> Result<Arc<RunSession>> {
+        if let Some(session) = self.session_opt(machine_id) {
+            return Ok(session);
+        }
+        if let Ok(layout) = RecoveryLayout::open(&self.machine_dir(machine_id))
+            && let Ok(Some(record)) = read_session_record(&layout)
+            && let SessionEvidence::Live { pid, .. } =
+                classify_session(&record, self.process_probe.as_ref())
+        {
+            return Err(blocked(
+                ErrorCode::LaunchNotReconciled,
+                format!("进程身份仍与上次启动记录一致（pid {pid}），但本进程没有控制句柄"),
+                "在系统中关闭该 QEMU 后刷新状态；TaoVM 不会按 PID 终止进程，也不能假装暂停或关机",
+            ));
+        }
+        Err(blocked(
+            ErrorCode::LaunchNotReconciled,
+            "本进程没有这台机器的运行会话",
+            "先刷新状态；重开客户端后没有控制句柄的会话不能被控制",
+        ))
+    }
+
+    /// 丢弃已结束的会话对象。
+    fn forget(&self, machine_id: Uuid) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&machine_id);
+    }
+}
+
+/// 组装已安装系统的 boot-plan 命令与期望值。
+///
+/// 与 P09 的 `build_boot_plan_command` 完全同形：`--boot-volume` + `--disk`，
+/// 绝不传 `--usb-image`。资源来自安装记录，而不是当前界面草稿。
+fn run_boot_plan_command(
+    layout: &RecoveryLayout,
+    record: &InstallRecord,
+    trusted: &TrustedRuntime,
+    resources: &LaunchResources,
+) -> Result<(ProcessCommand, taovm_restore::command::BootPlanExpectation)> {
+    let media = record.media.as_ref().ok_or_else(|| {
+        blocked(
+            ErrorCode::MediaReceiptMissing,
+            "安装记录没有介质回执",
+            "重新准备并完成安装",
+        )
+    })?;
+    let runtime = RuntimeCommandPaths::new(&trusted.root);
+    let paths = taovm_restore::command::MediaPaths {
+        installer_raw: media.installer_path.clone(),
+        system_raw: media.system_path.clone(),
+        installed_boot: media.boot_volume_path.clone(),
+    };
+    let command = taovm_restore::command::build_boot_plan_command(
+        layout,
+        &runtime,
+        resources.cpus,
+        resources.memory_mib,
+        RUN_PLAN_PHASE,
+        &paths,
+    )?;
+    let expectation = taovm_restore::command::BootPlanExpectation::for_machine(layout, &runtime);
+    Ok((command, expectation))
+}
+
+/// 监督线程：计划 → spawn → 握手 → 控制台 → 串行控制/退出。
+fn supervise(
+    session: Arc<RunSession>,
+    launch: RunLaunch,
+    preflight: RunPreflight,
+    mut record: RunSessionRecord,
+    cancel: InstallCancelToken,
+    ready: SyncSender<std::result::Result<RunLaunchReport, RunStartFailure>>,
+) {
+    let RunLaunch {
+        mut planner,
+        mut driver,
+    } = launch;
+    let layout = preflight.layout.clone();
+
+    let started = (|| -> Result<(FinalBootPlan, DriverSpawn)> {
+        // 启动前重新校验 boot volume 内容（系统盘已被来宾写入，不按初始哈希重算）
+        // 与 NVRAM 身份；与安装阶段同一套实现，不允许“正常运行放宽一点”。
+        verify_installed_media(&preflight.record)?;
+        ensure_uefi_vars_for(&layout, &preflight.trusted)?;
+        let raw = planner.plan(
+            &preflight.boot_plan_command,
+            &preflight.boot_plan_expectation,
+            &cancel,
+        )?;
+        let plan = finalize_boot_plan_with_resources(
+            &layout,
+            &preflight.record,
+            RUN_PLAN_PHASE,
+            raw,
+            &preflight.trusted.root,
+            preflight.whpx_ready,
+            preflight.qemu_share.clone(),
+            preflight.resources,
+        )?;
+        ensure_uefi_vars_for(&layout, &preflight.trusted)?;
+        let spec = run_launch_spec(&layout, &preflight, record.permit_id);
+        let spawn = driver.spawn(&plan, &spec, &cancel)?;
+        Ok((plan, spawn))
+    })();
+
+    let (plan, spawn) = match started {
+        Ok(value) => value,
+        Err(error) => {
+            // 计划阶段失败：没有进程被创建。写回退出，让重开对账看到真实原因。
+            record.phase = RunSessionPhase::Exited;
+            record.exit_reason = Some(RunExitReason::LaunchFailed);
+            record.exit_success = Some(false);
+            record.note = Some(error.to_string());
+            record.updated_at = Timestamp::now();
+            let _ = write_session_record(&layout, &record);
+            session.finish(RunState::Exited(RunExit {
+                code: None,
+                success: false,
+                terminated: false,
+                reason: RunExitReason::LaunchFailed,
+                waited_ms: 0,
+                reclaimed: true,
+            }));
+            session.end_console("启动方案未通过校验");
+            let _ = ready.send(Err(RunStartFailure {
+                error,
+                may_have_started: false,
+            }));
+            return;
+        }
+    };
+
+    // 进程已经存在：立即记录 pid 身份，之后任何失败都必须按句柄清理。
+    session.set_pid(spawn.pid);
+    record.phase = RunSessionPhase::Running;
+    record.pid = Some(spawn.pid);
+    record.process_start_time = ProcessIdentity::capture(spawn.pid).start_time;
+    record.qemu_args_sha256 = plan.args_sha256().to_owned();
+    record.updated_at = Timestamp::now();
+    if let Err(error) = write_session_record(&layout, &record) {
+        // 记录失败时不能继续：重启对账会看不到这个进程。按句柄停止并报告未知。
+        let mut exit = stop_driver(&mut *driver, &session, &cancel, true, session.stop_grace());
+        exit.reason = RunExitReason::LaunchFailed;
+        // 写回失败时也要尝试保留进程身份；只有真正回收才写 Exited。
+        let reclaimed = persist_exit(&layout, &mut record, &exit, "启动记录写入失败");
+        session.finish(if reclaimed {
+            RunState::Exited(exit)
+        } else {
+            RunState::Unverified
+        });
+        session.end_console("启动记录写入失败");
+        let _ = ready.send(Err(RunStartFailure {
+            error,
+            may_have_started: true,
+        }));
+        return;
+    }
+
+    if let Err(error) = driver.handshake(&cancel) {
+        let mut exit = stop_driver(&mut *driver, &session, &cancel, true, session.stop_grace());
+        exit.reason = RunExitReason::LaunchFailed;
+        let reclaimed = persist_exit(
+            &layout,
+            &mut record,
+            &exit,
+            &format!("QMP 握手失败：{error}"),
+        );
+        session.finish(if reclaimed {
+            RunState::Exited(exit)
+        } else {
+            RunState::Unverified
+        });
+        session.end_console("QMP 握手失败");
+        let _ = ready.send(Err(RunStartFailure {
+            error,
+            may_have_started: true,
+        }));
+        return;
+    }
+
+    // 控制台绑定失败不停止虚拟机：界面会显示原因并允许重试同一通道。
+    let session_id = match attach_console(&layout, &mut *driver, &session.console) {
+        Ok(session_id) => Some(session_id),
+        Err(error) => {
+            session
+                .console
+                .record_error("console_attach_failed", error.to_string());
+            None
+        }
+    };
+    session.set_console_session(session_id);
+
+    // QMP 已确认通道可用，但“进程存在”不等于“来宾已经运行”：没有 `-S` 时
+    // QEMU 报告 running，暂停状态会在后续控制里被单独确认。
+    session.set_state(RunState::Running);
+    let report = RunLaunchReport {
+        machine_id: session.machine_id,
+        generation: session.generation,
+        pid: spawn.pid,
+        args_sha256: spawn.args_sha256.clone(),
+        engine_sha256: preflight.trusted.engine_sha256.clone(),
+        console_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+    };
+    if ready.send(Ok(report)).is_err() {
+        // 调用方已经放弃等待（超时）；它已请求停止，这里继续按同一路径清理。
+        session.request_stop();
+    }
+
+    // 主循环：控制台取帧/输入、串行控制、进程退出。
+    loop {
+        if let Some(channel) = driver.console_channel() {
+            session.console.serve(channel, Instant::now());
+        }
+        if let Some(request) = session.take_request() {
+            let outcome = apply_control(&mut *driver, &session, request.kind);
+            let terminal = matches!(session.current_state(), RunState::Exited(_));
+            if let Some(reply) = request.reply {
+                let _ = reply.send(outcome);
+            }
+            if terminal {
+                break;
+            }
+        }
+        if session.stop_requested() {
+            let exit = stop_driver(&mut *driver, &session, &cancel, true, session.stop_grace());
+            // 只有真正回收才写 Exited；未确认保留原许可，下一次启动仍会被
+            // 进程身份挡住，不能开第二个 QEMU。
+            let reclaimed = persist_exit(&layout, &mut record, &exit, "用户请求停止");
+            if reclaimed {
+                session.finish(RunState::Exited(exit));
+                session.end_console("已停止");
+            } else {
+                session.finish(RunState::Unverified);
+                session.end_console("停止未确认回收");
+            }
+            break;
+        }
+        match driver.try_wait() {
+            Ok(Some(exit_info)) => {
+                let exit = classify_exit(exit_info, session.stop_requested());
+                record.phase = RunSessionPhase::Exited;
+                record.exit_reason = Some(exit.reason);
+                record.exit_success = Some(exit.success);
+                record.exit_code = exit.code;
+                record.note = Some("进程自行退出".to_owned());
+                record.updated_at = Timestamp::now();
+                let _ = write_session_record(&layout, &record);
+                let success = exit.success;
+                session.finish(RunState::Exited(exit));
+                session.end_console(if success {
+                    "来宾已关机"
+                } else {
+                    "引擎进程异常退出"
+                });
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // 读不到退出状态：再尝试按句柄终止。终止成功才写 Exited；
+                // 否则保留原许可，让进程身份继续作为拒绝依据。
+                let exit = match driver.terminate() {
+                    Ok(info) => classify_exit(info, session.stop_requested()),
+                    Err(_) => RunExit {
+                        code: None,
+                        success: false,
+                        terminated: false,
+                        reason: RunExitReason::EngineCrash,
+                        waited_ms: 0,
+                        reclaimed: false,
+                    },
+                };
+                let reclaimed = persist_exit(
+                    &layout,
+                    &mut record,
+                    &exit,
+                    &format!("等待进程退出失败：{error}"),
+                );
+                if reclaimed {
+                    session.finish(RunState::Exited(exit));
+                    session.end_console("无法读取进程退出状态");
+                } else {
+                    session.finish(RunState::Unverified);
+                    session.end_console("退出状态不可读且未确认回收");
+                }
+                break;
+            }
+        }
+        session.wait_for_work(IDLE_WAIT);
+    }
+    // 线程结束时确保控制台不留下“仍连接”的假状态。
+    session.end_console("运行会话结束");
+}
+
+/// 组装驱动需要的启动描述。`phase` 只决定 boot-plan 形状，是已安装系统的
+/// 启动方案；正常运行不写安装状态。
+fn run_launch_spec(
+    layout: &RecoveryLayout,
+    preflight: &RunPreflight,
+    permit_id: Uuid,
+) -> LaunchSpec {
+    LaunchSpec {
+        phase: RUN_PLAN_PHASE,
+        attempt: 1,
+        permit: LaunchPermit {
+            id: permit_id,
+            machine_id: layout.machine_id(),
+            phase: RUN_PLAN_PHASE,
+            attempt: 1,
+            requested_at: Timestamp::now(),
+        },
+        boot_plan_command: preflight.boot_plan_command.clone(),
+        boot_plan_expectation: preflight.boot_plan_expectation.clone(),
+        qemu: QemuRequirements::for_phase(RUN_PLAN_PHASE, &layout.qmp_socket()),
+        serial_log: layout.serial_log(),
+        qemu_stdout_log: layout.qemu_log(),
+        qemu_stderr_log: layout.qemu_log(),
+        timeout_ms: u64::try_from(taovm_restore::state::FIRST_BOOT_TIMEOUT_MS).unwrap_or(1_200_000),
+    }
+}
+
+/// 绑定控制台到唯一 QMP 通道。目录必须位于 recovery 内，防止 screendump 变成
+/// 任意写入口。
+fn attach_console(
+    layout: &RecoveryLayout,
+    driver: &mut dyn MachineDriver,
+    hub: &ConsoleHub,
+) -> Result<u64> {
+    let Some(channel) = driver.console_channel() else {
+        return Err(blocked(
+            ErrorCode::ProcessFailed,
+            "驱动没有暴露 QMP 控制台通道",
+            "使用真实驱动；脚本化驱动没有画面",
+        ));
+    };
+    let recovery = layout.recovery_dir();
+    let screendump_root = layout.temp_dir().join("console");
+    let screenshot_root = recovery.join("console").join("shots");
+    ensure_console_dir(&screendump_root, recovery)?;
+    ensure_console_dir(&screenshot_root, recovery)?;
+    let options = ConsoleOptions {
+        limits: ScreendumpLimits::default(),
+        frame_max_age: Duration::from_millis(1500),
+        screendump_root,
+        screenshot_root,
+        // 与启动计划里的 VGA 设备 id 一致；正常运行只会出现这一块控制台。
+        screendump_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+    };
+    hub.begin_session("运行中", channel, options)
+        .map_err(|error| {
+            blocked(
+                ErrorCode::ProcessFailed,
+                format!("绑定控制台到现有 QMP 会话失败：{error}"),
+                "虚拟机继续运行；桌面窗口显示原因并可重新取帧",
+            )
+        })
+}
+
+/// 控制台临时目录必须在 recovery 内且不是链接。
+fn ensure_console_dir(path: &Path, recovery: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|error| {
+        blocked(
+            ErrorCode::Io,
+            format!("创建控制台目录 {} 失败：{error}", path.display()),
+            "确认恢复目录可写；不要重定向控制台文件",
+        )
+    })?;
+    let canonical = taovm_restore::fsx::canonicalize_existing(path, "控制台目录")?;
+    if !taovm_restore::fsx::is_within(recovery, &canonical) {
+        return Err(blocked(
+            ErrorCode::PathEscape,
+            format!("控制台目录逃出恢复目录：{}", canonical.display()),
+            "不要用链接/重解析点替换控制台目录",
+        ));
+    }
+    Ok(())
+}
+
+/// 执行一条控制命令并返回是否成功。失败原因原样带给调用方，不重试、不推断。
+fn apply_control(
+    driver: &mut dyn MachineDriver,
+    session: &RunSession,
+    kind: RunCommandKind,
+) -> Result<()> {
+    match kind {
+        RunCommandKind::Pause => {
+            {
+                let Some(channel) = driver.console_channel() else {
+                    return Err(qmp_unavailable("暂停"));
+                };
+                channel
+                    .execute("stop", None)
+                    .map_err(|error| console_error("暂停", error))?;
+            }
+            if wait_running_state(driver, false, Duration::from_secs(5))? {
+                session.set_state(RunState::Paused);
+                Ok(())
+            } else {
+                Err(blocked(
+                    ErrorCode::ProcessFailed,
+                    "已发送暂停，但引擎仍报告 running；未确认暂停",
+                    "刷新状态后再试；不要把未确认当成已暂停",
+                ))
+            }
+        }
+        RunCommandKind::Resume => {
+            {
+                let Some(channel) = driver.console_channel() else {
+                    return Err(qmp_unavailable("继续"));
+                };
+                channel
+                    .execute("cont", None)
+                    .map_err(|error| console_error("继续", error))?;
+            }
+            if wait_running_state(driver, true, Duration::from_secs(5))? {
+                session.set_state(RunState::Running);
+                Ok(())
+            } else {
+                Err(blocked(
+                    ErrorCode::ProcessFailed,
+                    "已发送继续，但引擎仍报告未运行；未确认继续",
+                    "刷新状态后再试",
+                ))
+            }
+        }
+        RunCommandKind::Restart => {
+            {
+                let Some(channel) = driver.console_channel() else {
+                    return Err(qmp_unavailable("重启"));
+                };
+                channel
+                    .execute("system_reset", None)
+                    .map_err(|error| console_error("重启", error))?;
+            }
+            // 复位是异步的；只有引擎重新报告 running 才算来宾已重新运行。
+            if wait_running_state(driver, true, Duration::from_secs(10))? {
+                session.set_state(RunState::Running);
+                Ok(())
+            } else {
+                Err(blocked(
+                    ErrorCode::ProcessFailed,
+                    "已发送复位，但引擎没有报告来宾重新运行",
+                    "刷新状态；若来宾已退出，按关机处理",
+                ))
+            }
+        }
+    }
+}
+
+/// 轮询 `query-status` 直到达到期望的 running 值或超时。
+fn wait_running_state(
+    driver: &mut dyn MachineDriver,
+    expected_running: bool,
+    timeout: Duration,
+) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match driver.query_status() {
+            Ok(status) if status.running == expected_running => return Ok(true),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 停止驱动并回收句柄。顺序：礼貌关机（若来宾仍在运行）→ 等待宽限 → quit →
+/// 按句柄等待/终止。`requested` 记录“这是用户请求”，用于区分正常/异常退出。
+fn stop_driver(
+    driver: &mut dyn MachineDriver,
+    session: &RunSession,
+    cancel: &InstallCancelToken,
+    requested: bool,
+    grace: Duration,
+) -> RunExit {
+    let paused = session.current_state() == RunState::Paused;
+    if requested && !paused {
+        if let Some(channel) = driver.console_channel() {
+            let _ = channel.execute("system_powerdown", None);
+        }
+        let deadline = Instant::now() + grace;
+        loop {
+            match driver.try_wait() {
+                Ok(Some(exit)) => return classify_exit(exit, requested),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(EXIT_POLL);
+        }
+    }
+    match driver.request_stop(cancel) {
+        Ok(report) => match report.exit {
+            Some(exit) => classify_exit(exit, requested),
+            None => RunExit {
+                code: None,
+                success: false,
+                terminated: false,
+                reason: if requested {
+                    RunExitReason::UserStop
+                } else {
+                    RunExitReason::EngineCrash
+                },
+                waited_ms: 0,
+                // quit 得到回应但没有退出事实：不能证明进程已回收。
+                reclaimed: false,
+            },
+        },
+        Err(_) => {
+            // quit 失败后仍要按句柄终止；只有 terminate 成功才算回收。
+            match driver.terminate() {
+                Ok(exit) => classify_exit(exit, requested),
+                Err(_) => RunExit {
+                    code: None,
+                    success: false,
+                    terminated: false,
+                    reason: RunExitReason::EngineCrash,
+                    waited_ms: 0,
+                    // terminate 也失败：进程可能仍占用系统盘。
+                    reclaimed: false,
+                },
+            }
+        }
+    }
+}
+
+/// 把退出事实写回运行许可：只有**真正回收**才写 `Exited`。
+///
+/// 为什么不能无条件写：`request_stop` 没有退出事实、`terminate` 也失败时，进程
+/// 可能仍活着并占用系统盘。写成 Exited 会让下一次启动的旧许可检查误以为已结束，
+/// 从而开出第二个 QEMU。未确认时保留原 `phase`/pid/启动时间，只更新 note，让
+/// 进程身份继续作为拒绝依据。返回是否写入了 `Exited`。
+fn persist_exit(
+    layout: &RecoveryLayout,
+    record: &mut RunSessionRecord,
+    exit: &RunExit,
+    note: &str,
+) -> bool {
+    record.updated_at = Timestamp::now();
+    if !exit.reclaimed {
+        record.note = Some(format!(
+            "{note}；停止/终止未确认回收，许可保持未结束（进程可能仍在运行）"
+        ));
+        let _ = write_session_record(layout, record);
+        return false;
+    }
+    record.phase = RunSessionPhase::Exited;
+    record.exit_reason = Some(exit.reason);
+    record.exit_success = Some(exit.success);
+    record.exit_code = exit.code;
+    record.note = Some(note.to_owned());
+    let _ = write_session_record(layout, record);
+    true
+}
+
+/// 把进程退出映射为可区分的退出原因。
+///
+/// `success` 保留进程自己的退出码语义；是否算“已关机”由 `reason` 判定
+/// （`RunExitReason::is_normal_stop`），不把“被我们终止”写成进程成功。
+fn classify_exit(exit: ExitInfo, requested: bool) -> RunExit {
+    let reason = if requested {
+        RunExitReason::UserStop
+    } else if exit.success {
+        RunExitReason::GuestShutdown
+    } else {
+        RunExitReason::EngineCrash
+    };
+    RunExit {
+        code: exit.code,
+        success: exit.success || reason.is_normal_stop(),
+        terminated: exit.terminated,
+        reason,
+        waited_ms: exit.waited_ms,
+        // 来自真实 ExitInfo：进程已经结束。
+        reclaimed: true,
+    }
+}
+
+/// 停止/终止未能确认回收时的稳定错误。
+///
+/// 为什么不能返回退出事实：进程可能仍占用系统盘；返回 `Ok` 会让上层把它当成
+/// 已关机。未确认必须保持于“进程可能存活”，下一次启动/观测才能据此拒绝。
+fn stop_unconfirmed() -> Error {
+    blocked(
+        ErrorCode::ProcessTimeout,
+        "已请求停止，但没有拿到进程已回收的可靠证据（quit 与按句柄终止都未确认）",
+        "先刷新状态；在系统中确认该 QEMU 是否退出后再对账；不要启动第二台共用系统盘，也不要按 PID 终止",
+    )
+}
+
+/// QMP 通道缺失时的稳定错误。
+fn qmp_unavailable(action: &str) -> Error {
+    blocked(
+        ErrorCode::ProcessFailed,
+        format!("没有可用的 QMP 通道，无法{action}"),
+        "刷新状态；必要时停止后重新启动",
+    )
+}
+
+/// 控制台通道错误映射为稳定诊断，保留“可能已发送”的语义。
+fn console_error(action: &str, error: taovm_console::ConsoleError) -> Error {
+    blocked(
+        ErrorCode::ProcessFailed,
+        format!("{action}失败：{error}"),
+        "不要自动重放；先重新取帧/刷新状态，确认引擎仍可控制",
+    )
+}
+
+/// 定位运行许可文件。
+fn session_path(layout: &RecoveryLayout) -> PathBuf {
+    layout.recovery_dir().join(RUN_SESSION_FILE)
+}
+
+/// 读取运行许可。缺失返回 None；损坏/链接/超限返回错误（不修复）。
+fn read_session_record(layout: &RecoveryLayout) -> Result<Option<RunSessionRecord>> {
+    let path = session_path(layout);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if taovm_restore::fsx::is_link_like(&metadata) || !metadata.is_file() {
+                return Err(blocked(
+                    ErrorCode::PathConflict,
+                    format!("运行许可不是普通文件：{}", path.display()),
+                    "保留现场并检查；不要用链接替换 run-session.json",
+                ));
+            }
+            let record: RunSessionRecord = taovm_restore::fsx::read_json(&path, MAX_SESSION_BYTES)?;
+            if record.schema_version != RUN_SESSION_SCHEMA {
+                return Err(blocked(
+                    ErrorCode::StateCorrupt,
+                    format!(
+                        "运行许可 schema 为 {}，期望 {RUN_SESSION_SCHEMA}",
+                        record.schema_version
+                    ),
+                    "使用当前版本重新启动；不要手工编辑许可",
+                ));
+            }
+            if record.machine_id != layout.machine_id() {
+                return Err(blocked(
+                    ErrorCode::StateIdentityMismatch,
+                    "运行许可属于另一台虚拟机",
+                    "检查是否复制了 recovery 目录；不要跨机器复用许可",
+                ));
+            }
+            Ok(Some(record))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(taovm_restore::Error::io(
+            format!("stat {}", path.display()),
+            &error,
+        )),
+    }
+}
+
+/// 原子写入运行许可。只写 recovery 内的固定文件名。
+fn write_session_record(layout: &RecoveryLayout, record: &RunSessionRecord) -> Result<()> {
+    write_session_record_in(layout.recovery_dir(), record)
+}
+
+/// 路径版本。调用方必须传 recovery 目录：运行许可只能出现在 P09 自己的
+/// `recovery/` 下，不能污染 P04 机器目录或产品树。这里再做一次名字校验，
+/// 让错误的调用路径立即失败而不是静默写到别处。
+fn write_session_record_in(recovery: &Path, record: &RunSessionRecord) -> Result<()> {
+    if recovery.file_name().and_then(|name| name.to_str()) != Some("recovery") {
+        return Err(blocked(
+            ErrorCode::InvalidPath,
+            format!("运行许可只能写在机器 recovery 目录：{}", recovery.display()),
+            "修正调用路径；不要向 P04 机器目录写运行状态",
+        ));
+    }
+    let path = recovery.join(RUN_SESSION_FILE);
+    taovm_restore::fsx::write_json_atomic(&path, record)
+}
+
+/// 单个 pid 的身份分类（不写任何状态）。
+///
+/// `expected_start` 为 `None`（旧状态/读取失败）时不把“pid 存在”当成当初那个
+/// 进程；但 `NotRunning` 仍是可靠退出证据。
+enum SessionIdentity {
+    Live { pid: u32, identity: ProcessIdentity },
+    Gone { detail: String },
+    Unknown { detail: String },
+}
+
+/// 按持久化许可与系统进程表分类。
+///
+/// `Exited` 记录也要核对 `pid` + 启动时间：旧客户端、手工编辑或写回竞态都可能
+/// 留下一份“已退出但进程仍活着”的许可。只凭 phase 就判 `Gone`，下一次启动会
+/// 误信旧许可并开出第二个 QEMU。
+fn classify_session(record: &RunSessionRecord, probe: &RunProcessProbe) -> SessionEvidence {
+    if record.phase == RunSessionPhase::Exited {
+        let recorded = match record.exit_reason {
+            Some(reason) => format!("运行许可已记录退出（{}）", reason.as_str()),
+            None => "运行许可已记录退出".to_owned(),
+        };
+        let Some(pid) = record.pid else {
+            return SessionEvidence::Gone { detail: recorded };
+        };
+        return match classify_identity(pid, record.process_start_time, probe) {
+            SessionIdentity::Live { identity, .. } => SessionEvidence::Unknown {
+                detail: format!(
+                    "{recorded}，但记录中的 QEMU 仍被证明存活（pid {pid}，{}）；不能把系统盘当成空闲",
+                    identity.describe()
+                ),
+            },
+            SessionIdentity::Gone { detail } => SessionEvidence::Gone {
+                detail: format!("{recorded}；{detail}"),
+            },
+            SessionIdentity::Unknown { detail } => SessionEvidence::Unknown { detail },
+        };
+    }
+    let Some(pid) = record.pid else {
+        return SessionEvidence::Unknown {
+            detail: "启动许可已写入，但没有记录进程身份（可能在 spawn 与记录之间中断）".to_owned(),
+        };
+    };
+    match classify_identity(pid, record.process_start_time, probe) {
+        SessionIdentity::Live { pid, identity } => SessionEvidence::Live { pid, identity },
+        SessionIdentity::Gone { detail } => SessionEvidence::Gone { detail },
+        SessionIdentity::Unknown { detail } => SessionEvidence::Unknown { detail },
+    }
+}
+
+/// 分类一个记录在案的 pid：只有启动时间完全一致才算当初的进程。
+fn classify_identity(
+    pid: u32,
+    expected_start: Option<u64>,
+    probe: &RunProcessProbe,
+) -> SessionIdentity {
+    match probe(pid) {
+        ProcessProbe::NotRunning => SessionIdentity::Gone {
+            detail: format!("pid {pid} 已不在系统进程表中"),
+        },
+        ProcessProbe::Unavailable { reason } => SessionIdentity::Unknown {
+            detail: format!("系统进程表不可用：{reason}"),
+        },
+        ProcessProbe::Running(identity) => match (expected_start, identity.start_time) {
+            (Some(expected), Some(actual)) if expected == actual => {
+                SessionIdentity::Live { pid, identity }
+            }
+            (Some(expected), Some(actual)) => SessionIdentity::Gone {
+                detail: format!(
+                    "pid {pid} 的启动时间与记录不同（记录 {expected}，当前 {actual}）；当初的进程已不在"
+                ),
+            },
+            _ => SessionIdentity::Unknown {
+                detail: format!("pid {pid} 的启动时间缺失或当前无法读取，不能证明它还是当初的进程"),
+            },
+        },
+    }
+}
+
+/// 放弃未确认许可前的最后一道检查：系统必须能列出进程，且没有任何进程的映像
+/// 等于受信 QEMU。没有命令行归属证据时，任何同映像进程都必须阻断。
+///
+/// 为什么要扫描映像：许可没有记录 PID 时（spawn 与写入之间中断），唯一的宿主
+/// 事实就是“是否还有同一份 QEMU 在跑”。只要有一个候选，就不能把它归给别的
+/// 机器——没有命令行归属证据时必须 fail closed。
+fn ensure_no_run_process(scan: &RunProcessScan, runtime_dir: &Path) -> Result<()> {
+    let qemu = runtime_dir.join(REL_QEMU);
+    match scan(&qemu) {
+        taovm_stambha::process::ImageProcessScan::Unavailable { reason } => Err(blocked(
+            ErrorCode::LaunchNotReconciled,
+            format!("系统进程表不可用，无法确认没有残留 QEMU：{reason}"),
+            "稍后重新对账；不要在这种情况下放弃许可",
+        )),
+        taovm_stambha::process::ImageProcessScan::Processes(candidates) => {
+            if candidates.is_empty() {
+                return Ok(());
+            }
+            Err(blocked(
+                ErrorCode::LaunchNotReconciled,
+                format!(
+                    "系统中仍有 {} 个使用同一 QEMU 映像的进程；无法证明它们不属于这台机器",
+                    candidates.len()
+                ),
+                "关闭该 QEMU 或稍后重新对账；TaoVM 不会终止不明身份的进程",
+            ))
+        }
+    }
+}
+
+/// 控制命令种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunCommandKind {
+    Pause,
+    Resume,
+    Restart,
+}
+
+/// 一条待执行控制。
+struct PendingControl {
+    kind: RunCommandKind,
+    reply: Option<SyncSender<Result<()>>>,
+}
+
+/// 会话控制队列；`stop_requested` 与队列在同一把锁下，避免“停止后又有暂停”竞态。
+struct SessionControl {
+    pending: Option<PendingControl>,
+    stop_requested: bool,
+}
+
+/// 一次运行会话。字段用锁/原子量暴露给 UI、停止路径与监督线程。
+pub struct RunSession {
+    machine_id: Uuid,
+    generation: u64,
+    pid: AtomicU32,
+    console: Arc<ConsoleHub>,
+    console_session: AtomicU64,
+    control: Mutex<SessionControl>,
+    state: Mutex<RunState>,
+    work: Condvar,
+    started_at: Instant,
+    finished: AtomicBool,
+    /// 礼貌关机宽限；由引擎配置（测试可缩短），不改变停止顺序。
+    stop_grace: Duration,
+}
+
+impl RunSession {
+    /// 新建尚未启动的会话；pid 与状态由监督线程填写。
+    fn prepare(machine_id: Uuid, generation: u64, stop_grace: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            machine_id,
+            generation,
+            pid: AtomicU32::new(0),
+            console: Arc::new(ConsoleHub::new()),
+            console_session: AtomicU64::new(0),
+            control: Mutex::new(SessionControl {
+                pending: None,
+                stop_requested: false,
+            }),
+            state: Mutex::new(RunState::Starting),
+            work: Condvar::new(),
+            started_at: Instant::now(),
+            finished: AtomicBool::new(false),
+            stop_grace,
+        })
+    }
+
+    /// 记录真实 PID。
+    fn set_pid(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+    }
+
+    /// 当前 PID；0 表示尚未 spawn。
+    fn pid(&self) -> u32 {
+        self.pid.load(Ordering::SeqCst)
+    }
+
+    /// 控制台会话代次；0 表示控制台未绑定。
+    fn console_session(&self) -> u64 {
+        self.console_session.load(Ordering::SeqCst)
+    }
+
+    /// 绑定控制台会话代次（门面自己的 u64 代次）。
+    fn set_console_session(&self, session: Option<u64>) {
+        self.console_session
+            .store(session.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// 设置状态并通知等待者。
+    fn set_state(&self, next: RunState) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = next;
+        self.work.notify_all();
+    }
+
+    /// 记录终态；只写一次，避免退出后被控制命令改写。
+    fn finish(&self, exit: RunState) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *state = exit;
+        self.finished.store(true, Ordering::SeqCst);
+        drop(state);
+        self.work.notify_all();
+    }
+
+    /// 当前状态快照。
+    fn current_state(&self) -> RunState {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// 校验调用方持有的会话代次；旧窗口/旧任务不能控制新会话。
+    fn ensure_generation(&self, generation: u64) -> Result<()> {
+        if generation == self.generation {
+            return Ok(());
+        }
+        Err(blocked(
+            ErrorCode::StageTransitionInvalid,
+            format!(
+                "请求的是会话代次 {generation}，当前会话代次为 {}",
+                self.generation
+            ),
+            "刷新界面后按当前会话重新操作",
+        ))
+    }
+
+    /// 请求停止（幂等）。返回后监督线程会在下一次循环执行停止路径。
+    fn request_stop(&self) {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        control.stop_requested = true;
+        drop(control);
+        self.work.notify_all();
+    }
+
+    /// 是否已请求停止。
+    fn stop_requested(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stop_requested
+    }
+
+    /// 阻塞等待终态。`Unverified` 是“监督线程已结束但没有回收事实”，与超时
+    /// 分开：它已经把会话置为未确认，不能当成“还在等”或“已停止”。
+    fn wait_terminal(&self, timeout: Duration) -> TerminalWait {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            match &*state {
+                RunState::Exited(exit) => return TerminalWait::Exited(exit.clone()),
+                RunState::Unverified => return TerminalWait::Unverified,
+                _ => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return TerminalWait::TimedOut;
+            }
+            let (next, _) = self
+                .work
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner());
+            state = next;
+        }
+    }
+
+    /// 提交一条控制命令并等待监督线程确认。
+    fn control(&self, kind: RunCommandKind) -> Result<()> {
+        let state = self.current_state();
+        if let RunState::Exited(exit) = state {
+            return Err(blocked(
+                ErrorCode::ProcessFailed,
+                format!(
+                    "运行会话已退出（{}），不能再执行该控制",
+                    exit.reason.as_str()
+                ),
+                "刷新状态；需要时重新启动",
+            ));
+        }
+        if state == RunState::Unverified {
+            return Err(blocked(
+                ErrorCode::ProcessFailed,
+                "运行会话的停止未确认，不能再执行控制",
+                "先刷新状态；在系统中确认该 QEMU 是否退出后再对账",
+            ));
+        }
+        let (reply, receiver) = sync_channel(1);
+        {
+            let mut control = self
+                .control
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if control.pending.is_some() {
+                return Err(blocked(
+                    ErrorCode::LaunchAlreadyPending,
+                    "已有控制命令在等待执行",
+                    "等待当前操作完成后再试；不要并发重放",
+                ));
+            }
+            control.pending = Some(PendingControl {
+                kind,
+                reply: Some(reply),
+            });
+        }
+        self.work.notify_all();
+        match receiver.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(result) => result,
+            Err(_) => Err(blocked(
+                ErrorCode::ProcessTimeout,
+                "控制命令未在时限内确认；命令可能已发送",
+                "不要自动重放；先刷新状态并重新截图",
+            )),
+        }
+    }
+
+    /// 监督线程取走一条待执行命令。
+    fn take_request(&self) -> Option<PendingControl> {
+        self.control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .pending
+            .take()
+    }
+
+    /// 阻塞等待工作或超时。控制请求/停止会立即唤醒。
+    fn wait_for_work(&self, timeout: Duration) {
+        let control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if control.pending.is_some() || control.stop_requested {
+            return;
+        }
+        let _ = self
+            .work
+            .wait_timeout(control, timeout.max(Duration::from_millis(1)))
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+
+    /// 结束控制台会话；幂等。
+    fn end_console(&self, reason: &str) {
+        self.console.end_session(reason);
+    }
+
+    /// 会话已运行的时长；只用于诊断，不参与授权。
+    pub fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    /// 本次会话的礼貌关机宽限；停止顺序本身不随它变化。
+    fn stop_grace(&self) -> Duration {
+        self.stop_grace
+    }
+
+    /// 会话是否已结束。
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+}
+
+/// 稳定短哈希，仅用于证据文本。
+fn short_hash(value: &str) -> &str {
+    value.get(..12).unwrap_or(value)
+}
+
+/// 机器 UUID 的短形式，用作线程名后缀。
+fn short_uuid(machine_id: Uuid) -> String {
+    machine_id.hyphenated().to_string()[..8].to_owned()
+}
+
+/// 只读校验媒体的内容（boot volume 哈希）；不重算已写入的系统盘。
+///
+/// 为什么不在预检里做：能力探测可能被界面频繁触发，而几十 GB 的 boot volume
+/// 重算很慢。真正启动前必须完成内容校验，失败即拒绝，绝不带着未校验的介质启动。
+fn verify_installed_media(record: &InstallRecord) -> Result<()> {
+    let media = record.media.as_ref().ok_or_else(|| {
+        blocked(
+            ErrorCode::MediaReceiptMissing,
+            "安装记录没有介质回执",
+            "重新准备并完成安装",
+        )
+    })?;
+    let cancel = ImageCancelToken::new();
+    let mut progress = NoopProgress;
+    media.verify_for_phase_with_policy(RUN_PLAN_PHASE, false, &cancel, &mut progress)
+}
+
+#[cfg(test)]
+mod tests;

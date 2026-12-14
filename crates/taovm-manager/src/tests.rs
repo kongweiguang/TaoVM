@@ -25,8 +25,8 @@ use taovm_application::{
 };
 use taovm_domain::{
     ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
-    ImageTrust, MachineName, MachineSpec, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor,
-    RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
+    ImageTrust, MachineName, MachineSpec, NetworkMode, RuntimeApiVersion, RuntimeChannel,
+    RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
 };
 
 /// P10 stop test channel：只回答 query-mice；不启动进程、不写用户数据。
@@ -326,10 +326,10 @@ fn invalid_inputs_are_refused_without_writing() {
     assert_eq!(listed.machines.len(), 1);
 }
 
-/// With `NoEngine`, start must return a capability error and leave the persisted
-/// state at Stopped. This is the regression against a simulated running machine.
+/// 未就绪的机器必须被能力闸门拦住：引擎报告具体阻断原因，状态保持已关机，
+/// 绝不出现一个假的运行会话。
 #[test]
-fn no_engine_blocks_start_and_never_reports_running() {
+fn unready_engine_blocks_start_and_never_reports_running() {
     let root = TempRoot::new("no-engine");
     let manager = Manager::open(root.0.clone()).unwrap();
     let backend = manager.backend();
@@ -344,11 +344,272 @@ fn no_engine_blocks_start_and_never_reports_running() {
         .start_machine(latest.id(), latest.revision())
         .unwrap_err();
     assert_eq!(error.code(), ServiceErrorCode::CapabilityUnverified);
-    assert!(error.message().contains("引擎"));
+    assert!(
+        error.message().contains("启动虚拟机不可用"),
+        "unexpected message: {}",
+        error.message()
+    );
+    // 阻断原因必须可执行：要么是宿主未确认，要么是安装/运行时证据不足。
+    let text = format!("{}{}", error.message(), error.hint().unwrap_or_default());
+    assert!(
+        text.contains("运行时") || text.contains("WHPX") || text.contains("安装"),
+        "blocker must name the actual reason: {text}"
+    );
 
     let after = backend.list_machines().unwrap().machines;
     assert_eq!(after[0].state(), taovm_domain::LifecycleState::Stopped);
     assert!(after[0].session().is_none());
+    // 能力报告已经写回，界面能看到“不可用”的依据而不是空报告。
+    assert!(
+        !after[0]
+            .capabilities()
+            .is_available(taovm_domain::CapabilityId::MachineStart)
+    );
+    assert!(
+        after[0]
+            .capabilities()
+            .status(taovm_domain::CapabilityId::MachineStart)
+            .blocking_text()
+            .is_some()
+    );
+}
+
+/// 放弃未确认运行必须先得到用户确认；未确认时不得触碰任何状态。
+#[test]
+fn abandon_requires_explicit_confirmation() {
+    let root = TempRoot::new("abandon-gate");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "放弃闸门"))
+        .unwrap();
+    let error = backend
+        .abandon_unconfirmed_run(machine.id(), false)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidRequest);
+    assert_eq!(
+        backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .first()
+            .unwrap()
+            .state(),
+        taovm_domain::LifecycleState::Stopped
+    );
+}
+
+/// 已结算的机器没有“未确认运行”可放弃；不能借这个入口改写已关机记录。
+#[test]
+fn abandon_requires_an_active_unconfirmed_state() {
+    let root = TempRoot::new("abandon-state");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "放弃状态"))
+        .unwrap();
+    let error = backend
+        .abandon_unconfirmed_run(machine.id(), true)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+}
+
+/// 重启不是“停止再启动”：未运行/待确认的机器会先被状态闸门拒绝，
+/// 不会触达引擎。
+#[test]
+fn restart_requires_a_running_verified_session() {
+    let root = TempRoot::new("restart-gate");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "重启闸门"))
+        .unwrap();
+    let error = backend.restart_machine(machine.id()).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(
+        backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .first()
+            .unwrap()
+            .state(),
+        taovm_domain::LifecycleState::Stopped
+    );
+}
+
+/// 引擎不支持的网络模式在保存阶段阻断；历史桥接配置必须能编辑其它字段并改回
+/// NAT，不要求重装或新建磁盘。
+#[test]
+fn unsupported_network_is_rejected_at_save_and_can_be_reverted() {
+    let root = TempRoot::new("network-scope");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+
+    let mut bridged = spec(GuestFamily::Macos, "桥接受阻");
+    bridged.network = NetworkMode::bridged("以太网").unwrap();
+    let error = backend.create_machine(bridged).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::NetworkUnsupported);
+    assert!(
+        error.hint().unwrap_or_default().contains("NAT"),
+        "hint must point at the supported mode: {:?}",
+        error.hint()
+    );
+
+    // 模拟旧版本已保存的桥接配置：直接写入权威仓库（绕过新的保存闸门）。
+    let mut legacy_spec = spec(GuestFamily::Macos, "历史桥接");
+    legacy_spec.network = NetworkMode::bridged("以太网").unwrap();
+    let legacy = Machine::create(
+        MachineId::new_v4(),
+        legacy_spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .unwrap();
+    backend
+        .service
+        .machines()
+        .insert(&legacy, &CancelToken::new())
+        .unwrap();
+
+    let updated = backend
+        .update_config(
+            legacy.id(),
+            legacy.revision(),
+            vec![ConfigChange::memory_mib(20_480)],
+        )
+        .unwrap();
+    assert_eq!(updated.machine.spec().network, legacy.spec().network);
+
+    let fixed = backend
+        .update_config(
+            legacy.id(),
+            updated.machine.revision(),
+            vec![ConfigChange::network(NetworkMode::Nat)],
+        )
+        .unwrap();
+    assert_eq!(fixed.machine.spec().network, NetworkMode::Nat);
+}
+
+/// 重开后一个仍存活的进程只能观察：能力报告不得宣称可暂停/可关机，控制命令
+/// 必须明确说“没有控制句柄”，且不按 PID 操作。
+#[test]
+fn adopted_live_session_is_never_reported_as_controllable() {
+    let root = TempRoot::new("adopted-live");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "重开只读"))
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+
+    // 只补 P09 运行许可：控制面证据只读许可与进程身份，不要求安装记录。
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let recovery = machine_dir.join("recovery");
+    std::fs::create_dir_all(&recovery).unwrap();
+    let identity = taovm_stambha::process::ProcessIdentity::capture(std::process::id());
+    let record = serde_json::json!({
+        "schema_version": taovm_install::RUN_SESSION_SCHEMA,
+        "machine_id": machine.id().canonical(),
+        "generation": 1,
+        "phase": "running",
+        "permit_id": "00000000-0000-4000-8000-000000000001",
+        "pid": std::process::id(),
+        "process_start_time": identity.start_time,
+        "qemu_args_sha256": "",
+        "runtime_manifest_sha256": "",
+        "engine_sha256": "",
+        "console_device": null,
+        "started_at": {"unix_ms": 1, "rfc3339": "1970-01-01T00:00:00.001Z"},
+        "updated_at": {"unix_ms": 1, "rfc3339": "1970-01-01T00:00:00.001Z"},
+        "exit_reason": null,
+        "exit_code": null,
+        "exit_success": null,
+        "note": null
+    });
+    std::fs::write(
+        recovery.join(taovm_install::RUN_SESSION_FILE),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let runtime = fresh.runtime().expect("runtime bound").clone();
+    let probe = taovm_application::EngineGateway::probe(
+        backend.runtime_engine().as_ref(),
+        &taovm_application::ProbeRequest {
+            machine_id: machine.id(),
+            spec: fresh.spec().clone(),
+            runtime,
+        },
+    )
+    .expect("probe");
+    for id in [
+        taovm_domain::CapabilityId::MachineStart,
+        taovm_domain::CapabilityId::MachinePause,
+        taovm_domain::CapabilityId::MachineStop,
+    ] {
+        assert!(
+            !probe.is_available(id),
+            "{id:?} must not be claimed while the handle is gone"
+        );
+        let text = probe.status(id).blocking_text().unwrap_or_default();
+        assert!(
+            text.contains("控制句柄") || text.contains("不能启动第二台"),
+            "blocker must name the missing handle: {text}"
+        );
+    }
+
+    let error = backend
+        .runtime_engine()
+        .runtime()
+        .stop(machine.id().as_uuid(), 1)
+        .expect_err("no control handle");
+    assert!(
+        error.diagnostic.message.contains("控制句柄"),
+        "unexpected error: {error}"
+    );
+
+    // 引擎不交付运行秘密：账本保持为空，因此没有受保护的注入通道时互通保持
+    // 未就绪；不会用明文 token 或本地推算值让配对“看起来可用”。
+    assert!(
+        manager.run_credentials.is_empty(),
+        "the start path must not deliver a run secret without a protected channel"
+    );
+    let snapshot = backend.guest_interop(machine.id()).unwrap();
+    assert!(!snapshot.can_begin_pairing);
+    assert!(
+        snapshot.blockers.iter().any(|blocker| matches!(
+            blocker.code,
+            taovm_application::GuestBlockerCode::NoRunSession
+                | taovm_application::GuestBlockerCode::RunCredentialUnavailable
+        )),
+        "pairing must stay blocked without a delivered secret: {:?}",
+        snapshot.blockers
+    );
+}
+
+/// 只有安装会话拥有“停止任务”；没有安装会话时，桌面窗口不得停掉虚拟机。
+#[test]
+fn console_stop_requires_an_install_session() {
+    let root = TempRoot::new("console-stop");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "控制台停止"))
+        .unwrap();
+    let error = backend.console_request_stop(machine.id(), 1).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ConsoleUnavailable);
+    let hint = error.hint().unwrap_or_default();
+    assert!(
+        hint.contains("启动") || hint.contains("关机"),
+        "hint must point at a real entry point: {hint}"
+    );
+    // 仍然不允许通过关闭窗口/停止任务结束进程。
+    assert!(
+        !hint.contains("按 PID") && !hint.contains("结束进程"),
+        "hint must not suggest killing a process: {hint}"
+    );
 }
 
 /// Revision CAS is the UI's stale-response guard at the data layer. A stale save

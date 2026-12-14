@@ -63,6 +63,19 @@ impl LifecycleState {
         matches!(self, Self::Unknown)
     }
 
+    /// Intent states owned by an in-flight use case (start/pause/resume/stop).
+    ///
+    /// These are neither "ended" (`is_settled`) nor "unconfirmed" (`Unknown`):
+    /// an independent observation must not overwrite them, and recovery may only
+    /// release them once the engine is no longer executing. Keeping the predicate
+    /// here avoids each caller re-deriving the set differently.
+    pub const fn is_intent(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Pausing | Self::Resuming | Self::Stopping
+        )
+    }
+
     /// 稳定的界面展示文本，不用于持久化或分支判断。
     pub const fn label(self) -> &'static str {
         match self {
@@ -237,6 +250,30 @@ mod tests {
         assert!(Unknown.needs_observation());
         assert!(Unknown.is_active());
         assert!(!Unknown.is_settled());
+    }
+
+    /// 意图、已结束与待确认是三个互斥的集合：恢复入口只能释放意图态，
+    /// 不能把正在执行的意图当成已结束，也不能把待确认当成回退。
+    #[test]
+    fn intent_ended_and_unconfirmed_are_disjoint() {
+        for state in [Starting, Pausing, Resuming, Stopping] {
+            assert!(state.is_intent(), "{state:?}");
+            assert!(!state.is_settled(), "{state:?}");
+            assert!(!state.needs_observation(), "{state:?}");
+        }
+        for state in [Stopped, Crashed] {
+            assert!(state.is_settled(), "{state:?}");
+            assert!(!state.is_intent(), "{state:?}");
+            assert!(!state.needs_observation(), "{state:?}");
+        }
+        assert!(Unknown.needs_observation());
+        assert!(!Unknown.is_intent());
+        assert!(!Unknown.is_settled());
+        // Running/Paused 既不是意图也不是待确认；它们只由引擎观测拥有。
+        for state in [Running, Paused] {
+            assert!(!state.is_intent(), "{state:?}");
+            assert!(!state.needs_observation(), "{state:?}");
+        }
     }
 
     /// Repeating an observation is normal and must refresh `since` without

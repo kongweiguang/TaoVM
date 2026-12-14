@@ -688,6 +688,7 @@ impl WizardView {
         );
 
         let mut network_controls = h_flex().flex_wrap().gap_1();
+        let network_scope = self.backend.network_scope();
         for (choice, label) in [
             (NetworkMode::Nat, "NAT"),
             (
@@ -700,11 +701,13 @@ impl WizardView {
             (NetworkMode::Disconnected, "断开"),
         ] {
             let selected = std::mem::discriminant(&self.network) == std::mem::discriminant(&choice);
+            let supported = network_scope.supports(&choice);
             network_controls = network_controls.child(
                 Button::new(format!("wizard-network-{label}"))
                     .small()
                     .compact()
                     .selected(selected)
+                    .disabled(!supported)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.network = choice.clone();
@@ -714,6 +717,15 @@ impl WizardView {
             );
         }
         let mut network_body = v_flex().items_end().gap_2().child(network_controls);
+        if !network_scope.supports(&self.network) {
+            network_body = network_body.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(cx.theme().danger)
+                    .child("当前网络模式不被运行引擎支持；请改回 NAT。已有磁盘/安装无需重建。"),
+            );
+        }
         if matches!(self.network, NetworkMode::Bridged { .. }) {
             network_body = network_body.child(Input::new(&self.bridge).small().w(px(240.)));
         }

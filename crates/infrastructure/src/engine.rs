@@ -1,16 +1,18 @@
 // @author kongweiguang
 
-//! Engine/time adapters available in P04.
+//! Engine/time adapters.
 //!
-//! P04 has no virtualization backend. `NoEngine` exists so the application and
-//! UI wiring can be completed without pretending a backend is present: every
-//! operation returns `Unavailable`, `probe` fails, and no observation is ever
-//! produced. A fake `Running` here would defeat the "no fake success" rule the
-//! whole lifecycle is built around.
+//! [`NoEngine`] is the truthful placeholder used when no reviewed backend is
+//! wired (unsupported hosts, tests). Every operation returns `Unavailable`,
+//! `probe` fails, and no observation is ever produced. A fake `Running` here would
+//! defeat the "no fake success" rule the whole lifecycle is built around; the
+//! normal-run engine lives in `taovm-install::runtime` and is exposed through
+//! `taovm-manager`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use taovm_application::{
-    Clock, ControlRequest, EngineError, EngineGateway, ObserveRequest, StartRequest,
+    Clock, ControlRequest, EngineError, EngineGateway, NetworkScope, ObserveRequest, ProbeRequest,
+    StartRequest,
 };
 use taovm_domain::{CapabilityReport, EngineObservation, Timestamp};
 
@@ -21,8 +23,15 @@ pub struct NoEngine;
 const UNAVAILABLE: &str = "当前版本尚未接入运行引擎，无法启动或控制虚拟机";
 
 impl EngineGateway for NoEngine {
-    /// 占位引擎只返回不可用；真实能力必须由后续适配器提供。
-    fn probe(&self) -> Result<CapabilityReport, EngineError> {
+    /// 占位引擎不声明网络范围：它不实现任何网络，因此不凭占位适配器缩小用户可
+    /// 保存的配置；真正的引擎接入后再声明支持范围。
+    fn network_scope(&self) -> NetworkScope {
+        NetworkScope::unrestricted()
+    }
+    /// 占位引擎只返回不可用；真实能力必须由后续适配器提供。参数保留是为了让
+    /// 上层在探测失败时区分“没有引擎”和“这台机器不满足条件”，而不是把二者
+    /// 都压成同一个不可用结论。
+    fn probe(&self, _request: &ProbeRequest) -> Result<CapabilityReport, EngineError> {
         Err(EngineError::unavailable(UNAVAILABLE))
     }
 
@@ -43,6 +52,11 @@ impl EngineGateway for NoEngine {
 
     /// 占位引擎不产生继续观测，避免虚假生命周期。
     fn resume(&self, _request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        Err(EngineError::unavailable(UNAVAILABLE))
+    }
+
+    /// 占位引擎不产生重启观测：没有进程可复位，成功与否不得靠推断。
+    fn restart(&self, _request: &ControlRequest) -> Result<EngineObservation, EngineError> {
         Err(EngineError::unavailable(UNAVAILABLE))
     }
 
@@ -126,15 +140,44 @@ mod tests {
     #[test]
     fn no_engine_never_reports_a_state() {
         let engine = NoEngine;
+        let request = start_request();
+        let probe = ProbeRequest {
+            machine_id: request.machine_id,
+            spec: request.spec.clone(),
+            runtime: request.runtime.clone(),
+        };
         assert_eq!(
-            engine.probe().unwrap_err().code(),
+            engine.probe(&probe).unwrap_err().code(),
             taovm_application::EngineErrorCode::Unavailable
         );
-        let request = start_request();
         assert!(engine.start(&request).is_err());
         assert!(
             engine
                 .stop(&ControlRequest {
+                    machine_id: request.machine_id,
+                    generation: 1
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .pause(&ControlRequest {
+                    machine_id: request.machine_id,
+                    generation: 1
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .resume(&ControlRequest {
+                    machine_id: request.machine_id,
+                    generation: 1
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .restart(&ControlRequest {
                     machine_id: request.machine_id,
                     generation: 1
                 })

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod console;
+mod engine;
 mod guest;
 mod image_download;
 pub mod images;
@@ -23,6 +24,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+use crate::engine::{WorkbenchEngine, map_run_error};
 use crate::images::{ImageWorkspace, current_binding_in};
 use crate::paths::{VolumeKey, volume_key};
 use crate::preferences::PreferencesFile;
@@ -132,22 +134,46 @@ impl Manager {
         let store = Arc::new(store);
         let data_root = store.data_root().root().to_path_buf();
 
+        // 正常运行引擎总是被构造（控制台路由需要它），但只有已审核宿主才会成为
+        // 应用层的引擎端口。其它宿主保持 `NoEngine`：拒绝启动，而不是假装有一个
+        // 未验收的后端。引擎适配器不持有运行秘密账本，因此不会向真实来宾注入
+        // 秘密；互通因此在没有受保护通道时保持未就绪（见 `engine` 模块说明）。
+        let runtime_engine = Arc::new(WorkbenchEngine::new(data_root.clone(), host));
+        let engine: Arc<dyn taovm_application::EngineGateway> = if host == HostPlatform::WindowsX64
+        {
+            runtime_engine.clone()
+        } else {
+            Arc::new(NoEngine)
+        };
+        // 网络范围跟“实际接进服务的引擎”走：NoEngine 不缩小可保存范围，
+        // WorkbenchEngine 只支持 NAT。
+        let network_scope = taovm_application::EngineGateway::network_scope(engine.as_ref());
+
         let service = Arc::new(MachineService::new(
             store.clone(),
             store.clone(),
-            Arc::new(NoEngine),
+            engine,
             Arc::new(SystemClock),
             Arc::new(FileOperationLock::new(store.data_root().clone())),
             host,
         ));
 
-        // 运行秘密账本：引擎适配器在会话开始/结束时调用 sink；产品当前仍是
-        // `NoEngine`，所以配对前会因“没有交付的运行秘密”而阻断。
+        // 运行秘密账本：引擎适配器在会话开始/结束时调用 sink；P10d 的引擎没有受
+        // 保护的注入通道，不会交付任何秘密，所以配对前会因“没有交付的运行秘密”
+        // 而阻断（不会回退到明文 token）。
         let ledger = Arc::new(RunSessionCredentialLedger::new());
 
         let recovery = service
             .recover(&CancelToken::new())
             .map_err(ManagerError::from)?;
+        // 被恢复置为“待观测”的机器可能还抱着上一代（或已失效）的互通监听与
+        // 运行秘密；打开工作台时就按代次收敛一次，不要求用户先打开互通页。
+        let stale_guest_machines: Vec<MachineId> = recovery
+            .entries
+            .iter()
+            .filter(|entry| entry.outcome.needs_observation())
+            .map(|entry| entry.machine_id)
+            .collect();
         let mut notices = Vec::new();
         for repair in &projection_report.repairs {
             notices.push(format!(
@@ -191,7 +217,14 @@ impl Manager {
             active_downloads: Arc::new(Mutex::new(Vec::new())),
             coordination: Mutex::new(()),
             guest,
+            runtime_engine,
+            network_scope,
         });
+        // 恢复期收敛失败不回滚恢复结果：旧监听仍会在互通页显示为阻断，下一次
+        // 快照或生命周期动作会再按代次重试。
+        for id in stale_guest_machines {
+            let _ = backend.guest.reconcile_run(id);
+        }
         Ok(Self {
             backend,
             data_root,
@@ -223,8 +256,8 @@ impl Manager {
     /// 引擎交付运行秘密的窄接口。
     ///
     /// 只应由引擎适配器在会话开始（`begin`）与结束（`end`）时调用；UI、CLI、
-    /// MCP 不得持有它。当前引擎是 `NoEngine`，不会交付任何秘密，配对因此保持
-    /// 禁用；这条接口就是接入真实引擎的唯一入口。
+    /// MCP 不得持有它。P10d 的正常运行引擎没有受保护的来宾注入通道，不会调用
+    /// 它，配对因此保持禁用；这条接口就是将来接入受保护通道的唯一入口。
     pub fn run_session_credential_sink(&self) -> Arc<dyn RunSessionCredentialSink> {
         self.run_credentials.clone()
     }
@@ -277,8 +310,13 @@ pub struct ManagerBackend {
     /// 安装完成自己的检查并插入，两边就同时写同一个卷。本锁只包住这条短临界区，
     /// 不跨越任何 I/O 或哈希；获取顺序固定为 gate → installs/downloads，不会反向。
     coordination: Mutex<()>,
-    /// 来宾互通用例：只在用户打开互通页或点击按钮时读取/启动通道。
+    /// 来宾互通用例：只在用户打开互通页或点击按钮时读取/启动通道；启停/观察/
+    /// 恢复时也会用它按代次收敛旧监听与旧秘密。
     guest: Arc<GuestInteropService>,
+    /// 正常运行引擎；控制台路由与引擎端口共用同一份会话表。
+    runtime_engine: Arc<WorkbenchEngine>,
+    /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
+    network_scope: taovm_application::NetworkScope,
 }
 
 /// One download or managed copy that is currently writing to disk.
@@ -343,6 +381,30 @@ impl ManagerBackend {
                     LifecycleState::Running | LifecycleState::Paused
                 )
             })
+    }
+
+    /// 按机器当前代次收敛互通：清理上一代监听与秘密，不要求先打开互通页。
+    ///
+    /// 为什么吞掉错误：启动/观察/放弃的主事实已由引擎确认，把整个操作回滚成失败
+    /// 会让界面以为虚拟机没动。旧监听未关闭不会被隐藏：互通页继续报
+    /// `ChannelBindingStale`，且下一次生命周期或快照会再按代次重试。
+    fn reconcile_guest_generation(&self, id: MachineId) {
+        let _ = self.guest.reconcile_run(id);
+    }
+
+    /// 停机后的互通收敛：旧监听关不掉时必须明确报错。
+    ///
+    /// 与启动/观察不同，停止的调用方会看到“虚拟机已停、互通仍需处理”：另一个
+    /// 进程可能仍在用旧秘密接受来宾，这件事不能静默。
+    fn ensure_guest_reconciled(&self, id: MachineId) -> Result<(), ServiceError> {
+        match self.guest.reconcile_run(id) {
+            Ok(result) if !result.unclosed_stale => Ok(()),
+            Ok(_) => Err(crate::guest::channel_stop_failed(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "上一个运行代次的来宾通道未能关闭",
+            ))),
+            Err(error) => Err(crate::guest::channel_stop_failed(error)),
+        }
     }
 
     /// Volume the machine database and every installation write to.
@@ -432,6 +494,14 @@ impl WorkbenchBackend for ManagerBackend {
     /// engine exists.
     fn host_platform(&self) -> HostPlatform {
         self.host
+    }
+
+    /// 配置保存、向导与配置页共用同一网络范围。
+    ///
+    /// 返回的是“实际接进服务的引擎”的范围：Non-Windows 宿主装配 `NoEngine`
+    /// 时不会凭占位适配器缩小可保存范围，Windows 上的正常运行引擎只支持 NAT。
+    fn network_scope(&self) -> taovm_application::NetworkScope {
+        self.network_scope
     }
 
     /// Display-only path. The UI never appends machine ids or writes here.
@@ -562,16 +632,23 @@ impl WorkbenchBackend for ManagerBackend {
         })
     }
 
-    /// Start is blocked by `NoEngine` capability before any process call, so the
+    /// Start is refused by the machine-scoped capability gate before any process
+    /// call when the installation/media/runtime evidence is incomplete; the
     /// returned error is a truthful "not available", not a failed simulation.
+    ///
+    /// 互通收敛：每次启动尝试后都按机器当前代次清理上一代的监听与秘密（不要求
+    /// 先打开互通页），失败不回滚启动事实，旧监听会由互通页继续报阻断。
     fn start_machine(
         &self,
         id: MachineId,
         expected_revision: u64,
     ) -> Result<StartResult, ServiceError> {
         self.ensure_no_install_session(id, "启动虚拟机")?;
-        self.service
-            .start_machine(id, expected_revision, Self::holder()?, &Self::cancel())
+        let result =
+            self.service
+                .start_machine(id, expected_revision, Self::holder()?, &Self::cancel());
+        self.reconcile_guest_generation(id);
+        result
     }
 
     /// Stop requires a generation so a stale window cannot stop a later boot.
@@ -580,13 +657,17 @@ impl WorkbenchBackend for ManagerBackend {
     /// 界面显示“已连接”（应用用例对非运行状态也做了同样的抑制，这里是实际
     /// 关掉端口与会话线程的地方）。
     ///
+    /// 为什么按代次而不是无条件 `stop`：读取通道状态与停止之间，重连或重新配对
+    /// 可能已经为同机建立了新一代通道；只有 `stop_if_generation` 能在适配器同一
+    /// 把锁内比较并移除被比较的那条通道，不会误关新一代。
+    ///
     /// 通道关不掉必须让调用方知道：这里不能吞掉 `channel_busy`。调用顺序仍是
     /// 先停机器再停通道，所以错误文案要说清“虚拟机已停止、互通仍需处理”，并
     /// 指向仍在持有端口的另一个 TaoVM 进程。
     ///
     /// 重复 stop（机器已不在运行）也在同一路径处理：只有确认机器已不在运行/
-    /// 暂停时才关闭遗留通道；停止被引擎拒绝但机器仍在跑时，关掉它正在用的
-    /// 通道会造成真正的断连。读不到记录时按“可能仍在跑”处理。
+    /// 暂停时才收敛通道；停止被引擎拒绝但机器仍在跑时，关掉它正在用的通道会
+    /// 造成真正的断连。读不到记录时按“可能仍在跑”处理。
     fn stop_machine(
         &self,
         id: MachineId,
@@ -597,19 +678,15 @@ impl WorkbenchBackend for ManagerBackend {
             .stop_machine(id, expected_generation, Self::holder()?, &Self::cancel())
         {
             Ok(result) => {
-                if let Err(error) = self.guest.stop(id) {
-                    return Err(crate::guest::channel_stop_failed(error));
-                }
+                self.ensure_guest_reconciled(id)?;
                 Ok(result)
             }
             Err(error) => {
                 // 重复 stop（机器已不在运行）也要把互通说清楚。只有确认机器已不在
                 // 运行/暂停时才触碰通道：停止被引擎拒绝但机器仍在跑时，关掉它正在
                 // 使用的通道会造成真正的断连。读不到记录时按“可能仍在跑”处理。
-                if self.machine_running_state(id) == Some(false)
-                    && let Err(channel_error) = self.guest.stop(id)
-                {
-                    return Err(crate::guest::channel_stop_failed(channel_error));
+                if self.machine_running_state(id) == Some(false) {
+                    self.ensure_guest_reconciled(id)?;
                 }
                 Err(error)
             }
@@ -628,9 +705,100 @@ impl WorkbenchBackend for ManagerBackend {
             .resume_machine(id, Self::holder()?, &Self::cancel())
     }
 
+    /// 来宾重启保持同一会话/代次；失败时不回退成已关机。
+    fn restart_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
+        self.service
+            .restart_machine(id, Self::holder()?, &Self::cancel())
+    }
+
     /// Reconcile with the engine; no engine means a structured unavailable error.
+    ///
+    /// 观测到运行/暂停后会按代次收敛互通：重开后旧代次的监听必须关掉，但当前
+    /// 代次的通道不能动。收敛失败不改变观测结果——状态事实已经由引擎确认。
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError> {
-        self.service.observe_machine(id, &Self::cancel())
+        let result = self.service.observe_machine(id, &Self::cancel());
+        self.reconcile_guest_generation(id);
+        result
+    }
+
+    /// 释放无法在界面内结算的意图态，并用权威观测结算。
+    ///
+    /// 安全边界：安装会话独占机器时不能恢复；本进程引擎仍在执行（`is_finished`
+    /// 为 false）的会话必须拒绝，避免把正在执行的启动/暂停/停止抢过来。已结束
+    /// 的会话先丢弃，再释放应用层意图与租约，最后按许可 + 进程身份观测：能证明
+    /// 已退出就结算到 Stopped/Crashed；证明不了就保持待确认并提示关闭 QEMU。
+    fn recover_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
+        self.ensure_no_install_session(id, "恢复状态")?;
+        let runtime = self.runtime_engine().runtime();
+        if runtime.active_session(id.as_uuid()) && !runtime.discard_finished_session(id.as_uuid()) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "引擎仍在执行这台机器的操作，不能抢占恢复",
+            )
+            .with_hint("等当前操作确认或超时后再刷新；正在执行的会话不会因为恢复而被释放"));
+        }
+        self.service.recover_machine(id, &Self::cancel())?;
+        let observed = self.service.observe_machine(id, &Self::cancel());
+        self.reconcile_guest_generation(id);
+        match observed {
+            Ok(result) => Ok(result.machine),
+            Err(error) => {
+                Err(error.with_hint("已释放待确认状态；按提示刷新，或在系统中关闭该 QEMU 后再对账"))
+            }
+        }
+    }
+
+    /// 用户显式放弃无法证明的运行许可。
+    ///
+    /// 顺序是安全边界：
+    /// 1. 本进程仍有活会话时必须正常关机，不能用“放弃”绕过；
+    /// 2. 引擎先取 recovery 排它锁、排除同映像进程，再区分“许可缺失/可读/无法读取”，
+    ///    最后写回退出；失败时保留原意图状态；
+    /// 3. 成功后 `recover_machine` 释放意图与租约；
+    /// 4. 最后用权威观测写入 `Stopped`，而不是直接改状态。
+    fn abandon_unconfirmed_run(
+        &self,
+        id: MachineId,
+        confirmed: bool,
+    ) -> Result<Machine, ServiceError> {
+        if !confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "放弃未确认运行需要用户显式确认",
+            )
+            .with_hint("先在任务管理器确认没有该运行时的 QEMU 进程，再勾选确认"));
+        }
+        self.ensure_no_install_session(id, "放弃未确认运行")?;
+        let runtime = self.runtime_engine().runtime();
+        if runtime.active_session(id.as_uuid()) && !runtime.discard_finished_session(id.as_uuid()) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "引擎仍在执行这台机器的操作，不能用放弃绕过",
+            )
+            .with_hint("先等待当前操作确认；有控制句柄时使用机器页的「关机」"));
+        }
+        let machine = self.service.get_machine(id)?;
+        if !machine.state().is_active() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("虚拟机{}，没有需要放弃的运行许可", machine.state().label()),
+            )
+            .with_hint("先刷新状态；已结算的机器不需要放弃"));
+        }
+        // 写入的退出事实必须能在当前会话代次上被观测；没有会话时用机器最近代次。
+        let generation = machine
+            .session_generation()
+            .unwrap_or_else(|| machine.generation());
+        self.runtime_engine()
+            .runtime()
+            .abandon_unconfirmed(id.as_uuid(), generation, true)
+            .map_err(map_run_error)?;
+        // 释放意图/租约，让权威观测能写入终态。
+        self.service.recover_machine(id, &Self::cancel())?;
+        let observed = self.service.observe_machine(id, &Self::cancel())?.machine;
+        // 放弃是“确认进程已不在”的写回，同样要清掉该代次的旧监听与秘密。
+        self.reconcile_guest_generation(id);
+        Ok(observed)
     }
 
     /// Request cancellation only; the task remains running until a checkpoint.

@@ -196,9 +196,16 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 16] = [
     ),
     // Execution adapter: consumes P09/P08/P07 evidence and adds only serde_json
     // plus same-file/uuid for receipts and file identity. It has no UI/CLI entry.
+    //
+    // `serde` is a normal dependency since P10c: the normal-run launch permit is a
+    // typed persisted record (`run-session.json`). Parsing it through
+    // `serde_json::Value` by hand would make an identity field easy to mistype,
+    // and this record is the only cross-process evidence that a QEMU child may
+    // exist. The crate still declares no UI, storage or platform dependency.
     (
         "taovm-install",
         &[
+            "serde",
             "serde_json",
             "same-file",
             "uuid",

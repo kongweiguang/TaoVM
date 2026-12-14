@@ -19,7 +19,7 @@ use crate::error::{Result, blocked};
 use std::path::Path;
 use taovm_restore::fsx::absolutize;
 use taovm_restore::layout::RecoveryLayout;
-use taovm_restore::state::{ExitDecision, NextAction, ProcessState, Stage};
+use taovm_restore::state::{ExitDecision, InstallRecord, NextAction, ProcessState, Stage};
 use taovm_restore::time::Timestamp;
 use taovm_restore::{ErrorCode, Orchestrator};
 
@@ -281,6 +281,84 @@ fn classify_process(
                     reason: "持久化状态没有进程启动时间，或当前无法读取启动时间".to_owned(),
                 },
             },
+        },
+    }
+}
+
+/// 正常启动前的安装进程事实。
+///
+/// 为什么需要单独的只读判定：P09 到达 `Ready` 后会让 QEMU 继续运行（首次启动/
+/// 设置助理阶段），而安装记录里的 `restore.process`/`post_install.process`
+/// 是唯一能证明“这台机器的系统盘是否仍被安装阶段 QEMU 占用”的权威事实。
+/// 正常运行引擎不能只看安装阶段、也不能只看本进程内存中的安装会话。
+///
+/// `Exited` 只在能可靠证明“当初那个进程已不在”时返回（PID 不存在或启动时间
+/// 不同）；`Launching`、仍存活、身份不可读与多个活动记录一律 `Blocked`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallProcessGate {
+    /// 记录里没有未结束的安装进程。
+    Clear,
+    /// 记录的安装进程已被可靠证明退出；可以继续正常启动。
+    Exited { phase: &'static str, detail: String },
+    /// 无法证明系统盘空闲；正常启动必须拒绝，不能重开盘。
+    Blocked { phase: &'static str, detail: String },
+}
+
+/// 只读汇总 `restore.process` 与 `post_install.process`，不写安装状态。
+///
+/// `probe` 与重开对账 (`reconcile`) 共用同一 `classify_process` 分类；生产传
+/// `probe_process`，隔离测试注入确定事实，因此回归不依赖本机是否恰好存在同名进程。
+pub fn install_process_gate(
+    record: &InstallRecord,
+    probe: &dyn Fn(u32) -> taovm_stambha::process::ProcessProbe,
+) -> InstallProcessGate {
+    let mut active: Vec<(&'static str, &ProcessState)> = Vec::new();
+    if let Some(restore) = &record.restore
+        && restore.process.is_active()
+    {
+        active.push(("恢复", &restore.process));
+    }
+    if let Some(post) = &record.post_install
+        && post.process.is_active()
+    {
+        let phase = if post.stage == Stage::FirstBoot {
+            "首次启动"
+        } else {
+            "设置助理"
+        };
+        active.push((phase, &post.process));
+    }
+    if active.is_empty() {
+        return InstallProcessGate::Clear;
+    }
+    if active.len() > 1 {
+        // 正常状态机一次只允许一个活动进程；两条同时活动说明记录自相矛盾，
+        // 不能猜哪一条才是占用系统盘的那个。
+        return InstallProcessGate::Blocked {
+            phase: "安装记录",
+            detail: "同时存在多个未结束的安装进程记录；不能判断哪一个仍占用系统盘".to_owned(),
+        };
+    }
+    let (phase, process) = active[0];
+    match classify_process(process, probe) {
+        ProcessClassification::Gone => InstallProcessGate::Exited {
+            phase,
+            detail: "记录的安装进程已被可靠证明退出（PID 不在或启动时间不同）".to_owned(),
+        },
+        ProcessClassification::Launching { permit_id, .. } => InstallProcessGate::Blocked {
+            phase,
+            detail: format!(
+                "启动许可 {} 已写入但没有进程 ACK，不能据此认为没有 QEMU",
+                permit_id.hyphenated()
+            ),
+        },
+        ProcessClassification::Running { pid, identity } => InstallProcessGate::Blocked {
+            phase,
+            detail: format!("安装阶段的 QEMU 仍被证明在运行（pid {pid}，{identity}）"),
+        },
+        ProcessClassification::Unknown { pid, reason } => InstallProcessGate::Blocked {
+            phase,
+            detail: format!("pid {pid} 的身份无法证明：{reason}"),
         },
     }
 }

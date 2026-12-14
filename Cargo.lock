@@ -6572,6 +6572,7 @@ name = "taovm-install"
 version = "0.1.0"
 dependencies = [
  "same-file",
+ "serde",
  "serde_json",
  "taovm-console",
  "taovm-images",

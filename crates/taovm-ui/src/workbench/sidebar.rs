@@ -9,7 +9,7 @@
 //! machine aggregate.
 
 use super::installation::TaskStatus;
-use super::{DetailTab, Workbench, WorkspacePage, disabled_menu_item};
+use super::{DetailTab, LifecycleAction, Workbench, WorkspacePage, disabled_menu_item};
 use crate::model::LayoutMetrics;
 use crate::{
     components,
@@ -403,6 +403,7 @@ impl Workbench {
                 .is_some_and(|status| status.active)
                 || view.install.status == TaskStatus::Running
         });
+        let install_ready = self.install_ready(id);
         let renaming = self
             .rename
             .as_ref()
@@ -484,10 +485,13 @@ impl Workbench {
                     menu,
                     menu_weak.clone(),
                     &context_machine,
-                    favorite,
-                    sort,
-                    state,
-                    console_active,
+                    MachineMenuContext {
+                        favorite,
+                        sort,
+                        state,
+                        console_active,
+                        install_ready,
+                    },
                 )
             })
             .child(
@@ -726,6 +730,14 @@ impl Workbench {
         self.start_selected(cx);
     }
 
+    /// 选择一行并刷新它的权威状态；菜单里的“刷新状态”不需要先选中。
+    fn observe_machine_id(&mut self, id: MachineId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.select_machine(id, window, cx) {
+            return;
+        }
+        self.observe_selected(cx);
+    }
+
     /// Select a row and begin inline rename.
     fn begin_rename_id(&mut self, id: MachineId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.select_machine(id, window, cx) {
@@ -778,25 +790,66 @@ fn sort_menu(
 }
 
 /// Shared machine menu for right-click and the header "more" button.
+pub(super) struct MachineMenuContext {
+    pub favorite: bool,
+    pub sort: MachineSort,
+    pub state: LifecycleState,
+    pub console_active: bool,
+    /// `None` = 安装状态尚未读取/读取失败；`Some(false)` 才把启动改成“去安装”。
+    pub install_ready: Option<bool>,
+}
+
+/// Shared machine menu for right-click and the header "more" button.
 pub(super) fn machine_menu(
     menu: PopupMenu,
     weak: ::gpui::WeakEntity<Workbench>,
     machine: &Machine,
-    favorite: bool,
-    sort: MachineSort,
-    state: LifecycleState,
-    console_active: bool,
+    context: MachineMenuContext,
 ) -> PopupMenu {
+    let MachineMenuContext {
+        favorite,
+        sort,
+        state,
+        console_active,
+        install_ready,
+    } = context;
     let id = machine.id();
     let settled = state.is_settled();
-    let can_start = settled
-        && machine.runtime().is_some()
-        && machine
-            .capabilities()
-            .status(taovm_domain::CapabilityId::MachineStart)
-            .is_available();
+    // 启动入口只做结构性判断：运行时已绑定、状态已结算。真正的证据（安装 Ready、
+    // 介质/运行时闸门、WHPX）由引擎在启动前重新探测；这里不能先替它下结论。
+    let can_start = settled && machine.runtime().is_some();
+    // 已经读到安装状态且未到 Ready：入口改为“去安装”，不直接发起一次注定失败
+    // 的启动。`None` 表示尚未读/读取失败，不能据此把入口藏起来。
+    let needs_install = settled && install_ready == Some(false);
+    // 意图态由正在执行的用例拥有；引擎仍在执行时后端会拒绝恢复。
+    let intent = state.is_intent();
+    let running = state == LifecycleState::Running;
+    let paused = state == LifecycleState::Paused;
+    // 控制能力必须来自引擎证据：重开后一个仍在运行、但没有控制句柄的会话不能被
+    // 菜单报成可暂停/可关机。能力报告在启动前与每次运行观测后刷新。
+    let can_control = machine
+        .capabilities()
+        .is_available(taovm_domain::CapabilityId::MachinePause);
+    let can_stop = machine
+        .capabilities()
+        .is_available(taovm_domain::CapabilityId::MachineStop);
+    let control_reason = machine
+        .capabilities()
+        .status(taovm_domain::CapabilityId::MachinePause)
+        .blocking_text()
+        .unwrap_or_else(|| "引擎未报告可控制".to_owned());
+    let stop_reason = machine
+        .capabilities()
+        .status(taovm_domain::CapabilityId::MachineStop)
+        .blocking_text()
+        .unwrap_or_else(|| "引擎未报告可关机".to_owned());
+
+    // 安装会话优先；运行中的机器也可能有可观察的控制台（即使重开后只能看）。
+    let console_active = console_active || running || paused;
 
     let start_weak = weak.clone();
+    let guide_weak = weak.clone();
+    let recover_weak = weak.clone();
     let open_weak = weak.clone();
     let edit_weak = weak.clone();
     let snapshot_weak = weak.clone();
@@ -804,6 +857,12 @@ pub(super) fn machine_menu(
     let favorite_weak = weak.clone();
     let up_weak = weak.clone();
     let down_weak = weak.clone();
+    let pause_weak = weak.clone();
+    let resume_weak = weak.clone();
+    let restart_weak = weak.clone();
+    let stop_weak = weak.clone();
+    let observe_weak = weak.clone();
+    let abandon_weak = weak.clone();
 
     let mut menu = menu
         .item(if console_active {
@@ -811,26 +870,83 @@ pub(super) fn machine_menu(
                 let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
             })
         } else {
-            disabled_menu_item("打开桌面", "后台恢复/首次启动未运行")
+            disabled_menu_item("打开桌面", "没有正在运行的控制台会话")
         })
-        .item(if can_start {
+        .item(if needs_install {
+            PopupMenuItem::new("去安装…").on_click(move |_, window, cx| {
+                let _ = guide_weak.update(cx, |this, cx| this.guide_to_install(id, window, cx));
+            })
+        } else if can_start {
             PopupMenuItem::new("启动").on_click(move |_, window, cx| {
                 let _ = start_weak.update(cx, |this, cx| this.start_machine_id(id, window, cx));
             })
         } else if settled {
             disabled_menu_item("启动", "需先配置运行环境")
-        } else {
+        } else if state.needs_observation() {
             disabled_menu_item("启动", "当前状态需要先确认")
+        } else {
+            disabled_menu_item("启动", "当前状态不能启动")
         })
-        .item(disabled_menu_item("暂停 / 继续", "运行环境未配置"))
-        .item(disabled_menu_item(
-            "正常关机",
-            if console_active {
-                "请在桌面窗口发送"
+        .item(if running && can_control {
+            PopupMenuItem::new("暂停").on_click(move |_, _window, cx| {
+                let _ = pause_weak.update(cx, |this, cx| {
+                    this.run_lifecycle(LifecycleAction::Pause, cx)
+                });
+            })
+        } else if paused && can_control {
+            PopupMenuItem::new("继续").on_click(move |_, _window, cx| {
+                let _ = resume_weak.update(cx, |this, cx| {
+                    this.run_lifecycle(LifecycleAction::Resume, cx)
+                });
+            })
+        } else if running || paused {
+            disabled_menu_item("暂停 / 继续", control_reason.clone())
+        } else {
+            disabled_menu_item("暂停 / 继续", "虚拟机未运行")
+        })
+        .item(if running && can_control {
+            PopupMenuItem::new("重启").on_click(move |_, _window, cx| {
+                let _ = restart_weak.update(cx, |this, cx| {
+                    this.run_lifecycle(LifecycleAction::Restart, cx)
+                });
+            })
+        } else if running {
+            disabled_menu_item("重启", control_reason.clone())
+        } else {
+            disabled_menu_item("重启", "只有运行中的虚拟机能重启")
+        })
+        .item(if (running || paused) && can_stop {
+            PopupMenuItem::new("正常关机").on_click(move |_, _window, cx| {
+                let _ =
+                    stop_weak.update(cx, |this, cx| this.run_lifecycle(LifecycleAction::Stop, cx));
+            })
+        } else if running || paused {
+            disabled_menu_item("正常关机", stop_reason.clone())
+        } else {
+            disabled_menu_item("正常关机", "虚拟机未运行")
+        })
+        .item(
+            PopupMenuItem::new("刷新状态").on_click(move |_, window, cx| {
+                let _ = observe_weak.update(cx, |this, cx| this.observe_machine_id(id, window, cx));
+            }),
+        )
+        .item(if intent {
+            PopupMenuItem::new("恢复状态…").on_click(move |_, window, cx| {
+                let _ = recover_weak.update(cx, |this, cx| this.recover_machine_id(id, window, cx));
+            })
+        } else {
+            disabled_menu_item("恢复状态…", "只在启动/暂停/关机等待确认时可用")
+        })
+        .item(
+            if state.needs_observation() || state == LifecycleState::Starting {
+                PopupMenuItem::new("放弃未确认运行…").on_click(move |_, window, cx| {
+                    let _ = abandon_weak
+                        .update(cx, |this, cx| this.abandon_unconfirmed_selected(window, cx));
+                })
             } else {
-                "运行环境未配置"
+                disabled_menu_item("放弃未确认运行…", "只在状态待确认时可用")
             },
-        ))
+        )
         .separator()
         .item(
             PopupMenuItem::new("编辑配置").on_click(move |_, window, cx| {

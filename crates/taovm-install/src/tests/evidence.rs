@@ -4,7 +4,7 @@
 //! `fixtures/*.json`，把占位路径替换为隔离临时目录后，运行生产
 //! `parse_boot_plan`/`finalize_boot_plan`。测试不访问任何外部证据目录。
 
-use super::common::{FakeMedia, Fixture};
+use super::common::{FakeMedia, Fixture, qemu_fixture_exe};
 use crate::driver::{MachineDriver, RealMachineDriver};
 use crate::plan::FinalBootPlan;
 use crate::prepare::PreparedInstall;
@@ -361,8 +361,8 @@ fn real_driver_uses_rebuilt_argv_and_qmp_child_fixture() {
     assert!(spawn.pid > 0);
     driver.handshake(&fixture.cancel).expect("QMP handshake");
     let status = driver.query_status().expect("query-status");
-    assert_eq!(status.status, "prelaunch");
-    assert!(!status.running);
+    assert_eq!(status.status, "running");
+    assert!(status.running);
     let stop = driver.request_stop(&fixture.cancel).expect("stop");
     let exit = stop.exit.expect("exit after quit");
     assert_eq!(exit.code, Some(0));
@@ -548,7 +548,8 @@ fn real_driver_console_uses_the_same_qmp_channel() {
 
     // 同一个 QMP 会话仍必须回应 P09 的状态查询：控制台没有另开连接。
     let status = driver.query_status().expect("same QMP session");
-    assert_eq!(status.status, "prelaunch");
+    assert_eq!(status.status, "running");
+    assert!(status.running);
     let stop = driver.request_stop(&fixture.cancel).expect("stop");
     assert!(stop.exit.is_some());
     fixture.cleanup();
@@ -603,41 +604,6 @@ fn make_qmp_runtime(
     let trusted_manifest = taovm_stambha::manifest::Manifest::load(&runtime.join("manifest.json"))
         .expect("load fixture manifest");
     (runtime, qemu, qemu_hash, code_hash, trusted_manifest)
-}
-
-/// 定位 harness=false 的 qemu_fixture 测试二进制（Cargo 在 deps/ 下生成）。
-fn qemu_fixture_exe() -> PathBuf {
-    let current = std::env::current_exe().expect("test exe");
-    let deps = current.parent().expect("deps dir");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(deps)
-        .expect("read deps")
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
-        .filter(|path| {
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("qemu_fixture-"))
-        })
-        .filter(|path| {
-            // 依赖目录同时保留 .d/.pdb 等伴随文件；只接受可执行夹具本身。
-            matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                None | Some("exe")
-            )
-        })
-        .collect();
-    candidates.sort_by_key(|path| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-    });
-    // 取最新构建的夹具：`target/debug/deps` 会保留旧哈希产物，按文件名排序
-    // 可能选中不含新命令的旧二进制，让“新测试”实际跑在旧协议上。
-    candidates
-        .into_iter()
-        .next_back()
-        .expect("qemu_fixture test target must be built (run cargo test, not --lib only)")
 }
 
 /// 让 vars 槽真实存在；生产 `ensure_uefi_vars` 在 run_phase 内做同样的事。

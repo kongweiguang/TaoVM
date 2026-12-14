@@ -11,8 +11,8 @@ use crate::cancel::CancelToken;
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 use taovm_domain::{
-    CapabilityReport, EngineObservation, Machine, MachineId, MachineSpec, RuntimeCatalog,
-    RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeLock, Timestamp,
+    CapabilityReport, EngineObservation, Machine, MachineId, MachineSpec, NetworkMode,
+    RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeLock, Timestamp,
 };
 
 /// Storage failure categories. `transient` is set only when a retry can
@@ -104,7 +104,9 @@ impl fmt::Display for StoreError {
 impl Error for StoreError {}
 
 /// Engine failure categories. `Unavailable` means "no backend registered or
-/// reachable"; it must never be presented as a successful start.
+/// reachable"; it must never be presented as a successful start. `Unverified`
+/// is the distinct "the backend cannot prove this fact from evidence" case: a
+/// restart after a crash must not be turned into a guess about the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EngineErrorCode {
@@ -112,6 +114,7 @@ pub enum EngineErrorCode {
     Failed,
     Protocol,
     Rejected,
+    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +237,49 @@ pub trait RuntimeRegistry: Send + Sync {
     ) -> Result<RuntimeCatalog, StoreError>;
 }
 
+/// 引擎支持的网络范围。网络能力按引擎解释：能保存不等于能启动，所以配置写入
+/// 阶段就要用真实范围校验，而不是等到 start 才发现不支持。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkScope {
+    pub nat: bool,
+    pub bridged: bool,
+    pub host_only: bool,
+    pub disconnected: bool,
+}
+
+impl NetworkScope {
+    /// 只支持 NAT 的引擎（当前 Stambha 正常运行引擎）。
+    pub const fn nat_only() -> Self {
+        Self {
+            nat: true,
+            bridged: false,
+            host_only: false,
+            disconnected: false,
+        }
+    }
+
+    /// 不对网络做限制。没有可归属引擎（如 `NoEngine`）时使用：不凭一个占位
+    /// 适配器缩小用户可保存的配置范围；真正的引擎接入后再声明范围。
+    pub const fn unrestricted() -> Self {
+        Self {
+            nat: true,
+            bridged: true,
+            host_only: true,
+            disconnected: true,
+        }
+    }
+
+    /// 指定模式是否在本引擎的支持范围内。
+    pub const fn supports(&self, mode: &NetworkMode) -> bool {
+        match mode {
+            NetworkMode::Nat => self.nat,
+            NetworkMode::Bridged { .. } => self.bridged,
+            NetworkMode::HostOnly => self.host_only,
+            NetworkMode::Disconnected => self.disconnected,
+        }
+    }
+}
+
 /// What the engine needs to launch one session. The spec already includes
 /// pending changes; the runtime lock is passed by value so the adapter cannot
 /// silently consult a newer runtime.
@@ -260,13 +306,29 @@ pub struct ObserveRequest {
     pub generation: Option<u64>,
 }
 
+/// Machine-scoped capability probe. Capabilities must be bound to one machine and
+/// its pinned runtime: a global "engine exists" answer would let a machine that
+/// was never installed, or whose boot chain is incomplete, inherit another
+/// machine's green report. The spec and lock are passed by value so the adapter
+/// cannot silently consult a newer configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeRequest {
+    pub machine_id: MachineId,
+    pub spec: MachineSpec,
+    pub runtime: RuntimeLock,
+}
+
 /// Virtualization backend contract.
 ///
-/// P04 ships only a "no engine" adapter: it reports `Unavailable` and never
-/// returns a `Running` observation. Real adapters arrive in P06/P08.
+/// Two adapters exist: `NoEngine` (truthful refusal, never a `Running`
+/// observation) and the normal-run engine for an install that reached `Ready`.
 pub trait EngineGateway: Send + Sync {
-    /// 占位引擎只返回不可用；真实能力必须由后续适配器提供。
-    fn probe(&self) -> Result<CapabilityReport, EngineError>;
+    /// 引擎支持的网络范围；配置保存会用它在写入前阻断未支持的网络模式。
+    fn network_scope(&self) -> NetworkScope;
+    /// Machine-scoped capability report. Absence of `MachineStart` keeps
+    /// `Machine::begin_start` from reserving a generation, so an adapter that
+    /// cannot prove the install/binding chain never starts a process.
+    fn probe(&self, request: &ProbeRequest) -> Result<CapabilityReport, EngineError>;
     /// 占位引擎不产生启动观测，绝不伪造 Running。
     fn start(&self, request: &StartRequest) -> Result<EngineObservation, EngineError>;
     /// 占位引擎不产生停止观测，状态只能由真实引擎确认。
@@ -275,6 +337,14 @@ pub trait EngineGateway: Send + Sync {
     fn pause(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError>;
     /// 占位引擎不产生继续观测，避免虚假生命周期。
     fn resume(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError>;
+    /// Reboot the guest inside the same engine process and generation.
+    ///
+    /// A "restart" is not a second boot: stopping and starting again would mint a
+    /// new generation and turn one user action into two lifecycle transitions
+    /// that can fail independently. Adapters therefore keep the process and
+    /// report `Running` for the same generation; a failed request must leave the
+    /// machine running instead of pretending it stopped.
+    fn restart(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError>;
     /// 占位引擎不返回状态，调用方必须看到不可用而不是猜测。
     fn observe(&self, request: &ObserveRequest) -> Result<EngineObservation, EngineError>;
 }

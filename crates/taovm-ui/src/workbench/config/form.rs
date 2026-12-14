@@ -293,6 +293,7 @@ impl Workbench {
                 }
                 FieldId::Network => {
                     let mut controls = v_flex().items_end().gap_2();
+                    let network_scope = self.backend.network_scope();
                     let choices = [
                         (NetworkMode::Nat, "NAT"),
                         (
@@ -308,11 +309,13 @@ impl Workbench {
                     for (choice, label) in choices {
                         let selected = std::mem::discriminant(&editor.network)
                             == std::mem::discriminant(&choice);
+                        let supported = network_scope.supports(&choice);
                         segments = segments.child(
                             Button::new(format!("network-{label}"))
                                 .small()
                                 .compact()
                                 .selected(selected)
+                                .disabled(!supported)
                                 .label(label)
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     this.set_config_network(choice.clone(), cx)
@@ -320,6 +323,18 @@ impl Workbench {
                         );
                     }
                     controls = controls.child(segments);
+                    if !network_scope.supports(&editor.network) {
+                        controls = controls.child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(16.))
+                                .text_color(cx.theme().danger)
+                                .child(
+                                    "当前网络模式不被运行引擎支持；启动前请改回 NAT。\
+                                     其它字段仍可保存，已有磁盘/安装无需重建。",
+                                ),
+                        );
+                    }
                     if matches!(editor.network, NetworkMode::Bridged { .. }) {
                         controls = controls.child(Input::new(&editor.bridge).small().w(px(220.)));
                     }

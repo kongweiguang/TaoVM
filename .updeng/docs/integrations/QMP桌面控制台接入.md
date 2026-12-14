@@ -2,7 +2,7 @@
 
 # QMP 桌面控制台接入
 
-本文面向后续 CLI/MCP/独立应用接入方，说明如何复用 P09 的唯一 QMP 会话观察画面、发送键鼠与停止任务。示例是接口形状，不是实测调用记录；像素来源与真实验证范围见 `../business/QMP桌面控制台.md`。
+本文面向后续 CLI/MCP/独立应用接入方，说明如何复用安装阶段或正常运行会话的唯一 QMP 会话观察画面、发送键鼠与停止安装任务。示例是接口形状，不是实测调用记录；像素来源与真实验证范围见 `../business/QMP桌面控制台.md`。
 
 ## 1. 双方职责
 
@@ -11,10 +11,15 @@
 | `taovm-install::RealMachineDriver` | 拥有 QEMU 子进程与 `-qmp stdio`；提供唯一 `Channel`；停止只按 `Child` 句柄 |
 | `taovm-console::ConsoleCore` | 解析 PPM、保留最新帧、视口换算、键鼠事件、输入闸门、截图 |
 | `taovm-console::ConsoleHub` | 界面与监督线程之间的有界队列、最新帧、会话代次、detach/停止标记 |
-| `taovm-manager` | 按机器找活动安装会话；映射应用层纯值命令与稳定错误码；停止走 P09 取消令牌 |
+| `taovm-manager` | 按机器找活动安装会话或正常运行会话；映射应用层纯值命令与稳定错误码；安装停止走 P09 取消令牌 |
 | 接入方（UI/CLI/MCP） | 只调用应用契约；不接触 QMP、进程、磁盘路径或像素文件 |
 
-前置条件：机器已有 P09 恢复目录并开始 `run_restore_install`；QEMU 已 spawn 且 QMP 握手成功。没有活动会话时接口返回 `TAOVM_APP_CONSOLE_UNAVAILABLE`，不会启动进程。
+前置条件（满足其一）：
+
+- 安装阶段：机器已有 P09 恢复目录并开始 `run_restore_install`，QEMU 已 spawn 且 QMP 握手成功。
+- 运行阶段：机器已通过正常运行引擎启动（`Ready` 证据完整、运行时/介质门禁通过）。
+
+路由顺序是安装会话优先（安装期间同一台机器不允许正常运行并行），否则查运行时会话。没有活动会话时接口返回 `TAOVM_APP_CONSOLE_UNAVAILABLE`，不会启动进程。
 
 ## 2. 应用契约
 
@@ -112,13 +117,17 @@ fn console_request_stop(
 
 ### 2.4 停止
 
-`console_request_stop` 只有用户明确点击“停止任务”后调用。它：
+`console_request_stop` 只有用户明确点击“停止任务”后调用，且**只对安装会话有效**。它：
 
 1. 校验 `expected_session` 与当前代次一致；
 2. 取当前安装会话登记的 `InstallCancelToken` 并 `cancel()`；
 3. 在不持有 QMP 锁的情况下返回“已请求停止”的状态。
 
 真正的停止顺序仍由 P09 监督完成：记录停止 → QMP `quit` → 按 `Child` 句柄等待/必要时终止 → 写回 `Stopped`。接入方不得直接发 `quit`、按 PID 结束进程或删除 recovery。
+
+正常运行会话没有“停止任务”：对它调用会返回 `TAOVM_APP_CONSOLE_UNAVAILABLE` 并提示回机器页使用关机。关机/暂停/继续/重启属于机器生命周期用例，不在控制台契约里。
+
+桌面窗口内的 `PowerDown` / `Reset` 仍然只是来宾请求；它们导致的退出由持有 QMP 的监督者写回（安装阶段写 P09 状态，运行阶段写 `run-session.json`），机器状态需通过刷新状态对账。
 
 ## 3. 典型调用顺序
 
@@ -156,6 +165,7 @@ console_request_stop(id, S)         // 仅在用户明确停止时
 - 阶段切换：P09 结束当前 `ConsoleHub` 会话；下一阶段 `begin_session` 递增代次。旧 `expected_session` 返回 `console_stale_session`，接入方必须刷新状态并重新截图。
 - 进程退出/通道断开：`attached=false`，`ended` 给出原因；窗口保留本地最后画面但禁止输入。重新打开只读取状态，不重连已死亡的 stdio。
 - 重新打开：同一进程内仍运行的控制台门面会被重新读取；没有活动会话时明确返回 absent，不创建假窗口。
+- 重开客户端后，运行引擎没有控制句柄的会话只能由机器页“刷新状态”对账（进程身份仍一致时报告运行中但不可控制；无法证明时报 `TAOVM_APP_ENGINE_UNVERIFIED`）。
 
 ## 6. 安全边界
 

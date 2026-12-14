@@ -330,6 +330,10 @@ pub trait WorkbenchBackend: Send + Sync {
     /// engine is installed.
     fn host_platform(&self) -> HostPlatform;
 
+    /// 当前运行引擎支持的网络范围。配置保存与向导选项都按此解释：未支持的模式
+    /// 不得先保存、再在启动时才失败；已有配置必须能改回可用模式。
+    fn network_scope(&self) -> crate::NetworkScope;
+
     /// A display-only data root label. The UI never joins paths itself.
     fn data_root_display(&self) -> String;
 
@@ -362,7 +366,8 @@ pub trait WorkbenchBackend: Send + Sync {
         changes: Vec<taovm_domain::ConfigChange>,
     ) -> Result<UpdateResult, ServiceError>;
 
-    /// Start a saved machine. With `NoEngine` this returns a capability error and
+    /// Start a saved machine. The manager wires the reviewed normal-run engine on
+    /// supported hosts and `NoEngine` elsewhere; either way a capability error
     /// must never surface a running state.
     fn start_machine(
         &self,
@@ -384,8 +389,34 @@ pub trait WorkbenchBackend: Send + Sync {
     /// Resume a paused machine; no optimistic state change.
     fn resume_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
 
+    /// Reboot the guest inside the running session.
+    ///
+    /// Contract: allowed only for a confirmed running machine with a verified
+    /// session; the implementation keeps the same generation and never stops then
+    /// starts. A failed request leaves the machine running and must return the
+    /// engine's reason, not a fabricated success.
+    fn restart_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
+
     /// Reconcile a machine whose state is waiting for engine confirmation.
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError>;
+
+    /// 释放一个无法在界面内结算的意图态（启动/暂停/继续/关机等待确认）。
+    ///
+    /// 契约：只在本进程的引擎会话已结束执行（或根本不存在）时允许；仍在执行的
+    /// 会话必须拒绝，不能抢占。实现先释放应用层意图与租约，再用权威观测结算，
+    /// 结算不了时保持待确认而不是伪造 Stopped/Crashed。
+    fn recover_machine(&self, id: MachineId) -> Result<Machine, ServiceError>;
+
+    /// 显式放弃一个无法证明的正常运行启动许可。
+    ///
+    /// 契约：只有用户已检查系统进程表并显式确认后才能调用；实现必须先释放应用层
+    /// 的意图状态，再由引擎写回“用户确认进程已不在”的退出证据。它不得终止任何
+    /// 进程、删除介质或绕过仍能证明存活的进程。
+    fn abandon_unconfirmed_run(
+        &self,
+        id: MachineId,
+        confirmed: bool,
+    ) -> Result<Machine, ServiceError>;
 
     /// Persist a cancellation request for a real task. The application keeps the
     /// task running until the current stage reaches a safe checkpoint.

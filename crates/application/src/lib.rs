@@ -37,8 +37,9 @@ pub use guest::{
     GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
     GuestInteropService, GuestInteropSnapshot, GuestPairedIdentity, GuestPairingCode,
     GuestPairingStarted, GuestPairingWindow, GuestRevokeOutcome, GuestRevokeResult,
-    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestStepState,
-    RunSessionCredentialLedger, RunSessionCredentialQuery, RunSessionCredentialSink,
+    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestRunReconciliation,
+    GuestStepState, RunSessionCredentialLedger, RunSessionCredentialQuery,
+    RunSessionCredentialSink,
 };
 pub use image::{
     ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,
@@ -61,8 +62,8 @@ pub use install::{
 };
 pub use ports::{
     Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue, LoadedMachines,
-    MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard, RuntimeRegistry,
-    StartRequest, StoreError, StoreErrorCode,
+    MachineOperationLock, MachineRepository, NetworkScope, ObserveRequest, OperationGuard,
+    ProbeRequest, RuntimeRegistry, StartRequest, StoreError, StoreErrorCode,
 };
 pub use restore::{
     NoopRestorePrepareObserver, RestoreCheck, RestoreCheckStatus, RestoreMode,

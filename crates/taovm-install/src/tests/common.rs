@@ -39,11 +39,26 @@ pub struct Fixture {
     pub options: PrepareOptions,
     pub host: HostFacts,
     pub cancel: InstallCancelToken,
+    /// 生成时使用的批准条目；运行时引擎测试必须用同一份才能复核同一份副本。
+    pub policy: ApprovalPolicy,
 }
 
 impl Fixture {
     /// 生成完整但完全合成的 P04 机器、受信运行时副本和最小 IPSW。
     pub fn new(prefix: &str) -> Self {
+        Self::build(prefix, None)
+    }
+
+    /// 与 [`Self::new`] 相同，但把运行时里的 QEMU 换成真实可执行的 QMP 夹具。
+    ///
+    /// 为什么需要：P10c 的正常运行引擎会真正 spawn 子进程并走 QMP；合成文本
+    /// 文件只能证明拒绝路径。夹具仍是临时文件，不加载固件/磁盘。
+    pub fn with_qmp_runtime(prefix: &str) -> Self {
+        Self::build(prefix, Some(qemu_fixture_exe()))
+    }
+
+    /// 构建夹具；`qemu_override` 只影响 QEMU 文件内容。
+    fn build(prefix: &str, qemu_override: Option<PathBuf>) -> Self {
         let root = std::env::temp_dir().join(format!("taovm-p09c-{prefix}-{}", Uuid::new_v4()));
         let data_root = root.join("data");
         let machine_id = Uuid::new_v4();
@@ -62,6 +77,15 @@ impl Fixture {
             let path = runtime_dir.join(relative);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("runtime file dir");
+            }
+            if *relative == QEMU_FIXTURE_REL
+                && let Some(source) = qemu_override.as_deref()
+            {
+                std::fs::copy(source, &path).expect("copy QMP fixture into runtime");
+                let (hash, _) = sha256::hash_file(&path, sha256::MAX_HASH_FILE_BYTES)
+                    .expect("hash QMP fixture");
+                hashes.insert((*relative).to_owned(), hash);
+                continue;
             }
             std::fs::write(&path, bytes).expect("runtime file");
             hashes.insert((*relative).to_owned(), sha256::hash_bytes(bytes));
@@ -108,9 +132,9 @@ impl Fixture {
         let approval = ApprovalPolicy {
             schema: POLICY_SCHEMA,
             runtimes: vec![ApprovedRuntime::stambha(
-                manifest_sha,
+                manifest_sha.clone(),
                 "stambha-arm64-preview.3",
-                hashes["qemu/bin/qemu-system-x86_64.exe"].clone(),
+                hashes[QEMU_FIXTURE_REL].clone(),
                 firmware_hashes,
             )],
         };
@@ -142,7 +166,7 @@ impl Fixture {
                 space,
                 ..PreflightPolicy::default()
             },
-            crate::trust::RuntimeTrust::with_policy(approval),
+            crate::trust::RuntimeTrust::with_policy(approval.clone()),
         )
         .with_reviewed_sources(vec![ReviewedSource {
             sha256: ipsw_sha.clone(),
@@ -169,7 +193,13 @@ impl Fixture {
                 source: "synthetic fixture".to_owned(),
             },
             cancel: InstallCancelToken::new(),
+            policy: approval,
         }
+    }
+
+    /// 与夹具生成时一致的批准条目，供正常运行引擎复核同一份副本。
+    pub fn trust(&self) -> crate::trust::RuntimeTrust {
+        crate::trust::RuntimeTrust::with_policy(self.policy.clone())
     }
 
     /// 构造需要显式授权值的 PrepareRequest；每次调用复用同一授权。
@@ -223,6 +253,7 @@ impl Fixture {
 }
 
 /// 运行时关键文件。内容只是占位，真实执行永远不会发生。
+/// QEMU 对应的 key 是 [`QEMU_FIXTURE_REL`]，`with_qmp_runtime` 会把它换成真实夹具。
 fn runtime_files() -> BTreeMap<&'static str, Vec<u8>> {
     BTreeMap::from([
         ("bin/stela-dev.exe", b"synthetic stela-dev".to_vec()),
@@ -239,6 +270,44 @@ fn runtime_files() -> BTreeMap<&'static str, Vec<u8>> {
         ("firmware/edk2-code.fd", b"synthetic edk2 code".to_vec()),
         ("firmware/edk2-vars.fd", b"synthetic edk2 vars".to_vec()),
     ])
+}
+
+/// 夹具运行时中 QEMU 的相对路径；与 `taovm-stambha::manifest::REL_QEMU` 一致。
+pub const QEMU_FIXTURE_REL: &str = "qemu/bin/qemu-system-x86_64.exe";
+
+/// 定位 harness=false 的 `qemu_fixture` 测试二进制（Cargo 在 deps/ 下生成）。
+///
+/// 为什么取最新构建的：`target/debug/deps` 会保留旧哈希产物，按文件名排序可能
+/// 选中不含新命令的旧二进制，让“新测试”实际跑在旧协议上。
+pub fn qemu_fixture_exe() -> PathBuf {
+    let current = std::env::current_exe().expect("test exe");
+    let deps = current.parent().expect("deps dir");
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(deps)
+        .expect("read deps")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| {
+            path.file_stem()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("qemu_fixture-"))
+        })
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                None | Some("exe")
+            )
+        })
+        .collect();
+    candidates.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    });
+    candidates
+        .into_iter()
+        .next_back()
+        .expect("qemu_fixture test target must be built (run cargo test, not --lib only)")
 }
 
 /// 写最小 P04 marker/投影；字段与 P04 读取器保持一致，不创建 SQLite。

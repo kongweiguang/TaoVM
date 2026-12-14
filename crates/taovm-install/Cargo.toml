@@ -20,6 +20,10 @@ name = "taovm_install"
 path = "src/lib.rs"
 
 [dependencies]
+# P10c：正常运行许可（run-session.json）是带类型的跨进程证据。用 serde_json
+# 手工取值会让身份字段容易写错，因此这里按类型反序列化；本 crate 仍不依赖
+# UI、存储或平台层。
+serde.workspace = true
 serde_json.workspace = true
 same-file.workspace = true
 uuid.workspace = true

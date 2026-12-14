@@ -6,10 +6,12 @@
 //!
 //! - 宿主适配器只接受运行凭据；它不生成秘密，也不缓存秘密。
 //! - 运行凭据只能来自引擎通过 `RunSessionCredentialSink` 交付的同代次记录。
-//!   本快照的引擎网关是 [`taovm_infrastructure::NoEngine`]，它从不交付秘密，
-//!   所以即使播放会话已确认，这里也返回明确的阻断原因。接入真实引擎后，由
-//!   启动流程调用 `Manager::run_session_credential_sink()` 交付；这样"先有
-//!   真实会话才可能配对"落在代码结构上，而不是靠调用方自觉。
+//!   P10d 把已安装到 `Ready` 的 macOS ARM64 机器接到正常运行引擎，但该引擎
+//!   没有一条受保护的通道可以给真实来宾注入秘密，所以它**不交付**任何秘密；
+//!   互通因此保持未就绪（`RunCredentialUnavailable`），也不会回退到明文 token
+//!   或本地推算的秘密。接入受保护通道后，由启动流程调用
+//!   `Manager::run_session_credential_sink()` 交付；这样“先有真实会话才可能
+//!   配对”落在代码结构上，而不是靠调用方自觉。
 //! - 持久身份与配对注册表在适配器里经平台安全存储（Windows DPAPI）保存；
 //!   本层不读写任何密钥文件。
 
@@ -92,11 +94,16 @@ impl GuestRunCredentials for ManagerRunCredentials {
         {
             Some(credential) => GuestRunCredentialState::Available(credential),
             None => GuestRunCredentialState::Unavailable {
-                reason: "运行引擎尚未交付本次运行秘密".to_owned(),
-                hint: "引擎必须在会话开始时通过 RunSessionCredentialSink 交付同代次秘密；NoEngine 不会交付"
+                reason: "运行引擎尚未通过受保护的通道交付本次运行秘密".to_owned(),
+                hint: "没有受保护的注入通道时保持未就绪：不会使用明文 token 或本地推算的秘密；等引擎交付同代次秘密后再配对"
                     .to_owned(),
             },
         }
+    }
+
+    /// 只保留有效代次的秘密；旧代次在账本内按代次比较后删除。
+    fn retain_generation(&self, id: MachineId, keep_generation: Option<u64>) {
+        self.ledger.retain_generation(id, keep_generation);
     }
 }
 
@@ -547,7 +554,8 @@ mod tests {
         )
     }
 
-    /// 引擎没有交付秘密时，即使会话已确认也必须保持不可用。
+    /// 引擎没有受保护的注入通道时，即使会话已确认也必须保持未就绪，且不得
+    /// 退化成明文 token 或本地推算的秘密。
     #[test]
     fn verified_session_without_delivery_stays_unavailable() {
         let machine = running_machine();
@@ -556,8 +564,15 @@ mod tests {
         let port = credentials_for(machine, ledger);
         match port.credential(id) {
             GuestRunCredentialState::Unavailable { reason, hint } => {
-                assert!(reason.contains("尚未交付"), "{reason}");
-                assert!(hint.contains("RunSessionCredentialSink"), "{hint}");
+                assert!(reason.contains("受保护的通道"), "{reason}");
+                assert!(
+                    hint.contains("保持未就绪"),
+                    "the hint must state that pairing stays not ready: {hint}"
+                );
+                assert!(
+                    hint.contains("明文 token"),
+                    "the hint must refuse a plaintext token fallback: {hint}"
+                );
             }
             other => panic!("expected unavailable, got {other:?}"),
         }

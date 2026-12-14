@@ -32,6 +32,7 @@ pub mod media;
 pub mod plan;
 pub mod prepare;
 pub mod reconcile;
+pub mod runtime;
 pub mod supervise;
 pub mod trust;
 
@@ -40,9 +41,21 @@ pub use cancel::InstallCancelToken;
 pub use driver::{DriverSpawn, MachineDriver, QmpEventInfo, QmpStatus, StopReport};
 pub use error::Result;
 pub use media::{MediaExecutor, MediaReport, MediaRun, produce_media, produce_media_with_default};
-pub use plan::{BootPlanner, FinalBootPlan, finalize_boot_plan};
+pub use plan::{
+    BootPlanner, FinalBootPlan, LaunchResources, finalize_boot_plan,
+    finalize_boot_plan_with_resources,
+};
 pub use prepare::{OpenReport, PrepareOptions, PrepareReport, PrepareRequest, PreparedInstall};
-pub use reconcile::{KnownProcessOwner, Reconciliation, abandon_unreconciled_launch, reconcile};
+pub use reconcile::{
+    InstallProcessGate, KnownProcessOwner, Reconciliation, abandon_unreconciled_launch,
+    install_process_gate, reconcile,
+};
+pub use runtime::{
+    ControlHandle, LaunchFactory, RUN_SESSION_FILE, RUN_SESSION_SCHEMA, RunConsole, RunExit,
+    RunExitReason, RunLaunch, RunLaunchReport, RunObservation, RunPreflightSummary, RunRequest,
+    RunSession, RunSessionPhase, RunSessionRecord, RunStartFailure, RunState, RuntimeEngine,
+    SessionEvidence,
+};
 pub use supervise::{
     DriveReport, PhaseOutcome, PhaseReport, SupervisorSettings, drive_until_settled,
     drive_until_settled_with_console, drive_with_defaults, drive_with_defaults_and_console,

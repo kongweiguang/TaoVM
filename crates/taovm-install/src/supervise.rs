@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use taovm_console::{ConsoleHub, ConsoleOptions, ScreendumpLimits};
 use taovm_images::NoopProgress;
 use taovm_restore::command::LaunchPhase;
+use taovm_restore::layout::RecoveryLayout;
 use taovm_restore::serial::{SerialProgress, read_serial};
 use taovm_restore::state::{ExitDecision, LaunchAck, NextAction, Stage, serial_mode_for};
 use taovm_restore::time::Timestamp;
@@ -616,7 +617,17 @@ fn phase_label(phase: LaunchPhase) -> &'static str {
 /// - 后续 QEMU 写入会改变内容，但只要身份硬链接仍指向同一文件对象就接受，
 ///   绝不再按初始内容误拒。
 pub(crate) fn ensure_uefi_vars(prepared: &PreparedInstall) -> Result<PathBuf> {
-    let layout = prepared.layout();
+    ensure_uefi_vars_for(prepared.layout(), prepared.trusted_runtime())
+}
+
+/// 同一套 NVRAM 规则，供不持有安装会话（`PreparedInstall`）的正常运行使用。
+///
+/// 为什么拆开：正常运行不能打开 P09 会话（那会校验 P04 修订未变并持有安装状态），
+/// 但启动前的模板/身份校验必须与安装阶段完全一致，不能复制一份更宽松的实现。
+pub(crate) fn ensure_uefi_vars_for(
+    layout: &RecoveryLayout,
+    trusted: &crate::trust::TrustedRuntime,
+) -> Result<PathBuf> {
     let dest = crate::plan::uefi_vars_path(layout);
     let identity = dest.with_file_name("uefi-vars.fd.taovm-id");
     let template = layout.firmware_vars();
@@ -649,12 +660,12 @@ pub(crate) fn ensure_uefi_vars(prepared: &PreparedInstall) -> Result<PathBuf> {
                     "re-import the verified runtime; do not use an unreviewed vars template",
                 )
             })?;
-    if !template_hash.eq_ignore_ascii_case(&prepared.trusted_runtime().firmware.edk2_vars) {
+    if !template_hash.eq_ignore_ascii_case(&trusted.firmware.edk2_vars) {
         return Err(blocked(
             ErrorCode::RuntimeHashMismatch,
             format!(
                 "firmware vars template changed: expected {}, got {template_hash}",
-                prepared.trusted_runtime().firmware.edk2_vars
+                trusted.firmware.edk2_vars
             ),
             "restore the approved runtime; do not initialize uefi-vars from a replaced template",
         ));
@@ -1126,7 +1137,15 @@ fn ensure_next_action_matches(
 
 /// 计算 QEMU 自带 share 目录；只在真实目录存在时传入 `-L`，不猜测路径。
 fn qemu_share_dir(prepared: &PreparedInstall) -> Result<Option<std::path::PathBuf>> {
-    let share = prepared.trusted_runtime().root.join("qemu").join("share");
+    qemu_share_dir_for(&prepared.trusted_runtime().root)
+}
+
+/// 运行时 `qemu/share` 校验，供安装阶段与正常运行共用。
+///
+/// 为什么要求它是普通目录：`-L` 会改变 QEMU 加载的 BIOS/键映射数据，junction 或
+/// 重解析点会把“受信副本内目录”变成任意宿主路径。
+pub(crate) fn qemu_share_dir_for(runtime_root: &Path) -> Result<Option<std::path::PathBuf>> {
+    let share = runtime_root.join("qemu").join("share");
     match std::fs::symlink_metadata(&share) {
         Ok(metadata)
             if metadata.is_dir() && !taovm_stambha::fsutil::is_reparse_point(&metadata) =>

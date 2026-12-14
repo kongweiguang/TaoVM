@@ -19,8 +19,8 @@ use crate::{
     error::{ServiceError, ServiceErrorCode},
     ports::{
         Clock, ControlRequest, EngineError, EngineErrorCode, EngineGateway, LoadIssue,
-        MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard, RuntimeRegistry,
-        StartRequest, StoreErrorCode,
+        MachineOperationLock, MachineRepository, ObserveRequest, OperationGuard, ProbeRequest,
+        RuntimeRegistry, StartRequest, StoreErrorCode,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -29,10 +29,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 use taovm_domain::{
-    ChangeOutcome, ClientHolder, ClientKind, ConfigChange, ConfigField, DomainError,
-    EngineObservation, FirmwareDigests, FirmwareSelection, HostPlatform, Machine, MachineId,
-    MachineName, MachineSpec, Operation, OperationId, OperationKind, OperationStage, RebindPolicy,
-    RecoveryOutcome, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind, Timestamp,
+    CapabilityReport, ChangeOutcome, ClientHolder, ClientKind, ConfigChange, ConfigField,
+    ConfigValue, DomainError, EngineObservation, FirmwareDigests, FirmwareSelection, HostPlatform,
+    Machine, MachineId, MachineName, MachineSpec, NetworkMode, Operation, OperationId,
+    OperationKind, OperationStage, RebindPolicy, RecoveryOutcome, RuntimeCatalog,
+    RuntimeDescriptor, RuntimeId, RuntimeKind, Timestamp,
 };
 
 /// Create a machine from a fully specified desired configuration. The service
@@ -193,6 +194,8 @@ impl MachineService {
         cancel: &CancelToken,
     ) -> Result<Machine, ServiceError> {
         cancel.check()?;
+        // 网络范围按引擎能力校验：不能先存下来、等启动时才说“不支持”。
+        self.ensure_network_supported(&request.spec.network)?;
         let existing = self.machines.load_all()?.machines;
         self.ensure_name_available(&existing, &request.spec.name, None)?;
         let now = self.clock.now();
@@ -254,6 +257,23 @@ impl MachineService {
         changes: Vec<ConfigChange>,
         cancel: &CancelToken,
     ) -> Result<UpdateResult, ServiceError> {
+        // 只阻断“新引入的不支持模式”：已有机器若保存过桥接/仅主机，必须保留
+        // 编辑其它字段与改回 NAT 的路径，不能因为旧配置把配置页完全锁死。
+        if let Some(change) = changes
+            .iter()
+            .rev()
+            .find(|change| change.field == ConfigField::Network)
+            && let ConfigValue::Network(mode) = &change.value
+        {
+            let current = self.load_required(id)?;
+            let effective = current
+                .pending()
+                .apply_to(current.spec())
+                .unwrap_or_else(|_| current.spec().clone());
+            if mode != &effective.network {
+                self.ensure_network_supported(mode)?;
+            }
+        }
         if let Some(change) = changes
             .iter()
             .find(|change| change.field == ConfigField::Name)
@@ -275,6 +295,13 @@ impl MachineService {
     /// (no backend / explicit rejection) rolls back to `Stopped`; an uncertain
     /// failure or an inconsistent observation leaves the intent in place for a
     /// later observation/recovery, so a live process is never recorded as stopped.
+    ///
+    /// Capabilities are re-probed for this machine immediately before the intent
+    /// is written. Without that step an install that reached `Ready` could never
+    /// start: the stored report would still be "unverified" from creation, and the
+    /// domain would refuse for a reason that no longer applies. The probe is
+    /// read-only; if it cannot prove the boot chain, the domain's own refusal is
+    /// what the caller sees.
     pub fn start_machine(
         &self,
         id: MachineId,
@@ -288,10 +315,14 @@ impl MachineService {
         if machine.revision() != expected_revision {
             return Err(ServiceError::stale_revision(machine.revision()));
         }
-        let plan = machine.begin_start(holder, expected_revision, self.clock.now())?;
+        if machine.state().is_settled() {
+            machine = self.refresh_capabilities_at(machine, expected_revision, cancel)?;
+        }
+        let start_revision = machine.revision();
+        let plan = machine.begin_start(holder, start_revision, self.clock.now())?;
         let pending_fields = machine.pending().fields();
         let intent_revision = machine.revision();
-        self.machines.save(&machine, expected_revision, cancel)?;
+        self.machines.save(&machine, start_revision, cancel)?;
 
         let request = StartRequest {
             machine_id: id,
@@ -383,42 +414,52 @@ impl MachineService {
             generation: expected_generation,
         };
         match self.engine.stop(&request) {
-            Ok(observation) => match machine.confirm_stopped(&observation, self.clock.now()) {
-                Ok(()) => match self.persist_engine_result(
-                    machine,
-                    intent_revision,
-                    EngineAction::Stop,
-                    &observation,
-                ) {
-                    Ok(machine) => {
-                        self.finish_operation(id, access, false);
-                        Ok(ControlResult { machine })
-                    }
-                    Err(error) => {
-                        self.finish_operation(id, access, true);
-                        Err(error)
-                    }
-                },
-                Err(error) => {
-                    let cause = ServiceError::from(error);
-                    // The engine explicitly reports the machine still running or
-                    // paused: stop did not take effect, so reverting the intent is
-                    // safe. Other observations are unknown and stay protected.
-                    if matches!(
-                        observation.state(),
-                        taovm_domain::EngineState::Running | taovm_domain::EngineState::Paused
+            Ok(observation) => {
+                // 来宾可能在停止宽限内崩溃：`Crashed` 与 `Stopped` 一样是可靠的
+                // 会话终态，必须清会话/租约；只接受 Stopped 会把机器永久留在
+                // Stopping，后续观测又因意图态被拒绝。
+                let confirmed = if observation.state() == taovm_domain::EngineState::Crashed {
+                    machine.confirm_crashed(&observation, self.clock.now())
+                } else {
+                    machine.confirm_stopped(&observation, self.clock.now())
+                };
+                match confirmed {
+                    Ok(()) => match self.persist_engine_result(
+                        machine,
+                        intent_revision,
+                        EngineAction::Stop,
+                        &observation,
                     ) {
-                        let result = self.abort_control(machine, intent_revision, cause);
-                        self.finish_operation(id, access, true);
-                        Err(result)
-                    } else {
-                        self.finish_operation(id, access, true);
-                        Err(cause.with_hint(
-                            "关机结果未知；状态保持关闭中，先调用 recover_machine 再观测权威结果",
-                        ))
+                        Ok(machine) => {
+                            self.finish_operation(id, access, false);
+                            Ok(ControlResult { machine })
+                        }
+                        Err(error) => {
+                            self.finish_operation(id, access, true);
+                            Err(error)
+                        }
+                    },
+                    Err(error) => {
+                        let cause = ServiceError::from(error);
+                        // The engine explicitly reports the machine still running or
+                        // paused: stop did not take effect, so reverting the intent is
+                        // safe. Other observations are unknown and stay protected.
+                        if matches!(
+                            observation.state(),
+                            taovm_domain::EngineState::Running | taovm_domain::EngineState::Paused
+                        ) {
+                            let result = self.abort_control(machine, intent_revision, cause);
+                            self.finish_operation(id, access, true);
+                            Err(result)
+                        } else {
+                            self.finish_operation(id, access, true);
+                            Err(cause.with_hint(
+                                "关机结果未知；状态保持关闭中，先调用 recover_machine 再观测权威结果",
+                            ))
+                        }
                     }
                 }
-            },
+            }
             Err(error) => {
                 let definite = definite_not_executed(&error);
                 let cause = ServiceError::from(error);
@@ -581,6 +622,57 @@ impl MachineService {
         }
     }
 
+    /// Reboot a running machine in place.
+    ///
+    /// Restart deliberately keeps the running session and generation: the engine
+    /// resets the guest inside the process it already owns. Minting a new
+    /// generation would mean "stop then start", which is two user-visible
+    /// transitions that can fail independently and leave the machine stopped after
+    /// the first half. Nothing is persisted as an intent because a failed reset
+    /// leaves the machine running — the truth — instead of an unverifiable
+    /// "restarting" state that no later observation could reconcile.
+    pub fn restart_machine(
+        &self,
+        id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        let access = self.acquire_operation(id)?;
+        cancel.check()?;
+        let mut machine = self.load_required(id)?;
+        let now = self.clock.now();
+        let revision_before = machine.revision();
+        let lease_id = self.ensure_control(&mut machine, holder, now)?;
+        let generation = machine.ensure_restart_ready(lease_id)?;
+        // A lease acquired solely for this request is a real mutation; persist it
+        // before the engine is involved so the record and the live session agree.
+        if machine.revision() != revision_before {
+            self.machines.save(&machine, revision_before, cancel)?;
+        }
+        let observation = self
+            .engine
+            .restart(&ControlRequest {
+                machine_id: id,
+                generation,
+            })
+            .map_err(ServiceError::from)?;
+        // The engine answered. Anything other than "still running, same
+        // generation" is an inconsistent fact, not a successful reboot.
+        observation.ensure_verified_for(generation)?;
+        if observation.state() != taovm_domain::EngineState::Running {
+            return Err(ServiceError::new(
+                ServiceErrorCode::ObservationRejected,
+                format!(
+                    "引擎在重启后报告「{}」，未证明来宾已重新运行",
+                    observation.state().lifecycle().label()
+                ),
+            )
+            .with_hint("先刷新状态确认；若来宾已退出，按关机处理而不是继续当作运行中"));
+        }
+        self.finish_operation(id, access, true);
+        Ok(ControlResult { machine })
+    }
+
     /// Reconcile with the engine, including after a client restart. Observation
     /// needs no lease because it does not control the machine. A CAS conflict is
     /// retried from the fresh record so a concurrent config edit does not discard
@@ -607,6 +699,17 @@ impl MachineService {
                     return Err(error.into());
                 }
             };
+            // 运行/暂停的观测必须同时刷新控制能力：重开后一个仍被证明存活的
+            // 进程没有控制句柄，旧报告不能继续说“可暂停/可关机”。探测本身在
+            // 该分支是廉价的（只读运行许可 + 进程身份），失败时保留旧报告：
+            // 状态事实已经拥有权威地位，不能因为一个展示字段把恢复堵死。
+            if matches!(
+                outcome.state,
+                taovm_domain::LifecycleState::Running | taovm_domain::LifecycleState::Paused
+            ) && let Ok(report) = self.probe_machine(&machine)
+            {
+                let _ = machine.set_capabilities(report, self.clock.now());
+            }
             match self.machines.save(&machine, revision, cancel) {
                 Ok(_) => {
                     let hold = matches!(
@@ -708,17 +811,33 @@ impl MachineService {
         })
     }
 
-    /// Probe the engine and replace the capability report. If probing fails, the
-    /// machine keeps its previous report instead of being marked "everything
-    /// works" or "everything missing".
+    /// Probe the engine for this machine and replace the capability report. If the
+    /// probe fails, the machine keeps its previous report instead of being marked
+    /// "everything works" or "everything missing".
+    ///
+    /// A CAS conflict is retried from the fresh record because a concurrent rename
+    /// is unrelated to the boot chain; re-probing is cheap compared with forcing
+    /// the user to repeat the action.
     pub fn refresh_capabilities(&self, id: MachineId) -> Result<Machine, ServiceError> {
         let mut machine = self.load_required(id)?;
-        let report = self.engine.probe()?;
-        let revision = machine.revision();
-        machine.set_capabilities(report, self.clock.now())?;
-        self.machines
-            .save(&machine, revision, &CancelToken::new())?;
-        Ok(machine)
+        for _ in 0..3 {
+            let revision = machine.revision();
+            let report = self.probe_machine(&machine)?;
+            machine.set_capabilities(report, self.clock.now())?;
+            match self.machines.save(&machine, revision, &CancelToken::new()) {
+                Ok(_) => return Ok(machine),
+                Err(error) if error.code() == StoreErrorCode::Conflict => {
+                    machine = self.load_required(id)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::StorageBusy,
+            "并发更新频繁，未能写入能力报告",
+        )
+        .retryable(true)
+        .with_hint("重新读取虚拟机后再刷新能力"))
     }
 
     /// 登记新版本；不触碰既有机器锁。
@@ -933,6 +1052,46 @@ impl MachineService {
         Ok(OperationResult { machine, operation })
     }
 
+    /// Machine-scoped probe used both by the public refresh and by `start_machine`.
+    ///
+    /// A machine without a runtime lock has no boot chain to probe; returning an
+    /// empty (unverified) report keeps `begin_start` responsible for the precise
+    /// `RuntimeMissing` error instead of replacing it with a generic "no engine".
+    fn probe_machine(&self, machine: &Machine) -> Result<CapabilityReport, ServiceError> {
+        let Some(runtime) = machine.runtime().cloned() else {
+            return Ok(CapabilityReport::unverified());
+        };
+        // 待生效值描述“下次启动的配置”。能力证据必须描述实际会启动的那条配置，
+        // 否则界面会拿旧资源证明一个即将用新资源启动的计划。投影非法时退回当前
+        // 配置（领域已在保存时拒绝非法待生效值）。
+        let spec = machine
+            .pending()
+            .apply_to(machine.spec())
+            .unwrap_or_else(|_| machine.spec().clone());
+        let request = ProbeRequest {
+            machine_id: machine.id(),
+            spec,
+            runtime,
+        };
+        Ok(self.engine.probe(&request)?)
+    }
+
+    /// Probe and persist at an exact revision. Used by the start path so a record
+    /// that changed under the caller is reported as a stale revision rather than
+    /// silently starting from a view the caller never saw.
+    fn refresh_capabilities_at(
+        &self,
+        mut machine: Machine,
+        expected_revision: u64,
+        cancel: &CancelToken,
+    ) -> Result<Machine, ServiceError> {
+        let report = self.probe_machine(&machine)?;
+        machine.set_capabilities(report, self.clock.now())?;
+        cancel.check()?;
+        self.machines.save(&machine, expected_revision, cancel)?;
+        Ok(machine)
+    }
+
     /// 统一 CAS 写入流程；校验失败或取消时不提交。
     fn mutate<T>(
         &self,
@@ -981,6 +1140,22 @@ impl MachineService {
             return Err(error.into());
         }
         Ok(machine.acquire_control(holder, now)?.id())
+    }
+
+    /// 网络模式必须在引擎支持范围内。提示必须给出可执行的修复路径，而不是
+    /// 让用户重装或重建磁盘。
+    fn ensure_network_supported(&self, mode: &NetworkMode) -> Result<(), ServiceError> {
+        let scope = self.engine.network_scope();
+        if scope.supports(mode) {
+            return Ok(());
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::NetworkUnsupported,
+            format!("当前运行引擎不支持「{}」网络", network_label(mode)),
+        )
+        .with_hint(
+            "把网络改为 NAT 后保存；已保存的其它模式可以在配置页直接改回 NAT，不需要重新安装或重建磁盘",
+        ))
     }
 
     /// 名称唯一性在应用层先检查，数据库仍做最终约束。
@@ -1115,6 +1290,19 @@ impl MachineService {
                 }
             }
             EngineAction::Stop => {
+                if observation.state() == taovm_domain::EngineState::Crashed {
+                    if machine.state() == taovm_domain::LifecycleState::Crashed
+                        && machine.session().is_none()
+                    {
+                        return Ok(());
+                    }
+                    if machine.state() == taovm_domain::LifecycleState::Unknown {
+                        machine.observe(observation, now)?;
+                    } else {
+                        machine.confirm_crashed(observation, now)?;
+                    }
+                    return Ok(());
+                }
                 if machine.state() == taovm_domain::LifecycleState::Stopped
                     && machine.session().is_none()
                 {
@@ -1183,7 +1371,16 @@ impl MachineService {
             .machines
             .save(&machine, intent_revision, &CancelToken::new())
         {
-            Ok(_) => cause.with_hint("引擎明确未执行该操作；已回退到之前状态，可重试"),
+            Ok(_) => {
+                // 只有可重试的原因才建议重试；没有控制句柄、代次不符等明确
+                // 非执行错误再点一次也不会变，不应把用户送进重复失败。
+                let hint = if cause.is_retryable() {
+                    "引擎明确未执行该操作；已回退到之前状态，可重试"
+                } else {
+                    "引擎明确未执行该操作；已回退到之前状态，先按提示处理阻断原因"
+                };
+                cause.with_hint(hint)
+            }
             Err(error) => ServiceError::from(error)
                 .with_hint("状态未能写回；先调用 recover_machine 再观测权威结果"),
         }
@@ -1221,4 +1418,14 @@ fn definite_not_executed(error: &EngineError) -> bool {
         error.code(),
         EngineErrorCode::Unavailable | EngineErrorCode::Rejected
     )
+}
+
+/// 网络模式的稳定中文标签；错误提示与界面共用同一文本。
+fn network_label(mode: &NetworkMode) -> &'static str {
+    match mode {
+        NetworkMode::Nat => "NAT",
+        NetworkMode::Bridged { .. } => "桥接",
+        NetworkMode::HostOnly => "仅主机",
+        NetworkMode::Disconnected => "断开",
+    }
 }

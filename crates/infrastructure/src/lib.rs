@@ -4,8 +4,10 @@
 //!
 //! SQLite (WAL) is the single authority for machine state; `machine.json` and
 //! `runtime.lock` are derived projections. Engine adapters implement the
-//! application ports. P04 ships only [`NoEngine`], which reports every operation
-//! as unavailable instead of simulating a virtual machine.
+//! application ports. This crate keeps [`NoEngine`] for hosts (and tests) without
+//! a reviewed backend: it reports every operation as unavailable instead of
+//! simulating a virtual machine. The normal-run engine is wired by
+//! `taovm-manager` on supported hosts.
 
 #![forbid(unsafe_code)]
 

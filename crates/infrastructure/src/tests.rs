@@ -28,8 +28,8 @@ use std::{
 };
 use taovm_application::{
     BindRuntimeRequest, CancelToken, ControlRequest, CreateMachineRequest, EngineError,
-    EngineErrorCode, EngineGateway, MachineRepository, MachineService, ObserveRequest,
-    RuntimeRegistry, ServiceErrorCode, StartRequest, StoreErrorCode,
+    EngineErrorCode, EngineGateway, MachineRepository, MachineService, NetworkScope,
+    ObserveRequest, ProbeRequest, RuntimeRegistry, ServiceErrorCode, StartRequest, StoreErrorCode,
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
@@ -682,8 +682,18 @@ impl ControlledEngine {
 }
 
 impl EngineGateway for ControlledEngine {
+    /// This test engine does not implement networking; it must not narrow the
+    /// configuration surface of the tests that are about lifecycle/storage.
+    fn network_scope(&self) -> NetworkScope {
+        NetworkScope::unrestricted()
+    }
+
     /// Return the verified report supplied at construction.
-    fn probe(&self) -> Result<CapabilityReport, EngineError> {
+    ///
+    /// The request is intentionally ignored: this adapter represents a machine
+    /// that already passed the real gate, and the service tests are about
+    /// lifecycle orchestration rather than preflight evidence.
+    fn probe(&self, _request: &ProbeRequest) -> Result<CapabilityReport, EngineError> {
         Ok(self.report.clone())
     }
 
@@ -724,6 +734,15 @@ impl EngineGateway for ControlledEngine {
 
     /// Report a confirmed resume.
     fn resume(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        Ok(EngineObservation::from_engine(
+            EngineState::Running,
+            request.generation,
+            "test-engine 0.0.0",
+        ))
+    }
+
+    /// In-place reboot stays on the same generation and reports Running.
+    fn restart(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError> {
         Ok(EngineObservation::from_engine(
             EngineState::Running,
             request.generation,

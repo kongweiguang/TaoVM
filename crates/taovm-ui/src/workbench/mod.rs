@@ -45,12 +45,40 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use taovm_application::{
-    LoadIssue, WindowGeometry, WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
+    LoadIssue, RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry,
+    WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
 };
 use taovm_domain::{HostPlatform, Machine, MachineId};
 
 use config::ConfigEditor;
 use images::{ImageLibraryState, image_task_running};
+
+/// 安装记录是否已到 `Ready`。`None` 表示尚未读取或读取失败，界面不能据此
+/// 断言“未安装”，也不能因此把有效入口藏起来。
+pub(super) fn install_ready_from_status(status: Option<&RestoreInstallStatus>) -> Option<bool> {
+    status.map(|status| status.stage.as_deref() == Some("ready"))
+}
+
+/// 运行期控制动作。每个动作对应一个真实应用用例，不在界面里直接改状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LifecycleAction {
+    Pause,
+    Resume,
+    Restart,
+    Stop,
+}
+
+impl LifecycleAction {
+    /// 成功提示文案；只描述已确认的事实。
+    pub(super) const fn success_text(self) -> &'static str {
+        match self {
+            Self::Pause => "已暂停",
+            Self::Resume => "已继续",
+            Self::Restart => "已发送重启；等待来宾重新运行",
+            Self::Stop => "已关机",
+        }
+    }
+}
 
 /// Main workspace pages. Settings is a separate native window, not a page, so it
 /// is intentionally absent from this enum.
@@ -956,8 +984,8 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Start the selected machine through the real use case. With `NoEngine`
-    /// this returns a capability error; the UI never invents a running state.
+    /// Start the selected machine through the real use case. The engine (or the
+    /// capability gate) decides; the UI never invents a running state.
     fn start_selected(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
@@ -997,6 +1025,219 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// 这台机器的安装是否已到 `Ready`（只读缓存；None = 尚未读取）。
+    pub(super) fn install_ready(&self, id: MachineId) -> Option<bool> {
+        install_ready_from_status(
+            self.installation
+                .view(id)
+                .and_then(|view| view.status.value.as_ref()),
+        )
+    }
+
+    /// 未安装机器不直接启动：选中并打开概览的安装与恢复卡片。
+    ///
+    /// 为什么不让引擎先报错：用户点“启动”看到一段阻断文本不如直接去安装入口；
+    /// 引擎门禁仍保留，用于绕过界面或状态过期的情况。
+    pub(super) fn guide_to_install(
+        &mut self,
+        id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.select_machine(id, window, cx) {
+            return;
+        }
+        self.set_tab(DetailTab::Overview, window, cx);
+        self.show_toast(
+            "这台虚拟机还没完成安装：请在概览的「安装与恢复」卡片继续",
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    /// 释放一个无法在界面内结算的意图态（菜单/详情页共用）。
+    pub(super) fn recover_machine_id(
+        &mut self,
+        id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.select_machine(id, window, cx) {
+            return;
+        }
+        self.open_recover_confirmation(window, cx);
+    }
+
+    /// 恢复前的显式确认。
+    ///
+    /// 文案必须区分三种事实：仍在执行（管理器会拒绝）、已结束、尚未确认。
+    /// 恢复不“接管”正在执行的会话，只释放已结束的意图态并重新观测。
+    pub(super) fn open_recover_confirmation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let id = machine.id();
+        let backend = self.backend.clone();
+        self.open_confirmation(
+            "恢复状态",
+            "仅在引擎已结束执行或已在等待确认时使用。若引擎仍在执行，TaoVM 会拒绝，不会抢占正在进行的启动/暂停/关机。\n\n恢复会释放这台机器的控制租约并进入「状态待确认」，随后按运行许可与进程身份重新观测：能证明已退出就结算为已关机或异常退出；证明不了就保持待确认，并提示在系统中关闭该 QEMU。",
+            "释放并刷新",
+            move |this, _window, cx| {
+                this.busy = Some(BusyKind::Mutation);
+                this.error = None;
+                let backend = backend.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { backend.recover_machine(id) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = None;
+                        match result {
+                            Ok(machine) => {
+                                this.replace_machine(machine);
+                                this.show_toast(
+                                    "已释放待确认状态并刷新",
+                                    ToastKind::Success,
+                                    cx,
+                                );
+                            }
+                            Err(error) => {
+                                this.error = Some(ShownError::with_retry(
+                                    error.into(),
+                                    RetryAction::ReloadMachines,
+                                ));
+                            }
+                        }
+                        let preferred = this.selected;
+                        this.reload_machines(cx, preferred);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// 运行期控制：暂停/继续/重启/关机。每个入口都走真实应用用例，失败时
+    /// 显示引擎原因并重读权威记录（不乐观修改状态）。
+    pub(super) fn run_lifecycle(&mut self, action: LifecycleAction, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let id = machine.id();
+        let generation = machine.session_generation();
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    match action {
+                        LifecycleAction::Pause => backend.pause_machine(id),
+                        LifecycleAction::Resume => backend.resume_machine(id),
+                        LifecycleAction::Restart => backend.restart_machine(id),
+                        LifecycleAction::Stop => match generation {
+                            Some(generation) => backend.stop_machine(id, generation),
+                            None => Err(ServiceError::new(
+                                ServiceErrorCode::InvalidState,
+                                "没有可关闭的运行会话",
+                            )
+                            .with_hint("先刷新状态；没有会话时不能按旧代次关机")),
+                        },
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(result) => {
+                        this.replace_machine(result.machine);
+                        this.show_toast(action.success_text(), ToastKind::Success, cx);
+                    }
+                    Err(error) => {
+                        this.pending_error_after_reload = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                // A failed control may have kept an intent state; read the
+                // authoritative record instead of assuming the action failed.
+                let preferred = this.selected;
+                this.reload_machines(cx, preferred);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 显式放弃一个无法证明的运行许可。
+    ///
+    /// 用户必须先看到“检查任务管理器”这一前提。确认后由后端先释放意图状态、再由
+    /// 引擎写回退出证据；界面只刷新权威记录，不在本地造 Stopped。
+    pub(super) fn abandon_unconfirmed_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let id = machine.id();
+        let backend = self.backend.clone();
+        self.open_confirmation(
+            "放弃未确认运行",
+            "仅在任务管理器里已确认没有该运行时的 QEMU 进程时继续。\n\nTaoVM 会先取得恢复目录的排它锁并排除同 QEMU 映像的进程；即使运行许可缺失（应用在启动准备阶段被结束或文件被删），也不会凭缺文件就认为可以重开。确认后只写回“用户确认进程已不在”的退出事实，不会结束任何进程，也不会删除磁盘、介质或恢复目录。许可无法读取时，本入口会拒绝并保留现场。",
+            "我已确认，放弃",
+            move |this, _window, cx| {
+                this.busy = Some(BusyKind::Mutation);
+                this.error = None;
+                let backend = backend.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { backend.abandon_unconfirmed_run(id, true) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = None;
+                        match result {
+                            Ok(machine) => {
+                                this.replace_machine(machine);
+                                this.show_toast("已按确认写回退出状态", ToastKind::Success, cx);
+                            }
+                            Err(error) => {
+                                this.error = Some(ShownError::with_retry(
+                                    error.into(),
+                                    RetryAction::ReloadMachines,
+                                ));
+                            }
+                        }
+                        let preferred = this.selected;
+                        this.reload_machines(cx, preferred);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+            window,
+            cx,
+        );
     }
 
     /// Refresh an unknown/intent machine through the engine observation use case.
@@ -1309,8 +1550,11 @@ impl Render for Workbench {
 }
 
 /// A menu row that explains why it is disabled instead of hiding the action.
-fn disabled_menu_item(label: impl Into<SharedString>, reason: &'static str) -> PopupMenuItem {
-    PopupMenuItem::new(format!("{}（{}）", label.into(), reason)).disabled(true)
+pub(crate) fn disabled_menu_item(
+    label: impl Into<SharedString>,
+    reason: impl Into<SharedString>,
+) -> PopupMenuItem {
+    PopupMenuItem::new(format!("{}（{}）", label.into(), reason.into())).disabled(true)
 }
 
 /// Dialog width inside the current window, with a readable floor for small
@@ -1346,10 +1590,32 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 
 #[cfg(test)]
 mod tests {
-    use super::{Workbench, about_scroll_height, dialog_width};
+    use super::{Workbench, about_scroll_height, dialog_width, install_ready_from_status};
     use crate::shortcuts;
     use gpui_kit::component::input::{Escape, Search};
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, px};
+    use taovm_application::RestoreInstallStatus;
+    use taovm_domain::MachineId;
+
+    /// 只有 `ready` 阶段才允许直接启动；未准备/准备中一律引导去安装，
+    /// 未知（尚未读取）不能冒充“未安装”。
+    #[test]
+    fn install_ready_requires_the_ready_stage() {
+        let mut status = RestoreInstallStatus::absent(MachineId::new_v4());
+        assert_eq!(install_ready_from_status(Some(&status)), Some(false));
+        status.stage = Some("media_ready".to_owned());
+        assert_eq!(install_ready_from_status(Some(&status)), Some(false));
+        status.stage = Some("ready".to_owned());
+        assert_eq!(install_ready_from_status(Some(&status)), Some(true));
+        assert_eq!(install_ready_from_status(None), None);
+    }
+
+    /// 790×600 是验收最小窗口：侧栏走图标轨 + 236px 抽屉；抽屉不能窄到
+    /// 放不下机器名与右键菜单入口。
+    #[test]
+    fn narrow_sidebar_drawer_keeps_a_usable_width() {
+        const { assert!(super::shell::NARROW_SIDEBAR_WIDTH >= 220.) };
+    }
 
     /// Build a keymap in startup order: GPUI Kit input defaults first, then the
     /// workbench bindings. This reproduces the real precedence problem.

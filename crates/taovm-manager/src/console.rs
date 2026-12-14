@@ -10,9 +10,16 @@
 //!
 //! 会话代次是硬边界：旧窗口/旧帧不能控制新阶段。关闭窗口只调用 `detach`，
 //! 由门面停止观察并排一次释放，不会停止虚拟机。
+//!
+//! P10c：同一个控制台契约现在也可能由“正常运行会话”持有。路由顺序是
+//! 安装会话优先（安装期间同一台机器不允许正常运行并行），否则查运行时会话。
+//! 两者共用一个 QMP 会话与同一套帧/输入闸门；界面的区别只体现在阶段文案与
+//! “停止任务”语义上。
 
 use crate::ManagerBackend;
+use crate::engine::WorkbenchEngine;
 use crate::install::ActiveInstall;
+use std::sync::Arc;
 use std::time::Duration;
 use taovm_application::{
     ConsoleControl, ConsoleControlResult, ConsoleErrorInfo, ConsoleFrame, ConsoleFrameInfo,
@@ -33,9 +40,25 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(8);
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl ManagerBackend {
-    /// 当前活动安装会话的控制台门面；没有会话时返回 `None`。
-    fn console_active(&self, id: MachineId) -> Option<std::sync::Arc<ActiveInstall>> {
-        self.active_install(id)
+    /// 当前控制台归属：安装会话优先，否则是正常运行会话。
+    ///
+    /// 为什么安装优先：P09 安装/首次启动要求独占机器；同一台机器不应同时存在两
+    /// 个控制台。若安装会话存在，它才是唯一权威（并持有 recovery 锁）。
+    fn console_owner(&self, id: MachineId) -> Option<ConsoleOwner> {
+        if let Some(active) = self.active_install(id) {
+            return Some(ConsoleOwner::Install(active));
+        }
+        self.runtime_console(id).map(ConsoleOwner::Runtime)
+    }
+
+    /// 从正常运行引擎取控制台句柄；没有会话时返回 None（不创建 QMP）。
+    fn runtime_console(&self, id: MachineId) -> Option<taovm_install::runtime::RunConsole> {
+        self.runtime_engine().runtime().console(id.as_uuid())
+    }
+
+    /// 只读访问运行时引擎；控制台与引擎端口共用同一会话表。
+    pub(crate) fn runtime_engine(&self) -> &Arc<WorkbenchEngine> {
+        &self.runtime_engine
     }
 
     /// 读取控制台状态。只读，不创建 QMP；没有活动会话时明确说明原因。
@@ -44,11 +67,20 @@ impl ManagerBackend {
         id: MachineId,
     ) -> Result<ConsoleSessionStatus, ServiceError> {
         let _ = self.service.get_machine(id)?;
-        match self.console_active(id) {
-            Some(active) => Ok(status_from_hub(id, &active.console.status())),
+        match self.console_owner(id) {
+            Some(ConsoleOwner::Install(active)) => Ok(status_from_hub(
+                id,
+                &active.console.status(),
+                ConsoleKind::Install,
+            )),
+            Some(ConsoleOwner::Runtime(console)) => Ok(status_from_hub(
+                id,
+                &console.hub.status(),
+                ConsoleKind::Runtime,
+            )),
             None => Ok(ConsoleSessionStatus::absent(
                 id,
-                "没有正在运行的恢复/首次启动/设置助理会话；先开始安装并等待 QEMU 启动",
+                "没有正在运行的控制台会话；安装阶段需等待 QEMU 启动，正常运行需先启动虚拟机",
             )),
         }
     }
@@ -61,10 +93,10 @@ impl ManagerBackend {
         after_seq: u64,
         timeout_ms: u64,
     ) -> Result<Option<ConsoleFrame>, ServiceError> {
-        let active = self
-            .console_active(id)
+        let owner = self
+            .console_owner(id)
             .ok_or_else(|| console_unavailable(id))?;
-        let hub = active.console.clone();
+        let hub = owner.hub();
         hub.watch(expected_session).map_err(map_capture_error)?;
         let timeout = Duration::from_millis(timeout_ms.clamp(1, 5_000));
         match hub.wait_frame(expected_session, after_seq, timeout) {
@@ -84,15 +116,15 @@ impl ManagerBackend {
         expected_session: u64,
         control: ConsoleControl,
     ) -> Result<ConsoleControlResult, ServiceError> {
-        let active = self
-            .console_active(id)
+        let owner = self
+            .console_owner(id)
             .ok_or_else(|| console_unavailable(id))?;
-        let hub = active.console.clone();
+        let hub = owner.hub();
         // 关闭窗口只停止观察；它不是停止虚拟机，也不进入 P09 取消路径。
         if matches!(control, ConsoleControl::Detach) {
             hub.detach(expected_session);
             return Ok(ConsoleControlResult {
-                status: status_from_hub(id, &hub.status()),
+                status: status_from_hub(id, &hub.status(), owner.kind()),
                 pointer_guest: None,
                 typed_strokes: None,
                 screenshot: None,
@@ -108,7 +140,7 @@ impl ManagerBackend {
         let report = hub
             .submit(expected_session, command, timeout)
             .map_err(map_control_error)?;
-        let status = status_from_hub(id, &hub.status());
+        let status = status_from_hub(id, &hub.status(), owner.kind());
         Ok(ConsoleControlResult {
             status,
             pointer_guest: report
@@ -123,17 +155,26 @@ impl ManagerBackend {
         })
     }
 
-    /// 用户显式停止：请求 P09 取消令牌，并记录“等待状态写回”。
+    /// 用户显式停止：安装会话走 P09 取消令牌；正常运行走机器页的关机入口。
     ///
-    /// 这不是“关闭窗口”的副作用；只有用户点击停止/正常关机后才调用。
+    /// 为什么不在运行控制台里“停止任务”：桌面窗口的停止按钮语义是“中止安装
+    /// 任务”，而正常运行的虚拟机没有任务可中止。直接停止会绕过应用层的代次、
+    /// 租约与状态写回，因此这里明确要求回机器页操作。
     pub(crate) fn console_request_stop(
         &self,
         id: MachineId,
         expected_session: u64,
     ) -> Result<ConsoleSessionStatus, ServiceError> {
-        let active = self
-            .console_active(id)
+        let owner = self
+            .console_owner(id)
             .ok_or_else(|| console_unavailable(id))?;
+        let ConsoleOwner::Install(active) = owner else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::ConsoleUnavailable,
+                "正常运行的虚拟机没有可中止的安装任务",
+            )
+            .with_hint("回到虚拟机页面使用「关机」；桌面窗口不会停止虚拟机"));
+        };
         let status = active.console.status();
         if status.session != expected_session {
             return Err(ServiceError::new(
@@ -166,20 +207,67 @@ impl ManagerBackend {
             })?;
         cancel.cancel();
         active.console.note_stop_requested();
-        Ok(status_from_hub(id, &active.console.status()))
+        Ok(status_from_hub(
+            id,
+            &active.console.status(),
+            ConsoleKind::Install,
+        ))
     }
+}
+
+/// 控制台归属。
+enum ConsoleOwner {
+    Install(Arc<ActiveInstall>),
+    Runtime(taovm_install::runtime::RunConsole),
+}
+
+impl ConsoleOwner {
+    /// 控制台门面（两者共用同一个类型）。
+    fn hub(&self) -> Arc<taovm_install::console::ConsoleHub> {
+        match self {
+            Self::Install(active) => active.console.clone(),
+            Self::Runtime(console) => console.hub.clone(),
+        }
+    }
+
+    /// 展示分类；只影响文案，不影响闸门。
+    fn kind(&self) -> ConsoleKind {
+        match self {
+            Self::Install(_) => ConsoleKind::Install,
+            Self::Runtime(_) => ConsoleKind::Runtime,
+        }
+    }
+}
+
+/// 控制台归属类别（文案用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleKind {
+    Install,
+    Runtime,
 }
 
 /// 把门面状态映射成应用层状态。能力说明固定标注 QMP 单帧，未验证的一致性
 /// 保持 `false`。
-fn status_from_hub(machine_id: MachineId, status: &HubStatus) -> ConsoleSessionStatus {
+fn status_from_hub(
+    machine_id: MachineId,
+    status: &HubStatus,
+    kind: ConsoleKind,
+) -> ConsoleSessionStatus {
     let mut notes = status.notes.clone();
-    for note in [
-        "画面来自 QMP screendump 单帧（PPM）；不是原生桌面采集，也不保证与托管 vGPU 画面一致",
-        "关闭桌面窗口不会停止虚拟机；停止任务才走 P09 的 QMP quit/Child 句柄停止与状态写回",
-    ] {
-        if !notes.iter().any(|existing| existing == note) {
-            notes.push(note.to_owned());
+    let mut required = vec![
+        "画面来自 QMP screendump 单帧（PPM）；不是原生桌面采集，也不保证与托管 vGPU 画面一致"
+            .to_owned(),
+        "关闭桌面窗口不会停止虚拟机".to_owned(),
+    ];
+    required.push(match kind {
+        ConsoleKind::Install => "停止任务才走 P09 的 QMP quit/Child 句柄停止与状态写回".to_owned(),
+        ConsoleKind::Runtime => {
+            "关机/暂停/重启请回虚拟机页面操作；它们由运行引擎按会话代次确认".to_owned()
+        }
+    });
+    for note in required {
+        if !notes.iter().any(|existing| existing == &note) {
+            notes.push(note);
         }
     }
     ConsoleSessionStatus {
@@ -320,13 +408,13 @@ fn stroke_key(key: ConsoleStrokeKey) -> ConsoleStroke {
     }
 }
 
-/// 没有活动会话时的统一拒绝；重试需要先开始安装，不能靠刷新页面变出画面。
+/// 没有活动会话时的统一拒绝；重试需要先开始安装或启动虚拟机。
 fn console_unavailable(id: MachineId) -> ServiceError {
     ServiceError::new(
         ServiceErrorCode::ConsoleUnavailable,
         format!("虚拟机 {id} 没有正在运行的 QMP 控制台"),
     )
-    .with_hint("先开始恢复/首次启动并等待 QEMU 启动；不要并发启动第二个进程")
+    .with_hint("安装阶段等待 QEMU 启动；正常运行先启动虚拟机，不要并发启动第二个进程")
 }
 
 /// 取帧失败：通道/帧错误可显式重试；会话过期/结束必须先刷新状态。
@@ -434,7 +522,7 @@ mod tests {
             last_error: None,
             notes: vec![],
         };
-        let mapped = status_from_hub(MachineId::new_v4(), &status);
+        let mapped = status_from_hub(MachineId::new_v4(), &status, ConsoleKind::Install);
         assert_eq!(
             mapped.pixel_source,
             taovm_application::CONSOLE_PIXEL_SOURCE_QMP_SCREENDUMP
