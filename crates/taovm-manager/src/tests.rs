@@ -25,8 +25,8 @@ use taovm_application::{
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
-    ConfigChange, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
-    HostPlatform, ImageTrust, MachineName, MachineSpec, NetworkMode, RebindPolicy,
+    ConfigChange, ConfigField, FirmwareDigests, FirmwareSelection, GuestArch, GuestFamily,
+    GuestProfile, HostPlatform, ImageTrust, MachineName, MachineSpec, NetworkMode, RebindPolicy,
     RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeVersion,
     Sha256Hex, Timestamp,
 };
@@ -366,6 +366,50 @@ fn discard_pending_without_pending_changes_writes_nothing() {
         .discard_pending(machine.id(), machine.revision() + 9)
         .unwrap_err();
     assert_eq!(stale.code(), ServiceErrorCode::StaleRevision);
+}
+
+/// 未运行、无待应用差异的机器不能“重启并应用”：管理器入口与应用用例共同拒绝，
+/// 不调用任何引擎命令、不推进修订，也不改动配置；Ubuntu x64 的消费范围按家族
+/// 保留受限 Tools 字段，不能把既有 Ubuntu 权限误报为未消费。
+#[test]
+fn restart_and_apply_pending_rejects_an_inactive_machine_without_mutation() {
+    let root = TempRoot::new("apply-pending-gate");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Macos, "未运行配置"))
+        .unwrap();
+    let supported = backend.supported_pending_fields();
+    assert!(supported.contains(&ConfigField::CpuCount));
+    assert!(supported.contains(&ConfigField::MemoryMib));
+    assert!(
+        !supported.contains(&ConfigField::PortForwards),
+        "port forwards are not consumed by RunRequest and must not be advertised"
+    );
+    let error = backend
+        .preflight_restart_apply(machine.id(), machine.revision(), 1, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+    let error = backend
+        .restart_and_apply_pending(machine.id(), machine.revision(), 1, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState);
+    let reloaded = backend.list_machines().unwrap().machines[0].clone();
+    assert_eq!(reloaded.revision(), machine.revision());
+    assert_eq!(reloaded.state(), LifecycleState::Stopped);
+    assert_eq!(reloaded.spec(), machine.spec());
+    assert!(reloaded.pending().is_empty());
+
+    let ubuntu = backend
+        .create_machine(
+            spec(GuestFamily::Linux, "Ubuntu 权限").with_network(NetworkMode::Disconnected),
+        )
+        .unwrap();
+    let ubuntu_supported = backend.supported_pending_fields_for(ubuntu.spec().guest);
+    assert!(ubuntu_supported.contains(&ConfigField::CpuCount));
+    assert!(ubuntu_supported.contains(&ConfigField::MemoryMib));
+    assert!(ubuntu_supported.contains(&ConfigField::GuestTools));
+    assert!(ubuntu_supported.contains(&ConfigField::UbuntuToolsNetwork));
 }
 
 /// Invalid domain values and duplicate names must be refused before a row is

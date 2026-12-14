@@ -11,10 +11,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use taovm_application::{MachineMetrics, MachineSort, MetricsReading, WorkbenchPreferences};
+use taovm_application::{
+    EngineAvailability, MachineMetrics, MachineSort, MetricsReading, WorkbenchPreferences,
+};
 use taovm_domain::{
-    ChangeEffect, ConfigChange, ConfigField, ConfigValue, DisplayMode, Machine, MachineId,
-    MachineSpec, NetworkMode, Timestamp,
+    CapabilityId, ChangeEffect, ConfigChange, ConfigField, ConfigValue, DisplayMode,
+    LifecycleState, Machine, MachineId, MachineSpec, NetworkMode, Timestamp,
 };
 
 /// 网络模式的唯一文案来源。总览与配置对照必须用同一种说法，否则同一台机器
@@ -389,18 +391,179 @@ pub struct PendingRow {
 ///
 /// 当前值只取已提交的 `MachineSpec`，待应用值只取 `PendingChanges`：两者都是 P04
 /// 已持久化的状态，视图不自行推断“启动后大概会变成什么”。顺序跟随待生效列表
-/// （同字段去重后保留最后一次写入），所以界面与重启后的真实结果一致。
+/// （同字段去重后保留最后一次写入），所以界面与重启后的真实结果一致。与当前
+/// 配置完全相同的空操作记录不会出现在差异表里，避免界面显示“当前 8 GB / 待应用
+/// 8 GB”并给用户一个没有实际作用的重启入口；后端仍会保留/清除原始记录。
 pub fn pending_rows(machine: &Machine) -> Vec<PendingRow> {
     machine
         .pending()
         .changes()
         .iter()
+        .filter(|change| {
+            !matches!(
+                change.apply_to(machine.spec()),
+                Ok(projected) if projected == *machine.spec()
+            )
+        })
         .map(|change| PendingRow {
             field: change.field,
             current: spec_value(machine.spec(), change.field),
             pending: change_value(change),
         })
         .collect()
+}
+
+/// 把待应用差异按引擎实际消费字段拆分：可应用行与仅保留的未消费字段。
+///
+/// 为什么要拆开而不是整单拒绝：旧版本可能留下混合 pending（例如 CPU + 磁盘），
+/// 全部拒绝会让机器无法启动或必须丢失合法更改；服务层现在会在运行中阻止新写入
+/// 未消费字段，并对旧记录只应用支持字段、保留未消费项。
+pub fn pending_rows_split(
+    machine: &Machine,
+    supported_fields: &[ConfigField],
+) -> (Vec<PendingRow>, Vec<ConfigField>) {
+    let mut applicable = Vec::new();
+    let mut ignored = Vec::new();
+    for row in pending_rows(machine) {
+        if supported_fields.contains(&row.field) {
+            applicable.push(row);
+        } else {
+            ignored.push(row.field);
+        }
+    }
+    (applicable, ignored)
+}
+
+/// “重启并应用”在界面上的可用性结论。
+///
+/// 支持与否不能由界面猜测：只有待生效差异中存在引擎声明消费的字段、机器处于已确认
+/// 的运行/暂停会话、可控制且构建层引擎可用时才允许发起“预检后再确认”。未消费字段
+/// 不参与本次应用并在界面明确保留为待应用；若只有未消费字段则不可重启。这里不再
+/// 把持久化的 `MachineStart` 报告当成新投影可启动的证明：那份报告描述上一次探测
+/// 的配置，宿主资源/临时分区等条件必须在点击后用后端完整预检重新确认，且预检失败
+/// 时不会关机。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingRestartState {
+    /// 当前值与待应用值一致，或没有待应用记录。
+    InSync,
+    /// 机器不在运行中/已暂停的可确认状态，不能执行关机再启动。
+    Inactive(String),
+    /// 没有可应用的消费字段，或控制能力不支持本次重启，不能先关机再失败。
+    Unsupported(String),
+    /// 静态准入通过，可向后端提交完整启动预检；预检通过后才展示风险确认。
+    Ready,
+}
+
+impl PendingRestartState {
+    /// 只有 Ready 才允许展示可点击的“重启并应用”。
+    pub fn can_restart_apply(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// 不可用时给用户看的明确原因；Ready/InSync 没有阻断原因。
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Inactive(reason) | Self::Unsupported(reason) => Some(reason.as_str()),
+            Self::InSync | Self::Ready => None,
+        }
+    }
+}
+
+/// 判断运行中的待生效配置能否安全地发起“重启前预检”。
+///
+/// 先复用 `pending_rows` 过滤空操作，再按引擎声明的消费字段拒绝未支持字段：
+/// 磁盘、显示、共享、Tools、网络、端口转发等未进入启动参数的字段不能先关机再
+/// 被冒用为已生效。之后核对运行/暂停、已确认会话、构建层引擎可用性、运行时绑定与
+/// 当前进程控制能力（`MachineStop`），但不再信任持久化的 `MachineStart` 报告，
+/// 真正的宿主/资源预检由后端在点击后执行。
+pub fn pending_restart_state(
+    machine: &Machine,
+    engine: EngineAvailability,
+    supported_fields: &[ConfigField],
+) -> PendingRestartState {
+    let (applicable, ignored) = pending_rows_split(machine, supported_fields);
+    if applicable.is_empty() && ignored.is_empty() {
+        return PendingRestartState::InSync;
+    }
+    if applicable.is_empty() {
+        let names = ignored
+            .iter()
+            .map(|field| field.label())
+            .collect::<Vec<_>>()
+            .join("、");
+        let supported_names = if supported_fields.is_empty() {
+            "无".to_owned()
+        } else {
+            supported_fields
+                .iter()
+                .map(|field| field.label())
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        return PendingRestartState::Unsupported(format!(
+            "当前运行引擎不会在下次启动应用这些配置：{names}；不会执行关机，请先关机后修改或放弃这些待应用更改（引擎支持：{supported_names}）"
+        ));
+    }
+    match machine.state() {
+        LifecycleState::Running | LifecycleState::Paused => {}
+        LifecycleState::Stopped | LifecycleState::Crashed => {
+            return PendingRestartState::Inactive(
+                "虚拟机已关机：没有可直接重启的应用会话；启动前仍会重新检查引擎能力".to_owned(),
+            );
+        }
+        LifecycleState::Unknown => {
+            return PendingRestartState::Inactive(
+                "状态待确认：先刷新或恢复状态，再重启并应用".to_owned(),
+            );
+        }
+        state => {
+            return PendingRestartState::Inactive(format!(
+                "虚拟机{}，请等待当前操作结算后再重启并应用",
+                state.label()
+            ));
+        }
+    }
+    if machine.session_generation().is_none() {
+        return PendingRestartState::Unsupported("没有可确认的运行会话；先刷新状态".to_owned());
+    }
+    if !engine.available {
+        let reason = match engine.hint.as_deref() {
+            Some(hint) if !hint.trim().is_empty() => format!("{}；{hint}", engine.message),
+            _ => engine.message,
+        };
+        return PendingRestartState::Unsupported(reason);
+    }
+    if machine.runtime().is_none() {
+        return PendingRestartState::Unsupported("尚未绑定运行时，不能重启并应用配置".to_owned());
+    }
+    let control = machine.capabilities().status(CapabilityId::MachineStop);
+    if let Some(reason) = control.blocking_text() {
+        return PendingRestartState::Unsupported(format!(
+            "没有可确认的控制会话，不能安全关机：{reason}"
+        ));
+    }
+    PendingRestartState::Ready
+}
+
+/// 配置编辑器是否属于刚完成的后台动作所操作的机器。
+///
+/// 重启/保存后台任务期间用户仍可切换到另一台机器编辑草稿；回调必须只重置同一台
+/// 机器的编辑器，不能无条件清空 `config`，否则另一台机器的未保存输入会被静默丢弃。
+pub fn config_editor_belongs_to(editor_machine: Option<MachineId>, machine: MachineId) -> bool {
+    editor_machine == Some(machine)
+}
+
+/// 三方向合并单行文本草稿：旧基准、用户当前输入、新权威值。
+///
+/// 用户输入与旧基准不同时保留用户输入（包括暂未通过校验的文本）；相等说明用户
+/// 没改过该字段，采用刚应用的新权威值。这样可以避免旧输入框在重启应用后把新
+/// 配置保存回旧值，同时不丢失用户在重启期间编辑的其他字段。
+pub fn rebase_draft_value(old_base: &str, draft: &str, new_base: &str) -> String {
+    if draft == old_base {
+        new_base.to_owned()
+    } else {
+        draft.to_owned()
+    }
 }
 
 /// 已提交配置字段的展示值。未建模或不可比较的字段给占位符，避免表格出现空行。
@@ -1278,6 +1441,258 @@ mod tests {
         // 没有待生效项时对照表为空：界面不得凭空造出“待应用”行。
         let stopped = machine("暂存", GuestFamily::Linux, 10);
         assert!(pending_rows(&stopped).is_empty());
+    }
+
+    /// 构造已确认运行、带指定待生效修改的测试机器，复用于差异与可用性判定。
+    fn running_with_pending(changes: Vec<ConfigChange>) -> Machine {
+        let spec = MachineSpec::new(
+            MachineName::parse("运行配置").unwrap(),
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+        )
+        .with_memory_mib(16_384);
+        let mut machine = Machine::create(
+            MachineId::new_v4(),
+            spec,
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(1),
+        )
+        .unwrap();
+        let digest = |byte: &str| {
+            taovm_domain::Sha256Hex::parse(&byte.repeat(64)).expect("synthetic digest")
+        };
+        let runtime = taovm_domain::RuntimeDescriptor {
+            id: taovm_domain::RuntimeId::new_v4(),
+            kind: taovm_domain::RuntimeKind::Stambha,
+            version: taovm_domain::RuntimeVersion::parse("preview.3").unwrap(),
+            build: "synthetic".to_owned(),
+            api: taovm_domain::RuntimeApiVersion::parse("0.1.0").unwrap(),
+            channel: taovm_domain::RuntimeChannel::Alpha,
+            manifest_sha256: digest("a"),
+            install_rel: "stambha/preview.3".to_owned(),
+            verified: true,
+            registered_at: Timestamp::from_millis(1),
+        };
+        machine
+            .bind_runtime(
+                &runtime,
+                taovm_domain::FirmwareSelection::RuntimeDefault,
+                taovm_domain::FirmwareDigests {
+                    edk2_code: digest("b"),
+                    edk2_vars: Some(digest("c")),
+                    boot_efi: Some(digest("d")),
+                },
+                taovm_domain::RebindPolicy::refuse(),
+                Timestamp::from_millis(2),
+            )
+            .unwrap();
+        let report = taovm_domain::CapabilityReport::from_engine(
+            taovm_domain::CapabilitySource::new("test-engine", "0.0.0").unwrap(),
+            vec![
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachineStart,
+                    status: taovm_domain::CapabilityStatus::available("test verified").unwrap(),
+                },
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachinePause,
+                    status: taovm_domain::CapabilityStatus::available("test control").unwrap(),
+                },
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachineStop,
+                    status: taovm_domain::CapabilityStatus::available("test control").unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        machine
+            .set_capabilities(report, Timestamp::from_millis(3))
+            .unwrap();
+        let holder =
+            taovm_domain::ClientHolder::new(taovm_domain::ClientKind::Desktop, "测试").unwrap();
+        let plan = machine
+            .begin_start(holder, machine.revision(), Timestamp::from_millis(4))
+            .unwrap();
+        let observation = taovm_domain::EngineObservation::from_engine(
+            taovm_domain::EngineState::Running,
+            plan.generation,
+            "test-engine",
+        );
+        machine
+            .confirm_running(&observation, Timestamp::from_millis(5))
+            .unwrap();
+        machine
+            .apply_changes(changes, Timestamp::from_millis(6))
+            .unwrap();
+        machine
+    }
+
+    /// 当前值与待生效值相同的记录不能显示成差异，也不能让概览显示虚假的
+    /// 待应用项；真实差异仍逐字段保留。
+    #[test]
+    fn pending_rows_omit_values_equal_to_current_spec() {
+        let unchanged = running_with_pending(vec![ConfigChange::memory_mib(16_384)]);
+        assert_eq!(unchanged.pending().len(), 1);
+        assert!(pending_rows(&unchanged).is_empty());
+
+        let mixed = running_with_pending(vec![
+            ConfigChange::memory_mib(16_384),
+            ConfigChange::cpu_count(6),
+        ]);
+        let rows = pending_rows(&mixed);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].field, ConfigField::CpuCount);
+        assert_eq!(rows[0].current, "4 核");
+        assert_eq!(rows[0].pending, "6 核");
+    }
+
+    /// 静态准入要求消费字段受支持、已确认运行/暂停且存在控制会话；不再把
+    /// 持久化 `MachineStart` 报告当成新投影可启动证明，真正的宿主预检在点击后。
+    #[test]
+    fn pending_restart_state_requires_supported_fields_and_control() {
+        let supported = &[ConfigField::CpuCount, ConfigField::MemoryMib];
+        let machine = running_with_pending(vec![ConfigChange::memory_mib(32_768)]);
+        let available = EngineAvailability {
+            available: true,
+            message: "运行引擎已接入".to_owned(),
+            hint: None,
+        };
+        assert_eq!(
+            pending_restart_state(&machine, available.clone(), supported),
+            PendingRestartState::Ready
+        );
+        assert!(PendingRestartState::Ready.can_restart_apply());
+
+        let unavailable = EngineAvailability::unavailable(
+            "当前构建未接入运行引擎",
+            "需要引擎适配器才能启动或控制虚拟机",
+        );
+        let unsupported = pending_restart_state(&machine, unavailable, supported);
+        assert!(!unsupported.can_restart_apply());
+        assert!(unsupported.reason().unwrap_or_default().contains("未接入"));
+
+        // 旧版混合 pending：支持的 CPU/内存仍可预检重启，未消费字段拆分出来并
+        // 在界面明确不参与本次应用、继续保留；不能在混合时让整个重启不可用。
+        let with_forward = running_with_pending(vec![
+            ConfigChange::memory_mib(32_768),
+            ConfigChange::port_forwards(vec![taovm_domain::PortForward::new(2_200, 22).unwrap()]),
+        ]);
+        let (applicable, ignored) = pending_rows_split(&with_forward, supported);
+        assert_eq!(applicable.len(), 1);
+        assert_eq!(applicable[0].field, ConfigField::MemoryMib);
+        assert_eq!(ignored, vec![ConfigField::PortForwards]);
+        assert_eq!(
+            pending_restart_state(&with_forward, available.clone(), supported),
+            PendingRestartState::Ready
+        );
+
+        // 只有未消费字段时没有可应用项：必须明确拒绝且不能关机。
+        let only_forward = running_with_pending(vec![ConfigChange::port_forwards(vec![
+            taovm_domain::PortForward::new(2_200, 22).unwrap(),
+        ])]);
+        let blocked_fields = pending_restart_state(&only_forward, available.clone(), supported);
+        assert!(!blocked_fields.can_restart_apply());
+        let reason = blocked_fields.reason().unwrap_or_default();
+        assert!(reason.contains("端口转发"), "{reason}");
+        assert!(reason.contains("不会执行关机"), "{reason}");
+
+        // 持久化 MachineStart 报告可能描述上一次启动；界面不得据此直接判定新投影
+        // Ready 或不可用，而应由点击后的完整启动预检回答。
+        let mut stale_start_report = machine.clone();
+        let report = taovm_domain::CapabilityReport::from_engine(
+            taovm_domain::CapabilitySource::new("test-engine", "0.0.0").unwrap(),
+            vec![
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachineStart,
+                    status: taovm_domain::CapabilityStatus::unavailable(
+                        "旧投影的宿主资源不足",
+                        Some("由新的预检重新判断".to_owned()),
+                    ),
+                },
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachineStop,
+                    status: taovm_domain::CapabilityStatus::available("本进程仍持有控制").unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        stale_start_report
+            .set_capabilities(report, Timestamp::from_millis(8))
+            .unwrap();
+        assert_eq!(
+            pending_restart_state(&stale_start_report, available.clone(), supported),
+            PendingRestartState::Ready
+        );
+
+        // 失去控制会话时不能假装能安全关机。
+        let mut control_blocked = machine.clone();
+        let report = taovm_domain::CapabilityReport::from_engine(
+            taovm_domain::CapabilitySource::new("test-engine", "0.0.0").unwrap(),
+            vec![
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachineStart,
+                    status: taovm_domain::CapabilityStatus::available("引擎可用").unwrap(),
+                },
+                taovm_domain::CapabilityEntry {
+                    id: CapabilityId::MachineStop,
+                    status: taovm_domain::CapabilityStatus::unavailable(
+                        "重开后没有控制句柄",
+                        Some("在系统中关闭该 QEMU 后刷新".to_owned()),
+                    ),
+                },
+            ],
+        )
+        .unwrap();
+        control_blocked
+            .set_capabilities(report, Timestamp::from_millis(9))
+            .unwrap();
+        let blocked = pending_restart_state(&control_blocked, available.clone(), supported);
+        assert!(!blocked.can_restart_apply());
+        assert!(blocked.reason().unwrap_or_default().contains("控制会话"));
+
+        let same = running_with_pending(vec![ConfigChange::memory_mib(16_384)]);
+        assert_eq!(
+            pending_restart_state(&same, available.clone(), supported),
+            PendingRestartState::InSync
+        );
+
+        let mut unknown = machine.clone();
+        unknown.recover(Timestamp::from_millis(10)).unwrap();
+        let unknown_state = pending_restart_state(&unknown, available.clone(), supported);
+        assert!(!unknown_state.can_restart_apply());
+        assert!(
+            unknown_state
+                .reason()
+                .unwrap_or_default()
+                .contains("待确认")
+        );
+
+        let generation = machine.session_generation().unwrap();
+        let mut stopped = unknown;
+        stopped
+            .observe(
+                &taovm_domain::EngineObservation::from_engine(
+                    taovm_domain::EngineState::Stopped,
+                    generation,
+                    "test-engine",
+                ),
+                Timestamp::from_millis(11),
+            )
+            .unwrap();
+        let inactive = pending_restart_state(&stopped, available, supported);
+        assert!(!inactive.can_restart_apply());
+        assert!(inactive.reason().unwrap_or_default().contains("已关机"));
+        assert!(!config_editor_belongs_to(
+            Some(machine.id()),
+            MachineId::new_v4()
+        ));
+        assert!(config_editor_belongs_to(Some(machine.id()), machine.id()));
+        assert!(!config_editor_belongs_to(None, machine.id()));
+
+        // 三方向合并：未改过的旧输入采用新权威值，用户改过的输入（含暂未校验通过
+        // 的文本）保留，避免重启成功后的旧输入把已应用字段改回旧值。
+        assert_eq!(rebase_draft_value("16", "16", "32"), "32");
+        assert_eq!(rebase_draft_value("8", "6", "8"), "6");
+        assert_eq!(rebase_draft_value("8", "abc", "8"), "abc");
+        assert_eq!(rebase_draft_value("8", "8", "12"), "12");
     }
 
     /// 热更新说明只能由领域生效时机推导，且四个分类都要真实存在。

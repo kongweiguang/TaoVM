@@ -66,9 +66,9 @@ use std::{
     time::Duration,
 };
 use taovm_application::{
-    ControlChannelState, ControlHostSnapshot, HostShortcut, LoadIssue, LocalControlHost,
-    RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry, WorkbenchBackend,
-    WorkbenchPreferences, suggested_file_name,
+    CancelToken, ControlChannelState, ControlHostSnapshot, HostShortcut, LoadIssue,
+    LocalControlHost, RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry,
+    WorkbenchBackend, WorkbenchPreferences, suggested_file_name,
 };
 use taovm_domain::{GuestFamily, HostPlatform, Machine, MachineId};
 
@@ -228,6 +228,15 @@ struct RenameState {
     _subscription: Subscription,
 }
 
+/// 一次正在进行的“重启并应用”后台任务。
+///
+/// 取消令牌只在关机确认后、下一次启动前被应用层检查；`busy` 仍占用全局单写者
+/// 槽位，防止同一时间再发起保存/关机/第二次重启。字段只留内存，不持久化。
+struct PendingApplyState {
+    machine_id: MachineId,
+    cancel: CancelToken,
+}
+
 /// Non-blocking success/info toast. Errors stay in the page where the action
 /// failed; they are not auto-dismissed.
 struct Toast {
@@ -381,6 +390,8 @@ pub struct Workbench {
     /// 被点击的按钮会因结果变化而被移除或变灰，焦点留在已卸载的控件上会让
     /// 下一次 Tab 从窗口根重新开始，失去“保存后接着改”的键盘路径。
     config_focus_pending: bool,
+    /// 正在执行的重启并应用任务及其取消令牌。
+    pending_apply: Option<PendingApplyState>,
     installation: installation::InstallationPanel,
     /// Ubuntu 安装/试用面板；事实都来自应用层状态，界面不自行推断。
     ubuntu: ubuntu::UbuntuPanel,
@@ -756,6 +767,7 @@ impl Workbench {
             config: None,
             config_limits_open: false,
             config_focus_pending: false,
+            pending_apply: None,
             installation: installation::InstallationPanel::default(),
             ubuntu: ubuntu::UbuntuPanel::default(),
             windows: windows::WindowsPanel::default(),
@@ -2677,13 +2689,13 @@ impl Workbench {
 
     /// Retry the action attached to the inline error. Only actions that are safe
     /// to repeat are offered.
-    fn retry(&mut self, action: RetryAction, _window: &mut Window, cx: &mut Context<Self>) {
+    fn retry(&mut self, action: RetryAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             RetryAction::ReloadMachines => {
                 let preferred = self.selected;
                 self.reload_machines(cx, preferred);
             }
-            RetryAction::SaveConfig => self.save_config(cx),
+            RetryAction::SaveConfig => self.save_config(window, cx),
         }
     }
 }

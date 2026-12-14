@@ -1589,6 +1589,98 @@ impl WorkbenchBackend for ManagerBackend {
         result
     }
 
+    /// 转发真实引擎消费的下次启动字段（按来宾家族区分），供工作台列出/拦截未支持字段。
+    fn supported_pending_fields(&self) -> &'static [ConfigField] {
+        self.service.supported_pending_fields()
+    }
+
+    /// 按来宾家族转发家庭级消费契约；Ubuntu 与 macOS 的引擎字段集合不同。
+    fn supported_pending_fields_for(
+        &self,
+        guest: taovm_domain::GuestProfile,
+    ) -> &'static [ConfigField] {
+        self.service.supported_pending_fields_for(guest)
+    }
+
+    /// 关机前的完整启动预检。
+    ///
+    /// 复用与真正重启相同的快照/克隆/安装互斥门禁和引擎深度预检，但不关机、
+    /// 不写状态、不启动进程；失败时虚拟机与待应用配置保持不变。
+    fn preflight_restart_apply(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        expected_generation: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), ServiceError> {
+        self.ensure_no_snapshot_run(id, "重启并应用配置")?;
+        self.ensure_clone_complete(id, "重启并应用配置")?;
+        self.ensure_no_install_session(id, "重启并应用配置")?;
+        self.ensure_not_ubuntu_starting(id, "重启并应用配置")?;
+        self.service.preflight_restart_and_apply_pending(
+            id,
+            expected_revision,
+            expected_generation,
+            cancel,
+        )
+    }
+
+    /// 重启并应用待生效配置。
+    ///
+    /// 先套用与启动相同的快照/克隆/安装/Ubuntu 启动标记门禁，避免关机后才发现
+    /// 无法重新启动；修订、代次、有效差异、引擎消费字段、完整启动预检与取消检查
+    /// 由应用用例统一完成。失败或取消后待应用配置仍保留；停机路径按旧代次收敛
+    /// 来宾通道，成功则按新代次重新收敛且不覆盖原始失败原因。
+    fn restart_and_apply_pending(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        expected_generation: u64,
+        cancel: &CancelToken,
+    ) -> Result<StartResult, ServiceError> {
+        let result = (|| -> Result<StartResult, ServiceError> {
+            self.ensure_no_snapshot_run(id, "重启并应用配置")?;
+            self.ensure_clone_complete(id, "重启并应用配置")?;
+            self.ensure_no_install_session(id, "重启并应用配置")?;
+            self.ensure_not_ubuntu_starting(id, "重启并应用配置")?;
+            let result = self.service.restart_and_apply_pending(
+                id,
+                expected_revision,
+                expected_generation,
+                Self::holder()?,
+                cancel,
+            );
+            match result {
+                Ok(started) => {
+                    self.reconcile_guest_generation(id);
+                    Ok(started)
+                }
+                Err(error) => {
+                    if self.machine_running_state(id) == Some(false)
+                        && let Err(cleanup) = self.ensure_guest_reconciled(id)
+                    {
+                        let base_hint = error
+                            .hint()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| "待应用配置仍会保留".to_owned());
+                        return Err(error.with_hint(format!(
+                            "{base_hint}；来宾通道未能关闭：{}",
+                            cleanup.message()
+                        )));
+                    }
+                    Err(error)
+                }
+            }
+        })();
+        self.record_activity_result(
+            id,
+            ActivityKind::PowerRestarted,
+            ActivityKind::PowerFailed,
+            &result,
+        );
+        result
+    }
+
     /// Reconcile with the engine; no engine means a structured unavailable error.
     ///
     /// 观测到运行/暂停后会按代次收敛互通：重开后旧代次的监听必须关掉，但当前

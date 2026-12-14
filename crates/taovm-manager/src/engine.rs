@@ -23,6 +23,7 @@
 //! 都发生在引擎监督线程里，回调见 [`RunTerminationListener`]。这条路径不依赖界面
 //! 刷新，也不依赖仓储里的持久会话属性。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use taovm_application::{
@@ -32,17 +33,52 @@ use taovm_application::{
 };
 use taovm_domain::{
     CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
-    EngineObservation, EngineState, FirmwareSelection, GuestArch, GuestFamily, GuestProfile,
-    HostPlatform, MachineId, MachineSpec, NetworkMode, RuntimeLock,
+    ConfigField, EngineObservation, EngineState, FirmwareSelection, GuestArch, GuestFamily,
+    GuestProfile, HostPlatform, MachineId, MachineSpec, NetworkMode, RuntimeLock,
 };
 use taovm_install::runtime::{
-    ControlHandle, RunObservation, RunRequest, RunStartFailure, RunState, RunTerminalObserver,
-    RuntimeEngine,
+    ControlHandle, RunObservation, RunRequest, RunSessionPhase, RunSessionRecord, RunStartFailure,
+    RunState, RunTerminalObserver, RuntimeEngine,
 };
 
 /// 引擎版本标识；用于能力来源，缺失来源的“可用”会被领域拒绝。
 const ENGINE_NAME: &str = "TaoVM Stambha 运行引擎";
 const ENGINE_VERSION: &str = "preview.3";
+
+/// 可注入的宿主事实探测端口；生产使用 P06 探测加可选 WHPX 临时分区自检，
+/// 测试用人工调度的探测在测量期间触发虚拟机生命周期变化，覆盖真实预检路径。
+type HostFactsProbe = dyn Fn(
+        &std::path::Path,
+        &CancelToken,
+        bool,
+    ) -> Result<taovm_restore::preflight::HostFacts, ServiceError>
+    + Send
+    + Sync;
+
+/// 读取当前控制句柄与持久化运行记录的端口；生产走 RuntimeEngine，测试可人工调度。
+type SessionFactsProbe =
+    dyn Fn(MachineId) -> (ControlHandle, Option<RunSessionRecord>) + Send + Sync;
+
+/// 真实进程身份探测端口；必须返回 PID + 启动时间，不能以 PID 存在冒充同一进程。
+type ProcessIdentityProbe = dyn Fn(u32) -> taovm_stambha::process::ProcessProbe + Send + Sync;
+
+/// 当前正常运行引擎真正消费的下次启动字段。
+///
+/// 只列进入 `RunRequest` 与启动计划的字段：CPU 与内存。磁盘容量、显示、共享、
+/// Tools、网络与端口转发没有被 `RunRequest` 消费（部分由持久化 P04 投影驱动，
+/// 待生效投影尚未写回时会使用旧值），因此不能在这里宣称支持并在启动后提交。
+const SUPPORTED_PENDING_FIELDS: &[ConfigField] = &[ConfigField::CpuCount, ConfigField::MemoryMib];
+
+/// Ubuntu x86_64 下一次启动由 `preview_ubuntu_launch`/启动快照真正消费的字段。
+///
+/// 受限 Tools 通道只属于 Ubuntu Continue 路径；不能因为 macOS 引擎不消费它而在
+/// 运行中拒绝保存，否则既有 Ubuntu Continue+Tools 权限会被误删。
+const UBUNTU_SUPPORTED_PENDING_FIELDS: &[ConfigField] = &[
+    ConfigField::CpuCount,
+    ConfigField::MemoryMib,
+    ConfigField::GuestTools,
+    ConfigField::UbuntuToolsNetwork,
+];
 
 /// 控制面事实（只影响能力文案，不影响执行门禁）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +103,7 @@ pub trait RunTerminationListener: Send + Sync {
 /// 顺序是刻意的：先废止秘密，再关端口。即使关端口失败（另一个进程持有），
 /// 本次运行对已配对来宾的在途授权也已经不存在；反过来先关端口会留下一个
 /// 仍能用旧秘密重配的窗口。
-pub(crate) struct TerminalBridge {
+struct TerminalBridge {
     authority: Arc<dyn RunSessionAuthority>,
     /// 对装配层的**弱**引用。
     ///
@@ -79,25 +115,29 @@ pub(crate) struct TerminalBridge {
     /// 降级不影响安全：废止授权用的是强引用的 `authority`；只有“关端口”这一步
     /// 需要适配器，而适配器已经析构时端口也已随它释放。
     listener: Weak<dyn RunTerminationListener>,
+    /// 与本进程会话内存预留表共享的句柄；终态回调立即按代次清理，不等 UI observe/stop。
+    session_memory: Arc<Mutex<SessionMemoryTable>>,
 }
 
 impl TerminalBridge {
-    /// 供装配层与回归构造：两个回调端口都必须由调用方提供。
+    /// 供装配层与回归构造：两个回调端口与会话内存预留表都必须由调用方提供。
     ///
     /// 监听者在这里立即被降为弱引用，调用方不靠“记得用 Weak”来避环。
-    pub(crate) fn new(
+    fn new(
         authority: Arc<dyn RunSessionAuthority>,
         listener: Arc<dyn RunTerminationListener>,
+        session_memory: Arc<Mutex<SessionMemoryTable>>,
     ) -> Self {
         Self {
             authority,
             listener: Arc::downgrade(&listener),
+            session_memory,
         }
     }
 }
 
 impl RunTerminalObserver for TerminalBridge {
-    /// 监督线程回调：只做两件短事，不等待、不写盘、不 panic 传播。
+    /// 监督线程回调：只做短事，不等待、不写盘、不 panic 传播。
     ///
     /// 为什么不能声称“不读磁盘”：`terminate` 之后的 `run_terminated` 会走应用层的
     /// 互通用例，而产品实现的凭据端口（`ManagerRunCredentials::state`）会先做一次
@@ -109,6 +149,12 @@ impl RunTerminalObserver for TerminalBridge {
     fn session_terminated(&self, machine_id: uuid::Uuid, generation: u64) {
         let machine = MachineId::from_uuid(machine_id);
         self.authority.terminate(machine, generation);
+        // 终态事实一到就按代次撤销内存预留证据，不依赖之后是否有人 observe/stop；
+        // 旧代次的迟到回调不会清掉更高代次的新记录。
+        self.session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .end_session(machine, generation);
         // 装配层还在就关端口；已经析构就不必：端口随适配器的析构释放。
         if let Some(listener) = self.listener.upgrade() {
             listener.run_terminated(machine, generation);
@@ -122,6 +168,223 @@ struct RunSessionWiring {
     authority: Arc<dyn RunSessionAuthority>,
 }
 
+/// 一条按会话代次绑定的来宾内存预留记录。
+///
+/// `active=false` 表示本次启动请求已经发出（包括不确定/超时返回路径），但仍未由
+/// 受控 Running/Paused 观测确认占用；只有 `active=true` 才可能作为关机后释放证据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionMemoryReservation {
+    memory_mib: u64,
+    active: bool,
+}
+
+/// 按机器与代次维护会话内存预留及终态水位。
+///
+/// 为什么按 `(machine, generation)` 而不是只按机器：旧代次的迟到预留/终态回调
+/// 不能覆盖或清掉新代次记录；同一代次的释放证据必须能与运行记录中的代次精确对应。
+/// 为什么需要终态水位：监督线程可能在 `RuntimeEngine::start` 返回前就结束并触发
+/// 终态回调；若之后才补写预留，就会留下“已结束会话仍占用内存”的幽灵证据。水位
+/// 记录最高已结束代次，拒绝任何迟到或先到的写入，同时允许更高代次的新会话。
+#[derive(Debug, Default)]
+struct SessionMemoryTable {
+    reservations: HashMap<(MachineId, u64), SessionMemoryReservation>,
+    ended_generation: HashMap<MachineId, u64>,
+}
+
+/// 单台机器在某次读取瞬间的会话内存表快照（预留按代次排序，水位原样）。
+///
+/// 预检比较测量前后的完整快照，任何登记/激活/清理/终态水位变化都会被视为
+/// 生命周期变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionMemoryTableSnapshot {
+    reservations: Vec<(u64, u64, bool)>,
+    ended_generation: Option<u64>,
+}
+
+impl SessionMemoryTableSnapshot {
+    /// 该代次是否已被终态水位覆盖。
+    fn is_ended(&self, generation: u64) -> bool {
+        self.ended_generation
+            .is_some_and(|ended| generation <= ended)
+    }
+
+    /// 读取某代次已激活的释放内存。
+    fn active_memory(&self, generation: u64) -> Option<u64> {
+        if self.is_ended(generation) {
+            return None;
+        }
+        self.reservations
+            .iter()
+            .find(|(candidate, _, active)| *candidate == generation && *active)
+            .map(|(_, memory_mib, _)| *memory_mib)
+    }
+}
+
+/// 会话生命周期快照：控制句柄、持久化运行记录、内存表三者一起用于前后比较。
+/// 当前受控会话的真实进程身份/存活证据。
+///
+/// `Live` 必须由系统进程表返回与运行许可记录的 PID **和启动时间**同时一致；
+/// 仅 PID 存在、启动时间缺失/不符、进程表不可用或缺许可均不得视为存活。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionProcessState {
+    /// 没有本进程受控会话需要核验（停机或无控制句柄）。
+    Absent,
+    /// 记录中的 PID 与启动时间均被当前系统进程证明仍是同一个进程。
+    Live { pid: u32, start_time: u64 },
+    /// 进程已不在，或同 PID 的当前进程启动时间不符（旧进程已退出）。
+    Gone,
+    /// 缺少 PID/启动时间、许可矛盾或进程表不可用，无法证明存活。
+    Unverified,
+}
+
+/// 会话生命周期快照：控制句柄、持久化运行记录、真实进程身份/存活与
+/// 内存表预留/终态水位一起用于宿主测量前后的比较。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionLifecycleSnapshot {
+    control: ControlHandle,
+    record: Option<(u64, RunSessionPhase)>,
+    process: SessionProcessState,
+    memory: SessionMemoryTableSnapshot,
+}
+
+impl SessionLifecycleSnapshot {
+    /// 只有同一活跃受控代次仍占用预留且真实进程身份已确认存活时，才返回
+    /// 关机后将释放的内存；未确认/已退出一律不能加回。
+    fn release_mib(&self) -> Option<u64> {
+        if !matches!(self.control, ControlHandle::InProcess) {
+            return None;
+        }
+        if !matches!(self.process, SessionProcessState::Live { .. }) {
+            return None;
+        }
+        let (generation, phase) = self.record?;
+        if phase == RunSessionPhase::Exited {
+            return None;
+        }
+        self.memory.active_memory(generation)
+    }
+
+    /// 给出运行中控制会话的进程/生命周期阻断原因；停机时返回 None。
+    fn process_blocker(&self) -> Option<&'static str> {
+        match self.control {
+            ControlHandle::None => None,
+            ControlHandle::InProcess => match self.process {
+                SessionProcessState::Live { .. } => None,
+                SessionProcessState::Gone => Some(
+                    "检测到运行进程已不在或身份不匹配（可能处于监督线程尚未结算的过渡窗口）；未执行关机，请刷新状态后重试",
+                ),
+                SessionProcessState::Unverified => Some(
+                    "无法确认当前运行进程身份与存活（缺少启动时间、记录矛盾或进程表不可用）；拒绝预检，未执行关机",
+                ),
+                SessionProcessState::Absent => {
+                    Some("当前控制会话缺少可核验的进程身份；拒绝预检，未执行关机")
+                }
+            },
+            ControlHandle::Adopted => {
+                Some("当前进程没有该虚拟机的控制句柄，不能执行重启预检；未执行关机")
+            }
+            ControlHandle::Unconfirmed => {
+                Some("无法确认当前虚拟机是否仍在运行，不能执行重启预检；未执行关机")
+            }
+        }
+    }
+}
+
+impl SessionMemoryTable {
+    /// 某代次是否已有可信终态，迟到的预留/激活都不能越过这个事实。
+    fn is_ended(&self, machine: MachineId, generation: u64) -> bool {
+        self.ended_generation
+            .get(&machine)
+            .is_some_and(|ended| generation <= *ended)
+    }
+
+    /// 在发出真实启动请求前登记实际来宾内存；此时只保持未激活，不能用于预检释放。
+    fn track_launch(&mut self, machine: MachineId, generation: u64, memory_mib: u64) {
+        if self.is_ended(machine, generation) {
+            return;
+        }
+        self.reservations.insert(
+            (machine, generation),
+            SessionMemoryReservation {
+                memory_mib,
+                active: false,
+            },
+        );
+    }
+
+    /// 由启动成功或受控 Running/Paused 观测确认占据内存；已结束/更旧代次拒绝激活。
+    fn activate(&mut self, machine: MachineId, generation: u64) -> bool {
+        if self.is_ended(machine, generation) {
+            self.reservations.remove(&(machine, generation));
+            return false;
+        }
+        match self.reservations.get_mut(&(machine, generation)) {
+            Some(record) => {
+                record.active = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 启动前确认未创建进程时丢弃尚未激活的本次预留。
+    fn discard_launch(&mut self, machine: MachineId, generation: u64) {
+        let key = (machine, generation);
+        if self
+            .reservations
+            .get(&key)
+            .is_some_and(|record| !record.active)
+        {
+            self.reservations.remove(&key);
+        }
+    }
+
+    /// 终态事实到达：记录水位并清掉同代次/更旧代次的预留，旧代次迟到回调不会
+    /// 清掉更高代次的新记录。
+    fn end_session(&mut self, machine: MachineId, generation: u64) {
+        let ended = self.ended_generation.entry(machine).or_insert(0);
+        if generation > *ended {
+            *ended = generation;
+        }
+        self.reservations
+            .retain(|(candidate, candidate_generation), _| {
+                *candidate != machine || *candidate_generation > generation
+            });
+    }
+
+    /// 只清理指定代次的记录（例如无控制句柄的 Adopted 会话），不写终态水位。
+    fn clear_generation(&mut self, machine: MachineId, generation: u64) {
+        self.reservations.remove(&(machine, generation));
+    }
+
+    /// 生成某机器的排序快照，供预检在测量前后比较生命周期是否变化。
+    fn snapshot(&self, machine: MachineId) -> SessionMemoryTableSnapshot {
+        let mut reservations: Vec<(u64, u64, bool)> = self
+            .reservations
+            .iter()
+            .filter(|((candidate, _), _)| *candidate == machine)
+            .map(|((_, generation), record)| (*generation, record.memory_mib, record.active))
+            .collect();
+        reservations.sort_unstable();
+        SessionMemoryTableSnapshot {
+            reservations,
+            ended_generation: self.ended_generation.get(&machine).copied(),
+        }
+    }
+
+    /// 测试辅助：原子读取某代次已激活的释放证据；终态水位或代次不符返回 None。
+    #[cfg(test)]
+    fn active_memory(&self, machine: MachineId, generation: u64) -> Option<u64> {
+        if self.is_ended(machine, generation) {
+            return None;
+        }
+        self.reservations
+            .get(&(machine, generation))
+            .filter(|record| record.active)
+            .map(|record| record.memory_mib)
+    }
+}
+
 /// 工作台运行引擎。`runtime` 也暴露给 Manager 的控制台路由使用。
 pub struct WorkbenchEngine {
     runtime: Arc<RuntimeEngine>,
@@ -129,16 +392,162 @@ pub struct WorkbenchEngine {
     host: HostPlatform,
     /// 装配层注入的授权端口；未注入时任何代次都不被确认（fail closed）。
     run_session: Mutex<Option<RunSessionWiring>>,
+    /// 按会话代次维护的本进程来宾内存预留表。
+    ///
+    /// 为什么需要：重启前预检在旧会话仍在运行时测量系统可用提交内存，旧会话按全额
+    /// 预留的来宾内存会在关机后释放。记录绑定真实启动代次与内存，只有受控会话已
+    /// 确认占用、且运行记录仍显示该代次未退出时才作为释放证据；终态回调立即按代次
+    /// 清理。不会估算或扣除其他进程占用，也不会把未知释放量算成正数。
+    session_memory: Arc<Mutex<SessionMemoryTable>>,
+    /// 宿主事实探测（含可选 WHPX 临时分区自检）；测试可人工调度并在测量期间
+    /// 改变会话生命周期。测量全程不持有 `session_memory` 锁。
+    host_facts_probe: Arc<HostFactsProbe>,
+    /// 读取控制句柄与运行许可记录；测试可人工调度来模拟监督线程过渡窗口。
+    session_facts_probe: Arc<SessionFactsProbe>,
+    /// 进程身份/存活探测；生产使用系统进程表，测试可调度 PID 复用/退出。
+    process_identity_probe: Arc<ProcessIdentityProbe>,
 }
 
 impl WorkbenchEngine {
     /// 绑定一个数据根。不启动任何进程，也不创建目录。
     pub fn new(data_root: PathBuf, host: HostPlatform) -> Self {
+        let runtime = Arc::new(RuntimeEngine::new(data_root.clone()));
+        let runtime_facts = runtime.clone();
+        let session_facts_probe: Arc<SessionFactsProbe> = Arc::new(move |machine| {
+            let uuid = machine.as_uuid();
+            let control = runtime_facts.control_handle(uuid);
+            let record = runtime_facts.session_record(uuid).ok().flatten();
+            (control, record)
+        });
         Self {
-            runtime: Arc::new(RuntimeEngine::new(data_root.clone())),
+            runtime,
             data_root,
             host,
             run_session: Mutex::new(None),
+            session_memory: Arc::new(Mutex::new(SessionMemoryTable::default())),
+            host_facts_probe: Arc::new(|root, cancel, run_partition_check| {
+                crate::restore::probe_host_facts(root, cancel, run_partition_check)
+            }),
+            session_facts_probe,
+            process_identity_probe: Arc::new(taovm_stambha::process::probe_process),
+        }
+    }
+
+    /// 在真实启动请求发出前登记本次投影请求的实际来宾内存（未激活）。
+    fn track_session_launch(&self, machine: MachineId, generation: u64, memory_mib: u64) {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .track_launch(machine, generation, memory_mib);
+    }
+
+    /// 由启动成功或受控 Running/Paused 观测确认该代次正在占用登记的内存。
+    ///
+    /// 返回 false 表示该代次已经结束或没有匹配的启动记录，调用方不能把它当作
+    /// 有效运行会话。恢复/接管只补写原启动请求记录的内存，不猜测新值。
+    fn activate_session_memory(&self, machine: MachineId, generation: u64) -> bool {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .activate(machine, generation)
+    }
+
+    /// 启动明确未创建进程时丢弃尚未激活的预留，避免残留影响后续预检。
+    fn discard_session_launch(&self, machine: MachineId, generation: u64) {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .discard_launch(machine, generation);
+    }
+
+    /// 终态事实（回调/观测/确认退出）按代次清理预留并推进水位。
+    fn mark_session_ended(&self, machine: MachineId, generation: u64) {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .end_session(machine, generation);
+    }
+
+    /// 无控制句柄的 Adopted 会话只清理指定代次，不记终态水位。
+    fn clear_session_memory(&self, machine: MachineId, generation: u64) {
+        self.session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear_generation(machine, generation);
+    }
+
+    /// 生成一次会话生命周期快照（不自耗宿主测量）：控制句柄、持久化运行记录的
+    /// 代次/阶段，以及内存表中该机器的预留与终态水位。
+    ///
+    /// 预检在宿主探测前后各取一次并在完成后比较：测量期间来宾退出、换代会
+    /// 置位终态水位或改变记录时快照必不相等，预检直接拒绝而不是拿旧释放量继续。
+    fn session_lifecycle_snapshot(&self, machine: MachineId) -> SessionLifecycleSnapshot {
+        let table = self
+            .session_memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.session_lifecycle_snapshot_with(&table, machine)
+    }
+
+    /// 在已持有的内存表快照下读取外部事实并组装生命周期快照。
+    ///
+    /// 持锁只覆盖短读取（句柄检查与小型运行记录），绝不跨宿主探测/WHPX 自检
+    /// 等待；终态回调随后被阻塞片刻但不会与快照交错。
+    fn session_lifecycle_snapshot_with(
+        &self,
+        table: &SessionMemoryTable,
+        machine: MachineId,
+    ) -> SessionLifecycleSnapshot {
+        let (control, session_record) = (self.session_facts_probe)(machine);
+        let process = self.capture_process_state(control, session_record.as_ref());
+        let record = session_record
+            .as_ref()
+            .map(|record| (record.generation, record.phase));
+        SessionLifecycleSnapshot {
+            control,
+            record,
+            process,
+            memory: table.snapshot(machine),
+        }
+    }
+
+    /// 依据同一份运行许可记录的 PID + 启动时间核对真实进程身份/存活。
+    ///
+    /// 不以 PID 存在代替真实身份：启动时间缺失/不符、记录阶段已退出却仍存活、
+    /// 许可缺失或探测不可用全部落成 `Unverified`/`Gone`，由预检拒绝。
+    fn capture_process_state(
+        &self,
+        control: ControlHandle,
+        record: Option<&RunSessionRecord>,
+    ) -> SessionProcessState {
+        if !matches!(control, ControlHandle::InProcess) {
+            return SessionProcessState::Absent;
+        }
+        let Some(record) = record else {
+            return SessionProcessState::Unverified;
+        };
+        if record.phase == RunSessionPhase::Exited {
+            return SessionProcessState::Unverified;
+        }
+        let Some(pid) = record.pid else {
+            return SessionProcessState::Unverified;
+        };
+        let Some(expected_start) = record.process_start_time else {
+            return SessionProcessState::Unverified;
+        };
+        match (self.process_identity_probe)(pid) {
+            taovm_stambha::process::ProcessProbe::NotRunning => SessionProcessState::Gone,
+            taovm_stambha::process::ProcessProbe::Unavailable { .. } => {
+                SessionProcessState::Unverified
+            }
+            taovm_stambha::process::ProcessProbe::Running(identity) => match identity.start_time {
+                Some(actual) if actual == expected_start => SessionProcessState::Live {
+                    pid,
+                    start_time: expected_start,
+                },
+                Some(_) => SessionProcessState::Gone,
+                None => SessionProcessState::Unverified,
+            },
         }
     }
 
@@ -155,7 +564,11 @@ impl WorkbenchEngine {
         listener: Arc<dyn RunTerminationListener>,
     ) {
         self.runtime
-            .set_terminal_observer(Arc::new(TerminalBridge::new(authority.clone(), listener)));
+            .set_terminal_observer(Arc::new(TerminalBridge::new(
+                authority.clone(),
+                listener,
+                self.session_memory.clone(),
+            )));
         *self
             .run_session
             .lock()
@@ -271,26 +684,18 @@ impl WorkbenchEngine {
         })
     }
 
-    /// 能力报告：把“这台机器现在能不能启动”写成可复核的结论。
+    /// 计算一次启动能力结论；`run_partition_check` 只在关机前完整启动预检中为 true。
     ///
-    /// 设计约束：只读、不取 recovery 锁、不启动进程、不创建临时分区。探测失败
-    /// 也必须返回报告而不是 `Err`，否则界面只能看到“引擎不可用”，看不到真正的
-    /// 阻断原因。
-    fn capability_report(&self, request: &ProbeRequest) -> CapabilityReport {
-        // 控制面证据是廉价的决定性事实：重开后只有观察权的进程、或未确认许可，
-        // 不能被报成“可暂停/可关机”。先于任何哈希/宿主探测处理，避免慢探测的
-        // 结果覆盖控制事实。
-        match self.runtime.control_handle(request.machine_id.as_uuid()) {
-            ControlHandle::InProcess => {
-                return self.control_report(request, ControlState::InProcess);
-            }
-            ControlHandle::Adopted => return self.control_report(request, ControlState::Adopted),
-            ControlHandle::Unconfirmed => {
-                return self.control_report(request, ControlState::Unconfirmed);
-            }
-            ControlHandle::None => {}
-        }
-        let mut entries = Vec::new();
+    /// 为什么 InProcess 会话也不能跳过这段：持有 QMP 只证明当前进程能控制现在，
+    /// 不证明停机后能按待生效投影重新启动。待生效内存超过可提交内存、WHPX 临时分区
+    /// 自检失败或启动计划不再成立时，必须在关机前给出不可用原因。能力探测（false）
+    /// 保持只读不创建临时分区，但同样检查可提交内存，避免把明显不足的资源报告为可用。
+    fn start_capability_status(
+        &self,
+        request: &ProbeRequest,
+        run_partition_check: bool,
+        cancel: &CancelToken,
+    ) -> CapabilityStatus {
         let mut blockers = Vec::new();
         if !self.host_supported() {
             blockers.push(format!(
@@ -308,18 +713,73 @@ impl WorkbenchEngine {
             ));
         }
         let mut evidence = None;
+        let mut whpx_ready = false;
+        // 测量前只取短生命周期快照，不持有内存表锁去做宿主探测。宿主探测完成
+        // 后重新核验仍是同一活跃受控代次；期间退出/换代/被接管则拒绝且不关机。
+        let before_session = self.session_lifecycle_snapshot(request.machine_id);
+        if let Some(reason) = before_session.process_blocker() {
+            blockers.push(reason.to_owned());
+        }
         if blockers.is_empty() {
-            // 只读宿主事实：WHPX 的 API 与特性状态必须能读到；分区自检是执行前
-            // 的事，不在能力探测里制造副作用。
-            match crate::restore::probe_host_facts(&self.data_root, &CancelToken::new(), false) {
-                Ok(facts) if facts.whpx_api_present == Some(true) => {}
-                Ok(facts) => blockers.push(format!(
-                    "WHPX 尚未确认可用：{}",
-                    facts.note.clone().unwrap_or_else(|| {
-                        "宿主探测未报告 Windows Hypervisor Platform".to_owned()
-                    })
-                )),
-                Err(error) => blockers.push(format!("宿主探测未完成：{}", error.message())),
+            let probe_result =
+                (self.host_facts_probe)(&self.data_root, cancel, run_partition_check);
+            let after_session = self.session_lifecycle_snapshot(request.machine_id);
+            if after_session.process != before_session.process {
+                let reason = match after_session.process {
+                    SessionProcessState::Gone => {
+                        "预检期间运行进程已退出或身份不符（可能处于监督线程尚未结算的过渡窗口）；未执行关机，请刷新状态后重试"
+                    }
+                    SessionProcessState::Unverified => {
+                        "预检期间无法确认运行进程身份与存活；拒绝预检，未执行关机，请刷新状态后重试"
+                    }
+                    _ => {
+                        "预检期间虚拟机运行生命周期已变化（可能已退出、重启或被接管）；未执行关机，请刷新状态后重试"
+                    }
+                };
+                blockers.push(reason.to_owned());
+            } else if after_session != before_session {
+                blockers.push(
+                    "预检期间虚拟机运行生命周期已变化（可能已退出、重启或被接管）；未执行关机，请刷新状态后重试"
+                        .to_owned(),
+                );
+            } else {
+                match probe_result {
+                    Ok(facts) => {
+                        let whpx_api = facts.whpx_api_present == Some(true);
+                        if !whpx_api {
+                            blockers.push(format!(
+                                "WHPX 尚未确认可用：{}",
+                                facts.note.clone().unwrap_or_else(|| {
+                                    "宿主探测未报告 Windows Hypervisor Platform".to_owned()
+                                })
+                            ));
+                        }
+                        if run_partition_check {
+                            whpx_ready = whpx_api
+                                && facts.whpx_partition_passed == Some(true)
+                                && facts.whpx_partition_released;
+                            if whpx_api && !whpx_ready {
+                                let detail = facts
+                                    .whpx_partition_detail
+                                    .clone()
+                                    .or_else(|| facts.note.clone())
+                                    .unwrap_or_else(|| {
+                                        "临时 WHPX 分区未创建、未通过或未释放".to_owned()
+                                    });
+                                blockers.push(format!("WHPX 临时分区自检未通过：{detail}"));
+                            }
+                        }
+                        let released_mib = before_session.release_mib().unwrap_or(0);
+                        if let Some(reason) = memory_blocker_with_release(
+                            facts.commit_available_mib,
+                            released_mib,
+                            request.spec.memory_mib,
+                        ) {
+                            blockers.push(reason);
+                        }
+                    }
+                    Err(error) => blockers.push(format!("宿主探测未完成：{}", error.message())),
+                }
             }
         }
         if blockers.is_empty() {
@@ -328,8 +788,7 @@ impl WorkbenchEngine {
                 0,
                 &request.spec,
                 &request.runtime,
-                // 预检不把 WHPX 当作已确认；每次启动前会重新确认。
-                false,
+                whpx_ready,
             );
             match run {
                 None => blockers.push(
@@ -347,20 +806,66 @@ impl WorkbenchEngine {
                     }
                 },
             }
+            // 启动计划预检期间也可能发生终态/换代；最终返回前再核验一次。
+            if blockers.is_empty()
+                && self.session_lifecycle_snapshot(request.machine_id) != before_session
+            {
+                blockers.push(
+                    "预检期间虚拟机运行生命周期已变化（可能已退出、重启或被接管）；未执行关机，请刷新状态后重试"
+                        .to_owned(),
+                );
+            }
         }
-
-        let start_status = match (&evidence, blockers.is_empty()) {
+        match (&evidence, blockers.is_empty()) {
             (Some(evidence), true) => CapabilityStatus::available(evidence.clone())
                 .unwrap_or(CapabilityStatus::Unverified),
             _ => CapabilityStatus::unavailable(
                 blockers.join("；"),
                 Some("完成全新安装并保持运行时/固件绑定不变后再启动".to_owned()),
             ),
-        };
-        entries.push(CapabilityEntry {
+        }
+    }
+
+    /// 组装带引擎来源的能力报告；来源失败时退回未验证而不是伪造可用。
+    fn report_from_entries(
+        &self,
+        request: &ProbeRequest,
+        entries: Vec<CapabilityEntry>,
+    ) -> CapabilityReport {
+        let source = CapabilitySource::new(ENGINE_NAME, ENGINE_VERSION)
+            .map(|source| source.with_runtime(request.runtime.runtime));
+        match source {
+            Ok(source) => CapabilityReport::from_engine(source, entries)
+                .unwrap_or_else(|_| CapabilityReport::unverified()),
+            Err(_) => CapabilityReport::unverified(),
+        }
+    }
+
+    /// 能力报告：把“这台机器现在能不能启动”写成可复核的结论。
+    ///
+    /// 设计约束：只读、不取 recovery 锁、不启动进程、不创建临时分区（完整分区自检
+    /// 只在显式 `preflight_start` 与真正启动时执行）。即使本进程持有运行中会话的 QMP
+    /// 句柄，也不把启动能力短路标成可用：启动能力必须根据本次待生效投影重新核对，
+    /// 否则界面会拿过期的“可启动”报告允许先关机再失败。
+    fn capability_report(&self, request: &ProbeRequest) -> CapabilityReport {
+        match self.runtime.control_handle(request.machine_id.as_uuid()) {
+            ControlHandle::InProcess => {
+                let start = self.start_capability_status(request, false, &CancelToken::new());
+                return self.control_report(request, ControlState::InProcess, Some(start));
+            }
+            ControlHandle::Adopted => {
+                return self.control_report(request, ControlState::Adopted, None);
+            }
+            ControlHandle::Unconfirmed => {
+                return self.control_report(request, ControlState::Unconfirmed, None);
+            }
+            ControlHandle::None => {}
+        }
+        let start_status = self.start_capability_status(request, false, &CancelToken::new());
+        let mut entries = vec![CapabilityEntry {
             id: CapabilityId::MachineStart,
             status: start_status.clone(),
-        });
+        }];
         // 暂停/继续/关机与启动共用同一路 QMP 会话；启动闸门通过才可能控制。
         for id in [CapabilityId::MachinePause, CapabilityId::MachineStop] {
             let status = match &start_status {
@@ -375,27 +880,29 @@ impl WorkbenchEngine {
             };
             entries.push(CapabilityEntry { id, status });
         }
-        let source = CapabilitySource::new(ENGINE_NAME, ENGINE_VERSION)
-            .map(|source| source.with_runtime(request.runtime.runtime));
-        match source {
-            Ok(source) => CapabilityReport::from_engine(source, entries)
-                .unwrap_or_else(|_| CapabilityReport::unverified()),
-            Err(_) => CapabilityReport::unverified(),
-        }
+        self.report_from_entries(request, entries)
     }
 
     /// 基于控制面事实的报告：明确区分“本进程能控制”与“只能观察”。
     ///
     /// 为什么不用“启动证据”推导暂停/关机：启动能力描述的是引擎能力，而重开后
     /// 一个仍在运行的 QEMU 可能没有控制句柄；把两者绑在一起会让界面在关机必失败
-    /// 时仍然放行按钮。
-    fn control_report(&self, request: &ProbeRequest, state: ControlState) -> CapabilityReport {
+    /// 时仍然放行按钮。InProcess 时启动能力使用外部提供的真实启动预检结论，控制
+    /// 能力才由本进程持有 QMP 会话推导。
+    fn control_report(
+        &self,
+        request: &ProbeRequest,
+        state: ControlState,
+        start_override: Option<CapabilityStatus>,
+    ) -> CapabilityReport {
         let (start, control) = match state {
             ControlState::InProcess => (
-                CapabilityStatus::available(
-                    "本进程持有这台机器的 QMP 会话；启动由状态机按状态拒绝",
-                )
-                .unwrap_or(CapabilityStatus::Unverified),
+                start_override.unwrap_or_else(|| {
+                    CapabilityStatus::unavailable(
+                        "启动能力尚未通过检查",
+                        Some("刷新能力后再启动".to_owned()),
+                    )
+                }),
                 CapabilityStatus::available(
                     "本进程持有同一路 QMP 会话，暂停/继续/重启/关机可以执行",
                 )
@@ -438,13 +945,7 @@ impl WorkbenchEngine {
                 status: control.clone(),
             });
         }
-        let source = CapabilitySource::new(ENGINE_NAME, ENGINE_VERSION)
-            .map(|source| source.with_runtime(request.runtime.runtime));
-        match source {
-            Ok(source) => CapabilityReport::from_engine(source, entries)
-                .unwrap_or_else(|_| CapabilityReport::unverified()),
-            Err(_) => CapabilityReport::unverified(),
-        }
+        self.report_from_entries(request, entries)
     }
 }
 
@@ -488,9 +989,43 @@ impl EngineGateway for WorkbenchEngine {
         }
     }
 
+    /// 当前正常运行引擎只把 CPU 与内存放入实际启动请求；其他“下次启动”字段
+    /// 不能被宣称为已应用。
+    fn supported_pending_fields(&self) -> &'static [ConfigField] {
+        SUPPORTED_PENDING_FIELDS
+    }
+
+    /// Ubuntu x64 的外部引擎按启动快照消费 CPU/内存/受限 Tools 字段；
+    /// 其它家族保持 macOS 正常运行引擎的消费范围。
+    fn supported_pending_fields_for(&self, guest: GuestProfile) -> &'static [ConfigField] {
+        if guest.family == GuestFamily::Linux && guest.arch == GuestArch::X86_64 {
+            UBUNTU_SUPPORTED_PENDING_FIELDS
+        } else {
+            SUPPORTED_PENDING_FIELDS
+        }
+    }
+
     /// 机器级能力探测；失败也返回报告（见 [`Self::capability_report`]）。
     fn probe(&self, request: &ProbeRequest) -> Result<CapabilityReport, EngineError> {
         Ok(self.capability_report(request))
+    }
+
+    /// 关机前的完整启动预检：执行与 start 相同的宿主事实（含临时 WHPX 分区
+    /// 自检）、可提交内存、运行时/固件/启动计划检查，但不写启动许可、不 spawn。
+    /// 运行中会话的 QMP 句柄不能作为可重启证据，本方法独立评估待生效投影。
+    fn preflight_start(
+        &self,
+        request: &ProbeRequest,
+        cancel: &CancelToken,
+    ) -> Result<CapabilityReport, EngineError> {
+        let status = self.start_capability_status(request, true, cancel);
+        Ok(self.report_from_entries(
+            request,
+            vec![CapabilityEntry {
+                id: CapabilityId::MachineStart,
+                status,
+            }],
+        ))
     }
 
     /// 启动已安装到 `Ready` 的机器。
@@ -532,14 +1067,43 @@ impl EngineGateway for WorkbenchEngine {
             )
             .with_hint("恢复安装时的固件绑定，或重新准备这台机器"));
         };
-        let report = self
+        // 在发出真实启动请求前记录本次实际内存请求（尚未激活）；即使引擎进入
+        // 超时/不确定错误路径，后续观测恢复 Running 时仍能按同一代次补齐证据。
+        self.track_session_launch(
+            request.machine_id,
+            request.generation,
+            request.spec.memory_mib,
+        );
+        let report = match self
             .runtime
             .start(&run, taovm_install::InstallCancelToken::new())
-            .map_err(map_start_failure)?;
+        {
+            Ok(report) => report,
+            Err(failure) => {
+                let may_have_started = failure.may_have_started;
+                let error = map_start_failure(failure);
+                if !may_have_started {
+                    self.discard_session_launch(request.machine_id, request.generation);
+                }
+                return Err(error);
+            }
+        };
         // 启动成功 = 进程已 spawn、QMP 已握手、代次已固定，且控制句柄就在本进程里；
         // 这正是“受控且存活”的定义，因此在这里确认代次，配对此后才能签发秘密。
-        // 但确认可能被拒绝（该代次在返回前已终止），那时不能把 Running 报给上层。
-        self.confirm_start_live(request.machine_id, report.generation)?;
+        // 但确认可能被拒绝（该代次在返回前已终止），那时不能把 Running 报给上层，
+        // 也不能保留任何可被预检误用的释放证据。
+        if let Err(error) = self.confirm_start_live(request.machine_id, report.generation) {
+            self.mark_session_ended(request.machine_id, report.generation);
+            return Err(error);
+        }
+        if !self.activate_session_memory(request.machine_id, report.generation) {
+            self.mark_session_ended(request.machine_id, report.generation);
+            return Err(engine_error(
+                EngineErrorCode::Unverified,
+                "运行代次在启动确认前已结束",
+                Some("刷新状态让引擎观察后结算；不要用这个代次开始配对".to_owned()),
+            ));
+        }
         Ok(EngineObservation::from_engine(
             EngineState::Running,
             report.generation,
@@ -566,9 +1130,11 @@ impl EngineGateway for WorkbenchEngine {
                 } else {
                     EngineState::Crashed
                 };
-                // 引擎确认的退出事实（正常关机或崩溃）：本次运行的授权到此结束。
+                // 引擎确认的退出事实（正常关机或崩溃）：本次运行的授权到此结束，
+                // 同时按代次清理本代会话的内存预留记录，避免影响后续预检。
                 // 与异步终态回调重复调用也是幂等的：`terminate` 只清同代次。
                 self.terminate(request.machine_id, request.generation);
+                self.mark_session_ended(request.machine_id, request.generation);
                 Ok(
                     EngineObservation::from_engine(state, request.generation, ENGINE_NAME)
                         .with_detail(format!(
@@ -635,8 +1201,22 @@ impl EngineGateway for WorkbenchEngine {
         //   运行会继续持有配对能力。
         if self.confirmed_survives(request.machine_id, &observed.state) {
             self.confirm_live(request.machine_id, observed.generation);
+            // 恢复/接管确认 Running/Paused 时按原启动请求代次补齐激活；如果启动
+            // 返回路径曾经不确定或超时，预检不会漏掉真实占用中的内存。
+            self.activate_session_memory(request.machine_id, observed.generation);
         } else if !matches!(observed.state, RunState::Starting) {
             self.terminate(request.machine_id, observed.generation);
+            match observed.state {
+                RunState::Exited(_) | RunState::Unverified => {
+                    self.mark_session_ended(request.machine_id, observed.generation);
+                }
+                RunState::Running | RunState::Paused => {
+                    // Adopted 会话没有本进程控制句柄，不能作为释放证据；只清理
+                    // 同代次记录，不把它写成终态水位。
+                    self.clear_session_memory(request.machine_id, observed.generation);
+                }
+                _ => {}
+            }
         }
         observation_from(observed)
     }
@@ -700,13 +1280,34 @@ fn map_observe_failure(error: taovm_restore::Error) -> EngineError {
 /// 只比较已测得的 commit 可用量；未测得（None）时不假装足够，也不据此拒绝——
 /// 真实分配会由 QEMU 的启动失败提供证据，且不能让 P06 探测缺口变成新的阻断。
 fn memory_blocker(commit_available_mib: Option<u64>, requested_mib: u64) -> Option<String> {
+    memory_blocker_with_release(commit_available_mib, 0, requested_mib)
+}
+
+/// 重启前预检的提交内存判断：只加回本机当前受控会话在关机后将释放的已记录预留。
+///
+/// 为什么不能直接拿当前 `commit_available` 比较：运行中 QEMU 已按全额预留来宾内存，
+/// 这部分仍在系统可用提交之外，却会在停机后释放。这里只使用本进程成功启动时记录
+/// 的来宾内存作为释放量，不估算、不扣除其他进程占用，也不根据宿主总量推算可用量；
+/// 当前可用内存未测得时保持不阻断（与真实启动一致，由 QEMU 分配结果给出证据）。
+fn memory_blocker_with_release(
+    commit_available_mib: Option<u64>,
+    released_by_current_session_mib: u64,
+    requested_mib: u64,
+) -> Option<String> {
     let available = commit_available_mib?;
-    if requested_mib <= available {
+    let after_release = available.saturating_add(released_by_current_session_mib);
+    if requested_mib <= after_release {
         return None;
     }
-    Some(format!(
-        "宿主可提交内存不足：来宾需要 {requested_mib} MiB，当前可用约 {available} MiB"
-    ))
+    if released_by_current_session_mib > 0 {
+        Some(format!(
+            "宿主可提交内存不足：来宾需要 {requested_mib} MiB，关机后预计可用约 {after_release} MiB（当前可用约 {available} MiB，加上本机当前会话将释放约 {released_by_current_session_mib} MiB）"
+        ))
+    } else {
+        Some(format!(
+            "宿主可提交内存不足：来宾需要 {requested_mib} MiB，当前可用约 {available} MiB"
+        ))
+    }
 }
 
 /// 引擎错误 → 服务错误。用于 Manager 自己的入口（例如放弃未确认运行），
@@ -798,7 +1399,127 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use taovm_domain::{
+        FirmwareDigests, MachineName, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor,
+        RuntimeId, RuntimeKind, RuntimeVersion, Sha256Hex, Timestamp,
+    };
     use taovm_install::Error;
+    use taovm_restore::preflight::HostFacts;
+
+    /// 构造合法 macOS ARM64 探针请求；仅用于不触达真实运行目录的预检路径测试。
+    fn scheduled_probe_request(machine: MachineId) -> ProbeRequest {
+        let spec = MachineSpec::new(
+            MachineName::parse("生命周期预检").unwrap(),
+            GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+        )
+        .with_memory_mib(16_384);
+        let digest = |seed: &str| Sha256Hex::parse(&seed.repeat(64)).unwrap();
+        let descriptor = RuntimeDescriptor {
+            id: RuntimeId::new_v4(),
+            kind: RuntimeKind::Stambha,
+            version: RuntimeVersion::parse("preview.3").unwrap(),
+            build: "test".to_owned(),
+            api: RuntimeApiVersion::parse("0.1.0").unwrap(),
+            channel: RuntimeChannel::Alpha,
+            manifest_sha256: digest("a"),
+            install_rel: "stambha/preview.3".to_owned(),
+            verified: true,
+            registered_at: Timestamp::from_millis(1),
+        };
+        let runtime = RuntimeLock::pin(
+            &descriptor,
+            FirmwareSelection::RuntimeDefault,
+            FirmwareDigests {
+                edk2_code: digest("b"),
+                edk2_vars: Some(digest("c")),
+                boot_efi: Some(digest("d")),
+            },
+            Timestamp::from_millis(2),
+        )
+        .unwrap();
+        ProbeRequest {
+            machine_id: machine,
+            spec,
+            runtime,
+        }
+    }
+
+    /// 构造测试运行许可记录；字段必须与实际启动许可同形。
+    fn scheduled_session_record(
+        machine: MachineId,
+        generation: u64,
+        pid: Option<u32>,
+        process_start_time: Option<u64>,
+        phase: RunSessionPhase,
+    ) -> RunSessionRecord {
+        let record_time = taovm_restore::time::Timestamp::now();
+        RunSessionRecord {
+            schema_version: 1,
+            machine_id: machine.as_uuid(),
+            generation,
+            phase,
+            permit_id: uuid::Uuid::new_v4(),
+            pid,
+            process_start_time,
+            qemu_args_sha256: "a".repeat(64),
+            runtime_manifest_sha256: "b".repeat(64),
+            engine_sha256: "c".repeat(64),
+            console_device: Some("test".to_owned()),
+            started_at: record_time.clone(),
+            updated_at: record_time,
+            exit_reason: None,
+            exit_code: None,
+            exit_success: None,
+            note: None,
+            port_forwards: Vec::new(),
+            port_check_passed: false,
+        }
+    }
+
+    /// 用注入的宿主探测、会话事实和进程探测构造引擎，覆盖实际 preflight_start 路径。
+    fn scheduled_probe_engine_with_facts(
+        table: Arc<Mutex<SessionMemoryTable>>,
+        host_probe: Arc<HostFactsProbe>,
+        session_facts: Arc<SessionFactsProbe>,
+        process_probe: Arc<ProcessIdentityProbe>,
+    ) -> WorkbenchEngine {
+        let root = PathBuf::from(".");
+        WorkbenchEngine {
+            runtime: Arc::new(RuntimeEngine::new(root.clone())),
+            data_root: root,
+            host: HostPlatform::WindowsX64,
+            run_session: Mutex::new(None),
+            session_memory: table,
+            host_facts_probe: host_probe,
+            session_facts_probe: session_facts,
+            process_identity_probe: process_probe,
+        }
+    }
+
+    /// 默认无活动控制会话的调度引擎；需要真实控制证据的用例使用带事实版本。
+    fn scheduled_probe_engine(
+        table: Arc<Mutex<SessionMemoryTable>>,
+        probe: Arc<HostFactsProbe>,
+    ) -> WorkbenchEngine {
+        scheduled_probe_engine_with_facts(
+            table,
+            probe,
+            Arc::new(|_| (ControlHandle::None, None)),
+            Arc::new(|_| taovm_stambha::process::ProcessProbe::NotRunning),
+        )
+    }
+
+    /// 人工调度探测返回的宿主事实：默认 WHPX 自检通过、可提交内存由用例指定。
+    fn scheduled_host_facts(commit_available_mib: Option<u64>, whpx_api: bool) -> HostFacts {
+        HostFacts {
+            commit_available_mib,
+            whpx_api_present: Some(whpx_api),
+            whpx_partition_passed: Some(true),
+            whpx_partition_released: true,
+            source: "人工调度宿主探测".to_owned(),
+            ..HostFacts::default()
+        }
+    }
 
     /// 记录调用顺序的授权端口替身。
     #[derive(Default)]
@@ -866,7 +1587,11 @@ mod tests {
         let authority = Arc::new(RecordingAuthority::default());
         let dropped = Arc::new(AtomicBool::new(false));
         let listener = Arc::new(DropFlagListener(dropped.clone()));
-        let bridge = TerminalBridge::new(authority.clone(), listener.clone());
+        let bridge = TerminalBridge::new(
+            authority.clone(),
+            listener.clone(),
+            Arc::new(Mutex::new(SessionMemoryTable::default())),
+        );
         drop(listener);
 
         assert!(
@@ -931,7 +1656,11 @@ mod tests {
             terminated: Mutex::new(Vec::new()),
             order: order.clone(),
         });
-        let bridge = TerminalBridge::new(authority.clone(), listener.clone());
+        let bridge = TerminalBridge::new(
+            authority.clone(),
+            listener.clone(),
+            Arc::new(Mutex::new(SessionMemoryTable::default())),
+        );
 
         RunTerminalObserver::session_terminated(&bridge, machine.as_uuid(), 5);
 
@@ -960,6 +1689,30 @@ mod tests {
         assert!(!engine.confirmed_survives(machine, &RunState::Paused));
     }
 
+    /// 正常运行引擎只把实际进入 RunRequest 的 CPU/内存声明为可应用的待生效
+    /// 字段，不能把磁盘、显示、共享、Tools、网络或端口转发冒用为已支持。
+    #[test]
+    fn pending_support_contract_only_claims_consumed_fields() {
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        assert_eq!(
+            engine.supported_pending_fields(),
+            &[ConfigField::CpuCount, ConfigField::MemoryMib]
+        );
+        for unsupported in [
+            ConfigField::DiskGib,
+            ConfigField::Display,
+            ConfigField::Shares,
+            ConfigField::GuestTools,
+            ConfigField::Network,
+            ConfigField::PortForwards,
+        ] {
+            assert!(
+                !engine.supported_pending_fields().contains(&unsupported),
+                "{unsupported:?} is not consumed by RunRequest"
+            );
+        }
+    }
+
     /// 资源不足必须在启动前阻断；未测得的 commit 不能当成不足。
     #[test]
     fn memory_blocker_only_uses_measured_commit() {
@@ -974,6 +1727,456 @@ mod tests {
             memory_blocker(None, 64 * 1024).is_none(),
             "a missing commit measurement must not block a real start attempt"
         );
+    }
+
+    /// 重启预检只加回本机当前会话将释放的预留内存；其他进程占用仍计入当前可用
+    /// 内存的缺口，不能被忽略或按宿主总量重算。
+    #[test]
+    fn memory_blocker_for_restart_credits_only_current_session_release() {
+        // 32 GB 宿主上 16 GB 来宾运行、当前仅余 8 GB 可用：内存不变的重启应可通过。
+        assert!(memory_blocker_with_release(Some(8_192), 16_384, 16_384).is_none());
+        // 提高到 32 GB 时 8 + 16 = 24 GB 仍不足，不能因为关机就误放行。
+        assert!(
+            memory_blocker_with_release(Some(8_192), 16_384, 32_768)
+                .unwrap_or_default()
+                .contains("不足")
+        );
+        // 恰好落在释放后的边界上可以通过。
+        assert!(memory_blocker_with_release(Some(8_192), 16_384, 24_576).is_none());
+        // 没有本机可释放会话时，其他进程占用必须继续形成阻断。
+        assert!(
+            memory_blocker_with_release(Some(4_096), 0, 8_192)
+                .unwrap_or_default()
+                .contains("不足")
+        );
+        assert!(memory_blocker_with_release(Some(0), 0, 512).is_some());
+        assert!(memory_blocker_with_release(None, 16_384, 65_536).is_none());
+    }
+
+    /// 启动前登记的预留只有激活且代次匹配才算占用证据；未激活、已结束或没有
+    /// 受控运行记录时预检不得把释放量加回。
+    #[test]
+    fn session_memory_reservation_requires_active_matching_generation() {
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        let machine = MachineId::new_v4();
+        engine.track_session_launch(machine, 7, 16_384);
+        {
+            let table = engine.session_memory.lock().unwrap();
+            assert_eq!(table.active_memory(machine, 7), None);
+            assert_eq!(table.active_memory(machine, 8), None);
+        }
+        // 没有真实 RuntimeEngine 句柄/运行记录时，即使表里已激活也不能作为释放量。
+        assert_eq!(
+            engine.session_lifecycle_snapshot(machine).release_mib(),
+            None
+        );
+        assert!(engine.activate_session_memory(machine, 7));
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 7),
+            Some(16_384)
+        );
+        // 未激活的启动失败预留可丢弃，不影响其他机器的已激活记录。
+        let other = MachineId::new_v4();
+        engine.track_session_launch(other, 8, 4_096);
+        engine.discard_session_launch(other, 8);
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(other, 8),
+            None
+        );
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 7),
+            Some(16_384)
+        );
+        // 恢复/观测确认 Running 时对同一代次激活原启动请求记录的内存。
+        let recovered = MachineId::new_v4();
+        engine.track_session_launch(recovered, 9, 24_576);
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(recovered, 9),
+            None
+        );
+        assert!(engine.activate_session_memory(recovered, 9));
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(recovered, 9),
+            Some(24_576)
+        );
+    }
+
+    /// 终态回调必须在没有后续 observe/stop 调用时就按代次清除预留；旧代次的
+    /// 迟到回调不能清掉更高代次的新会话。
+    #[test]
+    fn terminal_callback_clears_reservation_before_observe() {
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        let machine = MachineId::new_v4();
+        let authority = Arc::new(RecordingAuthority::default());
+        let listener = Arc::new(RecordingListener::default());
+        let bridge = TerminalBridge::new(authority, listener, engine.session_memory.clone());
+
+        engine.track_session_launch(machine, 7, 16_384);
+        assert!(engine.activate_session_memory(machine, 7));
+        RunTerminalObserver::session_terminated(&bridge, machine.as_uuid(), 7);
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 7),
+            None
+        );
+
+        engine.track_session_launch(machine, 8, 32_768);
+        assert!(engine.activate_session_memory(machine, 8));
+        // 旧代次 7 的迟到终态不能清掉代次 8。
+        RunTerminalObserver::session_terminated(&bridge, machine.as_uuid(), 7);
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 8),
+            Some(32_768)
+        );
+        RunTerminalObserver::session_terminated(&bridge, machine.as_uuid(), 8);
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 8),
+            None
+        );
+    }
+
+    /// 终态回调若先于启动返回/补记到达，终态水位必须阻止迟到记录被激活；
+    /// 更高代次的新会话仍可正常登记与激活。
+    #[test]
+    fn terminal_watermark_blocks_late_or_early_activation_race() {
+        let engine = WorkbenchEngine::new(PathBuf::from("."), HostPlatform::WindowsX64);
+        let machine = MachineId::new_v4();
+        engine.mark_session_ended(machine, 9);
+        engine.track_session_launch(machine, 9, 16_384);
+        assert!(!engine.activate_session_memory(machine, 9));
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 9),
+            None
+        );
+        engine.track_session_launch(machine, 10, 16_384);
+        assert!(engine.activate_session_memory(machine, 10));
+        assert_eq!(
+            engine
+                .session_memory
+                .lock()
+                .unwrap()
+                .active_memory(machine, 10),
+            Some(16_384)
+        );
+    }
+
+    /// 单次生命周期快照只有同时满足控制句柄 InProcess、运行记录非 Exited 且代次
+    /// 匹配、内存表已激活未被终态水位覆盖时才给出释放量。
+    #[test]
+    fn lifecycle_snapshot_release_requires_matching_active_controlled_generation() {
+        let machine = MachineId::new_v4();
+        let mut table = SessionMemoryTable::default();
+        table.track_launch(machine, 5, 16_384);
+        assert!(table.activate(machine, 5));
+        let active = SessionLifecycleSnapshot {
+            control: ControlHandle::InProcess,
+            record: Some((5, RunSessionPhase::Running)),
+            process: SessionProcessState::Live {
+                pid: 42,
+                start_time: 111,
+            },
+            memory: table.snapshot(machine),
+        };
+        assert_eq!(active.release_mib(), Some(16_384));
+        // 句柄/系统记录代次或阶段/进程身份状态不一致时不能用该预留抵提交内存。
+        let adopted = SessionLifecycleSnapshot {
+            control: ControlHandle::Adopted,
+            ..active.clone()
+        };
+        assert_eq!(adopted.release_mib(), None);
+        let other_generation = SessionLifecycleSnapshot {
+            record: Some((6, RunSessionPhase::Running)),
+            ..active.clone()
+        };
+        assert_eq!(other_generation.release_mib(), None);
+        let exited_record = SessionLifecycleSnapshot {
+            record: Some((5, RunSessionPhase::Exited)),
+            ..active.clone()
+        };
+        assert_eq!(exited_record.release_mib(), None);
+        for process in [SessionProcessState::Gone, SessionProcessState::Unverified] {
+            let blocked = SessionLifecycleSnapshot {
+                process,
+                ..active.clone()
+            };
+            assert_eq!(blocked.release_mib(), None);
+        }
+        table.end_session(machine, 5);
+        let ended = SessionLifecycleSnapshot {
+            memory: table.snapshot(machine),
+            ..active
+        };
+        assert_eq!(ended.release_mib(), None);
+    }
+
+    /// 实际 `preflight_start` 路径用人工调度的宿主探测：探测期间发生终态/换代
+    /// 清理时，即使可用提交内存加旧预留足够也必须拒绝，不能弹出确认/关机。
+    #[test]
+    fn preflight_start_rejects_lifecycle_change_during_scheduled_host_probe() {
+        let machine = MachineId::new_v4();
+        let table = Arc::new(Mutex::new(SessionMemoryTable::default()));
+        {
+            let mut guard = table.lock().unwrap();
+            guard.track_launch(machine, 7, 16_384);
+            assert!(guard.activate(machine, 7));
+        }
+        let probe_table = table.clone();
+        let host_probe: Arc<HostFactsProbe> = Arc::new(move |_root, _cancel, _partition| {
+            // 宿主探测期间不持有会话内存表锁；此时可正常完成终态清理。
+            assert!(
+                probe_table.try_lock().is_ok(),
+                "preflight must not hold the session memory lock during host measurement"
+            );
+            probe_table.lock().unwrap().end_session(machine, 7);
+            // 可用提交已包含来宾退出释放的 16 GiB；旧逻辑会再加一次 16 GiB 误通过。
+            Ok(scheduled_host_facts(Some(5 * 1024), true))
+        });
+        let engine = scheduled_probe_engine(table.clone(), host_probe);
+        let report = engine
+            .preflight_start(&scheduled_probe_request(machine), &CancelToken::new())
+            .unwrap();
+        let status = report.status(CapabilityId::MachineStart);
+        assert!(!status.is_available());
+        let reason = status.blocking_text().unwrap_or_default();
+        assert!(reason.contains("生命周期已变化"), "{reason}");
+        assert!(reason.contains("未执行关机"), "{reason}");
+        assert_eq!(table.lock().unwrap().active_memory(machine, 7), None);
+    }
+
+    /// 宿主探测全程必须在内存表锁之外完成；人工调度探测可独立短锁访问表，
+    /// 探测完成后生命周期未变时继续正常评估其他阻断项。
+    #[test]
+    fn preflight_start_runs_scheduled_host_probe_without_holding_lock() {
+        let machine = MachineId::new_v4();
+        let table = Arc::new(Mutex::new(SessionMemoryTable::default()));
+        {
+            let mut guard = table.lock().unwrap();
+            guard.track_launch(machine, 3, 16_384);
+            assert!(guard.activate(machine, 3));
+        }
+        let probe_table = table.clone();
+        let host_probe: Arc<HostFactsProbe> = Arc::new(move |_root, _cancel, _partition| {
+            let guard = probe_table
+                .try_lock()
+                .expect("host probe must run without holding the memory table lock");
+            assert_eq!(guard.active_memory(machine, 3), Some(16_384));
+            drop(guard);
+            Ok(scheduled_host_facts(Some(4_096), false))
+        });
+        let session_facts: Arc<SessionFactsProbe> = Arc::new(move |_| {
+            (
+                ControlHandle::InProcess,
+                Some(scheduled_session_record(
+                    machine,
+                    3,
+                    Some(4_242),
+                    Some(1_111),
+                    RunSessionPhase::Running,
+                )),
+            )
+        });
+        let process_probe: Arc<ProcessIdentityProbe> = Arc::new(|pid| {
+            assert_eq!(pid, 4_242);
+            taovm_stambha::process::ProcessProbe::Running(taovm_stambha::process::ProcessIdentity {
+                pid,
+                start_time: Some(1_111),
+                image_path: None,
+            })
+        });
+        let engine =
+            scheduled_probe_engine_with_facts(table, host_probe, session_facts, process_probe);
+        let report = engine
+            .preflight_start(&scheduled_probe_request(machine), &CancelToken::new())
+            .unwrap();
+        let reason = report
+            .status(CapabilityId::MachineStart)
+            .blocking_text()
+            .unwrap_or_default();
+        assert!(reason.contains("WHPX 尚未确认可用"), "{reason}");
+        assert!(!reason.contains("生命周期已变化"), "{reason}");
+        assert!(!reason.contains("进程身份"), "{reason}");
+    }
+
+    /// 监督线程尚未发现进程退出时，快照里的控制句柄/许可/内存表未变，但
+    /// 人工调度进程探测在宿主测量期间变为 Gone：实际 preflight_start 必须拒绝，
+    /// 不能把已释放内存再加一次。
+    #[test]
+    fn preflight_start_rejects_process_exit_in_supervisor_transition_window() {
+        let machine = MachineId::new_v4();
+        let table = Arc::new(Mutex::new(SessionMemoryTable::default()));
+        {
+            let mut guard = table.lock().unwrap();
+            guard.track_launch(machine, 7, 16_384);
+            assert!(guard.activate(machine, 7));
+        }
+        let process_state = Arc::new(Mutex::new(taovm_stambha::process::ProcessProbe::Running(
+            taovm_stambha::process::ProcessIdentity {
+                pid: 4_242,
+                start_time: Some(1_111),
+                image_path: None,
+            },
+        )));
+        let process_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let process_table = process_state.clone();
+        let process_calls_probe = process_calls.clone();
+        let process_probe: Arc<ProcessIdentityProbe> = Arc::new(move |pid| {
+            process_calls_probe.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(pid, 4_242);
+            process_table.lock().unwrap().clone()
+        });
+        let session_facts: Arc<SessionFactsProbe> = Arc::new(move |_| {
+            (
+                ControlHandle::InProcess,
+                Some(scheduled_session_record(
+                    machine,
+                    7,
+                    Some(4_242),
+                    Some(1_111),
+                    RunSessionPhase::Running,
+                )),
+            )
+        });
+        let host_state = process_state.clone();
+        let host_probe: Arc<HostFactsProbe> = Arc::new(move |_root, _cancel, _partition| {
+            // 进程已退出、提交内存已释放，但监督线程尚未写回 Exited/终态回调。
+            *host_state.lock().unwrap() = taovm_stambha::process::ProcessProbe::NotRunning;
+            Ok(scheduled_host_facts(Some(5 * 1024), true))
+        });
+        let engine = scheduled_probe_engine_with_facts(
+            table.clone(),
+            host_probe,
+            session_facts,
+            process_probe,
+        );
+        let report = engine
+            .preflight_start(&scheduled_probe_request(machine), &CancelToken::new())
+            .unwrap();
+        let reason = report
+            .status(CapabilityId::MachineStart)
+            .blocking_text()
+            .unwrap_or_default();
+        assert!(
+            reason.contains("预检期间运行进程已退出或身份不符"),
+            "{reason}"
+        );
+        assert!(reason.contains("未执行关机"), "{reason}");
+        assert!(process_calls.load(Ordering::SeqCst) >= 2);
+        // 监督线程尚未记账，旧预留仍在表里；预检不能把它当释放证据继续。
+        assert_eq!(
+            table.lock().unwrap().active_memory(machine, 7),
+            Some(16_384)
+        );
+    }
+
+    /// PID 存在但启动时间不符（PID 复用）或进程表不可用/缺少启动时间时必须
+    /// 拒绝预检，且不执行宿主测量，不把未确认身份当作存活。
+    #[test]
+    fn preflight_start_rejects_pid_reuse_and_unconfirmed_process_identity() {
+        let cases = [
+            (
+                taovm_stambha::process::ProcessProbe::Running(
+                    taovm_stambha::process::ProcessIdentity {
+                        pid: 4_242,
+                        start_time: Some(9_999),
+                        image_path: None,
+                    },
+                ),
+                "运行进程已不在或身份不匹配",
+            ),
+            (
+                taovm_stambha::process::ProcessProbe::Unavailable {
+                    reason: "进程表不可用".to_owned(),
+                },
+                "无法确认当前运行进程身份与存活",
+            ),
+            (
+                taovm_stambha::process::ProcessProbe::Running(
+                    taovm_stambha::process::ProcessIdentity {
+                        pid: 4_242,
+                        start_time: None,
+                        image_path: None,
+                    },
+                ),
+                "无法确认当前运行进程身份与存活",
+            ),
+        ];
+        for (probe_state, expected_reason) in cases {
+            let machine = MachineId::new_v4();
+            let table = Arc::new(Mutex::new(SessionMemoryTable::default()));
+            {
+                let mut guard = table.lock().unwrap();
+                guard.track_launch(machine, 4, 16_384);
+                assert!(guard.activate(machine, 4));
+            }
+            let session_facts: Arc<SessionFactsProbe> = Arc::new(move |_| {
+                (
+                    ControlHandle::InProcess,
+                    Some(scheduled_session_record(
+                        machine,
+                        4,
+                        Some(4_242),
+                        Some(1_111),
+                        RunSessionPhase::Running,
+                    )),
+                )
+            });
+            let process_probe_state = probe_state.clone();
+            let process_probe: Arc<ProcessIdentityProbe> =
+                Arc::new(move |_| process_probe_state.clone());
+            let measured = Arc::new(AtomicBool::new(false));
+            let measured_host = measured.clone();
+            let host_probe: Arc<HostFactsProbe> = Arc::new(move |_root, _cancel, _partition| {
+                measured_host.store(true, Ordering::SeqCst);
+                Ok(scheduled_host_facts(Some(5 * 1024), true))
+            });
+            let engine =
+                scheduled_probe_engine_with_facts(table, host_probe, session_facts, process_probe);
+            let report = engine
+                .preflight_start(&scheduled_probe_request(machine), &CancelToken::new())
+                .unwrap();
+            let reason = report
+                .status(CapabilityId::MachineStart)
+                .blocking_text()
+                .unwrap_or_default();
+            assert!(reason.contains(expected_reason), "{reason}");
+            assert!(reason.contains("未执行关机"), "{reason}");
+            assert!(!measured.load(Ordering::SeqCst));
+        }
     }
 
     /// 可证明“没有进程”的启动失败必须是 Rejected，服务才能回退到已关机。

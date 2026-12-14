@@ -18,7 +18,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use taovm_domain::{ClipboardPolicy, ConfigField, GuestFamily, Machine, NetworkMode};
+use taovm_domain::{
+    ClipboardPolicy, ConfigField, GuestFamily, LifecycleState, Machine, NetworkMode,
+};
 
 impl Workbench {
     pub(crate) fn render_config(
@@ -57,13 +59,14 @@ impl Workbench {
         // pending 来自待生效列表。界面不再自建“大概改了什么”的判断。
         let dirty = self.config_has_unsaved_changes(cx);
         let pending = model::pending_rows(machine);
-        let pending_fields = machine.pending().fields();
+        let pending_fields: Vec<ConfigField> = pending.iter().map(|row| row.field).collect();
+        let has_pending_records = !machine.pending().is_empty();
         let nav = self.render_config_nav(editor, &query, narrow, &pending_fields, cx);
 
         let mut form = v_flex().flex_1().min_w_0().gap_3();
         // 待应用对照与热更新限制放在字段之前：先看清“现在是什么、关机/重启后
         // 会变成什么”，再看具体控件。两者都只展示已持久化或由领域推导的事实。
-        if !pending.is_empty() {
+        if has_pending_records {
             form = form.child(self.render_pending_panel(machine, &pending, cx));
         }
         form = form.child(self.render_effect_limits(machine, cx));
@@ -120,7 +123,9 @@ impl Workbench {
                                 .when(self.busy.is_some(), |this| {
                                     this.tooltip("请等待当前操作完成")
                                 })
-                                .on_click(cx.listener(|this, _, _window, cx| this.save_config(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.save_config(window, cx)),
+                                ),
                         ),
                 ),
         );
@@ -284,10 +289,13 @@ impl Workbench {
         }
     }
 
-    /// 待应用对照：逐项列出当前值与重启后才会写入的值，并给出唯一的“放弃”入口。
+    /// 待应用对照：逐项列出当前值与重启后才会写入的值，并提供风险明确的重启
+    /// 并应用、可安全取消以及只删除待应用记录的放弃入口。
     ///
-    /// 这里不提供“重启并应用”：当前版本没有可用启动引擎，那个按钮不会产生真实
-    /// 结果。待生效值只在下次成功启动时由领域写入，界面不提前声称已生效。
+    /// 按钮不按“有启动引擎”一概而论：只有当前值与待应用值确有差异、机器处于已确认
+    /// 的运行/暂停会话、构建层引擎可用且机器级启动能力可用时才出现“重启并应用”；
+    /// 其它状态只显示原因与放弃。当前值与待应用值一致时也说明无需重启，不用一个
+    /// 假差异诱导用户关机。
     fn render_pending_panel(
         &self,
         machine: &Machine,
@@ -295,114 +303,227 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut rows = v_flex().w_full().gap_1();
-        rows = rows.child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(96.))
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("配置项"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.))
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("当前值"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.))
-                        .font_semibold()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("待应用（下次启动）"),
-                ),
-        );
-        for row in pending {
+        if !pending.is_empty() {
             rows = rows.child(
                 h_flex()
                     .w_full()
-                    .items_start()
                     .gap_2()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(cx.theme().border.alpha(0.55))
                     .child(
                         div()
                             .w(px(96.))
                             .flex_shrink_0()
-                            .text_size(px(11.5))
+                            .text_size(px(11.))
                             .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child(row.field.label()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
-                            .child(row.current.clone()),
+                            .child("配置项"),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .font_medium()
-                            .text_color(cx.theme().ring)
-                            .child(row.pending.clone()),
+                            .text_size(px(11.))
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("当前值"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("待应用（下次启动）"),
                     ),
             );
+            for row in pending {
+                rows = rows.child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border.alpha(0.55))
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child(row.field.label()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(row.current.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .text_color(cx.theme().ring)
+                                .child(row.pending.clone()),
+                        ),
+                );
+            }
         }
         let busy = self.busy.is_some();
-        let panel = components::notice_panel(
-            cx,
-            format!("有 {} 项更改待下次启动生效", pending.len()),
-            "下表对照当前已生效值与待应用值；放弃只会删除待应用记录，不会改动当前配置。",
-        )
-        .child(rows)
-        .child(
-            h_flex()
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_size(px(11.5))
-                        .line_height(px(17.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if machine.state().is_active() {
-                            "虚拟机运行中：这些值不会改写正在运行的实例。"
-                        } else {
-                            "虚拟机已关机：下次成功启动时会应用这些值。"
-                        }),
-                )
-                .child(
-                    Button::new("config-discard-pending")
+        let applying = self
+            .pending_apply
+            .as_ref()
+            .is_some_and(|state| state.machine_id == machine.id());
+        let cancel_requested = self
+            .pending_apply
+            .as_ref()
+            .is_some_and(|state| state.cancel.is_cancelled());
+        let dirty = self.config_has_unsaved_changes(cx);
+        let supported_fields = self
+            .backend
+            .supported_pending_fields_for(machine.spec().guest);
+        let (applicable, ignored) = model::pending_rows_split(machine, supported_fields);
+        let readiness = model::pending_restart_state(
+            machine,
+            self.backend.engine_availability(),
+            supported_fields,
+        );
+        let (title, body) = if pending.is_empty() {
+            (
+                "待应用值与当前值一致".to_owned(),
+                "待应用记录与当前配置完全相同，无需重启；清除只删除待应用记录，不影响当前配置和草稿。"
+                    .to_owned(),
+            )
+        } else if ignored.is_empty() {
+            (
+                format!("有 {} 项配置待下次启动生效", pending.len()),
+                "下表对照当前已生效值与待应用值；放弃只删除待应用记录，不改当前配置和草稿。"
+                    .to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "有 {} 项待应用配置当前引擎不支持，{} 项可应用",
+                    ignored.len(),
+                    applicable.len()
+                ),
+                "未支持字段不会参与启动/重启，也不会被标为已生效；请关机后修改或放弃这些记录。"
+                    .to_owned(),
+            )
+        };
+        let status_text = if pending.is_empty() {
+            "当前值与待应用值一致，无需重启。".to_owned()
+        } else if applying {
+            if cancel_requested {
+                "正在取消…已开始的关机/启动阶段会完成，待应用配置不会丢失。".to_owned()
+            } else {
+                "正在重启并应用；已开始的阶段不可中断，取消会在下次启动前生效。".to_owned()
+            }
+        } else {
+            match &readiness {
+                model::PendingRestartState::Ready => {
+                    if ignored.is_empty() {
+                        "点击后先检查宿主启动条件，通过后再确认关机重启；来宾中未保存的数据可能丢失，配置仅在启动成功后生效。"
+                            .to_owned()
+                    } else {
+                        let applicable_names = applicable
+                            .iter()
+                            .map(|row| row.field.label())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        let ignored_names = ignored
+                            .iter()
+                            .map(|field| field.label())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        format!(
+                            "本次只会应用：{applicable_names}；{ignored_names} 当前引擎不会消费，重启后仍保持待应用。点击后先检查宿主启动条件再确认。"
+                        )
+                    }
+                }
+                model::PendingRestartState::InSync => "当前值与待应用值一致，无需重启。".to_owned(),
+                model::PendingRestartState::Inactive(reason)
+                | model::PendingRestartState::Unsupported(reason) => reason.clone(),
+            }
+        };
+        let discard_blocked = matches!(
+            machine.state(),
+            LifecycleState::Starting | LifecycleState::Stopping
+        );
+        let mut actions = h_flex().items_center().gap_2();
+        if applying {
+            actions = actions.child(
+                Button::new("config-cancel-pending-restart")
+                    .secondary()
+                    .small()
+                    .label(if cancel_requested {
+                        "正在取消…"
+                    } else {
+                        "取消重启"
+                    })
+                    .disabled(cancel_requested)
+                    .when(cancel_requested, |this| {
+                        this.tooltip("取消请求已记录；等待当前阶段确认")
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| this.cancel_pending_restart(cx))),
+            );
+        } else {
+            if !pending.is_empty() && readiness.can_restart_apply() {
+                actions = actions.child(
+                    Button::new("config-apply-pending")
                         .secondary()
                         .small()
-                        .label("放弃待应用更改")
-                        .disabled(busy)
+                        .label("重启并应用")
+                        .disabled(busy || dirty)
                         .when(busy, |this| this.tooltip("请等待当前操作完成"))
-                        .on_click(
-                            cx.listener(|this, _, _window, cx| this.discard_pending_changes(cx)),
-                        ),
-                ),
-        );
+                        .when(!busy && dirty, |this| {
+                            this.tooltip("请先保存或放弃配置更改，再重启并应用")
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_pending_restart(window, cx)
+                        })),
+                );
+            }
+            actions = actions.child(
+                Button::new("config-discard-pending")
+                    .secondary()
+                    .small()
+                    .label(if pending.is_empty() {
+                        "清除待应用记录"
+                    } else {
+                        "放弃待应用更改"
+                    })
+                    .disabled(busy || discard_blocked)
+                    .when(busy, |this| this.tooltip("请等待当前操作完成"))
+                    .when(!busy && discard_blocked, |this| {
+                        this.tooltip("启动或关机进行中，暂不能放弃待应用配置")
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| this.discard_pending_changes(cx))),
+            );
+        }
+        let panel = components::notice_panel(cx, title, body)
+            .when(!pending.is_empty(), |this| this.child(rows))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(status_text),
+                    )
+                    .child(h_flex().w_full().justify_end().child(actions)),
+            );
         panel.into_any_element()
     }
 
@@ -499,6 +620,7 @@ impl Workbench {
         let label = field.label();
         let effect = field.effect();
         let help = field.help();
+        let locked = self.config_field_locked(field.config_field());
         let deferred = pending.iter().find(|row| row.field == field.config_field());
 
         let control: AnyElement = match field {
@@ -512,21 +634,31 @@ impl Workbench {
                 .w(px(140.))
                 .items_center()
                 .gap_2()
-                .child(Input::new(&editor.cpu).small().w_full())
+                .child(Input::new(&editor.cpu).small().w_full().disabled(locked))
                 .child(suffix(cx, "核"))
                 .into_any_element(),
             FieldId::Memory => h_flex()
                 .w(px(160.))
                 .items_center()
                 .gap_2()
-                .child(Input::new(&editor.memory_gb).small().w_full())
+                .child(
+                    Input::new(&editor.memory_gb)
+                        .small()
+                        .w_full()
+                        .disabled(locked),
+                )
                 .child(suffix(cx, "GB"))
                 .into_any_element(),
             FieldId::Disk => h_flex()
                 .w(px(160.))
                 .items_center()
                 .gap_2()
-                .child(Input::new(&editor.disk_gb).small().w_full())
+                .child(
+                    Input::new(&editor.disk_gb)
+                        .small()
+                        .w_full()
+                        .disabled(locked),
+                )
                 .child(suffix(cx, "GB"))
                 .into_any_element(),
             FieldId::Display => {
@@ -535,26 +667,38 @@ impl Workbench {
                     h_flex()
                         .gap_1()
                         .child(
-                            components::segment("自动适配", editor.display_auto).on_click(
-                                cx.listener(|this, _, _window, cx| {
+                            components::segment("自动适配", editor.display_auto)
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, _window, cx| {
                                     this.set_config_display_auto(true, cx)
-                                }),
-                            ),
+                                })),
                         )
-                        .child(components::segment("固定", !editor.display_auto).on_click(
-                            cx.listener(|this, _, _window, cx| {
-                                this.set_config_display_auto(false, cx)
-                            }),
-                        )),
+                        .child(
+                            components::segment("固定", !editor.display_auto)
+                                .disabled(locked)
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.set_config_display_auto(false, cx)
+                                })),
+                        ),
                 );
                 if !editor.display_auto {
                     controls = controls.child(
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(Input::new(&editor.display_width).small().w(px(90.)))
+                            .child(
+                                Input::new(&editor.display_width)
+                                    .small()
+                                    .w(px(90.))
+                                    .disabled(locked),
+                            )
                             .child(suffix(cx, "×"))
-                            .child(Input::new(&editor.display_height).small().w(px(90.))),
+                            .child(
+                                Input::new(&editor.display_height)
+                                    .small()
+                                    .w(px(90.))
+                                    .disabled(locked),
+                            ),
                     );
                 }
                 controls.into_any_element()
@@ -579,7 +723,7 @@ impl Workbench {
                 for (choice, label) in choices {
                     let selected =
                         std::mem::discriminant(&editor.network) == std::mem::discriminant(&choice);
-                    let supported = network_scope.supports(&choice);
+                    let supported = network_scope.supports(&choice) && !locked;
                     let segment = components::segment(label, selected);
                     segments = segments.child(segment.disabled(!supported).on_click(cx.listener(
                         move |this, _, _window, cx| this.set_config_network(choice.clone(), cx),
@@ -600,7 +744,12 @@ impl Workbench {
                     );
                 }
                 if matches!(editor.network, NetworkMode::Bridged { .. }) {
-                    controls = controls.child(Input::new(&editor.bridge).small().w(px(220.)));
+                    controls = controls.child(
+                        Input::new(&editor.bridge)
+                            .small()
+                            .w(px(220.))
+                            .disabled(locked),
+                    );
                 }
                 controls.into_any_element()
             }
@@ -661,9 +810,19 @@ impl Workbench {
                                     .text_color(cx.theme().muted_foreground)
                                     .child("127.0.0.1 :"),
                             )
-                            .child(Input::new(&forward.host).small().w(px(84.)))
+                            .child(
+                                Input::new(&forward.host)
+                                    .small()
+                                    .w(px(84.))
+                                    .disabled(locked),
+                            )
                             .child(suffix(cx, "→ 来宾"))
-                            .child(Input::new(&forward.guest).small().w(px(84.)))
+                            .child(
+                                Input::new(&forward.guest)
+                                    .small()
+                                    .w(px(84.))
+                                    .disabled(locked),
+                            )
                             .child(div().flex_1())
                             .child(
                                 Button::new(format!("forward-remove-{index}"))
@@ -671,6 +830,7 @@ impl Workbench {
                                     .compact()
                                     .icon(IconName::Delete)
                                     .tooltip("移除端口转发")
+                                    .disabled(locked)
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.remove_config_forward(index, cx)
                                     })),
@@ -688,7 +848,7 @@ impl Workbench {
                                 .secondary()
                                 .small()
                                 .label("添加端口转发")
-                                .disabled(at_limit)
+                                .disabled(at_limit || locked)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_config_forward(window, cx)
                                 })),
@@ -752,6 +912,7 @@ impl Workbench {
                                     .icon(IconName::Delete)
                                     .tooltip("移除共享目录")
                                     .accessibility_label("移除共享目录")
+                                    .disabled(locked)
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.remove_config_share(index, cx)
                                     })),
@@ -782,6 +943,7 @@ impl Workbench {
                     .small()
                     .compact()
                     .selected(enabled)
+                    .disabled(locked)
                     .label(if enabled { "启用引导" } else { "关闭" })
                     .on_click(
                         cx.listener(move |this, _, _window, cx| {
@@ -807,6 +969,7 @@ impl Workbench {
                         .small()
                         .compact()
                         .selected(enabled)
+                        .disabled(locked)
                         .label(if enabled { "已启用" } else { "关闭" })
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.set_config_ubuntu_tools_network(!enabled, cx)
@@ -869,6 +1032,16 @@ impl Workbench {
                     )
                     .child(div().w_full().max_w(px(420.)).child(control)),
             )
+            .when(locked, |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(cx.theme().warning)
+                        .child("运行中不可修改：当前引擎不会在下次启动应用此项；请先正常关机后再编辑。"),
+                )
+            })
             .when_some(deferred, |this, row| {
                 this.child(
                     div()

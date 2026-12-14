@@ -7,16 +7,28 @@
 //! only changed fields are submitted. Effect badges come from `ConfigField`, so
 //! the UI cannot claim a field is immediate when the domain defers it.
 
-use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench};
+use super::{BusyKind, PendingApplyState, RetryAction, ShownError, ToastKind, Workbench};
 use ::gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Subscription, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
-use taovm_application::ServiceErrorCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use taovm_application::{CancelToken, ServiceErrorCode};
 use taovm_domain::{
     ChangeEffect, ClipboardPolicy, ConfigChange, ConfigField, DisplayMode, Machine, MachineId,
     MachineName, MachineSpec, NetworkMode, PortForward, SharedFolder,
 };
+
+/// 每个编辑器实例的唯一编号，用于辨认后台任务完成时草稿还是发起时那一份。
+///
+/// 只按机器 id 判断不够：保存/重启期间用户可能点“放弃更改”或切换后再回来，
+/// 新建的同机编辑器不能被旧后台回调误清空，否则会丢掉新一轮输入。
+static NEXT_EDITOR_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// 分配编辑器实例编号。
+fn next_editor_instance() -> u64 {
+    NEXT_EDITOR_INSTANCE.fetch_add(1, Ordering::Relaxed)
+}
 
 mod form;
 
@@ -215,9 +227,33 @@ struct ForwardDraft {
     guest: Entity<InputState>,
 }
 
+/// 一次保存/重启发起瞬间的草稿快照，只用于完成回调识别在途新增编辑。
+///
+/// 输入框是共享实体，完成后必须按“相对提交时是否又被用户改过”逐字段决定
+/// 采用新权威值还是保留用户输入，不能只按旧基准重放提交前的值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigDraftSnapshot {
+    name: String,
+    description: String,
+    cpu: String,
+    memory_gb: String,
+    disk_gb: String,
+    bridge: String,
+    display_width: String,
+    display_height: String,
+    network: NetworkMode,
+    forwards: Vec<(String, String)>,
+    clipboard: ClipboardPolicy,
+    display_auto: bool,
+    shares: Vec<SharedFolder>,
+    guest_tools: bool,
+    ubuntu_tools_network: bool,
+}
+
 /// A live draft. Inputs are child entities, so focusing a field does not rebuild
 /// the whole workbench and the text caret survives a redraw.
 pub(super) struct ConfigEditor {
+    instance_id: u64,
     machine_id: MachineId,
     base_revision: u64,
     base_spec: MachineSpec,
@@ -278,6 +314,7 @@ impl ConfigEditor {
         }
 
         let mut editor = Self {
+            instance_id: next_editor_instance(),
             machine_id: machine.id(),
             base_revision: machine.revision(),
             base_spec: spec.clone(),
@@ -315,6 +352,256 @@ impl ConfigEditor {
         editor
     }
 
+    /// 读取当前原始输入与控制状态，供后台保存/重启回来后做在途编辑合并。
+    fn snapshot(&self, cx: &App) -> ConfigDraftSnapshot {
+        ConfigDraftSnapshot {
+            name: self.name.read(cx).value().to_string(),
+            description: self.description.read(cx).value().to_string(),
+            cpu: self.cpu.read(cx).value().to_string(),
+            memory_gb: self.memory_gb.read(cx).value().to_string(),
+            disk_gb: self.disk_gb.read(cx).value().to_string(),
+            bridge: self.bridge.read(cx).value().to_string(),
+            display_width: self.display_width.read(cx).value().to_string(),
+            display_height: self.display_height.read(cx).value().to_string(),
+            network: self.network.clone(),
+            forwards: self
+                .forwards
+                .iter()
+                .map(|draft| {
+                    (
+                        draft.host.read(cx).value().to_string(),
+                        draft.guest.read(cx).value().to_string(),
+                    )
+                })
+                .collect(),
+            clipboard: self.clipboard,
+            display_auto: self.display_auto,
+            shares: self.shares.clone(),
+            guest_tools: self.guest_tools,
+            ubuntu_tools_network: self.ubuntu_tools_network,
+        }
+    }
+
+    /// 把旧草稿按三方向合并到新的权威配置上：仅迁移用户相对旧基准真正改过/
+    /// 非法的输入，未改动的字段采用新权威值。
+    ///
+    /// 为什么不能只把 `base_spec` 推进到新配置：旧输入框仍保留上一版当前值，
+    /// 例如待生效内存 16→32 GB 已应用后，旧输入框仍是“16”，保存会把刚应用的内存
+    /// 静默改回 16。这里以旧 `base_spec` 为共同祖先，逐字段比较原始输入文本，
+    /// 只把用户动过的输入（包括暂时非法的文本）复制到新编辑器；其余控件直接采用
+    /// 新编辑器按新权威配置生成的值。
+    fn rebase_preserving_draft(
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+        old: ConfigEditor,
+        machine: &Machine,
+    ) -> Self {
+        let old_base = &old.base_spec;
+        let mut fresh = Self::new(window, cx, machine);
+
+        let copy_if_changed = |old_value: &str,
+                               old_expected: &str,
+                               fresh_input: &Entity<InputState>,
+                               window: &mut Window,
+                               cx: &mut Context<Workbench>| {
+            let new_base = fresh_input.read(cx).value().to_string();
+            let merged = crate::model::rebase_draft_value(old_expected, old_value, &new_base);
+            if merged != new_base {
+                set_input(fresh_input, &merged, window, cx);
+            }
+        };
+
+        let raw = old.name.read(cx).value().to_string();
+        copy_if_changed(&raw, old_base.name.as_str(), &fresh.name, window, cx);
+        let raw = old.description.read(cx).value().to_string();
+        copy_if_changed(
+            &raw,
+            old_base.description.as_str(),
+            &fresh.description,
+            window,
+            cx,
+        );
+        let raw = old.cpu.read(cx).value().to_string();
+        copy_if_changed(
+            &raw,
+            &old_base.cpu_count.to_string(),
+            &fresh.cpu,
+            window,
+            cx,
+        );
+        let raw = old.memory_gb.read(cx).value().to_string();
+        copy_if_changed(
+            &raw,
+            &(old_base.memory_mib / 1024).to_string(),
+            &fresh.memory_gb,
+            window,
+            cx,
+        );
+        let raw = old.disk_gb.read(cx).value().to_string();
+        copy_if_changed(
+            &raw,
+            &old_base.disk_gib.to_string(),
+            &fresh.disk_gb,
+            window,
+            cx,
+        );
+
+        let (old_width, old_height) = match old_base.display {
+            DisplayMode::Auto => (1280, 800),
+            DisplayMode::Fixed { width, height } => (width, height),
+        };
+        let old_bridge_expected = match &old_base.network {
+            NetworkMode::Bridged { interface } => interface.as_str(),
+            _ => "",
+        };
+        let raw = old.bridge.read(cx).value().to_string();
+        copy_if_changed(&raw, old_bridge_expected, &fresh.bridge, window, cx);
+        if old.network != old_base.network {
+            fresh.network = old.network.clone();
+        }
+        let raw = old.display_width.read(cx).value().to_string();
+        copy_if_changed(
+            &raw,
+            &old_width.to_string(),
+            &fresh.display_width,
+            window,
+            cx,
+        );
+        let raw = old.display_height.read(cx).value().to_string();
+        copy_if_changed(
+            &raw,
+            &old_height.to_string(),
+            &fresh.display_height,
+            window,
+            cx,
+        );
+        if old.display_auto != matches!(old_base.display, DisplayMode::Auto) {
+            fresh.display_auto = old.display_auto;
+        }
+        if old.clipboard != old_base.clipboard {
+            fresh.clipboard = old.clipboard;
+        }
+        if old.shares != old_base.shares {
+            fresh.shares = old.shares.clone();
+        }
+        if old.guest_tools != old_base.guest_tools {
+            fresh.guest_tools = old.guest_tools;
+        }
+        if old.ubuntu_tools_network != old_base.ubuntu_tools_network {
+            fresh.ubuntu_tools_network = old.ubuntu_tools_network;
+        }
+        let old_forwards: Vec<(String, String)> = old
+            .forwards
+            .iter()
+            .map(|draft| {
+                (
+                    draft.host.read(cx).value().to_string(),
+                    draft.guest.read(cx).value().to_string(),
+                )
+            })
+            .collect();
+        let base_forwards: Vec<(String, String)> = old_base
+            .port_forwards
+            .iter()
+            .map(|forward| {
+                (
+                    forward.host_port().to_string(),
+                    forward.guest_port().to_string(),
+                )
+            })
+            .collect();
+        if old_forwards != base_forwards {
+            fresh.forwards = old_forwards
+                .into_iter()
+                .map(|(host, guest)| ForwardDraft {
+                    host: text_input(window, cx, "宿主端口", &host),
+                    guest: text_input(window, cx, "来宾端口", &guest),
+                })
+                .collect();
+        }
+        fresh.category = old.category;
+        let search = old.search.read(cx).value().to_string();
+        if !search.is_empty() {
+            set_input(&fresh.search, &search, window, cx);
+        }
+        fresh
+    }
+
+    /// 以新权威配置为底稿，只保留相对提交快照又被用户改过的字段。
+    ///
+    /// 保存成功时原提交的字段已经进入当前配置或待生效记录；如果直接按旧基准做
+    /// 三方向合并，会把刚提交的值继续当成“未保存草稿”。以提交瞬间为共同祖先，
+    /// 既能让刚保存字段采用新权威值，又能保留保存期间用户继续输入的其它修改。
+    fn new_preserving_inflight_edits(
+        window: &mut Window,
+        cx: &mut Context<Workbench>,
+        machine: &Machine,
+        submitted: &ConfigDraftSnapshot,
+        current: &ConfigEditor,
+    ) -> Self {
+        let now = current.snapshot(cx);
+        let category = current.category;
+        let search = current.search.read(cx).value().to_string();
+        let mut fresh = Self::new(window, cx, machine);
+        if now.name != submitted.name {
+            set_input(&fresh.name, &now.name, window, cx);
+        }
+        if now.description != submitted.description {
+            set_input(&fresh.description, &now.description, window, cx);
+        }
+        if now.cpu != submitted.cpu {
+            set_input(&fresh.cpu, &now.cpu, window, cx);
+        }
+        if now.memory_gb != submitted.memory_gb {
+            set_input(&fresh.memory_gb, &now.memory_gb, window, cx);
+        }
+        if now.disk_gb != submitted.disk_gb {
+            set_input(&fresh.disk_gb, &now.disk_gb, window, cx);
+        }
+        if now.bridge != submitted.bridge {
+            set_input(&fresh.bridge, &now.bridge, window, cx);
+        }
+        if now.display_width != submitted.display_width {
+            set_input(&fresh.display_width, &now.display_width, window, cx);
+        }
+        if now.display_height != submitted.display_height {
+            set_input(&fresh.display_height, &now.display_height, window, cx);
+        }
+        if now.network != submitted.network {
+            fresh.network = now.network.clone();
+        }
+        if now.display_auto != submitted.display_auto {
+            fresh.display_auto = now.display_auto;
+        }
+        if now.clipboard != submitted.clipboard {
+            fresh.clipboard = now.clipboard;
+        }
+        if now.shares != submitted.shares {
+            fresh.shares = now.shares.clone();
+        }
+        if now.guest_tools != submitted.guest_tools {
+            fresh.guest_tools = now.guest_tools;
+        }
+        if now.ubuntu_tools_network != submitted.ubuntu_tools_network {
+            fresh.ubuntu_tools_network = now.ubuntu_tools_network;
+        }
+        if now.forwards != submitted.forwards {
+            fresh.forwards = now
+                .forwards
+                .into_iter()
+                .map(|(host, guest)| ForwardDraft {
+                    host: text_input(window, cx, "宿主端口", &host),
+                    guest: text_input(window, cx, "来宾端口", &guest),
+                })
+                .collect();
+        }
+        fresh.category = category;
+        if !search.is_empty() {
+            set_input(&fresh.search, &search, window, cx);
+        }
+        fresh
+    }
+
     /// 编辑器绑定的机器标识；选择变化时据此重建草稿。
     pub(super) fn machine_id(&self) -> MachineId {
         self.machine_id
@@ -344,34 +631,51 @@ fn text_input(
 }
 
 impl Workbench {
-    /// Create the config draft when the tab is opened or the machine revision
-    /// changed. Keeping the same editor while switching tabs preserves unsaved
-    /// edits; a revision change deliberately discards them because the base is
-    /// no longer authoritative.
+    /// Create or refresh the config draft when the tab is opened or the machine
+    /// revision changed. Keeping the same editor while switching tabs preserves
+    /// unsaved edits; a same-machine revision change rebases user-edited fields
+    /// onto the new authoritative config instead of discarding a draft or
+    /// overwriting the real operation error with a synthetic reload notice.
     pub(super) fn ensure_config_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(machine) = self.selected_machine() else {
             self.config = None;
             return;
         };
-        if self.config.as_ref().is_some_and(|editor| {
-            editor.machine_id == machine.id() && editor.base_revision == machine.revision()
-        }) {
+        let Some(editor) = self.config.as_ref() else {
+            self.config = Some(ConfigEditor::new(window, cx, &machine));
+            return;
+        };
+        if editor.machine_id == machine.id() && editor.base_revision == machine.revision() {
             return;
         }
-        let dirty_reload = self.config.as_ref().is_some_and(|editor| {
-            editor.machine_id != machine.id() || editor.base_revision != machine.revision()
-        }) && self.config_has_unsaved_changes(cx);
-        if dirty_reload {
-            self.error = Some(ShownError {
-                error: UiError::new(
-                    "TAOVM_CONFIG_RELOADED",
-                    "配置已在别处更新，当前草稿已重新载入",
-                    Some("核对当前值后再保存"),
-                ),
-                retry: None,
-            });
+        if editor.machine_id == machine.id() && self.config_has_unsaved_changes(cx) {
+            // 重启失败/取消、保存后的权威刷新等会推进修订号；同机草稿如果已有
+            // 用户输入，按三方向合并到新权威值，而不是整份丢弃并覆盖错误提示。
+            if let Some(old) = self.config.take() {
+                self.config = Some(ConfigEditor::rebase_preserving_draft(
+                    window, cx, old, &machine,
+                ));
+            }
+        } else {
+            self.config = Some(ConfigEditor::new(window, cx, &machine));
         }
-        self.config = Some(ConfigEditor::new(window, cx, &machine));
+    }
+
+    /// 运行中是否禁止编辑该下次启动字段。
+    ///
+    /// 引擎未声明消费的字段不能在运行中进入 pending：否则会先被说成“下次启动生效”，
+    /// 之后启动/重启又拒绝，机器卡在无法启动。这里按引擎契约禁用控件并给出原因，
+    /// 服务层仍会再次拒绝绕过界面的写入；关机后可正常编辑。
+    fn config_field_locked(&self, field: ConfigField) -> bool {
+        let Some(machine) = self.selected_machine() else {
+            return false;
+        };
+        machine.state().is_active()
+            && field.effect() == ChangeEffect::NextStart
+            && !self
+                .backend
+                .supported_pending_fields_for(machine.spec().guest)
+                .contains(&field)
     }
 
     /// Category switching clears the search so the selected section is visible.
@@ -741,10 +1045,276 @@ impl Workbench {
         .detach();
     }
 
+    /// 打开“重启并应用”的风险确认框。
+    ///
+    /// 只有在机器运行/暂停、存在真实差异且能力与引擎均证明可重启时才进入确认；
+    /// 确认框明确写出这是完整关机再启动、来宾未保存数据可能丢失，并说明失败或取消
+    /// 时待应用配置不会丢失。关闭确认框只是不发起任何动作，不会停止虚拟机。
+    pub(super) fn confirm_pending_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let pending = crate::model::pending_rows(&machine);
+        if pending.is_empty() {
+            self.show_toast("当前值与待应用值一致，无需重启", ToastKind::Info, cx);
+            return;
+        }
+        let supported_fields = self
+            .backend
+            .supported_pending_fields_for(machine.spec().guest);
+        let readiness = crate::model::pending_restart_state(
+            &machine,
+            self.backend.engine_availability(),
+            supported_fields,
+        );
+        if !readiness.can_restart_apply() {
+            self.show_toast(
+                readiness
+                    .reason()
+                    .unwrap_or("当前引擎不支持重启并应用配置")
+                    .to_owned(),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        if self.config_has_unsaved_changes(cx) {
+            self.show_toast("请先保存或放弃配置更改，再重启并应用", ToastKind::Info, cx);
+            return;
+        }
+        let Some(generation) = machine.session_generation() else {
+            self.show_toast("没有可确认的运行会话；先刷新状态", ToastKind::Info, cx);
+            return;
+        };
+        let id = machine.id();
+        let revision = machine.revision();
+        let (applicable, ignored) = crate::model::pending_rows_split(&machine, supported_fields);
+        if applicable.is_empty() {
+            self.show_toast(
+                readiness
+                    .reason()
+                    .unwrap_or("当前引擎不会在下次启动应用这些配置"),
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        let labels = applicable
+            .iter()
+            .map(|row| row.field.label())
+            .collect::<Vec<_>>()
+            .join("、");
+        let ignored_note = if ignored.is_empty() {
+            String::new()
+        } else {
+            let names = ignored
+                .iter()
+                .map(|field| field.label())
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("\n\n以下待应用字段当前运行引擎不会消费，本次不会生效并保持待应用：{names}。")
+        };
+        let body = format!(
+            "将先正常关闭虚拟机，再重新启动以应用以下 {} 项配置：{labels}。{ignored_note}\n\n重启风险：来宾中未保存的文件或正在运行的程序可能丢失，请先保存在来宾中打开的文件。此操作需要一次完整关机与重新启动，不是来宾内重启。\n\n若关机失败、重新启动失败或取消发生在下次启动之前，待应用配置都会保留；重新启动失败时虚拟机保持已关机，可稍后从概览启动以应用配置。",
+            applicable.len()
+        );
+        // 先把真实启动预检放到后台执行，通过后才弹出风险确认框；失败时不展示
+        // 会关机的确认，也不依赖持久化的旧 MachineStart 报告。
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        self.show_toast("正在检查重启条件…", ToastKind::Info, cx);
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    backend.preflight_restart_apply(id, revision, generation, &CancelToken::new())
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(()) => {
+                        this.error = None;
+                        if this.selected != Some(id) {
+                            this.show_toast("已切换虚拟机，未执行重启并应用", ToastKind::Info, cx);
+                        } else if this.config_has_unsaved_changes(cx) {
+                            this.show_toast(
+                                "配置草稿已有新修改，请先保存或放弃后再重启并应用",
+                                ToastKind::Info,
+                                cx,
+                            );
+                        } else {
+                            this.open_confirmation(
+                                "重启并应用配置？",
+                                body,
+                                "重启并应用",
+                                move |this, window, cx| {
+                                    this.apply_pending_restart(
+                                        id, revision, generation, window, cx,
+                                    );
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 发起真正的关机再启动流程。
+    ///
+    /// 后台任务持有取消令牌，前端只负责请求取消并重读权威记录；成功、失败、取消都
+    /// 以后端返回和重新读取为准，不在本地捏造已应用或已关机。
+    ///
+    /// 不关闭输入框：用户在重启在途期间仍可编辑同一台机器的草稿。成功时按编辑器
+    /// 实例号识别发起时那一份草稿，若已有新输入就做三方向合并，不能把在途编辑清掉；
+    /// 失败/取消时通过权威刷新保留草稿，并保留真实错误，不用“草稿已重载”覆盖。
+    fn apply_pending_restart(
+        &mut self,
+        id: MachineId,
+        expected_revision: u64,
+        expected_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let editor_instance = self
+            .config
+            .as_ref()
+            .filter(|editor| editor.machine_id == id)
+            .map(|editor| editor.instance_id);
+        self.busy = Some(BusyKind::Mutation);
+        self.error = None;
+        let cancel = CancelToken::new();
+        self.pending_apply = Some(PendingApplyState {
+            machine_id: id,
+            cancel: cancel.clone(),
+        });
+        let worker_cancel = cancel;
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    backend.restart_and_apply_pending(
+                        id,
+                        expected_revision,
+                        expected_generation,
+                        &worker_cancel,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                this.pending_apply = None;
+                match result {
+                    Ok(started) => {
+                        let applied = started.applied_pending.len();
+                        let started_id = started.machine.id();
+                        let same_editor = editor_instance.is_some_and(|instance_id| {
+                            this.config.as_ref().is_some_and(|editor| {
+                                editor.instance_id == instance_id
+                                    && crate::model::config_editor_belongs_to(
+                                        Some(editor.machine_id),
+                                        started_id,
+                                    )
+                            })
+                        });
+                        let draft_dirty = same_editor && this.config_has_unsaved_changes(cx);
+                        this.invalidate_list_requests();
+                        this.replace_machine(started.machine.clone());
+                        // 只处理发起时那一份同机编辑器：用户期间新建/切换的草稿
+                        // 必须完整保留。同机若在重启期间又编辑了输入，做三方向合并：
+                        // 只迁移用户动过的输入，未改动字段采用新权威值，避免旧输入
+                        // 把已应用字段保存回旧值。
+                        if same_editor {
+                            if draft_dirty {
+                                if let Some(old) = this.config.take() {
+                                    let merged = ConfigEditor::rebase_preserving_draft(
+                                        window,
+                                        cx,
+                                        old,
+                                        &started.machine,
+                                    );
+                                    this.config = Some(merged);
+                                }
+                            } else {
+                                this.config = None;
+                                if this.selected == Some(started_id) {
+                                    this.config_focus_pending = true;
+                                }
+                            }
+                        }
+                        this.error = None;
+                        this.show_toast(
+                            if applied == 0 {
+                                "虚拟机已重启".to_owned()
+                            } else {
+                                format!("已重启并应用 {applied} 项配置")
+                            },
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(error) if error.code() == ServiceErrorCode::Cancelled => {
+                        this.error = None;
+                        this.show_toast("已取消重启；待应用配置仍保留", ToastKind::Info, cx);
+                    }
+                    Err(error) => {
+                        this.pending_error_after_reload = Some(ShownError::with_retry(
+                            error.into(),
+                            RetryAction::ReloadMachines,
+                        ));
+                    }
+                }
+                let preferred = this.selected;
+                this.reload_machines(cx, preferred);
+                this.reset_text_focus(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 请求安全取消正在进行的“重启并应用”。
+    ///
+    /// 取消只是设置共享标志，不直接改机器状态或丢弃待应用配置：应用层会在关机前
+    /// 拒绝整个动作，或在关机确认后、下一次启动前停止；已交给引擎的阶段会完成并由
+    /// 最终权威结果结算（成功即应用，不伪造成取消）。
+    pub(super) fn cancel_pending_restart(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.pending_apply.as_ref() else {
+            return;
+        };
+        if state.cancel.is_cancelled() {
+            return;
+        }
+        state.cancel.cancel();
+        self.show_toast(
+            "已请求取消；已开始的阶段会完成，下次启动前生效",
+            ToastKind::Info,
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Submit the batch. The draft stays on failure so the user can correct it;
-    /// a successful save invalidates the editor and reloads from the committed
-    /// machine revision.
-    pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
+    /// a successful save refreshes the authoritative machine and preserves any
+    /// edits typed on the same editor while the save was in flight.
+    pub(super) fn save_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
@@ -765,14 +1335,16 @@ impl Workbench {
         };
         let id = editor.machine_id;
         let revision = editor.base_revision;
+        let editor_instance = editor.instance_id;
+        let submitted = editor.snapshot(cx);
         self.busy = Some(BusyKind::Mutation);
         self.error = None;
         let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move { backend.update_config(id, revision, changes) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 match result {
                     Ok(updated) => {
@@ -781,10 +1353,42 @@ impl Workbench {
                             .iter()
                             .filter(|outcome| !outcome.applied)
                             .count();
+                        let saved_id = updated.machine.id();
+                        let editor_is_saved = this.config.as_ref().is_some_and(|editor| {
+                            editor.instance_id == editor_instance
+                                && crate::model::config_editor_belongs_to(
+                                    Some(editor.machine_id),
+                                    saved_id,
+                                )
+                        });
                         this.invalidate_list_requests();
-                        this.replace_machine(updated.machine);
-                        this.config = None;
-                        this.config_focus_pending = true;
+                        this.replace_machine(updated.machine.clone());
+                        // 后台保存期间用户可继续编辑同一份草稿。只处理发起时
+                        // 那一份编辑器；若输入相对提交快照有新改动，以新权威配置
+                        // 为底稿保留这些在途修改，否则按原行为重建干净编辑器。
+                        if editor_is_saved {
+                            let edited_in_flight = this
+                                .config
+                                .as_ref()
+                                .is_some_and(|editor| editor.snapshot(cx) != submitted);
+                            if edited_in_flight {
+                                if let Some(current) = this.config.take() {
+                                    let merged = ConfigEditor::new_preserving_inflight_edits(
+                                        window,
+                                        cx,
+                                        &updated.machine,
+                                        &submitted,
+                                        &current,
+                                    );
+                                    this.config = Some(merged);
+                                }
+                            } else {
+                                this.config = None;
+                            }
+                            if this.selected == Some(saved_id) {
+                                this.config_focus_pending = true;
+                            }
+                        }
                         this.error = None;
                         if deferred == 0 {
                             this.show_toast("配置已保存", ToastKind::Success, cx);

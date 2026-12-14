@@ -690,6 +690,67 @@ pub trait WorkbenchBackend: Send + Sync {
         expected_revision: u64,
     ) -> Result<UpdateResult, ServiceError>;
 
+    /// 本引擎实际支持在下次启动应用的待生效字段（来自真实引擎契约）。
+    ///
+    /// 默认空集：界面与用例不能把未声明支持的字段展示或报告为可应用；管理器必须
+    /// 转发真实引擎的声明，UI 只按这份列表判断同步范围，不自行猜测。
+    fn supported_pending_fields(&self) -> &'static [taovm_domain::ConfigField] {
+        &[]
+    }
+
+    /// 按来宾家族查询支持字段；默认沿用引擎级声明，管理器覆盖为服务查询。
+    ///
+    /// Ubuntu x64 的启动快照消费受限 Tools/NAT 相关字段而 macOS 引擎不消费；
+    /// 界面必须按当前机器家族选择同一份范围，避免把已支持的 Ubuntu 权限误报为不可应用。
+    fn supported_pending_fields_for(
+        &self,
+        _guest: GuestProfile,
+    ) -> &'static [taovm_domain::ConfigField] {
+        self.supported_pending_fields()
+    }
+
+    /// 关机前完整启动预检（不写状态、不关机、不启动进程）。
+    ///
+    /// 契约与 `restart_and_apply_pending` 的准入相同：修订、代次、有效差异、
+    /// 引擎消费字段、完整启动预检都必须通过；默认明确拒绝，避免未覆盖预检的替身
+    /// 放行会导致先关机再失败的动作。
+    fn preflight_restart_apply(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _expected_generation: u64,
+        _cancel: &CancelToken,
+    ) -> Result<(), ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::CapabilityUnverified,
+            "当前后端不支持重启前启动预检，不能执行重启并应用",
+        )
+        .with_hint("不会停止或重启虚拟机；待应用配置保持不变"))
+    }
+
+    /// 重启运行中/已暂停的虚拟机并应用待生效配置。
+    ///
+    /// 契约：这是完整关机再启动（新代次），不是来宾内复位；只有已确认、可控制的
+    /// 会话、待生效字段全部由引擎真实消费且完整启动预检通过时才能停止虚拟机。修订
+    /// 或代次过期、当前值与待应用值一致、没有有效待应用项、引擎不支持时必须拒绝并
+    /// 保持虚拟机与待应用配置原样；关机确认后还要核对投影未被并发修改，不能把确认
+    /// 框未展示的字段一起应用。取消在关机确认后、下次启动前是安全的：机器保持已关机
+    /// 且待应用配置完整保留；启动失败同样不得清空待生效列表。默认实现明确拒绝，避免
+    /// 未接入引擎的替身把动作报告成成功。
+    fn restart_and_apply_pending(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+        _expected_generation: u64,
+        _cancel: &CancelToken,
+    ) -> Result<StartResult, ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::CapabilityUnverified,
+            "当前后端不支持重启并应用待应用配置",
+        )
+        .with_hint("不会停止或重启虚拟机；待应用配置保持不变"))
+    }
+
     /// Start a saved machine. The manager wires the reviewed normal-run engine on
     /// supported hosts and `NoEngine` elsewhere; either way a capability error
     /// must never surface a running state.

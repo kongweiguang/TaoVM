@@ -1149,11 +1149,13 @@ impl Workbench {
         } else {
             None
         };
+        let pending_panel = self.render_pending_overview_card(machine, cx);
         let installation = self.render_installation(machine, cx);
         let main = v_flex()
             .flex_1()
             .min_w_0()
             .gap_4()
+            .when_some(pending_panel, |this, panel| this.child(panel))
             .when_some(rebind_panel, |this, panel| this.child(panel))
             .child(installation)
             .child(preview)
@@ -1176,6 +1178,148 @@ impl Workbench {
                 .child(info)
                 .into_any_element()
         }
+    }
+
+    /// 概览上的待应用配置摘要。
+    ///
+    /// 只列真实的当前/待应用差异，不重复整张配置表；用户可直接查看配置、在引擎
+    /// 支持且会话可确认时发起带风险确认的重启并应用，或取消正在进行的重启。
+    /// 不支持/已关机/待确认时只展示原因，不出现点击无效的假按钮。
+    fn render_pending_overview_card(
+        &self,
+        machine: &Machine,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = model::pending_rows(machine);
+        if pending.is_empty() {
+            return None;
+        }
+        let fields = pending
+            .iter()
+            .map(|row| row.field.label())
+            .collect::<Vec<_>>()
+            .join("、");
+        let supported_fields = self
+            .backend
+            .supported_pending_fields_for(machine.spec().guest);
+        let (applicable, ignored) = model::pending_rows_split(machine, supported_fields);
+        let readiness = model::pending_restart_state(
+            machine,
+            self.backend.engine_availability(),
+            supported_fields,
+        );
+        let busy = self.busy.is_some();
+        let applying = self
+            .pending_apply
+            .as_ref()
+            .is_some_and(|state| state.machine_id == machine.id());
+        let cancel_requested = self
+            .pending_apply
+            .as_ref()
+            .is_some_and(|state| state.cancel.is_cancelled());
+        let dirty = self.config_has_unsaved_changes(cx);
+        let status = if applying {
+            if cancel_requested {
+                "正在取消…已开始的关机/启动阶段会完成，待应用配置不会丢失。".to_owned()
+            } else {
+                "正在重启并应用；已开始的阶段不可中断，取消会在下次启动前生效。".to_owned()
+            }
+        } else {
+            match &readiness {
+                model::PendingRestartState::Ready => {
+                    if ignored.is_empty() {
+                        "点击后先检查宿主启动条件，通过后再确认关机重启；来宾中未保存的数据可能丢失，配置仅在启动成功后生效。"
+                            .to_owned()
+                    } else {
+                        let applicable_names = applicable
+                            .iter()
+                            .map(|row| row.field.label())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        let ignored_names = ignored
+                            .iter()
+                            .map(|field| field.label())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        format!(
+                            "本次只会应用：{applicable_names}；{ignored_names} 当前引擎不会消费，重启后仍保持待应用。"
+                        )
+                    }
+                }
+                model::PendingRestartState::InSync => "当前值与待应用值一致，无需重启。".to_owned(),
+                model::PendingRestartState::Inactive(reason)
+                | model::PendingRestartState::Unsupported(reason) => reason.clone(),
+            }
+        };
+        let mut actions = h_flex().items_center().gap_2().child(
+            Button::new("overview-pending-open-config")
+                .secondary()
+                .small()
+                .label("查看配置")
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.set_tab(DetailTab::Config, window, cx)),
+                ),
+        );
+        if applying {
+            actions = actions.child(
+                Button::new("overview-cancel-pending-restart")
+                    .secondary()
+                    .small()
+                    .label(if cancel_requested {
+                        "正在取消…"
+                    } else {
+                        "取消重启"
+                    })
+                    .disabled(cancel_requested)
+                    .when(cancel_requested, |this| {
+                        this.tooltip("取消请求已记录；等待当前阶段确认")
+                    })
+                    .on_click(cx.listener(|this, _, _window, cx| this.cancel_pending_restart(cx))),
+            );
+        } else if readiness.can_restart_apply() {
+            actions = actions.child(
+                Button::new("overview-apply-pending")
+                    .secondary()
+                    .small()
+                    .label("重启并应用")
+                    .disabled(busy || dirty)
+                    .when(busy, |this| this.tooltip("请等待当前操作完成"))
+                    .when(!busy && dirty, |this| {
+                        this.tooltip("请先保存或放弃配置更改，再重启并应用")
+                    })
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.confirm_pending_restart(window, cx)),
+                    ),
+            );
+        }
+        let panel = components::notice_panel(
+            cx,
+            if ignored.is_empty() {
+                format!("有 {} 项配置待下次启动生效", pending.len())
+            } else {
+                format!(
+                    "有 {} 项待应用配置当前引擎不支持，{} 项可应用",
+                    ignored.len(),
+                    applicable.len()
+                )
+            },
+            format!("{fields}；当前已生效值保持不变。"),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(status),
+                )
+                .child(h_flex().w_full().justify_end().child(actions)),
+        );
+        Some(panel.into_any_element())
     }
 
     /// 资源监控卡：三列指标 + CPU 迷你图，紧凑到不抢首屏。

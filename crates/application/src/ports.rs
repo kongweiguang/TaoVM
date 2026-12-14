@@ -11,8 +11,9 @@ use crate::cancel::CancelToken;
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 use taovm_domain::{
-    CapabilityReport, EngineObservation, GuestProfile, Machine, MachineId, MachineSpec,
-    NetworkMode, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind, RuntimeLock, Timestamp,
+    CapabilityReport, ConfigField, EngineObservation, GuestProfile, Machine, MachineId,
+    MachineSpec, NetworkMode, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind,
+    RuntimeLock, Timestamp,
 };
 
 /// Storage failure categories. `transient` is set only when a retry can
@@ -377,10 +378,42 @@ pub trait EngineGateway: Send + Sync {
             "接入运行引擎前只能读写配置与任务记录",
         )
     }
+    /// 下次启动时本引擎真正会消费（进入启动参数、资源或启动计划）的待生效字段。
+    ///
+    /// 默认空集：新适配器或未接入引擎不得默认声称能应用任何待生效字段。应用层
+    /// 只会在这些字段范围内允许启动/重启提交待生效值，其余字段必须明确拒绝并保留
+    /// 待应用配置，不能把引擎没有消费的字段写成“已生效”。
+    fn supported_pending_fields(&self) -> &'static [ConfigField] {
+        &[]
+    }
+
+    /// 按来宾家族解释的下次启动消费字段。
+    ///
+    /// 默认沿用引擎级声明；同时承载 macOS 与 Ubuntu 的适配器按家族覆盖，
+    /// 避免把 Ubuntu 已有的受限 Tools 通道开关误当成 macOS 的未消费字段。
+    fn supported_pending_fields_for(&self, _guest: GuestProfile) -> &'static [ConfigField] {
+        self.supported_pending_fields()
+    }
     /// Machine-scoped capability report. Absence of `MachineStart` keeps
     /// `Machine::begin_start` from reserving a generation, so an adapter that
     /// cannot prove the install/binding chain never starts a process.
     fn probe(&self, request: &ProbeRequest) -> Result<CapabilityReport, EngineError>;
+
+    /// 关机前完整启动预检。
+    ///
+    /// 契约：必须覆盖 `start` 在写入启动意图或启动进程之前会拒绝的宿主、资源与
+    /// 启动计划条件（包括真实引擎的 WHPX 临时分区自检和可提交内存判断），但不得
+    /// 写启动许可、创建虚拟机进程或改变机器状态。用于“重启并应用”在停止运行中
+    /// 虚拟机之前证明它能够重新启动；失败时调用方必须保持虚拟机与待应用配置原样。
+    /// 默认回退到 `probe`，只适用于没有额外宿主条件的替身；真实适配器必须覆盖。
+    fn preflight_start(
+        &self,
+        request: &ProbeRequest,
+        cancel: &CancelToken,
+    ) -> Result<CapabilityReport, EngineError> {
+        let _ = cancel;
+        self.probe(request)
+    }
     /// 占位引擎不产生启动观测，绝不伪造 Running。
     fn start(&self, request: &StartRequest) -> Result<EngineObservation, EngineError>;
     /// 占位引擎不产生停止观测，状态只能由真实引擎确认。

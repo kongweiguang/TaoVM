@@ -29,11 +29,11 @@ use std::{
     sync::{Arc, Condvar, Mutex},
 };
 use taovm_domain::{
-    CapabilityReport, ChangeOutcome, ClientHolder, ClientKind, ConfigChange, ConfigField,
-    ConfigValue, DomainError, EngineObservation, FirmwareDigests, FirmwareSelection, GuestProfile,
-    HostPlatform, Machine, MachineId, MachineName, MachineSpec, NetworkMode, Operation,
-    OperationId, OperationKind, OperationStage, RebindPolicy, RecoveryOutcome, RuntimeCatalog,
-    RuntimeDescriptor, RuntimeId, RuntimeKind, Timestamp,
+    CapabilityId, CapabilityReport, ChangeEffect, ChangeOutcome, ClientHolder, ClientKind,
+    ConfigChange, ConfigField, ConfigValue, DomainError, EngineObservation, FirmwareDigests,
+    FirmwareSelection, GuestProfile, HostPlatform, Machine, MachineId, MachineName, MachineSpec,
+    NetworkMode, Operation, OperationId, OperationKind, OperationStage, RebindPolicy,
+    RecoveryOutcome, RuntimeCatalog, RuntimeDescriptor, RuntimeId, RuntimeKind, Timestamp,
 };
 
 /// 活跃/已移除/内部全量列表共用同一排序口径，避免重开后行顺序变化。
@@ -520,6 +520,64 @@ impl MachineService {
             self.ensure_name_available(&existing, &prospective.name, Some(id))?;
         }
         let (machine, outcomes) = self.mutate(id, expected_revision, cancel, |machine, now| {
+            // 启动/关机意图期间不改写下次启动配置：启动参数已按意图前投影生成，
+            // 此时新写入的 pending 会落在确认范围之外；等意图结算后再保存，避免
+            // 引擎成功确认时把未参与本次启动的字段一起提交。立即生效字段仍可按
+            // 既有合并语义保存（例如启动期间改名）。
+            // Ubuntu x64 的 Continue/Tools 启动走独立待生效快照确认路径，且装配层
+            // 另有启动标记门禁；保留其服务级“启动中可写入下次启动项由快照隔离”
+            // 语义，避免破坏既有 Ubuntu 权限测试，同时不在确认时提交新值。
+            let ubuntu_start_snapshot = machine.state() == taovm_domain::LifecycleState::Starting
+                && machine.spec().guest.family == taovm_domain::GuestFamily::Linux
+                && machine.spec().guest.arch == taovm_domain::GuestArch::X86_64;
+            if !ubuntu_start_snapshot
+                && matches!(
+                    machine.state(),
+                    taovm_domain::LifecycleState::Starting | taovm_domain::LifecycleState::Stopping
+                )
+                && let Some(change) = changes
+                    .iter()
+                    .find(|change| change.field.effect() == ChangeEffect::NextStart)
+            {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    format!(
+                        "虚拟机{}，暂不能保存下次启动配置「{}」",
+                        machine.state().label(),
+                        change.field.label()
+                    ),
+                )
+                .with_hint("等待启动或关机结算后再保存；当前实例与已确认的启动参数保持不变"));
+            }
+            // 运行中只允许把该家族引擎真实消费的下次启动字段写入 pending。
+            // 未消费字段先在运行中接受为“下次启动生效”、之后启动又拒绝，会把
+            // 机器卡在不能启动的状态；因此在保存阶段就拒绝并提示关机后再改。
+            // 例外：把旧的未支持 pending 改回当前已提交值（空操作）用于修复旧记录。
+            if machine.state().is_active() {
+                let supported = self
+                    .engine
+                    .supported_pending_fields_for(machine.spec().guest);
+                if let Some(change) = changes.iter().find(|change| {
+                    change.field.effect() == ChangeEffect::NextStart
+                        && !supported.contains(&change.field)
+                        && !matches!(
+                            change.apply_to(machine.spec()),
+                            Ok(prospective) if prospective == *machine.spec()
+                        )
+                }) {
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::CapabilityUnverified,
+                        format!(
+                            "当前运行引擎不会在下次启动应用「{}」；运行中不能保存这项更改",
+                            change.field.label()
+                        ),
+                    )
+                    .with_hint(concat!(
+                        "请先正常关机后再修改；不会把未消费字段记入待生效，",
+                        "也不会因此阻塞以后启动"
+                    )));
+                }
+            }
             Ok(machine.apply_changes(changes, now)?)
         })?;
         Ok(UpdateResult { machine, outcomes })
@@ -542,6 +600,19 @@ impl MachineService {
         if machine.revision() != expected_revision {
             return Err(ServiceError::stale_revision(machine.revision()));
         }
+        // 启动/关机意图期间清空待生效值会让已生成的启动参数、落库配置与
+        // applied_pending 三者不一致：启动请求已经按意图前投影发出，确认时却
+        // 找不到对应 pending 可提交。必须在读取待生效列表之前就拒绝，且不写库。
+        if matches!(
+            machine.state(),
+            taovm_domain::LifecycleState::Starting | taovm_domain::LifecycleState::Stopping
+        ) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("虚拟机{}，暂不能放弃待应用配置", machine.state().label()),
+            )
+            .with_hint("等待启动或关机结算后再放弃；当前启动参数、运行状态与待生效记录保持不变"));
+        }
         let fields = machine.pending().fields();
         if fields.is_empty() {
             return Ok(UpdateResult {
@@ -550,6 +621,20 @@ impl MachineService {
             });
         }
         let (machine, removed) = self.mutate(id, expected_revision, cancel, |machine, now| {
+            // 在 CAS 写入闭包内按最新记录复检一次，防止读取与提交之间进入意图态。
+            if matches!(
+                machine.state(),
+                taovm_domain::LifecycleState::Starting | taovm_domain::LifecycleState::Stopping
+            ) {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    format!("虚拟机{}，暂不能放弃待应用配置", machine.state().label()),
+                )
+                .with_hint(
+                    "等待启动或关机结算后再放弃；当前启动参数、运行状态与待生效记录保持不变",
+                ));
+            }
+            let fields = machine.pending().fields();
             Ok(machine.discard_pending(&fields, now)?)
         })?;
         let outcomes = removed
@@ -563,7 +648,244 @@ impl MachineService {
         Ok(UpdateResult { machine, outcomes })
     }
 
-    /// Start one machine.    ///
+    /// 本引擎实际支持在下次启动应用的待生效字段。
+    ///
+    /// 供工作台在展示“重启并应用”前判断同步范围，避免把引擎不消费的字段显示成
+    /// 可应用；真实调用在保存/启动/重启阶段仍按同一份契约处理。
+    pub fn supported_pending_fields(&self) -> &'static [ConfigField] {
+        self.engine.supported_pending_fields()
+    }
+
+    /// 按来宾家族解释的下次启动消费字段（macOS 与 Ubuntu 引擎能力不同）。
+    pub fn supported_pending_fields_for(&self, guest: GuestProfile) -> &'static [ConfigField] {
+        self.engine.supported_pending_fields_for(guest)
+    }
+
+    /// 构造当前机器只应用“该家族引擎消费字段”的启动投影。
+    ///
+    /// 旧版本可能已把磁盘/显示/共享/Tools/网络/端口转发写入 pending；这些字段
+    /// 不进入本次启动参数，也不能在成功确认后冒用为已生效。启动投影只叠加支持
+    /// 字段，其余字段保留为待生效（不删除用户记录），从而旧配置不会卡死启动。
+    fn supported_launch_spec(
+        &self,
+        machine: &Machine,
+    ) -> Result<(MachineSpec, Vec<ConfigField>, Vec<ConfigChange>), ServiceError> {
+        let supported = self
+            .engine
+            .supported_pending_fields_for(machine.spec().guest);
+        let split = split_pending_fields(machine, supported);
+        let spec = projected_with_supported_pending(machine, &split)?;
+        Ok((spec, split.supported_fields, split.supported_changes))
+    }
+
+    /// 关机前的完整预检，用于 UI 在弹出风险确认框前验证重启能否启动。
+    ///
+    /// 不做任何状态写入、不关机、不写启动意图；只把与应用用例相同的修订、代次、
+    /// 有效差异、字段支持与引擎深度启动预检跑一遍，失败时机器与待应用配置保持不变。
+    pub fn preflight_restart_and_apply_pending(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        expected_generation: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), ServiceError> {
+        let _ = self.prepare_pending_restart(id, expected_revision, expected_generation, cancel)?;
+        Ok(())
+    }
+
+    /// 重启前统一校验与预检；返回待应用的机械投影与有效字段。
+    ///
+    /// 为什么不复用仅检查持久化能力报告的 `probe_machine`：运行中会话的控制能力
+    /// 报告只说明本进程持有 QMP 句柄，不能证明下次启动的 WHPX 临时分区、可提交内存
+    /// 与待生效投影能真正启动。这里调用引擎的完整启动预检，失败就停在关机之前。
+    fn prepare_pending_restart(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        expected_generation: u64,
+        cancel: &CancelToken,
+    ) -> Result<(Machine, MachineSpec, Vec<ConfigField>), ServiceError> {
+        cancel.check()?;
+        let machine = self.load_required(id)?;
+        if machine.revision() != expected_revision {
+            return Err(ServiceError::stale_revision(machine.revision()));
+        }
+        if !matches!(
+            machine.state(),
+            taovm_domain::LifecycleState::Running | taovm_domain::LifecycleState::Paused
+        ) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("虚拟机{}，不能重启并应用配置", machine.state().label()),
+            )
+            .with_hint(if machine.state().is_settled() {
+                "虚拟机已关机，直接启动即可应用待应用配置；无需重启"
+            } else {
+                "先刷新或恢复状态，等待当前操作结算后再重启并应用"
+            }));
+        }
+        if machine.session_generation() != Some(expected_generation) {
+            let current = machine
+                .session_generation()
+                .map(|generation| generation.to_string())
+                .unwrap_or_else(|| "无".to_owned());
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleGeneration,
+                format!("运行会话代次已变化（当前 {current}）"),
+            )
+            .with_hint("重新读取虚拟机后再操作；旧动作不会停止或重启新的会话")
+            .retryable(true));
+        }
+        let supported_fields = self
+            .engine
+            .supported_pending_fields_for(machine.spec().guest);
+        let split = split_pending_fields(&machine, supported_fields);
+        if split.supported_fields.is_empty() {
+            if !split.unsupported_changes.is_empty() {
+                let unsupported_fields: Vec<ConfigField> = split
+                    .unsupported_changes
+                    .iter()
+                    .map(|change| change.field)
+                    .collect();
+                let supported_names = if supported_fields.is_empty() {
+                    "无".to_owned()
+                } else {
+                    field_labels(supported_fields)
+                };
+                return Err(ServiceError::new(
+                    ServiceErrorCode::CapabilityUnverified,
+                    format!(
+                        "当前运行引擎不会在下次启动应用这些配置：{}；没有可应用的更改",
+                        field_labels(&unsupported_fields)
+                    ),
+                )
+                .with_hint(format!(
+                    "不会执行关机，也不会把未消费字段写成已生效；请先关机后修改或放弃这些待应用更改（当前引擎支持：{supported_names}）"
+                )));
+            }
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "没有需要应用的有效更改",
+            )
+            .with_hint("当前值与待应用值一致，无需重启；可放弃待应用记录"));
+        }
+        let projected = projected_with_supported_pending(&machine, &split)?;
+        let effective = split.supported_fields;
+        let runtime = machine.runtime().cloned().ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::RuntimeUnavailable,
+                "虚拟机尚未绑定运行时，不能重启并应用配置",
+            )
+            .with_hint("先绑定运行环境，或放弃待应用更改；不会执行关机")
+        })?;
+        let request = ProbeRequest {
+            machine_id: machine.id(),
+            spec: projected.clone(),
+            runtime,
+        };
+        let report = self
+            .engine
+            .preflight_start(&request, cancel)
+            .map_err(|error| {
+                error.with_hint("重启前启动预检未通过；虚拟机状态与待应用配置保持不变，未执行关机")
+            })?;
+        cancel.check()?;
+        let start_status = report.status(CapabilityId::MachineStart);
+        if !start_status.is_available() {
+            let reason = start_status
+                .blocking_text()
+                .unwrap_or_else(|| "尚未由实际引擎验证".to_owned());
+            return Err(ServiceError::new(
+                ServiceErrorCode::CapabilityUnverified,
+                format!("当前引擎不能重启并应用配置：{reason}"),
+            )
+            .with_hint("启动预检未通过；虚拟机状态与待应用配置保持不变，未执行关机"));
+        }
+        Ok((machine, projected, effective))
+    }
+
+    /// 重启并应用运行中的待生效配置：先正常关机，再以同一持有人启动一个新会话。
+    ///
+    /// 为什么不能复用 `restart_machine`：后者是同一 QEMU 进程、同一代次的来宾内复位，
+    /// CPU/内存等下次启动配置不会因此重建；真正应用待生效值必须完成一次停止和一次成功
+    /// 启动。为什么先做完整预检再关机：引擎只支持已声明的待生效字段，不支持字段必须
+    /// 在关机前明确拒绝；WHPX 临时分区自检、可提交内存与启动计划预检也必须通过。
+    /// 修订在停止写入意图前再次核对，关机确认后还要核对投影没有被并发修改；取消只在
+    /// 关机意图写入前或关机确认后、下次启动前生效。失败或取消都不清空待生效列表。
+    pub fn restart_and_apply_pending(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        expected_generation: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<StartResult, ServiceError> {
+        let (_machine, projected, _effective) =
+            self.prepare_pending_restart(id, expected_revision, expected_generation, cancel)?;
+        let stopped = self
+            .stop_machine_checked(
+                id,
+                Some(expected_revision),
+                expected_generation,
+                holder.clone(),
+                cancel,
+            )
+            .map_err(|error| {
+                let hint = match error.hint() {
+                    Some(existing) => format!("{existing}；待应用配置仍会保留"),
+                    None => "待应用配置仍会保留；处理阻断原因后可重新操作".to_owned(),
+                };
+                error.with_hint(hint)
+            })?;
+        if cancel.is_cancelled() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::Cancelled,
+                "已取消重启；虚拟机已停止，待应用配置仍保留",
+            )
+            .with_hint("待应用值没有丢失；可重新执行重启并应用，或稍后启动虚拟机以应用配置"));
+        }
+        // 关机宽限期间其他入口仍可更新配置；只有与用户确认时完全一致的支持字段
+        // 投影才能进入下一次启动（旧版未消费 pending 不参与投影且保持保留）。
+        let supported_fields = self
+            .engine
+            .supported_pending_fields_for(stopped.machine.spec().guest);
+        let stopped_split = split_pending_fields(&stopped.machine, supported_fields);
+        let stopped_projection =
+            projected_with_supported_pending(&stopped.machine, &stopped_split)?;
+        if stopped_projection != projected {
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleRevision,
+                "关机期间配置已更新，未启动新会话；虚拟机已停止，待应用配置仍保留",
+            )
+            .with_hint(
+                "新的配置变更不在确认范围内，未自动应用；请重新读取配置后再决定是否启动或重试",
+            )
+            .retryable(true));
+        }
+        let stopped_revision = stopped.machine.revision();
+        match self.start_machine(id, stopped_revision, holder, cancel) {
+            Ok(started) => Ok(started),
+            Err(error) => {
+                if error.code() == ServiceErrorCode::Cancelled {
+                    Err(ServiceError::new(
+                        ServiceErrorCode::Cancelled,
+                        "已取消重启；虚拟机已停止，待应用配置仍保留",
+                    )
+                    .with_hint(
+                        "待应用值没有丢失；可重新执行重启并应用，或稍后启动虚拟机以应用配置",
+                    ))
+                } else {
+                    let hint = match error.hint() {
+                        Some(existing) => format!("{existing}；待应用配置仍会保留"),
+                        None => "待应用配置仍会保留，重新读取状态后再处理".to_owned(),
+                    };
+                    Err(error.with_hint(hint))
+                }
+            }
+        }
+    }
+
+    /// Start one machine.
     /// The intent is persisted first. An engine error that proves nothing started
     /// (no backend / explicit rejection) rolls back to `Stopped`; an uncertain
     /// failure or an inconsistent observation leaves the intent in place for a
@@ -591,9 +913,25 @@ impl MachineService {
         if machine.state().is_settled() {
             machine = self.refresh_capabilities_at(machine, expected_revision, cancel)?;
         }
+        // 启动只把该家族引擎真实消费的待生效字段叠加进本次启动投影；旧版本
+        // 留下的未消费 pending 不参与启动参数，也不会在成功后冒用为已生效。
+        let supported_fields = self
+            .engine
+            .supported_pending_fields_for(machine.spec().guest);
+        let (launch_spec, launch_effective_fields, _launch_supported_changes) =
+            self.supported_launch_spec(&machine)?;
+        // 启动实际携带的 pending 快照必须按 begin_start 之前的列表固定下来；
+        // 确认与 CAS 冲突重读都只提交这份快照里仍存在的项，不能读取重读时的新值。
+        let launch_pending_snapshot: Vec<ConfigChange> = machine
+            .pending()
+            .changes()
+            .iter()
+            .filter(|change| supported_fields.contains(&change.field))
+            .cloned()
+            .collect();
         let start_revision = machine.revision();
-        let plan = machine.begin_start(holder, start_revision, self.clock.now())?;
-        let pending_fields = machine.pending().fields();
+        let mut plan = machine.begin_start(holder, start_revision, self.clock.now())?;
+        plan.spec = launch_spec;
         let intent_revision = machine.revision();
         self.machines.save(&machine, start_revision, cancel)?;
 
@@ -619,22 +957,31 @@ impl MachineService {
                 ));
             }
         };
-        let confirmation = match machine.confirm_running(&observation, self.clock.now()) {
-            Ok(confirmation) => confirmation,
+        let generation = observation.session_generation();
+        let applied_pending = match confirm_start_preserving_unsupported(
+            &mut machine,
+            &observation,
+            self.clock.now(),
+            &launch_pending_snapshot,
+        ) {
+            Ok(applied) => applied
+                .into_iter()
+                .filter(|field| launch_effective_fields.contains(field))
+                .collect::<Vec<_>>(),
             Err(error) => {
                 // The engine answered, but not with a usable observation. Rolling
                 // back to Stopped here could enable a duplicate start.
                 self.finish_operation(id, access, true);
-                return Err(ServiceError::from(error).with_hint(
+                return Err(error.with_hint(
                     "引擎响应与预留代次不一致；状态保持启动中，先调用 recover_machine 再观测",
                 ));
             }
         };
-        let machine = match self.persist_engine_result(
+        let machine = match self.persist_start_result(
             machine,
             intent_revision,
-            EngineAction::Start,
             &observation,
+            &launch_pending_snapshot,
         ) {
             Ok(machine) => machine,
             Err(error) => {
@@ -644,17 +991,12 @@ impl MachineService {
                 return Err(error);
             }
         };
-        let applied_pending = if pending_fields.is_empty() {
-            Vec::new()
-        } else if machine.pending().is_empty() {
-            pending_fields
-        } else {
-            Vec::new()
-        };
+        // 只报告真实进入本次启动投影的字段；旧版未消费 pending 仍保留在列表中，
+        // 不计入已应用。
         self.finish_operation(id, access, true);
         Ok(StartResult {
             machine,
-            generation: confirmation.generation,
+            generation,
             applied_pending,
         })
     }
@@ -669,9 +1011,29 @@ impl MachineService {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<ControlResult, ServiceError> {
+        self.stop_machine_checked(id, None, expected_generation, holder, cancel)
+    }
+
+    /// 关机用例的内部入口；重启并应用会带上用户确认时的修订号，确保在写
+    /// Stopping 意图和触达引擎之前拒绝已过期的动作。确认关机后发生的并发更新
+    /// 由重启用例比较投影处理，不会静默进入下一次启动。
+    fn stop_machine_checked(
+        &self,
+        id: MachineId,
+        expected_revision: Option<u64>,
+        expected_generation: u64,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
         let access = self.acquire_operation(id)?;
         cancel.check()?;
         let mut machine = self.load_required(id)?;
+        if let Some(expected_revision) = expected_revision
+            && machine.revision() != expected_revision
+        {
+            return Err(ServiceError::stale_revision(machine.revision())
+                .with_hint("配置已变化；旧的重启并应用动作未执行，虚拟机保持原状态"));
+        }
         let now = self.clock.now();
         // Capture the database revision before acquiring a control lease: the
         // acquisition mutates the in-memory aggregate and must be saved together
@@ -1628,12 +1990,13 @@ impl MachineService {
         let Some(runtime) = machine.runtime().cloned() else {
             return Ok(CapabilityReport::unverified());
         };
-        // 待生效值描述“下次启动的配置”。能力证据必须描述实际会启动的那条配置，
-        // 否则界面会拿旧资源证明一个即将用新资源启动的计划。投影非法时退回当前
-        // 配置（领域已在保存时拒绝非法待生效值）。
-        let spec = machine
-            .pending()
-            .apply_to(machine.spec())
+        // 能力证据必须描述实际会启动的那条配置：只叠加该家族引擎声明消费的
+        // 待生效字段，旧版未消费 pending 不参与启动投影；投影非法时退回当前配置。
+        let supported = self
+            .engine
+            .supported_pending_fields_for(machine.spec().guest);
+        let split = split_pending_fields(machine, supported);
+        let spec = projected_with_supported_pending(machine, &split)
             .unwrap_or_else(|_| machine.spec().clone());
         let request = ProbeRequest {
             machine_id: machine.id(),
@@ -1817,6 +2180,60 @@ impl MachineService {
         drop(access);
     }
 
+    /// 持久化启动确认结果；CAS 冲突时重新加载并按同一支持字段集合确认，
+    /// 同时保留旧版未消费 pending。
+    ///
+    /// 为什么不直接走 `persist_engine_result` 的 Start 分支：重新加载的记录仍可能
+    /// 带有旧版未消费 pending；这里用启动确认快照只提交实际携带的支持字段，
+    /// 未消费字段与启动期间新增的 pending 继续保留到下一次启动。
+    fn persist_start_result(
+        &self,
+        mut machine: Machine,
+        mut expected_revision: u64,
+        observation: &EngineObservation,
+        launch_pending_snapshot: &[ConfigChange],
+    ) -> Result<Machine, ServiceError> {
+        for _ in 0..3 {
+            match self
+                .machines
+                .save(&machine, expected_revision, &CancelToken::new())
+            {
+                Ok(_) => return Ok(machine),
+                Err(error) if error.code() == StoreErrorCode::Conflict => {
+                    let mut fresh = self.load_required(machine.id())?;
+                    let fresh_revision = fresh.revision();
+                    let generation = observation.session_generation();
+                    if fresh.state() == taovm_domain::LifecycleState::Running
+                        && fresh.session_generation() == Some(generation)
+                    {
+                        machine = fresh;
+                        expected_revision = fresh_revision;
+                        continue;
+                    }
+                    if fresh.state() == taovm_domain::LifecycleState::Unknown {
+                        fresh.observe(observation, self.clock.now())?;
+                    } else {
+                        confirm_start_preserving_unsupported(
+                            &mut fresh,
+                            observation,
+                            self.clock.now(),
+                            launch_pending_snapshot,
+                        )?;
+                    }
+                    machine = fresh;
+                    expected_revision = fresh_revision;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::StorageBusy,
+            "并发更新频繁，未能写入引擎确认结果",
+        )
+        .retryable(true)
+        .with_hint("重新查询状态；引擎事实会在下一次观测中收敛"))
+    }
+
     /// Persist a state that already happened in the engine. A CAS conflict means
     /// another writer bumped the revision (for example a rename); re-read the
     /// record and apply the same engine fact instead of discarding it and
@@ -1864,7 +2281,7 @@ impl MachineService {
         let now = self.clock.now();
         let generation = observation.session_generation();
         match action {
-            EngineAction::Start | EngineAction::Resume => {
+            EngineAction::Resume => {
                 if machine.state() == taovm_domain::LifecycleState::Running
                     && machine.session_generation() == Some(generation)
                 {
@@ -1986,7 +2403,6 @@ impl MachineService {
 /// Which engine action produced the observation being merged after a CAS conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EngineAction {
-    Start,
     Stop,
     Pause,
     Resume,
@@ -1996,6 +2412,85 @@ enum EngineAction {
 /// drop; `None` means this service already holds the running-session guard.
 struct OperationAccess {
     guard: Option<Box<dyn OperationGuard>>,
+}
+
+/// 按引擎消费契约拆分确有差异的待生效记录。
+///
+/// 空操作记录不参与拆分；支持字段进入本次启动投影，未消费字段保留在记录中，
+/// 既不参与启动参数，也不会在成功后冒用为已生效。
+struct PendingSplit {
+    supported_fields: Vec<ConfigField>,
+    supported_changes: Vec<ConfigChange>,
+    unsupported_changes: Vec<ConfigChange>,
+}
+
+/// 逐字段比较当前提交值与待生效值，按引擎声明拆分差异记录。
+///
+/// 为什么逐字段比较：领域只保证同字段去重，运行中再次提交当前值仍会形成一条
+/// 与当前配置相同的 pending；它不应被当成需要引擎消费的更改，也不应导致重启。
+fn split_pending_fields(machine: &Machine, supported: &[ConfigField]) -> PendingSplit {
+    let mut split = PendingSplit {
+        supported_fields: Vec::new(),
+        supported_changes: Vec::new(),
+        unsupported_changes: Vec::new(),
+    };
+    for change in machine.pending().changes() {
+        if matches!(
+            change.apply_to(machine.spec()),
+            Ok(projected) if projected == *machine.spec()
+        ) {
+            continue;
+        }
+        if supported.contains(&change.field) {
+            split.supported_fields.push(change.field);
+            split.supported_changes.push(change.clone());
+        } else {
+            split.unsupported_changes.push(change.clone());
+        }
+    }
+    split
+}
+
+/// 只把支持字段叠加到当前配置并重新校验，作为真正启动时的投影。
+///
+/// 未消费字段不参与投影，避免旧版 pending 影响启动参数；若拆分后的投影意外非法，
+/// 返回错误而不是默默退回并继续启动。
+fn projected_with_supported_pending(
+    machine: &Machine,
+    split: &PendingSplit,
+) -> Result<MachineSpec, ServiceError> {
+    let mut spec = machine.spec().clone();
+    for change in &split.supported_changes {
+        spec = change.apply_to(&spec)?;
+    }
+    spec.validate(machine.host())?;
+    Ok(spec)
+}
+
+/// 引擎确认启动成功时只提交实际启动快照中的支持字段，并把旧版未消费 pending
+/// 与启动期间新增的 pending 保留在运行态。
+///
+/// 候选领域聚合提供 `confirm_running_with_pending_snapshot`：只应用仍与启动快照
+/// 一致的待生效项，不会把未参与启动的新待生效值误提交；因此这里不再需要丢弃再
+/// 重记的中间动作，失败/取消路径也不会改变待应用列表。
+fn confirm_start_preserving_unsupported(
+    machine: &mut Machine,
+    observation: &EngineObservation,
+    now: Timestamp,
+    launch_pending_snapshot: &[ConfigChange],
+) -> Result<Vec<ConfigField>, ServiceError> {
+    let confirmation =
+        machine.confirm_running_with_pending_snapshot(observation, now, launch_pending_snapshot)?;
+    Ok(confirmation.applied_pending)
+}
+
+/// 把字段列表格式化成中文界面/错误提示，保持顺序与领域标签一致。
+fn field_labels(fields: &[ConfigField]) -> String {
+    fields
+        .iter()
+        .map(|field| field.label())
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 /// Definite non-execution: the engine was unavailable or explicitly rejected the

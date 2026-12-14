@@ -202,13 +202,25 @@ enum StartBehavior {
     Gate(Arc<Barrier>),
 }
 
+/// 测试引擎默认声明真实运行引擎会消费的 CPU 与内存两项；其余“下次启动”字段
+/// 仍需由服务拒绝，不能用测试替身放宽。
+const FAKE_SUPPORTED_PENDING: &[ConfigField] = &[ConfigField::CpuCount, ConfigField::MemoryMib];
+
 struct FakeEngine {
     behavior: Mutex<StartBehavior>,
     report: Mutex<CapabilityReport>,
+    pending_fields: &'static [ConfigField],
+    last_start_spec: Mutex<Option<MachineSpec>>,
     observations: Mutex<VecDeque<EngineObservation>>,
     starts: AtomicUsize,
+    stops: AtomicUsize,
+    preflights: AtomicUsize,
+    preflight_error: Mutex<Option<EngineError>>,
+    preflight_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    stop_gate: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
     stop_error: Mutex<Option<EngineError>>,
     stop_observation: Mutex<Option<EngineObservation>>,
+    cancel_on_stop: Mutex<Option<CancelToken>>,
     pause_error: Mutex<Option<EngineError>>,
     resume_error: Mutex<Option<EngineError>>,
     restart_error: Mutex<Option<EngineError>>,
@@ -233,10 +245,18 @@ impl FakeEngine {
         Self {
             behavior: Mutex::new(StartBehavior::Running),
             report: Mutex::new(report),
+            pending_fields: FAKE_SUPPORTED_PENDING,
+            last_start_spec: Mutex::new(None),
             observations: Mutex::new(VecDeque::new()),
             starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            preflights: AtomicUsize::new(0),
+            preflight_error: Mutex::new(None),
+            preflight_gate: Mutex::new(None),
+            stop_gate: Mutex::new(None),
             stop_error: Mutex::new(None),
             stop_observation: Mutex::new(None),
+            cancel_on_stop: Mutex::new(None),
             pause_error: Mutex::new(None),
             resume_error: Mutex::new(None),
             restart_error: Mutex::new(None),
@@ -276,6 +296,48 @@ impl FakeEngine {
     /// state, so confirmation-failure paths can be exercised.
     fn set_next_stop_observation(&self, observation: EngineObservation) {
         *self.stop_observation.lock().unwrap() = Some(observation);
+    }
+
+    /// 在下一次 stop 返回前触发取消，模拟关机确认与下一次启动之间到达的取消请求。
+    fn cancel_on_next_stop(&self, token: CancelToken) {
+        *self.cancel_on_stop.lock().unwrap() = Some(token);
+    }
+
+    /// 统计停止调用，证明过期、无差异或不支持的请求不会先关机。
+    fn stop_calls(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    /// 自定义本替身声明消费的待生效字段，验证服务按引擎契约拒绝未消费字段。
+    fn with_supported_pending_fields(mut self, fields: &'static [ConfigField]) -> Self {
+        self.pending_fields = fields;
+        self
+    }
+
+    /// 让下一次关机前完整预检失败，模拟宿主资源或 WHPX 临时分区阻断。
+    fn fail_next_preflight_with(&self, error: EngineError) {
+        *self.preflight_error.lock().unwrap() = Some(error);
+    }
+
+    /// 统计深度预检次数，证明动作在确认前确实做了关机前预检。
+    fn preflight_calls(&self) -> usize {
+        self.preflights.load(Ordering::SeqCst)
+    }
+
+    /// 最近一次启动请求实际携带的投影配置，用于验证未消费字段未进入启动参数。
+    fn last_start_spec(&self) -> Option<MachineSpec> {
+        self.last_start_spec.lock().unwrap().clone()
+    }
+
+    /// 在下一次预检中阻塞，用于验证预检期间配置变更会让旧动作失效。
+    fn gate_next_preflight(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
+        *self.preflight_gate.lock().unwrap() = Some((entered, release));
+    }
+
+    /// 在下一次关机确认前阻塞，用于验证关机宽限期间并发修改配置不会随本次
+    /// 重启静默应用。
+    fn gate_next_stop(&self, entered: Arc<Barrier>, release: Arc<Barrier>) {
+        *self.stop_gate.lock().unwrap() = Some((entered, release));
     }
 
     /// Make the next pause fail with a caller-chosen category.
@@ -327,6 +389,16 @@ impl EngineGateway for FakeEngine {
         *self.network_scope.lock().unwrap()
     }
 
+    /// 待生效字段按测试替身声明的范围解释；默认只含真实引擎消费的 CPU/内存。
+    fn supported_pending_fields(&self) -> &'static [ConfigField] {
+        self.pending_fields
+    }
+
+    /// 测试替身沿用显式声明范围（用例可自行声明包含的字段）。
+    fn supported_pending_fields_for(&self, _guest: GuestProfile) -> &'static [ConfigField] {
+        self.pending_fields
+    }
+
     /// 测试引擎按报告返回探测结果；未验证报告模拟未接引擎。
     ///
     /// 机器级探测与旧全局探测共用同一报告：这些用例关心的是“报告是否可用”，
@@ -342,6 +414,7 @@ impl EngineGateway for FakeEngine {
     /// 测试启动路径：由用例驱动请求并返回可验证结果，不直接推断成功。
     fn start(&self, request: &StartRequest) -> Result<EngineObservation, EngineError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        *self.last_start_spec.lock().unwrap() = Some(request.spec.clone());
         match self.behavior.lock().unwrap().clone() {
             StartBehavior::Running => Ok(EngineObservation::from_engine(
                 EngineState::Running,
@@ -371,6 +444,14 @@ impl EngineGateway for FakeEngine {
 
     /// 测试引擎按请求返回停止观测，供服务验证确认与回滚。
     fn stop(&self, request: &ControlRequest) -> Result<EngineObservation, EngineError> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, release)) = self.stop_gate.lock().unwrap().take() {
+            entered.wait();
+            release.wait();
+        }
+        if let Some(token) = self.cancel_on_stop.lock().unwrap().take() {
+            token.cancel();
+        }
         if let Some(error) = self.stop_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -435,6 +516,23 @@ impl EngineGateway for FakeEngine {
             request.generation.unwrap_or(0),
             "fake-engine 0.0.0",
         ))
+    }
+
+    /// 深度启动预检替身：按配置阻塞/报错/复用 `probe` 报告，不触达真实宿主。
+    fn preflight_start(
+        &self,
+        request: &ProbeRequest,
+        _cancel: &CancelToken,
+    ) -> Result<CapabilityReport, EngineError> {
+        self.preflights.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, release)) = self.preflight_gate.lock().unwrap().take() {
+            entered.wait();
+            release.wait();
+        }
+        if let Some(error) = self.preflight_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.probe(request)
     }
 }
 
@@ -739,6 +837,965 @@ fn discard_pending_changes_undoes_only_the_deferred_projection() {
         .unwrap();
     assert!(again.outcomes.is_empty());
     assert_eq!(again.machine.revision(), revision);
+}
+
+/// 启动/关机意图期间不能放弃待应用配置，也不能借并发保存改写本次启动参数；
+/// 即使其它入口把记录推进到 Starting，待应用项必须原样保留到确认或失败结算。
+#[test]
+fn discard_pending_rejects_starting_and_stopping_intents() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    h.service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let stopped = h
+        .service
+        .stop_machine(
+            machine.id(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(stopped.machine.pending().len(), 1);
+
+    let gate = Arc::new(Barrier::new(2));
+    h.engine.set_behavior(StartBehavior::Gate(gate.clone()));
+    let service = h.service.clone();
+    let id = machine.id();
+    let revision = stopped.machine.revision();
+    let handle =
+        thread::spawn(move || service.start_machine(id, revision, desktop(), &CancelToken::new()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = h.store.load(id).unwrap().unwrap();
+        if current.state() == LifecycleState::Starting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "start intent was not persisted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let starting = h.service.get_machine(id).unwrap();
+    assert_eq!(starting.state(), LifecycleState::Starting);
+    let discard_starting = h
+        .service
+        .discard_pending(id, starting.revision(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(discard_starting.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(
+        h.service.get_machine(id).unwrap().pending().len(),
+        1,
+        "Starting 期间不能清空启动快照对应的待生效记录"
+    );
+    gate.wait();
+    let started = handle.join().unwrap().unwrap();
+    assert_eq!(started.machine.state(), LifecycleState::Running);
+    assert_eq!(started.machine.spec().memory_mib, 32_768);
+    assert_eq!(started.applied_pending, vec![ConfigField::MemoryMib]);
+    assert!(started.machine.pending().is_empty());
+
+    let pending_again = h
+        .service
+        .update_config(
+            id,
+            started.machine.revision(),
+            vec![ConfigChange::cpu_count(6)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(pending_again.machine.pending().len(), 1);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    h.engine.gate_next_stop(entered.clone(), release.clone());
+    let generation = started.generation;
+    let service = h.service.clone();
+    let handle =
+        thread::spawn(move || service.stop_machine(id, generation, desktop(), &CancelToken::new()));
+    entered.wait();
+    let stopping = h.service.get_machine(id).unwrap();
+    assert_eq!(stopping.state(), LifecycleState::Stopping);
+    let discard_stopping = h
+        .service
+        .discard_pending(id, stopping.revision(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(discard_stopping.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(h.service.get_machine(id).unwrap().pending().len(), 1);
+    release.wait();
+    let stopped = handle.join().unwrap().unwrap();
+    assert_eq!(stopped.machine.state(), LifecycleState::Stopped);
+    assert_eq!(stopped.machine.pending().len(), 1);
+}
+
+/// 运行中保存的待生效值只在成功完成一次完整关机再启动后写入当前配置；
+/// “重启并应用”不得用同一代次的来宾内复位冒充，也不得丢掉待生效项。
+#[test]
+fn restart_and_apply_pending_uses_stop_then_start_and_matches_values() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768), ConfigChange::cpu_count(6)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    let applied = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(applied.machine.state(), LifecycleState::Running);
+    assert_eq!(applied.generation, started.generation + 1);
+    assert_eq!(applied.machine.spec().memory_mib, 32_768);
+    assert_eq!(applied.machine.spec().cpu_count, 6);
+    assert!(applied.machine.pending().is_empty());
+    assert_eq!(
+        applied.applied_pending,
+        vec![ConfigField::MemoryMib, ConfigField::CpuCount]
+    );
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.start_calls(), 2);
+    assert_eq!(h.engine.restart_calls(), 0);
+}
+
+/// 过期修订/代次、没有有效差异或引擎不支持时，必须在任何关机动作之前拒绝；
+/// 否则旧窗口的动作会停掉新会话，或把一次不支持变成无故停机。
+#[test]
+fn restart_and_apply_pending_rejects_stale_noop_and_unsupported_before_stop() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+
+    let no_pending = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            started.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(no_pending.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(h.engine.stop_calls(), 0);
+
+    // 运行中再次提交当前值会形成一条与当前配置相同的待生效记录；它不能触发重启。
+    let same_value = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(16_384)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(same_value.machine.pending().len(), 1);
+    let noop = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            same_value.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(noop.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(same_value.machine.state(), LifecycleState::Running);
+
+    let updated = h
+        .service
+        .discard_pending(
+            machine.id(),
+            same_value.machine.revision(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let changed = h
+        .service
+        .update_config(
+            machine.id(),
+            updated.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let stale_revision = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            started.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(stale_revision.code(), ServiceErrorCode::StaleRevision);
+    let stale_generation = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            changed.machine.revision(),
+            started.generation + 7,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(stale_generation.code(), ServiceErrorCode::StaleGeneration);
+    assert_eq!(h.engine.stop_calls(), 0);
+
+    let source = CapabilitySource::new("fake-engine", "0.0.0").unwrap();
+    let unavailable = CapabilityReport::from_engine(
+        source,
+        vec![CapabilityEntry {
+            id: CapabilityId::MachineStart,
+            status: CapabilityStatus::unavailable(
+                "当前运行引擎只支持 macOS ARM64",
+                Some("先完成安装或更换运行时".to_owned()),
+            ),
+        }],
+    )
+    .unwrap();
+    h.engine.set_report(unavailable);
+    let unsupported = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            changed.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(unsupported.code(), ServiceErrorCode::CapabilityUnverified);
+    assert_eq!(h.engine.stop_calls(), 0);
+
+    h.engine.set_report(CapabilityReport::unverified());
+    let unverified = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            changed.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(unverified.code(), ServiceErrorCode::EngineUnavailable);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+    let reloaded = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(reloaded.state(), LifecycleState::Running);
+    assert_eq!(reloaded.spec().memory_mib, 16_384);
+    assert_eq!(reloaded.pending().len(), 1);
+}
+
+/// 关机失败或重新启动失败时，待生效配置必须完整保留，机器只能停在权威观测
+/// 能证明的状态；随后一次正常启动仍应应用这份配置。
+#[test]
+fn restart_and_apply_pending_keeps_pending_after_stop_or_start_failure() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    h.engine
+        .fail_next_stop_with(EngineError::unavailable("引擎未接入"));
+    let stop_failed = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(stop_failed.code(), ServiceErrorCode::EngineUnavailable);
+    let after_stop_failure = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(after_stop_failure.state(), LifecycleState::Running);
+    assert_eq!(after_stop_failure.spec().memory_mib, 16_384);
+    assert_eq!(after_stop_failure.pending().len(), 1);
+    assert_eq!(h.engine.start_calls(), 1);
+
+    h.engine.set_behavior(StartBehavior::Unavailable);
+    let start_failed = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            after_stop_failure.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(start_failed.code(), ServiceErrorCode::EngineUnavailable);
+    let after_start_failure = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(after_start_failure.state(), LifecycleState::Stopped);
+    assert_eq!(after_start_failure.spec().memory_mib, 16_384);
+    assert_eq!(after_start_failure.pending().len(), 1);
+    assert_eq!(h.engine.stop_calls(), 2);
+    assert_eq!(h.engine.start_calls(), 2);
+
+    h.engine.set_behavior(StartBehavior::Running);
+    let restarted = start(&h, &after_start_failure);
+    assert_eq!(restarted.machine.state(), LifecycleState::Running);
+    assert_eq!(restarted.machine.spec().memory_mib, 32_768);
+    assert!(restarted.machine.pending().is_empty());
+}
+
+/// 取消请求在关机前拒绝时不会触碰任何引擎命令；在关机确认后到达时只跳过
+/// 下一次启动，机器停在已关机且待应用配置保留，不把取消伪装成已应用。
+#[test]
+fn restart_and_apply_pending_cancel_is_safe_before_start() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    let cancelled_early = CancelToken::new();
+    cancelled_early.cancel();
+    let early = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &cancelled_early,
+        )
+        .unwrap_err();
+    assert_eq!(early.code(), ServiceErrorCode::Cancelled);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+
+    let token = CancelToken::new();
+    h.engine.cancel_on_next_stop(token.clone());
+    let between = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &token,
+        )
+        .unwrap_err();
+    assert_eq!(between.code(), ServiceErrorCode::Cancelled);
+    let stopped = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(stopped.state(), LifecycleState::Stopped);
+    assert_eq!(stopped.spec().memory_mib, 16_384);
+    assert_eq!(stopped.pending().len(), 1);
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.start_calls(), 1);
+
+    let retried = h
+        .service
+        .start_machine(
+            machine.id(),
+            stopped.revision(),
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(retried.machine.spec().memory_mib, 32_768);
+    assert!(retried.machine.pending().is_empty());
+}
+
+/// 运行中不能保存引擎不会消费的下次启动字段：必须在保存阶段就拒绝并说明关机后
+/// 再修改，避免先提示“下次启动生效”再让以后启动/重启失败。
+#[test]
+fn running_save_rejects_unconsumed_pending_fields_before_recording() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let forward = taovm_domain::PortForward::new(2_200, 22).unwrap();
+    let error = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![
+                ConfigChange::memory_mib(32_768),
+                ConfigChange::disk_gib(128),
+                ConfigChange::port_forwards(vec![forward]),
+            ],
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::CapabilityUnverified);
+    assert!(error.message().contains("磁盘"), "{error:?}");
+    assert!(
+        error.hint().unwrap_or_default().contains("关机"),
+        "{error:?}"
+    );
+    let reloaded = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(reloaded.revision(), started.machine.revision());
+    assert_eq!(reloaded.state(), LifecycleState::Running);
+    assert_eq!(reloaded.spec().memory_mib, 16_384);
+    assert_eq!(reloaded.spec().disk_gib, 100);
+    assert!(reloaded.spec().port_forwards.is_empty());
+    assert!(reloaded.pending().is_empty());
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+
+    // 关机后这些字段可以直接编辑到当前配置，不需要经过 pending。
+    let stopped = h
+        .service
+        .stop_machine(
+            machine.id(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let edited = h
+        .service
+        .update_config(
+            machine.id(),
+            stopped.machine.revision(),
+            vec![ConfigChange::disk_gib(128)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(edited.machine.spec().disk_gib, 128);
+    assert!(edited.machine.pending().is_empty());
+    assert!(edited.outcomes.iter().all(|outcome| outcome.applied));
+}
+
+/// 服务层必须遵循引擎声明的消费字段契约；当引擎声明空集时，运行中保存资源字段
+/// 也被拒绝，不能硬编码 CPU/内存永远支持。
+#[test]
+fn service_enforces_engine_declared_pending_support_contract() {
+    const NONE: &[ConfigField] = &[];
+    let h = harness(FakeEngine::capable().with_supported_pending_fields(NONE));
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let error = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::CapabilityUnverified);
+    assert!(error.message().contains("内存"), "{error:?}");
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.preflight_calls(), 0);
+    assert_eq!(
+        h.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Running
+    );
+    assert!(
+        h.service
+            .get_machine(machine.id())
+            .unwrap()
+            .pending()
+            .is_empty()
+    );
+}
+
+/// 旧版遗留的混合 pending（支持字段 + 未消费字段）不能卡死普通启动：只把支持
+/// 字段写入当前配置和启动投影，未消费字段保留待应用且不冒用为已生效。
+#[test]
+fn legacy_mixed_pending_start_applies_only_consumed_fields() {
+    const BROAD: &[ConfigField] = &[
+        ConfigField::CpuCount,
+        ConfigField::MemoryMib,
+        ConfigField::DiskGib,
+        ConfigField::PortForwards,
+    ];
+    let broad = harness(FakeEngine::capable().with_supported_pending_fields(BROAD));
+    let machine = ready_machine(&broad, spec());
+    let started = start(&broad, &machine);
+    let forward = taovm_domain::PortForward::new(2_200, 22).unwrap();
+    let updated = broad
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![
+                ConfigChange::memory_mib(32_768),
+                ConfigChange::disk_gib(128),
+                ConfigChange::port_forwards(vec![forward]),
+            ],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(updated.machine.pending().len(), 3);
+
+    // 换成只消费 CPU/内存的引擎并正常关机后启动。
+    let restricted_engine = Arc::new(FakeEngine::capable());
+    let restricted = Arc::new(MachineService::new(
+        broad.store.clone(),
+        broad.store.clone(),
+        restricted_engine.clone(),
+        Arc::new(StepClock::default()),
+        Arc::new(AlwaysLock),
+        HostPlatform::WindowsX64,
+    ));
+    let stopped = restricted
+        .stop_machine(
+            machine.id(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let restarted = restricted
+        .start_machine(
+            machine.id(),
+            stopped.machine.revision(),
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(restarted.machine.state(), LifecycleState::Running);
+    assert_eq!(restarted.machine.spec().memory_mib, 32_768);
+    assert_eq!(restarted.machine.spec().disk_gib, 100);
+    assert!(restarted.machine.spec().port_forwards.is_empty());
+    assert_eq!(restarted.applied_pending, vec![ConfigField::MemoryMib]);
+    assert_eq!(
+        restarted.machine.pending().fields(),
+        vec![ConfigField::DiskGib, ConfigField::PortForwards]
+    );
+    let launch = restricted_engine.last_start_spec().unwrap();
+    assert_eq!(launch.memory_mib, 32_768);
+    assert_eq!(launch.disk_gib, 100);
+    assert!(launch.port_forwards.is_empty());
+}
+
+/// 旧版混合 pending 的重启只应用确认范围内的支持字段；未消费字段不参与启动
+/// 投影、不被报告已应用，并在成功后继续保留为待应用。
+#[test]
+fn legacy_mixed_pending_restart_applies_only_supported_fields() {
+    const BROAD: &[ConfigField] = &[
+        ConfigField::CpuCount,
+        ConfigField::MemoryMib,
+        ConfigField::DiskGib,
+        ConfigField::PortForwards,
+    ];
+    let broad = harness(FakeEngine::capable().with_supported_pending_fields(BROAD));
+    let machine = ready_machine(&broad, spec());
+    let started = start(&broad, &machine);
+    let forward = taovm_domain::PortForward::new(2_200, 22).unwrap();
+    let updated = broad
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![
+                ConfigChange::memory_mib(32_768),
+                ConfigChange::disk_gib(128),
+                ConfigChange::port_forwards(vec![forward]),
+            ],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    let restricted_engine = Arc::new(FakeEngine::capable());
+    let restricted = Arc::new(MachineService::new(
+        broad.store.clone(),
+        broad.store.clone(),
+        restricted_engine.clone(),
+        Arc::new(StepClock::default()),
+        Arc::new(AlwaysLock),
+        HostPlatform::WindowsX64,
+    ));
+    let applied = restricted
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(applied.machine.state(), LifecycleState::Running);
+    assert_eq!(applied.machine.spec().memory_mib, 32_768);
+    assert_eq!(applied.machine.spec().disk_gib, 100);
+    assert!(applied.machine.spec().port_forwards.is_empty());
+    assert_eq!(applied.applied_pending, vec![ConfigField::MemoryMib]);
+    assert_eq!(
+        applied.machine.pending().fields(),
+        vec![ConfigField::DiskGib, ConfigField::PortForwards]
+    );
+    let launch = restricted_engine.last_start_spec().unwrap();
+    assert_eq!(launch.memory_mib, 32_768);
+    assert_eq!(launch.disk_gib, 100);
+    assert!(launch.port_forwards.is_empty());
+    assert_eq!(restricted_engine.stop_calls(), 1);
+    assert_eq!(restricted_engine.start_calls(), 1);
+}
+
+/// 若旧版 pending 只剩未消费字段，重启没有可应用项：必须在关机前明确拒绝；
+/// 但普通启动仍可在只应用空集的情况下成功并保留这些记录。
+#[test]
+fn unsupported_only_legacy_pending_blocks_restart_but_not_start() {
+    const BROAD: &[ConfigField] = &[ConfigField::DiskGib];
+    let broad = harness(FakeEngine::capable().with_supported_pending_fields(BROAD));
+    let machine = ready_machine(&broad, spec());
+    let started = start(&broad, &machine);
+    let updated = broad
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::disk_gib(128)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    let restricted_engine = Arc::new(FakeEngine::capable());
+    let restricted = Arc::new(MachineService::new(
+        broad.store.clone(),
+        broad.store.clone(),
+        restricted_engine.clone(),
+        Arc::new(StepClock::default()),
+        Arc::new(AlwaysLock),
+        HostPlatform::WindowsX64,
+    ));
+    let error = restricted
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::CapabilityUnverified);
+    assert!(error.message().contains("磁盘"), "{error:?}");
+    assert_eq!(restricted_engine.preflight_calls(), 0);
+    assert_eq!(restricted_engine.stop_calls(), 0);
+    assert_eq!(restricted_engine.start_calls(), 0);
+
+    let stopped = restricted
+        .stop_machine(
+            machine.id(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let started_again = restricted
+        .start_machine(
+            machine.id(),
+            stopped.machine.revision(),
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(started_again.machine.state(), LifecycleState::Running);
+    assert_eq!(started_again.machine.spec().disk_gib, 100);
+    assert!(started_again.applied_pending.is_empty());
+    assert_eq!(
+        started_again.machine.pending().fields(),
+        vec![ConfigField::DiskGib]
+    );
+    let launch = restricted_engine.last_start_spec().unwrap();
+    assert_eq!(launch.disk_gib, 100);
+}
+
+/// 关机前完整启动预检失败时必须停在运行中，不得先执行关机；UI 预检入口与真正
+/// 重启走同一准入检查。
+#[test]
+fn restart_and_apply_pending_preflight_failure_keeps_machine_running() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    h.engine.fail_next_preflight_with(EngineError::new(
+        EngineErrorCode::Rejected,
+        "宿主可提交内存不足：来宾需要 32768 MiB",
+    ));
+    let preflight_error = h
+        .service
+        .preflight_restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        preflight_error.code(),
+        ServiceErrorCode::ObservationRejected
+    );
+    assert!(
+        preflight_error
+            .hint()
+            .unwrap_or_default()
+            .contains("未执行关机")
+    );
+    assert_eq!(h.engine.preflight_calls(), 1);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+
+    h.engine.fail_next_preflight_with(EngineError::new(
+        EngineErrorCode::Rejected,
+        "WHPX 临时分区自检未通过",
+    ));
+    let restart_error = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(restart_error.code(), ServiceErrorCode::ObservationRejected);
+    assert_eq!(h.engine.preflight_calls(), 2);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+    let reloaded = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(reloaded.state(), LifecycleState::Running);
+    assert_eq!(reloaded.spec().memory_mib, 16_384);
+    assert_eq!(reloaded.pending().len(), 1);
+    assert_eq!(reloaded.session_generation(), Some(started.generation));
+}
+
+/// 预检期间配置被并发更新时，停止写入意图前必须按修订号拒绝旧重启动作，
+/// 不触达关机或启动引擎调用。
+#[test]
+fn restart_and_apply_pending_rejects_revision_change_before_stop() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    h.engine
+        .gate_next_preflight(entered.clone(), release.clone());
+
+    let service = h.service.clone();
+    let id = machine.id();
+    let revision = updated.machine.revision();
+    let generation = started.generation;
+    let handle = thread::spawn(move || {
+        service.restart_and_apply_pending(id, revision, generation, desktop(), &CancelToken::new())
+    });
+    entered.wait();
+    let current = h.service.get_machine(id).unwrap();
+    h.service
+        .update_config(
+            id,
+            current.revision(),
+            vec![ConfigChange::cpu_count(6)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    release.wait();
+    let error = handle.join().unwrap().unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::StaleRevision);
+    assert_eq!(h.engine.preflight_calls(), 1);
+    assert_eq!(h.engine.stop_calls(), 0);
+    assert_eq!(h.engine.start_calls(), 1);
+    let reloaded = h.service.get_machine(id).unwrap();
+    assert_eq!(reloaded.state(), LifecycleState::Running);
+    assert_eq!(reloaded.spec().memory_mib, 16_384);
+    assert_eq!(reloaded.spec().cpu_count, 8);
+    assert_eq!(
+        reloaded.pending().fields(),
+        vec![ConfigField::MemoryMib, ConfigField::CpuCount]
+    );
+}
+
+/// 关机宽限期间并发加入的新待生效字段不在确认范围内：关机确认后必须拒绝
+/// 启动新会话，不能把新 revision 的 pending 一起应用；机器保持已关机且配置保留。
+#[test]
+fn restart_and_apply_pending_rejects_config_change_during_stop() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    h.engine.gate_next_stop(entered.clone(), release.clone());
+
+    let service = h.service.clone();
+    let id = machine.id();
+    let revision = updated.machine.revision();
+    let generation = started.generation;
+    let handle = thread::spawn(move || {
+        service.restart_and_apply_pending(id, revision, generation, desktop(), &CancelToken::new())
+    });
+    entered.wait();
+    let stopping = h.service.get_machine(id).unwrap();
+    assert_eq!(stopping.state(), LifecycleState::Stopping);
+    // Stopping 期间新的下次启动字段不能写入 pending，避免落入未经确认的启动参数。
+    let rejected = h
+        .service
+        .update_config(
+            id,
+            stopping.revision(),
+            vec![ConfigChange::cpu_count(6)],
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(rejected.code(), ServiceErrorCode::InvalidState);
+    // 立即生效字段仍可被并发保存；它改变了投影，关机确认后必须拒绝启动。
+    let changed = h
+        .service
+        .update_config(
+            id,
+            stopping.revision(),
+            vec![ConfigChange::description("关机期间改名")],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(changed.machine.spec().description, "关机期间改名");
+    release.wait();
+    let error = handle.join().unwrap().unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::StaleRevision);
+    assert!(
+        error.message().contains("关机期间配置已更新"),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(h.engine.stop_calls(), 1);
+    assert_eq!(h.engine.start_calls(), 1);
+    let stopped = h.service.get_machine(id).unwrap();
+    assert_eq!(stopped.state(), LifecycleState::Stopped);
+    assert_eq!(stopped.spec().memory_mib, 16_384);
+    assert_eq!(stopped.spec().cpu_count, 8);
+    assert_eq!(stopped.spec().description, "关机期间改名");
+    assert_eq!(stopped.pending().fields(), vec![ConfigField::MemoryMib]);
+}
+
+/// 不确定失败不是成功：关机结果未确认时保持 Stopping 且不再启动；关机后启动
+/// 结果未确认时保持 Starting 且待应用配置保留，恢复后再由权威观测结算。
+#[test]
+fn restart_and_apply_pending_uncertain_failures_keep_pending_for_recovery() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let updated = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+    h.engine
+        .fail_next_stop_with(EngineError::new(EngineErrorCode::Failed, "关机结果未确认"));
+    let stop_error = h
+        .service
+        .restart_and_apply_pending(
+            machine.id(),
+            updated.machine.revision(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(stop_error.code(), ServiceErrorCode::EngineFailed);
+    assert_eq!(h.engine.start_calls(), 1);
+    let stopping = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(stopping.state(), LifecycleState::Stopping);
+    assert_eq!(stopping.spec().memory_mib, 16_384);
+    assert_eq!(stopping.pending().len(), 1);
+
+    h.service
+        .recover_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    h.engine.push_observation(EngineObservation::from_engine(
+        EngineState::Stopped,
+        started.generation,
+        "fake-engine 0.0.0",
+    ));
+    let observed = h
+        .service
+        .observe_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    assert_eq!(observed.state, LifecycleState::Stopped);
+    assert_eq!(observed.machine.pending().len(), 1);
+
+    h.engine.set_behavior(StartBehavior::Failed);
+    let start_error = h
+        .service
+        .start_machine(
+            machine.id(),
+            observed.machine.revision(),
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(start_error.code(), ServiceErrorCode::EngineFailed);
+    assert_eq!(h.engine.start_calls(), 2);
+    let starting = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(starting.state(), LifecycleState::Starting);
+    assert_eq!(starting.spec().memory_mib, 16_384);
+    assert_eq!(starting.pending().len(), 1);
+    h.service
+        .recover_machine(machine.id(), &CancelToken::new())
+        .unwrap();
+    let unknown = h.service.get_machine(machine.id()).unwrap();
+    assert_eq!(unknown.state(), LifecycleState::Unknown);
+    assert_eq!(unknown.pending().len(), 1);
 }
 
 /// An inconsistent engine answer must not be turned into "stopped"; the intent
@@ -1274,7 +2331,12 @@ fn ubuntu_family_scope_accepts_disconnected_and_migrates_legacy_nat() {
 /// 只阻断“新引入的不支持模式”，改回支持模式始终允许。
 #[test]
 fn a_pending_unsupported_network_can_be_reverted_to_nat() {
-    let free = harness(FakeEngine::capable());
+    const WITH_NETWORK: &[ConfigField] = &[
+        ConfigField::CpuCount,
+        ConfigField::MemoryMib,
+        ConfigField::Network,
+    ];
+    let free = harness(FakeEngine::capable().with_supported_pending_fields(WITH_NETWORK));
     let machine = ready_machine(&free, spec());
     let started = start(&free, &machine);
     // 在不限制网络的引擎上写入待生效的桥接（模拟旧版本或旧数据）。
@@ -1414,7 +2476,8 @@ fn start_confirmation_merges_a_concurrent_config_edit() {
         thread::sleep(Duration::from_millis(5));
     }
     let intent = h.store.load(id).unwrap().unwrap();
-    h.service
+    let edited = h
+        .service
         .update_config(
             id,
             intent.revision(),
@@ -1422,13 +2485,95 @@ fn start_confirmation_merges_a_concurrent_config_edit() {
             &CancelToken::new(),
         )
         .unwrap();
+    // Starting 期间的待生效字段同样不能进入本次启动确认，防止启动成功时把
+    // 未参与启动参数的字段写入当前配置。
+    let pending_rejected = h
+        .service
+        .update_config(
+            id,
+            edited.machine.revision(),
+            vec![ConfigChange::cpu_count(6)],
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(pending_rejected.code(), ServiceErrorCode::InvalidState);
     gate.wait();
     let started = handle.join().unwrap().unwrap();
     assert_eq!(started.machine.state(), LifecycleState::Running);
     assert_eq!(started.machine.spec().description, "并发编辑");
+    assert_eq!(started.machine.spec().cpu_count, 8);
+    assert!(started.machine.pending().is_empty());
     assert_eq!(
         h.service.get_machine(id).unwrap().state(),
         LifecycleState::Running
+    );
+}
+
+/// 启动意图前固定的待生效快照必须跨越 CAS 冲突保留：Starting 期间只允许的
+/// 立即生效编辑推进修订号后，启动确认仍应把快照里的 CPU/内存写入当前配置，
+/// 而不是因为重读记录就丢失已应用字段或报告错误结果。
+#[test]
+fn start_confirmation_applies_pending_snapshot_across_concurrent_edit() {
+    let h = harness(FakeEngine::capable());
+    let machine = ready_machine(&h, spec());
+    let started = start(&h, &machine);
+    let pending = h
+        .service
+        .update_config(
+            machine.id(),
+            started.machine.revision(),
+            vec![ConfigChange::memory_mib(32_768)],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let stopped = h
+        .service
+        .stop_machine(
+            machine.id(),
+            started.generation,
+            desktop(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(pending.machine.pending().len(), 1);
+    let gate = Arc::new(Barrier::new(2));
+    h.engine.set_behavior(StartBehavior::Gate(gate.clone()));
+    let id = machine.id();
+    let revision = stopped.machine.revision();
+    let service = h.service.clone();
+    let handle =
+        thread::spawn(move || service.start_machine(id, revision, desktop(), &CancelToken::new()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = h.store.load(id).unwrap().unwrap();
+        if current.state() == LifecycleState::Starting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "start intent was not persisted");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let starting = h.service.get_machine(id).unwrap();
+    let edited = h
+        .service
+        .update_config(
+            id,
+            starting.revision(),
+            vec![ConfigChange::description("启动期间改名")],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(edited.machine.spec().description, "启动期间改名");
+    gate.wait();
+    let result = handle.join().unwrap().unwrap();
+    assert_eq!(result.machine.state(), LifecycleState::Running);
+    assert_eq!(result.machine.spec().memory_mib, 32_768);
+    assert_eq!(result.machine.spec().description, "启动期间改名");
+    assert!(result.machine.pending().is_empty());
+    assert_eq!(result.applied_pending, vec![ConfigField::MemoryMib]);
+    assert_eq!(
+        h.engine.last_start_spec().unwrap().memory_mib,
+        32_768,
+        "引擎实际启动参数和落库配置必须一致"
     );
 }
 
