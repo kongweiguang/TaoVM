@@ -583,8 +583,10 @@ impl ImageLibrary for ManagerBackend {
 /// damaged machine record makes usage unprovable and therefore refuses the
 /// destructive catalog change rather than silently dropping a binding.
 fn machine_usage_check(service: &MachineService, reference_id: i64) -> Result<(), ImageError> {
+    // 已移除机器仍保留配置与磁盘绑定；镜像引用被它们占用时同样不能移除，
+    // 否则恢复/永久删除前的机器会失去介质来源。
     let list = service
-        .list_machines_report()
+        .list_all_machines_report()
         .map_err(|_| ImageError::UsageUnverifiable)?;
     if !list.issues.is_empty() {
         return Err(ImageError::UsageUnverifiable);

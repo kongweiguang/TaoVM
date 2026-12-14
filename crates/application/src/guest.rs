@@ -1513,6 +1513,37 @@ impl GuestInteropService {
     /// 运行秘密的废止不在本用例里做：`terminate` 只由引擎调用（见
     /// [`RunSessionAuthority`]），应用层不得到第二条撤销/恢复授权的通道。
     /// 仓储状态只用来判断“哪个代次已经不可能属于当前运行”——这是只往失效方向
+    /// 读取原始通道活动，不做“关机即抑制监听”的展示处理。
+    ///
+    /// 列表移除/永久删除需要知道是否有仍在监听的来宾通道、打开中的连接、
+    /// 配对窗口或待批续接；这些事实可能属于旧代次，不能像页面快照那样被
+    /// 隐藏成“已停止”。只读，不启动、不关闭、不发送任何消息。
+    pub fn channel_activity_blocker(&self, id: MachineId) -> Result<Option<String>, ServiceError> {
+        let _machine = self.machine(id)?;
+        let channel = self.channels.status(id);
+        let open_session = channel
+            .session
+            .as_ref()
+            .is_some_and(GuestConnection::is_open);
+        let mut reasons = Vec::new();
+        if channel.listening {
+            reasons.push("通道仍在监听");
+        }
+        if open_session {
+            reasons.push("存在打开中的来宾连接");
+        }
+        if channel.pairing.is_some() {
+            reasons.push("配对窗口仍开启");
+        }
+        if channel.pending_refresh.is_some() {
+            reasons.push("存在待处理的续接请求");
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(format!("来宾通道仍有活动：{}", reasons.join("、"))))
+    }
+
     /// 推导，不会因为记录陈旧而延长一次授权。
     pub fn reconcile_run(&self, id: MachineId) -> Result<GuestRunReconciliation, ServiceError> {
         let machine = self.machine(id)?;

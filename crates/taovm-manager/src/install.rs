@@ -1135,7 +1135,9 @@ impl ManagerBackend {
     /// 只读状态文件，不查命令行、不操作进程；读取失败的机器不会提供归属证据，
     /// 因而候选进程会 fail closed。
     fn known_other_processes(&self, current: MachineId) -> Vec<taovm_install::KnownProcessOwner> {
-        let Ok(list) = self.service.list_machines_report() else {
+        // 已移除但尚未永久删除的机器也可能保留运行许可；进程归属核对必须把
+        // 它们算入“其它机器”，不能因为从工作台列表隐藏就漏掉。
+        let Ok(list) = self.service.list_all_machines_report() else {
             return Vec::new();
         };
         let mut owners = Vec::new();

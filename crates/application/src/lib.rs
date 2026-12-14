@@ -22,6 +22,7 @@ pub mod host;
 pub mod image;
 pub mod image_download;
 pub mod install;
+pub mod management;
 pub mod metrics;
 pub mod ports;
 pub mod restore;
@@ -113,6 +114,10 @@ pub use install::{
     RestoreInstallProgress, RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus,
     RestoreLaunchAbandonRequest, RestorePendingLaunch, RestorePhaseSummary,
     RestoreReconciliationKind, RestoreRetryConfirmation, RestoreRetryOffer,
+};
+pub use management::{
+    MachineDeletionPlan, MachineDeletionReceipt, MachineDeletionRequest, MachineDirectoryOpen,
+    MachineManagementBlocker, MachineManagementBlockerCode,
 };
 pub use metrics::{
     METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS, METRICS_HISTORY_LEN,

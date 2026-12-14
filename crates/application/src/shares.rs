@@ -329,6 +329,88 @@ impl SharedFolderService {
         ledger.decline(parsed).map_err(map_transfer_error)
     }
 
+    /// 读取一次待确认请求当前记录的宿主路径，供 Manager 在确认前再次做
+    /// 受管目录重叠校验；待确认请求不落盘，标识无效或已结束时返回稳定拒绝。
+    pub fn pending_host_path(
+        &self,
+        machine: MachineId,
+        request_id: &str,
+    ) -> Result<String, ServiceError> {
+        let parsed = uuid::Uuid::parse_str(request_id).map_err(|_| {
+            ServiceError::new(
+                ServiceErrorCode::SharedFolderRejected,
+                "共享目录确认标识无效",
+            )
+        })?;
+        let mut ledgers = lock(&self.ledgers);
+        let ledger = self.ledger_locked(&mut ledgers, machine)?;
+        let path = ledger.pending_path(parsed).ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorCode::SharedFolderRejected,
+                "共享目录确认请求已失效",
+            )
+            .with_hint("重新选择目录并再次确认；不要复用旧界面的请求标识")
+        })?;
+        Ok(display_path(path.to_string_lossy().as_ref()))
+    }
+
+    /// 只读返回某台机器共享台账中所有已登记记录（包含活动与需重新确认）
+    /// 的宿主路径。永久删除保护必须看见其它机器台账，不能只依赖配置候选；
+    /// 台账损坏/版本不符时返回错误，由调用方 fail closed。
+    pub fn recorded_roots(&self, machine: MachineId) -> Result<Vec<String>, ServiceError> {
+        let snapshot = self.store.load(machine).map_err(store_error)?;
+        let Some(snapshot) = snapshot else {
+            return Ok(Vec::new());
+        };
+        snapshot.validate(machine.as_uuid()).map_err(|_| {
+            ServiceError::new(
+                ServiceErrorCode::SharedFolderRejected,
+                "共享目录台账版本或机器标识不匹配",
+            )
+            .with_hint("保留台账现场并导出诊断；不会在共享归属不明时删除机器")
+        })?;
+        Ok(snapshot
+            .shares
+            .into_iter()
+            .map(|record| record.root)
+            .collect())
+    }
+
+    /// 读取某条历史/活动共享记录的宿主路径，供重新确认前做受管目录重叠检查。
+    pub fn recorded_root_for_share(
+        &self,
+        machine: MachineId,
+        share_id: &str,
+    ) -> Result<String, ServiceError> {
+        let parsed = uuid::Uuid::parse_str(share_id).map_err(|_| {
+            ServiceError::new(ServiceErrorCode::SharedFolderRejected, "共享目录标识无效")
+        })?;
+        let snapshot = self.store.load(machine).map_err(store_error)?;
+        let Some(snapshot) = snapshot else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SharedFolderRejected,
+                "共享目录记录不存在，可能已被撤销",
+            ));
+        };
+        snapshot.validate(machine.as_uuid()).map_err(|_| {
+            ServiceError::new(
+                ServiceErrorCode::SharedFolderRejected,
+                "共享目录台账版本或机器标识不匹配",
+            )
+        })?;
+        snapshot
+            .shares
+            .into_iter()
+            .find(|record| record.share_id.as_uuid() == parsed)
+            .map(|record| record.root)
+            .ok_or_else(|| {
+                ServiceError::new(
+                    ServiceErrorCode::SharedFolderRejected,
+                    "共享目录记录不存在，可能已被撤销",
+                )
+            })
+    }
+
     /// 撤销共享并持久化；返回剩余活动记录，供运行中数据面立即同步。
     pub fn revoke(
         &self,

@@ -18,6 +18,7 @@ mod image_download;
 pub mod images;
 pub mod install;
 mod managed;
+mod management;
 // P11 资源监控：引擎已核实身份 → 唯一采样器 → 只读缓存。只在装配层接线，
 // 视图与控制通道都经应用层端口读取纯值。
 mod metrics;
@@ -313,13 +314,16 @@ impl Manager {
         let host = current_host_platform()?;
         let root = DataRoot::open(&data_root).map_err(ManagerError::from)?;
         let instance = ManagerInstance::acquire(&root)?;
-        let (store, projection_report) =
-            SqliteStore::open_with_recovery(root.root()).map_err(ManagerError::from)?;
-        let store = Arc::new(store);
+        // 先打开数据库但不立即修复投影：未完成的永久删除可能已把机器目录改名为
+        // 隔离目录；先按删除日志恢复/续清，再运行普通投影恢复，避免把缺失目录
+        // 误认为丢失并重建成空壳。
+        let store = Arc::new(SqliteStore::open(root.root()).map_err(ManagerError::from)?);
         let data_root = store.data_root().root().to_path_buf();
         // 每机锁适配器：与 MachineService 内部实例指向同一锁文件，Ubuntu 会话与
         // 快照/生命周期操作因此互斥。
         let machine_locks = Arc::new(FileOperationLock::new(store.data_root().clone()));
+        let deletion_notices = management::reconcile_pending_deletions(&store, &machine_locks)?;
+        let projection_report = store.recover().map_err(ManagerError::from)?;
 
         // 正常运行引擎总是被构造（控制台路由需要它），但只有已审核宿主才会成为
         // 应用层的引擎端口。其它宿主保持 `NoEngine`：拒绝启动，而不是假装有一个
@@ -404,7 +408,7 @@ impl Manager {
             .filter(|entry| entry.outcome.needs_observation())
             .map(|entry| entry.machine_id)
             .collect();
-        let mut notices = Vec::new();
+        let mut notices = deletion_notices;
         // 克隆现场是持久事实：上次进程在克隆中退出时，后台线程已经不在了。
         // 在打开工作台时把仍为 running 的现场收敛为 failed，否则目标机器的启动
         // 门禁会永远把它当成“正在克隆”。只改状态，不删除任何磁盘或机器。
@@ -520,6 +524,7 @@ impl Manager {
             snapshot_runs,
             apps: AppsRuntime::new(&data_root, apps_mode),
             metrics: metrics::MetricsRuntime::new(Arc::new(SystemClock)),
+            management_plans: management::empty_management_plans(),
         });
         // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
         // 废止授权；同一份终态事实同时关闭该代次的旧监听（不依赖界面刷新）。
@@ -692,6 +697,9 @@ pub struct ManagerBackend {
     /// P11 资源监控：本进程唯一的采样器与缓存。采样由工作台心跳驱动，
     /// 管理器不另起线程；关闭窗口后心跳停止，缓存随进程退出。
     metrics: metrics::MetricsRuntime,
+    /// 永久删除的一次性预检令牌与目录指纹；只存在本进程内，重开后必须重新
+    /// 预检确认，避免旧页面/旧令牌跨重启生效。
+    management_plans: Mutex<std::collections::BTreeMap<MachineId, management::PendingDeletePlan>>,
 }
 
 /// One download or managed copy that is currently writing to disk.
@@ -790,7 +798,9 @@ impl ManagerBackend {
     /// Fresh machine list for cross-store usage checks. The image adapter must not
     /// hold a stale view while a binding is created or removed.
     pub(crate) fn machine_list_for_usage(&self) -> Result<Vec<Machine>, ServiceError> {
-        Ok(self.service.list_machines_report()?.machines)
+        // 已移除机器仍保留配置与磁盘绑定；镜像占用检查必须看见它们，
+        // 否则删除镜像引用会让可恢复的机器失去安装介质。
+        Ok(self.service.list_all_machines_report()?.machines)
     }
 
     /// 机器是否仍处于能拥有来宾通道的状态；读不到记录时返回 `None`。
@@ -1105,6 +1115,53 @@ impl WorkbenchBackend for ManagerBackend {
     /// 按机器读取活动时间线；SQLite 只返回映射后的安全类型与稳定结果码。
     fn machine_activity(&self, id: MachineId) -> Result<Vec<ActivityRecord>, ServiceError> {
         self.store.machine_activity(id).map_err(ServiceError::from)
+    }
+
+    /// 已移除、仍保留配置与磁盘的机器；来自同一权威仓储，重开后仍可恢复。
+    fn list_removed_machines(&self) -> Result<Vec<Machine>, ServiceError> {
+        self.service.list_removed_machines()
+    }
+
+    /// 无损从列表移除；只写聚合标记，不移动或删除磁盘。
+    fn remove_machine_from_list(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<Machine, ServiceError> {
+        ManagerBackend::remove_machine_from_list(self, id, expected_revision)
+    }
+
+    /// 从已移除列表恢复；只清标记，不改磁盘。
+    fn restore_machine_to_list(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<Machine, ServiceError> {
+        ManagerBackend::restore_machine_to_list(self, id, expected_revision)
+    }
+
+    /// 打开受管机器所在目录；目录归属在启动文件管理器前再次核对。
+    fn open_machine_directory(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::MachineDirectoryOpen, ServiceError> {
+        ManagerBackend::open_machine_directory(self, id)
+    }
+
+    /// 永久删除只读预检：返回阻断与一次性确认令牌，不修改任何内容。
+    fn prepare_machine_deletion(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::MachineDeletionPlan, ServiceError> {
+        ManagerBackend::prepare_machine_deletion(self, id)
+    }
+
+    /// 永久删除只接受工作台确认框产生的请求；控制通道与 MCP 不调用此方法。
+    fn delete_machine_permanently(
+        &self,
+        request: taovm_application::MachineDeletionRequest,
+    ) -> Result<taovm_application::MachineDeletionReceipt, ServiceError> {
+        ManagerBackend::permanently_delete_machine(self, request, &Self::cancel())
     }
 
     /// Persist a new machine configuration. No installation task is created.
@@ -2073,6 +2130,7 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// 登记一次待确认请求；此时尚未授权任何访问。
+    /// 共享目录必须位于受管机器目录之外，否则在登记阶段就撤销请求并拒绝。
     fn share_prepare(
         &self,
         id: MachineId,
@@ -2080,16 +2138,28 @@ impl WorkbenchBackend for ManagerBackend {
         label: &str,
     ) -> Result<SharedFolderApprovalView, ServiceError> {
         self.service.get_machine(id)?;
-        self.shares.prepare(id, host_path, label)
+        let preview = self.shares.prepare(id, host_path, label)?;
+        if let Err(error) = self.ensure_share_path_safe(&preview.host_path) {
+            let _ = self.shares.decline(id, &preview.request_id);
+            return Err(error);
+        }
+        Ok(preview)
     }
 
     /// 用户确认后保存台账，并在通道已监听时立即同步数据面。
+    /// 确认前再次从待确认请求取回规范路径核对受管目录边界；重叠时撤销请求，
+    /// 不写入任何授权。
     fn share_confirm(
         &self,
         id: MachineId,
         request_id: &str,
         allow_write: bool,
     ) -> Result<SharedFolderView, ServiceError> {
+        let host_path = self.shares.pending_host_path(id, request_id)?;
+        if let Err(error) = self.ensure_share_path_safe(&host_path) {
+            let _ = self.shares.decline(id, request_id);
+            return Err(error);
+        }
         let change = self.shares.confirm(id, request_id, allow_write)?;
         self.apply_share_change(id, &change)?;
         let machine = self.service.get_machine(id)?;
@@ -2120,11 +2190,14 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// 用户对身份恢复的历史记录再次确认。
+    /// 历史记录同样必须通过受管目录边界校验，避免旧台账借此重新激活重叠路径。
     fn share_revalidate(
         &self,
         id: MachineId,
         share_id: &str,
     ) -> Result<SharedFolderView, ServiceError> {
+        let host_path = self.shares.recorded_root_for_share(id, share_id)?;
+        self.ensure_share_path_safe(&host_path)?;
         let change = self.shares.revalidate(id, share_id)?;
         self.apply_share_change(id, &change)?;
         let machine = self.service.get_machine(id)?;

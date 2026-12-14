@@ -572,7 +572,8 @@ const APPROVED_UNSAFE_SOURCES: [&str; 4] = [
     "crates/taovm-desktop/src/shell_link.rs",
     CLIPBOARD_SESSION_SOURCE,
     // 共享目录身份与硬链接计数只能经 `GetFileInformationByHandle(Ex)` 获得；
-    // 该文件只读查询句柄，不修改文件，也不执行外部命令。
+    // 该文件只做句柄级身份/硬链接查询、删除处置与已核验目录句柄的
+    // 相对改名；不递归、不执行外部命令。
     "crates/taovm-transfer/src/win_file_identity.rs",
 ];
 

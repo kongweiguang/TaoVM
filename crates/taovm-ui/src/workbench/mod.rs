@@ -19,6 +19,7 @@ pub mod handoff;
 pub(crate) mod images;
 mod installation;
 mod interop;
+mod manage;
 // P20c：Ubuntu 安装/试用面板（状态 + 动作 + 卡片渲染）。
 mod overview;
 mod shares;
@@ -348,6 +349,9 @@ pub struct Workbench {
     /// machine and closes on selection changes.
     image_rebind_open: bool,
     machines: Vec<Machine>,
+    /// 已从列表移除、配置与文件仍保留的机器；只用于侧栏“已移除”分组、
+    /// 恢复与永久删除入口，不参与主列表选择、搜索或排序偏好。
+    removed_machines: Vec<Machine>,
     load_issues: Vec<LoadIssue>,
     selected: Option<MachineId>,
     page: WorkspacePage,
@@ -732,6 +736,7 @@ impl Workbench {
             images: ImageLibraryState::default(),
             image_rebind_open: false,
             machines: Vec::new(),
+            removed_machines: Vec::new(),
             load_issues: Vec::new(),
             selected: None,
             page: WorkspacePage::Machines,
@@ -1547,7 +1552,11 @@ impl Workbench {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { backend.list_machines() })
+                .background_spawn(async move {
+                    let active = backend.list_machines()?;
+                    let removed = backend.list_removed_machines()?;
+                    Ok::<_, ServiceError>((active, removed))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request_generation != generation {
@@ -1555,7 +1564,10 @@ impl Workbench {
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => this.apply_machine_list(list, preferred, cx),
+                    Ok((list, removed)) => {
+                        this.removed_machines = removed;
+                        this.apply_machine_list(list, preferred, cx)
+                    }
                     Err(error) => {
                         this.error = Some(ShownError::with_retry(
                             error.into(),

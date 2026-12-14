@@ -40,6 +40,7 @@ mod error;
 mod focus;
 mod identity;
 mod limits;
+pub mod machine_tree;
 mod mount;
 mod path;
 mod policy;

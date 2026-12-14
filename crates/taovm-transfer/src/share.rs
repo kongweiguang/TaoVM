@@ -637,6 +637,14 @@ impl ShareLedger {
             })
     }
 
+    /// 只读查询待确认请求的规范宿主路径；用于 Manager 在确认前复核受管目录
+    /// 重叠。请求结束后返回 None，不提供修改入口。
+    pub fn pending_path(&self, request_id: Uuid) -> Option<&Path> {
+        self.pending
+            .get(&request_id)
+            .map(|pending| pending.root.as_path())
+    }
+
     /// 撤销共享并留下版本墓碑。
     pub fn revoke(&mut self, share_id: ShareId) -> Result<ShareRecord, TransferError> {
         let record = self

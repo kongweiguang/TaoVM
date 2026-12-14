@@ -365,6 +365,75 @@ impl SqliteStore {
         })
     }
 
+    /// 永久删除流程提交阶段：在调用方已经原子移走目录、写好评删除日志后，
+    /// 以修订 CAS 删除唯一的机器行。
+    ///
+    /// 为什么单独提供这个底层原语而不是在仓储 trait 上开放删除：删除必须与
+    /// Manager 的机器锁、路径归属证明、外部引用检查、本机确认和可恢复日志
+    /// 一起使用；把它放进通用 `MachineRepository` 会让其它入口绕过这些门禁。
+    /// 这里只校验修订号与取消令牌，任何失败都保留原行；调用方负责回滚目录。
+    pub fn delete_machine_row(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        cancel: &CancelToken,
+    ) -> Result<(), StoreError> {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| map_sqlite("开始永久删除事务", &self.data.state_db_path(), error))?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let deleted = transaction
+            .execute(
+                "DELETE FROM machines WHERE id = ?1 AND revision = ?2",
+                params![id.canonical(), expected_revision as i64],
+            )
+            .map_err(|error| map_sqlite("删除虚拟机记录", &self.data.state_db_path(), error))?;
+        if deleted == 0 {
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT 1 FROM machines WHERE id = ?1",
+                    params![id.canonical()],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|error| map_sqlite("检查虚拟机记录", &self.data.state_db_path(), error))?
+                .unwrap_or(false);
+            return if exists {
+                Err(StoreError::new(
+                    StoreErrorCode::Conflict,
+                    format!("虚拟机 {} 的修订已变化（期望 {expected_revision}）", id),
+                )
+                .with_hint("重新预检删除目标后再确认"))
+            } else {
+                Err(StoreError::new(
+                    StoreErrorCode::NotFound,
+                    format!("虚拟机 {} 不存在", id),
+                ))
+            };
+        }
+        insert_event(
+            &transaction,
+            Timestamp::from_millis(now_millis()),
+            Some(id),
+            "machine_deleted_permanently",
+            &format!("revision {expected_revision}"),
+        )
+        .map_err(|error| map_sqlite("写入永久删除事件", &self.data.state_db_path(), error))?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        transaction
+            .commit()
+            .map_err(|error| map_sqlite("提交永久删除事务", &self.data.state_db_path(), error))?;
+        Ok(())
+    }
+
     /// Test-only fault injection for the "commit succeeds, projection write
     /// fails, reopen repairs" scenario. Not part of the production surface.
     #[cfg(test)]

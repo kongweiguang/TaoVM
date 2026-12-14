@@ -268,6 +268,24 @@ impl Workbench {
             }
         }
 
+        let removed_count = self.removed_machines.len();
+        if removed_count > 0 {
+            list = list.child(self.render_group_header(
+                "removed",
+                "已移除",
+                removed_count,
+                self.preferences.removed_collapsed,
+                cx,
+            ));
+            if !self.preferences.removed_collapsed {
+                list = list.children(
+                    self.removed_machines
+                        .iter()
+                        .map(|machine| self.render_removed_row(cx, machine)),
+                );
+            }
+        }
+
         if ordered.is_empty() && !query.is_empty() {
             list = list.child(self.render_sidebar_empty(&query, cx));
         }
@@ -587,6 +605,9 @@ impl Workbench {
                     "favorites" => {
                         this.preferences.favorites_collapsed = !this.preferences.favorites_collapsed
                     }
+                    "removed" => {
+                        this.preferences.removed_collapsed = !this.preferences.removed_collapsed
+                    }
                     _ => this.preferences.machines_collapsed = !this.preferences.machines_collapsed,
                 }
                 this.persist_preferences(cx);
@@ -846,6 +867,105 @@ impl Workbench {
             })
             .child(row)
             .into_any_element()
+    }
+
+    /// 已移除机器行：不参与主列表选择/拖拽/排序，只提供打开目录、恢复与单独
+    /// 确认的永久删除。右键菜单与可见按钮共用同一组用例，避免隐藏入口。
+    fn render_removed_row(&self, cx: &mut Context<Self>, machine: &Machine) -> AnyElement {
+        let id = machine.id();
+        let revision = machine.revision();
+        let name = machine.name().as_str().to_owned();
+        let family = machine.spec().guest.family;
+        let weak = cx.entity().downgrade();
+        let menu_weak = weak.clone();
+        let menu_machine = machine.clone();
+        let menu_slot = self.context_menu.clone();
+        let row = div()
+            .id(::gpui::ElementId::Name(
+                format!("removed-row-{}", id.canonical()).into(),
+            ))
+            .w_full()
+            .min_h(px(45.))
+            .px_2()
+            .py_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().transparent)
+            .bg(cx.theme().transparent)
+            .hover(|this| this.bg(cx.theme().list_hover))
+            .context_menu(move |menu, _window, cx| {
+                let menu = removed_machine_menu(menu, menu_weak.clone(), &menu_machine);
+                menu_slot.attach(cx.entity().downgrade(), cx);
+                menu
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(components::guest_tile(family, px(26.), cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("已移除 · 配置与文件保留"),
+                            ),
+                    )
+                    .child(
+                        components::icon_button(
+                            format!("removed-open-{}", id.canonical()),
+                            IconName::FolderOpen,
+                            "打开所在目录",
+                            "打开所在目录",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_machine_directory_id(id, window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        components::icon_button(
+                            format!("removed-restore-{}", id.canonical()),
+                            IconName::Undo2,
+                            "恢复到列表",
+                            "恢复到虚拟机列表",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
+                                this.restore_machine_from_list(id, revision, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        components::icon_button(
+                            format!("removed-delete-{}", id.canonical()),
+                            IconName::Delete,
+                            "永久删除…",
+                            "永久删除…",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.prepare_machine_deletion_flow(id, window, cx)
+                            },
+                        )),
+                    ),
+            );
+        row.into_any_element()
     }
 
     /// Empty sidebar state. Search-empty gets its own clear action; a truly empty
@@ -1270,6 +1390,86 @@ impl Workbench {
     }
 }
 
+/// 已移除机器行的右键菜单：与可见按钮使用同一组动作，打开目录不要求先恢复。
+fn removed_machine_menu(
+    menu: PopupMenu,
+    weak: ::gpui::WeakEntity<Workbench>,
+    machine: &Machine,
+) -> PopupMenu {
+    let id = machine.id();
+    let revision = machine.revision();
+    let open_weak = weak.clone();
+    let restore_weak = weak.clone();
+    let delete_weak = weak;
+    menu.item(
+        PopupMenuItem::new("打开所在目录").on_click(move |_, window, cx| {
+            let _ = open_weak.update(cx, |this, cx| {
+                this.open_machine_directory_id(id, window, cx)
+            });
+        }),
+    )
+    .item(
+        PopupMenuItem::new("恢复到列表").on_click(move |_, _window, cx| {
+            let _ = restore_weak.update(cx, |this, cx| {
+                this.restore_machine_from_list(id, revision, cx)
+            });
+        }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("永久删除…").on_click(move |_, window, cx| {
+            let _ = delete_weak.update(cx, |this, cx| {
+                this.prepare_machine_deletion_flow(id, window, cx)
+            });
+        }),
+    )
+}
+
+/// 活跃机器右键/更多菜单尾部的管理项。打开目录只读且始终可用；移除与永久
+/// 删除在界面层按停机/任务/会话给出禁用原因，后端仍会做完整复核。
+fn append_management_items(
+    menu: PopupMenu,
+    weak: ::gpui::WeakEntity<Workbench>,
+    machine: &Machine,
+    console_active: bool,
+) -> PopupMenu {
+    let id = machine.id();
+    let revision = machine.revision();
+    let blocker = crate::model::list_management_unavailable_reason(machine, console_active);
+    let open_weak = weak.clone();
+    let remove_weak = weak.clone();
+    let delete_weak = weak;
+    let menu =
+        menu.separator().item(
+            PopupMenuItem::new("打开所在目录").on_click(move |_, window, cx| {
+                let _ = open_weak.update(cx, |this, cx| {
+                    this.open_machine_directory_id(id, window, cx)
+                });
+            }),
+        );
+    let mut remove_item = PopupMenuItem::new("从列表移除");
+    let mut delete_item = PopupMenuItem::new("删除虚拟机…");
+    match blocker {
+        None => {
+            remove_item = remove_item.on_click(move |_, _window, cx| {
+                let _ = remove_weak.update(cx, |this, cx| {
+                    this.remove_machine_from_list(id, revision, cx)
+                });
+            });
+            delete_item = delete_item.on_click(move |_, window, cx| {
+                let _ = delete_weak.update(cx, |this, cx| {
+                    this.prepare_machine_deletion_flow(id, window, cx)
+                });
+            });
+        }
+        Some(reason) => {
+            remove_item = PopupMenuItem::new(format!("从列表移除（{reason}）")).disabled(true);
+            delete_item = PopupMenuItem::new(format!("删除虚拟机…（{reason}）")).disabled(true);
+        }
+    }
+    menu.item(remove_item).item(delete_item)
+}
+
 /// Sort menu for the sidebar. Changing the mode is a view preference, not a
 /// machine edit, so it is kept out of the context menu.
 fn sort_menu(
@@ -1529,16 +1729,8 @@ pub(super) fn machine_menu(
             );
     }
 
+    let menu = append_management_items(menu, weak, machine, console_active);
     menu.separator()
-        .item(disabled_menu_item("打开所在目录", "系统文件夹入口暂不可用"))
-        .item(disabled_menu_item(
-            "从列表移除",
-            "当前版本不提供永久删除；不会改动磁盘",
-        ))
-        .item(disabled_menu_item(
-            "删除虚拟机",
-            "删除需要独立确认与磁盘清理设计",
-        ))
         .item(
             PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
                 let _ = activity_weak.update(cx, |this, cx| this.open_activity_for(id, window, cx));
@@ -1742,16 +1934,8 @@ fn ubuntu_machine_menu(
             );
     }
 
+    let menu = append_management_items(menu, weak, machine, state.active);
     menu.separator()
-        .item(disabled_menu_item("打开所在目录", "系统文件夹入口暂不可用"))
-        .item(disabled_menu_item(
-            "从列表移除",
-            "当前版本不提供永久删除；不会改动磁盘",
-        ))
-        .item(disabled_menu_item(
-            "删除虚拟机",
-            "删除需要独立确认与磁盘清理设计",
-        ))
         .item(
             PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
                 let _ = activity_weak.update(cx, |this, cx| this.open_activity_for(id, window, cx));

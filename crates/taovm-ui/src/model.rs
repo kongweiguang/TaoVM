@@ -64,6 +64,28 @@ impl LayoutMetrics {
     }
 }
 
+/// 列表移除/永久删除在界面上可提前判断的阻断原因；真正的活动会话、写入、
+/// 路径归属与外部引用仍由后端在锁内复核，菜单只负责不给出明显无效的动作。
+/// 返回 `None` 表示界面允许发起（后端仍可能因更细的事实阻断）。
+pub fn list_management_unavailable_reason(
+    machine: &Machine,
+    console_active: bool,
+) -> Option<String> {
+    if !machine.state().is_settled() {
+        return Some(format!("当前为{}；需先停机", machine.state().label()));
+    }
+    if machine
+        .operations()
+        .any(|operation| !operation.status().is_terminal())
+    {
+        return Some("有未结束的任务，先到任务中心处理".to_owned());
+    }
+    if console_active {
+        return Some("有活动会话；先等待或停止".to_owned());
+    }
+    None
+}
+
 /// Search name, family, architecture and description. Empty input returns true
 /// so clearing the query restores the whole list in one step.
 pub fn matches_query(machine: &Machine, query: &str) -> bool {
@@ -1730,5 +1752,36 @@ mod tests {
         // 重复关窗是幂等的。
         state.stop();
         assert!(state.is_stopped());
+    }
+
+    /// 列表管理菜单只在停机、无未结束任务、无活动会话时启用；真实路径与
+    /// 写入检查仍由后端在锁内复核。
+    #[test]
+    fn management_menu_reason_matches_lifecycle_and_tasks() {
+        let mut machine = machine("菜单", GuestFamily::Windows, 10);
+        assert_eq!(list_management_unavailable_reason(&machine, false), None);
+        assert!(list_management_unavailable_reason(&machine, true).is_some());
+        let revision = machine.revision();
+        let operation = machine
+            .begin_operation(
+                taovm_domain::OperationKind::Install,
+                Timestamp::from_millis(20),
+            )
+            .unwrap();
+        assert!(
+            list_management_unavailable_reason(&machine, false)
+                .as_deref()
+                .is_some_and(|reason| reason.contains("任务"))
+        );
+        machine
+            .fail_operation(operation, "结束", Timestamp::from_millis(21))
+            .unwrap();
+        assert_eq!(list_management_unavailable_reason(&machine, false), None);
+        // 移除后的记录仍按已结算停机判断；菜单入口本身只用于活动列表。
+        machine
+            .remove_from_list(Timestamp::from_millis(22))
+            .unwrap();
+        assert!(machine.revision() > revision);
+        assert!(machine.is_removed());
     }
 }

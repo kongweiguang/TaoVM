@@ -14,6 +14,7 @@
 pub mod atomic;
 pub mod engine;
 pub mod lock;
+pub mod machine_removal;
 pub mod paths;
 pub mod projection;
 pub mod store;

@@ -56,6 +56,11 @@ pub struct Machine {
     revision: u64,
     created_at: Timestamp,
     updated_at: Timestamp,
+    /// 无损从列表移除的时间。放在聚合里而不是偏好文件里，是因为它必须跨
+    /// 重启保留、参与修订 CAS，并在永久删除前作为“目标已移除”的持久事实；
+    /// 旧记录缺少该字段时按未移除读取，投影字节也保持兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_at: Option<Timestamp>,
 }
 
 impl Machine {
@@ -85,6 +90,7 @@ impl Machine {
             revision: 1,
             created_at: now,
             updated_at: now,
+            removed_at: None,
         })
     }
 
@@ -183,6 +189,98 @@ impl Machine {
         self.updated_at
     }
 
+    /// 是否已从工作台列表无损移除。移除只写这个标记，磁盘、目录与投影保持
+    /// 原样；永久删除是另一个需要单独本地确认的流程。
+    pub fn is_removed(&self) -> bool {
+        self.removed_at.is_some()
+    }
+
+    /// 最近一次从列表移除的时间；恢复后清除。
+    pub fn removed_at(&self) -> Option<Timestamp> {
+        self.removed_at
+    }
+
+    /// 无损标记“从列表移除”。
+    ///
+    /// 只允许已结算停机、没有会话/租约且没有未结束任务的记录：隐藏一台仍在
+    /// 运行或正在写盘的机器会让用户失去可见入口，也会让永久删除的前提无法
+    /// 证明。此方法不触碰磁盘，因此取消或失败不会丢失任何文件。
+    pub fn remove_from_list(&mut self, now: Timestamp) -> DomainResult<()> {
+        if self.removed_at.is_some() {
+            return Err(
+                DomainError::new(ErrorCode::InvalidTransition, "虚拟机已经在已移除列表中")
+                    .with_hint("在侧栏的“已移除”分组中恢复或永久删除"),
+            );
+        }
+        self.ensure_settled_and_quiet()?;
+        self.removed_at = Some(now);
+        self.revision += 1;
+        self.touch(now);
+        Ok(())
+    }
+
+    /// 从已移除列表恢复。恢复只清除标记并推进修订，不改配置、磁盘或投影；
+    /// 只有确实处于已移除状态的记录才允许调用，避免把误点的恢复当成成功。
+    pub fn restore_from_list(&mut self, now: Timestamp) -> DomainResult<()> {
+        if self.removed_at.is_none() {
+            return Err(
+                DomainError::new(ErrorCode::InvalidTransition, "虚拟机不在已移除列表中")
+                    .with_hint("刷新列表后再操作"),
+            );
+        }
+        self.removed_at = None;
+        self.revision += 1;
+        self.touch(now);
+        Ok(())
+    }
+
+    /// 移除/永久删除共用的停机静默前提：状态已结算，没有会话、租约或未结束
+    /// 任务。把这些规则留在领域层，避免 Manager/UI 各自拼出不一致的判断。
+    fn ensure_settled_and_quiet(&self) -> DomainResult<()> {
+        if !self.state().is_settled() {
+            return Err(DomainError::new(
+                ErrorCode::InvalidTransition,
+                format!("虚拟机{}时不能从列表移除或永久删除", self.state().label()),
+            )
+            .with_hint("先正常关机；状态待确认时先观测或恢复状态"));
+        }
+        if self.session.is_some() || self.lease.is_some() {
+            return Err(DomainError::new(
+                ErrorCode::InvalidTransition,
+                "虚拟机仍有活动会话或控制租约",
+            )
+            .with_hint("等待会话结束并确认已关机后再操作"));
+        }
+        if let Some(operation) = self
+            .operations
+            .values()
+            .find(|operation| !operation.status().is_terminal())
+        {
+            return Err(DomainError::new(
+                ErrorCode::InvalidTransition,
+                format!(
+                    "虚拟机还有未结束的任务（{} · {}）",
+                    operation.kind().label(),
+                    operation.status().label()
+                ),
+            )
+            .with_hint("在任务中心等待任务结束，或先处理中断任务后再操作"));
+        }
+        Ok(())
+    }
+
+    /// 已移除记录不能被直接修改或启动：必须先恢复回列表，避免后台入口
+    /// 绕过界面继续写一台用户已经隐藏的机器。
+    fn ensure_not_removed(&self) -> DomainResult<()> {
+        if self.removed_at.is_some() {
+            return Err(
+                DomainError::new(ErrorCode::InvalidTransition, "虚拟机已从列表移除")
+                    .with_hint("先在侧栏的“已移除”分组中恢复，再继续操作"),
+            );
+        }
+        Ok(())
+    }
+
     /// Apply a batch atomically: either every change is accepted or the machine
     /// is untouched. A partial edit would leave pending changes that disagree
     /// with the spec shown to the user.
@@ -194,6 +292,7 @@ impl Machine {
         if changes.is_empty() {
             return Ok(Vec::new());
         }
+        self.ensure_not_removed()?;
         let mut working = self.clone();
         let mut outcomes = Vec::with_capacity(changes.len());
         for change in changes {
@@ -362,6 +461,7 @@ impl Machine {
         now: Timestamp,
     ) -> DomainResult<StartPlan> {
         self.ensure_revision(expected_revision)?;
+        self.ensure_not_removed()?;
         if !self.state().is_settled() {
             let hint = if self.state().needs_observation() {
                 "先用引擎观测确认虚拟机当前状态"
@@ -920,6 +1020,7 @@ impl Machine {
         policy: RebindPolicy,
         now: Timestamp,
     ) -> DomainResult<RuntimeBindOutcome> {
+        self.ensure_not_removed()?;
         if self.session.is_some() || !self.state().is_settled() {
             return Err(
                 DomainError::new(ErrorCode::RequiresStopped, "只能在确认关机后切换运行时")
@@ -989,6 +1090,7 @@ impl Machine {
         kind: OperationKind,
         now: Timestamp,
     ) -> DomainResult<OperationId> {
+        self.ensure_not_removed()?;
         let operation = Operation::new(kind, now);
         let id = operation.id();
         self.operations.insert(id, operation);
@@ -1162,6 +1264,15 @@ impl Machine {
         self.capabilities
             .validate()
             .map_err(|error| DomainError::new(ErrorCode::CorruptRecord, error.to_string()))?;
+        if self.removed_at.is_some()
+            && (!self.state().is_settled() || self.session.is_some() || self.lease.is_some())
+        {
+            return Err(DomainError::new(
+                ErrorCode::CorruptRecord,
+                "已移除记录仍带有活动状态、会话或租约",
+            )
+            .with_hint("保留数据目录并导出诊断；不要手工删除机器目录"));
+        }
 
         if let Some(lease) = &self.lease {
             lease.holder().validate()?;
@@ -2132,6 +2243,40 @@ mod tests {
             .unwrap();
         assert_eq!(machine.updated_at(), updated);
         assert!(machine.updated_at() >= machine.created_at());
+        machine.validate_structure().unwrap();
+    }
+
+    /// 无损移除只允许停机且没有未结束任务的机器；移除后禁止直接编辑/启动，
+    /// 恢复只清标记并推进修订，不改配置内容。
+    #[test]
+    fn removed_machine_is_quiet_then_restorable() {
+        let mut machine = ready_machine();
+        let operation = machine
+            .begin_operation(crate::operation::OperationKind::Install, now(20))
+            .unwrap();
+        let error = machine.remove_from_list(now(21)).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidTransition);
+        machine
+            .fail_operation(operation, "测试结束", now(22))
+            .unwrap();
+        let before = machine.spec().clone();
+        machine.remove_from_list(now(23)).unwrap();
+        assert!(machine.is_removed());
+        let error = machine
+            .apply_changes(vec![ConfigChange::description("不可写")], now(24))
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidTransition);
+        let error = machine
+            .begin_start(holder(), machine.revision(), now(25))
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidTransition);
+        let error = machine.remove_from_list(now(26)).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidTransition);
+        machine.restore_from_list(now(27)).unwrap();
+        assert!(!machine.is_removed());
+        assert_eq!(machine.spec(), &before);
+        let error = machine.restore_from_list(now(28)).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidTransition);
         machine.validate_structure().unwrap();
     }
 }

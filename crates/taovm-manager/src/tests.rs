@@ -6114,3 +6114,1456 @@ fn manager_open_records_takeover_for_unconfirmed_session() {
         "second reopen must not duplicate takeover: {again:#?}"
     );
 }
+
+// ---- P05/P21 列表管理与永久删除（合成临时目录，不触碰真实机器/用户数据） ----
+
+/// 无损移除只隐藏记录；文件、标记、外部共享与重开后的恢复都保持完整。
+#[test]
+fn lossless_remove_and_restore_survive_reopen() {
+    let root = TempRoot::new("manage-lossless");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "无损移除"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let payload = machine_dir.join("user-data.bin");
+    fs::write(&payload, b"synthetic payload").unwrap();
+    let marker_before = fs::read(machine_dir.join(".taovm-machine")).unwrap();
+    let external = root.0.join("external-share");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("keep.txt"), b"keep").unwrap();
+
+    let removed = backend
+        .remove_machine_from_list(machine.id(), machine.revision())
+        .unwrap();
+    assert!(removed.is_removed());
+    assert!(removed.removed_at().is_some());
+    assert!(backend.list_machines().unwrap().machines.is_empty());
+    assert_eq!(backend.list_removed_machines().unwrap().len(), 1);
+    assert!(machine_dir.is_dir());
+    assert_eq!(fs::read(&payload).unwrap(), b"synthetic payload");
+    assert_eq!(
+        fs::read(machine_dir.join(".taovm-machine")).unwrap(),
+        marker_before
+    );
+    assert_eq!(fs::read(external.join("keep.txt")).unwrap(), b"keep");
+    // 打开所在目录对已移除但归属仍可证明的机器也可用，且只传入规范受管路径。
+    let mut opened = None;
+    let result = backend
+        .open_machine_directory_with(machine.id(), |path| {
+            opened = Some(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        opened.as_deref(),
+        Some(fs::canonicalize(&machine_dir).unwrap().as_path())
+    );
+    assert!(result.directory.ends_with(&machine.id().canonical()));
+
+    // 移除会推进修订；旧修订不能覆盖或再次恢复。
+    let stale = backend
+        .restore_machine_to_list(machine.id(), machine.revision())
+        .unwrap_err();
+    assert_eq!(stale.code(), ServiceErrorCode::StaleRevision);
+    drop(backend);
+    drop(manager);
+
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    assert!(backend.list_machines().unwrap().machines.is_empty());
+    let removed = backend.list_removed_machines().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert!(removed[0].is_removed());
+    let restored = backend
+        .restore_machine_to_list(removed[0].id(), removed[0].revision())
+        .unwrap();
+    assert!(!restored.is_removed());
+    assert_eq!(backend.list_machines().unwrap().machines.len(), 1);
+    assert!(backend.list_removed_machines().unwrap().is_empty());
+    assert_eq!(fs::read(&payload).unwrap(), b"synthetic payload");
+    assert_eq!(
+        fs::read(machine_dir.join(".taovm-machine")).unwrap(),
+        marker_before
+    );
+    assert_eq!(fs::read(external.join("keep.txt")).unwrap(), b"keep");
+    drop(backend);
+    drop(manager);
+
+    let manager = Manager::open(root.0.clone()).unwrap();
+    assert_eq!(manager.backend().list_machines().unwrap().machines.len(), 1);
+}
+
+/// 永久删除必须同时满足本机确认、目标名称、修订与一次性令牌；成功只删目标。
+#[test]
+fn permanent_delete_requires_local_confirmation_and_removes_only_target() {
+    let root = TempRoot::new("manage-delete-confirm");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "待删除"))
+        .unwrap();
+    let other = backend
+        .create_machine(spec(GuestFamily::Linux, "另一台"))
+        .unwrap();
+    let target_dir = backend.store.data_root().machine_dir(target.id()).unwrap();
+    let other_dir = backend.store.data_root().machine_dir(other.id()).unwrap();
+    fs::write(other_dir.join("other.bin"), b"other data").unwrap();
+    fs::write(target_dir.join("machine.bin"), b"target data").unwrap();
+
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    assert!(plan.can_delete);
+    assert!(plan.blockers.is_empty());
+    assert!(!plan.plan_token.is_empty());
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: target.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: false,
+    };
+    let error = backend
+        .permanently_delete_machine(request.clone(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineDeletionConfirmationRequired
+    );
+    assert!(target_dir.is_dir());
+
+    let mut wrong_name = request.clone();
+    wrong_name.confirmed = true;
+    wrong_name.confirmation_name = "名称不对".to_owned();
+    let error = backend
+        .permanently_delete_machine(wrong_name, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineDeletionConfirmationRequired
+    );
+    assert!(target_dir.is_dir());
+
+    let mut wrong_token = request.clone();
+    wrong_token.confirmed = true;
+    wrong_token.plan_token = "not-the-plan".to_owned();
+    let error = backend
+        .permanently_delete_machine(wrong_token, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineDeletionConfirmationRequired
+    );
+    // 错令牌已使旧预检失效，必须重新预检。
+    let mut stale_plan = request.clone();
+    stale_plan.confirmed = true;
+    let error = backend
+        .permanently_delete_machine(stale_plan, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        ServiceErrorCode::MachineDeletionConfirmationRequired
+    );
+
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    let mut stale_revision = taovm_application::MachineDeletionRequest {
+        machine_id: target.id(),
+        expected_revision: plan.expected_revision + 1,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+    let error = backend
+        .permanently_delete_machine(stale_revision.clone(), &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::StaleRevision);
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    stale_revision.expected_revision = plan.expected_revision;
+    stale_revision.plan_token = plan.plan_token.clone();
+    stale_revision.confirmation_name = plan.machine_name.clone();
+    let receipt = backend
+        .permanently_delete_machine(stale_revision, &CancelToken::new())
+        .unwrap();
+    assert_eq!(receipt.machine_id, target.id());
+    assert!(!target_dir.exists());
+    assert!(backend.service.get_machine(target.id()).is_err());
+    assert!(backend.list_removed_machines().unwrap().is_empty());
+    // 其它机器与其目录不受影响。
+    assert_eq!(backend.list_machines().unwrap().machines.len(), 1);
+    assert_eq!(
+        fs::read(other_dir.join("other.bin")).unwrap(),
+        b"other data"
+    );
+    assert!(other_dir.is_dir());
+    // 预检令牌只在本进程有效：重开后即使有旧请求也必须重新预检。
+    drop(backend);
+    drop(manager);
+    let manager = Manager::open(root.0.clone()).unwrap();
+    assert_eq!(manager.backend().list_machines().unwrap().machines.len(), 1);
+    assert!(
+        manager.startup_notices().is_empty(),
+        "clean delete leaves no pending journal"
+    );
+}
+
+/// 尚未确认或已取消的删除不会写入日志、不改数据库、不动目录。
+#[test]
+fn cancelled_or_prechecked_delete_leaves_machine_intact() {
+    let root = TempRoot::new("manage-cancel");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "取消删除"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    fs::write(machine_dir.join("keep.bin"), b"keep").unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: machine.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = backend
+        .permanently_delete_machine(request, &cancel)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+    assert!(machine_dir.is_dir());
+    assert_eq!(fs::read(machine_dir.join("keep.bin")).unwrap(), b"keep");
+    assert_eq!(backend.list_machines().unwrap().machines.len(), 1);
+    assert!(
+        !backend.store.data_root().root().join("deletions").exists()
+            || fs::read_dir(backend.store.data_root().root().join("deletions"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    // 同一预检令牌在取消未消费时仍可用于显式重试。
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: machine.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+    backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap();
+    assert!(!machine_dir.exists());
+}
+
+/// 运行中的状态、未结束任务或后台安装会话都阻断列表移除和永久删除。
+#[test]
+fn active_state_or_tasks_block_remove_and_delete() {
+    let root = TempRoot::new("manage-active-blockers");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "活动阻断"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let operation = backend
+        .service
+        .begin_operation(
+            machine.id(),
+            machine.revision(),
+            taovm_domain::OperationKind::Install,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ActiveTask
+    }));
+    let remove = backend
+        .remove_machine_from_list(machine.id(), operation.machine.revision())
+        .unwrap_err();
+    assert_eq!(remove.code(), ServiceErrorCode::MachineRemovalBlocked);
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: machine.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+    let delete = backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(delete.code(), ServiceErrorCode::MachineDeletionBlocked);
+    assert!(machine_dir.is_dir());
+
+    // 结束任务后安装会话仍阻断：另一个 Session 也是活动写入。
+    let operation = backend
+        .service
+        .fail_operation(
+            machine.id(),
+            operation.machine.revision(),
+            operation.operation.id(),
+            "测试结束".to_owned(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let progress = Arc::new(crate::install::InstallProgressCell::new(Arc::new(
+        NoopRestoreInstallObserver,
+    )));
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .insert(machine.id(), active_install(progress));
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ActiveWrite
+    }));
+    let remove = backend
+        .remove_machine_from_list(machine.id(), operation.machine.revision())
+        .unwrap_err();
+    assert_eq!(remove.code(), ServiceErrorCode::MachineRemovalBlocked);
+    backend
+        .active_installs
+        .lock()
+        .unwrap()
+        .remove(&machine.id());
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(plan.can_delete);
+}
+
+/// 共享目录配置/镜像绑定落在目标目录内时阻断；外部路径在删除后保持不变。
+#[test]
+fn protected_external_paths_are_blocked_but_never_deleted() {
+    let root = TempRoot::new("manage-protected-paths");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "受保护路径"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(target.id()).unwrap();
+    let external_dir = root.0.join("external-share");
+    fs::create_dir_all(&external_dir).unwrap();
+    fs::write(external_dir.join("doc.txt"), b"external").unwrap();
+    let external_image = root.0.join("external.ipsw");
+    fs::write(&external_image, b"synthetic image bytes").unwrap();
+
+    // 外部共享：不重叠，可以删除；共享目录内容保持不变。
+    let share =
+        taovm_domain::SharedFolder::new("docs", external_dir.to_string_lossy(), true).unwrap();
+    let updated = backend
+        .service
+        .update_config(
+            target.id(),
+            target.revision(),
+            vec![ConfigChange::shares(vec![share])],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    // 外部镜像绑定（直接走领域更新，避免依赖真实镜像库）：路径在目标目录外。
+    let binding = taovm_domain::ImageBinding {
+        reference_id: 7,
+        content_sha256: "a".repeat(64),
+        path: external_image.to_string_lossy().into_owned(),
+        display_name: "synthetic.ipsw".to_owned(),
+        family: GuestFamily::Windows,
+        platform: "Windows".to_owned(),
+        product_version: "Test".to_owned(),
+        product_build: "1".to_owned(),
+        architectures: vec![taovm_domain::ImageArch::X86_64],
+        size_bytes: 22,
+        trust: taovm_domain::ImageTrust::Unverified,
+    };
+    let _image_updated = backend
+        .service
+        .update_config(
+            target.id(),
+            updated.machine.revision(),
+            vec![ConfigChange::image(Some(binding.clone()))],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    assert!(
+        plan.can_delete,
+        "external image/share must not overlap: {:?}",
+        plan.blockers
+    );
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: target.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token,
+        confirmation_name: plan.machine_name,
+        confirmed: true,
+    };
+    backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap();
+    assert!(!machine_dir.exists());
+    assert_eq!(fs::read(external_image).unwrap(), b"synthetic image bytes");
+    assert_eq!(fs::read(external_dir.join("doc.txt")).unwrap(), b"external");
+    assert!(external_dir.is_dir());
+
+    // 共享目录指向目标机器目录内部：必须阻断，且不删除该目录。
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "重叠目标"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let inside = machine_dir.join("inside-share");
+    fs::create_dir_all(&inside).unwrap();
+    let share = taovm_domain::SharedFolder::new("inside", inside.to_string_lossy(), true).unwrap();
+    let updated_machine = backend
+        .service
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![ConfigChange::shares(vec![share])],
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ProtectedPathOverlap
+    }));
+    let remove = backend
+        .remove_machine_from_list(machine.id(), updated_machine.machine.revision())
+        .unwrap_err();
+    assert_eq!(remove.code(), ServiceErrorCode::MachineRemovalBlocked);
+    assert!(inside.is_dir());
+}
+
+/// 外来目录、错误标记与链接别名都不能被移除或删除；外部目标保持不变。
+#[test]
+fn foreign_marker_and_link_aliases_block_management() {
+    let root = TempRoot::new("manage-alias");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "别名受限"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let marker = fs::read(machine_dir.join(".taovm-machine")).unwrap();
+    // 换成外来目录（没有标记）：预检和移除都必须阻断，外来文件保留。
+    let backup = root.0.join("machine-backup");
+    fs::rename(&machine_dir, &backup).unwrap();
+    fs::create_dir_all(&machine_dir).unwrap();
+    fs::write(machine_dir.join("foreign.txt"), b"do not delete").unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ForeignDirectory
+    }));
+    let error = backend
+        .remove_machine_from_list(machine.id(), machine.revision())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineRemovalBlocked);
+    let mut opened = false;
+    let error = backend
+        .open_machine_directory_with(machine.id(), |_| {
+            opened = true;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineRemovalBlocked);
+    assert!(!opened);
+    assert_eq!(
+        fs::read(machine_dir.join("foreign.txt")).unwrap(),
+        b"do not delete"
+    );
+    fs::remove_dir_all(&machine_dir).unwrap();
+    fs::rename(&backup, &machine_dir).unwrap();
+    assert_eq!(
+        fs::read(machine_dir.join(".taovm-machine")).unwrap(),
+        marker
+    );
+
+    // 目录本身替换为链接/联接：若当前环境允许创建，则必须阻断并保留目标。
+    let outside = root.0.join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"outside").unwrap();
+    let real_dir = root.0.join("real-machine-dir");
+    fs::rename(&machine_dir, &real_dir).unwrap();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&outside, &machine_dir);
+    #[cfg(not(windows))]
+    let linked = std::os::unix::fs::symlink(&outside, &machine_dir);
+    if linked.is_err() {
+        // 无链接权限的环境无法构造该现场；恢复真实目录后跳过，不伪造通过。
+        fs::rename(&real_dir, &machine_dir).unwrap();
+        eprintln!("symlink fixture unavailable; link alias assertion skipped");
+        return;
+    }
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        let code = blocker.code;
+        code == taovm_application::MachineManagementBlockerCode::PathAliasOrLink
+            || code == taovm_application::MachineManagementBlockerCode::UnsafeTreeEntry
+    }));
+    let error = backend
+        .remove_machine_from_list(machine.id(), machine.revision())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineRemovalBlocked);
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside");
+    #[cfg(windows)]
+    let _ = fs::remove_dir(&machine_dir);
+    #[cfg(not(windows))]
+    let _ = fs::remove_file(&machine_dir);
+    fs::rename(&real_dir, &machine_dir).unwrap();
+}
+
+/// 全新停机的 macOS/Linux 机器也必须能通过只读预检；不能把平台适配器的
+/// “不支持该系统”误报成活动会话或坏归属。
+#[test]
+fn deletion_preflight_accepts_stopped_macos_and_linux_machines() {
+    let root = TempRoot::new("manage-families");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    for (family, name) in [
+        (GuestFamily::Macos, "macOS 预检"),
+        (GuestFamily::Linux, "Linux 预检"),
+    ] {
+        let machine = backend.create_machine(spec(family, name)).unwrap();
+        let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+        assert!(
+            plan.can_delete,
+            "{family:?} stopped machine should be deletable in preflight: {:?}",
+            plan.blockers
+        );
+        let removed = backend
+            .remove_machine_from_list(machine.id(), machine.revision())
+            .unwrap();
+        assert!(removed.is_removed());
+    }
+}
+
+/// 树外硬链接在 Windows/Unix 都必须在扫描阶段阻断；外部目标内容与只读属性
+/// 保持不变，内部成对硬链接（如受管盘身份标记）仍允许被整棵树清理。
+#[test]
+fn hardlink_target_is_never_altered() {
+    let root = TempRoot::new("manage-hardlink");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "硬链接"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let external = root.0.join("hardlink-target.bin");
+    fs::write(&external, b"shared bytes").unwrap();
+    let mut permissions = fs::metadata(&external).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&external, permissions).unwrap();
+    let inside_link = machine_dir.join("linked.bin");
+    fs::hard_link(&external, &inside_link).unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::UnsafeTreeEntry
+    }));
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: machine.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token.clone(),
+        confirmation_name: plan.machine_name.clone(),
+        confirmed: true,
+    };
+    let error = backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineDeletionBlocked);
+    assert!(machine_dir.is_dir());
+    assert_eq!(fs::read(&external).unwrap(), b"shared bytes");
+    assert!(fs::metadata(&external).unwrap().permissions().readonly());
+
+    // 内部成对硬链接不是树外共享：可正常预检并删除只读文件与整棵树。
+    let internal = backend
+        .create_machine(spec(GuestFamily::Windows, "内部硬链接"))
+        .unwrap();
+    let internal_dir = backend
+        .store
+        .data_root()
+        .machine_dir(internal.id())
+        .unwrap();
+    let first = internal_dir.join("payload.bin");
+    let second = internal_dir.join("payload.bin.taovm-id");
+    fs::write(&first, b"internal bytes").unwrap();
+    let mut permissions = fs::metadata(&first).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&first, permissions).unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    let plan = backend.prepare_machine_deletion(internal.id()).unwrap();
+    assert!(
+        plan.can_delete,
+        "internal hardlinks must stay deletable: {:?}",
+        plan.blockers
+    );
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: internal.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token,
+        confirmation_name: plan.machine_name,
+        confirmed: true,
+    };
+    backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap();
+    assert!(!internal_dir.exists());
+}
+
+/// 其它机器共享台账（包含已确认目录，不必出现在 spec.shares）必须保护目标
+/// 机器；台账损坏时 fail closed。共享新增预检也拒绝落在机器目录内的路径。
+#[test]
+fn all_machine_share_ledgers_protect_target_and_corrupt_ledger_blocks() {
+    let root = TempRoot::new("manage-other-share-ledger");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let other = backend
+        .create_machine(spec(GuestFamily::Windows, "共享方 A"))
+        .unwrap();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "被删方 B"))
+        .unwrap();
+    let target_dir = backend.store.data_root().machine_dir(target.id()).unwrap();
+    let shared_inside = target_dir.join("shared-data");
+    fs::create_dir_all(&shared_inside).unwrap();
+    fs::write(shared_inside.join("keep.txt"), b"shared keep").unwrap();
+
+    // 新增共享确认阶段就直接拒绝落入受管机器目录的路径，并撤销待确认请求。
+    let error = backend
+        .share_prepare(other.id(), &shared_inside.to_string_lossy(), "leak")
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SharedFolderRejected);
+    assert!(shared_inside.is_dir());
+    let view = backend.shared_folders(other.id()).unwrap();
+    assert!(view.folders.is_empty());
+
+    // 绕过 share_prepare 直接产生待确认请求，确认入口也必须再次阻断并撤销。
+    let pending = backend
+        .shares
+        .prepare(other.id(), &shared_inside.to_string_lossy(), "leak-confirm")
+        .unwrap();
+    let error = backend
+        .share_confirm(other.id(), &pending.request_id, false)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::SharedFolderRejected);
+    assert!(
+        backend
+            .shares
+            .pending_host_path(other.id(), &pending.request_id)
+            .is_err()
+    );
+
+    // 构造历史/外部写入的合法 A 台账记录，其 root 位于 B 机器目录内；
+    // 即使它不在 spec.shares 中，删除 B 也必须看到并阻断。
+    let staging = root.0.join("ledger-staging");
+    fs::create_dir_all(&staging).unwrap();
+    let mut ledger = taovm_transfer::ShareLedger::new(other.id().as_uuid(), &staging).unwrap();
+    let preview = ledger.request(&shared_inside, "legacy-share").unwrap();
+    ledger
+        .confirm(taovm_transfer::ShareConfirmation::approve(
+            preview.request_id(),
+            false,
+        ))
+        .unwrap();
+    let ledger_file = crate::shares::ShareRecordFile::in_root(backend.store.data_root().root());
+    taovm_application::ShareEvidenceStore::save(&ledger_file, other.id(), &ledger.snapshot())
+        .unwrap();
+
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ProtectedPathOverlap
+    }));
+    let error = backend
+        .remove_machine_from_list(target.id(), target.revision())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineRemovalBlocked);
+    assert_eq!(
+        fs::read(shared_inside.join("keep.txt")).unwrap(),
+        b"shared keep"
+    );
+
+    // 其它机器台账损坏/无法解析：不能当成空台账放行。
+    let ledger_path = backend
+        .store
+        .data_root()
+        .root()
+        .join("share-ledgers")
+        .join(format!("{}.json", other.id().canonical()));
+    fs::write(&ledger_path, b"{ not json").unwrap();
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ShareLedgerUnverified
+    }));
+}
+
+/// 克隆现场损坏/为链接不是“没有克隆”：预检必须按活动写入阻断。
+#[test]
+fn corrupt_clone_journal_blocks_remove_and_delete() {
+    let root = TempRoot::new("manage-clone-corrupt");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "坏克隆现场"))
+        .unwrap();
+    let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let clone_dir = machine_dir.join("clone");
+    fs::create_dir_all(&clone_dir).unwrap();
+    fs::write(clone_dir.join("clone.json"), b"{ not json").unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(plan.blockers.iter().any(|blocker| {
+        blocker.code == taovm_application::MachineManagementBlockerCode::ActiveWrite
+    }));
+    let error = backend
+        .remove_machine_from_list(machine.id(), machine.revision())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineRemovalBlocked);
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: machine.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token,
+        confirmation_name: plan.machine_name,
+        confirmed: true,
+    };
+    let error = backend
+        .permanently_delete_machine(request, &CancelToken::new())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::MachineDeletionBlocked);
+    assert!(machine_dir.is_dir());
+}
+
+/// 构造带核验清单的删除日志：清单必须在目录改名之前从原目录扫描，模拟
+/// 真实删除流程持久化的根身份与完整条目。仅用于本文件的临时合成目录。
+fn write_manifest_journal(
+    data_root: &taovm_infrastructure::DataRoot,
+    id: taovm_domain::MachineId,
+    revision: u64,
+    tombstone: String,
+) {
+    let directory = data_root.machine_dir(id).unwrap();
+    let (manifest, _) = taovm_transfer::machine_tree::scan_tree_manifest(
+        &directory,
+        Some(taovm_infrastructure::paths::MACHINE_MARKER),
+    )
+    .unwrap();
+    let journal =
+        taovm_infrastructure::machine_removal::DeletionJournal::new(id, revision, tombstone)
+            .with_cleanup_manifest(serde_json::to_string(&manifest).unwrap());
+    taovm_infrastructure::machine_removal::write_deletion_journal(data_root, &journal).unwrap();
+}
+
+/// 测试夹具：用生产同款句柄清单移动把原目录移入隔离区；调用前应已写好
+/// 包含同份清单的删除日志，确保模拟现场与真实删除流程一致。
+fn move_to_tombstone_for_test(
+    data_root: &taovm_infrastructure::DataRoot,
+    id: taovm_domain::MachineId,
+    tombstone: &str,
+) -> PathBuf {
+    let source = data_root.machine_dir(id).unwrap();
+    let (manifest, _) = taovm_transfer::machine_tree::scan_tree_manifest(
+        &source,
+        Some(taovm_infrastructure::paths::MACHINE_MARKER),
+    )
+    .unwrap();
+    let target = taovm_infrastructure::machine_removal::prepare_tombstone_destination(
+        data_root, id, tombstone,
+    )
+    .unwrap();
+    taovm_transfer::machine_tree::move_tree_verified(
+        &source,
+        &target,
+        Some(taovm_infrastructure::paths::MACHINE_MARKER),
+        &manifest,
+    )
+    .unwrap();
+    target
+}
+
+/// 恢复续清遇到被替换为链接的子树必须阻断并保留树外目标内容。
+#[test]
+fn recovery_cleanup_rejects_replaced_child_link() {
+    let root = TempRoot::new("manage-recover-link");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "恢复链接阻断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    let nested = target_dir.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("inside.bin"), b"inside").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    let outside = root.0.join("outside-tree");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"outside").unwrap();
+    let replaced = tombstone_dir.join("nested");
+    fs::remove_dir_all(&replaced).unwrap();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&outside, &replaced);
+    #[cfg(not(windows))]
+    let linked = std::os::unix::fs::symlink(&outside, &replaced);
+    if linked.is_err() {
+        eprintln!("symlink fixture unavailable; recovery link assertion skipped");
+        return;
+    }
+    drop(backend);
+    drop(manager);
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("cleanup must fail closed");
+    let text = error.to_string();
+    assert!(
+        text.contains("链接") || text.contains("安全清理"),
+        "unexpected error: {text}"
+    );
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside");
+    assert!(tombstone_dir.exists());
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// 中断点一：日志已写并改名到隔离区、数据库行尚未删除，重开必须回滚恢复。
+#[test]
+fn reopen_rolls_back_renamed_but_uncommitted_delete() {
+    let root = TempRoot::new("manage-recover-rollback");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "中断回滚"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let machine_dir = data_root.machine_dir(machine.id()).unwrap();
+    fs::write(machine_dir.join("work.bin"), b"work").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(machine.id());
+    write_manifest_journal(
+        &data_root,
+        machine.id(),
+        machine.revision(),
+        tombstone.clone(),
+    );
+    move_to_tombstone_for_test(&data_root, machine.id(), &tombstone);
+    assert!(!machine_dir.exists());
+    drop(backend);
+    drop(manager);
+
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let notices = manager.startup_notices();
+    assert!(
+        notices.iter().any(|notice| notice.contains("已恢复原目录")),
+        "{notices:?}"
+    );
+    assert!(machine_dir.is_dir());
+    assert_eq!(fs::read(machine_dir.join("work.bin")).unwrap(), b"work");
+    let list = manager.backend().list_machines().unwrap();
+    assert_eq!(list.machines.len(), 1);
+    assert!(
+        !data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", machine.id().canonical()))
+            .exists()
+    );
+}
+
+/// 中断点二：数据库行已删、隔离目录只清理了一部分，重开继续安全清理。
+#[test]
+fn reopen_continues_interrupted_cleanup_without_touching_other_machine() {
+    let root = TempRoot::new("manage-recover-cleanup");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "中断清理"))
+        .unwrap();
+    let other = backend
+        .create_machine(spec(GuestFamily::Windows, "旁观机器"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    let other_dir = data_root.machine_dir(other.id()).unwrap();
+    fs::write(other_dir.join("other.bin"), b"other").unwrap();
+    fs::create_dir_all(target_dir.join("nested")).unwrap();
+    fs::write(target_dir.join("nested").join("partial.bin"), b"partial").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    // 模拟清理到一半进程退出：删除一个文件，保留标记与其余目录。
+    fs::remove_file(tombstone_dir.join("nested").join("partial.bin")).unwrap();
+    drop(backend);
+    drop(manager);
+
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let notices = manager.startup_notices();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("继续完成上次未完成的永久删除")),
+        "{notices:?}"
+    );
+    assert!(!target_dir.exists());
+    assert!(!tombstone_dir.exists());
+    assert!(
+        !data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+    let list = manager.backend().list_machines().unwrap();
+    assert_eq!(list.machines.len(), 1);
+    assert_eq!(list.machines[0].id(), other.id());
+    assert_eq!(fs::read(other_dir.join("other.bin")).unwrap(), b"other");
+}
+
+/// 并发两次删除同一目标：只有一个成功，另一个明确失败，其它机器不受影响。
+#[test]
+fn concurrent_permanent_delete_has_one_winner() {
+    let root = TempRoot::new("manage-concurrent");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "并发目标"))
+        .unwrap();
+    let other = backend
+        .create_machine(spec(GuestFamily::Windows, "并发旁观"))
+        .unwrap();
+    let other_dir = backend.store.data_root().machine_dir(other.id()).unwrap();
+    fs::write(other_dir.join("other.bin"), b"other").unwrap();
+    let plan = backend.prepare_machine_deletion(target.id()).unwrap();
+    let request = taovm_application::MachineDeletionRequest {
+        machine_id: target.id(),
+        expected_revision: plan.expected_revision,
+        plan_token: plan.plan_token,
+        confirmation_name: plan.machine_name,
+        confirmed: true,
+    };
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let backend = backend.clone();
+        let request = request.clone();
+        let barrier = barrier.clone();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            backend.permanently_delete_machine(request, &CancelToken::new())
+        }));
+    }
+    let mut ok = 0;
+    let mut err = 0;
+    for handle in handles {
+        match handle.join().unwrap() {
+            Ok(_) => ok += 1,
+            Err(_) => err += 1,
+        }
+    }
+    assert_eq!(ok, 1);
+    assert_eq!(err, 1);
+    assert!(backend.service.get_machine(target.id()).is_err());
+    assert_eq!(backend.list_machines().unwrap().machines.len(), 1);
+    assert_eq!(fs::read(other_dir.join("other.bin")).unwrap(), b"other");
+    assert!(
+        !backend
+            .store
+            .data_root()
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// 恢复续清前被插入树外硬链接（无需链接权限即可构造）：必须阻断并保留外部
+/// 目标及只读属性，同时保留删除日志/隔离目录供修复后重试。
+#[test]
+fn recovery_cleanup_rejects_inserted_external_hardlink() {
+    let root = TempRoot::new("manage-recover-hardlink");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "恢复硬链接阻断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    let outside = root.0.join("outside-hardlink.bin");
+    fs::write(&outside, b"outside bytes").unwrap();
+    let mut permissions = fs::metadata(&outside).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&outside, permissions).unwrap();
+    fs::hard_link(&outside, tombstone_dir.join("injected-link.bin")).unwrap();
+    drop(backend);
+    drop(manager);
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("cleanup must fail closed");
+    let text = error.to_string();
+    assert!(
+        text.contains("硬链接") || text.contains("安全清理"),
+        "unexpected error: {text}"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
+    assert!(fs::metadata(&outside).unwrap().permissions().readonly());
+    assert!(tombstone_dir.exists());
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// 恢复续清时隔离目录被塞入核验清单之外的普通文件：即使没有链接，也必须
+/// 按清单阻断并保留原文件、新文件与删除日志，不能递归删除新内容。
+#[test]
+fn recovery_cleanup_rejects_new_ordinary_file() {
+    let root = TempRoot::new("manage-recover-new-file");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "恢复新增文件阻断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    fs::write(target_dir.join("original.bin"), b"original").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    fs::write(tombstone_dir.join("new-file.bin"), b"new").unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("cleanup must reject new ordinary file");
+    let text = error.to_string();
+    assert!(
+        text.contains("核验清单") || text.contains("安全清理"),
+        "unexpected error: {text}"
+    );
+    assert_eq!(
+        fs::read(tombstone_dir.join("new-file.bin")).unwrap(),
+        b"new"
+    );
+    assert_eq!(
+        fs::read(tombstone_dir.join("original.bin")).unwrap(),
+        b"original"
+    );
+    assert!(tombstone_dir.exists());
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// 恢复续清时把子目录换成同卷真实普通目录：即使子目录内都是普通文件，
+/// 身份与清单不一致也必须阻断并保留新旧两个目录。
+#[test]
+fn recovery_cleanup_rejects_replaced_nested_directory() {
+    let root = TempRoot::new("manage-recover-replaced-dir");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "恢复换入目录阻断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    fs::create_dir_all(target_dir.join("nested")).unwrap();
+    fs::write(target_dir.join("nested").join("original.bin"), b"original").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    let nested = tombstone_dir.join("nested");
+    let moved_original = root.0.join("moved-nested");
+    fs::rename(&nested, &moved_original).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("swapped.bin"), b"swapped").unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("cleanup must reject replaced directory");
+    let text = error.to_string();
+    assert!(
+        text.contains("核验清单") || text.contains("安全清理"),
+        "unexpected error: {text}"
+    );
+    assert_eq!(fs::read(nested.join("swapped.bin")).unwrap(), b"swapped");
+    assert_eq!(
+        fs::read(moved_original.join("original.bin")).unwrap(),
+        b"original"
+    );
+    assert!(tombstone_dir.exists());
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// 恢复续清时整个隔离根被换成带复制标记的另一真实目录：根身份与持久化
+/// 清单不一致必须阻断，不能因为标记 UUID 匹配就递归删除换入目录。
+#[test]
+fn recovery_cleanup_rejects_replaced_root() {
+    let root = TempRoot::new("manage-recover-replaced-root");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "恢复换根阻断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    fs::write(target_dir.join("original.bin"), b"original").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, target.id(), &tombstone);
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    let moved_original = root.0.join("moved-tombstone-original");
+    fs::rename(&tombstone_dir, &moved_original).unwrap();
+    fs::create_dir_all(&tombstone_dir).unwrap();
+    fs::copy(
+        moved_original.join(taovm_infrastructure::paths::MACHINE_MARKER),
+        tombstone_dir.join(taovm_infrastructure::paths::MACHINE_MARKER),
+    )
+    .unwrap();
+    fs::write(tombstone_dir.join("replacement.bin"), b"replacement").unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("cleanup must reject replaced root");
+    let text = error.to_string();
+    assert!(
+        text.contains("核验清单") || text.contains("安全清理") || text.contains("身份"),
+        "unexpected error: {text}"
+    );
+    assert_eq!(
+        fs::read(tombstone_dir.join("replacement.bin")).unwrap(),
+        b"replacement"
+    );
+    assert_eq!(
+        fs::read(moved_original.join("original.bin")).unwrap(),
+        b"original"
+    );
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// 回滚分支同样严格：数据库行尚在时把隔离目录换入带标记的另一真实目录，
+/// 必须拒绝改名回机器位置，保留机器行与两个目录现场。
+#[test]
+fn reopen_rollback_rejects_replaced_tombstone() {
+    let root = TempRoot::new("manage-recover-rollback-replaced");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "回滚换根阻断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let machine_dir = data_root.machine_dir(machine.id()).unwrap();
+    fs::write(machine_dir.join("original.bin"), b"original").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(machine.id());
+    write_manifest_journal(
+        &data_root,
+        machine.id(),
+        machine.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, machine.id(), &tombstone);
+    let moved_original = root.0.join("moved-rollback-original");
+    fs::rename(&tombstone_dir, &moved_original).unwrap();
+    fs::create_dir_all(&tombstone_dir).unwrap();
+    fs::copy(
+        moved_original.join(taovm_infrastructure::paths::MACHINE_MARKER),
+        tombstone_dir.join(taovm_infrastructure::paths::MACHINE_MARKER),
+    )
+    .unwrap();
+    fs::write(tombstone_dir.join("replacement.bin"), b"replacement").unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("rollback must reject replaced tombstone");
+    let text = error.to_string();
+    assert!(
+        text.contains("核验清单") || text.contains("回滚") || text.contains("身份"),
+        "unexpected error: {text}"
+    );
+    assert!(!machine_dir.exists());
+    assert_eq!(
+        fs::read(tombstone_dir.join("replacement.bin")).unwrap(),
+        b"replacement"
+    );
+    assert_eq!(
+        fs::read(moved_original.join("original.bin")).unwrap(),
+        b"original"
+    );
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", machine.id().canonical()))
+            .exists()
+    );
+}
+
+/// Unix 平台永久删除预检必须显式拒绝，不把路径式递归删除包装为可用能力。
+#[cfg(not(windows))]
+#[test]
+fn permanent_delete_preflight_is_refused_on_unix() {
+    let root = TempRoot::new("manage-unix-prefight");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "Unix拒绝永久删除"))
+        .unwrap();
+    let directory = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    fs::write(directory.join("keep.bin"), b"keep").unwrap();
+    let plan = backend.prepare_machine_deletion(machine.id()).unwrap();
+    assert!(!plan.can_delete);
+    assert!(
+        plan.blockers
+            .iter()
+            .any(|blocker| blocker.message.contains("永久删除被拒绝"))
+    );
+    assert_eq!(fs::read(directory.join("keep.bin")).unwrap(), b"keep");
+}
+
+/// 回滚改名必须在同一钉住句柄上先核验完整清单：隔离目录被塞入新普通文件后
+/// 重开必须拒绝回滚，保留机器记录、原隔离内容、新文件与可诊断日志。
+#[test]
+fn reopen_rollback_rejects_inserted_file_and_keeps_diagnostics() {
+    let root = TempRoot::new("manage-rollback-extra");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Windows, "回滚新增文件保留诊断"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let machine_dir = data_root.machine_dir(machine.id()).unwrap();
+    fs::write(machine_dir.join("original.bin"), b"original").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(machine.id());
+    write_manifest_journal(
+        &data_root,
+        machine.id(),
+        machine.revision(),
+        tombstone.clone(),
+    );
+    let tombstone_dir = move_to_tombstone_for_test(&data_root, machine.id(), &tombstone);
+    fs::write(tombstone_dir.join("new-file.bin"), b"new").unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("rollback must reject changed tombstone");
+    let text = error.to_string();
+    assert!(
+        text.contains("回滚") && text.contains("核验"),
+        "unexpected error: {text}"
+    );
+    assert!(
+        error.hint().unwrap_or("").contains("保留"),
+        "missing diagnostic hint: {text}"
+    );
+    assert!(!machine_dir.exists());
+    assert_eq!(
+        fs::read(tombstone_dir.join("original.bin")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(tombstone_dir.join("new-file.bin")).unwrap(),
+        b"new"
+    );
+    let journals = taovm_infrastructure::machine_removal::read_deletion_journals(&data_root)
+        .expect("diagnostic journal must remain readable");
+    assert_eq!(journals.len(), 1);
+    assert!(
+        journals[0]
+            .cleanup_manifest
+            .as_deref()
+            .is_some_and(|manifest| !manifest.is_empty()),
+        "journal manifest diagnostics must be preserved"
+    );
+}
+
+/// Windows 遗留现场（行已删、原目录仍在）：必须通过句柄级清单核验后再移入
+/// 隔离区并清理，不能先按路径移动再验证。
+#[cfg(windows)]
+#[test]
+fn reopen_legacy_original_dir_is_verified_moved_and_cleaned() {
+    let root = TempRoot::new("manage-legacy-cleanup");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "遗留目录核验清理"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    fs::write(target_dir.join("legacy.bin"), b"legacy").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    // 仅删除数据库行，保留原机器目录，构造 (None, true, false) 遗留现场。
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    drop(backend);
+    drop(manager);
+
+    let manager = Manager::open(root.0.clone()).expect("verified legacy cleanup should succeed");
+    let notices = manager.startup_notices();
+    assert!(
+        notices.iter().any(|notice| notice.contains("遗留")),
+        "{notices:?}"
+    );
+    assert!(!target_dir.exists());
+    let tombstone_path =
+        taovm_infrastructure::machine_removal::tombstone_path(&data_root, target.id(), &tombstone)
+            .unwrap();
+    assert!(!tombstone_path.exists());
+    assert!(
+        !data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}
+
+/// Unix 遗留现场必须在移动/改写之前显式拒绝，保留原目录、隔离区与诊断日志。
+#[cfg(not(windows))]
+#[test]
+fn reopen_legacy_original_dir_refuses_before_move_on_unix() {
+    let root = TempRoot::new("manage-legacy-unix");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let target = backend
+        .create_machine(spec(GuestFamily::Windows, "Unix遗留目录拒绝移动"))
+        .unwrap();
+    let data_root = backend.store.data_root().clone();
+    let target_dir = data_root.machine_dir(target.id()).unwrap();
+    fs::write(target_dir.join("legacy.bin"), b"legacy").unwrap();
+    let tombstone = taovm_infrastructure::machine_removal::generate_tombstone_name(target.id());
+    write_manifest_journal(
+        &data_root,
+        target.id(),
+        target.revision(),
+        tombstone.clone(),
+    );
+    backend
+        .store
+        .delete_machine_row(target.id(), target.revision(), &CancelToken::new())
+        .unwrap();
+    drop(backend);
+    drop(manager);
+
+    let error = Manager::open(root.0.clone())
+        .err()
+        .expect("Unix legacy cleanup must refuse before moving");
+    let text = error.to_string();
+    assert!(
+        text.contains("拒绝移动") || text.contains("无法"),
+        "unexpected error: {text}"
+    );
+    assert!(
+        error.hint().unwrap_or("").contains("未改动")
+            || error.hint().unwrap_or("").contains("保留")
+    );
+    assert_eq!(fs::read(target_dir.join("legacy.bin")).unwrap(), b"legacy");
+    let tombstone_path =
+        taovm_infrastructure::machine_removal::tombstone_path(&data_root, target.id(), &tombstone)
+            .unwrap();
+    assert!(!tombstone_path.exists());
+    assert!(
+        data_root
+            .root()
+            .join("deletions")
+            .join(format!("{}.json", target.id().canonical()))
+            .exists()
+    );
+}

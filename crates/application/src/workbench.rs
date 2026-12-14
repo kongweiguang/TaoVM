@@ -306,6 +306,10 @@ pub struct WorkbenchPreferences {
     /// 由 serde 使用内置默认升级，不阻止工作台打开；已有机器不读取这一项。
     #[serde(default)]
     pub new_machine_defaults: NewMachineDefaults,
+    /// 侧栏“已移除”分组的折叠状态。与其它折叠偏好一样只是视图状态，
+    /// 旧偏好文件缺少该字段时按展开读取，不改变已移除机器的持久事实。
+    #[serde(default)]
+    pub removed_collapsed: bool,
 }
 
 impl Default for WorkbenchPreferences {
@@ -329,6 +333,7 @@ impl Default for WorkbenchPreferences {
             paused_downloads: Vec::new(),
             metrics_expanded: None,
             new_machine_defaults: NewMachineDefaults::default(),
+            removed_collapsed: false,
         }
     }
 }
@@ -850,6 +855,61 @@ pub trait WorkbenchBackend: Send + Sync {
     /// Persist workbench preferences atomically. Called off the UI thread.
     fn save_preferences(&self, preferences: &WorkbenchPreferences)
     -> Result<(), crate::StoreError>;
+
+    /// 已从列表移除、仍保留完整配置与文件的机器。
+    ///
+    /// 默认返回空列表，让只实现普通列表的测试/占位后端保持兼容；真实管理器
+    /// 必须覆盖并从同一权威仓储读取，重开后仍能恢复。
+    fn list_removed_machines(&self) -> Result<Vec<Machine>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    /// 无损从列表移除。实现必须先证明机器停机、没有活动会话/写入/任务，
+    /// 并且受管目录身份可核对；只写移除标记，不改容器外的任何文件。
+    fn remove_machine_from_list(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+    ) -> Result<Machine, ServiceError> {
+        Err(management_not_supported())
+    }
+
+    /// 从已移除列表恢复；只清标记，不移动或覆盖磁盘。
+    fn restore_machine_to_list(
+        &self,
+        _id: MachineId,
+        _expected_revision: u64,
+    ) -> Result<Machine, ServiceError> {
+        Err(management_not_supported())
+    }
+
+    /// 打开受管机器的所在目录。
+    ///
+    /// 实现必须先证明目录在数据根内、带匹配 UUID 的标记且不是链接/重解析点，
+    /// 再交给平台文件管理器；不能用记录里的显示字符串直接打开任意路径。
+    fn open_machine_directory(
+        &self,
+        _id: MachineId,
+    ) -> Result<crate::MachineDirectoryOpen, ServiceError> {
+        Err(management_not_supported())
+    }
+
+    /// 永久删除前的只读预检。返回逐项阻断与一次性确认令牌；不删除任何文件。
+    fn prepare_machine_deletion(
+        &self,
+        _id: MachineId,
+    ) -> Result<crate::MachineDeletionPlan, ServiceError> {
+        Err(management_not_supported())
+    }
+
+    /// 执行永久删除。实现必须再次核对本机用户确认、预检令牌、修订号、
+    /// 停机/会话/任务/路径归属与受保护外部路径；失败或中断后必须可恢复。
+    fn delete_machine_permanently(
+        &self,
+        _request: crate::MachineDeletionRequest,
+    ) -> Result<crate::MachineDeletionReceipt, ServiceError> {
+        Err(management_not_supported())
+    }
 
     /// Real storage diagnostics for the diagnostics panel.
     fn diagnostics(&self) -> Result<WorkspaceDiagnostics, crate::StoreError>;
@@ -2062,6 +2122,15 @@ pub trait WorkbenchBackend: Send + Sync {
     }
 }
 
+/// 未接入管理能力的后端明确拒绝，不把“没有实现”伪装成成功。
+fn management_not_supported() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::CapabilityUnverified,
+        "当前后端未接入虚拟机列表管理或永久删除",
+    )
+    .with_hint("使用 TaoVM 工作台；控制通道与 MCP 不提供永久删除")
+}
+
 /// The default `WorkbenchBackend` answer for app operations. Keeping one text
 /// source avoids a CLI entry point inventing a different "unsupported" story.
 fn apps_not_supported() -> ServiceError {
@@ -2192,6 +2261,7 @@ mod tests {
         assert_eq!(preferences.sort, MachineSort::Name);
         assert_eq!(preferences.appearance, AppearanceMode::System);
         assert!(!preferences.sidebar_collapsed);
+        assert!(!preferences.removed_collapsed);
         assert!(preferences.host_probe.inspects_no_asset());
         assert_eq!(
             preferences.metrics_expanded, None,
@@ -2279,6 +2349,8 @@ mod tests {
         );
         assert_eq!(windows.cpu_count, 6);
         assert_eq!(windows.network, NetworkMode::HostOnly);
+        let legacy: WorkbenchPreferences = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.removed_collapsed);
     }
 
     /// 旧偏好文件没有 `metrics_expanded` 时必须读成 `None`（由布局自动决定首次

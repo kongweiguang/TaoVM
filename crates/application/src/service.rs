@@ -36,6 +36,16 @@ use taovm_domain::{
     RuntimeDescriptor, RuntimeId, RuntimeKind, Timestamp,
 };
 
+/// 活跃/已移除/内部全量列表共用同一排序口径，避免重开后行顺序变化。
+fn sort_machine_list(machines: &mut [Machine]) {
+    machines.sort_by(|left, right| {
+        left.name()
+            .key()
+            .cmp(&right.name().key())
+            .then_with(|| left.id().cmp(&right.id()))
+    });
+}
+
 /// Create a machine from a fully specified desired configuration. The service
 /// validates it against the host matrix and enforces name uniqueness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,26 +220,92 @@ impl MachineService {
         Ok(self.list_machines_report()?.machines)
     }
 
-    /// List machines together with per-record load issues. Callers that show a
-    /// machine list should use this variant so corruption is not hidden.
+    /// List active machines together with per-record load issues. Removed machines
+    /// stay in the same authority but are hidden from the ordinary list until
+    /// restored; corruption on either side remains visible as issues.
     pub fn list_machines_report(&self) -> Result<MachineList, ServiceError> {
         let loaded = self.machines.load_all()?;
-        let mut machines = loaded.machines;
-        machines.sort_by(|left, right| {
-            left.name()
-                .key()
-                .cmp(&right.name().key())
-                .then_with(|| left.id().cmp(&right.id()))
-        });
+        let mut machines: Vec<Machine> = loaded
+            .machines
+            .into_iter()
+            .filter(|machine| !machine.is_removed())
+            .collect();
+        sort_machine_list(&mut machines);
         Ok(MachineList {
             machines,
             issues: loaded.issues,
         })
     }
 
+    /// 已从列表移除、但配置与磁盘仍完整保留的机器。
+    ///
+    /// 用于侧栏“已移除”分组与恢复入口；损坏记录仍只进入独立的 issue，
+    /// 不会因为列表过滤而被静默丢弃。
+    pub fn list_removed_machines(&self) -> Result<Vec<Machine>, ServiceError> {
+        let loaded = self.machines.load_all()?;
+        let mut machines: Vec<Machine> = loaded
+            .machines
+            .into_iter()
+            .filter(|machine| machine.is_removed())
+            .collect();
+        sort_machine_list(&mut machines);
+        Ok(machines)
+    }
+
+    /// 内部使用：同时返回活动与已移除机器及损坏记录，供镜像占用与跨机器
+    /// 路径归属检查。控制面与普通列表不调用它，避免把已移除机器重新暴露给
+    /// AI 客户端；调用方看到 issues 时必须按“无法证明归属”阻断破坏性动作。
+    pub fn list_all_machines_report(&self) -> Result<MachineList, ServiceError> {
+        let loaded = self.machines.load_all()?;
+        let mut machines = loaded.machines;
+        sort_machine_list(&mut machines);
+        Ok(MachineList {
+            machines,
+            issues: loaded.issues,
+        })
+    }
+
+    /// 内部使用：同时返回活动与已移除机器，忽略损坏记录（仅供不需要严格
+    /// 归属证明的旧调用兼容；删除/镜像占用检查必须使用带 issues 的版本）。
+    pub fn list_all_machines(&self) -> Result<Vec<Machine>, ServiceError> {
+        Ok(self.list_all_machines_report()?.machines)
+    }
+
     /// 按标识读取完整聚合；缺失时返回结构化 NotFound。
     pub fn get_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
         self.load_required(id)
+    }
+
+    /// 无损从列表移除：只标记隐藏，不删除配置、磁盘、投影或镜像引用。
+    ///
+    /// 真正的活动会话/进程/写入检查由 Manager 在取得机器锁后完成；领域层
+    /// 只允许已结算停机且没有未结束任务的记录进入这个状态，并推进修订号让
+    /// 并发的删除预检、改名或旧页面失效。
+    pub fn remove_machine_from_list(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        cancel: &CancelToken,
+    ) -> Result<Machine, ServiceError> {
+        let (machine, _) = self.mutate(id, expected_revision, cancel, |machine, now| {
+            machine.remove_from_list(now)?;
+            Ok(())
+        })?;
+        Ok(machine)
+    }
+
+    /// 从已移除列表恢复：只清标记并推进修订，不改任何磁盘内容。
+    pub fn restore_machine_to_list(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        cancel: &CancelToken,
+    ) -> Result<Machine, ServiceError> {
+        let (machine, _) = self.mutate(id, expected_revision, cancel, |machine, now| {
+            machine.restore_from_list(now)?;
+            Ok(())
+        })?;
+        Ok(machine)
     }
 
     /// Rename is an immediate edit: it is allowed while running.

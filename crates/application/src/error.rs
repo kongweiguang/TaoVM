@@ -130,6 +130,15 @@ pub enum ServiceErrorCode {
     /// 典型来源：A 受理的复制被 B 取消，或“观察”与“取消”之间运行已经结束并
     /// 开始了下一次。两者都不允许取消，且不会影响登记表里的当前运行。
     SnapshotNotOwned,
+    /// 无损从列表移除/恢复被阻断：机器未停机、仍有活动会话/任务，或受管目录
+    /// 身份/归属无法证明。没有改写任何文件。
+    MachineRemovalBlocked,
+    /// 永久删除预检或执行被阻断：路径归属、外部引用、任务/写入前提不成立，
+    /// 或清理阶段未完成。已发生的可恢复状态保留在日志/现场中。
+    MachineDeletionBlocked,
+    /// 永久删除缺少本机用户对当前目标、修订与预检令牌的单独确认；没有删除
+    /// 任何记录或文件。
+    MachineDeletionConfirmationRequired,
     Internal,
 }
 
@@ -193,6 +202,11 @@ impl ServiceErrorCode {
             Self::SnapshotFailed => "TAOVM_APP_SNAPSHOT_FAILED",
             Self::SnapshotVerifyFailed => "TAOVM_APP_SNAPSHOT_VERIFY_FAILED",
             Self::SnapshotNotOwned => "TAOVM_APP_SNAPSHOT_NOT_OWNED",
+            Self::MachineRemovalBlocked => "TAOVM_APP_MACHINE_REMOVAL_BLOCKED",
+            Self::MachineDeletionBlocked => "TAOVM_APP_MACHINE_DELETION_BLOCKED",
+            Self::MachineDeletionConfirmationRequired => {
+                "TAOVM_APP_MACHINE_DELETION_CONFIRMATION_REQUIRED"
+            }
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }
