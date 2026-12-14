@@ -16,9 +16,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use taovm_application::{
-    CancelToken, MachineOperationLock, SnapshotCloneObserver, SnapshotCloneProgress,
-    SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest, SnapshotObserver,
-    SnapshotPhase, SnapshotProgress, SnapshotState, SnapshotWorkspace, WorkbenchBackend,
+    CancelToken, MachineOperationLock, ServiceError, SnapshotCloneObserver, SnapshotCloneProgress,
+    SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest, SnapshotLibrary,
+    SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotReadiness, SnapshotState,
+    SnapshotVerifyReport, SnapshotWorkspace, WorkbenchBackend,
 };
 use taovm_domain::{
     GuestArch, GuestFamily, GuestProfile, Machine, MachineId, MachineName, MachineSpec, SnapshotId,
@@ -1674,18 +1675,118 @@ fn unreadable_manifest_messages_carry_no_host_paths() {
     );
 }
 
-/// 策略停止（接管/禁用/撤销都走 `snapshot_stop_control_runs`）必须能在**真实复制中**
-/// 到达：控制入口受理的整盘复制在下一个块检查点停下，写出“已取消”的进度记录，
-/// 留下可重试的未完成条目；随后一次重试能把它做成完整快照。
+/// 观察者转发链上的同步闸门：复制第一次写出内容后通知测试并暂停工作线程。
 ///
-/// 为什么用大一点的合成盘：6 MiB 的默认盘可能在第一次轮询之前就复制完，“停在半途”
-/// 就变成了不可复现的时序。64 MiB 非零数据把窗口拉到数百毫秒量级，断言的是
-/// “看到已写字节之后再停”，而不是“先睡一会儿再取消”。
+/// 为什么需要闸门：策略停止必须命中**正在写盘的真实复制**，但 `Copying` 与
+/// `written_bytes > 0` 是会被后续阶段覆盖的瞬时进度。靠大文件或轮询窗口等待它
+/// 会与工作线程赛跑——CI 上规划稍慢就超时，复制稍快或测试线程被调度走又会直接
+/// 错过整个复制阶段。这里把首块写出变成显式握手：先转发进度让登记表看到
+/// `Copying/written_bytes > 0`，再阻塞等待测试放行，取消因此一定发生在块边界。
+struct CopyPauseGate {
+    /// 首次写出内容时通知测试的一次性入口。
+    reached: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    /// 测试放行复制的信号；一次性消费，重试不再经过这个闸门。
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl CopyPauseGate {
+    /// 只在第一次满足“复制中且已写字节”的进度上阻塞。
+    ///
+    /// 等待带超时，避免测试在放行前 panic 时把工作线程永久挂住；后续块与重试
+    /// 因为入口已被取走而直接通过，不会改变正常复制路径的进度语义。
+    fn pause_after_first_written_block(&self, progress: SnapshotProgress) {
+        if progress.phase != SnapshotPhase::Copying || progress.written_bytes == 0 {
+            return;
+        }
+        let reached = self
+            .reached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(reached) = reached else {
+            return;
+        };
+        let _ = reached.send(());
+        let release = self
+            .release
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(release) = release {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+}
+
+/// 先转发进度再暂停的观察者包装；登记表在工作线程被挡住前已经拿到真实进度。
+struct GatedProgressObserver<'a> {
+    inner: &'a dyn SnapshotObserver,
+    gate: Arc<CopyPauseGate>,
+}
+
+impl SnapshotObserver for GatedProgressObserver<'_> {
+    /// 必须先调用内层观察者：测试读到的 `Copying/written_bytes > 0` 就是这一帧。
+    fn observe(&self, progress: SnapshotProgress) {
+        self.inner.observe(progress);
+        self.gate.pause_after_first_written_block(progress);
+    }
+}
+
+/// 在真实 `SnapshotStore` 外套一层同步观察者；复制、取消与落盘仍走真实适配器。
+struct GatedWorkspace {
+    inner: Arc<SnapshotStore>,
+    gate: Arc<CopyPauseGate>,
+}
+
+impl SnapshotWorkspace for GatedWorkspace {
+    /// 只读检查直接委托，测试不为门禁增加任何捷径。
+    fn readiness(&self, machine_id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+        self.inner.readiness(machine_id)
+    }
+
+    /// 列表直接委托，保持磁盘事实的唯一来源。
+    fn library(&self, machine_id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+        self.inner.library(machine_id)
+    }
+
+    /// 创建时只包装进度观察者；真实复制与取消检查都在内层原样执行。
+    fn create(
+        &self,
+        request: &SnapshotCreateRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<taovm_application::SnapshotEntry, ServiceError> {
+        let gated = GatedProgressObserver {
+            inner: observer,
+            gate: self.gate.clone(),
+        };
+        self.inner.create(request, cancel, &gated)
+    }
+
+    /// 校验直接委托，测试不改变校验行为。
+    fn verify(
+        &self,
+        machine_id: MachineId,
+        id: SnapshotId,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotVerifyReport, ServiceError> {
+        self.inner.verify(machine_id, id, cancel, observer)
+    }
+}
+
+/// 策略停止（接管/禁用/撤销都走 `snapshot_stop_control_runs`）必须能在**真实复制中**
+/// 到达：后台复制在下一个块检查点停下，写出“已取消”的进度记录，留下可重试的未完成
+/// 条目；随后一次原样重试能把它做成完整快照。
+///
+/// 为什么用 512 KiB 合成盘 + 闸门而不是 64 MiB 盘 + 轮询：两个 256 KiB 块已经足够
+/// 制造“首块已写、下一块尚未开始”的中间态，闸门保证测试一定在这个状态观察并取消，
+/// 不依赖机器快慢、磁盘吞吐或线程调度；取消后只写出一块，重试再完整复制整份源盘。
 #[test]
 fn policy_stop_halts_a_running_copy_and_the_retry_completes_it() {
     use taovm_application::{SnapshotOrigin, SnapshotRunState};
 
-    let disk = vec![0xC3_u8; 64 * 1024 * 1024];
+    let disk = vec![0xC3_u8; 512 * 1024];
     let fixture = Fixture::with_disk(
         "policy-stop",
         test_limits(),
@@ -1694,30 +1795,49 @@ fn policy_stop_halts_a_running_copy_and_the_retry_completes_it() {
     );
     let machine_id = fixture.machine.id();
     let backend = fixture.backend.clone();
-
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(CopyPauseGate {
+        reached: std::sync::Mutex::new(Some(reached_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    // 直接经登记表 `start` 启动真实后台线程，并让 SnapshotService 包住夹具的
+    // SnapshotStore：`snapshot_start_task` 只多一层协调锁静默检查，登记、线程、
+    // 取消令牌与 `stop_control` 仍是同一套生产代码；包装观察者才能把取消固定在
+    // “首块已写”的同步点，而不是靠时间窗口猜复制有没有开始。
+    let service = Arc::new(taovm_application::SnapshotService::new(
+        Arc::new(GatedWorkspace {
+            inner: fixture.store.clone(),
+            gate,
+        }),
+        Arc::new(SystemClock),
+    ));
     let accepted = backend
-        .snapshot_start_task(
+        .snapshot_runs
+        .start(
+            service,
             SnapshotCreateRequest::with_label(machine_id, "中途停止"),
             Some("client-a".to_owned()),
         )
         .expect("受理必须成功");
     assert_eq!(accepted.origin, SnapshotOrigin::Control);
 
-    // 等到**复制阶段真的写了内容**再停：规划阶段也会上报“已处理字节”，但那还没
-    // 建目录；只有复制阶段才证明这次运行已经落到磁盘上（可取消且可重试）。
-    let mut written = 0_u64;
-    for _ in 0..600 {
-        if let Some(status) = backend.snapshot_observation(machine_id).unwrap().running
-            && status.phase == taovm_application::SnapshotPhase::Copying
-        {
-            written = status.written_bytes;
-            if written > 0 {
-                break;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    assert!(written > 0, "复制应在轮询窗口内开始写内容");
+    // 同步等待首块写出的进度回调：此时工作线程停在下一次取消检查之前。
+    reached_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("复制应在写出第一块后到达同步点");
+    let running = backend
+        .snapshot_observation(machine_id)
+        .unwrap()
+        .running
+        .expect("同步点必须仍有一条运行中的任务");
+    assert_eq!(running.task_id, accepted.task_id);
+    assert_eq!(running.phase, SnapshotPhase::Copying);
+    assert_eq!(
+        running.written_bytes,
+        test_limits().chunk_bytes as u64,
+        "同步点应已写出第一块内容"
+    );
 
     // 接管/禁用/撤销在控制面都会调用这一个入口。
     assert_eq!(
@@ -1725,18 +1845,29 @@ fn policy_stop_halts_a_running_copy_and_the_retry_completes_it() {
         1,
         "必须命中那条运行"
     );
-
-    // 等它真的结束（工作线程写回终态）。
-    for _ in 0..600 {
-        if backend
+    assert!(
+        backend
             .snapshot_observation(machine_id)
             .unwrap()
             .running
-            .is_none()
-        {
+            .expect("放行前运行仍在登记表中")
+            .cancel_requested,
+        "策略停止必须置位这条运行的取消令牌"
+    );
+    release_tx.send(()).expect("放行复制工作线程");
+
+    // 等它真的结束（工作线程写回终态）；终态是持久事实，不会像瞬时进度那样被覆盖。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let observation = backend.snapshot_observation(machine_id).unwrap();
+        if observation.running.is_none() && observation.last.is_some() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "停止后的运行必须在超时前写回终态"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
         backend
@@ -1756,6 +1887,17 @@ fn policy_stop_halts_a_running_copy_and_the_retry_completes_it() {
         entry.issue.as_deref().is_some_and(|text| !text.is_empty()),
         "未完成条目必须带原因"
     );
+    // 暂存文件恰好停在第一块之后：证明取消发生在复制中途，而不是复制完成后才生效。
+    let layout = fixture.layout();
+    let snapshot_dir = layout.snapshot_dir(entry.id);
+    let first_staging = staging_files(&snapshot_dir);
+    assert_eq!(first_staging.len(), 1, "取消后应留下一个半途暂存文件");
+    let partial_len = std::fs::metadata(&first_staging[0]).unwrap().len();
+    assert_eq!(
+        partial_len,
+        test_limits().chunk_bytes as u64,
+        "取消必须在第二块开始前停下"
+    );
 
     // 进程事实：终态可查，且写明是取消而不是失败。
     let outcome = backend
@@ -1772,7 +1914,7 @@ fn policy_stop_halts_a_running_copy_and_the_retry_completes_it() {
         outcome.code
     );
 
-    // 半途停止后重试：目录沿用、内容重写，得到完整快照。
+    // 半途停止后原样重试：目录沿用、内容重写，得到完整快照；旧暂存保留不动。
     let retried = fixture
         .store
         .create(
@@ -1784,6 +1926,23 @@ fn policy_stop_halts_a_running_copy_and_the_retry_completes_it() {
     assert_eq!(retried.id, entry.id);
     assert_eq!(retried.state, SnapshotState::Complete);
     assert!(retried.is_usable());
+    assert_eq!(retried.attempt, entry.attempt + 1);
+    assert_eq!(
+        staging_files(&snapshot_dir),
+        first_staging,
+        "重试不覆盖或删除旧暂存文件"
+    );
+    assert_eq!(
+        std::fs::metadata(&first_staging[0]).unwrap().len(),
+        partial_len,
+        "旧暂存文件内容长度不得被改动"
+    );
+    let published = layout.disk_path(retried.id, retried.disk_name.as_deref().unwrap());
+    assert_eq!(
+        std::fs::read(&published).unwrap(),
+        fixture.disk_bytes,
+        "重试必须产出与源盘逐字节一致的完整副本"
+    );
     // 源盘未被改动：内容与摘要仍然一致。
     assert_eq!(
         std::fs::read(&fixture.disk_path).unwrap(),
