@@ -77,7 +77,153 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
             app_action(op, data)
         }
         ControlOp::WindowList => window_list(data),
+        ControlOp::GuestExec | ControlOp::TerminalCreate => exec_accepted(data),
+        ControlOp::TerminalWrite | ControlOp::TerminalClose => exec_action(data),
+        ControlOp::TerminalRead => terminal_read(data),
     }
+}
+
+/// 命令/终端创建摘要：把“已受理”“状态”与“执行结果”分三行说清楚。
+///
+/// 验收重点：`accepted` 不等于成功。没有 result 时直接写“尚未结束”；有 result
+/// 时按 succeeded 写成功/未成功，并列出退出码、截断与输出。
+fn exec_accepted(data: &Value) -> String {
+    let operation = data["operation"].as_str().unwrap_or("guest_exec");
+    let terminal = &data["terminal"];
+    let id = terminal["terminal"].as_str().unwrap_or("(未知终端)");
+    let state = terminal["state"].as_str().unwrap_or("unknown");
+    let program = terminal["program"].as_str().unwrap_or("");
+    let accepted = data["accepted"].as_bool().unwrap_or(false);
+    let mut text = format!(
+        "{}：{}（程序 {program}，终端 {id}，当前状态 {state}）",
+        if accepted { "已受理" } else { "未受理" },
+        operation
+    );
+    match data.get("result").filter(|value| !value.is_null()) {
+        Some(result) => {
+            let succeeded = result["succeeded"].as_bool().unwrap_or(false);
+            let exit = result["exit_code"]
+                .as_i64()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "无".to_owned());
+            let code = result["code"].as_str().unwrap_or("-");
+            text.push_str(&format!(
+                "\n执行结果：{}（状态 {}，exit={exit}，code={code}，截断={}）",
+                if succeeded { "成功" } else { "未成功" },
+                result["state"].as_str().unwrap_or("?"),
+                result["truncated"].as_bool().unwrap_or(false)
+            ));
+        }
+        None => text.push_str(
+            "\n执行结果：尚无终局（已受理不等于执行成功）；用 terminal_read 继续读取状态与输出",
+        ),
+    }
+    if let Some(output) = data.get("output").filter(|value| !value.is_null()) {
+        text.push_str(&exec_output_text(output));
+    }
+    text
+}
+
+/// 写入/关闭摘要：只说动作已受理与当前状态，不声称命令已结束。
+fn exec_action(data: &Value) -> String {
+    let operation = data["operation"].as_str().unwrap_or("terminal");
+    let terminal = &data["terminal"];
+    let id = terminal["terminal"].as_str().unwrap_or("(未知终端)");
+    let state = terminal["state"].as_str().unwrap_or("unknown");
+    format!(
+        "{} 已受理（终端 {id}，当前状态 {state}）；执行结果用 terminal_read 确认",
+        if data["accepted"].as_bool().unwrap_or(false) {
+            operation
+        } else {
+            "未受理"
+        }
+    )
+}
+
+/// 终端读取摘要：带 terminal 时给出状态与增量输出，否则列出终端与审计概要。
+fn terminal_read(data: &Value) -> String {
+    if let Some(terminal) = data.get("terminal") {
+        let id = terminal["terminal"].as_str().unwrap_or("");
+        let state = terminal["state"].as_str().unwrap_or("unknown");
+        let succeeded = terminal["succeeded"].as_bool().unwrap_or(false);
+        let mut text = format!(
+            "终端 {id}：状态 {state}（finished={}，succeeded={succeeded}）",
+            terminal["finished"].as_bool().unwrap_or(false)
+        );
+        if let Some(output) = data.get("output") {
+            text.push_str(&exec_output_text(output));
+        }
+        return text;
+    }
+    let exec = &data["exec"];
+    let mut text = format!(
+        "来宾命令：{}（已连接={}，已接管={}，运行中 {}）",
+        if exec["enabled"].as_bool().unwrap_or(false) {
+            "已启用"
+        } else {
+            "未启用"
+        },
+        exec["connected"].as_bool().unwrap_or(false),
+        exec["taken_over"].as_bool().unwrap_or(false),
+        exec["live"].as_u64().unwrap_or(0)
+    );
+    let terminals = data["terminals"].as_array().cloned().unwrap_or_default();
+    if terminals.is_empty() {
+        text.push_str("\n终端：无");
+    } else {
+        for terminal in &terminals {
+            text.push_str(&format!(
+                "\n终端 {}：{}（{}，owner={}）",
+                terminal["terminal"].as_str().unwrap_or(""),
+                terminal["state"].as_str().unwrap_or("?"),
+                terminal["program"].as_str().unwrap_or(""),
+                terminal["owner"].as_str().unwrap_or("-")
+            ));
+        }
+    }
+    let audit = data["audit"].as_array().cloned().unwrap_or_default();
+    if !audit.is_empty() {
+        text.push_str(&format!("\n最近审计（{} 条，参数已脱敏）：", audit.len()));
+        for entry in &audit {
+            text.push_str(&format!(
+                "\n  {} {}（{}，owner={}）",
+                entry["program"].as_str().unwrap_or("?"),
+                entry["args"]
+                    .as_array()
+                    .map(|args| args
+                        .iter()
+                        .filter_map(|arg| arg.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "))
+                    .unwrap_or_default(),
+                entry["state"].as_str().unwrap_or("?"),
+                entry["owner"].as_str().unwrap_or("-")
+            ));
+        }
+    }
+    text
+}
+
+/// 输出分块与游标。
+fn exec_output_text(output: &Value) -> String {
+    let mut text = String::new();
+    if let Some(chunks) = output["chunks"].as_array() {
+        for chunk in chunks {
+            let stream = chunk["stream"].as_str().unwrap_or("stdout");
+            let data = chunk["data"].as_str().unwrap_or_default();
+            text.push_str(&format!(
+                "\n[{stream} #{seq}] {data}",
+                seq = chunk["seq"].as_u64().unwrap_or(0)
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "\n(next_seq={}，finished={}，truncated={})",
+        output["next_seq"].as_u64().unwrap_or(0),
+        output["finished"].as_bool().unwrap_or(false),
+        output["truncated"].as_bool().unwrap_or(false)
+    ));
+    text
 }
 
 /// 应用目录与两个启动分组的摘要。
@@ -1659,6 +1805,76 @@ mod tests {
         );
         assert!(info.contains("尚未接入运行引擎"));
         assert!(info.contains("已关闭"));
+    }
+
+    /// CLI 摘要必须把“已受理”与“执行成功”分开：没有 result 时不得写成功。
+    #[test]
+    fn exec_summary_separates_acceptance_from_result() {
+        let accepted_only = serde_json::json!({
+            "accepted": true,
+            "operation": "guest_exec",
+            "terminal": {
+                "terminal": "b0c0d1e2-1111-4222-8333-444455556666",
+                "program": "uname",
+                "state": "queued",
+                "finished": false,
+                "succeeded": false
+            },
+            "result": null,
+            "output": null
+        });
+        let text = summarize(ControlOp::GuestExec, &accepted_only);
+        assert!(text.contains("已受理"), "{text}");
+        assert!(text.contains("尚无终局"), "{text}");
+        assert!(!text.contains("执行结果：成功"), "{text}");
+
+        let failed = serde_json::json!({
+            "accepted": true,
+            "operation": "guest_exec",
+            "terminal": {
+                "terminal": "b0c0d1e2-1111-4222-8333-444455556666",
+                "program": "uname",
+                "state": "exited",
+                "finished": true,
+                "succeeded": false
+            },
+            "result": {
+                "finished": true,
+                "state": "exited",
+                "code": null,
+                "exit_code": 2,
+                "succeeded": false,
+                "truncated": false
+            },
+            "output": {
+                "chunks": [{"seq": 1, "stream": "stderr", "data": "boom\n"}],
+                "next_seq": 1,
+                "finished": true,
+                "truncated": false
+            }
+        });
+        let text = summarize(ControlOp::GuestExec, &failed);
+        assert!(text.contains("执行结果：未成功"), "{text}");
+        assert!(text.contains("exit=2"), "{text}");
+        assert!(text.contains("boom"), "{text}");
+
+        let succeeded = serde_json::json!({
+            "terminal": {
+                "terminal": "b0c0d1e2-1111-4222-8333-444455556666",
+                "state": "exited",
+                "finished": true,
+                "succeeded": true
+            },
+            "output": {
+                "chunks": [{"seq": 1, "stream": "stdout", "data": "Darwin\n"}],
+                "next_seq": 1,
+                "finished": true,
+                "truncated": false
+            }
+        });
+        let text = summarize(ControlOp::TerminalRead, &succeeded);
+        assert!(text.contains("succeeded=true"), "{text}");
+        assert!(text.contains("Darwin"), "{text}");
     }
 
     /// 资源查询摘要：没有数值时只写原因，不打印 0%；有数值时带新鲜度。

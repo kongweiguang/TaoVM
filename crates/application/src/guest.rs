@@ -493,6 +493,12 @@ pub struct GuestRefreshRequest {
     /// 不能单独构成本次接入的授权。
     #[serde(default)]
     pub confirmed: bool,
+    /// 本次续接握手协商出的能力交集（来自宿主握手事实）。
+    ///
+    /// 界面必须据此明确显示是否协商了 `guest_exec` 命令能力及风险；未协商时
+    /// 不得暗示仍有命令能力。缺省为空（旧快照/旧宿主），按“未协商”展示。
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     /// 来宾与宿主对照用的单次会话确认码；不参与序列化。
     #[serde(skip)]
     pub confirmation_code: String,
@@ -511,6 +517,7 @@ impl std::fmt::Debug for GuestRefreshRequest {
             .field("expires_at", &self.expires_at)
             .field("approved", &self.approved)
             .field("confirmed", &self.confirmed)
+            .field("capabilities", &self.capabilities)
             .field("confirmation_code", &"«redacted»")
             .finish()
     }
@@ -673,6 +680,268 @@ impl Default for GuestTextStatus {
     }
 }
 
+/// 来宾终端相位（应用层视图，与规则层状态一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestExecPhase {
+    /// 已受理，等待来宾确认开始。
+    Queued,
+    /// 来宾已确认开始。
+    Running,
+    /// 正常退出。
+    Exited,
+    /// 来宾侧失败或拒绝。
+    Failed,
+    /// 调用方取消/关闭。
+    Cancelled,
+    /// 超时。
+    TimedOut,
+    /// 输出超限被截断。
+    Truncated,
+    /// 用户接管。
+    TakenOver,
+    /// 被新会话取代。
+    Superseded,
+}
+
+impl GuestExecPhase {
+    /// 稳定名称；控制面应答与诊断输出使用它，不依赖 `Debug` 格式。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+            Self::Truncated => "truncated",
+            Self::TakenOver => "taken_over",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    /// 是否已有终局结果。
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+/// 来宾命令模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestExecMode {
+    /// 一次性命令：开始即关闭 stdin。
+    OneShot,
+    /// 交互终端：保留 stdin，直到关闭或取消。
+    Terminal,
+}
+
+impl GuestExecMode {
+    /// 稳定名称。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OneShot => "one_shot",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+/// 一个来宾终端的只读视图；程序、参数、工作目录与标签已由适配器脱敏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecTerminal {
+    /// 终端标识。
+    pub terminal: String,
+    /// 所属 P12 会话标识。
+    pub session_id: String,
+    /// 宿主权威运行代次。
+    pub host_generation: u64,
+    /// 创建它的控制面客户端；仅用于归属与“当前操作目标”展示。
+    pub owner: Option<String>,
+    /// 程序（已脱敏）。
+    pub program: String,
+    /// 参数（逐项脱敏）。
+    pub args: Vec<String>,
+    /// 工作目录（已脱敏）。
+    pub cwd: Option<String>,
+    /// 标签（已脱敏）。
+    pub label: Option<String>,
+    /// 执行模式。
+    pub mode: GuestExecMode,
+    /// 当前相位。
+    pub phase: GuestExecPhase,
+    /// 稳定结束码。
+    pub code: Option<String>,
+    /// 退出码。
+    pub exit_code: Option<i32>,
+    /// 受理时间。
+    pub created_at: Timestamp,
+    /// 开始时间（来宾确认后才有）。
+    pub started_at: Option<Timestamp>,
+    /// 结束时间。
+    pub ended_at: Option<Timestamp>,
+    /// 超时截止时间（开始后计算）。
+    pub deadline_at: Option<Timestamp>,
+    /// 已接受的标准输出字节数。
+    pub stdout_bytes: u64,
+    /// 已接受的标准错误字节数。
+    pub stderr_bytes: u64,
+    /// 输出是否被截断。
+    pub truncated: bool,
+    /// 是否发生过编码替换。
+    pub encoding_recovered: bool,
+}
+
+impl GuestExecTerminal {
+    /// 是否已有终局结果。
+    ///
+    /// 受理成功（`queued`）与正在运行（`running`）都不是结果：调用方必须用
+    /// [`Self::succeeded`] 判断执行是否真正成功。
+    pub fn finished(&self) -> bool {
+        self.phase.is_terminal()
+    }
+
+    /// 仅在“正常退出、退出码为 0 且输出未被截断”时为真。
+    ///
+    /// 受理成功、已开始、退出码非零、超时、取消、接管、被取代与截断都不算成功。
+    pub fn succeeded(&self) -> bool {
+        self.phase == GuestExecPhase::Exited && self.exit_code == Some(0) && !self.truncated
+    }
+}
+
+/// 执行面最近一次失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecFailure {
+    /// 稳定原因码。
+    pub code: String,
+    /// 面向用户的下一步动作。
+    pub action: String,
+    /// 发生时间。
+    pub at: Timestamp,
+}
+
+/// 执行面状态快照。未配置执行面时 `enabled=false`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecStatus {
+    /// 这台机器的通道是否配置了执行面。
+    pub enabled: bool,
+    /// 是否有已认证的 Tools 会话绑定了执行面。
+    pub connected: bool,
+    /// 绑定的 P12 会话标识。
+    pub session_id: Option<String>,
+    /// 宿主权威运行代次。
+    pub host_generation: Option<u64>,
+    /// 用户是否已接管（新提交会被拒绝，直到恢复）。
+    pub taken_over: bool,
+    /// 仍在排队/运行的终端数。
+    pub live: usize,
+    /// 排队中的动作数。
+    pub queued: usize,
+    /// 终端视图（新的在前）。
+    pub terminals: Vec<GuestExecTerminal>,
+    /// 最近一次失败（旧代次的预期拒绝不计入）。
+    pub last_error: Option<GuestExecFailure>,
+}
+
+impl GuestExecStatus {
+    /// 未配置执行面的默认快照。
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            connected: false,
+            session_id: None,
+            host_generation: None,
+            taken_over: false,
+            live: 0,
+            queued: 0,
+            terminals: Vec::new(),
+            last_error: None,
+        }
+    }
+}
+
+/// 结构化来宾命令请求（程序与参数分离，不经过 shell）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecRequest {
+    /// 幂等键（可选）；同一键只对应同一条已归一化的命令与同一个调用方。
+    pub request_id: Option<String>,
+    /// 程序名或绝对路径。
+    pub program: String,
+    /// 参数列表。
+    pub args: Vec<String>,
+    /// 绝对工作目录（可选）。
+    pub cwd: Option<String>,
+    /// 只传名字的来宾环境变量。
+    pub env: Vec<String>,
+    /// 超时毫秒数（可选，策略默认）。
+    pub timeout_ms: Option<u64>,
+    /// 输出字节上限（可选，策略默认）。
+    pub max_output_bytes: Option<u64>,
+    /// 人类可读标签（可选，已脱敏才进入审计/视图）。
+    pub label: Option<String>,
+    /// 执行模式。
+    pub mode: GuestExecMode,
+}
+
+/// 一段输出分块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecOutputChunk {
+    /// 分块序号（从 1 开始）。
+    pub seq: u64,
+    /// 来源流：`stdout` 或 `stderr`。
+    pub stream: String,
+    /// UTF-8 文本（非法字节已替换）。
+    pub data: String,
+}
+
+/// 增量读取结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecOutput {
+    /// 终端标识。
+    pub terminal: String,
+    /// 本次返回的分块。
+    pub chunks: Vec<GuestExecOutputChunk>,
+    /// 下一次读取应使用的游标。
+    pub next_seq: u64,
+    /// 终端是否已结束。
+    pub finished: bool,
+    /// 输出是否被截断。
+    pub truncated: bool,
+}
+
+/// 一条执行审计记录（已脱敏）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestExecAuditEntry {
+    /// 审计条目标识。
+    pub audit_id: u64,
+    /// 终端标识。
+    pub terminal: String,
+    /// 创建者（控制面客户端）。
+    pub owner: Option<String>,
+    /// 程序（已脱敏）。
+    pub program: String,
+    /// 参数（逐项脱敏）。
+    pub args: Vec<String>,
+    /// 工作目录（已脱敏）。
+    pub cwd: Option<String>,
+    /// 标签（已脱敏）。
+    pub label: Option<String>,
+    /// 模式。
+    pub mode: GuestExecMode,
+    /// 最终相位。
+    pub phase: GuestExecPhase,
+    /// 稳定结束码。
+    pub code: Option<String>,
+    /// 退出码。
+    pub exit_code: Option<i32>,
+    /// 受理时间。
+    pub created_at: Timestamp,
+    /// 最近一次状态变更时间。
+    pub updated_at: Timestamp,
+    /// 标准输出字节数。
+    pub stdout_bytes: u64,
+    /// 标准错误字节数。
+    pub stderr_bytes: u64,
+    /// 是否被截断。
+    pub truncated: bool,
+}
 /// 通道宿主端口：由 `taovm-guest-host` 适配器实现。
 ///
 /// 端口只接受来自应用层的运行凭据；实现必须拒绝非回环监听，并把持久身份
@@ -818,6 +1087,92 @@ pub trait GuestChannelHost: Send + Sync {
             "当前通道未实现共享目录同步",
         ))
     }
+
+    /// 执行面状态；未配置时返回 `GuestExecStatus::disabled()`。
+    fn exec_status(&self, _id: MachineId) -> GuestExecStatus {
+        GuestExecStatus::disabled()
+    }
+
+    /// 受理一条属于 `owner` 的结构化命令；只表示已受理，不代表已执行成功。
+    fn exec_submit(
+        &self,
+        _id: MachineId,
+        _request: GuestExecRequest,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        Err(exec_port_unavailable())
+    }
+
+    /// 写入终端 stdin；只有创建者可以写。
+    fn exec_write(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _data: String,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        Err(exec_port_unavailable())
+    }
+
+    /// 关闭终端 stdin；只有创建者可以关。
+    fn exec_close_input(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        Err(exec_port_unavailable())
+    }
+
+    /// 取消/关闭终端；只有创建者可以取消。
+    fn exec_cancel(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        Err(exec_port_unavailable())
+    }
+
+    /// 增量读取终端输出。
+    fn exec_read(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _after_seq: u64,
+        _max_chunks: usize,
+    ) -> Result<GuestExecOutput, GuestChannelError> {
+        Err(exec_port_unavailable())
+    }
+
+    /// 最近的执行审计（已脱敏、有界）。
+    fn exec_audit(&self, _id: MachineId, _limit: usize) -> Vec<GuestExecAuditEntry> {
+        Vec::new()
+    }
+
+    /// 停止指定客户端的在跑终端（撤销授权/关闭入口/关停）：只取消终端，**不**置
+    /// “用户接管”态。`None` 为停全部。
+    fn exec_stop_client(&self, _id: MachineId, _client: Option<&str>) -> usize {
+        0
+    }
+
+    /// 用户显式接管：所有在跑终端置 `taken_over`、下发取消，并阻止新提交直到恢复。
+    ///
+    /// 与 `exec_stop_client` 分开：只有这一项会设置“已接管”阻断，所以 disable、
+    /// revoke all、关停不会把 AI 永久挡在 `exec_user_takeover` 外面。
+    fn exec_takeover(&self, _id: MachineId) -> Result<usize, GuestChannelError> {
+        Ok(0)
+    }
+
+    /// 结束用户接管；返回是否真的改变了状态。
+    fn exec_resume(&self, _id: MachineId) -> bool {
+        false
+    }
+}
+
+/// 适配器没有执行面时的统一拒绝；应用层映射成 `exec_not_enabled`。
+fn exec_port_unavailable() -> GuestChannelError {
+    GuestChannelError::new("exec_not_enabled", "该宿主适配器没有启用来宾命令")
 }
 
 /// 一次性配对码。
@@ -1590,6 +1945,199 @@ impl GuestInteropService {
         self.channels.text_send(id, text).map_err(map_channel_error)
     }
 
+    /// 来宾执行面状态：只读；不启动通道、不签发凭据。
+    pub fn exec_status(&self, id: MachineId) -> Result<GuestExecStatus, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        Ok(self.channels.exec_status(id))
+    }
+
+    /// 受理一条来宾命令。只表示“已受理”：执行结果必须用 [`Self::exec_read`] 或
+    /// 状态查询另行确认。
+    ///
+    /// 前置条件与文本发送一致（Tools 启用、在运行、会话经引擎确认），另外要求
+    /// 调用方有非空标识：执行面按调用方归属终端，匿名调用无法满足归属校验。
+    pub fn exec_submit(
+        &self,
+        id: MachineId,
+        request: GuestExecRequest,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.require_exec_machine(id)?;
+        if owner.trim().is_empty() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令需要已配对的调用方标识",
+            )
+            .with_hint("经受信控制通道调用；未配对客户端不能受理或操作终端"));
+        }
+        self.channels
+            .exec_submit(id, request, owner)
+            .map_err(map_channel_error)
+    }
+
+    /// 写入终端 stdin；只有创建它的调用方可以写。
+    pub fn exec_write(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        data: String,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.require_exec_machine(id)?;
+        self.channels
+            .exec_write(id, terminal, data, owner)
+            .map_err(map_channel_error)
+    }
+
+    /// 关闭终端 stdin；只有创建它的调用方可以关。
+    pub fn exec_close_input(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.require_exec_machine(id)?;
+        self.channels
+            .exec_close_input(id, terminal, owner)
+            .map_err(map_channel_error)
+    }
+
+    /// 取消/关闭终端；只有创建它的调用方可以取消。
+    pub fn exec_cancel(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.require_exec_machine(id)?;
+        self.channels
+            .exec_cancel(id, terminal, owner)
+            .map_err(map_channel_error)
+    }
+
+    /// 增量读取终端输出；只读，任何已配对客户端都可以观察。
+    pub fn exec_read(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        after_seq: u64,
+        max_chunks: usize,
+    ) -> Result<GuestExecOutput, ServiceError> {
+        self.require_exec_machine(id)?;
+        self.channels
+            .exec_read(id, terminal, after_seq, max_chunks)
+            .map_err(map_channel_error)
+    }
+
+    /// 最近的执行审计（已脱敏、有界）；只读。
+    pub fn exec_audit(
+        &self,
+        id: MachineId,
+        limit: usize,
+    ) -> Result<Vec<GuestExecAuditEntry>, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        Ok(self.channels.exec_audit(id, limit))
+    }
+
+    /// 用户级“一键接管”：停止所有在跑终端并拒绝新提交，直到 [`Self::exec_resume`]。
+    ///
+    /// 这是用户动作（桌面/控制台接管），不是 AI 工具；机器不在运行时返回 0。
+    pub fn exec_takeover(&self, id: MachineId) -> Result<usize, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        if !is_running(&machine) {
+            return Ok(0);
+        }
+        self.channels.exec_takeover(id).map_err(map_channel_error)
+    }
+
+    /// 结束用户接管；机器不在运行时返回 `false`。
+    pub fn exec_resume(&self, id: MachineId) -> Result<bool, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        if !is_running(&machine) {
+            return Ok(false);
+        }
+        Ok(self.channels.exec_resume(id))
+    }
+
+    /// 停掉某个客户端的在跑终端（撤销授权/关闭入口时用）；`None` 停全部。
+    ///
+    /// 只取消终端，**不**置“用户接管”态：disable/revoke all 之后重新启用或
+    /// 重新配对，AI 仍能正常提交命令；只有 [`Self::exec_takeover`] 会置位阻断。
+    /// 只作用于 Tools 已启用的机器；返回被停止的终端总数。
+    pub fn exec_stop_client(&self, owner: Option<&str>) -> usize {
+        let Ok(loaded) = self.machines.load_all() else {
+            return 0;
+        };
+        loaded
+            .machines
+            .iter()
+            .filter(|machine| machine.spec().guest_tools)
+            .map(|machine| self.channels.exec_stop_client(machine.id(), owner))
+            .sum()
+    }
+
+    /// 用户级一键接管（跨所有机器）：把在跑的终端置 `taken_over` 并阻止新提交。
+    ///
+    /// 只对已启用 Tools 且正在运行的机器生效；机器未运行/通道未启动时返回 0
+    /// （没有需要阻断的会话）。
+    pub fn exec_takeover_all(&self) -> usize {
+        let Ok(loaded) = self.machines.load_all() else {
+            return 0;
+        };
+        loaded
+            .machines
+            .iter()
+            .filter(|machine| machine.spec().guest_tools && is_running(machine))
+            .map(|machine| self.channels.exec_takeover(machine.id()).unwrap_or(0))
+            .sum()
+    }
+
+    /// 恢复所有机器上由用户接管造成的执行面阻断；返回恢复的机器数。
+    pub fn exec_resume_all(&self) -> usize {
+        let Ok(loaded) = self.machines.load_all() else {
+            return 0;
+        };
+        loaded
+            .machines
+            .iter()
+            .filter(|machine| machine.spec().guest_tools && is_running(machine))
+            .filter(|machine| self.channels.exec_resume(machine.id()))
+            .count()
+    }
+
+    /// 来宾命令类用例的共同前置：Tools 启用、虚拟机在运行/暂停且会话已确认。
+    ///
+    /// 与文本发送同一套门槛；不复用 `require_credential`（那是配对/运行秘密
+    /// 路径，执行面只接受已认证的既有会话，不需要签发新凭据）。
+    fn require_exec_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        if !is_running(&machine) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestNotRunning,
+                format!(
+                    "「{}」当前不在运行，不能执行来宾命令",
+                    machine.name().as_str()
+                ),
+            )
+            .with_hint("先启动虚拟机并等待引擎确认；来宾命令只通过已认证 Tools 会话执行"));
+        }
+        if !machine
+            .session()
+            .is_some_and(taovm_domain::RunSession::is_verified)
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "运行会话尚未被引擎观测确认",
+            )
+            .with_hint("重新观察当前会话后再执行来宾命令"));
+        }
+        Ok(machine)
+    }
     /// 拒绝在关闭了 Tools 的机器上开始配对/重连。
     ///
     /// 配置里的 `guest_tools=false` 是用户明确关掉的能力；它不能因为本次运行
@@ -1862,7 +2410,11 @@ fn map_channel_error(error: GuestChannelError) -> ServiceError {
         | "registry_failed"
         | "reset_failed"
         | "host_uuid_corrupt"
-        | "host_identity_missing" => ServiceErrorCode::GuestChannelUnavailable,
+        | "host_identity_missing"
+        | "exec_not_enabled"
+        | "exec_not_connected" => ServiceErrorCode::GuestChannelUnavailable,
+        // 执行面的拒绝保持“请求被拒”的语义：消息里带着具体 exec_* 原因码。
+        "exec_rejected" => ServiceErrorCode::InvalidRequest,
         _ => ServiceErrorCode::GuestPairingFailed,
     };
     let mut mapped = ServiceError::new(code, format!("{}（{}）", error.message(), error.code()));
@@ -3336,6 +3888,7 @@ mod tests {
             expires_at: Timestamp::from_millis(70_000),
             approved: false,
             confirmed: true,
+            capabilities: vec!["pairing".to_owned(), "guest_exec".to_owned()],
             confirmation_code: "123456".to_owned(),
         });
         let snapshot = service
@@ -3346,7 +3899,11 @@ mod tests {
                 .channel
                 .pending_refresh
                 .as_ref()
-                .is_some_and(|request| request.approved)
+                .is_some_and(|request| {
+                    request.approved
+                        && request.capabilities
+                            == vec!["pairing".to_owned(), "guest_exec".to_owned()]
+                })
         );
         service
             .reject_refresh(id, "11111111-1111-4111-8111-111111111111")

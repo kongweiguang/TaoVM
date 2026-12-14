@@ -20,11 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 use taovm_application::{
-    CancelToken, ControlResult, MachineList, ObservationResult, OperationResult, ServiceError,
-    ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation,
-    SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotReadiness, SnapshotRunOutcome,
-    SnapshotTaskStatus, SnapshotVerifyReport, StartResult, StoreError, UpdateResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    CancelToken, ControlResult, GuestExecFailure, GuestExecPhase, GuestExecRequest,
+    GuestExecStatus, GuestExecTerminal, MachineList, ObservationResult, OperationResult,
+    ServiceError, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary,
+    SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotReadiness,
+    SnapshotRunOutcome, SnapshotTaskStatus, SnapshotVerifyReport, StartResult, StoreError,
+    UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport},
 };
 use taovm_control::{
@@ -1051,12 +1052,202 @@ struct SnapshotProbe {
     running_client: Mutex<Option<String>>,
     /// 下一次控制取消前是否先把当前运行换成一个新 `task_id`（模拟“观察后换代”）。
     swap_on_cancel: std::sync::atomic::AtomicBool,
+    /// P16：伪执行面的“用户接管”状态（模拟 HostExecPlane 的 taken_over）。
+    /// 只有 `guest_exec_takeover` 会置位，`guest_exec_stop_client` 不得置位。
+    guest_taken_over: std::sync::atomic::AtomicBool,
+    /// 每次 `guest_exec_stop_client` 收到的过滤条件（`None` = 全部）。
+    guest_stops: Mutex<Vec<Option<String>>>,
+    /// `guest_exec_takeover` 被调用的次数。
+    guest_takeovers: std::sync::atomic::AtomicU64,
+    /// `guest_exec_resume_all` 被调用的次数。
+    guest_resumes: std::sync::atomic::AtomicU64,
+    /// P16 策略竞态回归：伪执行面的终端表（最新在后）。
+    guest_terminals: Mutex<Vec<taovm_application::GuestExecTerminal>>,
+    /// 伪执行面调用事件顺序日志，给确定性互斥测试核对“扫描在后/提交在前”。
+    guest_events: Mutex<Vec<String>>,
+    /// `guest_exec_submit` 进入后端次数（含被闸门挡住的调用）。
+    guest_submit_calls: std::sync::atomic::AtomicU64,
+    /// `guest_exec_write` 进入后端次数。
+    guest_write_calls: std::sync::atomic::AtomicU64,
+    /// 伪执行面终端标识分配器。
+    guest_next_terminal: std::sync::atomic::AtomicU64,
+    /// 可控阻塞闸：分别用于让提交/写入停在后端临界区内。
+    guest_submit_gate: Mutex<Option<ProbeGate>>,
+    guest_write_gate: Mutex<Option<ProbeGate>>,
+    /// 发现清单回归：伪执行面是否断连（默认连接，保持旧用例语义）。
+    guest_disconnected: std::sync::atomic::AtomicBool,
+    /// 发现清单回归：伪执行面是否演示“来宾未协商 guest_exec”。
+    guest_capability_missing: std::sync::atomic::AtomicBool,
     /// `snapshot_observation` 的调用次数。`snapshot_list` 必须只读一次：两次读取会
     /// 在“上一条结束、下一条受理”的窗口里把两次不同的运行拼在同一个响应里。
     observation_calls: std::sync::atomic::AtomicU64,
 }
 
+/// 伪后端可控阻塞闸：进入后通知测试并等待释放。
+///
+/// 释放等待有 10 秒兜底上界：测试 panic 时不会把后台线程永久钉住而阻止运行时
+/// 退出；测试正常路径在收到 entered 后才释放，因此不靠 sleep 猜测时序。
+struct ProbeGate {
+    entered: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// 测试侧闸门句柄。
+struct GateHandle {
+    entered: tokio::sync::mpsc::UnboundedReceiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl GateHandle {
+    /// 等到后端确实进入被闸门覆盖的临界区。
+    async fn wait_entered(&mut self) {
+        tokio::time::timeout(Duration::from_secs(10), self.entered.recv())
+            .await
+            .expect("the gated backend call must enter")
+            .expect("entered channel is open");
+    }
+
+    /// 放行被阻塞的后端调用。
+    fn release(&self) {
+        let _ = self.release.send(());
+    }
+}
+
+/// 构造一对闸门与测试句柄。
+fn probe_gate() -> (ProbeGate, GateHandle) {
+    let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    (
+        ProbeGate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        },
+        GateHandle {
+            entered: entered_rx,
+            release: release_tx,
+        },
+    )
+}
+
+impl ProbeGate {
+    /// 通知测试进入临界区，然后阻塞到测试释放。
+    fn pass(&self) {
+        let _ = self.entered.send(());
+        if let Ok(release) = self.release.lock() {
+            let _ = release.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
 impl SnapshotProbe {
+    /// 记录一条伪执行面事件。
+    fn guest_event(&self, event: &str) {
+        self.guest_events
+            .lock()
+            .expect("guest events")
+            .push(event.to_owned());
+    }
+
+    /// 设置伪执行面是否已连接；连接恢复时同时清除未协商标记，模拟重新握手成功。
+    fn set_guest_connected(&self, connected: bool) {
+        self.guest_disconnected
+            .store(!connected, std::sync::atomic::Ordering::SeqCst);
+        if connected {
+            self.guest_capability_missing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 模拟来宾未协商 `guest_exec`：会话在但执行面未绑定，状态应带
+    /// `exec_capability_missing` 且 `connected=false`。
+    fn set_guest_capability_missing(&self) {
+        self.guest_disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.guest_capability_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 当前伪执行面事件序列。
+    fn guest_events(&self) -> Vec<String> {
+        self.guest_events.lock().expect("guest events").clone()
+    }
+
+    /// 当前伪执行面终端表。
+    fn guest_terminals(&self) -> Vec<taovm_application::GuestExecTerminal> {
+        self.guest_terminals
+            .lock()
+            .expect("guest terminals")
+            .clone()
+    }
+
+    /// 安装提交闸门；下一次提交在后端内部阻塞到释放。
+    fn arm_guest_submit_gate(&self) -> GateHandle {
+        let (gate, handle) = probe_gate();
+        *self.guest_submit_gate.lock().expect("submit gate") = Some(gate);
+        handle
+    }
+
+    /// 安装 stdin 写入闸门。
+    fn arm_guest_write_gate(&self) -> GateHandle {
+        let (gate, handle) = probe_gate();
+        *self.guest_write_gate.lock().expect("write gate") = Some(gate);
+        handle
+    }
+
+    /// 取出并进入已安装的提交闸门（一次性）。
+    fn pass_guest_submit_gate(&self) {
+        let gate = self.guest_submit_gate.lock().expect("submit gate").take();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+    }
+
+    /// 取出并进入已安装的写入闸门（一次性）。
+    fn pass_guest_write_gate(&self) {
+        let gate = self.guest_write_gate.lock().expect("write gate").take();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+    }
+
+    /// 把一个终端从 Queued 变为 Running（写入测试前模拟来宾已确认开始）。
+    fn mark_guest_running(&self, terminal: &str) {
+        if let Some(view) = self
+            .guest_terminals
+            .lock()
+            .expect("guest terminals")
+            .iter_mut()
+            .find(|view| view.terminal == terminal)
+        {
+            view.phase = taovm_application::GuestExecPhase::Running;
+        }
+    }
+
+    /// 把仍存活（Queued/Running）的终端收敛到指定终态；返回受影响数量。
+    fn finish_live_guest_terminals(&self, phase: taovm_application::GuestExecPhase) -> usize {
+        let mut count = 0;
+        for view in self
+            .guest_terminals
+            .lock()
+            .expect("guest terminals")
+            .iter_mut()
+        {
+            if !view.phase.is_terminal() {
+                view.phase = phase;
+                view.code = Some(
+                    match phase {
+                        taovm_application::GuestExecPhase::Cancelled => "exec_cancelled",
+                        taovm_application::GuestExecPhase::TakenOver => "exec_user_takeover",
+                        _ => "exec_cancelled",
+                    }
+                    .to_owned(),
+                );
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// 策略停时登记过的客户端过滤条件。
     fn stops(&self) -> Vec<Option<String>> {
         self.stops.lock().expect("stops").clone()
@@ -1926,6 +2117,254 @@ impl WorkbenchBackend for SlowWriteBackend {
         _observer: Arc<dyn SnapshotObserver>,
     ) -> Result<SnapshotVerifyReport, ServiceError> {
         Err(fake_unused("snapshot_verify"))
+    }
+
+    /// 伪执行面受理：闸门、事件日志与终端表用于确定性竞态回归；伪状态为
+    /// “用户接管”时拒绝（与真实执行面同形）。
+    fn guest_exec_submit(
+        &self,
+        _id: MachineId,
+        request: GuestExecRequest,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.snap
+            .guest_submit_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.snap.guest_event("submit_enter");
+        self.snap.pass_guest_submit_gate();
+        if self
+            .snap
+            .guest_capability_missing
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.snap.guest_event("submit_rejected");
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "来宾命令被拒绝：exec_capability_missing",
+            ));
+        }
+        if self
+            .snap
+            .guest_disconnected
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.snap.guest_event("submit_rejected");
+            return Err(ServiceError::new(
+                ServiceErrorCode::GuestChannelUnavailable,
+                "来宾命令被拒绝：exec_not_connected",
+            ));
+        }
+        if self
+            .snap
+            .guest_taken_over
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.snap.guest_event("submit_rejected");
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令被拒绝：exec_user_takeover",
+            ));
+        }
+        let next = self
+            .snap
+            .guest_next_terminal
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let view = GuestExecTerminal {
+            terminal: format!("00000000-0000-4000-8000-{next:012x}"),
+            session_id: "5e550000-1111-4222-8333-444455556666".to_owned(),
+            host_generation: 1,
+            owner: Some(owner.to_owned()),
+            program: request.program,
+            args: request.args,
+            cwd: request.cwd,
+            label: request.label,
+            mode: request.mode,
+            phase: GuestExecPhase::Queued,
+            code: None,
+            exit_code: None,
+            created_at: Timestamp::from_millis(1),
+            started_at: None,
+            ended_at: None,
+            deadline_at: None,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            truncated: false,
+            encoding_recovered: false,
+        };
+        self.snap
+            .guest_terminals
+            .lock()
+            .expect("guest terminals")
+            .push(view.clone());
+        self.snap.guest_event("submit_created");
+        self.snap.guest_event("submit_exit");
+        Ok(view)
+    }
+
+    /// 伪执行面 stdin 写入：可被测试闸门阻塞，用于验证策略变更不会越过在途写入。
+    fn guest_exec_write(
+        &self,
+        _id: MachineId,
+        terminal: &str,
+        _data: String,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.snap
+            .guest_write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.snap.guest_event("write_enter");
+        self.snap.pass_guest_write_gate();
+        let mut terminals = self.snap.guest_terminals.lock().expect("guest terminals");
+        let Some(view) = terminals.iter_mut().find(|view| view.terminal == terminal) else {
+            self.snap.guest_event("write_failed");
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令被拒绝：exec_unknown_terminal",
+            ));
+        };
+        if view.owner.as_deref() != Some(owner) {
+            self.snap.guest_event("write_failed");
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令被拒绝：exec_not_owner",
+            ));
+        }
+        if view.phase.is_terminal() {
+            self.snap.guest_event("write_failed");
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令被拒绝：exec_terminal_finished",
+            ));
+        }
+        let view = view.clone();
+        drop(terminals);
+        self.snap.guest_event("write_exit");
+        Ok(view)
+    }
+
+    /// 伪执行面取消/关闭：只接受创建者，并把仍存活的终端收敛为 cancelled。
+    fn guest_exec_cancel(
+        &self,
+        _id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        let mut terminals = self.snap.guest_terminals.lock().expect("guest terminals");
+        let Some(view) = terminals.iter_mut().find(|view| view.terminal == terminal) else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令被拒绝：exec_unknown_terminal",
+            ));
+        };
+        if view.owner.as_deref() != Some(owner) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "来宾命令被拒绝：exec_not_owner",
+            ));
+        }
+        if !view.phase.is_terminal() {
+            view.phase = GuestExecPhase::Cancelled;
+            view.code = Some("exec_cancelled".to_owned());
+        }
+        Ok(view.clone())
+    }
+
+    /// 伪执行面状态：从伪终端表汇总并与控制面发现/终端读取保持一致。
+    fn guest_exec_status(&self, _id: MachineId) -> Result<GuestExecStatus, ServiceError> {
+        let capability_missing = self
+            .snap
+            .guest_capability_missing
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let connected = !self
+            .snap
+            .guest_disconnected
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !capability_missing;
+        let terminals = self.snap.guest_terminals();
+        let live = terminals
+            .iter()
+            .filter(|view| !view.phase.is_terminal())
+            .count();
+        let queued = terminals
+            .iter()
+            .filter(|view| view.phase == GuestExecPhase::Queued)
+            .count();
+        Ok(GuestExecStatus {
+            enabled: true,
+            connected,
+            session_id: Some("5e550000-1111-4222-8333-444455556666".to_owned()),
+            host_generation: Some(1),
+            taken_over: self
+                .snap
+                .guest_taken_over
+                .load(std::sync::atomic::Ordering::SeqCst),
+            live,
+            queued,
+            terminals,
+            last_error: capability_missing.then(|| GuestExecFailure {
+                code: "exec_capability_missing".to_owned(),
+                action: "在 Tools 启用命令数据面并重新连接".to_owned(),
+                at: Timestamp::from_millis(1),
+            }),
+        })
+    }
+
+    /// 伪执行面：停止终端只记录过滤条件并收敛终端，**不**置“用户接管”态。
+    fn guest_exec_stop_client(&self, owner: Option<&str>) -> usize {
+        self.snap
+            .guest_stops
+            .lock()
+            .expect("guest stops")
+            .push(owner.map(str::to_owned));
+        self.snap.guest_event("stop_enter");
+        let stopped = {
+            let mut terminals = self.snap.guest_terminals.lock().expect("guest terminals");
+            let mut count = 0;
+            for view in terminals.iter_mut() {
+                if !view.phase.is_terminal() && (owner.is_none() || view.owner.as_deref() == owner)
+                {
+                    view.phase = GuestExecPhase::Cancelled;
+                    view.code = Some("exec_cancelled".to_owned());
+                    count += 1;
+                }
+            }
+            count
+        };
+        self.snap.guest_event("stop_exit");
+        stopped
+    }
+
+    /// 伪执行面：真正的用户接管才置位、收敛终端并计数。
+    fn guest_exec_takeover(&self) -> usize {
+        self.snap
+            .guest_takeovers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.snap.guest_event("takeover_enter");
+        self.snap
+            .guest_taken_over
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let count = self
+            .snap
+            .finish_live_guest_terminals(GuestExecPhase::TakenOver);
+        self.snap.guest_event("takeover_exit");
+        count
+    }
+
+    /// 伪执行面：恢复控制时解除接管态。
+    fn guest_exec_resume_all(&self) -> usize {
+        self.snap
+            .guest_resumes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .snap
+            .guest_taken_over
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -4277,4 +4716,696 @@ async fn takeover_stops_pending_window_requests() {
     host.console.resume_control();
 
     stop_host(host).await;
+}
+
+/// P16：命令与终端操作经受控通道到达应用用例，而不是停在“未提供”。
+///
+/// 这里不启动任何虚拟机，也不运行任何来宾命令：只验证发现清单、参数形状、
+/// 未运行机器的生命周期门槛、只读终端查询、以及用户接管后的写拒绝/读允许。
+/// “accepted 与执行结果分开”由 dispatch 的应答形状与规则层测试覆盖；端到端
+/// 的真实来宾执行不在离线测试范围内。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_exec_is_reachable_over_the_control_channel() {
+    let root = TempRoot::new("guest-exec");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "mcp-exec", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+
+    // 1) 发现清单：五个操作都在 capabilities 里，不再是 withheld。
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    let capabilities = status["capabilities"].as_array().expect("capabilities");
+    let ops: Vec<&str> = capabilities
+        .iter()
+        .filter_map(|entry| entry["op"].as_str())
+        .collect();
+    for expected in [
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_read",
+        "terminal_close",
+    ] {
+        assert!(
+            ops.contains(&expected),
+            "{expected} missing from discovery: {ops:?}"
+        );
+    }
+    let withheld = status["withheld"].as_array().expect("withheld");
+    assert!(
+        !withheld
+            .iter()
+            .any(|entry| entry["op"] == json!("guest_exec")),
+        "guest_exec must no longer be withheld"
+    );
+    assert!(
+        withheld
+            .iter()
+            .any(|entry| entry["op"] == json!("host_command")),
+        "arbitrary host commands stay withheld forever"
+    );
+
+    // 2) 建一台未启动的机器：请求被应用层生命周期门槛拒绝（链路是通的）。
+    let created = client
+        .call(
+            ControlOp::VmCreate,
+            json!({ "name": "Exec 验证", "guest_family": "linux" }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("create machine");
+    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+
+    let refused = client
+        .call(
+            ControlOp::GuestExec,
+            json!({ "vm_id": vm_id, "program": "uname", "args": ["-a"] }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("a stopped machine must refuse guest commands");
+    assert_eq!(refused.code(), "TAOVM_APP_GUEST_NOT_RUNNING", "{refused:?}");
+
+    // 3) 参数是结构化的：整行命令字段被拒绝，而不是被忽略或当成程序名。
+    let invalid = client
+        .call(
+            ControlOp::GuestExec,
+            json!({ "vm_id": vm_id, "command": "uname -a" }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("a raw command wrapper must be rejected");
+    assert_eq!(invalid.code(), codes::INVALID_REQUEST);
+
+    // 4) 只读查询：不带 terminal 的 terminal_read 返回执行面状态与空终端列表。
+    //    `enabled=true` 说明产品装配层已显式配置执行面（未配置时不会声明能力）；
+    //    机器未运行、没有 Tools 会话，所以 `connected=false`。
+    let listing = client
+        .call(
+            ControlOp::TerminalRead,
+            json!({ "vm_id": vm_id }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("terminal_read list");
+    assert_eq!(listing["exec"]["enabled"], json!(true));
+    assert_eq!(listing["exec"]["connected"], json!(false));
+    assert_eq!(listing["terminals"], json!([]));
+
+    // 5) 用户接管后写类操作被拒，只读查询仍可用；恢复后写类操作重新可达。
+    assert!(host.console.takeover().contains("已接管"));
+    let paused = client
+        .call(
+            ControlOp::GuestExec,
+            json!({ "vm_id": vm_id, "program": "uname" }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("takeover must stop guest command submissions");
+    assert_eq!(paused.code(), codes::AI_CONTROL_STOPPED, "{paused:?}");
+    let still_read = client
+        .call(
+            ControlOp::TerminalRead,
+            json!({ "vm_id": vm_id }),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(still_read.is_ok(), "{still_read:?}");
+    host.console.resume_control();
+    let after_resume = client
+        .call(
+            ControlOp::GuestExec,
+            json!({ "vm_id": vm_id, "program": "uname" }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("still stopped, but no longer blocked by takeover");
+    assert_eq!(after_resume.code(), "TAOVM_APP_GUEST_NOT_RUNNING");
+
+    drop(client);
+    host.task.abort();
+}
+
+/// P16 回归：disable / revoke all 只是停止终端，不得留下“用户已接管”阻断。
+///
+/// 反例：enable → 配对 → disable → enable（或 revoke all 后重新配对）之后，
+/// 执行面若被遗留在 `taken_over=true`，`guest_exec` 恒得 `exec_user_takeover`，
+/// 而 `control_status` 仍报 `enabled=true、paused=false、available_now=true`，
+/// 用户没有理由去调用恢复。真正的用户接管（`takeover`）才置位，`resume-control`
+/// 必须解除。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disable_and_revoke_all_do_not_leave_guest_exec_taken_over() {
+    let root = TempRoot::new("guest-exec-hooks");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "exec-hooks", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let vm = "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d";
+    let exec = |wait_ms: u64| {
+        json!({
+            "vm_id": vm,
+            "program": "uname",
+            "args": ["-a"],
+            "wait_ms": wait_ms,
+        })
+    };
+
+    // 1) 初始受理：accepted 只是受理，result 仍为空，状态为 queued。
+    let data = client
+        .call(ControlOp::GuestExec, exec(0), CancelToken::new())
+        .await
+        .expect("accepted");
+    assert_eq!(data["accepted"], json!(true));
+    assert_eq!(data["result"], Value::Null);
+    assert_eq!(data["terminal"]["state"], json!("queued"));
+    assert_eq!(data["terminal"]["succeeded"], json!(false));
+
+    // 2) disable → enable：停止在跑终端，但不得调用用户接管、不得置位。
+    assert!(console.disable().contains("已关闭"));
+    assert!(console.enable().contains("已启用"));
+    assert_eq!(
+        probe
+            .guest_takeovers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "disable must not invoke guest_exec_takeover"
+    );
+    assert!(
+        !probe
+            .guest_taken_over
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "disable must not leave the execution plane taken over"
+    );
+    let again = client
+        .call(ControlOp::GuestExec, exec(0), CancelToken::new())
+        .await
+        .expect("disable then enable must not block guest commands");
+    assert_eq!(again["accepted"], json!(true));
+
+    // 3) revoke all → 重新配对：同样不得留下“已接管”阻断。
+    assert!(console.revoke("all").contains("已撤销"));
+    assert_eq!(
+        probe
+            .guest_takeovers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "revoking all grants is not a user takeover"
+    );
+    let client = pair_identity(&root, &console, "exec-hooks-2", identity::KIND_MCP)
+        .await
+        .expect("re-pairing");
+    let after_revoke = client
+        .call(ControlOp::GuestExec, exec(0), CancelToken::new())
+        .await
+        .expect("re-pairing after revoke all must not inherit a takeover block");
+    assert_eq!(after_revoke["accepted"], json!(true));
+
+    // 4) 真正的用户接管：显式置位（只调用一次 takeover 钩子），只读状态能看到。
+    assert!(console.takeover().contains("已接管"));
+    assert_eq!(
+        probe
+            .guest_takeovers
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "user takeover must invoke guest_exec_takeover exactly once"
+    );
+    let paused_read = client
+        .call(
+            ControlOp::TerminalRead,
+            json!({ "vm_id": vm }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("terminal_read is allowed while paused");
+    assert_eq!(paused_read["exec"]["taken_over"], json!(true));
+    // 接管期间写类操作由控制面直接拒绝（不触达执行面）。
+    let refused = client
+        .call(ControlOp::GuestExec, exec(0), CancelToken::new())
+        .await
+        .expect_err("user takeover must refuse new commands");
+    assert_eq!(refused.code(), codes::AI_CONTROL_STOPPED, "{refused:?}");
+
+    // 5) resume-control：解除控制面暂停与执行面接管态，命令重新可达。
+    assert!(console.resume_control().contains("已恢复"));
+    assert_eq!(
+        probe
+            .guest_resumes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let resumed_read = client
+        .call(
+            ControlOp::TerminalRead,
+            json!({ "vm_id": vm }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("terminal_read after resume");
+    assert_eq!(resumed_read["exec"]["taken_over"], json!(false));
+    let resumed = client
+        .call(ControlOp::GuestExec, exec(0), CancelToken::new())
+        .await
+        .expect("guest_exec after resume-control");
+    assert_eq!(resumed["accepted"], json!(true));
+
+    // 停止全部终端的钩子确实被 disable / revoke all 使用（只停不置位）。
+    let stops = probe.guest_stops.lock().expect("guest stops").clone();
+    assert!(
+        stops.iter().any(|entry| entry.is_none()),
+        "disable / revoke all must stop all running terminals: {stops:?}"
+    );
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// P16 发现清单回归：`guest_exec`/`terminal_*` 的 `available_now` 不能只看入口
+/// 开关与 `paused`。没有机器、没有已连接 Tools 会话或来宾未协商 `guest_exec` 时
+/// 必须为 false；只有至少一台机器执行面 `enabled && connected && !taken_over`
+/// 时写类操作才为 true，只读 `terminal_read` 在接管期间仍可用。伪后端只模拟
+/// 协商/连接事实，不启动真实虚拟机，也不运行任何命令。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_exec_available_now_requires_connected_negotiated_session() {
+    let root = TempRoot::new("exec-available");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "exec-discovery", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let ops = [
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_read",
+        "terminal_close",
+    ];
+    let available = |status: &Value, op: &str| -> bool {
+        status["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .iter()
+            .find(|entry| entry["op"] == json!(op))
+            .unwrap_or_else(|| panic!("missing {op} in discovery"))["available_now"]
+            .as_bool()
+            .expect("available_now must be a boolean")
+    };
+
+    // 1) 没有任何机器：不能虚报执行面可用。
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in ops {
+        assert!(
+            !available(&status, op),
+            "{op} must not be available_now without any machine: {status}"
+        );
+    }
+
+    // 2) 有机器且伪执行面已连接/已协商：五个操作均可用。
+    let machine = snapshot_machine("exec-discovery");
+    let vm_id = machine.id().canonical();
+    probe.machines.lock().expect("machines").push(machine);
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in ops {
+        assert!(
+            available(&status, op),
+            "{op} must be available with a connected negotiated session: {status}"
+        );
+    }
+
+    // 3) 没有已连接 Tools 会话：不能报可用，实际调用得到 exec_not_connected。
+    probe.set_guest_connected(false);
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in ops {
+        assert!(
+            !available(&status, op),
+            "{op} must not be available_now while Tools is disconnected: {status}"
+        );
+    }
+    let refused = client
+        .call(
+            ControlOp::GuestExec,
+            json!({"vm_id": vm_id, "program": "uname", "wait_ms": 0}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("disconnected exec plane must refuse submission");
+    assert!(
+        refused.message().contains("exec_not_connected"),
+        "disconnected error must name exec_not_connected: {refused:?}"
+    );
+
+    // 4) 来宾未协商 guest_exec：同样不能报可用，实际调用得到 capability_missing。
+    probe.set_guest_capability_missing();
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in ops {
+        assert!(
+            !available(&status, op),
+            "{op} must not be available_now without negotiated capability: {status}"
+        );
+    }
+    let refused = client
+        .call(
+            ControlOp::GuestExec,
+            json!({"vm_id": vm_id, "program": "uname", "wait_ms": 0}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("missing capability must refuse submission");
+    assert!(
+        refused.message().contains("exec_capability_missing"),
+        "missing capability error must name exec_capability_missing: {refused:?}"
+    );
+
+    // 5) 恢复连接后写类重新可用；用户接管只允许只读 terminal_read。
+    probe.set_guest_connected(true);
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in ops {
+        assert!(
+            available(&status, op),
+            "{op} must become available again after renegotiation: {status}"
+        );
+    }
+    assert!(console.takeover().contains("已接管"));
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in [
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_close",
+    ] {
+        assert!(
+            !available(&status, op),
+            "{op} must be unavailable while user holds control: {status}"
+        );
+    }
+    assert!(
+        available(&status, "terminal_read"),
+        "terminal_read remains available while paused with a connected session: {status}"
+    );
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// P16 策略变更类型，用于确定性竞态回归。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecPolicyEvent {
+    Revoke,
+    Disable,
+    Takeover,
+}
+
+/// P16 执行面写操作类型，用于确定性竞态回归。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecWriteKind {
+    Submit,
+    TerminalWrite,
+}
+
+/// 确定性竞态回归：策略变更与在途提交/写入必须在同一闸门下有序。
+///
+/// 为什么用后端闸门而不是 sleep 碰运气：先用 `GateHandle` 证明在途操作已经
+/// 进入后端、尚未返回（旧实现此时仍可被撤销/禁用/接管扫描越过），再发起策略
+/// 变更；修复后策略变更必须阻塞到闸门释放。释放后核对事件序列：在途后端操作
+/// 先完成，策略停止/接管扫描随后才发生；所有终端都被收敛为对应终态；策略完成后
+/// 的新提交/写入在触达后端前被拒绝，不会在扫描后投递新提交/写入，也不会留下
+/// 控制面仍视为存活的终端（已随轮询应答发到网关的 Start 仍有一个 RTT 启动窗口，
+/// 见业务文档）。
+///
+/// 同一辅助函数在 3 种策略事件 × 2 种写操作上逐一实跑，所有同步点都是通道或
+/// 有界等待，不依赖真实虚拟机、真实命令或真实来宾。
+async fn run_exec_policy_race(event: ExecPolicyEvent, kind: ExecWriteKind) {
+    let root = TempRoot::new("exec-policy-race");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = Arc::new(
+        pair_identity(&root, &console, "exec-race", identity::KIND_MCP)
+            .await
+            .expect("pairing"),
+    );
+    let client_id = client.identity().client_id().to_owned();
+    let vm = "0f0e4a7e-4f4e-4a5e-9a4d-3c2b1a0f9e8d";
+    let submit_args = json!({
+        "vm_id": vm,
+        "program": "uname",
+        "args": ["-a"],
+        "wait_ms": 0,
+    });
+
+    // 写入场景先建一个已有终端并模拟来宾确认开始；提交场景直接竞争提交。
+    let existing_terminal = match kind {
+        ExecWriteKind::Submit => None,
+        ExecWriteKind::TerminalWrite => {
+            let data = client
+                .call(
+                    ControlOp::GuestExec,
+                    submit_args.clone(),
+                    CancelToken::new(),
+                )
+                .await
+                .expect("setup terminal");
+            let terminal = data["terminal"]["terminal"]
+                .as_str()
+                .expect("terminal id")
+                .to_owned();
+            probe.mark_guest_running(&terminal);
+            Some(terminal)
+        }
+    };
+
+    let mut gate = match kind {
+        ExecWriteKind::Submit => probe.arm_guest_submit_gate(),
+        ExecWriteKind::TerminalWrite => probe.arm_guest_write_gate(),
+    };
+    let caller = Arc::clone(&client);
+    let target_terminal = existing_terminal.clone();
+    let in_flight_args = submit_args.clone();
+    let in_flight = tokio::spawn(async move {
+        match kind {
+            ExecWriteKind::Submit => {
+                caller
+                    .call(ControlOp::GuestExec, in_flight_args, CancelToken::new())
+                    .await
+            }
+            ExecWriteKind::TerminalWrite => {
+                caller
+                    .call(
+                        ControlOp::TerminalWrite,
+                        json!({
+                            "vm_id": vm,
+                            "terminal": target_terminal.expect("existing terminal id"),
+                            "data": "x",
+                        }),
+                        CancelToken::new(),
+                    )
+                    .await
+            }
+        }
+    });
+    gate.wait_entered().await;
+    let submit_calls_before = probe
+        .guest_submit_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let write_calls_before = probe
+        .guest_write_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    let transition_console = console.clone();
+    let transition = tokio::task::spawn_blocking(move || match event {
+        ExecPolicyEvent::Revoke => transition_console.revoke(&client_id),
+        ExecPolicyEvent::Disable => transition_console.disable(),
+        ExecPolicyEvent::Takeover => transition_console.takeover(),
+    });
+    let mut transition = transition;
+    // 在途操作仍被闸门阻塞时，策略变更不得越过它完成扫描（旧实现会立即返回）。
+    let early = tokio::time::timeout(Duration::from_millis(120), &mut transition).await;
+    assert!(
+        early.is_err(),
+        "{event:?} must wait for in-flight {kind:?} before scanning; finished early: {:?}",
+        early.ok()
+    );
+    match event {
+        ExecPolicyEvent::Takeover => assert_eq!(
+            probe
+                .guest_takeovers
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "takeover hook must not run while {kind:?} is in flight"
+        ),
+        ExecPolicyEvent::Revoke | ExecPolicyEvent::Disable => assert!(
+            probe.guest_stops.lock().expect("guest stops").is_empty(),
+            "stop scan must not run while {kind:?} is in flight"
+        ),
+    }
+
+    gate.release();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), in_flight)
+        .await
+        .expect("in-flight call finishes after release")
+        .expect("in-flight task joined");
+    assert!(
+        outcome.is_ok(),
+        "in-flight {kind:?} must complete before transition scan: {outcome:?}"
+    );
+    let report = tokio::time::timeout(Duration::from_secs(10), transition)
+        .await
+        .expect("transition finishes after in-flight call")
+        .expect("transition task joined");
+    match event {
+        ExecPolicyEvent::Revoke => assert!(report.contains("已撤销"), "{report}"),
+        ExecPolicyEvent::Disable => assert!(report.contains("已关闭"), "{report}"),
+        ExecPolicyEvent::Takeover => assert!(report.contains("已接管"), "{report}"),
+    }
+
+    let terminals = probe.guest_terminals();
+    assert!(
+        !terminals.is_empty(),
+        "the race must leave observable terminal evidence"
+    );
+    let expected_phase = match event {
+        ExecPolicyEvent::Revoke | ExecPolicyEvent::Disable => GuestExecPhase::Cancelled,
+        ExecPolicyEvent::Takeover => GuestExecPhase::TakenOver,
+    };
+    for terminal in &terminals {
+        assert_eq!(
+            terminal.phase, expected_phase,
+            "{event:?}/{kind:?} left a non-terminal or wrongly stopped terminal: {terminal:?}"
+        );
+    }
+
+    // 事件序列必须证明策略扫描在后、在途写入在前，且扫描后没有新的提交进入后端。
+    let events = probe.guest_events();
+    let scan_event = match event {
+        ExecPolicyEvent::Takeover => "takeover_enter",
+        ExecPolicyEvent::Revoke | ExecPolicyEvent::Disable => "stop_enter",
+    };
+    let scan_index = events
+        .iter()
+        .position(|entry| entry == scan_event)
+        .unwrap_or_else(|| panic!("{event:?}/{kind:?} missing {scan_event}: {events:?}"));
+    let completed_event = match kind {
+        ExecWriteKind::Submit => "submit_exit",
+        ExecWriteKind::TerminalWrite => "write_exit",
+    };
+    let completed_index = events
+        .iter()
+        .position(|entry| entry == completed_event)
+        .unwrap_or_else(|| panic!("{event:?}/{kind:?} missing {completed_event}: {events:?}"));
+    assert!(
+        completed_index < scan_index,
+        "{event:?}/{kind:?} scanned before in-flight operation completed: {events:?}"
+    );
+    let created_count = events
+        .iter()
+        .filter(|entry| entry.as_str() == "submit_created")
+        .count();
+    // 两种场景都恰好只建了一个终端：写入场景是 setup，提交场景是在途提交；
+    // 扫描之后没有任何新终端进入后端。
+    assert_eq!(
+        created_count, 1,
+        "{event:?}/{kind:?} must not create a terminal after the scan: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|entry| entry.as_str() == "write_exit")
+            .count(),
+        match kind {
+            ExecWriteKind::Submit => 0,
+            ExecWriteKind::TerminalWrite => 1,
+        },
+        "{event:?}/{kind:?} in-flight write count: {events:?}"
+    );
+
+    // 策略完成后的新提交/写入不得触达后端。
+    let expected_error = match event {
+        ExecPolicyEvent::Revoke => codes::AUTHORIZATION_REVOKED,
+        ExecPolicyEvent::Disable | ExecPolicyEvent::Takeover => codes::AI_CONTROL_STOPPED,
+    };
+    let late_submit = client
+        .call(ControlOp::GuestExec, submit_args, CancelToken::new())
+        .await
+        .expect_err("post-policy submission must be refused");
+    assert_eq!(
+        late_submit.code(),
+        expected_error,
+        "{event:?}/{kind:?} late submit: {late_submit:?}"
+    );
+    assert_eq!(
+        probe
+            .guest_submit_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        submit_calls_before,
+        "{event:?}/{kind:?} late submit must not reach the backend"
+    );
+    let target_terminal = terminals
+        .last()
+        .map(|terminal| terminal.terminal.clone())
+        .expect("a terminal to address");
+    let late_write = client
+        .call(
+            ControlOp::TerminalWrite,
+            json!({
+                "vm_id": vm,
+                "terminal": target_terminal,
+                "data": "late",
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("post-policy stdin write must be refused");
+    assert_eq!(
+        late_write.code(),
+        expected_error,
+        "{event:?}/{kind:?} late write: {late_write:?}"
+    );
+    assert_eq!(
+        probe
+            .guest_write_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        write_calls_before,
+        "{event:?}/{kind:?} late write must not reach the backend"
+    );
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// 撤销与禁用必须与在途提交、stdin 写入线性化，并在扫描前收走所有终端。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_and_disable_wait_for_inflight_exec_submit_and_write() {
+    for event in [ExecPolicyEvent::Revoke, ExecPolicyEvent::Disable] {
+        for kind in [ExecWriteKind::Submit, ExecWriteKind::TerminalWrite] {
+            run_exec_policy_race(event, kind).await;
+        }
+    }
+}
+
+/// 用户接管必须与在途提交、stdin 写入线性化，并把所有终端收敛为 taken_over。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn takeover_waits_for_inflight_exec_submit_and_write() {
+    for kind in [ExecWriteKind::Submit, ExecWriteKind::TerminalWrite] {
+        run_exec_policy_race(ExecPolicyEvent::Takeover, kind).await;
+    }
 }

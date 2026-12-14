@@ -112,6 +112,17 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `app_attach` | 否 | `vm_id`、`bundle`、可选 `expect_generation`/`wait_ms` | 同上（`mode` 固定为独立窗口） |
 | `window_list` | 是 | `vm_id` | `running`、`machine_generation`、`session_generation`、`session_state`、`focused`、`windows[]`（`key`/`bundle_id`/`name`/`role`/`phase`/`first_frame_seen`/`focused`/`input_ready`/`size`/`failure`/`presentation`） |
 | `window_focus` | 否 | `vm_id`、`window_key`、可选 `expect_generation`/`wait_ms` | `status`、`window`、`presentation`、`notice` |
+| `snapshot_list` | 是 | `vm_id` | `ready`、`blockers[]`（`code`/`message`/`hint`）、`evidence[]`、`entries[]`（含 `issue_kind`/`warnings`）、`issues[]`、`running`、`last_run`、`limits` |
+| `snapshot_create` | 否 | `vm_id`、可选 `label`（≤ 60 字符）、可选 `retry_of` | `accepted`、`completed`（恒为 `false`）、`vm_id`、`task`、`next` |
+| `snapshot_cancel` | 否 | `vm_id` | `cancel_requested`、`vm_id`、`task`、`next` |
+| `vm_clone` | 否 | `vm_id`、`snapshot_id`、`confirm=true`、可选 `name`（≤ 60 字符） | `accepted`、`completed`（恒为 `false`）、`vm_id`、`snapshot_id`、`task`、`next` |
+| `guest_exec` | 否 | `vm_id`、`program`、可选 `args`/`cwd`/`env`/`timeout_ms`/`max_output_bytes`/`label`/`request_id`/`wait_ms` | `accepted`、`operation`、`terminal`（含 `state`/`owner`/`finished`/`succeeded`）、`result`（仅终态；含 `succeeded`/`exit_code`/`code`/`truncated`）、`output`、`next` |
+| `terminal_create` | 否 | 同上（`mode=terminal`，默认 `wait_ms=0`） | 同上 |
+| `terminal_write` | 否 | `vm_id`、`terminal`、`data`（≤ 8192 字节） | `accepted`、`operation`、`terminal`、`next` |
+| `terminal_read` | 是 | `vm_id`、可选 `terminal`/`after_seq`/`max_chunks`（1–2） | 带 `terminal`：`terminal`、`output`；不带：`exec`、`terminals[]`、`audit[]`（最近 16 条，已脱敏） |
+| `terminal_close` | 否 | `vm_id`、`terminal` | `accepted`、`operation`、`terminal` |
+
+P16 命令与终端的完整语义、错误码、受理/结果分层与归属规则见 [guest-exec 通道](guest-exec-channel.md)。要点：`accepted` 只表示已受理，`result.succeeded` 才是执行成功；只有创建终端的客户端（配对 `client_id`，不取请求自报值）能写入/关闭/取消；用户接管后写类操作返回 `AI_CONTROL_STOPPED`，`terminal_read` 仍可用；用户级 `takeover` 会停掉全部在跑终端并置 `taken_over`，`resume-control` 解除阻断。控制面以同一把 FIFO 策略闸门把撤销/禁用/接管/恢复（状态变更 + 停止扫描）与 `guest_exec`/`terminal_create`/`terminal_write`/`terminal_close`（活策略/授权复核 + 后端调用）线性化：策略先完成则后续写操作不触达后端，写操作先进入后端则完成后必被扫描停止，不存在扫描后投递命令的空窗；撤销/禁用/接管后不再受理新提交/写入，未派发启动/写入被丢弃，已派发未确认启动在迟到确认后补取消，已随轮询应答发到网关的启动存在一个 RTT 窗口并由紧随其后的取消收敛，控制面不留下存活终端。发现清单按至少一台机器已连接且协商 `guest_exec` 的执行面计算 `available_now`（无机器/无会话/未协商/接管时相应为 false）。续接批准卡按本次握手协商能力明确披露是否含 `guest_exec` 与对应风险，未协商时不误导为可执行命令。
 
 屏幕与键鼠的语义、释放路径与多客户端规则见[AI 图形控制与用户接管](../business/AI图形控制与用户接管.md)；本文只写接入面。应用与窗口的完整行为见[常用应用与独立窗口](../business/常用应用与独立窗口.md)。
 
@@ -137,10 +148,6 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 - 截图的帧标记必须先取回，再拿 `frame_seq` 去 `input_claim`；取权后每个键鼠请求都必须引用这个 `frame_seq`。控制面在发送前会重新采一帧并比对像素校验和：画面没变 → 命今重绑到新帧序号（回执里的 `frame_seq` 可能大于请求值，那是**同一张画面**的新身份）；画面变了 → `SCREEN_STALE` 并撤销写入权。因此“想了很久才点击”不会因为时间被拒，但“看着旧画面点”一定被拒。
 - `input_claim` 发放的 `lease_token` 是一次性写入能力：CLI 在一次命令内用完即弃，MCP 留在本进程并自动带入后续键鼠请求，**不会**出现在工具结果里。
 - 多客户端可同时观察，写入同一时间只允许一个客户端；被拒绝、用户接管、撤销、连接断开、画面过期或空闲超时都会撤销写入权并释放按住的键。
-| `snapshot_list` | 是 | `vm_id` | `ready`、`blockers[]`（`code`/`message`/`hint`）、`evidence[]`、`entries[]`（含 `issue_kind`/`warnings`）、`issues[]`、`running`、`last_run`、`limits` |
-| `snapshot_create` | 否 | `vm_id`、可选 `label`（≤ 60 字符）、可选 `retry_of` | `accepted`、`completed`（恒为 `false`）、`vm_id`、`task`、`next` |
-| `snapshot_cancel` | 否 | `vm_id` | `cancel_requested`、`vm_id`、`task`、`next` |
-| `vm_clone` | 否 | `vm_id`、`snapshot_id`、`confirm=true`、可选 `name`（≤ 60 字符） | `accepted`、`completed`（恒为 `false`）、`vm_id`、`snapshot_id`、`task`、`next` |
 
 字段语义：
 
@@ -169,7 +176,7 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 
 `install_status` 的**恢复阶段只适用于 macOS ARM64**：P09 的恢复布局会拒绝其他系统，控制通道原样返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`，消息给出实际系统（例如 `P09 only adopts macOS ARM64 machines, got linux x86_64`）；不会伪造“尚未准备”。macOS ARM64 且无 recovery 时才是 `recovery_exists=false`。
 
-明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`share_mount`、`guest_exec`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`screen_region`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。`vm_clone` 已提供，但语义是从快照建**新机器**；就地恢复/覆盖、删除与整机迁移仍不提供。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`screen_region`（局部截图）与 `text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送整帧截图与可打印 ASCII 组合键。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，必须由用户在后续阶段的单独入口确认。
+明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`share_mount`、`file_read`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`screen_region`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。`vm_clone` 已提供，但语义是从快照建**新机器**；就地恢复/覆盖、删除与整机迁移仍不提供。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`screen_region`（局部截图）与 `text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送整帧截图与可打印 ASCII 组合键。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，必须由用户在后续阶段的单独入口确认。
 
 ## 6. 响应与错误
 
@@ -225,6 +232,15 @@ install status <vm>                   安装/恢复阶段与重开对账结果�
 vm screen <id>                        控制台状态（只读：会话、尺寸、帧年龄、接管、写入权持有者）
 vm capture <id> [--out FILE]          取一帧；给 --out 时写入 PNG 文件
 vm input <id> <动作>                   一次性键鼠：先截图取权、发送、再交回写入权
+vm exec <id> [--wait-ms MS] [--timeout-ms MS] [--max-output-bytes N] [--label S] [--cwd D] [--request-id U] -- <program> [args...]
+                                      在来宾中执行结构化命令（仅宿主允许列表内的普通账户程序；不经 shell）
+vm terminal-create <id> [--timeout-ms MS] [--label S] [--cwd D] -- <program> [args...]
+                                      创建交互终端（可写 stdin；仅创建者能写入/关闭）
+vm terminal-write <id> <terminal> <data>
+                                      向自己创建的终端写 stdin（单次 ≤ 8192 字节）
+vm terminal-read <id> [--terminal U] [--after-seq N] [--max-chunks N]
+                                      读取终端状态与增量输出；省略 --terminal 列出终端与审计
+vm terminal-close <id> <terminal>     关闭/取消自己创建的终端
 snapshot list <vm>                    快照清单、阻断项与当前复制进度（只读）
 app list <vm> [--refresh]             应用目录与两个启动分组（只读，不含图标字节与宿主路径）
 app open <vm> <bundle> [--standalone] [--generation N] [--wait-ms MS]
@@ -328,7 +344,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 - **MCP 不回传宿主绝对路径**：工具结果与 `initialize` 的 instructions 中的配对提示只给 `--client-label "<名称>"`（显式目录时为 `--client-home <该客户端配置中的身份目录>`）与“`--data-root` 使用本 MCP 配置中的同一目录”，不打印真实数据根/身份目录；服务端把其余文本中的已知路径也替换为占位符，错误码保留。CLI 终端是人类界面，仍显示可复制的完整路径。
 
 - stdio 只承载 MCP 帧，诊断写 stderr。
-- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 36 个工具（P16b 的 10 项屏幕/键鼠 + P21 的 4 项快照/克隆 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics`），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`screen_capture` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
+- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 41 个工具（P16b 的 10 项屏幕/键鼠 + P21 的 4 项快照/克隆 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics` + P16 的 5 项来宾命令/终端），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`screen_capture` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
 - **截图返回为 MCP `image` 内容块**：工具结果里有两块内容——文本块是元数据（帧标记 + `image.mime`/`image.bytes`，**不含** base64），图像块是 `image/png` 的 base64。`structuredContent` 同样不含 base64。客户端不需要解析自然语言就能拿到帧序号。
 - **写入权令牌不进工具结果**：`input_claim` 的结果把 `lease_token` 换成 `lease_token_held: true`，并提示下一步。后续 `mouse_*`/`key_press`/`hotkey` 由服务自动带入本进程保存的令牌；调用方不需要也不应该索要它。服务只保留自己取到的令牌，不会借用其他实例的。
 - `screen_capture` 的应答可以超过 128 KiB（最多 6 MiB），其余工具应答仍受协议帧上限约束；两道界限都来自操作目录，不来自负载。
@@ -368,7 +384,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 4. 第二个管理器（`host --data-root <同一目录>`）→ 立即失败，stderr 含“已有 TaoVM 管理器”。
 5. `taovm-cli pair --data-root "<规范绝对路径>"`（CLI 身份）→ 客户端打印 `配对码：XXXX-XXXX`；在设置页输入该码 → 客户端输出“配对已批准”，授权数 +1。再次 `pair` → “此前已配对”。设置页与客户端提示中的 `--data-root` 使用同一规范绝对路径（可含空格/中文）。
 6. `vm create`/`vm list`/`vm get`/`vm update` 成功；`vm update --disk-gib <更小值>` → `NOT_PERMITTED`；`vm start` 在未绑定运行时/未完成安装时返回 `TAOVM_APP_RUNTIME_UNAVAILABLE` 且状态仍为 `STOPPED`（引擎在构建层不可用时为 `TAOVM_APP_ENGINE_UNAVAILABLE` 并附带原因）；`vm pause`/`vm stop` 返回 `TAOVM_APP_INVALID_STATE`；`task list` 为 0；`image list` 返回镜像库（无引用时为 0）。`install status` 对 macOS ARM64 无恢复机器返回 `recovery_exists=false`，对 Linux/Windows 返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`（P09 仅接受 macOS ARM64）且不启动任何东西。
-7. 启动 `taovm-mcp --client-label codex`（或再加 `--client-home <隔离目录>`），`initialize` → `tools/list`（34 个，含 `snapshot_list`/`snapshot_create`/`snapshot_cancel` 与 `app_list`/`app_launch`/`app_attach`/`window_list`/`window_focus`）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`，且文本不含数据根/身份目录（只给 `--client-label "codex"` 与“`--data-root` 使用本 MCP 配置中的同一目录”）；用 `taovm-cli pair --kind mcp --client-label codex`（显式目录时加 `--client-home <同一目录>`）单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用；未给 `--client-label`/`--client-home` 的 MCP 服务拒绝启动。
+7. 启动 `taovm-mcp --client-label codex`（或再加 `--client-home <隔离目录>`），`initialize` → `tools/list`（41 个，含 `vm_metrics`、`snapshot_list`/`snapshot_create`/`snapshot_cancel`/`vm_clone`、`app_list`/`app_launch`/`app_attach`/`window_list`/`window_focus` 与 `guest_exec`/`terminal_create`/`terminal_write`/`terminal_read`/`terminal_close`）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`，且文本不含数据根/身份目录（只给 `--client-label "codex"` 与“`--data-root` 使用本 MCP 配置中的同一目录”）；用 `taovm-cli pair --kind mcp --client-label codex`（显式目录时加 `--client-home <同一目录>`）单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用；未给 `--client-label`/`--client-home` 的 MCP 服务拒绝启动。
 8. `tools/call host_capabilities` 后立刻发 `notifications/cancelled` → 管理器输出 `已收到取消请求：host_capabilities`；随后任意读取请求正常返回。
 9. 关闭并重开工作台 → 入口重新关闭（需再次启用），两个客户端仍可调用（授权持久化），机器记录保留。
 10. 设置页“一键停止 AI 控制” → 写入返回 `AI_CONTROL_STOPPED`、读取仍成功；恢复后写入恢复。关闭入口后连读取也拒绝，重新启用后恢复。
@@ -405,7 +421,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 - 仍未执行：真实第三方 MCP 客户端对“受理 → 轮询 → 取消”的节奏、真实 macOS 系统盘快照、真实窗口内点击路径。
 
 本轮（P19e：P19d 返工兼接入 candidate13 基线）已执行（隔离临时根；无真实来宾、无 GUI、无网络）：
-- 基线整合：work 重建在 candidate13（含 P19c-hot2 首帧/事件唤醒、P21f、P13f）之上，保留 P19d 交付文件；操作目录 34 项 = 16 + 10 屏幕/输入 + 3 快照 + 5 应用/窗口。
+- 基线整合：work 重建在 candidate13（含 P19c-hot2 首帧/事件唤醒、P21f、P13f）之上，保留 P19d 交付文件；操作目录 34 项 = 16 + 10 屏幕/输入 + 3 快照 + 5 应用/窗口（P16 整合到 candidate21 后为 41 项：在 36 项基线上新增 5 项来宾命令/终端，保留 `vm_metrics` 与 `vm_clone`）。
 - `cargo test --offline -p taovm-application`：210 项通过（含 2 项 `attach` 与 `app_control` 契约用例）。
 - `cargo test --offline -p taovm-manager`：227 项通过、1 项 ignored；应用用例 42 项（新增 14 项：身份交接、dispatching 到期、会话换代、共同等待者、全局停止、事件唤醒、取消/超时等）。
 - `cargo test --offline -p taovm-control`：64 项库内 + 45 项控制通道端到端 + 2 项桌面宿主启动 + 6 项屏幕端到端，全部通过；新增 6 项应用端到端（含“撤销 A 不影响 B 的共享请求”与“接管停止排队请求”）。

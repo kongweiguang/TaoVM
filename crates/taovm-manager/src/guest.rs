@@ -19,17 +19,19 @@ use uuid::Uuid;
 
 use taovm_application::{
     GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
-    GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRefreshRequest,
-    GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
-    GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError,
-    ServiceErrorCode,
+    GuestExecAuditEntry, GuestExecMode, GuestExecOutput, GuestExecOutputChunk, GuestExecPhase,
+    GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestPairedIdentity, GuestPairingCode,
+    GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome, GuestRunCredential,
+    GuestRunCredentialState, GuestRunCredentials, GuestTextStatus, MachineRepository,
+    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
 };
 use taovm_guest_host::{
-    GuestChannelService, GuestHostError, GuestHostStatus, ListenerState, PairingOffer,
-    generate_run_secret,
+    AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, GuestChannelService,
+    GuestHostError, GuestHostStatus, ListenerState, OutputPage, OutputStream, PairingOffer,
+    TerminalPhase, TerminalView, generate_run_secret,
 };
 use taovm_transfer::ClipboardDirection;
 use taovm_transfer_session::TextSyncStatus;
@@ -442,6 +444,285 @@ impl GuestChannelHost for ManagerGuestHost {
             .map(|_| ())
             .map_err(channel_error)
     }
+
+    /// 执行面状态：适配器未配置执行面时仍返回 `enabled=false` 的完整快照。
+    fn exec_status(&self, id: MachineId) -> GuestExecStatus {
+        guest_exec_status(self.service.exec_status(id.as_uuid()))
+    }
+
+    /// 受理命令：请求先换算成规则层 DTO，错误按适配器稳定码上抛。
+    fn exec_submit(
+        &self,
+        id: MachineId,
+        request: GuestExecRequest,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        let request = guest_exec_request(request)?;
+        self.service
+            .exec_submit(id.as_uuid(), request, owner)
+            .map(guest_exec_terminal)
+            .map_err(channel_error)
+    }
+
+    /// 写入 stdin 后返回刷新后的终端视图（表示“动作已受理”，不是执行结果）。
+    fn exec_write(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        data: String,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        let terminal = parse_exec_terminal(terminal)?;
+        self.service
+            .exec_write(id.as_uuid(), terminal, data, owner)
+            .map_err(channel_error)?;
+        self.exec_terminal(id, terminal)
+    }
+
+    /// 关闭 stdin 后返回刷新后的终端视图。
+    fn exec_close_input(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        let terminal = parse_exec_terminal(terminal)?;
+        self.service
+            .exec_close_input(id.as_uuid(), terminal, owner)
+            .map_err(channel_error)?;
+        self.exec_terminal(id, terminal)
+    }
+
+    /// 取消终端后返回刷新后的终端视图。
+    fn exec_cancel(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        let terminal = parse_exec_terminal(terminal)?;
+        self.service
+            .exec_cancel(id.as_uuid(), terminal, Some(owner))
+            .map_err(channel_error)?;
+        self.exec_terminal(id, terminal)
+    }
+
+    /// 增量读取输出。
+    fn exec_read(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        after_seq: u64,
+        max_chunks: usize,
+    ) -> Result<GuestExecOutput, GuestChannelError> {
+        let terminal = parse_exec_terminal(terminal)?;
+        self.service
+            .exec_output(id.as_uuid(), terminal, after_seq, max_chunks)
+            .map(guest_exec_output)
+            .map_err(channel_error)
+    }
+
+    /// 最近的执行审计（已脱敏）。
+    fn exec_audit(&self, id: MachineId, limit: usize) -> Vec<GuestExecAuditEntry> {
+        self.service
+            .exec_audit(id.as_uuid(), limit)
+            .into_iter()
+            .map(guest_exec_audit)
+            .collect()
+    }
+
+    /// 停掉某客户端的在跑终端（或 `None` 停全部）；只取消终端，不置“用户接管”态。
+    fn exec_stop_client(&self, id: MachineId, client: Option<&str>) -> usize {
+        self.service.exec_stop_client(id.as_uuid(), client)
+    }
+
+    /// 用户显式接管：置 `taken_over` 并阻止新提交，直到 `exec_resume`。
+    fn exec_takeover(&self, id: MachineId) -> Result<usize, GuestChannelError> {
+        self.service
+            .exec_takeover(id.as_uuid())
+            .map_err(channel_error)
+    }
+
+    /// 结束用户接管。
+    fn exec_resume(&self, id: MachineId) -> bool {
+        self.service.exec_resume(id.as_uuid()).unwrap_or(false)
+    }
+}
+
+impl ManagerGuestHost {
+    /// 受理/控制类动作成功后取回终端视图；终端必须仍然存在（按规则层，它
+    /// 刚被操作过，不会在同一把锁内被淘汰）。
+    fn exec_terminal(
+        &self,
+        id: MachineId,
+        terminal: uuid::Uuid,
+    ) -> Result<GuestExecTerminal, GuestChannelError> {
+        self.service
+            .exec_terminal(id.as_uuid(), terminal)
+            .map(guest_exec_terminal)
+            .map_err(channel_error)
+    }
+}
+
+/// 产品执行策略：只放行只读诊断类命令，不含 shell、不含提权、不含文件写入。
+///
+/// 为什么由装配层给出固定集合而不是“常用命令全放开”：允许哪些程序是授权
+/// 决定，不能由默认配置悄悄决定。本阶段还没有面向用户的允许列表编辑界面，
+/// 所以这里取一个最小可解释的只读诊断集合；其它程序一律拒绝，用户需要更多
+/// 命令时由后续配置界面显式添加（见 P16 设计文档的待确认项）。
+pub(crate) fn product_exec_policy() -> ExecPolicy {
+    ExecPolicy::restricted(&[
+        "uname", "sw_vers", "whoami", "id", "pwd", "echo", "df", "uptime",
+    ])
+}
+
+/// 应用层请求 → 规则层请求；`request_id` 只接受 UUID（幂等键的线上形状）。
+fn guest_exec_request(request: GuestExecRequest) -> Result<ExecRequest, GuestChannelError> {
+    let request_id = match request.request_id {
+        Some(raw) => Some(
+            uuid::Uuid::parse_str(raw.trim())
+                .map_err(|_| GuestChannelError::new("invalid_input", "request_id 必须是 UUID"))?,
+        ),
+        None => None,
+    };
+    Ok(ExecRequest {
+        request_id,
+        program: request.program,
+        args: request.args,
+        cwd: request.cwd,
+        env: request.env,
+        timeout_ms: request.timeout_ms,
+        max_output_bytes: request.max_output_bytes,
+        label: request.label,
+        mode: match request.mode {
+            GuestExecMode::OneShot => ExecMode::OneShot,
+            GuestExecMode::Terminal => ExecMode::Terminal,
+        },
+    })
+}
+
+/// 终端标识只接受 UUID；其它形状在触达适配器前拒绝。
+fn parse_exec_terminal(terminal: &str) -> Result<uuid::Uuid, GuestChannelError> {
+    uuid::Uuid::parse_str(terminal.trim())
+        .map_err(|_| GuestChannelError::new("invalid_input", "terminal 必须是 UUID"))
+}
+
+/// 规则层模式 → 应用视图。
+fn guest_exec_mode_view(mode: ExecMode) -> GuestExecMode {
+    match mode {
+        ExecMode::OneShot => GuestExecMode::OneShot,
+        ExecMode::Terminal => GuestExecMode::Terminal,
+    }
+}
+
+/// 规则层相位 → 应用视图。
+fn guest_exec_phase_view(phase: TerminalPhase) -> GuestExecPhase {
+    match phase {
+        TerminalPhase::Queued => GuestExecPhase::Queued,
+        TerminalPhase::Running => GuestExecPhase::Running,
+        TerminalPhase::Exited => GuestExecPhase::Exited,
+        TerminalPhase::Failed => GuestExecPhase::Failed,
+        TerminalPhase::Cancelled => GuestExecPhase::Cancelled,
+        TerminalPhase::TimedOut => GuestExecPhase::TimedOut,
+        TerminalPhase::Truncated => GuestExecPhase::Truncated,
+        TerminalPhase::TakenOver => GuestExecPhase::TakenOver,
+        TerminalPhase::Superseded => GuestExecPhase::Superseded,
+    }
+}
+
+/// 终端视图换算；字段已在适配器/规则层脱敏。
+fn guest_exec_terminal(view: TerminalView) -> GuestExecTerminal {
+    GuestExecTerminal {
+        terminal: view.terminal.to_string(),
+        session_id: view.session_id.to_string(),
+        host_generation: view.host_generation,
+        owner: view.owner,
+        program: view.program,
+        args: view.args,
+        cwd: view.cwd,
+        label: view.label,
+        mode: guest_exec_mode_view(view.mode),
+        phase: guest_exec_phase_view(view.phase),
+        code: view.code,
+        exit_code: view.exit_code,
+        created_at: unix_ms(view.created_at_ms),
+        started_at: view.started_at_ms.map(unix_ms),
+        ended_at: view.ended_at_ms.map(unix_ms),
+        deadline_at: view.deadline_ms.map(unix_ms),
+        stdout_bytes: view.stdout_bytes,
+        stderr_bytes: view.stderr_bytes,
+        truncated: view.truncated,
+        encoding_recovered: view.encoding_recovered,
+    }
+}
+
+/// 执行面状态换算。
+fn guest_exec_status(status: ExecStatusView) -> GuestExecStatus {
+    GuestExecStatus {
+        enabled: status.enabled,
+        connected: status.connected,
+        session_id: status.session_id.map(|id| id.to_string()),
+        host_generation: status.host_generation,
+        taken_over: status.taken_over,
+        live: status.live,
+        queued: status.queued,
+        terminals: status
+            .terminals
+            .into_iter()
+            .map(guest_exec_terminal)
+            .collect(),
+        last_error: status
+            .last_error
+            .map(|failure| taovm_application::GuestExecFailure {
+                code: failure.code,
+                action: failure.action,
+                at: unix_ms(failure.at_unix_ms),
+            }),
+    }
+}
+
+/// 输出页换算。
+fn guest_exec_output(page: OutputPage) -> GuestExecOutput {
+    GuestExecOutput {
+        terminal: page.terminal.to_string(),
+        chunks: page
+            .chunks
+            .into_iter()
+            .map(|chunk| GuestExecOutputChunk {
+                seq: chunk.seq,
+                stream: match chunk.stream {
+                    OutputStream::Stdout => "stdout".to_owned(),
+                    OutputStream::Stderr => "stderr".to_owned(),
+                },
+                data: chunk.data,
+            })
+            .collect(),
+        next_seq: page.next_seq,
+        finished: page.finished,
+        truncated: page.truncated,
+    }
+}
+
+/// 审计条目换算；参数与标签已脱敏。
+fn guest_exec_audit(entry: AuditEntry) -> GuestExecAuditEntry {
+    GuestExecAuditEntry {
+        audit_id: entry.audit_id,
+        terminal: entry.terminal.to_string(),
+        owner: entry.owner,
+        program: entry.program,
+        args: entry.args,
+        cwd: entry.cwd,
+        label: entry.label,
+        mode: guest_exec_mode_view(entry.mode),
+        phase: guest_exec_phase_view(entry.phase),
+        code: entry.code,
+        exit_code: entry.exit_code,
+        created_at: unix_ms(entry.created_at_ms),
+        updated_at: unix_ms(entry.updated_at_ms),
+        stdout_bytes: entry.stdout_bytes,
+        stderr_bytes: entry.stderr_bytes,
+        truncated: entry.truncated,
+    }
 }
 
 /// 文本协调器状态 → 应用视图。
@@ -493,6 +774,7 @@ fn channel_status(status: GuestHostStatus) -> GuestChannelStatus {
             expires_at: unix_ms(request.expires_at_unix_ms),
             approved: request.approved,
             confirmed: request.confirmed,
+            capabilities: request.capabilities,
             confirmation_code: request.confirmation_code,
         }),
         pairing: status.pairing.map(|window| GuestPairingWindow {
@@ -1028,5 +1310,67 @@ mod tests {
             mapped.hint()
         );
         assert!(!mapped.is_retryable());
+    }
+
+    /// 产品执行策略只放行只读诊断类命令；提权、shell 与任意其它程序全部拒绝。
+    ///
+    /// 允许列表是装配层的显式决定：改动这里等于放宽 AI 在来宾里的权限，
+    /// 应同时更新文档与验收。
+    #[test]
+    fn product_exec_policy_is_a_narrow_read_only_allow_list() {
+        let policy = product_exec_policy();
+        assert!(policy.validate().is_ok());
+        for allowed in [
+            "uname", "sw_vers", "whoami", "id", "pwd", "echo", "df", "uptime",
+        ] {
+            assert!(policy.program_allowed(allowed), "{allowed}");
+        }
+        for denied in [
+            "sudo",
+            "runas.exe",
+            "sh",
+            "bash.exe",
+            "python3",
+            "cat",
+            "rm",
+            "curl",
+            "dd",
+        ] {
+            assert!(
+                !policy.program_allowed(denied),
+                "{denied} must not be allowed"
+            );
+        }
+        // 逐项验证拒绝原因：提权/shell 是专门的原因码，其余是“不在允许列表”。
+        let request = |program: &str| taovm_guest_host::ExecRequest {
+            request_id: None,
+            program: program.to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_ms: None,
+            max_output_bytes: None,
+            label: None,
+            mode: ExecMode::OneShot,
+        };
+        assert_eq!(
+            policy
+                .validate_request(&request("sudo"))
+                .unwrap_err()
+                .code(),
+            "exec_elevation_denied"
+        );
+        assert_eq!(
+            policy
+                .validate_request(&request("bash.exe"))
+                .unwrap_err()
+                .code(),
+            "exec_shell_denied"
+        );
+        assert_eq!(
+            policy.validate_request(&request("cat")).unwrap_err().code(),
+            "exec_program_not_allowed"
+        );
+        assert!(policy.validate_request(&request("uname")).is_ok());
     }
 }

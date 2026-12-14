@@ -7,7 +7,8 @@
 //! - 本次运行秘密由宿主在配对确认帧里密封交付，解出后只留在内存，并且只用于
 //!   同一个宿主代次的重连；进程重启或宿主换代后必须重新生成配对码；
 //! - 标准输入只承载**不含秘密**的 JSON 配置，标准输出只发结构化事件；
-//! - 本程序不提供任意命令执行；未配置 `transfer` 时不打开文件或剪贴板接口。
+//! - 命令执行只在显式配置 `exec` 时启用，且只接受允许列表里的结构化程序；
+//!   提权与 shell 默认拒绝，宿主任意命令入口不存在。
 //!
 //! 启动形态只有两种：无参数（交互式配对）与 `--agent`（LaunchAgent 后台入口）。
 //! 其他参数一律拒绝，避免把秘密传到命令行。
@@ -42,7 +43,11 @@ use guest_protocol::secure_store::{MemorySecureStore, SecureStore};
 #[cfg(feature = "test-store")]
 use guest_protocol::secure_store::{ProtectedFileStore, SecureStoreKey};
 use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
+use guest_protocol::wire::unix_ms_now;
 use serde::Deserialize;
+use taovm_guest_exec::{
+    ExecDirective, ExecError, ExecFence, ExecPolicy, ExecPoll, GuestExecHost, encode_poll,
+};
 use taovm_platform_clipboard::shared_platform_text_clipboard;
 use taovm_transfer::MemoryClipboard;
 use taovm_transfer::{
@@ -56,6 +61,10 @@ use taovm_transfer_session::{
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+
+mod system_runner;
+
+use system_runner::SystemRunner;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -233,6 +242,54 @@ impl fmt::Debug for TransferConfig {
     }
 }
 
+/// 来宾命令与终端配置。只有显式给出本对象才启用，默认完全不开放。
+///
+/// 允许列表是必填项且默认为空：不写程序名就是“不允许任何命令”，而不是
+/// “允许常用命令”。这一点与宿主的策略一致，两边都默认拒绝。
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+struct ExecConfig {
+    /// 允许执行的程序 basename。
+    allowed_programs: Vec<String>,
+    /// 显式允许 shell 解释器；默认拒绝（结构化请求不解释 shell）。
+    #[serde(default)]
+    allow_shell_interpreters: bool,
+    /// 轮询上限；省略或 0 表示不设上限（运行到会话结束）。
+    ///
+    /// 只用于有界验收；命令超时上限是 600 秒，代理不能在此之前自己退出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_polls: Option<u32>,
+    /// 无动作时的轮询间隔毫秒。
+    #[serde(default = "default_exec_idle_ms")]
+    idle_ms: u64,
+}
+
+/// 默认轮询间隔：足够快到能及时取走命令，又不至于空转烧 CPU。
+fn default_exec_idle_ms() -> u64 {
+    100
+}
+
+impl ExecConfig {
+    /// 由配置构造执行策略；允许列表为空时仍然构造成功，但任何命令都会被拒。
+    fn policy(&self) -> ExecPolicy {
+        let programs: Vec<&str> = self.allowed_programs.iter().map(String::as_str).collect();
+        ExecPolicy::restricted(&programs).with_shell_interpreters(self.allow_shell_interpreters)
+    }
+}
+
+impl fmt::Debug for ExecConfig {
+    /// 只报数量与开关：程序名本身不是秘密，但也没有进入日志的必要。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecConfig")
+            .field("allowed_programs", &self.allowed_programs.len())
+            .field("allow_shell_interpreters", &self.allow_shell_interpreters)
+            .field("max_polls", &self.max_polls)
+            .field("idle_ms", &self.idle_ms)
+            .finish()
+    }
+}
+
 /// 固定数据面操作；不支持任意命令、真实剪贴板或目录递归。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "op")]
@@ -320,6 +377,9 @@ struct CommandConfig {
     /// 只有显式配置才启用隔离数据通道；缺省完全关闭。
     #[serde(default)]
     transfer: Option<TransferConfig>,
+    /// 只有显式配置才启用来宾命令；缺省完全关闭（不声明 `guest_exec`）。
+    #[serde(default)]
+    exec: Option<ExecConfig>,
     /// 后台代理参数；只在 `--agent` 形态生效，交互式配对忽略它。
     ///
     /// 仍然严格反序列化：一个配置文件不应该因为启动形态不同而接受不同字段。
@@ -344,6 +404,7 @@ impl fmt::Debug for CommandConfig {
             .field("reset_guest_identity", &self.reset_guest_identity)
             .field("host_fingerprint", &self.host_fingerprint)
             .field("transfer", &self.transfer)
+            .field("exec", &self.exec)
             .field("agent", &self.agent)
             .field("store", &self.store)
             .finish()
@@ -530,6 +591,8 @@ enum ToolError {
     Transfer(TransferError),
     Integration(IntegrationError),
     TextSync(TextSyncError),
+    /// 来宾命令规则层错误（策略、限额、状态机）。
+    Exec(ExecError),
     Io(std::io::Error),
     /// 受保护输入不可用；携带稳定码与下一步动作。
     Input {
@@ -552,6 +615,7 @@ impl ToolError {
             Self::Transfer(error) => error.code(),
             Self::Integration(error) => error.code(),
             Self::TextSync(error) => error.code(),
+            Self::Exec(error) => error.code(),
             Self::Io(_) => "io_error",
             Self::Input { code, .. } => code,
             Self::Mode { code, .. } => code,
@@ -565,6 +629,7 @@ impl ToolError {
             Self::Transfer(_) => "检查数据通道配置、暂存目录与双方能力",
             Self::Integration(_) => "检查两端能力协商与数据通道状态",
             Self::TextSync(_) => "检查焦点、锁屏、系统剪贴板权限与文本方向",
+            Self::Exec(error) => error.user_action(),
             Self::Io(_) => "检查文件路径与权限",
             Self::Input { action, .. } => action,
             Self::Mode { action, .. } => action,
@@ -577,6 +642,7 @@ impl ToolError {
             Self::Protocol(error) => exit_code(error),
             Self::Transfer(_) | Self::Integration(_) => 6,
             Self::TextSync(_) => 6,
+            Self::Exec(_) => 6,
             Self::Io(_) | Self::Input { .. } => 2,
             Self::Mode { .. } => 2,
         }
@@ -600,6 +666,7 @@ impl fmt::Display for ToolError {
             Self::Transfer(error) => error.fmt(formatter),
             Self::Integration(error) => error.fmt(formatter),
             Self::TextSync(error) => error.fmt(formatter),
+            Self::Exec(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
             Self::Input { code, action } => write!(formatter, "{code}（{action}）"),
             Self::Mode {
@@ -632,6 +699,13 @@ impl From<IntegrationError> for ToolError {
 impl From<TextSyncError> for ToolError {
     fn from(error: TextSyncError) -> Self {
         Self::TextSync(error)
+    }
+}
+
+impl From<ExecError> for ToolError {
+    /// 命令规则层错误直接透传稳定码：宿主与来宾看到同一个原因。
+    fn from(error: ExecError) -> Self {
+        Self::Exec(error)
     }
 }
 
@@ -777,15 +851,24 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
         client.expect_host_fingerprint(expected);
     }
     let transfer = config.transfer.take();
+    let exec = config.exec.take();
+    // 可选能力集中声明一次：两次 `with_optional` 不会累加，只会被后者覆盖。
+    let mut optional: Vec<Capability> = Vec::new();
     if transfer.is_some() {
-        // 只有显式数据面配置才声明可选能力；未配置时仍只报核心能力。
-        client.set_capabilities(CapabilityOffer::implemented().with_optional(&[
+        optional.extend([
             Capability::ClipboardText,
             Capability::ClipboardImage,
             Capability::ClipboardFiles,
             Capability::FileTransfer,
             Capability::SharedFolders,
-        ]))?;
+        ]);
+    }
+    if exec.is_some() {
+        // 命令能力是可选能力：不配置就绝不声明，宿主也不会声明，两边没有交集。
+        optional.push(Capability::GuestExec);
+    }
+    if !optional.is_empty() {
+        client.set_capabilities(CapabilityOffer::implemented().with_optional(&optional))?;
     }
 
     // 一次性配对码只从控制终端读取：`rpassword` 直接打开 tty，不经过
@@ -822,7 +905,10 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     }));
 
     if let Some(transfer) = transfer {
-        return run_transfer_plan(&mut client, transfer);
+        return run_transfer_plan(&mut client, transfer, exec);
+    }
+    if let Some(exec) = exec {
+        return run_exec_plan(&mut client, exec, config.reconnect_attempts);
     }
     run_sessions(
         &mut client,
@@ -889,6 +975,185 @@ fn open_and_run(
     run_session(session, heartbeat_count, idle_ms)
 }
 
+/// 执行循环的结束原因。
+enum ExecLoopEnd {
+    /// 到达配置的轮询上限（只用于有界验收）。
+    PollLimit,
+}
+
+/// 执行一轮轮询循环；任何退出路径都会先停掉本地进程。
+///
+/// 把“收发一轮”抽成 `exchange` 参数，是为了在单元测试里用合成应答验证生命周期
+/// 与清理，而不需要真实 TLS 会话或真实进程。清理先显式 `shutdown`，`GuestExecHost`
+/// 的 `Drop` 再兜一层底：两条路径都不依赖调用方记得收尾。
+fn run_exec_loop(
+    host: &mut GuestExecHost,
+    max_polls: Option<u32>,
+    idle: Duration,
+    exchange: &mut dyn FnMut(ExecPoll) -> Result<ExecDirective, ToolError>,
+) -> Result<ExecLoopEnd, ToolError> {
+    let outcome = (|| -> Result<ExecLoopEnd, ToolError> {
+        let mut polls = 0u32;
+        loop {
+            if let Some(limit) = max_polls
+                && polls >= limit
+            {
+                return Ok(ExecLoopEnd::PollLimit);
+            }
+            host.pump(unix_ms_now());
+            let poll = host.poll();
+            polls = polls.saturating_add(1);
+            match exchange(poll)? {
+                ExecDirective::ExecAction { action } => host.apply(&action, unix_ms_now()),
+                ExecDirective::ExecIdle => thread::sleep(idle),
+                ExecDirective::ExecError { code } => return Err(exec_rejected_error(&code).into()),
+            }
+        }
+    })();
+    host.shutdown();
+    outcome
+}
+
+/// 宿主拒绝一次轮询（旧代次、接管、帧非法）→ 稳定错误。
+///
+/// `superseded` 不重连：重连只会把对方那条新会话反过来顶掉，形成两条工具互相
+/// 取代的循环。被取代是明确的终止原因，交给调用方决定是否人工重启。
+fn exec_rejected_error(code: &str) -> ExecError {
+    ExecError::InvalidState {
+        reason: match code {
+            "exec_session_superseded" | "exec_stale_generation" => {
+                "this session was superseded; reconnect to keep running commands"
+            }
+            _ => "host rejected the exec poll",
+        },
+    }
+}
+
+/// 在同一条已认证 P12 会话上推进一轮来宾命令轮询。
+///
+/// 执行面不是另一条 TLS 连接：宿主按 `exec_` 前缀在同一个 `ChannelHandler` 上把
+/// 帧分流给文本/共享数据面或执行面。交互式数据面计划与后台代理都把执行轮询并入
+/// 已有的会话循环：否则同一来宾的剪贴板/共享目录与命令终端各自开一条会话，后开的
+/// 会按 P12“同机新会话”规则把先开的踢下线（`superseded`）。
+fn pump_exec_round(host: &mut GuestExecHost, session: &mut GuestSession) -> Result<(), ToolError> {
+    host.pump(unix_ms_now());
+    let poll = host.poll();
+    let reply = session.request_data(&encode_poll(&poll))?;
+    let directive: ExecDirective =
+        serde_json::from_value(reply).map_err(|_| ExecError::InvalidState {
+            reason: "exec directive is unreadable",
+        })?;
+    match directive {
+        ExecDirective::ExecAction { action } => host.apply(&action, unix_ms_now()),
+        ExecDirective::ExecIdle => {}
+        ExecDirective::ExecError { code } => return Err(exec_rejected_error(&code).into()),
+    }
+    Ok(())
+}
+
+/// 构造与策略绑定的来宾命令宿主：交互式、共享数据面与 `--agent` 共用同一边界。
+///
+/// 为什么必须只留一个入口：真实派生进程的 `SystemRunner` 本身不读策略，
+/// [`GuestExecHost`] 会在把计划交给执行器前用这里的 `ExecPolicy` 再校验一次。
+/// 三个入口（独立 exec 会话、共享 transfer 会话、后台 agent）都经
+/// [`build_exec_host`] 创建宿主后，就不会出现某条路径漏绑策略或绕过校验；
+/// 测试构建里 `SystemRunner` 自己还会拒绝派生，保证测试不运行真实命令。
+fn build_exec_host(fence: ExecFence, config: &ExecConfig) -> Result<GuestExecHost, ToolError> {
+    GuestExecHost::new(fence, config.policy(), Box::new(SystemRunner::new()))
+        .map_err(ToolError::from)
+}
+
+/// 打开一条执行会话并在其中跑循环。
+///
+/// 重连时复用同一个 `GuestExecHost` 并只换围栏（`rebind`）：旧围栏下的本地进程
+/// 在换围栏前被杀掉，不需要重建整个宿主。`session` 的不可变借用在进入循环前
+/// 就结束，闭包只捕获 `session` 本身。
+fn run_exec_session(
+    client: &mut GuestClient,
+    config: &ExecConfig,
+    host: &mut Option<GuestExecHost>,
+    idle: Duration,
+) -> Result<(), ToolError> {
+    let mut session = client.open_session()?;
+    if !session
+        .capabilities()
+        .iter()
+        .any(|name| name == "guest_exec")
+    {
+        // 能力缺失是明确的“不可用”，重试不会改变结果。
+        return Err(ToolError::Input {
+            code: "exec_capability_missing",
+            action: "在宿主上为这台虚拟机启用命令执行并列出允许的程序，然后重新连接",
+        });
+    }
+    let fence = ExecFence::new(session.session_id(), session.host_generation())?;
+    match host.as_mut() {
+        Some(existing) => existing.rebind(fence),
+        None => {
+            *host = Some(build_exec_host(fence, config)?);
+        }
+    }
+    emit(serde_json::json!({
+        "event": "exec_ready",
+        "host_generation": session.host_generation(),
+        "protocol": session.protocol().to_string(),
+        "allowed_programs": config.allowed_programs.len(),
+        "allow_shell_interpreters": config.allow_shell_interpreters,
+    }));
+    let mut exchange = |poll: ExecPoll| -> Result<ExecDirective, ToolError> {
+        let reply = session.request_data(&encode_poll(&poll))?;
+        serde_json::from_value(reply).map_err(|_| {
+            ToolError::Exec(ExecError::InvalidState {
+                reason: "exec directive is unreadable",
+            })
+        })
+    };
+    let Some(host) = host.as_mut() else {
+        return Err(ToolError::Exec(ExecError::InvalidState {
+            reason: "exec host missing",
+        }));
+    };
+    run_exec_loop(host, config.max_polls, idle, &mut exchange)?;
+    Ok(())
+}
+
+/// 来宾侧执行计划：轮询宿主动作、执行、上报确认与事件，直到会话结束。
+///
+/// 默认**没有**轮询上限（`max_polls` 只用于有界验收）：命令超时上限是 600 秒，
+/// 代理不能在此之前自己退出。可重试的会话错误（心跳超时/对端断开）在
+/// `reconnect_attempts` 次内重建会话；每次尝试都会在退出路径上停掉本地进程。
+fn run_exec_plan(
+    client: &mut GuestClient,
+    config: ExecConfig,
+    reconnect_attempts: u32,
+) -> Result<(), ToolError> {
+    let policy = config.policy();
+    policy.validate()?;
+    let idle = Duration::from_millis(config.idle_ms.clamp(10, 1_000));
+    let mut host: Option<GuestExecHost> = None;
+    let mut used = 0u32;
+    loop {
+        let outcome = run_exec_session(client, &config, &mut host, idle);
+        if let Some(host) = host.as_mut() {
+            host.shutdown();
+        }
+        match outcome {
+            Ok(()) => {
+                emit(serde_json::json!({ "event": "exec_plan_finished" }));
+                return Ok(());
+            }
+            Err(ToolError::Protocol(error)) if error.retryable() && used < reconnect_attempts => {
+                used += 1;
+                emit(serde_json::json!({
+                    "event": "exec_session_reconnecting",
+                    "attempt": used,
+                }));
+                thread::sleep(RECONNECT_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 /// 从控制终端读取一次性配对码，输入不回显。
 ///
 /// 明确不读 stdin：stdin 承载配置，常被重定向；从环境变量或参数读取会让
@@ -954,7 +1219,11 @@ fn build_text_sync(config: &TextSyncConfig) -> Result<TextSync, ToolError> {
 }
 
 /// 顺序执行显式数据面计划；每个操作都在已认证 P12 会话上重新校验。
-fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Result<(), ToolError> {
+fn run_transfer_plan(
+    client: &mut GuestClient,
+    transfer: TransferConfig,
+    exec: Option<ExecConfig>,
+) -> Result<(), ToolError> {
     let TransferConfig {
         staging_root,
         source_root,
@@ -993,6 +1262,8 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
         .map(|config| config.direction)
         .unwrap_or(ClipboardDirection::Both);
     let mut current: Option<GuestTransferSession> = None;
+    // 执行面与文本/共享数据面共用同一条已认证 P12 会话，不另开会话。
+    let mut exec_host: Option<GuestExecHost> = None;
     let mut source_mount: Option<MountId> = None;
     let mut download_mount: Option<MountId> = None;
 
@@ -1083,6 +1354,30 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     "text_ready": text_status.as_ref().is_some_and(|status| status.ready),
                     "text_blocker": text_blocker,
                 }));
+                if let Some(exec) = exec.as_ref() {
+                    // 命令能力也是可选能力：未协商时不能向该会话发执行帧，否则宿主按
+                    // 协议违规关闭整条会话；直接报稳定阻断而不影响文本/共享数据面。
+                    if !session
+                        .capabilities()
+                        .iter()
+                        .any(|name| name == "guest_exec")
+                    {
+                        return Err(ToolError::Input {
+                            code: "exec_capability_missing",
+                            action: "在宿主上为这台虚拟机启用命令执行并列出允许的程序，然后重新连接",
+                        });
+                    }
+                    let fence = ExecFence::new(session.session_id(), session.host_generation())?;
+                    let host = build_exec_host(fence, exec)?;
+                    emit(serde_json::json!({
+                        "event": "exec_ready",
+                        "host_generation": session.host_generation(),
+                        "shared_session": true,
+                        "allowed_programs": exec.allowed_programs.len(),
+                        "allow_shell_interpreters": exec.allow_shell_interpreters,
+                    }));
+                    exec_host = Some(host);
+                }
                 current = Some(session);
             }
             TransferOp::CloseData => {
@@ -1093,6 +1388,11 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     .into());
                 };
                 session.close(&mut service)?;
+                // 执行面随同一条会话结束：停掉归属这条会话的本地进程，不留孤儿。
+                if let Some(host) = exec_host.as_mut() {
+                    host.shutdown();
+                }
+                exec_host = None;
                 if let Some(sync) = text_sync.as_mut() {
                     sync.unbind();
                 }
@@ -1129,6 +1429,10 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     }));
                     handled
                 };
+                // 同一条会话再推进一轮命令轮询：文本/共享数据面与执行面共享 P12 会话。
+                if let (Some(host), Some(_)) = (exec_host.as_mut(), exec.as_ref()) {
+                    pump_exec_round(host, session.p12_mut())?;
+                }
             }
             TransferOp::ListShare { mount_index, path } => {
                 let Some(session) = current.as_mut() else {
@@ -1263,6 +1567,9 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                             "applied_total": status.applied,
                             "suppressed_total": status.suppressed,
                         }));
+                    }
+                    if let (Some(host), Some(_)) = (exec_host.as_mut(), exec.as_ref()) {
+                        pump_exec_round(host, session.p12_mut())?;
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -1453,6 +1760,10 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
         if let Some(sync) = text_sync.as_mut() {
             sync.unbind();
         }
+    }
+    // 计划结束：停掉仍属于这条会话的本地命令进程（Drop 也会做，这里显式收尾）。
+    if let Some(host) = exec_host.as_mut() {
+        host.shutdown();
     }
     Ok(())
 }
@@ -1689,7 +2000,61 @@ fn exit_code(error: &ProtocolError) -> u8 {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    // 来宾侧单元测试只能使用脚本化固定夹具，绝不派生真实进程。
+    use taovm_guest_exec::scripted::{ScriptedRunner, ScriptedScript};
+    use taovm_guest_exec::{
+        ExecAck, ExecAction, ExecActionKind, ExecMode, ExecPlan, ExecRequest, StartSpec,
+        error::codes,
+    };
     use taovm_transfer::{AttachmentKind, Digest, EndpointIdentity, Generation};
+
+    /// 实际 `--agent` 与交互式计划必须共用同一个策略绑定宿主边界：路径由
+    /// [`build_exec_host`] 统一构造，不允许程序在 [`GuestExecHost`] 内就被策略
+    /// 拒绝、根本到不了 `SystemRunner`；允许的程序在测试构建里再由
+    /// `SystemRunner` 的禁止派生护栏拒绝，因此本测试不运行任何真实命令。
+    #[test]
+    fn exec_host_binds_policy_before_system_runner_for_all_entrypoints() {
+        let config = ExecConfig {
+            allowed_programs: vec!["uname".to_owned()],
+            allow_shell_interpreters: false,
+            max_polls: None,
+            idle_ms: 100,
+        };
+        let fence = ExecFence::new(Uuid::new_v4(), 1).unwrap();
+        let mut host = build_exec_host(fence, &config).unwrap();
+        let terminal = Uuid::new_v4();
+        let action = |program: &str, seq: u64| ExecAction {
+            seq,
+            terminal,
+            kind: ExecActionKind::Start {
+                spec: StartSpec {
+                    terminal,
+                    plan: ExecPlan {
+                        program: program.to_owned(),
+                        args: Vec::new(),
+                        cwd: None,
+                        env: Vec::new(),
+                        timeout_ms: 1_000,
+                        max_output_bytes: 1_024,
+                        mode: ExecMode::OneShot,
+                        label: None,
+                    },
+                },
+            },
+        };
+        host.apply(&action("sudo", 1), 1_000);
+        match host.poll().ack.unwrap() {
+            ExecAck::Rejected { code, .. } => assert_eq!(code, codes::ELEVATION_DENIED),
+            other => panic!("policy must reject elevation before SystemRunner: {other:?}"),
+        }
+        assert_eq!(host.local_terminals(), 0);
+        host.apply(&action("uname", 2), 1_001);
+        match host.poll().ack.unwrap() {
+            ExecAck::Rejected { code, .. } => assert_eq!(code, codes::RUNNER_FAILED),
+            other => panic!("test-build SystemRunner guard must reject spawn: {other:?}"),
+        }
+        assert_eq!(host.local_terminals(), 0);
+    }
 
     /// 无秘密的最小配置；新增字段一律走默认值。
     fn config_json() -> serde_json::Value {
@@ -1844,7 +2209,55 @@ mod tests {
     #[test]
     fn transfer_channel_is_off_by_default() {
         assert!(config().transfer.is_none());
+        assert!(config().exec.is_none());
         assert_eq!(config().reconnect_attempts, 0);
+    }
+
+    /// 命令配置必须显式、严格：未知字段拒绝，允许列表为空就什么都不允许。
+    #[test]
+    fn exec_config_is_explicit_and_strict() {
+        let mut value = config_json();
+        value["exec"] = serde_json::json!({
+            "allowed_programs": ["uname", "cat"],
+        });
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let exec = parsed.exec.as_ref().unwrap();
+        assert_eq!(exec.allowed_programs, vec!["uname", "cat"]);
+        assert!(!exec.allow_shell_interpreters, "shell is opt-in");
+        assert_eq!(exec.idle_ms, default_exec_idle_ms());
+
+        // 非结构化或含糊的字段不能被默默忽略。
+        let mut unknown = value.clone();
+        unknown["exec"]["sudo"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<CommandConfig>(unknown).is_err());
+        let mut command = value.clone();
+        command["exec"]["command"] = serde_json::json!("uname -a");
+        assert!(
+            serde_json::from_value::<CommandConfig>(command).is_err(),
+            "a single command string would bypass structured argv"
+        );
+
+        // 策略由同一份规则生成：提权与 shell 默认拒绝，空列表拒绝一切。
+        let policy = exec.policy();
+        assert!(policy.program_allowed("uname"));
+        assert!(!policy.program_allowed("sudo"));
+        assert!(policy.validate().is_ok());
+
+        let mut empty = config_json();
+        empty["exec"] = serde_json::json!({ "allowed_programs": [] });
+        let parsed: CommandConfig = serde_json::from_value(empty).unwrap();
+        assert!(!parsed.exec.unwrap().policy().program_allowed("uname"));
+    }
+
+    /// 命令配置的 Debug 只报数量与开关，不把程序列表带进日志样本。
+    #[test]
+    fn exec_config_debug_stays_minimal() {
+        let mut value = config_json();
+        value["exec"] = serde_json::json!({ "allowed_programs": ["uname"] });
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        let rendered = format!("{:?}", parsed);
+        assert!(rendered.contains("exec"));
+        assert!(!rendered.contains("uname"), "{rendered}");
     }
 
     /// 文本同步验收配置必须显式、严格，且 Debug 不带方向/权限之外的正文。
@@ -2023,5 +2436,148 @@ mod tests {
             store.get("other.slot.v1").unwrap().unwrap().as_slice(),
             b"keep"
         );
+    }
+
+    // ---- P16：执行循环的寿命与清理 ---------------------------------------
+
+    /// 脚本化执行宿主 + 共享的“被杀过”标记；不派生任何真实进程。
+    fn scripted_exec_host_with(
+        script: ScriptedScript,
+    ) -> (GuestExecHost, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let flag = script.kill_flag();
+        let host = GuestExecHost::new(
+            ExecFence::new(Uuid::new_v4(), 1).unwrap(),
+            ExecPolicy::restricted(&["cat"]),
+            Box::new(ScriptedRunner::new().on("cat", &["-a"], script)),
+        )
+        .unwrap();
+        (host, flag)
+    }
+
+    /// 启动一个终端模式固定命令的 Start 动作。
+    fn terminal_start_action(terminal: Uuid) -> ExecAction {
+        let plan = ExecPolicy::restricted(&["cat"])
+            .validate_request(&ExecRequest {
+                request_id: None,
+                program: "cat".to_owned(),
+                args: vec!["-a".to_owned()],
+                cwd: None,
+                env: Vec::new(),
+                timeout_ms: Some(30_000),
+                max_output_bytes: Some(1_024),
+                label: None,
+                mode: ExecMode::Terminal,
+            })
+            .unwrap();
+        ExecAction {
+            seq: 1,
+            terminal,
+            kind: ExecActionKind::Start {
+                spec: StartSpec { terminal, plan },
+            },
+        }
+    }
+
+    /// 执行循环默认不设 600 轮上限：命令超时上限是 600 秒，代理不能提前退出。
+    ///
+    /// 旧实现固定 600 轮 × 100 ms ≈ 60 s 就 `shutdown`，一条 `timeout_ms=600000`
+    /// 的命令会被工具自己提前杀掉。
+    #[test]
+    fn exec_loop_has_no_implicit_poll_cap() {
+        let (mut host, _flag) = scripted_exec_host_with(ScriptedScript::new());
+        let mut polls = 0u32;
+        let mut exchange = |_poll: ExecPoll| -> Result<ExecDirective, ToolError> {
+            polls += 1;
+            if polls >= 650 {
+                return Err(ToolError::Input {
+                    code: "stop",
+                    action: "test",
+                });
+            }
+            Ok(ExecDirective::ExecIdle)
+        };
+        let outcome = run_exec_loop(&mut host, None, Duration::from_millis(1), &mut exchange);
+        assert!(matches!(
+            outcome,
+            Err(ToolError::Input { code: "stop", .. })
+        ));
+        assert_eq!(
+            polls, 650,
+            "the loop must keep polling past the old 600-poll cap"
+        );
+        assert_eq!(host.local_terminals(), 0);
+    }
+
+    /// 任何退出路径都要先停掉本地进程：交换失败与被宿主拒绝都不例外。
+    #[test]
+    fn exec_loop_error_paths_stop_local_processes() {
+        use std::sync::atomic::Ordering;
+
+        // 1) 取回机制失败（近似会话被断开/帧不可读）。
+        let (mut host, flag) = scripted_exec_host_with(ScriptedScript::new().never_exits());
+        let start = terminal_start_action(Uuid::from_u128(0x7e20));
+        let mut round = 0u32;
+        let mut exchange = |_poll: ExecPoll| -> Result<ExecDirective, ToolError> {
+            round += 1;
+            match round {
+                1 => Ok(ExecDirective::ExecAction {
+                    action: start.clone(),
+                }),
+                2 => Err(ToolError::Input {
+                    code: "peer_gone",
+                    action: "test",
+                }),
+                _ => Ok(ExecDirective::ExecIdle),
+            }
+        };
+        let outcome = run_exec_loop(&mut host, None, Duration::from_millis(1), &mut exchange);
+        assert!(matches!(
+            outcome,
+            Err(ToolError::Input {
+                code: "peer_gone",
+                ..
+            })
+        ));
+        assert_eq!(
+            host.local_terminals(),
+            0,
+            "the local process must be stopped before returning"
+        );
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the process must have been killed"
+        );
+
+        // 2) 宿主拒绝轮询（例如用户接管）。
+        let (mut host, flag) = scripted_exec_host_with(ScriptedScript::new().never_exits());
+        let start = terminal_start_action(Uuid::from_u128(0x7e21));
+        let mut round = 0u32;
+        let mut exchange = |_poll: ExecPoll| -> Result<ExecDirective, ToolError> {
+            round += 1;
+            match round {
+                1 => Ok(ExecDirective::ExecAction {
+                    action: start.clone(),
+                }),
+                _ => Ok(ExecDirective::ExecError {
+                    code: "exec_user_takeover".to_owned(),
+                }),
+            }
+        };
+        let outcome = run_exec_loop(&mut host, None, Duration::from_millis(1), &mut exchange);
+        assert!(matches!(outcome, Err(ToolError::Exec(_))));
+        assert_eq!(host.local_terminals(), 0);
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    /// 有界验收配置才会在轮询上限处返回；普通配置没有上限字段。
+    #[test]
+    fn exec_poll_limit_is_optional_and_explicit() {
+        let mut value = config_json();
+        value["exec"] = serde_json::json!({ "allowed_programs": ["uname"] });
+        let parsed: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(parsed.exec.as_ref().unwrap().max_polls.is_none());
+        value["exec"]["max_polls"] = serde_json::json!(5);
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.exec.unwrap().max_polls, Some(5));
     }
 }

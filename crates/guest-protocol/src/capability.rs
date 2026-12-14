@@ -3,8 +3,9 @@
 //!
 //! 能力名是字符串而不是位图：字符串允许旧端安全忽略未知「可选」能力，
 //! 同时把「必须」能力单独列出，缺少时必须拒绝而不是猜测对端行为。
-//! 本阶段只声明配对与连接状态相关能力，剪贴板、文件与命令不在其中，
-//! 任何要求这些能力的一端都会得到明确拒绝。
+//! 配对、连接状态、心跳与撤销属于核心能力；剪贴板、文件与来宾命令都是
+//! **可选**能力，只有两端显式声明并完成协商后才有交叉，任何要求这些能力的
+//! 一端都会得到明确拒绝而不是静默降级。
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -37,11 +38,13 @@ pub enum Capability {
     /// 它只表示两端都实现了共享目录规则；是否有可访问目录仍由宿主逐次
     /// 授权检查，不能因为协商成功就把任何宿主目录当成已共享。
     SharedFolders,
+    /// 来宾命令与终端生命周期数据面。
+    GuestExec,
 }
 
 impl Capability {
     /// 本版本实现的能力全集。新增能力必须同时有实现与验收，不能先声明。
-    pub const SUPPORTED: [Self; 9] = [
+    pub const SUPPORTED: [Self; 10] = [
         Self::Pairing,
         Self::ConnectionState,
         Self::Heartbeat,
@@ -51,9 +54,10 @@ impl Capability {
         Self::ClipboardFiles,
         Self::FileTransfer,
         Self::SharedFolders,
+        Self::GuestExec,
     ];
 
-    /// 默认会话必需的基础能力；传输能力必须显式启用并双方协商。
+    /// 默认会话必需的基础能力；传输与命令能力必须显式启用并双方协商。
     pub const CORE: [Self; 4] = [
         Self::Pairing,
         Self::ConnectionState,
@@ -73,6 +77,7 @@ impl Capability {
             Self::ClipboardFiles => "clipboard_files",
             Self::FileTransfer => "file_transfer",
             Self::SharedFolders => "shared_folders",
+            Self::GuestExec => "guest_exec",
         }
     }
 
@@ -131,9 +136,10 @@ impl CapabilityOffer {
 
     /// 在默认声明上增加可选能力，不把它们加入必需集合。
     ///
-    /// 传输能力由宿主和来宾两端显式启用后才进入协商交集；未启用的一端
+    /// 传输与命令能力由宿主和来宾两端显式启用后才进入协商交集；未启用的一端
     /// 会让交集缺少对应能力，数据面操作返回 `unsupported_capability`，
-    /// 而不是默认放开剪贴板或文件访问。
+    /// 而不是默认放开剪贴板、文件或来宾命令。命令能力尤其需要这一层：宿主
+    /// 不配置执行策略时既不上线 `guest_exec`，也不会接受执行帧。
     pub fn with_optional(mut self, capabilities: &[Capability]) -> Self {
         for capability in capabilities {
             let name = capability.as_str().to_owned();
@@ -273,6 +279,10 @@ mod tests {
                 .iter()
                 .any(|name| name == "clipboard_text")
         );
+        assert!(
+            !negotiated.names().iter().any(|name| name == "guest_exec"),
+            "guest exec must stay optional and default-off"
+        );
     }
 
     /// 传输能力只有两端显式启用才进入交集，且不会成为必需项。
@@ -292,6 +302,28 @@ mod tests {
         let one_side = enabled.negotiate(&base).unwrap();
         assert!(!one_side.contains(Capability::ClipboardText));
         assert!(!one_side.contains(Capability::FileTransfer));
+    }
+
+    /// 来宾命令能力是可选能力：两端显式声明才有交集，且不进入必需集合。
+    #[test]
+    fn guest_exec_is_optional_and_negotiates_explicitly() {
+        let base = CapabilityOffer::implemented();
+        let enabled = base.clone().with_optional(&[Capability::GuestExec]);
+        assert!(!base.advertised.iter().any(|name| name == "guest_exec"));
+        assert!(!enabled.required.iter().any(|name| name == "guest_exec"));
+        assert!(
+            enabled
+                .negotiate(&enabled)
+                .unwrap()
+                .contains(Capability::GuestExec)
+        );
+        assert!(
+            !enabled
+                .negotiate(&base)
+                .unwrap()
+                .contains(Capability::GuestExec),
+            "one side alone must not enable guest execution"
+        );
     }
 
     /// 未知可选能力必须被忽略，而不是让整个连接失败。

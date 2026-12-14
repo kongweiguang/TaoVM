@@ -1,0 +1,31 @@
+# @author kongweiguang
+#
+# 来宾命令与终端生命周期的规则层。它只做结构化请求、状态机、限额、编码、
+# 超时、取消、代次围栏与审计脱敏，不打开网络、不派生进程、不读写系统剪贴板。
+# 宿主适配器（监听、TLS、会话）与来宾工具（派生进程）各自把可注入的执行器
+# 端口接上，因此这些规则可以在没有真实来宾的情况下逐条验证。
+
+[package]
+name = "taovm-guest-exec"
+description = "TaoVM 来宾命令与终端生命周期的规则、限额、代次围栏与审计脱敏"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# 只在测试与离线验收里启用：脚本化执行器对已知固定测试命令返回固定输出，
+# 绝不派生任何进程。产品构建不带这个 feature。
+test-runner = []
+
+[dependencies]
+serde.workspace = true
+# 数据面帧需要 `type` 标签：宿主靠前缀把执行帧与文本/文件帧分开，而 `ExecPoll`
+# 本身不能带 `deny_unknown_fields` 之外的多余字段，所以标签由编解码函数加拆。
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

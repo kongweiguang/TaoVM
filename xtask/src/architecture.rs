@@ -19,7 +19,7 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 27] = [
+const EXPECTED_MEMBERS: [&str; 28] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
@@ -34,6 +34,9 @@ const EXPECTED_MEMBERS: [&str; 27] = [
     // host adapter; the data-plane crates are guest-facing; `taovm-guest-host`
     // is the only crate allowed to open a listener.
     "guest-protocol",
+    // P16 来宾命令与终端生命周期：规则、限额与审计脱敏单独成 crate，宿主与来宾
+    // 共用同一份策略；它不打开套接字、不派生进程。
+    "taovm-guest-exec",
     "taovm-transfer",
     "taovm-transfer-session",
     "taovm-platform-clipboard",
@@ -53,7 +56,7 @@ const EXPECTED_MEMBERS: [&str; 27] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 63] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 65] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -128,6 +131,8 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 63] = [
     ("taovm-host", "taovm-application"),
     // Guest tool: protocol plus the opt-in data plane, no storage or UI.
     ("taovm-tools", "guest-protocol"),
+    // P16：来宾工具负责真实派生进程，因此只有它链接执行器端口所在的规则 crate。
+    ("taovm-tools", "taovm-guest-exec"),
     ("taovm-tools", "taovm-transfer"),
     ("taovm-tools", "taovm-transfer-session"),
     ("taovm-tools", "taovm-platform-clipboard"),
@@ -141,6 +146,8 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 63] = [
     // text data plane so the host can bridge a paired session to a single
     // clipboard adapter without duplicating the transfer state machine.
     ("taovm-guest-host", "guest-protocol"),
+    // P16：宿主只排队与收敛状态，链接规则 crate 但没有任何执行器实现。
+    ("taovm-guest-host", "taovm-guest-exec"),
     ("taovm-guest-host", "taovm-transfer"),
     ("taovm-guest-host", "taovm-transfer-session"),
     // Platform keystore adapter shared by the host service and the guest tool.
@@ -159,7 +166,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 24] = [
     ("taovm-domain", &["serde", "uuid"]),
     (
         "taovm-application",
@@ -342,6 +349,12 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
             "windows-sys",
         ],
     ),
+    // 来宾命令规则层：纯状态机、限额与审计脱敏。无网络、无平台专属依赖、无进程；
+    // 真实执行器只在 `taovm-tools`，因此这条依赖不接受 `taovm-*` 适配器。
+    (
+        "taovm-guest-exec",
+        &["serde", "serde_json", "thiserror", "uuid"],
+    ),
     // Data plane wiring: authenticated facts in, bounded frames out.
     (
         "taovm-transfer-session",
@@ -368,6 +381,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
             "taovm-secure-store",
             "taovm-transfer",
             "taovm-transfer-session",
+            "taovm-guest-exec",
             "taovm-platform-clipboard",
             "time",
             "uuid",
@@ -387,6 +401,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
             "taovm-secure-store",
             "taovm-transfer",
             "taovm-transfer-session",
+            "taovm-guest-exec",
             "uuid",
             "zeroize",
         ],
@@ -959,6 +974,7 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-install",
         "taovm-host",
         "guest-protocol",
+        "taovm-guest-exec",
         "taovm-transfer",
         "taovm-transfer-session",
         "taovm-guest-host",
@@ -1362,6 +1378,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/taovm-download/src/lib.rs",
         "crates/taovm-host/src/lib.rs",
         "crates/guest-protocol/src/lib.rs",
+        "crates/taovm-guest-exec/src/lib.rs",
         "crates/taovm-transfer/src/lib.rs",
         "crates/taovm-transfer-session/src/lib.rs",
         "crates/taovm-platform-clipboard/src/lib.rs",
@@ -2021,6 +2038,16 @@ mod tests {
             workspace_package(
                 "taovm-apps-host",
                 vec![dependency("taovm-apps-protocol", "protocol")],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-guest-exec",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("thiserror", "thiserror"),
+                    dependency("uuid", "uuid"),
+                ],
                 &["lib"],
             ),
             workspace_package("xtask", Vec::new(), &["bin"]),

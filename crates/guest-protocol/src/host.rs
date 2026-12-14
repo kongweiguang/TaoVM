@@ -430,6 +430,12 @@ pub struct RefreshRequestView {
     /// 只有为 `true` 时才允许本机用户批准；界面必须如实显示等待确认，
     /// 不能把“持有长期密钥”当成足以自动放行。
     pub confirmed: bool,
+    /// 本次续接握手协商出的能力交集（来自已认证的 Hello 协商结果，不接受对端
+    /// 自报之外的事实）。
+    ///
+    /// 续接批准沿用本次连接协商结果；界面必须在批准前展示其中是否包含
+    /// `guest_exec` 及其风险，否则用户可能在不知情时授权命令执行。
+    pub capabilities: Vec<String>,
     /// 来宾与宿主对照用的临时单次会话确认码（6 位数字）。
     ///
     /// 只存在于发起请求的来宾进程内存、宿主内存与用户可见界面/交互终端；
@@ -449,6 +455,7 @@ impl std::fmt::Debug for RefreshRequestView {
             .field("expires_at_unix_ms", &self.expires_at_unix_ms)
             .field("approved", &self.approved)
             .field("confirmed", &self.confirmed)
+            .field("capabilities", &self.capabilities)
             .field("confirmation_code", &"«redacted»")
             .finish()
     }
@@ -511,6 +518,8 @@ struct RefreshRequest {
     confirmation_code: String,
     /// 发起请求的来宾进程是否已在同一连接上回执确认码。
     confirmed: bool,
+    /// 创建请求时两端协商出的能力交集；批准界面据此披露命令能力与风险。
+    capabilities: Vec<String>,
     requested_at_unix_ms: u64,
     /// 当前阶段（待批/已批准）的截止时间；批准时延长到批准结束。
     expires_at: Instant,
@@ -649,6 +658,7 @@ impl RefreshBook {
                 .saturating_add(duration_ms(expires_at.saturating_duration_since(now))),
             approved,
             confirmed: request.confirmed,
+            capabilities: request.capabilities.clone(),
             confirmation_code: request.confirmation_code.clone(),
         })
     }
@@ -714,7 +724,11 @@ impl RefreshBook {
     /// 关键约束：只要有一条**未被撤销**的请求在，任何不匹配的尝试（其他实例、
     /// 旧请求、无请求标识）都得到 `Conflict`，而不是替换请求。否则同密钥克隆
     /// 每次连接都会覆盖真机已获得的批准。
-    fn resolve(
+    ///
+    /// `capabilities` 必须来自本次握手已完成的能力协商结果；它会随待批请求保存
+    /// 并展示给用户，使批准界面能明确披露是否包含 `guest_exec` 命令能力。
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_with_capabilities(
         &mut self,
         now: Instant,
         guest: &PeerIdentity,
@@ -722,6 +736,7 @@ impl RefreshBook {
         attempt_nonce: &str,
         request_id: Option<Uuid>,
         owner: Uuid,
+        capabilities: &[String],
     ) -> ProtocolResult<RefreshResolution> {
         self.prune(now);
         if let (Some(rejected), Some(requested)) = (&self.rejected, request_id)
@@ -769,6 +784,7 @@ impl RefreshBook {
             attempt_nonce: attempt_nonce.to_owned(),
             confirmation_code: confirmation_code.clone(),
             confirmed: false,
+            capabilities: capabilities.to_vec(),
             requested_at_unix_ms: unix_ms_now(),
             expires_at: now + self.pending_ttl,
             approved_until: None,
@@ -779,6 +795,29 @@ impl RefreshBook {
             expires_in_ms: duration_ms(self.pending_ttl),
             confirmation_code,
         })
+    }
+
+    /// 单元测试兼容入口：未显式声明能力时按空交集创建请求。生产路径必须走
+    /// [`Self::resolve_with_capabilities`] 以携带本次握手的真实协商结果。
+    #[cfg(test)]
+    fn resolve(
+        &mut self,
+        now: Instant,
+        guest: &PeerIdentity,
+        host_generation: u64,
+        attempt_nonce: &str,
+        request_id: Option<Uuid>,
+        owner: Uuid,
+    ) -> ProtocolResult<RefreshResolution> {
+        self.resolve_with_capabilities(
+            now,
+            guest,
+            host_generation,
+            attempt_nonce,
+            request_id,
+            owner,
+            &[],
+        )
     }
 
     /// 一次等待循环看到的状态；确认与批准都只对当前连接实例有效。
@@ -2015,13 +2054,14 @@ impl HostAuthority {
                 let decision = {
                     let mut book = lock(&self.shared.refresh);
                     let owner = Uuid::new_v4();
-                    let resolved = book.resolve(
+                    let resolved = book.resolve_with_capabilities(
                         Instant::now(),
                         &record.guest,
                         self.run_generation,
                         &proof.attempt_nonce,
                         proof.request_id,
                         owner,
+                        &capabilities.names(),
                     )?;
                     (owner, resolved)
                 };
@@ -2925,6 +2965,44 @@ mod tests {
             other => panic!("expected approved, got {other:?}"),
         }
         assert!(book.approve(now, request_id).is_err());
+    }
+
+    /// 待批与已批准视图都必须带出本次握手协商出的能力集合，供批准界面区分
+    /// 是否协商了 `guest_exec` 及其风险；能力不落盘、不从旧配对记录推断。
+    #[test]
+    fn refresh_view_reports_negotiated_capabilities_for_approval_ui() {
+        let mut book = RefreshBook::new(Duration::from_secs(60), Duration::from_secs(10));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"ef".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "44".repeat(32);
+        let owner = Uuid::new_v4();
+        let capabilities = vec![
+            "pairing".to_owned(),
+            "heartbeat".to_owned(),
+            "guest_exec".to_owned(),
+        ];
+        let (request_id, code) = match book
+            .resolve_with_capabilities(now, &guest, 7, &nonce, None, owner, &capabilities)
+            .unwrap()
+        {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        let pending = book.view(now).expect("pending view");
+        assert_eq!(pending.capabilities, capabilities);
+        book.confirm(now, request_id, owner, &guest, 7, &nonce, &code)
+            .unwrap();
+        book.approve(now, request_id).unwrap();
+        let approved = book.view(now).expect("approved view");
+        assert!(approved.approved);
+        assert_eq!(approved.capabilities, capabilities);
     }
 
     /// 批准有效期独立于待批有效期：待批到期不会删除批准；批准到期回到待批。

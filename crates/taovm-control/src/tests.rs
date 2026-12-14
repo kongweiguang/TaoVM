@@ -75,10 +75,11 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 36 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
-    // 5 项应用/窗口 + P11 的 1 项资源查询。清单长度是刻意断言的：新增一个操作
-    // 必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 36);
+    // 41 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。清单长度是刻意
+    // 断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”
+    // 静默通过。
+    assert_eq!(ControlOp::ALL.len(), 41);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -90,7 +91,6 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "install_retry",
         "install_cancel",
         "share_mount",
-        "guest_exec",
         "file_read",
         "host_command",
         // P16b 同样不提供“停止控制台”与本地截图/文本逃逸口。
@@ -112,6 +112,28 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         );
     }
     assert_eq!(ControlOp::parse("VM_LIST"), None);
+    // P16：命令与终端属于受控操作，不再是 withheld；它们仍然只在已配对客户端、
+    // 已启用入口与未接管时可用。
+    for exposed in [
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_read",
+        "terminal_close",
+    ] {
+        assert!(
+            ControlOp::parse(exposed).is_some(),
+            "{exposed} must be reachable"
+        );
+    }
+    assert!(
+        ControlOp::parse("host_command").is_none(),
+        "宿主命令永不暴露"
+    );
+    assert!(
+        ControlOp::parse("guest_exec_shell").is_none(),
+        "没有整行/shell 逃逸口"
+    );
     // 每个 withheld 名字只在发现清单里出现一次：文档与实现用同一份规则。
     for (name, reason) in wire::WITHHELD_OPS {
         assert!(!reason.is_empty(), "{name} must explain why it is withheld");
@@ -180,6 +202,8 @@ fn read_only_set_matches_the_takeover_rule() {
                         // 应用目录与窗口列表只读（用户接管期间仍可观察）。
                         | ControlOp::AppList
                         | ControlOp::WindowList
+                        // P16：终端状态与输出只读；提交/写入/关闭是写类动作。
+                        | ControlOp::TerminalRead
                 ),
                 "{op:?} unexpectedly read-only"
             );
@@ -189,9 +213,9 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 15 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举 +
-    // P19d 的应用目录与窗口列表 + P11 的资源查询。
-    assert_eq!(read_only, 15);
+    // 16 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举 +
+    // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读。
+    assert_eq!(read_only, 16);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {

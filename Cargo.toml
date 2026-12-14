@@ -16,6 +16,7 @@ members = [
     # binaries. They are separate crates because the guest tool ships separately
     # from the desktop app and must not link GPUI or the storage layer.
     "crates/guest-protocol",
+    "crates/taovm-guest-exec",
     "crates/taovm-transfer",
     "crates/taovm-transfer-session",
     # 平台文本剪贴板只暴露窄适配端口；系统 API 不进入 UI/应用层。
@@ -83,6 +84,9 @@ taovm-platform-clipboard = { path = "crates/taovm-platform-clipboard" }
 # `guest-protocol` 的 `SecureStore` 端口，不包含任何明文回退。
 taovm-secure-store = { path = "crates/taovm-secure-store" }
 guest-protocol = { path = "crates/guest-protocol" }
+# 来宾命令与终端生命周期的规则层。只依赖 serde/uuid：它不打开套接字、不派生
+# 进程，宿主适配器与来宾工具各自注入执行器端口。
+taovm-guest-exec = { path = "crates/taovm-guest-exec" }
 taovm-transfer = { path = "crates/taovm-transfer" }
 taovm-transfer-session = { path = "crates/taovm-transfer-session" }
 serde = { version = "1", features = ["derive"] }

@@ -1894,6 +1894,10 @@ fn refresh_requires_local_user_approval_before_issuing_a_credential() {
     assert_eq!(view.host_generation, 2);
     assert_eq!(view.confirmation_code, *confirmation);
     assert!(!view.approved);
+    // 生产握手路径把本次协商的能力交集带入批准视图，界面据此披露命令能力。
+    assert!(view.capabilities.iter().any(|name| name == "pairing"));
+    assert!(view.capabilities.iter().any(|name| name == "heartbeat"));
+    assert!(!view.capabilities.iter().any(|name| name == "guest_exec"));
     let viewed = wait_refresh_confirmed(&harness.authority, pending);
     assert_eq!(viewed.request_id, pending);
     assert!(viewed.confirmed);

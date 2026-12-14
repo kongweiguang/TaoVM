@@ -29,6 +29,7 @@ use guest_protocol::error::{CloseReason, DenialReason, ProtocolError};
 use guest_protocol::guest::{GuestClient, GuestSession, StoredRunCredentialState};
 use guest_protocol::identity::{IdentityRole, identity_slot, load_or_create_identity};
 use guest_protocol::secure_store::SecureStore;
+use taovm_guest_exec::{ExecFence, GuestExecHost};
 use taovm_transfer::{
     ClipboardDirection, SendOutcome, ServiceConfig, TransferLimits, TransferService,
 };
@@ -38,7 +39,7 @@ use taovm_transfer_session::{
 use uuid::Uuid;
 
 use crate::{
-    AgentConfig, CommandConfig, TextAdapter, TextSyncConfig, ToolError, build_store,
+    AgentConfig, CommandConfig, ExecConfig, TextAdapter, TextSyncConfig, ToolError, build_store,
     build_text_sync, channel_policy, emit, exit_code, parse_peer,
 };
 
@@ -174,6 +175,8 @@ struct AgentPlane {
     focused: bool,
     /// 上一次已报告的文本阻断码；用于去重，避免每秒刷同一条事件。
     reported_blocker: Option<&'static str>,
+    /// 可选的来宾命令配置：与文本数据面共用同一条 P12 会话，跨重连保留配置。
+    exec_config: Option<ExecConfig>,
 }
 
 impl AgentPlane {
@@ -181,7 +184,11 @@ impl AgentPlane {
     ///
     /// `staging_root` 必须由调用方显式给出（与交互式数据面同一约束）：后台入口
     /// 不猜测暂存目录，也不把文本写进任何默认位置。
-    fn new(config: &TextSyncConfig, staging_root: &std::path::Path) -> Result<Self, ToolError> {
+    fn new(
+        config: &TextSyncConfig,
+        staging_root: &std::path::Path,
+        exec_config: Option<ExecConfig>,
+    ) -> Result<Self, ToolError> {
         std::fs::create_dir_all(staging_root)?;
         let service = TransferService::new(ServiceConfig {
             staging_root: staging_root.to_path_buf(),
@@ -201,6 +208,7 @@ impl AgentPlane {
             initial_locked,
             focused: config.focused,
             reported_blocker: None,
+            exec_config,
         })
     }
 }
@@ -348,10 +356,13 @@ fn run_with_parts_and_sink(
     if let Some(expected) = &expected_host {
         client.expect_host_fingerprint(expected.clone());
     }
-    // 后台入口只声明文本能力：能力交集越小，数据面暴露越少。
-    client.set_capabilities(
-        CapabilityOffer::implemented().with_optional(&[Capability::ClipboardText]),
-    )?;
+    // 后台入口按配置声明最小可选能力：文本互通必需；显式配置 exec 时再声明
+    // guest_exec（不配置就不声明，能力交集越小数据面暴露越少）。
+    let mut optional = vec![Capability::ClipboardText];
+    if config.exec.is_some() {
+        optional.push(Capability::GuestExec);
+    }
+    client.set_capabilities(CapabilityOffer::implemented().with_optional(&optional))?;
 
     // 有可用凭据就直接用；缺失或不再适用于当前配对时，先尝试一次设备刷新。
     // 刷新不需要旧运行秘密：配对记录 + 持久身份 + 新鲜性证明构成授权，
@@ -382,7 +393,7 @@ fn run_with_parts_and_sink(
         ));
     }
 
-    let mut plane = AgentPlane::new(&text_config, &transfer.staging_root)?;
+    let mut plane = AgentPlane::new(&text_config, &transfer.staging_root, config.exec.clone())?;
     run_loop(
         &mut client,
         &mut plane,
@@ -686,12 +697,43 @@ fn cancelled() -> AgentStop {
 ///
 /// 用"先跑内部函数、再收尾"的写法，是为了让设置阶段的 `?` 也能走到关闭路径：
 /// 否则一个配置错误会留下半开的 P13 会话，宿主侧要多等一次心跳超时。
+///
+/// P16：若配置了 `exec` 且会话协商到 `guest_exec`，命令执行宿主与文本/共享
+/// 数据面**复用同一条 P12 会话**（`data.p12_mut()`）；不另开连接，否则两个
+/// 功能会以“同机新会话”互相取代。能力未协商时不发执行帧（否则宿主按协议违规
+/// 关闭会话），只报告 `agent_exec_blocked` 并让文本互通继续工作。
 fn run_attached(
     session: GuestSession,
     plane: &mut AgentPlane,
     config: &AgentConfig,
     stop: &AtomicBool,
 ) -> Result<SessionEnd, ToolError> {
+    let mut exec_host: Option<GuestExecHost> = None;
+    if let Some(exec_config) = plane.exec_config.as_ref() {
+        if session
+            .capabilities()
+            .iter()
+            .any(|name| name == "guest_exec")
+        {
+            let fence = ExecFence::new(session.session_id(), session.host_generation())?;
+            // 与交互式/共享数据面复用同一个策略绑定宿主工厂：agent 不能绕开
+            // GuestExecHost 的策略校验直接接触 SystemRunner。
+            let host = crate::build_exec_host(fence, exec_config)?;
+            emit(serde_json::json!({
+                "event": "agent_exec_ready",
+                "host_generation": session.host_generation(),
+                "shared_session": true,
+                "allowed_programs": exec_config.allowed_programs.len(),
+                "allow_shell_interpreters": exec_config.allow_shell_interpreters,
+            }));
+            exec_host = Some(host);
+        } else {
+            emit(serde_json::json!({
+                "event": "agent_exec_blocked",
+                "blocker": "capability_missing",
+            }));
+        }
+    }
     let mut data = match GuestTransferSession::open(session, &mut plane.service) {
         Ok(data) => data,
         Err(error) => match error {
@@ -701,7 +743,11 @@ fn run_attached(
             other => return Err(ToolError::Integration(other)),
         },
     };
-    let outcome = run_attached_inner(&mut data, plane, config, stop);
+    let outcome = run_attached_inner(&mut data, plane, config, stop, exec_host.as_mut());
+    // 会话结束：先杀掉归属这条会话的本地命令进程（析构也会做，这里显式收尾）。
+    if let Some(host) = exec_host.as_mut() {
+        host.shutdown();
+    }
     plane.sync.unbind();
     let _ = data.close(&mut plane.service);
     outcome
@@ -713,6 +759,7 @@ fn run_attached_inner(
     plane: &mut AgentPlane,
     config: &AgentConfig,
     stop: &AtomicBool,
+    mut exec_host: Option<&mut GuestExecHost>,
 ) -> Result<SessionEnd, ToolError> {
     let grant = data.grant()?;
     match plane.sync.bind(&grant) {
@@ -780,6 +827,18 @@ fn run_attached_inner(
                 return Ok(session_end_from_protocol(&error, healthy));
             }
             last_ping = Instant::now();
+        }
+
+        // 命令执行面轮询：同一条会话、同一轮循环。放在锁屏判断之前，因为
+        // 剪贴板被锁/忙只应停文本，不应停已经由用户授权的来宾命令。
+        if let Some(host) = exec_host.as_deref_mut() {
+            match crate::pump_exec_round(host, data.p12_mut()) {
+                Ok(()) => {}
+                Err(ToolError::Protocol(error)) => {
+                    return Ok(session_end_from_protocol(&error, healthy));
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         // 锁屏证据：系统适配器用平台探测；进程内验收适配器用配置里的显式
@@ -1398,18 +1457,95 @@ mod tests {
     // ---- P12i 真实回环端到端：代理恢复、断线保留与撤销 ---------------------
 
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
+    use guest_protocol::application::{DataHandler, SessionDataContext};
     use guest_protocol::crypto::{PairingToken, RunSecret};
-    use guest_protocol::error::ProtocolResult;
+    use guest_protocol::error::{ProtocolError, ProtocolResult};
     use guest_protocol::guest::{GUEST_RUN_CREDENTIAL_SLOT_NAME, StoredRunCredential};
     use guest_protocol::host::{HostAuthority, ServeReport};
     use guest_protocol::secure_store::{MemorySecureStore, StoreError};
     use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
+    use guest_protocol::wire::unix_ms_now;
+    use taovm_guest_exec::{
+        ExecDirective, ExecFence, ExecPlane, ExecPolicy, decode_poll, is_exec_frame,
+    };
     use taovm_transfer::{ClipboardPolicy, ServiceConfig, TransferLimits, TransferService};
     use taovm_transfer_session::{HostDataHandler, HostTransferState};
     use zeroize::Zeroizing;
+
+    /// 测试宿主组合处理器：同一会话按 `exec_` 前缀分流到执行面，其余交给文本数据面。
+    ///
+    /// 两者共用一个 `GuestSession` 正是产品设计：不能为了验证共享反而只测文本或只测执行。
+    struct TestHostHandler {
+        data: HostDataHandler,
+        exec: Arc<Mutex<ExecPlane>>,
+        exec_polls: Arc<AtomicUsize>,
+        bound: Option<ExecFence>,
+    }
+
+    impl DataHandler for TestHostHandler {
+        /// 文本数据面先建立，再按已认证会话事实绑定执行面围栏。
+        fn on_open(&mut self, context: &SessionDataContext) -> ProtocolResult<()> {
+            self.data.on_open(context)?;
+            let fence =
+                ExecFence::new(context.session_id, context.host_generation).map_err(|_| {
+                    ProtocolError::ProtocolViolation {
+                        reason: "test exec fence unusable",
+                    }
+                })?;
+            self.exec
+                .lock()
+                .unwrap()
+                .bind(fence, unix_ms_now())
+                .map_err(|_| ProtocolError::ProtocolViolation {
+                    reason: "test exec bind rejected",
+                })?;
+            self.bound = Some(fence);
+            Ok(())
+        }
+
+        /// 按帧类型分流：执行帧计入轮询计数并返回稳定应答；其它帧沿用文本数据面。
+        fn on_data(
+            &mut self,
+            payload: &serde_json::Value,
+        ) -> ProtocolResult<Option<serde_json::Value>> {
+            if is_exec_frame(payload) {
+                self.exec_polls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(poll) = decode_poll(payload) else {
+                    return Ok(Some(serde_json::json!({
+                        "type": "exec_error",
+                        "code": "exec_invalid_request"
+                    })));
+                };
+                let directive = self
+                    .exec
+                    .lock()
+                    .unwrap()
+                    .poll(&poll, unix_ms_now())
+                    .unwrap_or_else(|error| ExecDirective::ExecError {
+                        code: error.code().to_owned(),
+                    });
+                return Ok(Some(serde_json::to_value(directive).map_err(|_| {
+                    ProtocolError::FrameInvalid {
+                        reason: "test exec reply encoding failed",
+                    }
+                })?));
+            }
+            self.data.on_data(payload)
+        }
+
+        /// 会话结束时解绑自己那一代的围栏（与产品处理器同一约束）。
+        fn on_close(&mut self) {
+            if self.bound.take().is_some() {
+                self.exec.lock().unwrap().unbind(unix_ms_now());
+            }
+            self.data.on_close();
+        }
+    }
 
     /// 测试用共享安全存储：同一份内存槽位可在配对客户端与代理之间共享，
     /// 等价于“同一台机器、同一用户，重启进程后仍能读到平台保护的槽位”。
@@ -1452,6 +1588,8 @@ mod tests {
         reports: Arc<Mutex<Vec<ProtocolResult<ServeReport>>>>,
         workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
         join: Option<JoinHandle<()>>,
+        /// 测试宿主执行面轮询计数：用于断言命令走同一条已认证会话。
+        exec_polls: Arc<AtomicUsize>,
     }
 
     impl HostThread {
@@ -1476,7 +1614,8 @@ mod tests {
                 )
                 .unwrap()
                 .with_capabilities(
-                    CapabilityOffer::implemented().with_optional(&[Capability::ClipboardText]),
+                    CapabilityOffer::implemented()
+                        .with_optional(&[Capability::ClipboardText, Capability::GuestExec]),
                 )
                 .unwrap(),
             );
@@ -1501,11 +1640,17 @@ mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let reports = Arc::new(Mutex::new(Vec::new()));
             let workers = Arc::new(Mutex::new(Vec::new()));
+            let exec = Arc::new(Mutex::new(
+                ExecPlane::new(ExecPolicy::restricted(&["uname"])).unwrap(),
+            ));
+            let exec_polls = Arc::new(AtomicUsize::new(0));
             let thread_stop = Arc::clone(&stop);
             let thread_authority = Arc::clone(&authority);
             let thread_reports = Arc::clone(&reports);
             let thread_workers = Arc::clone(&workers);
             let thread_state = Arc::clone(&state);
+            let thread_exec = Arc::clone(&exec);
+            let thread_exec_polls = Arc::clone(&exec_polls);
             let join = thread::spawn(move || {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -1514,8 +1659,15 @@ mod tests {
                             let stop = Arc::clone(&thread_stop);
                             let reports = Arc::clone(&thread_reports);
                             let state = Arc::clone(&thread_state);
+                            let exec = Arc::clone(&thread_exec);
+                            let exec_polls = Arc::clone(&thread_exec_polls);
                             let worker = thread::spawn(move || {
-                                let mut handler = HostDataHandler::new(state);
+                                let mut handler = TestHostHandler {
+                                    data: HostDataHandler::new(state),
+                                    exec,
+                                    exec_polls,
+                                    bound: None,
+                                };
                                 let report = authority.serve_with_data(tcp, stop, &mut handler);
                                 reports.lock().unwrap().push(report);
                             });
@@ -1535,6 +1687,7 @@ mod tests {
                 reports,
                 workers,
                 join: Some(join),
+                exec_polls,
             }
         }
 
@@ -1875,6 +2028,61 @@ mod tests {
         assert!(
             store.has_slot(GUEST_RUN_CREDENTIAL_SLOT_NAME),
             "a transient outage must not delete the run credential"
+        );
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    /// P16：后台代理在已认证的同一会话上轮询执行面，不为命令另开会话。
+    ///
+    /// 旧做法是命令单独 `open_session()`：在 P12 同机新会话规则下会把文本数据面
+    /// 踢下线（`superseded`）。这里让代理配置 `exec`，宿主同时声明 `clipboard_text`
+    /// 与 `guest_exec`，断言文本会话正常建立、执行面轮询发生在同一条连接上
+    /// （宿主只收到配对 + 一份数据会话两份报告，且 `exec_polls > 0`）。
+    #[test]
+    fn agent_polls_exec_on_the_same_session_as_text_sync() {
+        let staging = temp_dir("agent-shared-exec");
+        let host_staging = staging.join("host");
+        std::fs::create_dir_all(&host_staging).unwrap();
+        let host_machine = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let host_store = SharedStore::new();
+        let host = HostThread::start_at(
+            "127.0.0.1:0".parse().unwrap(),
+            host_machine,
+            target,
+            1,
+            RunSecret::generate().unwrap(),
+            &host_staging,
+            host_store,
+        );
+        let addr = host.addr;
+        let store = SharedStore::new();
+        pair_and_persist(&store, target, &host);
+        // 配对也是一条 ServeReport；之后的报告只应有一条数据会话。
+        host.wait_reports(1);
+
+        let mut config = e2e_config(&addr.to_string(), target, &staging.join("guest"));
+        config.exec = Some(
+            serde_json::from_value(serde_json::json!({
+                "allowed_programs": ["uname"],
+                "max_polls": 1
+            }))
+            .unwrap(),
+        );
+        config.agent.max_ticks = Some(10);
+        let stop = AtomicBool::new(false);
+        let mut sink = RecordingSink::new();
+        run_with_parts_and_sink(config, Box::new(store.clone()), &stop, &mut sink).unwrap();
+
+        let reports = host.wait_reports(2);
+        assert_eq!(
+            reports.len(),
+            2,
+            "配对 + 一条数据会话；命令不能另开会话：{reports:?}"
+        );
+        assert!(
+            host.exec_polls.load(Ordering::SeqCst) > 0,
+            "执行面轮询必须发生在同一条已认证会话上"
         );
         let _ = std::fs::remove_dir_all(&staging);
     }

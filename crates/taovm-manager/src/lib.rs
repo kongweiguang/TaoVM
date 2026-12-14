@@ -51,7 +51,8 @@ use taovm_application::{
     AppAttachCommand, AppControlOutcome, AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome,
     AppWindowRecord, CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame,
     ConsoleSessionStatus, ControlResult, CreateMachineRequest, DisklessCheckResult,
-    EngineAvailability, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
+    EngineAvailability, GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus,
+    GuestExecTerminal, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
     GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowPull, ImageDownloadObserver,
     ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver,
     ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord,
@@ -79,8 +80,8 @@ use taovm_domain::{
     Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId, SnapshotId,
 };
 use taovm_guest_host::{
-    GuestChannelService, GuestChannelSettings, PlatformStoreFactory, ShareServiceSettings,
-    TextSyncSettings,
+    ExecSettings, GuestChannelService, GuestChannelSettings, PlatformStoreFactory,
+    ShareServiceSettings, TextSyncSettings,
 };
 use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
 use taovm_transfer::{ClipboardPolicy, TransferLimits};
@@ -567,6 +568,9 @@ fn build_guest_service(
             caller_lock_evidence: false,
         });
     }
+    // 来宾命令执行面：由装配层显式给出允许列表（只读诊断命令），未配置即不
+    // 声明 `guest_exec`，控制面与 MCP 也拿不到执行能力。
+    settings = settings.with_exec(ExecSettings::new(crate::guest::product_exec_policy()));
     // 通道根目录同时是每台机器的平台安全存储目录的父目录（`guest/<uuid>/`）。
     let channel_root = settings.channel_root.clone();
     let channels =
@@ -2455,6 +2459,87 @@ impl WorkbenchBackend for ManagerBackend {
     /// 显式发送文本；应用用例再做一次生命周期与 Tools 开关检查。
     fn guest_send_text(&self, id: MachineId, text: String) -> Result<(), ServiceError> {
         self.guest.text_send(id, text)
+    }
+
+    /// 来宾执行面状态：只读。
+    fn guest_exec_status(&self, id: MachineId) -> Result<GuestExecStatus, ServiceError> {
+        self.guest.exec_status(id)
+    }
+
+    /// 受理一条属于 `owner` 的来宾命令；只代表已受理。
+    fn guest_exec_submit(
+        &self,
+        id: MachineId,
+        request: GuestExecRequest,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.guest.exec_submit(id, request, owner)
+    }
+
+    /// 写入终端 stdin。
+    fn guest_exec_write(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        data: String,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.guest.exec_write(id, terminal, data, owner)
+    }
+
+    /// 关闭终端 stdin。
+    fn guest_exec_close_input(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.guest.exec_close_input(id, terminal, owner)
+    }
+
+    /// 取消/关闭终端。
+    fn guest_exec_cancel(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        self.guest.exec_cancel(id, terminal, owner)
+    }
+
+    /// 增量读取终端输出。
+    fn guest_exec_read(
+        &self,
+        id: MachineId,
+        terminal: &str,
+        after_seq: u64,
+        max_chunks: usize,
+    ) -> Result<GuestExecOutput, ServiceError> {
+        self.guest.exec_read(id, terminal, after_seq, max_chunks)
+    }
+
+    /// 最近的执行审计（已脱敏）。
+    fn guest_exec_audit(
+        &self,
+        id: MachineId,
+        limit: usize,
+    ) -> Result<Vec<GuestExecAuditEntry>, ServiceError> {
+        self.guest.exec_audit(id, limit)
+    }
+
+    /// 撤销授权/关闭入口/关停时停掉在跑终端（`None` 停全部）；不置“用户接管”态。
+    fn guest_exec_stop_client(&self, owner: Option<&str>) -> usize {
+        self.guest.exec_stop_client(owner)
+    }
+
+    /// 用户显式接管（控制台/桌面 `takeover`）：终端置 `taken_over` 并阻止新提交。
+    fn guest_exec_takeover(&self) -> usize {
+        self.guest.exec_takeover_all()
+    }
+
+    /// 恢复控制时清掉所有机器上的接管阻断。
+    fn guest_exec_resume_all(&self) -> usize {
+        self.guest.exec_resume_all()
     }
 
     /// 独立的系统锁屏探测：与窗口焦点无关，Unknown 也按锁屏停止。

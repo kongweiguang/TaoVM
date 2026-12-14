@@ -1147,10 +1147,10 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 36 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 +
-    // P19d 的 5 项应用/窗口 + P11 的 1 项资源查询。这个数字是外部客户端实际看到
-    // 的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 36, "{names:?}");
+    // 41 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端。这个数字是外部
+    // 客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
+    assert_eq!(names.len(), 41, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1193,6 +1193,12 @@ fn external_cli_and_mcp_flow() {
         "app_attach",
         "window_list",
         "window_focus",
+        // P16：来宾命令与终端（结构化请求，宿主允许列表，不提供宿主命令）。
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_read",
+        "terminal_close",
     ] {
         assert!(
             names.contains(&expected),
@@ -1203,7 +1209,7 @@ fn external_cli_and_mcp_flow() {
     for withheld in [
         "vm_delete",
         "share_mount",
-        "guest_exec",
+        "host_command",
         "install_start",
         "install_retry",
         "install_cancel",
@@ -1263,6 +1269,66 @@ fn external_cli_and_mcp_flow() {
         redact_ids(info_text)
     );
     println!("[evidence] MCP host_info 成功（标识已隐去）");
+
+    // P16：来宾命令工具已接入真实 MCP → 控制通道 → 管理器 → 应用用例。
+    // 这里不启动任何虚拟机、不执行任何命令：只验证工具存在、参数是结构化的，
+    // 且请求能穿过整条链路到达应用层的“找不到虚拟机”判定（而不是未知操作/未提供）。
+    let missing_vm = "00000000-0000-4000-8000-000000000001";
+    mcp.send(
+        &call(
+            41,
+            "guest_exec",
+            json!({"vm_id": missing_vm, "program": "uname", "args": ["-a"]}),
+        )
+        .to_string(),
+    );
+    let exec_missing = mcp.wait_json(41, Duration::from_secs(20));
+    assert_eq!(
+        exec_missing["result"]["isError"],
+        json!(true),
+        "{}",
+        redact_ids(&exec_missing.to_string())
+    );
+    let exec_missing_text = exec_missing["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        exec_missing_text.contains("TAOVM_APP_NOT_FOUND"),
+        "guest_exec must reach the application layer: {}",
+        redact_ids(exec_missing_text)
+    );
+
+    // 整行命令/未知字段在 MCP 侧就被拒绝，不会当成程序名或 shell 字符串送出。
+    mcp.send(
+        &call(
+            42,
+            "guest_exec",
+            json!({"vm_id": missing_vm, "command": "uname -a"}),
+        )
+        .to_string(),
+    );
+    let raw_command = mcp.wait_json(42, Duration::from_secs(20));
+    assert_eq!(raw_command["result"]["isError"], json!(true));
+    let raw_command_text = raw_command["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        raw_command_text.contains("INVALID_REQUEST"),
+        "a raw command string must be rejected: {}",
+        redact_ids(raw_command_text)
+    );
+
+    // 只读的终端列表同样可走通控制通道（在应用层因未知机器而拒绝）。
+    mcp.send(&call(43, "terminal_read", json!({"vm_id": missing_vm})).to_string());
+    let read_missing = mcp.wait_json(43, Duration::from_secs(20));
+    let read_missing_text = read_missing["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        read_missing_text.contains("TAOVM_APP_NOT_FOUND"),
+        "terminal_read must reach the application layer: {}",
+        redact_ids(read_missing_text)
+    );
 
     // A second host started from the same configuration must not run: one
     // identity is one client, so a copied config fails loudly instead of

@@ -69,6 +69,9 @@ pub(super) struct InteropPanel {
     /// 接入信息卡中的低频技术字段（完整指纹、宿主通道 UUID 等）是否展开。
     /// 只影响当前页渲染，不持久化；切换机器时收起，避免把诊断字段当常态。
     access_details_open: bool,
+    /// 已勾选“知晓本次续接包含命令执行能力与风险”的请求标识。
+    /// 只对当前请求有效；请求替换或消失时清除，避免把旧确认复用到新请求。
+    exec_risk_ack: Option<String>,
 }
 
 impl InteropPanel {
@@ -93,6 +96,7 @@ impl InteropPanel {
         self.pending_poll_epoch = self.pending_poll_epoch.wrapping_add(1);
         self.pending_ticker_running = false;
         self.access_details_open = false;
+        self.exec_risk_ack = None;
         // 代数递增，使上一台机器仍在飞行中的响应作废；只重置状态而不递增
         // 会把旧机器的事实写进新机器的页面。
         self.generation = self.generation.wrapping_add(1);
@@ -109,6 +113,15 @@ impl InteropPanel {
     /// 代数仍然匹配时才接受结果，避免旧选择的结果覆盖当前页。
     fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
+    }
+
+    /// 当前续接请求是否已满足命令能力风险确认。
+    ///
+    /// 未协商 `guest_exec` 的请求不需要额外勾选；已协商时必须精确匹配当前请求
+    /// 标识，防止旧请求的勾选被用于新请求（即使界面按钮被绕过，批准入口也会拒绝）。
+    pub(super) fn refresh_exec_acknowledged(&self, request: &GuestRefreshRequest) -> bool {
+        !refresh_exec_disclosure(request).negotiated
+            || self.exec_risk_ack.as_deref() == Some(request.request_id.as_str())
     }
 
     /// 应用一次动作结果。
@@ -144,6 +157,16 @@ impl InteropPanel {
                     self.clear_code();
                 }
                 self.snapshot = Some(snapshot);
+                // 命令能力确认只绑定当前待批请求：请求消失/替换时清除；同一请求
+                // 周期重读保持已勾选状态，否则界面每 2 秒轮询会把用户勾选抹掉。
+                let current_pending_id = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|current| current.channel.pending_refresh.as_ref())
+                    .map(|request| request.request_id.clone());
+                if self.exec_risk_ack.as_deref() != current_pending_id.as_deref() {
+                    self.exec_risk_ack = None;
+                }
                 // 待批轮询预算：开始看到待批时起算；待批一旦消失就清理并
                 // 让旧循环退出（新请求重新起算）。同一待批期间无论重读多少次
                 // 快照都不重置起点，保证连续轮询有 15 分钟硬上界。
@@ -607,6 +630,51 @@ pub(super) fn pending_poll_exhausted(started: Option<Instant>, now: Instant) -> 
     started.is_some_and(|start| {
         now.saturating_duration_since(start) >= Duration::from_secs(PENDING_POLL_MAX_SECONDS)
     })
+}
+
+/// 续接批准前必须展示的命令能力披露。
+///
+/// 为什么由纯函数生成：界面不能从宿主配置或旧配对记录猜测本次连接是否携带命令
+/// 能力，只能使用宿主握手记录在 [`GuestRefreshRequest::capabilities`] 的事实。
+/// 已协商时必须给出 `guest_exec` 的明确风险说明与“含命令执行”的按钮文案；未协商
+/// 时必须明确写出批准不会开启命令执行，避免把普通续接误读成仍有命令权限。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RefreshExecDisclosure {
+    pub negotiated: bool,
+    pub capabilities_line: String,
+    pub exec_summary: String,
+    pub exec_detail: String,
+    pub approval_label: &'static str,
+}
+
+/// 把一次续接握手的能力交集翻译成批准卡片上的命令能力与风险说明。
+///
+/// 约束：只读 `request.capabilities`（来自宿主已认证握手），不根据本机是否配置
+/// 了执行面或旧配对记录推断；空能力列表按“未协商”显示，宁可保守也不误导授权。
+pub(super) fn refresh_exec_disclosure(request: &GuestRefreshRequest) -> RefreshExecDisclosure {
+    let negotiated = request.capabilities.iter().any(|name| name == "guest_exec");
+    let capabilities_line = if request.capabilities.is_empty() {
+        "无（未协商任何可选能力）".to_owned()
+    } else {
+        request.capabilities.join("、")
+    };
+    if negotiated {
+        RefreshExecDisclosure {
+            negotiated: true,
+            capabilities_line,
+            exec_summary: "已协商 guest_exec（来宾命令与终端）".to_owned(),
+            exec_detail: "风险提示：本次续接包含命令执行能力。批准后，该来宾可在当前运行代次内按宿主允许列表提交结构化命令、创建终端并写入 stdin（来宾普通账户权限，不经 shell、不提权），仍可能读取或修改来宾账户可访问的数据并产生高影响操作。如本次不需要命令能力，请拒绝后在来宾 Tools 配置中移除 exec 再重新发起。".to_owned(),
+            approval_label: "允许接入（含命令执行）",
+        }
+    } else {
+        RefreshExecDisclosure {
+            negotiated: false,
+            capabilities_line,
+            exec_summary: "未协商 guest_exec（来宾命令与终端）".to_owned(),
+            exec_detail: "本次续接没有协商命令能力：批准不会开启 guest_exec / 终端执行，即使宿主配置了允许列表，当前连接也不能提交或执行命令。".to_owned(),
+            approval_label: "允许接入（不含命令执行）",
+        }
+    }
 }
 
 /// 待批/已批准续接请求的剩余秒数（向上取整）；已过期返回 0。
@@ -1076,6 +1144,27 @@ impl Workbench {
         .detach();
     }
 
+    /// 读取当前待批续接是否已确认命令能力风险（供渲染禁用批准按钮）。
+    pub(super) fn interop_refresh_exec_acknowledged(&self, request: &GuestRefreshRequest) -> bool {
+        self.interop.refresh_exec_acknowledged(request)
+    }
+
+    /// 切换续接批准卡上的命令能力风险确认。
+    ///
+    /// 只改 UI 确认状态，不批准任何请求；请求替换/消失时由面板快照逻辑清除。
+    pub(super) fn interop_toggle_refresh_exec_ack(
+        &mut self,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.interop.exec_risk_ack.as_deref() == Some(request_id.as_str()) {
+            self.interop.exec_risk_ack = None;
+        } else {
+            self.interop.exec_risk_ack = Some(request_id);
+        }
+        cx.notify();
+    }
+
     /// 允许一台已配对设备接入当前运行（用户显式点击，不是自动代批）。
     pub(super) fn interop_approve_refresh(&mut self, request_id: String, cx: &mut Context<Self>) {
         self.interop_decide_refresh(request_id, true, cx);
@@ -1130,6 +1219,30 @@ impl Workbench {
         approve: bool,
         cx: &mut Context<Self>,
     ) {
+        if approve {
+            let blocked = self
+                .interop
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.channel.pending_refresh.as_ref())
+                .map(|request| {
+                    request.request_id != request_id
+                        || (refresh_exec_disclosure(request).negotiated
+                            && !self.interop.refresh_exec_acknowledged(request))
+                });
+            match blocked {
+                None => return,
+                Some(true) => {
+                    self.show_toast(
+                        "请先勾选确认已知晓本次续接包含命令执行能力及风险",
+                        ToastKind::Info,
+                        cx,
+                    );
+                    return;
+                }
+                Some(false) => {}
+            }
+        }
         if self.busy.is_some() {
             return;
         }
@@ -1413,6 +1526,7 @@ mod tests {
             expires_at: Timestamp::from_millis(61_000),
             approved: false,
             confirmed: true,
+            capabilities: vec!["pairing".to_owned(), "heartbeat".to_owned()],
             confirmation_code: "123456".to_owned(),
         };
         // 同一份快照在不同时间渲染时倒计时必须变化。
@@ -1432,6 +1546,103 @@ mod tests {
             refresh_countdown(&request, Timestamp::from_millis(90_000)),
             0
         );
+    }
+
+    /// 续接批准卡的命令能力披露必须来自本次协商事实：包含 `guest_exec` 时
+    /// 明确写出能力与风险并改变按钮文案；未包含时明确说不会开启命令执行，
+    /// 空能力列表（旧快照）按未协商保守展示，绝不误导用户。
+    #[test]
+    fn refresh_approval_discloses_negotiated_command_capability_and_risk() {
+        let mut request = GuestRefreshRequest {
+            request_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            guest_machine_uuid: "22222222-2222-4222-8222-222222222222".to_owned(),
+            guest_fingerprint: "ab".repeat(32),
+            host_generation: 3,
+            requested_at: Timestamp::from_millis(1_000),
+            expires_at: Timestamp::from_millis(61_000),
+            approved: false,
+            confirmed: true,
+            capabilities: vec![
+                "pairing".to_owned(),
+                "heartbeat".to_owned(),
+                "guest_exec".to_owned(),
+            ],
+            confirmation_code: "123456".to_owned(),
+        };
+        let with_exec = refresh_exec_disclosure(&request);
+        assert!(with_exec.negotiated);
+        assert!(with_exec.exec_summary.contains("guest_exec"));
+        assert!(with_exec.exec_detail.contains("风险"));
+        assert!(with_exec.exec_detail.contains("允许列表"));
+        assert_eq!(with_exec.approval_label, "允许接入（含命令执行）");
+        assert!(with_exec.capabilities_line.contains("guest_exec"));
+
+        request.capabilities = vec!["pairing".to_owned(), "heartbeat".to_owned()];
+        let without_exec = refresh_exec_disclosure(&request);
+        assert!(!without_exec.negotiated);
+        assert!(without_exec.exec_summary.contains("未协商"));
+        assert!(without_exec.exec_detail.contains("不会开启"));
+        assert_eq!(without_exec.approval_label, "允许接入（不含命令执行）");
+        assert!(!without_exec.capabilities_line.contains("guest_exec"));
+
+        // 缺省/空能力列表不能因为“宿主配置了”而推断有命令能力。
+        request.capabilities.clear();
+        let legacy = refresh_exec_disclosure(&request);
+        assert!(!legacy.negotiated);
+        assert!(legacy.exec_summary.contains("未协商"));
+        assert!(legacy.capabilities_line.contains("未协商"));
+    }
+
+    /// 含 `guest_exec` 的续接必须勾选风险确认后才能批准，且确认只绑定当前
+    /// 请求标识；同一请求重读不清除，请求替换/消失时清除；未协商命令能力时
+    /// 不需要额外确认。
+    #[test]
+    fn refresh_command_ack_is_bound_to_the_current_request() {
+        let mut panel = InteropPanel::default();
+        let id = MachineId::new_v4();
+        panel.select_machine(id);
+        let request = GuestRefreshRequest {
+            request_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            guest_machine_uuid: "22222222-2222-4222-8222-222222222222".to_owned(),
+            guest_fingerprint: "ab".repeat(32),
+            host_generation: 3,
+            requested_at: Timestamp::from_millis(1_000),
+            expires_at: Timestamp::from_millis(61_000),
+            approved: false,
+            confirmed: true,
+            capabilities: vec!["pairing".to_owned(), "guest_exec".to_owned()],
+            confirmation_code: "123456".to_owned(),
+        };
+        assert!(!panel.refresh_exec_acknowledged(&request));
+        panel.exec_risk_ack = Some(request.request_id.clone());
+        assert!(panel.refresh_exec_acknowledged(&request));
+
+        let mut other = request.clone();
+        other.request_id = "33333333-3333-4333-8333-333333333333".to_owned();
+        assert!(!panel.refresh_exec_acknowledged(&other));
+        let mut without_exec = request.clone();
+        without_exec.capabilities = vec!["pairing".to_owned()];
+        assert!(panel.refresh_exec_acknowledged(&without_exec));
+
+        let mut snap = snapshot_for(id);
+        snap.channel.pending_refresh = Some(request.clone());
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snap.clone()), None));
+        // 同一请求的周期重读必须保留用户已勾选的确认。
+        assert_eq!(
+            panel.exec_risk_ack.as_deref(),
+            Some(request.request_id.as_str())
+        );
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snap), None));
+        assert_eq!(
+            panel.exec_risk_ack.as_deref(),
+            Some(request.request_id.as_str())
+        );
+        // 请求消失（批准/拒绝/过期/重新请求）后旧确认立即清除。
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snapshot_for(id)), None));
+        assert!(panel.exec_risk_ack.is_none());
     }
 
     /// 待批自动轮询预算有 15 分钟硬上界，且不因重复读快照而重置。
@@ -1469,6 +1680,7 @@ mod tests {
             expires_at: Timestamp::from_millis(61_000),
             approved: false,
             confirmed: true,
+            capabilities: vec!["pairing".to_owned(), "heartbeat".to_owned()],
             confirmation_code: "123456".to_owned(),
         });
         let generation = panel.begin();

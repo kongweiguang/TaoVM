@@ -355,6 +355,8 @@ fn tool_catalog() -> Vec<Tool> {
                     // 把旧帧序号当成“同一次调用”会让 AI 拿过期坐标去点击。
                     | ControlOp::ScreenState
                     | ControlOp::SnapshotList
+                    // P16：终端状态与输出只读，可重复读取；提交/写入/关闭不可重复。
+                    | ControlOp::TerminalRead
             ))
             .open_world(false);
         let tool = Tool::new(op.wire(), tool_description(op), tool_schema(op))
@@ -435,6 +437,21 @@ fn tool_description(op: ControlOp) -> String {
         }
         ControlOp::WindowFocus => {
             "。只聚焦已存在的宿主窗口并交接输入焦点；宿主窗口不在工作台会话中时返回 `TAOVM_APP_INVALID_STATE`，不会为了“聚焦”新建窗口。首帧到达前返回 `presented`（窗口已置前但输入未交接）。用户接管期间该工具被拒绝，读取仍可用。"
+        }
+        ControlOp::GuestExec => {
+            "。结构化请求（程序 + 参数，不经 shell）；只执行宿主允许列表里的来宾普通账户程序，不提权、不在宿主执行。`accepted` 只表示已受理，`result.succeeded` 才是执行成功；`wait_ms` 到期仍未结束仍只返回已受理，用 `terminal_read` 继续。"
+        }
+        ControlOp::TerminalCreate => {
+            "。创建终端模式（可写 stdin）的结构化程序；只在来宾普通账户下执行，不在宿主执行、不提权。`accepted` 只表示已受理，用 `terminal_read` 读输出与最终状态。"
+        }
+        ControlOp::TerminalWrite => {
+            "。只能写自己创建的终端；单次最多 8 KiB，整体受策略上限约束。写入受理不等于进程已读取。"
+        }
+        ControlOp::TerminalRead => {
+            "。只读；带 `terminal` 读增量输出与状态，省略 `terminal` 列出当前终端与最近审计（已脱敏）。任何已配对客户端都可观察；用户接管期间仍可用。"
+        }
+        ControlOp::TerminalClose => {
+            "。只能关闭/取消自己创建的终端；取消动作入队由来宾停掉进程，需用 `terminal_read` 确认终态。"
         }
         _ => "",
     };
@@ -692,6 +709,45 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
                 "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
             }),
             json!(["vm_id", "window_key"]),
+        ),
+        ControlOp::GuestExec | ControlOp::TerminalCreate => object(
+            json!({
+                "vm_id": vm_id,
+                "program": {"type": "string", "description": "程序名或绝对路径；必须在宿主允许列表内，不经过 shell"},
+                "args": {"type": "array", "maxItems": 64, "items": {"type": "string"}, "description": "逐项参数，不做 shell 展开"},
+                "cwd": {"type": "string", "description": "绝对工作目录（可选）"},
+                "env": {"type": "array", "maxItems": 16, "items": {"type": "string"}, "description": "只传名字的来宾环境变量（可选）"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 600000},
+                "max_output_bytes": {"type": "integer", "minimum": 1, "maximum": 262144},
+                "label": {"type": "string", "maxLength": 64, "description": "展示与审计标签（进入审计前脱敏）"},
+                "request_id": {"type": "string", "description": "幂等键（UUID）；同键同请求返回同一终端"},
+                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 15000, "description": "最多等待结果多少毫秒（0=只受理）；到期仍是已受理"},
+            }),
+            json!(["vm_id", "program"]),
+        ),
+        ControlOp::TerminalWrite => object(
+            json!({
+                "vm_id": vm_id,
+                "terminal": {"type": "string", "description": "terminal_create 返回的终端 UUID"},
+                "data": {"type": "string", "description": "UTF-8 文本，单次最多 8192 字节"},
+            }),
+            json!(["vm_id", "terminal", "data"]),
+        ),
+        ControlOp::TerminalRead => object(
+            json!({
+                "vm_id": vm_id,
+                "terminal": {"type": "string", "description": "省略时列出终端与最近审计"},
+                "after_seq": {"type": "integer", "minimum": 0, "description": "从上一次 next_seq 之后继续读"},
+                "max_chunks": {"type": "integer", "minimum": 1, "maximum": 2, "description": "本次最多返回分块数，默认 1"},
+            }),
+            json!(["vm_id"]),
+        ),
+        ControlOp::TerminalClose => object(
+            json!({
+                "vm_id": vm_id,
+                "terminal": {"type": "string", "description": "要关闭/取消的终端 UUID"},
+            }),
+            json!(["vm_id", "terminal"]),
         ),
     }
 }
@@ -960,6 +1016,18 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         }
         ControlOp::WindowFocus => {
             args::decode::<args::WindowFocusArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::GuestExec | ControlOp::TerminalCreate => {
+            args::decode::<args::GuestExecArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::TerminalWrite => {
+            args::decode::<args::TerminalWriteArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::TerminalRead => {
+            args::decode::<args::TerminalReadArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::TerminalClose => {
+            args::decode::<args::TerminalCloseArgs>(arguments.clone()).map(|_| ())
         }
         ControlOp::InstallStatus => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
         ControlOp::ScreenState => {

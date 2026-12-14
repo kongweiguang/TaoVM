@@ -17,6 +17,7 @@
 //!   simulated success.
 
 use crate::{
+    admission::ControlPolicy,
     args, codes,
     registry::{ClientRegistry, PublicClient},
     screen::{
@@ -27,8 +28,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use taovm_application::{
-    CancelToken, EngineAvailability, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
+    CancelToken, EngineAvailability, GuestExecMode, GuestExecOutput, GuestExecRequest,
+    GuestExecStatus, GuestExecTerminal, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
     METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS, MachineList, MachineMetrics,
     MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCloneRequest,
     SnapshotCreateRequest, SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus,
@@ -71,6 +74,12 @@ pub struct DispatchContext {
     pub paused: bool,
     /// One permit: only one long host probe may run at a time across clients.
     pub probe_gate: Arc<tokio::sync::Semaphore>,
+    /// 与 `server::Shared` 共用的策略状态与 FIFO 闸门。
+    ///
+    /// 来宾命令的提交/写入需要在同一临界区内完成活策略与授权复核并调用后端；
+    /// 撤销/禁用/接管也持同一闸门完成状态变更与停止扫描。只在请求前后读快照
+    /// 会留下“扫描结束后才投递命令”的空窗，因此所有执行面写操作必须经它。
+    pub(crate) policy: Arc<ControlPolicy>,
 }
 
 impl DispatchContext {
@@ -78,13 +87,18 @@ impl DispatchContext {
     /// cancelled must stop, and writes are refused while the user holds control.
     fn guard(&self, op: ControlOp) -> Result<(), ControlError> {
         self.cancel.check()?;
-        if !self.enabled {
+        Self::check_flags(self.enabled, self.paused, op)
+    }
+
+    /// 快照开关下的统一拒绝消息；快照检查只用于不触达来宾终端的路径。
+    fn check_flags(enabled: bool, paused: bool, op: ControlOp) -> Result<(), ControlError> {
+        if !enabled {
             return Err(
                 ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口未启用")
                     .with_hint("请本机用户在 TaoVM 设置 → AI 与 MCP 中启用控制通道"),
             );
         }
-        if self.paused && !op.allowed_while_paused() {
+        if paused && !op.allowed_while_paused() {
             return Err(ControlError::new(
                 codes::AI_CONTROL_STOPPED,
                 "用户已接管控制，AI 写入动作暂时停止",
@@ -92,6 +106,46 @@ impl DispatchContext {
             .with_hint("等待用户在管理器中恢复控制；读取与停止自己受理的任务仍可使用"));
         }
         Ok(())
+    }
+
+    /// 在策略闸门内复核活策略/授权并执行来宾命令提交或写入。
+    ///
+    /// 约束：闭包内调用后端时必须仍持有闸门；不能把“检查”和“调用”拆到锁外。
+    /// 这样撤销/禁用/接管要么先取得闸门并改完状态、扫描完终端后才轮到本次调用
+    /// （本次直接被拒，不触达后端），要么让本次调用先完成，再由扫描把新终端收走。
+    /// 取消令牌、入口开关、撤销登记和接管标志都在闸门内读取，避免旧快照放行。
+    fn admit_exec_write<T>(
+        &self,
+        op: ControlOp,
+        write: impl FnOnce() -> Result<T, ControlError>,
+    ) -> Result<T, ControlError> {
+        let _gate = self.policy.lock_gate();
+        self.cancel.check()?;
+        if !self.policy.is_enabled() {
+            return Err(
+                ControlError::new(codes::AI_CONTROL_STOPPED, "AI 控制入口未启用")
+                    .with_hint("请本机用户在 TaoVM 设置 → AI 与 MCP 中启用控制通道"),
+            );
+        }
+        let paired = self
+            .registry
+            .lock()
+            .map(|registry| registry.get(&self.caller.client_id).is_some())
+            .unwrap_or(false);
+        if !paired {
+            return Err(ControlError::new(
+                codes::AUTHORIZATION_REVOKED,
+                "该客户端的授权已被用户撤销",
+            ));
+        }
+        if self.policy.is_paused() && !op.allowed_while_paused() {
+            return Err(ControlError::new(
+                codes::AI_CONTROL_STOPPED,
+                "用户已接管控制，AI 写入动作暂时停止",
+            )
+            .with_hint("等待用户在管理器中恢复控制；读取与停止自己受理的任务仍可使用"));
+        }
+        write()
     }
 
     /// Holder for lifecycle use cases. Uses the name approved at pairing time,
@@ -615,7 +669,306 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 })?;
             Ok(app_action_json(&outcome))
         }
+        ControlOp::GuestExec => guest_exec(ctx, args, GuestExecMode::OneShot),
+        ControlOp::TerminalCreate => guest_exec(ctx, args, GuestExecMode::Terminal),
+        ControlOp::TerminalWrite => terminal_write(ctx, args),
+        ControlOp::TerminalRead => terminal_read(ctx, args),
+        ControlOp::TerminalClose => terminal_close(ctx, args),
     }
+}
+
+/// `guest_exec` 默认等待执行结果的上限（毫秒）。
+///
+/// 取值明显低于控制通道默认请求超时（30 s），所以“命令跑得慢”不会变成控制
+/// 请求超时；到期只返回“已受理”，由调用方继续 `terminal_read`。
+const DEFAULT_EXEC_WAIT_MS: u64 = 5_000;
+/// `wait_ms` 上限：单次工具调用不能长时间占住一条控制连接。
+const MAX_EXEC_WAIT_MS: u64 = 15_000;
+/// 终端读取单次最多返回的分块数：每块序列化后 ≤ 40 KiB，两块仍远低于 128 KiB 帧上限。
+const MAX_TERMINAL_READ_CHUNKS: usize = 2;
+/// stdin 单次写入的字节上限（与规则层默认策略一致；适配器还会再校验一次）。
+const MAX_TERMINAL_WRITE_BYTES: usize = 8 * 1024;
+
+/// 把控制参数折算为应用层请求并提交；“受理”与“执行结果”分开返回。
+///
+/// 响应里的三个层次不能混：
+/// - `accepted=true`：管理器已受理并入队（此调用成功）；
+/// - `terminal`：当前状态（queued/running/...）；
+/// - `result`：只有进入终态才有；`result.succeeded` 才是“执行成功”。
+///
+/// 等待是可选的（`wait_ms`），到期仍只返回已受理，绝不把“等不到”冒充成成功。
+fn guest_exec(
+    ctx: &DispatchContext,
+    args: Value,
+    mode: GuestExecMode,
+) -> Result<Value, ControlError> {
+    let request: args::GuestExecArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    if request.program.trim().is_empty() {
+        return Err(ControlError::invalid(
+            "program 不能为空；请求是结构化的程序 + 参数，不接受整行命令",
+        ));
+    }
+    let default_wait = match mode {
+        GuestExecMode::OneShot => DEFAULT_EXEC_WAIT_MS,
+        GuestExecMode::Terminal => 0,
+    };
+    let wait_ms = request
+        .wait_ms
+        .unwrap_or(default_wait)
+        .min(MAX_EXEC_WAIT_MS);
+    let exec_request = GuestExecRequest {
+        request_id: request.request_id,
+        program: request.program,
+        args: request.args.unwrap_or_default(),
+        cwd: request.cwd,
+        env: request.env.unwrap_or_default(),
+        timeout_ms: request.timeout_ms,
+        max_output_bytes: request.max_output_bytes,
+        label: request.label,
+        mode,
+    };
+    let owner = ctx.caller.client_id.clone();
+    let operation = match mode {
+        GuestExecMode::OneShot => ControlOp::GuestExec,
+        GuestExecMode::Terminal => ControlOp::TerminalCreate,
+    };
+    // 提交本身与策略变更同处一个闸门临界区：撤销/禁用/接管要么先完成并拒绝，
+    // 要么在本次提交完成后扫描并停止新终端；不存在扫描之后才落入队列的窗口。
+    let mut view = ctx.admit_exec_write(operation, || {
+        Ok(ctx.backend.guest_exec_submit(id, exec_request, &owner)?)
+    })?;
+    if wait_ms > 0 && !view.finished() {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while !view.finished() && Instant::now() < deadline {
+            ctx.cancel.check()?;
+            std::thread::sleep(Duration::from_millis(20));
+            let status = ctx.backend.guest_exec_status(id)?;
+            if let Some(fresh) = status
+                .terminals
+                .into_iter()
+                .find(|terminal| terminal.terminal == view.terminal)
+            {
+                view = fresh;
+            }
+        }
+        // 等待期间被取消/接管：请求失败，不把半成品当结果。
+        ctx.cancel.check()?;
+    }
+    let output = if wait_ms > 0 || view.finished() {
+        Some(exec_output_json(&ctx.backend.guest_exec_read(
+            id,
+            &view.terminal,
+            0,
+            MAX_TERMINAL_READ_CHUNKS,
+        )?))
+    } else {
+        None
+    };
+    Ok(json!({
+        "accepted": true,
+        "operation": match mode {
+            GuestExecMode::OneShot => "guest_exec",
+            GuestExecMode::Terminal => "terminal_create",
+        },
+        "terminal": exec_terminal_json(&view),
+        "result": exec_result_json(&view),
+        "output": output,
+        "next": "accepted 只表示已受理；用 terminal_read（带上 terminal 与 next_seq）继续读取状态与输出，result 非空才表示已有终局",
+    }))
+}
+
+/// 向自己创建的终端写入 stdin；只表示写入动作已受理。
+fn terminal_write(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::TerminalWriteArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    if request.data.len() > MAX_TERMINAL_WRITE_BYTES {
+        return Err(ControlError::invalid(format!(
+            "data 超过单次 stdin 上限 {MAX_TERMINAL_WRITE_BYTES} 字节；请分段写入"
+        )));
+    }
+    let terminal = require_terminal(&request.terminal)?;
+    let view = ctx.admit_exec_write(ControlOp::TerminalWrite, || {
+        Ok(ctx
+            .backend
+            .guest_exec_write(id, &terminal, request.data, &ctx.caller.client_id)?)
+    })?;
+    Ok(json!({
+        "accepted": true,
+        "operation": "terminal_write",
+        "terminal": exec_terminal_json(&view),
+        "next": "写入已受理并入队；执行结果用 terminal_read 确认",
+    }))
+}
+
+/// 关闭/取消自己创建的终端；取消动作入队后由来宾停掉进程。
+fn terminal_close(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::TerminalCloseArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    let terminal = require_terminal(&request.terminal)?;
+    let view = ctx.admit_exec_write(ControlOp::TerminalClose, || {
+        Ok(ctx
+            .backend
+            .guest_exec_cancel(id, &terminal, &ctx.caller.client_id)?)
+    })?;
+    Ok(json!({
+        "accepted": true,
+        "operation": "terminal_close",
+        "terminal": exec_terminal_json(&view),
+    }))
+}
+
+/// 读取终端：带 `terminal` 读输出与状态；不带时列出终端与最近审计（只读）。
+fn terminal_read(ctx: &DispatchContext, args: Value) -> Result<Value, ControlError> {
+    let request: args::TerminalReadArgs = args::decode(args)?;
+    let id = parse_machine_id(&request.vm_id)?;
+    let status = ctx.backend.guest_exec_status(id)?;
+    match request.terminal {
+        Some(raw) => {
+            let terminal = require_terminal(&raw)?;
+            let view = status
+                .terminals
+                .iter()
+                .find(|candidate| candidate.terminal == terminal)
+                .cloned()
+                .ok_or_else(|| {
+                    ControlError::new(
+                        codes::INVALID_REQUEST,
+                        "终端不存在或已被历史淘汰；不带 terminal 调用 terminal_read 查看当前终端",
+                    )
+                })?;
+            let chunks = request
+                .max_chunks
+                .unwrap_or(1)
+                .clamp(1, MAX_TERMINAL_READ_CHUNKS as u32) as usize;
+            let output = ctx.backend.guest_exec_read(
+                id,
+                &terminal,
+                request.after_seq.unwrap_or(0),
+                chunks,
+            )?;
+            Ok(json!({
+                "terminal": exec_terminal_json(&view),
+                "output": exec_output_json(&output),
+            }))
+        }
+        None => {
+            let audit = ctx.backend.guest_exec_audit(id, 16)?;
+            Ok(json!({
+                "exec": exec_status_json(&status),
+                "terminals": status.terminals.iter().map(exec_terminal_json).collect::<Vec<_>>(),
+                "audit": audit.iter().map(exec_audit_json).collect::<Vec<_>>(),
+            }))
+        }
+    }
+}
+
+/// 终端标识必须是 UUID；其它形状在触达适配器前拒绝。
+fn require_terminal(raw: &str) -> Result<String, ControlError> {
+    let parsed = uuid::Uuid::parse_str(raw.trim())
+        .map_err(|_| ControlError::invalid("terminal 必须是 UUID（terminal_create 返回值）"))?;
+    Ok(parsed.to_string())
+}
+
+/// 终端视图：程序、参数、标签、工作目录都已由适配器/规则层脱敏。
+fn exec_terminal_json(view: &GuestExecTerminal) -> Value {
+    json!({
+        "terminal": view.terminal,
+        "session_id": view.session_id,
+        "host_generation": view.host_generation,
+        "owner": view.owner,
+        "program": view.program,
+        "args": view.args,
+        "cwd": view.cwd,
+        "label": view.label,
+        "mode": view.mode.as_str(),
+        "state": view.phase.as_str(),
+        "code": view.code,
+        "exit_code": view.exit_code,
+        "created_at": view.created_at.millis(),
+        "started_at": view.started_at.map(|at| at.millis()),
+        "ended_at": view.ended_at.map(|at| at.millis()),
+        "deadline_at": view.deadline_at.map(|at| at.millis()),
+        "stdout_bytes": view.stdout_bytes,
+        "stderr_bytes": view.stderr_bytes,
+        "truncated": view.truncated,
+        "encoding_recovered": view.encoding_recovered,
+        "finished": view.finished(),
+        "succeeded": view.succeeded(),
+    })
+}
+
+/// 执行结果：只有终态才存在；`succeeded` 只在正常退出且码 0、未截断时为真。
+fn exec_result_json(view: &GuestExecTerminal) -> Option<Value> {
+    if !view.finished() {
+        return None;
+    }
+    Some(json!({
+        "finished": true,
+        "state": view.phase.as_str(),
+        "code": view.code,
+        "exit_code": view.exit_code,
+        "succeeded": view.succeeded(),
+        "truncated": view.truncated,
+        "encoding_recovered": view.encoding_recovered,
+        "stdout_bytes": view.stdout_bytes,
+        "stderr_bytes": view.stderr_bytes,
+    }))
+}
+
+/// 执行面状态。
+fn exec_status_json(status: &GuestExecStatus) -> Value {
+    json!({
+        "enabled": status.enabled,
+        "connected": status.connected,
+        "session_id": status.session_id,
+        "host_generation": status.host_generation,
+        "taken_over": status.taken_over,
+        "live": status.live,
+        "queued": status.queued,
+        "last_error": status.last_error.as_ref().map(|failure| json!({
+            "code": failure.code,
+            "action": failure.action,
+            "at": failure.at.millis(),
+        })),
+    })
+}
+
+/// 增量输出页。
+fn exec_output_json(output: &GuestExecOutput) -> Value {
+    json!({
+        "terminal": output.terminal,
+        "chunks": output.chunks.iter().map(|chunk| json!({
+            "seq": chunk.seq,
+            "stream": chunk.stream,
+            "data": chunk.data,
+        })).collect::<Vec<_>>(),
+        "next_seq": output.next_seq,
+        "finished": output.finished,
+        "truncated": output.truncated,
+    })
+}
+
+/// 审计条目（已脱敏）。
+fn exec_audit_json(entry: &taovm_application::GuestExecAuditEntry) -> Value {
+    json!({
+        "audit_id": entry.audit_id,
+        "terminal": entry.terminal,
+        "owner": entry.owner,
+        "program": entry.program,
+        "args": entry.args,
+        "cwd": entry.cwd,
+        "label": entry.label,
+        "mode": entry.mode.as_str(),
+        "state": entry.phase.as_str(),
+        "code": entry.code,
+        "exit_code": entry.exit_code,
+        "created_at": entry.created_at.millis(),
+        "updated_at": entry.updated_at.millis(),
+        "stdout_bytes": entry.stdout_bytes,
+        "stderr_bytes": entry.stderr_bytes,
+        "truncated": entry.truncated,
+    })
 }
 
 /// 把五个键鼠请求字段变成一条结构化命令。
@@ -1670,15 +2023,68 @@ fn authorization_json(ctx: &DispatchContext) -> Value {
     })
 }
 
+/// 当前是否至少有一台机器存在已连接且已协商 `guest_exec` 的执行面。
+///
+/// 为什么发现清单不能只看控制入口开关与 `paused`：`available_now=true` 是调用方
+/// 判断“下一步能否直接调用”的依据；没有 Tools 会话或来宾未协商 `guest_exec` 时，
+/// 写类调用会分别得到 `exec_not_connected` / `exec_capability_missing`，此时继续
+/// 报 true 属于误导。`GuestExecStatus.connected` 只在宿主握手把执行面围栅绑定
+/// 成功后才为真（未协商时同样是 false 并带 `last_error`），`enabled` 排除未配置
+/// 执行面的后端；`taken_over` 为真时拒绝新提交，所以可写还要求未接管。
+///
+/// 返回值是（只读可用，可写可用）：`terminal_read` 在接管期间仍允许，但需要
+/// 执行面已连接；写类操作需要已连接且未被接管。读取机器或状态失败一律按不可用
+/// 处理，不向调用方虚报可用，也不改变现有 `WorkbenchBackend` 接口。
+fn exec_availability(ctx: &DispatchContext) -> (bool, bool) {
+    let Ok(list) = ctx.backend.list_machines() else {
+        return (false, false);
+    };
+    let mut connected = false;
+    let mut writable = false;
+    for machine in &list.machines {
+        let Ok(status) = ctx.backend.guest_exec_status(machine.id()) else {
+            continue;
+        };
+        if status.enabled && status.connected {
+            connected = true;
+            if !status.taken_over {
+                writable = true;
+            }
+        }
+        if connected && writable {
+            break;
+        }
+    }
+    (connected, writable)
+}
+
 /// Operation catalogue with availability computed from the current gates, so a
 /// client can explain a refusal without guessing.
+///
+/// `guest_exec`/`terminal_*` 的 `available_now` 还会核对至少一台机器的执行面已
+/// 连接且协商了 `guest_exec`（见 [`exec_availability`]），避免未连接 Tools 或
+/// 未协商能力时虚报可执行；具体调用仍按 `vm_id` 校验运行态、允许列表与终端归属。
 fn capability_json(ctx: &DispatchContext) -> Value {
     let paused = ctx.paused;
     let enabled = ctx.enabled;
+    let (exec_connected, exec_writable) = if enabled {
+        exec_availability(ctx)
+    } else {
+        (false, false)
+    };
     Value::Array(
         ControlOp::ALL
             .iter()
             .map(|op| {
+                let gate_available = enabled && (!paused || op.allowed_while_paused());
+                let available_now = match *op {
+                    ControlOp::GuestExec
+                    | ControlOp::TerminalCreate
+                    | ControlOp::TerminalWrite
+                    | ControlOp::TerminalClose => enabled && !paused && exec_writable,
+                    ControlOp::TerminalRead => enabled && exec_connected,
+                    _ => gate_available,
+                };
                 json!({
                     "op": op.wire(),
                     "summary": op.summary(),
@@ -1686,7 +2092,7 @@ fn capability_json(ctx: &DispatchContext) -> Value {
                     "needs_user_confirmation": op.needs_user_confirmation(),
                     // The entry must be enabled and, while the user holds control,
                     // only reads (plus an explicit release) are available.
-                    "available_now": enabled && (!paused || op.allowed_while_paused()),
+                    "available_now": available_now,
                 })
             })
             .collect(),

@@ -3,12 +3,14 @@
 //! Detail pages beyond the overview: snapshots, activity, host interop,
 //! image library and task center. They only render snapshots and limitations.
 
+use super::super::interop::refresh_exec_disclosure;
 use super::super::snapshots;
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, now};
 use crate::{components, model};
 use ::gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div, px};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -895,6 +897,8 @@ impl Workbench {
                 let restart_id = request.request_id.clone();
                 let remaining_seconds = refresh_countdown(&request, now());
                 let expired = remaining_seconds == 0;
+                let exec_disclosure = refresh_exec_disclosure(&request);
+                let exec_acknowledged = self.interop_refresh_exec_acknowledged(&request);
                 let mut pending_card = v_flex()
                     .p_4()
                     .gap_2()
@@ -910,6 +914,52 @@ impl Workbench {
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
                             .child("下方 6 位单次会话确认码只在发起请求的来宾进程内存、交互终端/系统界面与这里出现；TaoVM 不把它写入文件、事件或日志。若来宾是后台代理且没有可用交互终端，它不会显示代码，此时只在你确认请求来自预期来宾程序时允许。注意：TaoVM 无法区分同一来宾用户下的所有进程，同一用户的另一个进程也可能先发起请求并让你看到它自己的新码；只批准你正在等待的那次接入。"),
+                    )
+                    .child(components::info_row(
+                        cx,
+                        "本次协商能力",
+                        exec_disclosure.capabilities_line.clone(),
+                        true,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "命令执行能力",
+                        exec_disclosure.exec_summary.clone(),
+                        false,
+                    ))
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .p_3()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if exec_disclosure.negotiated {
+                                cx.theme().warning.alpha(0.45)
+                            } else {
+                                cx.theme().border
+                            })
+                            .bg(if exec_disclosure.negotiated {
+                                cx.theme().warning.alpha(0.08)
+                            } else {
+                                cx.theme().muted
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .text_color(if exec_disclosure.negotiated {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(exec_disclosure.exec_summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(exec_disclosure.exec_detail.clone()),
+                            ),
                     )
                     .child(components::info_row(
                         cx,
@@ -953,6 +1003,22 @@ impl Workbench {
                         },
                         false,
                     ));
+                if exec_disclosure.negotiated && !request.approved && !expired {
+                    let ack_id = request.request_id.clone();
+                    pending_card = pending_card.child(
+                        Button::new("interop-refresh-exec-ack")
+                            .ghost()
+                            .compact()
+                            .selected(exec_acknowledged)
+                            .label(format!(
+                                "{} 我已知晓本次续接包含命令执行能力及风险",
+                                if exec_acknowledged { "☑" } else { "☐" }
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.interop_toggle_refresh_exec_ack(ack_id.clone(), cx)
+                            })),
+                    );
+                }
                 if pending_poll_paused && !expired {
                     pending_card = pending_card.child(
                         div()
@@ -971,7 +1037,11 @@ impl Workbench {
                         div()
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
-                            .child("已允许，等待设备在同一条活跃连接上领取结果…（批准只在本代次内有效）"),
+                            .child(if exec_disclosure.negotiated {
+                                "已允许（含命令执行），等待设备在同一条活跃连接上领取结果…（批准只在本代次内有效）"
+                            } else {
+                                "已允许（不含命令执行），等待设备在同一条活跃连接上领取结果…（批准只在本代次内有效）"
+                            }),
                     );
                 } else {
                     pending_card = pending_card.child(
@@ -981,8 +1051,8 @@ impl Workbench {
                                 Button::new("interop-approve-refresh")
                                     .secondary()
                                     .small()
-                                    .label("允许接入")
-                                    .disabled(busy || !request.confirmed)
+                                    .label(exec_disclosure.approval_label)
+                                    .disabled(busy || !request.confirmed || !exec_acknowledged)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.interop_approve_refresh(approve_id.clone(), cx)
                                     })),

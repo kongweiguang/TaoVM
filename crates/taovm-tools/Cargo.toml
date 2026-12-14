@@ -15,6 +15,8 @@ publish.workspace = true
 
 [dependencies]
 guest-protocol.workspace = true
+# 来宾命令/终端生命周期的规则层；真实执行器就在本包里，宿主没有实现。
+taovm-guest-exec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 taovm-secure-store.workspace = true
@@ -28,6 +30,9 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# 单元测试里的来宾“进程”只能是脚本化固定夹具：只对已登记命令返回固定输出，
+# 真正派生进程的 SystemRunner 在测试构建里直接拒绝。
+taovm-guest-exec = { workspace = true, features = ["test-runner"] }
 
 [features]
 # 仅在开发/测试时可开启：引入 `guest-protocol` 的测试专用文件存储。

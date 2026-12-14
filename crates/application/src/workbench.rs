@@ -24,7 +24,10 @@ use crate::apps::{
 };
 use crate::cancel::CancelToken;
 use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
-use crate::guest::{GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult};
+use crate::guest::{
+    GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal,
+    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult,
+};
 use crate::host::{HostProbeRequest, HostReport};
 use crate::image::{
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibraryView, ImageRecord,
@@ -1906,6 +1909,92 @@ pub trait WorkbenchBackend: Send + Sync {
             "当前后端没有启用文本剪贴板",
         ))
     }
+    /// 来宾执行面状态；未启用执行面的后端返回 `GuestExecStatus::disabled()`。
+    fn guest_exec_status(&self, _id: MachineId) -> Result<GuestExecStatus, ServiceError> {
+        Ok(GuestExecStatus::disabled())
+    }
+
+    /// 受理一条属于 `owner`（已配对客户端）的结构化命令。
+    ///
+    /// 只表示已受理；调用方必须再用 `guest_exec_read` 或状态查询确认执行结果。
+    fn guest_exec_submit(
+        &self,
+        _id: MachineId,
+        _request: GuestExecRequest,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        Err(exec_backend_unavailable())
+    }
+
+    /// 写入终端 stdin；只有创建者可以写。
+    fn guest_exec_write(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _data: String,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        Err(exec_backend_unavailable())
+    }
+
+    /// 关闭终端 stdin；只有创建者可以关。
+    fn guest_exec_close_input(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        Err(exec_backend_unavailable())
+    }
+
+    /// 取消/关闭终端；只有创建者可以取消。
+    fn guest_exec_cancel(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _owner: &str,
+    ) -> Result<GuestExecTerminal, ServiceError> {
+        Err(exec_backend_unavailable())
+    }
+
+    /// 增量读取终端输出；只读。
+    fn guest_exec_read(
+        &self,
+        _id: MachineId,
+        _terminal: &str,
+        _after_seq: u64,
+        _max_chunks: usize,
+    ) -> Result<GuestExecOutput, ServiceError> {
+        Err(exec_backend_unavailable())
+    }
+
+    /// 最近的执行审计（已脱敏）；只读。
+    fn guest_exec_audit(
+        &self,
+        _id: MachineId,
+        _limit: usize,
+    ) -> Result<Vec<GuestExecAuditEntry>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    /// 停掉某客户端的在跑终端（撤销授权/关闭入口时用）；`None` 停全部。
+    ///
+    /// 只取消失去授权的终端，**不**置“用户接管”态：disable/revoke all 之后重新启用
+    /// 或重新配对，AI 仍可提交命令；只有 [`Self::guest_exec_takeover`] 会置位阻断。
+    fn guest_exec_stop_client(&self, _owner: Option<&str>) -> usize {
+        0
+    }
+
+    /// 用户级一键接管（跨所有运行中且启用 Tools 的机器）：终端置 `taken_over`
+    /// 并阻止新提交，直到 `guest_exec_resume_all`。
+    fn guest_exec_takeover(&self) -> usize {
+        0
+    }
+
+    /// 恢复所有机器上由用户接管造成的执行面阻断；返回恢复的机器数。
+    fn guest_exec_resume_all(&self) -> usize {
+        0
+    }
 
     /// 独立的系统锁屏/解锁探测；返回状态是否变化，供界面刷新快照。
     fn guest_text_session_tick(&self) -> Result<bool, ServiceError> {
@@ -1923,6 +2012,14 @@ fn apps_not_supported() -> ServiceError {
     .with_hint("使用 TaoVM 工作台并接入 macOS 应用助手后再试")
 }
 
+/// 后端没有实现执行面时的统一拒绝。
+fn exec_backend_unavailable() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::GuestChannelUnavailable,
+        "当前后端没有启用来宾命令执行面",
+    )
+    .with_hint("来宾命令需要 TaoVM Tools 已配对并建立已认证会话")
+}
 #[cfg(test)]
 mod tests {
     use super::*;

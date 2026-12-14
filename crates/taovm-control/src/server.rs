@@ -18,7 +18,9 @@
 //! implementation cannot drift.
 
 use crate::{
-    ConsoleCommand, codes,
+    ConsoleCommand,
+    admission::ControlPolicy,
+    codes,
     dispatch::{Caller, DispatchContext, dispatch},
     pipe::{self, PipeServer},
     registry::{ClientRecord, ClientRegistry, now_ms},
@@ -164,15 +166,11 @@ struct Shared {
     backend: Arc<dyn WorkbenchBackend>,
     registry: Arc<Mutex<ClientRegistry>>,
     pairing: Mutex<PairingState>,
-    paused: Mutex<bool>,
-    /// Whether the local control entry is open.
+    /// 入口开关、接管标志与执行面写入共用的 FIFO 策略闸门。
     ///
-    /// Closed on every host start: running the manager is not the same as
-    /// enabling AI control, and the plan requires the user to enable it explicitly
-    /// before the first pairing. A closed entry refuses every connection with
-    /// `AI_CONTROL_STOPPED`, including pairing, so "default closed" is real rather
-    /// than a UI-only hint.
-    enabled: Mutex<bool>,
+    /// 关闭入口默认值、控制台变更与执行面提交都在同一把闸门下有序化，避免
+    /// 撤销/禁用/接管扫描结束后又被并发请求投递新命令。
+    policy: Arc<ControlPolicy>,
     inflight: Mutex<Vec<InFlight>>,
     probe_gate: Arc<Semaphore>,
     /// 控制台观察与唯一键鼠写入权。与桌面窗口共用 P10 的唯一 QMP 会话。
@@ -202,25 +200,23 @@ impl Shared {
 
     /// Whether the user has taken over control.
     fn is_paused(&self) -> bool {
-        self.paused.lock().map(|value| *value).unwrap_or(false)
+        self.policy.is_paused()
     }
 
     /// Whether the control entry is open. A poisoned lock counts as closed: the
     /// safe answer is always "refuse", never "allow".
     fn is_enabled(&self) -> bool {
-        self.enabled.lock().map(|value| *value).unwrap_or(false)
+        self.policy.is_enabled()
     }
 
     /// Open or close the control entry and return the previous value.
     fn set_enabled(&self, enabled: bool) -> bool {
-        match self.enabled.lock() {
-            Ok(mut value) => {
-                let previous = *value;
-                *value = enabled;
-                previous
-            }
-            Err(_) => false,
-        }
+        self.policy.set_enabled(enabled)
+    }
+
+    /// 切换用户接管标志并返回此前值；调用方必须持有策略闸门。
+    fn set_paused(&self, paused: bool) -> bool {
+        self.policy.set_paused(paused)
     }
 
     /// Registry lookup used for per-request authorization checks.
@@ -290,6 +286,11 @@ impl Shared {
     /// 共享同一条请求的其他客户端仍应看到窗口。
     ///
     /// 返回（被置位的请求数，被置位的后台工作数）。
+    ///
+    /// 约束：调用方必须已持有 [`ControlPolicy::lock_gate`] 的凭证，且状态变更
+    /// （入口关闭/撤销/接管）在同一临界区内先于本函数完成。这样扫描与执行面
+    /// 提交/写入互斥有序：没有请求能在扫描结束后才触达后端，扫描也不会漏掉
+    /// 先前已进入后端的提交。
     fn stop_control_work(&self, client: Option<&str>) -> (usize, usize) {
         let cancelled = match client {
             Some(id) => self.cancel_client_inflight(id),
@@ -300,6 +301,11 @@ impl Shared {
             Some(id) => stopped += self.backend.apps_stop_host_windows_for(id),
             None => stopped += self.backend.apps_stop_host_windows(),
         }
+        // P16：停止在跑的来宾命令终端。`None`（关闭入口/全部撤销/关停）停全部，
+        // 单个客户端撤销只停它自己创建的终端，不误伤其他客户端正在观察的终端。
+        // 这里只取消终端、不置“用户接管”：disable→enable 或 revoke all→重新配对后，
+        // AI 必须能继续提交命令；真正的用户接管走 `guest_exec_takeover`。
+        stopped += self.backend.guest_exec_stop_client(client);
         (cancelled, stopped)
     }
 
@@ -470,8 +476,7 @@ impl ManagerHost {
             backend,
             registry: Arc::new(Mutex::new(registry)),
             pairing: Mutex::new(PairingState::Idle),
-            paused: Mutex::new(false),
-            enabled: Mutex::new(false),
+            policy: Arc::new(ControlPolicy::new()),
             inflight: Mutex::new(Vec::new()),
             probe_gate: Arc::new(Semaphore::new(1)),
             screen,
@@ -627,16 +632,23 @@ impl ManagerHost {
         let _ = reaper.await;
         // Cancel in-flight requests AND accepted background snapshots so a write
         // stops before it commits. Their tasks may still be finishing; they are
-        // not awaited here.
-        let (cancelled, stopped) = shared.stop_control_work(None);
+        // not awaited here. 关闭通道也走策略闸门并先关入口：与执行面提交/写入
+        // 线性化，防止关闭扫描后仍有已通过检查的请求投递新命令。
+        let (cancelled, stopped, released) = {
+            let gate = shared.policy.lock_gate();
+            shared.set_enabled(false);
+            let (cancelled, stopped) = shared.stop_control_work(None);
+            // 通道关闭后不可能再有人带着合法令牌输入，所以把键鼠写入权交回给用户。
+            shared.screen.begin_stop();
+            let released = shared.screen.release_every();
+            drop(gate);
+            (cancelled, stopped, released)
+        };
         if cancelled > 0 || stopped > 0 {
             shared.say(format!(
                 "已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照（写入在提交前停止）"
             ));
         }
-        // 通道关闭后不可能再有人带着合法令牌输入，所以把键鼠写入权交回给用户。
-        shared.screen.begin_stop();
-        let released = shared.screen.release_every();
         shared.report_release("关闭控制通道", &released);
         if shared.connections.load(Ordering::SeqCst) > 0 {
             shared.say("仍有连接未结束：立即关闭通道，客户端会看到通道已关闭");
@@ -889,7 +901,9 @@ impl HostConsole {
     /// Nothing is persisted: a later host start is closed again, so a forgotten
     /// `enable` cannot leave the AI entry open across sessions.
     pub fn enable(&self) -> String {
+        let gate = self.shared.policy.lock_gate();
         let was_enabled = self.shared.set_enabled(true);
+        drop(gate);
         let text = if was_enabled {
             "AI 控制入口已经启用（无需重复操作）".to_owned()
         } else {
@@ -902,12 +916,16 @@ impl HostConsole {
     /// Close the control entry, cancelling in-flight work. Existing grants stay
     /// on disk but cannot be used until the user enables the entry again.
     pub fn disable(&self) -> String {
+        // 关闭入口与停止扫描在策略闸门内完成；与执行面提交/写入线性化，
+        // 防止禁用扫描结束后仍有早先通过检查的请求把命令投递进后端。
+        let gate = self.shared.policy.lock_gate();
         let was_enabled = self.shared.set_enabled(false);
         // 入口关闭等同于用户收回 AI 控制：先作废进行中的取权轮次，再交回键鼠，
         // 不能只关入口而把按住的键留在来宾里。
         self.shared.screen.begin_stop();
         let released = self.shared.screen.release_every();
         let (cancelled, stopped) = self.shared.stop_control_work(None);
+        drop(gate);
         let text = if was_enabled {
             format!(
                 "AI 控制入口已关闭；已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照（写入在提交前停止）"
@@ -946,12 +964,33 @@ impl HostConsole {
     /// Shared revocation implementation. The second value is the exact user
     /// text; the flag says whether the grant file was actually replaced.
     fn revoke_outcome(&self, target: &str) -> (bool, String) {
-        let removed_ids = match self.shared.registry.lock() {
+        // 撤销登记与停止扫描必须在同一策略闸门内完成；否则已经通过请求级
+        // 授权的并发提交可能在扫描结束后才落到后端，留下撤销后的新执行/终端。
+        let gate = self.shared.policy.lock_gate();
+        enum Removal {
+            All(usize),
+            Single(String),
+        }
+        let removal = match self.shared.registry.lock() {
             Ok(mut registry) => {
                 if target == "all" {
                     match registry.revoke_all() {
                         Ok(0) => return (false, "当前没有已配对客户端".to_owned()),
-                        Ok(count) => return (true, self.after_revoke(None, count)),
+                        Ok(count) => Removal::All(count),
+                        Err(error) => {
+                            return (
+                                false,
+                                format!(
+                                    "撤销失败，授权未被修改（内存与磁盘保持一致）：{}",
+                                    error.render()
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    match registry.revoke(target) {
+                        Ok(true) => Removal::Single(target.to_owned()),
+                        Ok(false) => return (false, format!("没有找到客户端 {target}")),
                         Err(error) => {
                             return (
                                 false,
@@ -963,23 +1002,15 @@ impl HostConsole {
                         }
                     }
                 }
-                match registry.revoke(target) {
-                    Ok(true) => vec![target.to_owned()],
-                    Ok(false) => return (false, format!("没有找到客户端 {target}")),
-                    Err(error) => {
-                        return (
-                            false,
-                            format!(
-                                "撤销失败，授权未被修改（内存与磁盘保持一致）：{}",
-                                error.render()
-                            ),
-                        );
-                    }
-                }
             }
             Err(_) => return (false, "授权状态不可用，请重启管理器".to_owned()),
         };
-        (true, self.after_revoke(Some(&removed_ids), 1))
+        let message = match removal {
+            Removal::All(count) => self.after_revoke(None, count),
+            Removal::Single(id) => self.after_revoke(Some(&[id]), 1),
+        };
+        drop(gate);
+        (true, message)
     }
 
     /// Shared post-revoke step: cancel the affected requests, hand back the
@@ -1019,14 +1050,20 @@ impl HostConsole {
     /// Pause AI writes, hand back the keyboard/mouse writer lease, stop accepted
     /// background snapshots and cancel in-flight requests (the user takes over).
     pub fn takeover(&self) -> String {
-        if let Ok(mut paused) = self.shared.paused.lock() {
-            *paused = true;
-        }
+        // 接管标志、执行面接管与停止扫描同处策略闸门内：提交/写入要么先完成
+        // 并被接管扫描收走，要么在闸门外看到暂停/接管状态而被拒。
+        let gate = self.shared.policy.lock_gate();
+        self.shared.set_paused(true);
         // 接管必须立即交回键鼠：用户接下来要自己操作，来宾里残留的按下状态会
         // 直接干扰他。所以先作废进行中的取权轮次，再做释放。
         self.shared.screen.begin_stop();
         let released = self.shared.screen.release_every();
+        // P16：先把执行面置为“已接管”并把在跑终端置 `taken_over`，再统一取消在途
+        // 请求/后台快照。必须在 `stop_control_work` 之前：后者只取消不置位，
+        // 若反过来先取消，终端会停在 `cancelled` 而不是 `taken_over`。
+        let _held = self.shared.backend.guest_exec_takeover();
         let (cancelled, stopped) = self.shared.stop_control_work(None);
+        drop(gate);
         let text = format!(
             "已接管控制：AI 写入动作暂停，已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照（写入在提交前停止）；读取、截图与停止自己受理的任务仍可用"
         );
@@ -1037,10 +1074,21 @@ impl HostConsole {
 
     /// Resume AI writes after a takeover.
     pub fn resume_control(&self) -> String {
-        if let Ok(mut paused) = self.shared.paused.lock() {
-            *paused = false;
-        }
-        let text = "已恢复 AI 控制（授权范围保持不变）".to_owned();
+        // 恢复控制与解除执行面接管态同处策略闸门，避免恢复瞬间的提交看到
+        // “已恢复但执行面仍 taken_over”或相反的半状态。
+        let gate = self.shared.policy.lock_gate();
+        self.shared.set_paused(false);
+        // 同步解除执行面的接管阻断：否则用户恢复控制后 AI 仍然不能提交命令，
+        // 两层“已接管”状态就会不一致。
+        let resumed = self.shared.backend.guest_exec_resume_all();
+        drop(gate);
+        let text = if resumed > 0 {
+            format!(
+                "已恢复 AI 控制（授权范围保持不变；已解除 {resumed} 台虚拟机的来宾命令接管阻断）"
+            )
+        } else {
+            "已恢复 AI 控制（授权范围保持不变）".to_owned()
+        };
         self.shared.say(&text);
         text
     }
@@ -2271,6 +2319,7 @@ where
         enabled: shared.is_enabled(),
         paused: shared.is_paused(),
         probe_gate: shared.probe_gate.clone(),
+        policy: shared.policy.clone(),
     };
 
     let work = tokio::task::spawn_blocking(move || dispatch(operation, args, &context));

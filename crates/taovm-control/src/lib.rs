@@ -38,6 +38,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod admission;
 pub mod args;
 pub mod client;
 pub mod console;

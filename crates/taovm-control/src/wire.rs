@@ -388,12 +388,19 @@ pub enum ControlOp {
     AppAttach,
     WindowList,
     WindowFocus,
+    // P16 来宾命令与终端。命令只在已配对的 Tools 会话上、按宿主允许列表执行；
+    // 宿主不执行命令，也不提权。
+    GuestExec,
+    TerminalCreate,
+    TerminalWrite,
+    TerminalRead,
+    TerminalClose,
 }
 
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 41] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -430,6 +437,11 @@ impl ControlOp {
         Self::AppAttach,
         Self::WindowList,
         Self::WindowFocus,
+        Self::GuestExec,
+        Self::TerminalCreate,
+        Self::TerminalWrite,
+        Self::TerminalRead,
+        Self::TerminalClose,
     ];
 
     /// Wire name. These names are also the MCP tool names and the CLI verbs.
@@ -471,6 +483,11 @@ impl ControlOp {
             Self::AppAttach => "app_attach",
             Self::WindowList => "window_list",
             Self::WindowFocus => "window_focus",
+            Self::GuestExec => "guest_exec",
+            Self::TerminalCreate => "terminal_create",
+            Self::TerminalWrite => "terminal_write",
+            Self::TerminalRead => "terminal_read",
+            Self::TerminalClose => "terminal_close",
         }
     }
 
@@ -505,6 +522,9 @@ impl ControlOp {
                 // 附着与聚焦会改变宿主窗口，属于写类动作。
                 | Self::AppList
                 | Self::WindowList
+                // 终端列表与输出只读：用户接管后 AI 仍可以看已经发生了什么，
+                // 但不能提交、写入或关闭终端。
+                | Self::TerminalRead
         )
     }
 
@@ -623,6 +643,21 @@ impl ControlOp {
                 "列出代理窗口、展示状态与焦点（只读；区分已受理/已展示/已过期/失败）"
             }
             Self::WindowFocus => "聚焦一个已存在的代理窗口并交接输入焦点；窗口不存在时拒绝，不新建",
+            Self::GuestExec => {
+                "在来宾中执行一条结构化命令（程序 + 参数，不经 shell；仅宿主允许列表内的普通账户程序）。accepted 只表示已受理，result/succeeded 才表示执行结果"
+            }
+            Self::TerminalCreate => {
+                "创建交互终端并启动一个结构化程序（终端模式，可写 stdin）；accepted 只表示已受理，用 terminal_read 读取输出与最终状态"
+            }
+            Self::TerminalWrite => {
+                "向自己创建的终端 stdin 写入一段 UTF-8 文本（单次上限 8 KiB）；其他客户端的终端只能观察"
+            }
+            Self::TerminalRead => {
+                "只读：读取终端状态与输出（增量分块），省略 terminal 时列出终端与最近审计"
+            }
+            Self::TerminalClose => {
+                "关闭/取消自己创建的终端并让来宾停掉对应进程；其他客户端的终端不能关闭"
+            }
         }
     }
 }
@@ -631,7 +666,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 19] = [
+pub const WITHHELD_OPS: [(&str, &str); 18] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -651,10 +686,6 @@ pub const WITHHELD_OPS: [(&str, &str); 19] = [
     (
         "share_mount",
         "新增宿主共享目录必须由用户单独确认，控制通道不提供",
-    ),
-    (
-        "guest_exec",
-        "任意来宾命令需要 Tools 与配对通道（P16），当前不提供",
     ),
     ("file_read", "任意宿主或来宾文件读写不开放，当前不提供"),
     (

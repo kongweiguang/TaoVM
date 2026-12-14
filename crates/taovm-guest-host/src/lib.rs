@@ -132,6 +132,15 @@ use taovm_transfer_session::{
 };
 use uuid::Uuid;
 
+pub use taovm_guest_exec::{
+    AuditEntry, ExecMode, ExecPolicy, ExecRequest, OutputChunk, OutputPage, OutputStream,
+    TerminalPhase, TerminalView,
+};
+
+mod exec;
+
+pub use exec::{ExecFailureView, ExecSettings, ExecStatusView, HostExecPlane, is_exec_payload};
+
 /// 监听准入：限制 TLS 完成前的并发连接数与线程数。
 ///
 /// 设计取舍：
@@ -261,6 +270,8 @@ pub struct GuestChannelSettings {
     /// 只启用规则与数据面；具体哪个宿主目录可访问仍由调用方传入的
     /// [`ShareRecord`] 决定，缺省不共享任何目录。
     pub shares: Option<ShareServiceSettings>,
+    /// 可选的来宾命令配置；缺省表示宿主不声明 `guest_exec`，也不接受执行帧。
+    pub exec: Option<ExecSettings>,
 }
 
 /// 共享目录数据面的本地设置。
@@ -327,12 +338,22 @@ impl GuestChannelSettings {
             policy: ChannelPolicy::DEFAULT,
             text_sync: None,
             shares: None,
+            exec: None,
         }
     }
 
     /// 显式启用文本同步；只有真实适配器就绪时才建议调用。
     pub fn with_text_sync(mut self, text_sync: TextSyncSettings) -> Self {
         self.text_sync = Some(text_sync);
+        self
+    }
+
+    /// 显式启用来宾命令；允许列表就是这里给的策略，空列表等于拒绝一切。
+    ///
+    /// 不提供“默认允许常用程序”的便利方法：来宾命令能在用户账户下读写文件，
+    /// 允许哪些程序必须由用户/装配层明确列出。
+    pub fn with_exec(mut self, exec: ExecSettings) -> Self {
+        self.exec = Some(exec);
         self
     }
 
@@ -642,6 +663,27 @@ impl GuestHostError {
             .with_hint("确认虚拟机已聚焦、未锁屏、已授权系统剪贴板并已建立数据会话")
     }
 
+    /// 执行面拒绝或失败。
+    ///
+    /// 原因码保持命令规则层的稳定值（`exec_*`），但这里统一归类为 `exec_rejected`：
+    /// 界面/CLI 用同一类错误就能把用户的注意力导向“哪一条命令被拒”，
+    /// 具体原因从消息与 `hint` 里看。
+    pub fn exec_rejected(code: &str) -> Self {
+        Self::new("exec_rejected", format!("来宾命令被拒绝：{code}"))
+    }
+
+    /// 执行面未启用。
+    pub fn exec_not_enabled() -> Self {
+        Self::new("exec_not_enabled", "来宾命令未启用")
+            .with_hint("在互通设置中为本机启用命令执行，并明确列出允许的程序")
+    }
+
+    /// 执行面存在，但没有已认证会话绑定。
+    pub fn exec_not_connected() -> Self {
+        Self::new("exec_not_connected", "来宾命令需要一条已建立的 Tools 会话")
+            .with_hint("等 Tools 连接完成后再试；配对本身不建立执行面")
+    }
+
     /// 文本数据面初始化失败（暂存目录、配额或适配器配置）。
     /// 共享目录数据面失败：身份失效、暂存不可写或授权集合冲突。
     pub fn share_service_failed(code: &'static str) -> Self {
@@ -897,10 +939,11 @@ impl SessionObserver for ChannelObserver {
 struct ChannelHandler<'a> {
     observer: &'a mut ChannelObserver,
     data: Option<HostDataHandler>,
+    exec: Option<exec::HostExecHandler>,
 }
 
 impl DataHandler for ChannelHandler<'_> {
-    /// 先建立数据面，再记录连接；数据面失败时不留下“已打开”的假状态。
+    /// 先建立各个数据面，再记录连接；任一数据面失败都不留下“已打开”的假状态。
     fn on_open(
         &mut self,
         context: &SessionDataContext,
@@ -908,15 +951,30 @@ impl DataHandler for ChannelHandler<'_> {
         if let Some(data) = self.data.as_mut() {
             data.on_open(context)?;
         }
+        if let Some(exec) = self.exec.as_mut() {
+            exec.on_open(context)?;
+        }
         self.observer.on_open(context);
         Ok(())
     }
 
-    /// 有数据面时交给 P13；没有时明确拒绝应用帧，不静默丢弃。
+    /// 按载荷类型分发到文本或执行数据面。
+    ///
+    /// 先看 `type` 前缀而不是“先试执行再试文本”：两个数据面都拒绝未知字段，
+    /// 试错式解析会把真实的文本请求误报成执行错误，而且让“哪个面该处理它”
+    /// 取决于解析顺序而不是契约。
     fn on_data(
         &mut self,
         payload: &serde_json::Value,
     ) -> guest_protocol::error::ProtocolResult<Option<serde_json::Value>> {
+        if is_exec_payload(payload) {
+            return match self.exec.as_mut() {
+                Some(exec) => exec.on_data(payload),
+                None => Err(ProtocolError::ProtocolViolation {
+                    reason: "guest exec is not enabled on this channel",
+                }),
+            };
+        }
         match self.data.as_mut() {
             Some(data) => data.on_data(payload),
             None => Err(ProtocolError::ProtocolViolation {
@@ -930,8 +988,23 @@ impl DataHandler for ChannelHandler<'_> {
         if let Some(data) = self.data.as_mut() {
             data.on_close();
         }
+        if let Some(exec) = self.exec.as_mut() {
+            exec.on_close();
+        }
         self.observer.on_close();
     }
+}
+
+/// 一条通道可用的数据面集合。
+///
+/// 把数据面收进一个值，而不是继续给 accept/serve 加参数：新增一个数据面时
+/// 只改这里，两个函数签名不变，也不会在克隆时漏掉某个面。
+#[derive(Clone, Default)]
+struct DataPlanes {
+    /// 文本/文件数据面。
+    text: Option<Arc<Mutex<HostTransferState>>>,
+    /// 命令与终端数据面。
+    exec: Option<HostExecPlane>,
 }
 
 /// 一台机器的通道。
@@ -962,6 +1035,10 @@ struct Channel {
     monitor: Arc<Mutex<Monitor>>,
     /// 宿主文本同步配置；始终保留，用于在未绑定/未授权时报告真实状态。
     text_settings: Option<TextSyncSettings>,
+    /// 该通道使用的执行策略；变化需要重建通道。
+    exec_policy: Option<ExecPolicy>,
+    /// 来宾命令执行面；只有显式配置时才存在。
+    exec: Option<HostExecPlane>,
     /// 文本数据面；只有启动时系统适配器已就绪才会创建。
     data: Option<Arc<Mutex<HostTransferState>>>,
     /// 本次通道使用的文本方向策略；变化需要重建通道。
@@ -1097,7 +1174,7 @@ fn serve_connection(
     tcp: TcpStream,
     stop: Arc<AtomicBool>,
     monitor: Arc<Mutex<Monitor>>,
-    data: Option<Arc<Mutex<HostTransferState>>>,
+    planes: DataPlanes,
 ) {
     let mut observer = ChannelObserver {
         monitor: Arc::clone(&monitor),
@@ -1106,7 +1183,8 @@ fn serve_connection(
     // 观察事实，应用帧按协议错误关闭。
     let mut handler = ChannelHandler {
         observer: &mut observer,
-        data: data.map(HostDataHandler::new),
+        data: planes.text.clone().map(HostDataHandler::new),
+        exec: planes.exec.clone().map(exec::HostExecHandler::new),
     };
     let result = authority.serve_with_data(tcp, stop, &mut handler);
     match result {
@@ -1561,6 +1639,146 @@ impl GuestChannelService {
             .map_err(|error| GuestHostError::text_sync_not_ready(error.code()))
     }
 
+    /// 执行面状态。
+    ///
+    /// 未配置执行面时返回 `enabled=false` 而不是错误：界面需要能展示“这台机器
+    /// 没有开启来宾命令”，而不是把“未开启”渲染成一次失败。已配置但通道未启动
+    /// 时 `enabled=true, connected=false`：能力在、只是还没有会话。
+    pub fn exec_status(&self, machine: Uuid) -> ExecStatusView {
+        let plane = lock(&self.channels)
+            .get(&machine)
+            .and_then(|channel| channel.exec.clone());
+        match plane {
+            Some(plane) => plane.status(),
+            None => ExecStatusView {
+                enabled: self.settings.exec.is_some(),
+                connected: false,
+                session_id: None,
+                host_generation: None,
+                taken_over: false,
+                queued: 0,
+                live: 0,
+                terminals: Vec::new(),
+                last_error: None,
+            },
+        }
+    }
+
+    /// 取一个终端的当前视图；终端不存在（已被淘汰/未知）时返回明确错误。
+    pub fn exec_terminal(
+        &self,
+        machine: Uuid,
+        terminal: Uuid,
+    ) -> Result<TerminalView, GuestHostError> {
+        let view = self
+            .exec_plane(machine)?
+            .view(terminal)
+            .ok_or_else(|| GuestHostError::exec_rejected("exec_unknown_terminal"))?;
+        Ok(view)
+    }
+
+    /// 取执行面；未配置或未运行时给出可区分的阻断。
+    ///
+    /// 两个错误码刻意分开：`exec_not_enabled` 是配置问题（用户需要去开开关），
+    /// `exec_not_connected` 是时序问题（等 Tools 连上）。合成一个码会让用户
+    /// 去改一个本来就对的设置。
+    fn exec_plane(&self, machine: Uuid) -> Result<HostExecPlane, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels.get(&machine).ok_or_else(|| {
+            if self.settings.exec.is_some() {
+                GuestHostError::exec_not_connected()
+            } else {
+                GuestHostError::exec_not_enabled()
+            }
+        })?;
+        channel
+            .exec
+            .clone()
+            .ok_or_else(GuestHostError::exec_not_enabled)
+    }
+
+    /// 受理一条属于 `owner`（控制面客户端 id）的结构化命令。
+    pub fn exec_submit(
+        &self,
+        machine: Uuid,
+        request: ExecRequest,
+        owner: &str,
+    ) -> Result<TerminalView, GuestHostError> {
+        self.exec_plane(machine)?.submit(request, owner)
+    }
+
+    /// 写入终端 stdin；只有创建它的客户端可以写。
+    pub fn exec_write(
+        &self,
+        machine: Uuid,
+        terminal: Uuid,
+        data: String,
+        actor: &str,
+    ) -> Result<(), GuestHostError> {
+        self.exec_plane(machine)?.write(terminal, data, actor)
+    }
+
+    /// 关闭终端 stdin；只有创建它的客户端可以关。
+    pub fn exec_close_input(
+        &self,
+        machine: Uuid,
+        terminal: Uuid,
+        actor: &str,
+    ) -> Result<(), GuestHostError> {
+        self.exec_plane(machine)?.close_input(terminal, actor)
+    }
+
+    /// 取消/关闭终端；`actor = None` 是用户级操作（接管/撤销）。
+    pub fn exec_cancel(
+        &self,
+        machine: Uuid,
+        terminal: Uuid,
+        actor: Option<&str>,
+    ) -> Result<(), GuestHostError> {
+        self.exec_plane(machine)?.cancel(terminal, actor)
+    }
+
+    /// 用户接管：立即停止在跑的终端并拒绝新的提交。
+    pub fn exec_takeover(&self, machine: Uuid) -> Result<usize, GuestHostError> {
+        self.exec_plane(machine)?.takeover()
+    }
+
+    /// 结束接管。
+    pub fn exec_resume(&self, machine: Uuid) -> Result<bool, GuestHostError> {
+        Ok(self.exec_plane(machine)?.resume())
+    }
+
+    /// 停掉指定客户端的在跑终端；`None` 是用户接管（停全部并阻止新提交）。
+    ///
+    /// 用于撤销单个客户端授权：只停它自己创建的终端，其他客户端正在观察的
+    /// 终端不受影响；用户接管才停全部。通道未启用/未运行时返回 0。
+    pub fn exec_stop_client(&self, machine: Uuid, client: Option<&str>) -> usize {
+        match self.exec_plane(machine) {
+            Ok(plane) => plane.stop_client(client),
+            Err(_) => 0,
+        }
+    }
+
+    /// 增量读取终端输出。
+    pub fn exec_output(
+        &self,
+        machine: Uuid,
+        terminal: Uuid,
+        after_seq: u64,
+        max_chunks: usize,
+    ) -> Result<OutputPage, GuestHostError> {
+        self.exec_plane(machine)?
+            .output(terminal, after_seq, max_chunks)
+    }
+
+    /// 最近的执行审计（已脱敏）。
+    pub fn exec_audit(&self, machine: Uuid, limit: usize) -> Vec<AuditEntry> {
+        match self.exec_plane(machine) {
+            Ok(plane) => plane.audit(limit),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// 离线状态：只读注册表，不绑定端口、不打开宿主权威。
     fn offline_status(&self, machine: Uuid) -> GuestHostStatus {
         let mut status = GuestHostStatus::stopped();
@@ -1656,6 +1874,7 @@ impl GuestChannelService {
             .as_ref()
             .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
         let shares_enabled = self.settings.shares.is_some();
+        let expected_exec_policy = self.settings.exec.as_ref().map(|exec| exec.policy.clone());
         let mut channels = lock(&self.channels);
         if let Some(existing) = channels.get(&machine) {
             let healthy = lock(&existing.listener_error).is_none()
@@ -1663,6 +1882,9 @@ impl GuestChannelService {
                 && existing.run_generation == binding.generation()
                 && existing.binding_digest == binding_digest
                 && existing.text_policy == expected_text_policy
+                // 执行策略变化（允许列表/限额）必须重建通道：不能让界面显示新的
+                // 允许列表、实际仍在用旧的。
+                && existing.exec_policy == expected_exec_policy
                 // 启动时未授权、现在刚授权：旧的“无数据面”通道不能复用，
                 // 否则界面永远停在 permission_required。
                 && (expected_text_policy.is_none()
@@ -1779,6 +2001,11 @@ impl GuestChannelService {
             optional.push(Capability::SharedFolders);
             optional.push(Capability::FileTransfer);
         }
+        if self.settings.exec.is_some() {
+            // 命令能力只在本机显式配置执行策略时才声明；与文本/共享能力合并成
+            // 同一份协商声明（只能调一次 `with_capabilities`）。
+            optional.push(Capability::GuestExec);
+        }
         let authority = if optional.is_empty() {
             authority
         } else {
@@ -1790,6 +2017,12 @@ impl GuestChannelService {
             Some(self.data_plane(machine, &text_policy, shares, text_ready)?)
         } else {
             None
+        };
+        // 执行面在启动时就创建：即使还没有会话，也能提前暴露策略配置错误，
+        // 而不是等到第一个命令被拒才发现允许列表写错。
+        let exec = match &self.settings.exec {
+            Some(settings) => Some(HostExecPlane::new(settings.policy.clone())?),
+            None => None,
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1809,7 +2042,10 @@ impl GuestChannelService {
             Arc::clone(&monitor),
             Arc::clone(&listener_error),
             Arc::clone(&admission),
-            data.clone(),
+            DataPlanes {
+                text: data.clone(),
+                exec: exec.clone(),
+            },
         )?;
         let channel = Channel {
             host_uuid,
@@ -1829,6 +2065,8 @@ impl GuestChannelService {
                 settings.policy = text_policy;
                 settings
             }),
+            exec_policy: expected_exec_policy,
+            exec,
             data,
             text_policy: expected_text_policy,
         };
@@ -2152,7 +2390,7 @@ fn spawn_acceptor(
     monitor: Arc<Mutex<Monitor>>,
     listener_error: Arc<Mutex<Option<String>>>,
     admission: Arc<Admission>,
-    data: Option<Arc<Mutex<HostTransferState>>>,
+    planes: DataPlanes,
 ) -> Result<JoinHandle<()>, GuestHostError> {
     thread::Builder::new()
         .name("taovm-guest-accept".to_owned())
@@ -2172,7 +2410,7 @@ fn spawn_acceptor(
                         let worker_authority = Arc::clone(&authority);
                         let worker_stop = Arc::clone(&stop);
                         let worker_monitor = Arc::clone(&monitor);
-                        let worker_data = data.clone();
+                        let worker_planes = planes.clone();
                         match thread::Builder::new()
                             .name("taovm-guest-serve".to_owned())
                             .spawn(move || {
@@ -2184,7 +2422,7 @@ fn spawn_acceptor(
                                     tcp,
                                     worker_stop,
                                     worker_monitor,
-                                    worker_data,
+                                    worker_planes,
                                 );
                             }) {
                             Ok(handle) => workers.push(handle),
@@ -2249,6 +2487,12 @@ mod tests {
         GuestTransferSession, InMemoryTextClipboard, TextSync, shared_text_clipboard,
     };
     use tempfile::TempDir;
+    // P16：来宾命令的执行器是脚本化固定夹具，绝不在宿主上派生真实进程。
+    use taovm_guest_exec::scripted::{ScriptedRunner, ScriptedScript};
+    use taovm_guest_exec::{
+        ExecDirective, ExecFence, ExecMode, ExecPolicy, ExecRequest, GuestExecHost, TerminalPhase,
+        TerminalView, encode_poll,
+    };
 
     /// 对端指纹文本；只用于断言配对记录与连接行指向同一身份。
     fn peer_fingerprint(peer: &PeerIdentity) -> String {
@@ -2379,6 +2623,7 @@ mod tests {
             },
             text_sync: None,
             shares: None,
+            exec: None,
         }
     }
 
@@ -3273,6 +3518,7 @@ mod tests {
             },
             text_sync: None,
             shares: None,
+            exec: None,
         };
         let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
         let machine = Uuid::new_v4();
@@ -4108,5 +4354,558 @@ mod tests {
         session.run_heartbeats(1).unwrap();
         assert_eq!(agent.run_credential_generation(), Some(2));
         assert!(service.status(machine).pending_refresh.is_none());
+    }
+    // ---- P16：来宾命令与终端生命周期 -------------------------------------
+
+    /// 执行策略：只允许固定测试命令，输出上限故意收紧到 64 字节，
+    /// 让截断路径在一个回环周期里就能验证。
+    fn exec_policy() -> ExecPolicy {
+        ExecPolicy::restricted(&["uname", "yes", "cat"]).with_max_output_bytes(64)
+    }
+
+    /// 固定测试命令的结构化请求。
+    fn exec_request(program: &str, args: &[&str], mode: ExecMode) -> ExecRequest {
+        ExecRequest {
+            request_id: None,
+            program: program.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_ms: Some(5_000),
+            max_output_bytes: None,
+            label: Some("回环验收".to_owned()),
+            mode,
+        }
+    }
+
+    /// 模拟来宾执行宿主：脚本化执行器只对已知固定命令返回固定输出，
+    /// 绝不派生任何进程，因此验收不会碰到宿主上的真实程序。
+    fn scripted_exec_host(session: &GuestSession) -> GuestExecHost {
+        let runner = ScriptedRunner::new()
+            .on(
+                "uname",
+                &["-a"],
+                ScriptedScript::new().stdout(b"Darwin guest 24\n").exit(0),
+            )
+            .on(
+                "yes",
+                &[],
+                ScriptedScript::new().stdout(&[b'y'; 400]).never_exits(),
+            )
+            .on("cat", &["-a"], ScriptedScript::new().echo_stdin());
+        GuestExecHost::new(
+            ExecFence::new(session.session_id(), session.host_generation())
+                .expect("fence from authenticated session"),
+            exec_policy(),
+            Box::new(runner),
+        )
+        .expect("scripted exec host")
+    }
+
+    /// 驱动一次来宾侧循环：读输出、上报确认/事件、取回并执行下一个动作。
+    ///
+    /// 与真实 Tools 的循环同形：一轮只带一个确认和一个事件，因为宿主的应答
+    /// 本身就是“下一个动作”。
+    fn exec_cycle(
+        host: &mut GuestExecHost,
+        session: &mut GuestSession,
+    ) -> Result<ExecDirective, String> {
+        host.pump(unix_ms_now());
+        let poll = host.poll();
+        let frame = encode_poll(&poll);
+        let reply = session
+            .request_data(&frame)
+            .map_err(|error| error.code().to_owned())?;
+        let directive: ExecDirective =
+            serde_json::from_value(reply).map_err(|_| "decode_failed".to_owned())?;
+        if let ExecDirective::ExecAction { action } = &directive {
+            host.apply(action, unix_ms_now());
+        }
+        Ok(directive)
+    }
+
+    /// 连跑若干轮；返回最后一轮的应答。
+    fn exec_cycles(
+        host: &mut GuestExecHost,
+        session: &mut GuestSession,
+        cycles: usize,
+    ) -> ExecDirective {
+        let mut last = ExecDirective::ExecIdle;
+        for _ in 0..cycles {
+            last = exec_cycle(host, session).expect("exec cycle must succeed");
+        }
+        last
+    }
+
+    /// 按终端标识从状态快照里取视图。
+    fn exec_view(service: &GuestChannelService, machine: Uuid, terminal: Uuid) -> TerminalView {
+        service
+            .exec_status(machine)
+            .terminals
+            .into_iter()
+            .find(|view| view.terminal == terminal)
+            .expect("terminal must be present in the snapshot")
+    }
+
+    /// 启动一台配置了执行面的通道并完成配对，返回（服务、机器、来宾客户端）。
+    fn paired_exec_channel(
+        label: &str,
+        optional: &[Capability],
+    ) -> (GuestChannelService, Uuid, GuestClient, [u8; 32]) {
+        let settings = settings(label).with_exec(ExecSettings::new(exec_policy()));
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x61u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, optional);
+        client.pair(&token_from(&offer)).unwrap();
+        (service, machine, client, secret)
+    }
+
+    /// 受信会话上的固定测试命令：结构化请求 → 开始 → 输出 → 退出 → 审计。
+    ///
+    /// 执行器是脚本化的固定夹具；这里验证的是“协议接线、开始/结束状态、
+    /// 输出分页与审计”这一整条链路，而不是真的跑了一条命令。
+    #[test]
+    fn guest_exec_runs_a_fixed_test_command_over_the_trusted_channel() {
+        let (service, machine, mut client, _) =
+            paired_exec_channel("exec-e2e", &[Capability::GuestExec]);
+        let mut session = client.open_session().unwrap();
+        assert!(
+            session
+                .capabilities()
+                .iter()
+                .any(|name| name == "guest_exec"),
+            "exec must be negotiated when the host is configured"
+        );
+        assert!(service.exec_status(machine).connected);
+        let mut host = scripted_exec_host(&session);
+
+        let view = service
+            .exec_submit(
+                machine,
+                exec_request("uname", &["-a"], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap();
+        assert_eq!(view.phase, TerminalPhase::Queued);
+        assert!(view.started_at_ms.is_none());
+
+        exec_cycles(&mut host, &mut session, 4);
+
+        let finished = exec_view(&service, machine, view.terminal);
+        assert_eq!(finished.phase, TerminalPhase::Exited);
+        assert_eq!(finished.exit_code, Some(0));
+        assert_eq!(finished.stdout_bytes, 16);
+        assert!(finished.started_at_ms.is_some());
+        assert!(finished.ended_at_ms.is_some());
+        assert!(finished.ended_at_ms >= finished.started_at_ms);
+
+        let page = service.exec_output(machine, view.terminal, 0, 8).unwrap();
+        assert!(page.finished);
+        assert_eq!(page.chunks.len(), 1);
+        assert_eq!(page.chunks[0].data, "Darwin guest 24\n");
+
+        let audit = service.exec_audit(machine, 4);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].terminal, view.terminal);
+        assert_eq!(audit[0].phase, TerminalPhase::Exited);
+        assert_eq!(audit[0].exit_code, Some(0));
+        assert_eq!(host.local_terminals(), 0, "the fixed command has exited");
+    }
+
+    /// 输出上限、编码替换与审计脱敏在同一条链路上生效。
+    #[test]
+    fn guest_exec_bounds_output_and_redacts_the_audit() {
+        let (service, machine, mut client, _) =
+            paired_exec_channel("exec-bounds", &[Capability::GuestExec]);
+        let mut session = client.open_session().unwrap();
+        let mut host = scripted_exec_host(&session);
+
+        // 400 字节远超 64 字节上限：宿主判定截断、来宾被杀掉。
+        let view = service
+            .exec_submit(
+                machine,
+                exec_request("yes", &[], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap();
+        exec_cycles(&mut host, &mut session, 3);
+        let truncated = exec_view(&service, machine, view.terminal);
+        assert_eq!(truncated.phase, TerminalPhase::Truncated);
+        assert!(truncated.truncated);
+        assert_eq!(host.local_terminals(), 0);
+
+        // 审计只保留脱敏后的参数：凭据形状的值不能进入日志。
+        let mut request = exec_request(
+            "uname",
+            &["-a", "--token", "s3cr3t-value"],
+            ExecMode::OneShot,
+        );
+        request.label = Some("带凭据形状参数".to_owned());
+        let audited = service.exec_submit(machine, request, "client-a").unwrap();
+        exec_cycles(&mut host, &mut session, 4);
+        let audit = service.exec_audit(machine, 8);
+        let json = serde_json::to_string(&audit).unwrap();
+        assert!(!json.contains("s3cr3t-value"), "{json}");
+        assert!(json.contains("uname"));
+        let entry = audit
+            .iter()
+            .find(|entry| entry.terminal == audited.terminal)
+            .expect("the audited command must be recorded");
+        assert_eq!(
+            entry.args,
+            vec!["-a".to_owned(), "--token".to_owned(), "***".to_owned()]
+        );
+    }
+
+    /// 超时由两端各自收敛：宿主状态显示 TimedOut，来宾本地进程被杀掉。
+    #[test]
+    fn guest_exec_timeout_stops_both_sides() {
+        let (service, machine, mut client, _) =
+            paired_exec_channel("exec-timeout", &[Capability::GuestExec]);
+        let mut session = client.open_session().unwrap();
+        let mut host = scripted_exec_host(&session);
+
+        let mut request = exec_request("cat", &["-a"], ExecMode::Terminal);
+        request.timeout_ms = Some(200);
+        let view = service.exec_submit(machine, request, "client-a").unwrap();
+        exec_cycles(&mut host, &mut session, 2);
+        assert_eq!(
+            exec_view(&service, machine, view.terminal).phase,
+            TerminalPhase::Running
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let timed_out = exec_view(&service, machine, view.terminal);
+        assert_eq!(timed_out.phase, TerminalPhase::TimedOut);
+        assert_eq!(timed_out.code.as_deref(), Some("exec_timeout"));
+
+        // 下一轮把取消送到来宾；本地不再留任何进程。
+        exec_cycles(&mut host, &mut session, 2);
+        assert_eq!(host.local_terminals(), 0, "the guest must stop the process");
+    }
+
+    /// 重连（同代次、新会话）取代旧终端：旧会话的动作被明确拒绝。
+    ///
+    /// 这是“不能拿旧连接操作新状态”的核心回归：宿主不因为“还是同一台机器”
+    /// 就接受上一代会话的输出或取消。
+    #[test]
+    fn guest_exec_reconnect_supersedes_the_previous_session() {
+        let (service, machine, mut client, _) =
+            paired_exec_channel("exec-reconnect", &[Capability::GuestExec]);
+        let mut first = client.open_session().unwrap();
+        let mut first_host = scripted_exec_host(&first);
+        let view = service
+            .exec_submit(
+                machine,
+                exec_request("cat", &["-a"], ExecMode::Terminal),
+                "client-a",
+            )
+            .unwrap();
+        exec_cycles(&mut first_host, &mut first, 2);
+        assert_eq!(
+            exec_view(&service, machine, view.terminal).phase,
+            TerminalPhase::Running
+        );
+        let first_session = first.session_id();
+
+        let mut second = client.open_session().unwrap();
+        assert_ne!(second.session_id(), first_session);
+        let mut second_host = scripted_exec_host(&second);
+        assert_eq!(
+            exec_view(&service, machine, view.terminal).phase,
+            TerminalPhase::Superseded
+        );
+        assert_eq!(
+            service.exec_status(machine).session_id,
+            Some(second.session_id())
+        );
+
+        // P12 在同机新会话建立时就退掉旧会话，因此旧连接的下一帧得到的是
+        // `superseded` 关闭，而不是执行面的拒绝。这是比围栏更早的一道闸；
+        // 执行面自己的旧代次拒绝由 plane 的单元用例覆盖。
+        first_host.pump(unix_ms_now());
+        let stale = first
+            .request_data(&encode_poll(&first_host.poll()))
+            .expect_err("the superseded session must not serve exec polls");
+        assert_eq!(stale.code(), "superseded");
+
+        // 新会话可以正常受理；旧终端的 id 不会在新会话里复活。
+        let fresh = service
+            .exec_submit(
+                machine,
+                exec_request("uname", &["-a"], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap();
+        assert_eq!(fresh.session_id, second.session_id());
+        assert_ne!(fresh.terminal, view.terminal);
+        exec_cycles(&mut second_host, &mut second, 4);
+        assert_eq!(
+            exec_view(&service, machine, fresh.terminal).phase,
+            TerminalPhase::Exited
+        );
+    }
+
+    /// 用户接管：停止在跑的终端、拒绝新提交，恢复后才继续受理。
+    #[test]
+    fn guest_exec_takeover_stops_and_blocks_new_commands() {
+        let (service, machine, mut client, _) =
+            paired_exec_channel("exec-takeover", &[Capability::GuestExec]);
+        let mut session = client.open_session().unwrap();
+        let mut host = scripted_exec_host(&session);
+        let view = service
+            .exec_submit(
+                machine,
+                exec_request("cat", &["-a"], ExecMode::Terminal),
+                "client-a",
+            )
+            .unwrap();
+        exec_cycles(&mut host, &mut session, 2);
+        assert_eq!(
+            exec_view(&service, machine, view.terminal).phase,
+            TerminalPhase::Running
+        );
+
+        assert_eq!(service.exec_takeover(machine).unwrap(), 1);
+        let taken = exec_view(&service, machine, view.terminal);
+        assert_eq!(taken.phase, TerminalPhase::TakenOver);
+        assert_eq!(taken.code.as_deref(), Some("exec_user_takeover"));
+        assert!(service.exec_status(machine).taken_over);
+
+        let blocked = service
+            .exec_submit(
+                machine,
+                exec_request("uname", &["-a"], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap_err();
+        assert_eq!(blocked.code(), "exec_rejected");
+        assert!(
+            blocked.message().contains("exec_user_takeover"),
+            "{}",
+            blocked.message()
+        );
+
+        exec_cycles(&mut host, &mut session, 2);
+        assert_eq!(host.local_terminals(), 0, "takeover must stop the process");
+
+        assert!(service.exec_resume(machine).unwrap());
+        assert!(!service.exec_status(machine).taken_over);
+        assert!(
+            service
+                .exec_submit(
+                    machine,
+                    exec_request("uname", &["-a"], ExecMode::OneShot),
+                    "client-a"
+                )
+                .is_ok()
+        );
+    }
+
+    /// 来宾没有协商命令能力时不绑定执行面，但会话本身仍然可用。
+    #[test]
+    fn guest_exec_requires_the_negotiated_capability() {
+        let (service, machine, mut client, _) =
+            paired_exec_channel("exec-capability", &[Capability::FileTransfer]);
+        let session = client.open_session().unwrap();
+        assert!(
+            !session
+                .capabilities()
+                .iter()
+                .any(|name| name == "guest_exec"),
+            "the guest did not ask for exec"
+        );
+        let status = service.exec_status(machine);
+        assert!(status.enabled);
+        assert!(!status.connected);
+        assert_eq!(
+            status.last_error.as_ref().map(|error| error.code.as_str()),
+            Some("exec_capability_missing")
+        );
+        let error = service
+            .exec_submit(
+                machine,
+                exec_request("uname", &["-a"], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "exec_not_connected");
+    }
+
+    /// 未配置执行面：不声明能力、不绑定执行面，提交得到“未启用”而不是超时。
+    #[test]
+    fn guest_exec_is_disabled_unless_configured() {
+        let service = service_with("exec-disabled", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x62u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::GuestExec]);
+        client.pair(&token_from(&offer)).unwrap();
+        let mut session = client.open_session().unwrap();
+        assert!(
+            !session
+                .capabilities()
+                .iter()
+                .any(|name| name == "guest_exec"),
+            "a disabled plane must not be advertised"
+        );
+        let status = service.exec_status(machine);
+        assert!(!status.enabled);
+        assert!(status.terminals.is_empty());
+        let error = service
+            .exec_submit(
+                machine,
+                exec_request("uname", &["-a"], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "exec_not_enabled");
+        assert!(service.exec_audit(machine, 4).is_empty());
+        // 没有执行面时仍能正常关闭会话（能力缺失不影响其他功能）。
+        session.close().unwrap();
+    }
+
+    /// 文本同步与命令执行共用同一条已认证 P12 会话。
+    ///
+    /// 两个功能都走同一个 `ChannelHandler` 的 `Data` 帧分流：文本/共享数据面与
+    /// 执行面各自开一条会话时，后开的会按 P12“同机新会话”规则把先开的踢下线
+    /// （`superseded`）。这里在同一会话上依次完成文本往返与固定测试命令，并验证
+    /// 会话标识未变、其后文本仍然可用。
+    #[test]
+    fn exec_and_text_sync_share_one_authenticated_session() {
+        let host_staging = TempDir::new().unwrap();
+        let guest_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let guest_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: false,
+            allow_files: false,
+        };
+        let settings = settings("exec-shared-session")
+            .with_text_sync(TextSyncSettings {
+                staging_root: host_staging.path().to_path_buf(),
+                clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+                policy: policy.clone(),
+                limits: TransferLimits::default(),
+                lock_probe: None,
+                caller_lock_evidence: true,
+            })
+            .with_exec(ExecSettings::new(exec_policy()));
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x63u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        service.set_system_locked(false).unwrap();
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[Capability::ClipboardText, Capability::GuestExec],
+        );
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        let session_id = p12.session_id();
+        assert!(
+            p12.capabilities()
+                .iter()
+                .any(|name| name == "clipboard_text")
+        );
+        assert!(p12.capabilities().iter().any(|name| name == "guest_exec"));
+        assert_eq!(
+            service.status(machine).session.map(|s| s.session_id),
+            Some(session_id)
+        );
+
+        // 同一条 P12 会话上建立文本数据面：不打开第二个会话。
+        let mut guest_service = TransferService::new(ServiceConfig {
+            staging_root: guest_staging.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut data = GuestTransferSession::open(p12, &mut guest_service).unwrap();
+        let mut guest_sync = TextSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        guest_sync.bind(&data.grant().unwrap()).unwrap();
+        guest_sync.set_focus(&mut guest_service, true).unwrap();
+        guest_sync.set_locked(&mut guest_service, false).unwrap();
+        service.set_text_focus(machine, true).unwrap();
+
+        // 1) 文本面：来宾 -> 宿主，仍使用同一条会话。
+        let outcome = data
+            .send_text_synced(
+                &mut guest_service,
+                &mut guest_sync,
+                "同一会话".to_owned(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(host_clipboard.lock().unwrap().last_text(), Some("同一会话"));
+
+        // 2) 命令面：宿主受理 -> 来宾经同一个 `data.p12_mut()` 轮询执行面。
+        let mut host = GuestExecHost::new(
+            ExecFence::new(data.session_id(), data.host_generation()).unwrap(),
+            exec_policy(),
+            Box::new(ScriptedRunner::new().on(
+                "uname",
+                &["-a"],
+                ScriptedScript::new().stdout(b"Darwin guest 24\n").exit(0),
+            )),
+        )
+        .unwrap();
+        let view = service
+            .exec_submit(
+                machine,
+                exec_request("uname", &["-a"], ExecMode::OneShot),
+                "client-a",
+            )
+            .unwrap();
+        for _ in 0..4 {
+            host.pump(unix_ms_now());
+            let poll = host.poll();
+            let reply = data.p12_mut().request_data(&encode_poll(&poll)).unwrap();
+            let directive: ExecDirective = serde_json::from_value(reply).unwrap();
+            if let ExecDirective::ExecAction { action } = &directive {
+                host.apply(action, unix_ms_now());
+            }
+        }
+        assert_eq!(
+            exec_view(&service, machine, view.terminal).phase,
+            TerminalPhase::Exited
+        );
+        assert_eq!(host.local_terminals(), 0);
+
+        // 3) 命令执行后同一条会话仍然可用：会话标识未变，文本同步继续成功。
+        assert_eq!(data.session_id(), session_id);
+        assert_eq!(data.p12_mut().session_id(), session_id);
+        let outcome = data
+            .send_text_synced(
+                &mut guest_service,
+                &mut guest_sync,
+                "会话仍活".to_owned(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(host_clipboard.lock().unwrap().last_text(), Some("会话仍活"));
+        assert!(
+            service
+                .status(machine)
+                .session
+                .is_some_and(|s| s.is_open() && s.session_id == session_id),
+            "两条数据面必须共用同一条仍然活跃的 P12 会话"
+        );
     }
 }

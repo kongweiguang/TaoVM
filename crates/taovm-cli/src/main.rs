@@ -178,6 +178,61 @@ enum VmCommand {
     Pause { vm_id: String },
     /// 请求继续
     Resume { vm_id: String },
+    /// 在来宾中执行一条结构化命令（程序 + 参数，不经 shell；仅宿主允许列表内的普通账户程序）
+    Exec {
+        vm_id: String,
+        /// 最多等待执行结果多少毫秒；0 表示只受理（默认 5000，上限 15000）
+        #[arg(long, value_name = "MS")]
+        wait_ms: Option<u64>,
+        /// 命令自身的超时毫秒数（省略用宿主策略默认值）
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        /// 输出字节上限（省略用宿主策略默认值）
+        #[arg(long, value_name = "BYTES")]
+        max_output_bytes: Option<u64>,
+        /// 展示与审计标签（进入审计前会脱敏）
+        #[arg(long)]
+        label: Option<String>,
+        /// 绝对工作目录
+        #[arg(long)]
+        cwd: Option<String>,
+        /// 幂等键（UUID）；同键同请求返回同一终端
+        #[arg(long)]
+        request_id: Option<String>,
+        /// 程序及其参数，写在 `--` 之后，例如 `vm exec <id> -- uname -a`
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        command: Vec<String>,
+    },
+    /// 创建交互终端（终端模式，可写 stdin），同样只接受结构化程序 + 参数
+    TerminalCreate {
+        vm_id: String,
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        command: Vec<String>,
+    },
+    /// 向自己创建的终端写入 stdin（单次最多 8 KiB）
+    TerminalWrite {
+        vm_id: String,
+        terminal: String,
+        data: String,
+    },
+    /// 读取终端状态与输出；不给 --terminal 时列出终端与最近审计
+    TerminalRead {
+        vm_id: String,
+        #[arg(long)]
+        terminal: Option<String>,
+        #[arg(long, value_name = "SEQ")]
+        after_seq: Option<u64>,
+        #[arg(long, value_name = "N")]
+        max_chunks: Option<u32>,
+    },
+    /// 关闭/取消自己创建的终端
+    TerminalClose { vm_id: String, terminal: String },
     /// 读取引擎进程的 CPU/内存/磁盘 I/O（只读；数据来自工作台后台真实采样）
     Metrics { vm_id: String },
     /// 读取控制台状态（只读）：会话、启动代次、画面尺寸、帧年龄、用户接管与写入权持有者
@@ -642,6 +697,86 @@ async fn run_vm(cli: &Cli, command: &VmCommand) -> ExitCode {
                 vm_id: vm_id.clone(),
             });
             run_client(cli, ControlOp::ScreenState, args).await
+        }
+        VmCommand::Exec {
+            vm_id,
+            wait_ms,
+            timeout_ms,
+            max_output_bytes,
+            label,
+            cwd,
+            request_id,
+            command,
+        } => {
+            let (program, rest) = split_program(command);
+            let args = args::encode(&args::GuestExecArgs {
+                vm_id: vm_id.clone(),
+                program,
+                args: Some(rest),
+                cwd: cwd.clone(),
+                env: None,
+                timeout_ms: *timeout_ms,
+                max_output_bytes: *max_output_bytes,
+                label: label.clone(),
+                request_id: request_id.clone(),
+                wait_ms: *wait_ms,
+            });
+            run_exec_command(cli, ControlOp::GuestExec, args).await
+        }
+        VmCommand::TerminalCreate {
+            vm_id,
+            timeout_ms,
+            label,
+            cwd,
+            command,
+        } => {
+            let (program, rest) = split_program(command);
+            let args = args::encode(&args::GuestExecArgs {
+                vm_id: vm_id.clone(),
+                program,
+                args: Some(rest),
+                cwd: cwd.clone(),
+                env: None,
+                timeout_ms: *timeout_ms,
+                max_output_bytes: None,
+                label: label.clone(),
+                request_id: None,
+                wait_ms: Some(0),
+            });
+            run_exec_command(cli, ControlOp::TerminalCreate, args).await
+        }
+        VmCommand::TerminalWrite {
+            vm_id,
+            terminal,
+            data,
+        } => {
+            let args = args::encode(&args::TerminalWriteArgs {
+                vm_id: vm_id.clone(),
+                terminal: terminal.clone(),
+                data: data.clone(),
+            });
+            run_client(cli, ControlOp::TerminalWrite, args).await
+        }
+        VmCommand::TerminalRead {
+            vm_id,
+            terminal,
+            after_seq,
+            max_chunks,
+        } => {
+            let args = args::encode(&args::TerminalReadArgs {
+                vm_id: vm_id.clone(),
+                terminal: terminal.clone(),
+                after_seq: *after_seq,
+                max_chunks: *max_chunks,
+            });
+            run_client(cli, ControlOp::TerminalRead, args).await
+        }
+        VmCommand::TerminalClose { vm_id, terminal } => {
+            let args = args::encode(&args::TerminalCloseArgs {
+                vm_id: vm_id.clone(),
+                terminal: terminal.clone(),
+            });
+            run_client(cli, ControlOp::TerminalClose, args).await
         }
         VmCommand::Capture {
             vm_id,
@@ -1199,6 +1334,58 @@ async fn run_window(cli: &Cli, command: &WindowCommand) -> ExitCode {
     }
 }
 
+/// 把 `--` 之后的参数拆成（程序，参数列表）。
+///
+/// 第一个元素就是程序，其余逐项作为参数：CLI 不把参数拼成字符串，也不解释任何
+/// shell 语法；空程序保持为空，交由控制面与宿主策略拒绝。
+fn split_program(command: &[String]) -> (String, Vec<String>) {
+    let mut iter = command.iter();
+    let program = iter.next().cloned().unwrap_or_default();
+    (program, iter.cloned().collect())
+}
+
+/// 执行/创建终端命令的 CLI 入口：退出码严格区分“已受理”与“执行成功”。
+///
+/// - `0`：确有终局结果且成功（正常退出、退出码 0、未截断）；
+/// - `1`：确有终局结果但未成功（非零退出/失败/超时/取消/接管/截断）；
+/// - `2`：只受理、等待到期仍无终局（既不是失败也不是成功）；
+/// - 其它拒绝/连接错误沿用 `report_error` 的退出码。
+async fn run_exec_command(cli: &Cli, op: ControlOp, arguments: serde_json::Value) -> ExitCode {
+    let data_root = match resolve_data_root(cli) {
+        Ok(path) => path,
+        Err(error) => return report_error(cli, &error),
+    };
+    let client = match build_client(cli, &data_root) {
+        Ok(client) => client,
+        Err(error) => return report_error(cli, &error),
+    };
+    let cancel = CancelToken::new();
+    let watcher_cancel = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            watcher_cancel.cancel();
+        }
+    });
+    let data = match client.call(op, arguments, cancel).await {
+        Ok(data) => data,
+        Err(error) => {
+            watcher.abort();
+            return report_error(cli, &error);
+        }
+    };
+    watcher.abort();
+    if cli.json {
+        println!("{}", output::json_success(&data));
+    } else {
+        println!("{}", output::summarize(op, &data));
+    }
+    match data.get("result").filter(|value| !value.is_null()) {
+        Some(result) if result["succeeded"].as_bool().unwrap_or(false) => ExitCode::SUCCESS,
+        Some(_) => ExitCode::from(1),
+        None => ExitCode::from(2),
+    }
+}
+
 /// Call one operation and render the result, mapping failures to exit codes.
 async fn run_client(cli: &Cli, op: ControlOp, arguments: serde_json::Value) -> ExitCode {
     let data_root = match resolve_data_root(cli) {
@@ -1386,5 +1573,20 @@ mod tests {
             single_input_action(&Some(vec![1]), &None, &None, &None, &None, &None).is_err(),
             "an incomplete coordinate pair must be refused"
         );
+    }
+
+    /// `vm exec` 的参数保持结构化：第一个是程序，其余逐项是参数，不拼成字符串。
+    #[test]
+    fn exec_arguments_stay_structured() {
+        let command = vec!["uname".to_owned(), "-a".to_owned(), "-s".to_owned()];
+        let (program, args) = split_program(&command);
+        assert_eq!(program, "uname");
+        assert_eq!(args, vec!["-a".to_owned(), "-s".to_owned()]);
+        // 空命令保持空程序，交由控制面/宿主策略拒绝，不在 CLI 里编造默认程序。
+        assert_eq!(split_program(&[]), (String::new(), Vec::new()));
+        // shell 元字符只是字面参数，不会被 CLI 解释或丢弃。
+        let (program, args) = split_program(&["echo".to_owned(), "a; rm -rf /".to_owned()]);
+        assert_eq!(program, "echo");
+        assert_eq!(args, vec!["a; rm -rf /".to_owned()]);
     }
 }

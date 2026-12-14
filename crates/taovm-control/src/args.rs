@@ -353,6 +353,82 @@ pub struct WindowFocusArgs {
     pub wait_ms: Option<u64>,
 }
 
+/// 来宾命令/终端创建的参数。
+///
+/// 请求是结构化的：程序与参数分开，不接受整行命令；`env` 只带变量**名**，
+/// 值不上线。`wait_ms` 只是“最多等多久看执行结果”，等待到期仍只表示已受理。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestExecArgs {
+    /// 目标虚拟机。
+    pub vm_id: String,
+    /// 程序名或绝对路径（必须在宿主允许列表内）。
+    pub program: String,
+    /// 逐项参数，不做 shell 展开。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    /// 绝对工作目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// 只传名字的来宾环境变量。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
+    /// 超时毫秒数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// 输出字节上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<u64>,
+    /// 展示与审计标签（进入审计前会脱敏）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 幂等键（UUID）；相同键与相同请求只返回同一终端。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// 最多等待执行结果多少毫秒（0 = 只受理）；到期仍是“已受理”。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+/// 向自己创建的终端写入 stdin。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalWriteArgs {
+    /// 目标虚拟机。
+    pub vm_id: String,
+    /// 终端标识（terminal_create 返回）。
+    pub terminal: String,
+    /// UTF-8 文本，单次上限 8 KiB。
+    pub data: String,
+}
+
+/// 读取终端：给 `terminal` 读该终端的输出与状态；省略时列出终端与最近审计。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalReadArgs {
+    /// 目标虚拟机。
+    pub vm_id: String,
+    /// 终端标识；省略时返回终端列表与审计。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// 从该序号之后开始读（默认 0，即从最新保留的起点开始）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    /// 本次最多返回几个分块（默认 1，最大 2）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chunks: Option<u32>,
+}
+
+/// 关闭/取消终端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalCloseArgs {
+    /// 目标虚拟机。
+    pub vm_id: String,
+    /// 终端标识。
+    pub terminal: String,
+}
+
 /// Decode an operation argument object, mapping serde's message to the documented
 /// `INVALID_REQUEST` code.
 ///
