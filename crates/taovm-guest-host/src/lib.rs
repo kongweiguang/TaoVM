@@ -99,7 +99,7 @@ pub fn generate_run_secret() -> Result<[u8; 32], GuestHostError> {
     })
 }
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -141,7 +141,9 @@ mod exec;
 mod files;
 
 pub use exec::{ExecFailureView, ExecSettings, ExecStatusView, HostExecPlane, is_exec_payload};
-pub use files::{FileFailureView, FileSettings, FileStatusView, HostFilePlane, is_file_payload};
+pub use files::{
+    FileFailureView, FileSettings, FileStatusView, FileWaitTicket, HostFilePlane, is_file_payload,
+};
 pub use taovm_guest_files::{
     FileAck, FileAction, FileActionKind, FileDirective, FileEntry, FileEntryKind, FileEvent,
     FileFence, FileOperationState, FileOperationView, FilePoll, FileRequest,
@@ -1351,6 +1353,50 @@ fn store_error(error: guest_protocol::secure_store::StoreError) -> GuestHostErro
     }
 }
 
+/// 兼容旧 `file_submit`/`file_wait` 调用方的有界等待票面表。
+///
+/// 新拆分路径由 [`FileWaitTicket`] 直接持有原文件面，不经此表；这里只保存旧
+/// 无票面 API 的提交，按插入序号 FIFO 淘汰到固定上限，避免每次提交遍历全表。
+const MAX_PENDING_FILE_WAITS: usize = 64;
+
+#[derive(Default)]
+struct PendingFileWaits {
+    next_seq: u64,
+    by_key: HashMap<(Uuid, Uuid), u64>,
+    waits: BTreeMap<u64, ((Uuid, Uuid), HostFilePlane)>,
+}
+
+impl PendingFileWaits {
+    /// 登记旧 API 的等待票面；满额时只淘汰最旧一条，不因新提交删除其它终态
+    /// 而尚未等待的票面。
+    fn insert(&mut self, machine: Uuid, operation: Uuid, plane: HostFilePlane) {
+        let key = (machine, operation);
+        if let Some(seq) = self.by_key.get(&key).copied() {
+            self.waits.insert(seq, (key, plane));
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.by_key.insert(key, seq);
+        self.waits.insert(seq, (key, plane));
+        while self.waits.len() > MAX_PENDING_FILE_WAITS {
+            let Some((&old_seq, _)) = self.waits.first_key_value() else {
+                break;
+            };
+            if let Some((old_key, _)) = self.waits.remove(&old_seq) {
+                self.by_key.remove(&old_key);
+            }
+        }
+    }
+
+    /// 取走且仅取走一个待等待票面；未登记时返回 `None`。
+    fn take(&mut self, machine: Uuid, operation: Uuid) -> Option<HostFilePlane> {
+        let key = (machine, operation);
+        let seq = self.by_key.remove(&key)?;
+        self.waits.remove(&seq).map(|(_, plane)| plane)
+    }
+}
+
 /// 宿主来宾配对服务。
 ///
 /// 一个进程一个实例即可；每台虚拟机拥有独立通道、独立宿主身份与独立配对
@@ -1359,6 +1405,9 @@ pub struct GuestChannelService {
     settings: GuestChannelSettings,
     stores: Arc<dyn SecretStoreFactory>,
     channels: Mutex<BTreeMap<Uuid, Channel>>,
+    /// 兼容旧 `file_submit`/`file_wait` 的有界票面表；新拆分路径使用
+    /// [`FileWaitTicket`] 直接持有原文件面，不依赖全局表。
+    pending_files: Mutex<PendingFileWaits>,
     /// 宿主当前聚焦的文本机器。
     ///
     /// 为什么记在服务层而不只存在 `HostTransferState`：焦点事件可能早于通道
@@ -1415,6 +1464,7 @@ impl GuestChannelService {
             settings,
             stores,
             channels: Mutex::new(BTreeMap::new()),
+            pending_files: Mutex::new(PendingFileWaits::default()),
             text_focus: Mutex::new(None),
         })
     }
@@ -1876,6 +1926,9 @@ impl GuestChannelService {
     }
 
     /// 提交一个来宾文件操作（不等待执行）；只用于底层测试与控制面异步测试。
+    ///
+    /// 兼容旧调用方的无票面等待只在此登记有界映射；新的拆分路径应使用
+    /// [`Self::file_submit_with_cancel_ticket`]。
     pub fn file_submit(
         &self,
         machine: Uuid,
@@ -1883,7 +1936,10 @@ impl GuestChannelService {
         owner: &str,
         timeout_ms: Option<u64>,
     ) -> Result<FileOperationView, GuestHostError> {
-        self.file_plane(machine)?.submit(owner, request, timeout_ms)
+        let plane = self.file_plane(machine)?;
+        let view = plane.submit(owner, request, timeout_ms)?;
+        lock(&self.pending_files).insert(machine, view.operation, plane);
+        Ok(view)
     }
 
     /// 同步执行一个来宾文件操作；超时/撤销/拒绝返回稳定错误码。
@@ -1911,10 +1967,30 @@ impl GuestChannelService {
             .execute_with_cancel(owner, request, timeout_ms, cancel)
     }
 
-    /// 提交一个文件操作并立即返回操作句柄；不等待来宾轮询。
+    /// 提交一个文件操作并返回实际持有原文件面的等待票面；不等待来宾轮询。
     ///
-    /// 控制面策略闸门只在调用本方法的短提交阶段持有；等待由调用方用
-    /// [`Self::file_wait`] 在闸门外完成，避免慢来宾轮询阻塞禁用/撤销/接管。
+    /// 这是拆分路径的主入口：票面直接持有原操作 id、所属机器与原文件面，等待
+    /// 无需再按机器查找当前通道，也不会在后续提交时被全局表淘汰。策略闸门只在
+    /// 调用本方法的短提交阶段持有，等待由调用方在闸门外完成。
+    pub fn file_submit_with_cancel_ticket(
+        &self,
+        machine: Uuid,
+        request: FileRequest,
+        owner: &str,
+        timeout_ms: Option<u64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(FileOperationView, FileWaitTicket), GuestHostError> {
+        let plane = self.file_plane(machine)?;
+        let view = plane.submit_with_cancel(owner, request, timeout_ms, cancel)?;
+        let ticket = FileWaitTicket {
+            machine,
+            operation: view.operation,
+            plane,
+        };
+        Ok((view, ticket))
+    }
+
+    /// 提交一个文件操作并立即返回视图；兼容旧调用方，内部使用有界票面表。
     pub fn file_submit_with_cancel(
         &self,
         machine: Uuid,
@@ -1923,11 +1999,37 @@ impl GuestChannelService {
         timeout_ms: Option<u64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<FileOperationView, GuestHostError> {
-        self.file_plane(machine)?
-            .submit_with_cancel(owner, request, timeout_ms, cancel)
+        let (view, ticket) =
+            self.file_submit_with_cancel_ticket(machine, request, owner, timeout_ms, cancel)?;
+        lock(&self.pending_files).insert(machine, view.operation, ticket.plane);
+        Ok(view)
     }
 
-    /// 等待已提交文件操作的终态；在策略闸门外阻塞，保留规则层的超时/取消语义。
+    /// 等待拆分提交返回的票面；校验机器绑定并直接使用票面持有的原文件面。
+    ///
+    /// 跨机传入直接拒绝为 `file_invalid_state`，不触碰另一机器的会话/文件面；
+    /// 原文件面已因停止/换代终止时按其真实终态返回 `file_outcome_unknown` 或
+    /// `file_session_superseded`。
+    pub fn file_wait_ticket(
+        &self,
+        machine: Uuid,
+        ticket: FileWaitTicket,
+        timeout_ms: Option<u64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FileOutcome, GuestHostError> {
+        if ticket.machine != machine {
+            return Err(GuestHostError::file_rejected("file_invalid_state"));
+        }
+        let FileWaitTicket {
+            operation, plane, ..
+        } = ticket;
+        plane.wait_for_cancel(operation, timeout_ms, cancel)
+    }
+
+    /// 等待旧无票面提交的终态；在策略闸门外阻塞，保留规则层的超时/取消语义。
+    ///
+    /// 兼容旧 API：按 `(machine, operation)` 从有界表取提交时捕获的原文件面；
+    /// 新代码应使用 [`Self::file_submit_with_cancel_ticket`] + [`Self::file_wait_ticket`]。
     pub fn file_wait(
         &self,
         machine: Uuid,
@@ -1935,8 +2037,12 @@ impl GuestChannelService {
         timeout_ms: Option<u64>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<FileOutcome, GuestHostError> {
-        self.file_plane(machine)?
-            .wait_for_cancel(operation, timeout_ms, cancel)
+        let captured = lock(&self.pending_files).take(machine, operation);
+        let plane = match captured {
+            Some(plane) => plane,
+            None => self.file_plane(machine)?,
+        };
+        plane.wait_for_cancel(operation, timeout_ms, cancel)
     }
 
     /// 读取单个文件操作视图；不存在返回 `file_invalid_state`。
@@ -5751,5 +5857,246 @@ mod tests {
         assert_eq!(current.state, FileOperationState::Uncertain);
         assert_eq!(current.code.as_deref(), Some("file_outcome_unknown"));
         session.close().unwrap();
+    }
+
+    /// 窄窗口回归：短提交返回后、等待按机器重新取文件面之前，会话恰好停止或重建。
+    ///
+    /// 等待必须使用提交时捕获的同一文件面与会话隔离：已派发写入因旧会话关闭/换代
+    /// 成为结果不确定时返回 `file_outcome_unknown`，不能误报 `file_not_connected`
+    /// 或 `file_invalid_state`；未派发写入结果确定未发生，仍保持 `file_session_superseded`。
+    #[test]
+    fn file_wait_after_channel_stop_or_rebuild_uses_submit_plane() {
+        for rebuild in [false, true] {
+            for dispatched in [false, true] {
+                let (service, machine, mut client, temp) = paired_files_channel(
+                    &format!("files-window-{rebuild}-{dispatched}"),
+                    &[Capability::GuestFiles],
+                );
+                let mut session = client.open_session().unwrap();
+                let fence =
+                    GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+                let mut guest = GuestFileHost::new(
+                    fence,
+                    vec![
+                        GuestFileRoot::authorize(
+                            "work",
+                            temp.path(),
+                            GuestFileRootAccess::ReadWrite,
+                        )
+                        .unwrap(),
+                    ],
+                )
+                .unwrap();
+                let view = service
+                    .file_submit_with_cancel(
+                        machine,
+                        GuestFileRequest::Write {
+                            root: "work".to_owned(),
+                            path: "window.txt".to_owned(),
+                            data: b"window".to_vec(),
+                            overwrite: false,
+                            sha256: None,
+                        },
+                        "client-a",
+                        Some(5_000),
+                        None,
+                    )
+                    .unwrap();
+                if dispatched {
+                    let poll = guest.poll(unix_ms_now());
+                    let reply = session
+                        .request_data(&encode_file_poll(&poll))
+                        .expect("dispatched file action");
+                    let directive: GuestFileDirective =
+                        serde_json::from_value(reply).expect("file directive");
+                    assert!(
+                        matches!(directive, GuestFileDirective::FileAction { .. }),
+                        "write must be dispatched before channel stop/rebuild: {directive:?}"
+                    );
+                }
+                // 在短提交返回之后、等待开始之前停掉或重建整个通道：旧文件面仍被
+                // 会话关闭/换代收敛，而新通道拥有另一套文件面。
+                service.stop(machine).expect("stop channel");
+                let _ = session.close();
+                if rebuild {
+                    service
+                        .start(machine, RunBinding::new(2, [0x77u8; 32]).unwrap())
+                        .expect("rebuild channel");
+                }
+                let error = service
+                    .file_wait(machine, view.operation, Some(5_000), None)
+                    .expect_err("closed channel must not report a committed write as success");
+                if dispatched {
+                    assert!(
+                        error.message().contains("file_outcome_unknown"),
+                        "dispatched write must stay uncertain after stop/rebuild={rebuild}: {}",
+                        error.message()
+                    );
+                } else {
+                    assert!(
+                        error.message().contains("file_session_superseded"),
+                        "queued write is known not committed after stop/rebuild={rebuild}: {}",
+                        error.message()
+                    );
+                }
+                assert!(
+                    !error.message().contains("file_not_connected")
+                        && !error.message().contains("file_invalid_state"),
+                    "wait must not lose the submitted plane after stop/rebuild={rebuild}: {}",
+                    error.message()
+                );
+                if rebuild {
+                    service.stop(machine).expect("stop rebuilt channel");
+                }
+            }
+        }
+    }
+
+    /// 同机后续提交不得淘汰尚未等待的旧票面：A 提交 → 通道停止换代 → 同机 B 成功
+    /// 提交（新文件面）→ A 才进入 wait，仍必须取得 A 原文件面的真实终态。
+    #[test]
+    fn same_machine_second_submit_keeps_prior_ticket_result_after_channel_rebuild() {
+        for dispatched in [false, true] {
+            let (service, machine, mut client, temp) =
+                paired_files_channel(&format!("files-ab-{dispatched}"), &[Capability::GuestFiles]);
+            let mut session = client.open_session().unwrap();
+            let fence =
+                GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+            let mut guest_a = GuestFileHost::new(
+                fence,
+                vec![
+                    GuestFileRoot::authorize("work", temp.path(), GuestFileRootAccess::ReadWrite)
+                        .unwrap(),
+                ],
+            )
+            .unwrap();
+            let first = service
+                .file_submit_with_cancel(
+                    machine,
+                    GuestFileRequest::Write {
+                        root: "work".to_owned(),
+                        path: "a.txt".to_owned(),
+                        data: b"a".to_vec(),
+                        overwrite: false,
+                        sha256: None,
+                    },
+                    "client-a",
+                    Some(5_000),
+                    None,
+                )
+                .unwrap();
+            if dispatched {
+                let poll = guest_a.poll(unix_ms_now());
+                let reply = session
+                    .request_data(&encode_file_poll(&poll))
+                    .expect("dispatched file action");
+                let directive: GuestFileDirective =
+                    serde_json::from_value(reply).expect("file directive");
+                assert!(matches!(directive, GuestFileDirective::FileAction { .. }));
+            }
+            // 停止旧通道并换代建立新通道，接入新的已配对来宾后才让 B 成功提交。
+            service.stop(machine).expect("stop old channel");
+            let _ = session.close();
+            let addr = listening(&service, machine, RunBinding::new(2, [0x79u8; 32]).unwrap());
+            let offer = service.begin_pairing(machine).unwrap();
+            let mut client_b = guest(machine, addr, [0x79u8; 32], &[Capability::GuestFiles]);
+            client_b.pair(&token_from(&offer)).unwrap();
+            let mut session_b = client_b.open_session().unwrap();
+            let second = service
+                .file_submit_with_cancel(
+                    machine,
+                    GuestFileRequest::Write {
+                        root: "work".to_owned(),
+                        path: "b.txt".to_owned(),
+                        data: b"b".to_vec(),
+                        overwrite: false,
+                        sha256: None,
+                    },
+                    "client-b",
+                    Some(5_000),
+                    None,
+                )
+                .expect("second submit on rebuilt channel");
+            assert_ne!(first.operation, second.operation);
+            let error = service
+                .file_wait(machine, first.operation, Some(5_000), None)
+                .expect_err("first operation must not report success after old channel stop");
+            if dispatched {
+                assert!(
+                    error.message().contains("file_outcome_unknown"),
+                    "A dispatched write must keep its original uncertain result: {}",
+                    error.message()
+                );
+            } else {
+                assert!(
+                    error.message().contains("file_session_superseded"),
+                    "A queued write must keep its original superseded result: {}",
+                    error.message()
+                );
+            }
+            assert!(
+                !error.message().contains("file_invalid_state")
+                    && !error.message().contains("file_not_connected"),
+                "second submit must not drop A's pending ticket: {}",
+                error.message()
+            );
+            let _ = session_b.close();
+            service.stop(machine).expect("stop rebuilt channel");
+        }
+    }
+
+    /// 实际票面持有原文件面与操作身份：通道停止换代后仍可等待；跨机传入在
+    /// 触碰任何文件面前直接拒绝，避免错误机器串用旧操作。
+    #[test]
+    fn file_wait_ticket_survives_rebuild_and_rejects_cross_machine_use() {
+        let (service, machine, mut client, temp) =
+            paired_files_channel("files-ticket", &[Capability::GuestFiles]);
+        let mut session = client.open_session().unwrap();
+        let fence = GuestFileFence::new(session.session_id(), session.host_generation()).unwrap();
+        let mut guest = GuestFileHost::new(
+            fence,
+            vec![
+                GuestFileRoot::authorize("work", temp.path(), GuestFileRootAccess::ReadWrite)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let (view, ticket) = service
+            .file_submit_with_cancel_ticket(
+                machine,
+                GuestFileRequest::Write {
+                    root: "work".to_owned(),
+                    path: "ticket.txt".to_owned(),
+                    data: b"ticket".to_vec(),
+                    overwrite: false,
+                    sha256: None,
+                },
+                "client-a",
+                Some(5_000),
+                None,
+            )
+            .unwrap();
+        let poll = guest.poll(unix_ms_now());
+        let reply = session
+            .request_data(&encode_file_poll(&poll))
+            .expect("dispatched file action");
+        let directive: GuestFileDirective = serde_json::from_value(reply).expect("file directive");
+        assert!(matches!(directive, GuestFileDirective::FileAction { .. }));
+        let wrong = service
+            .file_wait_ticket(Uuid::new_v4(), ticket.clone(), Some(5_000), None)
+            .expect_err("cross-machine wait must be rejected");
+        assert!(wrong.message().contains("file_invalid_state"));
+        service.stop(machine).expect("stop channel");
+        let _ = session.close();
+        let error = service
+            .file_wait_ticket(machine, ticket, Some(5_000), None)
+            .expect_err("dispatched write must stay uncertain after channel stop");
+        assert!(
+            error.message().contains("file_outcome_unknown"),
+            "captured ticket must use its original plane: {}",
+            error.message()
+        );
+        assert!(!error.message().contains("file_invalid_state"));
+        let _ = view;
     }
 }

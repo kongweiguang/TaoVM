@@ -17,9 +17,10 @@
 //! 监听与持久化都在 `taovm-guest-host` 适配器里，application 只经端口调用，
 //! 所以它的源码里没有 `std::net` 或文件 IO（architecture 门禁同样检查）。
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use taovm_domain::{ClipboardPolicy, GuestFamily, LifecycleState, Machine, MachineId, Timestamp};
@@ -1003,17 +1004,54 @@ pub struct GuestFileMoveResult {
     pub overwritten: bool,
 }
 
+/// 票面携带的不透明等待资源（进程内 Any，不进入协议）。
+///
+/// 应用层不依赖 guest-host，因此用类型擦除资源让装配层把实际持有原操作身份与
+/// 文件面的等待句柄带回 `guest_file_wait`；等待不再按机器重查当前通道，也不会
+/// 因同机后续提交而丢失旧票面。
+#[derive(Clone)]
+pub struct GuestFileWaitResource(Arc<dyn Any + Send + Sync>);
+
+impl GuestFileWaitResource {
+    /// 包装一个只在本进程内使用的等待资源；资源类型由装配层解释。
+    pub fn new<T: Any + Send + Sync + 'static>(resource: T) -> Self {
+        Self(Arc::new(resource))
+    }
+
+    /// 按期望类型取回等待资源；跨层误用返回 `None`，不跨会话混用。
+    pub fn get<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl fmt::Debug for GuestFileWaitResource {
+    /// 不打印内部句柄状态，避免调试输出牵出宿主实现细节。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("GuestFileWaitResource(<opaque>)")
+    }
+}
+
+impl PartialEq for GuestFileWaitResource {
+    /// 同一资源句柄才相等；不比较被擦除类型内部状态。
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for GuestFileWaitResource {}
+
 /// 已短提交到宿主队列的写类文件操作票面。
 ///
 /// 为什么需要票面：控制面策略闸门只能在“活策略复核 + 入队”短临界区内持有，
 /// 等待来宾轮询可能持续到请求超时（默认 15 秒、最大 60 秒）。票面只在本机
-/// 控制/应用/装配层间传递操作 id、请求超时与结果换算上下文，不序列化给控制
-/// 面客户端，也不包含任何宿主路径。
+/// 控制/应用/装配层间传递操作 id、请求超时、结果换算上下文与可选等待资源，
+/// 不序列化给控制面客户端，也不包含任何宿主路径。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestFilePending {
     operation: String,
     timeout_ms: Option<u64>,
     context: GuestFilePendingContext,
+    wait_resource: Option<GuestFileWaitResource>,
 }
 
 /// 票面对应的请求类型与协议相对路径；只用于等待完成后还原既有结果 DTO。
@@ -1042,7 +1080,19 @@ impl GuestFilePending {
             operation,
             timeout_ms,
             context,
+            wait_resource: None,
         }
+    }
+
+    /// 附带装配层捕获的实际等待资源（原文件面与操作身份）；仅进程内流转。
+    pub fn with_wait_resource(mut self, resource: GuestFileWaitResource) -> Self {
+        self.wait_resource = Some(resource);
+        self
+    }
+
+    /// 取得可选等待资源；未附带时由装配层回退旧的分机器查找路径。
+    pub fn wait_resource(&self) -> Option<&GuestFileWaitResource> {
+        self.wait_resource.as_ref()
     }
 
     /// 宿主文件面操作 id；只用于同一进程内等待，不属于线上协议。

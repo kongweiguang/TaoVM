@@ -91,12 +91,12 @@ pub use guest::{
     GuestExecAuditEntry, GuestExecFailure, GuestExecMode, GuestExecOutput, GuestExecOutputChunk,
     GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
     GuestFileEntry, GuestFileListing, GuestFileMoveResult, GuestFilePending,
-    GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWriteResult,
-    GuestInteropService, GuestInteropSnapshot, GuestPairedIdentity, GuestPairingCode,
-    GuestPairingStarted, GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome,
-    GuestRevokeResult, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
-    GuestRunReconciliation, GuestStepState, GuestTextStatus, RunSecretIssuer, RunSecretSource,
-    RunSessionAuthority,
+    GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWaitResource,
+    GuestFileWriteResult, GuestInteropService, GuestInteropSnapshot, GuestPairedIdentity,
+    GuestPairingCode, GuestPairingStarted, GuestPairingWindow, GuestRefreshRequest,
+    GuestRevokeOutcome, GuestRevokeResult, GuestRunCredential, GuestRunCredentialState,
+    GuestRunCredentials, GuestRunReconciliation, GuestStepState, GuestTextStatus, RunSecretIssuer,
+    RunSecretSource, RunSessionAuthority,
 };
 pub use image::{
     ImageBootModes, ImageContainer, ImageImportObserver, ImageImportPhase, ImageImportProgress,

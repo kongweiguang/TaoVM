@@ -283,6 +283,30 @@ impl HostFilePlane {
     }
 }
 
+/// 短提交返回的等待票面：实际持有原文件面、原操作 id 与所属机器。
+///
+/// 为什么不只用 `(machine, operation)` 重新查当前通道：短提交与等待之间通道可能
+/// 停止或重建；重新查找会落到新通道的文件面而丢失旧操作，或误报未连接。把
+/// 原文件面直接放进票面，等待与提交天然使用同一会话隔离的对象，也不需要在每次
+/// 提交时维护/清理全局表；机器 id 用于等待时拒绝跨机混用。
+#[derive(Clone)]
+pub struct FileWaitTicket {
+    pub(crate) machine: Uuid,
+    pub(crate) operation: Uuid,
+    pub(crate) plane: HostFilePlane,
+}
+
+impl std::fmt::Debug for FileWaitTicket {
+    /// 只展示机器与操作标识，不暴露内部文件面状态。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileWaitTicket")
+            .field("machine", &self.machine)
+            .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 规范化文件操作超时；与规则层同一范围，非法值在提交/等待前明确拒绝。
 fn normalize_timeout(timeout_ms: Option<u64>) -> Result<u64, GuestHostError> {
     let timeout = timeout_ms.unwrap_or(taovm_guest_files::DEFAULT_TIMEOUT_MS);

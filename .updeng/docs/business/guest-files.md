@@ -147,7 +147,11 @@ Windows 8.3 短名形状；公开操作打开文件后还按真实身份拒绝�
   禁用/撤销/手动接管、取消令牌置位、停止扫描或其他机器的写操作；策略事件先入闸则后续
   提交直接拒绝，提交先入闸则在扫描前已入队并被收敛。已派发目标变更等待方仍得到
   `file_outcome_unknown`（控制面映射不可重试状态错误，消息保留原因码），未派发/读类为
-  `file_cancelled`/`CANCELLED`。
+  `file_cancelled`/`CANCELLED`。拆分票面实际持有原文件面、操作身份与所属机器（应用层以
+  进程内不透明资源透传）；旧无票面 API 使用固定上限 FIFO 兼容表，不在每次提交遍历全表且不
+  删除未等待票面。通道在短提交与等待之间停止/重建或同机有新提交时不会误报
+  `file_not_connected`/`file_invalid_state`；已派发写入仍为 `file_outcome_unknown`，未派发
+  写入为 `file_session_superseded`，跨机票面直接拒绝。
 - Tools 重连替换围栏前/退出/析构都会删除所有未提交上传临时文件，并在围栏变化时
   复位动作序号，使新宿主从 1 重新编号的合法动作可被接受。
 
@@ -191,7 +195,9 @@ cargo xtask architecture
   文本+命令+文件多路复用、真实临时根上的列举/写入/默认不覆盖/读取/上传/移动、只读
   拒绝、超时、撤销清理临时文件、请求取消中断读取、已派发写入超时结果不确定与能力
   缺失不关会话；新增真实回环 TLS 慢轮询用例，验证策略停止与请求取消都无需等待来宾
-  动作即返回 `file_outcome_unknown`。
+  动作即返回 `file_outcome_unknown`；`file_wait_after_channel_stop_or_rebuild_uses_submit_plane`
+  覆盖短提交后、等待前通道停止/重建及同机后续提交的窄窗口，确认等待使用票面持有的原
+  文件面与操作身份，且跨机使用被拒绝。
 - `taovm-control`：`guest_files_are_reachable_over_the_control_channel` 验证发现清单、
   参数拒绝任意宿主路径/越界路径、未运行生命周期拒绝、接管期间写拒绝/只读可达；
   `file_read_keeps_owner_and_request_cancel_interrupts_it` 验证读操作保留真实 owner、

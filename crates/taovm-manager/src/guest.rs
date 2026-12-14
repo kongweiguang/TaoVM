@@ -22,19 +22,20 @@ use taovm_application::{
     GuestConnection, GuestExecAuditEntry, GuestExecMode, GuestExecOutput, GuestExecOutputChunk,
     GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
     GuestFileEntry, GuestFileListing, GuestFileMoveResult, GuestFilePending,
-    GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWriteResult,
-    GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRefreshRequest,
-    GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
-    GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError,
-    ServiceErrorCode,
+    GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWaitResource,
+    GuestFileWriteResult, GuestPairedIdentity, GuestPairingCode, GuestPairingWindow,
+    GuestRefreshRequest, GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState,
+    GuestRunCredentials, GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource,
+    ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
 };
 use taovm_guest_host::{
     AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, FileOperationView, FileOutcome,
-    FileRequest, GuestChannelService, GuestHostError, GuestHostStatus, ListenerState, OutputPage,
-    OutputStream, PairingOffer, TerminalPhase, TerminalView, generate_run_secret,
+    FileRequest, FileWaitTicket, GuestChannelService, GuestHostError, GuestHostStatus,
+    ListenerState, OutputPage, OutputStream, PairingOffer, TerminalPhase, TerminalView,
+    generate_run_secret,
 };
 use taovm_transfer::ClipboardDirection;
 use taovm_transfer_session::TextSyncStatus;
@@ -227,21 +228,22 @@ impl ManagerGuestHost {
             .map_err(channel_error)
     }
 
-    /// 只把文件请求入队并返回票面；不阻塞等待来宾轮询。
+    /// 只把文件请求入队并返回持有原文件面的等待票面；不阻塞等待来宾轮询。
     ///
-    /// 该函数在控制面策略闸门内被调用，必须只做校验与短暂加锁入队；任何
-    /// 等待/超时轮询都留给 [`Self::file_wait_cancellable`] 在闸门外完成。
-    fn file_submit_cancellable(
+    /// 该函数在控制面策略闸门内被调用，必须只做校验与短暂加锁入队；等待/超时
+    /// 轮询都留给 [`Self::file_wait_cancellable`] 在闸门外使用同一票面完成，不再
+    /// 按机器查当前通道，因此通道停止/换代或同机后续提交都不会丢失原操作结果。
+    fn file_submit_ticket_cancellable(
         &self,
         id: MachineId,
         request: FileRequest,
         owner: &str,
         timeout_ms: Option<u64>,
         cancel: &CancelToken,
-    ) -> Result<FileOperationView, GuestChannelError> {
+    ) -> Result<(FileOperationView, FileWaitTicket), GuestChannelError> {
         let flag = cancel.shared_flag();
         self.service
-            .file_submit_with_cancel(
+            .file_submit_with_cancel_ticket(
                 id.as_uuid(),
                 request,
                 owner,
@@ -252,15 +254,32 @@ impl ManagerGuestHost {
     }
 
     /// 在策略闸门外等待已提交操作完成；规则层的已派发不确定语义原样返回。
+    ///
+    /// 优先使用票面携带的原文件面/操作资源并复核所属机器；只有未携带资源
+    /// 的旧构造票面才回退到按机器查询的兼容入口。
     fn file_wait_cancellable(
         &self,
         id: MachineId,
         pending: &GuestFilePending,
         cancel: &CancelToken,
     ) -> Result<FileOutcome, GuestChannelError> {
+        let flag = cancel.shared_flag();
+        if let Some(resource) = pending.wait_resource() {
+            let ticket = resource.get::<FileWaitTicket>().ok_or_else(|| {
+                channel_error(GuestHostError::file_rejected("file_invalid_state"))
+            })?;
+            return self
+                .service
+                .file_wait_ticket(
+                    id.as_uuid(),
+                    ticket.clone(),
+                    pending.timeout_ms(),
+                    Some(flag.as_ref()),
+                )
+                .map_err(channel_error);
+        }
         let operation = Uuid::parse_str(pending.operation())
             .map_err(|_| channel_error(GuestHostError::file_rejected("file_invalid_state")))?;
-        let flag = cancel.shared_flag();
         self.service
             .file_wait(
                 id.as_uuid(),
@@ -871,7 +890,7 @@ impl GuestChannelHost for ManagerGuestHost {
         timeout_ms: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<GuestFilePending, GuestChannelError> {
-        let view = self.file_submit_cancellable(
+        let (view, ticket) = self.file_submit_ticket_cancellable(
             id,
             FileRequest::Write {
                 root: root.to_owned(),
@@ -891,7 +910,8 @@ impl GuestChannelHost for ManagerGuestHost {
                 root: root.to_owned(),
                 path: path.to_owned(),
             },
-        ))
+        )
+        .with_wait_resource(GuestFileWaitResource::new(ticket)))
     }
 
     /// 短提交来宾上传分块，返回等待票面；不等待来宾轮询。
@@ -916,7 +936,7 @@ impl GuestChannelHost for ManagerGuestHost {
                 .map_err(|_| GuestChannelError::new("invalid_input", "upload_id 必须是 UUID"))?,
             None => Uuid::new_v4(),
         };
-        let view = self.file_submit_cancellable(
+        let (view, ticket) = self.file_submit_ticket_cancellable(
             id,
             FileRequest::Upload {
                 upload_id,
@@ -939,7 +959,8 @@ impl GuestChannelHost for ManagerGuestHost {
                 root: root.to_owned(),
                 path: path.to_owned(),
             },
-        ))
+        )
+        .with_wait_resource(GuestFileWaitResource::new(ticket)))
     }
 
     /// 短提交来宾文件移动，返回等待票面；不等待来宾轮询。
@@ -955,7 +976,7 @@ impl GuestChannelHost for ManagerGuestHost {
         timeout_ms: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<GuestFilePending, GuestChannelError> {
-        let view = self.file_submit_cancellable(
+        let (view, ticket) = self.file_submit_ticket_cancellable(
             id,
             FileRequest::Move {
                 root: root.to_owned(),
@@ -975,7 +996,8 @@ impl GuestChannelHost for ManagerGuestHost {
                 from: from.to_owned(),
                 to: to.to_owned(),
             },
-        ))
+        )
+        .with_wait_resource(GuestFileWaitResource::new(ticket)))
     }
 
     /// 在策略闸门外等待已提交文件操作完成并还原类型化结果。
