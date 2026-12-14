@@ -29,8 +29,8 @@ use taovm_application::{
 };
 use taovm_domain::{Machine, MachineId};
 
-/// 安装容量的默认值与步进。20 GB 足够 Ubuntu Server 的最小安装加常用工具；
-/// 步进 4 GB 让键盘/鼠标都能快速调整，且不会一次跳过推荐区间。
+/// 安装容量的默认值与步进。20 GiB 足够 Ubuntu Server 的最小安装加常用工具；
+/// 步进 4 GiB 让键盘/鼠标都能快速调整，且不会一次跳过推荐区间。
 const DEFAULT_DISK_GIB: u32 = 20;
 const DISK_STEP_GIB: u32 = 4;
 
@@ -193,8 +193,8 @@ impl Workbench {
         .detach();
     }
 
-    /// 选择/更换 Tools 只读 ISO：文件只在后台按当前 schema 完整校验后由后端写入
-    /// 本机选择记录；这里不执行、不挂载、不生成配对授权。旧结果按代次丢弃。
+    /// 选择/更换 Tools 光盘：后台先完整校验，再保存本机选择记录；这里不执行、
+    /// 不挂载、不生成配对授权。旧结果按代次丢弃，取消不改写旧选择。
     fn select_ubuntu_tools_iso(&mut self, id: MachineId, path: String, cx: &mut Context<Self>) {
         if self.ubuntu.tools_media_pending {
             return;
@@ -205,11 +205,7 @@ impl Workbench {
         let generation = self.ubuntu.tools_media_generation;
         self.ubuntu.tools_media_cancel = Some(cancel.clone());
         self.ubuntu.error = None;
-        self.show_toast(
-            "正在完整校验 Tools 只读 ISO（不执行、不挂载）…",
-            ToastKind::Info,
-            cx,
-        );
+        self.show_toast("正在校验 Tools 光盘…", ToastKind::Info, cx);
         let backend = Arc::clone(&self.backend);
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -230,7 +226,7 @@ impl Workbench {
                         this.ubuntu.status = Some(status);
                         this.ubuntu.error = None;
                         this.show_toast(
-                            "Tools 只读 ISO 已完整校验并保存选择；未自动执行或授权",
+                            "已保存 Tools 光盘；不会自动运行或授权配对",
                             ToastKind::Success,
                             cx,
                         );
@@ -238,11 +234,7 @@ impl Workbench {
                     Err(error) => {
                         this.ubuntu.error = Some(error.message().to_owned());
                         if error.code() == taovm_application::ServiceErrorCode::Cancelled {
-                            this.show_toast(
-                                "已取消校验；此前通过校验的选择保持不变",
-                                ToastKind::Info,
-                                cx,
-                            );
+                            this.show_toast("已取消校验，之前的选择不变", ToastKind::Info, cx);
                         }
                     }
                 }
@@ -259,15 +251,11 @@ impl Workbench {
         }
         self.ubuntu.tools_media_generation = self.ubuntu.tools_media_generation.wrapping_add(1);
         self.ubuntu.tools_media_pending = false;
-        self.show_toast(
-            "已取消校验；此前通过校验的选择保持不变",
-            ToastKind::Info,
-            cx,
-        );
+        self.show_toast("已取消校验，之前的选择不变", ToastKind::Info, cx);
         cx.notify();
     }
 
-    /// 移除本机 Tools 只读介质选择；只改本机记录，不删除用户 ISO 或影响运行中进程。
+    /// 移除本机 Tools 光盘选择；只改本机记录，不删除用户 ISO，也不影响运行中的会话。
     fn clear_ubuntu_tools_iso(&mut self, id: MachineId, cx: &mut Context<Self>) {
         if self.ubuntu.tools_media_pending {
             return;
@@ -292,11 +280,7 @@ impl Workbench {
                 match result {
                     Ok(status) => {
                         this.ubuntu.status = Some(status);
-                        this.show_toast(
-                            "已移除 Tools 只读介质选择（未删除 ISO 文件）",
-                            ToastKind::Info,
-                            cx,
-                        );
+                        this.show_toast("已移除选择；ISO 文件未删除", ToastKind::Info, cx);
                     }
                     Err(error) => this.ubuntu.error = Some(error.message().to_owned()),
                 }
@@ -306,8 +290,8 @@ impl Workbench {
         .detach();
     }
 
-    /// 打开本地文件选择器；取消选择器不改变已保存的 Tools 介质，只有确认文件后
-    /// 才交给后台按当前 schema 完整校验。
+    /// 打开本地文件选择器；取消选择器不改变已保存的 Tools 光盘，只有确认文件后才
+    /// 交给后台校验并按本机记录保存。
     fn pick_ubuntu_tools_iso(
         &mut self,
         id: MachineId,
@@ -321,7 +305,7 @@ impl Workbench {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择经 TaoVM 工具生成并完整校验的 Tools 只读 .iso".into()),
+            prompt: Some("选择 TaoVM Tools 只读光盘（.iso）".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             let picked = receiver.await;
@@ -465,7 +449,7 @@ impl Workbench {
         if let Some(error) = self.ubuntu.error.as_ref() {
             return error.clone();
         }
-        "当前不能开始只读试用或安装；刷新状态后重试".to_owned()
+        "当前不能开始；刷新状态后重试".to_owned()
     }
 
     /// 右键/更多菜单用的 Ubuntu 状态；没有读到这台机器的状态时返回 None。
@@ -489,7 +473,7 @@ impl Workbench {
         })
     }
 
-    /// 选中并打开概览的 Ubuntu 卡片。安装只能从这里显式确认，不在快捷入口直接开始。
+    /// 选中并打开概览的 Ubuntu 卡片。安装只能从卡片确认，不在快捷入口直接开始。
     pub(super) fn guide_to_ubuntu_card(
         &mut self,
         id: MachineId,
@@ -507,7 +491,7 @@ impl Workbench {
         );
     }
 
-    /// 右键入口的显式试用/从盘启动：先选中机器，再用当前修订号发起。
+    /// 右键入口的手动试用/从盘启动：先选中机器，再用当前修订号发起。
     pub(super) fn select_and_start_ubuntu(
         &mut self,
         id: MachineId,
@@ -594,11 +578,11 @@ impl Workbench {
                     "Ubuntu 正在运行"
                 },
                 if paused {
-                    "在安装卡片里继续或停止本次会话。".to_owned()
+                    "在 Ubuntu 卡片继续或停止本次会话。".to_owned()
                 } else if console_ready {
-                    "可以打开本次的 Ubuntu 控制台；关闭窗口不会停止它。".to_owned()
+                    "可打开本次控制台；关闭窗口不会停止。".to_owned()
                 } else {
-                    "控制台正在准备，稍后刷新状态。".to_owned()
+                    "控制台正在准备，请稍后刷新。".to_owned()
                 },
             ),
             UbuntuEntry::Loading => ("正在读取 Ubuntu 状态", "稍候会显示控制台入口。".to_owned()),
@@ -610,7 +594,7 @@ impl Workbench {
             ),
             UbuntuEntry::ReadyToInstall | UbuntuEntry::ReadyToTrial => (
                 "暂无画面",
-                "开始只读试用或安装后，可在这里打开 Ubuntu 控制台。".to_owned(),
+                "开始试用或安装后，可在这里打开控制台。".to_owned(),
             ),
         };
         let session_id = session.as_ref().map(|view| view.session).unwrap_or(0);
@@ -747,15 +731,12 @@ impl Workbench {
                 )
             })
             .unwrap_or_else(|| "从系统盘启动保持断开网络。".to_owned());
-        let body = if status.system_disk_content_unknown {
-            format!(
-                "TaoVM 无法确认这块系统盘的内容，也不会清空或覆盖它。将继续尝试从该盘引导。\n\n{network_note}\n\n只有你确认要从这块已有系统盘启动时才继续。"
-            )
+        let detail = if status.system_disk_content_unknown {
+            "无法确认这块系统盘的内容，也不会清空或覆盖它。"
         } else {
-            format!(
-                "TaoVM 无法验证 Ubuntu 安装是否完成，也不会清空或覆盖系统盘。\n\n{network_note}\n\n只有你在 Ubuntu 安装器中完成了安装，并确认要从系统盘启动时才继续。"
-            )
+            "无法确认 Ubuntu 是否安装完成，也不会清空或覆盖系统盘。"
         };
+        let body = format!("{detail}\n\n{network_note}\n\n只有你确认要从系统盘启动时才继续。");
         self.open_confirmation(
             "从系统盘启动",
             body,
@@ -768,7 +749,7 @@ impl Workbench {
         );
     }
 
-    /// 安装前的显式确认：创建新盘是不可逆的副作用，不能一次点击就发生。
+    /// 安装前确认：创建新盘是不可逆的副作用，不能一次点击就发生。
     pub(super) fn confirm_ubuntu_install(
         &mut self,
         id: MachineId,
@@ -790,11 +771,11 @@ impl Workbench {
         let retry = status.is_some_and(|status| status.system_disk_unused);
         let body = if retry {
             format!(
-                "将沿用上次未使用的 {gib} GB 系统盘：不打开写入、不清空、不改写。随后从只读 ISO 启动安装器。\n\n安装是否完成由你在 Ubuntu 安装器中确认；完成后需手动选择“从系统盘启动”。"
+                "将沿用上次未使用的 {gib} GiB 系统盘（不清空、不改写），并从只读 ISO 启动安装器。\n\n安装完成后，请手动选择“从系统盘启动”；TaoVM 不会自动进入系统盘。"
             )
         } else {
             format!(
-                "将在这台机器下新建一块 {gib} GB 的系统盘（与其他盘隔离），随后从只读 ISO 启动安装器。\n\nTaoVM 不会覆盖已有磁盘；安装是否完成由你在安装器中确认，完成后需手动选择“从系统盘启动”。"
+                "确认后才会新建一块 {gib} GiB 系统盘，并从只读 ISO 启动安装器；不会覆盖已有磁盘。\n\n安装完成后，请手动选择“从系统盘启动”；TaoVM 不会自动进入系统盘。"
             )
         };
         self.open_confirmation(
@@ -866,7 +847,7 @@ impl Workbench {
             (None, None) => ("尚未读取", cx.theme().muted_foreground),
         };
 
-        let mut body = v_flex().w_full().min_w_0().p_4().gap_3().child(
+        let mut body = v_flex().w_full().min_w_0().p_3().gap_2().child(
             h_flex()
                 .w_full()
                 .items_center()
@@ -908,22 +889,20 @@ impl Workbench {
                 "安装镜像",
                 match (&status.image_name, &status.image_version) {
                     (Some(name), Some(version)) if status.image_verified => {
-                        format!("{name} · {version}（内容已核对）")
+                        format!("{name} · {version} · 已校验")
                     }
-                    (Some(name), _) => format!("{name}（未通过核对）"),
-                    _ => "尚未选择".to_owned(),
+                    (Some(name), _) => format!("{name} · 未通过校验"),
+                    _ => "未选择".to_owned(),
                 },
                 false,
             ));
             body = body.child(components::info_row(
                 cx,
                 "运行环境",
-                // 卡片只给用户能核对的结论；哈希与清单留在诊断/运行环境页，
-                // 不把一行长摘要挤进安装卡。
                 if status.runtime_ready {
-                    "已绑定（QEMU + EDK2，启动前复核）".to_owned()
+                    "已就绪"
                 } else {
-                    "尚未绑定".to_owned()
+                    "未就绪"
                 },
                 false,
             ));
@@ -933,107 +912,73 @@ impl Workbench {
                 status
                     .system_disk
                     .clone()
-                    .unwrap_or_else(|| "尚未创建".to_owned()),
+                    .unwrap_or_else(|| "未创建".to_owned()),
+                false,
+            ));
+            let selected_media = status.tools_media.as_ref();
+            let active_mode = session.as_ref().map(|view| view.mode);
+            // 联网与挂载分开写：未启用时卡片只在这里出现一次“断开”，其余区域
+            // 不再重复网络说明；连接本机通道的隔离效果未完全确认，不写成已证明。
+            body = body.child(components::info_row(
+                cx,
+                "联网",
+                ubuntu_network_text(machine.spec(), active_mode),
                 false,
             ));
             body = body.child(components::info_row(
                 cx,
-                "TaoVM Tools",
-                if machine.spec().ubuntu_continue_tools_enabled() {
-                    "已启用：Continue 配置固定受限 guestfwd 通道；仍需真实来宾配对与隔离验收"
-                } else if machine.spec().guest_tools {
-                    "Tools 已启用，但“Ubuntu 受限 Tools 通道”未启用：Continue 保持断开网络"
-                } else {
-                    "未启用：Continue 仍保持断开网络"
-                },
+                "Tools 光盘",
+                ubuntu_tools_mount_text(machine.spec(), selected_media.is_some(), active_mode),
                 false,
             ));
-            // Tools 只读 ISO：显式用户选择、完整校验与未签名开发状态可见；选择本身
-            // 不挂载、不执行、不授权，只有 Continue 且启用受限通道时由后端按固定盘位挂载。
-            let route_enabled = machine.spec().ubuntu_continue_tools_enabled();
-            let selected_media = status.tools_media.as_ref();
-            body = body.child(components::hairline(cx));
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_semibold()
-                            .child("Tools 只读介质（显式选择）"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(10.5))
-                            .line_height(px(15.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if route_enabled {
-                                "仅 Continue 且启用受限 Tools 通道时，以独立只读 CD-ROM 固定盘位挂载；不从光盘引导，不自动运行 Tools，也不自动授权配对。"
-                            } else {
-                                "当前未启用 Ubuntu 受限 Tools 通道：选择/校验只保存本机记录，Continue 保持断开网络且不挂载 Tools 只读介质。"
-                            }),
-                    ),
-            );
             if let Some(media) = selected_media {
                 body = body.child(
                     v_flex()
                         .w_full()
                         .gap_0p5()
-                        .p_2()
+                        .px_2()
+                        .py_1()
                         .rounded_md()
                         .bg(cx.theme().muted)
-                        .child(
-                            div().text_size(px(11.)).font_semibold().child(format!(
-                                "{} · {}（schema {}，{} 字节）",
-                                media.file_name, media.version, media.manifest_schema, media.size_bytes
-                            )),
-                        )
+                        .child(div().text_size(px(11.)).font_semibold().child(format!(
+                            "{} · {} · {} 字节",
+                            media.file_name, media.version, media.size_bytes
+                        )))
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.5))
-                                .line_height(px(15.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
                                 .text_color(cx.theme().foreground)
                                 .child(format!("ISO SHA-256：{}", media.iso_sha256)),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.5))
-                                .line_height(px(15.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
                                 .text_color(cx.theme().foreground)
                                 .child(format!("清单 SHA-256：{}", media.manifest_sha256)),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.5))
-                                .line_height(px(15.))
-                                .text_color(if media.unsigned { cx.theme().warning } else { cx.theme().danger })
-                                .child(format!(
-                                    "签名状态：{} / {} · {}",
-                                    media.signature_status,
-                                    media.signature_reason,
-                                    if media.unsigned { "开发未签名" } else { "非预期签名状态" }
-                                )),
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .text_color(if media.unsigned {
+                                    cx.theme().warning
+                                } else {
+                                    cx.theme().danger
+                                })
+                                .child(ubuntu_tools_signature_text(media)),
                         )
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(10.5))
-                                .line_height(px(15.))
+                                .text_size(px(10.))
+                                .line_height(px(14.))
                                 .text_color(cx.theme().muted_foreground)
-                                .child("完整性：选择时已按当前 schema 完整校验；每次 Continue 启动前重新校验全部字节。"),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(10.5))
-                                .line_height(px(15.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(media.note.clone()),
+                                .child(ubuntu_tools_validation_text()),
                         ),
                 );
             }
@@ -1046,14 +991,16 @@ impl Workbench {
                         .text_color(cx.theme().warning)
                         .child(problem.clone()),
                 );
-            } else if selected_media.is_none() && route_enabled {
+            } else if selected_media.is_none()
+                && let Some(hint) = ubuntu_tools_hint(machine.spec())
+            {
                 body = body.child(
                     div()
                         .w_full()
                         .text_size(px(10.5))
                         .line_height(px(15.))
                         .text_color(cx.theme().muted_foreground)
-                        .child("尚未选择 Tools 只读 ISO：Continue 只接入固定受限网络，不隐式挂载任何介质。"),
+                        .child(hint),
                 );
             }
             if status.can_select_tools_media || status.can_clear_tools_media || tools_media_pending
@@ -1071,9 +1018,9 @@ impl Workbench {
                                     .secondary()
                                     .small()
                                     .label(if selected_media.is_some() {
-                                        "更换 Tools ISO…"
+                                        "更换光盘…"
                                     } else {
-                                        "选择 Tools ISO…"
+                                        "选择 Tools 光盘…"
                                     })
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1087,6 +1034,7 @@ impl Workbench {
                                     .ghost()
                                     .small()
                                     .label("移除选择")
+                                    .tooltip("只移除选择，不删除 ISO 文件")
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.clear_ubuntu_tools_iso(id, cx)
@@ -1099,9 +1047,9 @@ impl Workbench {
                                     .text_size(px(11.))
                                     .text_color(cx.theme().muted_foreground)
                                     .child(if tools_media_verifying {
-                                        "正在完整校验 ISO（不执行、不挂载）…"
+                                        "正在校验光盘…"
                                     } else {
-                                        "正在更新 Tools 只读介质选择…"
+                                        "正在更新选择…"
                                     }),
                             )
                             .when(tools_media_verifying, |this| {
@@ -1181,9 +1129,9 @@ impl Workbench {
                                         .child(
                                             if status.is_some_and(|s| s.system_disk_content_unknown)
                                             {
-                                                "盘内容无法确认；不会覆盖，只会尝试从该盘引导"
+                                                "内容无法确认；不会覆盖，只尝试从该盘启动"
                                             } else {
-                                                "需你确认安装已完成；盘不会被清空或覆盖"
+                                                "需确认安装已完成；不会清空或覆盖系统盘"
                                             },
                                         ),
                                 ),
@@ -1214,9 +1162,9 @@ impl Workbench {
                                         .text_size(px(11.))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(if disk_retry {
-                                            "沿用上次未使用的系统盘，不清空、不改写"
+                                            "沿用原系统盘，不清空、不改写"
                                         } else {
-                                            "新建独立系统盘，不会覆盖已有盘"
+                                            "新建独立系统盘，不覆盖已有盘"
                                         }),
                                 ),
                         );
@@ -1243,7 +1191,7 @@ impl Workbench {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child("不挂磁盘、不接网络；只用来查看安装器"),
+                                        .child("不挂磁盘，只读查看安装器"),
                                 ),
                         );
                     }
@@ -1285,7 +1233,7 @@ impl Workbench {
                             div()
                                 .text_size(px(11.5))
                                 .font_semibold()
-                                .child(format!("{shown_disk_gib} GB")),
+                                .child(format!("{shown_disk_gib} GiB")),
                         )
                         .child(
                             Button::new("ubuntu-disk-up")
@@ -1444,11 +1392,107 @@ impl Workbench {
     }
 }
 
-/// 从系统盘启动确认框的 Tools 只读介质说明。
+/// 卡片“联网”行文案：只回答是否联网与何时联网，不重复工程参数。
 ///
-/// 只有有效配置启用受限通道且存在通过校验的显式选择时，Continue 才会以独立只读
-/// CD-ROM 挂载；必须向用户说明不从光盘引导、不会自动运行或自动授权、以及开发
-/// 介质未签名。未选择时保留原网络路径，绝不暗示隐式挂载。
+/// 试用/安装的当前会话始终断开，不因配置里启用了系统盘启动通道而误报为在线；
+/// 系统盘启动只连本机 Tools 通道，隔离效果尚未完全证实，不能写成已经证明。
+fn ubuntu_network_text(
+    spec: &taovm_domain::MachineSpec,
+    active_mode: Option<UbuntuMode>,
+) -> &'static str {
+    if let Some(mode) = active_mode {
+        if mode != UbuntuMode::Continue || !spec.ubuntu_continue_tools_enabled() {
+            return "断开";
+        }
+        return "仅本机 Tools 通道（隔离未确认）";
+    }
+    if spec.ubuntu_continue_tools_enabled() {
+        "从系统盘启动时仅连接本机 Tools 通道（隔离未确认）"
+    } else {
+        "断开"
+    }
+}
+
+/// 卡片“Tools 光盘”行文案：按当前会话或下一次从系统盘启动说明是否/何时挂载。
+///
+/// 试用/安装会话即使配置启用了通道也不会挂载；未启用时不再重复网络状态。
+/// 当前 Continue 会话只说启动配置附带只读光盘，真实挂载可由用户在来宾内确认；
+/// 不把附带配置说成已完成运行时探测。
+fn ubuntu_tools_mount_text(
+    spec: &taovm_domain::MachineSpec,
+    selected: bool,
+    active_mode: Option<UbuntuMode>,
+) -> &'static str {
+    if let Some(mode) = active_mode {
+        if mode != UbuntuMode::Continue {
+            return "本次不挂载 Tools 光盘";
+        }
+        if !spec.ubuntu_continue_tools_enabled() {
+            return if spec.guest_tools {
+                "未启用 Tools 通道，未挂载"
+            } else {
+                "未启用 Tools，未挂载"
+            };
+        }
+        return if selected {
+            "本次附带只读光盘；不从光盘启动"
+        } else {
+            "本次未挂载 Tools 光盘"
+        };
+    }
+    if !spec.ubuntu_continue_tools_enabled() {
+        if spec.guest_tools {
+            "未启用 Tools 通道，启动时不挂载"
+        } else {
+            "未启用 Tools，启动时不挂载"
+        }
+    } else if selected {
+        "从系统盘启动时只读挂载；不从光盘启动"
+    } else {
+        "未选择光盘，启动时不挂载"
+    }
+}
+
+/// 未选光盘时的下一步提示；不重复断网/挂载说明，只说明可预选与启动时挂载规则。
+///
+/// 未启用 Tools/通道时选择按钮仍允许把光盘保存为本机预选，因此不能写成
+/// “启用后才可选择”；应明确预选可用、真正挂载只发生在启用且从系统盘启动时。
+fn ubuntu_tools_hint(spec: &taovm_domain::MachineSpec) -> Option<&'static str> {
+    if spec.ubuntu_continue_tools_enabled() {
+        Some("选择后仅从系统盘启动时只读挂载。")
+    } else if spec.guest_tools {
+        Some("可先预选光盘；启用 Tools 通道后，仅从系统盘启动时只读挂载。")
+    } else {
+        Some("可先预选光盘；启用 Tools 后，仅从系统盘启动时只读挂载。")
+    }
+}
+
+/// Tools 光盘完整性提示：区分选择时文件校验、只读属性与进入来宾后的挂载确认。
+///
+/// 保留只读与每次启动前重新校验提醒；不把校验通过说成隔离或运行时全部已验证。
+fn ubuntu_tools_validation_text() -> &'static str {
+    "只读光盘；选择时已校验，每次启动前重新校验；可在 Ubuntu 内确认挂载。"
+}
+
+/// Tools 光盘签名状态文案；保留完整性边界，不把未签名介质说成可信发布者产物。
+fn ubuntu_tools_signature_text(media: &UbuntuToolsMediaView) -> String {
+    if media.unsigned {
+        format!(
+            "签名状态：未签名开发介质（{} / {}；不证明发布者身份）",
+            media.signature_status, media.signature_reason
+        )
+    } else {
+        format!(
+            "签名状态：非预期状态（{} / {}）",
+            media.signature_status, media.signature_reason
+        )
+    }
+}
+
+/// 从系统盘启动确认框的 Tools 光盘说明。
+///
+/// 只说明本次何时挂载、只读/不从光盘启动、签名状态、每次启动前重验以及需要用户
+/// 手动运行 Tools 与确认配对；未启用时只说不挂载，不重复网络说明。
 fn ubuntu_continue_tools_note(
     spec: &taovm_domain::MachineSpec,
     media: Option<&UbuntuToolsMediaView>,
@@ -1456,45 +1500,38 @@ fn ubuntu_continue_tools_note(
 ) -> String {
     if !spec.ubuntu_continue_tools_enabled() {
         return if media.is_some() {
-            "已保存的 Tools 只读 ISO 选择不会在这次启动挂载：未启用“Ubuntu 受限 Tools 通道”，Continue 保持断开网络。"
-                .to_owned()
+            "已保存的 Tools 光盘不会在这次启动挂载。".to_owned()
         } else {
-            "本次 Continue 保持断开网络，不挂载 Tools 只读介质。".to_owned()
+            "这次不挂载 Tools 光盘。".to_owned()
         };
     }
     if let Some(problem) = blocker {
         return format!(
-            "已选择 Tools 只读介质但当前复核异常：{problem}。请先重新选择或移除；启动前会重新完整校验，异常时不会挂载。"
+            "已选的 Tools 光盘当前不可用：{problem}。请重新选择或移除；启动前会重新校验，异常时不会挂载。"
         );
     }
     match media {
         Some(media) => format!(
-            "本次将以独立只读 CD-ROM 固定盘位挂载 {}（版本 {}，ISO SHA-256 {}…；开发未签名：{} / {}）。光盘不会作为引导设备，也不会自动执行 Tools 或自动授权配对；启动后需你在来宾中手动运行 Tools，并在互通页主动开始配对。",
+            "启动时只读挂载 {}（{}），不从光盘启动；启动前会重新校验，进入 Ubuntu 后可确认挂载。\n{}；进入 Ubuntu 后请手动运行 Tools，再到互通页确认配对，TaoVM 不会自动执行或授权。",
             media.file_name,
             media.version,
-            media.iso_sha256.get(..12).unwrap_or(&media.iso_sha256),
-            media.signature_status,
-            media.signature_reason
+            ubuntu_tools_signature_text(media)
         ),
-        None => "未选择 Tools 只读 ISO：本次 Continue 只接入固定受限网络，不挂载 Tools 只读介质；如需要在来宾使用 Tools，请先在 Ubuntu 卡片显式选择并完整校验 ISO。"
-            .to_owned(),
+        None => "这次不挂载 Tools 光盘；如需使用，请先在 Ubuntu 卡片选择并校验光盘。".to_owned(),
     }
 }
 
 /// 从系统盘启动确认框的网络说明。
 ///
-/// 旧 Ubuntu 记录可能 `guest_tools=true` 但缺少 `ubuntu_tools_network`（默认
-/// false）；文案必须区分“Tools 已启用但受限通道未启用”和“Tools 未启用”，不能
-/// 把已启用 Tools 的旧机器误说成未启用。
+/// 旧记录可能只启用了 Tools 却没有 Tools 通道：文案区分两者，但只在这里说一次
+/// 是否断网；不出现底层转发参数，也不把未完全确认的网络隔离写成已经证明。
 fn ubuntu_continue_network_note(spec: &taovm_domain::MachineSpec) -> String {
     if spec.ubuntu_continue_tools_enabled() {
-        "这台机器已启用 Ubuntu 受限 Tools 通道：启动后按固定 guestfwd/restrict=on 配置接线（隔离效果仍待真实来宾验收），配对照需你在互通页主动开始。"
-            .to_owned()
+        "联网：仅连接本机 Tools 通道（隔离未确认）。".to_owned()
     } else if spec.guest_tools {
-        "这台机器启用了 TaoVM Tools，但未启用「Ubuntu 受限 Tools 通道」（旧记录默认关闭）：从系统盘启动仍保持断开网络。"
-            .to_owned()
+        "这台机器启用了 TaoVM Tools，但未启用 Tools 通道：本次保持断开网络。".to_owned()
     } else {
-        "这台机器未启用 TaoVM Tools：从系统盘启动仍保持断开网络。".to_owned()
+        "本次保持断开网络。".to_owned()
     }
 }
 
@@ -1507,7 +1544,7 @@ enum UbuntuSessionAction {
     Abandon,
 }
 
-/// “当前动作”文本：只描述用户现在看到的状态，不复述内部阶段。
+/// “当前动作”文本：只描述启动状态与下一步，不复述工程术语或重复网络说明。
 fn current_action_text(
     session: Option<&taovm_application::UbuntuSessionView>,
     status: Option<&UbuntuInstallStatus>,
@@ -1515,9 +1552,9 @@ fn current_action_text(
     if let Some(view) = session {
         let what = view.mode.action_label();
         if view.paused {
-            return format!("{what}：已暂停，可从卡里继续");
+            return format!("{what}：已暂停");
         }
-        return format!("{what}：正在运行，可在控制台里操作");
+        return format!("{what}：正在运行");
     }
     let Some(status) = status else {
         return "正在读取状态".to_owned();
@@ -1530,23 +1567,23 @@ fn current_action_text(
     }
     if status.system_disk.is_some() {
         return if status.system_disk_unused {
-            "上次安装未开始；可以用相同容量重试安装".to_owned()
+            "上次安装未开始；可重试安装".to_owned()
         } else if status.system_disk_content_unknown {
-            "系统盘内容无法确认；不会覆盖，可尝试从该盘启动".to_owned()
+            "系统盘内容无法确认；可尝试从该盘启动".to_owned()
         } else {
-            "从已有系统盘启动；也可只读试用".to_owned()
+            "从系统盘启动，或只读试用".to_owned()
         };
     }
     if status.can_install {
         return "安装到新系统盘，或只读试用".to_owned();
     }
     if status.can_trial {
-        return "只读试用；不会挂载磁盘或网络".to_owned();
+        return "只读试用".to_owned();
     }
     if status.has_actions() {
-        return "选择当前可用的 Ubuntu 动作".to_owned();
+        return "选择当前可用的操作".to_owned();
     }
-    "先处理上面列出的阻断项".to_owned()
+    "先处理上面的问题".to_owned()
 }
 
 /// 页头、安装卡、桌面预览与右键菜单共用的 Ubuntu 入口状态。
@@ -1630,7 +1667,7 @@ pub(super) const fn ubuntu_actions(entry: UbuntuEntry) -> &'static [UbuntuAction
     }
 }
 
-/// 页头主动作。安装永远不是主动作：它只能从安装卡片的显式确认进入；
+/// 页头主动作。安装永远不是主动作：它只能从安装卡片确认进入；
 /// 已有可启动盘时“从系统盘启动”是明确的主操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UbuntuPrimaryAction {
@@ -1823,10 +1860,10 @@ mod tests {
         assert!(!boot.contains(&UbuntuAction::Install));
     }
 
-    /// Continue 确认说明必须区分：启用通道且已选介质 → 只读固定盘位、未签名、
-    /// 不引导/不自动执行/不自动授权；未选介质与未启用通道绝不声称会挂载。
+    /// 确认框说明必须简短自然：说明只读、不从光盘启动、签名状态、重验与需用户
+    /// 手动运行/确认配对；未启用时只由网络说明说一次断开，Tools 说明不重复。
     #[test]
-    fn continue_tools_note_is_explicit_and_never_auto_runs_or_mounts_implicitly() {
+    fn continue_tools_note_is_natural_and_never_auto_runs_or_mounts_implicitly() {
         let guest = taovm_domain::GuestProfile::new(
             taovm_domain::GuestFamily::Linux,
             taovm_domain::GuestArch::X86_64,
@@ -1845,42 +1882,55 @@ mod tests {
             signature_status: "unsigned".to_owned(),
             signature_reason: "no-signing-certificate".to_owned(),
             unsigned: true,
-            note: "未签名开发介质（unsigned / no-signing-certificate）；完整性校验只证明包内文件与固定 schema 一致，不证明发布者身份".to_owned(),
+            note: "未签名开发介质（unsigned / no-signing-certificate）；不证明发布者身份"
+                .to_owned(),
         };
         let disabled_note = ubuntu_continue_tools_note(&disabled, Some(&media), None);
         assert!(
             disabled_note.contains("不会在这次启动挂载"),
             "{disabled_note}"
         );
-        assert!(disabled_note.contains("断开网络"), "{disabled_note}");
+        assert!(!disabled_note.contains("断开"), "{disabled_note}");
+        let disabled_dialog = format!(
+            "{}\n{}",
+            ubuntu_continue_network_note(&disabled),
+            disabled_note
+        );
+        assert_eq!(
+            disabled_dialog.matches("断开").count(),
+            1,
+            "{disabled_dialog}"
+        );
 
         let enabled = disabled
             .with_guest_tools(true)
             .with_ubuntu_tools_network(true);
         let selected = ubuntu_continue_tools_note(&enabled, Some(&media), None);
         for needle in [
-            "只读 CD-ROM",
-            "不会作为引导设备",
-            "不会自动执行 Tools 或自动授权配对",
-            "unsigned",
-            "no-signing-certificate",
+            "只读挂载",
+            "不从光盘启动",
+            "进入 Ubuntu 后可确认挂载",
+            "重新校验",
+            "不会自动执行或授权",
+            "未签名开发介质",
+            "不证明发布者身份",
             "手动运行 Tools",
         ] {
             assert!(selected.contains(needle), "missing {needle}: {selected}");
         }
         let not_selected = ubuntu_continue_tools_note(&enabled, None, None);
-        assert!(
-            not_selected.contains("不挂载 Tools 只读介质"),
-            "{not_selected}"
-        );
-        assert!(not_selected.contains("固定受限网络"), "{not_selected}");
+        assert!(not_selected.contains("不挂载 Tools 光盘"), "{not_selected}");
+        assert!(not_selected.contains("选择并校验光盘"), "{not_selected}");
+        assert!(!not_selected.contains("联网"), "{not_selected}");
         let problem = ubuntu_continue_tools_note(&enabled, Some(&media), Some("文件已变化"));
         assert!(problem.contains("文件已变化"), "{problem}");
+        assert!(problem.contains("重新选择或移除"), "{problem}");
         assert!(problem.contains("不会挂载"), "{problem}");
+        assert!(problem.contains("重新校验"), "{problem}");
     }
 
-    /// 旧 Ubuntu 机器 `guest_tools=true` 但通道位 false 时，确认框说明必须区分
-    /// “Tools 已启用但受限通道未启用”，不能误称 Tools 未启用。
+    /// 旧机器只启用 Tools 而未启用通道时，只说明不挂载且只出现一次断网；
+    /// 启用通道时只说明连接本机通道且保留隔离未确认提示，不出现底层参数或额外术语。
     #[test]
     fn continue_note_distinguishes_legacy_tools_from_disabled_channel() {
         let guest = taovm_domain::GuestProfile::new(
@@ -1892,11 +1942,160 @@ mod tests {
             guest,
         )
         .with_guest_tools(true);
-        let legacy_note = ubuntu_continue_network_note(&legacy);
-        assert!(legacy_note.contains("启用了 TaoVM Tools"));
-        assert!(legacy_note.contains("未启用「Ubuntu 受限 Tools 通道」"));
-        assert!(!legacy_note.contains("未启用 TaoVM Tools"));
+        let legacy_network = ubuntu_continue_network_note(&legacy);
+        let legacy_tools = ubuntu_continue_tools_note(&legacy, None, None);
+        assert!(
+            legacy_network.contains("启用了 TaoVM Tools"),
+            "{legacy_network}"
+        );
+        assert!(
+            legacy_network.contains("未启用 Tools 通道"),
+            "{legacy_network}"
+        );
+        assert!(
+            !legacy_network.contains("未启用 TaoVM Tools"),
+            "{legacy_network}"
+        );
+        assert_eq!(
+            legacy_network.matches("断开").count(),
+            1,
+            "{legacy_network}"
+        );
+        assert!(!legacy_tools.contains("断开"), "{legacy_tools}");
         let opted_in = legacy.with_ubuntu_tools_network(true);
-        assert!(ubuntu_continue_network_note(&opted_in).contains("已启用 Ubuntu 受限 Tools 通道"));
+        let opted_network = ubuntu_continue_network_note(&opted_in);
+        assert!(opted_network.contains("本机 Tools 通道"), "{opted_network}");
+        assert!(opted_network.contains("隔离未确认"), "{opted_network}");
+    }
+
+    /// 卡片与确认文案只保留状态、联网、挂载时机、签名与下一步；禁用/未启用时
+    /// 断网只出现一次，绝不声称隔离已证明或泄露底层工程词。
+    #[test]
+    fn ubuntu_copy_is_concise_and_never_claims_verified_isolation() {
+        let guest = taovm_domain::GuestProfile::new(
+            taovm_domain::GuestFamily::Linux,
+            taovm_domain::GuestArch::X86_64,
+        );
+        let disabled = taovm_domain::MachineSpec::new(
+            taovm_domain::MachineName::parse("默认断网").unwrap(),
+            guest,
+        );
+        let legacy = disabled.clone().with_guest_tools(true);
+        let enabled = legacy.clone().with_ubuntu_tools_network(true);
+        let media = UbuntuToolsMediaView {
+            file_name: "TaoVM-Tools.iso".to_owned(),
+            size_bytes: 1,
+            iso_sha256: "a".repeat(64),
+            manifest_schema: 2,
+            manifest_sha256: "b".repeat(64),
+            version: "0.1.0".to_owned(),
+            signature_status: "unsigned".to_owned(),
+            signature_reason: "no-signing-certificate".to_owned(),
+            unsigned: true,
+            note: String::new(),
+        };
+        assert_eq!(ubuntu_network_text(&disabled, None), "断开");
+        for mode in [UbuntuMode::Trial, UbuntuMode::Install, UbuntuMode::Continue] {
+            assert_eq!(ubuntu_network_text(&disabled, Some(mode)), "断开");
+        }
+        assert_eq!(
+            ubuntu_network_text(&enabled, Some(UbuntuMode::Trial)),
+            "断开"
+        );
+        assert_eq!(
+            ubuntu_network_text(&enabled, Some(UbuntuMode::Install)),
+            "断开"
+        );
+        assert!(ubuntu_network_text(&enabled, Some(UbuntuMode::Continue)).contains("隔离未确认"));
+        assert!(ubuntu_network_text(&enabled, None).contains("从系统盘启动时"));
+        assert!(!ubuntu_tools_mount_text(&disabled, false, None).contains("断开"));
+        assert!(!ubuntu_tools_mount_text(&legacy, false, None).contains("断开"));
+        assert_eq!(
+            ubuntu_tools_mount_text(&enabled, false, None),
+            "未选择光盘，启动时不挂载"
+        );
+        assert_eq!(
+            ubuntu_tools_mount_text(&enabled, true, Some(UbuntuMode::Trial)),
+            "本次不挂载 Tools 光盘"
+        );
+        let activity = ubuntu_tools_mount_text(&enabled, true, Some(UbuntuMode::Continue));
+        assert_eq!(activity, "本次附带只读光盘；不从光盘启动");
+        let validation = ubuntu_tools_validation_text();
+        assert!(validation.contains("只读光盘"), "{validation}");
+        assert!(validation.contains("每次启动前重新校验"), "{validation}");
+        assert!(
+            validation.contains("可在 Ubuntu 内确认挂载"),
+            "{validation}"
+        );
+        let mounted = ubuntu_tools_mount_text(&enabled, true, None);
+        assert!(mounted.contains("只读挂载"), "{mounted}");
+        assert!(mounted.contains("不从光盘启动"), "{mounted}");
+        let disabled_hint = ubuntu_tools_hint(&disabled).unwrap();
+        assert!(disabled_hint.contains("可先预选光盘"), "{disabled_hint}");
+        assert!(disabled_hint.contains("启用 Tools 后"), "{disabled_hint}");
+        assert!(disabled_hint.contains("只读挂载"), "{disabled_hint}");
+        assert!(!disabled_hint.contains("后可选择光盘"), "{disabled_hint}");
+        let legacy_hint = ubuntu_tools_hint(&legacy).unwrap();
+        assert!(legacy_hint.contains("可先预选光盘"), "{legacy_hint}");
+        assert!(legacy_hint.contains("Tools 通道"), "{legacy_hint}");
+        assert!(
+            ubuntu_tools_hint(&enabled)
+                .unwrap()
+                .contains("仅从系统盘启动"),
+            "{}",
+            ubuntu_tools_hint(&enabled).unwrap()
+        );
+        let signature = ubuntu_tools_signature_text(&media);
+        assert!(signature.contains("未签名开发介质"), "{signature}");
+        assert!(signature.contains("不证明发布者身份"), "{signature}");
+        assert!(signature.contains("unsigned"), "{signature}");
+        let mut unexpected = media.clone();
+        unexpected.unsigned = false;
+        assert!(ubuntu_tools_signature_text(&unexpected).contains("非预期状态"));
+
+        let visible_texts = [
+            ubuntu_network_text(&disabled, None).to_owned(),
+            ubuntu_tools_mount_text(&disabled, false, None).to_owned(),
+            ubuntu_tools_hint(&disabled).unwrap().to_owned(),
+            ubuntu_continue_network_note(&disabled),
+            ubuntu_continue_tools_note(&disabled, None, None),
+            ubuntu_continue_tools_note(&legacy, None, None),
+            ubuntu_network_text(&enabled, None).to_owned(),
+            ubuntu_tools_mount_text(&enabled, true, None).to_owned(),
+            ubuntu_tools_hint(&enabled).unwrap().to_owned(),
+            ubuntu_continue_network_note(&enabled),
+            ubuntu_continue_tools_note(&enabled, Some(&media), None),
+            validation.to_owned(),
+            signature,
+        ];
+        for text in &visible_texts {
+            for forbidden in [
+                "\u{663e}\u{5f0f}",
+                "guestfw\x64",
+                "schem\x61",
+                "\u{9a8c}\u{6536}",
+                "restric\x74",
+                "Conti\x6eue",
+                "\u{5df2}\u{9694}\u{79bb}",
+                "\u{9694}\u{79bb}\u{5df2}\u{8bc1}\u{660e}",
+                "\u{672a}\u{5b9e}\u{6d4b}",
+            ] {
+                assert!(
+                    !text.contains(forbidden),
+                    "copy must not contain {forbidden}: {text}"
+                );
+            }
+        }
+        // 卡片未启用时只有“联网”行说一次断开；挂载说明/下一步提示不重复网络词。
+        assert_eq!(
+            ubuntu_network_text(&disabled, None).matches("断开").count(),
+            1
+        );
+        for text in [
+            ubuntu_tools_mount_text(&disabled, false, None),
+            ubuntu_tools_hint(&disabled).unwrap(),
+        ] {
+            assert!(!text.contains("断开") && !text.contains("网络"), "{text}");
+        }
     }
 }
