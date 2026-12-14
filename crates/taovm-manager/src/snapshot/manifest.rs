@@ -469,6 +469,7 @@ pub(crate) fn safe_disk_name(source: &Path) -> Result<String, String> {
         && !name.starts_with('.')
         // 拒绝任何 `..` 片段：它既可能是父目录语法的残留，也会让后续阶段误读路径。
         && !name.contains("..")
+        && is_safe_windows_component(name)
         && name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
@@ -478,6 +479,47 @@ pub(crate) fn safe_disk_name(source: &Path) -> Result<String, String> {
         ));
     }
     Ok(name.to_owned())
+}
+
+/// 判断一个路径组件是否安全跨平台（尤其 Windows 别名与保留设备名）。
+///
+/// Windows 会裁掉组件末尾的点和空格，`.. ` / `...` / `.. .` 会被解析成父目录
+/// 或别名；`CON`/`NUL`/`COM1` 等设备名即使带扩展名也会被 Win32 设备解析接管。
+/// 便携包与快照清单最终会被用来拼接目标目录，必须按 Win32 语义 fail closed，
+/// 而不是只看 `std::path::Component` 是否恰好等于 `..`。同时拒绝首尾空白、
+/// 过长组件，避免合法路径在目标系统的不同解析规则下变成另一个位置。
+fn is_safe_windows_component(component: &str) -> bool {
+    if component.is_empty()
+        || component.trim() != component
+        || component.ends_with('.')
+        || component.ends_with(' ')
+        || component.encode_utf16().count() > 255
+        || component
+            .chars()
+            .any(|ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return false;
+    }
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        if rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9') {
+            return false;
+        }
+        if matches!(rest, "¹" | "²" | "³") {
+            return false;
+        }
+    }
+    true
 }
 
 /// 单段文件名或 `a/b` 形式的相对路径；只接受安全字符，拒绝 `..`、绝对路径、
@@ -490,7 +532,12 @@ pub(crate) fn safe_relative_name(source: &Path) -> Result<String, String> {
     let text = source
         .to_str()
         .ok_or_else(|| "路径不是有效 UTF-8".to_owned())?;
-    if text.is_empty() || text.len() > 512 || text.starts_with('/') || text.contains('\\') {
+    if text.is_empty()
+        || text.len() > 512
+        || text.encode_utf16().count() > 240
+        || text.starts_with('/')
+        || text.contains('\\')
+    {
         return Err(format!("`{text}` 不是安全的相对路径"));
     }
     let mut components = text.split('/');
@@ -501,6 +548,7 @@ pub(crate) fn safe_relative_name(source: &Path) -> Result<String, String> {
             || component == ".."
             || component.chars().any(char::is_control)
             || component.contains(':')
+            || !is_safe_windows_component(component)
         {
             return Err(format!("`{text}` 含不安全的路径片段"));
         }

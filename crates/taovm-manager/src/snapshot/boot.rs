@@ -515,7 +515,9 @@ fn relative_path(relative: &str) -> Result<PathBuf, ServiceError> {
 }
 
 /// 确保目录存在且是真实目录（不跟随链接）。
-fn ensure_directory(path: &Path) -> Result<(), ServiceError> {
+///
+/// 快照引导卷复制与便携导入共用；只创建目标自己目录树中的一层。
+pub(super) fn ensure_directory(path: &Path) -> Result<(), ServiceError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !taovm_restore::fsx::is_link_like(&metadata) && metadata.is_dir() => Ok(()),
         Ok(_) => Err(ServiceError::new(

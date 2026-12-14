@@ -586,6 +586,29 @@ impl MachineSpec {
         self
     }
 
+    /// 生成不含宿主专属状态的可移植配置投影。
+    ///
+    /// 快照清单、克隆与便携导出都复用这一条规则：名称/系统/CPU/内存/磁盘/显示与
+    /// 剪贴板属于机器本身，可以保留；共享目录路径、端口转发、镜像引用路径、桥接
+    /// 网卡、来宾授权与按安装链固定的固件选择都依赖原宿主，必须清掉或由接收端
+    /// 重新验证后绑定。集中在这里是为了避免三个入口各自删字段而漏掉一个。
+    pub fn portable_copy_spec(&self) -> Self {
+        let mut safe = self.clone();
+        safe.description.clear();
+        safe.port_forwards.clear();
+        safe.shares.clear();
+        safe.image = None;
+        safe.network = NetworkMode::Nat;
+        safe.guest_tools = false;
+        // 候选基线新增的 Ubuntu 受限网络授权与图片剪贴板二进制授权同样依赖宿主
+        // 与来源机状态，不能随便携包/克隆继承；集中在这里一起清除并在导入端
+        // 重新建立用户授权。
+        safe.ubuntu_tools_network = false;
+        safe.clipboard_images = false;
+        safe.firmware = FirmwareSelection::RuntimeDefault;
+        safe
+    }
+
     /// Validate the whole spec against the host matrix. Called on create, on
     /// every accepted change and on every stored record before it is trusted.
     pub fn validate(&self, host: HostPlatform) -> DomainResult<()> {

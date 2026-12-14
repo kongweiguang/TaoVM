@@ -55,9 +55,11 @@ use crate::runtime::{
 use crate::snapshot::{
     SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest,
     SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport, SnapshotDeleteRequest,
-    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotReadiness,
-    SnapshotRestoreReport, SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotRunId,
-    SnapshotTaskStatus, SnapshotVerifyReport,
+    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotPortableExportReadiness, SnapshotPortableExportReport, SnapshotPortableExportRequest,
+    SnapshotPortableImportReadiness, SnapshotPortableImportReport, SnapshotPortableImportRequest,
+    SnapshotPortableImportStatus, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
+    SnapshotRestoreStatus, SnapshotRunId, SnapshotTaskStatus, SnapshotVerifyReport,
 };
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, ServiceErrorCode,
@@ -1726,6 +1728,80 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         target: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        let _ = target;
+        Ok(None)
+    }
+
+    /// 便携导出的只读预检。默认拒绝，未实现的适配器不会显示成可用。
+    fn snapshot_portable_export_readiness(
+        &self,
+        source: MachineId,
+        snapshot: SnapshotId,
+    ) -> Result<SnapshotPortableExportReadiness, ServiceError> {
+        let _ = (source, snapshot);
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前后端不支持便携导出")
+                .with_hint("升级到包含便携导出适配器的版本；本操作没有写入任何内容"),
+        )
+    }
+
+    /// 将已核验停机快照导出成单文件便携包；必须显式确认，目标不覆盖。
+    fn snapshot_portable_export(
+        &self,
+        request: SnapshotPortableExportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotPortableExportReport, ServiceError> {
+        let _ = (request, cancel, observer);
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前后端不支持便携导出")
+                .with_hint("升级到包含便携导出适配器的版本；本操作没有写入任何内容"),
+        )
+    }
+
+    /// 便携包的只读预检（格式、路径、运行时与空间）。
+    fn snapshot_portable_import_readiness(
+        &self,
+        package_path: String,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        let _ = package_path;
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前后端不支持便携导入")
+                .with_hint("升级到包含便携导入适配器的版本；本操作没有创建任何机器"),
+        )
+    }
+
+    /// 可取消的便携包只读预检；长运行时全量摘要必须响应取消令牌。
+    fn snapshot_portable_import_readiness_cancellable(
+        &self,
+        package_path: String,
+        cancel: &CancelToken,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        cancel.check()?;
+        let readiness = self.snapshot_portable_import_readiness(package_path)?;
+        cancel.check()?;
+        Ok(readiness)
+    }
+
+    /// 从便携包新建一台新 UUID 机器；不覆盖、不修改原机或原包。
+    fn snapshot_portable_import(
+        &self,
+        request: SnapshotPortableImportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotPortableImportReport, ServiceError> {
+        let _ = (request, cancel, observer);
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前后端不支持便携导入")
+                .with_hint("升级到包含便携导入适配器的版本；本操作没有创建任何机器"),
+        )
+    }
+
+    /// 目标机器上的持久便携导入现场；未导入过的机器返回 `None`。
+    fn snapshot_portable_import_status(
+        &self,
+        target: MachineId,
+    ) -> Result<Option<SnapshotPortableImportStatus>, ServiceError> {
         let _ = target;
         Ok(None)
     }

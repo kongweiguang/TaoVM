@@ -36,6 +36,8 @@ pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 pub const SNAPSHOT_MIN_CLONE_SCHEMA: u32 = 2;
 /// 用户可输入的快照名称上限（Unicode 标量）。目录名与清单都受它约束。
 pub const SNAPSHOT_LABEL_MAX_CHARS: usize = 60;
+/// 便携导出包默认扩展名；单文件包，不带宿主路径或凭据。
+pub const SNAPSHOT_PORTABLE_EXTENSION: &str = "taovm-portable";
 
 /// 条目/终态说明文本的上限（Unicode 标量）。
 ///
@@ -569,6 +571,16 @@ pub enum SnapshotBlockerCode {
     CloneSpaceInsufficient,
     /// 克隆请求未带桌面确认。
     CloneConfirmationRequired,
+    /// 便携导出/导入请求未带显式确认。
+    PortableConfirmationRequired,
+    /// 便携包格式、摘要或内部文件清单损坏。
+    PortableInvalid,
+    /// 便携包或导出目标包含绝对路径、越界路径、链接/重解析点等不可信形态。
+    PortablePathUnsafe,
+    /// 便携包身份、来源或目标机器身份不一致。
+    PortableIdentityMismatch,
+    /// 导出目标卷或导入目标卷空间不足。
+    PortableSpaceInsufficient,
     /// 就地恢复请求未带本机用户确认。
     RestoreConfirmationRequired,
     /// 快照没有通过显式校验（恢复前必须有一份可复核的通过记录）。
@@ -617,6 +629,11 @@ impl SnapshotBlockerCode {
             Self::CloneNameConflict => "TAOVM_SNAPSHOT_CLONE_NAME_CONFLICT",
             Self::CloneSpaceInsufficient => "TAOVM_SNAPSHOT_CLONE_SPACE_INSUFFICIENT",
             Self::CloneConfirmationRequired => "TAOVM_SNAPSHOT_CLONE_CONFIRMATION_REQUIRED",
+            Self::PortableConfirmationRequired => "TAOVM_SNAPSHOT_PORTABLE_CONFIRMATION_REQUIRED",
+            Self::PortableInvalid => "TAOVM_SNAPSHOT_PORTABLE_INVALID",
+            Self::PortablePathUnsafe => "TAOVM_SNAPSHOT_PORTABLE_PATH_UNSAFE",
+            Self::PortableIdentityMismatch => "TAOVM_SNAPSHOT_PORTABLE_IDENTITY_MISMATCH",
+            Self::PortableSpaceInsufficient => "TAOVM_SNAPSHOT_PORTABLE_SPACE_INSUFFICIENT",
             Self::RestoreConfirmationRequired => "TAOVM_SNAPSHOT_RESTORE_CONFIRMATION_REQUIRED",
             Self::RestoreNotVerified => "TAOVM_SNAPSHOT_RESTORE_NOT_VERIFIED",
             Self::RestoreSchemaUnsupported => "TAOVM_SNAPSHOT_RESTORE_SCHEMA_UNSUPPORTED",
@@ -1489,6 +1506,222 @@ pub struct SnapshotCloneReport {
     pub warnings: Vec<String>,
 }
 
+/// 便携导出请求：从一台已核验的停机快照打包成单文件。
+///
+/// 目标路径与确认都是显式字段：没有后台自动导出，也不允许覆盖已有文件；
+/// 原机、原快照与源盘只读，不会被修改。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableExportRequest {
+    pub source_machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    /// 用户显式选择的绝对文件路径；目标必须尚不存在。
+    pub destination_path: String,
+    /// 用户已确认导出范围与不含凭据/宿主路径的边界。
+    pub confirmed: bool,
+}
+
+impl SnapshotPortableExportRequest {
+    /// 构造未确认请求；调用方必须显式确认后才允许写入便携包。
+    pub fn new(
+        source_machine_id: MachineId,
+        snapshot_id: SnapshotId,
+        destination_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_machine_id,
+            snapshot_id,
+            destination_path: destination_path.into(),
+            confirmed: false,
+        }
+    }
+
+    /// 构造已确认请求；名称与路径仍会由适配器重新校验。
+    pub fn confirmed_as(
+        source_machine_id: MachineId,
+        snapshot_id: SnapshotId,
+        destination_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            confirmed: true,
+            ..Self::new(source_machine_id, snapshot_id, destination_path)
+        }
+    }
+}
+
+/// 便携导出的只读预检结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableExportReadiness {
+    pub ready: bool,
+    pub source_name: String,
+    pub snapshot_label: String,
+    pub disk_bytes: u64,
+    pub boot_volume_bytes: u64,
+    pub blockers: Vec<SnapshotBlocker>,
+    pub evidence: Vec<String>,
+}
+
+impl SnapshotPortableExportReadiness {
+    /// 第一条阻断；与快照页单条可执行提示一致。
+    pub fn summary(&self) -> Option<&SnapshotBlocker> {
+        self.blockers.first()
+    }
+}
+
+/// 一次成功便携导出的结果；不包含宿主绝对路径或来源标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableExportReport {
+    pub source_machine_id: MachineId,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_label: String,
+    /// 发布后的便携包文件总字节数（含头、清单与内容）。
+    pub package_bytes: u64,
+    pub disk_bytes: u64,
+    pub copied_bytes: u64,
+    pub disk_sha256: String,
+    pub boot_volume_bytes: u64,
+    pub completed_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// 便携导入请求：从单文件包创建一台全新 UUID 的机器。
+///
+/// 必须带显式确认；`name` 为 `None` 时由适配器生成唯一默认名称。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableImportRequest {
+    pub package_path: String,
+    pub name: Option<String>,
+    pub confirmed: bool,
+}
+
+impl SnapshotPortableImportRequest {
+    /// 构造未确认请求；不会读取并创建目标机器。
+    pub fn new(package_path: impl Into<String>) -> Self {
+        Self {
+            package_path: package_path.into(),
+            name: None,
+            confirmed: false,
+        }
+    }
+
+    /// 构造已确认请求；路径、身份、运行时与空间仍会重新预检。
+    pub fn confirmed_as(package_path: impl Into<String>, name: Option<String>) -> Self {
+        Self {
+            package_path: package_path.into(),
+            name,
+            confirmed: true,
+        }
+    }
+}
+
+/// 便携导入的只读预检结果。
+///
+/// 包内记录只是声明；运行时必须在当前数据根重新核对，镜像绑定不会从包继承，
+/// 而是留给本机镜像库重新选择与校验。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableImportReadiness {
+    pub ready: bool,
+    pub package_label: String,
+    pub disk_bytes: u64,
+    pub boot_volume_bytes: u64,
+    pub firmware_bytes: u64,
+    pub nvram_bytes: u64,
+    /// 本机镜像库里没有同内容镜像可自动绑定时为 false，并写入 warning。
+    #[serde(default)]
+    pub image_reverified: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub blockers: Vec<SnapshotBlocker>,
+    pub evidence: Vec<String>,
+}
+
+impl SnapshotPortableImportReadiness {
+    /// 第一条阻断；调用方按码分支，不解析消息。
+    pub fn summary(&self) -> Option<&SnapshotBlocker> {
+        self.blockers.first()
+    }
+}
+
+/// 目标机器上的便携导入持久状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotPortableState {
+    Running,
+    Complete,
+    Failed,
+    Cancelled,
+}
+
+impl SnapshotPortableState {
+    /// 稳定持久化文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// 界面文案。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "正在导入",
+            Self::Complete => "导入完成",
+            Self::Failed => "导入未完成",
+            Self::Cancelled => "导入已取消",
+        }
+    }
+
+    /// 是否已到终态。
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// 目标机器上的便携导入现场；不记录来源绝对路径或原机器标识。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableImportStatus {
+    pub package_label: String,
+    pub target_machine_id: MachineId,
+    pub target_name: String,
+    pub state: SnapshotPortableState,
+    pub phase: SnapshotPhase,
+    pub disk_bytes: u64,
+    pub copied_bytes: u64,
+    pub disk_sha256: Option<String>,
+    pub boot_volume_bytes: u64,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// 一次成功便携导入的结果。目标机器记录已经存在，调用方应刷新并选中它。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPortableImportReport {
+    pub package_label: String,
+    pub target_machine_id: MachineId,
+    pub target_name: String,
+    pub target_revision: u64,
+    pub disk_bytes: u64,
+    pub copied_bytes: u64,
+    pub disk_sha256: String,
+    pub boot_volume_bytes: u64,
+    /// 本机重新核对后的运行时显示身份；不会采用包内自报的“已验证”状态。
+    pub runtime_identity: String,
+    pub image_reverified: bool,
+    pub completed_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// 一次就地恢复请求。
 ///
 /// 为什么把机/盘/快照/修订全部写进请求而不是只传两个标识：恢复会在停机后覆盖
@@ -1690,6 +1923,16 @@ pub fn default_clone_name(source_name: &str) -> String {
     format!("{} 副本", source_name.trim())
 }
 
+/// 生成默认的便携导入目标名称；与克隆名称区分，便于在列表中辨认来源形态。
+pub fn default_import_name(source_name: &str) -> String {
+    let trimmed = source_name.trim();
+    if trimmed.is_empty() {
+        "导入的虚拟机".to_owned()
+    } else {
+        format!("{trimmed} 导入")
+    }
+}
+
 /// 生成默认快照名称：按已有条目数递增，避免出现空名称或重复的空字符串。
 pub fn default_snapshot_label(existing: usize) -> String {
     format!("快照 {}", existing.saturating_add(1))
@@ -1773,6 +2016,75 @@ pub trait SnapshotWorkspace: Send + Sync {
         &self,
         _target_machine_id: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
+        Ok(None)
+    }
+
+    /// 便携导出的只读预检；默认实现明确拒绝，避免未实现的适配器显示可用。
+    fn portable_export_readiness(
+        &self,
+        _source_machine_id: MachineId,
+        _snapshot_id: SnapshotId,
+    ) -> Result<SnapshotPortableExportReadiness, ServiceError> {
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前实现不支持便携导出")
+                .with_hint("升级到包含便携导出适配器的版本；本操作没有写入任何内容"),
+        )
+    }
+
+    /// 从已核验快照导出单文件便携包；目标已存在时拒绝覆盖。
+    fn portable_export(
+        &self,
+        _request: &SnapshotPortableExportRequest,
+        _cancel: &CancelToken,
+        _observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotPortableExportReport, ServiceError> {
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前实现不支持便携导出")
+                .with_hint("升级到包含便携导出适配器的版本；本操作没有写入任何内容"),
+        )
+    }
+
+    /// 便携包的只读预检：检查格式、内部路径、运行时、空间与目标名称可行性。
+    fn portable_import_readiness(
+        &self,
+        _package_path: &str,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前实现不支持便携导入")
+                .with_hint("升级到包含便携导入适配器的版本；本操作没有创建任何机器"),
+        )
+    }
+
+    /// 可取消的便携包只读预检；长运行时全量摘要必须在文件/块边界响应取消。
+    fn portable_import_readiness_cancellable(
+        &self,
+        package_path: &str,
+        cancel: &CancelToken,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        cancel.check()?;
+        let readiness = self.portable_import_readiness(package_path)?;
+        cancel.check()?;
+        Ok(readiness)
+    }
+
+    /// 从便携包导入为新 UUID 的机器；保留原机与原包，拒绝覆盖任何目标。
+    fn portable_import(
+        &self,
+        _request: &SnapshotPortableImportRequest,
+        _cancel: &CancelToken,
+        _observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotPortableImportReport, ServiceError> {
+        Err(
+            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "当前实现不支持便携导入")
+                .with_hint("升级到包含便携导入适配器的版本；本操作没有创建任何机器"),
+        )
+    }
+
+    /// 目标机器上的持久便携导入现场；没有导入记录时返回 `None`。
+    fn portable_import_status(
+        &self,
+        _target_machine_id: MachineId,
+    ) -> Result<Option<SnapshotPortableImportStatus>, ServiceError> {
         Ok(None)
     }
 
@@ -1990,6 +2302,80 @@ impl SnapshotService {
         target_machine_id: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         self.workspace.clone_status(target_machine_id)
+    }
+
+    /// 便携导出的只读预检；不登记租约，不写任何文件。
+    pub fn portable_export_readiness(
+        &self,
+        source_machine_id: MachineId,
+        snapshot_id: SnapshotId,
+    ) -> Result<SnapshotPortableExportReadiness, ServiceError> {
+        self.workspace
+            .portable_export_readiness(source_machine_id, snapshot_id)
+    }
+
+    /// 导出已核验快照为单文件便携包。租约按来源机器登记，避免与同机快照任务并行。
+    pub fn portable_export(
+        &self,
+        request: &SnapshotPortableExportRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotPortableExportReport, ServiceError> {
+        cancel.check()?;
+        if !request.confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "便携导出需要用户确认目标与包含范围",
+            )
+            .with_hint("在工作台确认对话框中确认；原机与原快照不会被修改"));
+        }
+        let _lease = SnapshotLease::acquire(&self.active, request.source_machine_id)?;
+        self.workspace.portable_export(request, cancel, observer)
+    }
+
+    /// 便携包的只读预检；不创建目标机器、不写任何文件。
+    pub fn portable_import_readiness(
+        &self,
+        package_path: &str,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        self.workspace.portable_import_readiness(package_path)
+    }
+
+    /// 可取消的便携包只读预检；用于长时间运行时摘要核验。
+    pub fn portable_import_readiness_cancellable(
+        &self,
+        package_path: &str,
+        cancel: &CancelToken,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        cancel.check()?;
+        self.workspace
+            .portable_import_readiness_cancellable(package_path, cancel)
+    }
+
+    /// 从便携包导入新机器；目标为新建 UUID，失败/取消保留现场且不覆盖旧机器。
+    pub fn portable_import(
+        &self,
+        request: &SnapshotPortableImportRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotPortableImportReport, ServiceError> {
+        cancel.check()?;
+        if !request.confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                "便携导入需要用户确认目标与磁盘影响",
+            )
+            .with_hint("在工作台确认对话框中确认；不会覆盖任何已有机器或文件"));
+        }
+        self.workspace.portable_import(request, cancel, observer)
+    }
+
+    /// 目标机器上的便携导入现场；重开后据此显示失败/取消现场。
+    pub fn portable_import_status(
+        &self,
+        target_machine_id: MachineId,
+    ) -> Result<Option<SnapshotPortableImportStatus>, ServiceError> {
+        self.workspace.portable_import_status(target_machine_id)
     }
 
     /// 就地恢复快照。与创建/校验共用同一台机器的单飞租约。

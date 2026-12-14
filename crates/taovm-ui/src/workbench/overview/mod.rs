@@ -10,7 +10,7 @@
 use super::sidebar::{MachineMenuContext, machine_menu};
 use super::{
     BusyKind, DetailTab, RetryAction, ShownError, ToastKind, Workbench, WorkspacePage,
-    installation::TaskStatus,
+    installation::TaskStatus, snapshots,
 };
 use crate::model::LayoutMetrics;
 use crate::{components, model};
@@ -735,8 +735,9 @@ impl Workbench {
             })
     }
 
-    /// Empty machine workspace. Creation is the only primary action and is
-    /// repeated from the title bar only as a secondary entry.
+    /// Empty machine workspace. Creation is the primary action; portable import
+    /// is available here even on a fresh data root with zero machines, because
+    /// import creates a new machine and must not require a placeholder VM.
     fn render_machines_empty(&self, cx: &mut Context<Self>, _metrics: LayoutMetrics) -> AnyElement {
         if self.loading {
             return v_flex()
@@ -770,7 +771,14 @@ impl Workbench {
             .icon(IconName::Plus)
             .label("新建虚拟机")
             .on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx)));
-        v_flex()
+        let import = Button::new("empty-import-portable")
+            .secondary()
+            .label("导入便携包…")
+            .disabled(self.snapshots.busy())
+            .on_click(
+                cx.listener(|this, _, window, cx| this.pick_snapshot_portable_import(window, cx)),
+            );
+        let mut empty = v_flex()
             .items_center()
             .justify_center()
             .gap_3()
@@ -792,8 +800,52 @@ impl Workbench {
                     .text_color(cx.theme().muted_foreground)
                     .child("创建后可在概览绑定运行环境并完成全新安装；安装到 Ready 后即可启动。"),
             )
-            .child(action)
-            .into_any_element()
+            .child(h_flex().gap_2().child(action).child(import));
+        if let Some(error) = self.snapshots.action_error.clone() {
+            empty = empty.child(components::notice_panel(
+                cx,
+                format!("{}（{}）", error.message, error.code),
+                error
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| "确认原因后再重试；不会自动删除任何内容".into()),
+            ));
+        }
+        if let (Some(kind), Some(progress)) =
+            (self.snapshots.task_kind(), self.snapshots.progress())
+        {
+            empty = empty.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_size(px(12.)).font_medium().child(format!(
+                                "{} · {}",
+                                kind.label(),
+                                snapshots::progress_text(progress)
+                            )))
+                            .child(
+                                Button::new("empty-snapshot-cancel")
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.cancel_snapshot_task(cx)
+                                    })),
+                            ),
+                    )
+                    .child(snapshots::progress_bar(cx, progress)),
+            );
+        }
+        empty.into_any_element()
     }
 
     /// Overview: honest desktop preview, configuration summary and capability

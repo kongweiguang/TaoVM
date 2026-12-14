@@ -27,8 +27,9 @@ impl Workbench {
     /// 页面只展示磁盘上的真实事实：一致性阻断、快照清单（含未完成/损坏）、校验
     /// 结果与进度；控制通道受理的复制单独一行并可由用户停止。没有可创建条件时
     /// **只显示一条可执行的阻断说明并隐藏创建入口**（不渲染两个禁用按钮、不弹
-    /// “暂不可用”）；已有快照仍可查看/校验/克隆，并通过逐次确认对话框执行本机
-    /// 就地恢复与删除（控制通道仍不提供这两个动作）。
+    /// “暂不可用”）；已有快照仍可查看与校验。已校验快照提供克隆与单文件便携
+    /// 导出；工具栏提供便携导入（先只读预检并确认），并可通过逐次确认对话框执行
+    /// 本机就地恢复与删除（控制通道仍不提供这两个动作）。
     pub(super) fn render_snapshots(&self, cx: &mut Context<Self>) -> AnyElement {
         let panel = &self.snapshots;
         let readiness = panel.readiness.clone();
@@ -36,10 +37,12 @@ impl Workbench {
         let loading = panel.loading;
         let error = panel.error.clone();
         let verify_error = panel.verify_error.clone();
+        let action_error = panel.action_error.clone();
         let task_kind = panel.task_kind();
         let progress = panel.progress();
         let external_task = panel.external_task().cloned();
         let clone_status = panel.clone_status.clone();
+        let portable_status = panel.portable_status.clone();
         let restore_status = panel.restore_status.clone();
         let busy = panel.busy();
         let label_input = panel.label.clone();
@@ -74,6 +77,64 @@ impl Workbench {
                             "{} · 来源快照「{}」",
                             status.state.label(),
                             status.snapshot_label
+                        )),
+                );
+            if let Some(message) = status.message.clone() {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                );
+            }
+            if let Some(hint) = status.hint.clone() {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hint),
+                );
+            }
+            for warning in &status.warnings {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().warning)
+                        .child(warning.clone()),
+                );
+            }
+            body = body.child(line);
+        }
+
+        // 目标机器上的持久便携导入现场：重开后仍能看到完成/失败/取消与边界提示。
+        if let Some(status) = portable_status {
+            let tone = if status.state == taovm_application::SnapshotPortableState::Complete {
+                cx.theme().success
+            } else if status.state.is_terminal() {
+                cx.theme().warning
+            } else {
+                cx.theme().muted_foreground
+            };
+            let mut line = v_flex()
+                .w_full()
+                .gap_1()
+                .p_3()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().popover)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .text_color(tone)
+                        .child(format!(
+                            "{} · 便携包「{}」",
+                            status.state.label(),
+                            status.package_label
                         )),
                 );
             if let Some(message) = status.message.clone() {
@@ -268,6 +329,15 @@ impl Workbench {
             toolbar = toolbar.child(create);
         }
         toolbar = toolbar.child(
+            Button::new("snapshot-portable-import")
+                .ghost()
+                .label("导入便携包…")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pick_snapshot_portable_import(window, cx)
+                })),
+        );
+        toolbar = toolbar.child(
             Button::new("snapshot-refresh")
                 .ghost()
                 .icon(IconName::RefreshCw)
@@ -364,8 +434,8 @@ impl Workbench {
             );
         }
 
-        // 5) 错误保留稳定码与建议。
-        if let Some(error) = error.or(verify_error) {
+        // 5) 错误保留稳定码与建议；动作错误不会因随后的状态刷新被清掉。
+        if let Some(error) = error.or(verify_error).or(action_error) {
             body = body.child(components::notice_panel(
                 cx,
                 format!("{}（{}）", error.message, error.code),
@@ -595,6 +665,25 @@ impl Workbench {
                             return;
                         };
                         this.confirm_snapshot_clone(&machine, clone_entry.clone(), window, cx);
+                    })),
+            );
+            let export_entry = entry.clone();
+            actions = actions.child(
+                Button::new(format!("snapshot-export-{}", entry.id.canonical()))
+                    .small()
+                    .ghost()
+                    .label("导出…")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(machine) = this.selected_machine() else {
+                            return;
+                        };
+                        this.start_snapshot_portable_export_pick(
+                            &machine,
+                            export_entry.clone(),
+                            window,
+                            cx,
+                        );
                     })),
             );
         } else if entry.is_usable()

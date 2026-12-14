@@ -424,17 +424,8 @@ fn source_from_record(
 /// 网卡名与端口转发。清单要求不含宿主路径/共享目录/端口；克隆也会在创建目标时
 /// 重新清洗这些字段，但清单本身必须先从源头移除。
 pub(super) fn clone_safe_spec(spec: &taovm_domain::MachineSpec) -> taovm_domain::MachineSpec {
-    let mut safe = spec.clone();
-    safe.description.clear();
-    safe.port_forwards.clear();
-    safe.shares.clear();
-    safe.image = None;
-    safe.network = NetworkMode::Nat;
-    safe.guest_tools = false;
-    safe.ubuntu_tools_network = false;
-    safe.clipboard_images = false;
-    safe.firmware = taovm_domain::FirmwareSelection::RuntimeDefault;
-    safe
+    // 复用领域层的单一投影规则，避免克隆、快照清单与便携导出各自维护清字段列表。
+    spec.portable_copy_spec()
 }
 
 /// 配置投影：只保留重建机器所需的项，绝不含宿主路径。

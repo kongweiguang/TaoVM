@@ -12,15 +12,16 @@ use super::copy::{self, CopyLimits};
 use super::manifest::{self, SnapshotAttempt, SnapshotLayout};
 use super::{SnapshotStore, append_attempt, classify_copy};
 use crate::{Manager, ManagerBackend};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use taovm_application::{
-    CancelToken, MachineOperationLock, ServiceError, SnapshotCloneObserver, SnapshotCloneProgress,
-    SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest, SnapshotDeleteRequest,
-    SnapshotLibrary, SnapshotObserver, SnapshotPhase, SnapshotProgress, SnapshotReadiness,
-    SnapshotRestoreRequest, SnapshotRestoreState, SnapshotState, SnapshotVerifyReport,
-    SnapshotWorkspace, WorkbenchBackend,
+    CancelToken, MachineOperationLock, ServiceError, SnapshotBlockerCode, SnapshotCloneObserver,
+    SnapshotCloneProgress, SnapshotCloneRequest, SnapshotCloneState, SnapshotCreateRequest,
+    SnapshotDeleteRequest, SnapshotLibrary, SnapshotObserver, SnapshotPhase,
+    SnapshotPortableExportRequest, SnapshotPortableImportRequest, SnapshotPortableState,
+    SnapshotProgress, SnapshotReadiness, SnapshotRestoreRequest, SnapshotRestoreState,
+    SnapshotState, SnapshotVerifyReport, SnapshotWorkspace, WorkbenchBackend,
 };
 use taovm_domain::{
     ConfigChange, GuestArch, GuestFamily, GuestProfile, Machine, MachineId, MachineName,
@@ -167,14 +168,16 @@ impl Fixture {
         let machine = backend
             .create_machine(spec("快照夹具机器"))
             .expect("machine record");
-        // 绑定同一份测试运行时，使 v2 快照记录完整的克隆所需身份。
-        crate::tests::bind_test_runtime(&backend, &machine);
+        // 创建并绑定一份**真实可核验**的合成运行时目录（清单+关键文件+新 ID），
+        // 使便携导入预检必须执行与真实运行时相同的全量身份/锁核验，而不是只
+        // 相信注册行里的自报字段。
+        let runtime = setup_snapshot_runtime(&backend, &machine);
         let machine_dir = backend
             .store
             .data_root()
             .machine_dir(machine.id())
             .expect("machine dir path");
-        let disk_path = write_recovery(&machine_dir, &machine, &disk_bytes);
+        let disk_path = write_recovery(&machine_dir, &machine, &disk_bytes, &runtime);
         let store = Arc::new(
             SnapshotStore::new(
                 backend.store.data_root().clone(),
@@ -274,11 +277,128 @@ fn staging_files(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// 为一台合成机器创建并绑定一份可被 `load_and_verify` 全量核验的运行时目录。
+///
+/// 它使用真实清单/关键文件哈希与新的本地 `RuntimeId`，使导入回归能覆盖“同身份
+/// 不同 UUID 的本地已验证副本”，并在篡改测试中让预检真正读取本地文件。
+fn setup_snapshot_runtime(backend: &ManagerBackend, machine: &Machine) -> RuntimeIdentity {
+    let rel = "stambha/synthetic-preview";
+    let runtime_dir = backend.store.data_root().runtimes_dir().join(rel);
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    let files: [(&str, Vec<u8>); 7] = [
+        (taovm_restore::runtime::STELA_DEV, vec![0x33_u8; 1024]),
+        (taovm_restore::runtime::STAMBHA_ENGINE, vec![0x34_u8; 1024]),
+        (taovm_restore::runtime::QEMU_SYSTEM, vec![0x35_u8; 1024]),
+        (taovm_restore::runtime::QEMU_IMG, vec![0x36_u8; 1024]),
+        (taovm_restore::runtime::FIRMWARE_EFI, vec![0x31_u8; 1024]),
+        (taovm_restore::runtime::FIRMWARE_CODE, vec![0x32_u8; 1024]),
+        // 与 recovery/firmware/edk2-vars.fd 使用同一内容，满足安装记录对批准
+        // 固件模板摘要的一致性要求。
+        (taovm_restore::runtime::FIRMWARE_VARS, vec![0x11_u8; 65536]),
+    ];
+    let mut hashes = serde_json::Map::new();
+    for (relative, bytes) in &files {
+        let path = runtime_dir.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, bytes).unwrap();
+        hashes.insert(
+            (*relative).to_owned(),
+            serde_json::json!(taovm_restore::fsx::sha256_bytes(bytes)),
+        );
+    }
+    let full_commit = format!("c3f40085{}", "0".repeat(32));
+    let manifest = serde_json::json!({
+        "schema_version": 2,
+        "name": "synthetic preview runtime",
+        "kind": taovm_restore::runtime::STAMBHA_KIND,
+        "runtime_api": taovm_restore::runtime::STAMBHA_API,
+        "commit": "stambha-arm64-preview.3",
+        "full_commit": full_commit,
+        "qemu_version": "11.1.90",
+        "channel": "custom",
+        "origin": "synthetic",
+        "publisher": "synthetic",
+        "capabilities": [
+            "stambha.uefi",
+            "stambha.qemu.boot-plan",
+            "stambha.hosted-install"
+        ],
+        "file_count": 7,
+        "sha256": hashes
+    });
+    std::fs::write(
+        runtime_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let probe = taovm_restore::runtime::load_and_verify(
+        &runtime_dir,
+        &taovm_restore::runtime::RuntimePolicy {
+            verify_all_files: true,
+            ..Default::default()
+        },
+    )
+    .expect("synthetic runtime must verify");
+    let identity = probe.identity;
+    let descriptor = taovm_domain::RuntimeDescriptor {
+        id: taovm_domain::RuntimeId::new_v4(),
+        kind: taovm_domain::RuntimeKind::Stambha,
+        version: taovm_domain::RuntimeVersion::parse(&identity.commit).unwrap(),
+        build: identity.full_commit.as_deref().unwrap()[..12].to_owned(),
+        api: taovm_domain::RuntimeApiVersion::parse(&identity.api).unwrap(),
+        channel: taovm_domain::RuntimeChannel::Custom,
+        manifest_sha256: taovm_domain::Sha256Hex::parse(&identity.manifest_sha256).unwrap(),
+        install_rel: rel.to_owned(),
+        verified: true,
+        registered_at: Timestamp::from_millis(1),
+    };
+    backend
+        .service
+        .register_runtime(descriptor.clone(), &CancelToken::new())
+        .unwrap();
+    let code = identity
+        .file(taovm_restore::runtime::FIRMWARE_CODE)
+        .unwrap()
+        .sha256
+        .clone();
+    let vars = identity
+        .file(taovm_restore::runtime::FIRMWARE_VARS)
+        .unwrap()
+        .sha256
+        .clone();
+    backend
+        .service
+        .bind_runtime(
+            machine.id(),
+            machine.revision(),
+            taovm_application::BindRuntimeRequest {
+                runtime_id: descriptor.id,
+                firmware: taovm_domain::FirmwareSelection::RuntimeDefault,
+                digests: taovm_domain::FirmwareDigests {
+                    edk2_code: taovm_domain::Sha256Hex::parse(&code).unwrap(),
+                    edk2_vars: Some(taovm_domain::Sha256Hex::parse(&vars).unwrap()),
+                    boot_efi: None,
+                },
+                allow_rebind: false,
+            },
+            &CancelToken::new(),
+        )
+        .unwrap();
+    identity
+}
+
 /// 写出一套合成恢复目录，并返回系统盘路径。
 ///
 /// 结构与 P09 真实产物一致（`recovery/install/system.raw` + 硬链接身份 +
 /// `restore-state.json` + `restore.lock`），因此被测代码走的是真实读取器。
-fn write_recovery(machine_dir: &Path, machine: &Machine, disk_bytes: &[u8]) -> PathBuf {
+fn write_recovery(
+    machine_dir: &Path,
+    machine: &Machine,
+    disk_bytes: &[u8],
+    runtime: &RuntimeIdentity,
+) -> PathBuf {
     let recovery = machine_dir.join("recovery");
     let install = recovery.join("install");
     std::fs::create_dir_all(recovery.join("firmware")).unwrap();
@@ -343,31 +463,6 @@ fn write_recovery(machine_dir: &Path, machine: &Machine, disk_bytes: &[u8]) -> P
         installer_retired: true,
         validated_at: RestoreTimestamp::from_unix_ms(1),
     };
-    let firmware_template_sha =
-        taovm_restore::fsx::sha256_file(&recovery.join("firmware").join("edk2-vars.fd"), None)
-            .unwrap()
-            .sha256;
-    let mut runtime_files = BTreeMap::new();
-    for (relative, seed) in [
-        (taovm_restore::runtime::FIRMWARE_EFI, "0"),
-        (taovm_restore::runtime::FIRMWARE_CODE, "1"),
-        (taovm_restore::runtime::FIRMWARE_VARS, "2"),
-        (taovm_restore::runtime::STAMBHA_ENGINE, "3"),
-    ] {
-        let (bytes, sha256) = if relative == taovm_restore::runtime::FIRMWARE_VARS {
-            (65536, firmware_template_sha.clone())
-        } else {
-            (1024, seed.repeat(64))
-        };
-        runtime_files.insert(
-            relative.to_owned(),
-            taovm_restore::runtime::FileIdentity {
-                relative: relative.to_owned(),
-                bytes,
-                sha256,
-            },
-        );
-    }
     let now = RestoreTimestamp::from_unix_ms(2);
     let mut record = InstallRecord::new(
         machine.id().as_uuid(),
@@ -377,25 +472,7 @@ fn write_recovery(machine_dir: &Path, machine: &Machine, disk_bytes: &[u8]) -> P
             runtime_dir: machine_dir.join("runtime"),
             ipsw_path: machine_dir.join("images").join("synthetic.ipsw"),
         },
-        RuntimeIdentity {
-            kind: taovm_restore::runtime::STAMBHA_KIND.to_owned(),
-            commit: "stambha-arm64-preview.3".to_owned(),
-            full_commit: None,
-            api: taovm_restore::runtime::STAMBHA_API.to_owned(),
-            manifest_sha256: "4".repeat(64),
-            qemu_version: None,
-            channel: None,
-            origin: None,
-            publisher: None,
-            capabilities: vec![
-                "stambha.uefi".to_owned(),
-                "stambha.qemu.boot-plan".to_owned(),
-            ],
-            files: runtime_files,
-            full_manifest_verified: true,
-            manifest_file_count: Some(3),
-            manifest_hash_count: 3,
-        },
+        runtime.clone(),
         taovm_restore::image::IpswIdentity {
             path: machine_dir.join("images").join("synthetic.ipsw"),
             bytes: 1024,
@@ -2896,8 +2973,9 @@ fn manifest_never_contains_shared_folder_or_image_host_paths() {
     machine_spec.shares =
         vec![taovm_domain::SharedFolder::new("data", "D:\\secret\\share", true).unwrap()];
     let machine = backend.create_machine(machine_spec).expect("machine");
+    let runtime = setup_snapshot_runtime(&backend, &machine);
     let machine_dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
-    write_recovery(&machine_dir, &machine, &default_disk());
+    write_recovery(&machine_dir, &machine, &default_disk(), &runtime);
     let store = SnapshotStore::new(
         backend.store.data_root().clone(),
         backend.service.clone(),
@@ -3240,13 +3318,1245 @@ fn clone_requires_explicit_confirmation() {
 /// 清单/引导卷里的路径片段必须被拒绝，不能借克隆写出机器目录。
 #[test]
 fn clone_path_and_link_guards_reject_escape_forms() {
-    for name in ["../system.raw", "C:/system.raw", "a\\b", "a/../b", "a//b"] {
+    for name in [
+        "../system.raw",
+        "C:/system.raw",
+        "a\\b",
+        "a/../b",
+        "a//b",
+        ".. ",
+        ".. .",
+        "...",
+        "CON",
+        "NUL.txt",
+        "COM1",
+        "LPT9",
+        "COM¹",
+        "EFI/ .. /x",
+        "EFI/a<b",
+        "EFI/a>b",
+        "EFI/a\"b",
+        "EFI/a|b",
+        "EFI/a?b",
+        "EFI/a*b",
+    ] {
         assert!(super::clone::clone_disk_name(name).is_err(), "{name}");
         assert!(super::clone::clone_relative_name(name).is_err(), "{name}");
     }
+    let too_long = format!("EFI/{}/stela.cfg", "a".repeat(250));
+    assert!(super::clone::clone_relative_name(&too_long).is_err());
+    let too_many_segments = format!("EFI/{}/stela.cfg", vec!["a"; 130].join("/"));
+    assert!(super::clone::clone_relative_name(&too_many_segments).is_err());
     assert!(super::clone::clone_disk_name("system.raw").is_ok());
     assert!(super::clone::clone_relative_name("EFI/stela/stela.cfg").is_ok());
     assert!(super::clone::clone_relative_name("EFI/../x").is_err());
+    assert!(super::clone::clone_relative_name("COM10/x").is_ok());
+}
+
+/// 进入便携复制阶段后立刻取消，用来稳定制造未完成导出/导入现场。
+struct CancelOnPortableCopy {
+    token: CancelToken,
+}
+
+impl SnapshotObserver for CancelOnPortableCopy {
+    /// 首次看到真实字节后置位取消；适配器会在下一个块边界停下。
+    fn observe(&self, progress: SnapshotProgress) {
+        if progress.phase == SnapshotPhase::Copying && progress.bytes_done > 0 {
+            self.token.cancel();
+        }
+    }
+}
+
+/// 从便携包原始字节里解析公开清单 JSON；测试只验证包契约，不调用产品解析器。
+fn portable_manifest_json(path: &Path) -> serde_json::Value {
+    let bytes = std::fs::read(path).expect("portable bytes");
+    assert!(bytes.len() >= 52, "package header");
+    assert_eq!(&bytes[..8], b"TAOVMPKG");
+    let manifest_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[52..52 + manifest_len]).expect("manifest json")
+}
+
+/// 重算引导卷目录摘要与总字节，使恶意的 Windows 别名/设备名路径测试与清单自洽。
+fn recompute_boot_digest(manifest: &mut serde_json::Value) {
+    let files = manifest["boot_volume"]["files"]
+        .as_array_mut()
+        .expect("boot files");
+    let mut hasher = Sha256::new();
+    let mut total = 0_u64;
+    for file in files {
+        let name = file["name"].as_str().expect("boot file name");
+        let bytes = file["bytes"].as_u64().expect("boot file bytes");
+        let sha = file["sha256"].as_str().expect("boot file sha");
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(bytes.to_le_bytes());
+        hasher.update(sha.as_bytes());
+        hasher.update([0]);
+        total = total.saturating_add(bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    manifest["boot_volume"]["bytes"] = serde_json::json!(total);
+    manifest["boot_volume"]["sha256"] = serde_json::json!(hex);
+}
+
+/// 改写便携包清单并同步更新固定头摘要；用于验证恶意/损坏包在写目标前被拒。
+fn rewrite_portable_manifest(path: &Path, mutate: impl FnOnce(&mut serde_json::Value)) {
+    let bytes = std::fs::read(path).expect("portable bytes");
+    let old_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&bytes[52..52 + old_len]).expect("manifest json");
+    mutate(&mut manifest);
+    let new_manifest = serde_json::to_vec_pretty(&manifest).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&new_manifest).into();
+    let payload = &bytes[52 + old_len..];
+    let mut rewritten = Vec::with_capacity(52 + new_manifest.len() + payload.len());
+    rewritten.extend_from_slice(b"TAOVMPKG");
+    rewritten.extend_from_slice(&1_u32.to_le_bytes());
+    rewritten.extend_from_slice(&(new_manifest.len() as u64).to_le_bytes());
+    rewritten.extend_from_slice(&digest);
+    rewritten.extend_from_slice(&new_manifest);
+    rewritten.extend_from_slice(payload);
+    std::fs::write(path, rewritten).unwrap();
+}
+
+/// 递归复制测试自建的运行时文件树到新数据根（只操作隔离临时根）。
+fn copy_test_tree(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap().flatten() {
+        let target = destination.join(entry.file_name());
+        let metadata = entry.metadata().unwrap();
+        if metadata.is_dir() {
+            copy_test_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// 把源机锁定的运行时文件树按同一身份复制到新数据根并登记新 RuntimeId。
+///
+/// 真实设置页导入/校验运行时总会生成新的本地 `RuntimeId`，且目标机预检必须重新
+/// 读取本机清单与关键文件。这里显式复制完整运行时目录并用新随机 ID 登记，避免
+/// 伪造源 UUID 或只登记空壳描述绕过“跨数据根按身份重新核对运行时”。
+fn register_runtime_from_lock(
+    backend: &ManagerBackend,
+    lock: &taovm_domain::RuntimeLock,
+    source_runtime_dir: &Path,
+    install_rel: &str,
+) -> taovm_domain::RuntimeId {
+    let local_id = taovm_domain::RuntimeId::new_v4();
+    assert_ne!(local_id, lock.runtime);
+    let destination = backend.store.data_root().runtimes_dir().join(install_rel);
+    copy_test_tree(source_runtime_dir, &destination);
+    let descriptor = taovm_domain::RuntimeDescriptor {
+        id: local_id,
+        kind: lock.kind,
+        version: lock.version.clone(),
+        build: lock.build.clone(),
+        api: lock.api.clone(),
+        channel: taovm_domain::RuntimeChannel::Custom,
+        manifest_sha256: lock.manifest_sha256.clone(),
+        install_rel: install_rel.to_owned(),
+        verified: true,
+        registered_at: Timestamp::from_millis(1),
+    };
+    backend
+        .service
+        .register_runtime(descriptor, &CancelToken::new())
+        .expect("register matching runtime");
+    local_id
+}
+
+/// 构造一个已导出并验证过的便携包路径。
+fn exported_package(fixture: &Fixture, name: &str) -> (SnapshotId, PathBuf) {
+    let snapshot = verified_snapshot(fixture);
+    let destination = fixture.root.path().join(name);
+    let report = fixture
+        .store
+        .portable_export(
+            &SnapshotPortableExportRequest::confirmed_as(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("portable export");
+    assert!(report.package_bytes > 0);
+    assert!(destination.is_file());
+    (snapshot, destination)
+}
+
+/// 导出必须拒绝未确认请求与已存在目标，包内不得带身份、宿主路径或不可移植状态。
+#[test]
+fn portable_export_is_explicit_sanitized_and_never_overwrites() {
+    // 候选基线新增的宿主授权位必须在统一投影里清除，不能随便携包带入目标机。
+    let mut authorized = spec("带宿主授权的投影");
+    authorized.clipboard_images = true;
+    authorized.guest_tools = true;
+    authorized.ubuntu_tools_network = true;
+    let clean = authorized.portable_copy_spec();
+    assert!(!clean.clipboard_images);
+    assert!(!clean.ubuntu_tools_network);
+    assert!(!clean.guest_tools);
+    let fixture = Fixture::new("portable-export-sanitized");
+    let snapshot = verified_snapshot(&fixture);
+    let destination = fixture.root.path().join("machine.taovm-portable");
+    let error = fixture
+        .store
+        .portable_export(
+            &SnapshotPortableExportRequest::new(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("unconfirmed export must fail");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(!destination.exists(), "未确认导出不能创建包");
+
+    let report = fixture
+        .store
+        .portable_export(
+            &SnapshotPortableExportRequest::confirmed_as(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("export");
+    assert_eq!(report.disk_sha256, {
+        taovm_restore::fsx::sha256_file(&fixture.disk_path, None)
+            .unwrap()
+            .sha256
+    });
+    let raw = std::fs::read(&destination).unwrap();
+    let manifest = portable_manifest_json(&destination);
+    let manifest_text = serde_json::to_string(&manifest).unwrap();
+    assert!(!manifest_text.contains(&fixture.machine.id().canonical()));
+    assert!(!manifest_text.contains(&snapshot.canonical()));
+    assert!(!manifest_text.contains(&fixture.root.path().to_string_lossy().to_string()));
+    assert!(!manifest_text.contains("host_path"));
+    assert!(manifest.get("snapshot_id").is_none());
+    assert!(manifest.get("machine_id").is_none());
+    assert_eq!(manifest["kind"], "taovm.portable-machine");
+    assert_eq!(manifest["spec"]["guest_tools"], serde_json::json!(false));
+    assert!(
+        manifest["spec"]
+            .get("clipboard_images")
+            .is_none_or(|value| value == false)
+    );
+    assert!(
+        manifest["spec"]
+            .get("ubuntu_tools_network")
+            .is_none_or(|value| value == false)
+    );
+    assert_eq!(manifest["spec"]["network"]["mode"], "nat");
+    assert_eq!(manifest["spec"]["shares"], serde_json::json!([]));
+    assert!(manifest["spec"].get("image").is_none());
+    let payload_start = {
+        let len = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+        52 + len
+    };
+    assert!(raw.len() > payload_start);
+    let disk_len = manifest["disk"]["bytes"].as_u64().unwrap() as usize;
+    let embedded_disk_sha =
+        taovm_restore::fsx::sha256_bytes(&raw[payload_start..payload_start + disk_len]);
+    assert_eq!(
+        embedded_disk_sha,
+        manifest["disk"]["sha256"].as_str().unwrap()
+    );
+
+    // 已存在目标：即使内容完全相同也拒绝覆盖。
+    let before = std::fs::read(&destination).unwrap();
+    let error = fixture
+        .store
+        .portable_export(
+            &SnapshotPortableExportRequest::confirmed_as(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("existing target must be refused");
+    assert!(error.message().contains("已存在"), "{}", error.message());
+    assert_eq!(std::fs::read(&destination).unwrap(), before);
+    // 原机与快照仍完整可用。
+    assert_eq!(fixture.backend.list_machines().unwrap().machines.len(), 1);
+    assert!(fixture.store.library(fixture.machine.id()).unwrap().entries[0].is_usable());
+}
+
+/// 取消导出必须在块边界停下：不发布半截目标包，原快照不变，重试可完整发布。
+#[test]
+fn portable_export_cancel_leaves_no_target_and_retry_succeeds() {
+    let fixture = Fixture::new("portable-export-cancel");
+    let snapshot = verified_snapshot(&fixture);
+    let destination = fixture.root.path().join("cancelled.taovm-portable");
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let error = fixture
+        .store
+        .portable_export(
+            &SnapshotPortableExportRequest::confirmed_as(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &cancel,
+            &CancelOnPortableCopy { token },
+        )
+        .expect_err("cancelled export must fail");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+    assert!(!destination.exists(), "取消不能发布目标包");
+    let entries: Vec<_> = std::fs::read_dir(fixture.root.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|name| name.starts_with(".taovm-export-")),
+        "取消保留本次暂存现场: {entries:?}"
+    );
+    let report = fixture
+        .store
+        .portable_export(
+            &SnapshotPortableExportRequest::confirmed_as(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("retry after cancel");
+    assert!(report.package_bytes > 0);
+    assert!(destination.is_file());
+}
+
+/// 跨数据根导入：先证明缺本机已验证运行时会阻断且不建机，再按同身份登记运行时成功导入。
+#[test]
+fn portable_import_into_new_root_reverifies_runtime_and_keeps_source_untouched() {
+    let source = Fixture::new("portable-cross-source");
+    let (_, package) = exported_package(&source, "cross.taovm-portable");
+    let package_bytes = std::fs::read(&package).unwrap();
+    let source_machine = source
+        .backend
+        .service
+        .get_machine(source.machine.id())
+        .expect("source machine");
+    let lock = source_machine
+        .runtime()
+        .cloned()
+        .expect("source runtime lock");
+
+    let target_root = TempRoot::new("portable-cross-target");
+    let target_data = target_root.path().join("data");
+    let copied_package = target_root.path().join("cross.taovm-portable");
+    std::fs::write(&copied_package, &package_bytes).unwrap();
+    let manager = Manager::open(target_data).expect("new data root");
+    let backend = manager.backend_handle();
+
+    let readiness = backend
+        .snapshot_portable_import_readiness(copied_package.to_string_lossy().into_owned())
+        .expect("readiness without runtime");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::RuntimeUnavailable })
+    );
+    let error = backend
+        .snapshot_portable_import(
+            SnapshotPortableImportRequest::confirmed_as(
+                copied_package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            Arc::new(RecordingObserver::default()),
+        )
+        .expect_err("missing runtime must block import");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(
+        backend.list_machines().unwrap().machines.is_empty(),
+        "缺运行时不得创建目标机器"
+    );
+
+    let source_descriptor = source
+        .backend
+        .service
+        .list_runtimes()
+        .expect("source runtimes")
+        .get(lock.runtime)
+        .cloned()
+        .expect("source descriptor");
+    let source_runtime_dir = source
+        .backend
+        .store
+        .data_root()
+        .runtimes_dir()
+        .join(&source_descriptor.install_rel);
+    let local_runtime_id = register_runtime_from_lock(
+        &backend,
+        &lock,
+        &source_runtime_dir,
+        &source_descriptor.install_rel,
+    );
+    assert_ne!(local_runtime_id, lock.runtime, "本地导入生成新的运行时 ID");
+    let readiness = backend
+        .snapshot_portable_import_readiness(copied_package.to_string_lossy().into_owned())
+        .expect("readiness with runtime");
+    assert!(readiness.ready, "{:?}", readiness.blockers);
+    assert!(!readiness.image_reverified, "镜像绑定不随包继承");
+    assert!(readiness.warnings.iter().any(|line| line.contains("镜像")));
+
+    let report = backend
+        .snapshot_portable_import(
+            SnapshotPortableImportRequest::confirmed_as(
+                copied_package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            Arc::new(RecordingObserver::default()),
+        )
+        .expect("portable import");
+    assert_ne!(report.target_machine_id, source.machine.id());
+    assert!(
+        report.target_name.contains("导入"),
+        "{}",
+        report.target_name
+    );
+    assert_eq!(
+        report.disk_sha256,
+        taovm_restore::fsx::sha256_file(&source.disk_path, None)
+            .unwrap()
+            .sha256
+    );
+    let machine = backend
+        .service
+        .get_machine(report.target_machine_id)
+        .expect("target machine");
+    assert!(!machine.spec().guest_tools);
+    assert!(!machine.spec().clipboard_images);
+    assert!(!machine.spec().ubuntu_tools_network);
+    assert!(machine.spec().shares.is_empty());
+    assert!(machine.spec().port_forwards.is_empty());
+    assert!(machine.spec().image.is_none());
+    assert_eq!(machine.spec().network, taovm_domain::NetworkMode::Nat);
+    assert_eq!(machine.spec().guest, source_machine.spec().guest);
+    assert_eq!(machine.spec().cpu_count, source_machine.spec().cpu_count);
+    assert_eq!(machine.spec().memory_mib, source_machine.spec().memory_mib);
+    assert_eq!(machine.spec().disk_gib, source_machine.spec().disk_gib);
+    assert_eq!(machine.spec().display, source_machine.spec().display);
+    assert_eq!(machine.spec().clipboard, source_machine.spec().clipboard);
+    let bound = machine.runtime().expect("target runtime lock");
+    assert_eq!(bound.runtime, local_runtime_id, "必须绑定本机运行时 ID");
+    assert_ne!(bound.runtime, lock.runtime, "不得沿用包内运行时 UUID");
+    assert_eq!(bound.kind, lock.kind);
+    assert_eq!(bound.version, lock.version);
+    assert_eq!(bound.build, lock.build);
+    assert_eq!(bound.api, lock.api);
+    assert_eq!(bound.manifest_sha256, lock.manifest_sha256);
+    assert_eq!(bound.firmware, lock.firmware);
+    assert_eq!(bound.firmware_digests, lock.firmware_digests);
+    assert!(machine.session().is_none());
+    assert!(machine.lease().is_none());
+
+    let target_dir = backend
+        .store
+        .data_root()
+        .machine_dir(report.target_machine_id)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(target_dir.join("recovery/install/system.raw")).unwrap(),
+        source.disk_bytes
+    );
+    assert_eq!(
+        std::fs::read(target_dir.join("recovery/install/installed-boot/EFI/stela/stela.cfg"))
+            .unwrap(),
+        b"build=26B131\n"
+    );
+    assert_eq!(
+        std::fs::read(target_dir.join("recovery/firmware/edk2-vars.fd")).unwrap(),
+        vec![0x11_u8; 65536]
+    );
+    assert_eq!(
+        std::fs::read(target_dir.join("recovery/uefi-vars.fd")).unwrap(),
+        vec![0x22_u8; 65536]
+    );
+    let nvram_identity = target_dir.join("recovery/uefi-vars.fd.taovm-id");
+    assert!(
+        taovm_restore::fsx::same_file_handles(
+            &std::fs::File::open(target_dir.join("recovery/uefi-vars.fd")).unwrap(),
+            &std::fs::File::open(&nvram_identity).unwrap()
+        )
+        .unwrap(),
+        "导入 NVRAM 必须建立新身份链接"
+    );
+    let status = backend
+        .snapshot_portable_import_status(report.target_machine_id)
+        .unwrap()
+        .expect("import journal");
+    assert_eq!(status.state, SnapshotPortableState::Complete);
+    assert!(
+        super::portable::import_start_blocker(backend.store.data_root(), report.target_machine_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&copied_package).unwrap(), package_bytes);
+    assert_eq!(std::fs::read(&package).unwrap(), package_bytes);
+}
+
+/// 导入必须预检损坏/恶意清单：路径逃逸、身份不一致或非法字段都在建机前拒绝。
+#[test]
+fn portable_import_rejects_malicious_paths_and_identity_before_creating_machine() {
+    for (tag, mutate, expected) in [
+        (
+            "disk-path",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["disk"]["name"] = serde_json::json!("../escape");
+            }) as Box<dyn FnOnce(&mut serde_json::Value)>,
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "boot-path",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["boot_volume"]["files"][0]["name"] = serde_json::json!("../escape");
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "non-portable-state",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["spec"]["guest_tools"] = serde_json::json!(true);
+            }),
+            SnapshotBlockerCode::PortableInvalid,
+        ),
+        (
+            "identity-mismatch",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime_lock"]["api"] = serde_json::json!("9.9.9");
+            }),
+            SnapshotBlockerCode::PortableIdentityMismatch,
+        ),
+        (
+            "unsupported-family",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["spec"]["guest"]["family"] = serde_json::json!("linux");
+                manifest["spec"]["guest"]["arch"] = serde_json::json!("x86_64");
+            }),
+            SnapshotBlockerCode::PortableInvalid,
+        ),
+        (
+            "windows-alias-path",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["boot_volume"]["files"][0]["name"] =
+                    serde_json::json!(".. /.. /.../Payload.bat");
+                recompute_boot_digest(manifest);
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "windows-device-name",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["boot_volume"]["files"][0]["name"] = serde_json::json!("CON/NUL.txt");
+                recompute_boot_digest(manifest);
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "windows-illegal-char-path",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["boot_volume"]["files"][0]["name"] =
+                    serde_json::json!("EFI/stela/bad?name.cfg");
+                recompute_boot_digest(manifest);
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "user-override-firmware-tamper",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime_lock"]["firmware"] = serde_json::json!({
+                    "source": "user_override",
+                    "sha256": "a".repeat(64),
+                    "label": "tampered.efi"
+                });
+                manifest["runtime_lock"]["firmware_digests"]["boot_efi"] =
+                    serde_json::json!("a".repeat(64));
+            }),
+            SnapshotBlockerCode::PortableInvalid,
+        ),
+        (
+            "boot-file-case-alias",
+            Box::new(|manifest: &mut serde_json::Value| {
+                let files = manifest["boot_volume"]["files"]
+                    .as_array_mut()
+                    .expect("boot files");
+                let mut second = files[0].clone();
+                second["name"] = serde_json::json!("efi/stela/stela.cfg");
+                files.push(second);
+                recompute_boot_digest(manifest);
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "boot-dir-case-alias",
+            Box::new(|manifest: &mut serde_json::Value| {
+                let directories = manifest["boot_volume"]["directories"]
+                    .as_array_mut()
+                    .expect("boot dirs");
+                directories.push(serde_json::json!("efi"));
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "boot-parent-case-mix",
+            Box::new(|manifest: &mut serde_json::Value| {
+                let files = manifest["boot_volume"]["files"]
+                    .as_array_mut()
+                    .expect("boot files");
+                let mut second = files[0].clone();
+                second["name"] = serde_json::json!("efi/extras/note.txt");
+                files.push(second);
+                recompute_boot_digest(manifest);
+            }),
+            SnapshotBlockerCode::PortablePathUnsafe,
+        ),
+        (
+            "runtime-kind-tamper",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime"]["kind"] = serde_json::json!("tampered-runtime");
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+        (
+            "runtime-commit-tamper",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime"]["commit"] = serde_json::json!("tampered-commit");
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+        (
+            "runtime-file-hash-tamper",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime"]["files"]["qemu/bin/qemu-system-x86_64.exe"]["sha256"] =
+                    serde_json::json!("f".repeat(64));
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+        (
+            "runtime-firmware-hash-tamper",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime"]["files"]["firmware/edk2-code.fd"]["sha256"] =
+                    serde_json::json!("e".repeat(64));
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+        (
+            "runtime-file-missing",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime"]["files"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("firmware/edk2-code.fd");
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+        (
+            "lock-firmware-code-tamper",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime_lock"]["firmware_digests"]["edk2_code"] =
+                    serde_json::json!("d".repeat(64));
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+        (
+            "lock-firmware-vars-missing",
+            Box::new(|manifest: &mut serde_json::Value| {
+                manifest["runtime_lock"]["firmware_digests"]["edk2_vars"] = serde_json::Value::Null;
+            }),
+            SnapshotBlockerCode::RuntimeUnavailable,
+        ),
+    ] {
+        let fixture = Fixture::new(&format!("portable-malicious-{tag}"));
+        let (_, package) = exported_package(&fixture, "malicious.taovm-portable");
+        rewrite_portable_manifest(&package, mutate);
+        let before = fixture.backend.list_machines().unwrap().machines.len();
+        let readiness = fixture
+            .store
+            .portable_import_readiness(package.to_string_lossy().as_ref())
+            .expect("readiness");
+        assert!(!readiness.ready, "{tag} 应被拒绝");
+        assert!(
+            readiness
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == expected),
+            "{tag}: {:?}",
+            readiness.blockers
+        );
+        let error = fixture
+            .store
+            .portable_import(
+                &SnapshotPortableImportRequest::confirmed_as(
+                    package.to_string_lossy().into_owned(),
+                    None,
+                ),
+                &CancelToken::new(),
+                &RecordingObserver::default(),
+            )
+            .expect_err("malicious package must not import");
+        assert_eq!(
+            error.code(),
+            taovm_application::ServiceErrorCode::SnapshotBlocked
+        );
+        assert_eq!(
+            fixture.backend.list_machines().unwrap().machines.len(),
+            before,
+            "{tag} 不得创建目标机器"
+        );
+        assert!(
+            !error
+                .message()
+                .contains(&fixture.root.path().to_string_lossy().to_string()),
+            "{tag} 错误不得泄露宿主绝对路径"
+        );
+    }
+}
+
+/// 截断、头摘要错误与内容位翻转都按损坏处理；负载损坏时保留 failed 目标现场。
+#[test]
+fn portable_import_reports_truncation_and_payload_damage_honestly() {
+    // 截断包在预检阶段直接阻断，不建目标。
+    let fixture = Fixture::new("portable-truncated");
+    let (_, package) = exported_package(&fixture, "truncated.taovm-portable");
+    let bytes = std::fs::read(&package).unwrap();
+    std::fs::write(&package, &bytes[..bytes.len() - 1]).unwrap();
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let readiness = fixture
+        .store
+        .portable_import_readiness(package.to_string_lossy().as_ref())
+        .expect("readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::PortableInvalid })
+    );
+    let _ = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("truncated package must fail");
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before
+    );
+
+    // 头摘要被改动：同样在预检阻断。
+    let fixture = Fixture::new("portable-header-bad");
+    let (_, package) = exported_package(&fixture, "header-bad.taovm-portable");
+    let mut bytes = std::fs::read(&package).unwrap();
+    bytes[21] ^= 0xFF;
+    std::fs::write(&package, bytes).unwrap();
+    let readiness = fixture
+        .store
+        .portable_import_readiness(package.to_string_lossy().as_ref())
+        .expect("readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::PortableInvalid })
+    );
+
+    // 负载位翻转：写入目标后复制阶段摘要校验失败，目标保留为 failed 现场。
+    let fixture = Fixture::new("portable-payload-damage");
+    let (_, package) = exported_package(&fixture, "payload-bad.taovm-portable");
+    let mut bytes = std::fs::read(&package).unwrap();
+    let manifest_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+    let payload_start = 52 + manifest_len;
+    bytes[payload_start + 1024] ^= 0xFF;
+    std::fs::write(&package, bytes).unwrap();
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let error = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("damaged payload must fail");
+    let target = error
+        .target_machine()
+        .expect("failed import after target creation must carry target id");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotVerifyFailed
+    );
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before + 1,
+        "目标记录保留供定位现场"
+    );
+    let status = fixture
+        .store
+        .portable_import_status(target)
+        .unwrap()
+        .expect("failed journal");
+    assert_eq!(status.state, SnapshotPortableState::Failed);
+    assert!(
+        super::portable::import_start_blocker(fixture.backend.store.data_root(), target)
+            .unwrap()
+            .is_some(),
+        "失败导入不得被启动门禁放行"
+    );
+    assert!(
+        fixture
+            .backend
+            .store
+            .data_root()
+            .machine_dir(target)
+            .unwrap()
+            .exists()
+    );
+}
+
+/// 导入在目标建立后取消：错误带目标标识，现场为 cancelled，重试使用新的 UUID。
+#[test]
+fn portable_import_cancel_reports_target_and_retry_uses_new_uuid() {
+    let fixture = Fixture::new("portable-import-cancel");
+    let (_, package) = exported_package(&fixture, "cancel-import.taovm-portable");
+    let cancel = CancelToken::new();
+    let token = cancel.clone();
+    let error = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &cancel,
+            &CancelOnPortableCopy { token },
+        )
+        .expect_err("cancelled import must fail");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+    let target = error
+        .target_machine()
+        .expect("target id on cancelled import");
+    assert_ne!(target, fixture.machine.id());
+    let status = fixture
+        .store
+        .portable_import_status(target)
+        .unwrap()
+        .expect("cancelled journal");
+    assert_eq!(status.state, SnapshotPortableState::Cancelled);
+    assert!(
+        super::portable::import_start_blocker(fixture.backend.store.data_root(), target)
+            .unwrap()
+            .is_some()
+    );
+    let report = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("retry import");
+    assert_ne!(report.target_machine_id, target);
+    assert_ne!(report.target_machine_id, fixture.machine.id());
+    let names: Vec<String> = fixture
+        .backend
+        .list_machines()
+        .unwrap()
+        .machines
+        .iter()
+        .map(|machine| machine.name().as_str().to_owned())
+        .collect();
+    assert_eq!(names.len(), 3);
+    let unique: std::collections::BTreeSet<_> = names.iter().collect();
+    assert_eq!(unique.len(), names.len(), "名称不得覆盖同名机器: {names:?}");
+}
+
+/// 预检取消必须是 Err(Cancelled) 而不是“运行时不可用”阻断；长摘要结束后
+/// 到达的取消也不能返回 ready 或弹出确认。
+#[test]
+fn portable_readiness_cancellation_is_an_error_not_a_blocker() {
+    let fixture = Fixture::new("portable-readiness-cancel");
+    let (_, package) = exported_package(&fixture, "readiness-cancel.taovm-portable");
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+
+    // 运行时核验返回 Cancelled：必须原样上抛，不得包装成 RuntimeUnavailable 阻断。
+    let cancel = CancelToken::new();
+    let cancel_in_hook = cancel.clone();
+    super::portable::set_readiness_test_hooks(
+        Some(Box::new(move || cancel_in_hook.cancel())),
+        None,
+    );
+    let error = fixture
+        .store
+        .portable_import_readiness_cancellable(package.to_string_lossy().as_ref(), &cancel)
+        .expect_err("cancelled runtime verification must return Cancelled");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+
+    // 摘要刚完成才取消：末段检查必须阻止返回值变成 ready。
+    let cancel = CancelToken::new();
+    let cancel_in_hook = cancel.clone();
+    super::portable::set_readiness_test_hooks(
+        None,
+        Some(Box::new(move || cancel_in_hook.cancel())),
+    );
+    let error = fixture
+        .store
+        .portable_import_readiness_cancellable(package.to_string_lossy().as_ref(), &cancel)
+        .expect_err("late cancel must still stop readiness");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before,
+        "取消预检不得创建任何机器"
+    );
+}
+
+/// 本地运行时文件被替换或目录缺失时，导入预检必须重新核验并拒绝建机。
+#[test]
+fn portable_import_verifies_local_runtime_files_and_blocks_tamper() {
+    let fixture = Fixture::new("portable-local-runtime-tamper");
+    let (_, package) = exported_package(&fixture, "local-runtime-tamper.taovm-portable");
+    let descriptor = fixture.backend.service.list_runtimes().unwrap().runtimes()[0].clone();
+    let runtime_dir = fixture
+        .backend
+        .store
+        .data_root()
+        .runtimes_dir()
+        .join(&descriptor.install_rel);
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    // 先篡改本地 QEMU 文件内容（与清单摘要不符）。
+    std::fs::write(
+        runtime_dir.join("qemu/bin/qemu-system-x86_64.exe"),
+        vec![0x99_u8; 1024],
+    )
+    .unwrap();
+    let readiness = fixture
+        .store
+        .portable_import_readiness(package.to_string_lossy().as_ref())
+        .expect("readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::RuntimeUnavailable })
+    );
+    let error = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("tampered local runtime must block import");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before,
+        "本地运行时未通过核验时不得创建目标机器"
+    );
+    // 可取消预检：预先取消时不能读运行时或建机，导入同样返回 Cancelled。
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let error = fixture
+        .store
+        .portable_import_readiness_cancellable(package.to_string_lossy().as_ref(), &cancelled)
+        .expect_err("cancelled readiness must stop");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+    let error = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &cancelled,
+            &RecordingObserver::default(),
+        )
+        .expect_err("cancelled import must not create a target");
+    assert_eq!(error.code(), taovm_application::ServiceErrorCode::Cancelled);
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before,
+        "取消预检/导入不得创建目标机器"
+    );
+    // 再移除整个本地运行时目录：仍必须 fail closed。
+    std::fs::remove_dir_all(&runtime_dir).unwrap();
+    let readiness = fixture
+        .store
+        .portable_import_readiness(package.to_string_lossy().as_ref())
+        .expect("readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::RuntimeUnavailable })
+    );
+}
+
+/// 目标数据根的 machines 目录被替换成外部 junction 时，预检与导入都必须拒绝
+/// 建机，且不能在外部根目录里留下目标文件。
+#[test]
+fn portable_import_rejects_linked_target_root_before_creating_machine() {
+    let fixture = Fixture::new("portable-linked-target-root");
+    let (_, package) = exported_package(&fixture, "linked-target.taovm-portable");
+    let data_root = fixture.backend.store.data_root().clone();
+    let machines = data_root.machines_dir().to_path_buf();
+    let external = fixture.root.path().join("external-machines");
+    std::fs::rename(&machines, &external).unwrap();
+    make_directory_link(&external, &machines);
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let readiness = fixture
+        .store
+        .portable_import_readiness(package.to_string_lossy().as_ref())
+        .expect("readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::PortablePathUnsafe })
+    );
+    let error = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("linked machines root must block import");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before,
+        "不得在外链根创建新机器记录"
+    );
+    assert_eq!(
+        std::fs::read_dir(&external).unwrap().flatten().count(),
+        1,
+        "外部根中只能保留原有机器目录，不得多出导入目标"
+    );
+    #[cfg(windows)]
+    std::fs::remove_dir(&machines).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(&machines).unwrap();
+    std::fs::rename(&external, &machines).unwrap();
+}
+
+/// 空间门禁必须在写导出暂存/创建导入目标之前拒绝；两类入口都覆盖。
+#[test]
+fn portable_space_gates_block_before_writing_or_creating_target() {
+    let fixture = Fixture::new("portable-space");
+    let snapshot = verified_snapshot(&fixture);
+    let tight_limits = CopyLimits {
+        reserve_bytes: 0,
+        chunk_bytes: 256 * 1024,
+        free_override: Some(1024),
+    };
+    let tight = SnapshotStore::new(
+        fixture.backend.store.data_root().clone(),
+        fixture.backend.service.clone(),
+        Arc::new(SystemClock),
+    )
+    .with_probe(Arc::new(|_| ProcessProbe::NotRunning), tight_limits);
+    let destination = fixture.root.path().join("no-space.taovm-portable");
+    let error = tight
+        .portable_export(
+            &SnapshotPortableExportRequest::confirmed_as(
+                fixture.machine.id(),
+                snapshot,
+                destination.to_string_lossy().as_ref(),
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("export space gate");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(error.message().contains("空间不足"), "{}", error.message());
+    assert!(!destination.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(fixture.root.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".taovm-export-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "空间拒绝前不能建立暂存包");
+
+    let (_, package) = exported_package(&fixture, "space-import.taovm-portable");
+    let manifest = portable_manifest_json(&package);
+    let disk = manifest["disk"]["bytes"].as_u64().unwrap();
+    let boot = manifest["boot_volume"]["bytes"].as_u64().unwrap();
+    let firmware = manifest["firmware_vars"]["bytes"].as_u64().unwrap();
+    let nvram = manifest["nvram"]["bytes"].as_u64().unwrap();
+    let required = disk + boot + firmware + nvram;
+    let import_tight = CopyLimits {
+        reserve_bytes: 0,
+        chunk_bytes: 256 * 1024,
+        free_override: Some(required - 1),
+    };
+    let store = SnapshotStore::new(
+        fixture.backend.store.data_root().clone(),
+        fixture.backend.service.clone(),
+        Arc::new(SystemClock),
+    )
+    .with_probe(Arc::new(|_| ProcessProbe::NotRunning), import_tight);
+    let before = fixture.backend.list_machines().unwrap().machines.len();
+    let readiness = store
+        .portable_import_readiness(package.to_string_lossy().as_ref())
+        .expect("import readiness");
+    assert!(!readiness.ready);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| { blocker.code == SnapshotBlockerCode::PortableSpaceInsufficient })
+    );
+    let error = store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect_err("import space gate");
+    assert_eq!(
+        error.code(),
+        taovm_application::ServiceErrorCode::SnapshotBlocked
+    );
+    assert!(error.message().contains("空间不足"), "{}", error.message());
+    assert_eq!(
+        fixture.backend.list_machines().unwrap().machines.len(),
+        before,
+        "空间不足不得创建目标机器"
+    );
+}
+
+/// 导入中断现场在重开时收敛为 failed，保留目标且启动门禁继续阻断。
+#[test]
+fn portable_interrupted_import_is_failed_on_reopen_and_cannot_start() {
+    let fixture = Fixture::new("portable-interrupted");
+    let (_, package) = exported_package(&fixture, "interrupted.taovm-portable");
+    let report = fixture
+        .store
+        .portable_import(
+            &SnapshotPortableImportRequest::confirmed_as(
+                package.to_string_lossy().into_owned(),
+                None,
+            ),
+            &CancelToken::new(),
+            &RecordingObserver::default(),
+        )
+        .expect("import");
+    let target_dir = fixture
+        .backend
+        .store
+        .data_root()
+        .machine_dir(report.target_machine_id)
+        .unwrap();
+    let journal_path = target_dir.join("portable/import.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    value["status"]["state"] = serde_json::json!("running");
+    std::fs::write(&journal_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert!(
+        super::portable::reconcile_import_interrupted(
+            fixture.backend.store.data_root(),
+            report.target_machine_id,
+            taovm_domain::Timestamp::from_millis(9),
+        )
+        .unwrap()
+    );
+    let status = fixture
+        .store
+        .portable_import_status(report.target_machine_id)
+        .unwrap()
+        .expect("journal");
+    assert_eq!(status.state, SnapshotPortableState::Failed);
+    assert_eq!(
+        status.code.as_deref(),
+        Some("TAOVM_SNAPSHOT_IMPORT_INTERRUPTED")
+    );
+    assert!(
+        super::portable::import_start_blocker(
+            fixture.backend.store.data_root(),
+            report.target_machine_id
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(target_dir.exists());
+    assert!(
+        fixture
+            .backend
+            .list_machines()
+            .unwrap()
+            .machines
+            .iter()
+            .any(|machine| machine.id() == report.target_machine_id)
+    );
 }
 
 /// 测试辅助：读取当前权威机器修订（绑定运行时后修订会推进）。

@@ -22,6 +22,7 @@ mod clone;
 mod copy;
 mod delete;
 mod manifest;
+mod portable;
 mod restore;
 mod source;
 pub(crate) mod tasks;
@@ -30,6 +31,7 @@ pub(crate) use clone::{clone_start_blocker, reconcile_interrupted};
 pub(crate) use delete::{
     delete_journal_blocks_cleanup, delete_start_blocker, reconcile_delete_at_start,
 };
+pub(crate) use portable::{import_start_blocker, reconcile_import_interrupted};
 pub(crate) use restore::{
     reconcile_restore_at_start, restore_journal_blocks_cleanup, restore_start_blocker,
 };
@@ -1362,6 +1364,60 @@ impl SnapshotWorkspace for SnapshotStore {
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         self.service.get_machine(target_machine_id)?;
         self.read_journal(target_machine_id)
+    }
+
+    /// 便携导出的只读预检。
+    fn portable_export_readiness(
+        &self,
+        source_machine_id: MachineId,
+        snapshot_id: SnapshotId,
+    ) -> Result<taovm_application::SnapshotPortableExportReadiness, ServiceError> {
+        self.portable_export_readiness_inner(source_machine_id, snapshot_id)
+    }
+
+    /// 从已核验停机快照导出单文件便携包。
+    fn portable_export(
+        &self,
+        request: &taovm_application::SnapshotPortableExportRequest,
+        cancel: &CancelToken,
+        observer: &dyn taovm_application::SnapshotObserver,
+    ) -> Result<taovm_application::SnapshotPortableExportReport, ServiceError> {
+        self.portable_export_inner(request, cancel, observer)
+    }
+
+    /// 便携包的只读预检。
+    fn portable_import_readiness(
+        &self,
+        package_path: &str,
+    ) -> Result<taovm_application::SnapshotPortableImportReadiness, ServiceError> {
+        self.portable_import_readiness_inner(package_path, None)
+    }
+
+    /// 可取消的便携包只读预检。
+    fn portable_import_readiness_cancellable(
+        &self,
+        package_path: &str,
+        cancel: &CancelToken,
+    ) -> Result<taovm_application::SnapshotPortableImportReadiness, ServiceError> {
+        self.portable_import_readiness_inner(package_path, Some(cancel))
+    }
+
+    /// 从便携包导入为新 UUID 机器，保留原机与原包。
+    fn portable_import(
+        &self,
+        request: &taovm_application::SnapshotPortableImportRequest,
+        cancel: &CancelToken,
+        observer: &dyn taovm_application::SnapshotObserver,
+    ) -> Result<taovm_application::SnapshotPortableImportReport, ServiceError> {
+        self.portable_import_inner(request, cancel, observer)
+    }
+
+    /// 目标机器上的便携导入现场。
+    fn portable_import_status(
+        &self,
+        target_machine_id: MachineId,
+    ) -> Result<Option<taovm_application::SnapshotPortableImportStatus>, ServiceError> {
+        self.portable_import_status_inner(target_machine_id)
     }
 
     /// 就地恢复一份已核验停机快照。

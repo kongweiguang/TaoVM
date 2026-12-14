@@ -287,6 +287,112 @@ pub(crate) fn copy_planned_manifest(
     copy_planned_inner(source, destination, plan, cancel, limits, progress, false)
 }
 
+/// 从一个**有界读取流**复制出独立暂存文件，并核对长度与整份 SHA-256。
+///
+/// 便携包把多个内容块顺序装在同一个文件里，不能按路径重新打开来源；调用方用
+/// `Take` 把流限制为清单记录的块长度，包总长度与逐块摘要共同证明边界。这里
+/// 仍用 `create_new` 建立目标、跳过全零块保留稀疏洞、按块检查取消与空间，最后
+/// 通过自有句柄设置只读并交给 `publish`/`publish_writable` 发布，因此和快照/
+/// 克隆共用同一套“不覆盖既存文件”的结构保证。
+pub(crate) fn copy_reader_planned(
+    source: &mut dyn Read,
+    destination: &Path,
+    plan: &CopyPlan,
+    cancel: &CancelToken,
+    limits: CopyLimits,
+    progress: CopyProgress<'_>,
+) -> Result<StagedFile, ServiceError> {
+    ensure_space_for(destination, plan.logical_bytes, limits)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                ServiceError::new(
+                    ServiceErrorCode::SnapshotFailed,
+                    "暂存文件名已被占用，拒绝覆盖",
+                )
+                .retryable(true)
+                .with_hint("保留该目录并重试；TaoVM 不会覆盖任何已有文件")
+            } else {
+                io_failure("创建导入暂存文件", &error)
+            }
+        })?;
+    let mut hasher = Sha256::new();
+    let chunk = limits.chunk_bytes.max(4096);
+    let mut buffer = vec![0_u8; chunk];
+    let mut done = 0_u64;
+    let mut stored = 0_u64;
+    let mut since_space_check = 0_u64;
+    while done < plan.logical_bytes {
+        cancel.check()?;
+        let want = usize::try_from((plan.logical_bytes - done).min(chunk as u64)).unwrap_or(chunk);
+        let mut filled = 0usize;
+        while filled < want {
+            let read = source
+                .read(&mut buffer[filled..want])
+                .map_err(|error| io_failure("读取便携包内容", &error))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotFailed,
+                "便携包内容提前结束（长度不足）",
+            )
+            .with_hint("保留现场并重新导出便携包；不要在传输中截断文件"));
+        }
+        let block = &buffer[..filled];
+        hasher.update(block);
+        if block.iter().all(|byte| *byte == 0) {
+            output
+                .seek(SeekFrom::Current(filled as i64))
+                .map_err(|error| io_failure("跳过导入稀疏空洞", &error))?;
+        } else {
+            output
+                .write_all(block)
+                .map_err(|error| io_failure("写入导入暂存文件", &error))?;
+            stored += filled as u64;
+            since_space_check += filled as u64;
+        }
+        done += filled as u64;
+        progress(done, plan.logical_bytes, stored);
+        if since_space_check >= SPACE_RECHECK_BYTES {
+            since_space_check = 0;
+            let remaining = plan.logical_bytes.saturating_sub(done);
+            ensure_space_for(destination, remaining, limits)?;
+        }
+    }
+    output
+        .set_len(plan.logical_bytes)
+        .map_err(|error| io_failure("设置导入副本长度", &error))?;
+    output
+        .sync_all()
+        .map_err(|error| io_failure("落盘导入副本", &error))?;
+    let sha256 = hex_lower(&hasher.finalize());
+    if !taovm_restore::fsx::sha256_eq(&sha256, &plan.sha256) {
+        return Err(ServiceError::new(
+            ServiceErrorCode::SnapshotVerifyFailed,
+            "导入副本内容摘要与便携包清单不一致",
+        )
+        .with_hint("保留现场并重新导出便携包；损坏的包不会被当作成功导入")
+        .retryable(false));
+    }
+    Ok(StagedFile {
+        file: output,
+        path: destination.to_path_buf(),
+        report: CopyReport {
+            logical_bytes: plan.logical_bytes,
+            payload_bytes: plan.payload_bytes,
+            stored_bytes: stored,
+            sha256,
+        },
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_planned_inner(
     source: &Path,

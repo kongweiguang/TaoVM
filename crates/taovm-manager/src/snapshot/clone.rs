@@ -660,6 +660,7 @@ impl SnapshotStore {
         // 来宾工具授权/配对不是磁盘内容的一部分，克隆必须重新配对。
         cloned_spec.guest_tools = false;
         cloned_spec.ubuntu_tools_network = false;
+        cloned_spec.clipboard_images = false;
         cloned_spec.firmware = lock.firmware.clone();
 
         // 空间门禁在创建目标记录之前：拒绝时不在机器列表里留下一个空壳。
@@ -1123,85 +1124,35 @@ impl SnapshotStore {
         cancel.check()?;
 
         // 构造一套“已安装/Ready”的恢复记录：内容来自已核验快照，运行时身份来自
-        // 快照记录的同一版本，P04 绑定来自新机器目录。
-        let receipt = build_receipt(&install, manifest, boot_copy)?;
-        let binding = taovm_restore::p04::P04Binding::read(&target_dir).map_err(|error| {
-            ServiceError::new(
-                ServiceErrorCode::SnapshotFailed,
-                format!("无法读取目标机器目录绑定（{:?}）", error.code()),
-            )
-            .with_hint("保留现场并检查目标机器目录；TaoVM 不会重建 P04 记录")
-        })?;
-        let now = self.clock.now();
-        let mut record = InstallRecord::new(
-            target_id.as_uuid(),
-            target.name().as_str().to_owned(),
-            taovm_restore::time::Timestamp::from_unix_ms(now.millis()),
-            SourcePaths {
-                runtime_dir: runtime_dir_for(&self.data_root, &descriptor.install_rel)?,
-                ipsw_path: target_dir.join("images").join("from-snapshot.ipsw"),
-            },
-            runtime.clone(),
-            image_identity(manifest, &target_dir),
-            resources.clone(),
-            binding.record.clone(),
-        );
-        record.stage = Stage::Ready;
-        record.system_disk_exposed = true;
-        record.media = Some(receipt);
-        record.notices = vec![
-            "由已核验快照克隆；未复制宿主控制授权、授权凭据、端口转发与共享目录".to_owned(),
-            "旧来宾证书/密钥绑定原机器 UUID；来宾工具会要求 guest_identity_reset_required，不能复用旧授权".to_owned(),
-            "磁盘内的来宾账户、密钥与应用数据随磁盘复制；请在新来宾中重设敏感身份".to_owned(),
-            "原快照与原机器均未修改；就地恢复/覆盖不在本版本提供".to_owned(),
-        ];
-        record.validate().map_err(|error| {
-            ServiceError::new(
-                ServiceErrorCode::SnapshotFailed,
-                format!("克隆安装记录自检失败（{:?}）", error.code()),
-            )
-            .with_hint("保留现场；这是内部构造错误，不要手工编辑状态文件")
-        })?;
-        taovm_restore::fsx::write_json_new(&target_layout.state_path(), &record).map_err(
-            |error| {
-                ServiceError::new(
-                    ServiceErrorCode::SnapshotFailed,
-                    format!("无法发布克隆安装状态（{:?}）", error.code()),
-                )
-                .with_hint("保留现场；目标机器仍会在列表中显示为未完成")
-            },
+        // 快照记录的同一版本，P04 绑定来自新机器目录。与便携导入共用同一发布器，
+        // 避免两条入口对 Ready 记录/兼容锁的校验逐步分叉。
+        let receipt = build_receipt(
+            &install,
+            manifest.disk.bytes,
+            &manifest.disk.sha256,
+            manifest
+                .image
+                .as_ref()
+                .map_or("unknown", |image| image.product_build.as_str()),
+            boot_copy,
         )?;
-        let restore_lock = taovm_restore::store::RestoreLockDocument::from_record(&record)
-            .map_err(|error| {
-                ServiceError::new(
-                    ServiceErrorCode::SnapshotFailed,
-                    format!("无法构造克隆运行时锁（{:?}）", error.code()),
-                )
-                .with_hint("保留现场；目标机器仍会在列表中显示为未完成")
-            })?;
-        taovm_restore::fsx::write_json_new(&target_layout.restore_lock_path(), &restore_lock)
-            .map_err(|error| {
-                ServiceError::new(
-                    ServiceErrorCode::SnapshotFailed,
-                    format!("无法发布克隆运行时锁（{:?}）", error.code()),
-                )
-                .with_hint("保留现场；目标机器仍会在列表中显示为未完成")
-            })?;
-        // 只读回读：P04 身份、安装记录与 P08 兼容锁必须同时成立。
-        let prepared = taovm_restore::store::read_prepared_state(&target_dir).map_err(|error| {
-            ServiceError::new(
-                ServiceErrorCode::SnapshotFailed,
-                format!("克隆安装记录回读失败（{:?}）", error.code()),
-            )
-            .with_hint("保留现场并创建一个新克隆；不要手工编辑状态文件")
-        })?;
-        if prepared.is_none() {
-            return Err(ServiceError::new(
-                ServiceErrorCode::SnapshotFailed,
-                "克隆安装记录写入后未能读回",
-            )
-            .with_hint("保留现场并创建一个新克隆；不要手工编辑状态文件"));
-        }
+        self.write_prepared_install(
+            target,
+            &target_layout,
+            &descriptor.install_rel,
+            runtime,
+            image_identity(manifest, &target_dir),
+            resources,
+            receipt,
+            vec![
+                "由已核验快照克隆；未复制宿主控制授权、授权凭据、端口转发与共享目录".to_owned(),
+                "旧来宾证书/密钥绑定原机器 UUID；来宾工具会要求 guest_identity_reset_required，不能复用旧授权".to_owned(),
+                "磁盘内的来宾账户、密钥与应用数据随磁盘复制；请在新来宾中重设敏感身份".to_owned(),
+                "原快照与原机器均未修改；就地恢复/覆盖不在本版本提供".to_owned(),
+            ],
+            "克隆",
+            "from-snapshot.ipsw",
+        )?;
 
         status.phase = SnapshotPhase::Publishing;
         status.updated_at = self.clock.now();
@@ -1234,6 +1185,18 @@ impl SnapshotStore {
         spec: &MachineSpec,
         requested: Option<&str>,
     ) -> Result<MachineName, ServiceError> {
+        self.unique_machine_name_for(&default_clone_name(spec.name.as_str()), requested)
+    }
+
+    /// 按给定默认基名解析一个可用机器名称。
+    ///
+    /// 克隆与便携导入都需要显式名称规范化与自动唯一名；集中在这里保证两条入口
+    /// 都不会覆盖同名机器。上限按快照名称常量截断，保留追加的序号后缀。
+    pub(super) fn unique_machine_name_for(
+        &self,
+        base: &str,
+        requested: Option<&str>,
+    ) -> Result<MachineName, ServiceError> {
         if let Some(raw) = requested {
             let normalized = normalize_snapshot_label(raw).ok_or_else(|| {
                 ServiceError::new(ServiceErrorCode::SnapshotBlocked, "新机器名称不能为空")
@@ -1241,7 +1204,6 @@ impl SnapshotStore {
             })?;
             return MachineName::parse(&normalized).map_err(ServiceError::from);
         }
-        let base = default_clone_name(spec.name.as_str());
         let candidates = self.service.list_machines()?;
         for index in 0..100u16 {
             let suffix = if index == 0 {
@@ -1260,10 +1222,105 @@ impl SnapshotStore {
                 return Ok(name);
             }
         }
-        Err(
-            ServiceError::new(ServiceErrorCode::SnapshotBlocked, "无法为克隆生成唯一名称")
-                .with_hint("先重命名或删除不再需要的同名机器；TaoVM 不会自动覆盖名称"),
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "无法为新机器生成唯一名称",
         )
+        .with_hint("先重命名或删除不再需要的同名机器；TaoVM 不会自动覆盖名称"))
+    }
+
+    /// 发布与克隆/便携导入共用的 Ready 安装记录、运行时锁并回读核对。
+    ///
+    /// 两条入口内容来源不同（快照目录 vs 单文件包），但目标必须得到同一份可验证
+    /// 的 P09 状态：运行时目录来自本机已验证副本，镜像路径只指向目标机器下的
+    /// 占位名，不把源机/用户路径带进新记录。完成标记仍由调用方单独写入。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_prepared_install(
+        &self,
+        target: &Machine,
+        target_layout: &RecoveryLayout,
+        install_rel: &str,
+        runtime: &RuntimeIdentity,
+        image: taovm_restore::image::IpswIdentity,
+        resources: &taovm_restore::state::ResourcePlan,
+        receipt: MediaReceipt,
+        notices: Vec<String>,
+        action: &str,
+        ipsw_placeholder: &str,
+    ) -> Result<(), ServiceError> {
+        let target_dir = target_layout.machine_dir().to_path_buf();
+        let binding = taovm_restore::p04::P04Binding::read(&target_dir).map_err(|error| {
+            ServiceError::new(
+                ServiceErrorCode::SnapshotFailed,
+                format!("无法读取目标机器目录绑定（{:?}）", error.code()),
+            )
+            .with_hint("保留现场并检查目标机器目录；TaoVM 不会重建 P04 记录")
+        })?;
+        let now = self.clock.now();
+        let mut record = InstallRecord::new(
+            target.id().as_uuid(),
+            target.name().as_str().to_owned(),
+            taovm_restore::time::Timestamp::from_unix_ms(now.millis()),
+            SourcePaths {
+                runtime_dir: runtime_dir_for(&self.data_root, install_rel)?,
+                ipsw_path: target_dir.join("images").join(ipsw_placeholder),
+            },
+            runtime.clone(),
+            image,
+            resources.clone(),
+            binding.record.clone(),
+        );
+        record.stage = Stage::Ready;
+        record.system_disk_exposed = true;
+        record.media = Some(receipt);
+        record.notices = notices;
+        record.validate().map_err(|error| {
+            ServiceError::new(
+                ServiceErrorCode::SnapshotFailed,
+                format!("{action}安装记录自检失败（{:?}）", error.code()),
+            )
+            .with_hint("保留现场；这是内部构造错误，不要手工编辑状态文件")
+        })?;
+        taovm_restore::fsx::write_json_new(&target_layout.state_path(), &record).map_err(
+            |error| {
+                ServiceError::new(
+                    ServiceErrorCode::SnapshotFailed,
+                    format!("无法发布{action}安装状态（{:?}）", error.code()),
+                )
+                .with_hint("保留现场；目标机器仍会在列表中显示为未完成")
+            },
+        )?;
+        let restore_lock = taovm_restore::store::RestoreLockDocument::from_record(&record)
+            .map_err(|error| {
+                ServiceError::new(
+                    ServiceErrorCode::SnapshotFailed,
+                    format!("无法构造{action}运行时锁（{:?}）", error.code()),
+                )
+                .with_hint("保留现场；目标机器仍会在列表中显示为未完成")
+            })?;
+        taovm_restore::fsx::write_json_new(&target_layout.restore_lock_path(), &restore_lock)
+            .map_err(|error| {
+                ServiceError::new(
+                    ServiceErrorCode::SnapshotFailed,
+                    format!("无法发布{action}运行时锁（{:?}）", error.code()),
+                )
+                .with_hint("保留现场；目标机器仍会在列表中显示为未完成")
+            })?;
+        let prepared = taovm_restore::store::read_prepared_state(&target_dir).map_err(|error| {
+            ServiceError::new(
+                ServiceErrorCode::SnapshotFailed,
+                format!("{action}安装记录回读失败（{:?}）", error.code()),
+            )
+            .with_hint(format!("保留现场并重新发起{action}；不要手工编辑状态文件"))
+        })?;
+        if prepared.is_none() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotFailed,
+                format!("{action}安装记录写入后未能读回"),
+            )
+            .with_hint(format!("保留现场并重新发起{action}；不要手工编辑状态文件")));
+        }
+        Ok(())
     }
 }
 
@@ -1278,7 +1335,9 @@ fn check_boot_root(layout: &SnapshotLayout, id: SnapshotId) -> Result<(), String
 }
 
 /// 确保目标恢复目录结构真实存在；不跟随链接。
-fn ensure_recovery_layout(layout: &RecoveryLayout) -> Result<(), ServiceError> {
+///
+/// 克隆与便携导入共用；只创建目标新机器自己的目录与空文件，不触碰源机/快照。
+pub(super) fn ensure_recovery_layout(layout: &RecoveryLayout) -> Result<(), ServiceError> {
     ensure_real_dir(layout.machine_dir().join("recovery").as_path())?;
     ensure_real_dir(&layout.install_dir())?;
     ensure_real_dir(&layout.firmware_dir())?;
@@ -1320,7 +1379,9 @@ fn ensure_recovery_layout(layout: &RecoveryLayout) -> Result<(), ServiceError> {
 }
 
 /// 要求路径是真实目录；不存在时创建一层。
-fn ensure_real_dir(path: &Path) -> Result<(), ServiceError> {
+///
+/// 供克隆、便携导入与 journal 目录共用；任何链接/重解析点都在写入前拒绝。
+pub(super) fn ensure_real_dir(path: &Path) -> Result<(), ServiceError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if !taovm_restore::fsx::is_link_like(&metadata) && metadata.is_dir() => Ok(()),
         Ok(_) => Err(ServiceError::new(
@@ -1346,7 +1407,12 @@ fn ensure_real_dir(path: &Path) -> Result<(), ServiceError> {
 }
 
 /// 要求路径是普通文件且不是链接；返回元数据。
-fn ensure_regular_file(path: &Path, label: &str) -> Result<std::fs::Metadata, ServiceError> {
+///
+/// 导入/克隆读取源文件前都走这一检查，避免把目录、设备或重解析点当内容复制。
+pub(super) fn ensure_regular_file(
+    path: &Path,
+    label: &str,
+) -> Result<std::fs::Metadata, ServiceError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         ServiceError::new(
             ServiceErrorCode::SnapshotBlocked,
@@ -1365,9 +1431,14 @@ fn ensure_regular_file(path: &Path, label: &str) -> Result<std::fs::Metadata, Se
 }
 
 /// 构造目标机器的 `install.json` 等价物（这里直接写 `MediaReceipt` 状态字段）。
-fn build_receipt(
+///
+/// 克隆与便携导入都从已验证内容重建同一形状的回执：安装器已退场，只保留系统盘与
+/// 引导卷的摘要身份，不复制源机安装器路径或安装介质。
+pub(super) fn build_receipt(
     install: &Path,
-    manifest: &SnapshotManifest,
+    disk_bytes: u64,
+    disk_sha256: &str,
+    build: &str,
     boot: &DirectoryCopy,
 ) -> Result<MediaReceipt, ServiceError> {
     let stela = boot
@@ -1382,10 +1453,7 @@ fn build_receipt(
             .with_hint("回到安装页确认引导卷完整后重新创建快照")
         })?;
     let receipt = MediaReceipt {
-        build: manifest
-            .image
-            .as_ref()
-            .map_or_else(|| "unknown".to_owned(), |image| image.product_build.clone()),
+        build: build.to_owned(),
         installer: "installer.raw".to_owned(),
         boot_volume: BOOT_VOLUME.to_owned(),
         disk: SYSTEM_DISK.to_owned(),
@@ -1394,12 +1462,12 @@ fn build_receipt(
         installer_path: install.join("installer.raw"),
         system_path: install.join(SYSTEM_DISK),
         boot_volume_path: install.join(BOOT_VOLUME),
-        receipt_sha256: manifest.disk.sha256.clone(),
+        receipt_sha256: disk_sha256.to_owned(),
         files: vec![
             MediaFile {
                 relative: SYSTEM_DISK.to_owned(),
-                bytes: manifest.disk.bytes,
-                sha256: manifest.disk.sha256.clone(),
+                bytes: disk_bytes,
+                sha256: disk_sha256.to_owned(),
                 role: MediaFileRole::SystemDisk,
             },
             MediaFile {
@@ -1422,8 +1490,19 @@ fn image_identity(
     manifest: &SnapshotManifest,
     target_dir: &Path,
 ) -> taovm_restore::image::IpswIdentity {
-    let path = target_dir.join("images").join("from-snapshot.ipsw");
-    match manifest.image.as_ref() {
+    image_identity_for(manifest.image.as_ref(), target_dir, "from-snapshot.ipsw")
+}
+
+/// 用不依赖来源类型的镜像事实构造新机器的 `IpswIdentity`；克隆与便携导入共用。
+///
+/// 只保留内容/版本/Build 事实与目标目录下的占位路径，路径永不来自包或源机。
+pub(super) fn image_identity_for(
+    image: Option<&super::manifest::ImageFacts>,
+    target_dir: &Path,
+    placeholder: &str,
+) -> taovm_restore::image::IpswIdentity {
+    let path = target_dir.join("images").join(placeholder);
+    match image {
         Some(image) => taovm_restore::image::IpswIdentity {
             path,
             bytes: image.bytes,
@@ -1462,7 +1541,7 @@ fn image_identity(
 }
 
 /// 运行时目录由数据根 + 运行时注册表的相对安装路径推导；路径必须仍在 runtimes 内。
-fn runtime_dir_for(
+pub(super) fn runtime_dir_for(
     data_root: &taovm_infrastructure::DataRoot,
     install_rel: &str,
 ) -> Result<PathBuf, ServiceError> {

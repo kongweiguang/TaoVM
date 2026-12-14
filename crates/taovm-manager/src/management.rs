@@ -494,6 +494,23 @@ impl ManagerBackend {
                 "保留克隆现场并检查权限/链接；状态不明时不会移除或删除",
             )),
         }
+        match self.snapshots.portable_import_status(id) {
+            Ok(Some(status))
+                if status.state == taovm_application::SnapshotPortableState::Running =>
+            {
+                blockers.push(MachineManagementBlocker::new(
+                    MachineManagementBlockerCode::ActiveWrite,
+                    "这台机器的便携导入现场仍标记为正在导入",
+                    "等待便携导入完成，或先在快照页取消它；复制完成前不会移除、恢复或删除",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => blockers.push(MachineManagementBlocker::new(
+                MachineManagementBlockerCode::ActiveWrite,
+                format!("无法读取便携导入现场：{}", error.message()),
+                "保留便携导入现场并检查权限/链接；状态不明时不会移除或删除",
+            )),
+        }
         self.prune_ubuntu_writers();
         if self.is_ubuntu_starting(id) {
             blockers.push(MachineManagementBlocker::new(

@@ -73,11 +73,13 @@ use taovm_application::{
     ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
     SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport,
     SnapshotDeleteRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
-    SnapshotOrigin, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
-    SnapshotRestoreStatus, SnapshotRunId, SnapshotService, SnapshotTaskStatus,
-    SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError, UbuntuInstallStatus,
-    UbuntuStartRequest, UpdateResult, WindowsInstallRequest, WindowsPreflightResult,
-    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    SnapshotOrigin, SnapshotPortableExportReadiness, SnapshotPortableExportReport,
+    SnapshotPortableExportRequest, SnapshotPortableImportReadiness, SnapshotPortableImportReport,
+    SnapshotPortableImportRequest, SnapshotPortableImportStatus, SnapshotReadiness,
+    SnapshotRestoreReport, SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotRunId,
+    SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, StartResult,
+    StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult, WindowsInstallRequest,
+    WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -436,6 +438,24 @@ impl Manager {
                 // 说明；目标机器的启动门禁仍会按 running 现场拒绝启动。
                 Err(error) => notices.push(format!(
                     "「{}」的克隆现场未能收敛：{}",
+                    machine.name().as_str(),
+                    error.message()
+                )),
+            }
+            match snapshot::reconcile_import_interrupted(store.data_root(), machine.id(), now) {
+                Ok(true) => {
+                    activity::record_activity_in_store(
+                        store.as_ref(),
+                        ActivityEvent::new(machine.id(), ActivityKind::TaskInterrupted),
+                    );
+                    notices.push(format!(
+                        "「{}」上次便携导入时被中断；目标机器与已写出的内容已保留，可检查后重新导入",
+                        machine.name().as_str()
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => notices.push(format!(
+                    "「{}」的便携导入现场未能收敛：{}",
                     machine.name().as_str(),
                     error.message()
                 )),
@@ -1052,6 +1072,13 @@ impl ManagerBackend {
                 format!("不能{action}：{reason}"),
             )
             .with_hint("保留克隆现场并重新克隆；半成品不会作为启动来源"));
+        }
+        if let Some(reason) = snapshot::import_start_blocker(self.store.data_root(), id)? {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!("不能{action}：{reason}"),
+            )
+            .with_hint("保留便携导入现场并重新导入；半成品不会作为启动来源"));
         }
         Ok(())
     }
@@ -2743,6 +2770,66 @@ impl WorkbenchBackend for ManagerBackend {
         target: MachineId,
     ) -> Result<Option<SnapshotCloneStatus>, ServiceError> {
         self.snapshots.clone_status(target)
+    }
+
+    /// 便携导出的只读预检：复用克隆来源检查，不创建文件或机器。
+    fn snapshot_portable_export_readiness(
+        &self,
+        source: MachineId,
+        snapshot: SnapshotId,
+    ) -> Result<SnapshotPortableExportReadiness, ServiceError> {
+        self.snapshots.portable_export_readiness(source, snapshot)
+    }
+
+    /// 导出已核验停机快照为单文件便携包。
+    ///
+    /// 与快照创建/克隆共用同一 `SnapshotService`：来源预检、已校验清单绑定与
+    /// 逐块取消只有一份实现；这一步不修改原机、原快照或任何运行会话。
+    fn snapshot_portable_export(
+        &self,
+        request: SnapshotPortableExportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotPortableExportReport, ServiceError> {
+        self.snapshots
+            .portable_export(&request, cancel, observer.as_ref())
+    }
+
+    /// 便携导入的只读预检：不创建机器、不写文件。
+    fn snapshot_portable_import_readiness(
+        &self,
+        package_path: String,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        self.snapshots.portable_import_readiness(&package_path)
+    }
+
+    /// 可取消的便携导入预检；取消在文件/块边界生效且不创建机器。
+    fn snapshot_portable_import_readiness_cancellable(
+        &self,
+        package_path: String,
+        cancel: &CancelToken,
+    ) -> Result<SnapshotPortableImportReadiness, ServiceError> {
+        self.snapshots
+            .portable_import_readiness_cancellable(&package_path, cancel)
+    }
+
+    /// 从便携包创建新 UUID 机器；失败/取消保留目标机器与持久现场。
+    fn snapshot_portable_import(
+        &self,
+        request: SnapshotPortableImportRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotPortableImportReport, ServiceError> {
+        self.snapshots
+            .portable_import(&request, cancel, observer.as_ref())
+    }
+
+    /// 目标机器上的持久便携导入现场；重开后显示导入结果与失败现场。
+    fn snapshot_portable_import_status(
+        &self,
+        target: MachineId,
+    ) -> Result<Option<SnapshotPortableImportStatus>, ServiceError> {
+        self.snapshots.portable_import_status(target)
     }
 
     /// 就地恢复一份已核验停机快照；工作台在后台执行器上调用。

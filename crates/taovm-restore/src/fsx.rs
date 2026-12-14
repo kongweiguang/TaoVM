@@ -44,8 +44,28 @@ pub struct FileDigest {
 /// 流式计算文件 SHA-256。只读打开，不跟随写入；进度回调用于长 IPSW 的可观察性。
 pub fn sha256_file(
     path: &Path,
-    mut progress: Option<&mut (dyn FnMut(u64, u64) + '_)>,
+    progress: Option<&mut (dyn FnMut(u64, u64) + '_)>,
 ) -> Result<FileDigest> {
+    sha256_file_with_cancel(path, progress, || false)
+}
+
+/// 流式计算文件 SHA-256，并在打开前与每个 1 MiB 块边界检查取消。
+///
+/// 为什么需要单独入口：运行时全量校验会读取上百 MiB 引擎/固件；只在整份文件
+/// 读完后再看取消标志会让取消等待完整摘要。调用方给出只读取消闭包，适配器
+/// 不能替用户清除标志；取消必须返回 `Cancelled` 而不是伪装成摘要不一致。
+pub fn sha256_file_with_cancel(
+    path: &Path,
+    mut progress: Option<&mut (dyn FnMut(u64, u64) + '_)>,
+    should_cancel: impl Fn() -> bool,
+) -> Result<FileDigest> {
+    let cancelled = || {
+        Error::new(ErrorCode::Cancelled, "file hashing cancelled")
+            .with_remediation("retry when ready; no files were changed")
+    };
+    if should_cancel() {
+        return Err(cancelled());
+    }
     let mut file = File::open(path)
         .map_err(|e| Error::io(format!("open {} for hashing", path.display()), &e))?;
     let total = file
@@ -56,6 +76,9 @@ pub fn sha256_file(
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut read_total = 0_u64;
     loop {
+        if should_cancel() {
+            return Err(cancelled());
+        }
         let read = file
             .read(&mut buffer)
             .map_err(|e| Error::io(format!("read {}", path.display()), &e))?;
@@ -598,6 +621,25 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::PathConflict);
         let raw = fs::read_to_string(&path).expect("read original");
         assert!(raw.contains("\"value\": 1"), "{raw}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 长文件摘要必须在 1 MiB 块边界响应取消，不能等整份文件读完。
+    #[test]
+    fn cancellable_hash_stops_at_a_block_boundary() {
+        let dir = unique_temp_dir();
+        let path = dir.join("large.bin");
+        fs::write(&path, vec![0x5A_u8; 3 * 1024 * 1024]).expect("write fixture");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let error = sha256_file_with_cancel(&path, None, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2
+        })
+        .expect_err("cancel must stop hashing");
+        assert_eq!(error.code(), ErrorCode::Cancelled);
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "应在读完首个 1 MiB 块后于下一块边界取消"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -9,7 +9,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::fsx::{
     FileDigest, ensure_existing_dir, ensure_regular_file, is_within, read_json, safe_relative_path,
-    sha256_eq, sha256_file, validate_sha256_hex,
+    sha256_eq, sha256_file, sha256_file_with_cancel, validate_sha256_hex,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -155,13 +155,16 @@ impl RuntimePolicy {
         self
     }
 
-    /// 在每个文件读取前检查一次；取消是用户决定，不伪装成校验失败。
-    fn check_cancel(&self) -> Result<()> {
-        if self
-            .cancel
+    /// 是否已请求取消；供文件哈希的块边界检查复用同一只读标志。
+    fn is_cancelled(&self) -> bool {
+        self.cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
+    }
+
+    /// 在每个文件读取前检查一次；取消是用户决定，不伪装成校验失败。
+    fn check_cancel(&self) -> Result<()> {
+        if self.is_cancelled() {
             return Err(Error::new(
                 ErrorCode::Cancelled,
                 "restore preflight cancelled before the runtime check completed",
@@ -220,6 +223,7 @@ impl RuntimeIdentity {
 /// 读取并校验运行时目录。先做清单/兼容性，再做关键文件哈希，最后按需全量复核。
 pub fn load_and_verify(dir: &Path, policy: &RuntimePolicy) -> Result<RuntimeProbe> {
     ensure_existing_dir(dir, "runtime directory")?;
+    policy.check_cancel()?;
     let manifest_path = dir.join(RUNTIME_MANIFEST_FILE);
     let bytes = ensure_regular_file(&manifest_path, "runtime manifest")?;
     if bytes == 0 {
@@ -230,7 +234,8 @@ pub fn load_and_verify(dir: &Path, policy: &RuntimePolicy) -> Result<RuntimeProb
     }
     // 清单本身只有 ~116 KiB；上限防止被替换成超大文件拖垮预检。
     let manifest: RuntimeManifest = read_json(&manifest_path, 32 * 1024 * 1024)?;
-    let manifest_digest = sha256_file(&manifest_path, None)?;
+    policy.check_cancel()?;
+    let manifest_digest = sha256_file_with_cancel(&manifest_path, None, || policy.is_cancelled())?;
     validate_manifest(&manifest, policy, &manifest_path)?;
     if manifest.sha256.is_empty() {
         return Err(Error::new(
@@ -243,7 +248,13 @@ pub fn load_and_verify(dir: &Path, policy: &RuntimePolicy) -> Result<RuntimeProb
     policy.check_cancel()?;
     for relative in &policy.critical_files {
         policy.check_cancel()?;
-        let identity = verify_one(dir, &manifest, relative, "critical runtime file")?;
+        let identity = verify_one(
+            dir,
+            &manifest,
+            relative,
+            "critical runtime file",
+            Some(policy),
+        )?;
         files.insert(relative.clone(), identity);
     }
 
@@ -259,7 +270,7 @@ pub fn load_and_verify(dir: &Path, policy: &RuntimePolicy) -> Result<RuntimeProb
 
     let full_manifest_verified = if policy.verify_all_files {
         policy.check_cancel()?;
-        verify_all(dir, &manifest)?;
+        verify_all_inner(dir, &manifest, Some(policy))?;
         true
     } else {
         false
@@ -348,7 +359,11 @@ fn verify_one(
     manifest: &RuntimeManifest,
     relative: &str,
     context: &str,
+    policy: Option<&RuntimePolicy>,
 ) -> Result<FileIdentity> {
+    if let Some(policy) = policy {
+        policy.check_cancel()?;
+    }
     let safe = safe_relative_path(relative, context)?;
     let path = root.join(&safe);
     if !is_within(root, &path) {
@@ -371,7 +386,13 @@ fn verify_one(
             format!("{context}: {relative} is empty"),
         ));
     }
-    let digest: FileDigest = sha256_file(&path, None)?;
+    if let Some(policy) = policy {
+        policy.check_cancel()?;
+    }
+    let digest: FileDigest = match policy {
+        Some(policy) => sha256_file_with_cancel(&path, None, || policy.is_cancelled())?,
+        None => sha256_file(&path, None)?,
+    };
     if !sha256_eq(&digest.sha256, expected) {
         return Err(Error::new(
             ErrorCode::RuntimeHashMismatch,
@@ -393,12 +414,31 @@ fn verify_one(
 
 /// 全量复核 941 项清单哈希；任何缺失或不一致都阻断，用于导入/升级后的强校验。
 pub fn verify_all(root: &Path, manifest: &RuntimeManifest) -> Result<()> {
+    verify_all_inner(root, manifest, None)
+}
+
+/// 带可选取消策略的全量清单核验。
+///
+/// 取消在每个文件前与大文件的每个 1 MiB 块边界检查，并原样返回 `Cancelled`；
+/// 不能把用户取消收集成“摘要不一致”或等整份运行时读完才生效。
+fn verify_all_inner(
+    root: &Path,
+    manifest: &RuntimeManifest,
+    policy: Option<&RuntimePolicy>,
+) -> Result<()> {
     let mut mismatches = Vec::new();
     for relative in manifest.sha256.keys() {
-        if let Err(error) = verify_one(root, manifest, relative, "runtime manifest entry") {
-            mismatches.push(format!("{relative}: {}", error.diagnostic.message));
-            if mismatches.len() >= 10 {
-                break;
+        if let Some(policy) = policy {
+            policy.check_cancel()?;
+        }
+        match verify_one(root, manifest, relative, "runtime manifest entry", policy) {
+            Ok(_) => {}
+            Err(error) if error.code() == ErrorCode::Cancelled => return Err(error),
+            Err(error) => {
+                mismatches.push(format!("{relative}: {}", error.diagnostic.message));
+                if mismatches.len() >= 10 {
+                    break;
+                }
             }
         }
     }

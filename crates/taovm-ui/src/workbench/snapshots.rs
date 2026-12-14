@@ -10,10 +10,12 @@
 //! 约束：
 //! - 所有磁盘 I/O 都在 GPUI 后台执行器上，界面线程只读进度快照。
 //! - 取消只设置共享取消令牌；已写入的未完成快照由适配器保留，供用户显式重试。
-//! - 本页不提供恢复/删除/克隆入口；这些属于后续阶段。
+//! - 本页同时提供克隆、单文件便携导出/导入，以及逐次确认的恢复/删除入口；
+//!   控制通道仍不提供恢复/删除与整机迁移。
 
 use ::gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div, px,
+    AppContext as _, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions,
+    Styled as _, Window, div, px,
 };
 use gpui_kit::component::{ActiveTheme as _, input::InputState};
 use std::sync::{
@@ -25,8 +27,10 @@ use taovm_application::{
     CancelToken, ServiceError, SnapshotCloneObserver, SnapshotCloneProgress, SnapshotCloneReport,
     SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport,
     SnapshotDeleteRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
-    SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotReadiness, SnapshotRestoreReport,
-    SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotTaskStatus, SnapshotVerifyReport,
+    SnapshotOrigin, SnapshotPhase, SnapshotPortableExportReport, SnapshotPortableExportRequest,
+    SnapshotPortableImportReport, SnapshotPortableImportRequest, SnapshotPortableImportStatus,
+    SnapshotProgress, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
+    SnapshotRestoreStatus, SnapshotTaskStatus, SnapshotVerifyReport,
 };
 use taovm_domain::{MachineId, SnapshotId};
 
@@ -115,6 +119,10 @@ pub(super) enum SnapshotTaskKind {
     Verify,
     /// 从已核验快照克隆成新机器。
     Clone,
+    /// 从已核验快照导出单文件便携包。
+    Export,
+    /// 从单文件便携包导入新机器。
+    Import,
     /// 把已核验停机快照就地恢复到本机。
     Restore,
     /// 删除一份本机快照。
@@ -128,14 +136,20 @@ impl SnapshotTaskKind {
             Self::Create => "创建快照",
             Self::Verify => "校验快照",
             Self::Clone => "克隆虚拟机",
+            Self::Export => "导出便携包",
+            Self::Import => "导入便携包",
             Self::Restore => "恢复快照",
             Self::Delete => "删除快照",
         }
     }
 }
 
-/// 正在进行的任务：取消令牌 + 进度。
+/// 正在进行的任务：标识 + 取消令牌 + 进度。
+///
+/// `task_id` 让任务完成回调只清理自己那一条任务；切换机器保留任务时，旧回调不能
+/// 清掉后来任务或按错误类型刷新机器列表。
 pub(super) struct SnapshotTask {
+    task_id: u64,
     kind: SnapshotTaskKind,
     cancel: CancelToken,
     progress: Arc<SnapshotProgressCell>,
@@ -162,8 +176,15 @@ pub(super) struct SnapshotsPanel {
     external: Option<SnapshotTaskStatus>,
     /// 最近一次显式校验的失败原因；成功后清空。
     pub(super) verify_error: Option<UiError>,
+    /// 最近一次快照/便携动作的错误；与页面读取错误分开，避免状态刷新或切换
+    /// 机器时被 `begin()` 清掉，导致用户看不到导出/导入前段失败原因。
+    pub(super) action_error: Option<UiError>,
+    /// 下一个进程内任务号；只用于区分先后任务，不参与持久化。
+    next_task_id: u64,
     /// 目标机器上的持久克隆现场；没有克隆记录时为 `None`。
     pub(super) clone_status: Option<SnapshotCloneStatus>,
+    /// 目标机器上的持久便携导入现场；没有导入记录时为 `None`。
+    pub(super) portable_status: Option<SnapshotPortableImportStatus>,
     /// 最近一次快照恢复事务的持久状态（含旧盘备份位置/回退结果）。
     pub(super) restore_status: Option<SnapshotRestoreStatus>,
     /// 名称输入框；为空时使用自动名称。
@@ -195,11 +216,12 @@ impl SnapshotsPanel {
         self.error = None;
         self.verify_error = None;
         self.clone_status = None;
+        self.portable_status = None;
         self.restore_status = None;
         self.external = None;
         self.generation = self.generation.wrapping_add(1);
-        // 任务属于上一台机器：切换后不再显示它的进度（它仍会自己结束并写回磁盘）。
-        self.task = None;
+        // 正在进行的任务不随机器切换丢弃：后台仍在写盘，保留任务与取消令牌，
+        // 快照页/空数据根都会继续显示进度和取消入口。
     }
 
     /// 开始一次读取并返回代数。
@@ -222,6 +244,7 @@ impl SnapshotsPanel {
     /// [`SnapshotObservation`](taovm_application::SnapshotObservation)：当前运行与上一条
     /// 终态不能分两次拿，否则可能把两次不同的运行拼在一起。这里只展示“别人
     /// （控制通道）受理的”运行，但读取路径仍与其他调用方相同。
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         generation: u64,
@@ -229,6 +252,7 @@ impl SnapshotsPanel {
         library: Result<SnapshotLibrary, ServiceError>,
         observation: Result<SnapshotObservation, ServiceError>,
         clone_status: Result<Option<SnapshotCloneStatus>, ServiceError>,
+        portable_status: Result<Option<SnapshotPortableImportStatus>, ServiceError>,
         restore_status: Result<Option<SnapshotRestoreStatus>, ServiceError>,
     ) -> bool {
         if !self.accepts(generation) {
@@ -244,6 +268,9 @@ impl SnapshotsPanel {
         }
         if let Ok(status) = clone_status {
             self.clone_status = status;
+        }
+        if let Ok(status) = portable_status {
+            self.portable_status = status;
         }
         if let Ok(status) = restore_status {
             self.restore_status = status;
@@ -283,6 +310,22 @@ impl SnapshotsPanel {
         self.task.as_ref().map(|task| task.kind)
     }
 
+    /// 只有当前登记的同一个任务才能被完成回调清理并返回其类型。
+    ///
+    /// 为什么需要任务号：切换机器不再丢弃任务后，迟到或旧任务的完成事件必须
+    /// 被识别出来，不能清掉新任务进度，也不能拿“当前任务类型”决定是否刷新机器。
+    fn take_task_if_current(&mut self, task_id: u64) -> Option<SnapshotTaskKind> {
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| task.task_id == task_id)
+        {
+            self.task.take().map(|task| task.kind)
+        } else {
+            None
+        }
+    }
+
     /// 读取名称输入框的文本。
     fn label_text(&self, cx: &Context<Workbench>) -> String {
         self.label
@@ -316,13 +359,14 @@ impl Workbench {
         let generation = self.snapshots.begin();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let (readiness, library, observation, clone_status, restore_status) = cx
-                .background_spawn(async move {
+            let (readiness, library, observation, clone_status, portable_status, restore_status) =
+                cx.background_spawn(async move {
                     (
                         backend.snapshot_readiness(id),
                         backend.snapshot_library(id),
                         backend.snapshot_observation(id),
                         backend.snapshot_clone_status(id),
+                        backend.snapshot_portable_import_status(id),
                         backend.snapshot_restore_status(id),
                     )
                 })
@@ -334,6 +378,7 @@ impl Workbench {
                     library,
                     observation,
                     clone_status,
+                    portable_status,
                     restore_status,
                 );
                 cx.notify();
@@ -393,6 +438,7 @@ impl Workbench {
         // 保留旧清单：读取失败时页面继续显示上一份真实数据，只额外显示错误。
         self.snapshots.attempted = false;
         self.snapshots.verify_error = None;
+        self.snapshots.action_error = None;
         self.request_snapshot_status(machine.id(), cx);
         cx.notify();
     }
@@ -434,7 +480,12 @@ impl Workbench {
                 }
             }
         };
-        self.spawn_snapshot_action(id, SnapshotTaskKind::Create, Action::Create(request), cx);
+        self.spawn_snapshot_action(
+            Some(id),
+            SnapshotTaskKind::Create,
+            Action::Create(request),
+            cx,
+        );
     }
 
     /// 显式校验一个完整快照。
@@ -449,7 +500,7 @@ impl Workbench {
             return;
         }
         self.spawn_snapshot_action(
-            machine.id(),
+            Some(machine.id()),
             SnapshotTaskKind::Verify,
             Action::Verify(snapshot),
             cx,
@@ -512,9 +563,265 @@ impl Workbench {
             return;
         }
         self.spawn_snapshot_action(
-            source,
+            Some(source),
             SnapshotTaskKind::Clone,
             Action::Clone(SnapshotCloneRequest::confirmed_as(source, snapshot, None)),
+            cx,
+        );
+    }
+
+    /// 为一个快照选择导出目录，确认后发起单文件便携导出。
+    ///
+    /// 选择器只回填目录；真正的写入必须经过确认对话框。目标文件名由标签推导，
+    /// 适配器仍会拒绝任何已存在目标，避免覆盖用户文件。
+    pub(super) fn start_snapshot_portable_export_pick(
+        &mut self,
+        machine: &taovm_domain::Machine,
+        entry: SnapshotEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        if !entry.can_clone() {
+            self.snapshots.verify_error = Some(UiError::new(
+                "TAOVM_UI_SNAPSHOT_EXPORT_NOT_READY",
+                "这个快照还不能导出",
+                Some("先在列表中执行“校验”；旧版本快照需要重新创建"),
+            ));
+            cx.notify();
+            return;
+        }
+        let source_name = machine.name().as_str().to_owned();
+        let label = entry.label.clone();
+        let snapshot_id = entry.id;
+        let machine_id = machine.id();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择便携包导出目录".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match picked {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(folder) = paths.first() {
+                            let destination = folder.join(portable_export_file_name(&label));
+                            let destination = destination.to_string_lossy().into_owned();
+                            let body = format!(
+                                "将「{source_name}」的已校验快照「{label}」导出到：\n{destination}\n\n\
+                                 包内包含系统盘、引导卷、固件变量模板、真实 NVRAM 与适用配置；\
+                                 不包含机器标识、授权、凭据、密钥、端口转发、共享目录或宿主路径。\
+                                 原机与原快照不会被修改，目标已存在时拒绝覆盖。\n\n\
+                                 导入时需要本机同身份已验证运行时；镜像文件不随包携带，\
+                                 需要在镜像库重新选择并校验。"
+                            );
+                            this.open_confirmation(
+                                "导出便携机器包？",
+                                body,
+                                "确认导出",
+                                move |this, _window, cx| {
+                                    this.start_snapshot_portable_export(
+                                        machine_id,
+                                        snapshot_id,
+                                        destination.clone(),
+                                        cx,
+                                    );
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        this.snapshots.action_error = Some(UiError::new(
+                            "TAOVM_UI_SNAPSHOT_EXPORT_PICK",
+                            format!("无法打开目录选择器：{error}"),
+                            Some("可以重新点击“导出…”"),
+                        ));
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台执行便携导出；进度与取消复用快照任务线。
+    fn start_snapshot_portable_export(
+        &mut self,
+        source: MachineId,
+        snapshot: SnapshotId,
+        destination: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        self.spawn_snapshot_action(
+            Some(source),
+            SnapshotTaskKind::Export,
+            Action::Export(SnapshotPortableExportRequest::confirmed_as(
+                source,
+                snapshot,
+                destination,
+            )),
+            cx,
+        );
+    }
+
+    /// 选择一个便携包，先只读预检，再弹确认对话框。
+    ///
+    /// 选择文件不会自动导入；预检失败只显示阻断原因，不创建机器。
+    pub(super) fn pick_snapshot_portable_import(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 TaoVM 便携包".into()),
+        });
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let path = match picked {
+                Ok(Ok(Some(paths))) => match paths.first() {
+                    Some(path) => path.to_string_lossy().into_owned(),
+                    None => return,
+                },
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.snapshots.action_error = Some(UiError::new(
+                            "TAOVM_UI_SNAPSHOT_IMPORT_PICK",
+                            format!("无法打开文件选择器：{error}"),
+                            Some("可以重新点击“导入便携包…”"),
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            // 预检也要进入同一条任务线：长运行时摘要按块检查取消，
+            // 用户能在页面/空态点击“取消”，且取消后不创建任何机器。
+            let started = this.update_in(cx, |this, _window, cx| {
+                if this.snapshots.busy() {
+                    this.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+                    return None;
+                }
+                let (task_id, cancel, _progress) =
+                    this.begin_snapshot_task(SnapshotTaskKind::Import);
+                cx.notify();
+                Some((task_id, cancel))
+            });
+            let Ok(Some((task_id, cancel))) = started else {
+                return;
+            };
+            let path_for_check = path.clone();
+            let readiness = cx
+                .background_spawn(async move {
+                    backend.snapshot_portable_import_readiness_cancellable(
+                        path_for_check,
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.snapshots.take_task_if_current(task_id).is_none() {
+                    return;
+                }
+                match readiness {
+                    Ok(readiness) if readiness.ready => {
+                        let label = readiness.package_label.clone();
+                        let body = format!(
+                            "从便携包「{label}」导入一台新虚拟机。\n\n\
+                             磁盘约 {:.1} GiB，引导卷约 {:.1} MiB。\n\n\
+                             将创建新的 UUID 与独立新文件，不覆盖任何已有机器或文件；原包与原机不被修改。\
+                             不继承宿主授权、凭据、端口或共享目录；旧来宾身份需重设。\
+                             运行时已在本机重新核对；镜像绑定不会从包继承，需在本机镜像库重新选择并校验。",
+                            readiness.disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            readiness.boot_volume_bytes as f64 / (1024.0 * 1024.0),
+                        );
+                        let path = path.clone();
+                        this.open_confirmation(
+                            "导入便携机器包？",
+                            body,
+                            "确认导入",
+                            move |this, _window, cx| {
+                                this.start_snapshot_portable_import(path.clone(), cx);
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(readiness) => {
+                        let (message, hint) = match readiness.summary() {
+                            Some(blocker) => (blocker.message.clone(), blocker.hint.clone()),
+                            None => (
+                                "便携包预检未通过".to_owned(),
+                                "重新导出完整的便携包后再试".to_owned(),
+                            ),
+                        };
+                        this.snapshots.action_error = Some(UiError::new(
+                            "TAOVM_UI_SNAPSHOT_IMPORT_NOT_READY",
+                            message,
+                            Some(hint),
+                        ));
+                    }
+                    Err(error)
+                        if error.code() == taovm_application::ServiceErrorCode::Cancelled =>
+                    {
+                        this.show_toast(
+                            "已取消便携包预检；未创建机器或写入文件",
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.snapshots.action_error = Some(UiError::from(error));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 在后台执行便携导入；完成后刷新机器列表并定位目标机器。
+    ///
+    /// 导入创建新机器，不依赖已经选中机器：全新数据根的空态入口没有选中机器也能
+    /// 发起导入，任务完成后由机器列表选中新目标。
+    fn start_snapshot_portable_import(&mut self, package_path: String, cx: &mut Context<Self>) {
+        if self.snapshots.busy() {
+            self.show_toast("已有一个快照任务在进行", ToastKind::Info, cx);
+            return;
+        }
+        let associated = self
+            .snapshots
+            .machine
+            .or_else(|| self.selected_machine().map(|machine| machine.id()));
+        self.spawn_snapshot_action(
+            associated,
+            SnapshotTaskKind::Import,
+            Action::Import(SnapshotPortableImportRequest::confirmed_as(
+                package_path,
+                None,
+            )),
             cx,
         );
     }
@@ -598,7 +905,7 @@ impl Workbench {
             return;
         }
         self.spawn_snapshot_action(
-            request.machine_id,
+            Some(request.machine_id),
             SnapshotTaskKind::Restore,
             Action::Restore(request),
             cx,
@@ -652,7 +959,7 @@ impl Workbench {
             return;
         }
         self.spawn_snapshot_action(
-            request.machine_id,
+            Some(request.machine_id),
             SnapshotTaskKind::Delete,
             Action::Delete(request),
             cx,
@@ -663,9 +970,36 @@ impl Workbench {
     pub(super) fn cancel_snapshot_task(&mut self, cx: &mut Context<Self>) {
         if let Some(task) = self.snapshots.task.as_ref() {
             task.cancel.cancel();
-            self.show_toast("已请求取消；未完成快照会保留可重试", ToastKind::Info, cx);
+            self.show_toast("已请求取消；未完成内容会保留现场", ToastKind::Info, cx);
             cx.notify();
         }
+    }
+
+    /// 登记当前快照任务并返回任务号、取消令牌与进度单元。
+    ///
+    /// 导出的预检/导入/恢复/删除共用同一条任务线，确保页面与空态都能显示进度并
+    /// 取消正在进行的长摘要；新任务开始时清掉上一轮动作错误，只保留新的真实结果。
+    fn begin_snapshot_task(
+        &mut self,
+        kind: SnapshotTaskKind,
+    ) -> (u64, CancelToken, Arc<SnapshotProgressCell>) {
+        let cancel = CancelToken::new();
+        let progress = Arc::new(SnapshotProgressCell::default());
+        self.snapshots.next_task_id = self.snapshots.next_task_id.wrapping_add(1);
+        if self.snapshots.next_task_id == 0 {
+            self.snapshots.next_task_id = 1;
+        }
+        let task_id = self.snapshots.next_task_id;
+        self.snapshots.task = Some(SnapshotTask {
+            task_id,
+            kind,
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+        });
+        self.snapshots.error = None;
+        self.snapshots.verify_error = None;
+        self.snapshots.action_error = None;
+        (task_id, cancel, progress)
     }
 
     /// 在后台执行一个快照动作并轮询结果。
@@ -674,20 +1008,12 @@ impl Workbench {
     /// 并刷新界面，因此 GPUI 主线程从不等待磁盘。
     fn spawn_snapshot_action(
         &mut self,
-        id: MachineId,
+        machine_id: Option<MachineId>,
         kind: SnapshotTaskKind,
         action: Action,
         cx: &mut Context<Self>,
     ) {
-        let cancel = CancelToken::new();
-        let progress = Arc::new(SnapshotProgressCell::default());
-        self.snapshots.task = Some(SnapshotTask {
-            kind,
-            cancel: cancel.clone(),
-            progress: progress.clone(),
-        });
-        self.snapshots.error = None;
-        self.snapshots.verify_error = None;
+        let (task_id, cancel, progress) = self.begin_snapshot_task(kind);
 
         let backend = self.backend.clone();
         let slot: Arc<Mutex<Option<Result<Outcome, ServiceError>>>> = Arc::new(Mutex::new(None));
@@ -700,12 +1026,21 @@ impl Workbench {
                     Action::Create(request) => backend
                         .snapshot_create(request, &cancel, observer)
                         .map(Outcome::Created),
-                    Action::Verify(snapshot) => backend
-                        .snapshot_verify(id, snapshot, &cancel, observer)
-                        .map(Outcome::Verified),
+                    Action::Verify(snapshot) => {
+                        let id = machine_id.expect("verify always has an associated machine");
+                        backend
+                            .snapshot_verify(id, snapshot, &cancel, observer)
+                            .map(Outcome::Verified)
+                    }
                     Action::Clone(request) => backend
                         .snapshot_clone(request, &cancel, clone_observer)
                         .map(Outcome::Cloned),
+                    Action::Export(request) => backend
+                        .snapshot_portable_export(request, &cancel, observer)
+                        .map(Outcome::Exported),
+                    Action::Import(request) => backend
+                        .snapshot_portable_import(request, &cancel, observer)
+                        .map(Outcome::Imported),
                     Action::Restore(request) => backend
                         .snapshot_restore(request, &cancel, observer)
                         .map(Outcome::Restored),
@@ -729,7 +1064,7 @@ impl Workbench {
                 let keep_running = this
                     .update(cx, |this, cx| match finished {
                         Some(result) => {
-                            this.finish_snapshot_task(id, result, cx);
+                            this.finish_snapshot_task(task_id, machine_id, result, cx);
                             false
                         }
                         None => {
@@ -747,18 +1082,22 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 任务结束：更新列表、错误与提示。
+    /// 任务结束：按任务号清理自己那一条任务并更新列表、错误与提示。
     fn finish_snapshot_task(
         &mut self,
-        id: MachineId,
+        task_id: u64,
+        machine_id: Option<MachineId>,
         result: Result<Outcome, ServiceError>,
         cx: &mut Context<Self>,
     ) {
-        let task_kind = self.snapshots.task_kind();
-        self.snapshots.task = None;
+        let Some(task_kind) = self.snapshots.take_task_if_current(task_id) else {
+            // 迟到/旧任务完成不能清掉当前任务，也不能替当前任务决定刷新机器列表。
+            return;
+        };
         match result {
             Ok(outcome) => {
                 self.snapshots.verify_error = None;
+                self.snapshots.action_error = None;
                 match outcome {
                     Outcome::Created(entry) => {
                         let text = if entry.state.is_complete() {
@@ -806,6 +1145,27 @@ impl Workbench {
                         // 目标机器是这次操作的真实产物：重新读取列表并选中它。
                         self.reload_machines(cx, Some(report.target_machine_id));
                     }
+                    Outcome::Exported(report) => {
+                        self.show_toast(
+                            format!(
+                                "已导出便携包（{:.1} GiB）；原机与原快照未修改，目标已存在时不会覆盖",
+                                report.package_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Outcome::Imported(report) => {
+                        self.show_toast(
+                            format!(
+                                "已导入为「{}」；新机器不继承授权/凭据/端口，原便携包未修改",
+                                report.target_name
+                            ),
+                            ToastKind::Success,
+                            cx,
+                        );
+                        self.reload_machines(cx, Some(report.target_machine_id));
+                    }
                     Outcome::Restored(report) => {
                         self.show_toast(
                             format!(
@@ -829,13 +1189,13 @@ impl Workbench {
                 let target = error.target_machine();
                 // 取消不是失败：不弹错误，只提示现场已保留。
                 if error.code() == taovm_application::ServiceErrorCode::Cancelled {
-                    if task_kind == Some(SnapshotTaskKind::Restore) {
+                    if task_kind == SnapshotTaskKind::Restore {
                         self.show_toast(
                             "已取消恢复；原系统盘未被修改，已暂存的内容保留",
                             ToastKind::Info,
                             cx,
                         );
-                    } else if task_kind == Some(SnapshotTaskKind::Delete) {
+                    } else if task_kind == SnapshotTaskKind::Delete {
                         self.show_toast("已取消删除；快照保持原样", ToastKind::Info, cx);
                     } else if target.is_some() {
                         self.show_toast(
@@ -851,18 +1211,22 @@ impl Workbench {
                         );
                     }
                 } else {
-                    self.snapshots.error = Some(UiError::from(error));
+                    // 单独保存动作错误：随后的状态刷新会调用 begin() 清阅读错误，
+                    // 但用户仍必须看到导出/导入前段失败原因。
+                    self.snapshots.action_error = Some(UiError::from(error));
                 }
-                // 克隆在目标机器创建后失败/取消时，机器列表必须刷新并定位到目标：
+                // 克隆/导入在目标机器创建后失败/取消时，机器列表必须刷新并定位到目标：
                 // 否则用户只能在列表里看到一个没有上下文的残留机器，甚至看不到它。
-                if should_refresh_machines_after(task_kind) {
+                if should_refresh_machines_after(Some(task_kind)) {
                     self.reload_machines(cx, target);
                 }
             }
         }
-        // 无论成功失败都重新读取：磁盘上的状态才是权威。任务可能在用户切走机器后
-        // 才结束，此时不刷新（面板已经不属于这台机器）。
-        if self.snapshots.machine == Some(id) {
+        // 无论成功失败都重新读取：磁盘上的状态才是权威。任务只刷新自己关联且仍
+        // 选中的机器；切换机器后旧任务完成不会覆盖新机器的快照事实或任务进度。
+        if let Some(id) = machine_id
+            && self.snapshots.machine == Some(id)
+        {
             self.request_snapshot_status(id, cx);
         }
         cx.notify();
@@ -874,6 +1238,8 @@ enum Action {
     Create(SnapshotCreateRequest),
     Verify(SnapshotId),
     Clone(SnapshotCloneRequest),
+    Export(SnapshotPortableExportRequest),
+    Import(SnapshotPortableImportRequest),
     Restore(SnapshotRestoreRequest),
     Delete(SnapshotDeleteRequest),
 }
@@ -883,14 +1249,52 @@ enum Outcome {
     Created(SnapshotEntry),
     Verified(SnapshotVerifyReport),
     Cloned(SnapshotCloneReport),
+    Exported(SnapshotPortableExportReport),
+    Imported(SnapshotPortableImportReport),
     Restored(SnapshotRestoreReport),
     Deleted(SnapshotDeleteReport),
 }
 
-/// 克隆任务结束（无论成功、失败、取消）都必须刷新机器列表：目标机器可能已经
-/// 创建，失败现场不能被留在一个看不见的列表里。创建/校验任务仍只刷新快照页。
+/// 克隆/导入任务结束（无论成功、失败、取消）都必须刷新机器列表：目标机器可能已经
+/// 创建，失败现场不能被留在一个看不见的列表里。创建/校验/导出任务仍只刷新快照页。
 pub(super) fn should_refresh_machines_after(kind: Option<SnapshotTaskKind>) -> bool {
-    kind == Some(SnapshotTaskKind::Clone)
+    matches!(
+        kind,
+        Some(SnapshotTaskKind::Clone | SnapshotTaskKind::Import)
+    )
+}
+
+/// 由用户可见标签推导安全便携包文件名；只保留文件名安全字符并限制长度。
+///
+/// 不写入目录分隔符、控制字符或是 Windows 保留字符；空标签回退为固定名字。
+/// 目标已存在时适配器会拒绝覆盖，调用方无需自己猜路径是否存在。
+pub(super) fn portable_export_file_name(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .map(|ch| {
+            if ch.is_control()
+                || matches!(
+                    ch,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '.'
+                )
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    let stem = if trimmed.is_empty() {
+        "机器"
+    } else {
+        trimmed
+    };
+    let bounded: String = stem.chars().take(40).collect();
+    format!(
+        "{bounded}.{}",
+        taovm_application::SNAPSHOT_PORTABLE_EXTENSION
+    )
 }
 
 /// 单行进度摘要：包含阶段与写入量，避免只显示一个百分比。
@@ -960,6 +1364,7 @@ mod tests {
             Ok(SnapshotObservation::default()),
             Ok(None),
             Ok(None),
+            Ok(None),
         ));
         assert!(panel.library.is_none(), "旧响应不得写入取景器");
         assert!(panel.apply(
@@ -967,6 +1372,7 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
+            Ok(None),
             Ok(None),
             Ok(None),
         ));
@@ -985,6 +1391,7 @@ mod tests {
             Ok(SnapshotObservation::default()),
             Ok(None),
             Ok(None),
+            Ok(None),
         ));
         let generation = panel.begin();
         assert!(!panel.apply(
@@ -995,6 +1402,7 @@ mod tests {
             )),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
+            Ok(None),
             Ok(None),
             Ok(None),
         ));
@@ -1032,6 +1440,7 @@ mod tests {
             }),
             Ok(None),
             Ok(None),
+            Ok(None),
         ));
         let shown = panel.external_task().expect("外部任务必须可见");
         assert_eq!(shown.origin, SnapshotOrigin::Control);
@@ -1044,6 +1453,7 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
+            Ok(None),
             Ok(None),
             Ok(None),
         ));
@@ -1077,17 +1487,154 @@ mod tests {
         assert!(can_offer_create(Some(&ready)));
     }
 
-    /// 克隆失败/取消必须刷新机器列表；普通快照任务不改变机器列表。
+    /// 克隆/便携导入失败或取消必须刷新机器列表；其它快照任务不改变机器列表。
     #[test]
     fn clone_task_refreshes_the_machine_list_on_any_terminal_result() {
         assert!(should_refresh_machines_after(Some(SnapshotTaskKind::Clone)));
+        assert!(should_refresh_machines_after(Some(
+            SnapshotTaskKind::Import
+        )));
         assert!(!should_refresh_machines_after(Some(
             SnapshotTaskKind::Create
         )));
         assert!(!should_refresh_machines_after(Some(
             SnapshotTaskKind::Verify
         )));
+        assert!(!should_refresh_machines_after(Some(
+            SnapshotTaskKind::Export
+        )));
         assert!(!should_refresh_machines_after(None));
+    }
+
+    /// 便携包文件名只保留安全字符；空名/非法字符不能变成路径片段。
+    #[test]
+    fn portable_export_name_is_sanitised_and_bounded() {
+        let name = portable_export_file_name("安装完成:基线/../A?");
+        assert!(name.ends_with(".taovm-portable"), "{name}");
+        assert!(!name.contains(['/', ':', '?']), "{name}");
+        assert!(!name.contains(".."), "{name}");
+        assert_eq!(portable_export_file_name("   "), "机器.taovm-portable");
+        let long = portable_export_file_name(&"名".repeat(100));
+        assert!(long.chars().count() <= 40 + ".taovm-portable".chars().count());
+    }
+
+    /// 切换机器不能丢弃运行中的任务或取消令牌。
+    #[test]
+    fn switching_machine_preserves_running_task_and_cancel() {
+        let cancel = CancelToken::new();
+        let mut panel = SnapshotsPanel {
+            task: Some(SnapshotTask {
+                task_id: 7,
+                kind: SnapshotTaskKind::Import,
+                cancel: cancel.clone(),
+                progress: Arc::new(SnapshotProgressCell::default()),
+            }),
+            ..Default::default()
+        };
+        panel.select_machine(MachineId::new_v4());
+        panel.select_machine(MachineId::new_v4());
+        assert!(panel.busy(), "切换机器后任务仍应存在");
+        assert_eq!(panel.task_kind(), Some(SnapshotTaskKind::Import));
+        panel.task.as_ref().expect("task").cancel.cancel();
+        assert!(cancel.is_cancelled(), "取消令牌仍可停止旧任务");
+    }
+
+    /// 旧任务号的完成事件不能清掉当前任务或返回错误类型。
+    #[test]
+    fn stale_task_completion_does_not_clear_current_task() {
+        let mut panel = SnapshotsPanel {
+            task: Some(SnapshotTask {
+                task_id: 2,
+                kind: SnapshotTaskKind::Import,
+                cancel: CancelToken::new(),
+                progress: Arc::new(SnapshotProgressCell::default()),
+            }),
+            ..Default::default()
+        };
+        assert!(panel.take_task_if_current(1).is_none());
+        assert!(panel.busy(), "旧任务完成不得清掉新任务");
+        assert_eq!(
+            panel.take_task_if_current(2),
+            Some(SnapshotTaskKind::Import)
+        );
+        assert!(!panel.busy());
+    }
+
+    /// 动作错误独立于读取错误，不会被 begin/状态刷新清掉。
+    #[test]
+    fn action_error_survives_status_refresh() {
+        let mut panel = SnapshotsPanel {
+            action_error: Some(UiError::new(
+                "TAOVM_UI_SNAPSHOT_EXPORT_FAILED",
+                "导出目标已存在，拒绝覆盖",
+                Some("换一个文件名"),
+            )),
+            ..Default::default()
+        };
+        let generation = panel.begin();
+        assert!(panel.action_error.is_some(), "begin 不得清除动作错误");
+        assert!(panel.apply(
+            generation,
+            Ok(SnapshotReadiness::default()),
+            Ok(SnapshotLibrary::default()),
+            Ok(SnapshotObservation::default()),
+            Ok(None),
+            Ok(None),
+            Ok(None),
+        ));
+        assert!(panel.action_error.is_some(), "状态刷新不得清除动作错误");
+    }
+
+    /// 持久导入状态随目标机器读取进页面；没有导入现场时为 None。
+    #[test]
+    fn portable_import_status_is_carried_into_the_panel() {
+        let mut panel = SnapshotsPanel::default();
+        let target = MachineId::new_v4();
+        let status = SnapshotPortableImportStatus {
+            package_label: "基线".to_owned(),
+            target_machine_id: target,
+            target_name: "基线 导入".to_owned(),
+            state: taovm_application::SnapshotPortableState::Failed,
+            phase: SnapshotPhase::Copying,
+            disk_bytes: 1024,
+            copied_bytes: 512,
+            disk_sha256: None,
+            boot_volume_bytes: 128,
+            started_at: taovm_domain::Timestamp::from_millis(1),
+            updated_at: taovm_domain::Timestamp::from_millis(2),
+            code: Some("TAOVM_SNAPSHOT_IMPORT_INTERRUPTED".to_owned()),
+            message: Some("中断".to_owned()),
+            hint: None,
+            warnings: Vec::new(),
+        };
+        let generation = panel.begin();
+        assert!(panel.apply(
+            generation,
+            Ok(SnapshotReadiness::default()),
+            Ok(SnapshotLibrary::default()),
+            Ok(SnapshotObservation::default()),
+            Ok(None),
+            Ok(Some(status)),
+            Ok(None),
+        ));
+        assert_eq!(
+            panel
+                .portable_status
+                .as_ref()
+                .map(|value| value.target_machine_id),
+            Some(target)
+        );
+        let generation = panel.begin();
+        assert!(panel.apply(
+            generation,
+            Ok(SnapshotReadiness::default()),
+            Ok(SnapshotLibrary::default()),
+            Ok(SnapshotObservation::default()),
+            Ok(None),
+            Ok(None),
+            Ok(None),
+        ));
+        assert!(panel.portable_status.is_none());
     }
 
     /// 空状态提示必须区分“可以创建”与“被阻断”，不笼统地写“暂无快照”。
@@ -1125,6 +1672,7 @@ mod tests {
             Ok(SnapshotReadiness::default()),
             Ok(SnapshotLibrary::default()),
             Ok(SnapshotObservation::default()),
+            Ok(None),
             Ok(None),
             Ok(Some(status)),
         ));
