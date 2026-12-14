@@ -64,6 +64,13 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 /// means the child stopped reading, which must fail the test instead of hanging it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Bound for draining both pipe-reader threads after the child has exited.
+///
+/// Child exit only closes the OS pipe handles; the line-reader threads may still
+/// have buffered bytes to store. Waiting on their explicit completion signals with
+/// a deadline keeps transcript snapshots complete without any fixed sleep.
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Replace every canonical UUID in text with `<id>`.
 ///
 /// The harness must not print temporary client or machine identities, including in
@@ -113,6 +120,12 @@ struct Session {
     errors_rx: mpsc::Receiver<String>,
     collected: Arc<Mutex<Vec<String>>>,
     errors: Arc<Mutex<Vec<String>>>,
+    /// Completion signals sent after each reader has stored every line it read.
+    stdout_done: mpsc::Receiver<()>,
+    stderr_done: mpsc::Receiver<()>,
+    /// Joined after the matching completion signal, never while the pipe is open.
+    stdout_reader: Option<thread::JoinHandle<()>>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
     /// Values that must never appear in printed transcripts (pairing codes).
     secrets: Arc<Mutex<Vec<String>>>,
 }
@@ -142,7 +155,9 @@ impl Session {
         let secrets = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel();
         let (error_tx, error_rx) = mpsc::channel();
-        {
+        let (stdout_done_tx, stdout_done) = mpsc::channel();
+        let (stderr_done_tx, stderr_done) = mpsc::channel();
+        let stdout_reader = {
             let collected = collected.clone();
             let tx = tx.clone();
             thread::spawn(move || {
@@ -150,17 +165,19 @@ impl Session {
                     collected.lock().expect("stdout").push(line.clone());
                     let _ = tx.send(line);
                 }
-            });
-        }
-        {
+                let _ = stdout_done_tx.send(());
+            })
+        };
+        let stderr_reader = {
             let errors = errors.clone();
             thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     errors.lock().expect("stderr").push(line.clone());
                     let _ = error_tx.send(line);
                 }
-            });
-        }
+                let _ = stderr_done_tx.send(());
+            })
+        };
         Session {
             name,
             child,
@@ -169,6 +186,10 @@ impl Session {
             errors_rx: error_rx,
             collected,
             errors,
+            stdout_done,
+            stderr_done,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
             secrets,
         }
     }
@@ -240,12 +261,74 @@ impl Session {
             .collect()
     }
 
+    /// Wait for one reader to finish storing its lines, then join it.
+    ///
+    /// Why wait on a channel instead of polling the mutex or sleeping: the reader
+    /// sends its signal only after the final line has been pushed, so `recv_timeout`
+    /// is both event-driven and bounded. A disconnected channel means the reader
+    /// exited (normally without sending only on panic); the join below surfaces
+    /// that panic instead of silently accepting a truncated transcript.
+    fn wait_reader_done(
+        stream: &str,
+        done: &mpsc::Receiver<()>,
+        handle: &mut Option<thread::JoinHandle<()>>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match done.recv_timeout(remaining) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "{stream} reader did not drain within {READER_DRAIN_TIMEOUT:?}"
+                ));
+            }
+        }
+        if let Some(handle) = handle.take()
+            && handle.join().is_err()
+        {
+            return Err(format!("{stream} reader panicked"));
+        }
+        Ok(())
+    }
+
+    /// Drain both pipe-reader threads within one shared deadline.
+    ///
+    /// Must only be called after the child has exited (or been killed and reaped),
+    /// because a live child can keep a pipe open indefinitely. The explicit bound
+    /// makes a wedged reader fail loudly rather than hang the harness.
+    fn drain_readers(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        Self::wait_reader_done(
+            "stdout",
+            &self.stdout_done,
+            &mut self.stdout_reader,
+            deadline,
+        )?;
+        Self::wait_reader_done(
+            "stderr",
+            &self.stderr_done,
+            &mut self.stderr_reader,
+            deadline,
+        )?;
+        Ok(())
+    }
+
+    /// Before formatting a failure after an early channel disconnect, drain the
+    /// readers when the child has already exited so trailing stderr is not lost.
+    /// A still-running child returns immediately; no sleep or blocking wait is used.
+    fn drain_if_exited(&mut self) {
+        if self.child.try_wait().ok().flatten().is_some() {
+            let _ = self.drain_readers(READER_DRAIN_TIMEOUT);
+        }
+    }
+
     /// Wait for a line containing `needle`, returning it (unredacted for parsing).
     fn wait_for(&mut self, needle: &str, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.drain_if_exited();
                 panic!(
                     "{} did not print {needle:?} within {:?}\nstdout: {:?}\nstderr: {:?}",
                     self.name,
@@ -258,12 +341,15 @@ impl Session {
                 Ok(line) if line.contains(needle) => return line,
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
-                    "{} exited before printing {needle:?}\nstdout: {:?}\nstderr: {:?}",
-                    self.name,
-                    self.transcript(),
-                    self.error_transcript(),
-                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.drain_if_exited();
+                    panic!(
+                        "{} exited before printing {needle:?}\nstdout: {:?}\nstderr: {:?}",
+                        self.name,
+                        self.transcript(),
+                        self.error_transcript(),
+                    )
+                }
             }
         }
     }
@@ -274,6 +360,7 @@ impl Session {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.drain_if_exited();
                 panic!(
                     "{} did not write {needle:?} to stderr within {:?}\nstderr: {:?}",
                     self.name,
@@ -285,11 +372,14 @@ impl Session {
                 Ok(line) if line.contains(needle) => return self.redact(&line),
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
-                    "{} exited before writing {needle:?} to stderr\nstderr: {:?}",
-                    self.name,
-                    self.error_transcript(),
-                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.drain_if_exited();
+                    panic!(
+                        "{} exited before writing {needle:?} to stderr\nstderr: {:?}",
+                        self.name,
+                        self.error_transcript(),
+                    )
+                }
             }
         }
     }
@@ -300,6 +390,7 @@ impl Session {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.drain_if_exited();
                 panic!(
                     "{} did not answer request {id} within {:?}\nstdout: {:?}\nstderr: {:?}",
                     self.name,
@@ -323,39 +414,61 @@ impl Session {
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => panic!(
-                    "{} exited before answering request {id}\nstderr: {:?}",
-                    self.name,
-                    self.error_transcript()
-                ),
-            }
-        }
-    }
-
-    /// Stop the process and report its exit status. A hung child is killed after
-    /// the grace period so a failing assertion cannot hang the whole run.
-    fn finish(mut self, grace: Duration) -> ExitStatus {
-        let started = Instant::now();
-        loop {
-            match self.child.try_wait().expect("try_wait") {
-                Some(status) => return status,
-                None if started.elapsed() < grace => thread::sleep(Duration::from_millis(25)),
-                None => {
-                    let _ = self.child.kill();
-                    return self.child.wait().expect("wait after kill");
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.drain_if_exited();
+                    panic!(
+                        "{} exited before answering request {id}\nstderr: {:?}",
+                        self.name,
+                        self.error_transcript()
+                    )
                 }
             }
         }
     }
+
+    /// Stop the process and report its exit status after bounded reader drain.
+    ///
+    /// A hung child is killed after the grace period so a failing assertion cannot
+    /// hang the whole run. Returning only after both reader threads have drained
+    /// means callers may snapshot `transcript()`/`error_transcript()` right after
+    /// this call without racing the final stdout/stderr lines.
+    fn finish(&mut self, grace: Duration) -> ExitStatus {
+        let started = Instant::now();
+        let status = loop {
+            match self.child.try_wait().expect("try_wait") {
+                Some(status) => break status,
+                None if started.elapsed() < grace => thread::sleep(Duration::from_millis(25)),
+                None => {
+                    let _ = self.child.kill();
+                    break self.child.wait().expect("wait after kill");
+                }
+            }
+        };
+        if let Err(message) = self.drain_readers(READER_DRAIN_TIMEOUT) {
+            panic!(
+                "{}: {message}\nstdout: {:?}\nstderr: {:?}",
+                self.name,
+                self.transcript(),
+                self.error_transcript()
+            );
+        }
+        status
+    }
 }
 
 impl Drop for Session {
-    /// Never leave a manager or MCP process behind, even when an assertion panics.
+    /// Never leave a manager, MCP process or reader thread behind on failure.
+    ///
+    /// Killing and reaping closes the child's pipe handles; the bounded drain then
+    /// lets the reader threads finish storing their final lines and releases their
+    /// handles before the session disappears. Errors are ignored here because
+    /// `Drop` must not panic during unwinding.
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        let _ = self.drain_readers(READER_DRAIN_TIMEOUT);
     }
 }
 
@@ -666,6 +779,44 @@ fn parallel_verification_roots_are_isolated() {
     }
 }
 
+/// Regression: `finish` must not return before both pipe-reader threads have
+/// drained all buffered output.
+///
+/// The helper emits one line on each stream, waits for stdin, then emits a second
+/// line on each stream and exits. A transcript snapshot taken only after `finish`
+/// must see the trailing stdout and stderr lines without any timing sleep.
+#[test]
+fn finish_drains_stdout_and_stderr_readers() {
+    let shell = std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+    let mut helper = Session::spawn(
+        "stream-drain-helper",
+        &shell,
+        &[
+            "/D".to_owned(),
+            "/C".to_owned(),
+            "echo first-stdout& echo first-stderr 1>&2& set /p ignored=& echo second-stdout& echo second-stderr 1>&2"
+                .to_owned(),
+        ],
+    );
+    helper.wait_for("first-stdout", Duration::from_secs(10));
+    helper.wait_for_stderr("first-stderr", Duration::from_secs(10));
+    helper.send("continue");
+    let status = helper.finish(Duration::from_secs(10));
+    assert!(status.success(), "helper command must exit 0: {status:?}");
+    let stdout = helper.transcript();
+    let stderr = helper.error_transcript();
+    assert!(
+        stdout.iter().any(|line| line.contains("second-stdout")),
+        "stdout was not drained: {stdout:?}"
+    );
+    assert!(
+        stderr.iter().any(|line| line.contains("second-stderr")),
+        "stderr was not drained: {stderr:?}"
+    );
+}
+
 /// End-to-end verification of the two real executables against one isolated root.
 ///
 /// Runs the manager host, the CLI and the MCP server as separate processes, all
@@ -745,8 +896,11 @@ fn external_cli_and_mcp_flow() {
         ],
     );
     second.wait_for_stderr("已有 TaoVM 管理器", Duration::from_secs(20));
-    let stderr = second.error_transcript();
     let status = second.finish(Duration::from_secs(10));
+    // Snapshot the complete stderr only after exit and reader drain: the refusal
+    // has a second hint line that may not have been stored when the first line
+    // woke `wait_for_stderr`.
+    let stderr = second.error_transcript();
     assert!(
         status.code().is_some_and(|code| code != 0),
         "the second manager must exit non-zero"
