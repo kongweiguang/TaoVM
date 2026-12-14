@@ -129,8 +129,8 @@ use taovm_transfer::{
     ClipboardPolicy, ServiceConfig, ShareRecord, TransferLimits, TransferService,
 };
 use taovm_transfer_session::{
-    ClipboardReadiness, HostDataHandler, HostTransferState, SessionLockProbe, SharedTextClipboard,
-    TextSync, TextSyncBlocker, TextSyncStatus,
+    ClipboardReadiness, HostDataHandler, HostTransferState, ImageSync, ImageSyncStatus,
+    SessionLockProbe, SharedTextClipboard, TextSync, TextSyncBlocker, TextSyncStatus,
 };
 use uuid::Uuid;
 
@@ -330,6 +330,7 @@ impl fmt::Debug for TextSyncSettings {
             .field("staging_root_configured", &true)
             .field("direction", &self.policy.direction)
             .field("allow_text", &self.policy.allow_text)
+            .field("allow_images", &self.policy.allow_images)
             .finish()
     }
 }
@@ -341,6 +342,14 @@ impl TextSyncSettings {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .readiness()
+    }
+
+    /// 图片路径是否就绪；与文本分开查询，未验证平台不会被文本就绪掩盖。
+    pub fn image_readiness(&self) -> ClipboardReadiness {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .image_readiness()
     }
 }
 
@@ -685,6 +694,21 @@ impl GuestHostError {
     pub fn text_sync_not_ready(code: &'static str) -> Self {
         Self::new("text_sync_not_ready", format!("文本同步未就绪：{code}"))
             .with_hint("确认虚拟机已聚焦、未锁屏、已授权系统剪贴板并已建立数据会话")
+    }
+
+    /// 图片剪贴板没有开启、未协商或当前不可用。
+    pub fn image_sync_not_ready(code: &'static str) -> Self {
+        Self::new("image_sync_not_ready", format!("图片剪贴板未就绪：{code}"))
+            .with_hint("确认该机器已开启图片剪贴板、来宾已协商能力、焦点与系统权限均就绪")
+    }
+
+    /// 图片数据面初始化失败（暂存目录、配额或适配器配置）。
+    pub fn image_sync_failed(code: &'static str) -> Self {
+        Self::new(
+            "image_sync_failed",
+            format!("图片剪贴板数据面无法启动：{code}"),
+        )
+        .with_hint("检查隔离暂存目录与图片适配器；未就绪时不会声明图片剪贴板能力")
     }
 
     /// 执行面拒绝或失败。
@@ -1283,6 +1307,51 @@ impl Channel {
         status
     }
 
+    /// 图片同步状态；未配置/未授权/未开启时给出独立原因，不冒用文本就绪。
+    fn image_status(&self) -> ImageSyncStatus {
+        let data_image_missing = if let Some(data) = &self.data {
+            let mut state = lock(data);
+            if let Some(status) = state.image_status() {
+                return status;
+            }
+            !state.has_image_sync()
+        } else {
+            false
+        };
+        let Some(settings) = &self.text_settings else {
+            return ImageSyncStatus::unavailable(TextSyncBlocker::AdapterUnavailable);
+        };
+        if !settings.policy.allow_images {
+            let mut status = ImageSyncStatus::unavailable(TextSyncBlocker::ImagesDisabled);
+            status.direction = settings.policy.direction;
+            return status;
+        }
+        // 运行中打开图片但当前会话未协商 clipboard_image（启动时关闭或
+        // 适配器当时不可用）：不能报“等待连接”，应明确指出能力缺失。
+        let live_missing_capability = data_image_missing && {
+            let monitor = lock(&self.monitor);
+            monitor.live.as_ref().is_some_and(|live| {
+                !live
+                    .view
+                    .capabilities
+                    .iter()
+                    .any(|name| name == "clipboard_image")
+            })
+        };
+        let blocker = match settings.image_readiness() {
+            ClipboardReadiness::Ready if live_missing_capability => {
+                TextSyncBlocker::CapabilityMissing
+            }
+            ClipboardReadiness::Ready => TextSyncBlocker::NotBound,
+            ClipboardReadiness::PermissionRequired => TextSyncBlocker::PermissionRequired,
+            ClipboardReadiness::Busy => TextSyncBlocker::Busy,
+            ClipboardReadiness::AdapterUnavailable => TextSyncBlocker::AdapterUnavailable,
+        };
+        let mut status = ImageSyncStatus::unavailable(blocker);
+        status.direction = settings.policy.direction;
+        status
+    }
+
     /// 停止监听并等待线程退出。
     ///
     /// `stop` 的代价有上界：accept 线程每 10ms 检查标志，会话线程在每个心跳
@@ -1610,6 +1679,7 @@ impl GuestChannelService {
         policy: &ClipboardPolicy,
         shares: &[ShareRecord],
         text_ready: bool,
+        image_ready: bool,
     ) -> Result<Arc<Mutex<HostTransferState>>, GuestHostError> {
         let staging_parent = self
             .settings
@@ -1644,22 +1714,40 @@ impl GuestChannelService {
         })
         .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
         let mut state = HostTransferState::new(service).with_clipboard_policy(policy.clone());
-        if text_ready {
+        if text_ready || image_ready {
             let settings = self
                 .settings
                 .text_sync
                 .as_ref()
                 .ok_or_else(|| GuestHostError::text_sync_failed("not_configured"))?;
-            let sync = TextSync::new(Arc::clone(&settings.clipboard), policy.clone(), limits)
+            if text_ready {
+                let sync = TextSync::new(
+                    Arc::clone(&settings.clipboard),
+                    policy.clone(),
+                    limits.clone(),
+                )
                 .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
-            let sync = match settings.lock_probe.as_ref() {
-                Some(probe) => sync.with_lock_probe(Arc::clone(probe)),
-                // 没有探测时只有装配显式声明“嵌入方是会话权威”才启用调用方证据；
-                // 否则协调器保持锁定，宁可永不同步，也不在没有证据时读写。
-                None if settings.caller_lock_evidence => sync.with_caller_lock_evidence(),
-                None => sync,
-            };
-            state = state.with_text_sync(sync);
+                let sync = match settings.lock_probe.as_ref() {
+                    Some(probe) => sync.with_lock_probe(Arc::clone(probe)),
+                    // 没有探测时只有装配显式声明“嵌入方是会话权威”才启用调用方证据；
+                    // 否则协调器保持锁定，宁可永不同步，也不在没有证据时读写。
+                    None if settings.caller_lock_evidence => sync.with_caller_lock_evidence(),
+                    None => sync,
+                };
+                state = state.with_text_sync(sync);
+            }
+            if image_ready {
+                // 图片与文本共享同一个窄适配器实例与同一套锁屏证据，但不共用
+                // blocker/pending；图片策略未开启或适配器未就绪时不会走到这里。
+                let sync = ImageSync::new(Arc::clone(&settings.clipboard), policy.clone(), limits)
+                    .map_err(|error| GuestHostError::image_sync_failed(error.code()))?;
+                let sync = match settings.lock_probe.as_ref() {
+                    Some(probe) => sync.with_lock_probe(Arc::clone(probe)),
+                    None if settings.caller_lock_evidence => sync.with_caller_lock_evidence(),
+                    None => sync,
+                };
+                state = state.with_image_sync(sync);
+            }
         }
         if self.settings.shares.is_some() {
             state
@@ -1814,6 +1902,44 @@ impl GuestChannelService {
         let _ = lock(&self.prepared).remove(&machine);
     }
 
+    /// 运行中更新某台机器的剪贴板方向与图片开关。
+    ///
+    /// 关闭图片/方向必须立即生效：同步更新通道状态配置、活跃数据面的文本与
+    /// 图片协调器策略以及每个 P13 会话策略，并取消旧策略下的队列/pending。
+    /// 不更新 `channel.text_policy`，使下一次启动/重连重建通道并按新配置
+    /// 重新协商能力（尤其是运行中开启图片无法在已建立的 P12 握手里追加能力）。
+    pub fn update_clipboard_policy(
+        &self,
+        machine: Uuid,
+        text_policy: ClipboardPolicy,
+    ) -> Result<usize, GuestHostError> {
+        if !text_policy.allow_text {
+            return Err(GuestHostError::invalid_input(
+                "文本同步必须允许纯文本",
+                "设置 allow_text=true；方向可以是关闭以外的四态",
+            ));
+        }
+        let mut channels = lock(&self.channels);
+        let Some(channel) = channels.get_mut(&machine) else {
+            return Ok(0);
+        };
+        let Some(settings) = channel.text_settings.as_mut() else {
+            return Ok(0);
+        };
+        if settings.policy == text_policy {
+            return Ok(0);
+        }
+        settings.policy = text_policy.clone();
+        let mut cancelled = 0usize;
+        if let Some(data) = &channel.data {
+            let mut state = lock(data);
+            cancelled = state
+                .update_clipboard_policy(text_policy)
+                .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
+        }
+        Ok(cancelled)
+    }
+
     /// 当前策略。
     pub fn policy(&self) -> ChannelPolicy {
         self.settings.policy
@@ -1838,6 +1964,15 @@ impl GuestChannelService {
         match channels.get(&machine) {
             Some(channel) => channel.text_status(),
             None => TextSyncStatus::unavailable(TextSyncBlocker::NotBound),
+        }
+    }
+
+    /// 图片同步状态；与文本独立，未验证平台/未开启图片时明确未就绪。
+    pub fn image_sync_status(&self, machine: Uuid) -> ImageSyncStatus {
+        let channels = lock(&self.channels);
+        match channels.get(&machine) {
+            Some(channel) => channel.image_status(),
+            None => ImageSyncStatus::unavailable(TextSyncBlocker::NotBound),
         }
     }
 
@@ -1870,7 +2005,41 @@ impl GuestChannelService {
         Ok(queued.offer.content_id)
     }
 
-    /// 报告虚拟机窗口焦点；失焦会取消该机器滞留文本。
+    /// 宿主显式发送图片；先校验 PNG/策略/焦点/权限，再进入有界附件传输。
+    ///
+    /// 返回附件传输标识（不是剪贴板内容标识）；提交后的引用与回执由来宾下一次
+    /// Poll 推进，未确认前不得当作已应用。
+    pub fn send_image(
+        &self,
+        machine: Uuid,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Uuid, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        let status = channel.image_status();
+        if !status.ready {
+            return Err(GuestHostError::image_sync_not_ready(
+                status
+                    .blocker
+                    .map(TextSyncBlocker::code)
+                    .unwrap_or("not_bound"),
+            ));
+        }
+        let data = channel
+            .data
+            .as_ref()
+            .ok_or_else(|| GuestHostError::image_sync_not_ready("not_bound"))?;
+        let mut state = lock(data);
+        let offer = state
+            .queue_host_image_checked(name, bytes, true)
+            .map_err(|error| GuestHostError::image_sync_not_ready(error.code()))?;
+        Ok(offer.transfer_id)
+    }
+
+    /// 报告虚拟机窗口焦点；失焦会取消该机器滞留文本与图片。
     ///
     /// 焦点是全局事实，即使通道尚未启动也要记住（见 `text_focus`）：先选机器、
     /// 后启动通道、再等来宾连上，这条常见路径不应依赖界面重发。
@@ -1884,14 +2053,11 @@ impl GuestChannelService {
             }
         }
         let channels = lock(&self.channels);
-        let Some(target) = channels.get(&machine) else {
-            // 未启动的机器没有可取消的文本；焦点事件不应把“没通道”变成错误。
-            return Ok(0);
-        };
         let mut cancelled = 0usize;
         if focused {
-            // 焦点是全局事实：聚焦一台机器时把其它机器置为失焦，避免每个
-            // 通道各自持有一个 TextSync 时后台虚拟机继续接收剪贴板。
+            // 焦点是全局事实：即使目标机器还没有通道（未启动/未连接），也
+            // 必须把其它所有已存在通道置为失焦，避免旧机器继续接收或读取
+            // 剪贴板；目标机器没有通道时只保留服务层意图，待其启动后再聚焦。
             for (candidate, channel) in channels.iter() {
                 let Some(data) = &channel.data else {
                     continue;
@@ -1903,7 +2069,9 @@ impl GuestChannelService {
                         .map_err(|error| GuestHostError::text_sync_failed(error.code()))?,
                 );
             }
-        } else if let Some(data) = &target.data {
+        } else if let Some(target) = channels.get(&machine)
+            && let Some(data) = &target.data
+        {
             cancelled = cancelled.saturating_add(
                 lock(data)
                     .set_text_focus(false)
@@ -1947,6 +2115,19 @@ impl GuestChannelService {
             .map_err(|error| GuestHostError::text_sync_failed(error.code()))
     }
 
+    /// 取消该机器全部滞留图片；返回实际取消数量。
+    pub fn cancel_image_pending(&self, machine: Uuid) -> usize {
+        let channels = lock(&self.channels);
+        let Some(channel) = channels.get(&machine) else {
+            return 0;
+        };
+        channel
+            .data
+            .as_ref()
+            .map(|data| lock(data).cancel_image_pending())
+            .unwrap_or(0)
+    }
+
     /// 取消该机器全部滞留文本；返回实际取消数量。
     pub fn cancel_text_pending(&self, machine: Uuid) -> usize {
         let channels = lock(&self.channels);
@@ -1978,7 +2159,8 @@ impl GuestChannelService {
             .map_err(|error| GuestHostError::text_sync_failed(error.code()))
     }
 
-    /// 轮询该机器当前绑定的系统剪贴板；只有内容变化才排入发送队列。
+    /// 轮询该机器当前绑定的系统剪贴板（文本与可选图片）；只有内容变化才
+    /// 排入发送队列。界面只调用这一个 tick，避免两个轮询节奏互相覆盖。
     pub fn poll_local_text(&self, machine: Uuid) -> Result<bool, GuestHostError> {
         let channels = lock(&self.channels);
         let Some(channel) = channels.get(&machine) else {
@@ -1987,10 +2169,38 @@ impl GuestChannelService {
         let Some(data) = &channel.data else {
             return Ok(false);
         };
-        lock(data)
+        let mut state = lock(data);
+        let text_queued = state
             .poll_local_text()
             .map(|queued| queued.is_some())
-            .map_err(|error| GuestHostError::text_sync_not_ready(error.code()))
+            .map_err(|error| GuestHostError::text_sync_not_ready(error.code()))?;
+        // 图片未启用/未绑定时 poll_local_image 返回 Ok(None) 或 NotBound；不能
+        // 让文本已成功时因为图片未配置把整个 tick 报错，但内容级错误需上报。
+        let image_queued = match state.poll_local_image() {
+            Ok(queued) => queued.is_some(),
+            Err(taovm_transfer_session::TextSyncError::NotReady(
+                TextSyncBlocker::NotBound | TextSyncBlocker::ImagesDisabled,
+            )) => false,
+            Err(error) => {
+                return Err(GuestHostError::image_sync_not_ready(error.code()));
+            }
+        };
+        Ok(text_queued || image_queued)
+    }
+
+    /// 单独轮询本地图片；验收与独立适配器路径使用。
+    pub fn poll_local_image(&self, machine: Uuid) -> Result<bool, GuestHostError> {
+        let channels = lock(&self.channels);
+        let Some(channel) = channels.get(&machine) else {
+            return Ok(false);
+        };
+        let Some(data) = &channel.data else {
+            return Ok(false);
+        };
+        lock(data)
+            .poll_local_image()
+            .map(|queued| queued.is_some())
+            .map_err(|error| GuestHostError::image_sync_not_ready(error.code()))
     }
 
     /// 执行面状态。
@@ -2400,6 +2610,9 @@ impl GuestChannelService {
             .text_sync
             .as_ref()
             .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
+        let image_ready_now = self.settings.text_sync.as_ref().is_some_and(|text| {
+            text_policy.allow_images && text.image_readiness() == ClipboardReadiness::Ready
+        });
         let shares_enabled = self.settings.shares.is_some();
         let expected_exec_policy = self.settings.exec.as_ref().map(|exec| exec.policy.clone());
         let files_settings = self.settings.files;
@@ -2419,7 +2632,7 @@ impl GuestChannelService {
                 // 否则界面永远停在 permission_required。
                 && (expected_text_policy.is_none()
                     || existing.data.is_some()
-                    || !text_ready_now)
+                    || !(text_ready_now || image_ready_now))
                 && (!shares_enabled || existing.data.is_some());
             if healthy {
                 if shares_enabled {
@@ -2544,13 +2757,28 @@ impl GuestChannelService {
             .text_sync
             .as_ref()
             .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
+        // 图片能力与文本独立：既要用户开启图片、又要图片适配器就绪；未验证
+        // 平台（例如 macOS 图片路径）的 image_readiness 为不可用，不会误声明。
+        let image_ready = self.settings.text_sync.as_ref().is_some_and(|text| {
+            text_policy.allow_images && text.image_readiness() == ClipboardReadiness::Ready
+        });
         let mut optional = Vec::new();
         if text_ready {
             optional.push(Capability::ClipboardText);
         }
+        if image_ready {
+            optional.push(Capability::ClipboardImage);
+            // 图片经文件传输面分块；只有真正声明图片能力时才把 FileTransfer
+            // 纳入协商，避免缺少底层附件通道的半套能力。
+            if !optional.contains(&Capability::FileTransfer) {
+                optional.push(Capability::FileTransfer);
+            }
+        }
         if shares_enabled {
             optional.push(Capability::SharedFolders);
-            optional.push(Capability::FileTransfer);
+            if !optional.contains(&Capability::FileTransfer) {
+                optional.push(Capability::FileTransfer);
+            }
         }
         if self.settings.exec.is_some() {
             // 命令能力只在本机显式配置执行策略时才声明；与文本/共享能力合并成
@@ -2573,8 +2801,8 @@ impl GuestChannelService {
                 .with_capabilities(CapabilityOffer::implemented().with_optional(&optional))
                 .map_err(|error| GuestHostError::open_failed(error.code()))?
         };
-        let data = if text_ready || shares_enabled {
-            Some(self.data_plane(machine, &text_policy, shares, text_ready)?)
+        let data = if text_ready || image_ready || shares_enabled {
+            Some(self.data_plane(machine, &text_policy, shares, text_ready, image_ready)?)
         } else {
             None
         };
@@ -3053,9 +3281,10 @@ mod tests {
     use guest_protocol::secure_store::{MemorySecureStore, StoreError};
     use guest_protocol::session::HeartbeatPolicy;
     use std::path::PathBuf;
-    use taovm_transfer::{ClipboardDirection, RejectReason, SendOutcome};
+    use taovm_transfer::{AttachmentKind, ClipboardDirection, FileName, RejectReason, SendOutcome};
     use taovm_transfer_session::{
-        GuestTransferSession, InMemoryTextClipboard, TextSync, shared_text_clipboard,
+        GuestAck, GuestRequest, GuestTransferSession, HostAction, HostReply, ImageSync,
+        InMemoryTextClipboard, TextSync, shared_text_clipboard,
     };
     use tempfile::TempDir;
     // P16：来宾命令的执行器是脚本化固定夹具，绝不在宿主上派生真实进程。
@@ -6872,5 +7101,1611 @@ mod tests {
         );
         assert!(!error.message().contains("file_invalid_state"));
         let _ = view;
+    }
+
+    /// 生成结构完整的最小合成 PNG，只用于图片剪贴板验收；不访问真实剪贴板。
+    fn synthetic_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        0xedb8_8320 ^ (crc >> 1)
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut input = Vec::with_capacity(4 + data.len());
+            input.extend_from_slice(kind);
+            input.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&input).to_be_bytes());
+        }
+        let mut png = Vec::new();
+        png.extend_from_slice(&taovm_transfer::PNG_SIGNATURE);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// 生成带合法 tEXt 辅助块的大尺寸合成 PNG；用于产生多分块传输。
+    fn synthetic_png_padded(width: u32, height: u32, padding: usize) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        0xedb8_8320 ^ (crc >> 1)
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut input = Vec::with_capacity(4 + data.len());
+            input.extend_from_slice(kind);
+            input.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&input).to_be_bytes());
+        }
+        let mut png = Vec::new();
+        png.extend_from_slice(&taovm_transfer::PNG_SIGNATURE);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        let mut text = vec![b'p'; padding];
+        text.extend_from_slice(b"\0padding");
+        push_chunk(&mut png, b"tEXt", &text);
+        push_chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    /// 在测试中手动发一次 Poll 并取出宿主动作；用于构造传输中途取消时序。
+    fn poll_guest(session: &mut GuestTransferSession, ack: Option<GuestAck>) -> HostAction {
+        let value = serde_json::to_value(GuestRequest::Poll { ack }).unwrap();
+        let reply = session.p12_mut().request_data(&value).unwrap();
+        let reply: HostReply = serde_json::from_value(reply).unwrap();
+        match reply {
+            HostReply::Action { action } => action,
+            other => panic!("expected host action, got {other:?}"),
+        }
+    }
+
+    /// 递归统计测试目录内普通文件数量；用于断言拒绝路径不留下暂存文件。
+    fn count_files(path: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                total += count_files(&entry.path());
+            } else if file_type.is_file() {
+                total += 1;
+            }
+        }
+        total
+    }
+
+    /// 图片能力回环测试夹具：持有临时目录、合成适配器与会话对象以便复用。
+    struct ImageFixture {
+        host_staging: TempDir,
+        guest_staging: TempDir,
+        host_clipboard: Arc<Mutex<InMemoryTextClipboard>>,
+        guest_clipboard: Arc<Mutex<InMemoryTextClipboard>>,
+        service: GuestChannelService,
+        machine: Uuid,
+        session: GuestTransferSession,
+        guest_service: TransferService,
+        guest_text: TextSync,
+        guest_image: ImageSync,
+    }
+
+    /// 建立一条开启图片能力的受控回环 TLS 会话；只用合成适配器。
+    fn image_fixture(label: &str, policy: ClipboardPolicy) -> ImageFixture {
+        let host_staging = TempDir::new().unwrap();
+        let guest_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let guest_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let service = service_with_settings(
+            settings(label).with_text_sync(TextSyncSettings {
+                staging_root: host_staging.path().to_path_buf(),
+                clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+                policy: policy.clone(),
+                limits: TransferLimits::default(),
+                lock_probe: None,
+                caller_lock_evidence: true,
+            }),
+            Arc::new(MemoryStores::default()),
+        );
+        let machine = Uuid::new_v4();
+        let secret = [0x91u8; 32];
+        let status = service
+            .start_with_text_policy(
+                machine,
+                RunBinding::new(1, secret).unwrap(),
+                policy.clone(),
+                &[],
+            )
+            .unwrap();
+        let ListenerState::Listening(addr) = status.listener else {
+            panic!("expected listening");
+        };
+        service.set_system_locked(false).unwrap();
+        service.set_text_focus(machine, true).unwrap();
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[
+                Capability::ClipboardText,
+                Capability::ClipboardImage,
+                Capability::FileTransfer,
+            ],
+        );
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        let mut guest_service = TransferService::new(ServiceConfig {
+            staging_root: guest_staging.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let session = GuestTransferSession::open(p12, &mut guest_service).unwrap();
+        let grant = session.grant().unwrap();
+        let mut guest_text = TextSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        let mut guest_image = ImageSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        guest_text.bind(&grant).unwrap();
+        guest_image.bind(&grant).unwrap();
+        guest_text.set_focus(&mut guest_service, true).unwrap();
+        guest_image.set_focus(&mut guest_service, true).unwrap();
+        guest_text.set_locked(&mut guest_service, false).unwrap();
+        guest_image.set_locked(&mut guest_service, false).unwrap();
+        guest_service
+            .set_clipboard_policy(session.transfer_session(), policy)
+            .unwrap();
+        ImageFixture {
+            host_staging,
+            guest_staging,
+            host_clipboard,
+            guest_clipboard,
+            service,
+            machine,
+            session,
+            guest_service,
+            guest_text,
+            guest_image,
+        }
+    }
+
+    /// 图片能力默认关闭/权限缺失/未验证时不会声明能力或报就绪。
+    #[test]
+    fn image_sync_requires_explicit_option_and_image_adapter_readiness() {
+        let host_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: false,
+            allow_files: false,
+        };
+        let service = service_with_settings(
+            settings("image-disabled").with_text_sync(TextSyncSettings {
+                staging_root: host_staging.path().to_path_buf(),
+                clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+                policy: policy.clone(),
+                limits: TransferLimits::default(),
+                lock_probe: None,
+                caller_lock_evidence: true,
+            }),
+            Arc::new(MemoryStores::default()),
+        );
+        let machine = Uuid::new_v4();
+        let secret = [0x81u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        service.set_system_locked(false).unwrap();
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[
+                Capability::ClipboardText,
+                Capability::ClipboardImage,
+                Capability::FileTransfer,
+            ],
+        );
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        assert!(
+            !p12.capabilities()
+                .iter()
+                .any(|name| name == "clipboard_image"),
+            "image must stay default-off"
+        );
+        assert_eq!(
+            service.image_sync_status(machine).blocker,
+            Some(TextSyncBlocker::ImagesDisabled)
+        );
+        let error = service
+            .send_image(machine, "a.png", synthetic_png(1, 1))
+            .unwrap_err();
+        assert_eq!(error.code(), "image_sync_not_ready");
+        assert_eq!(host_clipboard.lock().unwrap().image_writes(), 0);
+        drop(p12);
+        service.stop(machine).unwrap();
+
+        // 图片适配器权限缺失时即使策略开启也不声明能力、不报告就绪、不读写。
+        let host_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        host_clipboard
+            .lock()
+            .unwrap()
+            .set_image_readiness(ClipboardReadiness::PermissionRequired);
+        let enabled_policy = ClipboardPolicy {
+            allow_images: true,
+            ..policy
+        };
+        let service = service_with_settings(
+            settings("image-permission").with_text_sync(TextSyncSettings {
+                staging_root: host_staging.path().to_path_buf(),
+                clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+                policy: enabled_policy.clone(),
+                limits: TransferLimits::default(),
+                lock_probe: None,
+                caller_lock_evidence: true,
+            }),
+            Arc::new(MemoryStores::default()),
+        );
+        let machine = Uuid::new_v4();
+        let secret = [0x82u8; 32];
+        let status = service
+            .start_with_text_policy(
+                machine,
+                RunBinding::new(1, secret).unwrap(),
+                enabled_policy.clone(),
+                &[],
+            )
+            .unwrap();
+        let ListenerState::Listening(addr) = status.listener else {
+            panic!("expected listening");
+        };
+        service.set_system_locked(false).unwrap();
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[
+                Capability::ClipboardText,
+                Capability::ClipboardImage,
+                Capability::FileTransfer,
+            ],
+        );
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        assert!(
+            !p12.capabilities()
+                .iter()
+                .any(|name| name == "clipboard_image")
+        );
+        assert_eq!(
+            service.image_sync_status(machine).blocker,
+            Some(TextSyncBlocker::PermissionRequired)
+        );
+        assert_eq!(host_clipboard.lock().unwrap().image_writes(), 0);
+        drop(p12);
+        service.stop(machine).unwrap();
+    }
+
+    /// 真回环 TLS 上验证图片双向、焦点/锁屏拒绝、取消与断线隔离。
+    #[test]
+    fn image_sync_bridges_paired_session_with_fake_adapters() {
+        let host_staging = TempDir::new().unwrap();
+        let guest_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let guest_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let service = service_with_settings(
+            settings("image-sync").with_text_sync(TextSyncSettings {
+                staging_root: host_staging.path().to_path_buf(),
+                clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+                policy: policy.clone(),
+                limits: TransferLimits::default(),
+                lock_probe: None,
+                caller_lock_evidence: true,
+            }),
+            Arc::new(MemoryStores::default()),
+        );
+        let machine = Uuid::new_v4();
+        let secret = [0x83u8; 32];
+        let status = service
+            .start_with_text_policy(
+                machine,
+                RunBinding::new(1, secret).unwrap(),
+                policy.clone(),
+                &[],
+            )
+            .unwrap();
+        let ListenerState::Listening(addr) = status.listener else {
+            panic!("expected listening");
+        };
+        service.set_system_locked(false).unwrap();
+        service.set_text_focus(machine, true).unwrap();
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(
+            machine,
+            addr,
+            secret,
+            &[
+                Capability::ClipboardText,
+                Capability::ClipboardImage,
+                Capability::FileTransfer,
+            ],
+        );
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        assert!(
+            p12.capabilities()
+                .iter()
+                .any(|name| name == "clipboard_image")
+        );
+        assert!(
+            p12.capabilities()
+                .iter()
+                .any(|name| name == "clipboard_text")
+        );
+        let mut guest_service = TransferService::new(ServiceConfig {
+            staging_root: guest_staging.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut session = GuestTransferSession::open(p12, &mut guest_service).unwrap();
+        let grant = session.grant().unwrap();
+        let mut guest_text = TextSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        let mut guest_image = ImageSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        guest_text.bind(&grant).unwrap();
+        guest_image.bind(&grant).unwrap();
+        guest_text.set_focus(&mut guest_service, true).unwrap();
+        guest_image.set_focus(&mut guest_service, true).unwrap();
+        guest_text.set_locked(&mut guest_service, false).unwrap();
+        guest_image.set_locked(&mut guest_service, false).unwrap();
+        guest_service
+            .set_clipboard_policy(session.transfer_session(), policy.clone())
+            .unwrap();
+        assert!(service.image_sync_status(machine).ready);
+
+        // 宿主 -> 来宾：图片经附件分块提交后写入合成图片落点。
+        let host_png = synthetic_png(2, 1);
+        service
+            .send_image(machine, "host.png", host_png.clone())
+            .unwrap();
+        session
+            .receive_host_actions_synced_with_image(
+                &mut guest_service,
+                &mut guest_text,
+                Some(&mut guest_image),
+            )
+            .unwrap();
+        assert_eq!(
+            guest_clipboard.lock().unwrap().last_image(),
+            Some(host_png.as_slice())
+        );
+        assert_eq!(
+            service.image_sync_status(machine).pending,
+            0,
+            "回执后宿主图片 pending 必须归零"
+        );
+
+        // 来宾 -> 宿主：显式发送另一张图片，宿主写入并回执。
+        let guest_png = synthetic_png(3, 2);
+        let outcome = session
+            .send_image_synced(
+                &mut guest_service,
+                &mut guest_image,
+                "guest.png",
+                guest_png.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            host_clipboard.lock().unwrap().last_image(),
+            Some(guest_png.as_slice())
+        );
+        assert_eq!(service.image_sync_status(machine).applied, 1);
+        assert_eq!(service.image_sync_status(machine).pending, 0);
+
+        // 失焦：宿主拒绝发送并取消；来宾发送得到稳定拒绝且不写宿主。
+        service.set_text_focus(machine, false).unwrap();
+        assert!(!service.image_sync_status(machine).ready);
+        assert_eq!(
+            service
+                .send_image(machine, "blocked.png", synthetic_png(4, 1))
+                .unwrap_err()
+                .code(),
+            "image_sync_not_ready"
+        );
+        let writes_before = host_clipboard.lock().unwrap().image_writes();
+        let error = session
+            .send_image_synced(
+                &mut guest_service,
+                &mut guest_image,
+                "blocked.png",
+                synthetic_png(5, 1),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "unfocused");
+        assert_eq!(host_clipboard.lock().unwrap().image_writes(), writes_before);
+
+        // 重新聚焦前剪贴板里的图片只记基线，不补发历史；之后的新图片才自动发送。
+        let while_unfocused = synthetic_png(9, 1);
+        host_clipboard.lock().unwrap().set_image(while_unfocused);
+        service.set_text_focus(machine, true).unwrap();
+        assert!(!service.poll_local_text(machine).unwrap());
+        let fresh = synthetic_png(10, 1);
+        host_clipboard.lock().unwrap().set_image(fresh.clone());
+        assert!(service.poll_local_text(machine).unwrap());
+        session
+            .receive_host_actions_synced_with_image(
+                &mut guest_service,
+                &mut guest_text,
+                Some(&mut guest_image),
+            )
+            .unwrap();
+        assert_eq!(
+            guest_clipboard.lock().unwrap().last_image(),
+            Some(fresh.as_slice())
+        );
+        assert_eq!(service.image_sync_status(machine).pending, 0);
+
+        // 锁屏：即使重新聚焦也不得读写图片，附件必须在接受前被拒绝且不落盘。
+        service.set_text_locked(machine, true).unwrap();
+        assert_eq!(
+            service.image_sync_status(machine).blocker,
+            Some(TextSyncBlocker::Locked)
+        );
+        let locked_error = session
+            .send_image_synced(
+                &mut guest_service,
+                &mut guest_image,
+                "locked.png",
+                synthetic_png(6, 1),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(locked_error.code(), "locked");
+        assert_eq!(host_clipboard.lock().unwrap().image_writes(), writes_before);
+        assert_eq!(count_files(host_staging.path()), 0);
+        assert_eq!(service.image_sync_status(machine).pending, 0);
+        service.set_text_locked(machine, false).unwrap();
+        let unlocked_png = synthetic_png(11, 1);
+        let outcome = session
+            .send_image_synced(
+                &mut guest_service,
+                &mut guest_image,
+                "unlocked.png",
+                unlocked_png.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            host_clipboard.lock().unwrap().last_image(),
+            Some(unlocked_png.as_slice())
+        );
+        assert_eq!(count_files(host_staging.path()), 0);
+
+        // 断线：关闭会话后绑定解绑、pending 清零，状态不再就绪。
+        session.close(&mut guest_service).unwrap();
+        let status = service.image_sync_status(machine);
+        assert!(!status.ready);
+        assert_eq!(status.pending, 0);
+        assert_eq!(
+            service
+                .send_image(machine, "after-close.png", synthetic_png(7, 1))
+                .unwrap_err()
+                .code(),
+            "image_sync_not_ready"
+        );
+    }
+
+    /// 运行中关闭图片/修改方向立即生效：不读取、不发送、不落盘，取消滞留任务。
+    #[test]
+    fn image_policy_switch_and_direction_apply_to_running_channel() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-policy-runtime", policy.clone());
+        let first = synthetic_png(2, 1);
+        let outcome = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "first.png",
+                first.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(first.as_slice())
+        );
+
+        // 关闭图片：活跃通道立即拒绝并取消；宿主轮询不读取剪贴板。
+        let images_off = ClipboardPolicy {
+            allow_images: false,
+            ..policy.clone()
+        };
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, images_off)
+            .unwrap();
+        let status = fixture.service.image_sync_status(fixture.machine);
+        assert!(!status.ready);
+        assert_eq!(status.blocker, Some(TextSyncBlocker::ImagesDisabled));
+        let reads_before = fixture.host_clipboard.lock().unwrap().image_reads();
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(20, 1));
+        assert!(!fixture.service.poll_local_text(fixture.machine).unwrap());
+        assert!(!fixture.service.poll_local_image(fixture.machine).unwrap());
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().image_reads(),
+            reads_before
+        );
+        assert_eq!(
+            fixture
+                .service
+                .send_image(fixture.machine, "x.png", synthetic_png(21, 1))
+                .unwrap_err()
+                .code(),
+            "image_sync_not_ready"
+        );
+        let writes_before = fixture.host_clipboard.lock().unwrap().image_writes();
+        let error = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "blocked.png",
+                synthetic_png(22, 1),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().image_writes(),
+            writes_before
+        );
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+
+        // 改为仅来宾到宿主：宿主只接收，本地轮询不读取也不报错；来宾仍可写入。
+        let receive_only = ClipboardPolicy {
+            direction: ClipboardDirection::GuestToHost,
+            allow_images: true,
+            ..policy.clone()
+        };
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, receive_only)
+            .unwrap();
+        assert!(fixture.service.image_sync_status(fixture.machine).ready);
+        let reads_before = fixture.host_clipboard.lock().unwrap().image_reads();
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(23, 1));
+        assert!(!fixture.service.poll_local_text(fixture.machine).unwrap());
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().image_reads(),
+            reads_before
+        );
+        assert!(
+            fixture
+                .service
+                .send_image(fixture.machine, "denied.png", synthetic_png(24, 1))
+                .is_err()
+        );
+        let incoming = synthetic_png(25, 1);
+        let outcome = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "incoming.png",
+                incoming.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(incoming.as_slice())
+        );
+
+        // 改为仅宿主到来宾：来宾只接收方向的本地轮询零读取且不报错；
+        // 宿主策略变化后第一份图片只作基线，新变化才自动投递。
+        let send_only = ClipboardPolicy {
+            direction: ClipboardDirection::HostToGuest,
+            allow_images: true,
+            ..policy.clone()
+        };
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, send_only.clone())
+            .unwrap();
+        fixture
+            .guest_image
+            .set_policy(&mut fixture.guest_service, send_only.clone())
+            .unwrap();
+        let guest_reads = fixture.guest_clipboard.lock().unwrap().image_reads();
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(26, 1));
+        assert!(
+            fixture
+                .session
+                .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture.guest_clipboard.lock().unwrap().image_reads(),
+            guest_reads
+        );
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(27, 1));
+        assert!(!fixture.service.poll_local_text(fixture.machine).unwrap());
+        let fresh = synthetic_png(28, 1);
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(fresh.clone());
+        assert!(fixture.service.poll_local_text(fixture.machine).unwrap());
+        fixture
+            .session
+            .receive_host_actions_synced_with_image(
+                &mut fixture.guest_service,
+                &mut fixture.guest_text,
+                Some(&mut fixture.guest_image),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture.guest_clipboard.lock().unwrap().last_image(),
+            Some(fresh.as_slice())
+        );
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+
+        // 关闭方向立即取消宿主排队图片，来宾轮询收不到旧任务。
+        fixture
+            .service
+            .send_image(fixture.machine, "queued.png", synthetic_png(29, 1))
+            .unwrap();
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            1
+        );
+        let off = ClipboardPolicy {
+            direction: ClipboardDirection::Off,
+            allow_images: true,
+            ..send_only
+        };
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, off)
+            .unwrap();
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+        let last_before = fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .last_image()
+            .map(|v| v.to_vec());
+        fixture
+            .session
+            .receive_host_actions_synced_with_image(
+                &mut fixture.guest_service,
+                &mut fixture.guest_text,
+                Some(&mut fixture.guest_image),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture
+                .guest_clipboard
+                .lock()
+                .unwrap()
+                .last_image()
+                .map(|v| v.to_vec()),
+            last_before
+        );
+    }
+
+    /// 焦点切到未启动/无通道机器时，旧通道立即失焦，来宾不能继续写入宿主。
+    #[test]
+    fn focus_switch_to_unstarted_machine_defocuses_previous_channel() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-focus-unstarted", policy);
+        let first = synthetic_png(2, 1);
+        let outcome = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "first.png",
+                first.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(first.as_slice())
+        );
+        let inactive = Uuid::new_v4();
+        fixture.service.set_text_focus(inactive, true).unwrap();
+        let image_status = fixture.service.image_sync_status(fixture.machine);
+        assert!(!image_status.ready);
+        assert_eq!(image_status.blocker, Some(TextSyncBlocker::Unfocused));
+        let text_status = fixture.service.text_sync_status(fixture.machine);
+        assert!(!text_status.ready);
+        assert_eq!(text_status.blocker, Some(TextSyncBlocker::Unfocused));
+
+        let reads_before = fixture.host_clipboard.lock().unwrap().image_reads();
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(30, 1));
+        assert!(!fixture.service.poll_local_text(fixture.machine).unwrap());
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().image_reads(),
+            reads_before
+        );
+        let writes_before = fixture.host_clipboard.lock().unwrap().image_writes();
+        let error = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "blocked.png",
+                synthetic_png(31, 1),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "unfocused");
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().image_writes(),
+            writes_before
+        );
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+
+        fixture
+            .service
+            .set_text_focus(fixture.machine, true)
+            .unwrap();
+        assert!(fixture.service.image_sync_status(fixture.machine).ready);
+        let allowed = synthetic_png(32, 1);
+        let outcome = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "allowed.png",
+                allowed.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(allowed.as_slice())
+        );
+    }
+
+    /// 宿主中途失焦取消图片传输时，必须向已接受 offer 的来宾发送 Cancel
+    /// 并回收入站传输与暂存，不能只返回 Idle 留下孤儿附件。
+    #[test]
+    fn host_cancel_mid_transfer_notifies_guest_and_cleans_staging() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-cancel-mid", policy);
+        let large = synthetic_png_padded(9, 9, 40_000);
+        fixture
+            .service
+            .send_image(fixture.machine, "large.png", large)
+            .unwrap();
+        let transfer_id = match poll_guest(&mut fixture.session, None) {
+            HostAction::FileOffer { offer } => {
+                let accept = fixture
+                    .guest_service
+                    .accept_file(fixture.session.transfer_session(), offer.clone())
+                    .unwrap();
+                let chunk =
+                    match poll_guest(&mut fixture.session, Some(GuestAck::FileAccept { accept })) {
+                        HostAction::FileChunk { chunk } => chunk,
+                        other => panic!("expected first chunk, got {other:?}"),
+                    };
+                fixture
+                    .guest_service
+                    .receive_chunk(fixture.session.transfer_session(), chunk)
+                    .unwrap();
+                offer.transfer_id
+            }
+            other => panic!("expected file offer, got {other:?}"),
+        };
+        assert!(
+            fixture
+                .guest_service
+                .incoming_is_clipboard_image(fixture.session.transfer_session(), transfer_id)
+        );
+        assert!(count_files(fixture.guest_staging.path()) > 0);
+
+        fixture
+            .service
+            .set_text_focus(fixture.machine, false)
+            .unwrap();
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+        fixture
+            .session
+            .receive_host_actions_synced_with_image(
+                &mut fixture.guest_service,
+                &mut fixture.guest_text,
+                Some(&mut fixture.guest_image),
+            )
+            .unwrap();
+        assert!(
+            !fixture
+                .guest_service
+                .incoming_is_clipboard_image(fixture.session.transfer_session(), transfer_id),
+            "host cancel must remove guest incoming transfer"
+        );
+        assert_eq!(count_files(fixture.guest_staging.path()), 0);
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+
+        fixture
+            .service
+            .set_text_focus(fixture.machine, true)
+            .unwrap();
+        let fresh = synthetic_png(33, 1);
+        let outcome = fixture
+            .session
+            .send_image_synced(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                "fresh.png",
+                fresh.clone(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(fresh.as_slice())
+        );
+    }
+
+    /// 宿主关闭图片期间来宾自动同步不重试、不空转；重新开启后不补发
+    /// 关闭期间剪贴板里的历史图片，只有之后的新复制才同步。
+    #[test]
+    fn host_policy_disable_does_not_retry_or_replay_history_after_reenable() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-policy-replay", policy.clone());
+        let historical = synthetic_png(4, 4);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(historical.clone());
+        let images_off = ClipboardPolicy {
+            allow_images: false,
+            ..policy.clone()
+        };
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, images_off)
+            .unwrap();
+        let error = fixture
+            .session
+            .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+            .unwrap_err();
+        assert_eq!(error.code(), "policy_denied");
+        assert_eq!(
+            fixture
+                .guest_image
+                .status(&mut fixture.guest_service)
+                .last_error,
+            Some("policy_denied")
+        );
+        assert!(
+            fixture
+                .session
+                .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+                .unwrap()
+                .is_none(),
+            "rejected content must not be retried every tick"
+        );
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+        assert_eq!(
+            fixture
+                .guest_image
+                .status(&mut fixture.guest_service)
+                .pending,
+            0
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 0);
+
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, policy)
+            .unwrap();
+        assert!(fixture.service.image_sync_status(fixture.machine).ready);
+        assert!(
+            fixture
+                .session
+                .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+                .unwrap()
+                .is_none(),
+            "history copied while host disabled must not replay on re-enable"
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 0);
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).applied,
+            0
+        );
+
+        let fresh = synthetic_png(5, 4);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(fresh.clone());
+        let outcome = fixture
+            .session
+            .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+            .unwrap()
+            .expect("new content after re-enable must sync");
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(fresh.as_slice())
+        );
+    }
+
+    /// 来宾上传图片分块中途宿主关闭策略：宿主清理入站暂存，后续分块得到
+    /// 稳定 transfer_not_found；来宾侧取消本地传输后不留下暂存。
+    #[test]
+    fn host_policy_disable_clears_incoming_image_and_returns_stable_error() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-mid-upload-policy", policy.clone());
+        let large = synthetic_png_padded(9, 9, 40_000);
+        let transfer_session = fixture.session.transfer_session();
+        let offer = fixture
+            .guest_service
+            .begin_attachment_send(
+                transfer_session,
+                AttachmentKind::Image,
+                FileName::parse("upload.png").unwrap(),
+                large,
+            )
+            .unwrap();
+        let offer_reply = fixture
+            .session
+            .p12_mut()
+            .request_data(
+                &serde_json::to_value(GuestRequest::FileOffer {
+                    offer: offer.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let offer_reply: HostReply = serde_json::from_value(offer_reply).unwrap();
+        assert!(matches!(offer_reply, HostReply::FileAccept { .. }));
+        let chunk = fixture
+            .guest_service
+            .next_chunk(transfer_session, offer.transfer_id)
+            .unwrap()
+            .unwrap();
+        let chunk_reply = fixture
+            .session
+            .p12_mut()
+            .request_data(
+                &serde_json::to_value(GuestRequest::FileChunk {
+                    chunk: chunk.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let chunk_reply: HostReply = serde_json::from_value(chunk_reply).unwrap();
+        assert!(matches!(chunk_reply, HostReply::ChunkAck { .. }));
+        assert!(
+            fixture
+                .guest_service
+                .transfer_is_active(transfer_session, offer.transfer_id)
+        );
+        assert!(count_files(fixture.host_staging.path()) > 0);
+
+        let images_off = ClipboardPolicy {
+            allow_images: false,
+            ..policy
+        };
+        fixture
+            .service
+            .update_clipboard_policy(fixture.machine, images_off)
+            .unwrap();
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+
+        let next_chunk = fixture
+            .guest_service
+            .next_chunk(transfer_session, offer.transfer_id)
+            .unwrap()
+            .unwrap();
+        let reply = fixture
+            .session
+            .p12_mut()
+            .request_data(
+                &serde_json::to_value(GuestRequest::FileChunk { chunk: next_chunk }).unwrap(),
+            )
+            .unwrap();
+        let reply: HostReply = serde_json::from_value(reply).unwrap();
+        match reply {
+            HostReply::Error { code } => assert_eq!(code, "transfer_not_found"),
+            other => panic!("expected stable error after policy clear, got {other:?}"),
+        }
+        fixture
+            .guest_service
+            .cancel_file(transfer_session, offer.transfer_id)
+            .unwrap();
+        assert!(
+            !fixture
+                .guest_service
+                .transfer_is_active(transfer_session, offer.transfer_id)
+        );
+        assert_eq!(count_files(fixture.guest_staging.path()), 0);
+    }
+
+    /// 自动本地图片上传必须按有界切片推进共享控制面：大图不能在一次
+    /// 调用里连续发送全部分块，片间应回调 pump 以便 P17/P16 控制面及时处理。
+    #[test]
+    fn automatic_local_image_upload_pumps_shared_control_between_slices() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-auto-slices", policy);
+        let large = synthetic_png_padded(9, 9, 48_000);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(large.clone());
+        let mut pumps = 0usize;
+        let outcome = fixture
+            .session
+            .poll_local_image_interleaved(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                1,
+                |_session| {
+                    pumps += 1;
+                    Ok::<(), taovm_transfer_session::IntegrationError>(())
+                },
+            )
+            .unwrap()
+            .expect("large local image must be uploaded");
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert!(
+            pumps >= 5,
+            "pump must run before each 1-chunk slice and after the loop, got {pumps}"
+        );
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(large.as_slice())
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 1);
+        assert_eq!(count_files(fixture.guest_staging.path()), 0);
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+    }
+
+    /// 来宾锁屏期间宿主排队的图片必须在锁屏期间被拒绝/取消，解锁后
+    /// 不得自动补发到系统剪贴板；之后宿主也不能因同一剪贴板重复入队。
+    #[test]
+    fn guest_lock_rejects_queued_host_image_and_unlock_does_not_replay() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-guest-lock-queue", policy);
+        let historical = synthetic_png(6, 4);
+        fixture.host_clipboard.lock().unwrap().set_image(historical);
+        assert!(fixture.service.poll_local_image(fixture.machine).unwrap());
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            1
+        );
+
+        fixture
+            .guest_image
+            .set_locked(&mut fixture.guest_service, true)
+            .unwrap();
+        let handled = fixture
+            .session
+            .receive_host_actions_synced_limited_with_image(
+                &mut fixture.guest_service,
+                &mut fixture.guest_text,
+                Some(&mut fixture.guest_image),
+                4,
+            )
+            .unwrap();
+        assert!(handled >= 1, "locked guest must reject queued image offer");
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).pending,
+            0
+        );
+        assert_eq!(count_files(fixture.guest_staging.path()), 0);
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+
+        fixture
+            .guest_image
+            .set_locked(&mut fixture.guest_service, false)
+            .unwrap();
+        let handled = fixture
+            .session
+            .receive_host_actions_synced_limited_with_image(
+                &mut fixture.guest_service,
+                &mut fixture.guest_text,
+                Some(&mut fixture.guest_image),
+                4,
+            )
+            .unwrap();
+        assert_eq!(handled, 0, "unlock must not replay rejected queued image");
+        assert_eq!(fixture.guest_clipboard.lock().unwrap().image_writes(), 0);
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 0);
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).applied,
+            0
+        );
+        assert!(
+            !fixture.service.poll_local_text(fixture.machine).unwrap(),
+            "unchanged host clipboard must not requeue the rejected image"
+        );
+    }
+
+    /// 宿主失焦/锁屏时来宾复制/上传图片被拒绝后，恢复不能自动重试补发；
+    /// 只有之后的新复制事件才同步。
+    #[test]
+    fn guest_image_rejected_by_host_focus_or_lock_is_not_replayed_after_recovery() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-host-gate-no-replay", policy);
+        let first = synthetic_png(7, 4);
+        fixture.guest_clipboard.lock().unwrap().set_image(first);
+        fixture
+            .service
+            .set_text_focus(fixture.machine, false)
+            .unwrap();
+        let error = fixture
+            .session
+            .poll_local_image_interleaved(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                4,
+                |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "unfocused");
+        assert_eq!(
+            fixture
+                .guest_image
+                .status(&mut fixture.guest_service)
+                .last_error,
+            Some("unfocused")
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 0);
+        fixture
+            .service
+            .set_text_focus(fixture.machine, true)
+            .unwrap();
+        let reads_before = fixture.guest_clipboard.lock().unwrap().image_reads();
+        assert!(
+            fixture
+                .session
+                .poll_local_image_interleaved(
+                    &mut fixture.guest_service,
+                    &mut fixture.guest_image,
+                    4,
+                    |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture.guest_clipboard.lock().unwrap().image_reads(),
+            reads_before,
+            "unchanged rejected image must not be reread on recovery"
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 0);
+        assert_eq!(
+            fixture.service.image_sync_status(fixture.machine).applied,
+            0
+        );
+
+        let second = synthetic_png(8, 4);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(second.clone());
+        let outcome = fixture
+            .session
+            .poll_local_image_interleaved(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                4,
+                |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+            )
+            .unwrap()
+            .expect("new copy after focus recovery must sync");
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(second.as_slice())
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 1);
+
+        let third = synthetic_png(9, 4);
+        fixture.guest_clipboard.lock().unwrap().set_image(third);
+        fixture
+            .service
+            .set_text_locked(fixture.machine, true)
+            .unwrap();
+        let error = fixture
+            .session
+            .poll_local_image_interleaved(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                4,
+                |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "locked");
+        fixture
+            .service
+            .set_text_locked(fixture.machine, false)
+            .unwrap();
+        assert!(
+            fixture
+                .session
+                .poll_local_image_interleaved(
+                    &mut fixture.guest_service,
+                    &mut fixture.guest_image,
+                    4,
+                    |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().image_writes(),
+            1,
+            "locked-period copy must not replay after unlock"
+        );
+        let fourth = synthetic_png(10, 4);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(fourth.clone());
+        let outcome = fixture
+            .session
+            .poll_local_image_interleaved(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                4,
+                |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+            )
+            .unwrap()
+            .expect("new copy after unlock must sync");
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(fourth.as_slice())
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 2);
+    }
+
+    /// 最大允许尺寸/像素的合成图片能在双端合成会话中同步；仅超一像素的
+    /// 图片在两端均被拒绝且只读取一次，不持续空转。
+    #[test]
+    fn maximum_allowed_image_syncs_both_ends_and_over_limit_rejected_once() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-max-boundary", policy);
+        let max_allowed = synthetic_png(8192, 2048);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(max_allowed.clone());
+        let outcome = fixture
+            .session
+            .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+            .unwrap()
+            .expect("max allowed image must sync");
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(max_allowed.as_slice())
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 1);
+
+        let over_limit = synthetic_png_padded(8192, 2049, 0);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(over_limit);
+        let reads_before = fixture.guest_clipboard.lock().unwrap().image_reads();
+        let error = fixture
+            .session
+            .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+            .unwrap_err();
+        assert_eq!(error.code(), "invalid_content");
+        assert_eq!(
+            fixture.guest_clipboard.lock().unwrap().image_reads(),
+            reads_before + 1
+        );
+        assert!(
+            fixture
+                .session
+                .poll_local_image(&mut fixture.guest_service, &mut fixture.guest_image)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture.guest_clipboard.lock().unwrap().image_reads(),
+            reads_before + 1,
+            "over-limit clipboard image must not be reread every tick"
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 1);
+        assert_eq!(count_files(fixture.guest_staging.path()), 0);
+        assert_eq!(count_files(fixture.host_staging.path()), 0);
+    }
+
+    /// 锁屏期间复制到剪贴板的历史图在双端都只作基线：使用像素摘要且
+    /// 无变化标记的适配器解锁后不补发；之后的新复制仍能同步。
+    #[test]
+    fn locked_history_is_baseline_on_both_ends_with_pixel_digest_and_no_marker() {
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: true,
+            allow_files: false,
+        };
+        let mut fixture = image_fixture("image-lock-baseline-both", policy);
+        {
+            let mut clipboard = fixture.guest_clipboard.lock().unwrap();
+            clipboard.use_distinct_pixel_digest();
+            clipboard.disable_image_change_marker();
+        }
+        fixture
+            .guest_image
+            .set_locked(&mut fixture.guest_service, true)
+            .unwrap();
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(11, 4));
+        fixture
+            .guest_image
+            .set_locked(&mut fixture.guest_service, false)
+            .unwrap();
+        assert!(
+            fixture
+                .session
+                .poll_local_image_interleaved(
+                    &mut fixture.guest_service,
+                    &mut fixture.guest_image,
+                    4,
+                    |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 0);
+        let fresh_guest = synthetic_png(12, 4);
+        fixture
+            .guest_clipboard
+            .lock()
+            .unwrap()
+            .set_image(fresh_guest.clone());
+        let outcome = fixture
+            .session
+            .poll_local_image_interleaved(
+                &mut fixture.guest_service,
+                &mut fixture.guest_image,
+                4,
+                |_| Ok::<(), taovm_transfer_session::IntegrationError>(()),
+            )
+            .unwrap()
+            .expect("new guest copy after unlock must sync");
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(
+            fixture.host_clipboard.lock().unwrap().last_image(),
+            Some(fresh_guest.as_slice())
+        );
+        assert_eq!(fixture.host_clipboard.lock().unwrap().image_writes(), 1);
+
+        {
+            let mut clipboard = fixture.host_clipboard.lock().unwrap();
+            clipboard.use_distinct_pixel_digest();
+            clipboard.disable_image_change_marker();
+        }
+        fixture
+            .service
+            .set_text_locked(fixture.machine, true)
+            .unwrap();
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(synthetic_png(13, 4));
+        fixture
+            .service
+            .set_text_locked(fixture.machine, false)
+            .unwrap();
+        assert!(
+            !fixture.service.poll_local_image(fixture.machine).unwrap(),
+            "host locked-period history must remain baseline"
+        );
+        assert_eq!(fixture.guest_clipboard.lock().unwrap().image_writes(), 0);
+        let fresh_host = synthetic_png(14, 4);
+        fixture
+            .host_clipboard
+            .lock()
+            .unwrap()
+            .set_image(fresh_host.clone());
+        assert!(fixture.service.poll_local_image(fixture.machine).unwrap());
+        fixture
+            .session
+            .receive_host_actions_synced_with_image(
+                &mut fixture.guest_service,
+                &mut fixture.guest_text,
+                Some(&mut fixture.guest_image),
+            )
+            .unwrap();
+        assert_eq!(
+            fixture.guest_clipboard.lock().unwrap().last_image(),
+            Some(fresh_host.as_slice())
+        );
+        assert_eq!(fixture.guest_clipboard.lock().unwrap().image_writes(), 1);
     }
 }

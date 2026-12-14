@@ -453,12 +453,14 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 26] = [
             "zeroize",
         ],
     ),
-    // Platform text clipboard: only the narrow adapter port; no UI/storage.
+    // Platform clipboard: only the narrow adapter port plus the Windows PNG
+    // codec used to convert system clipboard images; no UI/storage.
     (
         "taovm-platform-clipboard",
         &[
             "arboard",
             "clipboard-win",
+            "image",
             "objc2-core-foundation",
             "objc2-core-graphics",
             "taovm-transfer-session",

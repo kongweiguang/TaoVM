@@ -35,13 +35,13 @@ use taovm_transfer::{
     ClipboardDirection, SendOutcome, ServiceConfig, TransferLimits, TransferService,
 };
 use taovm_transfer_session::{
-    GuestTransferSession, IntegrationError, TextSync, TextSyncBlocker, TextSyncError,
+    GuestTransferSession, ImageSync, IntegrationError, TextSync, TextSyncBlocker, TextSyncError,
 };
 use uuid::Uuid;
 
 use crate::{
     AgentConfig, AppsConfig, CommandConfig, ExecConfig, FilesConfig, TextAdapter, TextSyncConfig,
-    ToolError, build_store, build_text_sync, channel_policy, emit, exit_code, parse_peer,
+    ToolError, build_clipboard_sync, build_store, channel_policy, emit, exit_code, parse_peer,
 };
 
 /// 退避上限：单次失败后最多等 5 秒。
@@ -170,8 +170,11 @@ impl ConfirmationSink for TerminalConfirmationSink {
 struct AgentPlane {
     service: TransferService,
     sync: TextSync,
+    /// 可选的图片协调器；只有配置 `images=true` 且平台适配器可用时存在。
+    image_sync: Option<ImageSync>,
     /// 适配器来源；事件必须如实报告，验收才能判定 memory 只是测试替身。
     adapter: TextAdapter,
+    images_enabled: bool,
     initial_locked: bool,
     focused: bool,
     /// 上一次已报告的文本阻断码；用于去重，避免每秒刷同一条事件。
@@ -201,7 +204,7 @@ impl AgentPlane {
             staging_root: staging_root.to_path_buf(),
             limits: TransferLimits::default(),
         })?;
-        let sync = build_text_sync(config)?;
+        let syncs = build_clipboard_sync(config)?;
         // 系统适配器在拿到真实锁屏证据前一律按锁定处理；内存适配器只用于验收，
         // 由配置显式声明锁屏状态（`with_caller_lock_evidence`）。
         let initial_locked = match config.adapter {
@@ -210,8 +213,10 @@ impl AgentPlane {
         };
         Ok(Self {
             service,
-            sync,
+            sync: syncs.text,
+            image_sync: syncs.image,
             adapter: config.adapter,
+            images_enabled: config.images,
             initial_locked,
             focused: config.focused,
             reported_blocker: None,
@@ -240,6 +245,97 @@ enum SessionEnd {
     Interrupted { healthy: bool },
     /// 按请求停止（有界验收或外部取消）。
     Cancelled,
+}
+
+/// 共享控制面推进失败：会话级结束或普通错误；用于在图片分片 `pump`
+/// 回调中保留后台代理原有的协议/撤销/文件失效分类，而不是把所有错误
+/// 压成同一层。
+enum AgentControlError {
+    /// 应结束本次会话的协议/撤销/重连结果。
+    Stop(SessionEnd),
+    /// 继续上抛的工具错误。
+    Fail(ToolError),
+}
+
+impl From<IntegrationError> for AgentControlError {
+    /// 图片传输自身的数据面错误包装后由外层统一分类；网络/取消/策略
+    /// 映射仍走 `handle_data_plane_error`，不在这里吞掉。
+    fn from(error: IntegrationError) -> Self {
+        Self::Fail(ToolError::Integration(error))
+    }
+}
+
+/// 推进同一会话上的应用中继、命令与文件控制面；图片分片循环与普通
+/// 轮询共用这一入口，确保大图传输期间输入释放/停止采集仍被处理。
+/// 需要同时更新轮询上限、动态睡眠间隔与三类控制面，参数由同一循环状态
+/// 组成，拆成结构会引入不必要的所有权搬运。
+#[allow(clippy::too_many_arguments)]
+fn pump_agent_control(
+    data: &mut GuestTransferSession,
+    healthy: bool,
+    apps_relay: &mut Option<&mut crate::apps::AppsRelay>,
+    app_limit: Option<u32>,
+    app_polls: &mut u32,
+    tick_sleep: &mut Duration,
+    exec_host: &mut Option<&mut GuestExecHost>,
+    file_host: &mut Option<&mut GuestFileHost>,
+) -> Result<(), AgentControlError> {
+    if let Some(relay) = apps_relay.as_deref_mut()
+        && app_limit.is_none_or(|limit| *app_polls < limit)
+    {
+        match crate::pump_apps_round(relay, data.p12_mut()) {
+            Ok(next_poll_ms) => {
+                *app_polls = app_polls.saturating_add(1);
+                *tick_sleep = (*tick_sleep).min(Duration::from_millis(next_poll_ms));
+            }
+            Err(ToolError::Apps(error)) => {
+                if let Some(protocol) = error.protocol_error() {
+                    return Err(AgentControlError::Stop(session_end_from_protocol(
+                        protocol, healthy,
+                    )));
+                }
+                if error.retryable() {
+                    return Err(AgentControlError::Stop(SessionEnd::Interrupted { healthy }));
+                }
+                return Err(AgentControlError::Fail(ToolError::Apps(error)));
+            }
+            Err(ToolError::Protocol(error)) => {
+                return Err(AgentControlError::Stop(session_end_from_protocol(
+                    &error, healthy,
+                )));
+            }
+            Err(error) => return Err(AgentControlError::Fail(error)),
+        }
+    }
+    if let Some(host) = exec_host.as_deref_mut() {
+        match crate::pump_exec_round(host, data.p12_mut()) {
+            Ok(()) => {}
+            Err(ToolError::Protocol(error)) => {
+                return Err(AgentControlError::Stop(session_end_from_protocol(
+                    &error, healthy,
+                )));
+            }
+            Err(error) => return Err(AgentControlError::Fail(error)),
+        }
+    }
+    if let Some(host) = file_host.as_deref_mut() {
+        match crate::pump_file_round(host, data.p12_mut()) {
+            Ok(()) => {}
+            Err(ToolError::Protocol(error)) => {
+                return Err(AgentControlError::Stop(session_end_from_protocol(
+                    &error, healthy,
+                )));
+            }
+            Err(ToolError::File(taovm_guest_files::FileError::SessionSuperseded))
+            | Err(ToolError::File(taovm_guest_files::FileError::StaleGeneration)) => {
+                return Err(AgentControlError::Stop(SessionEnd::HostGone {
+                    reason: "superseded",
+                }));
+            }
+            Err(error) => return Err(AgentControlError::Fail(error)),
+        }
+    }
+    Ok(())
 }
 
 /// 后台入口：没有外部停止标志时一直运行到宿主离开或失败预算耗尽。
@@ -365,9 +461,15 @@ fn run_with_parts_and_sink(
     if let Some(expected) = &expected_host {
         client.expect_host_fingerprint(expected.clone());
     }
-    // 后台入口按配置声明最小可选能力：文本互通必需；显式配置 exec 时再声明
-    // guest_exec（不配置就不声明，能力交集越小数据面暴露越少）。
+    // 后台入口按配置声明最小可选能力：文本互通必需；只有显式开启图片且
+    // 适配器就绪时才声明 clipboard_image 与底层 file_transfer；显式配置 exec
+    // 时再声明 guest_exec（不配置就不声明，能力交集越小数据面暴露越少）。
     let mut optional = vec![Capability::ClipboardText];
+    if transfer.text_sync.as_ref().is_some_and(|text| text.images)
+        && crate::configured_image_adapter_ready(&transfer)
+    {
+        optional.extend([Capability::ClipboardImage, Capability::FileTransfer]);
+    }
     if config.exec.is_some() {
         optional.push(Capability::GuestExec);
     }
@@ -806,6 +908,9 @@ fn run_attached(
         host.shutdown();
     }
     plane.sync.unbind();
+    if let Some(image) = plane.image_sync.as_mut() {
+        image.unbind();
+    }
     let _ = data.close(&mut plane.service);
     outcome
 }
@@ -828,6 +933,15 @@ fn run_attached_inner(
         Err(TextSyncError::NotReady(TextSyncBlocker::CapabilityMissing)) => {}
         Err(error) => return Err(ToolError::TextSync(error)),
     }
+    if let Some(image) = plane.image_sync.as_mut() {
+        match image.bind(&grant) {
+            Ok(()) => {}
+            Err(TextSyncError::NotReady(TextSyncBlocker::CapabilityMissing)) => {}
+            Err(error) => return Err(ToolError::TextSync(error)),
+        }
+        image.set_locked(&mut plane.service, plane.initial_locked)?;
+        image.set_focus(&mut plane.service, plane.focused)?;
+    }
     plane
         .sync
         .set_locked(&mut plane.service, plane.initial_locked)?;
@@ -836,13 +950,26 @@ fn run_attached_inner(
         .capabilities()
         .iter()
         .any(|name| name == taovm_transfer::CAPABILITY_CLIPBOARD_TEXT);
+    let image_capability = data
+        .capabilities()
+        .iter()
+        .any(|name| name == taovm_transfer::CAPABILITY_CLIPBOARD_IMAGE);
     let status = plane.sync.status(&mut plane.service);
+    let image_status = plane
+        .image_sync
+        .as_mut()
+        .map(|image| image.status(&mut plane.service));
     // 能力未协商时 `bind` 失败，协调器只会报 `not_bound`；对用户与验收来说真正
     // 的原因是能力缺失，所以事件与后续阻断统一按 `capability_missing` 描述。
     let blocker = if text_capability {
         status.blocker
     } else {
         Some(TextSyncBlocker::CapabilityMissing)
+    };
+    let image_blocker = if image_status.is_some() && !image_capability {
+        Some(TextSyncBlocker::CapabilityMissing)
+    } else {
+        image_status.as_ref().and_then(|status| status.blocker)
     };
     emit(serde_json::json!({
         "event": "agent_data_ready",
@@ -855,6 +982,18 @@ fn run_attached_inner(
         "text_capability": text_capability,
         "text_ready": status.ready,
         "text_blocker": blocker,
+        "image_enabled": plane.images_enabled,
+        "image_adapter": if plane.images_enabled {
+            Some(match plane.adapter {
+                TextAdapter::System => "system",
+                TextAdapter::Memory => "memory",
+            })
+        } else {
+            None
+        },
+        "image_capability": image_capability,
+        "image_ready": image_status.as_ref().is_some_and(|status| status.ready),
+        "image_blocker": image_blocker,
     }));
 
     let heartbeat = data.p12_mut().heartbeat();
@@ -896,56 +1035,20 @@ fn run_attached_inner(
         // 应用控制（含输入释放/停止采集）先于命令执行面轮询；心跳之后、
         // 锁屏判断之前处理，锁屏/文本忙不会阻塞已授权的输入释放。
         let mut tick_sleep = poll;
-        if let Some(relay) = apps_relay.as_deref_mut()
-            && app_limit.is_none_or(|limit| app_polls < limit)
-        {
-            match crate::pump_apps_round(relay, data.p12_mut()) {
-                Ok(next_poll_ms) => {
-                    app_polls = app_polls.saturating_add(1);
-                    tick_sleep = tick_sleep.min(Duration::from_millis(next_poll_ms));
-                }
-                Err(ToolError::Apps(error)) => {
-                    if let Some(protocol) = error.protocol_error() {
-                        return Ok(session_end_from_protocol(protocol, healthy));
-                    }
-                    if error.retryable() {
-                        return Ok(SessionEnd::Interrupted { healthy });
-                    }
-                    return Err(ToolError::Apps(error));
-                }
-                Err(ToolError::Protocol(error)) => {
-                    return Ok(session_end_from_protocol(&error, healthy));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        // 命令执行面轮询：同一条会话、同一轮循环。放在锁屏判断之前，因为
-        // 剪贴板被锁/忙只应停文本，不应停已经由用户授权的来宾命令。
-        if let Some(host) = exec_host.as_deref_mut() {
-            match crate::pump_exec_round(host, data.p12_mut()) {
-                Ok(()) => {}
-                Err(ToolError::Protocol(error)) => {
-                    return Ok(session_end_from_protocol(&error, healthy));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        // 文件面轮询与命令一样放在锁屏判断之前：授权根访问不依赖剪贴板状态。
-        if let Some(host) = file_host.as_deref_mut() {
-            match crate::pump_file_round(host, data.p12_mut()) {
-                Ok(()) => {}
-                Err(ToolError::Protocol(error)) => {
-                    return Ok(session_end_from_protocol(&error, healthy));
-                }
-                Err(ToolError::File(taovm_guest_files::FileError::SessionSuperseded))
-                | Err(ToolError::File(taovm_guest_files::FileError::StaleGeneration)) => {
-                    return Ok(SessionEnd::HostGone {
-                        reason: "superseded",
-                    });
-                }
-                Err(error) => return Err(error),
-            }
+        if let Err(error) = pump_agent_control(
+            data,
+            healthy,
+            &mut apps_relay,
+            app_limit,
+            &mut app_polls,
+            &mut tick_sleep,
+            &mut exec_host,
+            &mut file_host,
+        ) {
+            return match error {
+                AgentControlError::Stop(end) => Ok(end),
+                AgentControlError::Fail(error) => Err(error),
+            };
         }
 
         // 锁屏证据：系统适配器用平台探测；进程内验收适配器用配置里的显式
@@ -966,6 +1069,13 @@ fn run_attached_inner(
             Err(TextSyncError::NotReady(TextSyncBlocker::Locked)) => true,
             Err(error) => return Err(ToolError::TextSync(error)),
         };
+        if let Some(image) = plane.image_sync.as_mut() {
+            match image.set_locked(&mut plane.service, locked_evidence) {
+                Ok(_) => {}
+                Err(TextSyncError::NotReady(TextSyncBlocker::Locked)) => {}
+                Err(error) => return Err(ToolError::TextSync(error)),
+            }
+        }
         if locked {
             let blocker = if unknown { "lock_unknown" } else { "locked" };
             if plane.reported_blocker != Some(blocker) {
@@ -975,7 +1085,24 @@ fn run_attached_inner(
                 }));
                 plane.reported_blocker = Some(blocker);
             }
+            // 锁屏期间仍消费宿主动作：图片附件/offer 在 ImageSync 锁屏拒绝
+            // 路径中被取消并回收，不能留到解锁后才落盘而补发历史图片。
+            let drained = match data.receive_host_actions_synced_limited_with_image(
+                &mut plane.service,
+                &mut plane.sync,
+                plane.image_sync.as_mut(),
+                crate::HOST_ACTION_SLICE,
+            ) {
+                Ok(handled) => handled,
+                Err(error) => match handle_data_plane_error(error, healthy, plane)? {
+                    Some(end) => return Ok(end),
+                    None => 0,
+                },
+            };
             ticks = ticks.saturating_add(1);
+            if drained > 0 {
+                continue;
+            }
             thread::sleep(tick_sleep);
             continue;
         }
@@ -1005,9 +1132,10 @@ fn run_attached_inner(
         }
         plane.reported_blocker = None;
 
-        let received_actions = match data.receive_host_actions_synced_limited(
+        let received_actions = match data.receive_host_actions_synced_limited_with_image(
             &mut plane.service,
             &mut plane.sync,
+            plane.image_sync.as_mut(),
             crate::HOST_ACTION_SLICE,
         ) {
             Ok(handled) => {
@@ -1048,6 +1176,78 @@ fn run_attached_inner(
                     continue;
                 }
             },
+        }
+        if plane.image_sync.is_some() {
+            let ready = plane
+                .image_sync
+                .as_mut()
+                .is_some_and(|image| image.status(&mut plane.service).ready);
+            if ready {
+                let image_result = {
+                    let image = plane.image_sync.as_mut().expect("checked above");
+                    data.poll_local_image_interleaved(
+                        &mut plane.service,
+                        image,
+                        crate::TRANSFER_SLICE_CHUNKS,
+                        |session| {
+                            pump_agent_control(
+                                session,
+                                healthy,
+                                &mut apps_relay,
+                                app_limit,
+                                &mut app_polls,
+                                &mut tick_sleep,
+                                &mut exec_host,
+                                &mut file_host,
+                            )
+                        },
+                    )
+                };
+                match image_result {
+                    Ok(Some(outcome)) => {
+                        let status = plane
+                            .image_sync
+                            .as_mut()
+                            .map(|image| image.status(&mut plane.service));
+                        emit(serde_json::json!({
+                            "event": "agent_image_sent",
+                            "confirmed": matches!(outcome, SendOutcome::Confirmed { .. }),
+                            "applied_total": status.as_ref().map(|status| status.applied),
+                            "suppressed_total": status.as_ref().map(|status| status.suppressed),
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(AgentControlError::Stop(end)) => return Ok(end),
+                    Err(AgentControlError::Fail(ToolError::Integration(error))) => {
+                        // 本地剪贴板里可能是一张不支持/损坏的图片：这是内容
+                        // 级拒绝，不应终止为其它类型继续服务的后台代理。
+                        if let IntegrationError::TextSync(ref sync_error) = error
+                            && !sync_error.is_transient()
+                        {
+                            let code = sync_error.code();
+                            if plane.reported_blocker != Some(code) {
+                                emit(serde_json::json!({
+                                    "event": "agent_image_blocked",
+                                    "blocker": code,
+                                }));
+                                plane.reported_blocker = Some(code);
+                            }
+                            ticks = ticks.saturating_add(1);
+                            thread::sleep(tick_sleep);
+                            continue;
+                        }
+                        match handle_data_plane_error(error, healthy, plane)? {
+                            Some(end) => return Ok(end),
+                            None => {
+                                ticks = ticks.saturating_add(1);
+                                thread::sleep(tick_sleep);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(AgentControlError::Fail(error)) => return Err(error),
+                }
+            }
         }
         healthy = true;
         ticks = ticks.saturating_add(1);

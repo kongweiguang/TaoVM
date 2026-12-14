@@ -1483,7 +1483,7 @@ impl Workbench {
                 page = page.child(components::card(cx).child(pending_card));
             }
 
-            // 文本剪贴板：只展示真实协商后的状态；图片/文件不在本卡片里伪装。
+            // 文本剪贴板：只展示真实协商后的状态；图片有独立卡片，文件尚未接入。
             let text = &snapshot.text;
             let text_state = if text.ready {
                 "已就绪".to_owned()
@@ -1564,6 +1564,80 @@ impl Workbench {
                 );
             }
             page = page.child(components::card(cx).child(text_card));
+
+            // 图片剪贴板：独立默认关闭，单独协商；未验证平台或未开启不显示就绪。
+            let image = &snapshot.image;
+            let image_state = if !image.enabled {
+                "未开启（默认关闭）".to_owned()
+            } else if image.ready {
+                "已就绪".to_owned()
+            } else {
+                image
+                    .blocker
+                    .as_deref()
+                    .map(text_blocker_label)
+                    .unwrap_or_else(|| "未就绪".to_owned())
+            };
+            let mut image_card = v_flex()
+                .p_4()
+                .gap_2()
+                .child(components::card_header(cx, "图片剪贴板"))
+                .child(components::info_row(cx, "状态", image_state, false));
+            if image.enabled && image.ready {
+                image_card = image_card
+                    .child(components::info_row(
+                        cx,
+                        "方向",
+                        text_direction_label(&image.direction),
+                        false,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "复制 PNG 图片后按当前焦点同步；解锁或恢复后只取基线，不回放历史。",
+                            ),
+                    );
+            } else if !image.enabled {
+                image_card = image_card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("在机器配置的「剪贴板」中开启；默认关闭。"),
+                );
+            } else {
+                image_card = image_card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("未就绪时不会读取或写入系统剪贴板。"),
+                );
+            }
+            if let Some(code) = image.last_error.as_deref() {
+                image_card = image_card.child(components::info_row(
+                    cx,
+                    "上次同步",
+                    format!("{}；复制新图片后会重新尝试", text_error_label(code)),
+                    false,
+                ));
+            }
+            let image_has_counts = image.pending > 0
+                || image.applied > 0
+                || image.suppressed > 0
+                || image.cancelled > 0;
+            if image_has_counts {
+                image_card = image_card.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "待确认 {} · 已应用 {} · 抑制 {} · 取消 {}",
+                            image.pending, image.applied, image.suppressed, image.cancelled
+                        )),
+                );
+            }
+            page = page.child(components::card(cx).child(image_card));
 
             // 阻断：只在实际运行但条件不满足时出现；同一原因已在应用层合并。
             if !snapshot.blockers.is_empty() {

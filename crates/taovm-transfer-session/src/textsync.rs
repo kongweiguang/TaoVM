@@ -78,8 +78,50 @@ pub trait TextClipboardIo: Send {
         Ok(None)
     }
 
+    /// 写入一份已经过 PNG 校验与策略准入的图片字节。
+    ///
+    /// 默认实现明确拒绝：只实现文本的适配器/平台不能静默吞掉图片，也不能
+    /// 被上层误认为“图片已同步”。支持图片的适配器（Windows 与测试替身）
+    /// 必须自行再次校验尺寸/字节上限后再触碰系统剪贴板。
+    fn write_image(&mut self, _png: &[u8]) -> Result<(), SinkError> {
+        Err(SinkError::new("clipboard_image_unavailable"))
+    }
+
+    /// 读取当前系统剪贴板中的 PNG 图片；没有图片或类型不匹配返回 `None`。
+    ///
+    /// 与 `read_text` 一样，返回 `None` 不是权限/平台失败；平台不可用应返回
+    /// 错误并由 `image_readiness` 报告原因。
+    fn read_image(&mut self) -> Result<Option<Vec<u8>>, SinkError> {
+        Err(SinkError::new("clipboard_image_unavailable"))
+    }
+
+    /// 计算图片的稳定内容摘要；默认按 PNG 字节。
+    ///
+    /// 平台适配器在系统剪贴板往返会重编码 PNG 时覆写为解码后的像素摘要，
+    /// 让回环/重复抑制不依赖压缩字节一致；实现必须同样遵守有界尺寸限制。
+    fn image_digest(&self, png: &[u8]) -> Result<Digest, SinkError> {
+        Ok(Digest::of_bytes(png))
+    }
+
+    /// 无内容读取的剪贴板变化标记；有标记时上层可跳过未变化剪贴板的
+    /// 重复读取/重编码与相同失败内容的无限重试。
+    ///
+    /// 默认返回 `None`：旧适配器无需修改即可工作，上层退化为有界退避
+    /// 限流；平台适配器应返回单调变化且不暴露内容的值。
+    fn image_change_marker(&self) -> Option<u64> {
+        None
+    }
+
     /// 当前是否具备写入能力；每次调用都应重新检查系统权限。
     fn readiness(&self) -> ClipboardReadiness;
+
+    /// 图片剪贴板就绪状态；默认与文本分离，未实现图片的适配器为不可用。
+    ///
+    /// 为什么单独查询而不是复用 `readiness`：文本可用不代表平台图片格式与
+    /// 会话已获验证（例如未验证的 macOS 图片路径），不能让上层误报就绪。
+    fn image_readiness(&self) -> ClipboardReadiness {
+        ClipboardReadiness::AdapterUnavailable
+    }
 }
 
 /// 可共享的适配器句柄。
@@ -126,10 +168,25 @@ pub fn shared_text_clipboard(io: impl TextClipboardIo + 'static) -> SharedTextCl
 /// 正文只保存在内存中，`Debug` 只输出写入次数与就绪状态。
 pub struct InMemoryTextClipboard {
     text: Option<String>,
+    image: Option<Vec<u8>>,
     readiness: ClipboardReadiness,
+    image_readiness: ClipboardReadiness,
     writes: usize,
     reads: usize,
+    image_writes: usize,
+    image_reads: usize,
+    /// 图片因任何复制/写入/清空而发生变化的标记；只用于避免重复读取，
+    /// 不含图片内容。
+    image_revision: u64,
+    /// 合成验收可让摘要与原始 PNG 字节摘要不同，模拟像素摘要适配器。
+    distinct_pixel_digest: bool,
+    /// 合成验收可关闭变化标记，覆盖返回 `None` 的旧/无标记适配器路径。
+    marker_enabled: bool,
+    /// 合成验收模拟延迟渲染：下一次图片读取期间推进变化标记。
+    bump_marker_on_next_image_read: bool,
     fail_next: bool,
+    fail_next_image: bool,
+    fail_next_image_read: Option<&'static str>,
 }
 
 impl InMemoryTextClipboard {
@@ -137,10 +194,20 @@ impl InMemoryTextClipboard {
     pub fn new(readiness: ClipboardReadiness) -> Self {
         Self {
             text: None,
+            image: None,
             readiness,
+            image_readiness: readiness,
             writes: 0,
             reads: 0,
+            image_writes: 0,
+            image_reads: 0,
+            image_revision: 0,
+            distinct_pixel_digest: false,
+            marker_enabled: true,
+            bump_marker_on_next_image_read: false,
             fail_next: false,
+            fail_next_image: false,
+            fail_next_image_read: None,
         }
     }
 
@@ -150,13 +217,50 @@ impl InMemoryTextClipboard {
     }
 
     /// 模拟系统授权变化，用于验证“撤销权限后取消滞留消息”。
+    ///
+    /// 合成剪贴板把文本与图片的就绪默认绑定为同一次授权变化；需要分别验证
+    /// 两种能力时使用 `set_image_readiness`。
     pub fn set_readiness(&mut self, readiness: ClipboardReadiness) {
         self.readiness = readiness;
+        self.image_readiness = readiness;
+    }
+
+    /// 单独模拟图片剪贴板授权变化；用于证明文本与图片就绪互不冒充。
+    pub fn set_image_readiness(&mut self, readiness: ClipboardReadiness) {
+        self.image_readiness = readiness;
     }
 
     /// 让下一次写入失败一次，验证回执与重试路径。
     pub fn fail_next_write(&mut self) {
         self.fail_next = true;
+    }
+
+    /// 让下一次图片写入失败一次，验证图片落点错误回执。
+    pub fn fail_next_image_write(&mut self) {
+        self.fail_next_image = true;
+    }
+
+    /// 让下一次图片读取返回指定稳定原因码；用于合成验收读取失败、
+    /// 宽限重试与上限拒绝，不触碰真实系统剪贴板。
+    pub fn fail_next_image_read(&mut self, reason: &'static str) {
+        self.fail_next_image_read = Some(reason);
+    }
+
+    /// 关闭变化标记，模拟只实现图片读写/摘要、不提供无内容标记的旧适配器。
+    pub fn disable_image_change_marker(&mut self) {
+        self.marker_enabled = false;
+    }
+
+    /// 让适配器摘要与原始 PNG 字节摘要不同，模拟 Windows 像素摘要；
+    /// 同一 PNG 稳定、不同字节不同，覆盖基线与轮询必须共用摘要口径的回归。
+    pub fn use_distinct_pixel_digest(&mut self) {
+        self.distinct_pixel_digest = true;
+    }
+
+    /// 模拟 Windows 延迟渲染：下一次读取触发剪贴板序号变化（读取期间
+    /// 标记推进），用于验证基线不会因标记漂移补发历史图片。
+    pub fn bump_marker_on_next_image_read(&mut self) {
+        self.bump_marker_on_next_image_read = true;
     }
 
     /// 最近一次写入的文本；仅用于测试断言，不进入产品诊断。
@@ -177,11 +281,39 @@ impl InMemoryTextClipboard {
         self.reads
     }
 
+    /// 最近一次写入的图片字节；仅用于测试断言，不进入产品诊断。
+    pub fn last_image(&self) -> Option<&[u8]> {
+        self.image.as_deref()
+    }
+
+    /// 图片成功写入次数。
+    pub fn image_writes(&self) -> usize {
+        self.image_writes
+    }
+
+    /// 图片成功读取次数。
+    pub fn image_reads(&self) -> usize {
+        self.image_reads
+    }
+
     /// 清空内存内容与计数；不等同于系统剪贴板“清空”语义。
     pub fn clear(&mut self) {
         self.text = None;
+        self.image = None;
         self.writes = 0;
         self.reads = 0;
+        self.image_writes = 0;
+        self.image_reads = 0;
+        self.image_revision = self.image_revision.wrapping_add(1);
+        self.bump_marker_on_next_image_read = false;
+        self.fail_next_image_read = None;
+    }
+
+    /// 直接设置内存图片，模拟用户复制了一张合成 PNG；不计入写入次数。
+    /// 每次设置都推进变化标记，即使字节相同也代表一次新的复制事件。
+    pub fn set_image(&mut self, bytes: impl Into<Vec<u8>>) {
+        self.image = Some(bytes.into());
+        self.image_revision = self.image_revision.wrapping_add(1);
     }
 
     /// 直接设置内存文本，模拟用户在系统剪贴板里复制了内容。
@@ -216,9 +348,64 @@ impl TextClipboardIo for InMemoryTextClipboard {
         Ok(self.text.clone())
     }
 
+    /// 写入内存图片；未就绪时拒绝，失败注入只影响一次。
+    fn write_image(&mut self, png: &[u8]) -> Result<(), SinkError> {
+        if self.image_readiness != ClipboardReadiness::Ready {
+            return Err(SinkError::new("clipboard_image_not_ready"));
+        }
+        if self.fail_next_image {
+            self.fail_next_image = false;
+            return Err(SinkError::new("injected clipboard failure"));
+        }
+        self.image = Some(png.to_vec());
+        self.image_revision = self.image_revision.wrapping_add(1);
+        self.image_writes = self.image_writes.saturating_add(1);
+        Ok(())
+    }
+
+    /// 读取内存图片；未就绪时拒绝，避免把权限缺失当成空剪贴板。
+    fn read_image(&mut self) -> Result<Option<Vec<u8>>, SinkError> {
+        if self.image_readiness != ClipboardReadiness::Ready {
+            return Err(SinkError::new("clipboard_image_not_ready"));
+        }
+        self.image_reads = self.image_reads.saturating_add(1);
+        if let Some(reason) = self.fail_next_image_read.take() {
+            return Err(SinkError::new(reason));
+        }
+        let image = self.image.clone();
+        if self.bump_marker_on_next_image_read {
+            self.bump_marker_on_next_image_read = false;
+            self.image_revision = self.image_revision.wrapping_add(1);
+        }
+        Ok(image)
+    }
+
+    /// 合成像素摘要：与原始字节摘要不同，但同一图片跨读取稳定。
+    fn image_digest(&self, png: &[u8]) -> Result<Digest, SinkError> {
+        if self.distinct_pixel_digest {
+            let mut canonical = Vec::with_capacity(6 + png.len());
+            canonical.extend_from_slice(b"pixel:");
+            canonical.extend_from_slice(png);
+            Ok(Digest::of_bytes(&canonical))
+        } else {
+            Ok(Digest::of_bytes(png))
+        }
+    }
+
     /// 返回构造时或最近一次设置的就绪状态。
     fn readiness(&self) -> ClipboardReadiness {
         self.readiness
+    }
+
+    /// 返回构造时或最近一次设置的图片就绪状态。
+    fn image_readiness(&self) -> ClipboardReadiness {
+        self.image_readiness
+    }
+
+    /// 内存图片的变化标记：只暴露单调计数，不暴露图片字节；可显式关闭
+    /// 以覆盖无标记适配器的基线/退避路径。
+    fn image_change_marker(&self) -> Option<u64> {
+        self.marker_enabled.then_some(self.image_revision)
     }
 }
 
@@ -231,6 +418,9 @@ impl fmt::Debug for InMemoryTextClipboard {
             .field("writes", &self.writes)
             .field("reads", &self.reads)
             .field("has_text", &self.text.is_some())
+            .field("image_writes", &self.image_writes)
+            .field("image_reads", &self.image_reads)
+            .field("has_image", &self.image.is_some())
             .finish()
     }
 }
@@ -251,11 +441,46 @@ impl TextClipboardIo for Arc<Mutex<InMemoryTextClipboard>> {
             .read_text()
     }
 
+    /// 转发图片写入。
+    fn write_image(&mut self, png: &[u8]) -> Result<(), SinkError> {
+        self.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_image(png)
+    }
+
+    /// 转发图片读取。
+    fn read_image(&mut self) -> Result<Option<Vec<u8>>, SinkError> {
+        self.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read_image()
+    }
+
     /// 转发就绪查询。
     fn readiness(&self) -> ClipboardReadiness {
         self.lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .readiness()
+    }
+
+    /// 转发图片就绪查询。
+    fn image_readiness(&self) -> ClipboardReadiness {
+        self.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .image_readiness()
+    }
+
+    /// 转发图片摘要计算。
+    fn image_digest(&self, png: &[u8]) -> Result<Digest, SinkError> {
+        self.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .image_digest(png)
+    }
+
+    /// 转发无内容图片变化标记。
+    fn image_change_marker(&self) -> Option<u64> {
+        self.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .image_change_marker()
     }
 }
 
@@ -284,6 +509,8 @@ pub enum TextSyncBlocker {
     Unfocused,
     /// 用户关闭了该方向。
     DirectionDisabled,
+    /// 用户没有开启图片剪贴板（与文本独立，默认关闭）。
+    ImagesDisabled,
 }
 
 impl TextSyncBlocker {
@@ -299,6 +526,7 @@ impl TextSyncBlocker {
             Self::Suspended => "suspended",
             Self::Unfocused => "unfocused",
             Self::DirectionDisabled => "direction_disabled",
+            Self::ImagesDisabled => "images_disabled",
         }
     }
 }
@@ -408,12 +636,18 @@ pub enum TextSyncError {
         /// 稳定拒绝原因。
         reason: RejectReason,
     },
-    /// 超过文本上限。
-    #[error("text content limit exceeded: {limit}")]
+    /// 超过内容上限（文本或图片共用同一稳定错误码）。
+    #[error("content limit exceeded: {limit}")]
     LimitExceeded {
         /// 稳定上限名称。
         limit: &'static str,
     },
+    /// 图片字节不是合法且有界的 PNG。
+    #[error("clipboard image is invalid or exceeds dimensions")]
+    InvalidImage,
+    /// 对端在附件传输中途取消；发送端清理本地暂存且不自动重发同一份内容。
+    #[error("content transfer was cancelled by the peer")]
+    Cancelled,
     /// 绑定/身份不匹配，旧会话或别的机器不能写入本端。
     #[error("stale text session: {reason}")]
     StaleSession {
@@ -440,6 +674,8 @@ impl TextSyncError {
             Self::Suppressed(reason) => reason.code(),
             Self::Rejected { reason } => reason.code(),
             Self::LimitExceeded { .. } => "limit_exceeded",
+            Self::InvalidImage => "invalid_content",
+            Self::Cancelled => "cancelled",
             Self::StaleSession { .. } => "stale_session",
             Self::Transfer(error) => error.code(),
             Self::Adapter { reason } => reason,
@@ -456,6 +692,12 @@ impl TextSyncError {
     /// 只依赖稳定错误类型与原因码，不看正文、大小或摘要。
     pub fn is_transient(&self) -> bool {
         match self {
+            // 持久配置/握手阻断不是时序问题：反复重试不会成功且会制造空转。
+            Self::NotReady(
+                TextSyncBlocker::ImagesDisabled
+                | TextSyncBlocker::DirectionDisabled
+                | TextSyncBlocker::CapabilityMissing,
+            ) => false,
             // 时序/环境：重试可能成功。
             Self::NotReady(_) | Self::Adapter { .. } => true,
             Self::Transfer(error) => matches!(
@@ -470,6 +712,8 @@ impl TextSyncError {
             ),
             // 内容级/策略级：同一份内容在当前状态下重试不会成功。
             Self::LimitExceeded { .. }
+            | Self::InvalidImage
+            | Self::Cancelled
             | Self::Rejected { .. }
             | Self::Suppressed(_)
             | Self::DirectionDisabled
@@ -772,6 +1016,15 @@ impl TextSync {
         if !self.unlock_proven() {
             return Err(TextSyncError::NotReady(TextSyncBlocker::Locked));
         }
+        // 只接收方向（或方向关闭）时本端不会读取本地剪贴板；不取基线，
+        // 避免一解锁就触碰从未获准发送的剪贴板内容。
+        if self
+            .binding
+            .as_ref()
+            .is_none_or(|binding| !self.policy.allows_send(binding.role))
+        {
+            return Ok(());
+        }
         let current = self.clipboard().read_text();
         match current {
             Ok(Some(text)) => {
@@ -806,6 +1059,14 @@ impl TextSync {
         &mut self,
         service: &mut TransferService,
     ) -> Result<Option<ClipboardOffer>, TextSyncError> {
+        let Some(binding) = self.binding.as_ref() else {
+            return Ok(None);
+        };
+        // 方向不允许本端发送时直接跳过，不 refresh（解锁基线可能读剪贴板），
+        // 更不把只读方向当成内容级错误终止上层轮询。
+        if !self.policy.allows_send(binding.role) {
+            return Ok(None);
+        }
         self.refresh(service)?;
         if self.blocker().is_some() {
             return Ok(None);
@@ -916,6 +1177,11 @@ impl TextSync {
         }
         let cancelled = self.cancel_all(service)?;
         self.policy = policy;
+        // 策略变化后旧摘要不能作为历史豁免：重新从下一份系统内容取基线。
+        self.last_sent_digest = None;
+        self.last_applied_digest = None;
+        self.last_seen_local_digest = None;
+        self.baseline_pending = true;
         // 方向/策略变化后旧提示失去意义（即使内容未变，下一次复制会重新判断）。
         self.last_rejection = None;
         Ok(cancelled)
@@ -2618,5 +2884,46 @@ mod tests {
         clipboard.lock().unwrap().set_text("B 的新复制");
         let offer = sync_b.poll_local(&mut service).unwrap().expect("B 发送");
         assert_eq!(offer.content.byte_len(), "B 的新复制".len() as u64);
+    }
+
+    /// 只接收方向：解锁与本地轮询不读取剪贴板，也不返回 direction_disabled 错误。
+    #[test]
+    fn receive_only_directions_do_not_read_local_clipboard_on_poll() {
+        let root = TempDir::new().unwrap();
+        for (role, direction) in [
+            (Role::Guest, ClipboardDirection::HostToGuest),
+            (Role::Host, ClipboardDirection::GuestToHost),
+        ] {
+            let dir = TempDir::new_in(root.path()).unwrap();
+            let mut service = service(dir.path());
+            let fact = grant(role);
+            if role == Role::Host {
+                service.set_focus(Uuid::from_u128(20)).unwrap();
+            }
+            let session = service
+                .open_session(fact.clone(), Default::default())
+                .unwrap();
+            if role == Role::Host {
+                service.bind_focus(session).unwrap();
+            }
+            let (clipboard, shared) = test_clipboard(ClipboardReadiness::Ready);
+            clipboard.lock().unwrap().set_text("旧文本");
+            let mut sync = TextSync::new(shared, policy(direction), TransferLimits::default())
+                .unwrap()
+                .with_caller_lock_evidence();
+            sync.bind(&fact).unwrap();
+            sync.set_focus(&mut service, true).unwrap();
+            sync.set_locked(&mut service, false).unwrap();
+            assert_eq!(clipboard.lock().unwrap().reads(), 0);
+            assert!(sync.status(&mut service).ready);
+            clipboard.lock().unwrap().set_text("新文本");
+            assert!(sync.poll_local(&mut service).unwrap().is_none());
+            assert_eq!(clipboard.lock().unwrap().reads(), 0);
+            let error = sync
+                .queue_text(&mut service, "显式发送".to_owned(), true)
+                .unwrap_err();
+            assert_eq!(error.code(), "direction_disabled");
+            let _ = service.close_session(session);
+        }
     }
 }

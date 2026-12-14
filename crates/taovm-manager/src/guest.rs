@@ -23,10 +23,10 @@ use taovm_application::{
     GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
     GuestFileEntry, GuestFileListing, GuestFileMoveResult, GuestFilePending,
     GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWaitResource,
-    GuestFileWriteResult, GuestPairedIdentity, GuestPairingCode, GuestPairingWindow,
-    GuestRefreshRequest, GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState,
-    GuestRunCredentials, GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource,
-    ServiceError, ServiceErrorCode,
+    GuestFileWriteResult, GuestImageStatus, GuestPairedIdentity, GuestPairingCode,
+    GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome, GuestRunCredential,
+    GuestRunCredentialState, GuestRunCredentials, GuestTextStatus, MachineRepository,
+    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
@@ -38,7 +38,7 @@ use taovm_guest_host::{
     generate_run_secret,
 };
 use taovm_transfer::ClipboardDirection;
-use taovm_transfer_session::TextSyncStatus;
+use taovm_transfer_session::{ImageSyncStatus, TextSyncStatus};
 
 /// 系统 CSPRNG 适配器。
 ///
@@ -328,12 +328,18 @@ impl GuestChannelHost for ManagerGuestHost {
         clipboard: DomainClipboardPolicy,
         avoided_ports: &[u16],
     ) -> Result<GuestChannelStatus, GuestChannelError> {
-        let direction = match clipboard {
-            DomainClipboardPolicy::Disabled => taovm_transfer::ClipboardDirection::Off,
-            DomainClipboardPolicy::HostToGuest => taovm_transfer::ClipboardDirection::HostToGuest,
-            DomainClipboardPolicy::GuestToHost => taovm_transfer::ClipboardDirection::GuestToHost,
-            DomainClipboardPolicy::Bidirectional => taovm_transfer::ClipboardDirection::Both,
-        };
+        self.start_with_clipboard_options(id, credential, clipboard, false, avoided_ports)
+    }
+
+    /// 产品适配器把领域方向与独立的图片开关换算成数据面策略；图片默认关闭。
+    fn start_with_clipboard_options(
+        &self,
+        id: MachineId,
+        credential: &GuestRunCredential,
+        clipboard: DomainClipboardPolicy,
+        images: bool,
+        avoided_ports: &[u16],
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
         let binding =
             taovm_guest_host::RunBinding::new(credential.generation(), credential.expose_secret())
                 .map_err(channel_error)?;
@@ -342,16 +348,24 @@ impl GuestChannelHost for ManagerGuestHost {
             .start_with_shares(
                 id.as_uuid(),
                 binding,
-                taovm_transfer::ClipboardPolicy {
-                    direction,
-                    allow_text: true,
-                    allow_images: false,
-                    allow_files: false,
-                },
+                transfer_clipboard_policy(clipboard, images),
                 &records,
                 avoided_ports,
             )
             .map(channel_status)
+            .map_err(channel_error)
+    }
+
+    /// 运行中保存配置时同步策略；关闭图片/方向立即作用于活跃数据面。
+    fn clipboard_policy_changed(
+        &self,
+        id: MachineId,
+        clipboard: DomainClipboardPolicy,
+        images: bool,
+    ) -> Result<(), GuestChannelError> {
+        self.service
+            .update_clipboard_policy(id.as_uuid(), transfer_clipboard_policy(clipboard, images))
+            .map(|_| ())
             .map_err(channel_error)
     }
 
@@ -510,6 +524,26 @@ impl GuestChannelHost for ManagerGuestHost {
         Ok(guest_text_status(
             self.service.text_sync_status(id.as_uuid()),
         ))
+    }
+
+    /// 图片状态原样透传；未启用/未就绪原因由协调器给出，界面不自行推断。
+    fn image_status(&self, id: MachineId) -> Result<GuestImageStatus, GuestChannelError> {
+        Ok(guest_image_status(
+            self.service.image_sync_status(id.as_uuid()),
+        ))
+    }
+
+    /// 显式发送图片；PNG 与策略错误原样上抛，不包装成成功。
+    fn image_send(
+        &self,
+        id: MachineId,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), GuestChannelError> {
+        self.service
+            .send_image(id.as_uuid(), name, bytes)
+            .map(|_| ())
+            .map_err(channel_error)
     }
 
     /// 显式发送文本；适配器的稳定错误码原样上抛。
@@ -1278,6 +1312,27 @@ fn guest_text_status(status: TextSyncStatus) -> GuestTextStatus {
     }
 }
 
+/// 图片协调器状态 → 应用视图；enabled 由应用层按机器配置覆写。
+fn guest_image_status(status: ImageSyncStatus) -> GuestImageStatus {
+    GuestImageStatus {
+        enabled: false,
+        ready: status.ready,
+        blocker: status.blocker.map(|blocker| blocker.code().to_owned()),
+        direction: match status.direction {
+            ClipboardDirection::Off => "off",
+            ClipboardDirection::HostToGuest => "host_to_guest",
+            ClipboardDirection::GuestToHost => "guest_to_host",
+            ClipboardDirection::Both => "both",
+        }
+        .to_owned(),
+        pending: status.pending,
+        applied: status.applied,
+        suppressed: status.suppressed,
+        cancelled: status.cancelled,
+        last_error: status.last_error.map(str::to_owned),
+    }
+}
+
 /// 适配器状态 → 应用视图。
 ///
 /// 监听地址只透传回环地址；即使适配器未来出错，界面也不会把非回环地址
@@ -1383,6 +1438,25 @@ pub(crate) fn channel_stop_failed(error: ServiceError) -> ServiceError {
         mapped.with_hint("在互通页重试停止通道；虚拟机的停止已经生效")
     };
     mapped.retryable(error.is_retryable())
+}
+
+/// 领域方向/图片开关 → 数据面剪贴板策略；文本始终允许，文件开关保持关闭。
+fn transfer_clipboard_policy(
+    clipboard: DomainClipboardPolicy,
+    images: bool,
+) -> taovm_transfer::ClipboardPolicy {
+    let direction = match clipboard {
+        DomainClipboardPolicy::Disabled => taovm_transfer::ClipboardDirection::Off,
+        DomainClipboardPolicy::HostToGuest => taovm_transfer::ClipboardDirection::HostToGuest,
+        DomainClipboardPolicy::GuestToHost => taovm_transfer::ClipboardDirection::GuestToHost,
+        DomainClipboardPolicy::Bidirectional => taovm_transfer::ClipboardDirection::Both,
+    };
+    taovm_transfer::ClipboardPolicy {
+        direction,
+        allow_text: true,
+        allow_images: images,
+        allow_files: false,
+    }
 }
 
 /// 适配器错误 → 应用端口错误。

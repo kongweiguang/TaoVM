@@ -1407,6 +1407,12 @@ impl WorkbenchBackend for ManagerBackend {
         })();
         if let Err(error) = &result {
             self.record_activity_error(id, ActivityKind::ConfigFailed, error);
+        } else if let Err(error) = self.guest.clipboard_policy_changed(id) {
+            // 配置写入成功后立即把剪贴板方向/图片开关同步到已运行通道；关闭
+            // 授权必须及时生效，不能只等下次重连或重启虚拟机。同步失败同样
+            // 进入活动日志，避免保留“配置已保存但运行通道仍开放”的静默差异。
+            self.record_activity_error(id, ActivityKind::ConfigFailed, &error);
+            return Err(error);
         }
         result
     }

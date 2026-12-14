@@ -95,7 +95,8 @@ pub const CURRENT_MANIFEST_SCHEMA: u32 = MANIFEST_SCHEMA;
 
 /// 校验结果中的固定未签名提示；由校验器在验证完成后返回，产品只展示此事实，
 /// 不把介质自报的字段当成发布者身份。
-pub const UNSIGNED_SIGNATURE_NOTE: &str = "未签名开发介质（unsigned / no-signing-certificate）；完整性校验只证明包内文件与固定 schema 一致，不证明发布者身份";
+pub const UNSIGNED_SIGNATURE_NOTE: &str =
+    "未签名开发介质：未提供发布签名证书；完整性校验只证明包内文件与清单一致，不证明发布者身份";
 
 /// 校验 ISO 时的取消状态与拒绝原因分开，避免把用户取消当成介质损坏。
 #[derive(Debug, Clone, PartialEq, Eq)]

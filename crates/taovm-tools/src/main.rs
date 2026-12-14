@@ -63,8 +63,8 @@ use taovm_transfer::{
     TransferError, TransferLimits, TransferService, UserConfirmation,
 };
 use taovm_transfer_session::{
-    ClipboardReadiness, GuestTransferSession, InMemoryTextClipboard, IntegrationError, TextSync,
-    TextSyncBlocker, TextSyncError, shared_text_clipboard,
+    ClipboardReadiness, GuestTransferSession, ImageSync, InMemoryTextClipboard, IntegrationError,
+    TextSync, TextSyncBlocker, TextSyncError, shared_text_clipboard, validate_png,
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -233,6 +233,9 @@ struct TextSyncConfig {
     focused: bool,
     #[serde(default)]
     locked: bool,
+    /// 是否启用图片剪贴板；独立默认关闭，必须具备可用的图片适配器。
+    #[serde(default)]
+    images: bool,
 }
 
 /// 文本同步适配器选择。
@@ -268,6 +271,10 @@ impl fmt::Debug for TransferConfig {
             .field("staging_root_configured", &true)
             .field("source_root_configured", &true)
             .field("text_sync_configured", &self.text_sync.is_some())
+            .field(
+                "images_enabled",
+                &self.text_sync.as_ref().is_some_and(|text| text.images),
+            )
             .field("plan_ops", &self.plan.len())
             .finish()
     }
@@ -1018,14 +1025,17 @@ fn run(mut config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
     let files = config.files.take();
     // 可选能力集中声明一次：两次 `with_optional` 不会累加，只会被后者覆盖。
     let mut optional: Vec<Capability> = Vec::new();
-    if transfer.is_some() {
-        optional.extend([
-            Capability::ClipboardText,
-            Capability::ClipboardImage,
-            Capability::ClipboardFiles,
-            Capability::FileTransfer,
-            Capability::SharedFolders,
-        ]);
+    if let Some(transfer) = transfer.as_ref() {
+        optional.extend([Capability::ClipboardText, Capability::ClipboardFiles]);
+        if transfer.text_sync.as_ref().is_some_and(|text| text.images)
+            && configured_image_adapter_ready(transfer)
+        {
+            optional.extend([Capability::ClipboardImage, Capability::FileTransfer]);
+        }
+        optional.push(Capability::SharedFolders);
+        if !optional.contains(&Capability::FileTransfer) {
+            optional.push(Capability::FileTransfer);
+        }
     }
     if exec.is_some() {
         // 命令能力是可选能力：不配置就绝不声明，宿主也不会声明，两边没有交集。
@@ -1362,19 +1372,56 @@ where
     )
 }
 
-/// 处理一片宿主动作（文本同步协调器或普通内存落点）。
+/// 处理一片宿主动作（文本/可选图片协调器或普通内存落点）。
+///
+/// 有界切片与共享应用/命令/文件控制面共用同一条会话；同时传入文本与图片
+/// 协调器，确保图片附件/取消动作不会在文本同步启用时被当成纯文本处理。
 fn receive_host_action_slice(
     session: &mut GuestTransferSession,
     service: &mut TransferService,
-    text_sync: &mut Option<TextSync>,
+    clipboard_sync: &mut Option<ClipboardSyncs>,
     memory_sink: &mut MemoryClipboard,
     max_actions: usize,
 ) -> Result<usize, ToolError> {
-    if let Some(sync) = text_sync.as_mut() {
-        Ok(session.receive_host_actions_synced_limited(service, sync, max_actions)?)
+    if let Some(syncs) = clipboard_sync.as_mut() {
+        Ok(session.receive_host_actions_synced_limited_with_image(
+            service,
+            &mut syncs.text,
+            syncs.image.as_mut(),
+            max_actions,
+        )?)
     } else {
         Ok(session.receive_host_actions_limited(service, memory_sink, max_actions)?)
     }
+}
+
+/// 按有界切片发送经图片协调器准入的图片，并在片间推进共享控制面。
+///
+/// 为什么不能直接调用 `send_image_synced`：单会话无泵版本只适合独立验收/
+/// 短计划；共享 Tools 会话必须把大图分块拆成有界切片并推进应用/命令/文件，
+/// 否则一次大图会把输入释放/撤销检查拖到整图结束。失败时统一取消本地附件
+/// 与协调器 pending，保持“不留下孤儿暂存”，并复用数据面的错误分类。
+fn send_image_synced_interleaved<F>(
+    session: &mut GuestTransferSession,
+    service: &mut TransferService,
+    sync: &mut ImageSync,
+    name: &str,
+    bytes: Vec<u8>,
+    explicit: bool,
+    mut pump: F,
+) -> Result<SendOutcome, ToolError>
+where
+    F: FnMut(&mut GuestTransferSession) -> Result<(), ToolError>,
+{
+    session.send_image_synced_interleaved(
+        service,
+        sync,
+        name,
+        bytes,
+        explicit,
+        TRANSFER_SLICE_CHUNKS,
+        &mut pump,
+    )
 }
 
 /// 仅应用助手中继的有界/持续会话循环（同一 P12 会话，无第二条连接）。
@@ -1687,12 +1734,46 @@ fn parse_pairing_code(code: &str) -> Result<PairingToken, ProtocolError> {
     PairingToken::from_hex(&normalized)
 }
 
-/// 按配置构造文本协调器；交互式计划与后台代理共用同一套适配器规则。
+/// 有界读取图片文件：先检查文件长度，再最多读 `max_bytes + 1` 字节确认未增长。
+///
+/// 为什么不能直接 `fs::read`：`SendImage` 可指向任意路径，先整体读入再校验
+/// PNG/上限会让超大文件在拒绝前就无界占用内存；这里在分配前拒绝明显超限，
+/// 并在读取时用 `take(max+1)` 兜住元数据与实际内容之间的变化。
+fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, ToolError> {
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > max_bytes {
+        return Err(TransferError::LimitExceeded {
+            limit: "clipboard_image_bytes",
+        }
+        .into());
+    }
+    let capacity = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(capacity.min(max_bytes as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TransferError::LimitExceeded {
+            limit: "clipboard_image_bytes",
+        }
+        .into());
+    }
+    Ok(bytes)
+}
+
+/// 按配置构造文本与可选图片协调器；交互式计划与后台代理共用同一套适配器规则。
 ///
 /// 为什么单独抽出来：两条路径都必须满足同一条安全约束——系统适配器只能配
 /// 平台锁屏探测（拿不到就保持锁定），内存适配器只能作为验收替身并显式声明
-/// “调用方是会话权威”。复制一份就会在某次修改中让其中一条变成“自报解锁”。
-fn build_text_sync(config: &TextSyncConfig) -> Result<TextSync, ToolError> {
+/// “调用方是会话权威”。文本与图片共享同一个适配器句柄，但各自保存独立
+/// 的就绪/去环/取消状态；图片默认关闭，只有配置 `images=true` 且平台图片
+/// 适配器可用时才构造图片协调器并声明能力。
+struct ClipboardSyncs {
+    text: TextSync,
+    image: Option<ImageSync>,
+}
+
+fn build_clipboard_sync(config: &TextSyncConfig) -> Result<ClipboardSyncs, ToolError> {
     let clipboard = match config.adapter {
         TextAdapter::Memory => shared_text_clipboard(Arc::new(Mutex::new(
             InMemoryTextClipboard::new(config.readiness),
@@ -1700,27 +1781,63 @@ fn build_text_sync(config: &TextSyncConfig) -> Result<TextSync, ToolError> {
         TextAdapter::System => shared_platform_text_clipboard()
             .ok_or(TextSyncError::NotReady(TextSyncBlocker::AdapterUnavailable))?,
     };
-    let sync = TextSync::new(
-        clipboard,
-        ClipboardPolicy {
-            direction: config.direction,
-            allow_text: true,
-            allow_images: false,
-            allow_files: false,
-        },
-        TransferLimits::default(),
-    )?;
-    Ok(match config.adapter {
-        TextAdapter::System => match taovm_platform_clipboard::platform_session_lock_probe() {
-            Some(probe) => sync.with_lock_probe(probe),
+    let policy = ClipboardPolicy {
+        direction: config.direction,
+        allow_text: true,
+        allow_images: config.images,
+        allow_files: false,
+    };
+    let limits = TransferLimits::default();
+    let mut text = TextSync::new(Arc::clone(&clipboard), policy.clone(), limits.clone())?;
+    let mut image = if config.images {
+        Some(ImageSync::new(clipboard, policy, limits)?)
+    } else {
+        None
+    };
+    match config.adapter {
+        TextAdapter::System => {
+            if let Some(probe) = taovm_platform_clipboard::platform_session_lock_probe() {
+                text = text.with_lock_probe(Arc::clone(&probe));
+                if let Some(sync) = image.take() {
+                    image = Some(sync.with_lock_probe(probe));
+                }
+            }
             // 系统适配器拿不到会话探测时不允许落在“调用方自报解锁”：
             // 宁可持续保持锁定，也不在没有证据时读写系统剪贴板。
-            None => sync,
-        },
+        }
         // 内存适配器只用于验收：锁屏状态由计划里的 locked 字段/平台查询
         // 作为调用方权威证据，不接触真实剪贴板。
-        TextAdapter::Memory => sync.with_caller_lock_evidence(),
-    })
+        TextAdapter::Memory => {
+            text = text.with_caller_lock_evidence();
+            if let Some(sync) = image.take() {
+                image = Some(sync.with_caller_lock_evidence());
+            }
+        }
+    }
+    Ok(ClipboardSyncs { text, image })
+}
+
+/// 来宾是否能在启动握手前声明图片能力。
+///
+/// 内存适配器按配置的 readiness 判定；系统适配器必须由平台适配器明确报告
+/// 图片就绪（未验证的 macOS 等平台始终不可用），不能只看平台有文本实现。
+fn configured_image_adapter_ready(transfer: &TransferConfig) -> bool {
+    let Some(config) = transfer.text_sync.as_ref() else {
+        return false;
+    };
+    if !config.images {
+        return false;
+    }
+    match config.adapter {
+        TextAdapter::Memory => config.readiness == ClipboardReadiness::Ready,
+        TextAdapter::System => shared_platform_text_clipboard().is_some_and(|clipboard| {
+            clipboard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .image_readiness()
+                == ClipboardReadiness::Ready
+        }),
+    }
 }
 
 /// 顺序执行显式数据面计划；每个操作都在已认证 P12 会话上重新校验。
@@ -1760,15 +1877,16 @@ fn run_transfer_plan(
         staging_root: staging_root.clone(),
         limits: TransferLimits::default(),
     })?;
-    // 文本同步只在显式配置时启用；系统适配器未就绪时明确报 adapter_unavailable。
-    let mut text_sync = match &text_config {
-        Some(config) => Some(build_text_sync(config)?),
+    // 文本/图片同步只在显式配置时启用；系统适配器未就绪时明确报 adapter_unavailable。
+    let mut clipboard_sync = match &text_config {
+        Some(config) => Some(build_clipboard_sync(config)?),
         None => None,
     };
     let direction = text_config
         .as_ref()
         .map(|config| config.direction)
         .unwrap_or(ClipboardDirection::Both);
+    let images_enabled = text_config.as_ref().is_some_and(|config| config.images);
     let mut current: Option<GuestTransferSession> = None;
     // 执行面与文本/共享数据面共用同一条已认证 P12 会话，不另开会话。
     let mut exec_host: Option<GuestExecHost> = None;
@@ -1811,7 +1929,7 @@ fn run_transfer_plan(
                     ClipboardPolicy {
                         direction,
                         allow_text: true,
-                        allow_images: true,
+                        allow_images: images_enabled,
                         allow_files: true,
                     },
                 )?;
@@ -1835,17 +1953,22 @@ fn run_transfer_plan(
                         MountAccess::ReadWrite,
                     )?);
                 }
+                let grant = session.grant()?;
                 let text_capability = session
                     .capabilities()
                     .iter()
                     .any(|name| name == taovm_transfer::CAPABILITY_CLIPBOARD_TEXT);
-                let text_status = if let Some(sync) = text_sync.as_mut() {
+                let image_capability = session
+                    .capabilities()
+                    .iter()
+                    .any(|name| name == taovm_transfer::CAPABILITY_CLIPBOARD_IMAGE);
+                let (text_status, image_status) = if let Some(syncs) = clipboard_sync.as_mut() {
                     let Some(config) = text_config.as_ref() else {
                         return Err(TextSyncError::NotReady(TextSyncBlocker::NotBound).into());
                     };
                     // 能力未协商时不把整条数据通道判死：其他文件/图片能力仍
                     // 可用，但文本状态必须明确显示 capability_missing。
-                    match sync.bind(&session.grant()?) {
+                    match syncs.text.bind(&grant) {
                         Ok(()) => {}
                         Err(taovm_transfer_session::TextSyncError::NotReady(
                             TextSyncBlocker::CapabilityMissing,
@@ -1856,16 +1979,36 @@ fn run_transfer_plan(
                         TextAdapter::System => true,
                         TextAdapter::Memory => config.locked,
                     };
-                    sync.set_locked(&mut service, initial_locked)?;
-                    sync.set_focus(&mut service, config.focused)?;
-                    Some(sync.status(&mut service))
+                    syncs.text.set_locked(&mut service, initial_locked)?;
+                    syncs.text.set_focus(&mut service, config.focused)?;
+                    let text_status = syncs.text.status(&mut service);
+                    let image_status = if let Some(image) = syncs.image.as_mut() {
+                        match image.bind(&grant) {
+                            Ok(()) => {}
+                            Err(taovm_transfer_session::TextSyncError::NotReady(
+                                TextSyncBlocker::CapabilityMissing,
+                            )) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        image.set_locked(&mut service, initial_locked)?;
+                        image.set_focus(&mut service, config.focused)?;
+                        Some(image.status(&mut service))
+                    } else {
+                        None
+                    };
+                    (Some(text_status), image_status)
                 } else {
-                    None
+                    (None, None)
                 };
                 let text_blocker = if text_status.is_some() && !text_capability {
                     Some(TextSyncBlocker::CapabilityMissing)
                 } else {
                     text_status.as_ref().and_then(|status| status.blocker)
+                };
+                let image_blocker = if image_status.is_some() && !image_capability {
+                    Some(TextSyncBlocker::CapabilityMissing)
+                } else {
+                    image_status.as_ref().and_then(|status| status.blocker)
                 };
                 emit(serde_json::json!({
                     "event": "transfer_ready",
@@ -1880,6 +2023,18 @@ fn run_transfer_plan(
                     "text_capability": text_capability,
                     "text_ready": text_status.as_ref().is_some_and(|status| status.ready),
                     "text_blocker": text_blocker,
+                    "image_enabled": images_enabled,
+                    "image_adapter": if images_enabled {
+                        text_config.as_ref().map(|config| match config.adapter {
+                            TextAdapter::System => "system",
+                            TextAdapter::Memory => "memory",
+                        })
+                    } else {
+                        None
+                    },
+                    "image_capability": image_capability,
+                    "image_ready": image_status.as_ref().is_some_and(|status| status.ready),
+                    "image_blocker": image_blocker,
                 }));
                 if let Some(exec) = exec.as_ref() {
                     // 命令能力也是可选能力：未协商时不能向该会话发执行帧，否则宿主按
@@ -1948,8 +2103,11 @@ fn run_transfer_plan(
                     host.shutdown();
                 }
                 file_host = None;
-                if let Some(sync) = text_sync.as_mut() {
-                    sync.unbind();
+                if let Some(syncs) = clipboard_sync.as_mut() {
+                    syncs.text.unbind();
+                    if let Some(image) = syncs.image.as_mut() {
+                        image.unbind();
+                    }
                 }
                 emit(serde_json::json!({ "event": "data_session_closed" }));
             }
@@ -1974,7 +2132,7 @@ fn run_transfer_plan(
                     let handled = receive_host_action_slice(
                         session,
                         &mut service,
-                        &mut text_sync,
+                        &mut clipboard_sync,
                         &mut memory_sink,
                         HOST_ACTION_SLICE,
                     )?;
@@ -1983,14 +2141,16 @@ fn run_transfer_plan(
                     }
                     handled_total = handled_total.saturating_add(handled);
                 }
-                if let Some(sync) = text_sync.as_mut() {
-                    let status = sync.status(&mut service);
+                if let Some(syncs) = clipboard_sync.as_mut() {
+                    let status = syncs.text.status(&mut service);
+                    let image_status = syncs.image.as_mut().map(|sync| sync.status(&mut service));
                     emit(serde_json::json!({
                         "event": "host_actions_received",
                         "handled": handled_total,
                         "applied_total": status.applied,
                         "suppressed_total": status.suppressed,
                         "text_ready": status.ready,
+                        "image_applied_total": image_status.as_ref().map(|status| status.applied),
                         "host_mounts": session.host_mounts().len(),
                     }));
                 } else {
@@ -2066,7 +2226,7 @@ fn run_transfer_plan(
                     let handled = receive_host_action_slice(
                         session,
                         &mut service,
-                        &mut text_sync,
+                        &mut clipboard_sync,
                         &mut memory_sink,
                         HOST_ACTION_SLICE,
                     )?;
@@ -2097,7 +2257,7 @@ fn run_transfer_plan(
                 }));
             }
             TransferOp::RunTextSync { ticks } => {
-                let Some(sync) = text_sync.as_mut() else {
+                let Some(syncs) = clipboard_sync.as_mut() else {
                     return Err(TextSyncError::NotReady(TextSyncBlocker::NotBound).into());
                 };
                 // 无界运行由 launchd/终端生命周期约束；`ticks` 只用于验收，
@@ -2120,7 +2280,10 @@ fn run_transfer_plan(
                     // 来宾锁屏状态必须由平台证据决定；Unknown 也按锁屏。
                     let lock = taovm_platform_clipboard::session_lock_state();
                     let locked = lock.blocks_sync();
-                    sync.set_locked(&mut service, locked)?;
+                    syncs.text.set_locked(&mut service, locked)?;
+                    if let Some(image) = syncs.image.as_mut() {
+                        image.set_locked(&mut service, locked)?;
+                    }
                     if locked {
                         if !reported_locked {
                             emit(serde_json::json!({
@@ -2133,12 +2296,27 @@ fn run_transfer_plan(
                             }));
                             reported_locked = true;
                         }
+                        // 锁屏期间仍要消费并拒绝宿主动作：图片附件/offer 会在
+                        // ImageSync 内被拒绝并回收，不能留到解锁后才落盘或补发。
+                        let drained = if let Some(session) = current.as_mut() {
+                            session.receive_host_actions_synced_limited_with_image(
+                                &mut service,
+                                &mut syncs.text,
+                                syncs.image.as_mut(),
+                                HOST_ACTION_SLICE,
+                            )?
+                        } else {
+                            0
+                        };
+                        if drained > 0 {
+                            continue;
+                        }
                         thread::sleep(Duration::from_millis(200));
                         continue;
                     }
                     reported_locked = false;
 
-                    let status = sync.status(&mut service);
+                    let status = syncs.text.status(&mut service);
                     if !status.ready {
                         if status.blocker == Some(TextSyncBlocker::Locked)
                             || status.blocker == Some(TextSyncBlocker::Busy)
@@ -2161,19 +2339,62 @@ fn run_transfer_plan(
                         }
                         .into());
                     };
-                    let handled = session.receive_host_actions_synced_limited(
+                    let handled = session.receive_host_actions_synced_limited_with_image(
                         &mut service,
-                        sync,
+                        &mut syncs.text,
+                        syncs.image.as_mut(),
                         HOST_ACTION_SLICE,
                     )?;
-                    let outcome = session.poll_local_text(&mut service, sync)?;
-                    let status = sync.status(&mut service);
-                    if outcome.is_some() {
+                    let text_outcome = session.poll_local_text(&mut service, &mut syncs.text)?;
+                    let text_status = syncs.text.status(&mut service);
+                    if text_outcome.is_some() {
                         emit(serde_json::json!({
                             "event": "text_sync_local_sent",
-                            "applied_total": status.applied,
-                            "suppressed_total": status.suppressed,
+                            "applied_total": text_status.applied,
+                            "suppressed_total": text_status.suppressed,
                         }));
+                    }
+                    if let Some(image) = syncs.image.as_mut() {
+                        let image_ready = image.status(&mut service).ready;
+                        if image_ready {
+                            let image_result = session.poll_local_image_interleaved(
+                                &mut service,
+                                image,
+                                TRANSFER_SLICE_CHUNKS,
+                                |session| {
+                                    pump_shared_control(
+                                        session,
+                                        &mut exec_host,
+                                        &mut file_host,
+                                        &mut apps_relay,
+                                        app_limit,
+                                        &mut app_polls,
+                                    )
+                                },
+                            );
+                            match image_result {
+                                Ok(Some(_)) => {
+                                    let image_status = image.status(&mut service);
+                                    emit(serde_json::json!({
+                                        "event": "image_sync_local_sent",
+                                        "applied_total": image_status.applied,
+                                        "suppressed_total": image_status.suppressed,
+                                    }));
+                                }
+                                Ok(None) => {}
+                                Err(ToolError::Integration(error)) if error.is_transient() => {
+                                    // 对端锁屏/失焦/忙等瞬态拒绝：ImageSync 已保留
+                                    // 基线或退避限流，跳过本 tick，不终止长计划。
+                                }
+                                Err(ToolError::Integration(error)) => {
+                                    emit(serde_json::json!({
+                                        "event": "image_sync_blocked",
+                                        "blocker": error.code(),
+                                    }));
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
                     }
                     pump_shared_control(
                         session,
@@ -2199,8 +2420,8 @@ fn run_transfer_plan(
                     .into());
                 };
                 let byte_len = text.len();
-                let outcome = if let Some(sync) = text_sync.as_mut() {
-                    session.send_text_synced(&mut service, sync, text, true)?
+                let outcome = if let Some(syncs) = clipboard_sync.as_mut() {
+                    session.send_text_synced(&mut service, &mut syncs.text, text, true)?
                 } else {
                     session.send_text(&mut service, text)?
                 };
@@ -2222,8 +2443,19 @@ fn run_transfer_plan(
                     }
                     .into());
                 };
-                let bytes = fs::read(path)?;
+                let max_image_bytes = TransferLimits::default().max_clipboard_image_bytes;
+                let bytes = read_bounded_file(&path, max_image_bytes)?;
                 let byte_len = bytes.len();
+                validate_png(&bytes, max_image_bytes).map_err(|error| match error {
+                    taovm_transfer::PngError::TooLarge => TransferError::LimitExceeded {
+                        limit: "clipboard_image_bytes",
+                    },
+                    taovm_transfer::PngError::Dimensions | taovm_transfer::PngError::Invalid => {
+                        TransferError::InvalidInput {
+                            reason: "clipboard image is not a valid bounded PNG",
+                        }
+                    }
+                })?;
                 let mut pump = |session: &mut GuestTransferSession| {
                     pump_shared_control(
                         session,
@@ -2234,17 +2466,37 @@ fn run_transfer_plan(
                         &mut app_polls,
                     )
                 };
-                let offer = session.begin_image(&mut service, &name, bytes)?;
-                let transfer_id = offer.transfer_id;
-                pump(session)?;
-                session.offer_file(offer)?;
-                send_chunks_interleaved(session, &mut service, transfer_id, None, &mut pump)?;
-                let _ = session.finish_file(&mut service, transfer_id)?;
-                let outcome = session.complete_image(&mut service, transfer_id)?;
+                let outcome = if let Some(sync) = clipboard_sync
+                    .as_mut()
+                    .and_then(|syncs| syncs.image.as_mut())
+                {
+                    send_image_synced_interleaved(
+                        session,
+                        &mut service,
+                        sync,
+                        &name,
+                        bytes,
+                        true,
+                        &mut pump,
+                    )?
+                } else {
+                    let offer = session.begin_image(&mut service, &name, bytes)?;
+                    let transfer_id = offer.transfer_id;
+                    pump(session)?;
+                    session.offer_file(offer)?;
+                    send_chunks_interleaved(session, &mut service, transfer_id, None, &mut pump)?;
+                    let _ = session.finish_file(&mut service, transfer_id)?;
+                    session.complete_image(&mut service, transfer_id)?
+                };
+                let rejected = match &outcome {
+                    SendOutcome::Rejected { reason, .. } => Some(reason.code()),
+                    _ => None,
+                };
                 emit(serde_json::json!({
                     "event": "transfer_image_sent",
                     "bytes": byte_len,
                     "confirmed": matches!(outcome, taovm_transfer::SendOutcome::Confirmed { .. }),
+                    "rejected": rejected,
                 }));
             }
             TransferOp::SendFile {
@@ -2388,7 +2640,7 @@ fn run_transfer_plan(
                     let handled = receive_host_action_slice(
                         session,
                         &mut service,
-                        &mut text_sync,
+                        &mut clipboard_sync,
                         &mut memory_sink,
                         HOST_ACTION_SLICE,
                     )?;
@@ -2439,8 +2691,11 @@ fn run_transfer_plan(
     }
     if let Some(session) = current {
         session.close(&mut service)?;
-        if let Some(sync) = text_sync.as_mut() {
-            sync.unbind();
+        if let Some(syncs) = clipboard_sync.as_mut() {
+            syncs.text.unbind();
+            if let Some(image) = syncs.image.as_mut() {
+                image.unbind();
+            }
         }
     }
     // 计划结束：停掉仍属于这条会话的本地命令进程并清理文件面（Drop 也会做，这里显式收尾）。
@@ -3499,6 +3754,63 @@ mod tests {
         // 任意未知字段（尤其是正文/秘密）必须被拒绝。
         value["transfer"]["text_sync"]["text"] = serde_json::json!("不应该出现");
         assert!(serde_json::from_value::<CommandConfig>(value).is_err());
+    }
+
+    /// 图片配置独立默认关闭、严格校验；内存适配器只在显式开启且就绪时构造图片协调器。
+    #[test]
+    fn image_sync_config_is_explicit_and_default_off() {
+        let mut value = config_json();
+        value["transfer"] = serde_json::json!({
+            "staging_root": "C:\\Temp\\taovm-stage",
+            "text_sync": { "direction": "both" },
+            "plan": []
+        });
+        let config: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let transfer = config.transfer.as_ref().unwrap();
+        assert!(!transfer.text_sync.as_ref().unwrap().images);
+        assert!(!configured_image_adapter_ready(transfer));
+        let syncs = build_clipboard_sync(transfer.text_sync.as_ref().unwrap()).unwrap();
+        assert!(syncs.image.is_none());
+
+        value["transfer"]["text_sync"]["images"] = serde_json::json!(true);
+        let config: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let transfer = config.transfer.as_ref().unwrap();
+        let text = transfer.text_sync.as_ref().unwrap();
+        assert!(text.images);
+        assert!(configured_image_adapter_ready(transfer));
+        let syncs = build_clipboard_sync(text).unwrap();
+        assert!(syncs.image.is_some());
+        assert_eq!(syncs.text.direction(), ClipboardDirection::Both);
+
+        // 适配器权限未就绪时不声明图片能力。
+        let mut unready = value.clone();
+        unready["transfer"]["text_sync"]["readiness"] = serde_json::json!("permission_required");
+        let config: CommandConfig = serde_json::from_value(unready).unwrap();
+        assert!(!configured_image_adapter_ready(
+            config.transfer.as_ref().unwrap()
+        ));
+
+        // 未知字段仍然拒绝。
+        value["transfer"]["text_sync"]["image"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<CommandConfig>(value).is_err());
+    }
+
+    /// `SendImage` 必须在分配大缓冲前按上限拒绝超大文件，并只读取有界字节。
+    #[test]
+    fn send_image_file_read_is_bounded_before_png_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = TransferLimits::default().max_clipboard_image_bytes;
+        let huge = dir.path().join("huge.png");
+        let file = fs::File::create(&huge).unwrap();
+        file.set_len(limit + 1).unwrap();
+        let error = read_bounded_file(&huge, limit).unwrap_err();
+        assert_eq!(error.code(), "limit_exceeded");
+
+        let small = dir.path().join("small.png");
+        fs::write(&small, b"12345678").unwrap();
+        assert_eq!(read_bounded_file(&small, 8).unwrap(), b"12345678".to_vec());
+        let error = read_bounded_file(&small, 4).unwrap_err();
+        assert_eq!(error.code(), "limit_exceeded");
     }
 
     /// 取回落点必须用回执核对长度与摘要；文件名只取协议相对路径末段。

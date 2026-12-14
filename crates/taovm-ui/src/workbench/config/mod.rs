@@ -85,6 +85,7 @@ enum FieldId {
     Network,
     PortForwards,
     Clipboard,
+    ClipboardImages,
     Shares,
     Tools,
     UbuntuToolsNetwork,
@@ -93,7 +94,7 @@ enum FieldId {
 
 impl FieldId {
     /// 所有字段按分类顺序排列，搜索会跨分类匹配。
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Name,
         Self::Description,
         Self::Guest,
@@ -104,6 +105,7 @@ impl FieldId {
         Self::Network,
         Self::PortForwards,
         Self::Clipboard,
+        Self::ClipboardImages,
         Self::Shares,
         Self::Tools,
         Self::UbuntuToolsNetwork,
@@ -120,7 +122,7 @@ impl FieldId {
             Self::Display => ConfigCategory::Display,
             Self::Network => ConfigCategory::Network,
             Self::PortForwards => ConfigCategory::Network,
-            Self::Clipboard => ConfigCategory::Clipboard,
+            Self::Clipboard | Self::ClipboardImages => ConfigCategory::Clipboard,
             Self::Shares => ConfigCategory::Shares,
             Self::Tools | Self::UbuntuToolsNetwork => ConfigCategory::Tools,
             Self::Firmware => ConfigCategory::Advanced,
@@ -141,6 +143,7 @@ impl FieldId {
             Self::Network => ConfigField::Network,
             Self::PortForwards => ConfigField::PortForwards,
             Self::Clipboard => ConfigField::Clipboard,
+            Self::ClipboardImages => ConfigField::ClipboardImages,
             Self::Shares => ConfigField::Shares,
             Self::Tools => ConfigField::GuestTools,
             Self::UbuntuToolsNetwork => ConfigField::UbuntuToolsNetwork,
@@ -174,15 +177,18 @@ impl FieldId {
             Self::PortForwards => {
                 "只在 NAT 下生效，且只绑定宿主回环地址。宿主端口固定、不可重复；启动前会用真实绑定检查冲突。"
             }
-            Self::Clipboard => "保存剪贴板策略；实际复制粘贴需要 Tools 与已安装的系统。",
+            Self::Clipboard => "保存剪贴板方向；实际复制粘贴需要 Tools 与已安装的系统。",
+            Self::ClipboardImages => {
+                "独立开启图片剪贴板（默认关闭）。仅同步有界 PNG；需双方协商能力、平台适配器就绪与当前焦点；未验证平台不会显示可用。"
+            }
             Self::Shares => {
                 "在「共享」页选择目录、确认权限或撤销访问；这里移除只改配置，不会撤销已确认的共享。"
             }
             Self::Tools => {
-                "下次启动生效。Ubuntu 从系统盘启动时只有同时启用受限 Tools 通道才建立 guestfwd；仍须在来宾内真实配对。"
+                "下次启动生效。Ubuntu 从系统盘启动时只有同时启用受限 Tools 通道才建立受限网络连接；仍须在来宾内真实配对。"
             }
             Self::UbuntuToolsNetwork => {
-                "仅 Ubuntu x86_64 的从系统盘启动生效；旧机器默认关闭。配置固定 guestfwd/restrict=on 与 127.0.0.1 端口，真实隔离与配对仍待实机验收。"
+                "仅 Ubuntu x86_64 的从系统盘启动生效；旧机器默认关闭。使用固定受限网络与本机回环端口，真实隔离与配对仍待实机验收。"
             }
             Self::Firmware => "固件由运行环境管理，不能直接改写；需要重新选择运行环境。",
         }
@@ -229,6 +235,7 @@ pub(super) struct ConfigEditor {
     /// 端口转发行；空列表表示“没有转发”，不是“未修改”。
     forwards: Vec<ForwardDraft>,
     clipboard: ClipboardPolicy,
+    clipboard_images: bool,
     display_auto: bool,
     shares: Vec<SharedFolder>,
     guest_tools: bool,
@@ -287,6 +294,7 @@ impl ConfigEditor {
             network: spec.network.clone(),
             forwards,
             clipboard: spec.clipboard,
+            clipboard_images: spec.clipboard_images,
             display_auto,
             shares: spec.shares.clone(),
             guest_tools: spec.guest_tools,
@@ -399,6 +407,14 @@ impl Workbench {
         cx.notify();
     }
 
+    /// 图片剪贴板独立开关；只改草稿，保存后才写入机器配置。
+    fn set_config_clipboard_images(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.clipboard_images = enabled;
+        }
+        cx.notify();
+    }
+
     /// Toggle the display mode without discarding the remembered fixed size.
     fn set_config_display_auto(&mut self, auto: bool, cx: &mut Context<Self>) {
         if let Some(editor) = self.config.as_mut() {
@@ -485,6 +501,7 @@ impl Workbench {
         // 只会让下一次保存悄悄失败，所以这里显式清空并让用户重新确认转发。
         editor.forwards.clear();
         editor.clipboard = ClipboardPolicy::Bidirectional;
+        editor.clipboard_images = false;
         editor.display_auto = true;
         editor.guest_tools = MachineSpec::default_guest_tools(editor.base_spec.guest);
         editor.ubuntu_tools_network = false;
@@ -582,6 +599,7 @@ impl Workbench {
         candidate.port_forwards = port_forwards.clone();
         candidate.display = display;
         candidate.clipboard = editor.clipboard;
+        candidate.clipboard_images = editor.clipboard_images;
         candidate.shares = editor.shares.clone();
         candidate.guest_tools = editor.guest_tools;
         candidate.ubuntu_tools_network = editor.ubuntu_tools_network;
@@ -619,6 +637,9 @@ impl Workbench {
         }
         if editor.clipboard != base.clipboard {
             changes.push(ConfigChange::clipboard(editor.clipboard));
+        }
+        if editor.clipboard_images != base.clipboard_images {
+            changes.push(ConfigChange::clipboard_images(editor.clipboard_images));
         }
         if display != base.display {
             changes.push(ConfigChange::display(display));

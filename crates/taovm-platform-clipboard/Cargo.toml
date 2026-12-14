@@ -17,9 +17,10 @@ publish.workspace = true
 taovm-transfer-session.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-# 只使用文本能力，关闭默认的 image-data 特性，避免引入图像编解码。
+# 启用 image-data 以支持 Windows 系统剪贴板的 CF_DIB/PNG 双向转换；
+# 图片格式校验仍由本仓库的 validate_png 与调用方上限先做，适配器不信任裸输入。
 # 版本固定在 Cargo.lock 中已解析的 3.6.1，离线构建可复现。
-arboard = { version = "=3.6.1", default-features = false }
+arboard = { version = "=3.6.1", default-features = false, features = ["image-data"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # CGSessionCopyCurrentDictionary 是公开的 CoreGraphics 会话状态 API；
@@ -43,6 +44,9 @@ windows-sys = { version = "=0.52.0", features = [
 # 无内容探测：OpenClipboard/CloseClipboard 只验证当前会话能否取得剪贴板，
 # 不读取正文；与 arboard 内部同源。
 clipboard-win = "=5.5.0"
+# Windows 图片适配器把已校验 PNG 解码为 RGBA 再写入系统剪贴板；读取时在单次
+# 剪贴板打开内有界读取 PNG 或解码 CF_DIBV5 并重新编码为有界 PNG。
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
 
 # 本 crate 是唯一需要一次受审计 FFI 的平台适配层；其他 crate 仍继承 workspace
 # 的 `forbid(unsafe_code)`。这里用 `deny` 并只允许 `session` 模块的 WTS 调用，

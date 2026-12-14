@@ -114,7 +114,8 @@
 - 可选能力 `clipboard_text`、`clipboard_image`、`clipboard_files`、`file_transfer`、
   `shared_folders`、`guest_exec`、`apps` 由两端显式声明才进入交集（Tools 一次声明并集，不互相覆盖）。产品宿主按配置声明：文本需窄适配器
   就绪；共享服务启用时声明 `shared_folders`/`file_transfer`，但初始记录为空，
-  协商成功不代表任何宿主目录可访问。图片/文件剪贴板仍不进入产品默认路径。应用助手中继只在双方声明 `apps` 时启用，附着在同一已认证会话；宿主不发送helper路径/参数/命令行，也不新增监听。
+  协商成功不代表任何宿主目录可访问。文件剪贴板仍不进入产品默认路径；图片剪贴板需该机器 `clipboard_images=true` 且图片适配器 `image_readiness=Ready`（同时声明 `file_transfer`），未验证平台（如 macOS 图片路径）明确不可用，不会因文本就绪而声明。应用助手中继只在双方声明 `apps` 时启用，附着在同一已认证会话；宿主不发送 helper 路径/参数/命令行，也不新增监听。
+- 来宾 Tools 的 	ransfer.text_sync.images 默认 alse；显式设为 	rue 且所选适配器图片就绪时，握手声明 clipboard_image 与 ile_transfer，事件 	ransfer_ready/gent_data_ready 带 image_adapter/image_capability/image_ready/image_blocker。系统适配器在 Windows 支持文本与有界 PNG 图片；macOS 图片路径报告不可用。SendImage 计划先按文件长度/上限做有界读取再校验 PNG；不接受任意命令或真实剪贴板正文。只接收方向不读本地剪贴板也不报错（避免后台代理因 direction_disabled 退出）。
 - 不支持 TLS 会话恢复/0-RTT。
 
 ## 5. 消息

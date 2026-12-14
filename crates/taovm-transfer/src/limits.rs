@@ -48,7 +48,7 @@ impl Default for TransferLimits {
     fn default() -> Self {
         Self {
             max_clipboard_text_bytes: 24 * 1024,
-            max_clipboard_image_bytes: 16 * 1024 * 1024,
+            max_clipboard_image_bytes: crate::DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES,
             max_clipboard_files: 64,
             max_clipboard_files_bytes: 64 * 1024 * 1024,
             max_file_bytes: 4 * 1024 * 1024 * 1024,

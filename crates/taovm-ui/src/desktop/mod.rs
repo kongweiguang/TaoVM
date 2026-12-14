@@ -774,8 +774,8 @@ impl DesktopView {
                             .line_height(px(18.))
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "将请求 P09 记录停止、发送 QMP quit，并按 Child 句柄等待/终止。\
-                                 已准备的 recovery 与已制作的介质不会被删除；状态写回完成前任务仍显示运行中。",
+                                "将请求运行引擎记录停止、发送退出请求，并等待进程结束。\
+                                 已准备的恢复文件与已制作的介质不会被删除；状态写回完成前任务仍显示运行中。",
                             ),
                     )
                     .child(
@@ -823,7 +823,7 @@ impl DesktopView {
                     match result {
                         Ok(status) => {
                             this.apply_status(Ok(status));
-                            this.show_notice("已请求停止；等待 P09 写回进程退出与阶段状态", cx);
+                            this.show_notice("已请求停止；等待运行状态写回进程退出与阶段结果", cx);
                         }
                         Err(error) => {
                             this.error = Some(ConsoleErrorInfo {
@@ -1200,7 +1200,7 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(cx.theme().warning)
-                            .child("已请求停止；等待 P09 写回进程退出与阶段状态"),
+                            .child("已请求停止；等待运行状态写回进程退出与阶段结果"),
                     )
                 },
             )
@@ -1211,7 +1211,7 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(cx.theme().warning)
-                            .child("已发送正常关机请求；等待来宾退出与 P09 状态写回"),
+                            .child("已发送正常关机请求；等待来宾退出与运行状态写回"),
                     )
                 },
             )

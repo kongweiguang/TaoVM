@@ -676,7 +676,7 @@ impl ConsoleHub {
         state.stop_requested = true;
         push_note(
             &mut state.notes,
-            "已请求停止；等待 P09 写回进程退出与阶段状态",
+            "已请求停止；等待运行状态写回进程退出与阶段结果",
         );
         self.work.notify_all();
     }

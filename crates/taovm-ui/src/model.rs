@@ -415,6 +415,13 @@ fn spec_value(spec: &MachineSpec, field: ConfigField) -> String {
         ConfigField::Network => network_label(&spec.network),
         ConfigField::PortForwards => forwards_label(&spec.port_forwards),
         ConfigField::Clipboard => spec.clipboard.label().to_owned(),
+        ConfigField::ClipboardImages => {
+            if spec.clipboard_images {
+                "已开启".to_owned()
+            } else {
+                "关闭".to_owned()
+            }
+        }
         ConfigField::Display => display_label(spec.display),
         ConfigField::Shares => shares_label(&spec.shares),
         ConfigField::GuestTools => tools_label(spec.guest_tools),
@@ -442,6 +449,13 @@ fn change_value(change: &ConfigChange) -> String {
         (ConfigValue::Clipboard(policy), _) => policy.label().to_owned(),
         (ConfigValue::Display(mode), _) => display_label(*mode),
         (ConfigValue::Shares(shares), _) => shares_label(shares),
+        (ConfigValue::Toggle(enabled), ConfigField::ClipboardImages) => {
+            if *enabled {
+                "已开启".to_owned()
+            } else {
+                "关闭".to_owned()
+            }
+        }
         (ConfigValue::Toggle(enabled), _) => tools_label(*enabled),
         (ConfigValue::Firmware(_), _) => "由运行环境管理".to_owned(),
         (ConfigValue::Guest(guest), _) => guest.to_string(),
@@ -502,7 +516,7 @@ fn tools_label(enabled: bool) -> String {
 /// “哪些项能热更新”只能来自领域契约：视图若自建第二张表，就会在某个字段改效果
 /// 时静默说错话。空分组不返回，界面只展示实际存在的分类。
 pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
-    const EDITABLE: [ConfigField; 15] = [
+    const EDITABLE: [ConfigField; 16] = [
         ConfigField::Name,
         ConfigField::Description,
         ConfigField::Guest,
@@ -512,6 +526,7 @@ pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
         ConfigField::Network,
         ConfigField::PortForwards,
         ConfigField::Clipboard,
+        ConfigField::ClipboardImages,
         ConfigField::Display,
         ConfigField::Shares,
         ConfigField::GuestTools,
@@ -1238,6 +1253,11 @@ mod tests {
             ClipboardPolicy::GuestToHost.label()
         );
         assert_eq!(
+            change_value(&ConfigChange::clipboard_images(true)),
+            "已开启"
+        );
+        assert_eq!(change_value(&ConfigChange::clipboard_images(false)), "关闭");
+        assert_eq!(
             change_value(&ConfigChange::display(
                 DisplayMode::fixed(2560, 1440).unwrap()
             )),
@@ -1273,6 +1293,7 @@ mod tests {
         };
         assert!(labels(ChangeEffect::Immediate).contains(&"名称"));
         assert!(labels(ChangeEffect::Immediate).contains(&"剪贴板"));
+        assert!(labels(ChangeEffect::Immediate).contains(&"图片剪贴板"));
         assert!(labels(ChangeEffect::NextStart).contains(&"内存"));
         assert!(labels(ChangeEffect::NextStart).contains(&"处理器"));
         assert!(labels(ChangeEffect::RequiresStopped).contains(&"固件"));
@@ -1385,7 +1406,7 @@ mod tests {
     fn effect_summary_reflects_the_machine_state() {
         let running = effect_summary(true);
         assert!(running.starts_with("运行中："));
-        assert!(running.contains("立即生效 3 项"));
+        assert!(running.contains("立即生效 4 项"));
         assert!(running.contains("下次启动生效"));
         assert!(running.contains("需关机后改"));
         assert!(running.contains("不可改"));

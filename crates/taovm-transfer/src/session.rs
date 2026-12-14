@@ -1043,6 +1043,28 @@ impl TransferService {
         session_id: SessionId,
         transfer_id: Uuid,
     ) -> Result<ClipboardOffer, TransferError> {
+        self.send_image_inner(session_id, transfer_id, false)
+    }
+
+    /// 用户显式发送图片：跳过数据面“刚应用摘要”窗口，其余准入不变。
+    ///
+    /// 显式动作仍由上层图片协调器完成权限/焦点/锁屏检查；数据面只负责
+    /// 能力、方向、容量、去重与回环窗口，供自动轮询与用户动作共用。
+    pub fn send_image_explicit(
+        &mut self,
+        session_id: SessionId,
+        transfer_id: Uuid,
+    ) -> Result<ClipboardOffer, TransferError> {
+        self.send_image_inner(session_id, transfer_id, true)
+    }
+
+    /// 图片 offer 的共用构造；`allow_echo` 只供显式发送跳过回环窗口。
+    fn send_image_inner(
+        &mut self,
+        session_id: SessionId,
+        transfer_id: Uuid,
+        allow_echo: bool,
+    ) -> Result<ClipboardOffer, TransferError> {
         let Self {
             sessions,
             focus,
@@ -1075,7 +1097,7 @@ impl TransferService {
             content,
             CAPABILITY_CLIPBOARD_IMAGE,
             limits,
-            false,
+            allow_echo,
         )?;
         // 附件已进入 pending offer，发送端不再保留该传输，避免长期累积。
         session.outgoing.remove(&transfer_id);
@@ -1631,6 +1653,125 @@ impl TransferService {
         transfer.confirm(&receipt)
     }
 
+    /// 在创建任何接收暂存前校验文件 offer 的认证身份、能力、策略与焦点。
+    ///
+    /// 为什么要单独暴露给接入层：图片附件在真正接受前还要由图片协调器检查
+    /// 锁屏/暂停/权限，若先 `accept_file` 就已落盘到暂存，再拒绝会留下敏感
+    /// 附件并占用配额。调用方必须先校验身份再询问图片协调器，最后才接受。
+    pub fn validate_file_offer(
+        &self,
+        session_id: SessionId,
+        offer: &FileOffer,
+    ) -> Result<(), TransferError> {
+        let session = self
+            .sessions
+            .get(&session_id)
+            .ok_or(TransferError::SessionClosed)?;
+        session.ensure_capability(CAPABILITY_FILE_TRANSFER)?;
+        offer.validate_shape(&self.limits)?;
+        if offer.session_id != session.grant.session_id {
+            return Err(TransferError::SessionMismatch);
+        }
+        ensure_inbound(&offer.origin, &offer.target, session)?;
+        if let Destination::Clipboard { attachment } = &offer.destination {
+            let kind = attachment.clipboard_kind();
+            session.ensure_capability(capability_for_attachment(*attachment))?;
+            if !session.policy.allows_receive(session.grant.role)
+                || !session.policy.allows_kind(kind)
+            {
+                return Err(TransferError::PolicyDenied {
+                    reason: "clipboard policy is disabled for this attachment",
+                });
+            }
+            if session.grant.role == Role::Host
+                && !self
+                    .focus
+                    .is_current(session.grant.peer.machine, session.focus_epoch)
+            {
+                return Err(TransferError::FocusLost);
+            }
+            let limit = match attachment {
+                AttachmentKind::Image => self.limits.max_clipboard_image_bytes,
+                AttachmentKind::Files => self.limits.max_clipboard_files_bytes,
+            };
+            if offer.byte_len > limit {
+                return Err(TransferError::LimitExceeded {
+                    limit: match attachment {
+                        AttachmentKind::Image => "clipboard_image_bytes",
+                        AttachmentKind::Files => "clipboard_files_bytes",
+                    },
+                });
+            }
+            if *attachment == AttachmentKind::Image && offer.byte_len == 0 {
+                return Err(TransferError::InvalidInput {
+                    reason: "image attachment must not be empty",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 判断指定入站传输是否是剪贴板图片附件。
+    ///
+    /// 供协调器在分块/提交前按锁屏与权限重新准入，避免锁屏期间继续写入或
+    /// 提交敏感图片；不存在或已结束的传输返回 `false`，由原状态机给出错误。
+    pub fn incoming_is_clipboard_image(&self, session_id: SessionId, transfer_id: Uuid) -> bool {
+        self.sessions
+            .get(&session_id)
+            .and_then(|session| session.incoming.get(&transfer_id))
+            .is_some_and(|incoming| {
+                matches!(
+                    incoming.offer.destination,
+                    Destination::Clipboard {
+                        attachment: AttachmentKind::Image
+                    }
+                )
+            })
+    }
+
+    /// 取消来宾/宿主正在接收的传输，或丢弃已提交但尚未被剪贴板引用的附件。
+    ///
+    /// 用于对端发起取消动作：若传输仍在 `incoming` 中则走正常 `cancel_file`
+    /// 清理部分暂存；若已完成提交则从 `attachments` 移除并删除目录。
+    /// 未知传输按幂等处理，避免迟到取消影响后续任务。
+    pub fn cancel_received_transfer(
+        &mut self,
+        session_id: SessionId,
+        transfer_id: Uuid,
+    ) -> Result<bool, TransferError> {
+        let incoming = self
+            .sessions
+            .get(&session_id)
+            .ok_or(TransferError::SessionClosed)?
+            .incoming
+            .contains_key(&transfer_id);
+        if incoming {
+            self.cancel_file(session_id, transfer_id)?;
+            return Ok(true);
+        }
+        self.discard_clipboard_attachment(session_id, transfer_id)
+    }
+
+    /// 丢弃已提交但未应用的剪贴板附件并删除其暂存。
+    ///
+    /// 只在协调器拒绝或落点失败时调用。返回是否存在并成功移除；未知传输
+    /// 按幂等处理。删除限制在会话暂存区内，不触碰用户目录或链接目标。
+    pub fn discard_clipboard_attachment(
+        &mut self,
+        session_id: SessionId,
+        transfer_id: Uuid,
+    ) -> Result<bool, TransferError> {
+        let session = self
+            .sessions
+            .get_mut(&session_id)
+            .ok_or(TransferError::SessionClosed)?;
+        let Some(ready) = session.attachments.remove(&transfer_id) else {
+            return Ok(false);
+        };
+        let _ = ready.remove();
+        Ok(true)
+    }
+
     /// 接受对端文件 offer。
     ///
     /// 挂载目的地要求读写权限且目标不存在；剪贴板附件进入会话私有暂存。
@@ -1640,6 +1781,7 @@ impl TransferService {
         session_id: SessionId,
         offer: FileOffer,
     ) -> Result<FileAccept, TransferError> {
+        self.validate_file_offer(session_id, &offer)?;
         let Self {
             mounts,
             sessions,

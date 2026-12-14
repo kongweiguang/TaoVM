@@ -782,11 +782,38 @@ impl WizardView {
                     })),
             );
         }
+        let mut clipboard_body = v_flex().gap_2().child(clipboard_controls);
+        clipboard_body = clipboard_body.child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("图片剪贴板（默认关闭）"),
+                )
+                .child(
+                    Button::new("wizard-clipboard-images")
+                        .small()
+                        .compact()
+                        .selected(self.clipboard_images)
+                        .label(if self.clipboard_images {
+                            "已开启"
+                        } else {
+                            "关闭"
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.clipboard_images = !this.clipboard_images;
+                            cx.notify();
+                        })),
+                ),
+        );
         let clipboard = field_block(
             cx,
             "剪贴板",
-            "保存策略；实际同步需要 Tools 与来宾会话。",
-            clipboard_controls.into_any_element(),
+            "保存策略；实际同步需要 Tools、双方能力与就绪的平台适配器。",
+            clipboard_body.into_any_element(),
         );
 
         let tools = field_block(
@@ -949,6 +976,16 @@ impl WizardView {
                     cx,
                     "剪贴板",
                     spec.clipboard.label(),
+                    false,
+                ))
+                .child(components::info_row(
+                    cx,
+                    "图片剪贴板",
+                    if spec.clipboard_images {
+                        "已开启"
+                    } else {
+                        "关闭（默认）"
+                    },
                     false,
                 ))
                 .child(components::info_row(

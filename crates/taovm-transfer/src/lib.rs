@@ -41,6 +41,7 @@ mod digest;
 mod error;
 mod focus;
 mod identity;
+mod image;
 mod limits;
 pub mod machine_tree;
 mod mount;
@@ -63,12 +64,16 @@ pub use clipboard::{
     ClipboardOffer, ClipboardReceipt, ClipboardSink, ImageMime, MemoryClipboard, ReceiptStatus,
     RejectReason, SendOutcome, SinkError,
 };
-pub use digest::{Digest, digest_file};
+pub use digest::{Digest, digest_file, digest_rgba_image};
 pub use error::TransferError;
 pub use identity::{
     CAPABILITY_CLIPBOARD_FILES, CAPABILITY_CLIPBOARD_IMAGE, CAPABILITY_CLIPBOARD_TEXT,
     CAPABILITY_FILE_TRANSFER, CAPABILITY_SHARED_FOLDERS, EndpointIdentity, Generation, Role,
     SUPPORTED_PROTOCOL_MAJOR, SessionGrant, SessionId,
+};
+pub use image::{
+    DEFAULT_MAX_CLIPBOARD_IMAGE_BYTES, MAX_PNG_DIMENSION, MAX_PNG_PIXELS, PNG_SIGNATURE, PngError,
+    PngInfo, validate_png,
 };
 pub use limits::TransferLimits;
 pub use mount::{

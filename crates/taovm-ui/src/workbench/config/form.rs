@@ -623,6 +623,18 @@ impl Workbench {
                 }
                 segments.into_any_element()
             }
+            FieldId::ClipboardImages => {
+                let enabled = editor.clipboard_images;
+                Button::new("config-clipboard-images")
+                    .small()
+                    .compact()
+                    .selected(enabled)
+                    .label(if enabled { "已开启" } else { "关闭" })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.set_config_clipboard_images(!enabled, cx)
+                    }))
+                    .into_any_element()
+            }
             FieldId::PortForwards => {
                 let mut controls = v_flex().w_full().max_w(px(420.)).items_end().gap_2();
                 if editor.forwards.is_empty() {

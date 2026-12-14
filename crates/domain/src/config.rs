@@ -325,6 +325,11 @@ impl DisplayMode {
     }
 }
 
+/// 未开启的图片开关在序列化时省略，保持旧记录与旧客户端的字节兼容。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One host folder exposed to the guest. The host path is validated only for
 /// shape here; existence, links and traversal are checked by the storage/share
 /// adapter at mount time.
@@ -393,6 +398,13 @@ pub struct MachineSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_forwards: Vec<PortForward>,
     pub clipboard: ClipboardPolicy,
+    /// 图片剪贴板独立开关；默认关闭，旧记录缺省为 false。
+    ///
+    /// 为什么单独字段而不是扩 ClipboardPolicy：方向是文本与图片共享的用户可见策略，
+    /// 图片是否同步是二进制内容的独立授权；旧客户端/旧记录必须保持关闭，
+    /// 不能因为升级就默认开始传输截图。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_images: bool,
     pub display: DisplayMode,
     pub shares: Vec<SharedFolder>,
     pub guest_tools: bool,
@@ -463,6 +475,7 @@ impl MachineSpec {
             },
             port_forwards: Vec::new(),
             clipboard: ClipboardPolicy::Bidirectional,
+            clipboard_images: false,
             display: DisplayMode::Auto,
             shares: Vec::new(),
             guest_tools: Self::default_guest_tools(guest),
@@ -505,6 +518,12 @@ impl MachineSpec {
     /// 链式构造；最终必须经过 MachineSpec::validate。
     pub fn with_clipboard(mut self, clipboard: ClipboardPolicy) -> Self {
         self.clipboard = clipboard;
+        self
+    }
+
+    /// 链式构造；最终必须经过 MachineSpec::validate。
+    pub fn with_clipboard_images(mut self, enabled: bool) -> Self {
+        self.clipboard_images = enabled;
         self
     }
 
@@ -766,6 +785,8 @@ pub enum ConfigField {
     DiskGib,
     Network,
     Clipboard,
+    /// 图片剪贴板独立开关（默认关闭）。
+    ClipboardImages,
     Display,
     Shares,
     GuestTools,
@@ -791,6 +812,7 @@ impl ConfigField {
             Self::DiskGib => "磁盘",
             Self::Network => "网络",
             Self::Clipboard => "剪贴板",
+            Self::ClipboardImages => "图片剪贴板",
             Self::Display => "显示",
             Self::Shares => "共享目录",
             Self::GuestTools => "TaoVM Tools",
@@ -804,7 +826,9 @@ impl ConfigField {
     /// The effect contract from plan section 4.1. New fields must choose one.
     pub const fn effect(self) -> ChangeEffect {
         match self {
-            Self::Name | Self::Description | Self::Clipboard => ChangeEffect::Immediate,
+            Self::Name | Self::Description | Self::Clipboard | Self::ClipboardImages => {
+                ChangeEffect::Immediate
+            }
             Self::CpuCount
             | Self::MemoryMib
             | Self::DiskGib
@@ -915,6 +939,11 @@ impl ConfigChange {
         Self::new(ConfigField::Clipboard, ConfigValue::Clipboard(policy))
     }
 
+    /// 构造图片剪贴板独立开关变更；默认关闭，需用户显式开启。
+    pub fn clipboard_images(enabled: bool) -> Self {
+        Self::new(ConfigField::ClipboardImages, ConfigValue::Toggle(enabled))
+    }
+
     /// 构造显示变更；固定分辨率仍由领域校验。
     pub fn display(mode: DisplayMode) -> Self {
         Self::new(ConfigField::Display, ConfigValue::Display(mode))
@@ -992,6 +1021,9 @@ impl ConfigChange {
             (ConfigField::Clipboard, ConfigValue::Clipboard(policy)) => {
                 next.clipboard = *policy;
             }
+            (ConfigField::ClipboardImages, ConfigValue::Toggle(enabled)) => {
+                next.clipboard_images = *enabled;
+            }
             (ConfigField::Display, ConfigValue::Display(mode)) => {
                 next.display = *mode;
             }
@@ -1034,11 +1066,6 @@ impl ConfigChange {
         }
         Ok(next)
     }
-}
-
-/// serde 默认辅助：旧记录缺少 `ubuntu_tools_network` 时视为未启用。
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// Deferred edits for the next successful start. Stored as an ordered list with
@@ -1228,6 +1255,25 @@ mod tests {
     fn effect_classification_matches_the_plan() {
         assert_eq!(ConfigField::Name.effect(), ChangeEffect::Immediate);
         assert_eq!(ConfigField::Clipboard.effect(), ChangeEffect::Immediate);
+        assert_eq!(
+            ConfigField::ClipboardImages.effect(),
+            ChangeEffect::Immediate
+        );
+        let default_spec = MachineSpec::new(
+            crate::MachineName::parse("默认图片关闭").unwrap(),
+            spec(GuestFamily::Macos).guest,
+        );
+        assert!(!default_spec.clipboard_images);
+        let enabled = ConfigChange::clipboard_images(true)
+            .apply_to(&default_spec)
+            .unwrap();
+        assert!(enabled.clipboard_images);
+        assert_eq!(enabled.clipboard, default_spec.clipboard);
+        let serialized = serde_json::to_value(&default_spec).unwrap();
+        assert!(
+            serialized.get("clipboard_images").is_none(),
+            "关闭的图片开关不应改变旧记录形态"
+        );
         assert_eq!(ConfigField::MemoryMib.effect(), ChangeEffect::NextStart);
         assert_eq!(ConfigField::DiskGib.effect(), ChangeEffect::NextStart);
         assert_eq!(
@@ -1357,6 +1403,7 @@ mod tests {
             !legacy.ubuntu_tools_network,
             "old records must not inherit the new Ubuntu Tools network opt-in"
         );
+        assert!(!legacy.clipboard_images, "旧记录必须保持图片剪贴板关闭");
 
         // 字段分类是“下次启动生效”：修改转发不需要关机，也不会需要重装。
         assert_eq!(ConfigField::PortForwards.effect(), ChangeEffect::NextStart);

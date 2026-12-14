@@ -1,10 +1,11 @@
 // @author kongweiguang
-//! 平台文本剪贴板适配器。
+//! 平台剪贴板适配器。
 //!
-//! 系统交互只在这里出现：上层通过 [`TextClipboardIo`] 读写文本和查询就绪，
-//! 不直接调用 OS API，也不执行 shell 剪贴板命令。Windows 使用系统剪贴板，
-//! macOS 使用 `NSPasteboard`；两者都由 `arboard` 的成熟实现封装，本 crate
-//! 不写 unsafe FFI。
+//! 系统交互只在这里出现：上层通过 [`TextClipboardIo`] 读写文本/图片和查询
+//! 各自就绪，不直接调用 OS API，也不执行 shell 剪贴板命令。Windows 使用系统
+//! 剪贴板（文本与已校验 PNG 图片，经 `arboard`/`image` 安全封装），macOS 的
+//! 文本使用 `NSPasteboard`，图片路径未在真实机器验证因此明确报告不可用；
+//! 本 crate 不写 unsafe FFI。
 //!
 //! 测试环境不得实例化 [`PlatformTextClipboard`]：它会真正访问系统剪贴板。
 //! 单元测试与回环 TLS 验收必须使用 `taovm_transfer_session::InMemoryTextClipboard`

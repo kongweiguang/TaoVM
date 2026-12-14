@@ -135,6 +135,11 @@ HostReply:
   能力、方向、焦点、上限与 pending 校验），用于 A→B→A。
 - A→B→A 是合法的再次复制，必须按 A/B/A 正常应用；不要按历史摘要判回环。
 - 宿主在焦点不匹配时发送会得到 `focus_lost`；接收时返回 `focus_lost` 回执。
+  聚焦另一台机器（即使尚未启动/无通道）必须把已存在通道全部置为失焦；
+  只接收方向的本地轮询不读剪贴板也不报错。
+- 宿主中途取消图片附件时通过 `HostAction::Cancel { transfer_id }` 下一次 Poll
+  优先通知来宾；来宾取消入站传输或丢弃已提交附件。宿主策略关闭清理入站后，
+  来宾后续分块得到 `transfer_not_found`，按 `cancelled` 非瞬时处理并保留基线。
 - 本地取消调用 `cancel_clipboard`；用户执行新的复制动作或主动停止发送时调用
   `preempt_clipboard` 清空本会话排队、附件与剪贴板附件传输；对端仍可能已应用，
   迟到回执会被标记 `Discarded`，不回滚已发生的本地粘贴。
@@ -188,7 +193,12 @@ match host.handle_receipt(host_session, receipt)? {
   `CommitReceipt`。`confirm_commit` 成功之前，发送端不得用该 transfer 构造
   剪贴板 offer。
 - `send_image` / `send_files` 成功后发送端会消费对应 outgoing 记录；同一
-  transfer 不能重复引用，重复调用返回 `transfer_not_found`。
+  transfer 不能重复引用，重复调用返回 `transfer_not_found`。`send_image_explicit`
+  与自动 `send_image` 只差回环窗口，供用户显式图片动作使用。
+- 产品宿主/来宾的图片协调器在调用 `begin_attachment_send` 前按有界 PNG
+  （签名/块/Crc/尺寸/像素/字节上限，默认 16 MiB、单边 8192、总像素
+  16,777,216）校验；接收写入系统剪贴板前再次校验；无效内容返回
+  `invalid_content`/`limit_exceeded`，不进入暂存或 OS 剪贴板。
 - `accept_file` 的目标挂载必须在接收端已批准且为读写；`Destination::Mount`
   的 `mount_id` 是接收端本地标识，发送端从会话/挂载配置获得，不能跨机器猜测。
 - 同名目标在 `accept_file` 或 `finish_file` 返回 `already_exists`；原文件不变。

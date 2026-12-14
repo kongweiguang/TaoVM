@@ -543,6 +543,7 @@ pub(super) fn text_blocker_label(code: &str) -> String {
         "unfocused" => "主窗口未聚焦（锁屏也会触发）".to_owned(),
         "suspended" => "虚拟机已暂停".to_owned(),
         "direction_disabled" => "剪贴板方向已关闭".to_owned(),
+        "images_disabled" => "图片剪贴板未开启（在机器配置中开启）".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -564,15 +565,26 @@ pub(super) fn text_direction_label(code: &str) -> String {
 /// 同步其它文本，复制新内容后会自动重试。文案不包含正文、大小原文或路径。
 pub(super) fn text_error_label(code: &str) -> String {
     match code {
-        "limit_exceeded" => "超过 24 KiB 文本上限，未发送".to_owned(),
+        "limit_exceeded" => "超过大小上限，未发送".to_owned(),
+        "invalid_content" => "图片不是受支持的有界 PNG，未发送".to_owned(),
         "duplicate_content" => "与最近一次同步的内容重复，已抑制".to_owned(),
-        "unsupported_capability" => "双方未协商文本剪贴板能力，未发送".to_owned(),
+        "unsupported_capability" => "双方未协商对应剪贴板能力，未发送".to_owned(),
         "policy_denied" => "本地策略拒绝了这份内容".to_owned(),
+        "clipboard_busy" => "系统剪贴板正被其他程序占用；稍后重试".to_owned(),
+        "permission_required" | "clipboard_permission_required" => {
+            "系统剪贴板权限或图形会话未就绪".to_owned()
+        }
+        "adapter_unavailable" | "clipboard_image_unavailable" => {
+            "当前平台没有可用的图片剪贴板适配器".to_owned()
+        }
         other => other.to_owned(),
     }
 }
 
 /// 协议能力名 → 中文标签。未知名称原样返回，不做猜测性归类。
+///
+/// 已知能力名不得直接显示给用户（例如 `guest_exec` 只是协议代号）；
+/// 未知能力仍保留原名，避免把不认识的协商项误归类成已授权能力。
 pub(super) fn capability_label(name: &str) -> String {
     match name {
         "pairing" => "配对".to_owned(),
@@ -580,9 +592,13 @@ pub(super) fn capability_label(name: &str) -> String {
         "heartbeat" => "心跳".to_owned(),
         "revocation" => "撤销".to_owned(),
         "clipboard_text" => "文本剪贴板".to_owned(),
-        "clipboard_image" => "图片剪贴板（未接入）".to_owned(),
+        "clipboard_image" => "图片剪贴板".to_owned(),
         "clipboard_files" => "文件剪贴板（未接入）".to_owned(),
-        "file_transfer" => "文件传输（未接入）".to_owned(),
+        "file_transfer" => "文件传输".to_owned(),
+        "shared_folders" => "共享目录".to_owned(),
+        "guest_exec" => "来宾命令与终端".to_owned(),
+        "guest_files" => "来宾文件".to_owned(),
+        "apps" => "常用应用".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -656,22 +672,27 @@ pub(super) fn refresh_exec_disclosure(request: &GuestRefreshRequest) -> RefreshE
     let capabilities_line = if request.capabilities.is_empty() {
         "无（未协商任何可选能力）".to_owned()
     } else {
-        request.capabilities.join("、")
+        request
+            .capabilities
+            .iter()
+            .map(|name| capability_label(name))
+            .collect::<Vec<_>>()
+            .join("、")
     };
     if negotiated {
         RefreshExecDisclosure {
             negotiated: true,
             capabilities_line,
-            exec_summary: "已协商 guest_exec（来宾命令与终端）".to_owned(),
-            exec_detail: "风险提示：本次续接包含命令执行能力。批准后，该来宾可在当前运行代次内按宿主允许列表提交结构化命令、创建终端并写入 stdin（来宾普通账户权限，不经 shell、不提权），仍可能读取或修改来宾账户可访问的数据并产生高影响操作。如本次不需要命令能力，请拒绝后在来宾 Tools 配置中移除 exec 再重新发起。".to_owned(),
+            exec_summary: "已协商来宾命令与终端能力".to_owned(),
+            exec_detail: "风险提示：本次续接包含命令执行能力。批准后，该来宾可在当前运行代次内按宿主允许列表提交结构化命令、创建终端并写入输入（来宾普通账户权限，不经 shell、不提权），仍可能读取或修改来宾账户可访问的数据并产生高影响操作。如本次不需要命令能力，请拒绝后在来宾 Tools 配置中关闭命令执行再重新发起。".to_owned(),
             approval_label: "允许接入（含命令执行）",
         }
     } else {
         RefreshExecDisclosure {
             negotiated: false,
             capabilities_line,
-            exec_summary: "未协商 guest_exec（来宾命令与终端）".to_owned(),
-            exec_detail: "本次续接没有协商命令能力：批准不会开启 guest_exec / 终端执行，即使宿主配置了允许列表，当前连接也不能提交或执行命令。".to_owned(),
+            exec_summary: "未协商来宾命令与终端能力".to_owned(),
+            exec_detail: "本次续接没有协商命令能力：批准不会开启命令执行或终端，即使宿主配置了允许列表，当前连接也不能提交或执行命令。".to_owned(),
             approval_label: "允许接入（不含命令执行）",
         }
     }
@@ -1436,6 +1457,9 @@ mod tests {
     fn unknown_protocol_names_are_shown_verbatim() {
         assert_eq!(capability_label("pairing"), "配对");
         assert_eq!(capability_label("clipboard_text"), "文本剪贴板");
+        assert_eq!(capability_label("clipboard_image"), "图片剪贴板");
+        assert_eq!(capability_label("guest_exec"), "来宾命令与终端");
+        assert_eq!(capability_label("shared_folders"), "共享目录");
         assert_eq!(capability_label("future_capability"), "future_capability");
         assert_eq!(close_reason_label("superseded"), "被同一机器的新会话取代");
         assert_eq!(close_reason_label("future_reason"), "future_reason");
@@ -1459,6 +1483,10 @@ mod tests {
         assert!(text_blocker_label("busy").contains("占用"));
         assert!(text_blocker_label("unfocused").contains("未聚焦"));
         assert_eq!(text_blocker_label("future_blocker"), "future_blocker");
+        assert!(text_error_label("limit_exceeded").contains("上限"));
+        assert!(text_error_label("invalid_content").contains("PNG"));
+        assert!(text_error_label("clipboard_busy").contains("占用"));
+        assert!(!text_error_label("clipboard_busy").contains('_'));
         assert_eq!(text_direction_label("both"), "双向");
         assert_eq!(text_direction_label("off"), "关闭");
         assert_eq!(text_direction_label("future_direction"), "future_direction");
@@ -1571,17 +1599,20 @@ mod tests {
         };
         let with_exec = refresh_exec_disclosure(&request);
         assert!(with_exec.negotiated);
-        assert!(with_exec.exec_summary.contains("guest_exec"));
+        assert!(with_exec.exec_summary.contains("来宾命令与终端"));
+        assert!(!with_exec.exec_summary.contains("guest_exec"));
         assert!(with_exec.exec_detail.contains("风险"));
         assert!(with_exec.exec_detail.contains("允许列表"));
         assert_eq!(with_exec.approval_label, "允许接入（含命令执行）");
-        assert!(with_exec.capabilities_line.contains("guest_exec"));
+        assert!(with_exec.capabilities_line.contains("来宾命令与终端"));
+        assert!(!with_exec.capabilities_line.contains("guest_exec"));
 
         request.capabilities = vec!["pairing".to_owned(), "heartbeat".to_owned()];
         let without_exec = refresh_exec_disclosure(&request);
         assert!(!without_exec.negotiated);
         assert!(without_exec.exec_summary.contains("未协商"));
         assert!(without_exec.exec_detail.contains("不会开启"));
+        assert!(!without_exec.exec_detail.contains("guest_exec"));
         assert_eq!(without_exec.approval_label, "允许接入（不含命令执行）");
         assert!(!without_exec.capabilities_line.contains("guest_exec"));
 
@@ -1883,6 +1914,7 @@ mod tests {
             observation_confirmed: true,
             channel: GuestChannelStatus::default(),
             text: taovm_application::GuestTextStatus::default(),
+            image: taovm_application::GuestImageStatus::default(),
             blockers: Vec::new(),
             bootstrap: taovm_application::GuestBootstrap {
                 family: taovm_domain::GuestFamily::Linux,

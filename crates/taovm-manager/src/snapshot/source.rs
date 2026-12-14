@@ -432,6 +432,7 @@ pub(super) fn clone_safe_spec(spec: &taovm_domain::MachineSpec) -> taovm_domain:
     safe.network = NetworkMode::Nat;
     safe.guest_tools = false;
     safe.ubuntu_tools_network = false;
+    safe.clipboard_images = false;
     safe.firmware = taovm_domain::FirmwareSelection::RuntimeDefault;
     safe
 }

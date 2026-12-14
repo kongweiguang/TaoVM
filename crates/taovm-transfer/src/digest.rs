@@ -109,6 +109,22 @@ impl<'de> Deserialize<'de> for Digest {
     }
 }
 
+/// 按解码后的 RGBA 像素与尺寸计算图片稳定摘要。
+///
+/// 为什么不用 PNG 文件字节：系统剪贴板往返（RGBA → PNG 重编码）可能改变
+/// 压缩级别、过滤与辅助块，但同一像素内容必须视为同一张图片；否则回环抑制
+/// 会把刚写入的图片当成新内容反复回传。域分隔前缀避免与普通文件/文本摘要
+/// 语义混用。
+pub fn digest_rgba_image(width: u32, height: u32, rgba: &[u8]) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"taovm-image-rgba-v1\0");
+    hasher.update(width.to_be_bytes());
+    hasher.update(height.to_be_bytes());
+    hasher.update((rgba.len() as u64).to_be_bytes());
+    hasher.update(rgba);
+    digest_from_output(hasher.finalize())
+}
+
 /// 读取普通文件并流式计算长度与 SHA-256。
 ///
 /// 用于调用方在接收完成后核对目标文件；不返回路径，错误只保留 I/O 种类。

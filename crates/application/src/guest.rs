@@ -689,6 +689,62 @@ impl Default for GuestTextStatus {
     }
 }
 
+/// 图片剪贴板就绪状态（宿主适配器事实）。
+///
+/// 与文本分开报告：默认关闭、能力未协商、权限缺失或未验证平台都必须在这里
+/// 明确未就绪，不能因为文本就绪就推断图片可用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuestImageStatus {
+    /// 用户是否在该机器配置中显式开启了图片剪贴板。
+    pub enabled: bool,
+    /// 只有能力、会话、焦点、锁屏、权限、方向与图片开关都满足才为 true。
+    pub ready: bool,
+    /// 未就绪原因码；ready 时为 `None`。
+    pub blocker: Option<String>,
+    /// 方向码：`off` / `host_to_guest` / `guest_to_host` / `both`。
+    pub direction: String,
+    /// 尚未确认的图片条数（含传输中的附件）。
+    pub pending: usize,
+    /// 已写入本地图片剪贴板的条数。
+    pub applied: u64,
+    /// 因重复/回环抑制的条数。
+    pub suppressed: u64,
+    /// 因生命周期事件取消的条数。
+    pub cancelled: u64,
+    /// 最近一次自动同步被内容级拒绝的稳定原因码。
+    pub last_error: Option<String>,
+}
+
+impl GuestImageStatus {
+    /// 未启用/未绑定时的明确状态；不能显示就绪。
+    pub fn unavailable(blocker: impl Into<String>) -> Self {
+        Self {
+            ready: false,
+            blocker: Some(blocker.into()),
+            direction: "off".to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for GuestImageStatus {
+    /// 默认关闭且未就绪；保持与文本状态一致的稳定方向值。
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ready: false,
+            blocker: None,
+            direction: "off".to_owned(),
+            pending: 0,
+            applied: 0,
+            suppressed: 0,
+            cancelled: 0,
+            last_error: None,
+        }
+    }
+}
+
 /// 来宾终端相位（应用层视图，与规则层状态一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestExecPhase {
@@ -1212,6 +1268,31 @@ pub trait GuestChannelHost: Send + Sync {
         Ok(())
     }
 
+    /// 启动通道并应用该机器的剪贴板方向与独立图片开关。
+    ///
+    /// 默认实现回退到旧入口（图片保持关闭），保证旧适配器兼容；产品适配器
+    /// 必须显式实现，把 `images` 传入真正的能力协商与策略。
+    fn start_with_clipboard_options(
+        &self,
+        id: MachineId,
+        credential: &GuestRunCredential,
+        clipboard: ClipboardPolicy,
+        _images: bool,
+        avoided_ports: &[u16],
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
+        self.start_with_clipboard(id, credential, clipboard, avoided_ports)
+    }
+
+    /// 运行中同步剪贴板方向与图片开关；旧适配器默认无操作。
+    fn clipboard_policy_changed(
+        &self,
+        _id: MachineId,
+        _clipboard: ClipboardPolicy,
+        _images: bool,
+    ) -> Result<(), GuestChannelError> {
+        Ok(())
+    }
+
     /// 开启一次性配对窗口并返回配对码；这是用户的显式动作。
     fn begin_pairing(&self, id: MachineId) -> Result<GuestPairingCode, GuestChannelError>;
 
@@ -1284,6 +1365,24 @@ pub trait GuestChannelHost: Send + Sync {
     /// 当前文本同步状态；未启用/未连接时返回明确的未就绪状态。
     fn text_status(&self, _id: MachineId) -> Result<GuestTextStatus, GuestChannelError> {
         Ok(GuestTextStatus::unavailable("not_configured"))
+    }
+
+    /// 当前图片同步状态；默认明确未配置，不能让旧适配器看起来支持图片。
+    fn image_status(&self, _id: MachineId) -> Result<GuestImageStatus, GuestChannelError> {
+        Ok(GuestImageStatus::unavailable("not_configured"))
+    }
+
+    /// 显式发送一张合成/用户选择的图片；必须经过宿主图片协调器准入。
+    fn image_send(
+        &self,
+        _id: MachineId,
+        _name: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<(), GuestChannelError> {
+        Err(GuestChannelError::new(
+            "image_sync_unavailable",
+            "该宿主适配器没有启用图片剪贴板",
+        ))
     }
 
     /// 用户显式发送文本；必须经过宿主文本协调器的全部准入。
@@ -1728,6 +1827,9 @@ pub struct GuestInteropSnapshot {
     pub blockers: Vec<GuestBlocker>,
     /// 文本剪贴板真实就绪状态。
     pub text: GuestTextStatus,
+    /// 图片剪贴板真实就绪状态（默认关闭，独立协商）。
+    #[serde(default)]
+    pub image: GuestImageStatus,
     /// 安装与首次配对引导。
     pub bootstrap: GuestBootstrap,
     /// 只读说明（监听范围、能力边界、安全存储平台差异）。
@@ -1860,17 +1962,27 @@ impl GuestInteropService {
             Ok(status) => status,
             Err(error) => GuestTextStatus::unavailable(error.code()),
         };
+        let mut image = match self.channels.image_status(id) {
+            Ok(status) => status,
+            Err(error) => GuestImageStatus::unavailable(error.code()),
+        };
+        image.enabled = machine.spec().clipboard_images;
         if !is_running(&machine) {
             // 通道停止后不能沿用上一代的“已就绪”；保留计数但明确不可用。
             let cancelled = text.cancelled;
             text = GuestTextStatus::unavailable("not_running");
             text.cancelled = cancelled;
+            let cancelled = image.cancelled;
+            let enabled = image.enabled;
+            image = GuestImageStatus::unavailable("not_running");
+            image.cancelled = cancelled;
+            image.enabled = enabled;
         }
         let bootstrap = bootstrap_for(machine.spec().guest.family);
         let mut notes = vec![
             "通道只在 127.0.0.1 上监听，不会对局域网或公网开放。".to_owned(),
             "配对必须由你主动开始；TaoVM 不会自动信任未知证书。".to_owned(),
-            "能力按双方协商启用：当前包含配对、连接状态、心跳、撤销与纯文本剪贴板；图片与文件传输尚未接入。"
+            "能力按双方协商启用：当前包含配对、连接状态、心跳、撤销与纯文本剪贴板；图片剪贴板需在机器配置中显式开启且平台适配器就绪；文件剪贴板与拖放尚未接入。"
                 .to_owned(),
             "持久身份按平台保护：Windows 使用 DPAPI；其他平台在 Keychain 适配前保持未就绪。"
                 .to_owned(),
@@ -1897,6 +2009,7 @@ impl GuestInteropService {
             channel,
             blockers,
             text,
+            image,
             bootstrap,
             notes,
             can_begin_pairing,
@@ -2179,7 +2292,13 @@ impl GuestInteropService {
             .map(|forward| forward.host_port())
             .collect();
         self.channels
-            .start_with_clipboard(id, credential, machine.spec().clipboard, &avoided)
+            .start_with_clipboard_options(
+                id,
+                credential,
+                machine.spec().clipboard,
+                machine.spec().clipboard_images,
+                &avoided,
+            )
             .map_err(map_channel_error)?;
         let still_authorized = matches!(
             self.credentials.state(id),
@@ -2358,6 +2477,21 @@ impl GuestInteropService {
         self.snapshot(id)
     }
 
+    /// 配置保存后把最新方向与图片开关同步到已运行的通道。
+    ///
+    /// 关闭授权不能等下次重连：适配器会立即更新活跃协调器与数据面策略并
+    /// 取消滞留任务；通道未启动时是空操作，下次启动按新配置协商能力。
+    pub fn clipboard_policy_changed(&self, id: MachineId) -> Result<(), ServiceError> {
+        let machine = self.machine(id)?;
+        self.channels
+            .clipboard_policy_changed(
+                id,
+                machine.spec().clipboard,
+                machine.spec().clipboard_images,
+            )
+            .map_err(map_channel_error)
+    }
+
     /// 报告窗口焦点；这是文本同步停止/清除的入口之一。
     pub fn text_focus(&self, id: MachineId, focused: bool) -> Result<(), ServiceError> {
         self.machine(id)?;
@@ -2397,6 +2531,27 @@ impl GuestInteropService {
         self.machine(id)?;
         self.channels
             .share_grants_changed(id, records)
+            .map_err(map_channel_error)
+    }
+
+    /// 用户显式发送图片；PNG 校验、图片开关、方向、焦点、锁屏与权限由宿主协调器校验。
+    pub fn image_send(
+        &self,
+        id: MachineId,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        if !is_running(&machine) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "虚拟机不在运行/暂停状态，不能发送图片",
+            )
+            .with_hint("启动虚拟机并完成配对后再发送"));
+        }
+        self.channels
+            .image_send(id, name, bytes)
             .map_err(map_channel_error)
     }
 
@@ -3288,6 +3443,8 @@ mod tests {
         avoided_ports: Mutex<Vec<Vec<u16>>>,
         /// 批准/拒绝续接收到的请求标识（按调用顺序）。
         refresh_requests: Mutex<Vec<String>>,
+        /// 运行中剪贴板策略更新记录（方向, 图片开关）。
+        clipboard_changes: Mutex<Vec<(ClipboardPolicy, bool)>>,
     }
 
     impl GuestChannelHost for RecordingHost {
@@ -3331,6 +3488,20 @@ mod tests {
                 .unwrap()
                 .push(avoided_ports.to_vec());
             self.start(id, credential)
+        }
+
+        fn clipboard_policy_changed(
+            &self,
+            _id: MachineId,
+            clipboard: ClipboardPolicy,
+            images: bool,
+        ) -> Result<(), GuestChannelError> {
+            self.clipboard_changes
+                .lock()
+                .unwrap()
+                .push((clipboard, images));
+            self.calls.lock().unwrap().push("clipboard_policy_changed");
+            Ok(())
         }
 
         fn reset_listener_port(
@@ -3687,6 +3858,22 @@ mod tests {
             generation: 1,
             secret: [4u8; 32],
         }
+    }
+
+    /// 配置保存后应用用例必须把机器当前方向与图片开关传给运行通道。
+    #[test]
+    fn clipboard_policy_change_forwards_machine_spec() {
+        let mut spec = spec();
+        spec.clipboard = ClipboardPolicy::GuestToHost;
+        spec.clipboard_images = true;
+        let machine = running_machine_with(spec);
+        let id = machine.id();
+        let (service, _, host, _) = service(machine, available());
+        service.clipboard_policy_changed(id).unwrap();
+        assert_eq!(
+            *host.clipboard_changes.lock().unwrap(),
+            vec![(ClipboardPolicy::GuestToHost, true)]
+        );
     }
 
     #[test]

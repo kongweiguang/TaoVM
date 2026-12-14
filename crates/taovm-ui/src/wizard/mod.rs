@@ -130,6 +130,7 @@ pub struct WizardView {
     bridge: Entity<InputState>,
     network: NetworkMode,
     clipboard: ClipboardPolicy,
+    clipboard_images: bool,
     guest_tools: bool,
     /// Ubuntu Continue 固定受限 guestfwd 的显式启用位；旧机默认关闭。
     ubuntu_tools_network: bool,
@@ -289,6 +290,7 @@ impl WizardView {
             bridge,
             network,
             clipboard: ClipboardPolicy::Bidirectional,
+            clipboard_images: false,
             guest_tools: MachineSpec::default_guest_tools(guest),
             ubuntu_tools_network: false,
             tools_edited: false,
@@ -981,6 +983,7 @@ impl WizardView {
             .with_disk_gib(disk_gib)
             .with_network(network)
             .with_clipboard(self.clipboard)
+            .with_clipboard_images(self.clipboard_images)
             .with_guest_tools(self.guest_tools)
             .with_ubuntu_tools_network(self.ubuntu_tools_network);
         spec.display = taovm_domain::DisplayMode::Auto;

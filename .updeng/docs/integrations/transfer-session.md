@@ -37,7 +37,9 @@ P12 新增可选能力名：`clipboard_text`、`clipboard_image`、`clipboard_fi
 为 `Ready` 时声明 `clipboard_text`；显式配置
 `GuestChannelSettings::with_shares(...)` 时声明 `shared_folders` 与
 `file_transfer`，但初始记录为空，协商成功不代表任何宿主目录可访问。
-`clipboard_image`、`clipboard_files` 仍只能通过显式能力配置用于隔离验收。
+P13f 起，产品宿主在机器开启 `clipboard_images` 且图片适配器 `image_readiness`
+为 `Ready` 时声明 `clipboard_image` 与 `file_transfer`；`clipboard_files` 仍只能
+通过显式能力配置用于隔离验收。未验证平台的图片路径明确不可用。
 `taovm-tools` 需要显式提供 `transfer` 对象才会启用数据面；两端都缺省关闭，
 不存在隐式开放共享目录、系统剪贴板或文件能力的路径。
 
@@ -75,8 +77,9 @@ HostReply:
 
 双向数据面复用同一请求-响应通道：`GuestRequest::Poll{ack}` 取宿主主动动作，
 下一次 Poll 携带上一条动作的确认（`GuestAck`）。宿主动作包括
-`clipboard_offer`、`file_offer`、`file_chunk`、`file_finish`、`mounts` 与
-`idle`。挂载动作只公布已批准挂载的 UUID，不公布宿主路径；来宾收到 `mounts`
+`clipboard_offer`、`file_offer`、`file_chunk`、`file_finish`、`cancel`、`mounts` 与
+`idle`；其中 `cancel { transfer_id }` 由宿主在失焦/锁屏/暂停/策略关闭/显式取消
+时通知来宾清理中途附件或已提交未引用附件。挂载动作只公布已批准挂载的 UUID，不公布宿主路径；来宾收到 `mounts`
 后用 `GuestAck::Mounts` 回报自己已批准的挂载 UUID，宿主用
 `HostTransferState::guest_mounts` 读取并通过 `queue_host_file_to_guest` 构造目的地。
 
@@ -173,6 +176,24 @@ let state = Arc::new(Mutex::new(
   下一次成功读取仍只记基线（不补发历史）。详见业务文档 6.1。
 - 方向、重复/回环抑制、长度、取消、锁屏/失焦/接管/撤销/换代行为见
   [文本同步业务文档](../business/文本同步.md)。
+- 图片剪贴板（P13f）：`HostTransferState` 可用 `with_image_sync(ImageSync)` 启用；
+  `ImageSync::queue_image` / `poll_local` 先校验有界 PNG，再走附件分块与
+  `send_image`/`send_image_explicit`；`HostTransferState::queue_host_image_checked`
+  与 `poll_local_image` 分别服务显式发送与本地轮询，`image_status` 返回独立状态。
+  `HostTransferState::dispatch` 把文本/图片分别交各自协调器，文件仍走 Memory/挂载
+  路径；`apply_host_ack` 在提交/回执时通知图片协调器。来宾使用
+  `GuestTransferSession::send_image_synced`、`poll_local_image` 与
+  `receive_host_actions_synced_with_image`。图片接收先核对绑定/来源/目标/代次，
+  再检查策略/锁屏/权限/焦点并写入适配器；失焦/锁屏/暂停/断线取消未提交附件与
+  待回执图片。P13f2 补：`validate_file_offer` + `ImageSync::precheck_attachment`
+  在 FileOffer/Chunk/Finish 前后拦截锁屏/策略附件，不落盘；非 Applied 回执调用
+  `discard_clipboard_attachment` 回收暂存；`TextClipboardIo::image_digest`（Windows
+  为解码 RGBA 像素摘要）用于不依赖 PNG 重编码的回环/重复抑制；运行中策略变化由
+  `GuestChannelService::update_clipboard_policy` 立即生效。P13f3 新增 `HostAction::
+  Cancel` 传播宿主中途取消、`TransferService::cancel_received_transfer` 清理来宾
+  入站/已提交附件；`policy_denied`/`direction_disabled`/`transfer_not_found` 映射为
+  非瞬时拒绝/取消以保留基线且不终止代理。PNG 校验规则与 Business 行为见
+  [图片剪贴板](../business/图片剪贴板.md) 与 [P13f 设计](../design/P13f-图片剪贴板.md)。
 
 产品入口 `taovm-host-acceptance` 的启动配置新增：
 
@@ -248,10 +269,13 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 ```
 
 `text_sync` 缺省关闭；给出时只使用进程内假适配器与合成焦点/锁屏，
-`readiness=permission_required` 会阻止文本就绪与绑定；`system` 适配器启动时
-默认 locked，由 `run_text_sync` 的 CGSession 证据解锁。计划只支持上述固定操作，
-不接受任意命令、真实系统剪贴板、目录递归或拖放。`max_chunks` 用于有界断线
-恢复验收；正常发送省略该字段。
+`readiness=permission_required` 会阻止文本就绪与绑定；`text_sync.images` 默认
+`false`，设为 `true` 且适配器图片就绪时才声明 `clipboard_image` 并轮询/接收
+有界 PNG 图片；`system` 适配器在 Windows 同时支持文本与图片，macOS 图片路径
+明确不可用（不声明能力）；计划只支持上述固定操作，
+不接受任意命令、真实系统剪贴板正文、目录递归或拖放。`max_chunks` 用于有界断线
+恢复验收；正常发送省略该字段。`SendImage` 先校验有界 PNG，再经显式图片协调器
+（若配置）发送。
 
 ## 5. 流程
 
@@ -336,6 +360,13 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
     接管、失焦与暂停交错在一起；`focus_switch_routes_only_the_current_machine`
     断言失焦机器不读取共用适配器。平台 crate 的纯映射测试覆盖 macOS
     缺键/非布尔与 WTS 未定义标志，均在合成输入上运行。
+14. P13f 图片剪贴板：`taovm-transfer` 的 PNG 结构校验单测；
+    `taovm-transfer-session` 的 `ImageSync` 单测（默认关闭/未授权零读写/历史基线/
+    非法超限 PNG/旧会话零触碰/Debug 脱敏）与宿主图片任务接线；
+    `taovm-guest-host` 真回环 TLS 图片双向、默认关闭与权限缺失不声明能力、
+    失焦/锁屏拒绝且不写宿主、重聚焦历史基线、新图片自动发送、回执后 pending 归零、
+    断线解绑；`taovm-tools` 图片配置默认关闭/严格/就绪门禁；平台 crate 图片错误映射
+    与未验证平台初始不可用。全部使用合成 PNG、平台替身与本机受控 TLS 回环。
 
 真实双进程 TLS 数据面验收在隔离工作区完成（`host-acceptance` 未随本仓库发布）：
 宿主与来宾工具各自显式启用数据通道，来宾发送文本/图片、部分文件后断线，新会话
@@ -346,9 +377,10 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 管理。
 ## 8. 未验证
 
-- Windows/macOS 真实系统剪贴板的实际读写、首次授权提示与错误分类；适配器
-  已通过 Windows 编译，但开发测试禁止真正读写，macOS 交叉检查受本机缺少
-  C 工具链（`ring` 构建脚本）阻断。
+- Windows/macOS 真实系统剪贴板文本与图片的实际读写、首次授权提示与错误分类；
+  适配器已通过 Windows 编译（Windows 图片经 `arboard` image-data + `image` 有界
+  转换），但开发测试禁止真正读写；macOS 图片路径明确不可用，未在真实 Mac
+  验收，不声称支持。
 - 真实 macOS 来宾的 TCC/辅助功能授权、Keychain、LaunchAgent；桌面入口已注入
   真实 `TextClipboardIo`，但没有在真实操作系统会话中验收。
 - Windows 锁屏由独立 WTS 查询驱动；查询代码已编译通过，但未在真实锁屏

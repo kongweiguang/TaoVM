@@ -1349,13 +1349,13 @@ impl ConsoleCore {
                 self.require_usable(channel, "system_powerdown")?;
                 channel.execute("system_powerdown", None)?;
                 report.power_down_sent = true;
-                self.push_note("已发送正常关机请求；等待来宾退出与 P09 状态写回");
+                self.push_note("已发送正常关机请求；等待来宾退出与运行状态写回");
             }
             Control::Reset => {
                 self.require_usable(channel, "system_reset")?;
                 channel.execute("system_reset", None)?;
                 report.reset_sent = true;
-                self.push_note("已发送复位请求；是否回到设置助理由 P09 串口/阶段证据决定");
+                self.push_note("已发送复位请求；是否回到设置助手取决于运行状态证据");
             }
         }
         report.held_keys = self.ledger.held_keys();
