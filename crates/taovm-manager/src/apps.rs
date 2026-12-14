@@ -40,19 +40,34 @@ use taovm_application::app_shortcuts::{
     MAX_HOST_SHORTCUT_BYTES, ShortcutDispatch,
 };
 use taovm_application::apps::{
-    AppsAdapterKind, AppsChannelError, AppsChannelErrorCode, AppsChannelStatus, AppsFramePoll,
-    AppsFrameRequest, AppsInputEvent, AppsInputRequest, AppsLayout, AppsMutation, AppsOpenReply,
-    AppsOpenRequest, AppsOpenResult, AppsOpenStep, AppsRawFrame, AppsReconnectRequest, AppsService,
-    AppsSnapshot, AppsSort, AppsWindowCommand, GuestAppsChannel, UnavailableAppsChannel,
+    AppsAdapterKind, AppsFramePoll, AppsInputEvent, AppsLayout, AppsMutation, AppsOpenResult,
+    AppsOpenStep, AppsService, AppsSnapshot, AppsSort, AppsWindowCommand, GuestAppsChannel,
+    UnavailableAppsChannel,
+};
+// 仅隔离夹具（`FixtureAppsChannel`）使用的适配器类型。导入与夹具共享同一个
+// `cfg(any(test, debug_assertions))`：测试/调试构建保留完整合成适配器；发布构建
+// 只装配 `UnavailableAppsChannel`（`AppsChannelMode::Fixture` 本就不存在），既消除
+// 测试专用导入的未使用警告，也不改变任何真实拒绝。
+#[cfg(any(test, debug_assertions))]
+use taovm_application::apps::{
+    AppsChannelError, AppsChannelErrorCode, AppsChannelStatus, AppsFrameRequest, AppsInputRequest,
+    AppsOpenReply, AppsOpenRequest, AppsRawFrame, AppsReconnectRequest,
 };
 use taovm_application::{CancelToken, ServiceError, ServiceErrorCode, StoreError, StoreErrorCode};
-use taovm_apps::WindowKey;
-use taovm_apps::{FIRST_ACCEPTANCE_BUNDLES, GroupKind, IconImage, named_entry};
+use taovm_apps::{GroupKind, WindowKey};
+// 夹具目录/图标条目只在测试/调试构建中存在；生产目录仍走真实适配器。
+#[cfg(any(test, debug_assertions))]
+use taovm_apps::{FIRST_ACCEPTANCE_BUNDLES, IconImage, named_entry};
+// 夹具的合成能力报告只在测试/调试构建中建立；发布构建不构造任何能力报告。
+#[cfg(any(test, debug_assertions))]
 use taovm_apps_host::{HostPlatform, HostStatus};
+use taovm_apps_protocol::{BundleId, OpenMode};
+// 夹具构造 `HelperResponse`/`FrameHeader` 等线值；`BundleId`/`OpenMode` 由生产路径
+// 使用，其余只属于夹具，故与夹具同条件编译。
+#[cfg(any(test, debug_assertions))]
 use taovm_apps_protocol::{
-    AppListEntry, BundleId, FrameHeader, Generation, HelperCapabilities, HelperResponse,
-    HelperVersion, OpenMode, OpenOutcome, PROTOCOL_VERSION, PermissionStatus, RequestId, StreamId,
-    WindowRef,
+    AppListEntry, FrameHeader, Generation, HelperCapabilities, HelperResponse, HelperVersion,
+    OpenOutcome, PROTOCOL_VERSION, PermissionStatus, RequestId, StreamId, WindowRef,
 };
 use taovm_domain::MachineId;
 
