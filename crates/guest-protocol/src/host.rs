@@ -938,12 +938,16 @@ impl HostAuthority {
     }
 
     /// 发送拒绝帧并返回统一错误。对端只收到稳定原因码。
+    ///
+    /// 收尾必须走 `close_after_rejection` 而不是直接关套接字：`busy` 在读取
+    /// 来宾首帧之前就判定，接收队列里通常还有对端已经发出的 Hello/SessionOpen，
+    /// 带着未读数据关闭会被系统变成 RST，连刚写出的拒绝帧一起作废。
     fn deny<T>(&self, channel: &mut TlsChannel, reason: DenialReason) -> ProtocolResult<T> {
         let _ = channel.send(&HostFrame::SessionDenied(SessionDenied {
             reason,
             retry_after_ms: None,
         }));
-        channel.shutdown();
+        channel.close_after_rejection();
         Err(ProtocolError::Denied(reason))
     }
 
