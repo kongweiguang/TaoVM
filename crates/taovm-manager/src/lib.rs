@@ -23,6 +23,9 @@ mod restore;
 mod runtime;
 mod ssh;
 
+/// P21b 停机一致性快照适配器：只读来源核对、独立复制、列举与校验。
+mod snapshot;
+
 #[cfg(test)]
 mod tests;
 
@@ -50,8 +53,11 @@ use taovm_application::{
     RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePreflightRequest,
     RestorePreflightResult, RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult,
     RunSecretIssuer, RunSessionAuthority, RuntimeImportRequest, RuntimeInspection,
-    RuntimeRegistration, ServiceError, ServiceErrorCode, ShortcutDispatch, StartResult, StoreError,
-    UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    RuntimeRegistration, ServiceError, ServiceErrorCode, ShortcutDispatch, SnapshotCreateRequest,
+    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin,
+    SnapshotReadiness, SnapshotRunId, SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport,
+    SnapshotWorkspace, StartResult, StoreError, UpdateResult, WorkbenchBackend,
+    WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
@@ -60,7 +66,7 @@ use taovm_application::{
 };
 use taovm_domain::{
     ClientHolder, ClientKind, ConfigChange, ConfigField, ConfigValue, HostPlatform, LifecycleState,
-    Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId,
+    Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId, SnapshotId,
 };
 use taovm_guest_host::{GuestChannelService, GuestChannelSettings, PlatformStoreFactory};
 use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
@@ -294,6 +300,18 @@ impl Manager {
         let (guest_credentials, run_authority) =
             crate::guest::system_run_credentials(store.clone());
 
+        // P21b：快照适配器需要在同一把机器锁与 recovery 锁下复制系统盘，因此它拿到
+        // 与应用服务相同的存储、锁适配器和进程探测。应用层只负责策略与同进程单飞。
+        let snapshot_store: Arc<dyn SnapshotWorkspace> = Arc::new(snapshot::SnapshotStore::new(
+            store.data_root().clone(),
+            service.clone(),
+            Arc::new(SystemClock),
+        ));
+        let snapshots = Arc::new(SnapshotService::new(snapshot_store, Arc::new(SystemClock)));
+        // P21b：控制通道不能在一次 30 秒请求里跑完一张整盘副本，因此后台任务另记一张
+        // 进程内登记表；它与上面同一个 `SnapshotService`，所以同机单飞仍然只有一份事实。
+        let snapshot_runs = Arc::new(snapshot::tasks::SnapshotRuns::new(Arc::new(SystemClock)));
+
         let recovery = service
             .recover(&CancelToken::new())
             .map_err(ManagerError::from)?;
@@ -358,6 +376,8 @@ impl Manager {
             runtime_engine: runtime_engine.clone(),
             ssh,
             network_scope,
+            snapshots,
+            snapshot_runs,
             apps: AppsRuntime::new(&data_root, apps_mode),
         });
         // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
@@ -469,6 +489,11 @@ pub struct ManagerBackend {
     runtime_engine: Arc<WorkbenchEngine>,
     /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
     network_scope: taovm_application::NetworkScope,
+    /// P21b 快照用例：同进程单飞 + 适配器。界面只通过它读写快照。
+    snapshots: Arc<SnapshotService>,
+    /// P21b 快照运行登记：本进程内“这台机器正在拍快照”的唯一事实，供启动/安装互斥
+    /// 与控制通道的状态查询、取消使用。
+    snapshot_runs: Arc<snapshot::tasks::SnapshotRuns>,
     /// P17b：每台虚拟机的来宾应用目录、启动器布局与代理会话。每次调用都重新
     /// 解析引擎代次，所以停在旧代次上的视图无法把窗口路由进重启后的来宾。
     /// P19b：同一份运行时还保存“第二次启动交接过来、等待用户确认”的快捷方式
@@ -502,6 +527,24 @@ impl Drop for ActiveDownloadGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         sessions.retain(|entry| entry.id != self.id);
+    }
+}
+
+/// 把同一帧进度同时推给两个观察者（界面视图 + 登记表）。
+///
+/// 为什么需要：工作台的复制是在 GPUI 后台执行器上同步跑的，而控制通道的状态查询
+/// 读的是登记表里的进度。两者必须看到同一帧，否则“AI 看到的进度”与“用户看到的
+/// 进度”会不一致，而它们描述的是同一次复制。
+struct TeeSnapshotObserver {
+    first: Arc<dyn SnapshotObserver>,
+    second: Arc<dyn SnapshotObserver>,
+}
+
+impl SnapshotObserver for TeeSnapshotObserver {
+    /// 两个实现都只存最后一帧（无 I/O），因此这里直接顺序转发。
+    fn observe(&self, progress: taovm_application::SnapshotProgress) {
+        self.first.observe(progress);
+        self.second.observe(progress);
     }
 }
 
@@ -562,6 +605,46 @@ impl ManagerBackend {
             ))),
             Err(error) => Err(crate::guest::channel_stop_failed(error)),
         }
+    }
+
+    /// 快照来源的进程内互斥：安装会话正在写同一块系统盘时不允许复制。
+    ///
+    /// 为什么需要：P09 的安装器不长期持有 `recovery/restore.lock`，因此仅靠 OS 锁
+    /// 无法证明“安装已经停下”；本进程的安装会话才是那条事实。跨进程的重复管理器
+    /// 由数据根实例锁拦住，两边合起来才是完整的停机证据。
+    fn ensure_snapshot_source_quiet(&self, id: MachineId) -> Result<(), ServiceError> {
+        if let Some(active) = self.active_install(id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotBlocked,
+                format!(
+                    "这台机器的安装任务仍在进行（{}），无法保证系统盘静止",
+                    active.progress.snapshot().phase.label()
+                ),
+            )
+            .retryable(true)
+            .with_hint("等安装任务结束（或先停止它）后再创建快照"));
+        }
+        Ok(())
+    }
+
+    /// 启动/安装前的反向互斥：这台机器正在拍快照时不启动、不改写系统盘。
+    ///
+    /// 为什么在应用层提前拒绝：机器锁已经能拦住（快照从检查一直持到发布），但它的
+    /// 错误只会说一句“有其他操作进行中”；这里给出“正在拍快照”与下一步，避免用户
+    /// 把它当成一次随机失败。
+    fn ensure_no_snapshot_run(&self, id: MachineId, action: &str) -> Result<(), ServiceError> {
+        if let Some(status) = self.snapshot_runs.observe(id)?.running {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                format!(
+                    "这台机器正在创建快照（{}），不能{action}",
+                    status.phase.label()
+                ),
+            )
+            .retryable(true)
+            .with_hint("等快照结束或先在快照页取消它；复制系统盘期间不会同时启动或安装"));
+        }
+        Ok(())
     }
 
     /// Volume the machine database and every installation write to.
@@ -838,6 +921,10 @@ impl WorkbenchBackend for ManagerBackend {
     ///
     /// 互通收敛：每次启动尝试后都按机器当前代次清理上一代的监听与秘密（不要求
     /// 先打开互通页），失败不回滚启动事实，旧监听会由互通页继续报阻断。
+    ///
+    /// 快照互斥在这里只是**提示性**的：启动不向协调锁登记任何事实，因此即使持锁
+    /// 检查也构不成双向不变量；真正防止“边复制边启动”的是机器 OS 锁。这里提前
+    /// 拒绝是为了给出“正在创建快照（阶段）”而不是一句通用的“机器忙”。
     fn start_machine_cancellable(
         &self,
         id: MachineId,
@@ -845,6 +932,7 @@ impl WorkbenchBackend for ManagerBackend {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<StartResult, ServiceError> {
+        self.ensure_no_snapshot_run(id, "启动虚拟机")?;
         self.ensure_no_install_session(id, "启动虚拟机")?;
         let result = self
             .service
@@ -1411,6 +1499,126 @@ impl WorkbenchBackend for ManagerBackend {
     /// 重置本机通道身份；需要用户确认，且通道必须先停止。
     fn guest_reset_identity(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
         self.guest.reset_identity(id)
+    }
+
+    /// 只读一致性检查；不登记任务租约，打开页面不会挡住启动。
+    fn snapshot_readiness(&self, id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+        self.snapshots.readiness(id)
+    }
+
+    /// 磁盘上的快照列表；重启后重开页面就靠它恢复。
+    fn snapshot_library(&self, id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+        self.snapshots.library(id)
+    }
+
+    /// 创建快照。界面在后台执行器上调用；本方法不触碰视图。
+    ///
+    /// 为什么在这里登记一次运行：控制通道与安装都要看见“这台机器正在复制”。
+    /// 快照与**安装**两个方向在同一把协调锁（`coordination`）内“检查对方 + 登记
+    /// 自己”；启动不在这把锁里登记（它没有可登记的内存事实），只在进入用例前做
+    /// 一次提示性检查，真正的互斥由机器 OS 锁保证。OS 锁仍是跨进程的最后一道防线。
+    fn snapshot_create(
+        &self,
+        request: SnapshotCreateRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotEntry, ServiceError> {
+        let machine_id = request.machine_id;
+        let progress = Arc::new(snapshot::tasks::ProgressCell::default());
+        let (mut reservation, _status) = {
+            // 临界区只包含“查安装 + 登记”，不包含任何磁盘 I/O。
+            let _gate = self
+                .coordination
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.ensure_snapshot_source_quiet(machine_id)?;
+            self.snapshot_runs.begin(
+                machine_id,
+                SnapshotOrigin::Desktop,
+                None,
+                &request,
+                cancel,
+                progress.clone(),
+            )?
+        };
+        // 界面自己的进度观察者与登记表共用同一帧：控制通道因此能看到工作台正在
+        // 复制到哪里，而不是只看到一句“正在创建”。
+        let tee = Arc::new(TeeSnapshotObserver {
+            first: observer,
+            second: progress as Arc<dyn SnapshotObserver>,
+        });
+        let result = self.snapshots.create(&request, cancel, tee.as_ref());
+        // 复制结束（成功/失败/取消）写回终态并撤销登记：列表刷新不应该再看到
+        // “正在创建”，控制通道也能查到这次工作台运行的结局。
+        reservation.complete(result.clone());
+        result
+    }
+
+    /// 重新校验一个完整快照。
+    fn snapshot_verify(
+        &self,
+        id: MachineId,
+        snapshot: SnapshotId,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotVerifyReport, ServiceError> {
+        self.snapshots
+            .verify(id, snapshot, cancel, observer.as_ref())
+    }
+
+    /// 同一瞬间的后台快照事实：当前运行 + 最近一次终态。
+    ///
+    /// 为什么不在 trait 里拆成两个方法：`running` 与 `last_run` 是同一张登记表的两个
+    /// 字段，分两次读会在“上一条结束、下一条受理”的窗口拼出两次不同运行的组合。
+    /// 管理器只暴露 `SnapshotRuns::observe` 的成对结果，UI 与控制通道共用同一条路径。
+    fn snapshot_observation(&self, id: MachineId) -> Result<SnapshotObservation, ServiceError> {
+        self.snapshot_runs.observe(id)
+    }
+
+    /// 受理一个后台快照任务并立即返回。
+    ///
+    /// 与 `snapshot_create` 共用同一个 `SnapshotService`：同机单飞、一致性门禁、
+    /// 空间与数量上限全部只实现一次，因此控制入口无法绕过工作台看到的规则。
+    ///  `client` 只用于撤销单个客户端时精确停止它自己的运行。
+    fn snapshot_start_task(
+        &self,
+        request: SnapshotCreateRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        // 为什么把登记也放进同一个临界区：只查不登记会留下一个窗口——快照这边
+        // 刚确认“没有安装任务”，安装那边就在两步之间完成自己的检查并登记，两边
+        // 各自都看到“对方不在”却同时开始。`start` 只做内存登记与线程创建，不碰
+        // 任何磁盘 I/O，因此可以安全地放在这把短锁里。
+        let _gate = self
+            .coordination
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.ensure_snapshot_source_quiet(request.machine_id)?;
+        self.snapshot_runs
+            .start(self.snapshots.clone(), request, client)
+    }
+
+    /// 控制入口取消：只取消同一客户端受理、且调用方刚观察到的那一条运行。
+    ///
+    /// 三个条件（来源、客户端、`task_id`）在登记表的同一把锁内核对，因此“观察 →
+    /// 取消”之间的任何交错都不会把取消落到下一次任务上。
+    fn snapshot_cancel_task(
+        &self,
+        id: MachineId,
+        expected: Option<SnapshotRunId>,
+        client: &str,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        self.snapshot_runs.cancel_control(id, expected, client)
+    }
+
+    /// 工作台取消：用户拥有这台机器，可以停止任何来源的运行。
+    fn snapshot_cancel_run(&self, id: MachineId) -> Result<SnapshotTaskStatus, ServiceError> {
+        self.snapshot_runs.cancel(id)
+    }
+
+    /// 策略级停止：禁用入口、用户接管、撤销授权时由控制通道调用。
+    fn snapshot_stop_control_runs(&self, client: Option<&str>) -> usize {
+        self.snapshot_runs.stop_control(client)
     }
 
     /// P17b：启动器与目录快照。代次在这里现读，不让视图缓存，所以重启前打开的

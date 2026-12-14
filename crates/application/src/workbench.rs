@@ -42,6 +42,10 @@ use crate::runtime::{
     DisklessCheckResult, MachineRuntimeStatus, RuntimeImportRequest, RuntimeInspection,
     RuntimeRegistration,
 };
+use crate::snapshot::{
+    SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotReadiness, SnapshotRunId, SnapshotTaskStatus, SnapshotVerifyReport,
+};
 use crate::{
     ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, ServiceErrorCode,
     StartResult, UpdateResult,
@@ -50,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use taovm_domain::{
     ClientHolder, ClientKind, HostPlatform, Machine, MachineId, MachineName, MachineSpec,
-    OperationId, RuntimeId,
+    OperationId, RuntimeId, SnapshotId,
 };
 
 /// Defaults from the reviewed interaction spec. They live here so the wizard,
@@ -1044,6 +1048,141 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// 停止来宾通道。不删除持久身份与配对记录；重新启动后可继续使用。
     fn guest_stop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    // ---- P21b 停机一致性快照 ---------------------------------------------------
+
+    /// 这台机器现在能不能创建停机一致性快照。只读：实现会尝试取得机器锁与
+    /// recovery 锁来**证明**空闲，随后立刻释放，不会阻止用户紧接着启动机器。
+    ///
+    /// 契约：事实收集失败或无法证明时必须返回 `ready=false` 加具名阻断项，不能
+    /// 因为一句探测错误就把按钮显示成可用。
+    fn snapshot_readiness(&self, id: MachineId) -> Result<SnapshotReadiness, ServiceError>;
+
+    /// 磁盘上的快照列表。实现只读清单与进度记录：损坏目录进 `issues`，不遮蔽
+    /// 其余快照，也不自动删除任何目录。重启后重新打开页面就靠这里恢复列表。
+    fn snapshot_library(&self, id: MachineId) -> Result<SnapshotLibrary, ServiceError>;
+
+    /// 创建快照。在后台执行器上调用，界面不得同步等待。
+    ///
+    /// 契约：
+    /// - 一致性无法证明时必须在写任何内容前返回 `SnapshotBlocked`；
+    /// - 快照内容是**独立复制**的新文件（不得是硬链接/符号链接），发布后只读；
+    /// - 取消与失败保留未完成目录，供 `retry_of` 显式重试；已发布的快照不可覆盖；
+    /// - 不写回、不移动、不删除源盘与安装介质。
+    fn snapshot_create(
+        &self,
+        request: SnapshotCreateRequest,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotEntry, ServiceError>;
+
+    /// 重新读取副本并核对摘要。不修改源盘，也不删除快照；不一致必须返回
+    /// `ok=false` 与具体问题，而不是删除或重建。
+    fn snapshot_verify(
+        &self,
+        id: MachineId,
+        snapshot: SnapshotId,
+        cancel: &CancelToken,
+        observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotVerifyReport, ServiceError>;
+
+    // ---- P21b 后台快照任务（CLI/MCP 控制通道用）--------------------------------
+    //
+    // 为什么这三个方法在同一个后端契约里：控制通道只持有一个
+    // `Arc<dyn WorkbenchBackend>`，而且启动与快照必须落到**同一个**管理器实例，
+    // 否则同一进程内的单飞与机器锁就不再是同一份事实。把任务入口另立一个对象会让
+    // “哪个后端在跑”变成可以由接线错误决定的事情。
+    //
+    // 所有权分三层，不要混：
+    // - **登记表**（管理器）：谁在复制、属于谁、到哪里了、上一条的结果是什么；
+    // - **取消令牌**（登记表里）：策略停止（接管/禁用/撤销）与显式取消都只是置位它；
+    // - **连接**（控制通道）：连接断开**不**收回任务，因为受理即完成了一次请求，
+    //   长任务的后续状态靠 `snapshot_list` 查询（计划 7.5：受理、执行成功、最终状态分开）。
+
+    /// 同一瞬间的后台快照事实：当前运行 + 最近一次终态。只读；没有任务时两项都为 `None`。
+    ///
+    /// **必须成对读取**：`running` 与 `last_run` 是同一条登记表的两个字段，分两次调用
+    /// 会在“上一条结束、下一条受理”之间拼出“第 2 次在跑 + 第 1 次失败”的假状态，
+    /// 而客户端靠 `task_id` 对齐受理与终态。实现必须在一次锁内取得两者（管理器用
+    /// `SnapshotRuns::observe`），不得在内部拆成两次查询再拼装。
+    ///
+    /// 与 `snapshot_library` 分开的理由：库是磁盘事实（重启后仍可读）；这里是本进程
+    /// 事实（重启后不存在）。两者混在一起会让“重启后的创建中”看起来像有个任务在跑。
+    fn snapshot_observation(&self, id: MachineId) -> Result<SnapshotObservation, ServiceError>;
+
+    /// 受理一个后台快照任务并立即返回。
+    ///
+    /// `client` 是发起这次受理的控制客户端标识（工作台路径传 `None`）。它只用于
+    /// **撤销单个客户端时精确停止它自己的运行**，不是授权凭据：能不能受理已经由握手
+    /// 与配对决定。
+    ///
+    /// 契约：返回只代表**已受理**，不代表复制已完成；本方法不得在调用线程上复制
+    /// 磁盘。拒绝（已有任务、安装会话进行中）必须与 `snapshot_create` 同一套错误码与
+    /// 文案，否则同一个阻断在不同入口会变成两种说法。受理之后的门禁失败不是拒绝，
+    /// 而是记在 `snapshot_observation.last` 里的失败终态。
+    fn snapshot_start_task(
+        &self,
+        request: SnapshotCreateRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let _ = (request, client);
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前实现不支持后台快照任务",
+        )
+        .with_hint("请在工作台的快照页创建；这个入口需要管理器提供后台任务"))
+    }
+
+    /// 控制入口取消：只允许取消**同一客户端受理、且调用方刚观察到的那一次**运行。
+    ///
+    /// 契约：实现必须在**同一把登记表锁内**同时核对三件事——来源是控制入口、
+    /// `client` 与受理时记录的客户端一致、当前 `task_id` 与 `expected` 一致；
+    /// 任一不符都拒绝，不设置任何取消令牌。`expected` 为 `None` 表示调用方观察到
+    /// “没有运行”，此时若已经有新运行登记也必须拒绝（不能拿旧观察取消下一次）。
+    ///
+    /// 为什么必须持有 `task_id`：只按机器取消会在“观察到 A、取消前 A 结束而 B
+    /// 受理”的交错里取消到 B。只按客户端还不够——同一客户端连续两次运行也会
+    /// 出现同样的交错。
+    ///
+    /// 只设置取消令牌，不等待、不强杀；已写入的暂存文件保留。工作台发起的任务
+    /// 不属于这里，实现必须拒绝而不是隔空取消用户的操作。
+    fn snapshot_cancel_task(
+        &self,
+        id: MachineId,
+        expected: Option<SnapshotRunId>,
+        client: &str,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let _ = (id, expected, client);
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前实现不支持后台快照任务",
+        )
+        .with_hint("请在工作台的快照页取消；这个入口需要管理器提供后台任务"))
+    }
+
+    /// 工作台取消：用户拥有这台机器，因此可以停止**任何来源**的运行。
+    ///
+    /// 为什么与控制入口分开：控制通道不能替用户取消用户自己的操作，而用户必须能
+    /// 一键停止 AI 正在做的复制（计划 7.4）。两个方法，两种所有权，不靠一个布尔参数
+    /// 让调用方“记得传对”。
+    fn snapshot_cancel_run(&self, id: MachineId) -> Result<SnapshotTaskStatus, ServiceError> {
+        let _ = id;
+        Err(ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            "当前实现不支持后台快照任务",
+        )
+        .with_hint("请在工作台的快照页取消"))
+    }
+
+    /// 策略级停止：取消控制入口受理的后台快照（`client` 为 `None` 时全部）。
+    ///
+    /// 谁调用：控制通道在**禁用入口、用户接管、撤销授权**时调用；连接断开**不**调用，
+    /// 因为受理已经完成，长任务应当继续并可被重新查询。返回被置位的运行数，供控制台
+    /// 说清“停了几件事”。
+    fn snapshot_stop_control_runs(&self, client: Option<&str>) -> usize {
+        let _ = client;
+        0
+    }
 
     /// P17b：一台虚拟机的启动器与目录快照。
     ///

@@ -68,7 +68,7 @@ pub use runtime::{
     ForwardRuleReport, LaunchFactory, ListenerOwner, ListenerOwnership, RUN_SESSION_FILE,
     RUN_SESSION_SCHEMA, RunConsole, RunExit, RunExitReason, RunLaunch, RunLaunchReport,
     RunObservation, RunPreflightSummary, RunRequest, RunSession, RunSessionPhase, RunSessionRecord,
-    RunStartFailure, RunState, RuntimeEngine, SessionEvidence,
+    RunStartFailure, RunState, RuntimeEngine, SessionEvidence, classify_run_permit,
 };
 pub use supervise::{
     DriveReport, PhaseOutcome, PhaseReport, SupervisorSettings, drive_until_settled,

@@ -1055,9 +1055,9 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 26 = P15b 的 16 项 + P16b 的 10 项屏幕/输入。这个数字是外部客户端实际看到的
-    // 目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 26, "{names:?}");
+    // 29 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照。这个数字是
+    // 外部客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
+    assert_eq!(names.len(), 29, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1086,6 +1086,10 @@ fn external_cli_and_mcp_flow() {
         "scroll",
         "key_press",
         "hotkey",
+        // P21c：停机一致性快照（只列/受理/取消）。
+        "snapshot_list",
+        "snapshot_create",
+        "snapshot_cancel",
     ] {
         assert!(
             names.contains(&expected),

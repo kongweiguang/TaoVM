@@ -1243,15 +1243,14 @@ impl Workbench {
         self.on_edit_config(id, window, cx);
     }
 
-    /// Open the snapshot limitation from a row menu. The page itself carries the
-    /// same explanation, so this is consistent from both entry points.
-    fn snapshot_limitation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_limitation(
-            "快照暂不可用",
-            "快照暂不可用。安装系统并配置运行环境后，才能创建或恢复快照。",
-            window,
-            cx,
-        );
+    /// 从右键菜单直接打开快照页。
+    ///
+    /// 为什么不再弹“快照暂不可用”：快照页现在有真实动作与真实门禁。菜单只需要
+    /// 把用户带到那里，由页面逐条说明缺什么，而不是用一个不可跳转的对话框
+    /// 把用户挡在外面。
+    fn open_snapshot_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = WorkspacePage::Machines;
+        self.set_tab(DetailTab::Snapshots, window, cx);
     }
 }
 
@@ -1443,7 +1442,7 @@ pub(super) fn machine_menu(
         )
         .item(
             PopupMenuItem::new("创建快照…").on_click(move |_, window, cx| {
-                let _ = snapshot_weak.update(cx, |this, cx| this.snapshot_limitation(window, cx));
+                let _ = snapshot_weak.update(cx, |this, cx| this.open_snapshot_page(window, cx));
             }),
         )
         .item(PopupMenuItem::new("重命名").on_click(move |_, window, cx| {

@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use uuid::Uuid;
 
 /// Windows 的 junction 与符号链接都带 reparse 属性；只检查 `is_symlink` 会漏掉
 /// junction，导致 P04 机器目录或 recovery 子目录被重定向到数据根之外。
@@ -147,6 +148,27 @@ pub fn read_json<T: DeserializeOwned>(path: &Path, max_bytes: u64) -> Result<T> 
     serde_json::from_slice(&raw).map_err(|e| Error::json(format!("parse {}", path.display()), &e))
 }
 
+/// 两个已打开的文件句柄是否指向同一个文件对象。
+///
+/// 只比较身份（Windows 卷序列号 + 文件索引，Unix 设备 + inode），不读内容；因此能
+/// 认出“硬链接指向同一份数据”这种**没有重解析属性**的情况。用句柄而不是路径比较，
+/// 是为了避免“检查完再按路径打开”之间被换掉的窗口。
+///
+/// 身份读不到时返回 `Err`：调用方必须 fail closed，不能把“不知道”当成“相互独立”。
+pub fn same_file_handles(left: &File, right: &File) -> Result<bool> {
+    let left = left
+        .try_clone()
+        .map_err(|error| Error::io("clone file handle for identity check", &error))?;
+    let right = right
+        .try_clone()
+        .map_err(|error| Error::io("clone file handle for identity check", &error))?;
+    let left = same_file::Handle::from_file(left)
+        .map_err(|error| Error::io("identify file object", &error))?;
+    let right = same_file::Handle::from_file(right)
+        .map_err(|error| Error::io("identify file object", &error))?;
+    Ok(left == right)
+}
+
 /// 用 `create_new` 写一个全新 JSON 文件；目标已存在时失败，绝不覆盖用户文件。
 pub fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let bytes = serialize_json(value)?;
@@ -170,6 +192,66 @@ pub fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         return Err(Error::io(format!("write {}", path.display()), &error));
     }
     Ok(())
+}
+
+/// 以“同目录唯一临时文件 → 冲刷并回读校验 → 不可覆盖发布”的方式新增一个 JSON 文件。
+///
+/// 为什么不直接对目标名 `create_new` 再写：那会让“文件存在”与“内容完整”之间存在
+/// 一个崩溃窗口，半截 JSON 会永久占住目标名（重试拒绝覆盖、列表又把它当现场）。
+/// 这里把 `create_new` 留在不可预测的临时名上，写入并 `sync_all` 后再从磁盘回读
+/// 比对字节；只有完全一致才用 `hard_link` 以**不替换**语义发布目标名。目标已存在
+/// 时失败并**保留原文件**；失败只清理本次自己创建的临时文件，不碰目录里任何
+/// 其它内容。
+pub fn write_json_publish_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serialize_json(value)?;
+    let parent = path.parent().ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidPath,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::new(ErrorCode::InvalidPath, "target has no file name"))?;
+    let temp = parent.join(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| Error::io(format!("create {}", temp.display()), &error))?;
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(Error::io(format!("write {}", temp.display()), &error));
+    }
+    drop(file);
+    let read_back = match fs::read(&temp) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            return Err(Error::io(format!("verify {}", temp.display()), &error));
+        }
+    };
+    if read_back != bytes {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::new(
+            ErrorCode::Io,
+            format!("{} was not written completely", temp.display()),
+        )
+        .with_remediation("keep the directory and retry; the temporary file was removed"));
+    }
+    // `hard_link` 在目标已存在时失败，因此天然不可覆盖；它也不要求目标名先不存在。
+    let published = fs::hard_link(&temp, path);
+    let _ = fs::remove_file(&temp);
+    match published {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::new(
+            ErrorCode::PathConflict,
+            format!("refusing to overwrite {}", path.display()),
+        )),
+        Err(error) => Err(Error::io(format!("publish {}", path.display()), &error)),
+    }
 }
 
 /// 原子替换一个由本组件拥有的 JSON 文件。调用方必须先读取旧文件并核对机器 ID，
@@ -491,6 +573,31 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::PathConflict);
         let raw = fs::read_to_string(&path).expect("read original");
         assert!(raw.contains("\"value\": 1"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 发布新文件：先在同目录唯一临时文件写完并回读校验，再以不替换方式发布。
+    ///
+    /// 两个断言缺一不可：成功路径不留下临时文件；目标已存在时失败且原内容一字不改。
+    #[test]
+    fn publish_new_is_atomic_and_refuses_existing_file() {
+        let dir = unique_temp_dir();
+        let path = dir.join("manifest.json");
+        write_json_publish_new(&path, &serde_json::json!({"value": 1})).expect("publish");
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"value\": 1"));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary file must be removed");
+
+        let error = write_json_publish_new(&path, &serde_json::json!({"value": 2}))
+            .expect_err("must not overwrite");
+        assert_eq!(error.code(), ErrorCode::PathConflict);
+        let raw = fs::read_to_string(&path).expect("read original");
+        assert!(raw.contains("\"value\": 1"), "{raw}");
         let _ = fs::remove_dir_all(&dir);
     }
 

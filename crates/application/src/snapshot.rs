@@ -1,0 +1,1799 @@
+// @author kongweiguang
+
+//! P21b 停机一致性快照：来源验证、创建、列举与校验。
+//!
+//! 本模块只放**策略与契约**，不碰文件：
+//! - 什么算“可以拍快照”的一致性事实（[`QuiescenceFacts`] → [`evaluate_quiescence`]）；
+//! - 界面与 CLI/MCP 共用的稳定类型（列表项、进度、校验报告）；
+//! - 适配器端口 [`SnapshotWorkspace`]：真正的复制、校验和清单读写由装配层实现；
+//! - [`SnapshotService`]：同进程单飞（一台机器同时最多一个快照任务）＋错误分类。
+//!
+//! 为什么一致性判定放在应用层而不是适配器里：它是一组**业务规则**（机器必须停机、
+//! 没有未确认的安装/运行进程、机器锁与恢复目录锁都必须取得）。规则用纯函数表达
+//! 就能在没有磁盘、没有进程表的测试里穷举；适配器只负责收集事实（[`QuiescenceFacts`]），
+//! 不允许自行决定“大概没问题就继续”。
+//!
+//! 边界（本阶段刻意不做）：
+//! - 不做恢复、覆盖、删除、克隆；本模块不提供任何写回源盘或改写已有快照的入口。
+//! - 不删除任何已发布快照；失败/取消只留下可重试的未完成目录，由用户显式重试。
+//! - 不把密钥、来宾配对身份、共享目录和活动会话写进快照清单。
+
+use crate::cancel::CancelToken;
+use crate::error::{ServiceError, ServiceErrorCode};
+use crate::ports::Clock;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use taovm_domain::{LifecycleState, MachineId, SnapshotId, Timestamp};
+
+/// 快照清单的 schema 版本；字段含义变化必须递增，旧版本按不兼容处理。
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+/// 用户可输入的快照名称上限（Unicode 标量）。目录名与清单都受它约束。
+pub const SNAPSHOT_LABEL_MAX_CHARS: usize = 60;
+
+/// 条目/终态说明文本的上限（Unicode 标量）。
+///
+/// 为什么需要：这些文本可能来自磁盘上的进度记录（不可信），一个手写的超长字符串
+/// 会拖垮界面与前缀脱敏的成本。适配器在构造条目时就截断，结构化类别另走
+/// [`SnapshotEntryIssue`]，所以截断不会丢掉可分支的信息。
+pub const SNAPSHOT_ISSUE_TEXT_MAX_CHARS: usize = 200;
+
+/// 同一台机器最多保留的快照数量。
+///
+/// 为什么需要这个上限：本阶段没有删除入口，快照只会增加、不会减少；一个不带上限的
+/// “创建”按钮最终会把卷写满，而写满后连安装与运行都会失败。到达上限时明确拒绝，
+/// 并由用户自行处理，而不是拷到一半再报空间不足。
+pub const MAX_SNAPSHOTS_PER_MACHINE: usize = 16;
+
+/// 全机同时运行的快照任务上限。
+///
+/// 为什么不是无限并发：每台机器同时只允许一个快照（见 `SnapshotService`），但多台
+/// 机器可以同时发起。每份副本都是一次整盘顺序读写，并发超过这个数会让所有任务都
+/// 变慢，并让空间门禁的读数互相踩踏。超出时返回可重试的“有一批快照正在跑”。
+pub const MAX_CONCURRENT_SNAPSHOT_TASKS: usize = 2;
+
+/// 快照的持久化状态。
+///
+/// `Creating` 只在写到磁盘后被读到一次的情况下出现：它代表“目录已建立、内容还没
+/// 发布”。客户端崩溃后这个状态就是断点证据，不能当成完整快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotState {
+    /// 正在复制/校验：磁盘上有未完成内容。
+    Creating,
+    /// 内容、清单与校验和都已发布。
+    Complete,
+    /// 上一次尝试失败；未完成内容保留，可显式重试。
+    Failed,
+    /// 用户取消；未完成内容保留，可显式重试。
+    Cancelled,
+}
+
+impl SnapshotState {
+    /// 稳定的持久化与日志文本；界面文案另走 [`Self::label`]。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Creating => "creating",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// 界面文案；不参与持久化分支。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Creating => "创建中",
+            Self::Complete => "已完成",
+            Self::Failed => "创建失败",
+            Self::Cancelled => "已取消",
+        }
+    }
+
+    /// 只有 `Complete` 才能被后续阶段当作可恢复的基线。
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    /// 未完成且内容仍在磁盘上：用户可以显式重试同一个目录。
+    pub const fn is_retriable(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled | Self::Creating)
+    }
+}
+
+/// 创建进度的阶段。阶段切换由适配器在真正的边界上报，不做时间插值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotPhase {
+    /// 取得锁、核对来源：还没有写任何快照内容。
+    Preparing,
+    /// 只读扫一遍来源：算出精确写入量与整份内容摘要，用于在写任何字节之前
+    /// 判定空间是否足够（只跳过空间门禁的流式复制会写满卷）。
+    Planning,
+    /// 复制磁盘与固件变量，同时计算整份内容的 SHA-256。
+    Copying,
+    /// 重新读取副本并逐字节与清单核对。
+    Verifying,
+    /// 原子发布清单与终态。
+    Publishing,
+}
+
+impl SnapshotPhase {
+    /// 界面文案；与持久化无关。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "核对来源",
+            Self::Planning => "估算空间",
+            Self::Copying => "复制内容",
+            Self::Verifying => "校验副本",
+            Self::Publishing => "发布清单",
+        }
+    }
+
+    /// 稳定文本，用于诊断与 MCP 输出。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Planning => "planning",
+            Self::Copying => "copying",
+            Self::Verifying => "verifying",
+            Self::Publishing => "publishing",
+        }
+    }
+}
+
+/// 一次快照任务的进度。`bytes_total` 为 0 表示还在准备阶段（总量未知）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotProgress {
+    pub phase: SnapshotPhase,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// 真正写到副本上的字节；与 `bytes_done` 的差值就是被保留的稀疏洞。
+    pub written_bytes: u64,
+}
+
+impl SnapshotProgress {
+    /// 只含阶段的初始进度，用于“刚受理”的第一帧。
+    pub const fn starting(phase: SnapshotPhase) -> Self {
+        Self {
+            phase,
+            bytes_done: 0,
+            bytes_total: 0,
+            written_bytes: 0,
+        }
+    }
+
+    /// 进度比例；总量未知或已超出时按 0..=1 截断，不产生除零。
+    pub fn fraction(self) -> f32 {
+        if self.bytes_total == 0 {
+            return 0.;
+        }
+        let ratio = self.bytes_done as f64 / self.bytes_total as f64;
+        ratio.clamp(0., 1.) as f32
+    }
+}
+
+/// 后台执行时向界面推送轻量进度；实现必须快速返回，不能做磁盘/哈希/等待。
+pub trait SnapshotObserver: Send + Sync {
+    fn observe(&self, progress: SnapshotProgress);
+}
+
+/// 不渲染进度的调用方（测试/MCP）使用的空实现。
+pub struct NoopSnapshotObserver;
+
+impl SnapshotObserver for NoopSnapshotObserver {
+    /// 空实现：不保存任何状态，也不产生 I/O。
+    fn observe(&self, _progress: SnapshotProgress) {}
+}
+
+/// 列表里某个快照目录为什么不能当作完整快照。
+///
+/// 这类问题必须随列表一起返回，而不是只写日志：重启后用户看到的应该是“损坏/
+/// 未完成”而不是“快照消失了”，也不允许默默把它当完整的。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotIssue {
+    /// 快照目录名（可能是一个无法解析的标识），用于定位，不做路径拼接。
+    pub name: String,
+    /// 稳定问题码；界面按码决定是否提供重试。
+    pub code: String,
+    pub message: String,
+}
+
+impl SnapshotIssue {
+    /// 构造时校验码不为空，避免出现无法分支的“未知问题”。
+    pub fn new(
+        name: impl Into<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// 条目“问题”的**结构化类别**。
+///
+/// 为什么需要它：`issue` 文本可能来自磁盘上不可信的进度记录（本机用户可手改），
+/// 而结构化的类别只能由**已校验的类型事实**推出（状态、阶段、文件检查结果）。
+/// 对外输出时先给类别，再给限长且经脱敏的文本，调用方分支不用解析中文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SnapshotEntryIssue {
+    /// 副本文件缺失。
+    CopyMissing,
+    /// 副本是链接或重解析点。
+    CopyLinked,
+    /// 副本被（Unix）硬链接共享，不是独立副本。
+    CopyShared,
+    /// 副本长度与清单不一致。
+    CopyLength,
+    /// 副本属性读不出来。
+    CopyUnreadable,
+    /// 未完成条目：上一次尝试已取消。
+    AttemptCancelled,
+    /// 未完成条目：上一次尝试失败。
+    AttemptFailed,
+    /// 未完成条目：上一次尝试停在“创建中”（客户端崩溃或进程退出）。
+    AttemptCreating,
+}
+
+impl SnapshotEntryIssue {
+    /// 稳定编码，脚本与界面按它分支，不解析文本。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CopyMissing => "TAOVM_SNAPSHOT_COPY_MISSING",
+            Self::CopyLinked => "TAOVM_SNAPSHOT_COPY_LINKED",
+            Self::CopyShared => "TAOVM_SNAPSHOT_COPY_SHARED",
+            Self::CopyLength => "TAOVM_SNAPSHOT_COPY_LENGTH",
+            Self::CopyUnreadable => "TAOVM_SNAPSHOT_COPY_UNREADABLE",
+            Self::AttemptCancelled => "TAOVM_SNAPSHOT_ATTEMPT_CANCELLED",
+            Self::AttemptFailed => "TAOVM_SNAPSHOT_ATTEMPT_FAILED",
+            Self::AttemptCreating => "TAOVM_SNAPSHOT_ATTEMPT_CREATING",
+        }
+    }
+
+    /// 未完成条目按尝试状态取类别；完整的清单条目不会用到它。
+    pub const fn from_attempt_state(state: SnapshotState) -> Self {
+        match state {
+            SnapshotState::Cancelled => Self::AttemptCancelled,
+            SnapshotState::Creating => Self::AttemptCreating,
+            SnapshotState::Failed | SnapshotState::Complete => Self::AttemptFailed,
+        }
+    }
+}
+
+/// 一个可展示的快照条目。
+///
+/// 字段全部来自磁盘上的清单/校验结果，**不是**内存里的期望值：重启后列表读到的
+/// 就是重新打开工作台后看到的内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    pub id: SnapshotId,
+    pub machine_id: MachineId,
+    pub label: String,
+    pub state: SnapshotState,
+    pub attempt: u32,
+    pub schema_version: u32,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// 源系统盘的逻辑大小；稀疏洞也算在内。
+    pub disk_bytes: u64,
+    /// 实际写入副本的字节数；小于 `disk_bytes` 说明保留了稀疏洞。
+    pub stored_bytes: u64,
+    /// 整份副本内容的 SHA-256（稀疏洞按全零计入），完整快照才有值。
+    pub checksum_sha256: Option<String>,
+    /// 副本文件名（机器相对），用于诊断，不含绝对路径。
+    pub disk_name: Option<String>,
+    /// 最近一次显式校验结果；`None` 表示创建后还没再次校验。
+    pub verified_at: Option<Timestamp>,
+    pub verify_ok: Option<bool>,
+    /// 结构化的问题类别：由已校验的类型事实推出，可直接分支。
+    pub issue_kind: Option<SnapshotEntryIssue>,
+    /// 未完成/损坏原因；完整且已校验的快照为 `None`。
+    ///
+    /// 文本可能来自磁盘（不可信），因此适配器会先截断到
+    /// [`SNAPSHOT_ISSUE_TEXT_MAX_CHARS`]；控制通道出口还会再脱敏一次。
+    pub issue: Option<String>,
+    /// 发布已成功、但后续辅助步骤失败时的告警（例如进度记录未能写回、清单未能
+    /// 回读校验）。它不影响 `is_usable()`：副本与清单已经提交，重复创建只会多写
+    /// 一份。界面与 CLI 提示用户“已创建，建议校验”，而不是把成功报成失败。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl SnapshotEntry {
+    /// 只有“已完成且没有损坏提示”的条目才对后续阶段可用。
+    pub fn is_usable(&self) -> bool {
+        self.state.is_complete() && self.issue.is_none()
+    }
+
+    /// 界面是否应提供“重试”：未完成的目录可以显式重来，已发布的不可覆盖。
+    pub fn can_retry(&self) -> bool {
+        self.state.is_retriable()
+    }
+}
+
+/// 一台机器的快照列表与目录问题。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotLibrary {
+    pub entries: Vec<SnapshotEntry>,
+    /// 无法解析的目录或清单；与 `entries` 分开，避免一条坏目录遮蔽其余快照。
+    pub issues: Vec<SnapshotIssue>,
+}
+
+impl SnapshotLibrary {
+    /// 完成数量只用于界面摘要，不参与任何门禁判定。
+    pub fn complete_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.is_usable())
+            .count()
+    }
+}
+
+/// 一致性门禁的事实来源分类。
+///
+/// 这些枚举来自适配器对磁盘/进程表的只读读取，应用层只做判断。把“证明了什么”
+/// 与“据此能不能拍快照”分开，是为了让一个未知事实永远不会被当成好消息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallProcessFact {
+    /// 安装记录里没有活动进程。
+    Clear,
+    /// 记录过安装进程，且已可靠证明退出（PID 不在或启动时间不同）。
+    Exited { detail: String },
+    /// 记录过的安装进程仍被证明存活，或启动许可已写但没有 ACK。
+    Active { detail: String },
+    /// 无法证明：进程表不可读、身份字段缺失、记录自相矛盾。
+    Unknown { detail: String },
+}
+
+impl InstallProcessFact {
+    /// 只有“没有活动进程”和“可靠证明已退出”才算安装侧干净。
+    pub fn is_quiesced(&self) -> bool {
+        matches!(self, Self::Clear | Self::Exited { .. })
+    }
+
+    /// 面向用户的说明；界面直接展示，不自行解释枚举。
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Clear => None,
+            Self::Exited { detail } | Self::Active { detail } | Self::Unknown { detail } => {
+                Some(detail)
+            }
+        }
+    }
+}
+
+/// 正常运行许可（`run-session.json`）的只读分类。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPermitFact {
+    /// 没有运行许可文件：P10 的启动在写许可之前不会 spawn 进程。
+    Absent,
+    /// 许可记录的过程已可靠退出。
+    Exited { detail: String },
+    /// 许可记录的进程仍被证明存活（含“已退出但进程还活着”的矛盾记录）。
+    Live { detail: String },
+    /// 许可已写但没有进程身份。
+    Launching { detail: String },
+    /// 许可读不出来（损坏、schema 不符、身份不符）。
+    Unreadable { detail: String },
+}
+
+impl RunPermitFact {
+    /// 只有“从来没有运行许可”和“已可靠证明退出”允许复制系统盘。
+    pub fn is_quiesced(&self) -> bool {
+        matches!(self, Self::Absent | Self::Exited { .. })
+    }
+
+    /// 面向用户的说明。
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Absent => None,
+            Self::Exited { detail }
+            | Self::Live { detail }
+            | Self::Launching { detail }
+            | Self::Unreadable { detail } => Some(detail),
+        }
+    }
+}
+
+/// 安装状态的只读事实。
+///
+/// 三态而不是一个 `bool`：“还没装”与“安装记录读不出来”对用户意味着不同的下一步，
+/// 也都不允许拍快照，但错误必须能说清是哪一种。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallStateFact {
+    /// 安装确实到达 `Ready`，系统盘可作为来源。
+    Ready,
+    /// 从未开始安装：机器目录里没有 `recovery/`。
+    NotStarted,
+    /// 已开始准备/安装，但尚未到达 `Ready`（含失败/取消/准备中断）。
+    Incomplete,
+    /// 安装记录已就绪，但系统盘文件缺失（被删除或不在原路径）。
+    InstalledDiskMissing,
+    /// 安装记录无法核对；`reason` 是稳定分类，不含底层错误文本或路径。
+    Unreadable { reason: InstallUnreadableReason },
+}
+
+/// 安装记录无法核对时的稳定分类。
+///
+/// 为什么不让适配器直接传 `detail`：底层错误会带 `stat`、绝对路径与 `os error`，
+/// 直接显示在快照页既不可执行也会泄露宿主目录。分类由适配器判定，文案由应用层
+/// 统一给出；原始诊断只留在本地日志/测试里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallUnreadableReason {
+    /// 没有权限读取恢复目录或安装记录。
+    PermissionDenied,
+    /// 记录损坏、schema 不符、链接/非普通文件等。
+    Corrupt,
+    /// 记录属于另一台机器，或系统盘身份与记录不符。
+    IdentityMismatch,
+    /// 其他无法归类的读取失败。
+    Unknown,
+}
+
+impl InstallStateFact {
+    /// 只有到达 `Ready` 才算装好了。
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+/// recovery 目录排它锁的只读事实。
+///
+/// 不能用“没拿到锁”一概而论：目录还不存在（从未安装）、被别的会话持有、
+/// 权限不够、锁文件缺失/损坏是四种不同的下一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryLockFact {
+    /// 本次成功取得排它锁。
+    Held,
+    /// `recovery/` 尚未建立（从未开始安装/准备）。
+    Absent,
+    /// 另一会话持有排它锁。
+    Busy,
+    /// 没有权限访问恢复目录或锁文件。
+    PermissionDenied,
+    /// 锁文件缺失、是链接/非普通文件或其他无法归类的读取失败。
+    Unreadable,
+}
+
+/// 拍快照前必须同时成立的事实。
+///
+/// 顺序即优先级：安装 → 机器状态 → 锁 → 安装进程 → 运行许可。所有事实都是
+/// 只读得到的，构造它不产生任何写操作。安装未就绪时由 [`evaluate_quiescence`]
+/// 直接返回单一安装阻断，不再叠加锁/进程信息（那些此时没有证据意义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuiescenceFacts {
+    /// P04 每机 OS 排它锁是否已取得（跨进程生命周期所有权）。
+    pub machine_lock_held: bool,
+    /// recovery 目录排它锁的只读事实。
+    pub recovery_lock: RecoveryLockFact,
+    pub machine_state: LifecycleState,
+    /// 安装是否确实到达 `Ready`（含“从未开始/未完成/缺盘/无法核对”）。
+    pub install: InstallStateFact,
+    pub install_process: InstallProcessFact,
+    pub run_permit: RunPermitFact,
+}
+
+/// 阻断项的稳定编码。界面按码分支，不解析消息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SnapshotBlockerCode {
+    /// 另一进程/会话持有机器锁。
+    MachineBusy,
+    /// 安装或运行会话持有 recovery 锁。
+    RecoveryBusy,
+    /// 机器在运行、暂停或处于意图态。
+    MachineActive,
+    /// 客户端重启后状态还没被权威观测确认。
+    MachineUnconfirmed,
+    /// 还没有完成安装（没有可快照的系统盘）。
+    NotInstalled,
+    /// 安装记录已就绪，但系统盘文件缺失。
+    InstallDiskMissing,
+    /// 安装记录存在但无法核对（权限/损坏/身份不符）。
+    InstallUnreadable,
+    /// recovery 锁无法取得（权限/缺失/损坏），不是“被占用”。
+    RecoveryUnreadable,
+    /// 机器操作锁存在但无法取得（权限/IO），不是“被占用”。
+    MachineLockUnreadable,
+    /// 安装阶段的进程仍可能占用系统盘。
+    InstallProcessActive,
+    /// 运行许可无法证明进程已退出。
+    RunSessionUnconfirmed,
+}
+
+impl SnapshotBlockerCode {
+    /// 稳定编码文本，用于诊断、MCP 与界面分支。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MachineBusy => "TAOVM_SNAPSHOT_MACHINE_BUSY",
+            Self::RecoveryBusy => "TAOVM_SNAPSHOT_RECOVERY_BUSY",
+            Self::MachineActive => "TAOVM_SNAPSHOT_MACHINE_ACTIVE",
+            Self::MachineUnconfirmed => "TAOVM_SNAPSHOT_MACHINE_UNCONFIRMED",
+            Self::NotInstalled => "TAOVM_SNAPSHOT_NOT_INSTALLED",
+            Self::InstallDiskMissing => "TAOVM_SNAPSHOT_INSTALL_DISK_MISSING",
+            Self::InstallUnreadable => "TAOVM_SNAPSHOT_INSTALL_UNREADABLE",
+            Self::RecoveryUnreadable => "TAOVM_SNAPSHOT_RECOVERY_UNREADABLE",
+            Self::MachineLockUnreadable => "TAOVM_SNAPSHOT_MACHINE_LOCK_UNREADABLE",
+            Self::InstallProcessActive => "TAOVM_SNAPSHOT_INSTALL_PROCESS_ACTIVE",
+            Self::RunSessionUnconfirmed => "TAOVM_SNAPSHOT_RUN_UNCONFIRMED",
+        }
+    }
+}
+
+/// 一个阻断项：稳定码 + 具体原因 + 可执行的下一步。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotBlocker {
+    pub code: SnapshotBlockerCode,
+    pub message: String,
+    pub hint: String,
+}
+
+impl SnapshotBlocker {
+    /// 每个阻断项都必须带下一步；只报“不能做”会让用户无处可去。
+    pub fn new(
+        code: SnapshotBlockerCode,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: hint.into(),
+        }
+    }
+}
+
+/// 一次性一致性判定结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotReadiness {
+    /// 只有 `blockers` 为空才为 true；不存在“带警告也可以创建”的路径。
+    pub ready: bool,
+    pub blockers: Vec<SnapshotBlocker>,
+    /// 已核对通过的证据文本（机器、阶段、锁、进程事实），用于展示与诊断。
+    pub evidence: Vec<String>,
+}
+
+impl SnapshotReadiness {
+    /// 阻断项的合并说明，界面在按钮旁显示第一行。
+    pub fn summary(&self) -> Option<&SnapshotBlocker> {
+        self.blockers.first()
+    }
+}
+
+/// 纯函数一致性判定。
+///
+/// 为什么把规则写成穷举而不是 `if let` 链：每种“不知道”都必须落到一个具名阻断
+/// 项，漏掉任何一种就会退化成“大概没问题”。所有事实同时收集，界面能一次看到
+/// 全部要处理的问题，而不是改一个再发现下一个。
+pub fn evaluate_quiescence(facts: &QuiescenceFacts) -> SnapshotReadiness {
+    let mut blockers = Vec::new();
+    let mut evidence = Vec::new();
+
+    // 安装未就绪时只返回一个安装阻断：锁/进程在这个阶段没有可证明的对象，
+    // 叠加“恢复目录被占用”之类的结论只会误导用户。缺少证据仍然 ready=false。
+    if !facts.install.is_ready() {
+        let blocker = match &facts.install {
+            InstallStateFact::Ready => unreachable!("checked above"),
+            InstallStateFact::NotStarted => SnapshotBlocker::new(
+                SnapshotBlockerCode::NotInstalled,
+                "这台机器还没有安装系统",
+                "先完成全新安装，并在关机后回来创建快照",
+            ),
+            InstallStateFact::Incomplete => SnapshotBlocker::new(
+                SnapshotBlockerCode::NotInstalled,
+                "这台机器的安装/恢复还没有完成",
+                "回到安装页面完成或重试安装；完成并关机后再创建快照",
+            ),
+            InstallStateFact::InstalledDiskMissing => SnapshotBlocker::new(
+                SnapshotBlockerCode::InstallDiskMissing,
+                "安装记录已就绪，但系统盘文件缺失",
+                "先重新准备或恢复系统盘；TaoVM 不会从缺失的磁盘创建快照",
+            ),
+            InstallStateFact::Unreadable { reason } => {
+                let (message, hint) = match reason {
+                    InstallUnreadableReason::PermissionDenied => (
+                        "没有权限读取这台机器的安装记录",
+                        "检查数据目录的访问权限后刷新；不要删除或重建安装记录",
+                    ),
+                    InstallUnreadableReason::Corrupt => (
+                        "安装记录已损坏，无法核对",
+                        "保留现场并回到安装页面重新准备；不要手工编辑状态文件",
+                    ),
+                    InstallUnreadableReason::IdentityMismatch => (
+                        "安装记录不属于这台机器，或系统盘身份与记录不符",
+                        "检查是否复制或替换了机器目录；确认来源后重新准备安装",
+                    ),
+                    InstallUnreadableReason::Unknown => (
+                        "无法核对这台机器的安装记录",
+                        "先刷新状态；仍然失败时保留现场并重新准备安装",
+                    ),
+                };
+                SnapshotBlocker::new(SnapshotBlockerCode::InstallUnreadable, message, hint)
+            }
+        };
+        return SnapshotReadiness {
+            ready: false,
+            blockers: vec![blocker],
+            evidence: Vec::new(),
+        };
+    }
+    evidence.push("安装已到达就绪，系统盘可用作快照来源".to_owned());
+
+    match facts.machine_state {
+        LifecycleState::Stopped | LifecycleState::Crashed => {
+            evidence.push(format!("机器状态：{}", facts.machine_state.label()));
+        }
+        LifecycleState::Unknown => blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::MachineUnconfirmed,
+            "重开工作台后这台机器的状态还没有被权威观测确认",
+            "先在机器页刷新状态，确认进程确实已退出；不确定时不复制系统盘",
+        )),
+        LifecycleState::Starting
+        | LifecycleState::Pausing
+        | LifecycleState::Resuming
+        | LifecycleState::Stopping => blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::MachineActive,
+            format!(
+                "机器正在执行生命周期操作（{}），此刻无法证明系统盘静止",
+                facts.machine_state.label()
+            ),
+            "等这次操作结算成已关机或异常退出后再创建快照",
+        )),
+        LifecycleState::Running | LifecycleState::Paused => blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::MachineActive,
+            format!("机器{}，来宾可能正在写系统盘", facts.machine_state.label()),
+            "先正常关机；本阶段只做停机一致性快照，不做运行中快照",
+        )),
+    }
+
+    if facts.machine_lock_held {
+        evidence.push("已取得这台机器的 OS 排它锁".to_owned());
+    } else {
+        blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::MachineBusy,
+            "另一进程或本进程的运行会话仍持有这台机器的操作锁",
+            "等启动/停止/安装等操作结束后再创建快照；不要在有活动会话时复制系统盘",
+        ));
+    }
+    match facts.recovery_lock {
+        RecoveryLockFact::Held => evidence.push("已取得 recovery 目录排它锁".to_owned()),
+        RecoveryLockFact::Busy => blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::RecoveryBusy,
+            "安装/恢复或正常运行会话仍占用这台机器的恢复目录",
+            "先正常关机并等待安装任务结束；恢复目录被占用时无法证明系统盘空闲",
+        )),
+        RecoveryLockFact::PermissionDenied => blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::RecoveryUnreadable,
+            "没有权限访问这台机器的恢复目录锁",
+            "检查数据目录的访问权限后刷新；不要删除或重建锁文件",
+        )),
+        RecoveryLockFact::Absent | RecoveryLockFact::Unreadable => {
+            blockers.push(SnapshotBlocker::new(
+                SnapshotBlockerCode::RecoveryUnreadable,
+                "恢复目录的锁文件缺失或不可读，无法证明系统盘空闲",
+                "保留现场；回到安装/运行页确认任务已结束，不要手工创建锁文件",
+            ))
+        }
+    }
+
+    if facts.install_process.is_quiesced() {
+        if let Some(detail) = facts.install_process.detail() {
+            evidence.push(format!("安装进程：{detail}"));
+        }
+    } else {
+        blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::InstallProcessActive,
+            facts
+                .install_process
+                .detail()
+                .unwrap_or("安装记录里的进程仍可能占用系统盘")
+                .to_owned(),
+            "在系统中确认该 QEMU 已退出后刷新状态；TaoVM 不会按 PID 结束进程",
+        ));
+    }
+
+    if facts.run_permit.is_quiesced() {
+        match facts.run_permit.detail() {
+            Some(detail) => evidence.push(format!("运行许可：{detail}")),
+            None => evidence.push("没有未结束的运行许可".to_owned()),
+        }
+    } else {
+        blockers.push(SnapshotBlocker::new(
+            SnapshotBlockerCode::RunSessionUnconfirmed,
+            facts
+                .run_permit
+                .detail()
+                .unwrap_or("运行许可无法证明进程已退出")
+                .to_owned(),
+            "先关闭该 QEMU，或在机器右键菜单确认后写入退出证据，再创建快照",
+        ));
+    }
+
+    SnapshotReadiness {
+        ready: blockers.is_empty(),
+        blockers,
+        evidence,
+    }
+}
+
+/// 创建请求。
+///
+/// `retry_of` 只指向**未完成**的快照目录：重试复用同一个目录并重新写内容，已发布
+/// 的完整快照永远不会被覆盖（本阶段没有任何覆盖入口）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotCreateRequest {
+    pub machine_id: MachineId,
+    /// 用户输入的名称；`None` 表示由适配器生成默认名称。
+    pub label: Option<String>,
+    pub retry_of: Option<SnapshotId>,
+}
+
+impl SnapshotCreateRequest {
+    /// 新快照请求。
+    pub fn new(machine_id: MachineId) -> Self {
+        Self {
+            machine_id,
+            label: None,
+            retry_of: None,
+        }
+    }
+
+    /// 带名称的请求；名称在适配器里再做规范化与长度校验。
+    pub fn with_label(machine_id: MachineId, label: impl Into<String>) -> Self {
+        Self {
+            machine_id,
+            label: Some(label.into()),
+            retry_of: None,
+        }
+    }
+
+    /// 重试一个未完成快照：目录沿用，内容重写。
+    pub fn retry(machine_id: MachineId, id: SnapshotId, label: impl Into<String>) -> Self {
+        Self {
+            machine_id,
+            label: Some(label.into()),
+            retry_of: Some(id),
+        }
+    }
+}
+
+/// 显式校验的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotVerifyReport {
+    pub machine_id: MachineId,
+    pub id: SnapshotId,
+    /// 与清单记录的摘要逐字节相符时为 true；任何不一致都必须为 false。
+    pub ok: bool,
+    pub checked_bytes: u64,
+    pub checksum_sha256: Option<String>,
+    pub verified_at: Timestamp,
+    /// 不一致/无法读取的具体项；`ok=true` 时为空。
+    pub issues: Vec<String>,
+}
+
+/// 一次运行由哪个入口发起。
+///
+/// 为什么需要区分：工作台发起的复制是用户正在看的操作，控制通道不能隔空取消它；
+/// 而“这台机器正在拍快照”这个事实对所有入口都是同一个。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotOrigin {
+    /// 工作台（桌面）前台动作，用户直接看着进度。
+    Desktop,
+    /// CLI / MCP 受理的后台任务。
+    Control,
+}
+
+impl SnapshotOrigin {
+    /// 稳定的诊断文本；不参与持久化。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Control => "control",
+        }
+    }
+}
+
+/// 一次已结束的运行是成功还是失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotRunState {
+    /// 清单已发布，条目可在快照库里查到。
+    Succeeded,
+    /// 没成功：一致性/空间/数量门禁拒绝，或复制中失败/取消。
+    Failed,
+}
+
+impl SnapshotRunState {
+    /// 稳定的对外文本（控制通道）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// 界面与人类输出文案。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Succeeded => "已成功",
+            Self::Failed => "未成功",
+        }
+    }
+}
+
+/// 最近一次后台快照运行的**终态**事实。
+///
+/// 为什么需要它：控制入口受理后立即返回，客户端必须能区分“已受理”“正在跑”“最终结果”。
+/// 复制阶段的结果同时写在磁盘清单/进度记录里（那是持久事实）；而一致性、空间、数量
+/// 门禁的拒绝发生在写任何字节之前——本轮刻意不为被拒绝的尝试创建空快照目录——因此
+/// 这类结果只能作为**本进程**事实报告，并在文档里明说它不跨重启。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRunOutcome {
+    /// 与受理时返回的 `task_id` 相同。登记表在开始新一次运行时清掉上一条终态，
+    /// 因此 `running` 与 `last_run` 不会同时描述两次不同的运行。
+    pub task_id: SnapshotRunId,
+    pub machine_id: MachineId,
+    pub origin: SnapshotOrigin,
+    pub label: Option<String>,
+    pub state: SnapshotRunState,
+    /// 成功时是发布出来的快照标识。
+    pub snapshot_id: Option<SnapshotId>,
+    /// 运行结束时所在的阶段；门禁拒绝时为 `Preparing`。
+    pub phase: SnapshotPhase,
+    /// 失败时的稳定错误码（`ServiceErrorCode::as_str`）。
+    pub code: Option<String>,
+    /// 失败时的用户文案与下一步；本地存储的是原始事实，外发时由控制边界再脱敏一次。
+    pub message: Option<String>,
+    pub hint: Option<String>,
+    /// 是否由取消（用户/AI/接管等策略停止）所致。
+    pub cancel_requested: bool,
+    pub started_at: Timestamp,
+    pub finished_at: Timestamp,
+}
+
+impl SnapshotRunOutcome {
+    /// 成功：条目来自适配器写回的清单，不重新拼一个“期望值”。
+    pub fn succeeded(
+        task_id: SnapshotRunId,
+        entry: &SnapshotEntry,
+        origin: SnapshotOrigin,
+        started_at: Timestamp,
+        finished_at: Timestamp,
+    ) -> Self {
+        Self {
+            task_id,
+            machine_id: entry.machine_id,
+            origin,
+            label: Some(entry.label.clone()),
+            state: SnapshotRunState::Succeeded,
+            snapshot_id: Some(entry.id),
+            phase: SnapshotPhase::Publishing,
+            code: None,
+            message: None,
+            hint: None,
+            cancel_requested: false,
+            started_at,
+            finished_at,
+        }
+    }
+
+    /// 失败或取消：保留稳定码与真实文案，不把取消写成成功。
+    #[allow(clippy::too_many_arguments)]
+    pub fn failed(
+        task_id: SnapshotRunId,
+        machine_id: MachineId,
+        origin: SnapshotOrigin,
+        label: Option<String>,
+        phase: SnapshotPhase,
+        error: &ServiceError,
+        started_at: Timestamp,
+        finished_at: Timestamp,
+    ) -> Self {
+        Self {
+            task_id,
+            machine_id,
+            origin,
+            label,
+            state: SnapshotRunState::Failed,
+            snapshot_id: None,
+            phase,
+            code: Some(error.code().as_str().to_owned()),
+            message: Some(error.message().to_owned()),
+            hint: error.hint().map(str::to_owned),
+            cancel_requested: error.code() == ServiceErrorCode::Cancelled,
+            started_at,
+            finished_at,
+        }
+    }
+
+    /// 是否是一次成功运行。
+    pub fn is_success(&self) -> bool {
+        self.state == SnapshotRunState::Succeeded
+    }
+}
+
+/// 一次后台运行的标识（**本进程内**单调递增的序号）。
+///
+/// 为什么需要：受理与完成是两次读取，客户端必须能确认“这条终态就是我提交的那次”。
+/// 只靠机器标识不够（同一台机器可以连续跑多次）。它是进程内序号而非全局 ID：
+/// 重启后从头开始，文档与接口都按“本进程事实”描述，不假装它能跨重启引用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SnapshotRunId(u64);
+
+impl SnapshotRunId {
+    /// 由登记表的单调计数器构造。
+    pub const fn from_counter(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// 数值形式（CLI 输出与日志用）。
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// 一个后台快照任务的当前事实。
+///
+/// 为什么单独定义而不是复用进度：CLI/MCP 需要把“请求已受理”与“快照已完成”分开。
+/// 复制一张几十 GiB 的系统盘远超一次控制请求的时限，因此受理后立刻返回这个值，
+/// 由 `snapshot_list` 后续提供磁盘上的真实状态。这里只写**已发生的事实**：已开始的
+/// 任务、当前阶段与已写入字节，不预测完成时间，也不把进度插值成百分比。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotTaskStatus {
+    /// 本次运行的标识：`last_run.task_id` 与它相同才说明终态属于这次受理。
+    pub task_id: SnapshotRunId,
+    pub machine_id: MachineId,
+    /// 发起入口：工作台还是控制通道。
+    pub origin: SnapshotOrigin,
+    /// 任务开始时用的名称；`None` 表示由适配器按已有条目数生成默认名称。
+    /// 这里不替适配器猜一个名字：猜错会让客户端把一条进度记到错误的名字上。
+    pub label: Option<String>,
+    pub phase: SnapshotPhase,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub written_bytes: u64,
+    /// 本进程开始复制的时刻；重启后的“未完成”由进度记录回答，不在这里。
+    pub started_at: Timestamp,
+    /// 已请求取消：执行器会在下一个块边界停下并保留现场。
+    pub cancel_requested: bool,
+}
+
+impl SnapshotTaskStatus {
+    /// 受理第一帧：还没进入适配器，阶段为“核对来源”，字节数为零。
+    pub fn accepted(
+        task_id: SnapshotRunId,
+        machine_id: MachineId,
+        origin: SnapshotOrigin,
+        label: Option<String>,
+        started_at: Timestamp,
+    ) -> Self {
+        Self {
+            task_id,
+            machine_id,
+            origin,
+            label,
+            phase: SnapshotPhase::Preparing,
+            bytes_done: 0,
+            bytes_total: 0,
+            written_bytes: 0,
+            started_at,
+            cancel_requested: false,
+        }
+    }
+
+    /// 用新的一帧进度更新当前事实；`cancel_requested` 只由取消入口置位。
+    pub fn with_progress(&self, progress: SnapshotProgress) -> Self {
+        Self {
+            phase: progress.phase,
+            bytes_done: progress.bytes_done,
+            bytes_total: progress.bytes_total,
+            written_bytes: progress.written_bytes,
+            ..self.clone()
+        }
+    }
+}
+
+/// 一次**原子读取**得到的后台快照事实：当前运行与最近一次终态。
+///
+/// 为什么必须成对返回：`running` 与 `last_run` 是同一张运行登记表上的两个字段。
+/// 分两次读会在“上一条刚结束、下一条刚受理”的窗口里拼出“第 2 次在跑 +
+/// 第 1 次失败”的假状态，而客户端正是靠 `task_id` 对齐受理与终态（见
+/// [`SnapshotRunOutcome::task_id`]）。登记表在同一把锁内同时维护两者，因此
+/// 适配器只能提供成对读取的入口，调用方不得分别查询再自行拼装。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotObservation {
+    /// 这台机器上正在进行的运行；没有时为 `None`。
+    pub running: Option<SnapshotTaskStatus>,
+    /// 同一瞬间的最近一次终态；本次运行开始后、结束前为 `None`。
+    pub last: Option<SnapshotRunOutcome>,
+}
+
+/// 生成默认快照名称：按已有条目数递增，避免出现空名称或重复的空字符串。
+pub fn default_snapshot_label(existing: usize) -> String {
+    format!("快照 {}", existing.saturating_add(1))
+}
+
+/// 规范化用户输入的名称。
+///
+/// 约束：去首尾空白、折叠内部控制字符、长度按 Unicode 标量截断。名称只用于展示
+/// 与清单，绝不进入路径，因此不禁止 `\ / :` 之类字符；空名称返回 `None`，交由
+/// 调用方使用 [`default_snapshot_label`]，不会存成空串。
+pub fn normalize_snapshot_label(label: &str) -> Option<String> {
+    let cleaned: String = label
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(SNAPSHOT_LABEL_MAX_CHARS).collect())
+}
+
+/// 快照适配器端口。
+///
+/// 实现必须：只读打开源盘、把内容复制成**与源独立**的新文件（不得使用硬链接或
+/// 符号链接）、取得机器锁与 recovery 锁后才写内容、失败时保留现场而不是删除用户
+/// 数据。所有方法都在后台线程调用，界面不做磁盘 I/O。
+pub trait SnapshotWorkspace: Send + Sync {
+    /// 只读一致性检查。实现必须真正尝试取得两把锁来证明空闲，随后立即释放。
+    fn readiness(&self, machine_id: MachineId) -> Result<SnapshotReadiness, ServiceError>;
+    /// 读取磁盘上的快照列表；损坏目录进入 `issues`，不遮蔽其余条目。
+    fn library(&self, machine_id: MachineId) -> Result<SnapshotLibrary, ServiceError>;
+    /// 创建快照。取消只在安全断点生效：已写入的未完成内容保留供重试。
+    fn create(
+        &self,
+        request: &SnapshotCreateRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotEntry, ServiceError>;
+    /// 重新读取副本并核对摘要；不修改源盘，也不删除快照。
+    fn verify(
+        &self,
+        machine_id: MachineId,
+        id: SnapshotId,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotVerifyReport, ServiceError>;
+}
+
+/// 一台机器上的快照任务租约。
+///
+/// 为什么需要：同一台机器同时跑两个快照任务会互相争抢磁盘与空间，而“只做创建”
+/// 阶段没有任何合并语义。跨进程互斥由机器锁与 recovery 锁保证，这里只收敛同一
+/// 进程内的重复点击与并发窗口。
+#[derive(Debug)]
+struct SnapshotLease {
+    active: Arc<Mutex<BTreeSet<MachineId>>>,
+    machine_id: MachineId,
+}
+
+impl SnapshotLease {
+    /// 尝试登记；已登记时返回 `OperationInProgress`，不排队也不等待。
+    ///
+    /// 先判同机单飞，再判全机并发上限：同机重复点击是“等一下”，超过并发上限是
+    /// “别的机器也在拍快照”，两者应该给用户不同的下一步。
+    fn acquire(
+        active: &Arc<Mutex<BTreeSet<MachineId>>>,
+        machine_id: MachineId,
+    ) -> Result<Self, ServiceError> {
+        let mut set = active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if set.contains(&machine_id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                "这台机器已有一个快照任务在进行",
+            )
+            .retryable(true)
+            .with_hint("等待当前快照结束，或先取消它；同一台机器不会并行复制系统盘"));
+        }
+        if set.len() >= MAX_CONCURRENT_SNAPSHOT_TASKS {
+            return Err(ServiceError::new(
+                ServiceErrorCode::OperationInProgress,
+                format!("已有 {MAX_CONCURRENT_SNAPSHOT_TASKS} 个快照任务在同时复制磁盘"),
+            )
+            .retryable(true)
+            .with_hint("等其中一台结束后再创建；同时复制多张系统盘会让所有任务都变慢"));
+        }
+        set.insert(machine_id);
+        Ok(Self {
+            active: active.clone(),
+            machine_id,
+        })
+    }
+}
+
+impl Drop for SnapshotLease {
+    /// 任何退出路径（成功、失败、取消、panic 展开）都必须释放租约，否则这台机器
+    /// 之后的快照会被自己的旧登记挡住。
+    fn drop(&mut self) {
+        let mut set = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.machine_id);
+    }
+}
+
+/// 快照用例服务。
+///
+/// 只做三件事：同进程单飞、把适配器失败原样带码返回、给列表/校验结果补上时间戳。
+/// 一致性规则在 [`evaluate_quiescence`]，落盘与校验在适配器，因此 CLI/MCP 复用同一
+/// 逻辑时不会各自实现一套门禁。
+pub struct SnapshotService {
+    workspace: Arc<dyn SnapshotWorkspace>,
+    clock: Arc<dyn Clock>,
+    active: Arc<Mutex<BTreeSet<MachineId>>>,
+}
+
+impl std::fmt::Debug for SnapshotService {
+    /// 不打印适配器内部状态，只报告是否有任务在进行。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active = self.active.lock().map(|set| set.len()).unwrap_or_default();
+        formatter
+            .debug_struct("SnapshotService")
+            .field("active_tasks", &active)
+            .finish()
+    }
+}
+
+impl SnapshotService {
+    /// 绑定一个适配器与时钟。构造不做 I/O，也不会创建快照目录。
+    pub fn new(workspace: Arc<dyn SnapshotWorkspace>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            workspace,
+            clock,
+            active: Arc::new(Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    /// 只读一致性检查；不登记任务租约，因此用户只是打开页面时不会挡住启动。
+    pub fn readiness(&self, machine_id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+        self.workspace.readiness(machine_id)
+    }
+
+    /// 列表；`clock` 不参与，快照时间来自磁盘清单。
+    pub fn library(&self, machine_id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+        self.workspace.library(machine_id)
+    }
+
+    /// 创建快照。返回的条目来自适配器写回的清单，不是本地拼出来的期望值。
+    pub fn create(
+        &self,
+        request: &SnapshotCreateRequest,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotEntry, ServiceError> {
+        // 取消先于登记检查：用户已撤销的请求不应该占用租约。
+        cancel.check()?;
+        let _lease = SnapshotLease::acquire(&self.active, request.machine_id)?;
+        let mut entry = self.workspace.create(request, cancel, observer)?;
+        // 适配器返回的时间来自清单；这里只在缺失时用时钟兜底，绝不覆盖已写回的值。
+        if entry.updated_at.millis() == 0 {
+            entry.updated_at = self.clock.now();
+        }
+        Ok(entry)
+    }
+
+    /// 显式校验一个快照。
+    pub fn verify(
+        &self,
+        machine_id: MachineId,
+        id: SnapshotId,
+        cancel: &CancelToken,
+        observer: &dyn SnapshotObserver,
+    ) -> Result<SnapshotVerifyReport, ServiceError> {
+        cancel.check()?;
+        let _lease = SnapshotLease::acquire(&self.active, machine_id)?;
+        self.workspace.verify(machine_id, id, cancel, observer)
+    }
+
+    /// 是否已有任务在这台机器上运行；界面用它禁用重复入口。
+    pub fn is_busy(&self, machine_id: MachineId) -> bool {
+        self.active
+            .lock()
+            .map(|set| set.contains(&machine_id))
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread;
+    use std::time::Duration;
+
+    /// 所有事实都干净时的基准，各测试只改一条。
+    fn clean() -> QuiescenceFacts {
+        QuiescenceFacts {
+            machine_lock_held: true,
+            recovery_lock: RecoveryLockFact::Held,
+            machine_state: LifecycleState::Stopped,
+            install: InstallStateFact::Ready,
+            install_process: InstallProcessFact::Exited {
+                detail: "安装进程已退出".to_owned(),
+            },
+            run_permit: RunPermitFact::Exited {
+                detail: "运行许可已记录退出".to_owned(),
+            },
+        }
+    }
+
+    /// 干净事实必须放行，并且证据里写明实际核对过的锁与进程事实。
+    #[test]
+    fn clean_facts_are_ready_with_evidence() {
+        let readiness = evaluate_quiescence(&clean());
+        assert!(readiness.ready, "{:?}", readiness.blockers);
+        assert!(readiness.blockers.is_empty());
+        assert!(
+            readiness
+                .evidence
+                .iter()
+                .any(|line| line.contains("排它锁"))
+        );
+    }
+
+    /// 每一种“不确定”都必须落成具名阻断码；这是本阶段最核心的门禁。
+    #[test]
+    fn every_unproven_fact_blocks_with_its_own_code() {
+        let cases: Vec<(QuiescenceFacts, SnapshotBlockerCode)> = vec![
+            (
+                QuiescenceFacts {
+                    machine_lock_held: false,
+                    ..clean()
+                },
+                SnapshotBlockerCode::MachineBusy,
+            ),
+            (
+                QuiescenceFacts {
+                    recovery_lock: RecoveryLockFact::Busy,
+                    ..clean()
+                },
+                SnapshotBlockerCode::RecoveryBusy,
+            ),
+            (
+                QuiescenceFacts {
+                    machine_state: LifecycleState::Running,
+                    ..clean()
+                },
+                SnapshotBlockerCode::MachineActive,
+            ),
+            (
+                QuiescenceFacts {
+                    machine_state: LifecycleState::Paused,
+                    ..clean()
+                },
+                SnapshotBlockerCode::MachineActive,
+            ),
+            (
+                QuiescenceFacts {
+                    machine_state: LifecycleState::Stopping,
+                    ..clean()
+                },
+                SnapshotBlockerCode::MachineActive,
+            ),
+            (
+                QuiescenceFacts {
+                    machine_state: LifecycleState::Unknown,
+                    ..clean()
+                },
+                SnapshotBlockerCode::MachineUnconfirmed,
+            ),
+            (
+                QuiescenceFacts {
+                    install: InstallStateFact::Incomplete,
+                    ..clean()
+                },
+                SnapshotBlockerCode::NotInstalled,
+            ),
+            (
+                QuiescenceFacts {
+                    install: InstallStateFact::NotStarted,
+                    ..clean()
+                },
+                SnapshotBlockerCode::NotInstalled,
+            ),
+            (
+                QuiescenceFacts {
+                    install: InstallStateFact::InstalledDiskMissing,
+                    ..clean()
+                },
+                SnapshotBlockerCode::InstallDiskMissing,
+            ),
+            (
+                QuiescenceFacts {
+                    install: InstallStateFact::Unreadable {
+                        reason: InstallUnreadableReason::Corrupt,
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::InstallUnreadable,
+            ),
+            (
+                QuiescenceFacts {
+                    install: InstallStateFact::Unreadable {
+                        reason: InstallUnreadableReason::PermissionDenied,
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::InstallUnreadable,
+            ),
+            (
+                QuiescenceFacts {
+                    recovery_lock: RecoveryLockFact::PermissionDenied,
+                    ..clean()
+                },
+                SnapshotBlockerCode::RecoveryUnreadable,
+            ),
+            (
+                QuiescenceFacts {
+                    recovery_lock: RecoveryLockFact::Absent,
+                    ..clean()
+                },
+                SnapshotBlockerCode::RecoveryUnreadable,
+            ),
+            (
+                QuiescenceFacts {
+                    recovery_lock: RecoveryLockFact::Unreadable,
+                    ..clean()
+                },
+                SnapshotBlockerCode::RecoveryUnreadable,
+            ),
+            (
+                QuiescenceFacts {
+                    install_process: InstallProcessFact::Active {
+                        detail: "pid 42 仍在运行".to_owned(),
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::InstallProcessActive,
+            ),
+            (
+                QuiescenceFacts {
+                    install_process: InstallProcessFact::Unknown {
+                        detail: "进程表不可读".to_owned(),
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::InstallProcessActive,
+            ),
+            (
+                QuiescenceFacts {
+                    run_permit: RunPermitFact::Live {
+                        detail: "pid 7 仍存活".to_owned(),
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::RunSessionUnconfirmed,
+            ),
+            (
+                QuiescenceFacts {
+                    run_permit: RunPermitFact::Launching {
+                        detail: "许可已写但没有 ACK".to_owned(),
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::RunSessionUnconfirmed,
+            ),
+            (
+                QuiescenceFacts {
+                    run_permit: RunPermitFact::Unreadable {
+                        detail: "运行许可损坏".to_owned(),
+                    },
+                    ..clean()
+                },
+                SnapshotBlockerCode::RunSessionUnconfirmed,
+            ),
+        ];
+        for (facts, expected) in cases {
+            let readiness = evaluate_quiescence(&facts);
+            assert!(!readiness.ready, "{expected:?} 意外放行");
+            assert!(
+                readiness.blockers.iter().any(|item| item.code == expected),
+                "{expected:?} 未出现在 {:?}",
+                readiness.blockers
+            );
+        }
+    }
+
+    /// 从未安装的机器只得到一个简洁、可执行的阻断，不叠加锁结论、不泄露底层错误。
+    ///
+    /// 这是私测截图复现的根因：旧实现把“recovery 目录不存在”当成“锁被占用”，
+    /// 又把 P09 的 `stat <绝对路径> ... os error 2` 原样拼进阻断项，页面同时
+    /// 出现两个创建按钮。
+    #[test]
+    fn uninstalled_machine_has_one_actionable_blocker_without_raw_errors() {
+        let readiness = evaluate_quiescence(&QuiescenceFacts {
+            install: InstallStateFact::NotStarted,
+            recovery_lock: RecoveryLockFact::Absent,
+            // 即使机器在运行，也不应叠加“正在运行”与锁结论：先安装是唯一可做的事。
+            machine_state: LifecycleState::Running,
+            ..clean()
+        });
+        assert!(!readiness.ready, "缺少证据绝不能放行");
+        assert_eq!(readiness.blockers.len(), 1, "{:?}", readiness.blockers);
+        let blocker = &readiness.blockers[0];
+        assert_eq!(blocker.code, SnapshotBlockerCode::NotInstalled);
+        assert!(blocker.hint.contains("安装"), "{}", blocker.hint);
+        assert!(blocker.hint.contains("关机"), "{}", blocker.hint);
+        let text = format!("{} {}", blocker.message, blocker.hint);
+        assert!(!text.contains("recovery"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+        assert!(!text.contains("stat"), "{text}");
+        assert!(!text.contains("C:\\"), "{text}");
+        assert!(
+            !readiness.evidence.iter().any(|line| line.contains("锁")),
+            "未安装时不应报告锁证据"
+        );
+    }
+
+    /// 已安装但系统盘缺失是独立可分支的事实，不混同于“未安装”或“记录损坏”。
+    #[test]
+    fn installed_machine_without_disk_has_its_own_blocker() {
+        let readiness = evaluate_quiescence(&QuiescenceFacts {
+            install: InstallStateFact::InstalledDiskMissing,
+            ..clean()
+        });
+        assert!(!readiness.ready);
+        assert_eq!(readiness.blockers.len(), 1);
+        let blocker = &readiness.blockers[0];
+        assert_eq!(blocker.code, SnapshotBlockerCode::InstallDiskMissing);
+        assert!(blocker.message.contains("系统盘"), "{}", blocker.message);
+        assert!(
+            blocker.hint.contains("准备") || blocker.hint.contains("恢复"),
+            "{}",
+            blocker.hint
+        );
+    }
+
+    /// 异常退出也算“已停机”：来宾崩溃后系统盘同样静止。
+    #[test]
+    fn crashed_machine_is_still_quiesced() {
+        let readiness = evaluate_quiescence(&QuiescenceFacts {
+            machine_state: LifecycleState::Crashed,
+            ..clean()
+        });
+        assert!(readiness.ready, "{:?}", readiness.blockers);
+    }
+
+    /// 没有运行许可文件是最常见的正常情况，不能当成未知。
+    #[test]
+    fn absent_run_permit_is_quiesced() {
+        let readiness = evaluate_quiescence(&QuiescenceFacts {
+            run_permit: RunPermitFact::Absent,
+            ..clean()
+        });
+        assert!(readiness.ready, "{:?}", readiness.blockers);
+        assert!(
+            readiness
+                .evidence
+                .iter()
+                .any(|line| line.contains("没有未结束的运行许可"))
+        );
+    }
+
+    /// 名称规范化：去空白、去控制字符、截断长度、空名称交给默认值。
+    #[test]
+    fn labels_are_normalized_without_becoming_paths() {
+        assert_eq!(
+            normalize_snapshot_label("  备份 A  ").as_deref(),
+            Some("备份 A")
+        );
+        assert_eq!(normalize_snapshot_label("\t\n "), None);
+        assert_eq!(normalize_snapshot_label("a\u{7}b").as_deref(), Some("a b"));
+        let long = "长".repeat(SNAPSHOT_LABEL_MAX_CHARS + 10);
+        assert_eq!(
+            normalize_snapshot_label(&long).unwrap().chars().count(),
+            SNAPSHOT_LABEL_MAX_CHARS
+        );
+        assert_eq!(default_snapshot_label(0), "快照 1");
+        assert_eq!(default_snapshot_label(4), "快照 5");
+    }
+
+    /// 状态与进度的稳定文本必须与持久化字符串一致，避免重启后误读。
+    #[test]
+    fn states_round_trip_through_serde() {
+        for state in [
+            SnapshotState::Creating,
+            SnapshotState::Complete,
+            SnapshotState::Failed,
+            SnapshotState::Cancelled,
+        ] {
+            let json = serde_json::to_string(&state).unwrap();
+            assert_eq!(json, format!("\"{}\"", state.as_str()));
+            let back: SnapshotState = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, state);
+        }
+        let progress = SnapshotProgress::starting(SnapshotPhase::Copying);
+        assert_eq!(progress.fraction(), 0.);
+    }
+
+    /// 终态只把真实结果写成结果：成功带清单标识，失败带稳定码，取消不写成成功。
+    #[test]
+    fn run_outcome_distinguishes_success_failure_and_cancel() {
+        let machine = MachineId::new_v4();
+        let entry = SnapshotEntry {
+            id: SnapshotId::new_v4(),
+            machine_id: machine,
+            label: "基线".to_owned(),
+            state: SnapshotState::Complete,
+            attempt: 1,
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            created_at: Timestamp::from_millis(1),
+            updated_at: Timestamp::from_millis(2),
+            disk_bytes: 1,
+            stored_bytes: 1,
+            checksum_sha256: None,
+            disk_name: None,
+            verified_at: None,
+            verify_ok: None,
+            issue_kind: None,
+            issue: None,
+            warnings: Vec::new(),
+        };
+        let success = SnapshotRunOutcome::succeeded(
+            SnapshotRunId::from_counter(7),
+            &entry,
+            SnapshotOrigin::Control,
+            Timestamp::from_millis(1),
+            Timestamp::from_millis(3),
+        );
+        assert!(success.is_success());
+        assert_eq!(success.state, SnapshotRunState::Succeeded);
+        assert_eq!(success.snapshot_id, Some(entry.id));
+        assert_eq!(success.task_id, SnapshotRunId::from_counter(7));
+        assert!(!success.cancel_requested);
+
+        let blocked = ServiceError::new(ServiceErrorCode::SnapshotBlocked, "这台机器正在运行");
+        let failed = SnapshotRunOutcome::failed(
+            SnapshotRunId::from_counter(8),
+            machine,
+            SnapshotOrigin::Control,
+            None,
+            SnapshotPhase::Preparing,
+            &blocked,
+            Timestamp::from_millis(4),
+            Timestamp::from_millis(5),
+        );
+        assert!(!failed.is_success());
+        assert_eq!(failed.code.as_deref(), Some("TAOVM_APP_SNAPSHOT_BLOCKED"));
+        assert!(!failed.cancel_requested, "门禁拒绝不是取消");
+
+        let cancelled = SnapshotRunOutcome::failed(
+            SnapshotRunId::from_counter(9),
+            machine,
+            SnapshotOrigin::Control,
+            None,
+            SnapshotPhase::Copying,
+            &ServiceError::cancelled(),
+            Timestamp::from_millis(6),
+            Timestamp::from_millis(7),
+        );
+        assert!(cancelled.cancel_requested);
+        assert_eq!(cancelled.phase, SnapshotPhase::Copying);
+        assert_ne!(
+            cancelled.task_id, failed.task_id,
+            "每次运行的标识必须不同，客户端靠它对齐终态"
+        );
+    }
+
+    /// 假适配器：只在测试里控制创建何时开始/结束，用来证明单飞。
+    struct BlockingWorkspace {
+        entered: Mutex<Option<Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl SnapshotWorkspace for BlockingWorkspace {
+        fn readiness(&self, _machine_id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+            Ok(SnapshotReadiness::default())
+        }
+
+        fn library(&self, _machine_id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+            Ok(SnapshotLibrary::default())
+        }
+
+        fn create(
+            &self,
+            request: &SnapshotCreateRequest,
+            _cancel: &CancelToken,
+            _observer: &dyn SnapshotObserver,
+        ) -> Result<SnapshotEntry, ServiceError> {
+            if let Some(sender) = self
+                .entered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = sender.send(());
+            }
+            if let Some(receiver) = self
+                .release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = receiver.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(SnapshotEntry {
+                id: SnapshotId::new_v4(),
+                machine_id: request.machine_id,
+                label: "假快照".to_owned(),
+                state: SnapshotState::Complete,
+                attempt: 1,
+                schema_version: SNAPSHOT_SCHEMA_VERSION,
+                created_at: Timestamp::from_millis(1),
+                updated_at: Timestamp::from_millis(2),
+                disk_bytes: 1,
+                stored_bytes: 1,
+                checksum_sha256: None,
+                disk_name: None,
+                verified_at: None,
+                verify_ok: None,
+                issue_kind: None,
+                issue: None,
+                warnings: Vec::new(),
+            })
+        }
+
+        fn verify(
+            &self,
+            machine_id: MachineId,
+            id: SnapshotId,
+            _cancel: &CancelToken,
+            _observer: &dyn SnapshotObserver,
+        ) -> Result<SnapshotVerifyReport, ServiceError> {
+            Ok(SnapshotVerifyReport {
+                machine_id,
+                id,
+                ok: true,
+                checked_bytes: 1,
+                checksum_sha256: None,
+                verified_at: Timestamp::from_millis(3),
+                issues: Vec::new(),
+            })
+        }
+    }
+
+    /// 固定时钟，避免测试依赖真实时间。
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_millis(10)
+        }
+    }
+
+    /// 同一台机器的第二次创建必须立刻被拒绝，而不是排队等待第一个完成。
+    #[test]
+    fn concurrent_create_on_one_machine_is_rejected() {
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let workspace = Arc::new(BlockingWorkspace {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let service = Arc::new(SnapshotService::new(
+            workspace,
+            Arc::new(FixedClock) as Arc<dyn Clock>,
+        ));
+        let machine = MachineId::new_v4();
+        let first = {
+            let service = service.clone();
+            thread::spawn(move || {
+                service.create(
+                    &SnapshotCreateRequest::new(machine),
+                    &CancelToken::new(),
+                    &NoopSnapshotObserver,
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("第一次创建没有进入适配器");
+        let second = service.create(
+            &SnapshotCreateRequest::new(machine),
+            &CancelToken::new(),
+            &NoopSnapshotObserver,
+        );
+        let error = second.expect_err("第二次创建必须被拒绝");
+        assert_eq!(error.code(), ServiceErrorCode::OperationInProgress);
+        assert!(service.is_busy(machine));
+        release_tx.send(()).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        assert!(!service.is_busy(machine), "租约没有释放");
+    }
+
+    /// 不同机器互不阻塞：单飞是每机粒度，不是全局串行。
+    #[test]
+    fn leases_are_per_machine() {
+        let active = Arc::new(Mutex::new(BTreeSet::new()));
+        let first = SnapshotLease::acquire(&active, MachineId::new_v4()).unwrap();
+        let second = SnapshotLease::acquire(&active, MachineId::new_v4());
+        assert!(second.is_ok());
+        drop(first);
+    }
+
+    /// 全机并发上限：超过 `MAX_CONCURRENT_SNAPSHOT_TASKS` 的新任务必须被拒，并且
+    /// 只拒绝新任务——已登记的两个不受影响，释放一个后可以再进。
+    #[test]
+    fn concurrent_tasks_are_capped_across_machines() {
+        let active = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_SNAPSHOT_TASKS {
+            held.push(SnapshotLease::acquire(&active, MachineId::new_v4()).unwrap());
+        }
+        let rejected = SnapshotLease::acquire(&active, MachineId::new_v4())
+            .expect_err("超过并发上限时必须拒绝");
+        assert_eq!(rejected.code(), ServiceErrorCode::OperationInProgress);
+        assert!(rejected.is_retryable());
+        held.pop();
+        assert!(SnapshotLease::acquire(&active, MachineId::new_v4()).is_ok());
+    }
+
+    /// 任务状态的第一帧只声明“已受理”：阶段是核对来源、字节数为零，不伪造进度。
+    #[test]
+    fn accepted_task_status_starts_at_zero() {
+        let machine = MachineId::new_v4();
+        let status = SnapshotTaskStatus::accepted(
+            SnapshotRunId::from_counter(3),
+            machine,
+            SnapshotOrigin::Desktop,
+            Some("基线".to_owned()),
+            Timestamp::from_millis(7),
+        );
+        assert_eq!(status.task_id, SnapshotRunId::from_counter(3));
+        assert_eq!(status.label.as_deref(), Some("基线"));
+        assert_eq!(status.origin, SnapshotOrigin::Desktop);
+        assert_eq!(status.phase, SnapshotPhase::Preparing);
+        assert_eq!(status.bytes_done, 0);
+        assert_eq!(status.bytes_total, 0);
+        assert!(!status.cancel_requested);
+        let next = status.with_progress(SnapshotProgress {
+            phase: SnapshotPhase::Copying,
+            bytes_done: 4,
+            bytes_total: 8,
+            written_bytes: 4,
+        });
+        assert_eq!(next.phase, SnapshotPhase::Copying);
+        assert_eq!(next.bytes_total, 8);
+        assert_eq!(next.started_at, status.started_at, "进度不得改写开始时刻");
+    }
+
+    /// 已取消的请求不应占用租约。
+    #[test]
+    fn cancelled_request_does_not_take_a_lease() {
+        let service = SnapshotService::new(
+            Arc::new(BlockingWorkspace {
+                entered: Mutex::new(None),
+                release: Mutex::new(None),
+            }),
+            Arc::new(FixedClock) as Arc<dyn Clock>,
+        );
+        let machine = MachineId::new_v4();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let error = service
+            .create(
+                &SnapshotCreateRequest::new(machine),
+                &cancel,
+                &NoopSnapshotObserver,
+            )
+            .expect_err("已取消的请求必须失败");
+        assert_eq!(error.code(), ServiceErrorCode::Cancelled);
+        assert!(!service.is_busy(machine));
+    }
+}

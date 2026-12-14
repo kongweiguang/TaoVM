@@ -93,6 +93,11 @@ enum Command {
         #[command(subcommand)]
         command: InstallCommand,
     },
+    /// 停机一致性快照（创建/取消/列表；不含恢复、删除与克隆）
+    Snapshot {
+        #[command(subcommand)]
+        command: SnapshotCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -233,6 +238,31 @@ enum InstallCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum SnapshotCommand {
+    /// 列出快照、无法创建的原因与当前复制进度（只读）
+    List {
+        /// 虚拟机标识
+        vm: String,
+    },
+    /// 受理一次停机一致性快照复制（返回只表示已受理）
+    Create {
+        /// 虚拟机标识
+        vm: String,
+        /// 名称；省略时按已有条目数生成
+        #[arg(long)]
+        label: Option<String>,
+        /// 重试一个未完成快照的标识（snapshot list 输出）
+        #[arg(long, value_name = "SNAPSHOT_ID")]
+        retry: Option<String>,
+    },
+    /// 请求取消本客户端受理、且刚观察到的那一次快照复制（已写入内容保留）
+    Cancel {
+        /// 虚拟机标识
+        vm: String,
+    },
+}
+
 /// Binary entry point. The body lives in [`main_entry`] so the test-only example
 /// in `taovm-mcp` can drive exactly this CLI without a second implementation.
 #[allow(dead_code)] // Used as the binary entry; unused when compiled as a module.
@@ -289,6 +319,7 @@ async fn run(cli: Cli) -> ExitCode {
                 run_client(&cli, ControlOp::InstallStatus, args).await
             }
         },
+        Command::Snapshot { command } => run_snapshot(&cli, command).await,
     }
 }
 
@@ -899,6 +930,31 @@ async fn run_task(cli: &Cli, command: &TaskCommand) -> ExitCode {
                 expected_revision: *revision,
             });
             run_client(cli, ControlOp::TaskCancel, args).await
+        }
+    }
+}
+
+/// Run one snapshot subcommand.
+///
+/// 三条命令直接对应控制目录里的三个操作，没有第四条“恢复/删除”：这些动作在本阶段
+/// 没有任何入口，因此也没有可以拼出来的请求。
+async fn run_snapshot(cli: &Cli, command: &SnapshotCommand) -> ExitCode {
+    match command {
+        SnapshotCommand::List { vm } => {
+            let args = args::encode(&args::VmRefArgs { vm_id: vm.clone() });
+            run_client(cli, ControlOp::SnapshotList, args).await
+        }
+        SnapshotCommand::Create { vm, label, retry } => {
+            let args = args::encode(&args::SnapshotCreateArgs {
+                vm_id: vm.clone(),
+                label: label.clone(),
+                retry_of: retry.clone(),
+            });
+            run_client(cli, ControlOp::SnapshotCreate, args).await
+        }
+        SnapshotCommand::Cancel { vm } => {
+            let args = args::encode(&args::SnapshotCancelArgs { vm_id: vm.clone() });
+            run_client(cli, ControlOp::SnapshotCancel, args).await
         }
     }
 }

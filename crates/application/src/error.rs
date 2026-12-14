@@ -106,6 +106,17 @@ pub enum ServiceErrorCode {
     GuestChannelUnavailable,
     /// 来宾通道拒绝了请求（凭证错误、撤销、版本/能力不匹配等）。
     GuestPairingFailed,
+    /// P21b 停机一致性快照被阻断：机器未停机、安装未完成，或安装/运行进程事实
+    /// 无法证明已退出。没有任何内容被写入。
+    SnapshotBlocked,
+    /// 快照复制/写入/发布失败（含空间不足、未完成时可重试）。未完成内容保留。
+    SnapshotFailed,
+    /// 快照副本与清单记录的摘要不一致，或副本不可读。快照不会被删除或覆盖。
+    SnapshotVerifyFailed,
+    /// 控制入口的取消请求与登记表里的运行不属于同一个客户端或同一次运行。
+    /// 典型来源：A 受理的复制被 B 取消，或“观察”与“取消”之间运行已经结束并
+    /// 开始了下一次。两者都不允许取消，且不会影响登记表里的当前运行。
+    SnapshotNotOwned,
     Internal,
 }
 
@@ -159,6 +170,10 @@ impl ServiceErrorCode {
             Self::GuestNotRunning => "TAOVM_APP_GUEST_NOT_RUNNING",
             Self::GuestChannelUnavailable => "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
             Self::GuestPairingFailed => "TAOVM_APP_GUEST_PAIRING_FAILED",
+            Self::SnapshotBlocked => "TAOVM_APP_SNAPSHOT_BLOCKED",
+            Self::SnapshotFailed => "TAOVM_APP_SNAPSHOT_FAILED",
+            Self::SnapshotVerifyFailed => "TAOVM_APP_SNAPSHOT_VERIFY_FAILED",
+            Self::SnapshotNotOwned => "TAOVM_APP_SNAPSHOT_NOT_OWNED",
             Self::Internal => "TAOVM_APP_INTERNAL",
         }
     }

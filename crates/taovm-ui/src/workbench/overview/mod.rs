@@ -76,6 +76,11 @@ impl Workbench {
             if self.tab == DetailTab::Connection {
                 self.ensure_connection_view(&machine, window, cx);
             }
+            // 快照页的只读事实（一致性 + 清单）同样从可变渲染路径读取：它是
+            // generation-guarded 的读取，不会在纯视图函数里发起写操作。
+            if self.tab == DetailTab::Snapshots {
+                self.ensure_snapshot_status(&machine, cx);
+            }
         }
 
         let selected = self.selected_machine();

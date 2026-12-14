@@ -282,6 +282,9 @@ impl ManagerBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.ensure_no_download_on_install_volume()?;
+        // 反向互斥：快照正在复制这块系统盘时不能开始安装。两个方向都在同一把协调
+        // 锁内“检查对方 + 登记自己”，因此不会出现两边各自检查通过、同时写盘。
+        self.ensure_no_snapshot_run(machine_id, "开始安装或恢复")?;
         let mut sessions = self
             .active_installs
             .lock()

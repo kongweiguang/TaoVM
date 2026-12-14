@@ -19,7 +19,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
-use std::{fmt, time::Duration};
+use std::{borrow::Cow, fmt, time::Duration};
 use subtle::ConstantTimeEq;
 use taovm_application::{ServiceError, ServiceErrorCode, StoreError};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -206,6 +206,24 @@ impl ControlError {
         self.retryable
     }
 
+    /// 统一脱敏：把 message/hint 里的绝对路径换成占位符。
+    ///
+    /// 为什么错误也要走同一层：应用层的阅读器（P09 `fsx`）会把 `path.display()` 拼进
+    /// 错误文本，而错误会原样发给 AI 客户端。这里不区分“是谁拼的”，只保证出去的文字
+    /// 不再包含本机目录；`code` 与 `retryable` 不动，脚本契约不受影响。
+    pub fn redacted(mut self) -> Self {
+        if let Cow::Owned(replaced) = crate::redact::redact_host_paths(&self.message) {
+            self.message = replaced;
+        }
+        if let Some(hint) = self.hint.take() {
+            self.hint = Some(match crate::redact::redact_host_paths(&hint) {
+                Cow::Owned(replaced) => replaced,
+                Cow::Borrowed(_) => hint,
+            });
+        }
+        self
+    }
+
     /// Whether this failure is about authorization rather than execution. The
     /// CLI maps these to exit code 2 so scripts can tell "not allowed" apart from
     /// "the manager rejected the value".
@@ -355,12 +373,15 @@ pub enum ControlOp {
     Scroll,
     KeyPress,
     Hotkey,
+    SnapshotList,
+    SnapshotCreate,
+    SnapshotCancel,
 }
 
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -387,6 +408,9 @@ impl ControlOp {
         Self::Scroll,
         Self::KeyPress,
         Self::Hotkey,
+        Self::SnapshotList,
+        Self::SnapshotCreate,
+        Self::SnapshotCancel,
     ];
 
     /// Wire name. These names are also the MCP tool names and the CLI verbs.
@@ -418,6 +442,9 @@ impl ControlOp {
             Self::Scroll => "scroll",
             Self::KeyPress => "key_press",
             Self::Hotkey => "hotkey",
+            Self::SnapshotList => "snapshot_list",
+            Self::SnapshotCreate => "snapshot_create",
+            Self::SnapshotCancel => "snapshot_cancel",
         }
     }
 
@@ -446,16 +473,21 @@ impl ControlOp {
                 | Self::InstallStatus
                 | Self::ScreenState
                 | Self::ScreenCapture
+                | Self::SnapshotList
         )
     }
 
     /// 用户已经接管控制时仍然允许的操作。
     ///
-    /// `input_release` 是唯一的写类例外：接管发生时用户已经停掉 AI 写入，但客户端
-    /// 仍必须能主动交回剩余的控制状态并释放按键。不允许它，就只能靠空闲超时缓慢
-    /// 回收，这与“用户接管立即生效”矛盾。
+    /// 两个写类例外都是“减少控制通道自己造成的影响”：
+    /// - `input_release`：接管发生时用户已经停掉 AI 写入，但客户端仍必须能主动交回
+    ///   剩余的控制状态并释放按键。不允许它，就只能靠空闲超时缓慢回收，这与“用户
+    ///   接管立即生效”矛盾。
+    /// - `snapshot_cancel`：已受理的整盘复制可以在后台跑很久；若接管把停止入口也关
+    ///   掉，用户只能等它自己结束，与计划 7.4 的“一键停止 AI 控制”相反。它只能停
+    ///   控制入口自己受理的任务，不会碰用户在工作台发起的复制。
     pub const fn allowed_while_paused(self) -> bool {
-        self.is_read_only() || matches!(self, Self::InputRelease)
+        self.is_read_only() || matches!(self, Self::InputRelease | Self::SnapshotCancel)
     }
 
     /// 该操作的应答帧上限。
@@ -485,6 +517,15 @@ impl ControlOp {
         false
     }
 
+    /// 停止类动作：只减少控制通道自己造成的影响，因此用户在接管期间仍然允许。
+    ///
+    /// 为什么需要这条例外：计划 7.4 要求“一键停止 AI 控制”。如果接管把停止入口
+    /// 也关掉，用户就只能等一次整盘复制自己结束——那是相反的语义。`snapshot_cancel`
+    /// 只能停控制入口自己受理的任务，不会碰用户在工作台发起的复制。
+    pub const fn is_stop_action(self) -> bool {
+        matches!(self, Self::SnapshotCancel)
+    }
+
     /// One-line description used by `control_status`, `host_capabilities` and
     /// the MCP tool catalogue.
     pub const fn summary(self) -> &'static str {
@@ -504,6 +545,15 @@ impl ControlOp {
             Self::TaskGet => "读取单个任务的阶段、进度与取消状态",
             Self::TaskCancel => "记录取消意图，由执行器在安全检查点停止",
             Self::ImageList => "列出镜像库引用、可信状态与占用情况（不含宿主路径）",
+            Self::SnapshotList => {
+                "列出停机一致性快照、无法创建的原因与当前复制进度（只读；不含宿主路径）"
+            }
+            Self::SnapshotCreate => {
+                "受理一次停机一致性快照复制；返回只表示已受理，需用 snapshot_list 查后续状态"
+            }
+            Self::SnapshotCancel => {
+                "请求取消本客户端受理、且刚观察到的那一次快照复制；已写入的未完成内容保留"
+            }
             Self::InstallStatus => {
                 "读取安装/恢复阶段、重开对账结果与安全下一步（只读；仅 macOS ARM64 有 P09 阶段，其他系统返回稳定拒绝）"
             }
@@ -533,7 +583,7 @@ impl ControlOp {
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
 /// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 14] = [
+pub const WITHHELD_OPS: [(&str, &str); 17] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -584,6 +634,15 @@ pub const WITHHELD_OPS: [(&str, &str); 14] = [
         "console_stop",
         "停止安装任务会取消 P09 令牌并导致进程退出，必须在机器页面由用户确认；控制面不提供该副作用",
     ),
+    (
+        "snapshot_restore",
+        "从快照回写系统盘是破坏性动作，会覆盖当前系统盘；必须由用户在管理器里单独确认，控制通道不提供",
+    ),
+    (
+        "snapshot_delete",
+        "删除快照属于不可逆的磁盘回收，本阶段没有任何删除入口（含工作台）",
+    ),
+    ("vm_migrate", "迁移会复制或搬移整块磁盘，按计划属于后续阶段"),
 ];
 
 /// Maximum length of the descriptor path a launch hand-off may carry.

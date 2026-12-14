@@ -21,6 +21,8 @@ mod interop;
 mod overview;
 mod shell;
 mod sidebar;
+/// P21b 快照页：只读一致性事实、创建/重试/校验与取消。
+mod snapshots;
 
 use crate::{
     actions::{
@@ -301,6 +303,8 @@ pub struct Workbench {
     interop: interop::InteropPanel,
     /// 连接页取景器：只在用户打开连接页或点击按钮时读取与检测。
     connection: connection::ConnectionPanel,
+    /// 快照页取景器：只在打开快照标签时读取，创建/校验在后台执行。
+    snapshots: snapshots::SnapshotsPanel,
     toast: Option<Toast>,
     toast_generation: u64,
     pref_save_in_flight: bool,
@@ -573,6 +577,7 @@ impl Workbench {
             installation: installation::InstallationPanel::default(),
             interop: interop::InteropPanel::default(),
             connection: connection::ConnectionPanel::default(),
+            snapshots: snapshots::SnapshotsPanel::new(window, cx),
             toast: None,
             toast_generation: 0,
             pref_save_in_flight: false,

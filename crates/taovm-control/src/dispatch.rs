@@ -28,12 +28,14 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use taovm_application::{
-    CancelToken, EngineAvailability, MachineList, ServiceErrorCode, WorkbenchBackend,
+    CancelToken, EngineAvailability, MAX_CONCURRENT_SNAPSHOT_TASKS, MAX_SNAPSHOTS_PER_MACHINE,
+    MachineList, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry,
+    SnapshotOrigin, SnapshotRunOutcome, SnapshotTaskStatus, WorkbenchBackend,
 };
 use taovm_domain::{
     ClientHolder, ClientKind, ConfigChange, FirmwareSelection, GuestArch, GuestFamily,
     GuestProfile, MachineId, MachineName, MachineSpec, NetworkMode, Operation, OperationId,
-    OperationStatus, SupportLevel,
+    OperationStatus, SnapshotId, SupportLevel,
 };
 
 /// Caller identity for one request. Authorization was decided at the handshake;
@@ -83,7 +85,7 @@ impl DispatchContext {
                 codes::AI_CONTROL_STOPPED,
                 "用户已接管控制，AI 写入动作暂时停止",
             )
-            .with_hint("等待用户在管理器中恢复控制；读取类操作仍可使用"));
+            .with_hint("等待用户在管理器中恢复控制；读取与停止自己受理的任务仍可使用"));
         }
         Ok(())
     }
@@ -391,6 +393,102 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 "screen": receipt.screen,
                 "pointer_guest": receipt.pointer_guest,
                 "lease": receipt.lease,
+            }))
+        }
+        // 快照库 + 一致性阻断 + 当前复制进度，全部只读。
+        // 为什么把三件事放在一个应答里：调用方需要知道“能不能拍”、“磁盘上有什么”
+        // 与“现在在跑什么”才能决定下一步；分开三个调用会让三次读取互不相关，
+        // 也让客户端把上一秒的清单与这一秒的进度混在一起展示。
+        ControlOp::SnapshotList => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            snapshot_view(ctx, machine.id())
+        }
+        // 受理一次复制。返回只代表“已受理”：整盘复制远超一次请求的时限，
+        // 真实状态由 snapshot_list 从磁盘清单与进度记录回答。
+        ControlOp::SnapshotCreate => {
+            let request: args::SnapshotCreateArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let retry_of = match request.retry_of.as_deref() {
+                Some(raw) => Some(parse_snapshot_id(raw)?),
+                None => None,
+            };
+            let label = request
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            // 名称超长在这里挡住：适配器会再规范化一次，但一个被静默截断的名字
+            // 会让调用方以为自己的名称生效了。
+            if let Some(label) = label
+                && label.chars().count() > SNAPSHOT_LABEL_MAX_CHARS
+            {
+                return Err(ControlError::invalid(format!(
+                    "快照名称最多 {SNAPSHOT_LABEL_MAX_CHARS} 个字符"
+                ))
+                .with_hint("缩短名称后重试；名称只用于展示，不进入磁盘目录"));
+            }
+            let mut create = SnapshotCreateRequest::new(machine.id());
+            if let Some(label) = label {
+                create = SnapshotCreateRequest::with_label(machine.id(), label);
+            }
+            if let Some(id) = retry_of {
+                create.retry_of = Some(id);
+            }
+            let status = ctx
+                .backend
+                .snapshot_start_task(create, Some(ctx.caller.client_id.clone()))?;
+            Ok(json!({
+                "accepted": true,
+                "completed": false,
+                "vm_id": machine.id().canonical(),
+                "task": snapshot_task_json(machine.id(), &status),
+                "next": "复制在后台进行；用 snapshot_list 查看阶段与磁盘上的真实状态；同一 task_id 的 last_run 是该次运行的终态",
+            }))
+        }
+        // 取消控制入口自己受理的任务。工作台上正在看着的复制不在这里取消。
+        //
+        // 先观察一次拿到任务 id，再把它交给管理器在同一把登记表锁内核对“来源、
+        // 客户端、同一次运行”。观察与取消之间即使旧运行结束、新运行受理，旧 id
+        // 也不会落到新任务上（管理器返回 INVALID_STATE 并要求重新读取）。
+        ControlOp::SnapshotCancel => {
+            let request: args::SnapshotCancelArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            let observation = ctx.backend.snapshot_observation(machine.id())?;
+            if let Some(task) = &observation.running
+                && task.origin == SnapshotOrigin::Desktop
+            {
+                return Err(ControlError::new(
+                    codes::NOT_PERMITTED,
+                    "这个快照任务由工作台发起，控制通道不能取消它",
+                )
+                .with_hint("请在 TaoVM 工作台的快照页取消；取消只在该任务自己的入口生效"));
+            }
+            let expected = observation.running.as_ref().map(|task| task.task_id);
+            let status = match ctx.backend.snapshot_cancel_task(
+                machine.id(),
+                expected,
+                &ctx.caller.client_id,
+            ) {
+                Ok(status) => status,
+                Err(error) if error.code() == ServiceErrorCode::SnapshotNotOwned => {
+                    return Err(ControlError::new(
+                        codes::NOT_PERMITTED,
+                        error.message().to_owned(),
+                    )
+                    .with_hint(
+                        error
+                            .hint()
+                            .unwrap_or("只有受理该任务的客户端可以取消；用户可在工作台停止它"),
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            Ok(json!({
+                "cancel_requested": true,
+                "vm_id": machine.id().canonical(),
+                "task": snapshot_task_json(machine.id(), &status),
+                "next": "取消在下一个块边界生效；已写入的未完成内容保留，可由用户显式重试",
             }))
         }
     }
@@ -959,6 +1057,142 @@ pub(crate) fn image_list_json(
         "count": images.len(),
         "images": images,
         "issues": issues,
+    })
+}
+
+/// 快照页的只读视图：一致性阻断、证据、清单、目录问题与正在跑的任务。
+///
+/// 为什么一次返回三件事：调用方要判断“能不能拍”、“磁盘上有什么”与“现在在跑什么”；
+/// 分开三次读取会让客户端把上一秒的清单与这一秒的进度混在一起。这里只报告事实，
+/// 不自造百分比、不把未完成条目当成可用快照。
+fn snapshot_view(ctx: &DispatchContext, id: MachineId) -> Result<Value, ControlError> {
+    let readiness = ctx.backend.snapshot_readiness(id)?;
+    let library = ctx.backend.snapshot_library(id)?;
+    // running 与 last_run 必须来自**同一次**登记表读取：分两次调用会在“上一条结束、
+    // 下一条受理”的窗口拼出“第 2 次在跑 + 第 1 次失败”的假状态，而客户端靠
+    // task_id 对齐受理与终态。适配器只暴露成对读取的 SnapshotObservation。
+    let observation = ctx.backend.snapshot_observation(id)?;
+    let running = observation
+        .running
+        .map(|status| snapshot_task_json(id, &status));
+    // 受理过的运行必须能查到结局：一致性/空间/数量门禁拒绝发生在写任何字节之前，
+    // 磁盘上没有记录可读，这条终态是本进程唯一的答案。
+    let last_run = observation.last.as_ref().map(snapshot_last_run_json);
+    Ok(json!({
+        "vm_id": id.canonical(),
+        "ready": readiness.ready,
+        "blockers": readiness
+            .blockers
+            .iter()
+            .map(|blocker| json!({
+                "code": blocker.code.as_str(),
+                "message": blocker.message,
+                "hint": blocker.hint,
+            }))
+            .collect::<Vec<_>>(),
+        "evidence": readiness.evidence,
+        "entries": library
+            .entries
+            .iter()
+            .map(snapshot_entry_json)
+            .collect::<Vec<_>>(),
+        "issues": library
+            .issues
+            .iter()
+            .map(|issue| json!({
+                "name": issue.name,
+                "code": issue.code,
+                "message": issue.message,
+            }))
+            .collect::<Vec<_>>(),
+        // 上限也一并返回：调用方不必猜到一个拒绝才知道有上限，而且这些数字
+        // 与拒绝文案来自同一组常量。
+        "limits": json!({
+            "max_per_machine": MAX_SNAPSHOTS_PER_MACHINE,
+            "max_concurrent": MAX_CONCURRENT_SNAPSHOT_TASKS,
+            "label_max_chars": SNAPSHOT_LABEL_MAX_CHARS,
+        }),
+        "running": running,
+        "last_run": last_run,
+    }))
+}
+
+/// 一条快照条目。字段与磁盘清单一一对应，不含宿主管径。
+fn snapshot_entry_json(entry: &SnapshotEntry) -> Value {
+    json!({
+        "snapshot_id": entry.id.canonical(),
+        "label": entry.label,
+        "state": entry.state.as_str(),
+        "state_label": entry.state.label(),
+        "attempt": entry.attempt,
+        "schema_version": entry.schema_version,
+        "created_at_ms": entry.created_at.millis(),
+        "updated_at_ms": entry.updated_at.millis(),
+        "disk_bytes": entry.disk_bytes,
+        "stored_bytes": entry.stored_bytes,
+        "checksum_sha256": entry.checksum_sha256,
+        // 副本文件名是快照目录内的单段名字（不是路径）；保留它才能把“哪个文件”
+        // 说清楚，而它不可能指向快照目录之外。
+        "disk_name": entry.disk_name,
+        "verified_at_ms": entry.verified_at.map(|time| time.millis()),
+        "verify_ok": entry.verify_ok,
+        "usable": entry.is_usable(),
+        "can_retry": entry.can_retry(),
+        // 结构化类别优先：文本可能来自磁盘上不可信的进度记录，调用方按码分支。
+        "issue_kind": entry.issue_kind.map(|kind| kind.as_str()),
+        "issue": entry.issue,
+        // 已发布但辅助步骤失败时的告警；不影响 usable，界面/CLI 提示重新校验。
+        "warnings": entry.warnings,
+    })
+}
+
+/// 当前复制的阶段与字节数。`bytes_total` 为 0 表示还在核对/规划阶段，不是 100%。
+fn snapshot_task_json(id: MachineId, status: &SnapshotTaskStatus) -> Value {
+    json!({
+        "task_id": status.task_id.get(),
+        "vm_id": id.canonical(),
+        "origin": status.origin.as_str(),
+        "label": status.label,
+        "phase": status.phase.as_str(),
+        "phase_label": status.phase.label(),
+        "bytes_done": status.bytes_done,
+        "bytes_total": status.bytes_total,
+        "written_bytes": status.written_bytes,
+        "started_at_ms": status.started_at.millis(),
+        "cancel_requested": status.cancel_requested,
+    })
+}
+
+/// 最近一次运行的终态。
+///
+/// `persisted` 写死为 `false`：它描述的是本进程内的一次受理，重启后不存在；而
+/// `entries[]` 里的条目才是磁盘事实。两者并列给出，调用方不用猜哪个能跨重开。
+fn snapshot_last_run_json(outcome: &SnapshotRunOutcome) -> Value {
+    json!({
+        "task_id": outcome.task_id.get(),
+        "vm_id": outcome.machine_id.canonical(),
+        "origin": outcome.origin.as_str(),
+        "label": outcome.label,
+        "state": outcome.state.as_str(),
+        "state_label": outcome.state.label(),
+        "snapshot_id": outcome.snapshot_id.map(|id| id.canonical()),
+        "phase": outcome.phase.as_str(),
+        "phase_label": outcome.phase.label(),
+        "code": outcome.code,
+        "message": outcome.message,
+        "hint": outcome.hint,
+        "cancel_requested": outcome.cancel_requested,
+        "started_at_ms": outcome.started_at.millis(),
+        "finished_at_ms": outcome.finished_at.millis(),
+        "persisted": false,
+    })
+}
+
+/// 规范快照标识。非规范输入被拒绝，而不是尝试修正：目录名必须与清单严格对应。
+fn parse_snapshot_id(raw: &str) -> Result<SnapshotId, ControlError> {
+    SnapshotId::parse(raw).map_err(|_| {
+        ControlError::invalid("快照标识不是规范 UUID")
+            .with_hint("用 snapshot_list 输出里的 snapshot_id 原样重试")
     })
 }
 

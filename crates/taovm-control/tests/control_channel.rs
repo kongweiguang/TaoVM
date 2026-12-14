@@ -21,8 +21,10 @@ use std::{
 };
 use taovm_application::{
     CancelToken, ControlResult, MachineList, ObservationResult, OperationResult, ServiceError,
-    ServiceErrorCode, StartResult, StoreError, UpdateResult, WorkbenchBackend,
-    WorkbenchPreferences, WorkspaceDiagnostics,
+    ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation,
+    SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotReadiness, SnapshotRunOutcome,
+    SnapshotTaskStatus, SnapshotVerifyReport, StartResult, StoreError, UpdateResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport},
 };
 use taovm_control::{
@@ -31,7 +33,7 @@ use taovm_control::{
 };
 use taovm_domain::{
     GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
-    MachineSpec, NetworkMode, SharedFolder, Timestamp,
+    MachineSpec, NetworkMode, SharedFolder, SnapshotId, Timestamp,
 };
 use taovm_manager::Manager;
 
@@ -986,6 +988,105 @@ struct SlowWriteBackend {
     committed: Arc<Mutex<bool>>,
     started: tokio::sync::mpsc::UnboundedSender<()>,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// 快照相关的可观测状态（受理、终态、策略停止与取消的记录）。
+    snap: Arc<SnapshotProbe>,
+}
+
+/// 快照取消请求来自哪个入口。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CancelKind {
+    Task,
+    Run,
+}
+
+/// 快照探针：用例用它准备“正在复制”的事实，并断言哪个策略事件停了几条运行。
+#[derive(Default)]
+struct SnapshotProbe {
+    /// 每次 `snapshot_stop_control_runs` 收到的客户端过滤条件（`None` = 全部）。
+    stops: Mutex<Vec<Option<String>>>,
+    /// 每次取消走的是哪个入口（控制 vs 工作台）。
+    cancels: Mutex<Vec<CancelKind>>,
+    running: Mutex<Option<SnapshotTaskStatus>>,
+    last: Mutex<Option<SnapshotRunOutcome>>,
+    readiness: Mutex<Option<SnapshotReadiness>>,
+    library: Mutex<Option<SnapshotLibrary>>,
+    /// 伪后端的机器列表：`snapshot_list` 先按 id 找机器，空列表会变成 NOT_FOUND。
+    machines: Mutex<Vec<Machine>>,
+    /// 每次受理收到的客户端标识（`None` = 无声明）。
+    started_clients: Mutex<Vec<Option<String>>>,
+    /// 本进程内的运行序号（与真登记表一样接受时分配）。
+    next_task: std::sync::atomic::AtomicU64,
+    /// 受理时记录的客户端（模拟登记表的归属；`running` 本身不带客户端）。
+    running_client: Mutex<Option<String>>,
+    /// 下一次控制取消前是否先把当前运行换成一个新 `task_id`（模拟“观察后换代”）。
+    swap_on_cancel: std::sync::atomic::AtomicBool,
+    /// `snapshot_observation` 的调用次数。`snapshot_list` 必须只读一次：两次读取会
+    /// 在“上一条结束、下一条受理”的窗口里把两次不同的运行拼在同一个响应里。
+    observation_calls: std::sync::atomic::AtomicU64,
+}
+
+impl SnapshotProbe {
+    /// 策略停时登记过的客户端过滤条件。
+    fn stops(&self) -> Vec<Option<String>> {
+        self.stops.lock().expect("stops").clone()
+    }
+
+    /// 取消走过的入口。
+    fn cancels(&self) -> Vec<CancelKind> {
+        self.cancels.lock().expect("cancels").clone()
+    }
+
+    /// 当前“正在复制”的事实（`None` 表示没在跑）。
+    fn running(&self) -> Option<SnapshotTaskStatus> {
+        self.running.lock().expect("running").clone()
+    }
+
+    /// 一次成对读取：与真实登记表一样由同一次调用返回 running 与 last。
+    ///
+    /// 伪后端不证明登记表本身的原子性（那由管理器的登记表用例覆盖），它只证明
+    /// **调用方只调用了一次**：如果 `snapshot_list` 拆成两次查询，计数会变成 2。
+    fn observation(&self) -> SnapshotObservation {
+        self.observation_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SnapshotObservation {
+            running: self.running.lock().expect("running").clone(),
+            last: self.last.lock().expect("last").clone(),
+        }
+    }
+
+    /// `snapshot_observation` 被调用了几次。
+    fn observation_calls(&self) -> u64 {
+        self.observation_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 当前运行归属的客户端。
+    fn running_client(&self) -> Option<String> {
+        self.running_client.lock().expect("running client").clone()
+    }
+
+    /// 下一次控制取消前把当前运行换成一个新 `task_id`。
+    fn swap_task_before_next_cancel(&self, enabled: bool) {
+        self.swap_on_cancel
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 受理时收到的客户端标识。
+    fn started_clients(&self) -> Vec<Option<String>> {
+        self.started_clients
+            .lock()
+            .expect("started clients")
+            .clone()
+    }
+
+    /// 分配一个运行序号。
+    fn next_task_id(&self) -> taovm_application::SnapshotRunId {
+        taovm_application::SnapshotRunId::from_counter(
+            self.next_task
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1,
+        )
+    }
 }
 
 /// Test-side handles for one [`SlowWriteBackend`].
@@ -1020,15 +1121,26 @@ impl SlowWriteControl {
 /// panics before releasing therefore delays cleanup by at most that timeout
 /// instead of blocking the tokio runtime forever.
 fn slow_write_backend() -> (Arc<SlowWriteBackend>, SlowWriteControl) {
+    let (backend, _probe, control) = snapshot_backend();
+    (backend, control)
+}
+
+/// 与 [`slow_write_backend`] 相同，但把快照探针交给用例。
+///
+/// 两个构造函数共用一份装配：快照用例不应该为了多一个句柄而复制一遍假后端。
+fn snapshot_backend() -> (Arc<SlowWriteBackend>, Arc<SnapshotProbe>, SlowWriteControl) {
     let committed = Arc::new(Mutex::new(false));
     let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let probe = Arc::new(SnapshotProbe::default());
     (
         Arc::new(SlowWriteBackend {
             committed: committed.clone(),
             started: started_tx,
             release: Mutex::new(release_rx),
+            snap: probe.clone(),
         }),
+        probe,
         SlowWriteControl {
             committed,
             started: started_rx,
@@ -1038,6 +1150,21 @@ fn slow_write_backend() -> (Arc<SlowWriteBackend>, SlowWriteControl) {
 }
 
 impl SlowWriteBackend {
+    /// 取消回执：基于当前登记的任务生成，绝不伪造“已取消完成”。
+    fn cancel_status(&self, id: MachineId, origin: SnapshotOrigin) -> SnapshotTaskStatus {
+        let mut status = self.snap.running().unwrap_or_else(|| {
+            SnapshotTaskStatus::accepted(
+                self.snap.next_task_id(),
+                id,
+                origin,
+                None,
+                Timestamp::from_millis(7),
+            )
+        });
+        status.cancel_requested = true;
+        status
+    }
+
     /// Announce the entry, wait for the test to act, then honour the token before
     /// committing. The wait is a real use-case pause (not a sleep used as
     /// synchronization): the test decides when the backend may proceed, and the
@@ -1084,9 +1211,12 @@ impl WorkbenchBackend for SlowWriteBackend {
         Vec::new()
     }
 
-    /// Empty list: these tests only exercise write cancellation.
+    /// 快照库/终态/机器都来自探针；默认空列表，其他用例行为不变。
     fn list_machines(&self) -> Result<MachineList, ServiceError> {
-        Ok(MachineList::default())
+        Ok(MachineList {
+            machines: self.snap.machines.lock().expect("machines").clone(),
+            issues: Vec::new(),
+        })
     }
 
     /// The write under test: enter, wait for the test, check the token, commit.
@@ -1544,6 +1674,150 @@ impl WorkbenchBackend for SlowWriteBackend {
         _confirmation: taovm_application::SshConfirmation,
     ) -> Result<taovm_application::SshConnectionView, ServiceError> {
         Err(fake_unused("confirm_ssh_connection"))
+    }
+
+    /// 伪后端提供一份可控的快照事实；默认全空，因此其他用例不受影响。
+    fn snapshot_readiness(&self, _id: MachineId) -> Result<SnapshotReadiness, ServiceError> {
+        Ok(self
+            .snap
+            .readiness
+            .lock()
+            .expect("readiness")
+            .clone()
+            .unwrap_or_default())
+    }
+
+    fn snapshot_library(&self, _id: MachineId) -> Result<SnapshotLibrary, ServiceError> {
+        Ok(self
+            .snap
+            .library
+            .lock()
+            .expect("library")
+            .clone()
+            .unwrap_or_default())
+    }
+
+    /// 工作台发起的复制不在这几个用例的路径上：显式拒绝，避免“假成功”掩盖接线。
+    fn snapshot_create(
+        &self,
+        _request: SnapshotCreateRequest,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotEntry, ServiceError> {
+        Err(fake_unused("snapshot_create"))
+    }
+
+    /// 一次原子读取：当前运行与上一条终态必须来自同一次调用。
+    fn snapshot_observation(&self, _id: MachineId) -> Result<SnapshotObservation, ServiceError> {
+        Ok(self.snap.observation())
+    }
+
+    /// 受理即返回“已受理”，并把它登记为“正在复制”。
+    fn snapshot_start_task(
+        &self,
+        request: SnapshotCreateRequest,
+        client: Option<String>,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        let mut status = SnapshotTaskStatus::accepted(
+            self.snap.next_task_id(),
+            request.machine_id,
+            SnapshotOrigin::Control,
+            request.label.clone(),
+            Timestamp::from_millis(7),
+        );
+        *self.snap.running.lock().expect("running") = Some(status.clone());
+        *self.snap.running_client.lock().expect("running client") = client.clone();
+        self.snap
+            .started_clients
+            .lock()
+            .expect("started clients")
+            .push(client);
+        // 受理不写盘；阶段停在“核对来源”，字节数为零。
+        status.cancel_requested = false;
+        Ok(status)
+    }
+
+    /// 控制入口取消：模拟真实登记表的三重核对（来源、客户端、同一次运行）。
+    ///
+    /// 伪后端不证明登记表锁本身（管理器用例覆盖），它证明**控制通道把客户端与
+    /// 观察到的 task_id 都传下来了**：B 取消 A 的运行会被拒；观察后换代（旧 id）
+    /// 也会被拒，绝不会落到新任务上。
+    fn snapshot_cancel_task(
+        &self,
+        id: MachineId,
+        expected: Option<taovm_application::SnapshotRunId>,
+        client: &str,
+    ) -> Result<SnapshotTaskStatus, ServiceError> {
+        if self
+            .snap
+            .swap_on_cancel
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // 模拟“观察之后旧运行结束、新运行已受理”：id 换了，归属仍是同一客户端。
+            let mut next = self.snap.running().expect("a running task to swap");
+            next.task_id = self.snap.next_task_id();
+            *self.snap.running.lock().expect("running") = Some(next);
+        }
+        let Some(running) = self.snap.running() else {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "这台机器没有正在进行的快照任务",
+            ));
+        };
+        if running.origin == SnapshotOrigin::Desktop {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotNotOwned,
+                "这个快照任务由工作台发起",
+            ));
+        }
+        if self.snap.running_client().as_deref() != Some(client) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::SnapshotNotOwned,
+                "这个快照任务由另一个客户端受理",
+            ));
+        }
+        if expected != Some(running.task_id) {
+            return Err(
+                ServiceError::new(ServiceErrorCode::InvalidState, "快照任务已经变化")
+                    .retryable(true),
+            );
+        }
+        self.snap
+            .cancels
+            .lock()
+            .expect("cancels")
+            .push(CancelKind::Task);
+        Ok(self.cancel_status(id, SnapshotOrigin::Control))
+    }
+
+    /// 工作台取消：允许停止任何来源。
+    fn snapshot_cancel_run(&self, id: MachineId) -> Result<SnapshotTaskStatus, ServiceError> {
+        self.snap
+            .cancels
+            .lock()
+            .expect("cancels")
+            .push(CancelKind::Run);
+        Ok(self.cancel_status(id, SnapshotOrigin::Desktop))
+    }
+
+    /// 策略级停止：记录客户端过滤条件并报告命中一条。
+    fn snapshot_stop_control_runs(&self, client: Option<&str>) -> usize {
+        self.snap
+            .stops
+            .lock()
+            .expect("stops")
+            .push(client.map(str::to_owned));
+        if self.snap.running().is_some() { 1 } else { 0 }
+    }
+
+    fn snapshot_verify(
+        &self,
+        _id: MachineId,
+        _snapshot: SnapshotId,
+        _cancel: &CancelToken,
+        _observer: Arc<dyn SnapshotObserver>,
+    ) -> Result<SnapshotVerifyReport, ServiceError> {
+        Err(fake_unused("snapshot_verify"))
     }
 }
 
@@ -2463,6 +2737,571 @@ async fn manager_unavailable_hint_names_the_canonical_root() {
         hint.contains(&format!("\"{}\"", canonical.display())),
         "hint must quote the canonical root: {hint}"
     );
+}
+
+/// 快照用例的机器规格：与领域规则一致的 macOS ARM64 配置。
+fn snapshot_spec(name: &str) -> MachineSpec {
+    let mut spec = MachineSpec::new(
+        MachineName::parse(name).unwrap(),
+        GuestProfile::new(GuestFamily::Macos, GuestArch::Aarch64),
+    );
+    spec.memory_mib = 16_384;
+    spec
+}
+
+/// 伪后端里的一台机器（只用于 `snapshot_list` 先按 id 查找）。
+fn snapshot_machine(name: &str) -> Machine {
+    Machine::create(
+        MachineId::new_v4(),
+        snapshot_spec(name),
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .expect("machine")
+}
+
+/// `snapshot_list` 的请求参数。
+fn snapshot_list_args(machine_id: MachineId) -> serde_json::Value {
+    taovm_control::encode(&taovm_control::VmRefArgs {
+        vm_id: machine_id.canonical(),
+    })
+}
+
+/// `snapshot_create` 的请求参数（只带机器）。
+fn snapshot_create_args(machine_id: MachineId) -> serde_json::Value {
+    taovm_control::encode(&taovm_control::SnapshotCreateArgs {
+        vm_id: machine_id.canonical(),
+        label: None,
+        retry_of: None,
+    })
+}
+
+/// 阻断项、证据、条目问题与终态文案都可能带着宿主路径（P09 读取器会拼
+/// `path.display()`，磁盘上的进度记录是**不可信**内容）。响应出口必须统一脱敏。
+///
+/// 这条用例伪造的是“最坏情况”：三类文本全部带绝对路径，任何人都能在本机手改
+/// 一个 `attempts/*.json` 造出来。断言只有一条：控制通道回来的文本不含数据根。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_list_redacts_host_paths_from_untrusted_text() {
+    use taovm_application::{
+        SnapshotBlocker, SnapshotBlockerCode, SnapshotEntry, SnapshotIssue, SnapshotPhase,
+        SnapshotRunOutcome, SnapshotState,
+    };
+
+    let root = TempRoot::new("snap-redact");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("脱敏机");
+    let machine_id = machine.id();
+    let data_root = root.data().to_string_lossy().to_string();
+    let state_path = format!(
+        "{data_root}\\machines\\{}\\recovery\\restore-state.json",
+        machine_id.canonical()
+    );
+    *probe.machines.lock().expect("machines") = vec![machine];
+    *probe.readiness.lock().expect("readiness") = Some(SnapshotReadiness {
+        ready: false,
+        blockers: vec![SnapshotBlocker::new(
+            SnapshotBlockerCode::NotInstalled,
+            format!("安装记录无法核对（restore state missing: {state_path}）"),
+            format!("先修复 {data_root}\\machines"),
+        )],
+        evidence: vec![format!("已读取 {data_root}\\machines")],
+    });
+    *probe.library.lock().expect("library") = Some(SnapshotLibrary {
+        entries: vec![SnapshotEntry {
+            id: SnapshotId::new_v4(),
+            machine_id,
+            label: "基线".to_owned(),
+            state: SnapshotState::Cancelled,
+            attempt: 1,
+            schema_version: 1,
+            created_at: Timestamp::from_millis(1),
+            updated_at: Timestamp::from_millis(2),
+            disk_bytes: 0,
+            stored_bytes: 0,
+            checksum_sha256: None,
+            disk_name: Some("system.raw".to_owned()),
+            verified_at: None,
+            verify_ok: None,
+            issue_kind: Some(taovm_application::SnapshotEntryIssue::AttemptCancelled),
+            // 中文紧贴盘符：审查复现的形态，旧规则会漏掉。
+            issue: Some(format!("复制{data_root}\\snapshots\\a 不可读")),
+            warnings: Vec::new(),
+        }],
+        issues: vec![SnapshotIssue::new(
+            "bad",
+            "TAOVM_SNAPSHOT_UNREADABLE",
+            format!("{data_root}\\snapshots\\bad 损坏"),
+        )],
+    });
+    *probe.last.lock().expect("last") = Some(SnapshotRunOutcome::failed(
+        taovm_application::SnapshotRunId::from_counter(99),
+        machine_id,
+        SnapshotOrigin::Control,
+        None,
+        SnapshotPhase::Preparing,
+        &ServiceError::new(
+            ServiceErrorCode::SnapshotBlocked,
+            format!("读不到 {state_path}"),
+        ),
+        Timestamp::from_millis(1),
+        Timestamp::from_millis(2),
+    ));
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "snap-redact", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let data = client
+        .call(
+            ControlOp::SnapshotList,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("snapshot_list");
+    let text = data.to_string();
+    assert!(!text.contains(&data_root), "数据根不得外传：{text}");
+    assert!(
+        !text.contains("restore-state.json"),
+        "路径片段不得外传：{text}"
+    );
+    assert!(!text.contains("snapshots\\\\bad"), "{text}");
+    assert!(text.contains("<路径>"), "被替换的片段应留下占位符：{text}");
+    // 结构化类别优先：即使文本被脱敏，调用方仍然拿得到可分支的码。
+    assert_eq!(
+        data["entries"][0]["issue_kind"],
+        "TAOVM_SNAPSHOT_ATTEMPT_CANCELLED"
+    );
+    // 脱敏不能改字段语义：码、状态与“不跨重启”的标记仍然在。
+    assert_eq!(data["ready"], serde_json::json!(false));
+    assert_eq!(data["blockers"][0]["code"], "TAOVM_SNAPSHOT_NOT_INSTALLED");
+    assert_eq!(data["last_run"]["state"], "failed");
+    assert_eq!(data["last_run"]["persisted"], serde_json::json!(false));
+
+    stop_backend_host(task, &console).await;
+}
+
+/// `snapshot_list` 必须一次读取 running 与 last_run。
+///
+/// 两次读取会在“上一条结束、下一条受理”的窗口里把两次不同的运行拼进同一个响应，
+/// 而客户端靠 `task_id` 对齐受理与终态。确定性来自伪后端的计数：预置“运行中的第
+/// 2 次 + 已结束的第 1 次”，断言两个 `task_id` 都来自**同一次** observation 调用，
+/// 且调用次数恰好为 1；实现若退回两次查询，计数会变成 2。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_list_reads_running_and_last_in_one_observation() {
+    let root = TempRoot::new("snap-atomic");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("原子读取机");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+
+    let running_id = taovm_application::SnapshotRunId::from_counter(21);
+    *probe.running.lock().expect("running") = Some(SnapshotTaskStatus::accepted(
+        running_id,
+        machine_id,
+        SnapshotOrigin::Control,
+        None,
+        Timestamp::from_millis(3),
+    ));
+    *probe.last.lock().expect("last") = Some(SnapshotRunOutcome::failed(
+        taovm_application::SnapshotRunId::from_counter(20),
+        machine_id,
+        SnapshotOrigin::Control,
+        None,
+        SnapshotPhase::Preparing,
+        &ServiceError::new(ServiceErrorCode::SnapshotBlocked, "上一条被阻断"),
+        Timestamp::from_millis(1),
+        Timestamp::from_millis(2),
+    ));
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "snap-atomic", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let data = client
+        .call(
+            ControlOp::SnapshotList,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("snapshot_list");
+
+    assert_eq!(
+        probe.observation_calls(),
+        1,
+        "snapshot_list 只能读取一次运行登记，否则可能混搭两次运行"
+    );
+    assert_eq!(
+        data["running"]["task_id"],
+        serde_json::json!(running_id.get())
+    );
+    assert_eq!(data["last_run"]["task_id"], serde_json::json!(20));
+
+    stop_backend_host(task, &console).await;
+}
+
+/// 接管、撤销与禁用都必须停掉已受理的后台快照；撤销一个客户端只停它自己的。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn takeover_disable_and_revoke_stop_accepted_snapshots() {
+    let root = TempRoot::new("snap-policy");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("策略停止机");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let first = pair_identity(&root, &console, "snap-a", identity::KIND_CLI)
+        .await
+        .expect("pairing a");
+    let first_id = first.identity().client_id().to_owned();
+    let second = pair_identity(&root, &console, "snap-b", identity::KIND_CLI)
+        .await
+        .expect("pairing b");
+    let second_id = second.identity().client_id().to_owned();
+
+    first
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("accepted a");
+    second
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("accepted b");
+    assert_eq!(
+        probe.started_clients(),
+        vec![Some(first_id.clone()), Some(second_id)],
+        "受理必须记录是哪个客户端发起的"
+    );
+
+    let report = console.takeover();
+    assert!(report.contains("后台快照"), "{report}");
+    assert_eq!(probe.stops(), vec![None], "接管停掉所有控制来源的运行");
+
+    console.resume_control();
+    let report = console.revoke(&first_id);
+    assert!(report.contains("已撤销"), "{report}");
+    assert_eq!(
+        probe.stops(),
+        vec![None, Some(first_id.clone())],
+        "撤销一个客户端只停它自己的运行"
+    );
+
+    let report = console.disable();
+    assert!(report.contains("已关闭"), "{report}");
+    assert_eq!(
+        probe.stops().last(),
+        Some(&None),
+        "禁用入口停掉全部后台复制"
+    );
+
+    stop_backend_host(task, &console).await;
+}
+
+/// 接管期间：查询与“停止自己受理的任务”仍然可用，新的复制请求被拒。
+///
+/// 这是计划 7.4 的“一键停止 AI 控制”与 7.5 的“受理/完成/终态区分”同时成立的形态：
+/// 停止入口不能因为接管而关闭，否则用户只能等一次整盘复制自己结束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paused_entry_still_allows_snapshot_query_and_stop() {
+    let root = TempRoot::new("snap-paused");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("接管机");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "snap-paused", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    client
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("accepted");
+
+    console.takeover();
+
+    let data = client
+        .call(
+            ControlOp::SnapshotList,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("读取在接管期间仍可用");
+    assert_eq!(data["running"]["origin"], "control");
+    assert_eq!(
+        probe.observation_calls(),
+        1,
+        "查询只读取一次运行登记，取消不重读"
+    );
+
+    let cancelled = client
+        .call(
+            ControlOp::SnapshotCancel,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("停止自己受理的任务在接管期间仍可用");
+    assert_eq!(cancelled["cancel_requested"], serde_json::json!(true));
+    assert_eq!(probe.cancels(), vec![CancelKind::Task]);
+
+    let refused = client
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("接管期间不能受理新的复制");
+    assert_eq!(refused.code(), codes::AI_CONTROL_STOPPED);
+
+    stop_backend_host(task, &console).await;
+}
+
+/// 控制取消必须属于受理它的客户端：B 不能取消 A 的复制。
+///
+/// 这是审查复现的跨客户端边界：在旧实现里，只要运行来源是 `control`，任何
+/// 已配对客户端都能取消它。用两个真实配对身份走同一条控制通道，断言 B 得到
+/// `NOT_PERMITTED` 且没有任何取消被记录，A 自己仍能取消。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_cancel_is_limited_to_the_accepting_client() {
+    let root = TempRoot::new("snap-cancel-owner");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("取消归属机");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let first = pair_identity(&root, &console, "snap-owner-a", identity::KIND_CLI)
+        .await
+        .expect("pairing a");
+    let second = pair_identity(&root, &console, "snap-owner-b", identity::KIND_CLI)
+        .await
+        .expect("pairing b");
+
+    first
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("accepted by a");
+
+    let refused = second
+        .call(
+            ControlOp::SnapshotCancel,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("B 不得取消 A 的复制");
+    assert_eq!(refused.code(), codes::NOT_PERMITTED);
+    assert!(probe.cancels().is_empty(), "拒绝时不得置位任何取消令牌");
+
+    let accepted = first
+        .call(
+            ControlOp::SnapshotCancel,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("A 取消自己受理的复制");
+    assert_eq!(accepted["cancel_requested"], serde_json::json!(true));
+    assert_eq!(probe.cancels(), vec![CancelKind::Task]);
+
+    stop_backend_host(task, &console).await;
+}
+
+/// “观察 → 取消”之间旧运行结束、新运行受理时，旧 `task_id` 绝不能取消新任务。
+///
+/// 伪后端在取消前把当前运行换成一个新 `task_id`（同一客户端），模拟那个交错；
+/// 通道必须把观察到的旧 id 传给管理器，得到 `INVALID_STATE` 并保持新任务不变。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_cancel_never_targets_the_next_task() {
+    let root = TempRoot::new("snap-cancel-stale");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("取消换代机");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "snap-stale", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    client
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("accepted");
+
+    // 下一次取消会先把运行“换代”：观察到的 id 已不再是当前任务。
+    probe.swap_task_before_next_cancel(true);
+    let refused = client
+        .call(
+            ControlOp::SnapshotCancel,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("旧 task_id 不得取消新任务");
+    assert_eq!(refused.code(), "TAOVM_APP_INVALID_STATE");
+    assert!(probe.cancels().is_empty(), "换代后的取消不得命中下一次任务");
+
+    // 重新观察后再取消：这一次命中的是新任务，且由同一客户端发起。
+    let accepted = client
+        .call(
+            ControlOp::SnapshotCancel,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("重新观察后可以取消当前任务");
+    assert_eq!(accepted["cancel_requested"], serde_json::json!(true));
+    assert_eq!(probe.cancels(), vec![CancelKind::Task]);
+
+    stop_backend_host(task, &console).await;
+}
+
+/// 受理之后断开连接**不**收回任务：请求已完成，长任务继续并可被重新查询。
+///
+/// 这条语义是计划 7.5 的要求（受理、执行成功与最终状态分开）。如果断开就取消，
+/// 一次网络抖动会白白毁掉几十分钟的复制。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnect_after_acceptance_leaves_the_snapshot_running() {
+    let root = TempRoot::new("snap-disconnect");
+    let (backend, probe, _control) = snapshot_backend();
+    let machine = snapshot_machine("断连机");
+    let machine_id = machine.id();
+    *probe.machines.lock().expect("machines") = vec![machine];
+
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "snap-gone", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    client
+        .call(
+            ControlOp::SnapshotCreate,
+            snapshot_create_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("accepted");
+
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        probe.stops().is_empty(),
+        "断开连接不得停掉已受理的长任务：{:?}",
+        probe.stops()
+    );
+    assert!(
+        probe.running().is_some(),
+        "任务必须仍在复制，而不是被连接生命周期带走"
+    );
+
+    let viewer = pair_identity(&root, &console, "snap-viewer", identity::KIND_CLI)
+        .await
+        .expect("pairing viewer");
+    let data = viewer
+        .call(
+            ControlOp::SnapshotList,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("重新连上仍能查询");
+    assert_eq!(data["running"]["origin"], "control");
+
+    stop_backend_host(task, &console).await;
+}
+
+/// 真实管理器上的同一条规则：损坏的安装记录会让应用层文案带上数据根，
+/// 而控制通道回来的文本里不能出现它。
+///
+/// 这是独立审查复现的第一条缺陷（`snapshot_list` 把 `restore-state.json` 的绝对路径
+/// 发给了 AI）。用例先在管理器侧确认“本地事实确实带路径”，再证明出口已把它换掉，
+/// 避免变成一条永远通过的空断言。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broken_install_record_never_leaks_the_data_root_over_the_channel() {
+    let root = TempRoot::new("snap-real-redact");
+    let hosted = start_host(&root).await;
+    let data_root = root.data().to_string_lossy().to_string();
+    let backend = hosted.manager.backend();
+    let machine = backend
+        .create_machine(snapshot_spec("损坏记录机"))
+        .expect("create machine");
+    let machine_id = machine.id();
+
+    // 造出“安装记录损坏/缺失”的现场：P09 的读取器会把绝对路径拼进错误文本。
+    let recovery = root
+        .data()
+        .join("machines")
+        .join(machine_id.canonical())
+        .join("recovery");
+    std::fs::create_dir_all(&recovery).expect("recovery dir");
+    std::fs::write(recovery.join("restore-state.json"), b"{not json").expect("corrupt state");
+
+    let readiness = backend.snapshot_readiness(machine_id).expect("readiness");
+    assert!(!readiness.ready);
+    assert_eq!(readiness.blockers.len(), 1, "{:?}", readiness.blockers);
+    let blocker = &readiness.blockers[0];
+    assert_eq!(
+        blocker.code,
+        taovm_application::SnapshotBlockerCode::InstallUnreadable
+    );
+    assert!(blocker.message.contains("损坏"), "{}", blocker.message);
+    // 本轮修根：管理器侧文案本身就不带数据根/stat/os error，而不是只在出口抹。
+    let local_text = format!(
+        "{} {} {:?}",
+        blocker.message, blocker.hint, readiness.evidence
+    );
+    for forbidden in [data_root.as_str(), "os error", "stat"] {
+        assert!(
+            !local_text.contains(forbidden),
+            "{forbidden} 不得出现在管理器侧：{local_text}"
+        );
+    }
+
+    let client = pair_identity(&root, &hosted.console, "snap-real", identity::KIND_CLI)
+        .await
+        .expect("pairing");
+    let data = client
+        .call(
+            ControlOp::SnapshotList,
+            snapshot_list_args(machine_id),
+            CancelToken::new(),
+        )
+        .await
+        .expect("snapshot_list");
+    let text = data.to_string();
+    assert!(!text.contains(&data_root), "控制通道不得返回数据根：{text}");
+    assert!(!text.contains("os error"), "{text}");
+    assert_eq!(data["ready"], serde_json::json!(false));
+    assert_eq!(
+        data["blockers"][0]["code"],
+        "TAOVM_SNAPSHOT_INSTALL_UNREADABLE"
+    );
+
+    stop_host(hosted).await;
 }
 
 /// P19b：同一数据根第二次启动的交接，共享同一个控制通道与同一份用户证明。

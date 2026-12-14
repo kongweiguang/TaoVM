@@ -1999,6 +1999,30 @@ impl RuntimeEngine {
     }
 }
 
+/// 只读分类一个持久化运行许可。
+///
+/// 为什么需要公开入口：P21 快照在复制系统盘之前必须证明“没有未确认的 QEMU”。
+/// 这条判断与 P10 的启动/观测路径必须**完全一致**，因此这里复用 `classify_session`
+/// 而不是在适配器里另写一套分类。`probe` 在生产固定传
+/// `taovm_stambha::process::probe_process`；隔离测试注入确定事实，因此回归不依赖
+/// 本机是否恰好有同名进程。
+///
+/// 返回 `Ok(None)` 表示根本没有运行许可文件：P10 在 spawn 之前先写 `Launching`
+/// 许可，因此“缺文件”与“有启动意图”是两件事，调用方必须区分。
+/// 返回的记录与分类一起给出，因为调用方需要 `phase` 区分“许可已写但没有 ACK”与
+/// “许可损坏”。
+pub fn classify_run_permit(
+    machine_dir: &Path,
+    probe: &Arc<dyn Fn(u32) -> ProcessProbe + Send + Sync>,
+) -> Result<Option<(RunSessionRecord, SessionEvidence)>> {
+    let layout = RecoveryLayout::open(machine_dir)?;
+    let Some(record) = read_session_record(&layout)? else {
+        return Ok(None);
+    };
+    let evidence = classify_session(&record, probe.as_ref());
+    Ok(Some((record, evidence)))
+}
+
 /// 组装已安装系统的 boot-plan 命令与期望值。
 ///
 /// 与 P09 的 `build_boot_plan_command` 完全同形：`--boot-volume` + `--disk`，

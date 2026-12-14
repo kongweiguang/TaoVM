@@ -279,6 +279,22 @@ impl Shared {
         }
     }
 
+    /// 策略级停止：取消在途请求**并**停止控制入口受理的后台快照。
+    ///
+    /// 为什么后台快照不靠请求令牌停下：受理即完成了一次请求，之后连接上的令牌
+    /// 已经不再代表那个任务；要停它只能由管理器的登记表来停。反过来，**连接断开**
+    /// 不应该收回任务（长任务靠 `snapshot_list` 查询），所以这里只在策略事件里调用。
+    ///
+    /// 返回（被置位的请求数，被置位的快照运行数）。
+    fn stop_control_work(&self, client: Option<&str>) -> (usize, usize) {
+        let cancelled = match client {
+            Some(id) => self.cancel_client_inflight(id),
+            None => self.cancel_all_inflight(),
+        };
+        let stopped = self.backend.snapshot_stop_control_runs(client);
+        (cancelled, stopped)
+    }
+
     /// Cancel every running request; returns how many were signalled.
     fn cancel_all_inflight(&self) -> usize {
         match self.inflight.lock() {
@@ -601,12 +617,13 @@ impl ManagerHost {
         let _ = accept.await;
         reaper.abort();
         let _ = reaper.await;
-        // Cancel in-flight requests so a write stops before it commits. Their
-        // tasks may still be finishing; they are not awaited here.
-        let cancelled = shared.cancel_all_inflight();
-        if cancelled > 0 {
+        // Cancel in-flight requests AND accepted background snapshots so a write
+        // stops before it commits. Their tasks may still be finishing; they are
+        // not awaited here.
+        let (cancelled, stopped) = shared.stop_control_work(None);
+        if cancelled > 0 || stopped > 0 {
             shared.say(format!(
-                "已请求取消 {cancelled} 个在途请求（写入在提交前停止）"
+                "已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照（写入在提交前停止）"
             ));
         }
         // 通道关闭后不可能再有人带着合法令牌输入，所以把键鼠写入权交回给用户。
@@ -878,13 +895,15 @@ impl HostConsole {
     /// on disk but cannot be used until the user enables the entry again.
     pub fn disable(&self) -> String {
         let was_enabled = self.shared.set_enabled(false);
-        let cancelled = self.shared.cancel_all_inflight();
         // 入口关闭等同于用户收回 AI 控制：先作废进行中的取权轮次，再交回键鼠，
         // 不能只关入口而把按住的键留在来宾里。
         self.shared.screen.begin_stop();
         let released = self.shared.screen.release_every();
+        let (cancelled, stopped) = self.shared.stop_control_work(None);
         let text = if was_enabled {
-            format!("AI 控制入口已关闭；已请求取消 {cancelled} 个在途请求（写入在提交前停止）")
+            format!(
+                "AI 控制入口已关闭；已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照（写入在提交前停止）"
+            )
         } else {
             "AI 控制入口本就关闭".to_owned()
         };
@@ -956,47 +975,52 @@ impl HostConsole {
     }
 
     /// Shared post-revoke step: cancel the affected requests, hand back the
-    /// keyboard/mouse writer lease, and report it.
+    /// keyboard/mouse writer lease, stop accepted background snapshots and report it.
     fn after_revoke(&self, removed_ids: Option<&[String]>, removed: usize) -> String {
-        let cancelled = match removed_ids {
-            Some(ids) => ids
-                .iter()
-                .map(|id| {
+        // 逐个客户端撤销时只停**它自己**的请求、键鼠写入权与后台快照；`all` 才全停。
+        let (cancelled, stopped) = match removed_ids {
+            Some(ids) => {
+                let mut cancelled = 0;
+                let mut stopped = 0;
+                for id in ids {
                     // 撤销是长期授权的撤销：先让该客户端的进行中取权失效，再交回
                     // 它持有的键鼠，不误伤其他客户端。
                     self.shared.screen.begin_stop_client(id);
                     let released = self.shared.screen.release_client(id);
                     self.shared.report_release("撤销授权", &released);
-                    self.shared.cancel_client_inflight(id)
-                })
-                .sum(),
+                    let (requests, runs) = self.shared.stop_control_work(Some(id));
+                    cancelled += requests;
+                    stopped += runs;
+                }
+                (cancelled, stopped)
+            }
             None => {
                 self.shared.screen.begin_stop();
                 let released = self.shared.screen.release_every();
                 self.shared.report_release("撤销全部授权", &released);
-                self.shared.cancel_all_inflight()
+                self.shared.stop_control_work(None)
             }
         };
         let text = format!(
-            "已撤销 {removed} 个客户端的授权；已请求取消 {cancelled} 个在途请求。重新配对需要用户再次确认"
+            "已撤销 {removed} 个客户端的授权；已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照。重新配对需要用户再次确认"
         );
         self.shared.say(&text);
         text
     }
 
-    /// Pause AI writes, hand back the keyboard/mouse writer lease and cancel
-    /// in-flight requests (the user takes over).
+    /// Pause AI writes, hand back the keyboard/mouse writer lease, stop accepted
+    /// background snapshots and cancel in-flight requests (the user takes over).
     pub fn takeover(&self) -> String {
         if let Ok(mut paused) = self.shared.paused.lock() {
             *paused = true;
         }
-        let cancelled = self.shared.cancel_all_inflight();
         // 接管必须立即交回键鼠：用户接下来要自己操作，来宾里残留的按下状态会
         // 直接干扰他。所以先作废进行中的取权轮次，再做释放。
         self.shared.screen.begin_stop();
         let released = self.shared.screen.release_every();
+        let (cancelled, stopped) = self.shared.stop_control_work(None);
         let text = format!(
-            "已接管控制：AI 写入动作暂停，已请求取消 {cancelled} 个在途请求（写入在提交前停止）；读取与截图仍可用"
+            "已接管控制：AI 写入动作暂停，已请求取消 {cancelled} 个在途请求与 {stopped} 个后台快照（写入在提交前停止）；读取、截图与停止自己受理的任务仍可用"
         );
         self.shared.say(&text);
         self.shared.report_release("用户接管", &released);
@@ -2087,18 +2111,16 @@ where
         let Some(operation) = ControlOp::parse(&op) else {
             write_frame(
                 writer,
-                &ServerFrame::Response {
+                &response_frame(
                     n,
-                    ok: false,
-                    data: json!(null),
-                    error: Some(
-                        ControlError::new(
-                            codes::UNKNOWN_OPERATION,
-                            format!("不支持的操作 `{op}`"),
-                        )
-                        .with_hint("用 control_status 查看可用操作；破坏性、共享目录与任意命令不在控制接口范围内"),
-                    ),
-                },
+                    Err(ControlError::new(
+                        codes::UNKNOWN_OPERATION,
+                        format!("不支持的操作 `{op}`"),
+                    )
+                    .with_hint(
+                        "用 control_status 查看可用操作；破坏性、共享目录与任意命令不在控制接口范围内",
+                    )),
+                ),
             )
             .await?;
             continue;
@@ -2117,15 +2139,12 @@ where
         .await;
         match reply {
             RequestReply::Done(outcome) => {
-                let (ok, data, error) = match outcome {
-                    Ok(value) => (true, value, None),
-                    Err(error) => (false, json!(null), Some(error)),
-                };
                 // 帧上限来自操作目录，不来自负载：`screen_capture` 是唯一允许
                 // 超过协议帧上限的应答（一张静止画面），其余应答仍受 128 KiB 约束。
+                // 响应先经统一脱敏层，再按该操作的上限写帧。
                 write_frame_with_limit(
                     writer,
-                    &ServerFrame::Response { n, ok, data, error },
+                    &response_frame(n, outcome),
                     operation.response_limit(),
                 )
                 .await?;
@@ -2135,16 +2154,7 @@ where
                 // the timeout/cancel, then close the connection: allowing another
                 // write here would permit two commits in unknown order, and the
                 // request stays tracked so revoke/takeover can still stop it.
-                let _ = write_frame(
-                    writer,
-                    &ServerFrame::Response {
-                        n,
-                        ok: false,
-                        data: json!(null),
-                        error: Some(error.clone()),
-                    },
-                )
-                .await;
+                let _ = write_frame(writer, &response_frame(n, Err(error.clone()))).await;
                 return Err(error);
             }
         }
@@ -2159,6 +2169,57 @@ enum RequestReply {
     /// may still be running, so the connection must close and the in-flight entry
     /// stays registered until the task actually finishes.
     InDoubt(ControlError),
+}
+
+/// 统一外发出口：成功数据与错误文本都过一遍脱敏层。
+///
+/// 为什么放在这里而不是逐个操作：`dispatch` 里每个字段都可能承载来自磁盘的文本
+/// （不可信的进度/清单/安装记录），只要有一个漏掉，宿主目录就会跟着 AI 对话离开
+/// 这台机器。出口只有一个，规则也就只有一条。
+fn response_frame(n: u64, outcome: Result<serde_json::Value, ControlError>) -> ServerFrame {
+    match outcome {
+        Ok(mut data) => {
+            redact_response(&mut data);
+            ServerFrame::Response {
+                n,
+                ok: true,
+                data,
+                error: None,
+            }
+        }
+        Err(error) => ServerFrame::Response {
+            n,
+            ok: false,
+            data: serde_json::json!(null),
+            error: Some(error.redacted()),
+        },
+    }
+}
+
+/// 对一份响应做统一脱敏，但跳过不透明二进制载荷。
+///
+/// 为什么需要例外：`screen_capture` 的 `image.base64` 是一张 PNG 的编码字节，
+/// 不是文本。路径规则会把 base64 里恰好出现的 `/` 序列当成 Unix 路径整段替换，
+/// 于是图像在传输中静默损坏（画面能被解码成什么就没人知道了）。这类字段从未
+/// 承载宿主路径，跳过它不降低脱敏覆盖面。
+pub(crate) fn redact_response(data: &mut serde_json::Value) {
+    // 先换出 payload 再递归：保持键顺序不变，也避免为“只跳过某个键”复制整棵树。
+    let payload = data
+        .get_mut("image")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|image| {
+            image
+                .get_mut("base64")
+                .map(|value| std::mem::replace(value, serde_json::Value::Null))
+        });
+    crate::redact::redact_value(data);
+    if let Some(payload) = payload
+        && let Some(image) = data
+            .get_mut("image")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        image.insert("base64".to_owned(), payload);
+    }
 }
 
 /// Execute one request on the blocking pool and watch for cancellation.

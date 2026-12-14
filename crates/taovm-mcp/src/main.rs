@@ -353,6 +353,7 @@ fn tool_catalog() -> Vec<Tool> {
                     // 状态读取可重复；截图不可：每次调用都可能返回新的一帧，
                     // 把旧帧序号当成“同一次调用”会让 AI 拿过期坐标去点击。
                     | ControlOp::ScreenState
+                    | ControlOp::SnapshotList
             ))
             .open_world(false);
         let tool = Tool::new(op.wire(), tool_description(op), tool_schema(op))
@@ -403,6 +404,15 @@ fn tool_description(op: ControlOp) -> String {
         | ControlOp::KeyPress
         | ControlOp::Hotkey => {
             "。必须先用 `screen_capture` 取帧并用该帧 `input_claim` 取权；坐标是帧的像素位置。发送前控制面会重采一帧并比对像素校验和：画面未变时命令会被重绑到新帧序号，画面变了则返回 `SCREEN_STALE`。失败不会被自动重试：一次点击重放会变成双击。被拒绝、接管或超时会撤销写入权并释放按键，届时需重新截图取权。"
+        }
+        ControlOp::SnapshotList => {
+            "。只读；返回可创建性、阻断项与下一步、磁盘上的清单（含未完成/损坏）、当前复制阶段与 `last_run` 终态。`running` 与 `last_run` 由同一次登记表读取成对返回；`entries[].warnings` 是“已发布但辅助步骤失败”的告警，条目仍可用，建议用 `snapshot_verify` 复核。`last_run` 是本进程事实（`persisted=false`）：一致性/安装/锁/数量门禁拒绝时磁盘上没有记录，只能由它回答。不含宿主路径；恢复、删除、克隆与迁移不在接口范围内。"
+        }
+        ControlOp::SnapshotCreate => {
+            "。受理后立即返回，`accepted=true` 只代表已受理：整盘复制在后台进行，必须用 snapshot_list 查 `running`、`last_run` 与磁盘上的真实状态。`retry_of` 只能指向未完成条目，已发布的快照不会被覆盖。接管/禁用/撤销会停掉已受理的复制；断开连接不会。"
+        }
+        ControlOp::SnapshotCancel => {
+            "。只取消**同一客户端受理、且调用方刚观察到的那一次**任务，且只设置取消意图：复制在下一个块边界停下，已写入的未完成内容保留供用户重试。另一客户端受理或工作台发起的任务返回 NOT_PERMITTED；观察之后运行已换代（旧 `task_id`）返回可重试的 `TAOVM_APP_INVALID_STATE`，不会取消下一次任务。它是唯一的停止类动作，在用户接管期间仍然允许。"
         }
         _ => "",
     };
@@ -602,6 +612,16 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
             }),
             json!(["vm_id", "session", "frame_seq", "modifiers", "key"]),
         ),
+        ControlOp::SnapshotList => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
+        ControlOp::SnapshotCreate => object(
+            json!({
+                "vm_id": vm_id,
+                "label": {"type": "string", "maxLength": 60, "description": "名称；省略时按已有条目数生成。只用于展示，不进入目录名"},
+                "retry_of": {"type": "string", "description": "要重试的未完成快照标识（snapshot_list 输出的 snapshot_id）；已完成条目会被拒绝"},
+            }),
+            json!(["vm_id"]),
+        ),
+        ControlOp::SnapshotCancel => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
     }
 }
 
@@ -657,7 +677,9 @@ impl ServerHandler for TaovmMcp {
                  被拒绝的输入不会自动重试，必须重新截图取权。\
                  电源请求由用例的真实预检决定：未绑定运行时、未完成安装或宿主不支持时返回结构化拒绝，不会伪造运行状态；\
                  用 host_info 或 control_status 的 engine 字段确认本构建接入了哪个运行引擎。\
-                 安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘、任意宿主命令、停机与局部截图不在接口范围内，需要用户单独确认。",
+                 安装、破坏性重试、永久删除、共享目录、来宾命令、缩小磁盘、任意宿主命令、停机与局部截图不在接口范围内，需要用户单独确认。\
+                 停机一致性快照只提供列出、受理（后台复制）与取消：snapshot_create 返回只代表已受理，\
+                 必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；快照恢复、快照删除与整机迁移不在接口范围内。",
                 label = self.client_label,
             ))
     }
@@ -852,6 +874,12 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
             args::decode::<args::TaskCancelArgs>(arguments.clone()).map(|_| ())
         }
         ControlOp::ImageList => args::decode_empty(arguments.clone()),
+        ControlOp::SnapshotList | ControlOp::SnapshotCancel => {
+            args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ())
+        }
+        ControlOp::SnapshotCreate => {
+            args::decode::<args::SnapshotCreateArgs>(arguments.clone()).map(|_| ())
+        }
         ControlOp::InstallStatus => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
         ControlOp::ScreenState => {
             args::decode::<args::ScreenStateArgs>(arguments.clone()).map(|_| ())

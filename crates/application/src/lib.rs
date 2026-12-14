@@ -24,6 +24,7 @@ pub mod ports;
 pub mod restore;
 pub mod runtime;
 pub mod service;
+pub mod snapshot;
 pub mod workbench;
 
 #[cfg(test)]
@@ -107,6 +108,17 @@ pub use service::{
     AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,
     MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
     StartResult, UpdateResult,
+};
+pub use snapshot::{
+    InstallProcessFact, InstallStateFact, InstallUnreadableReason, MAX_CONCURRENT_SNAPSHOT_TASKS,
+    MAX_SNAPSHOTS_PER_MACHINE, NoopSnapshotObserver, QuiescenceFacts, RecoveryLockFact,
+    RunPermitFact, SNAPSHOT_ISSUE_TEXT_MAX_CHARS, SNAPSHOT_LABEL_MAX_CHARS,
+    SNAPSHOT_SCHEMA_VERSION, SnapshotBlocker, SnapshotBlockerCode, SnapshotCreateRequest,
+    SnapshotEntry, SnapshotEntryIssue, SnapshotIssue, SnapshotLibrary, SnapshotObservation,
+    SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotProgress, SnapshotReadiness,
+    SnapshotRunId, SnapshotRunOutcome, SnapshotRunState, SnapshotService, SnapshotState,
+    SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, default_snapshot_label,
+    evaluate_quiescence, normalize_snapshot_label,
 };
 /// Re-exported so callers that construct typed routing values (for example a
 /// desktop test or a future CLI) do not need a direct domain dependency.

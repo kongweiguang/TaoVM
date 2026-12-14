@@ -97,6 +97,8 @@ id_type!(SessionId, "运行会话");
 id_type!(OperationId, "任务");
 id_type!(RuntimeId, "运行时");
 id_type!(LeaseId, "操作租约");
+// P21b：快照同样用规范 UUID 作为目录名，因此沿用同一套拒绝路径片段的解析规则。
+id_type!(SnapshotId, "快照");
 
 #[cfg(test)]
 mod tests {
@@ -135,6 +137,14 @@ mod tests {
                 "{value} unexpectedly parsed"
             );
         }
+    }
+
+    /// 快照目录同样落在机器目录内，必须遵守同一套规范化与遍历拒绝规则。
+    #[test]
+    fn snapshot_ids_are_canonical_and_not_path_syntax() {
+        let id = SnapshotId::new_v4();
+        assert_eq!(SnapshotId::parse(&id.canonical()).unwrap(), id);
+        assert!(SnapshotId::parse("../snapshots").is_err());
     }
 
     /// Distinct aggregates must not be interchangeable even though all wrap a

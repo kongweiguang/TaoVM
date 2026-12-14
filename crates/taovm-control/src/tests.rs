@@ -75,9 +75,10 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 26 = P15b 的 16 项 + P16b 的 10 项屏幕/输入。清单长度是刻意断言的：新增
-    // 一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 26);
+    // 29 = P15b 的 16 项 + P16b 的 10 项屏幕/输入 + P21c 合入的 3 项快照。清单长度是
+    // 刻意断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能让“顺手多暴露
+    // 一个”静默通过。
+    assert_eq!(ControlOp::ALL.len(), 29);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -97,6 +98,10 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "console_stop",
         "screen_region",
         "text_type",
+        // P21c：快照只开放列举/受理/取消；恢复、删除与迁移永远需要用户单独确认。
+        "snapshot_restore",
+        "snapshot_delete",
+        "vm_migrate",
     ] {
         assert!(
             ControlOp::parse(withheld).is_none(),
@@ -131,20 +136,31 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::InstallStatus
                         | ControlOp::ScreenState
                         | ControlOp::ScreenCapture
+                        | ControlOp::SnapshotList
                 ),
                 "{op:?} unexpectedly read-only"
             );
         }
+        // 快照受理与取消是写操作：用户接管后必须停下，不能拿“只是备份”当例外。
+        if matches!(op, ControlOp::SnapshotCreate | ControlOp::SnapshotCancel) {
+            assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
+        }
     }
-    assert_eq!(read_only, 11);
-    // 接管期间唯一允许的写类操作是“交回写入权”：不能让接管把释放路径也锁死。
+    // 12 = P15b 的 9 项 + P16b 的 2 项屏幕观察 + P21c 的快照列举。
+    assert_eq!(read_only, 12);
+    // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
+    // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {
         if op.allowed_while_paused() && !op.is_read_only() {
-            assert_eq!(op, ControlOp::InputRelease);
+            assert!(
+                matches!(op, ControlOp::InputRelease | ControlOp::SnapshotCancel),
+                "{op:?} unexpectedly allowed while paused"
+            );
         }
     }
     assert!(!ControlOp::MouseClick.allowed_while_paused());
     assert!(ControlOp::InputRelease.allowed_while_paused());
+    assert!(ControlOp::SnapshotCancel.allowed_while_paused());
     // 只有截图允许超出协议帧上限：其余应答一律受 128 KiB 约束。
     for op in ControlOp::ALL {
         let limit = op.response_limit();
@@ -154,6 +170,24 @@ fn read_only_set_matches_the_takeover_rule() {
             assert_eq!(limit, wire::MAX_FRAME_BYTES, "{} limit", op.wire());
         }
     }
+}
+
+#[test]
+fn only_the_stop_action_survives_a_takeover() {
+    // 接管期间写操作一律拒绝，但“停止 AI 自己造成的影响”必须仍然可用；它是写操作
+    // （要改运行中的取消令牌），因此不能靠“只读豁免”蒙混过关。
+    let mut stop_actions = 0;
+    for op in ControlOp::ALL {
+        if op.is_stop_action() {
+            stop_actions += 1;
+            assert_eq!(op, ControlOp::SnapshotCancel);
+            assert!(!op.is_read_only(), "停止不是只读操作");
+            assert!(!op.needs_user_confirmation());
+        }
+    }
+    assert_eq!(stop_actions, 1);
+    // 停止不是“受理更多工作”：创建在接管期间仍必须被拒。
+    assert!(!ControlOp::SnapshotCreate.allowed_while_paused());
 }
 
 #[test]
@@ -1090,4 +1124,27 @@ async fn a_cancelled_read_keeps_partial_bytes_in_the_caller_buffer() {
             .expect("frame");
     assert_eq!(parsed, crate::wire::ClientFrame::Cancel { n: 1 });
     assert!(buffer.is_empty(), "a parsed frame leaves no residue");
+}
+
+/// 统一脱敏不得改写截图载荷：base64 里的 `/` 不是路径。
+///
+/// 这是 P21c 合入时的真实回归点：P16b 的 `screen_capture` 把整张 PNG 编成 base64，
+/// 路径规则会把其中形如 `/xxxx` 的片段整段替换成 `<路径>`，图像在传输中静默损坏。
+/// 用例同时断言其余字段仍被脱敏，避免“跳过二进制”扩散成“整份响应都跳过”。
+#[test]
+fn redaction_skips_the_frame_payload_but_not_the_metadata() {
+    let payload = "iVBORw0KGgo=/var/fake/path+//server/share==";
+    let mut data = serde_json::json!({
+        "frame": {"width": 800, "height": 600},
+        "image": {"mime": "image/png", "bytes": 4096, "base64": payload},
+        "issue": "读不到 C:\\data\\x.json",
+    });
+    crate::server::redact_response(&mut data);
+    assert_eq!(
+        data["image"]["base64"].as_str(),
+        Some(payload),
+        "binary payload must be byte-identical"
+    );
+    assert_eq!(data["image"]["mime"].as_str(), Some("image/png"));
+    assert!(!data["issue"].as_str().unwrap_or("").contains("C:\\data"));
 }

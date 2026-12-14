@@ -251,6 +251,31 @@ pub fn foreign_input_fields(op: crate::ControlOp, args: &ScreenInputArgs) -> Vec
     foreign
 }
 
+/// 受理一个停机一致性快照的复制任务。
+///
+/// 为什么没有“恢复/删除/克隆”字段：这些动作在本阶段没有任何入口，因此请求里也
+/// 没有可以传入的形状；拒绝是结构性的，而不是靠一句运行时检查。
+/// `retry_of` 只能指向**未完成**条目：适配器先确认该目录没有清单，再由清单的
+/// `create_new` 保证已发布的快照永远不会被覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreateArgs {
+    pub vm_id: String,
+    /// 名称；留空表示由管理器按已有条目数生成默认名称。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 重试一个未完成快照的标识（snapshot_list 输出）；已完成的条目会被拒绝。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+}
+
+/// 取消本进程内由控制入口受理的快照任务。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCancelArgs {
+    pub vm_id: String,
+}
+
 /// Decode an operation argument object, mapping serde's message to the documented
 /// `INVALID_REQUEST` code.
 ///

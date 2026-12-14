@@ -3,40 +3,461 @@
 //! Detail pages beyond the overview: snapshots, activity, host interop,
 //! image library and task center. They only render snapshots and limitations.
 
+use super::super::snapshots;
 use super::{BusyKind, RetryAction, ShownError, ToastKind, Workbench, now};
 use crate::{components, model};
 use ::gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div, px};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    input::Input,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use taovm_domain::{Machine, Operation};
 
 impl Workbench {
+    /// 快照页（P21b 接入；P21c 合入正式基线）。
+    ///
+    /// 页面只展示磁盘上的真实事实：一致性阻断、快照清单（含未完成/损坏）、校验
+    /// 结果与进度；控制通道受理的复制单独一行并可由用户停止。没有可创建条件时
+    /// **只显示一条可执行的阻断说明并隐藏创建入口**（不渲染两个禁用按钮、不弹
+    /// “暂不可用”）；已有快照仍可查看与校验。不提供恢复/删除/克隆。
     pub(super) fn render_snapshots(&self, cx: &mut Context<Self>) -> AnyElement {
-        let action = Button::new("snapshot-create")
+        let panel = &self.snapshots;
+        let readiness = panel.readiness.clone();
+        let library = panel.library.clone();
+        let loading = panel.loading;
+        let error = panel.error.clone();
+        let verify_error = panel.verify_error.clone();
+        let task_kind = panel.task_kind();
+        let progress = panel.progress();
+        let external_task = panel.external_task().cloned();
+        let busy = panel.busy();
+        let label_input = panel.label.clone();
+        let offer_create = snapshots::can_offer_create(readiness.as_ref());
+
+        let mut body = v_flex().w_full().gap_3();
+
+        // 1) 无法创建时把阻断项逐条列出：用户需要知道下一步做什么。
+        if let Some(readiness) = readiness.as_ref()
+            && !readiness.ready
+        {
+            let mut blockers = v_flex()
+                .w_full()
+                .gap_2()
+                .p_4()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(cx.theme().warning.alpha(0.5))
+                .bg(cx.theme().warning.alpha(0.08));
+            blockers = blockers.child(
+                div()
+                    .text_size(px(12.5))
+                    .font_semibold()
+                    .text_color(cx.theme().warning)
+                    .child("暂时无法创建快照"),
+            );
+            for blocker in &readiness.blockers {
+                blockers = blockers.child(
+                    v_flex()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .font_medium()
+                                .child(blocker.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .text_size(px(11.5))
+                                .line_height(px(17.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(blocker.hint.clone()),
+                        ),
+                );
+            }
+            body = body.child(blockers);
+        }
+
+        // 2) 已核对通过的证据：让“可以创建”可复核，而不是一句口号。
+        if let Some(readiness) = readiness.as_ref()
+            && readiness.ready
+            && !readiness.evidence.is_empty()
+        {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .child(div().text_size(px(12.)).font_semibold().child("一致性证据"))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(readiness.evidence.join(" · ")),
+                    ),
+            );
+        }
+
+        // 3) 工具栏：名称输入 + 创建/刷新/取消。只有就绪时才出现创建控件，
+        // 且整个空态不再重复第二个“创建快照”按钮。
+        let mut toolbar = h_flex().w_full().items_center().gap_2();
+        if offer_create && let Some(input) = label_input {
+            toolbar = toolbar.child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .child(Input::new(&input).small().w_full()),
+            );
+        }
+        let create_label = if busy && task_kind == Some(snapshots::SnapshotTaskKind::Create) {
+            "正在创建…"
+        } else {
+            "创建快照"
+        };
+        let create = Button::new("snapshot-create")
             .secondary()
             .icon(IconName::Plus)
-            .label("创建快照")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_limitation(
-                    "快照暂不可用",
-                    "快照暂不可用。安装系统并进入可运行状态后，才能创建快照。",
-                    window,
-                    cx,
-                )
+            .label(create_label)
+            .disabled(busy)
+            .on_click(cx.listener(|this, _, _window, cx| {
+                let Some(machine) = this.selected_machine() else {
+                    return;
+                };
+                this.start_snapshot_create(&machine, None, cx);
             }));
-        components::empty_state(
-            cx,
-            IconName::GalleryVerticalEnd,
-            "还没有快照",
-            "快照的创建、恢复与删除暂不可用。",
-            Some(action.into_any_element()),
-        )
-        .into_any_element()
+        if offer_create {
+            toolbar = toolbar.child(create);
+        }
+        toolbar = toolbar.child(
+            Button::new("snapshot-refresh")
+                .ghost()
+                .icon(IconName::RefreshCw)
+                .label("刷新")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _window, cx| this.refresh_snapshots(cx))),
+        );
+        if busy {
+            toolbar = toolbar.child(
+                Button::new("snapshot-cancel")
+                    .ghost()
+                    .label("取消")
+                    .on_click(cx.listener(|this, _, _window, cx| this.cancel_snapshot_task(cx))),
+            );
+        }
+        body = body.child(toolbar);
+
+        // 4) 进度：只显示阶段与真实字节，不插值；外部（控制通道受理）的任务
+        // 单独一行并给出用户取消入口——一键停止 AI 控制不能只停在“阻止新动作”。
+        if let (Some(kind), Some(progress)) = (task_kind, progress) {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(12.)).font_medium().child(format!(
+                                "{} · {}",
+                                kind.label(),
+                                snapshots::progress_text(progress)
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("取消只会停在安全块边界"),
+                            ),
+                    )
+                    .child(snapshots::progress_bar(cx, progress)),
+            );
+        }
+        if let Some(external) = external_task {
+            let progress = taovm_application::SnapshotProgress {
+                phase: external.phase,
+                bytes_done: external.bytes_done,
+                bytes_total: external.bytes_total,
+                written_bytes: external.written_bytes,
+            };
+            let mut line = h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().text_size(px(12.)).child(format!(
+                    "后台快照（AI 受理）· {}",
+                    snapshots::progress_text(progress)
+                )));
+            if !external.cancel_requested {
+                line = line.child(
+                    Button::new("snapshot-cancel-external")
+                        .ghost()
+                        .label("停止")
+                        .on_click(
+                            cx.listener(|this, _, _window, cx| this.cancel_external_snapshot(cx)),
+                        ),
+                );
+            } else {
+                line = line.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("已请求停止"),
+                );
+            }
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .child(line)
+                    .child(snapshots::progress_bar(cx, progress)),
+            );
+        }
+
+        // 5) 错误保留稳定码与建议。
+        if let Some(error) = error.or(verify_error) {
+            body = body.child(components::notice_panel(
+                cx,
+                format!("{}（{}）", error.message, error.code),
+                error
+                    .hint
+                    .clone()
+                    .unwrap_or_else(|| "确认原因后再重试；不会自动删除任何内容".into()),
+            ));
+        }
+
+        // 6) 列表。
+        let entries = library
+            .as_ref()
+            .map(|library| library.entries.clone())
+            .unwrap_or_default();
+        let issues = library
+            .as_ref()
+            .map(|library| library.issues.clone())
+            .unwrap_or_default();
+        if entries.is_empty() && issues.is_empty() {
+            // 未就绪时上方阻断已经给出唯一可执行的下一步；这里不再重复空态文案，
+            // 也不放第二个创建按钮。读取中/就绪时才显示空态。
+            if offer_create || loading || readiness.is_none() {
+                let hint = snapshots::empty_hint(readiness.as_ref());
+                body = body.child(components::empty_state(
+                    cx,
+                    IconName::GalleryVerticalEnd,
+                    if loading {
+                        "正在读取快照…"
+                    } else {
+                        "还没有快照"
+                    },
+                    hint,
+                    None,
+                ));
+            }
+        }
+        for entry in entries {
+            body = body.child(self.render_snapshot_row(entry, busy, cx));
+        }
+        if !issues.is_empty() {
+            let mut panel = v_flex()
+                .w_full()
+                .gap_1()
+                .p_3()
+                .rounded(px(11.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_semibold()
+                        .child("无法解析的快照目录（不会被删除）"),
+                );
+            for issue in issues {
+                panel = panel.child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(17.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "{}：{}",
+                            if issue.name.is_empty() {
+                                "(未知)"
+                            } else {
+                                &issue.name
+                            },
+                            issue.message
+                        )),
+                );
+            }
+            body = body.child(panel);
+        }
+
+        body.into_any_element()
+    }
+
+    /// 一行快照：状态、时间、大小、摘要、校验结果与可用动作。
+    ///
+    /// 为什么把“未完成/损坏”放在同一行而不是隐藏：重启后用户需要看到上次失败
+    /// 的现场，并能直接重试，而不是只看到一个“没有快照”的空页面。
+    fn render_snapshot_row(
+        &self,
+        entry: taovm_application::SnapshotEntry,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = entry.state;
+        let state_color = if entry.is_usable() {
+            cx.theme().success
+        } else if state.is_retriable() {
+            cx.theme().warning
+        } else {
+            cx.theme().muted_foreground
+        };
+        let created = model::relative_time(entry.created_at, now());
+        let size = format!(
+            "{:.1} GiB（实际写入 {:.1} GiB）",
+            entry.disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            entry.stored_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        let checksum = entry
+            .checksum_sha256
+            .as_ref()
+            .map(|value| format!("SHA-256 {}…", value.get(..12).unwrap_or(value)))
+            .unwrap_or_else(|| "未计算摘要".to_owned());
+        let verify = match (entry.verified_at, entry.verify_ok) {
+            (Some(_), Some(true)) => "上次校验通过",
+            (Some(_), Some(false)) => "上次校验未通过",
+            _ => "尚未校验",
+        };
+
+        let mut row = v_flex()
+            .w_full()
+            .gap_1()
+            .p_3()
+            .rounded(px(11.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .child(entry.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(9999.))
+                                    .bg(state_color.alpha(0.14))
+                                    .text_size(px(11.5))
+                                    .text_color(state_color)
+                                    .child(state.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{created} · 第 {} 次尝试", entry.attempt)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{size} · {checksum} · {verify}")),
+            );
+        if let Some(issue) = entry.issue.clone() {
+            row = row.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().warning)
+                    .child(issue),
+            );
+        }
+        // 已发布但辅助步骤失败的告警：条目仍可用，但必须提示用户复核。
+        for warning in &entry.warnings {
+            row = row.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(cx.theme().warning)
+                    .child(warning.clone()),
+            );
+        }
+
+        let mut actions = h_flex().gap_2();
+        if entry.can_retry() {
+            // 闭包必须拿住一份完整条目（标题与标识）才能发起重试；原条目还要用于
+            // 下面的“校验”按钮，所以先克隆。
+            let retry_entry = entry.clone();
+            actions = actions.child(
+                Button::new(format!("snapshot-retry-{}", entry.id.canonical()))
+                    .small()
+                    .secondary()
+                    .label("重试")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let Some(machine) = this.selected_machine() else {
+                            return;
+                        };
+                        this.start_snapshot_create(&machine, Some(retry_entry.clone()), cx);
+                    })),
+            );
+        }
+        if entry.is_usable() {
+            let id = entry.id;
+            actions = actions.child(
+                Button::new(format!("snapshot-verify-{}", entry.id.canonical()))
+                    .small()
+                    .ghost()
+                    .label("校验")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let Some(machine) = this.selected_machine() else {
+                            return;
+                        };
+                        this.start_snapshot_verify(&machine, id, cx);
+                    })),
+            );
+        }
+        row.child(actions).into_any_element()
     }
 
     /// Activity page: no persisted event reader exists in the UI API, so the page

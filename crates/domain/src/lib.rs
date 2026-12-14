@@ -33,7 +33,7 @@ pub use config::{
 };
 pub use error::{DomainError, DomainResult, ErrorCode};
 pub use guest::{GuestArch, GuestFamily, GuestProfile, HostPlatform, SupportLevel};
-pub use ids::{LeaseId, MachineId, OperationId, RuntimeId, SessionId};
+pub use ids::{LeaseId, MachineId, OperationId, RuntimeId, SessionId, SnapshotId};
 pub use image::{ImageArch, ImageBinding, ImageTrust};
 pub use machine::{Machine, RuntimeBindOutcome};
 pub use operation::{

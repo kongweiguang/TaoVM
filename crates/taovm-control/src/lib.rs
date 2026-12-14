@@ -28,6 +28,7 @@
 //! * [`server`] – the manager host (accept, handshake, pairing, limits);
 //! * [`console`] – the user channel: approve pairing, revoke, take over, quit;
 //! * [`client`] – the CLI/MCP client side of the same protocol;
+//! * [`redact`] – 统一脱敏层：任何外发文本里的宿主绝对路径都换成占位符；
 //! * [`service`] – the desktop-owned host thread and the settings-page adapter.
 //!
 //! Boundaries that are deliberately *not* implemented here: arbitrary host
@@ -44,6 +45,7 @@ pub mod dispatch;
 pub mod handoff;
 pub mod identity;
 pub mod pipe;
+pub mod redact;
 pub mod registry;
 pub mod screen;
 pub mod secret;

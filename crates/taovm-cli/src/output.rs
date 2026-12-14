@@ -67,6 +67,9 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         | ControlOp::Scroll
         | ControlOp::KeyPress
         | ControlOp::Hotkey => input_receipt(op, data),
+        ControlOp::SnapshotList => snapshot_list(data),
+        ControlOp::SnapshotCreate => snapshot_create(data),
+        ControlOp::SnapshotCancel => snapshot_cancel(data),
     }
 }
 
@@ -936,6 +939,205 @@ fn probe_state_label(state: &str) -> &'static str {
     }
 }
 
+/// 快照库的人类可读输出。
+///
+/// 为什么把阻断项放在列表前面：快照页的主要问题是“为什么现在不能拍”，只列出已有
+/// 条目会让用户以为按钮坏了。条目保留完整标识，便于直接用于 retry_of。
+fn snapshot_list(data: &Value) -> String {
+    let mut text = String::new();
+    let ready = data.get("ready").and_then(Value::as_bool).unwrap_or(false);
+    text.push_str(if ready {
+        "\n状态：当前可以创建停机一致性快照"
+    } else {
+        "\n状态：当前无法创建快照"
+    });
+    if let Some(entries) = data.get("blockers").and_then(Value::as_array) {
+        for blocker in entries {
+            let message = blocker.get("message").and_then(Value::as_str).unwrap_or("");
+            let hint = blocker.get("hint").and_then(Value::as_str).unwrap_or("");
+            text.push_str(&format!("\n  阻断：{message}"));
+            if !hint.is_empty() {
+                text.push_str(&format!("\n    下一步：{hint}"));
+            }
+        }
+    }
+    if let Some(entries) = data.get("entries").and_then(Value::as_array) {
+        text.push_str(&format!("\n快照：{} 个", entries.len()));
+        for entry in entries {
+            text.push_str(&format!(
+                "\n  {}  {}  {} GiB（写入 {}）  {}",
+                entry.get("label").and_then(Value::as_str).unwrap_or("?"),
+                entry
+                    .get("state_label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+                bytes_gib(entry.get("disk_bytes").and_then(Value::as_u64).unwrap_or(0)),
+                bytes_gib(
+                    entry
+                        .get("stored_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                ),
+                entry
+                    .get("snapshot_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+            ));
+            if let Some(issue) = entry.get("issue").and_then(Value::as_str) {
+                text.push_str(&format!("\n    {issue}"));
+            }
+            // 已发布但有辅助步骤告警：成功仍成立，提示用户重新校验。
+            if let Some(warnings) = entry.get("warnings").and_then(Value::as_array) {
+                for warning in warnings {
+                    if let Some(warning) = warning.as_str() {
+                        text.push_str(&format!("\n    告警：{warning}"));
+                    }
+                }
+            }
+            if entry.get("can_retry").and_then(Value::as_bool) == Some(true) {
+                text.push_str("\n    可用 snapshot create --vm <id> --retry <snapshot_id> 重试");
+            }
+        }
+    }
+    if let Some(issues) = data.get("issues").and_then(Value::as_array)
+        && !issues.is_empty()
+    {
+        text.push_str(&format!(
+            "\n目录问题：{} 项（未删除任何条目）",
+            issues.len()
+        ));
+        for issue in issues {
+            text.push_str(&format!(
+                "\n  {}：{}",
+                issue.get("name").and_then(Value::as_str).unwrap_or("?"),
+                issue.get("message").and_then(Value::as_str).unwrap_or("?")
+            ));
+        }
+    }
+    if let Some(task) = data.get("running").filter(|value| !value.is_null()) {
+        text.push_str(&format!("\n正在复制：{}", snapshot_task_line(task)));
+    }
+    // 上一条终态必须显示：受理之后被门禁拒绝时，磁盘上什么都没写，这是唯一能看到
+    // “刚才那次到底怎么了”的地方。
+    if let Some(last) = data.get("last_run").filter(|value| !value.is_null()) {
+        let task_id = last
+            .get("task_id")
+            .and_then(Value::as_u64)
+            .map(|id| format!("#{id} "))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "\n上一条：{task_id}{} · {} · {}",
+            last.get("state_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            last.get("phase_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            last.get("origin")
+                .and_then(Value::as_str)
+                .map(|origin| if origin == "desktop" {
+                    "工作台"
+                } else {
+                    "控制入口"
+                })
+                .unwrap_or("?"),
+        ));
+        if let Some(message) = last.get("message").and_then(Value::as_str) {
+            text.push_str(&format!("\n  {message}"));
+        }
+        if let Some(hint) = last.get("hint").and_then(Value::as_str) {
+            text.push_str(&format!("\n  下一步：{hint}"));
+        }
+        if last.get("cancel_requested").and_then(Value::as_bool) == Some(true) {
+            text.push_str("（由取消/接管停止）");
+        }
+        text.push_str("\n  说明：这是本进程事实，不跨管理器重启；磁盘上的条目才是持久记录");
+    }
+    if let Some(limits) = data.get("limits") {
+        text.push_str(&format!(
+            "\n上限：每机 {} 个快照，同时 {} 个复制，名称 {} 字符",
+            limits
+                .get("max_per_machine")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            limits
+                .get("max_concurrent")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            limits
+                .get("label_max_chars")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ));
+    }
+    text
+}
+
+/// 受理回执：明确“已受理”不等于“已完成”。
+fn snapshot_create(data: &Value) -> String {
+    let mut text = "已受理快照复制".to_owned();
+    if let Some(task) = data.get("task") {
+        text.push_str(&format!("：{}", snapshot_task_line(task)));
+    }
+    if let Some(next) = data.get("next").and_then(Value::as_str) {
+        text.push_str(&format!("\n{next}"));
+    }
+    text
+}
+
+/// 取消回执：说明在哪里生效、现场如何保留。
+fn snapshot_cancel(data: &Value) -> String {
+    let mut text = "已请求取消快照复制".to_owned();
+    if let Some(task) = data.get("task") {
+        text.push_str(&format!("：{}", snapshot_task_line(task)));
+    }
+    if let Some(next) = data.get("next").and_then(Value::as_str) {
+        text.push_str(&format!("\n{next}"));
+    }
+    text
+}
+
+/// 一行任务描述：入口 + 阶段 + 已写入量。`bytes_total` 为 0 时只说阶段，不编造百分比。
+fn snapshot_task_line(task: &Value) -> String {
+    let origin = match task.get("origin").and_then(Value::as_str) {
+        Some("desktop") => "工作台",
+        _ => "控制入口",
+    };
+    let phase = task
+        .get("phase_label")
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let task_id = task
+        .get("task_id")
+        .and_then(Value::as_u64)
+        .map(|id| format!("#{id} "))
+        .unwrap_or_default();
+    let done = task.get("bytes_done").and_then(Value::as_u64).unwrap_or(0);
+    let total = task.get("bytes_total").and_then(Value::as_u64).unwrap_or(0);
+    let written = task
+        .get("written_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut text = if total > 0 {
+        format!(
+            "{task_id}{origin} · {phase} · {:.0}% · 已写入 {:.1} GiB",
+            (done as f64 / total as f64) * 100.,
+            bytes_gib(written)
+        )
+    } else {
+        format!("{task_id}{origin} · {phase}")
+    };
+    if task.get("cancel_requested").and_then(Value::as_bool) == Some(true) {
+        text.push_str(" · 已请求取消");
+    }
+    text
+}
+
+/// 字节转 GiB（一位小数），与快照页的显示口径一致。
+fn bytes_gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -989,6 +1191,49 @@ mod tests {
         );
         assert!(one.contains("mac.ipsw"));
         assert!(one.contains("被 开发机 使用"));
+    }
+
+    /// 受理后被门禁拒绝的尝试必须在人类输出里可见。
+    ///
+    /// 这是“受理完什么都没发生”缺陷的回归点：磁盘上没有记录时，`last_run` 是唯一
+    /// 能看到原因与下一步的地方；输出必须把“本进程事实、不跨重启”一并说清。
+    #[test]
+    fn snapshot_list_reports_the_last_run() {
+        let text = summarize(
+            ControlOp::SnapshotList,
+            &json!({
+                "vm_id": "11111111-1111-4111-8111-111111111111",
+                "ready": false,
+                "blockers": [],
+                "evidence": [],
+                "entries": [],
+                "issues": [],
+                "running": null,
+                "last_run": {
+                    "vm_id": "11111111-1111-4111-8111-111111111111",
+                    "origin": "control",
+                    "label": null,
+                    "state": "failed",
+                    "state_label": "未成功",
+                    "snapshot_id": null,
+                    "phase": "preparing",
+                    "phase_label": "核对来源",
+                    "code": "TAOVM_APP_SNAPSHOT_BLOCKED",
+                    "message": "这台机器正在运行，来宾可能正在写系统盘",
+                    "hint": "先正常关机",
+                    "cancel_requested": false,
+                    "started_at_ms": 1,
+                    "finished_at_ms": 2,
+                    "persisted": false
+                },
+                "limits": {"max_per_machine": 16, "max_concurrent": 2, "label_max_chars": 60}
+            }),
+        );
+        assert!(text.contains("上一条"), "{text}");
+        assert!(text.contains("未成功"), "{text}");
+        assert!(text.contains("这台机器正在运行"), "{text}");
+        assert!(text.contains("先正常关机"), "{text}");
+        assert!(text.contains("不跨管理器重启"), "{text}");
     }
 
     /// Install status must state the control boundary; a caller who reads "尚未准备"
