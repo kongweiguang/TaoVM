@@ -1,7 +1,9 @@
 // @author kongweiguang
 
-//! TaoVM repository tasks. This crate is intentionally independent of the UI
-//! and of every workspace crate it checks.
+//! TaoVM repository tasks. This crate is intentionally independent of the UI,
+//! manager and execution/adaptation layers; the only shared workspace edge is
+//! the pure Linux media pack/verify library (`taovm-linux-media`), which keeps
+//! product startup from depending back on xtask.
 
 pub mod architecture;
 pub mod ci;

@@ -55,6 +55,27 @@ impl UbuntuMode {
     }
 }
 
+/// 本机 Ubuntu 显式选择并通过完整校验的 Tools 只读 ISO 视图。
+///
+/// 这些字段只来自真实读取/计算的校验结果，界面据此让用户核对 ISO 摘要、清单摘要、
+/// 版本与未签名状态；它不是发布者签名证明，也不表示已挂载/已执行/已授权。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UbuntuToolsMediaView {
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub iso_sha256: String,
+    pub manifest_schema: u32,
+    pub manifest_sha256: String,
+    pub version: String,
+    pub signature_status: String,
+    pub signature_reason: String,
+    /// 固定为 true（只有 unsigned/no-signing-certificate 才允许保存）；单独给出
+    /// 让界面无须猜测签名状态字符串的语义。
+    pub unsigned: bool,
+    /// 固定未签名/完整性说明；由后端从共享校验库常量填充。
+    pub note: String,
+}
+
 /// 一次会话的只读观测。`session` 是引擎分配的编号，所有控制命令必须带它。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UbuntuSessionView {
@@ -109,6 +130,19 @@ pub struct UbuntuInstallStatus {
     pub system_disk_content_unknown: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<UbuntuSessionView>,
+    /// 这台机器显式选择的 Tools 只读 ISO（如有）。只在 Continue 且有效配置同时
+    /// 启用 Tools 与受限通道时才会挂载；状态页展示它不代表自动执行或授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_media: Option<UbuntuToolsMediaView>,
+    /// 选择记录损坏或文件明显缺失/变化时的提示；不影响试用、安装和断网 Continue。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_media_blocker: Option<String>,
+    /// 当前是否允许选择/更换 Tools 只读 ISO（支持且没有启动/活动会话时）。
+    #[serde(default)]
+    pub can_select_tools_media: bool,
+    /// 当前是否允许移除 Tools 只读介质选择（有选择且可修改时）。
+    #[serde(default)]
+    pub can_clear_tools_media: bool,
     /// 上一次运行的方式与结果；只描述已发生的退出事实。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_mode: Option<UbuntuMode>,
@@ -149,6 +183,10 @@ impl UbuntuInstallStatus {
             system_disk_unused: false,
             system_disk_content_unknown: false,
             session: None,
+            tools_media: None,
+            tools_media_blocker: None,
+            can_select_tools_media: false,
+            can_clear_tools_media: false,
             last_mode: None,
             last_outcome: None,
             needs_reconciliation: false,
@@ -215,6 +253,34 @@ pub trait UbuntuInstallGateway: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<UbuntuInstallStatus, crate::ServiceError>;
 
+    /// 校验用户显式选择的 Tools 只读 ISO 并按本机保存选择；失败或取消不替换旧选择。
+    ///
+    /// 只接受经自有 Linux 打包工具生成、通过当前 schema 完整校验的 `.iso`；不执行
+    /// 介质内容、不挂载、不生成配对授权。
+    fn select_ubuntu_tools_media(
+        &self,
+        id: MachineId,
+        iso_path: String,
+    ) -> Result<UbuntuInstallStatus, crate::ServiceError> {
+        let _ = (id, iso_path);
+        Err(crate::ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu Tools 只读介质选择",
+        ))
+    }
+
+    /// 移除本机 Tools 只读介质选择；只删除选择记录，不删除用户 ISO 或活动会话的进程。
+    fn clear_ubuntu_tools_media(
+        &self,
+        id: MachineId,
+    ) -> Result<UbuntuInstallStatus, crate::ServiceError> {
+        let _ = id;
+        Err(crate::ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu Tools 只读介质选择",
+        ))
+    }
+
     /// 停止当前会话并等待退出事实。
     fn ubuntu_stop(
         &self,
@@ -248,6 +314,16 @@ pub trait UbuntuInstallGateway: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不可用时新字段必须给出保守默认值，不能默认允许选择或声称已选介质。
+    #[test]
+    fn unavailable_status_has_no_tools_media_permissions() {
+        let status = UbuntuInstallStatus::unavailable(MachineId::new_v4(), "未接入");
+        assert!(status.tools_media.is_none());
+        assert!(status.tools_media_blocker.is_none());
+        assert!(!status.can_select_tools_media);
+        assert!(!status.can_clear_tools_media);
+    }
 
     /// 安装容量必须在范围内；其它模式不受容量字段影响。
     #[test]

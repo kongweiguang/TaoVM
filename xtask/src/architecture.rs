@@ -19,7 +19,7 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 29] = [
+const EXPECTED_MEMBERS: [&str; 30] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
@@ -29,6 +29,8 @@ const EXPECTED_MEMBERS: [&str; 29] = [
     "taovm-console",
     "taovm-restore",
     "taovm-install",
+    // P12/P20：Linux Tools 只读介质的共享打包/当前 schema 完整校验库。
+    "taovm-linux-media",
     "taovm-host",
     // P12 guest channel: the protocol crate is shared by the guest tool and the
     // host adapter; the data-plane crates are guest-facing; `taovm-guest-host`
@@ -58,7 +60,7 @@ const EXPECTED_MEMBERS: [&str; 29] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 71] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 73] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -94,6 +96,8 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 71] = [
     ("taovm-install", "taovm-restore"),
     ("taovm-install", "taovm-stambha"),
     ("taovm-install", "taovm-images"),
+    // Linux Tools 只读介质必须复用共享校验器，不能在安装适配器复制解析器。
+    ("taovm-install", "taovm-linux-media"),
     // P17b：应用层消费已验证的 P17a 规则与能力报告，装配层是唯一可以选择适配器的
     // 地方；视图不直接链接这三个 crate。
     ("taovm-application", "taovm-apps"),
@@ -171,6 +175,8 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 71] = [
     // a separate `cargo build`. It is a dev-dependency and stays out of the shipped
     // MCP graph; the MCP binary must never call the CLI at runtime.
     ("taovm-mcp", "taovm-cli"),
+    // xtask 只依赖纯介质库做命令转发；门禁仍不依赖 UI/管理器/执行器等被检查代码。
+    ("xtask", "taovm-linux-media"),
 ];
 const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
 const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-infrastructure"];
@@ -178,7 +184,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 25] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 26] = [
     ("taovm-domain", &["serde", "uuid"]),
     (
         "taovm-application",
@@ -318,12 +324,19 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 25] = [
             "uuid",
             "taovm-console",
             "taovm-images",
+            "taovm-linux-media",
             "taovm-restore",
             "taovm-stambha",
             // P20c：创建 Ubuntu 系统盘前必须以卷的真实可用空间判定，
             // 不能靠“看起来够大”就写盘；与磁盘锁复用同一实现。
             "fs2",
         ],
+    ),
+    // Linux Tools 只读介质库：只做确定性 ISO 生成与当前 schema 完整校验，
+    // 不包含 UI、网络、进程执行或平台代码。
+    (
+        "taovm-linux-media",
+        &["serde", "serde_json", "sha2", "toml"],
     ),
     // P12 protocol: cryptography is limited to reviewed implementations. This
     // crate never opens a listener by itself (the host adapter does), so it has
@@ -1019,6 +1032,7 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-stambha",
         "taovm-restore",
         "taovm-install",
+        "taovm-linux-media",
         "taovm-host",
         "guest-protocol",
         "taovm-guest-exec",
@@ -1423,6 +1437,7 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/infrastructure/src/lib.rs",
         "crates/taovm-images/src/lib.rs",
         "crates/taovm-install/src/lib.rs",
+        "crates/taovm-linux-media/src/lib.rs",
         "crates/taovm-download/src/lib.rs",
         "crates/taovm-host/src/lib.rs",
         "crates/guest-protocol/src/lib.rs",
@@ -2038,8 +2053,19 @@ mod tests {
                     dependency("same-file", "same-file"),
                     dependency("uuid", "uuid"),
                     dependency("taovm-images", "images"),
+                    dependency("taovm-linux-media", "linux_media"),
                     dependency("taovm-restore", "restore"),
                     dependency("taovm-stambha", "stambha"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-linux-media",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                    dependency("sha2", "sha2"),
+                    dependency("toml", "toml"),
                 ],
                 &["lib"],
             ),

@@ -1113,6 +1113,43 @@ pub trait WorkbenchBackend: Send + Sync {
         .with_hint("该入口只在安装执行已接入的构建中可用"))
     }
 
+    /// 选择/更换本机 Tools 只读 ISO：后端必须完整校验文件字节与当前 schema，
+    /// 同时更新本机选择并返回新状态；失败或取消保留旧选择。
+    ///
+    /// 这是显式用户动作的公共入口；不得根据文件名/卷标/旧缓存自动选择或授权。
+    fn select_ubuntu_tools_media(
+        &self,
+        id: MachineId,
+        iso_path: String,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = (id, iso_path);
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu Tools 只读介质选择",
+        ))
+    }
+
+    /// 可取消的 Tools 只读 ISO 选择；取消发生在写选择记录前，不会删除旧选择。
+    fn select_ubuntu_tools_media_cancellable(
+        &self,
+        id: MachineId,
+        iso_path: String,
+        cancel: &CancelToken,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        cancel.check()?;
+        self.select_ubuntu_tools_media(id, iso_path)
+    }
+
+    /// 移除本机 Tools 只读介质选择；只删除本机选择记录，不删除用户 ISO 文件，
+    /// 不影响正在运行的其他进程。
+    fn clear_ubuntu_tools_media(&self, id: MachineId) -> Result<UbuntuInstallStatus, ServiceError> {
+        let _ = id;
+        Err(ServiceError::new(
+            crate::ServiceErrorCode::InvalidRequest,
+            "当前构建未接入 Ubuntu Tools 只读介质选择",
+        ))
+    }
+
     /// 停止当前 Ubuntu 会话并等待退出事实；`session` 来自状态里的会话编号。
     fn stop_ubuntu_session(
         &self,

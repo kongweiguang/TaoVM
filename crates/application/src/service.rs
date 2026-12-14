@@ -60,6 +60,24 @@ impl CreateMachineRequest {
     }
 }
 
+/// Ubuntu 下一次启动的只读投影：有效配置与实际携带的 pending 快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UbuntuLaunchPreview {
+    pub spec: MachineSpec,
+    pub pending_snapshot: Vec<ConfigChange>,
+}
+
+/// Ubuntu Continue+Tools 预留启动的结果：领域代次、启动配置与 pending 快照。
+///
+/// 引擎必须按 `launch_spec` 启动，领域确认只能提交 `pending_snapshot` 中的值；
+/// 启动期间并发新增的 pending 留给下一次启动，避免“按旧值启动、记录写新值”。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UbuntuSessionStart {
+    pub generation: u64,
+    pub launch_spec: MachineSpec,
+    pub pending_snapshot: Vec<ConfigChange>,
+}
+
 /// Result of an accepted or deferred configuration edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateResult {
@@ -853,6 +871,298 @@ impl MachineService {
         )
         .retryable(true)
         .with_hint("重新查询状态；引擎事实会在下一次观测中收敛"))
+    }
+
+    /// 只读预览 Ubuntu 下一次启动的有效配置（当前提交 + `pending` 投影）。
+    ///
+    /// 启动参数与实际启动都必须取这份投影，不能在引擎用旧值启动后再由
+    /// `confirm_running` 提交新值。不写仓储、不预留代次。
+    pub fn preview_ubuntu_launch_spec(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<MachineSpec, ServiceError> {
+        Ok(self.preview_ubuntu_launch(id, expected_revision)?.spec)
+    }
+
+    /// 原子读取有效启动配置与该次启动携带的 pending 快照。
+    pub fn preview_ubuntu_launch(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+    ) -> Result<UbuntuLaunchPreview, ServiceError> {
+        let machine = self.load_required(id)?;
+        if machine.revision() != expected_revision {
+            return Err(ServiceError::stale_revision(machine.revision()));
+        }
+        let guest = machine.spec().guest;
+        if guest.family != taovm_domain::GuestFamily::Linux
+            || guest.arch != taovm_domain::GuestArch::X86_64
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "只有 Ubuntu x64 来宾接入领域运行会话",
+            ));
+        }
+        let pending_snapshot = machine.pending().changes().to_vec();
+        let spec = machine.pending().apply_to(machine.spec())?;
+        spec.validate(self.host)?;
+        Ok(UbuntuLaunchPreview {
+            spec,
+            pending_snapshot,
+        })
+    }
+
+    /// 为 Ubuntu Continue+Tools 预留领域运行会话代次（`Starting` + 未验证会话）。
+    ///
+    /// 为什么由应用层做：领域聚合必须与引擎会话编号完全相同，后续配对凭据
+    /// 的一致性门槛才成立。只允许有效投影同时启用 Linux x86_64、Tools 与受限
+    /// 通道的机器，并返回与投影一致的 `launch_spec` 供引擎实际使用；领域校验
+    /// 仍复用 `begin_external_start` 的状态/租约/固件约束。
+    pub fn begin_ubuntu_session(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        holder: ClientHolder,
+    ) -> Result<(u64, MachineSpec), ServiceError> {
+        let started = self.begin_ubuntu_session_with_snapshot(id, expected_revision, holder)?;
+        Ok((started.generation, started.launch_spec))
+    }
+
+    /// 预留 Ubuntu Continue+Tools 启动代次，并返回启动配置与 pending 快照。
+    pub fn begin_ubuntu_session_with_snapshot(
+        &self,
+        id: MachineId,
+        expected_revision: u64,
+        holder: ClientHolder,
+    ) -> Result<UbuntuSessionStart, ServiceError> {
+        let mut machine = self.load_required(id)?;
+        let guest = machine.spec().guest;
+        if guest.family != taovm_domain::GuestFamily::Linux
+            || guest.arch != taovm_domain::GuestArch::X86_64
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "只有 Ubuntu x64 来宾接入领域运行会话",
+            ));
+        }
+        let pending_snapshot = machine.pending().changes().to_vec();
+        let effective = machine.pending().apply_to(machine.spec())?;
+        if !effective.ubuntu_continue_tools_enabled() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "这次启动的有效配置未启用 Ubuntu 受限 Tools 通道",
+            )
+            .with_hint("确认待生效配置中的 Tools 与受限通道开关；旧机器默认保持断网"));
+        }
+        let now = self.clock.now();
+        let plan = machine.begin_external_start(holder, expected_revision, now)?;
+        if !plan.spec.ubuntu_continue_tools_enabled() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "这次启动的有效配置未启用 Ubuntu 受限 Tools 通道",
+            )
+            .with_hint("确认待生效配置中的 Tools 与受限通道开关；旧机器默认保持断网"));
+        }
+        self.machines
+            .save(&machine, expected_revision, &CancelToken::new())?;
+        Ok(UbuntuSessionStart {
+            generation: plan.generation,
+            launch_spec: plan.spec,
+            pending_snapshot,
+        })
+    }
+
+    /// 记录 Ubuntu 会话的权威观测（运行/暂停/停止/崩溃）。
+    ///
+    /// 约束：只接受与当前领域会话代次一致的观测；迟到的旧代次直接忽略，
+    /// 不挤掉新会话。遇到 CAS 冲突重新读取并重放同一引擎事实，最多三次。
+    pub fn record_ubuntu_session(
+        &self,
+        id: MachineId,
+        generation: u64,
+        state: taovm_domain::EngineState,
+        detail: Option<String>,
+    ) -> Result<Option<Machine>, ServiceError> {
+        self.record_ubuntu_session_with_pending(id, generation, state, detail, None)
+    }
+
+    /// 记录 Ubuntu 启动确认，并只提交启动时捕获的 pending 快照。
+    ///
+    /// 与 `record_ubuntu_session` 分开是为了让启动确认路径显式携带快照，避免
+    /// 并发新增的待生效项被 `confirm_running` 误当作本次已启动的值提交。
+    pub fn confirm_ubuntu_session_running(
+        &self,
+        id: MachineId,
+        generation: u64,
+        pending_snapshot: &[ConfigChange],
+        detail: Option<String>,
+    ) -> Result<Option<Machine>, ServiceError> {
+        self.record_ubuntu_session_with_pending(
+            id,
+            generation,
+            taovm_domain::EngineState::Running,
+            detail,
+            Some(pending_snapshot),
+        )
+    }
+
+    /// 不创建领域 RunSession 的 Ubuntu 启动成功后提交本次启动的 pending 快照。
+    ///
+    /// 仅按快照应用已提交 spec，保留启动期间并发新增/改写的 pending 供下次启动，
+    /// 解决断网 Continue/试用/安装一直保留旧 pending、界面与实际配置不一致。
+    pub fn commit_ubuntu_launch_snapshot(
+        &self,
+        id: MachineId,
+        pending_snapshot: &[ConfigChange],
+    ) -> Result<Option<Machine>, ServiceError> {
+        for _ in 0..3 {
+            let mut machine = self.load_required(id)?;
+            let guest = machine.spec().guest;
+            if guest.family != taovm_domain::GuestFamily::Linux
+                || guest.arch != taovm_domain::GuestArch::X86_64
+            {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::InvalidRequest,
+                    "只有 Ubuntu x64 来宾按启动快照提交配置",
+                ));
+            }
+            let revision = machine.revision();
+            let applied =
+                machine.commit_pending_launch_snapshot(pending_snapshot, self.clock.now())?;
+            if applied.is_empty() {
+                return Ok(Some(machine));
+            }
+            match self.machines.save(&machine, revision, &CancelToken::new()) {
+                Ok(_) => return Ok(Some(machine)),
+                Err(error) if error.code() == StoreErrorCode::Conflict => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::StorageBusy,
+            "并发更新频繁，未能写入 Ubuntu 启动配置",
+        )
+        .retryable(true))
+    }
+
+    /// `record_ubuntu_session` / `confirm_ubuntu_session_running` 的共同实现。
+    fn record_ubuntu_session_with_pending(
+        &self,
+        id: MachineId,
+        generation: u64,
+        state: taovm_domain::EngineState,
+        detail: Option<String>,
+        pending_snapshot: Option<&[ConfigChange]>,
+    ) -> Result<Option<Machine>, ServiceError> {
+        let mut observation =
+            EngineObservation::from_engine(state, generation, "TaoVM Ubuntu QEMU");
+        if let Some(detail) = detail {
+            observation = observation.with_detail(detail);
+        }
+        for _ in 0..3 {
+            let mut machine = self.load_required(id)?;
+            if machine.session_generation() != Some(generation) {
+                return Ok(None);
+            }
+            let revision = machine.revision();
+            let now = self.clock.now();
+            let domain_state = machine.state();
+            let already = match state {
+                taovm_domain::EngineState::Running => {
+                    domain_state == taovm_domain::LifecycleState::Running
+                }
+                taovm_domain::EngineState::Paused => {
+                    domain_state == taovm_domain::LifecycleState::Paused
+                }
+                taovm_domain::EngineState::Stopped => {
+                    domain_state == taovm_domain::LifecycleState::Stopped
+                        && machine.session().is_none()
+                }
+                taovm_domain::EngineState::Crashed => {
+                    domain_state == taovm_domain::LifecycleState::Crashed
+                        && machine.session().is_none()
+                }
+            };
+            if already {
+                return Ok(Some(machine));
+            }
+            let applied = match (state, domain_state) {
+                (taovm_domain::EngineState::Stopped, taovm_domain::LifecycleState::Starting) => {
+                    machine.confirm_stopped(&observation, now)
+                }
+                (taovm_domain::EngineState::Crashed, taovm_domain::LifecycleState::Starting) => {
+                    machine.confirm_crashed(&observation, now)
+                }
+                (taovm_domain::EngineState::Running, taovm_domain::LifecycleState::Starting) => {
+                    match pending_snapshot {
+                        Some(snapshot) => machine
+                            .confirm_running_with_pending_snapshot(&observation, now, snapshot)
+                            .map(|_| ()),
+                        None => machine.confirm_running(&observation, now).map(|_| ()),
+                    }
+                }
+                _ => machine.observe(&observation, now).map(|_| ()),
+            };
+            match applied {
+                Ok(()) => {
+                    if machine.revision() == revision {
+                        return Ok(Some(machine));
+                    }
+                    match self.machines.save(&machine, revision, &CancelToken::new()) {
+                        Ok(_) => return Ok(Some(machine)),
+                        Err(error) if error.code() == StoreErrorCode::Conflict => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(ServiceError::from(error)),
+            }
+        }
+        Err(ServiceError::new(
+            ServiceErrorCode::StorageBusy,
+            "并发更新频繁，未能写入 Ubuntu 会话观测",
+        )
+        .retryable(true))
+    }
+
+    /// 启动明确失败且尚未产生终态回调时，把 `Starting` 回滚为 `Stopped`。
+    pub fn abort_ubuntu_session(
+        &self,
+        id: MachineId,
+        generation: u64,
+        reason: &str,
+    ) -> Result<Option<Machine>, ServiceError> {
+        let mut machine = self.load_required(id)?;
+        if machine.session_generation() != Some(generation) {
+            return Ok(None);
+        }
+        if machine.state() != taovm_domain::LifecycleState::Starting {
+            return Ok(Some(machine));
+        }
+        let revision = machine.revision();
+        machine.abort_start(reason, self.clock.now())?;
+        self.machines
+            .save(&machine, revision, &CancelToken::new())?;
+        Ok(Some(machine))
+    }
+
+    /// 引擎无法确认退出时把领域会话收敛为 `Unknown`，不伪造已关机。
+    pub fn mark_ubuntu_session_unknown(
+        &self,
+        id: MachineId,
+        generation: u64,
+    ) -> Result<Option<Machine>, ServiceError> {
+        let mut machine = self.load_required(id)?;
+        if machine.session_generation() != Some(generation) {
+            return Ok(None);
+        }
+        let revision = machine.revision();
+        let outcome = machine.recover(self.clock.now())?;
+        if outcome.changed {
+            self.machines
+                .save(&machine, revision, &CancelToken::new())?;
+        }
+        Ok(Some(machine))
     }
 
     /// Recover every healthy persisted machine after a client restart. Active

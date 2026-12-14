@@ -12,6 +12,9 @@ members = [
     "crates/taovm-console",
     "crates/taovm-restore",
     "crates/taovm-install",
+    # P12/P20 Linux Tools 只读介质的共享生成/完整校验库；xtask 与产品启动路径共用，
+    # 产品不反向依赖 xtask。
+    "crates/taovm-linux-media",
     # P12 guest channel: protocol, guest data plane and the two guest-facing
     # binaries. They are separate crates because the guest tool ships separately
     # from the desktop app and must not link GPUI or the storage layer.
@@ -76,6 +79,8 @@ taovm-stambha = { path = "crates/taovm-stambha" }
 taovm-console = { path = "crates/taovm-console" }
 taovm-restore = { path = "crates/taovm-restore" }
 taovm-install = { path = "crates/taovm-install" }
+# Linux Tools 只读介质的确定性打包与当前 schema（schema 2）完整校验。
+taovm-linux-media = { path = "crates/taovm-linux-media" }
 # The host pairing adapter is the only crate allowed to open a listener; the
 # application layer talks to it through a port so a use case cannot bind a socket.
 taovm-guest-host = { path = "crates/taovm-guest-host" }

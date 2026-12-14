@@ -18,22 +18,87 @@
 
 use crate::ManagerBackend;
 use crate::restore::probe_host_facts;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use taovm_application::{
-    CancelToken, ImageContainer, MachineOperationLock, ServiceError, ServiceErrorCode,
-    UbuntuInstallStatus, UbuntuMode, UbuntuSessionView, UbuntuStartRequest,
+    CancelToken, ImageContainer, MachineOperationLock, RunSessionAuthority, ServiceError,
+    ServiceErrorCode, UbuntuInstallStatus, UbuntuMode, UbuntuSessionView, UbuntuStartRequest,
+    UbuntuToolsMediaView,
 };
+use taovm_domain::EngineState;
 use taovm_domain::{
-    FirmwareSelection, GuestArch, GuestFamily, HostPlatform, Machine, MachineId, RuntimeKind,
+    FirmwareSelection, GuestArch, GuestFamily, HostPlatform, LifecycleState, Machine, MachineId,
+    RuntimeKind,
 };
+use taovm_install::ubuntu::{RunState, UbuntuTerminalObserver};
 use taovm_install::ubuntu::{
-    UbuntuEngine, UbuntuIsoMedium, UbuntuRunPhase, UbuntuRuntimePin, UbuntuSnapshot,
-    UbuntuStartRequest as EngineStartRequest,
+    TOOLS_MEDIA_UNSIGNED_NOTE, UbuntuEngine, UbuntuIsoMedium, UbuntuRunPhase, UbuntuRuntimePin,
+    UbuntuSnapshot, UbuntuStartRequest as EngineStartRequest, UbuntuToolsMediaSelection,
+    clear_tools_media, lightweight_tools_media_problem, prepare_tools_media_selection,
+    read_tools_media, tools_media_record_clearable, tools_media_storage_ready,
+    verify_selected_tools_media, write_tools_media_selection,
 };
 
 /// 构造 Ubuntu 执行引擎。不启动进程、不创建目录。
 pub(crate) fn build_engine(data_root: std::path::PathBuf) -> Arc<UbuntuEngine> {
     Arc::new(UbuntuEngine::new(data_root))
+}
+
+/// 标记本进程内一次 Ubuntu 启动正在进行；离开作用域（成功或任意失败返回）
+/// 自动移除，防止状态刷新把领域 `Starting` 当作重开遗留而回滚或结算旧许可。
+pub(crate) struct UbuntuStartMarker<'a> {
+    backend: &'a ManagerBackend,
+    id: MachineId,
+}
+
+impl Drop for UbuntuStartMarker<'_> {
+    /// 只移除本次启动标记；重复移除安全，不影响其它机器。
+    fn drop(&mut self) {
+        self.backend
+            .ubuntu_starting
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// Ubuntu 会话终态桥：先废止 RunSessionAuthority，再让管理器清理通道与领域。
+///
+/// 为什么对 backend 只持弱引用：backend → UbuntuEngine → 桥 → backend 若为
+/// 强引用会形成 Arc 环，管理器析构后 UbuntuEngine 与观察者都不会释放。
+struct UbuntuTerminalBridge {
+    authority: Arc<dyn RunSessionAuthority>,
+    backend: Weak<ManagerBackend>,
+}
+
+impl UbuntuTerminalObserver for UbuntuTerminalBridge {
+    /// 监督线程进入终态时恰好调用一次；只有登记过的 Continue+Tools 会话才
+    /// 可能被确认，试用/安装与未启用 Tools 的会话不触碰授权水位。
+    fn session_terminated(&self, machine_id: uuid::Uuid, session: u64, state: &RunState) {
+        let Some(backend) = self.backend.upgrade() else {
+            // 管理器已析构：运行授权仍必须废止；通道与领域随进程退出自然清理。
+            self.authority
+                .terminate(MachineId::from_uuid(machine_id), session);
+            return;
+        };
+        let machine = MachineId::from_uuid(machine_id);
+        if !backend.take_ubuntu_tools_session(machine, session) {
+            return;
+        }
+        self.authority.terminate(machine, session);
+        backend.settle_ubuntu_tools_exit(machine, session, state);
+    }
+}
+
+/// 安装终态桥；必须由 Manager::open 在 backend 建好后调用一次。
+pub(crate) fn attach_terminal_observer(
+    backend: &Arc<ManagerBackend>,
+    authority: Arc<dyn RunSessionAuthority>,
+) {
+    let bridge = Arc::new(UbuntuTerminalBridge {
+        authority,
+        backend: Arc::downgrade(backend),
+    });
+    backend.ubuntu_engine().set_terminal_observer(bridge);
 }
 
 /// 来宾是否属于 Linux x86_64（Ubuntu）执行范围。与宿主无关：宿主限制在
@@ -144,6 +209,479 @@ impl ManagerBackend {
         Ok(())
     }
 
+    /// 取得指定机器的 Tools 只读介质互斥锁（按机器隔离，不在哈希期间阻塞其它机器）。
+    ///
+    /// 表项有意保留到进程结束：若在还有等待者时删除表项，后来调用可能为同一
+    /// 机器新建第二把锁，导致选择/移除去重失效。
+    pub(crate) fn ubuntu_tools_media_lock_for(&self, id: MachineId) -> Arc<Mutex<()>> {
+        self.ubuntu_tools_media_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// 标记 Ubuntu 启动开始并返回 RAII 守卫；同一机器重复标记安全。
+    pub(crate) fn begin_ubuntu_starting(&self, id: MachineId) -> UbuntuStartMarker<'_> {
+        self.ubuntu_starting
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id);
+        UbuntuStartMarker { backend: self, id }
+    }
+
+    /// 本进程是否正在执行该机器的 Ubuntu 启动。
+    pub(crate) fn is_ubuntu_starting(&self, id: MachineId) -> bool {
+        self.ubuntu_starting
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains(&id)
+    }
+
+    /// 启动进行中拒绍配置/待生效写入，避免并发变更与启动快照交错。
+    pub(crate) fn ensure_not_ubuntu_starting(
+        &self,
+        id: MachineId,
+        action: &str,
+    ) -> Result<(), ServiceError> {
+        if self.is_ubuntu_starting(id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("Ubuntu 正在启动，暂不能{action}"),
+            )
+            .retryable(true)
+            .with_hint("等这次启动确认或失败返回后再修改配置；未改动的待生效项保持原样"));
+        }
+        Ok(())
+    }
+
+    /// 是否存在该机器任一已登记的 Continue+Tools 会话（启动/运行/收尾）。
+    fn has_any_ubuntu_tools_session(&self, id: MachineId) -> bool {
+        self.ubuntu_tools_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(&id)
+    }
+
+    /// 登记一台已接入受限 Tools 与领域授权的 Ubuntu Continue 会话。
+    ///
+    /// 必须在引擎真正启动前登记，这样启动过程中立刻退出/失败触发终态回调
+    /// 时不会漏掉授权废止。同一机器替换旧登记。
+    pub(crate) fn register_ubuntu_tools_session(&self, id: MachineId, session: u64) {
+        self.ubuntu_tools_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(id, session);
+    }
+
+    /// 会话是否仍登记为受限 Tools 路径；用于暂停/继续等只在托管会话上更新领域。
+    pub(crate) fn has_ubuntu_tools_session(&self, id: MachineId, session: u64) -> bool {
+        self.ubuntu_tools_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&id)
+            == Some(&session)
+    }
+
+    /// 仅当登记仍匹配该代次时移除并返回 true；迟到/未登记的终态不会影响授权。
+    pub(crate) fn take_ubuntu_tools_session(&self, id: MachineId, session: u64) -> bool {
+        let mut sessions = self
+            .ubuntu_tools_sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if sessions.get(&id) == Some(&session) {
+            sessions.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 终态回调的收尾：清理该代次通道、结算领域状态并释放写入租约。
+    ///
+    /// 顺序：通道停止排在授权废止之后（调用方已 `terminate`），领域结算排在
+    /// 之后；即使任一收尾失败也不撤销引擎已经确认的退出事实。
+    pub(crate) fn settle_ubuntu_tools_exit(&self, id: MachineId, session: u64, state: &RunState) {
+        self.finish_ubuntu_tools_exit(id, session, state);
+    }
+
+    /// 授权已终止后的共同收尾：释放预绑定、按代次关通道并结算领域。
+    ///
+    /// 只有真实终态才会写 Stopped/Crashed；`Unverified` 只把领域标 Unknown，
+    /// 绝不把未确认回收伪装成已关机。
+    fn finish_ubuntu_tools_exit(&self, id: MachineId, session: u64, state: &RunState) {
+        let _ = self.guest.release_prepared_listener(id);
+        let _ = self.guest.run_terminated(id, session);
+        match state {
+            RunState::Exited(exit) => {
+                let state = if exit.reason.is_normal_stop() {
+                    EngineState::Stopped
+                } else {
+                    EngineState::Crashed
+                };
+                let _ = self.service.record_ubuntu_session(
+                    id,
+                    session,
+                    state,
+                    Some("Ubuntu 会话结束".to_owned()),
+                );
+            }
+            RunState::Unverified => {
+                let _ = self.service.mark_ubuntu_session_unknown(id, session);
+            }
+            _ => {}
+        }
+        self.reconcile_ubuntu_lease(id);
+    }
+
+    /// 从引擎的权威终态收尾登记过的工具会话；返回是否确实由本次消费。
+    fn settle_tracked_ubuntu_terminal(
+        &self,
+        id: MachineId,
+        generation: u64,
+        state: &RunState,
+    ) -> bool {
+        if !self.take_ubuntu_tools_session(id, generation) {
+            return false;
+        }
+        self.run_authority.terminate(id, generation);
+        self.finish_ubuntu_tools_exit(id, generation, state);
+        true
+    }
+
+    /// 启动返回错误后的统一处置：只按引擎实际会话状态收敛，不猜测终态。
+    ///
+    /// 启动前抢占/机锁/旧许可失败可能没有新会话，自然不会再有终态回调，
+    /// 此时回滚领域 Starting；已有本代次内存会话（含超时）则保留授权登记，
+    /// 等监督线程真正进入终态后由回调处理。
+    fn handle_ubuntu_start_failure(
+        &self,
+        id: MachineId,
+        generation: u64,
+        may_have_started: bool,
+        detail: &str,
+    ) {
+        match self.ubuntu_engine().observe(id.as_uuid()) {
+            Ok(Some(observation)) if observation.generation == generation => {
+                match &observation.state {
+                    RunState::Exited(_) | RunState::Unverified => {
+                        self.settle_tracked_ubuntu_terminal(id, generation, &observation.state);
+                    }
+                    RunState::Starting | RunState::Running | RunState::Paused => {
+                        if !may_have_started
+                            && !self.ubuntu_engine().has_active_session(id.as_uuid())
+                            && self.take_ubuntu_tools_session(id, generation)
+                        {
+                            let _ = self.service.abort_ubuntu_session(id, generation, detail);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // 没有本代次会话（明确失败/锁冲突/旧会话）：不会再有本次终态回调。
+                if self.take_ubuntu_tools_session(id, generation) {
+                    let _ = self.service.abort_ubuntu_session(id, generation, detail);
+                }
+            }
+        }
+        self.reconcile_ubuntu_lease(id);
+    }
+
+    /// 已真实启动但后续领域/通道接线失败的收尾：先终止授权并尝试停止；
+    /// 只有拿到确认退出才写 Stopped/Crashed，否则标 Unknown 并保留终态登记。
+    fn cleanup_failed_ubuntu_tools_start(&self, id: MachineId, generation: u64, session_id: u64) {
+        self.run_authority.terminate(id, generation);
+        let _ = self.guest.release_prepared_listener(id);
+        match self.ubuntu_engine().stop(id.as_uuid(), session_id) {
+            Ok(exit) => {
+                let state = RunState::Exited(exit);
+                self.settle_tracked_ubuntu_terminal(id, generation, &state);
+            }
+            Err(_) => {
+                if self.has_ubuntu_tools_session(id, generation) {
+                    match self.ubuntu_engine().observe(id.as_uuid()) {
+                        Ok(Some(observation))
+                            if observation.generation == generation
+                                && matches!(observation.state, RunState::Exited(_)) =>
+                        {
+                            self.settle_tracked_ubuntu_terminal(id, generation, &observation.state);
+                        }
+                        _ => {
+                            // 未确认回收：不伪造 Stopped/Crashed，领域转 Unknown，
+                            // 且不删除登记，让后续监督线程终态回调继续收敛。
+                            let _ = self.service.mark_ubuntu_session_unknown(id, generation);
+                            let _ = self.guest.run_terminated(id, generation);
+                        }
+                    }
+                }
+            }
+        }
+        self.reconcile_ubuntu_lease(id);
+    }
+
+    /// 重开或进程消失后的领域对账：只看 Ubuntu 引擎持久化许可与真实进程事实。
+    ///
+    /// 已确认退出时写回 Stopped/Crashed 并清理授权/通道；无法确认时保持
+    /// Unknown（不伪造已停止），等待用户确认进程不在后由放弃入口结算。
+    pub(crate) fn reconcile_ubuntu_domain_session(
+        &self,
+        id: MachineId,
+    ) -> Result<Option<Machine>, ServiceError> {
+        let machine = self.service.get_machine(id)?;
+        if !supports_guest(&machine) {
+            return Ok(Some(machine));
+        }
+        let Some(generation) = machine.session_generation() else {
+            return Ok(Some(machine));
+        };
+        let lifecycle = machine.state();
+        if !matches!(
+            lifecycle,
+            LifecycleState::Unknown
+                | LifecycleState::Starting
+                | LifecycleState::Running
+                | LifecycleState::Paused
+        ) {
+            return Ok(Some(machine));
+        }
+        // 本进程正在启动或仍持有该代次的工具会话登记时，领域 Starting/Running
+        // 属于本进程的预留/收尾，不得按磁盘旧许可（甚至无许可）回滚或结算。
+        if self.is_ubuntu_starting(id) || self.has_ubuntu_tools_session(id, generation) {
+            return Ok(Some(machine));
+        }
+        if self.ubuntu_engine().has_active_session(id.as_uuid()) {
+            return Ok(Some(machine));
+        }
+        let observation = match self.ubuntu_engine().observe(id.as_uuid()) {
+            Ok(Some(observation)) => observation,
+            Ok(None) => {
+                // 引擎在 spawn/建盘前必先写 Launching 许可；没有任何许可的
+                // Starting/Unknown 领域会话只能是预留后崩溃，未启动过进程。
+                if matches!(
+                    lifecycle,
+                    LifecycleState::Unknown | LifecycleState::Starting
+                ) {
+                    self.run_authority.terminate(id, generation);
+                    let _ = self.take_ubuntu_tools_session(id, generation);
+                    let _ = self.guest.release_prepared_listener(id);
+                    let _ = self.guest.run_terminated(id, generation);
+                    let updated = self.service.record_ubuntu_session(
+                        id,
+                        generation,
+                        EngineState::Stopped,
+                        Some("重开对账：没有运行许可，回滚未启动会话".to_owned()),
+                    )?;
+                    self.reconcile_ubuntu_lease(id);
+                    return Ok(updated.or(Some(self.service.get_machine(id)?)));
+                }
+                return Ok(Some(machine));
+            }
+            Err(error) => return Err(map_engine_error(error)),
+        };
+        match observation.state {
+            RunState::Exited(exit) => {
+                let _ = self.take_ubuntu_tools_session(id, generation);
+                self.run_authority.terminate(id, generation);
+                let _ = self.guest.release_prepared_listener(id);
+                let _ = self.guest.run_terminated(id, generation);
+                let state = if exit.reason.is_normal_stop() {
+                    EngineState::Stopped
+                } else {
+                    EngineState::Crashed
+                };
+                let updated = self.service.record_ubuntu_session(
+                    id,
+                    generation,
+                    state,
+                    Some("重开对账：会话已结束".to_owned()),
+                )?;
+                self.reconcile_ubuntu_lease(id);
+                Ok(updated.or(Some(self.service.get_machine(id)?)))
+            }
+            RunState::Unverified => {
+                if lifecycle == LifecycleState::Unknown {
+                    Ok(Some(machine))
+                } else {
+                    let updated = self.service.mark_ubuntu_session_unknown(id, generation)?;
+                    Ok(updated.or(Some(self.service.get_machine(id)?)))
+                }
+            }
+            RunState::Running | RunState::Paused => {
+                if lifecycle == LifecycleState::Unknown {
+                    let state = if matches!(observation.state, RunState::Paused) {
+                        EngineState::Paused
+                    } else {
+                        EngineState::Running
+                    };
+                    let updated = self.service.record_ubuntu_session(
+                        id,
+                        generation,
+                        state,
+                        Some("重开对账：没有控制句柄，只能观察".to_owned()),
+                    )?;
+                    Ok(updated.or(Some(self.service.get_machine(id)?)))
+                } else {
+                    Ok(Some(machine))
+                }
+            }
+            RunState::Starting => Ok(Some(machine)),
+        }
+    }
+
+    /// 无领域会话的 Ubuntu 试用/安装/旧 Continue 仍由引擎运行时的保护。
+    ///
+    /// 这类会话不写领域 RunSession；通用观测不能因“没有领域会话”就返回领域
+    /// `Stopped` 掩盖正在运行的 QEMU。只有引擎确认已退出/无许可时才允许继续，
+    /// 运行/暂停/未确认都返回未确认错误并要求使用 Ubuntu 卡片处理。
+    fn ensure_no_unmanaged_ubuntu_session(&self, id: MachineId) -> Result<(), ServiceError> {
+        let machine = self.service.get_machine(id)?;
+        if machine.session_generation().is_some() {
+            return Ok(());
+        }
+        match self.ubuntu_engine().observe(id.as_uuid()) {
+            Ok(Some(observation)) => match observation.state {
+                RunState::Running | RunState::Paused | RunState::Starting => {
+                    Err(ServiceError::new(
+                        ServiceErrorCode::EngineUnverified,
+                        "Ubuntu 试用/安装或旧会话正在运行，未纳入领域运行会话",
+                    )
+                    .with_hint(
+                        "在 Ubuntu 卡片查看控制台或停止该会话；通用观测不能把它报告为已停止",
+                    ))
+                }
+                RunState::Unverified => Err(ServiceError::new(
+                    ServiceErrorCode::EngineUnverified,
+                    "Ubuntu 会话状态无法确认，不能报告为已停止",
+                )
+                .with_hint("按 Ubuntu 卡片提示确认进程或标记结束后刷新")),
+                RunState::Exited(_) => Ok(()),
+            },
+            Ok(None) => Ok(()),
+            Err(error) if error.code() == taovm_restore::ErrorCode::StateMissing => Ok(()),
+            Err(error) => Err(map_engine_error(error)),
+        }
+    }
+
+    /// Ubuntu 机器权威观测：先把重开后的领域 Unknown 按许可对账，再返回状态。
+    pub(crate) fn observe_ubuntu_machine(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::ObservationResult, ServiceError> {
+        if self.is_ubuntu_starting(id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::EngineUnverified,
+                "Ubuntu 会话正在启动，尚未有权威状态",
+            )
+            .with_hint("稍后刷新状态；不要同时再启动一次"));
+        }
+        self.ensure_no_unmanaged_ubuntu_session(id)?;
+        let updated = self.reconcile_ubuntu_domain_session(id)?;
+        let machine = updated.unwrap_or(self.service.get_machine(id)?);
+        match machine.state() {
+            LifecycleState::Unknown => Err(ServiceError::new(
+                ServiceErrorCode::EngineUnverified,
+                "Ubuntu 会话仍无法确认是否结束",
+            )
+            .with_hint("确认系统中该 QEMU 已退出后刷新，或使用“标记结束”结算")),
+            LifecycleState::Starting => Err(ServiceError::new(
+                ServiceErrorCode::EngineUnverified,
+                "Ubuntu 会话正在启动，尚未有权威状态",
+            )
+            .with_hint("稍后刷新状态；不要同时再启动一次")),
+            state => Ok(taovm_application::ObservationResult {
+                machine,
+                state,
+                applied_pending: Vec::new(),
+            }),
+        }
+    }
+
+    /// Ubuntu 机器恢复入口：释放领域意图并按许可对账，不抢占仍在运行的会话。
+    pub(crate) fn recover_ubuntu_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
+        if self.is_ubuntu_starting(id) || self.has_any_ubuntu_tools_session(id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "Ubuntu 正在启动或收紧会话终态，不能抢占恢复",
+            )
+            .with_hint("等当前启动确认、失败返回或终态回调完成后再刷新"));
+        }
+        if self.ubuntu_engine().has_active_session(id.as_uuid()) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "引擎仍在执行这台机器的操作，不能抢占恢复",
+            )
+            .with_hint("等当前操作确认或超时后再刷新；正在执行的会话不会因为恢复而被释放"));
+        }
+        self.ensure_no_unmanaged_ubuntu_session(id)?;
+        // 本进程已结束会话可能还留着机锁登记；先释放再让领域恢复取同一把 OS 锁。
+        self.release_ubuntu_lease(id);
+        self.service.recover_machine(id, &CancelToken::new())?;
+        let updated = self.reconcile_ubuntu_domain_session(id)?;
+        let machine = updated.unwrap_or(self.service.get_machine(id)?);
+        if machine.state() == LifecycleState::Unknown {
+            return Err(ServiceError::new(
+                ServiceErrorCode::EngineUnverified,
+                "Ubuntu 会话仍未确认结束",
+            )
+            .with_hint("在系统中确认该 QEMU 已退出后刷新；可在卡片使用“标记结束”结算"));
+        }
+        Ok(machine)
+    }
+
+    /// 用户确认进程不在后的 Ubuntu 放弃入口：写引擎 ExplicitAbandon 并结算领域。
+    pub(crate) fn abandon_ubuntu_unconfirmed_run(
+        &self,
+        id: MachineId,
+        confirmed: bool,
+    ) -> Result<Machine, ServiceError> {
+        if !confirmed {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                "放弃未确认运行需要用户显式确认",
+            )
+            .with_hint("先在任务管理器确认没有该运行时的 QEMU 进程，再勾选确认"));
+        }
+        if self.ubuntu_engine().has_active_session(id.as_uuid()) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "引擎仍在执行这台机器的操作，不能用放弃绕过",
+            )
+            .with_hint("先等待当前操作确认；有控制句柄时使用机器页的“关机”"));
+        }
+        let machine = self.service.get_machine(id)?;
+        if !machine.state().is_active() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!("虚拟机{}，没有需要放弃的运行许可", machine.state().label()),
+            )
+            .with_hint("先刷新状态；已结算的机器不需要放弃"));
+        }
+        let generation = machine
+            .session_generation()
+            .unwrap_or_else(|| machine.generation());
+        self.ubuntu_engine()
+            .abandon_unconfirmed(id.as_uuid(), generation, true)
+            .map_err(map_engine_error)?;
+        if self.take_ubuntu_tools_session(id, generation) {
+            self.run_authority.terminate(id, generation);
+            let _ = self.guest.run_terminated(id, generation);
+        } else {
+            self.run_authority.terminate(id, generation);
+        }
+        let _ = self.guest.release_prepared_listener(id);
+        let updated = self.service.record_ubuntu_session(
+            id,
+            generation,
+            EngineState::Stopped,
+            Some("用户确认进程不在并标记结束".to_owned()),
+        )?;
+        self.reconcile_ubuntu_lease(id);
+        updated
+            .or(Some(self.service.get_machine(id)?))
+            .ok_or_else(|| ServiceError::not_found(id))
+    }
+
     /// 释放这台机器的写入登记与每机 OS 锁；没有登记时是空操作。
     pub(crate) fn release_ubuntu_lease(&self, id: MachineId) {
         self.ubuntu_writers
@@ -182,9 +720,178 @@ impl ManagerBackend {
             .unwrap_or_else(|poison| poison.into_inner())
             .retain(|id, _| engine.has_active_session(id.as_uuid()));
     }
+    /// 修改 Tools 只读介质前的前置门禁：启动中、活动或未确认会话均拒绝，
+    /// 不影响正在运行的进程，也不删除/改写任何 ISO 或磁盘。
+    fn ensure_ubuntu_tools_media_mutable(
+        &self,
+        id: MachineId,
+        machine: &Machine,
+    ) -> Result<(), ServiceError> {
+        if self.is_ubuntu_starting(id) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "Ubuntu 正在启动，暂不能选择或移除 Tools 只读介质",
+            )
+            .retryable(true)
+            .with_hint("等这次启动确认或失败返回后再修改；不会打断正在启动的会话"));
+        }
+        if machine.state().is_active() || self.ubuntu_engine().has_active_session(id.as_uuid()) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "Ubuntu 会话正在运行或暂停，暂不能更换或移除 Tools 只读介质",
+            )
+            .with_hint("先停止本次会话并等待退出确认；TaoVM 不会替你结束进程"));
+        }
+        match self.ubuntu_engine().observe(id.as_uuid()) {
+            Ok(Some(observation))
+                if matches!(
+                    observation.state,
+                    RunState::Running
+                        | RunState::Paused
+                        | RunState::Starting
+                        | RunState::Unverified
+                ) =>
+            {
+                Err(ServiceError::new(
+                    ServiceErrorCode::InvalidState,
+                    "Ubuntu 会话仍活动或状态未确认，暂不能修改 Tools 只读介质",
+                )
+                .with_hint("先停止会话或按 Ubuntu 卡片确认/结算后再选择或移除；不会终止其它进程"))
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.code() == taovm_restore::ErrorCode::StateMissing => Ok(()),
+            Err(error) => Err(map_engine_error(error)),
+        }
+    }
+
+    /// 显式选择/更换本机 Tools 只读 ISO：完整校验后原子写入本机记录，失败/取消
+    /// 保留旧选择；不执行介质、不挂载、不生成配对授权，不影响其它机器。
+    pub(crate) fn select_ubuntu_tools_media(
+        &self,
+        id: MachineId,
+        iso_path: String,
+        cancel: &CancelToken,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        cancel.check()?;
+        let machine = self.service.get_machine(id)?;
+        if !supports(self.host, &machine) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                unsupported_reason(self.host, &machine),
+            ));
+        }
+        let media_lock = self.ubuntu_tools_media_lock_for(id);
+        let _guard = media_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.ensure_ubuntu_tools_media_mutable(id, &machine)?;
+        // 目录身份必须在读/写前按 DataRoot 的 marker 规则复核；不能只用拼接路径，
+        // 否则替换成 junction/外来目录会顺着链接读到或写到数据根之外。
+        let machine_dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        let install_cancel =
+            taovm_install::InstallCancelToken::from_shared_flag(cancel.shared_flag());
+        let selection = prepare_tools_media_selection(
+            &machine_dir,
+            std::path::Path::new(&iso_path),
+            &install_cancel,
+        )
+        .map_err(map_tools_media_error)?;
+        // 完整哈希期间会话/目录可能变化：提交前重新核对活动权限、marker/目录
+        // 身份、取消标志，再执行最终写入，确保检查覆盖到真正落盘。
+        self.commit_ubuntu_tools_media_selection(id, &machine_dir, &selection, cancel)?;
+        drop(_guard);
+        self.ubuntu_status(id)
+    }
+
+    /// 提交已校验的 Tools 介质选择：在长哈希之后重新核对同机权限与目录身份。
+    pub(crate) fn commit_ubuntu_tools_media_selection(
+        &self,
+        id: MachineId,
+        machine_dir: &std::path::Path,
+        selection: &UbuntuToolsMediaSelection,
+        cancel: &CancelToken,
+    ) -> Result<(), ServiceError> {
+        cancel.check()?;
+        let current = self.service.get_machine(id)?;
+        self.ensure_ubuntu_tools_media_mutable(id, &current)?;
+        let verified_dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        if verified_dir != machine_dir {
+            return Err(ServiceError::new(
+                ServiceErrorCode::Storage,
+                "机器目录在 Tools 只读介质写入前发生变化，已拒绝写入",
+            )
+            .with_hint("重新选择 Tools 只读 ISO；不会把记录写到其它目录"));
+        }
+        cancel.check()?;
+        write_tools_media_selection(machine_dir, selection).map_err(map_tools_media_error)
+    }
+
+    /// 移除本机 Tools 只读介质选择；只删本机选择记录，不删除用户 ISO 或影响
+    /// 运行中的会话/其它机器。
+    pub(crate) fn clear_ubuntu_tools_media(
+        &self,
+        id: MachineId,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        let machine = self.service.get_machine(id)?;
+        if !supports(self.host, &machine) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidRequest,
+                unsupported_reason(self.host, &machine),
+            ));
+        }
+        let media_lock = self.ubuntu_tools_media_lock_for(id);
+        let _guard = media_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.ensure_ubuntu_tools_media_mutable(id, &machine)?;
+        let machine_dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        // 删除前再次核对活动权限与目录归属，避免检查后启动/目录替换。
+        let current = self.service.get_machine(id)?;
+        self.ensure_ubuntu_tools_media_mutable(id, &current)?;
+        let verified_dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        if verified_dir != machine_dir {
+            return Err(ServiceError::new(
+                ServiceErrorCode::Storage,
+                "机器目录在移除 Tools 只读介质前发生变化，已拒绝操作",
+            )
+            .with_hint("重新读取状态；不会跟随变化后的目录删除"));
+        }
+        clear_tools_media(&verified_dir).map_err(map_tools_media_error)?;
+        drop(_guard);
+        self.ubuntu_status(id)
+    }
+
     /// 只读状态：机器、镜像、运行时、磁盘与持久化运行许可。
     pub(crate) fn ubuntu_status(&self, id: MachineId) -> Result<UbuntuInstallStatus, ServiceError> {
-        let machine = self.service.get_machine(id)?;
+        let existing = self.service.get_machine(id)?;
+        // 状态读取同样必须验证机器目录本身是真实目录且 marker 属于本机；
+        // 拒绝链接/junction 或外来目录，避免展示数据根之外的 Tools 记录。
+        let _ = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        // 重开/崩溃后的领域 Unknown 先按 Ubuntu 持久化许可与进程事实对账：
+        // 已退出则结算 Stopped/Crashed 释放后续启动；无法确认则保留 Unknown。
+        let machine = self
+            .reconcile_ubuntu_domain_session(id)?
+            .unwrap_or(existing);
         // 回收已经结束的会话租约；仍在跑的会话保留，直到停止/放弃或下一次观测。
         self.reconcile_ubuntu_lease(id);
         if !supports(self.host, &machine) {
@@ -208,6 +915,10 @@ impl ManagerBackend {
             system_disk_unused: false,
             system_disk_content_unknown: false,
             session: None,
+            tools_media: None,
+            tools_media_blocker: None,
+            can_select_tools_media: false,
+            can_clear_tools_media: false,
             last_mode: None,
             last_outcome: None,
             needs_reconciliation: false,
@@ -363,6 +1074,37 @@ impl ManagerBackend {
             }
         }
         let active = status.session.is_some();
+        // Tools 只读介质选择按机器目录隔离读取；仅影响 Continue+Tools 的挂载，
+        // 不阻塞普通断网 Continue/试用/安装。记录损坏或文件明显变化用独立 blocker
+        // 提示，不伪装成全局安装阻断。
+        let tools_media_busy = self.is_ubuntu_starting(id)
+            || active
+            || status.needs_reconciliation
+            || machine.state().is_active();
+        // 状态计算期间目录仍可能被替换：读取/展示记录前再次核对 marker 与真实目录。
+        let machine_dir = self
+            .store
+            .data_root()
+            .verify_machine_dir(id)
+            .map_err(ServiceError::from)?;
+        // 记录位可写/可安全移除分别计算：链接记录允许通过移除入口只删链接本身，
+        // 普通目录等特殊文件既不能覆盖也不能递归删除，不显示必失败按钮。
+        status.can_select_tools_media =
+            !tools_media_busy && tools_media_storage_ready(&machine_dir);
+        let record_clearable = tools_media_record_clearable(&machine_dir);
+        match read_tools_media(&machine_dir) {
+            Ok(Some(selection)) => {
+                status.tools_media = Some(ubuntu_tools_media_view(&selection));
+                status.tools_media_blocker = lightweight_tools_media_problem(&selection);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                status.tools_media_blocker = Some(format!(
+                    "Tools 只读介质选择记录不可用：{error}；重新选择或移除后重试"
+                ));
+            }
+        }
+        status.can_clear_tools_media = !tools_media_busy && record_clearable;
         // 保存的网络模式必须属于这台机器（Linux x64）的实际能力。旧试用记录可能
         // 存的是 NAT，而 Ubuntu 路径固定 `-nic none`：非破坏性降级为清楚的阻断，
         // 保留原记录，配置页改成「断开」即可继续。
@@ -374,6 +1116,15 @@ impl ManagerBackend {
                 machine.spec().network.label(),
                 network_scope.preferred_mode().label()
             );
+            status.blocker = Some(match status.blocker.take() {
+                Some(existing) => format!("{message}（另有：{existing}）"),
+                None => message,
+            });
+        }
+        // 本进程正在启动时保留的领域 Starting 是预留而非重启遗留；状态页
+        // 不出可启动动作，也不在此处回滚会话。
+        if self.is_ubuntu_starting(id) || machine.state() == LifecycleState::Starting {
+            let message = "Ubuntu 会话正在启动；请稍候刷新状态".to_owned();
             status.blocker = Some(match status.blocker.take() {
                 Some(existing) => format!("{message}（另有：{existing}）"),
                 None => message,
@@ -398,12 +1149,16 @@ impl ManagerBackend {
                         | taovm_install::ubuntu::DiskProvenance::PossiblyUsed
                 )
             );
-        status.can_stop = status.session.is_some();
-        status.can_pause = status
-            .session
-            .as_ref()
-            .is_some_and(|view| view.running && !view.paused);
-        status.can_resume = status.session.as_ref().is_some_and(|view| view.paused);
+        // 只有本进程真正持有 Ubuntu 内存会话控制句柄时才提供停止/暂停/继续；
+        // 重开后只能观察的 adopted 许可没有控制句柄，不能显示必失败的按钮。
+        let controlled = self.ubuntu_engine().has_active_session(id.as_uuid());
+        status.can_stop = controlled && status.session.is_some();
+        status.can_pause = controlled
+            && status
+                .session
+                .as_ref()
+                .is_some_and(|view| view.running && !view.paused);
+        status.can_resume = controlled && status.session.as_ref().is_some_and(|view| view.paused);
         match provenance {
             Some(taovm_install::ubuntu::DiskProvenance::Used) => {
                 status.install_blocker = Some(
@@ -426,7 +1181,13 @@ impl ManagerBackend {
             _ => {}
         }
         // “标记结束”只在后端判定会成功时提供；避免“按钮必失败”的环路。
-        if status.needs_reconciliation && status.session.is_none() {
+        // 领域 Unknown/Starting 且无控制会话时同样走放弃入口，避免重开后因
+        // 许可对账成观察态而没有任何恢复路径。
+        let domain_needs_attention = matches!(
+            machine.state(),
+            LifecycleState::Unknown | LifecycleState::Starting
+        );
+        if (status.needs_reconciliation || domain_needs_attention) && status.session.is_none() {
             match self.ubuntu_engine().abandon_precheck(id.as_uuid()) {
                 Ok(taovm_install::ubuntu::AbandonPrecheck::Allowed) => {
                     status.can_abandon = true;
@@ -444,6 +1205,8 @@ impl ManagerBackend {
     }
 
     /// 启动一次 Ubuntu 会话。所有证据在写许可之前复核；失败不留下运行观测。
+    /// 待生效配置先投影成实际启动配置，启动确认后再提交，避免实际用值与
+    /// 写入领域的新值不一致。
     pub(crate) fn start_ubuntu(
         &self,
         request: UbuntuStartRequest,
@@ -508,6 +1271,35 @@ impl ManagerBackend {
             _ => {}
         }
 
+        // 先复原状态同步可能推进的领域修订，再以“当前提交 + 待生效”投影出本次
+        // 实际启动配置；CPU/内存/Tools 开关都在这里统一取值，确认运行时提交的
+        // pending 才会与实际启动保持一致。
+        let machine = self.service.get_machine(request.machine_id)?;
+        if machine.revision() != request.expected_revision {
+            return Err(ServiceError::stale_revision(machine.revision()));
+        }
+        // 所有 Ubuntu 启动（含断网 Continue/试用/安装）都持有进程内启动标记：
+        // 启动期间拒绝配置/放弃待生效写入，并让并发刷新/观测不把启动中误报为
+        // 已停止；启动快照随后只提交仍与当前 pending 相同的项。
+        let start_marker = self.begin_ubuntu_starting(machine.id());
+        let launch_preview = self
+            .service
+            .preview_ubuntu_launch(request.machine_id, request.expected_revision)?;
+        let mut launch_spec = launch_preview.spec;
+        let mut pending_snapshot = launch_preview.pending_snapshot;
+        let network_scope = self.service.network_scope_for(launch_spec.guest);
+        if !network_scope.supports(&launch_spec.network) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                format!(
+                    "Ubuntu 只支持「{}」网络；待生效配置为「{}」",
+                    network_scope.preferred_mode().label(),
+                    launch_spec.network.label()
+                ),
+            )
+            .with_hint("把网络改为「断开」后保存，再启动这台 Ubuntu"));
+        }
+
         let (pin, _) = self
             .ubuntu_runtime_pin(&machine)
             .map_err(|blocker| ServiceError::new(ServiceErrorCode::RuntimeUnavailable, blocker))?;
@@ -547,13 +1339,13 @@ impl ManagerBackend {
             .with_hint("在运行环境设置中重新检测硬件虚拟化；不会用纯软件模拟冒充"));
         }
         if let Some(available) = facts.commit_available_mib
-            && machine.spec().memory_mib > available
+            && launch_spec.memory_mib > available
         {
             return Err(ServiceError::new(
                 ServiceErrorCode::EngineFailed,
                 format!(
                     "宿主可提交内存不足：来宾需要 {} MiB，当前可用约 {available} MiB",
-                    machine.spec().memory_mib
+                    launch_spec.memory_mib
                 ),
             )
             .with_hint("关闭占用内存的程序或降低来宾内存后重试"));
@@ -565,29 +1357,177 @@ impl ManagerBackend {
             UbuntuMode::Install => status.system_disk_gib.unwrap_or(request.disk_gib),
             _ => request.disk_gib,
         };
+        let id = machine.id();
+        // 只有有效投影配置同时启用 Tools 与 Ubuntu 受限通道的 Continue 才接入；
+        // 旧记录（缺 ubuntu_tools_network，默认 false）、未启用 Tools 或待生效关闭
+        // 都保持 `-nic none` 的完全断网路径。显式选择并校验通过的 Tools 只读 ISO
+        // 只在此路径挂载；普通断网 Continue/试用/安装绝不读取或挂载它。
+        let tools_route = ubuntu_tools_route(request.mode, &launch_spec);
+        let tools_media_selection: Option<UbuntuToolsMediaSelection> = if tools_route {
+            let media_lock = self.ubuntu_tools_media_lock_for(id);
+            let _media_guard = media_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let machine_dir = self
+                .store
+                .data_root()
+                .verify_machine_dir(id)
+                .map_err(ServiceError::from)?;
+            match read_tools_media(&machine_dir) {
+                Ok(Some(selection)) => {
+                    let verified = verify_selected_tools_media(
+                        &machine_dir,
+                        &selection,
+                        &taovm_install::InstallCancelToken::new(),
+                    )
+                    .map_err(map_tools_media_error)?;
+                    Some(verified)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    return Err(map_tools_media_error(error).with_hint(
+                        "移除或重新选择 Tools 只读介质后重试；普通断网 Continue 不挂载 Tools",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         // 卷写入互斥：快照复制正在读同一系统盘时不能启动；同卷下载也不能。
         self.ensure_no_snapshot_run(machine.id(), "开始 Ubuntu 安装或试用")?;
+        // holder 构造无 I/O；先取好避免后续失败分支遗留预绑定/租约。
+        let holder = Self::holder()?;
         // 先拒绝同卷下载，再登记本会话的租约；失败不留下租约。
         self.begin_ubuntu_lease(machine.id())?;
-        let started = self.ubuntu_engine().start(
+        let mut prepared_tools = None;
+        let mut tools_generation = None;
+        if tools_route {
+            let port = match self.guest.prepare_ubuntu_listener(id) {
+                Ok(port) => port,
+                Err(error) => {
+                    self.release_ubuntu_lease(id);
+                    return Err(error);
+                }
+            };
+            prepared_tools = Some(port);
+            let started = match self.service.begin_ubuntu_session_with_snapshot(
+                id,
+                request.expected_revision,
+                holder,
+            ) {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = self.guest.release_prepared_listener(id);
+                    self.release_ubuntu_lease(id);
+                    return Err(error);
+                }
+            };
+            launch_spec = started.launch_spec;
+            pending_snapshot = started.pending_snapshot;
+            tools_generation = Some(started.generation);
+            // 必须在引擎启动前登记：监督线程可能在 start 返回前就写入终态。
+            self.register_ubuntu_tools_session(id, started.generation);
+        }
+        let started = self.ubuntu_engine().start_with_generation(
             EngineStartRequest {
-                machine_id: machine.id().as_uuid(),
+                machine_id: id.as_uuid(),
                 mode: mode_to_engine(request.mode),
-                cpus: u32::from(machine.spec().cpu_count),
-                memory_mib: machine.spec().memory_mib,
+                cpus: u32::from(launch_spec.cpu_count),
+                memory_mib: launch_spec.memory_mib,
                 disk_gib,
                 iso: medium,
                 runtime: pin,
                 whpx_ready,
+                tools_host_port: prepared_tools,
+                tools_iso: tools_media_selection,
             },
+            tools_generation,
             &taovm_install::InstallCancelToken::from_shared_flag(cancel.shared_flag()),
         );
-        if let Err(failure) = started {
-            // 没启动就没有写盘；立即释放租约，不让后续下载无谓等待。
-            self.release_ubuntu_lease(machine.id());
-            return Err(map_start_failure(machine.id(), failure));
+        let report = match started {
+            Ok(report) => report,
+            Err(failure) => {
+                // 启动失败不能留下未接管的固定端口监听；领域会话只按引擎实际
+                // 状态回滚/等待终态，不在 take/register 之间留出漏回调窗口。
+                if prepared_tools.is_some() {
+                    let _ = self.guest.release_prepared_listener(id);
+                }
+                if let Some(generation) = tools_generation {
+                    self.handle_ubuntu_start_failure(
+                        id,
+                        generation,
+                        failure.may_have_started,
+                        &failure.error.to_string(),
+                    );
+                }
+                self.reconcile_ubuntu_lease(id);
+                return Err(map_start_failure(id, failure));
+            }
+        };
+        if let Some(generation) = tools_generation {
+            // 真实启动成功后才确认受控存活；授权仍要求用户在互通页主动配对。
+            if let Err(error) = self.run_authority.confirm_live(id, generation) {
+                self.cleanup_failed_ubuntu_tools_start(id, generation, report.session);
+                return Err(ServiceError::new(
+                    ServiceErrorCode::EngineUnverified,
+                    format!("Ubuntu 运行代次在启动确认前已结束：{}", error.message()),
+                )
+                .with_hint("刷新状态后重新启动；未确认的代次不能用于配对"));
+            }
+            match self.service.confirm_ubuntu_session_running(
+                id,
+                generation,
+                &pending_snapshot,
+                Some("Ubuntu Continue 已在受限 Tools 模式下运行".to_owned()),
+            ) {
+                Ok(Some(confirmed))
+                    if confirmed.state() == taovm_domain::LifecycleState::Running
+                        && confirmed.session_generation() == Some(generation) => {}
+                Ok(_) => {
+                    self.cleanup_failed_ubuntu_tools_start(id, generation, report.session);
+                    return Err(ServiceError::new(
+                        ServiceErrorCode::EngineUnverified,
+                        "Ubuntu 会话在写入领域会话前已结束",
+                    )
+                    .with_hint("刷新状态确认当前会话；已结束的代次不能用于配对"));
+                }
+                Err(error) => {
+                    self.cleanup_failed_ubuntu_tools_start(id, generation, report.session);
+                    return Err(error);
+                }
+            }
+            // 领域 Running+已验证后用同一固定端口启动/接管通道；此时不开放
+            // 配对窗口，真实配对仍由用户在互通页主动开始。
+            if let Err(error) = self.guest.ensure_listening(id) {
+                self.cleanup_failed_ubuntu_tools_start(id, generation, report.session);
+                return Err(error.with_hint("受限 Tools 通道未能建立，已停止本次启动"));
+            }
+            let still_running = self.service.get_machine(id).ok().is_some_and(|current| {
+                current.state() == taovm_domain::LifecycleState::Running
+                    && current.session_generation() == Some(generation)
+            });
+            if !still_running {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::EngineUnverified,
+                    "Ubuntu 会话在启动确认后立即结束",
+                )
+                .with_hint("刷新状态确认当前会话；已结束的代次不能用于配对"));
+            }
+        } else if let Err(error) = self
+            .service
+            .commit_ubuntu_launch_snapshot(id, &pending_snapshot)
+        {
+            // 引擎已真正启动，但配置无法按启动快照落盘：请求停止本次会话，
+            // 不把未提交的旧/新配置当成成功返回。
+            let _ = self.ubuntu_engine().stop(id.as_uuid(), report.session);
+            self.reconcile_ubuntu_lease(id);
+            return Err(error.with_hint(
+                "Ubuntu 已启动但待生效配置提交失败，已请求停止本次会话；刷新状态后重试",
+            ));
         }
-        self.ubuntu_status(machine.id())
+        // 领域与通道接线已完成，释放进程内“正在启动”标记后再读取最终状态。
+        drop(start_marker);
+        self.ubuntu_status(id)
     }
 
     /// 停止当前 Ubuntu 会话。
@@ -596,11 +1536,19 @@ impl ManagerBackend {
         id: MachineId,
         session: u64,
     ) -> Result<UbuntuInstallStatus, ServiceError> {
-        self.ubuntu_engine()
-            .stop(id.as_uuid(), session)
-            .map_err(map_engine_error)?;
-        self.reconcile_ubuntu_lease(id);
-        self.ubuntu_status(id)
+        match self.ubuntu_engine().stop(id.as_uuid(), session) {
+            Ok(exit) => {
+                // 正常路径上监督线程的终态回调已经完成授权废止与领域结算；
+                // 这里兜底处理回调未能运行的情况，保持与启动同一撤销顺序。
+                self.settle_tracked_ubuntu_terminal(id, session, &RunState::Exited(exit));
+                self.reconcile_ubuntu_lease(id);
+                self.ubuntu_status(id)
+            }
+            Err(error) => {
+                self.reconcile_ubuntu_lease(id);
+                Err(map_engine_error(error))
+            }
+        }
     }
 
     /// 暂停当前 Ubuntu 会话。
@@ -612,6 +1560,14 @@ impl ManagerBackend {
         self.ubuntu_engine()
             .pause(id.as_uuid(), session)
             .map_err(map_engine_error)?;
+        if self.has_ubuntu_tools_session(id, session) {
+            let _ = self.service.record_ubuntu_session(
+                id,
+                session,
+                EngineState::Paused,
+                Some("Ubuntu 会话已暂停".to_owned()),
+            );
+        }
         self.ubuntu_status(id)
     }
 
@@ -624,6 +1580,14 @@ impl ManagerBackend {
         self.ubuntu_engine()
             .resume(id.as_uuid(), session)
             .map_err(map_engine_error)?;
+        if self.has_ubuntu_tools_session(id, session) {
+            let _ = self.service.record_ubuntu_session(
+                id,
+                session,
+                EngineState::Running,
+                Some("Ubuntu 会话已继续运行".to_owned()),
+            );
+        }
         self.ubuntu_status(id)
     }
 
@@ -637,6 +1601,25 @@ impl ManagerBackend {
         self.ubuntu_engine()
             .abandon_unconfirmed(id.as_uuid(), session, confirmed)
             .map_err(map_engine_error)?;
+        // 放弃意味着用户确认进程已不在：清掉可能残留的预绑定、授权登记，
+        // 并把领域待确认会话结算到已停止。
+        let _ = self.guest.release_prepared_listener(id);
+        if let Ok(machine) = self.service.get_machine(id)
+            && let Some(generation) = machine.session_generation()
+        {
+            if self.take_ubuntu_tools_session(id, generation) {
+                self.run_authority.terminate(id, generation);
+                let _ = self.guest.run_terminated(id, generation);
+            } else {
+                self.run_authority.terminate(id, generation);
+            }
+            self.service.record_ubuntu_session(
+                id,
+                generation,
+                EngineState::Stopped,
+                Some("用户确认进程不在并标记结束".to_owned()),
+            )?;
+        }
         self.reconcile_ubuntu_lease(id);
         self.ubuntu_status(id)
     }
@@ -778,6 +1761,64 @@ impl ManagerBackend {
     }
 }
 
+/// 是否把这次启动接入 Ubuntu 固定受限 Tools 通道。
+///
+/// 仅 Continue 且有效投影配置同时启用 Tools 与受限通道位时成立；旧记录的
+/// `guest_tools=true` 没有通道位（默认 false），不会静默接入网络。
+pub(crate) fn ubuntu_tools_route(mode: UbuntuMode, spec: &taovm_domain::MachineSpec) -> bool {
+    mode == UbuntuMode::Continue && spec.ubuntu_continue_tools_enabled()
+}
+
+/// 把 Tools 只读介质的选择/清除/启动复核错误映射成稳定的服务错误。
+/// 取消保持独立码，ISO 校验失败不伪装成“已选择”或成功。
+fn map_tools_media_error(error: taovm_restore::Error) -> ServiceError {
+    let code = match error.code() {
+        taovm_restore::ErrorCode::Cancelled => ServiceErrorCode::Cancelled,
+        taovm_restore::ErrorCode::InvalidPath | taovm_restore::ErrorCode::InvalidInput => {
+            ServiceErrorCode::InvalidRequest
+        }
+        taovm_restore::ErrorCode::PathConflict | taovm_restore::ErrorCode::StateCorrupt => {
+            ServiceErrorCode::InvalidState
+        }
+        _ => ServiceErrorCode::ImageRejected,
+    };
+    let hint = match error.code() {
+        taovm_restore::ErrorCode::Cancelled => {
+            "已取消校验；此前通过校验的选择未被替换，可重新选择或移除"
+        }
+        taovm_restore::ErrorCode::PathConflict | taovm_restore::ErrorCode::StateCorrupt => {
+            "移除这台机器的 Tools 只读介质选择后重新选择；不会改写 ISO 或其它机器"
+        }
+        _ => {
+            "只选择经 cargo xtask linux-media 生成并通过当前 schema 2 完整校验的 .iso（含旁挂 .sha256）；不要修改文件"
+        }
+    };
+    ServiceError::new(code, error.to_string()).with_hint(hint)
+}
+
+/// 本机选择记录 → 界面视图；只展示实际校验得到的摘要与固定未签名状态。
+fn ubuntu_tools_media_view(selection: &UbuntuToolsMediaSelection) -> UbuntuToolsMediaView {
+    let file_name = std::path::Path::new(&selection.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("TaoVM-Tools.iso")
+        .to_owned();
+    UbuntuToolsMediaView {
+        file_name,
+        size_bytes: selection.size_bytes,
+        iso_sha256: selection.iso_sha256.clone(),
+        manifest_schema: selection.manifest_schema,
+        manifest_sha256: selection.manifest_sha256.clone(),
+        version: selection.version.clone(),
+        signature_status: selection.signature_status.clone(),
+        signature_reason: selection.signature_reason.clone(),
+        unsigned: selection.signature_status == "unsigned"
+            && selection.signature_reason == "no-signing-certificate",
+        note: TOOLS_MEDIA_UNSIGNED_NOTE.to_owned(),
+    }
+}
+
 /// 平台模式 → 执行模式。
 fn mode_to_engine(mode: UbuntuMode) -> taovm_install::ubuntu::UbuntuMode {
     match mode {
@@ -866,6 +1907,13 @@ fn map_start_failure(
             | taovm_restore::ErrorCode::RuntimeManifestMissing => {
                 ServiceErrorCode::RuntimeUnavailable
             }
+            taovm_restore::ErrorCode::MediaReceiptMismatch
+            | taovm_restore::ErrorCode::MediaReceiptMissing
+            | taovm_restore::ErrorCode::MediaFileMissing
+            | taovm_restore::ErrorCode::MediaNotReady => ServiceErrorCode::ImageRejected,
+            taovm_restore::ErrorCode::PathConflict | taovm_restore::ErrorCode::StateCorrupt => {
+                ServiceErrorCode::InvalidState
+            }
             taovm_restore::ErrorCode::IpswHashMismatch
             | taovm_restore::ErrorCode::IpswMissing
             | taovm_restore::ErrorCode::IpswNotRegular => ServiceErrorCode::ImageStaleBinding,
@@ -934,6 +1982,9 @@ mod tests {
                 args_sha256: "a".repeat(64),
                 engine_sha256: "b".repeat(64),
                 iso_sha256: Some("c".repeat(64)),
+                tools_iso_sha256: None,
+                tools_iso_manifest_sha256: None,
+                tools_iso_version: None,
                 vars_sha256: "d".repeat(64),
                 runtime_manifest_sha256: "e".repeat(64),
                 runtime_rel: "stambha/synthetic".to_owned(),

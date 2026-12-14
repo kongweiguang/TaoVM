@@ -2624,6 +2624,28 @@ fn create_args(name: &str) -> serde_json::Value {
     })
 }
 
+/// 通过真实管理器用例显式构造“Tools 已启用、虚拟机未运行”的 Linux 机器。
+///
+/// 为什么不能依赖控制面 `vm_create` 的 Linux 默认值：Ubuntu 新机按产品契约
+/// 默认 `guest_tools=false` 且保持断网，控制接口也故意不提供自动开启 Tools 的
+/// 字段。这里只设置用户配置里显式启用的 Tools 位（受限网络仍关闭），不启动任何
+/// 进程，用来分别验证“Tools 未启用”和“Tools 已启用且未运行”两种前置条件，
+/// 避免把未启用误报成未运行。
+fn seed_linux_machine_with_tools(host: &Hosted, name: &str) -> MachineId {
+    let spec = MachineSpec::new(
+        MachineName::parse(name).expect("machine name"),
+        GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+    )
+    .with_network(NetworkMode::Disconnected)
+    .with_guest_tools(true)
+    .with_ubuntu_tools_network(false);
+    host.manager
+        .backend()
+        .create_machine(spec)
+        .expect("create Tools-enabled Linux machine")
+        .id()
+}
+
 /// Poll the in-flight counter instead of asserting on a fixed sleep: a slow CI
 /// machine must not turn a correct behaviour into a flaky failure.
 async fn wait_for_inflight(console: &HostConsole, expected: usize, limit: Duration) {
@@ -4949,17 +4971,71 @@ async fn guest_exec_is_reachable_over_the_control_channel() {
         "arbitrary host commands stay withheld forever"
     );
 
-    // 2) 建一台未启动的机器：请求被应用层生命周期门槛拒绝（链路是通的）。
+    // 2) 控制面新建 Ubuntu：默认保持断网且 Tools 未启用，必须明确报通道不可用，
+    //    不能误报为“未运行”，更不能隐式开启 Tools 或建立连接。
     let created = client
         .call(
             ControlOp::VmCreate,
-            json!({ "name": "Exec 验证", "guest_family": "linux" }),
+            json!({ "name": "Exec 默认断网", "guest_family": "linux" }),
             CancelToken::new(),
         )
         .await
         .expect("create machine");
-    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+    let disabled_id = created["id"].as_str().expect("machine id").to_owned();
+    assert_eq!(created["spec"]["guest_tools"], json!(false));
+    assert_eq!(created["spec"]["ubuntu_tools_network"], json!(false));
+    assert_eq!(created["spec"]["network"]["mode"], json!("disconnected"));
+    assert_eq!(created["observed"]["state"], json!("STOPPED"));
+    let disabled_exec = client
+        .call(
+            ControlOp::GuestExec,
+            json!({ "vm_id": disabled_id, "program": "uname", "args": ["-a"] }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("Tools-disabled Ubuntu must refuse guest commands");
+    assert_eq!(
+        disabled_exec.code(),
+        "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
+        "{disabled_exec:?}"
+    );
+    assert!(disabled_exec.message().contains("没有启用 TaoVM Tools"));
+    assert!(
+        disabled_exec
+            .hint()
+            .is_some_and(|hint| hint.contains("打开 Tools"))
+    );
+    let disabled_read = client
+        .call(
+            ControlOp::TerminalRead,
+            json!({ "vm_id": disabled_id }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("Tools-disabled Ubuntu must not expose an execution plane");
+    assert_eq!(
+        disabled_read.code(),
+        "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
+        "{disabled_read:?}"
+    );
 
+    // 3) 显式构造“Tools 已启用、虚拟机未运行”的前提：应用层运行态门槛返回
+    //    NOT_RUNNING；不依赖 Linux 默认值，也不启动任何虚拟机。
+    let vm_id = seed_linux_machine_with_tools(&host, "Exec 验证")
+        .canonical()
+        .to_owned();
+    let configured = client
+        .call(
+            ControlOp::VmGet,
+            json!({ "vm_id": vm_id }),
+            CancelToken::new(),
+        )
+        .await
+        .expect("get Tools-enabled machine");
+    assert_eq!(configured["spec"]["guest_tools"], json!(true));
+    assert_eq!(configured["spec"]["ubuntu_tools_network"], json!(false));
+    assert_eq!(configured["spec"]["network"]["mode"], json!("disconnected"));
+    assert_eq!(configured["observed"]["state"], json!("STOPPED"));
     let refused = client
         .call(
             ControlOp::GuestExec,
@@ -4967,10 +5043,10 @@ async fn guest_exec_is_reachable_over_the_control_channel() {
             CancelToken::new(),
         )
         .await
-        .expect_err("a stopped machine must refuse guest commands");
+        .expect_err("a stopped Tools-enabled machine must refuse guest commands");
     assert_eq!(refused.code(), "TAOVM_APP_GUEST_NOT_RUNNING", "{refused:?}");
 
-    // 3) 参数是结构化的：整行命令字段被拒绝，而不是被忽略或当成程序名。
+    // 4) 参数是结构化的：整行命令字段被拒绝，而不是被忽略或当成程序名。
     let invalid = client
         .call(
             ControlOp::GuestExec,
@@ -4981,7 +5057,7 @@ async fn guest_exec_is_reachable_over_the_control_channel() {
         .expect_err("a raw command wrapper must be rejected");
     assert_eq!(invalid.code(), codes::INVALID_REQUEST);
 
-    // 4) 只读查询：不带 terminal 的 terminal_read 返回执行面状态与空终端列表。
+    // 5) 只读查询：不带 terminal 的 terminal_read 返回执行面状态与空终端列表。
     //    `enabled=true` 说明产品装配层已显式配置执行面（未配置时不会声明能力）；
     //    机器未运行、没有 Tools 会话，所以 `connected=false`。
     let listing = client
@@ -4996,7 +5072,7 @@ async fn guest_exec_is_reachable_over_the_control_channel() {
     assert_eq!(listing["exec"]["connected"], json!(false));
     assert_eq!(listing["terminals"], json!([]));
 
-    // 5) 用户接管后写类操作被拒，只读查询仍可用；恢复后写类操作重新可达。
+    // 6) 用户接管后写类操作被拒，只读查询仍可用；恢复后写类操作重新可达。
     assert!(host.console.takeover().contains("已接管"));
     let paused = client
         .call(
@@ -5629,16 +5705,75 @@ async fn guest_files_are_reachable_over_the_control_channel() {
         }
     }
 
+    // 默认控制面新建 Ubuntu 保持断网且 Tools 未启用：文件操作明确报通道不可用，
+    // 不误报未运行，也不隐式开启 Tools/连接。
     let created = client
         .call(
             ControlOp::VmCreate,
-            json!({"name": "Files 验证", "guest_family": "linux"}),
+            json!({"name": "Files 默认断网", "guest_family": "linux"}),
             CancelToken::new(),
         )
         .await
         .expect("create machine");
-    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+    let disabled_id = created["id"].as_str().expect("machine id").to_owned();
+    assert_eq!(created["spec"]["guest_tools"], json!(false));
+    assert_eq!(created["spec"]["ubuntu_tools_network"], json!(false));
+    assert_eq!(created["spec"]["network"]["mode"], json!("disconnected"));
+    assert_eq!(created["observed"]["state"], json!("STOPPED"));
+    let disabled_list = client
+        .call(
+            ControlOp::FileList,
+            json!({"vm_id": disabled_id, "root": "work"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("Tools-disabled Ubuntu must refuse guest files");
+    assert_eq!(
+        disabled_list.code(),
+        "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
+        "{disabled_list:?}"
+    );
+    assert!(disabled_list.message().contains("没有启用 TaoVM Tools"));
+    assert!(
+        disabled_list
+            .hint()
+            .is_some_and(|hint| hint.contains("打开 Tools"))
+    );
+    let disabled_write = client
+        .call(
+            ControlOp::FileWrite,
+            json!({
+                "vm_id": disabled_id,
+                "root": "work",
+                "path": "a.txt",
+                "data_base64": "YQ=="
+            }),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("Tools-disabled Ubuntu must refuse guest file writes");
+    assert_eq!(
+        disabled_write.code(),
+        "TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE",
+        "{disabled_write:?}"
+    );
 
+    // 显式构造“Tools 已启用、虚拟机未运行”：显式用户配置，不自动启用受限网络。
+    let vm_id = seed_linux_machine_with_tools(&host, "Files 验证")
+        .canonical()
+        .to_owned();
+    let configured = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("get Tools-enabled machine");
+    assert_eq!(configured["spec"]["guest_tools"], json!(true));
+    assert_eq!(configured["spec"]["ubuntu_tools_network"], json!(false));
+    assert_eq!(configured["spec"]["network"]["mode"], json!("disconnected"));
+    assert_eq!(configured["observed"]["state"], json!("STOPPED"));
     let refused = client
         .call(
             ControlOp::FileList,
@@ -5646,7 +5781,7 @@ async fn guest_files_are_reachable_over_the_control_channel() {
             CancelToken::new(),
         )
         .await
-        .expect_err("stopped machine must refuse guest files");
+        .expect_err("stopped Tools-enabled machine must refuse guest files");
     assert_eq!(refused.code(), "TAOVM_APP_GUEST_NOT_RUNNING", "{refused:?}");
 
     // 任意宿主路径与越界路径在控制面即被拒绝。

@@ -418,6 +418,7 @@ fn spec_value(spec: &MachineSpec, field: ConfigField) -> String {
         ConfigField::Display => display_label(spec.display),
         ConfigField::Shares => shares_label(&spec.shares),
         ConfigField::GuestTools => tools_label(spec.guest_tools),
+        ConfigField::UbuntuToolsNetwork => tools_label(spec.ubuntu_tools_network),
         ConfigField::Firmware => "由运行环境管理".to_owned(),
         ConfigField::Image => spec
             .image
@@ -501,7 +502,7 @@ fn tools_label(enabled: bool) -> String {
 /// “哪些项能热更新”只能来自领域契约：视图若自建第二张表，就会在某个字段改效果
 /// 时静默说错话。空分组不返回，界面只展示实际存在的分类。
 pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
-    const EDITABLE: [ConfigField; 14] = [
+    const EDITABLE: [ConfigField; 15] = [
         ConfigField::Name,
         ConfigField::Description,
         ConfigField::Guest,
@@ -514,6 +515,7 @@ pub fn effect_groups() -> Vec<(ChangeEffect, Vec<&'static str>)> {
         ConfigField::Display,
         ConfigField::Shares,
         ConfigField::GuestTools,
+        ConfigField::UbuntuToolsNetwork,
         ConfigField::Firmware,
         ConfigField::Image,
     ];

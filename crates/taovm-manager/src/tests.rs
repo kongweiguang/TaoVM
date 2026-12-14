@@ -609,6 +609,912 @@ fn ubuntu_acceptance_spec_creates_with_disconnected_network() {
     assert_eq!(default_machine.spec().network, NetworkMode::Disconnected);
 }
 
+/// Ubuntu Continue+Tools 必须把领域 Running/已验证 RunSession 与
+/// RunSessionAuthority 对齐：未确认存活前拒绝配对，确认后临时可配对，
+/// terminate 后立即回收；普通新建 Ubuntu 默认不启用 Tools。
+#[test]
+fn ubuntu_session_domain_and_authority_follow_lifecycle() {
+    let root = TempRoot::new("ubuntu-domain-session");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu Tools 会话").unwrap(), guest)
+                .with_cpu_count(2)
+                .with_memory_mib(4_096)
+                .with_disk_gib(20),
+        )
+        .unwrap();
+    // 新建 Ubuntu x64 默认关闭 Tools；用户必须主动打开。
+    assert!(!machine.spec().guest_tools);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let disabled = backend
+        .service
+        .begin_ubuntu_session(machine.id(), machine.revision(), holder.clone())
+        .unwrap_err();
+    assert_eq!(disabled.code(), ServiceErrorCode::InvalidState);
+
+    let enabled = backend
+        .update_config(
+            machine.id(),
+            machine.revision(),
+            vec![
+                ConfigChange::guest_tools(true),
+                ConfigChange::ubuntu_tools_network(true),
+            ],
+        )
+        .unwrap()
+        .machine;
+    bind_test_runtime(&backend, &enabled);
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (generation, launch_spec) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    assert!(generation > 0);
+    assert!(launch_spec.ubuntu_continue_tools_enabled());
+    let starting = backend.service.get_machine(machine.id()).unwrap();
+    assert_eq!(starting.state(), LifecycleState::Starting);
+    let session = starting.session().expect("reserved session");
+    assert_eq!(session.generation(), generation);
+    assert!(!session.is_verified());
+
+    let running = backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Running,
+            Some("测试运行".to_owned()),
+        )
+        .unwrap()
+        .expect("running machine");
+    assert_eq!(running.state(), LifecycleState::Running);
+    assert!(
+        running
+            .session()
+            .is_some_and(|session| session.is_verified())
+    );
+    assert_eq!(running.session_generation(), Some(generation));
+
+    // 领域已验证但发放器尚未 confirm_live：配对仍被阻断。
+    let unconfirmed = backend.guest_interop(machine.id()).unwrap();
+    assert!(unconfirmed.observation_confirmed);
+    assert!(!unconfirmed.can_begin_pairing);
+
+    taovm_application::RunSessionAuthority::confirm_live(
+        backend.run_authority.as_ref(),
+        machine.id(),
+        generation,
+    )
+    .unwrap();
+    let confirmed = backend.guest_interop(machine.id()).unwrap();
+    assert!(
+        confirmed.can_begin_pairing,
+        "blockers: {:?}",
+        confirmed.blockers
+    );
+    // Ubuntu 端点固定到 guestfwd 别名，不是 Stambha 的 10.0.2.2。
+    assert_eq!(
+        taovm_application::guest::UBUNTU_TOOLS_GUEST_ENDPOINT,
+        taovm_install::ubuntu::TOOLS_GUEST_ENDPOINT
+    );
+
+    taovm_application::RunSessionAuthority::terminate(
+        backend.run_authority.as_ref(),
+        machine.id(),
+        generation,
+    );
+    let _ = backend.guest.run_terminated(machine.id(), generation);
+    let stopped = backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Stopped,
+            Some("测试结束".to_owned()),
+        )
+        .unwrap()
+        .expect("stopped machine");
+    assert_eq!(stopped.state(), LifecycleState::Stopped);
+    assert!(stopped.session().is_none());
+    let snapshot = backend.guest_interop(machine.id()).unwrap();
+    assert!(!snapshot.can_begin_pairing);
+    // 迟到的旧代次观测不能把已结束机器重新写成运行中。
+    assert!(
+        backend
+            .service
+            .record_ubuntu_session(
+                machine.id(),
+                generation,
+                taovm_domain::EngineState::Running,
+                None,
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// 旧 Ubuntu 记录（只有 guest_tools=true、缺少 ubuntu_tools_network）不得启用
+/// 受限通道；新启用的通道位还必须与待生效投影一致。
+#[test]
+fn ubuntu_tools_route_requires_explicit_channel_opt_in() {
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let legacy = MachineSpec::new(MachineName::parse("旧 Ubuntu Tools").unwrap(), guest)
+        .with_guest_tools(true);
+    assert!(!legacy.ubuntu_tools_network);
+    assert!(!crate::ubuntu::ubuntu_tools_route(
+        taovm_application::UbuntuMode::Continue,
+        &legacy
+    ));
+    let opted_in = legacy.clone().with_ubuntu_tools_network(true);
+    assert!(crate::ubuntu::ubuntu_tools_route(
+        taovm_application::UbuntuMode::Continue,
+        &opted_in
+    ));
+    assert!(!crate::ubuntu::ubuntu_tools_route(
+        taovm_application::UbuntuMode::Trial,
+        &opted_in
+    ));
+    assert!(!crate::ubuntu::ubuntu_tools_route(
+        taovm_application::UbuntuMode::Install,
+        &opted_in
+    ));
+}
+
+/// 待生效配置投影必须驱动下一次实际启动与领域提交，且待生效关闭 Tools 时
+/// Continue 不再接入受限通道。
+#[test]
+fn ubuntu_pending_changes_are_used_and_only_commit_with_projected_spec() {
+    let root = TempRoot::new("ubuntu-pending-launch");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 待生效").unwrap(), guest)
+                .with_cpu_count(2)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (generation, launch_spec) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder.clone())
+        .unwrap();
+    assert!(launch_spec.ubuntu_continue_tools_enabled());
+    let running = backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Running,
+            Some("运行".to_owned()),
+        )
+        .unwrap()
+        .expect("running");
+    let pending = backend
+        .update_config(
+            machine.id(),
+            running.revision(),
+            vec![
+                ConfigChange::memory_mib(6_144),
+                ConfigChange::guest_tools(false),
+                ConfigChange::ubuntu_tools_network(false),
+            ],
+        )
+        .unwrap()
+        .machine;
+    assert_eq!(pending.spec().memory_mib, 4_096);
+    assert!(pending.spec().ubuntu_continue_tools_enabled());
+    let projected = backend
+        .service
+        .preview_ubuntu_launch_spec(machine.id(), pending.revision())
+        .unwrap();
+    assert_eq!(projected.memory_mib, 6_144);
+    assert!(!projected.guest_tools);
+    assert!(!projected.ubuntu_continue_tools_enabled());
+    assert!(!crate::ubuntu::ubuntu_tools_route(
+        taovm_application::UbuntuMode::Continue,
+        &projected
+    ));
+
+    // 结束当前会话后再次启动：有效投影 Tools 关闭，领域预留必须拒绝且不提交
+    // pending；先让领域回到可启动的已停止状态。
+    let stopped = backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Stopped,
+            Some("停止".to_owned()),
+        )
+        .unwrap()
+        .expect("stopped");
+    assert_eq!(stopped.spec().memory_mib, 4_096);
+    assert_eq!(stopped.pending().len(), 3);
+    let refused = backend
+        .service
+        .begin_ubuntu_session(machine.id(), stopped.revision(), holder.clone())
+        .unwrap_err();
+    assert_eq!(refused.code(), ServiceErrorCode::InvalidState);
+    let unchanged = backend.service.get_machine(machine.id()).unwrap();
+    assert_eq!(unchanged.state(), LifecycleState::Stopped);
+    assert_eq!(unchanged.spec().memory_mib, 4_096);
+    assert!(unchanged.spec().ubuntu_continue_tools_enabled());
+}
+
+/// 待生效内存变更必须进入下一次 Ubuntu 引擎启动投影，并在确认运行时按该投影
+/// 提交到已提交 spec（而不是启动旧值、记录新值）。
+#[test]
+fn ubuntu_pending_memory_launch_spec_commits_with_run() {
+    let root = TempRoot::new("ubuntu-pending-commit");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 待生效提交").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (gen1, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder.clone())
+        .unwrap();
+    let running = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Running, None)
+        .unwrap()
+        .unwrap();
+    let pending = backend
+        .update_config(
+            machine.id(),
+            running.revision(),
+            vec![ConfigChange::memory_mib(6_144)],
+        )
+        .unwrap()
+        .machine;
+    assert_eq!(pending.spec().memory_mib, 4_096);
+    assert_eq!(pending.pending().len(), 1);
+    let stopped = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Stopped, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.pending().len(), 1);
+    let (gen2, launch_spec) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), stopped.revision(), holder)
+        .unwrap();
+    assert!(gen2 > gen1);
+    assert_eq!(launch_spec.memory_mib, 6_144);
+    let confirmed = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen2, taovm_domain::EngineState::Running, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.spec().memory_mib, 6_144);
+    assert!(confirmed.pending().is_empty());
+}
+
+/// 重开后领域会话变为 Unknown：按 Ubuntu 持久化许可对账出进程已不在时，
+/// 必须结算为 Crashed 并清除会话，恢复继续启动能力。
+#[test]
+fn ubuntu_reopen_reconciles_unknown_domain_when_process_is_gone() {
+    let root = TempRoot::new("ubuntu-reopen-crashed");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 重开对账").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (generation, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Running,
+            Some("运行".to_owned()),
+        )
+        .unwrap();
+    let dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let mut record = ubuntu_run_record(machine.id());
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    record.spawn_intent = true;
+    record.pid = Some(u32::MAX - 1);
+    record.process_start_time = Some(1);
+    record.guest_started = Some(true);
+    taovm_install::ubuntu::write_session_record(&dir, &record).unwrap();
+    drop(manager);
+
+    let reopened = Manager::open(root.0.clone()).unwrap();
+    let reopened_backend = reopened.backend_handle();
+    assert_eq!(
+        reopened_backend
+            .service
+            .get_machine(machine.id())
+            .unwrap()
+            .state(),
+        LifecycleState::Unknown
+    );
+    let observed = reopened_backend.observe_machine(machine.id()).unwrap();
+    assert_eq!(observed.state, LifecycleState::Crashed);
+    let stored = reopened_backend.service.get_machine(machine.id()).unwrap();
+    assert_eq!(stored.state(), LifecycleState::Crashed);
+    assert!(stored.session().is_none());
+    assert!(stored.pending().is_empty());
+}
+
+/// 重开后领域 Unknown 且进程已不在时，显式放弃入口也必须能结算 Ubuntu 机器。
+#[test]
+fn ubuntu_reopen_abandon_settles_unknown_domain() {
+    let root = TempRoot::new("ubuntu-reopen-abandon");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 放弃对账").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (generation, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Running,
+            Some("运行".to_owned()),
+        )
+        .unwrap();
+    let dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let mut record = ubuntu_run_record(machine.id());
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    record.spawn_intent = true;
+    record.pid = Some(u32::MAX - 1);
+    record.process_start_time = Some(1);
+    record.guest_started = Some(true);
+    taovm_install::ubuntu::write_session_record(&dir, &record).unwrap();
+    drop(manager);
+
+    let reopened = Manager::open(root.0.clone()).unwrap();
+    let reopened_backend = reopened.backend_handle();
+    let abandoned = reopened_backend
+        .abandon_unconfirmed_run(machine.id(), true)
+        .unwrap();
+    assert_eq!(abandoned.state(), LifecycleState::Stopped);
+    assert!(abandoned.session().is_none());
+    let engine_record = taovm_install::ubuntu::read_session_record(&dir)
+        .unwrap()
+        .expect("explicit abandon record");
+    assert_eq!(
+        engine_record.exit_reason,
+        Some(taovm_install::ubuntu::RunExitReason::ExplicitAbandon)
+    );
+}
+
+/// 重开后无法确认进程身份（Unverified）时，不得伪造 Stopped/Crashed；
+/// 领域保持 Unknown，恢复入口返回明确的未确认错误。
+#[test]
+fn ubuntu_reopen_unverified_session_stays_unknown() {
+    let root = TempRoot::new("ubuntu-reopen-unverified");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 未确认重开").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (generation, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    backend
+        .service
+        .record_ubuntu_session(
+            machine.id(),
+            generation,
+            taovm_domain::EngineState::Running,
+            Some("运行".to_owned()),
+        )
+        .unwrap();
+    let dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let mut record = ubuntu_run_record(machine.id());
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    record.spawn_intent = true;
+    // 当前测试进程真实存活但许可缺少启动时间 → assess_lease 必须判 Unknown。
+    record.pid = Some(std::process::id());
+    record.process_start_time = None;
+    record.guest_started = Some(true);
+    taovm_install::ubuntu::write_session_record(&dir, &record).unwrap();
+    drop(manager);
+
+    let reopened = Manager::open(root.0.clone()).unwrap();
+    let reopened_backend = reopened.backend_handle();
+    assert_eq!(
+        reopened_backend
+            .service
+            .get_machine(machine.id())
+            .unwrap()
+            .state(),
+        LifecycleState::Unknown
+    );
+    let error = reopened_backend.recover_machine(machine.id()).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::EngineUnverified);
+    let stored = reopened_backend.service.get_machine(machine.id()).unwrap();
+    assert_eq!(stored.state(), LifecycleState::Unknown);
+    assert!(stored.session().is_some());
+}
+
+/// 启动期间的状态刷新/观测/恢复不得把进程内预留的领域 Starting 当作重开遗留，
+/// 即使磁盘上还留着上一次运行（已退出）的 Ubuntu 许可。
+#[test]
+fn ubuntu_starting_marker_blocks_reconcile_from_consuming_old_permit() {
+    let root = TempRoot::new("ubuntu-starting-race");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 启动竞争").unwrap(), guest)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let mut old_record = ubuntu_run_record(machine.id());
+    old_record.phase = taovm_install::ubuntu::UbuntuRunPhase::Exited;
+    old_record.exit_reason = Some(taovm_install::ubuntu::RunExitReason::LaunchFailed);
+    taovm_install::ubuntu::write_session_record(&dir, &old_record).unwrap();
+
+    let guard = backend.begin_ubuntu_starting(machine.id());
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let started = backend
+        .service
+        .begin_ubuntu_session_with_snapshot(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    let generation = started.generation;
+    backend.register_ubuntu_tools_session(machine.id(), generation);
+
+    // 启动期间 Manager 拒绝配置/待生效写入，避免并发变更与启动快照交错。
+    let current = backend.service.get_machine(machine.id()).unwrap();
+    let config_error = backend
+        .update_config(
+            machine.id(),
+            current.revision(),
+            vec![ConfigChange::memory_mib(8_192)],
+        )
+        .unwrap_err();
+    assert_eq!(config_error.code(), ServiceErrorCode::InvalidState);
+
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(
+        status
+            .blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("正在启动")),
+        "blocker: {:?}",
+        status.blocker
+    );
+    assert_eq!(
+        backend.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Starting
+    );
+    let observed = backend.observe_machine(machine.id()).unwrap_err();
+    assert_eq!(observed.code(), ServiceErrorCode::EngineUnverified);
+    let recovered = backend.recover_machine(machine.id()).unwrap_err();
+    assert_eq!(recovered.code(), ServiceErrorCode::InvalidState);
+    assert_eq!(
+        backend.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Starting
+    );
+
+    let _ = backend.take_ubuntu_tools_session(machine.id(), generation);
+    let _ = backend
+        .service
+        .abort_ubuntu_session(machine.id(), generation, "test cleanup");
+    drop(guard);
+    assert_eq!(
+        backend.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Stopped
+    );
+}
+
+/// 启动确认只提交启动时捕获的 pending 快照；启动期间并发新增的待生效项
+/// 保留到下一次启动，且领域提交结果与实际启动网络一致。
+#[test]
+fn ubuntu_confirm_commits_launch_snapshot_and_keeps_concurrent_pending() {
+    let root = TempRoot::new("ubuntu-launch-snapshot");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 启动快照").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (gen1, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder.clone())
+        .unwrap();
+    let running = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Running, None)
+        .unwrap()
+        .unwrap();
+    let pending = backend
+        .update_config(
+            machine.id(),
+            running.revision(),
+            vec![ConfigChange::memory_mib(6_144)],
+        )
+        .unwrap()
+        .machine;
+    assert_eq!(pending.pending().len(), 1);
+    let stopped = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Stopped, None)
+        .unwrap()
+        .unwrap();
+    let started = backend
+        .service
+        .begin_ubuntu_session_with_snapshot(machine.id(), stopped.revision(), holder)
+        .unwrap();
+    assert_eq!(started.launch_spec.memory_mib, 6_144);
+    assert_eq!(started.pending_snapshot.len(), 1);
+
+    // 模拟 Starting 期间另一个应用层调用写入新的待生效通道关闭；它不应被本次
+    // 启动确认提交（实际 QEMU 仍按启用通道的 launch_spec 启动）。
+    let current = backend.service.get_machine(machine.id()).unwrap();
+    backend
+        .update_config(
+            machine.id(),
+            current.revision(),
+            vec![ConfigChange::ubuntu_tools_network(false)],
+        )
+        .unwrap();
+    let confirmed = backend
+        .service
+        .confirm_ubuntu_session_running(
+            machine.id(),
+            started.generation,
+            &started.pending_snapshot,
+            Some("运行".to_owned()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.spec().memory_mib, 6_144);
+    assert!(confirmed.spec().ubuntu_continue_tools_enabled());
+    assert_eq!(confirmed.pending().len(), 1);
+    assert_eq!(
+        confirmed.pending().changes()[0].field,
+        taovm_domain::ConfigField::UbuntuToolsNetwork
+    );
+}
+
+/// 启动标记覆盖断网/试用/安装等所有 Ubuntu 启动：期间配置、放弃待生效与
+/// 通用观测/恢复都按启动中拒绝，不再只保护 Tools 通道路径。
+#[test]
+fn ubuntu_starting_marker_covers_offline_starts_and_blocks_config() {
+    let root = TempRoot::new("ubuntu-starting-offline-marker");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 断网启动保护").unwrap(), guest)
+                .with_memory_mib(4_096),
+        )
+        .unwrap();
+    let guard = backend.begin_ubuntu_starting(machine.id());
+    let current = backend.service.get_machine(machine.id()).unwrap();
+    let config_error = backend
+        .update_config(
+            machine.id(),
+            current.revision(),
+            vec![ConfigChange::memory_mib(8_192)],
+        )
+        .unwrap_err();
+    assert_eq!(config_error.code(), ServiceErrorCode::InvalidState);
+    let discard_error = backend
+        .discard_pending(machine.id(), current.revision())
+        .unwrap_err();
+    assert_eq!(discard_error.code(), ServiceErrorCode::InvalidState);
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(
+        status
+            .blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("正在启动")),
+        "blocker: {:?}",
+        status.blocker
+    );
+    let observed = backend.observe_machine(machine.id()).unwrap_err();
+    assert_eq!(observed.code(), ServiceErrorCode::EngineUnverified);
+    let recovered = backend.recover_machine(machine.id()).unwrap_err();
+    assert_eq!(recovered.code(), ServiceErrorCode::InvalidState);
+    drop(guard);
+    assert_eq!(
+        backend
+            .service
+            .get_machine(machine.id())
+            .unwrap()
+            .spec()
+            .memory_mib,
+        4_096
+    );
+}
+
+/// 启动快照只提交仍与当前 pending 相同的项：被放弃或被立即生效新配置覆盖的
+/// 旧 pending 不得被写回 spec 覆盖/复活。
+#[test]
+fn ubuntu_offline_launch_snapshot_skips_discarded_or_overwritten_pending() {
+    let root = TempRoot::new("ubuntu-snapshot-no-resurrect");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 快照不复活").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (gen1, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder.clone())
+        .unwrap();
+    let running = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Running, None)
+        .unwrap()
+        .unwrap();
+    backend
+        .update_config(
+            machine.id(),
+            running.revision(),
+            vec![ConfigChange::memory_mib(6_144)],
+        )
+        .unwrap();
+    let stopped = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Stopped, None)
+        .unwrap()
+        .unwrap();
+    let preview = backend
+        .service
+        .preview_ubuntu_launch(machine.id(), stopped.revision())
+        .unwrap();
+    assert_eq!(preview.pending_snapshot.len(), 1);
+    let discarded = backend
+        .service
+        .discard_pending(machine.id(), stopped.revision(), &CancelToken::new())
+        .unwrap()
+        .machine;
+    assert!(discarded.pending().is_empty());
+    let committed = backend
+        .service
+        .commit_ubuntu_launch_snapshot(machine.id(), &preview.pending_snapshot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.spec().memory_mib, 4_096);
+    assert!(committed.pending().is_empty());
+
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (gen2, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    let running = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen2, taovm_domain::EngineState::Running, None)
+        .unwrap()
+        .unwrap();
+    backend
+        .update_config(
+            machine.id(),
+            running.revision(),
+            vec![ConfigChange::memory_mib(7_680)],
+        )
+        .unwrap();
+    let stopped = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen2, taovm_domain::EngineState::Stopped, None)
+        .unwrap()
+        .unwrap();
+    let preview = backend
+        .service
+        .preview_ubuntu_launch(machine.id(), stopped.revision())
+        .unwrap();
+    assert_eq!(preview.spec.memory_mib, 7_680);
+    let overwritten = backend
+        .update_config(
+            machine.id(),
+            stopped.revision(),
+            vec![ConfigChange::memory_mib(8_192)],
+        )
+        .unwrap()
+        .machine;
+    assert_eq!(overwritten.spec().memory_mib, 8_192);
+    assert!(overwritten.pending().is_empty());
+    let committed = backend
+        .service
+        .commit_ubuntu_launch_snapshot(machine.id(), &preview.pending_snapshot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.spec().memory_mib, 8_192);
+    assert!(committed.pending().is_empty());
+}
+
+/// 不创建领域 RunSession 的 Ubuntu 启动成功后，启动快照也能提交到已提交 spec；
+/// 重复提交幂等，不留下旧 pending。
+#[test]
+fn ubuntu_offline_launch_commits_pending_snapshot() {
+    let root = TempRoot::new("ubuntu-offline-commit");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(
+            MachineSpec::new(MachineName::parse("Ubuntu 断网提交").unwrap(), guest)
+                .with_memory_mib(4_096)
+                .with_guest_tools(true)
+                .with_ubuntu_tools_network(true),
+        )
+        .unwrap();
+    bind_test_runtime(&backend, &machine);
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").unwrap();
+    let fresh = backend.service.get_machine(machine.id()).unwrap();
+    let (gen1, _) = backend
+        .service
+        .begin_ubuntu_session(machine.id(), fresh.revision(), holder)
+        .unwrap();
+    let running = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Running, None)
+        .unwrap()
+        .unwrap();
+    let pending = backend
+        .update_config(
+            machine.id(),
+            running.revision(),
+            vec![ConfigChange::memory_mib(6_144)],
+        )
+        .unwrap()
+        .machine;
+    let stopped = backend
+        .service
+        .record_ubuntu_session(machine.id(), gen1, taovm_domain::EngineState::Stopped, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.pending().len(), 1);
+    let preview = backend
+        .service
+        .preview_ubuntu_launch(machine.id(), stopped.revision())
+        .unwrap();
+    let committed = backend
+        .service
+        .commit_ubuntu_launch_snapshot(machine.id(), &preview.pending_snapshot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.spec().memory_mib, 6_144);
+    assert!(committed.pending().is_empty());
+    let again = backend
+        .service
+        .commit_ubuntu_launch_snapshot(machine.id(), &preview.pending_snapshot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.revision(), committed.revision());
+}
+
+/// 通用 observe_machine/recover_machine 对没有领域会话的 Ubuntu 试用/安装/旧
+/// Continue 不能因缺少 RunSession 就报告已停止；引擎报告运行中时必须返回未确认
+/// 错误并保持领域状态不变。
+#[test]
+fn ubuntu_observe_machine_does_not_report_unmanaged_running_session_as_stopped() {
+    let root = TempRoot::new("ubuntu-unmanaged-observe");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend_handle();
+    let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+    let machine = backend
+        .create_machine(MachineSpec::new(
+            MachineName::parse("Ubuntu 无领域会话").unwrap(),
+            guest,
+        ))
+        .unwrap();
+    let dir = backend.store.data_root().machine_dir(machine.id()).unwrap();
+    let mut record = ubuntu_run_record(machine.id());
+    record.phase = taovm_install::ubuntu::UbuntuRunPhase::Running;
+    record.spawn_intent = true;
+    record.pid = Some(std::process::id());
+    record.process_start_time =
+        taovm_stambha::process::ProcessIdentity::capture(std::process::id()).start_time;
+    record.guest_started = Some(true);
+    taovm_install::ubuntu::write_session_record(&dir, &record).unwrap();
+
+    let observed = backend.observe_machine(machine.id()).unwrap_err();
+    assert_eq!(observed.code(), ServiceErrorCode::EngineUnverified);
+    let recovered = backend.recover_machine(machine.id()).unwrap_err();
+    assert_eq!(recovered.code(), ServiceErrorCode::EngineUnverified);
+    assert_eq!(
+        backend.service.get_machine(machine.id()).unwrap().state(),
+        LifecycleState::Stopped
+    );
+}
+
+/// 构造隔离测试用 Ubuntu 运行许可（不创建任何真实磁盘/进程）。
+fn ubuntu_run_record(machine_id: MachineId) -> taovm_install::ubuntu::UbuntuRunRecord {
+    taovm_install::ubuntu::UbuntuRunRecord::launch(
+        "permit".to_owned(),
+        machine_id.as_uuid().to_string(),
+        taovm_install::ubuntu::UbuntuMode::Continue,
+        taovm_install::ubuntu::UbuntuLaunchEvidence {
+            args_sha256: "a".repeat(64),
+            engine_sha256: "b".repeat(64),
+            iso_sha256: None,
+            tools_iso_sha256: None,
+            tools_iso_manifest_sha256: None,
+            tools_iso_version: None,
+            vars_sha256: "c".repeat(64),
+            runtime_manifest_sha256: "d".repeat(64),
+            runtime_rel: "synthetic/p20c".to_owned(),
+            disk_rel: Some("disks/system.raw".to_owned()),
+            disk_gib: None,
+        },
+    )
+}
+
 /// 旧试用记录可能存的是 NAT（当时没被拦住），而 Ubuntu 实际是 `-nic none`。
 /// 必须非破坏性降级：原记录不改、状态明确说明、其它字段仍可编辑，改为断开即
 /// 可继续；新建 NAT 则在保存阶段拒绝。
@@ -2367,6 +3273,9 @@ fn ubuntu_status_distinguishes_retryable_disk_from_used_disk() {
             args_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
             iso_sha256: Some("c".repeat(64)),
+            tools_iso_sha256: None,
+            tools_iso_manifest_sha256: None,
+            tools_iso_version: None,
             vars_sha256: "d".repeat(64),
             runtime_manifest_sha256: "e".repeat(64),
             runtime_rel: "stambha/synthetic".to_owned(),
@@ -2456,6 +3365,9 @@ fn unsettled_ubuntu_record_blocks_snapshot_source() {
             args_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
             iso_sha256: Some("c".repeat(64)),
+            tools_iso_sha256: None,
+            tools_iso_manifest_sha256: None,
+            tools_iso_version: None,
             vars_sha256: "d".repeat(64),
             runtime_manifest_sha256: "e".repeat(64),
             runtime_rel: "stambha/synthetic".to_owned(),
@@ -2545,6 +3457,9 @@ fn ubuntu_status_hides_abandon_when_identity_is_unknown() {
             args_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
             iso_sha256: Some("c".repeat(64)),
+            tools_iso_sha256: None,
+            tools_iso_manifest_sha256: None,
+            tools_iso_version: None,
             vars_sha256: "d".repeat(64),
             runtime_manifest_sha256: "e".repeat(64),
             runtime_rel: "stambha/synthetic".to_owned(),
@@ -5671,6 +6586,9 @@ fn resource_metrics_require_a_verified_identity_and_do_not_survive_exit() {
             args_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
             iso_sha256: None,
+            tools_iso_sha256: None,
+            tools_iso_manifest_sha256: None,
+            tools_iso_version: None,
             vars_sha256: "d".repeat(64),
             runtime_manifest_sha256: "e".repeat(64),
             runtime_rel: "stambha/preview.3".to_owned(),
@@ -7566,4 +8484,494 @@ fn reopen_legacy_original_dir_refuses_before_move_on_unix() {
             .join(format!("{}.json", target.id().canonical()))
             .exists()
     );
+}
+
+/// 写入一份格式合法的 Tools 只读介质选择记录；只供状态/隔离/清除测试使用。
+fn write_tools_media_record_for_test(
+    machine_dir: &std::path::Path,
+    iso_path: &std::path::Path,
+    sha256: &str,
+) {
+    fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let record = serde_json::json!({
+        "schema": 1,
+        "path": iso_path.to_string_lossy(),
+        "size_bytes": 1,
+        "iso_sha256": sha256,
+        "manifest_schema": 2,
+        "manifest_sha256": "b".repeat(64),
+        "version": "0.1.0",
+        "signature_status": "unsigned",
+        "signature_reason": "no-signing-certificate"
+    });
+    fs::write(
+        machine_dir.join("ubuntu").join("tools-media.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Tools 只读介质按机器目录隔离；状态展示摘要与未签名状态，清除只删本机记录。
+#[test]
+fn ubuntu_tools_media_is_per_machine_and_clear_only_removes_record() {
+    let root = TempRoot::new("ubuntu-tools-media-isolation");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let a = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 介质 A"))
+        .unwrap();
+    let b = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 介质 B"))
+        .unwrap();
+    let dir_a = data_root
+        .join("machines")
+        .join(a.id().as_uuid().hyphenated().to_string());
+    let dir_b = data_root
+        .join("machines")
+        .join(b.id().as_uuid().hyphenated().to_string());
+    let iso = root.0.join("dummy-tools.iso");
+    fs::write(&iso, b"x").unwrap();
+    let digest = "a".repeat(64);
+    write_tools_media_record_for_test(&dir_a, &iso, &digest);
+
+    let status_a = backend.ubuntu_install_status(a.id()).unwrap();
+    let view = status_a.tools_media.expect("A selected media");
+    assert_eq!(view.file_name, "dummy-tools.iso");
+    assert_eq!(view.version, "0.1.0");
+    assert_eq!(view.iso_sha256, digest);
+    assert_eq!(view.signature_status, "unsigned");
+    assert_eq!(view.signature_reason, "no-signing-certificate");
+    assert!(view.unsigned);
+    assert!(view.note.contains("不证明发布者身份"), "{}", view.note);
+    assert!(status_a.tools_media_blocker.is_none());
+    assert!(status_a.can_select_tools_media);
+    assert!(status_a.can_clear_tools_media);
+
+    let status_b = backend.ubuntu_install_status(b.id()).unwrap();
+    assert!(status_b.tools_media.is_none());
+    assert!(!status_b.can_clear_tools_media);
+    assert!(status_b.can_select_tools_media);
+
+    // 非法 ISO 被拒且保留 A 的旧选择；相对路径被直接拒绝。
+    let invalid = root.0.join("bad.iso");
+    fs::write(&invalid, b"bad").unwrap();
+    let error = backend
+        .select_ubuntu_tools_media(a.id(), invalid.to_string_lossy().into_owned())
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::ImageRejected);
+    let relative = backend
+        .select_ubuntu_tools_media(a.id(), "relative.iso".to_owned())
+        .unwrap_err();
+    assert_eq!(relative.code(), ServiceErrorCode::InvalidRequest);
+    assert_eq!(
+        backend
+            .ubuntu_install_status(a.id())
+            .unwrap()
+            .tools_media
+            .unwrap()
+            .iso_sha256,
+        digest
+    );
+
+    let cleared = backend.clear_ubuntu_tools_media(a.id()).unwrap();
+    assert!(cleared.tools_media.is_none());
+    assert!(!cleared.can_clear_tools_media);
+    assert!(iso.is_file(), "清除选择不能删除用户 ISO");
+    assert!(!dir_b.join("ubuntu").join("tools-media.json").exists());
+
+    // 损坏记录不伪装成没有选择，也不影响 B；移除后恢复干净状态。
+    fs::create_dir_all(dir_b.join("ubuntu")).unwrap();
+    fs::write(dir_b.join("ubuntu").join("tools-media.json"), b"not-json").unwrap();
+    let corrupt = backend.ubuntu_install_status(b.id()).unwrap();
+    assert!(corrupt.tools_media.is_none());
+    assert!(
+        corrupt
+            .tools_media_blocker
+            .as_deref()
+            .is_some_and(|text| text.contains("选择记录不可用")),
+        "blocker: {:?}",
+        corrupt.tools_media_blocker
+    );
+    assert!(corrupt.can_clear_tools_media);
+    let recovered = backend.clear_ubuntu_tools_media(b.id()).unwrap();
+    assert!(recovered.tools_media_blocker.is_none());
+}
+
+/// 启动中禁止选择/移除 Tools 介质，也不把正在启动误当成空闲；不碰已有记录。
+#[test]
+fn ubuntu_tools_media_changes_are_refused_while_starting() {
+    let root = TempRoot::new("ubuntu-tools-media-starting");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let handle = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 启动保护"))
+        .unwrap();
+    let dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    let iso = root.0.join("dummy-tools.iso");
+    fs::write(&iso, b"x").unwrap();
+    write_tools_media_record_for_test(&dir, &iso, &"c".repeat(64));
+    let guard = handle.begin_ubuntu_starting(machine.id());
+
+    let select_error = backend
+        .select_ubuntu_tools_media(machine.id(), iso.to_string_lossy().into_owned())
+        .unwrap_err();
+    assert_eq!(select_error.code(), ServiceErrorCode::InvalidState);
+    let clear_error = backend.clear_ubuntu_tools_media(machine.id()).unwrap_err();
+    assert_eq!(clear_error.code(), ServiceErrorCode::InvalidState);
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(!status.can_select_tools_media);
+    assert!(!status.can_clear_tools_media);
+    assert!(status.tools_media.is_some());
+    assert!(dir.join("ubuntu").join("tools-media.json").is_file());
+    drop(guard);
+    assert!(
+        backend
+            .ubuntu_install_status(machine.id())
+            .unwrap()
+            .can_clear_tools_media
+    );
+}
+
+/// 构造文件链接夹具；环境不允许创建链接时返回 Err，测试不得伪装通过。
+fn create_file_link_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+}
+
+/// 构造目录链接夹具；环境不允许创建链接时返回 Err，测试不得伪装通过。
+fn create_dir_link_for_test(
+    target: &std::path::Path,
+    link: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+}
+
+/// 只移除测试创建的目录链接入口，不跟随目标。
+fn remove_dir_link_for_test(link: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(link);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(link);
+    }
+}
+
+/// 构造一份合法字段的选择记录，用于提交前复核与权限检查测试。
+fn dummy_tools_media_selection(
+    iso: &std::path::Path,
+) -> taovm_install::ubuntu::UbuntuToolsMediaSelection {
+    taovm_install::ubuntu::UbuntuToolsMediaSelection {
+        schema: taovm_install::ubuntu::UBUNTU_TOOLS_MEDIA_SCHEMA,
+        path: iso.to_string_lossy().into_owned(),
+        size_bytes: 1,
+        iso_sha256: "a".repeat(64),
+        manifest_schema: 2,
+        manifest_sha256: "b".repeat(64),
+        version: "0.1.0".to_owned(),
+        signature_status: "unsigned".to_owned(),
+        signature_reason: "no-signing-certificate".to_owned(),
+    }
+}
+
+/// 机器目录被外来目录、错误 marker 或目录链接替换时，Tools 介质读/写/删都必须
+/// 在入口拒绝，不能顺着路径访问或修改数据根之外的内容。
+#[test]
+fn ubuntu_tools_media_rejects_foreign_marker_and_link_machine_dirs() {
+    let root = TempRoot::new("ubuntu-tools-media-dir-identity");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 目录校验"))
+        .unwrap();
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    let iso = root.0.join("dummy-tools.iso");
+    fs::write(&iso, b"x").unwrap();
+
+    // 1) 外来真实目录（无 TaoVM marker）——即使里面有记录也不能读取、写入或删除。
+    let backup = root.0.join("machine-backup");
+    fs::rename(&machine_dir, &backup).unwrap();
+    fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let foreign_record = machine_dir.join("ubuntu").join("tools-media.json");
+    fs::write(&foreign_record, b"foreign-keep").unwrap();
+    let status_error = backend.ubuntu_install_status(machine.id()).unwrap_err();
+    assert_eq!(
+        status_error.code(),
+        ServiceErrorCode::Storage,
+        "{status_error:?}"
+    );
+    assert!(
+        status_error.message().contains("标记") || status_error.message().contains("目录"),
+        "{status_error:?}"
+    );
+    let select_error = backend
+        .select_ubuntu_tools_media(machine.id(), iso.to_string_lossy().into_owned())
+        .unwrap_err();
+    assert_eq!(
+        select_error.code(),
+        ServiceErrorCode::Storage,
+        "{select_error:?}"
+    );
+    let clear_error = backend.clear_ubuntu_tools_media(machine.id()).unwrap_err();
+    assert_eq!(
+        clear_error.code(),
+        ServiceErrorCode::Storage,
+        "{clear_error:?}"
+    );
+    assert_eq!(fs::read(&foreign_record).unwrap(), b"foreign-keep");
+    assert!(
+        !machine_dir
+            .join("ubuntu")
+            .join("tools-media.json.tmp")
+            .exists()
+    );
+    fs::remove_dir_all(&machine_dir).unwrap();
+    fs::rename(&backup, &machine_dir).unwrap();
+
+    // 2) 合法真实目录但 marker 属于另一台机器：同样不能接管。
+    fs::rename(&machine_dir, &backup).unwrap();
+    fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    let marker = serde_json::json!({
+        "format_version": 1,
+        "machine_id": taovm_domain::MachineId::new_v4().canonical(),
+    });
+    fs::write(
+        machine_dir.join(taovm_infrastructure::paths::MACHINE_MARKER),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    fs::write(&foreign_record, b"other-marker-keep").unwrap();
+    assert_eq!(
+        backend
+            .ubuntu_install_status(machine.id())
+            .unwrap_err()
+            .code(),
+        ServiceErrorCode::Storage
+    );
+    assert_eq!(
+        backend
+            .select_ubuntu_tools_media(machine.id(), iso.to_string_lossy().into_owned())
+            .unwrap_err()
+            .code(),
+        ServiceErrorCode::Storage
+    );
+    assert_eq!(
+        backend
+            .clear_ubuntu_tools_media(machine.id())
+            .unwrap_err()
+            .code(),
+        ServiceErrorCode::Storage
+    );
+    assert_eq!(fs::read(&foreign_record).unwrap(), b"other-marker-keep");
+    fs::remove_dir_all(&machine_dir).unwrap();
+    fs::rename(&backup, &machine_dir).unwrap();
+
+    // 3) 机器目录本身替换为目录链接：若环境允许创建链接，拒绝且外部目标保持不变。
+    let outside = root.0.join("outside-tools-media");
+    fs::create_dir_all(outside.join("ubuntu")).unwrap();
+    let outside_record = outside.join("ubuntu").join("tools-media.json");
+    fs::write(&outside_record, b"linked-keep").unwrap();
+    fs::rename(&machine_dir, &backup).unwrap();
+    if create_dir_link_for_test(&outside, &machine_dir).is_ok() {
+        assert_eq!(
+            backend
+                .ubuntu_install_status(machine.id())
+                .unwrap_err()
+                .code(),
+            ServiceErrorCode::Storage
+        );
+        assert_eq!(
+            backend
+                .select_ubuntu_tools_media(machine.id(), iso.to_string_lossy().into_owned())
+                .unwrap_err()
+                .code(),
+            ServiceErrorCode::Storage
+        );
+        assert_eq!(
+            backend
+                .clear_ubuntu_tools_media(machine.id())
+                .unwrap_err()
+                .code(),
+            ServiceErrorCode::Storage
+        );
+        assert_eq!(fs::read(&outside_record).unwrap(), b"linked-keep");
+        remove_dir_link_for_test(&machine_dir);
+    } else {
+        eprintln!("symlink fixture unavailable; machine-dir link assertion skipped");
+    }
+    fs::rename(&backup, &machine_dir).unwrap();
+}
+
+/// 损坏记录位的移除入口必须与实际能力一致：目录不显示/不允许移除，链接只删
+/// 链接本身（不跟随目标），普通损坏文件可移除。
+#[test]
+fn ubuntu_tools_media_damaged_record_entry_is_consistent_and_removable() {
+    let root = TempRoot::new("ubuntu-tools-media-entry");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 记录入口"))
+        .unwrap();
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    let iso = root.0.join("dummy-tools.iso");
+    fs::write(&iso, b"x").unwrap();
+    write_tools_media_record_for_test(&machine_dir, &iso, &"c".repeat(64));
+    let record = machine_dir.join("ubuntu").join("tools-media.json");
+
+    // 记录位是普通目录：不能覆盖也不能递归删除，不显示必失败的按钮。
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    fs::write(record.join("keep.txt"), b"keep").unwrap();
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(status.tools_media.is_none());
+    assert!(status.tools_media_blocker.is_some());
+    assert!(!status.can_select_tools_media);
+    assert!(!status.can_clear_tools_media);
+    let error = backend.clear_ubuntu_tools_media(machine.id()).unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState, "{error:?}");
+    assert!(record.join("keep.txt").is_file());
+    fs::remove_dir_all(&record).unwrap();
+
+    // 记录位是文件链接：显示可移除，移除只删除链接本身，外部目标保持不变。
+    let target = root.0.join("outside-record-target");
+    fs::write(&target, b"target-keep").unwrap();
+    if create_file_link_for_test(&target, &record).is_ok() {
+        let status = backend.ubuntu_install_status(machine.id()).unwrap();
+        assert!(status.tools_media.is_none());
+        assert!(status.tools_media_blocker.is_some());
+        assert!(!status.can_select_tools_media);
+        assert!(status.can_clear_tools_media);
+        let cleared = backend.clear_ubuntu_tools_media(machine.id()).unwrap();
+        assert!(cleared.tools_media_blocker.is_none());
+        assert!(cleared.can_select_tools_media);
+        assert!(!cleared.can_clear_tools_media);
+        assert_eq!(fs::read(&target).unwrap(), b"target-keep");
+        assert!(fs::symlink_metadata(&record).is_err());
+    } else {
+        eprintln!("symlink fixture unavailable; record link assertion skipped");
+    }
+
+    // 普通损坏文件仍可安全移除，移除后恢复干净状态。
+    fs::write(&record, b"not-json").unwrap();
+    let corrupt = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(corrupt.tools_media.is_none());
+    assert!(corrupt.tools_media_blocker.is_some());
+    assert!(corrupt.can_select_tools_media);
+    assert!(corrupt.can_clear_tools_media);
+    let cleared = backend.clear_ubuntu_tools_media(machine.id()).unwrap();
+    assert!(cleared.tools_media_blocker.is_none());
+}
+
+/// 选择提交前必须重新核对同机权限/取消与目录 marker：准备后启动标记置位、
+/// 取消令牌置位或目录被替换都必须拒绝写入，不能沿用检查时的旧结论。
+#[test]
+fn ubuntu_tools_media_commit_rechecks_permissions_and_directory() {
+    let root = TempRoot::new("ubuntu-tools-media-commit");
+    let data_root = root.0.join("data");
+    let manager = Manager::open(data_root.clone()).unwrap();
+    let backend = manager.backend();
+    let handle = manager.backend_handle();
+    let machine = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 提交复核"))
+        .unwrap();
+    let machine_dir = data_root
+        .join("machines")
+        .join(machine.id().as_uuid().hyphenated().to_string());
+    let iso = root.0.join("dummy-tools.iso");
+    fs::write(&iso, b"x").unwrap();
+    let selection = dummy_tools_media_selection(&iso);
+    let cancel = CancelToken::new();
+    let record = machine_dir.join("ubuntu").join("tools-media.json");
+
+    // 准备后出现启动标记：提交拒绝，不能写入记录。
+    let guard = handle.begin_ubuntu_starting(machine.id());
+    let error = handle
+        .commit_ubuntu_tools_media_selection(machine.id(), &machine_dir, &selection, &cancel)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::InvalidState, "{error:?}");
+    assert!(!record.exists());
+    drop(guard);
+
+    // 准备后取消：同样拒绝提交。
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let error = handle
+        .commit_ubuntu_tools_media_selection(machine.id(), &machine_dir, &selection, &cancelled)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::Cancelled, "{error:?}");
+    assert!(!record.exists());
+
+    // 准备后机器目录被外来目录替换：marker 复核拒绝，不在外来目录写记录。
+    let backup = root.0.join("machine-backup");
+    fs::rename(&machine_dir, &backup).unwrap();
+    fs::create_dir_all(&machine_dir).unwrap();
+    let error = handle
+        .commit_ubuntu_tools_media_selection(machine.id(), &machine_dir, &selection, &cancel)
+        .unwrap_err();
+    assert_eq!(error.code(), ServiceErrorCode::Storage, "{error:?}");
+    assert!(!machine_dir.join("ubuntu").exists());
+    fs::remove_dir_all(&machine_dir).unwrap();
+    fs::rename(&backup, &machine_dir).unwrap();
+
+    // 目录与权限都未变时提交成功，状态可读取该记录。
+    handle
+        .commit_ubuntu_tools_media_selection(machine.id(), &machine_dir, &selection, &cancel)
+        .unwrap();
+    assert!(record.is_file());
+    let status = backend.ubuntu_install_status(machine.id()).unwrap();
+    assert!(status.tools_media.is_some());
+    assert!(status.tools_media_blocker.is_none());
+}
+
+/// Tools 介质锁按机器隔离：一台机器的慢哈希期间，另一台机器的锁仍可立即获取。
+#[test]
+fn ubuntu_tools_media_locks_are_per_machine() {
+    let root = TempRoot::new("ubuntu-tools-media-lock-isolation");
+    let manager = Manager::open(root.0.clone()).unwrap();
+    let backend = manager.backend();
+    let handle = manager.backend_handle();
+    let a = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 锁 A"))
+        .unwrap();
+    let b = backend
+        .create_machine(spec(GuestFamily::Linux, "Tools 锁 B"))
+        .unwrap();
+    let lock_a = handle.ubuntu_tools_media_lock_for(a.id());
+    let lock_b = handle.ubuntu_tools_media_lock_for(b.id());
+    assert!(!std::sync::Arc::ptr_eq(&lock_a, &lock_b));
+    assert!(std::sync::Arc::ptr_eq(
+        &lock_a,
+        &handle.ubuntu_tools_media_lock_for(a.id())
+    ));
+    let guard = lock_a.lock().unwrap();
+    assert!(lock_b.try_lock().is_ok(), "机器 A 的介质锁不得阻塞机器 B");
+    drop(guard);
 }

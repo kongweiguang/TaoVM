@@ -502,6 +502,7 @@ impl Manager {
         // Ubuntu 执行引擎与 macOS 运行引擎并列存在：两者共享受信运行时与 QMP
         // 客户端实现，但各自持有会话表，不把某一系统的状态机当成另一系统的默认值。
         let ubuntu_engine = ubuntu::build_engine(data_root.clone());
+        let run_authority_port: Arc<dyn RunSessionAuthority> = run_authority.clone();
         let backend = Arc::new(ManagerBackend {
             service,
             store,
@@ -520,8 +521,12 @@ impl Manager {
             text_locked: Mutex::new(None),
             runtime_engine: runtime_engine.clone(),
             ubuntu_engine,
+            run_authority: run_authority_port,
             ubuntu_writers: Mutex::new(std::collections::BTreeSet::new()),
             ubuntu_locks: Mutex::new(std::collections::BTreeMap::new()),
+            ubuntu_tools_sessions: Mutex::new(std::collections::BTreeMap::new()),
+            ubuntu_starting: Mutex::new(std::collections::BTreeSet::new()),
+            ubuntu_tools_media_locks: Mutex::new(std::collections::BTreeMap::new()),
             machine_locks,
             ssh,
             network_scope,
@@ -551,6 +556,10 @@ impl Manager {
         // Arc 环，`Manager` 析构后通道服务、回环监听与 owner 锁永不释放。
         let termination: Arc<dyn RunTerminationListener> = backend.clone();
         runtime_engine.attach_run_session(run_authority.clone(), termination);
+        // Ubuntu Continue+Tools 的会话也接入同一份 RunSessionAuthority：
+        // 监督线程进入终态或无法确认退出时直接废止授权、关闭该代次通道并
+        // 结算领域会话，不依赖用户刷新界面。桥只持 backend 弱引用，避免 Arc 环。
+        ubuntu::attach_terminal_observer(&backend, run_authority.clone());
         // 恢复期收敛失败不回滚恢复结果：旧监听仍会在互通页显示为阻断，下一次
         // 快照或生命周期动作会再按代次重试。收敛后为已确认的运行立即监听，
         // 让后台代理在应用重开后也能连上。
@@ -693,6 +702,9 @@ pub struct ManagerBackend {
     runtime_engine: Arc<WorkbenchEngine>,
     /// Ubuntu x64 安装/试用引擎；控制台路由也会查它。
     ubuntu_engine: Arc<taovm_install::ubuntu::UbuntuEngine>,
+    /// 引擎确认受控存活的唯一授权端口；仅由引擎适配器在真实启动/终止时
+    /// 写入，Ubuntu Continue+Tools 与 macOS 引擎共用同一份发放器。
+    run_authority: Arc<dyn RunSessionAuthority>,
     /// Ubuntu 会话持有的数据根写入登记。
     ///
     /// 与下载/托管复制、macOS 安装互斥：三者都向数据根写 GB 级文件，同时进行
@@ -705,6 +717,19 @@ pub struct ManagerBackend {
     /// 这把锁互斥；只靠“许可 + 进程身份”能拦住第二个 QEMU，却拦不住“复制盘”的
     /// 快照任务。锁随会话结束（状态读取/停止/放弃）释放，进程退出时由 OS 释放。
     ubuntu_locks: Mutex<std::collections::BTreeMap<MachineId, Box<dyn OperationGuard>>>,
+    /// 当前本进程已接入领域授权与受限 Tools 通道的 Ubuntu Continue 会话。
+    /// 只有登记在此表中的会话终态才会废止运行授权；试用/安装以及未启用
+    /// Tools 的旧路径不上报，避免代次水位误伤其它路径。
+    ubuntu_tools_sessions: Mutex<std::collections::BTreeMap<MachineId, u64>>,
+    /// 本进程内正在执行 Ubuntu 启动（领域已预留 Starting 但引擎尚未返回）的机器。
+    /// 状态刷新/观测/恢复必须识别该预留，不能把正在启动的会话当作重启遗留回滚。
+    ubuntu_starting: Mutex<std::collections::BTreeSet<MachineId>>,
+    /// 按机器串行化 Tools 只读 ISO 的选择/移除与启动读取。
+    ///
+    /// 为什么不用全局锁：完整 ISO 哈希可能耗时，全局锁会让一台机器的选择阻塞
+    /// 其他机器的介质操作。每台机器独立持锁即可保证同机记录与启动读取一致；
+    /// 表项保留到进程结束，避免移除仍在等待/持有的锁造成后来者另建锁而并发。
+    ubuntu_tools_media_locks: Mutex<std::collections::BTreeMap<MachineId, Arc<Mutex<()>>>>,
     /// 构造每机锁的适配器；与 `MachineService` 内部那个实例指向同一锁文件。
     machine_locks: Arc<FileOperationLock>,
     /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
@@ -1263,6 +1288,7 @@ impl WorkbenchBackend for ManagerBackend {
     ) -> Result<UpdateResult, ServiceError> {
         let result = (|| -> Result<UpdateResult, ServiceError> {
             self.ensure_no_install_session(id, "修改配置")?;
+            self.ensure_not_ubuntu_starting(id, "修改配置")?;
             let image_index = changes
                 .iter()
                 .rposition(|change| change.field == ConfigField::Image);
@@ -1333,6 +1359,7 @@ impl WorkbenchBackend for ManagerBackend {
     ) -> Result<UpdateResult, ServiceError> {
         let result = self
             .ensure_no_install_session(id, "放弃待应用更改")
+            .and_then(|()| self.ensure_not_ubuntu_starting(id, "放弃待应用更改"))
             .and_then(|()| {
                 self.service
                     .discard_pending(id, expected_revision, &Self::cancel())
@@ -1499,7 +1526,12 @@ impl WorkbenchBackend for ManagerBackend {
     /// 观测到运行/暂停后会按代次收敛互通：重开后旧代次的监听必须关掉，但当前
     /// 代次的通道不能动。收敛失败不改变观测结果——状态事实已经由引擎确认。
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError> {
-        let result = self.service.observe_machine(id, &Self::cancel());
+        let machine = self.service.get_machine(id)?;
+        let result = if crate::ubuntu::supports_guest(&machine) {
+            self.observe_ubuntu_machine(id)
+        } else {
+            self.service.observe_machine(id, &Self::cancel())
+        };
         self.apps.invalidate_frame_generation(id);
         self.reconcile_guest_generation(id);
         match &result {
@@ -1539,6 +1571,15 @@ impl WorkbenchBackend for ManagerBackend {
     fn recover_machine(&self, id: MachineId) -> Result<Machine, ServiceError> {
         let result = (|| -> Result<Machine, ServiceError> {
             self.ensure_no_install_session(id, "恢复状态")?;
+            // Ubuntu 机器的领域会话/许可与运行引擎是独立链路，不能落入 macOS
+            // 的 WorkbenchEngine 恢复分支（否则领域 Unknown 会永久卡住）。
+            if let Ok(machine) = self.service.get_machine(id)
+                && crate::ubuntu::supports_guest(&machine)
+            {
+                let recovered = self.recover_ubuntu_machine(id)?;
+                self.reconcile_guest_generation(id);
+                return Ok(recovered);
+            }
             let runtime = self.runtime_engine().runtime();
             if runtime.active_session(id.as_uuid())
                 && !runtime.discard_finished_session(id.as_uuid())
@@ -1587,6 +1628,13 @@ impl WorkbenchBackend for ManagerBackend {
                 .with_hint("先在任务管理器确认没有该运行时的 QEMU 进程，再勾选确认"));
             }
             self.ensure_no_install_session(id, "放弃未确认运行")?;
+            // Ubuntu 机器按自身持久化许可与进程身份对账，不走 macOS 运行许可。
+            let ubuntu_machine = self.service.get_machine(id)?;
+            if crate::ubuntu::supports_guest(&ubuntu_machine) {
+                let abandoned = self.abandon_ubuntu_unconfirmed_run(id, confirmed)?;
+                self.reconcile_guest_generation(id);
+                return Ok(abandoned);
+            }
             let runtime = self.runtime_engine().runtime();
             if runtime.active_session(id.as_uuid())
                 && !runtime.discard_finished_session(id.as_uuid())
@@ -1877,6 +1925,32 @@ impl WorkbenchBackend for ManagerBackend {
     /// 写回一条“进程已不在”的退出事实（与 macOS 引擎一致）。不会创建磁盘。
     fn ubuntu_install_status(&self, id: MachineId) -> Result<UbuntuInstallStatus, ServiceError> {
         ManagerBackend::ubuntu_status(self, id)
+    }
+
+    /// P20c/P12：显式选择/更换本机 Tools 只读 ISO，完整校验后保存选择记录。
+    ///
+    /// 失败或取消保留旧选择；不执行介质、不挂载、不生成配对授权，也不影响其他机器。
+    fn select_ubuntu_tools_media(
+        &self,
+        id: MachineId,
+        iso_path: String,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::select_ubuntu_tools_media(self, id, iso_path, &CancelToken::new())
+    }
+
+    /// 可取消的 Tools 只读 ISO 选择；取消发生在写记录前，不替换旧选择。
+    fn select_ubuntu_tools_media_cancellable(
+        &self,
+        id: MachineId,
+        iso_path: String,
+        cancel: &CancelToken,
+    ) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::select_ubuntu_tools_media(self, id, iso_path, cancel)
+    }
+
+    /// 移除本机 Tools 只读介质选择；只删除本机选择记录，不删除用户 ISO 或进程。
+    fn clear_ubuntu_tools_media(&self, id: MachineId) -> Result<UbuntuInstallStatus, ServiceError> {
+        ManagerBackend::clear_ubuntu_tools_media(self, id)
     }
 
     /// P20c：启动一次 Ubuntu 会话（试用/安装/从系统盘启动）。

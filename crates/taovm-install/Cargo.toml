@@ -36,6 +36,9 @@ uuid.workspace = true
 fs2.workspace = true
 taovm-console.workspace = true
 taovm-images.workspace = true
+# P12/P20：Continue 显式选择的 Tools 只读 ISO 必须与 xtask 打包端复用同一份
+# schema 2 完整校验，不在安装适配器里复制解析器。
+taovm-linux-media.workspace = true
 taovm-restore.workspace = true
 taovm-stambha.workspace = true
 

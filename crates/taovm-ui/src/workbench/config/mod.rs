@@ -87,12 +87,13 @@ enum FieldId {
     Clipboard,
     Shares,
     Tools,
+    UbuntuToolsNetwork,
     Firmware,
 }
 
 impl FieldId {
     /// 所有字段按分类顺序排列，搜索会跨分类匹配。
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Name,
         Self::Description,
         Self::Guest,
@@ -105,6 +106,7 @@ impl FieldId {
         Self::Clipboard,
         Self::Shares,
         Self::Tools,
+        Self::UbuntuToolsNetwork,
         Self::Firmware,
     ];
 
@@ -120,7 +122,7 @@ impl FieldId {
             Self::PortForwards => ConfigCategory::Network,
             Self::Clipboard => ConfigCategory::Clipboard,
             Self::Shares => ConfigCategory::Shares,
-            Self::Tools => ConfigCategory::Tools,
+            Self::Tools | Self::UbuntuToolsNetwork => ConfigCategory::Tools,
             Self::Firmware => ConfigCategory::Advanced,
         }
     }
@@ -141,6 +143,7 @@ impl FieldId {
             Self::Clipboard => ConfigField::Clipboard,
             Self::Shares => ConfigField::Shares,
             Self::Tools => ConfigField::GuestTools,
+            Self::UbuntuToolsNetwork => ConfigField::UbuntuToolsNetwork,
             Self::Firmware => ConfigField::Firmware,
         }
     }
@@ -175,7 +178,12 @@ impl FieldId {
             Self::Shares => {
                 "在「共享」页选择目录、确认权限或撤销访问；这里移除只改配置，不会撤销已确认的共享。"
             }
-            Self::Tools => "下次启动生效。实际安装与配对需要来宾会话，当前只能保存意图。",
+            Self::Tools => {
+                "下次启动生效。Ubuntu 从系统盘启动时只有同时启用受限 Tools 通道才建立 guestfwd；仍须在来宾内真实配对。"
+            }
+            Self::UbuntuToolsNetwork => {
+                "仅 Ubuntu x86_64 的从系统盘启动生效；旧机器默认关闭。配置固定 guestfwd/restrict=on 与 127.0.0.1 端口，真实隔离与配对仍待实机验收。"
+            }
             Self::Firmware => "固件由运行环境管理，不能直接改写；需要重新选择运行环境。",
         }
     }
@@ -224,6 +232,7 @@ pub(super) struct ConfigEditor {
     display_auto: bool,
     shares: Vec<SharedFolder>,
     guest_tools: bool,
+    ubuntu_tools_network: bool,
     _search_subscription: Option<Subscription>,
 }
 
@@ -281,6 +290,7 @@ impl ConfigEditor {
             display_auto,
             shares: spec.shares.clone(),
             guest_tools: spec.guest_tools,
+            ubuntu_tools_network: spec.ubuntu_tools_network,
             _search_subscription: None,
         };
 
@@ -401,6 +411,19 @@ impl Workbench {
     fn set_config_tools(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if let Some(editor) = self.config.as_mut() {
             editor.guest_tools = enabled;
+            if !enabled {
+                // 关闭 Tools 时同时撤销 Ubuntu 受限通道启用位，避免下次启动
+                // 仍因旧位保留而意外预绑定宿主端口。
+                editor.ubuntu_tools_network = false;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 显式切换 Ubuntu Continue 的固定受限 Tools 通道启用位。
+    fn set_config_ubuntu_tools_network(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(editor) = self.config.as_mut() {
+            editor.ubuntu_tools_network = enabled;
         }
         cx.notify();
     }
@@ -463,7 +486,8 @@ impl Workbench {
         editor.forwards.clear();
         editor.clipboard = ClipboardPolicy::Bidirectional;
         editor.display_auto = true;
-        editor.guest_tools = true;
+        editor.guest_tools = MachineSpec::default_guest_tools(editor.base_spec.guest);
+        editor.ubuntu_tools_network = false;
         cx.notify();
     }
 
@@ -560,6 +584,7 @@ impl Workbench {
         candidate.clipboard = editor.clipboard;
         candidate.shares = editor.shares.clone();
         candidate.guest_tools = editor.guest_tools;
+        candidate.ubuntu_tools_network = editor.ubuntu_tools_network;
 
         candidate.validate(self.host).map_err(|error| {
             UiError::new(
@@ -603,6 +628,11 @@ impl Workbench {
         }
         if editor.guest_tools != base.guest_tools {
             changes.push(ConfigChange::guest_tools(editor.guest_tools));
+        }
+        if editor.ubuntu_tools_network != base.ubuntu_tools_network {
+            changes.push(ConfigChange::ubuntu_tools_network(
+                editor.ubuntu_tools_network,
+            ));
         }
         Ok(changes)
     }

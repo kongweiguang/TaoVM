@@ -419,6 +419,23 @@ impl GuestChannelHost for ManagerGuestHost {
             .map_err(channel_error)
     }
 
+    /// 启动前预绑定固定回环端口；无授权、无配对窗口，仅给 QEMU chardev 目标。
+    fn prepare_listener(
+        &self,
+        id: MachineId,
+        avoided_ports: &[u16],
+    ) -> Result<u16, GuestChannelError> {
+        self.service
+            .prepare_listener(id.as_uuid(), avoided_ports)
+            .map_err(channel_error)
+    }
+
+    /// 释放未接管的预绑定监听；已启动会话的通道不受影响。
+    fn release_prepared_listener(&self, id: MachineId) -> Result<(), GuestChannelError> {
+        self.service.release_prepared_listener(id.as_uuid());
+        Ok(())
+    }
+
     /// 开启一次性配对窗口；配对码只返回给调用方显示一次。
     fn begin_pairing(&self, id: MachineId) -> Result<GuestPairingCode, GuestChannelError> {
         self.service

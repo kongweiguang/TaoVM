@@ -59,6 +59,16 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
 - **只在回环监听。** 适配器把 `127.0.0.1` 写死，没有"允许局域网"的配置项；
   绑定后还会校验 `local_addr().ip().is_loopback()`。来宾必须通过 NAT/受限转发
   访问该端口。
+- **Ubuntu Continue 的固定受限 Tools 入口（P12/P20 A）：** 只有有效投影配置
+  同时满足 `guest_tools=true` 与 `ubuntu_tools_network=true` 的 Continue 才接入：
+  QEMU 使用固定 `user,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:...`、
+  单条 `reconnect-ms=1000` chardev（只连接宿主 `127.0.0.1:<固定端口>`）；试用/
+  安装与未同时启用两项的 Continue 仍 `-nic none`。旧记录缺 `ubuntu_tools_network`
+  默认为 false，不会因旧 `guest_tools=true` 静默接入网络；新建向导中主动启用
+  Tools 会同时打开通道位，配置页另有独立显式开关。固定端口由 `GuestChannelService::prepare_listener`
+  在 QEMU 启动前绑定并持久化（尚未安装 `HostAuthority`、不能配对/认证），
+  启动失败/取消由 `release_prepared_listener` 立即释放；真实启动确认后 `start`
+  接管同一监听。该转发与真实来宾连通性未在本轮实测，端点仍标记未验证。
 - **运行秘密由宿主按引擎确认的存活代次签发。** 适配器不生成、不缓存、不持久化
   `run_secret`；应用层的 `RunSecretIssuer` 只在用户开始配对时、且引擎通过
   `RunSessionAuthority::confirm_live` 确认过该代次受控存活时，用系统 CSPRNG 生成
@@ -291,6 +301,11 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
   “不在运行/暂停”的机器不再透传监听、地址、会话、配对窗口与运行代次，只保留
   已配对来宾、最近失败与离线注册表错误——它们属于持久事实，供离线撤销使用。
   因此“停止后仍显示已连接”在两层都不可能发生，即使适配器因为另一个实例而关不掉。
+  对 Ubuntu Continue+Tools，管理器在真实启动成功后把领域会话写成 `Running`、
+  `RunSession` 已验证并 `RunSessionAuthority::confirm_live`，同时接管固定端口监听；
+  监督线程进入自然关机/停止/崩溃/未确认回收时通过终态桥 `terminate` 授权、按代次
+  关闭通道并结算领域 `Stopped/Crashed/Unknown`，不依赖界面刷新；试用/安装与关闭
+  Tools 的机器不接入这组授权。
 - 界面在生命周期变化后必须重新读取快照，不能只在快照为空时读一次；重新读取完成前
   不展示旧监听/会话事实；配对码在虚拟机停止或 Tools 被关闭时立即失效并从页面移除，
   不等适配器超时。
@@ -404,6 +419,15 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
   `cargo xtask architecture` 通过。
 
+P12/P20 A 新增（离线/合成，未运行真实 QEMU）：`taovm-guest-host` 54 项含预绑定
+监听未授权、`start` 接管同端口与释放后重绑；`taovm-tools` 47 项含
+`ubuntu_guestfwd` 只允许 `10.0.2.100:47823`（或回环）；`taovm-application` 273
+项含 Ubuntu 端点固定且未验证、旧记录不覆写端点；`taovm-manager` 314 项含领域
+会话/授权生命周期、旧记录不静默启用、待生效启动快照与断网提交、启动标记防旧
+许可误结算、重开 Unknown 对账/放弃/未确认保持与无领域会话运行观测；
+`taovm-install` 215 项含 Continue+Tools 固定模板（`reconnect-ms=1000`）、固定
+MAC/空 `romfile=`、显式代次与终态观察者回归；领域 87 项含 Tools/通道不变量。
+
 双进程验收（宿主/工具真实进程）未执行；本仓库只有单进程与进程内真 TLS 测试，
 真实来宾环境由主控独立复验。
 
@@ -412,6 +436,12 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
 - 真实虚拟机上的配对、文本同步与系统剪贴板：`WorkbenchEngine` 已按 §3 的接线点
   确认/终止代次，并有合成引擎与假剪贴板适配器的回归；但真实 QEMU + 真实来宾下
   “启动成功 == 仍受控”、真实系统剪贴板授权与 UI 焦点/锁屏事件未执行。
+- Ubuntu Continue+Tools 的固定 `guestfwd + restrict=on`、预绑定端口时序、领域
+  授权接线与显式选择经 schema 2 完整校验的 Tools 只读 ISO（Q35 独立固定只读
+  `ide.2` CD-ROM，不从光盘引导、不自动执行/授权）已完成离线参数/合成回归；
+  真实 preview.3 是否接受该组合与固定只读光驱、是否只通固定宿主回环
+  `127.0.0.1:<port>` 且阻断外网/LAN/其它宿主服务、真实 Ubuntu 来宾经
+  `10.0.2.100:47823` TLS 配对、Rock Ridge 挂载与清理恢复均未实测，由主控另审探针与真机验收。
 - 两阶段中断/恢复与准入只能在真实来宾断网/杀进程场景下验收；本轮是进程内回环。
 - 真实来宾与 NAT/受限转发通道。`peer_transport=stambha_nat` 只是策略上允许固定别名
   `10.0.2.2`，**未实测**其连通性；需要 P10d 提供 Stambha 用户态 NAT 的固定端口转发事实。
@@ -422,9 +452,10 @@ taovm-application`；宿适配器与工具都不依赖存储层、引擎或 UI�
   交叉编译 `taovm-tools` 与 secure-store/tools 测试二进制（后者仅 `--no-run`），
   仍在 Windows 上运行全部测试，未在真实 Linux 来宾验收 keyring 完整探测/权限/
   配额/容器拒绝与重启行为。
-- Linux 只读介质已用新目录编译的真实 Linux ELF 在 `target/linux-media-v5` 构建
-  并通过目录/ISO/schema 2 运行时校验（旧 `target/linux-media`、v3/v4 与旧 ELF 保留不动），
-  但未接入 Ubuntu 启动计划/管理器或真实第二只只读光驱。
+- Linux 只读介质由共享库 `taovm-linux-media`（xtask 与产品同一校验实现）及
+  `cargo xtask linux-media` 提供，已接入 Ubuntu Continue 显式选择公共入口/UI 与
+  固定只读 `ide.2` CD-ROM 参数白名单；真实 QEMU/来宾的只读挂载、Rock Ridge 解析、
+  网络隔离、配对与 keyring 生命周期仍未实机验收。
 - Tools 安装包构建/安装脚本、LaunchAgent 模板与示例配置已准备，未在 macOS 构建、
   安装或加载；P12h 的后台入口已实现“手动配对后同代次恢复”，但真实 launchd、
   Keychain 首次访问授权、固定来宾可见地址（端点发现）与真实剪贴板均未在 Mac 验收。

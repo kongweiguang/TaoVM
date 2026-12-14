@@ -1162,6 +1162,19 @@ struct DataPlanes {
     apps: Option<AppsRelayHub>,
 }
 
+/// 已预绑定但尚未授权的固定端口监听。
+///
+/// 为什么单独存在：QEMU 的 guestfwd chardev 在启动时就会连接宿主回环端口，
+/// 而运行秘密必须在引擎真实启动后才能签发。先在启动前绑定端口并持有 owner
+/// 锁，可以保证 QEMU 连接有确定的 127.0.0.1:<port> 目标且端口不会被别的进程
+/// 抢走；此时没有 HostAuthority、没有配对窗口，任何连接都只能排队，不能被
+/// 当作已授权会话。`start` 接管同一个 TcpListener 后才开始 TLS/配对。
+struct PreparedListener {
+    listener: TcpListener,
+    addr: SocketAddr,
+    owner: ChannelOwnerLock,
+}
+
 /// 一台机器的通道。
 struct Channel {
     host_uuid: Uuid,
@@ -1505,6 +1518,9 @@ pub struct GuestChannelService {
     settings: GuestChannelSettings,
     stores: Arc<dyn SecretStoreFactory>,
     channels: Mutex<BTreeMap<Uuid, Channel>>,
+    /// Ubuntu Continue 启动前预绑定的固定端口；与 channels 分开保存，
+    /// 但在锁序上始终先取 channels 再取 prepared，避免与 stop/reset 交叉。
+    prepared: Mutex<BTreeMap<Uuid, PreparedListener>>,
     /// 应用助手中继注册表；`None` 表示不声明 `apps` 能力。
     apps_relay: Option<AppsRelayHub>,
     /// 兼容旧 `file_submit`/`file_wait` 的有界票面表；新拆分路径使用
@@ -1566,6 +1582,7 @@ impl GuestChannelService {
             settings,
             stores,
             channels: Mutex::new(BTreeMap::new()),
+            prepared: Mutex::new(BTreeMap::new()),
             apps_relay: None,
             pending_files: Mutex::new(PendingFileWaits::default()),
             text_focus: Mutex::new(None),
@@ -1683,6 +1700,118 @@ impl GuestChannelService {
             .install_share_records(records)
             .map_err(|error| GuestHostError::share_service_failed(error.code()))?;
         Ok(())
+    }
+
+    /// 启动前预绑定并持久化这台机器的固定回环监听端口。
+    ///
+    /// 约束：只绑定 `127.0.0.1`，端口固定且不在本次配置转发避让列表里；
+    /// 该监听尚未安装 `HostAuthority`，不能接受或认证任何来宾，只用于让 QEMU
+    /// guestfwd chardev 有一个确定且不可被抢走的连接目标。调用方必须在 QEMU
+    /// 启动失败/取消时调用 [`Self::release_prepared_listener`]，避免持锁空闲。
+    pub fn prepare_listener(
+        &self,
+        machine: Uuid,
+        avoided_ports: &[u16],
+    ) -> Result<u16, GuestHostError> {
+        if machine.is_nil() {
+            return Err(GuestHostError::invalid_input(
+                "虚拟机 UUID 不能为空",
+                "使用已保存的虚拟机记录",
+            ));
+        }
+        // 锁序固定为 channels → prepared，与 start/stop/reset 一致。
+        let channels = lock(&self.channels);
+        if let Some(channel) = channels.get(&machine) {
+            let Some(addr) = channel.listener_addr else {
+                return Err(GuestHostError::not_listening());
+            };
+            if avoided_ports.contains(&addr.port()) {
+                return Err(GuestHostError::listener_port_conflicts_with_forward(
+                    addr.port(),
+                ));
+            }
+            return Ok(addr.port());
+        }
+        let mut prepared = lock(&self.prepared);
+        if let Some(existing) = prepared.get(&machine) {
+            if avoided_ports.contains(&existing.addr.port()) {
+                return Err(GuestHostError::listener_port_conflicts_with_forward(
+                    existing.addr.port(),
+                ));
+            }
+            return Ok(existing.addr.port());
+        }
+        let machine_root = self
+            .settings
+            .channel_root
+            .join(machine.hyphenated().to_string());
+        let owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        let mut store = self.stores.open(machine).map_err(store_error)?;
+        // 与 start 一致：只检查身份缺失但已有配对记录的不可恢复状态，
+        // 不在这里生成宿主证书或配对注册表。
+        ensure_identity_recoverable(&mut *store, machine)?;
+        let persisted_port = read_listener_port(&mut *store)?;
+        let (listener, port, newly_selected) = match persisted_port {
+            Some(port) => {
+                if avoided_ports.contains(&port) {
+                    return Err(GuestHostError::listener_port_conflicts_with_forward(port));
+                }
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AddrInUse {
+                        GuestHostError::listener_port_in_use(port)
+                    } else {
+                        GuestHostError::bind_failed()
+                    }
+                })?;
+                (listener, port, false)
+            }
+            None => {
+                let mut bound = None;
+                for _ in 0..8 {
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .map_err(|_| GuestHostError::bind_failed())?;
+                    let port = listener
+                        .local_addr()
+                        .map_err(|_| GuestHostError::bind_failed())?
+                        .port();
+                    if avoided_ports.contains(&port) {
+                        drop(listener);
+                        continue;
+                    }
+                    bound = Some((listener, port));
+                    break;
+                }
+                let (listener, port) =
+                    bound.ok_or(GuestHostError::listener_port_selection_conflicts())?;
+                (listener, port, true)
+            }
+        };
+        let addr = listener
+            .local_addr()
+            .map_err(|_| GuestHostError::bind_failed())?;
+        if !addr.ip().is_loopback() {
+            return Err(GuestHostError::bind_failed());
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| GuestHostError::bind_failed())?;
+        if newly_selected {
+            write_listener_port(&mut *store, port)?;
+        }
+        prepared.insert(
+            machine,
+            PreparedListener {
+                listener,
+                addr,
+                owner,
+            },
+        );
+        Ok(port)
+    }
+
+    /// 释放启动前预绑定的监听；没有预留时是幂等空操作。
+    pub fn release_prepared_listener(&self, machine: Uuid) {
+        let _ = lock(&self.prepared).remove(&machine);
     }
 
     /// 当前策略。
@@ -2308,13 +2437,17 @@ impl GuestChannelService {
             channel.shutdown();
         }
 
-        // 先在通道根目录上取得 owner 锁，再打开存储：这样离线撤销不可能在
-        // “读取注册表”与“建立通道”之间插入，反之亦然。
+        // 先接管启动前预绑定的端口；没有预留时才按旧路径自行取 owner 锁与
+        // 绑定端口。无论哪条路径，写出监听前都只使用 127.0.0.1 与固定端口。
+        let prepared = lock(&self.prepared).remove(&machine);
         let machine_root = self
             .settings
             .channel_root
             .join(machine.hyphenated().to_string());
-        let owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        let (owner, prepared_listener) = match prepared {
+            Some(prepared) => (prepared.owner, Some((prepared.listener, prepared.addr))),
+            None => (ChannelOwnerLock::try_acquire(&machine_root)?, None),
+        };
         let mut store = self.stores.open(machine).map_err(store_error)?;
         // 先确认注册表与身份槽的关系，再允许任何新建：`HostAuthority::open`
         // 会在身份槽缺失时生成新身份，这一步必须放在它之前。
@@ -2324,45 +2457,62 @@ impl GuestChannelService {
         // 放弃本次监听，不会留下“记录了一个自己没绑上的端口”。已存在的
         // 固定端口被占用时明确阻断，不换端口、不信任占用者。
         let persisted_port = read_listener_port(&mut *store)?;
-        let (listener, newly_selected_port) = match persisted_port {
-            Some(port) => {
-                // 固定端口与用户配置的宿主端口转发互斥：不静默换端口。
-                if avoided_ports.contains(&port) {
-                    return Err(GuestHostError::listener_port_conflicts_with_forward(port));
-                }
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AddrInUse {
-                        GuestHostError::listener_port_in_use(port)
-                    } else {
-                        GuestHostError::bind_failed()
-                    }
-                })?;
-                (listener, None)
-            }
-            None => {
-                // 首次选取：跳过与转发冲突的端口，但不把候选写入状态；
-                // 尝试次数有界，避免与大量转发冲突时无限重选。
-                let mut bound = None;
-                for _ in 0..8 {
-                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                        .map_err(|_| GuestHostError::bind_failed())?;
-                    let port = listener
-                        .local_addr()
-                        .map_err(|_| GuestHostError::bind_failed())?
-                        .port();
+        let (listener, prepared_addr, newly_selected_port) =
+            match (prepared_listener, persisted_port) {
+                (Some((listener, addr)), Some(port)) => {
                     if avoided_ports.contains(&port) {
-                        drop(listener);
-                        continue;
+                        return Err(GuestHostError::listener_port_conflicts_with_forward(port));
                     }
-                    bound = Some((listener, Some(port)));
-                    break;
+                    if addr.port() != port {
+                        return Err(GuestHostError::listener_port_corrupt());
+                    }
+                    (listener, Some(addr), None)
                 }
-                bound.ok_or_else(GuestHostError::listener_port_selection_conflicts)?
-            }
+                (Some(_), None) => return Err(GuestHostError::listener_port_corrupt()),
+                (None, Some(port)) => {
+                    // 固定端口与用户配置的宿主端口转发互斥：不静默换端口。
+                    if avoided_ports.contains(&port) {
+                        return Err(GuestHostError::listener_port_conflicts_with_forward(port));
+                    }
+                    let listener =
+                        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
+                            if error.kind() == std::io::ErrorKind::AddrInUse {
+                                GuestHostError::listener_port_in_use(port)
+                            } else {
+                                GuestHostError::bind_failed()
+                            }
+                        })?;
+                    (listener, None, None)
+                }
+                (None, None) => {
+                    // 首次选取：跳过与转发冲突的端口，但不把候选写入状态；
+                    // 尝试次数有界，避免与大量转发冲突时无限重选。
+                    let mut bound = None;
+                    for _ in 0..8 {
+                        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                            .map_err(|_| GuestHostError::bind_failed())?;
+                        let port = listener
+                            .local_addr()
+                            .map_err(|_| GuestHostError::bind_failed())?
+                            .port();
+                        if avoided_ports.contains(&port) {
+                            drop(listener);
+                            continue;
+                        }
+                        bound = Some((listener, Some(port)));
+                        break;
+                    }
+                    let (listener, port) =
+                        bound.ok_or(GuestHostError::listener_port_selection_conflicts())?;
+                    (listener, None, port)
+                }
+            };
+        let listener_addr = match prepared_addr {
+            Some(addr) => addr,
+            None => listener
+                .local_addr()
+                .map_err(|_| GuestHostError::bind_failed())?,
         };
-        let listener_addr = listener
-            .local_addr()
-            .map_err(|_| GuestHostError::bind_failed())?;
         // 只接受本机回环：绑定时写死 LOCALHOST，这里再核对实际地址。
         if !listener_addr.ip().is_loopback() {
             return Err(GuestHostError::bind_failed());
@@ -2644,7 +2794,7 @@ impl GuestChannelService {
             ));
         }
         let channels = lock(&self.channels);
-        if channels.contains_key(&machine) {
+        if channels.contains_key(&machine) || lock(&self.prepared).contains_key(&machine) {
             return Err(GuestHostError::reset_requires_stop());
         }
         let machine_root = self
@@ -2687,7 +2837,7 @@ impl GuestChannelService {
         }
         {
             let channels = lock(&self.channels);
-            if channels.contains_key(&machine) {
+            if channels.contains_key(&machine) || lock(&self.prepared).contains_key(&machine) {
                 return Err(GuestHostError::reset_requires_stop());
             }
         }
@@ -2712,6 +2862,9 @@ impl GuestChannelService {
     /// `channel_busy`，不能伪装成功。
     pub fn stop(&self, machine: Uuid) -> Result<GuestHostStatus, GuestHostError> {
         let channel = lock(&self.channels).remove(&machine);
+        // 预绑定监听没有授权，停止时一并释放；否则它会占着固定端口让
+        // 下一次启动或离线重置被自己阻塞。
+        lock(&self.prepared).remove(&machine);
         if let Some(channel) = channel {
             channel.shutdown();
             // 返回离线快照而不是空状态：固定端口是持久事实，界面停止后
@@ -2769,6 +2922,8 @@ impl GuestChannelService {
         for (_, channel) in channels {
             channel.shutdown();
         }
+        // 预绑定监听未授权但持有端口和 owner 锁，退出时同样释放。
+        lock(&self.prepared).clear();
     }
 
     /// 当前是否正在为某台机器监听。
@@ -4595,6 +4750,58 @@ mod tests {
         assert_eq!(offline.guest_endpoint, Some(format!("10.0.2.2:{port}")));
         assert!(!offline.guest_endpoint_verified);
         assert!(!offline.is_listening());
+    }
+
+    /// 启动前预绑定返回固定回环端口，未授权时不能监听/配对；start 接管同一
+    /// 端口与 owner 锁，失败释放后端口可被重新绑定。
+    #[test]
+    fn prepared_listener_is_fixed_unauthorized_and_taken_over_by_start() {
+        let service = service_with("prepared-port", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let port = service.prepare_listener(machine, &[]).unwrap();
+        assert_ne!(port, 0);
+        // 尚未安装 HostAuthority：状态只显示持久端口，不是已监听/已授权。
+        let status = service.status(machine);
+        assert_eq!(status.listener_port, Some(port));
+        assert!(!status.is_listening());
+        assert!(service.begin_pairing(machine).is_err());
+        assert!(!service.is_listening(machine));
+        // 预绑定期间重置/第二实例都被拒，端口不会被悄悄换掉。
+        assert_eq!(
+            service.reset_listener_port(machine).unwrap_err().code(),
+            "reset_requires_stop"
+        );
+        assert_eq!(
+            service.reset_local_identity(machine).unwrap_err().code(),
+            "reset_requires_stop"
+        );
+        assert_eq!(
+            service
+                .prepare_listener(machine, &[port])
+                .unwrap_err()
+                .code(),
+            "listener_port_conflicts_with_forward"
+        );
+        // start 接管同一个预绑定监听，不会二次绑定同一个端口而失败。
+        let status = service
+            .start(machine, RunBinding::new(1, [7u8; 32]).unwrap())
+            .unwrap();
+        assert_eq!(status.listener_port, Some(port));
+        assert!(status.is_listening());
+        service.stop(machine).unwrap();
+
+        // 启动失败/取消时的释放：端口立即回到可绑定状态，持久端口仍可复用。
+        let machine2 = Uuid::new_v4();
+        let port2 = service.prepare_listener(machine2, &[]).unwrap();
+        service.release_prepared_listener(machine2);
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, port2))
+            .expect("release must drop the prepared listener");
+        drop(probe);
+        let status = service
+            .start(machine2, RunBinding::new(1, [8u8; 32]).unwrap())
+            .unwrap();
+        assert_eq!(status.listener_port, Some(port2));
+        service.stop(machine2).unwrap();
     }
 
     /// 固定端口被其他进程占用：明确阻断，不换端口、不信任占用者。

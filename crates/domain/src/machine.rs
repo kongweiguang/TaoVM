@@ -460,6 +460,33 @@ impl Machine {
         expected_revision: u64,
         now: Timestamp,
     ) -> DomainResult<StartPlan> {
+        self.begin_start_inner(holder, expected_revision, now, true)
+    }
+
+    /// 为自带预检的执行适配器预留启动代次与会话。
+    ///
+    /// 为什么需要单独入口：Ubuntu x64 的 Continue 由独立 QEMU 引擎执行，
+    /// 它的媒体/运行时/磁盘证据不经过 macOS `EngineGateway` 的能力报告，
+    /// 但一旦进入运行仍必须写入同一份领域 `RunSession`，供配对用例验证。
+    /// 这里只跳过 `MachineStart` 能力项；状态、租约、固件与配置校验保持与
+    /// `begin_start` 完全相同，不提供绕过生命周期不变量的路径。
+    pub fn begin_external_start(
+        &mut self,
+        holder: ClientHolder,
+        expected_revision: u64,
+        now: Timestamp,
+    ) -> DomainResult<StartPlan> {
+        self.begin_start_inner(holder, expected_revision, now, false)
+    }
+
+    /// `begin_start` 与外部适配器入口共用的状态机实现。
+    fn begin_start_inner(
+        &mut self,
+        holder: ClientHolder,
+        expected_revision: u64,
+        now: Timestamp,
+        require_capability: bool,
+    ) -> DomainResult<StartPlan> {
         self.ensure_revision(expected_revision)?;
         self.ensure_not_removed()?;
         if !self.state().is_settled() {
@@ -504,7 +531,9 @@ impl Machine {
             )
             .with_hint("重新绑定运行时与固件，使锁记录与实际启动链一致"));
         }
-        self.capabilities.require(CapabilityId::MachineStart)?;
+        if require_capability {
+            self.capabilities.require(CapabilityId::MachineStart)?;
+        }
         if let Some(existing) = &self.lease {
             return Err(DomainError::new(
                 ErrorCode::LeaseConflict,
@@ -545,6 +574,22 @@ impl Machine {
         &mut self,
         observation: &EngineObservation,
         now: Timestamp,
+    ) -> DomainResult<StartConfirmation> {
+        let snapshot = self.pending.changes().to_vec();
+        self.confirm_running_with_pending_snapshot(observation, now, &snapshot)
+    }
+
+    /// 确认启动时只提交本次启动实际携带的 pending 快照。
+    ///
+    /// 为什么需要快照：启动进入 `Starting` 后仍有其它入口可能修改待生效列表；
+    /// 如果确认时提交“最新 pending”，就会出现实际按旧值启动、记录却写成新值。
+    /// 这里逐个应用启动时快照，只移除仍与快照相同的待生效项；之后新增或改写的
+    /// 待生效项保留到下一次启动，不覆盖启动期间并发的立即生效变更。
+    pub fn confirm_running_with_pending_snapshot(
+        &mut self,
+        observation: &EngineObservation,
+        now: Timestamp,
+        launch_pending: &[ConfigChange],
     ) -> DomainResult<StartConfirmation> {
         let session = self.session.as_ref().ok_or_else(|| {
             DomainError::new(ErrorCode::InvalidTransition, "没有运行会话可确认")
@@ -588,16 +633,9 @@ impl Machine {
 
         // Pending changes are committed only for a fresh start. Reconnecting to
         // a live machine (Unknown) must not apply edits that were never part of
-        // its launch.
+        // its launch; only the launch snapshot is committed.
         let applied_pending = if was_starting {
-            let applied = self.pending.fields();
-            if !self.pending.is_empty() {
-                let next = self.pending.apply_to(&self.spec)?;
-                next.validate(self.host)?;
-                self.spec = next;
-                self.pending.clear();
-            }
-            applied
+            self.apply_pending_launch_snapshot(launch_pending)?
         } else {
             Vec::new()
         };
@@ -608,6 +646,63 @@ impl Machine {
             generation,
             applied_pending,
         })
+    }
+
+    /// 提交一次实际启动携带的 pending 快照（供不创建领域 RunSession 的
+    /// Ubuntu 试用/安装/断网 Continue 成功后写回已提交配置）。
+    ///
+    /// 只提交启动快照，且只移除仍与快照相同的 pending 项；并发期间新写入的
+    /// 待生效值保留到下一次启动；提交后必须通过领域校验。
+    pub fn commit_pending_launch_snapshot(
+        &mut self,
+        launch_pending: &[ConfigChange],
+        now: Timestamp,
+    ) -> DomainResult<Vec<ConfigField>> {
+        let applied = self.apply_pending_launch_snapshot(launch_pending)?;
+        if !applied.is_empty() {
+            self.revision += 1;
+            self.touch(now);
+        }
+        Ok(applied)
+    }
+
+    /// 把启动时快照应用到当前已提交 spec，并仅移除与快照完全相同的 pending。
+    fn apply_pending_launch_snapshot(
+        &mut self,
+        launch_pending: &[ConfigChange],
+    ) -> DomainResult<Vec<ConfigField>> {
+        let mut next_spec = self.spec.clone();
+        let mut applied = Vec::with_capacity(launch_pending.len());
+        let mut spec_changed = false;
+        for change in launch_pending {
+            // 只提交仍与启动快照完全相同的 pending 项：启动期间若已被放弃、
+            // 被立即生效修改覆盖或改成了新的待生效值，旧快照不得写回 spec 覆盖
+            // 新配置，也不能复活已放弃的更改。
+            let still_pending = self
+                .pending
+                .changes()
+                .iter()
+                .any(|current| current == change);
+            if !still_pending {
+                continue;
+            }
+            let candidate = change.apply_to(&next_spec)?;
+            let field_changed = candidate != next_spec;
+            if field_changed {
+                next_spec = candidate;
+                spec_changed = true;
+            }
+            let removed = self.pending.remove(change.field);
+            // 重复提交同一启动快照时 spec 已一致且 pending 已清除，不产生空修订。
+            if field_changed || removed {
+                applied.push(change.field);
+            }
+        }
+        if spec_changed {
+            next_spec.validate(self.host)?;
+            self.spec = next_spec;
+        }
+        Ok(applied)
     }
 
     /// Engine start failed or its observation was rejected. The machine returns

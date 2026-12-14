@@ -792,7 +792,7 @@ impl WizardView {
         let tools = field_block(
             cx,
             "TaoVM Tools",
-            "保存安装引导意图；当前不会安装或配对。",
+            "保存安装引导意图；Ubuntu 从系统盘启动时只有主动启用才建立受限 Tools 通道。",
             Button::new("wizard-tools")
                 .small()
                 .compact()
@@ -804,6 +804,12 @@ impl WizardView {
                 })
                 .on_click(cx.listener(|this, _, _window, cx| {
                     this.guest_tools = !this.guest_tools;
+                    this.tools_edited = true;
+                    // 新 Ubuntu x64 在向导中主动启用 Tools 时同步开启受限通道；
+                    // 旧机器的旧 guest_tools 字段不经过这里，不会静默启用网络。
+                    if this.family == GuestFamily::Linux && this.arch == GuestArch::X86_64 {
+                        this.ubuntu_tools_network = this.guest_tools;
+                    }
                     cx.notify();
                 }))
                 .into_any_element(),

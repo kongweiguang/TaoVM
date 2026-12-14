@@ -29,6 +29,13 @@ use crate::cancel::CancelToken;
 use crate::error::{ServiceError, ServiceErrorCode};
 use crate::ports::MachineRepository;
 
+/// Ubuntu Continue + Tools 的固定来宾端点（QEMU guestfwd 的固定别名与端口）。
+///
+/// 与 `taovm-install::ubuntu::TOOLS_GUEST_ENDPOINT` 及 `taovm-tools` 的
+/// `UbuntuGuestfwd` 策略必须保持同值；界面只把它当候选手抄端点，在真实来宾
+/// 验收前 `guest_endpoint_verified` 始终为 false。
+pub const UBUNTU_TOOLS_GUEST_ENDPOINT: &str = "10.0.2.100:47823";
+
 /// 宿主本次运行的绑定参数：权威运行代次与 32 字节运行秘密。
 ///
 /// 不实现 `Clone`，`Debug` 固定打码，离开作用域即清零。它只能由
@@ -1187,6 +1194,24 @@ pub trait GuestChannelHost: Send + Sync {
         self.start(id, credential)
     }
 
+    /// 在 QEMU 启动前预绑定并持久化固定回环监听端口，供 guestfwd chardev
+    /// 连接；此时尚未授权，不开启配对窗口。
+    fn prepare_listener(
+        &self,
+        _id: MachineId,
+        _avoided_ports: &[u16],
+    ) -> Result<u16, GuestChannelError> {
+        Err(GuestChannelError::new(
+            "listener_prepare_unsupported",
+            "当前宿主适配器不支持预绑定固定回环端口",
+        ))
+    }
+
+    /// 释放启动前预绑定但没有被会话接管/启动失败的监听。
+    fn release_prepared_listener(&self, _id: MachineId) -> Result<(), GuestChannelError> {
+        Ok(())
+    }
+
     /// 开启一次性配对窗口并返回配对码；这是用户的显式动作。
     fn begin_pairing(&self, id: MachineId) -> Result<GuestPairingCode, GuestChannelError>;
 
@@ -1813,6 +1838,13 @@ impl GuestInteropService {
         if !is_running(&machine) {
             suppress_live_channel(&mut channel);
         }
+        // Ubuntu x64 的 Continue+Tools 不走 Stambha 的 10.0.2.2 转发，而是固定
+        // guestfwd 别名；界面显示的端点必须与实际 argv 一致。没有真实来宾验收
+        // 前仍保持“未验证”，不因为参数已生成就宣称可达。
+        if machine.spec().ubuntu_continue_tools_enabled() && channel.listener_port.is_some() {
+            channel.guest_endpoint = Some(UBUNTU_TOOLS_GUEST_ENDPOINT.to_owned());
+            channel.guest_endpoint_verified = false;
+        }
         let credential_state = self.credentials.state(id);
         let (mut blockers, _) =
             self.blockers(&machine, observation_confirmed, &credential_state, &channel);
@@ -2049,6 +2081,40 @@ impl GuestInteropService {
                 }
             }
         }
+    }
+
+    /// 在 Ubuntu Continue 启动 QEMU 前储备固定 Tools 回环端口。
+    ///
+    /// 约束：只对 Linux x86_64 且用户启用 Tools 的机器开放；端口持久化并
+    /// 避开用户已配置的宿主转发端口。此调用不签发运行秘密、不开启配对窗口，
+    /// 只有真实启动确认后 `ensure_listening` 才把它接管为已认证通道。
+    pub fn prepare_ubuntu_listener(&self, id: MachineId) -> Result<u16, ServiceError> {
+        let machine = self.machine(id)?;
+        // 与启动计划一致，按“当前提交 + 待生效”投影判断通道和避让端口；
+        // 否则待生效开启通道时会被旧提交值错误阻断。
+        let spec = machine.pending().apply_to(machine.spec())?;
+        if !spec.ubuntu_continue_tools_enabled() {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "Ubuntu 受限 Tools 通道未启用",
+            )
+            .with_hint("在配置页主动启用 Tools 与「Ubuntu 受限 Tools 通道」；旧机器默认保持断网"));
+        }
+        let avoided: Vec<u16> = spec
+            .port_forwards
+            .iter()
+            .map(|forward| forward.host_port())
+            .collect();
+        self.channels
+            .prepare_listener(id, &avoided)
+            .map_err(map_channel_error)
+    }
+
+    /// 释放未被启动会话接管（或启动失败/取消）的预绑定监听。
+    pub fn release_prepared_listener(&self, id: MachineId) -> Result<(), ServiceError> {
+        self.channels
+            .release_prepared_listener(id)
+            .map_err(map_channel_error)
     }
 
     /// 用户主动发起首次配对（或重新生成配对码）。
@@ -3822,6 +3888,66 @@ mod tests {
         assert!(snapshot.channel.run_generation.is_none());
         assert!(!snapshot.connected());
         assert!(!snapshot.can_begin_pairing);
+    }
+
+    /// Ubuntu Continue+Tools 的端点必须显示固定 guestfwd 别名/端口，且仍标未验证。
+    #[test]
+    fn ubuntu_tools_snapshot_uses_fixed_guestfwd_endpoint() {
+        let spec = MachineSpec::new(
+            MachineName::parse("Ubuntu Tools").unwrap(),
+            GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+        )
+        .with_guest_tools(true)
+        .with_ubuntu_tools_network(true);
+        let machine = running_machine_with(spec);
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.listener_port = Some(50_000);
+            status.guest_endpoint = Some("10.0.2.2:50000".to_owned());
+            status.guest_endpoint_verified = true;
+            status.run_generation = Some(current);
+        }
+        let snapshot = service.snapshot(id).unwrap();
+        assert_eq!(
+            snapshot.channel.guest_endpoint.as_deref(),
+            Some(UBUNTU_TOOLS_GUEST_ENDPOINT)
+        );
+        assert!(
+            !snapshot.channel.guest_endpoint_verified,
+            "offline generation must not claim the endpoint is measured reachable"
+        );
+    }
+
+    /// 旧 Ubuntu 记录只有 `guest_tools=true`：不得把 Stambha 的 10.0.2.2 端点
+    /// 改写成固定 guestfwd 端点，因为当前未启用受限通道位。
+    #[test]
+    fn legacy_ubuntu_tools_does_not_overwrite_guest_endpoint() {
+        let spec = MachineSpec::new(
+            MachineName::parse("旧 Ubuntu Tools").unwrap(),
+            GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+        )
+        .with_guest_tools(true);
+        let machine = running_machine_with(spec);
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.listener_port = Some(50_000);
+            status.guest_endpoint = Some("10.0.2.2:50000".to_owned());
+            status.run_generation = Some(current);
+        }
+        let snapshot = service.snapshot(id).unwrap();
+        assert_eq!(
+            snapshot.channel.guest_endpoint.as_deref(),
+            Some("10.0.2.2:50000")
+        );
     }
 
     /// `stop → start` 后本进程仍抱着上一代（g1）通道：快照必须关闭它。

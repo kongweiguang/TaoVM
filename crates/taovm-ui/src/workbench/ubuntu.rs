@@ -14,8 +14,8 @@
 use super::{DetailTab, ToastKind, Workbench};
 use crate::components;
 use ::gpui::{
-    AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, Styled as _, Window,
-    div, px, rgb,
+    AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, PathPromptOptions,
+    Styled as _, Window, div, px, rgb,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
@@ -24,7 +24,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use std::sync::Arc;
-use taovm_application::{UbuntuInstallStatus, UbuntuMode, UbuntuStartRequest};
+use taovm_application::{
+    UbuntuInstallStatus, UbuntuMode, UbuntuStartRequest, UbuntuToolsMediaView,
+};
 use taovm_domain::{Machine, MachineId};
 
 /// 安装容量的默认值与步进。20 GB 足够 Ubuntu Server 的最小安装加常用工具；
@@ -44,6 +46,12 @@ pub(super) struct UbuntuPanel {
     pub error: Option<String>,
     /// 上一次刷新的机器 id；切换机器时清空陈旧状态。
     pub machine: Option<MachineId>,
+    /// Tools 只读 ISO 正在后台校验/移除；期间禁止再次选择或启动。
+    pub tools_media_pending: bool,
+    /// 最近一次 Tools 介质操作的代次；取消/切机/新操作后旧结果作废。
+    pub tools_media_generation: u64,
+    /// 正在校验 Tools ISO 的取消令牌；取消在写选择记录前生效，保留旧选择。
+    pub tools_media_cancel: Option<taovm_application::CancelToken>,
 }
 
 impl Default for UbuntuPanel {
@@ -55,6 +63,9 @@ impl Default for UbuntuPanel {
             pending: None,
             error: None,
             machine: None,
+            tools_media_pending: false,
+            tools_media_generation: 0,
+            tools_media_cancel: None,
         }
     }
 }
@@ -63,11 +74,16 @@ impl UbuntuPanel {
     /// 切换机器时丢弃上一条机器的状态，避免把 A 的“可以开始”显示到 B 上。
     fn select_machine(&mut self, id: MachineId) {
         if self.machine != Some(id) {
+            if let Some(cancel) = self.tools_media_cancel.take() {
+                cancel.cancel();
+            }
             self.machine = Some(id);
             self.status = None;
             self.loading = false;
             self.pending = None;
             self.error = None;
+            self.tools_media_pending = false;
+            self.tools_media_generation = self.tools_media_generation.wrapping_add(1);
         }
     }
 }
@@ -124,7 +140,7 @@ impl Workbench {
         mode: UbuntuMode,
         cx: &mut Context<Self>,
     ) {
-        if self.ubuntu.pending.is_some() {
+        if self.ubuntu.pending.is_some() || self.ubuntu.tools_media_pending {
             return;
         }
         self.ubuntu.pending = Some(mode);
@@ -172,6 +188,160 @@ impl Workbench {
                 // 启动成功后立即刷新一次，让“停止/暂停”按真实会话编号出现。
                 this.refresh_ubuntu_after_action(id, cx);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 选择/更换 Tools 只读 ISO：文件只在后台按当前 schema 完整校验后由后端写入
+    /// 本机选择记录；这里不执行、不挂载、不生成配对授权。旧结果按代次丢弃。
+    fn select_ubuntu_tools_iso(&mut self, id: MachineId, path: String, cx: &mut Context<Self>) {
+        if self.ubuntu.tools_media_pending {
+            return;
+        }
+        let cancel = taovm_application::CancelToken::new();
+        self.ubuntu.tools_media_pending = true;
+        self.ubuntu.tools_media_generation = self.ubuntu.tools_media_generation.wrapping_add(1);
+        let generation = self.ubuntu.tools_media_generation;
+        self.ubuntu.tools_media_cancel = Some(cancel.clone());
+        self.ubuntu.error = None;
+        self.show_toast(
+            "正在完整校验 Tools 只读 ISO（不执行、不挂载）…",
+            ToastKind::Info,
+            cx,
+        );
+        let backend = Arc::clone(&self.backend);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    backend.select_ubuntu_tools_media_cancellable(id, path, &cancel)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ubuntu.machine != Some(id)
+                    || this.ubuntu.tools_media_generation != generation
+                {
+                    return;
+                }
+                this.ubuntu.tools_media_pending = false;
+                this.ubuntu.tools_media_cancel = None;
+                match result {
+                    Ok(status) => {
+                        this.ubuntu.status = Some(status);
+                        this.ubuntu.error = None;
+                        this.show_toast(
+                            "Tools 只读 ISO 已完整校验并保存选择；未自动执行或授权",
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.ubuntu.error = Some(error.message().to_owned());
+                        if error.code() == taovm_application::ServiceErrorCode::Cancelled {
+                            this.show_toast(
+                                "已取消校验；此前通过校验的选择保持不变",
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 取消正在进行的 Tools ISO 校验；只撤销本次校验，不改写旧选择、不启动进程。
+    fn cancel_ubuntu_tools_iso_verification(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.ubuntu.tools_media_cancel.take() {
+            cancel.cancel();
+        }
+        self.ubuntu.tools_media_generation = self.ubuntu.tools_media_generation.wrapping_add(1);
+        self.ubuntu.tools_media_pending = false;
+        self.show_toast(
+            "已取消校验；此前通过校验的选择保持不变",
+            ToastKind::Info,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// 移除本机 Tools 只读介质选择；只改本机记录，不删除用户 ISO 或影响运行中进程。
+    fn clear_ubuntu_tools_iso(&mut self, id: MachineId, cx: &mut Context<Self>) {
+        if self.ubuntu.tools_media_pending {
+            return;
+        }
+        self.ubuntu.tools_media_pending = true;
+        self.ubuntu.tools_media_generation = self.ubuntu.tools_media_generation.wrapping_add(1);
+        let generation = self.ubuntu.tools_media_generation;
+        self.ubuntu.tools_media_cancel = None;
+        self.ubuntu.error = None;
+        let backend = Arc::clone(&self.backend);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.clear_ubuntu_tools_media(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ubuntu.machine != Some(id)
+                    || this.ubuntu.tools_media_generation != generation
+                {
+                    return;
+                }
+                this.ubuntu.tools_media_pending = false;
+                match result {
+                    Ok(status) => {
+                        this.ubuntu.status = Some(status);
+                        this.show_toast(
+                            "已移除 Tools 只读介质选择（未删除 ISO 文件）",
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Err(error) => this.ubuntu.error = Some(error.message().to_owned()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 打开本地文件选择器；取消选择器不改变已保存的 Tools 介质，只有确认文件后
+    /// 才交给后台按当前 schema 完整校验。
+    fn pick_ubuntu_tools_iso(
+        &mut self,
+        id: MachineId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ubuntu.tools_media_pending {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择经 TaoVM 工具生成并完整校验的 Tools 只读 .iso".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let _ = this.update_in(cx, |this, _window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        let path = path.to_string_lossy().into_owned();
+                        this.select_ubuntu_tools_iso(id, path, cx);
+                    }
+                    cx.notify();
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    this.ubuntu.error = Some(format!("无法打开文件选择器：{error}"));
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.ubuntu.error = Some(format!("文件选择器已关闭：{error}"));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -562,12 +732,29 @@ impl Workbench {
         else {
             return;
         };
+        let network_note = self
+            .selected_machine()
+            .filter(|machine| machine.id() == id)
+            .map(|machine| {
+                format!(
+                    "{}\n{}",
+                    ubuntu_continue_network_note(machine.spec()),
+                    ubuntu_continue_tools_note(
+                        machine.spec(),
+                        status.tools_media.as_ref(),
+                        status.tools_media_blocker.as_deref(),
+                    )
+                )
+            })
+            .unwrap_or_else(|| "从系统盘启动保持断开网络。".to_owned());
         let body = if status.system_disk_content_unknown {
-            "TaoVM 无法确认这块系统盘的内容，也不会清空或覆盖它。将继续尝试从该盘引导。\n\n只有你确认要从这块已有系统盘启动时才继续。"
-                .to_owned()
+            format!(
+                "TaoVM 无法确认这块系统盘的内容，也不会清空或覆盖它。将继续尝试从该盘引导。\n\n{network_note}\n\n只有你确认要从这块已有系统盘启动时才继续。"
+            )
         } else {
-            "TaoVM 无法验证 Ubuntu 安装是否完成，也不会清空或覆盖系统盘。\n\n只有你在 Ubuntu 安装器中完成了安装，并确认要从系统盘启动时才继续。"
-                .to_owned()
+            format!(
+                "TaoVM 无法验证 Ubuntu 安装是否完成，也不会清空或覆盖系统盘。\n\n{network_note}\n\n只有你在 Ubuntu 安装器中完成了安装，并确认要从系统盘启动时才继续。"
+            )
         };
         self.open_confirmation(
             "从系统盘启动",
@@ -631,12 +818,17 @@ impl Workbench {
         let id = machine.id();
         let revision = machine.revision();
         let offline = machine.state().is_active();
-        let busy = self.ubuntu.pending.is_some();
+        let busy = self.ubuntu.pending.is_some() || self.ubuntu.tools_media_pending;
+        let tools_media_pending = self.ubuntu.tools_media_pending;
+        let tools_media_verifying = self.ubuntu.tools_media_cancel.is_some();
         let status = self.ubuntu.status.as_ref();
         let supported = status.map(|status| status.supported).unwrap_or(true);
         let session = status.and_then(|status| status.session.clone());
         let running = session.as_ref().is_some_and(|view| view.running);
         let paused = session.as_ref().is_some_and(|view| view.paused);
+        let can_stop = status.is_some_and(|status| status.can_stop);
+        let can_pause = status.is_some_and(|status| status.can_pause);
+        let can_resume = status.is_some_and(|status| status.can_resume);
         let can_trial = status.is_some_and(|status| status.can_trial) && !offline;
         let can_install = status.is_some_and(|status| status.can_install) && !offline;
         let disk_retry = status.is_some_and(|status| status.system_disk_unused);
@@ -744,6 +936,188 @@ impl Workbench {
                     .unwrap_or_else(|| "尚未创建".to_owned()),
                 false,
             ));
+            body = body.child(components::info_row(
+                cx,
+                "TaoVM Tools",
+                if machine.spec().ubuntu_continue_tools_enabled() {
+                    "已启用：Continue 配置固定受限 guestfwd 通道；仍需真实来宾配对与隔离验收"
+                } else if machine.spec().guest_tools {
+                    "Tools 已启用，但“Ubuntu 受限 Tools 通道”未启用：Continue 保持断开网络"
+                } else {
+                    "未启用：Continue 仍保持断开网络"
+                },
+                false,
+            ));
+            // Tools 只读 ISO：显式用户选择、完整校验与未签名开发状态可见；选择本身
+            // 不挂载、不执行、不授权，只有 Continue 且启用受限通道时由后端按固定盘位挂载。
+            let route_enabled = machine.spec().ubuntu_continue_tools_enabled();
+            let selected_media = status.tools_media.as_ref();
+            body = body.child(components::hairline(cx));
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_semibold()
+                            .child("Tools 只读介质（显式选择）"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(10.5))
+                            .line_height(px(15.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if route_enabled {
+                                "仅 Continue 且启用受限 Tools 通道时，以独立只读 CD-ROM 固定盘位挂载；不从光盘引导，不自动运行 Tools，也不自动授权配对。"
+                            } else {
+                                "当前未启用 Ubuntu 受限 Tools 通道：选择/校验只保存本机记录，Continue 保持断开网络且不挂载 Tools 只读介质。"
+                            }),
+                    ),
+            );
+            if let Some(media) = selected_media {
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .gap_0p5()
+                        .p_2()
+                        .rounded_md()
+                        .bg(cx.theme().muted)
+                        .child(
+                            div().text_size(px(11.)).font_semibold().child(format!(
+                                "{} · {}（schema {}，{} 字节）",
+                                media.file_name, media.version, media.manifest_schema, media.size_bytes
+                            )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
+                                .text_color(cx.theme().foreground)
+                                .child(format!("ISO SHA-256：{}", media.iso_sha256)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
+                                .text_color(cx.theme().foreground)
+                                .child(format!("清单 SHA-256：{}", media.manifest_sha256)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
+                                .text_color(if media.unsigned { cx.theme().warning } else { cx.theme().danger })
+                                .child(format!(
+                                    "签名状态：{} / {} · {}",
+                                    media.signature_status,
+                                    media.signature_reason,
+                                    if media.unsigned { "开发未签名" } else { "非预期签名状态" }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child("完整性：选择时已按当前 schema 完整校验；每次 Continue 启动前重新校验全部字节。"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.5))
+                                .line_height(px(15.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(media.note.clone()),
+                        ),
+                );
+            }
+            if let Some(problem) = &status.tools_media_blocker {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(cx.theme().warning)
+                        .child(problem.clone()),
+                );
+            } else if selected_media.is_none() && route_enabled {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .text_size(px(10.5))
+                        .line_height(px(15.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("尚未选择 Tools 只读 ISO：Continue 只接入固定受限网络，不隐式挂载任何介质。"),
+                );
+            }
+            if status.can_select_tools_media || status.can_clear_tools_media || tools_media_pending
+            {
+                let can_select = status.can_select_tools_media && !tools_media_pending;
+                let can_clear = status.can_clear_tools_media && !tools_media_pending;
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .when(can_select, |this| {
+                            this.child(
+                                Button::new("ubuntu-tools-select")
+                                    .secondary()
+                                    .small()
+                                    .label(if selected_media.is_some() {
+                                        "更换 Tools ISO…"
+                                    } else {
+                                        "选择 Tools ISO…"
+                                    })
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick_ubuntu_tools_iso(id, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(can_clear, |this| {
+                            this.child(
+                                Button::new("ubuntu-tools-clear")
+                                    .ghost()
+                                    .small()
+                                    .label("移除选择")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.clear_ubuntu_tools_iso(id, cx)
+                                    })),
+                            )
+                        })
+                        .when(tools_media_pending, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if tools_media_verifying {
+                                        "正在完整校验 ISO（不执行、不挂载）…"
+                                    } else {
+                                        "正在更新 Tools 只读介质选择…"
+                                    }),
+                            )
+                            .when(tools_media_verifying, |this| {
+                                this.child(
+                                    Button::new("ubuntu-tools-cancel-verify")
+                                        .secondary()
+                                        .small()
+                                        .label("取消校验")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.cancel_ubuntu_tools_iso_verification(cx)
+                                        })),
+                                )
+                            })
+                        }),
+                );
+            }
             if let Some(blocker) = &status.blocker {
                 body = body.child(
                     div()
@@ -936,70 +1310,88 @@ impl Workbench {
             }
         }
 
-        // 运行中的动作。
+        // 运行中的动作：只展示本进程确有控制句柄的能力；重开后只能观察的
+        // adopted 会话不画必失败的暂停/继续/停止/控制台按钮。
         if let Some(view) = session.as_ref().filter(|_| running || paused) {
             let session_id = view.session;
-            body = body.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("ubuntu-console")
-                            .secondary()
-                            .small()
-                            .label("打开控制台")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_desktop_id(id, window, cx)
-                            })),
-                    )
-                    .when(!paused, |this| {
-                        this.child(
-                            Button::new("ubuntu-pause")
-                                .ghost()
-                                .small()
-                                .label("暂停")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.ubuntu_session_action(
-                                        id,
-                                        session_id,
-                                        UbuntuSessionAction::Pause,
-                                        cx,
-                                    )
-                                })),
-                        )
-                    })
-                    .when(paused, |this| {
-                        this.child(
-                            Button::new("ubuntu-resume")
-                                .ghost()
-                                .small()
-                                .label("继续")
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.ubuntu_session_action(
-                                        id,
-                                        session_id,
-                                        UbuntuSessionAction::Resume,
-                                        cx,
-                                    )
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("ubuntu-stop")
-                            .danger()
-                            .small()
-                            .label("停止")
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.ubuntu_session_action(
-                                    id,
-                                    session_id,
-                                    UbuntuSessionAction::Stop,
-                                    cx,
-                                )
-                            })),
-                    ),
-            );
+            let console_ready = view.console_session > 0;
+            if can_stop || can_pause || can_resume || console_ready {
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .when(console_ready, |this| {
+                            this.child(
+                                Button::new("ubuntu-console")
+                                    .secondary()
+                                    .small()
+                                    .label("打开控制台")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_desktop_id(id, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(can_pause, |this| {
+                            this.child(
+                                Button::new("ubuntu-pause")
+                                    .ghost()
+                                    .small()
+                                    .label("暂停")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.ubuntu_session_action(
+                                            id,
+                                            session_id,
+                                            UbuntuSessionAction::Pause,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
+                        .when(can_resume, |this| {
+                            this.child(
+                                Button::new("ubuntu-resume")
+                                    .ghost()
+                                    .small()
+                                    .label("继续")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.ubuntu_session_action(
+                                            id,
+                                            session_id,
+                                            UbuntuSessionAction::Resume,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
+                        .when(can_stop, |this| {
+                            this.child(
+                                Button::new("ubuntu-stop")
+                                    .danger()
+                                    .small()
+                                    .label("停止")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.ubuntu_session_action(
+                                            id,
+                                            session_id,
+                                            UbuntuSessionAction::Stop,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        }),
+                );
+            } else {
+                body = body.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "重开后没有控制句柄，只能观察；请在系统中关闭该 QEMU 后刷新状态结算。",
+                        ),
+                );
+            }
         }
 
         // 需要确认的残留：只有后端判定会成功时才给按钮；否则只给准确原因，
@@ -1049,6 +1441,60 @@ impl Workbench {
             );
         }
         components::card(cx).child(body).into_any_element()
+    }
+}
+
+/// 从系统盘启动确认框的 Tools 只读介质说明。
+///
+/// 只有有效配置启用受限通道且存在通过校验的显式选择时，Continue 才会以独立只读
+/// CD-ROM 挂载；必须向用户说明不从光盘引导、不会自动运行或自动授权、以及开发
+/// 介质未签名。未选择时保留原网络路径，绝不暗示隐式挂载。
+fn ubuntu_continue_tools_note(
+    spec: &taovm_domain::MachineSpec,
+    media: Option<&UbuntuToolsMediaView>,
+    blocker: Option<&str>,
+) -> String {
+    if !spec.ubuntu_continue_tools_enabled() {
+        return if media.is_some() {
+            "已保存的 Tools 只读 ISO 选择不会在这次启动挂载：未启用“Ubuntu 受限 Tools 通道”，Continue 保持断开网络。"
+                .to_owned()
+        } else {
+            "本次 Continue 保持断开网络，不挂载 Tools 只读介质。".to_owned()
+        };
+    }
+    if let Some(problem) = blocker {
+        return format!(
+            "已选择 Tools 只读介质但当前复核异常：{problem}。请先重新选择或移除；启动前会重新完整校验，异常时不会挂载。"
+        );
+    }
+    match media {
+        Some(media) => format!(
+            "本次将以独立只读 CD-ROM 固定盘位挂载 {}（版本 {}，ISO SHA-256 {}…；开发未签名：{} / {}）。光盘不会作为引导设备，也不会自动执行 Tools 或自动授权配对；启动后需你在来宾中手动运行 Tools，并在互通页主动开始配对。",
+            media.file_name,
+            media.version,
+            media.iso_sha256.get(..12).unwrap_or(&media.iso_sha256),
+            media.signature_status,
+            media.signature_reason
+        ),
+        None => "未选择 Tools 只读 ISO：本次 Continue 只接入固定受限网络，不挂载 Tools 只读介质；如需要在来宾使用 Tools，请先在 Ubuntu 卡片显式选择并完整校验 ISO。"
+            .to_owned(),
+    }
+}
+
+/// 从系统盘启动确认框的网络说明。
+///
+/// 旧 Ubuntu 记录可能 `guest_tools=true` 但缺少 `ubuntu_tools_network`（默认
+/// false）；文案必须区分“Tools 已启用但受限通道未启用”和“Tools 未启用”，不能
+/// 把已启用 Tools 的旧机器误说成未启用。
+fn ubuntu_continue_network_note(spec: &taovm_domain::MachineSpec) -> String {
+    if spec.ubuntu_continue_tools_enabled() {
+        "这台机器已启用 Ubuntu 受限 Tools 通道：启动后按固定 guestfwd/restrict=on 配置接线（隔离效果仍待真实来宾验收），配对照需你在互通页主动开始。"
+            .to_owned()
+    } else if spec.guest_tools {
+        "这台机器启用了 TaoVM Tools，但未启用「Ubuntu 受限 Tools 通道」（旧记录默认关闭）：从系统盘启动仍保持断开网络。"
+            .to_owned()
+    } else {
+        "这台机器未启用 TaoVM Tools：从系统盘启动仍保持断开网络。".to_owned()
     }
 }
 
@@ -1375,5 +1821,82 @@ mod tests {
         let boot = ubuntu_actions(UbuntuEntry::ReadyToBoot);
         assert!(boot.first() == Some(&UbuntuAction::BootFromDisk));
         assert!(!boot.contains(&UbuntuAction::Install));
+    }
+
+    /// Continue 确认说明必须区分：启用通道且已选介质 → 只读固定盘位、未签名、
+    /// 不引导/不自动执行/不自动授权；未选介质与未启用通道绝不声称会挂载。
+    #[test]
+    fn continue_tools_note_is_explicit_and_never_auto_runs_or_mounts_implicitly() {
+        let guest = taovm_domain::GuestProfile::new(
+            taovm_domain::GuestFamily::Linux,
+            taovm_domain::GuestArch::X86_64,
+        );
+        let disabled = taovm_domain::MachineSpec::new(
+            taovm_domain::MachineName::parse("未启用 Ubuntu Tools").unwrap(),
+            guest,
+        );
+        let media = UbuntuToolsMediaView {
+            file_name: "TaoVM-Tools-0.1.0-linux-x64.iso".to_owned(),
+            size_bytes: 4_818_944,
+            iso_sha256: "a".repeat(64),
+            manifest_schema: 2,
+            manifest_sha256: "b".repeat(64),
+            version: "0.1.0".to_owned(),
+            signature_status: "unsigned".to_owned(),
+            signature_reason: "no-signing-certificate".to_owned(),
+            unsigned: true,
+            note: "未签名开发介质（unsigned / no-signing-certificate）；完整性校验只证明包内文件与固定 schema 一致，不证明发布者身份".to_owned(),
+        };
+        let disabled_note = ubuntu_continue_tools_note(&disabled, Some(&media), None);
+        assert!(
+            disabled_note.contains("不会在这次启动挂载"),
+            "{disabled_note}"
+        );
+        assert!(disabled_note.contains("断开网络"), "{disabled_note}");
+
+        let enabled = disabled
+            .with_guest_tools(true)
+            .with_ubuntu_tools_network(true);
+        let selected = ubuntu_continue_tools_note(&enabled, Some(&media), None);
+        for needle in [
+            "只读 CD-ROM",
+            "不会作为引导设备",
+            "不会自动执行 Tools 或自动授权配对",
+            "unsigned",
+            "no-signing-certificate",
+            "手动运行 Tools",
+        ] {
+            assert!(selected.contains(needle), "missing {needle}: {selected}");
+        }
+        let not_selected = ubuntu_continue_tools_note(&enabled, None, None);
+        assert!(
+            not_selected.contains("不挂载 Tools 只读介质"),
+            "{not_selected}"
+        );
+        assert!(not_selected.contains("固定受限网络"), "{not_selected}");
+        let problem = ubuntu_continue_tools_note(&enabled, Some(&media), Some("文件已变化"));
+        assert!(problem.contains("文件已变化"), "{problem}");
+        assert!(problem.contains("不会挂载"), "{problem}");
+    }
+
+    /// 旧 Ubuntu 机器 `guest_tools=true` 但通道位 false 时，确认框说明必须区分
+    /// “Tools 已启用但受限通道未启用”，不能误称 Tools 未启用。
+    #[test]
+    fn continue_note_distinguishes_legacy_tools_from_disabled_channel() {
+        let guest = taovm_domain::GuestProfile::new(
+            taovm_domain::GuestFamily::Linux,
+            taovm_domain::GuestArch::X86_64,
+        );
+        let legacy = taovm_domain::MachineSpec::new(
+            taovm_domain::MachineName::parse("旧 Ubuntu").unwrap(),
+            guest,
+        )
+        .with_guest_tools(true);
+        let legacy_note = ubuntu_continue_network_note(&legacy);
+        assert!(legacy_note.contains("启用了 TaoVM Tools"));
+        assert!(legacy_note.contains("未启用「Ubuntu 受限 Tools 通道」"));
+        assert!(!legacy_note.contains("未启用 TaoVM Tools"));
+        let opted_in = legacy.with_ubuntu_tools_network(true);
+        assert!(ubuntu_continue_network_note(&opted_in).contains("已启用 Ubuntu 受限 Tools 通道"));
     }
 }

@@ -20,6 +20,8 @@ toml.workspace = true
 # 已锁定的 RustCrypto 版本（taovm-images/taovm-host 已在用），不引入第二个摘要栈，
 # 也不手写哈希。
 sha2.workspace = true
+# Linux Tools 只读介质的共享生成/校验实现。
+taovm-linux-media.workspace = true
 
 [lints]
 workspace = true

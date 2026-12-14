@@ -161,6 +161,8 @@ fn trial_session_starts_observes_and_stops() {
                 iso: iso.clone(),
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -218,6 +220,8 @@ fn pause_and_resume_update_observed_session_state() {
                 iso,
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -284,6 +288,8 @@ fn verbatim_data_root_keeps_runtime_rel_for_install_and_reopen() {
                 iso: synthetic_iso(root.path(), b"verbatim install iso"),
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -416,6 +422,90 @@ fn read_log_since_rejects_a_truncated_log() {
     assert!(crate::ubuntu::engine::read_log_since(&path, 10).is_none());
 }
 
+/// 记录终态回调的观察者替身：验证显式代次只触发一次终止通知。
+#[derive(Default)]
+struct RecordingTerminalObserver {
+    calls: std::sync::Mutex<Vec<(Uuid, u64, std::string::String)>>,
+}
+
+impl UbuntuTerminalObserver for RecordingTerminalObserver {
+    /// 记录一次终态回调及代次，供测试断言“恰好通知一次”。
+    fn session_terminated(&self, machine_id: Uuid, session: u64, state: &crate::runtime::RunState) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((machine_id, session, format!("{state:?}")));
+    }
+}
+
+/// 显式代次与终态观察者：真实启动夹具子进程成功后编号等于预留代次，停止时
+/// 恰好通知一次终态；不加载真实 QEMU、磁盘或网络。
+#[test]
+fn explicit_generation_and_terminal_observer_are_wired() {
+    let root = TempRoot::new("explicit-generation");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let observer = Arc::new(RecordingTerminalObserver::default());
+    engine.set_terminal_observer(observer.clone());
+    let iso = synthetic_iso(root.path(), b"explicit generation iso");
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    let report = engine
+        .start_with_generation(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 0,
+                iso,
+                runtime: pin,
+                whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
+            },
+            Some(9),
+            &InstallCancelToken::new(),
+        )
+        .expect("explicit generation start");
+    assert_eq!(report.session, 9);
+    assert!(report.tools_host_port.is_none());
+    let stale = engine
+        .stop(machine_id, 1)
+        .expect_err("old session id must be rejected");
+    assert_eq!(stale.code(), ErrorCode::StageTransitionInvalid);
+    engine.stop(machine_id, 9).expect("stop explicit session");
+    let calls = observer.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "terminal observer runs exactly once");
+    assert_eq!(calls[0].0, machine_id);
+    assert_eq!(calls[0].1, 9);
+    assert!(calls[0].2.contains("Exited"));
+
+    let zero = engine.start_with_generation(
+        UbuntuStartRequest {
+            machine_id,
+            mode: UbuntuMode::Trial,
+            cpus: 2,
+            memory_mib: 4096,
+            disk_gib: 0,
+            iso: synthetic_iso(root.path(), b"unused"),
+            runtime: fake_runtime(root.path(), root.path()).1,
+            whpx_ready: true,
+            tools_host_port: None,
+            tools_iso: None,
+        },
+        Some(0),
+        &InstallCancelToken::new(),
+    );
+    assert!(zero.is_err());
+}
+
 /// QMP 接受握手但拒绝 cont 时：句柄确认回收后仍须清掉历史 PID，避免 PID 被
 /// 复用后 `assess_lease=Unknown` 造成永久死锁；同时保留 guest_started=true，
 /// 系统盘按 Used 保守处理并允许“从系统盘启动”。
@@ -441,6 +531,8 @@ fn cont_failure_clears_reclaimed_pid_and_keeps_disk_used() {
                 iso,
                 runtime: pin.clone(),
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -476,14 +568,48 @@ fn cont_failure_clears_reclaimed_pid_and_keeps_disk_used() {
                 iso: synthetic_iso(root.path(), b"unused"),
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
         .expect("continue after cont failure");
     assert_eq!(report.mode, UbuntuMode::Continue);
+    assert!(report.tools_host_port.is_none());
+    assert!(report.evidence().contains("无网络"));
     engine
         .stop(machine_id, report.session)
         .expect("stop after continue");
+
+    // 同一块已使用盘继续启动并启用 Tools：仅固定受限 guestfwd 参数改变，
+    // 报告记录宿主回环端口，证据不再声称无网络。
+    let tools_report = engine
+        .start_with_generation(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Continue,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"unused"),
+                runtime: fake_runtime(root.path(), root.path()).1,
+                whpx_ready: true,
+                tools_host_port: Some(51_234),
+                tools_iso: None,
+            },
+            Some(12),
+            &InstallCancelToken::new(),
+        )
+        .expect("continue with tools");
+    assert_eq!(tools_report.session, 12);
+    assert_eq!(tools_report.tools_host_port, Some(51_234));
+    let evidence = tools_report.evidence();
+    assert!(evidence.contains("10.0.2.100:47823"), "{evidence}");
+    assert!(evidence.contains("127.0.0.1:51234"), "{evidence}");
+    assert!(!evidence.contains("无网络"));
+    engine
+        .stop(machine_id, tools_report.session)
+        .expect("stop tools session");
 }
 
 /// QEMU 在 QMP greeting 前因设备创建失败时：记录 `guest_started=false`、保留
@@ -525,6 +651,8 @@ fn failed_paused_start_keeps_disk_retryable_and_reports_sanitized_reason() {
                 iso: iso.clone(),
                 runtime: pin.clone(),
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -581,6 +709,8 @@ fn failed_paused_start_keeps_disk_retryable_and_reports_sanitized_reason() {
                 iso,
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -620,6 +750,8 @@ fn stale_generation_and_missing_handle_are_rejected() {
                 iso,
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -662,6 +794,8 @@ fn missing_whpx_is_rejected_before_any_side_effect() {
                 iso,
                 runtime: pin,
                 whpx_ready: false,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -692,6 +826,8 @@ fn mismatched_iso_digest_is_rejected() {
                 iso,
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -757,11 +893,80 @@ fn continue_requires_an_existing_disk() {
                 },
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
         .expect_err("no disk");
     assert_eq!(failure.error.code(), ErrorCode::MediaFileMissing);
+}
+
+/// 引擎边界也强制 Tools 只读介质只在 Continue+Tools 出现，并在写许可/建盘前
+/// 重新完整校验；缺失文件不等同于“未选择”。
+#[test]
+fn tools_iso_is_reverified_and_refused_outside_enabled_continue() {
+    let root = TempRoot::new("tools-iso");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let (_, pin) = fake_runtime(root.path(), root.path());
+    let selection = UbuntuToolsMediaSelection {
+        schema: UBUNTU_TOOLS_MEDIA_SCHEMA,
+        path: root
+            .path()
+            .join("missing-tools.iso")
+            .to_string_lossy()
+            .into_owned(),
+        size_bytes: 1,
+        iso_sha256: "a".repeat(64),
+        manifest_schema: taovm_linux_media::CURRENT_MANIFEST_SCHEMA,
+        manifest_sha256: "b".repeat(64),
+        version: "0.1.0".to_owned(),
+        signature_status: "unsigned".to_owned(),
+        signature_reason: "no-signing-certificate".to_owned(),
+    };
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"unused"),
+                runtime: pin.clone(),
+                whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: Some(selection.clone()),
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("Trial must not attach tools iso");
+    assert_eq!(failure.error.code(), ErrorCode::InvalidInput);
+    assert!(!failure.may_have_started);
+    assert!(!machine_dir.join("ubuntu").join("session.json").exists());
+
+    let failure = engine
+        .start(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Continue,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 8,
+                iso: synthetic_iso(root.path(), b"unused"),
+                runtime: pin,
+                whpx_ready: true,
+                tools_host_port: Some(51_234),
+                tools_iso: Some(selection),
+            },
+            &InstallCancelToken::new(),
+        )
+        .expect_err("missing tools iso must fail before launch");
+    assert_eq!(failure.error.code(), ErrorCode::MediaReceiptMismatch);
+    assert!(!failure.may_have_started);
+    assert!(!machine_dir.join("ubuntu").join("session.json").exists());
+    assert!(!machine_dir.join("disks").join("system.raw").exists());
 }
 
 /// 放弃入口要求显式确认；没有确认时不做任何写入。
@@ -786,6 +991,9 @@ fn record_with_unknown_identity(machine_id: Uuid) -> UbuntuRunRecord {
             args_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
             iso_sha256: Some("c".repeat(64)),
+            tools_iso_sha256: None,
+            tools_iso_manifest_sha256: None,
+            tools_iso_version: None,
             vars_sha256: "d".repeat(64),
             runtime_manifest_sha256: "e".repeat(64),
             runtime_rel: "synthetic/p20c".to_owned(),
@@ -833,6 +1041,8 @@ fn live_pid_without_start_time_blocks_second_start() {
                 iso: synthetic_iso(root.path(), b"iso bytes"),
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -898,6 +1108,8 @@ fn continue_on_a_proven_unused_disk_is_refused_and_disk_is_untouched() {
                 },
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -1010,6 +1222,8 @@ fn intent_failure_happens_before_any_disk_is_created() {
                 iso: synthetic_iso(root.path(), b"iso bytes"),
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -1049,6 +1263,8 @@ fn machine_lock_blocks_concurrent_start() {
                 iso: iso.clone(),
                 runtime: pin.clone(),
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )
@@ -1076,6 +1292,8 @@ fn machine_lock_blocks_concurrent_start() {
                 iso,
                 runtime: pin,
                 whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
             },
             &InstallCancelToken::new(),
         )

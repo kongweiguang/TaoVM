@@ -3,8 +3,11 @@
 # Linux Tools 与只读介质（P12/P20 任务 B）
 
 本文只记录当前仓库已实现且有测试依据的行为。任务 B 的边界是来宾侧 Tools、
-Linux 平台安全存储与只读介质制作/校验；**不修改 Ubuntu 启动引擎、管理器、
-UI 或控制面**，第二只只读光驱接入与网络/授权接线由后续整合任务完成。
+Linux 平台安全存储与只读介质制作/校验；后续整合已把同一份 schema 2 完整校验
+抽到共享库 `crates/taovm-linux-media`，并把显式选择/挂载接入 Ubuntu Continue、
+管理器和 Ubuntu 卡片（具体启动/选择契约见 [Linux Tools 只读介质接入](../integrations/Linux%20Tools只读介质接入.md)）。
+产品不依赖 xtask；xtask 只做命令转发。真实 QEMU/WHPX 与真实 Ubuntu 来宾的
+只读挂载、网络隔离、配对与安全存储生命周期仍未实测。
 
 ## 1. Linux `taovm-tools`
 
@@ -103,8 +106,13 @@ UI 或控制面**，第二只只读光驱接入与网络/授权接线由后续�
 
 ## 4. 本轮检查与未验证边界
 
-本分支以只读 `../candidateBridge`（`048837c`）为基线整合 p12media4，保留来宾文件
-（`taovm-guest-files`）、受控应用助手（`apps` 中继/`--apps`）与命令通道等既有能力。
+本分支以只读 `../candidateMedia`（`048837c+p19present10+p12media5`）为基线三方
+整合 p12ubuntu5，保留来宾文件（`taovm-guest-files`）、受控应用助手（`apps`
+中继/`--apps`）、独立宿主窗口、受限移除与活动记录、Linux 内核 keyring 与只读
+介质等既有能力。当前 Linux Tools ISO 打包/完整校验已由共享库 `taovm-linux-media`
+提供；产品侧通过 `taovm-install::ubuntu` 选择记录与启动前复核复用同一实现，详见
+[Ubuntu 安装与试用](Ubuntu安装与试用.md) 与
+[Linux Tools 只读介质接入](../integrations/Linux%20Tools只读介质接入.md)。
 本轮在保留旧 `target/x86_64-unknown-linux-gnu`、`target/linux-media`、v3/v4 目录产物
 的前提下，用现有本地便携 Zig 0.17.1（之前已核对官方 SHA-256，不再下载、不入库）
 在**新目录**交叉编译并验证：`target/linux-rebuild-v5` 与
@@ -117,11 +125,14 @@ UI 或控制面**，第二只只读光驱接入与网络/授权接线由后续�
 本机实跑（Windows x64，Rust 1.95，`--locked --offline -j 2`，
 `CARGO_PROFILE_TEST_DEBUG=0`、`CARGO_INCREMENTAL=0`）：
 
-- `cargo test -p xtask`：81 项通过，其中 Linux 介质 9 项（PVD 标准偏移、确定性
-  重建、ELF 动态运行时/glibc 解析、拒绝 `DT_RPATH`/`DT_RUNPATH` 与
+- `cargo test -p taovm-linux-media`：10 项通过（PVD 标准偏移、确定性重建、
+  ELF 动态运行时/glibc 解析、拒绝 `DT_RPATH`/`DT_RUNPATH` 与
   `DT_VERNEED`/`DT_VERNEEDNUM` 节一致性、篡改/清单错配拒绝、严格模板契约、安全
-  `--force` 边界与备份中断恢复等）；
-- `cargo test -p taovm-tools`：70 项通过（61 项候选基线：含应用助手中继/受控文件
+  `--force` 边界与备份中断恢复，以及产品公共 `verify_iso_file_cancellable` 的
+  未签名/大小/取消/篡改回归）；
+- `cargo test -p xtask`：72 项通过（architecture/ci/windows-package；Linux 介质测试
+  随共享库迁至 `taovm-linux-media`）；
+- `cargo test -p taovm-tools --bins`：71 项通过（候选基线含应用助手中继/受控文件
   配置与公平调度等；另含 Linux 新增：`ubuntu_guestfwd` 固定端点与 serde 名称、
   不可用安全存储 fail closed、缺省存储根缺失/空值、0700 私有目录模式、有效 uid
   解析与目录链所有者/祖先不可写校验、受信系统程序解析忽略外来 PATH/同名文件与
@@ -148,7 +159,18 @@ UI 或控制面**，第二只只读光驱接入与网络/授权接线由后续�
 
 未验证：真实 Linux 来宾上的 `taovm-tools` 交互式配对与 `/dev/tty` 输入、真实
 内核 keyring 完整探测/往返/权限/容器拒绝/配额/重启生命周期、真实 Ubuntu 只读
-挂载与 Rock Ridge 解析、第二只只读光驱接入、`guestfwd + restrict=on` 网络/
-固定端点 10.0.2.100:47823 可达性、Linux 系统剪贴板/`--agent`、重启后重新配对
-流程，以及任何真实虚拟机/GUI 验收。动态 ELF 的真实加载仅按 ELF 元数据与交叉
-编译证据声明，未在 Linux 实际执行。
+挂载与 Rock Ridge 解析、真实 QEMU 接受固定 Tools CD 槽位（`ide.2`）与只读盘位/
+不从光盘引导、`guestfwd + restrict=on` 网络/固定端点 10.0.2.100:47823 可达性与
+外网/LAN/其它宿主服务阻断、Linux 系统剪贴板/`--agent`、重启后重新配对流程，
+以及任何真实虚拟机/GUI 验收。动态 ELF 的真实加载仅按 ELF 元数据与交叉编译
+证据声明，未在 Linux 实际执行。产品/UI 的显式选择、取消、更换、移除、摘要/
+未签名展示与固定参数只经离线合成测试验证，不代表真实来宾已可用。
+
+本轮三方整合后的宿主离线复跑（Windows x64，`--locked --offline -j 2`）：
+`taovm-linux-media` 10 项、`xtask` 72 项、`taovm-install` 222 项通过（3 项既有
+真实夹具默认忽略）、`taovm-manager` 367 项通过（1 项既有忽略）、
+`taovm-application` 283 项、`taovm-domain` 88 项、`taovm-ui` 224 项、
+`taovm-guest-host` 70 项、`taovm-tools --bins` 71 项；
+`cargo fmt --all -- --check`、`cargo clippy --locked --offline -j 2 --workspace
+--all-targets -- -D warnings`、`cargo xtask architecture` 通过。未运行真实 QEMU/探针/
+真实来宾。

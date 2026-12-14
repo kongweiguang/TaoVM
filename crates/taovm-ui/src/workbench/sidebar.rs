@@ -679,16 +679,19 @@ impl Workbench {
         let menu_slot = self.context_menu.clone();
         let state = machine.state();
         let context_machine = machine.clone();
-        // Ubuntu 会话不写领域生命周期；只在这里叠加展示，避免“正在运行却显示已关机”。
-        let ubuntu_session = self.ubuntu_session_indicator(id);
+        // Ubuntu 试用/安装仍不写领域生命周期，Continue+Tools 会写领域 Running；
+        // 只在领域尚未反映活动会话时叠加显示，避免重复或把 Continue 称为安装会话。
+        let ubuntu_session = self
+            .ubuntu_session_indicator(id)
+            .filter(|_| !matches!(state, LifecycleState::Running | LifecycleState::Paused));
         let display_state = match ubuntu_session {
             Some(indicator) if indicator.paused => LifecycleState::Paused,
             Some(indicator) if indicator.running => LifecycleState::Running,
             _ => state,
         };
         let status_text = match ubuntu_session {
-            Some(indicator) if indicator.paused => "已暂停 · 安装会话".to_owned(),
-            Some(_) => "运行中 · 安装会话".to_owned(),
+            Some(indicator) if indicator.paused => "已暂停 · Ubuntu 会话".to_owned(),
+            Some(_) => "运行中 · Ubuntu 会话".to_owned(),
             None => state.label().to_owned(),
         };
         let sort = self.preferences.sort;

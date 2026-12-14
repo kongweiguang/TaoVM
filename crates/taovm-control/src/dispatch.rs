@@ -1566,6 +1566,7 @@ pub(crate) fn machine_view(machine: &taovm_domain::Machine) -> Value {
             "display": spec.display,
             "shares": shares,
             "guest_tools": spec.guest_tools,
+        "ubuntu_tools_network": spec.ubuntu_tools_network,
             "firmware": firmware,
             "image": image,
         },

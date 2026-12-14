@@ -30,22 +30,32 @@
 mod engine;
 mod plan;
 mod session;
+mod tools_media;
 mod verify;
 
 use uuid::Uuid;
 
 pub use engine::{
     AbandonPrecheck, UBUNTU_IDLE_WAIT, UbuntuConsole, UbuntuEngine, UbuntuRuntimeSource,
-    UbuntuSession, UbuntuStartFailure, VerifiedRuntimeSource,
+    UbuntuSession, UbuntuStartFailure, UbuntuTerminalObserver, VerifiedRuntimeSource,
 };
 pub use plan::{
-    CONSOLE_DEVICE_ID, UBUNTU_CONSOLE_PHASE, UbuntuBootPlan, UbuntuPlanInputs, boot_order_for,
-    build_boot_plan, validate_ubuntu_args,
+    CONSOLE_DEVICE_ID, TOOLS_CD_DEVICE, TOOLS_CD_DRIVE_ID, TOOLS_CHARDEV_ID, TOOLS_GUEST_ADDRESS,
+    TOOLS_GUEST_ENDPOINT, TOOLS_GUEST_PORT, TOOLS_HOST_ADDRESS, TOOLS_NETDEV_ID, TOOLS_NIC_DEVICE,
+    UBUNTU_CONSOLE_PHASE, UbuntuBootPlan, UbuntuPlanInputs, boot_order_for, build_boot_plan,
+    validate_ubuntu_args,
 };
 pub use session::{
     DiskProvenance, UBUNTU_SESSION_FILE, UBUNTU_SESSION_SCHEMA, UbuntuDiskInfo,
     UbuntuLaunchEvidence, UbuntuRunPhase, UbuntuRunRecord, UbuntuSnapshot, now_ms,
     read_session_record, write_abandoned_record, write_session_record,
+};
+pub use tools_media::{
+    MAX_TOOLS_MEDIA_RECORD_BYTES, TOOLS_MEDIA_UNSIGNED_NOTE, UBUNTU_TOOLS_MEDIA_FILE,
+    UBUNTU_TOOLS_MEDIA_SCHEMA, UbuntuToolsMediaSelection, clear_tools_media,
+    lightweight_tools_media_problem, prepare_tools_media_selection, read_tools_media,
+    select_tools_media, tools_media_record_clearable, tools_media_record_path,
+    tools_media_storage_ready, verify_selected_tools_media, write_tools_media_selection,
 };
 pub use verify::{
     DISK_FREE_SPACE_RESERVE_GIB, MAX_DISK_GIB, MIN_DISK_GIB, UEFI_VARS_REL, UbuntuDiskSpec,
@@ -119,6 +129,12 @@ pub struct UbuntuStartRequest {
     /// 宿主 WHPX 是否在本次启动前被重新确认。未确认时拒绝启动，而不是降级到
     /// TCG：计划里明确要求同架构硬件虚拟化，静默降级会让验收结果失真。
     pub whpx_ready: bool,
+    /// 仅 `Continue` 且用户主动启用 Tools 时，宿主回环监听预分配的固定端口。
+    /// 其余模式必须为 None，保持 `-nic none`。
+    pub tools_host_port: Option<u16>,
+    /// 仅 Continue+Tools 且用户显式选择的 Tools 只读介质记录；引擎会在写许可前
+    /// 重新完整校验文件字节与封存摘要，再作为独立固定只读 CD-ROM 挂载。
+    pub tools_iso: Option<UbuntuToolsMediaSelection>,
 }
 
 /// 启动成功后的证据。每一项都是现场测量或实际生成的值，调用方据此写能力报告。
@@ -134,6 +150,12 @@ pub struct UbuntuStartReport {
     pub iso_sha256: String,
     pub vars_sha256: String,
     pub console_session: u64,
+    /// `Continue` + Tools 的固定宿主回环端口；None 表示本次会话无网络。
+    pub tools_host_port: Option<u16>,
+    /// 本次真正挂载的 Tools 只读 ISO 摘要/版本；None 表示未挂载（不隐式挂载）。
+    pub tools_iso_sha256: Option<String>,
+    pub tools_iso_manifest_sha256: Option<String>,
+    pub tools_iso_version: Option<String>,
     /// 本次会话使用的系统盘（`Trial` 为 None）。
     pub disk: Option<UbuntuDiskInfo>,
 }
@@ -145,8 +167,23 @@ impl UbuntuStartReport {
             Some(disk) => format!("新系统盘 {}（{}）", disk.rel_path, disk.size_label()),
             None => "不挂任何磁盘".to_owned(),
         };
+        let network = match self.tools_host_port {
+            Some(port) => format!(
+                "固定受限 Tools 通道配置（来宾 {} → 宿主 127.0.0.1:{port}；restrict=on 隔离效果待真实来宾验收）",
+                TOOLS_GUEST_ENDPOINT
+            ),
+            None => "无网络".to_owned(),
+        };
+        let tools_media = match (&self.tools_iso_sha256, &self.tools_iso_version) {
+            (Some(sha256), Some(version)) => format!(
+                "；Tools 只读介质 {version}（ISO {}…，清单 {}…，完整校验通过，unsigned 开发未签名；不自动执行/授权）",
+                short_hash(sha256),
+                short_hash(self.tools_iso_manifest_sha256.as_deref().unwrap_or(""))
+            ),
+            _ => "；未挂载 Tools 只读介质".to_owned(),
+        };
         format!(
-            "{}；QEMU {}…；EDK2 {}…；ISO {}…；{}；无网络",
+            "{}；QEMU {}…；EDK2 {}…；ISO {}…；{}；{network}{tools_media}",
             self.mode.label(),
             short_hash(&self.engine_sha256),
             short_hash(&self.vars_sha256),

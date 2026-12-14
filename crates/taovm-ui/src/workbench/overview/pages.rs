@@ -1742,7 +1742,7 @@ impl Workbench {
                     let state = if channel.guest_endpoint_verified {
                         "来宾端点已实测可达"
                     } else {
-                        "来宾端点未验证：需要宿主侧转发到本机回环后使用。"
+                        "来宾端点未验证：需在真实来宾中确认可达后才能使用。"
                     };
                     access_card = access_card
                         .child(hand_copy_block(cx, "来宾端点", endpoint))

@@ -8,6 +8,19 @@ QEMU/EDK2**。主控已在隔离验收环境通过产品 Manager 完成真实 Ub
 全新安装、原盘冷启动、登录与关机，并验证网络断开、系统盘独立与混合输入；
 产品仍不自动检测安装是否完成，也不把系统盘存在等同于“已安装”。
 
+本轮新增（P12/P20 A/C）：新建 Ubuntu x64 的 Tools 默认关闭；用户主动启用 Tools
+与“Ubuntu 受限 Tools 通道”后，只有“从系统盘启动（Continue）”会接入固定受限
+`guestfwd + restrict=on` 的 Tools 通道，并接入领域 `RunSession` 与
+`RunSessionAuthority`。Continue+Tools 还可以显式选择一个由 TaoVM Linux 打包工具
+生成并在每次启动前按当前 schema（schema 2）完整验证通过的 Tools 只读 ISO；只有
+该显式选择存在时，才以 Q35 独立固定盘位 `ide.2` 的只读 CD-ROM 挂载，绝不作为
+引导设备。介质固定为开发未签名（`unsigned/no-signing-certificate`），界面展示
+实际计算的 ISO/清单 SHA-256 与未签名提示；不自动执行介质内容、不自动授权配对。
+试用、安装以及未启用受限通道（或未选择 Tools 介质）的 Continue 仍保持
+`-nic none` 完全断网；未选择时不会隐式挂载任何 Tools 介质。该链路仍要求用户在
+互通页主动开启配对并在来宾终端输入一次性码；真实 QEMU `guestfwd` 行为、固定
+只读光驱挂载与真实 Ubuntu 来宾配对尚未运行验收，代码与离线测试通过不代表可用。
+
 ## 1. 入口与可做/不可做
 
 概览页的 Ubuntu 卡片是唯一动作入口（`WorkbenchBackend::ubuntu_install_status`
@@ -20,7 +33,7 @@ Blocked`，页头、卡片、桌面预览与右键菜单共用同一入口，不
 |---|---|---|
 | 只读试用 | 只读挂载 ISO 启动安装器/试用环境 | 不挂任何磁盘、不接网络 |
 | 安装到新系统盘 | 只读 ISO + 这台机器新建的独立系统盘 | 只在 `disks/system.raw` 创建一次新盘；必须经确认对话框 |
-| 从系统盘启动 | 不挂 ISO，从已有系统盘启动 | 以可写方式独占打开原盘；不清空/不覆盖；启动前由用户确认安装已完成或明确要引导该盘 |
+| 从系统盘启动 | 不挂安装 ISO，从已有系统盘启动；用户主动启用 Tools 时增加固定受限 guestfwd Tools 通道；仅用户显式选择并通过完整校验时以独立只读 CD-ROM 固定盘位挂载 Tools ISO | 以可写方式独占打开原盘；不清空/不覆盖；启动前由用户确认安装已完成或明确要引导该盘；Tools 通道只连本机固定回环端口，仍需真实配对；Tools 光盘不从光盘引导、不自动执行/授权 |
 
 规则：
 
@@ -59,11 +72,45 @@ Blocked`，页头、卡片、桌面预览与右键菜单共用同一入口，不
 - 产品**不删除任何盘或不明文件**；失败留下的空盘保留在原地，供无损重试。
   唯一会删的，是“本次调用刚 `create_new` 出来、设置长度就失败”的 0 字节文件
   （从未交付给任何进程），并在错误里说明。
-- **两个路径都不接网络。** argv 固定 `-nic none`、`-nodefaults`，也不提供
-  共享目录、字符设备、内核/initrd 或宿主路径参数。因此 Ubuntu x64 的配置只
-  接受「断开」网络：新建时保存 NAT 会被拒绝并提示改为断开；旧版本已存成 NAT
-  的记录不改写原值，只在卡片上说明原因，到配置页改为断开即可继续，不需要
-  重装或重建磁盘。
+- **默认保持断网；只有新建且主动启用受限通道的 Ubuntu 在 Continue 接入。**
+  试用与安装的 argv 固定 `-nic none`、`-nodefaults`；Continue 仅在有效配置同时
+  满足 `guest_tools=true` 与 `ubuntu_tools_network=true` 时追加固定
+  `user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev`、
+  指向 `127.0.0.1:<固定端口>` 的单条 chardev 与固定 virtio 网卡；其它情况仍是
+  `-nic none`。新建 Ubuntu x64 的 `MachineSpec::new` 默认 `guest_tools=false`、
+  `ubuntu_tools_network=false`；向导中主动启用 Tools 会同时开启受限通道。旧记录
+  没有 `ubuntu_tools_network` 字段，反序列化为 `false`：即使旧向导保存了
+  `guest_tools=true`，升级后也不会静默接入网络；配置页新增“Ubuntu 受限 Tools
+  通道”显式开关供用户主动启用；领域不变量要求开启通道必须同时开启 Tools，
+  关闭 Tools 时同步清除通道位，且 Tools 关闭时配置页禁止仅打开通道（旧记录
+  的 Tools 文案也会区分“Tools 已启用但受限通道未启用”）。任何路径都不提供
+  `hostfwd`、NAT 外网、共享目录、内核/initrd 或宿主任意路径参数。因此 Ubuntu x64
+  的配置只接受「断开」网络：新建时保存 NAT 会被拒绝并提示改为断开；旧版本已存成
+  NAT 的记录不改写原值，只在卡片上说明原因，到配置页改为断开即可继续。
+  该受限通道的真实 `guestfwd` 语义与外网/其它宿主服务阻断需由主控隔离探针与真实
+  来宾验收确认，未验证前不对外宣告可用；界面文案只说明当前配置，不写“已阻断”。
+- **Tools 只读 ISO 必须用户显式选择并完整校验，绝不隐式挂载。** 卡片提供
+  “选择/更换 Tools ISO…、移除选择、取消校验”；文件选择器取消不改变已有选择。
+  仅接受普通、非链接的 `.iso` 及其旁挂 `.sha256`，由共享校验库
+  `taovm-linux-media`（与 `cargo xtask linux-media verify` 同一实现）按当前
+  manifest schema 2 完整验证 PVD/Rock Ridge、固定文件集合、SHA256SUMS、ELF 动态
+  运行时、模板无秘密字段与固定未签名状态；不凭文件名/卷标/清单自称身份放行。
+  只有完整校验通过且未取消才写入本机选择记录
+  `<machine>/ubuntu/tools-media.json`（按机器隔离，不复制 ISO）；失败/取消保留旧
+  选择，同一台机器启动中或会话活动/未确认时拒绝修改，不结束任何进程。
+  **目录身份与写入权限在检查到写入全程复核：** 选择/移除/状态入口通过 DataRoot
+  的 `verify_machine_dir` 要求机器目录是真实目录且 `.taovm-machine` marker 属于
+  本机 UUID，拒绝符号链接/junction、外来目录与被替换目录；`tools_media` 层自身
+  也检查机器目录与 `ubuntu` 子目录均为真实目录链。长 ISO 哈希拆成准备与提交，
+  提交前再次核对取消、启动中/活动状态、目录 marker 与记录位，绝不顺着链接写入
+  或删除数据根之外；Tools 介质锁按机器隔离，一台机器哈希不阻塞其他机器。
+  记录位损坏为文件/目录链接时，只有“移除选择”入口可安全删除链接本身且不跟随
+  目标；损坏为普通目录/特殊文件时既不能覆盖也不递归删除，不显示必失败的按钮，
+  普通损坏 JSON 文件可重新选择或移除。移除只删本机选择记录，不删除用户 ISO，
+  不影响其他机器。记录损坏只提示在 Tools 介质区，不阻断试用/安装/断网 Continue。
+  普通断网 Continue、试用/安装不读取/不挂载该选择；只有 Continue+Tools 且存在
+  选择时，管理器在启动前再按记录摘要完整复核当前字节，变化/缺失/未签名状态不符
+  一律拒绝启动（不静默卸载或信任缓存）。
 - 卡片不出现内部阶段代号，也不复用 macOS 恢复链的术语（“介质回执”“恢复”
   “首启”“设置助理”等）；没有右栏时也不会写“右侧”。
 
@@ -93,14 +140,20 @@ Blocked`，页头、卡片、桌面预览与右键菜单共用同一入口，不
    沿用（不写入、不截断）。
 6. **文件身份**：在 argv 生成前用 `same-file` 比较 ISO 与系统盘的真实文件身份
    （卷序号 + 文件索引），拒绝同一文件、同一文件的两个路径、硬链接；系统盘必须
-   位于本机 `disks/`，ISO 不得位于机器目录内。字符串白名单再严也可能被链接绕过，
-   所以这一步独立存在。
-7. **spawn 意图与暂停启动**：真正调用 spawn 前把 `spawn_intent=true` 写回许可
+   位于本机 `disks/`，安装/Tools ISO 不得位于机器目录内。Tools 只读介质还要与
+   系统盘做同样的真实文件身份比较。字符串白名单再严也可能被链接绕过，所以这一步
+   独立存在。
+7. **Tools 只读介质（仅 Continue+Tools 且用户显式选择）**：读取本机选择记录后，
+   在写许可/建盘前按 schema 2 完整校验 ISO 当前字节，并逐项比对选择时封存的 ISO
+   摘要/大小、清单摘要、版本、schema 与 `unsigned/no-signing-certificate`；任何
+   不一致、缺失或取消都拒绝启动并保留原记录。未选择记录时不挂载任何 Tools 介质，
+   保留原受限网络路径。
+8. **spawn 意图与暂停启动**：真正调用 spawn 前把 `spawn_intent=true` 写回许可
    （原子替换）。QEMU argv 固定带 `-S`，进程先停在复位状态；QMP 握手完成后
    先把 `guest_started=true` 写入许可（写失败则不发送 `cont`），再发送 `cont`
    并用 `query-status` 确认运行。这样“已 spawn 但未写 cont 意图”就能证明来宾
    没有执行过，而不是只凭 QMP 失败猜测空盘。
-8. **宿主**：与 macOS 引擎同一实现（`probe_host_facts`）做一次 WHPX 临时空分区
+9. **宿主**：与 macOS 引擎同一实现（`probe_host_facts`）做一次 WHPX 临时空分区
    自检与提交内存检查；未通过时明确拒绝，不降级到纯软件模拟。
 
 ## 3. QEMU 参数（固定模板 + 白名单校验）
@@ -119,16 +172,47 @@ Blocked`，页头、卡片、桌面预览与右键菜单共用同一入口，不
 -device VGA,id=ubuntu-console
 ```
 
-“从系统盘启动”只把 `-boot` 换成 `order=c` 并去掉 CD 两行；磁盘始终固定在
+“从系统盘启动”只把 `-boot` 换成 `order=c` 并去掉安装 CD 两行；磁盘始终固定在
 `ide.0`，安装介质固定在 `ide.1`，因此安装后继续启动保持同一磁盘拓扑。Q35 的
-IDE 每个 bus 只有一个 unit，不能依赖自动分配。生成后会按白名单再
+IDE 每个 bus 只有一个 unit，不能依赖自动分配。若该机器已主动启用 Tools，
+Continue 的固定差异是去掉 `-nic none`，加入
+
+```text
+-netdev user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev
+-chardev socket,id=ubuntu-tools-chardev,host=127.0.0.1,port=<固定宿主端口>,reconnect-ms=1000
+-device virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=
+```
+
+若用户另外显式选择并通过校验 Tools 只读 ISO，再加入独立固定只读 CD-ROM（仅
+Continue+Tools，与系统盘 `ide.0`、安装介质 `ide.1` 分开，绝不作为引导设备）：
+
+```text
+-drive file=<tools.iso>,media=cdrom,format=raw,readonly=on,if=none,id=tools-cd0
+-device ide-cd,bus=ide.2,unit=0,drive=tools-cd0
+```
+
+启动顺序固定仍为 `-boot order=c`，Tools CD 设备字符串不允许 `bootindex`；白名单
+拒绝把 Tools 介质改成磁盘角色、换到其它总线、去只读或修改启动顺序。未选择
+Tools ISO 时上述两行完全不出现（不隐式挂载），试用/安装也不接受 `tools_iso`。
+
+其中 `<固定宿主端口>` 由宿主 `GuestChannelService` 在启动前预绑定并持久化
+（只绑 `127.0.0.1`，避开这台机器配置的端口转发；预绑定监听尚未安装宿主权威与
+配对窗口）；不允许 `hostfwd`、别的 guestfwd 地址/端口、别的 chardev 主机或重放
+任意网络参数。固定 virtio 网卡使用固定 MAC 保持来宾硬件身份稳定，空 `romfile=`
+显式禁用网卡与网络启动 ROM（不引用 `pxe-virtio.rom`/`efi-virtio.rom`，不引入
+外部固件）；默认 Linux x64 配置仍是「断开」网络，只有主动启用受限通道的 Continue
+才带这张网卡。生成后会按白名单再
 解析一遍，并且**按文件角色**校验，而不是只看出现过哪些参数：
 
 - `<runtime>/firmware/edk2-code.fd` 只能是 `pflash,unit=0,readonly=on`；
 - 本机 vars 只能是 `pflash,unit=1` 且可写；
-- ISO 只能是 `media=cdrom,readonly=on,if=none,id=cd0`（只读光驱）；
+- 安装/试用 ISO 只能是 `media=cdrom,readonly=on,if=none,id=cd0`（只读光驱）；
+- Tools ISO 只能是 `media=cdrom,readonly=on,if=none,id=tools-cd0` 与固定设备
+  `ide-cd,bus=ide.2,unit=0,drive=tools-cd0`（独立固定只读槽位，不从光盘引导）；
 - 系统盘只能是 `if=none,id=disk0` 且可写、不得为光驱或只读；
-- 未列出的开关（`-kernel`、`-chardev`、`-virtfs`、`-netdev`、`-append` 等）一律拒绝；
+- 未列出的开关（`-kernel`、`-virtfs`、`-append` 等）一律拒绝；`-netdev`/
+  `-chardev` 只在 Continue+Tools 固定模板中按精确取值接受，其它模式或任一项取值
+  被改动（例如去掉 `restrict=on`、改宿主地址/端口、追加 `hostfwd`）立即拒绝；
 - 同一文件被声明成多个角色（例如把 ISO 改成 `id=disk0`）、重复挂载、重复键、
   光驱/硬盘设备与角色不匹配、缺少某个角色，全部拒绝；
 - `-L` 只能等于受信运行时的 `qemu/share`；`-qmp` 只能是 `stdio`。
@@ -147,10 +231,38 @@ IDE 每个 bus 只有一个 unit，不能依赖自动分配。生成后会按白
 - 停止顺序：`system_powerdown` → 宽限 45 s → `quit` → 宽限 5 s → 按 `Child`
   句柄终止。只有真正拿到退出事实才写 `Exited`；未确认回收时保留 `Running`
   许可与 PID，界面显示“需要确认”。
+- **Continue+Tools 的领域与授权接线：** 管理器只在 `Continue` 且有效投影配置
+  同时满足 `guest_tools && ubuntu_tools_network` 时先预绑定固定端口、在领域
+  预留 `Starting` 会话代次，再以同一代次启动引擎。启动前会先把 `pending` 变更
+  投影为实际启动配置（CPU/内存/Tools/通道等），引擎参数与领域 `confirm_running`
+  提交的内容一致；待生效关闭 Tools/通道时这次 Continue 不再接入网络。
+  所有 Ubuntu 启动模式（含断网 Continue/试用/安装）在进程内持有“正在启动”标记，
+  使并发 `ubuntu_status`、`observe_machine`、`recover_machine` 不会把启动中误报为
+  已停止、把预留的领域 `Starting` 当作重开遗留或用磁盘旧许可提前结算；启动期间
+  配置/放弃待生效写入全部被拒绝。确认与启动成功提交时只提交仍与当前 pending
+  完全相同的启动快照项：已放弃、被立即生效新配置覆盖或改写的旧 pending 不会写回
+  spec 覆盖新值/复活；并发新增的待生效项保留到下一次启动。不创建领域会话的
+  试用/安装/断网 Continue 在引擎成功启动后也按同一规则提交快照，避免提交丢失或
+  界面与实际配置不一致。
+  引擎真实启动成功后先 `RunSessionAuthority::confirm_live`，再把领域会话写成
+  `Running`（`RunSession` 已验证），随后用同一端口启动/接管宿主配对监听；配对
+  仍必须由用户在互通页点击开始并在来宾终端输入一次性码，不注入秘密、不自动
+  批准。暂停/继续同步领域 `Paused/Running`。监督线程进入正常关机、用户停止、
+  崩溃或未确认回收时，通过终态桥先废止授权、关闭该代次通道，再把领域结算为
+  `Stopped/Crashed`（未确认回收为 `Unknown`）；停止/放弃路径做同样兜底并释放
+  预绑定端口。启动确认/接线失败时只有 `engine.stop` 取得确认退出才写
+  `Stopped/Crashed`，未确认回收写 `Unknown` 并保留终态登记等待后续回调，不伪造
+  已关机。试用/安装与未启用受限通道的 Continue 不写领域会话，也不触发授权。
+  端口监听在启动失败/取消时立即释放，恢复后重开沿用持久固定端口。
 - 许可文件 `<machine>/ubuntu/session.json` 记录：许可 id、模式、阶段、PID、
-  进程启动时间、`spawn_intent`、argv 指纹、QEMU 摘要、ISO 摘要、vars 摘要、
-  运行时清单摘要、运行时相对路径、系统盘相对路径与容量、退出原因与备注。
-  绝对路径不落盘。
+  进程启动时间、`spawn_intent`、argv 指纹、QEMU 摘要、安装 ISO 摘要（可选）、
+  Tools 只读介质 ISO/清单摘要与版本（可选）、vars 摘要、运行时清单摘要、运行
+  时相对路径、系统盘相对路径与容量、退出原因与备注。绝对路径不落盘。固定宿主
+  端口本身由宿主通道安全存储保存，不写入 QEMU 许可。Tools 选择路径只保存在本机
+  `ubuntu/tools-media.json`，不复制 ISO，不含任何配对秘密或授权。
+- 工具只读介质选择与运行会话分离：移除选择/更换不会结束正在运行的 QEMU（运行中
+  直接拒绝修改）；关机/重启后选择记录仍在，但下次 Continue 必须重新完整校验，
+  失效即拒绝，撤销配对仍走互通页现有运行时撤销与终态清理路径。
 - **启动时间是可选字段，缺省不等于已退出。** 刚 spawn 的子进程可能读不到启动
   时间；许可会重试读取（约 1 秒），仍读不到就保留 `None`，并在备注里写明。此后
   任何“跨进程对账”都把这种许可归为“身份未知”，只观察、不开第二个实例。
@@ -213,6 +325,15 @@ P21b/P21c 的停机快照会复制系统盘，P20c 的 Ubuntu 会话会写系统
   `abandon_blocker`。判定不允许时卡片只显示原因（例如“该 PID 仍存在且无法证明
   是当初的 QEMU；先结束该进程”），不显示按钮；该进程结束后刷新会自动结算，
   不需要放弃。
+- **重开后的领域对账与恢复：** 管理器重开把活动领域会话置为 `Unknown`；
+  `ubuntu_status`、`observe_machine`、`recover_machine`、`abandon_unconfirmed_run`
+  会按 Ubuntu 持久化许可与进程身份对账。已确认进程不在（`Exited`）时结算为
+  `Stopped/Crashed` 并清理授权/通道；`Unverified` 保持 `Unknown` 不伪造退出；
+  没有许可的 `Starting/Unknown` 只有预留没有进程，按未启动回滚 `Stopped`。
+  用户确认进程已不在后可通过“标记结束”或放弃入口写入 `ExplicitAbandon` 并结算
+  领域 `Stopped`。重开后只能观察的 adopted 许可没有控制句柄，不显示必失败的
+  停止/暂停/继续按钮；卡片“标记结束”条件覆盖领域 `Unknown/Starting` 且无活动
+  内存会话的情况。
 - **系统盘归属（`DiskProvenance`）**：只看许可里的 `disk_prior` 与本次尝试的
   阶段，不凭路径/长度推断：
   `Unused` → 可无损重试；`PossiblyUsed` → 可尝试从该盘启动观察，但不重装、不覆盖；
@@ -233,43 +354,65 @@ P21b/P21c 的停机快照会复制系统盘，P20c 的 Ubuntu 会话会写系统
 - 页头主动作按归一入口变化：`ReadyToBoot` 是主按钮“从系统盘启动”；
   `ReadyToInstall` 只打开安装卡片（确认对话框在卡内）；`ReadyToTrial` 直接开始
   只读试用；活动会话先提供“打开控制台”（运行中仍可在卡片/预览监控、暂停/继续/停止）。
+- Ubuntu 卡片新增 Tools 只读介质区：显示已选文件名/版本/schema/字节数、完整
+  ISO SHA-256 与清单 SHA-256、`unsigned / no-signing-certificate` 开发未签名状态、
+  选择时完整校验与每次启动前复核说明，以及“不从光盘引导/不自动执行/不自动
+  授权”提示；提供选择/更换、移除与取消校验按钮，并说明未启用通道或未选择时不会
+  隐式挂载。Continue 确认框同步说明本次是否会挂载 Tools CD 与仍需手动运行/配对。
 - 安装与从系统盘启动都保留显式确认；确认文案不把盘称为“已安装”，
   盘内容未知时说明只会尝试引导、不会覆盖。
 - 安装说明固定为“安装由你在 Ubuntu 安装器中完成；完成后由你选择从系统盘启动”。
 - “标记结束”只在后端判定会成功时出现；否则显示具体原因（例如“该 PID 仍存在且
   无法证明是当初的 QEMU”）。盘内容未知时，“从系统盘启动”旁会说明只会尝试引导。
-- Ubuntu 会话不写领域生命周期（它不属于 `MachineService` 的启停用例），因此侧栏与信息栏
-  只在**当前选中机器**上叠加显示“运行中 · 安装会话 / 已暂停 · 安装会话”。切到另一台机器
-  后，前一台的会话仍在运行但侧栏不再标注；重新选中它时卡片与侧栏恢复真实状态。
-  这是本轮已知的显示局限，不建议把侧栏文字当作多机运行总览。
+- 试用/安装仍不写领域生命周期；侧栏只在领域尚未反映活动会话时叠加显示
+  “运行中 · Ubuntu 会话 / 已暂停 · Ubuntu 会话”。Continue+Tools 已写领域
+  `Running/Paused`，侧栏直接使用领域状态，不再叠加或误称为安装会话。切到另一台
+  机器后，前一台的试用/安装会话仍在运行但侧栏不再标注；重新选中它时卡片与侧栏
+  恢复真实状态。Ubuntu 卡片增加 Tools 状态行与“Ubuntu 受限 Tools 通道”独立
+  开关；从系统盘启动确认框在启用时说明按固定 guestfwd/restrict=on 配置接线且
+  隔离效果仍待真实来宾验收，未启用时说明继续断网。互通页的来宾端点只在同时启用
+  Tools 与受限通道且存在监听端口时显示固定 `10.0.2.100:47823`，并保持“未验证”。
 
 ## 7. 本轮运行过的检查
 
-与 candidate13 三方整合后只跑离线定向测试，未执行全量 CI（由主控执行）：
+P12/P20 A/C 本轮在隔离副本只跑离线定向测试（不运行真实 QEMU/GUI、不联网）：
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets --offline -- -D warnings`
-- `cargo check --workspace --all-targets --offline`
-- `cargo xtask architecture`
-- `cargo test -p taovm-install --offline`：202 项通过、3 项真实夹具默认忽略。Ubuntu
-  部分覆盖：身份判定矩阵（缺启动时间 → 未知）；活 PID + 缺启动时间 → 不写退出、
-  拒绝第二次启动与放弃；空盘继续启动拒绝且盘字节不变；盘决定矩阵（新建/沿用/
-  容量不同拒绝）；Q35 磁盘/光盘独立 bus 与 `-S` 白名单、三模式拓扑一致；暂停态
-  失败后可证明未运行并复用同一块自有盘；cont 失败清历史 PID 且盘保持 Used；
-  `qemu_fixture` 按当前 profile 的稳定 example 路径解析（不扫描旧 deps 缓存）；
-  引擎 stderr 脱敏（括号/冒号路径、已知根残留、320 字截断）与失败摘要；ISO 伪装硬
-  盘、去除只读、同文件双角色、缺介质/设备、重复设备、未知 `-drive` 键全部拒绝；
-  文件身份闸门（硬链接/同路径/机器内 ISO/旁路盘）；机锁竞争拒绝且释放后可启动；
-  意图写入失败时零盘创建；崩溃窗口（未写 spawn 意图）可标记结束且盘仍可证明未用；
-  Continue 失败不得把已用盘降级成空盘；无 PID 且有同映像进程时预判拒绝。
-- `cargo test -p taovm-manager --lib --offline`：237 项通过、1 项真实 preview.3 忽略
-  （新增：盘可重试/已使用/来历不明三态、放弃能力在身份未知时隐藏、同卷互斥与
-  旧登记自动回收、未结算 Ubuntu 许可拦住快照源、每机 OS 锁互斥；状态摘要带
-  脱敏引擎原因）。
-- `cargo test -p taovm-ui --lib --offline`：177 项通过（含已有系统盘优先启动、
-  不列安装动作/动作顺序与确认边界回归）。
-- 其余定向：application 206、control 63、images 117、cli 9、mcp 12（含外部 CLI/MCP
-  链路）。
+- `cargo check --locked --offline -j 2 --workspace --all-targets` 通过。
+- `cargo test --locked --offline -j 2 -p taovm-linux-media`：10 项通过（共享
+  schema 2 完整校验、PVD/Rock Ridge、ELF/glibc、模板严格契约、未签名状态、
+  取消独立错误与篡改拒绝）。
+- `cargo test --locked --offline -j 2 -p xtask`：72 项通过（architecture/ci/
+  windows-package；Linux 介质测试随共享库迁移）。
+- `cargo test --locked --offline -j 2 -p taovm-install --lib`：222 项通过、3 项
+  既有真实夹具默认忽略；含固定 Tools 网络模板/白名单拒绝/显式代次/终态观察者/
+  Continue+Tools 证据、Tools ISO 选择/启动前复核/取消/移除/机器隔离/篡改/损坏
+  记录、固定独立只读 `ide.2` CD 槽位与禁止光盘引导回归。
+- `cargo test --locked --offline -j 2 -p taovm-guest-host --lib`：70 项通过，
+  含预绑定监听未授权、start 接管同端口、释放后端口可重绑回归。
+- `cargo test --locked --offline -j 2 -p taovm-tools --bins`：71 项通过，含
+  `ubuntu_guestfwd` 固定别名/端口拒绝回归。
+- `cargo test --locked --offline -j 2 -p taovm-application --lib`：283 项通过，
+  含 Ubuntu 端点固定且未验证、旧记录 guest_tools=true 不覆写端点、
+  `UbuntuToolsMediaView` 保守默认回归。
+- `cargo test --locked --offline -j 2 -p taovm-manager --lib`：367 项通过、1 项既有
+  忽略；新增 Tools 只读介质按机器隔离/摘要与未签名展示/清除只删记录/损坏记录
+  提示/启动中拒绝修改回归；启动标记覆盖断网启动并阻止旧许可提前结算/配置写入、
+  启动快照只提交仍与 pending 相同的项（不覆盖/复活已放弃项）、断网启动提交快照、
+  无领域会话运行中观测不误报 Stopped 回归保持；
+  `cargo test --locked --offline -j 2 -p taovm-domain --lib`：88 项通过（含旧记录
+  缺通道位默认 false、通道位必须同时启用 Tools）。
+- `cargo test --locked --offline -j 2 -p taovm-ui --lib`：224 项通过（含 Continue+
+  Tools 介质说明的未签名/只读/不自动执行/不自动授权/未选择不隐式挂载回归，以及
+  旧机器确认文案区分 Tools 已启用但受限通道未启用回归）；
+  `cargo fmt --all -- --check` 与 `cargo clippy --locked --offline -j 2 --workspace
+  --all-targets -- -D warnings`、`cargo xtask architecture` 通过。
+
+此前基线记录（主控/前轮）：`cargo fmt --all -- --check`、
+`cargo clippy --workspace --all-targets --offline -- -D warnings`、
+`cargo xtask architecture`、各包定向测试与真实 Ubuntu 安装/冷启动验收。
+
+真实 QEMU 参数探针与真实 Ubuntu 来宾的 Tools 配对/清理未在本轮运行，必须由主控
+另行审查运行；不把本轮离线通过说成实机可用。
 
 主控已在独立副本用真实 Ubuntu 24.04.5 Server amd64 官方 ISO 完成 Manager 只读
 试用（2 核 4 GiB、WHPX、`-nic none`、无系统盘；145 s 内 609 帧，语言页可见；
@@ -288,13 +431,16 @@ P21b/P21c 的停机快照会复制系统盘，P20c 的 Ubuntu 会话会写系统
 - 安装器在 45 s 宽限内是否总能正常退出；安装中对 IDE 磁盘的写入性能。
 - 控制台画面与来宾实际显示是否一致（沿用 P10 未验证项：`screencap` 单帧不是
   原生桌面采集）。
-- 安装后的网络、Tools 互通与持久化启动顺序仍未覆盖；本轮两种路径都不接网络。
-- P12/P20 任务 B 的 Linux Tools 只读介质由 `packaging/linux/` 独立提供（确定性
-  ISO 9660/Rock Ridge、`manifest.json`、`SHA256SUMS` 与离线校验）；本轮保留旧产物，
-  在新目录 `target/linux-media-v5` 用真实交叉编译 ELF 生成并校验介质（schema 2、
-  runtime/GLIBC 要求与固定端点 `10.0.2.100:47823`），但本引擎尚未接入第二只
-  只读光驱、`ubuntu_guestfwd` 固定网络模板或 Linux keyring 配对流程，详见
-  [Linux Tools 与只读介质](LinuxTools与只读介质.md)。
+- 安装后的网络、Tools 互通与持久化启动顺序仍未覆盖；普通断网 Continue、试用与安装
+  不接网络也不挂载 Tools 介质。
+- P12/P20 Linux Tools 只读介质由共享库 `crates/taovm-linux-media`（xtask 与
+  产品启动共用同一 schema 2 完整校验）及 `cargo xtask linux-media` 提供；
+  详见 [Linux Tools 与只读介质](LinuxTools与只读介质.md)。
+- Ubuntu Continue+Tools 固定 `guestfwd + restrict=on` 与只读介质挂载仅通过参数白名单、
+  预绑定端口时序、领域授权与合成/回环回归。真实 QEMU 是否接受 `guestfwd/restrict/
+  ipv6=off/channel` 与固定只读光驱组合、是否只通指定宿主回环端口并阻断外网/LAN/其它
+  宿主服务、真实 Ubuntu 来宾能否挂载 Rock Ridge、经该端点完成 TLS 配对与 `guest_exec`、
+  关机/重启后监听与授权是否清理干净，均未实测；验收探针与真实来宾验证由主控独立进行。
 - 删除这台机器或系统盘的产品动作（当前不提供，避免误删用户数据）。
 - 同卷互斥在多进程、多窗口与下载并发下的实机时序；离线回归只覆盖“下载阻断
   Ubuntu 启动”与“旧登记自动回收”；“有活动会话时阻断下载”依赖真实会话，未在

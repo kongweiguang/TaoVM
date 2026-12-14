@@ -157,7 +157,8 @@ enum PeerTransport {
     Loopback,
     /// 回环或 Stambha NAT 固定别名 `10.0.2.2`。
     StambhaNat,
-    /// 回环或 Ubuntu guestfwd 固定端点 `10.0.2.100:47823`。
+    /// 回环或 Ubuntu Continue 固定 guestfwd 端点 `10.0.2.100:47823`。
+    /// 只允许这单个固定端点，不能用于普通 NAT 或任意主机地址。
     UbuntuGuestfwd,
 }
 
@@ -2671,30 +2672,32 @@ fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAdd
     if peer.ip().is_loopback() {
         return Ok(peer);
     }
-    if transport == PeerTransport::UbuntuGuestfwd {
-        if let std::net::IpAddr::V4(address) = peer.ip()
-            && address.octets() == UBUNTU_GUESTFWD_HOST_ALIAS
-            && peer.port() == UBUNTU_GUESTFWD_PORT
-        {
-            return Ok(peer);
+    match transport {
+        PeerTransport::StambhaNat => {
+            if let std::net::IpAddr::V4(address) = peer.ip()
+                && address.octets() == STAMBHA_HOST_ALIAS
+            {
+                return Ok(peer);
+            }
+            Err(ProtocolError::InvalidInput {
+                reason: "stambha_nat only permits the fixed alias 10.0.2.2",
+            })
         }
-        return Err(ProtocolError::InvalidInput {
-            reason: "ubuntu_guestfwd only permits 10.0.2.100:47823",
-        });
-    }
-    if transport == PeerTransport::StambhaNat {
-        if let std::net::IpAddr::V4(address) = peer.ip()
-            && address.octets() == STAMBHA_HOST_ALIAS
-        {
-            return Ok(peer);
+        PeerTransport::UbuntuGuestfwd => {
+            if let std::net::IpAddr::V4(address) = peer.ip()
+                && address.octets() == UBUNTU_GUESTFWD_HOST_ALIAS
+                && peer.port() == UBUNTU_GUESTFWD_PORT
+            {
+                return Ok(peer);
+            }
+            Err(ProtocolError::InvalidInput {
+                reason: "ubuntu_guestfwd only permits the fixed endpoint 10.0.2.100:47823",
+            })
         }
-        return Err(ProtocolError::InvalidInput {
-            reason: "stambha_nat only permits the fixed alias 10.0.2.2",
-        });
+        PeerTransport::Loopback => Err(ProtocolError::InvalidInput {
+            reason: "peer must be a loopback address",
+        }),
     }
-    Err(ProtocolError::InvalidInput {
-        reason: "peer must be a loopback address",
-    })
 }
 
 /// 把平台存储打开错误映射成稳定的工具错误。
@@ -2999,6 +3002,32 @@ mod tests {
         value["peer_transport"] = serde_json::Value::String("stambha_nat".to_owned());
         let parsed: CommandConfig = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.peer_transport, PeerTransport::StambhaNat);
+        let mut value = config_json();
+        value["peer_transport"] = serde_json::Value::String("ubuntu_guestfwd".to_owned());
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.peer_transport, PeerTransport::UbuntuGuestfwd);
+    }
+
+    /// Ubuntu guestfwd 只允许固定别名与固定端口；不能借它访问普通 NAT 或其它宿主服务。
+    #[test]
+    fn ubuntu_guestfwd_only_permits_the_fixed_alias_and_port() {
+        let allowed = parse_peer("10.0.2.100:47823", PeerTransport::UbuntuGuestfwd).unwrap();
+        assert_eq!(allowed.to_string(), "10.0.2.100:47823");
+        assert!(parse_peer("127.0.0.1:54321", PeerTransport::UbuntuGuestfwd).is_ok());
+        assert!(parse_peer("[::1]:54321", PeerTransport::UbuntuGuestfwd).is_ok());
+        for denied in [
+            "10.0.2.100:47824",
+            "10.0.2.101:47823",
+            "10.0.2.2:47823",
+            "10.0.2.2:54321",
+            "192.168.1.10:47823",
+            "0.0.0.0:47823",
+        ] {
+            assert!(
+                parse_peer(denied, PeerTransport::UbuntuGuestfwd).is_err(),
+                "{denied} must be rejected"
+            );
+        }
     }
 
     /// Stambha NAT 只开放 `10.0.2.2`；其他地址一律拒绝，不做探测或回退。

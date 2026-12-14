@@ -59,7 +59,11 @@
   并写入本机受保护状态；之后停止/重启/换代都复用同一端口，且永不与这台机器已配置的
   宿主端口转发抢同一端口（启动时作为避让列表）。端口被其他进程占用时返回
   `listener_port_in_use`，不换端口、不信任占用者；显式“重置通道端口”才会重新选取。
-  监听永远只绑回环。
+  监听永远只绑回环。Ubuntu Continue+Tools 因 QEMU argv 必须在启动前确定端口，会在
+  `prepare_listener` 时预绑定并持久化同一固定端口（只监听 127.0.0.1、尚未授权、
+  不可配对），QEMU 启动确认后由 `start` 接管；启动失败/取消由
+  `release_prepared_listener` 释放。此时该端口由本机环境固定使用，不再等待“首次配对”
+  才选端口；实例重置/预绑定未释放时重置端口会按“需先停止”拒绝。
 - 同一机器新会话取代旧会话；并发超限 `busy`。
 
 ## 3. 前置条件
@@ -73,11 +77,14 @@
   - `stambha_nat`：额外只允许 **`10.0.2.2`** 这一固定别名（Stambha 用户态 NAT 中映射到
     宿主的地址），端口必须非 0；其他 `10.0.2.x`、局域网、公网、`0.0.0.0`、`[::]` 一律拒绝。
     不提供地址扫描或自动发现。
-  - `ubuntu_guestfwd`：额外只允许固定端点 **`10.0.2.100:47823`**（以及回环）；
+  - `ubuntu_guestfwd`：Ubuntu Continue+Tools 的固定 guestfwd 入口，只额外允许
+    **`10.0.2.100:47823`**（地址与端口都必须完全一致；回环仍可用于本机定向测试）；
     旧 `guestfwd` 名称、端口不符、`10.0.2.2`、其他 `10.0.2.x`、局域网/公网/未指定
-    地址一律拒绝。该端点与任务 A 启动模板同步，**QEMU `guestfwd + restrict=on` 组合、
-    固定端口时序与真实可达性均未验证**，不得据此宣称 Linux 来宾网络可用。
-  - `10.0.2.2` 能否真正到达宿主回环端口属于平台事实，**未在本轮验证**（见 §11）。
+    地址或默认模式一律拒绝。该端点与启动模板同步，**QEMU `guestfwd + restrict=on`
+    组合、固定端口时序与真实可达性均未验证**，不得据此宣称 Linux 来宾网络可用。
+  - `10.0.2.2` 与 `10.0.2.100:47823` 能否真正到达宿主回环端口属于平台事实，
+    **未在本轮验证**（见 §11）；`ubuntu_guestfwd` 必须由宿主固定 guestfwd 参数配套，
+    不能在普通 NAT 下使用。
 - 宿主持久身份：Windows DPAPI（用户范围）、macOS 登录 Keychain 或 Linux 内核用户
   keyring 的 TaoVM 专用槽位；由 `taovm-secure-store` 提供，宿主适配器与来宾工具
   共用同一实现。Linux 只操作 TaoVM 命名空间下的专用 `user` key，不读取密码、
@@ -453,7 +460,54 @@ GuestChannelService::new(settings, store_factory)      // 不绑定端口、不�
   目标 UUID、运行证明/续接请求与代次判断；续接不绕过注册表、撤销或用户批准，
   也不存在“靠固定端口复用旧凭据”的路径。
 
-### 7.1 引擎 → manager 的存活事实与秘密签发（P12e）
+### 7.1 Ubuntu Continue 的固定受限 Tools 接线（P12/P20 A）
+
+- **范围**：仅 Linux x86_64、`Continue` 且有效投影配置同时满足
+  `guest_tools=true` 与 `ubuntu_tools_network=true`。新建 Ubuntu x64 两个开关
+  默认关闭，必须由用户在向导或配置页主动启用；旧记录没有 `ubuntu_tools_network`
+  字段，反序列化为 false，即使旧 `guest_tools=true` 也不会静默接入。试用/安装与
+  `guest_tools=false` 或通道位为 false 的 Continue 仍 `-nic none`，不写领域会话
+  也不确认授权。
+- **固定网络**：QEMU 只允许固定模板
+  `-netdev user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev`、
+  `-chardev socket,id=ubuntu-tools-chardev,host=127.0.0.1,port=<宿主固定端口>,reconnect-ms=1000`
+  与固定 `virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=`；
+  固定 MAC 保持来宾硬件身份稳定，空 `romfile=` 禁用网卡启动 ROM（无需网络启动，
+  不依赖 `efi-virtio.rom` 等外部固件）。白名单拒绝任何 hostfwd/其它地址/其它
+  端口/额外设备，不允许用户透传。来宾端配置使用
+  `peer_transport: "ubuntu_guestfwd"`，只接受 `10.0.2.100:47823`（或回环测试）。
+  宿主接口 `guest_endpoint` 对这类机器返回同一固定端点，`guest_endpoint_verified`
+  保持 false，直到真实来宾验收。
+- **待生效与失败/重开收敛**：启动前原子读取 `pending` 投影与快照，引擎参数与
+  领域确认只提交仍与当前 pending 相同的这份启动快照（被放弃/被新配置覆盖的旧
+  快照项跳过，不覆盖或复活）；所有 Ubuntu 启动模式在启动期间持有“正在启动”
+  标记，Manager 拒绝配置/放弃待生效写入，并发刷新/观测/恢复不误判启动中；其它
+  入口新增 pending 保留到下一次启动。不创建领域会话的试用/安装/断网 Continue
+  成功后也按同一规则提交快照，不再永久保留旧 pending。启动确认或监听
+  接线失败时，只有引擎确认退出才写 `Stopped/Crashed`，未确认回收写 `Unknown`
+  且保留终态登记，避免伪造已关机。进程内“正在启动”标记使并发刷新/观测/恢复
+  不把预留 `Starting` 当作重开遗留或拿旧许可提前结算。重开后领域 `Unknown` 按
+  Ubuntu 持久化许可对账：进程不在则结算 `Stopped/Crashed`，身份未知保持
+  `Unknown`；`observe_machine` / `recover_machine` / `abandon_unconfirmed_run`
+  均覆盖 Ubuntu 路径，“标记结束”在无控制句柄且许可允许时可用；没有领域会话的
+  试用/安装/旧 Continue 若引擎报告运行中，通用观测/恢复返回未确认错误而不再
+  误报领域 `Stopped`。领域不变量强制 `ubuntu_tools_network => guest_tools`。
+- **同一启动/关闭路径**：管理器在启动前预绑定并持久化固定端口、领域预留 Starting
+  代次；引擎用预留代次启动（编号一致）。真实启动成功后先
+  `RunSessionAuthority::confirm_live`，再记录领域 `Running` 与已验证 `RunSession`，
+  然后 `ensure_listening` 接管同一端口（不开启配对窗口；为同代次代理恢复/续接
+  可在内存中签发本次运行秘密，但不授予新设备、不产生配对码）。用户点击
+  “开始配对”仍走既有 `begin_pairing` 现场生成配对码；批准/续接/撤销不变。
+  监督线程进入自然关机/停止/崩溃/未确认回收时由终态桥先 `terminate`、关闭该代次
+  通道并结算领域 `Stopped/Crashed`（未确认回收为 `Unknown`）；停止/放弃路径兜底
+  同样释放固定端口。领域尚未确认受控存活时配对仍被阻断。
+- **端口时序**：QEMU chardev 在启动时即可连接预绑定监听，此时只有内核 backlog，
+  没有 `HostAuthority`；授权监听在启动确认后才开始 accept/TLS。启动失败/取消
+  立即释放预绑定端口。该组合的真实 QEMU 接受性与“仅通指定宿主回环端口、阻断
+  外网/LAN/其它宿主服务”需由主控另审的一次性无盘隔离探针与真实 Ubuntu 验收确认；
+  当前离线测试只证明参数模板、端口预绑定/接管/释放与领域授权顺序。
+
+### 7.2 引擎 → manager 的存活事实与秘密签发（P12e）
 
 P12e 改为**宿主签发**，引擎只提供存活事实：
 
@@ -557,6 +611,27 @@ P12e 新增覆盖（都是真实回环 TCP + rustls，不使用外网）：
 - 应用层发放器：无存活事实 fail closed、快照不签发、同代次复用、新代次换秘密、
   迟到终止不降级；装配层验证仓储代次与引擎确认代次必须一致。
 - 凭证密封/回执的单元测试：错误凭证/通道/转录/秘密都算不出或解不开，Debug 不输出密文。
+
+P12/P20 A（Ubuntu 受限 Tools 接线，离线/合成）新增覆盖：
+
+- `taovm-install`：Continue+Tools 固定 `user,restrict=on,ipv6=off,guestfwd` 与固定
+  127.0.0.1 chardev 模板（`reconnect-ms=1000`）生成；拒绝试用/安装带 Tools、
+  拒绝 hostfwd/其他地址/端口/chardev/去 restrict；未启用 Tools 保持 `-nic none`；
+  显式代次与终态观察者恰好触发一次；Continue+Tools 报告记录宿主端口且证据写明
+  固定配置与隔离效果未验。
+- `taovm-guest-host`：预绑定监听只显示持久端口、无 HostAuthority 不能配对；
+  `start` 接管同一监听；预绑定期间重置/端口冲突拒绝；`release_prepared_listener`
+  立即释放端口且持久端口仍可复用；原有固定端口跨重启/换代/避让/占用阻断回归保持。
+- `taovm-tools`：`ubuntu_guestfwd` 只允许 `10.0.2.100:47823`（或回环）；
+  其它地址、其它端口与 `10.0.2.2` 一律拒绝。
+- `taovm-application` / `taovm-manager`：新建 Ubuntu x64 默认关闭 Tools 与
+  受限通道位；旧记录缺 `ubuntu_tools_network` 默认 false，即使旧 `guest_tools=true`
+  也不接入也不覆写端点；领域预留 `Starting` → 记录 `Running` 后 `RunSession`
+  已验证；未 `confirm_live` 时配对仍阻断，确认后可开始配对，`terminate` 后立即
+  回收；迟到旧代次观测不复活；待生效配置投影驱动实际启动并在 `confirm_running`
+  提交；重开领域 Unknown 按 Ubuntu 许可对账出 Crashed/Stopped/保持 Unknown，
+  `observe_machine`/`recover_machine`/`abandon_unconfirmed_run` 均可收尾；
+  Ubuntu 快照端点仅在同时启用两项时固定为 `10.0.2.100:47823` 且保持未验证。
 
 P12h 新增覆盖（真实回环 TCP + rustls + 受保护存储替身，不使用外网）：
 
@@ -669,7 +744,7 @@ P12j/P12k/P12l 追加：续接必须由本机用户批准（未批准不发凭�
   `10.0.2.2` 别名只是被**策略允许**，没有实测连通性；需要 P10d 提供 Stambha 用户态 NAT
   的固定端口转发事实（宿主 `127.0.0.1:<port>` ↔ 来宾 `10.0.2.2:<port>`）后另行验收。
   `ubuntu_guestfwd` 只约束固定端点 `10.0.2.100:47823`，QEMU `guestfwd + restrict=on`
-  探针、固定宿主端口时序、第二只只读 Tools 介质与真实 Linux 终端配对仍未完成。
+  固定宿主端口时序、显式选择且按 schema 2 完整校验的 Tools 只读介质（Q35 独立固定只读 `ide.2` CD-ROM，不从光盘引导、不自动执行/授权）已接入公共入口与 UI 并经离线合成测试验证；真实 QEMU/来宾的只读挂载、Rock Ridge 解析、网络隔离、固定端口时序与真实 Linux 终端配对仍未实机完成，不得据此宣布 Linux 来宾网络/Tools 可用。
 - **Linux 平台安全存储**：内核 keyring 适配器只随 Linux 编译；本轮已用现有便携 Zig
   0.17.1 在新目录交叉编译 release ELF 及 Linux 目标测试二进制（仅 `--no-run`），
   但未在真实 Linux 来宾执行，因此 keyring 完整探测/权限/配额/容器拒绝/重启行为
@@ -687,8 +762,14 @@ P12j/P12k/P12l 追加：续接必须由本机用户批准（未批准不发凭�
   `taovm-tools --apps` 真实 helper 子进程未验证；Windows 上只验证受控回环 TLS 双端
   （同一会话多数据面、断线重连、释放语义与权限降级），不能替代真实来宾验收。
 - **固定端点的真实可达性**：宿主端口现在按机器固定，但“来宾 → 宿主”的最后一段
-  仍需要可复现的转发（Stambha NAT 固定端口或用户自备）。本轮没有实现端点发现，
-  候选 `10.0.2.2:<port>` 始终标记未验证；未在真实 NAT 下实测。
+  仍需要可复现的转发（Stambha NAT 固定端口、Ubuntu 固定 guestfwd 或用户自备）。
+  本轮没有实现端点发现，候选 `10.0.2.2:<port>` 与 Ubuntu 固定
+  `10.0.2.100:47823` 都标记未验证；未在真实 NAT 或真实 Ubuntu 来宾下实测。
+  QEMU `guestfwd + restrict=on` 是否在 preview.3 接受、是否仅通指定宿主回环端口、
+  外网/LAN/其它宿主服务是否确实阻断，需主控另审的隔离探针与真实来宾验收。
+- **Linux 平台安全存储**：`taovm-secure-store` 仍只支持 Windows/macOS；Ubuntu 实际
+  配对验收只能用显式 `store.kind=memory`（一次性，不跨进程持久化），不得据此声称
+  Linux 平台存储已支持。
 - **界面新增卡片**：接入信息卡的完整值、窄窗口换行与 DPI 未在真实窗口中目视验收。
 - **旧快照与临时确认码**：没有持久计数可依赖；恢复的旧快照必须发起新请求，由用户
   对照临时确认码后决定。确认码不是授权材料，也不能阻止拥有相同身份密钥的克隆

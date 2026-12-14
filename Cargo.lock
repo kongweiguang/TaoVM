@@ -6884,10 +6884,21 @@ dependencies = [
  "serde_json",
  "taovm-console",
  "taovm-images",
+ "taovm-linux-media",
  "taovm-restore",
  "taovm-stambha",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "taovm-linux-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -8997,6 +9008,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "taovm-linux-media",
  "toml 1.2.3+spec-1.1.0",
 ]
 

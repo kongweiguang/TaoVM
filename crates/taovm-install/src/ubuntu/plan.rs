@@ -13,9 +13,17 @@
 //! 可写、`ide-cd` 读 ISO、`VGA` 单控制台。P20c 只增加一块 `ide-hd` 新盘，并在
 //! “从系统盘启动”时去掉 CD 与 `order=d`。
 //!
+//! 唯一新增的网络模板只属于“从系统盘启动 + 用户启用 Tools”：固定
+//! `user,restrict=on,ipv6=off,guestfwd=...` + 指向宿主 `127.0.0.1:<固定端口>`
+//! 的单条 chardev，不允许 hostfwd、其他后端或用户传入地址。试用与安装仍保持
+//! `-nic none`，默认断开行为不变。
+//!
 //! Q35 的 IDE 总线每个 bus 只有一个 unit：系统盘固定 `ide.0`，安装介质固定
-//! `ide.1`，安装后继续启动仍在同一磁盘端口，不能依赖自动分配。`-S` 让 QEMU
-//! 在 QMP 握手和显式 `cont` 之前保持暂停；只有确认 `cont` 后才会真正执行来宾。
+//! `ide.1`，Tools 只读 CD-ROM 固定独立盘位 `ide.2`（仅 Continue+Tools 且用户显式
+//! 选择并通过完整校验的介质）；安装后继续启动仍在同一磁盘端口，不依赖自动分配。
+//! 光盘永远不是引导设备：Continue 固定 `-boot order=c`，白名单拒绝把 Tools 介质
+//! 改成磁盘、添加 bootindex 或改动启动顺序。`-S` 让 QEMU 在 QMP 握手和显式
+//! `cont` 之前保持暂停；只有确认 `cont` 后才会真正执行来宾。
 
 use crate::error::{Result, blocked};
 use std::path::{Path, PathBuf};
@@ -23,6 +31,26 @@ use taovm_restore::ErrorCode;
 
 /// 固定图形控制台设备 id。控制台只按这个 id 截图，不从状态文件读取。
 pub const CONSOLE_DEVICE_ID: &str = "ubuntu-console";
+
+/// Ubuntu Continue + Tools 的固定限制网络标识。所有校验器按这些常量核对，
+/// 不允许从配置或状态文件扩展出第二条转发。
+pub const TOOLS_NETDEV_ID: &str = "ubuntu-tools";
+pub const TOOLS_CHARDEV_ID: &str = "ubuntu-tools-chardev";
+pub const TOOLS_GUEST_ADDRESS: &str = "10.0.2.100";
+pub const TOOLS_GUEST_PORT: u16 = 47_823;
+pub const TOOLS_HOST_ADDRESS: &str = "127.0.0.1";
+pub const TOOLS_GUEST_ENDPOINT: &str = "10.0.2.100:47823";
+/// 固定受限网卡设备：固定 netdev 与 MAC 保持来宾硬件身份稳定；空 `romfile=`
+/// 禁用选项 ROM（无网络/PXE/EFI ROM 启动），不引入或依赖任何外部固件。
+/// 网络保持 `restrict=on,ipv6=off` 且不使用 hostfwd；默认 Linux x64 配置仍是
+/// 「断开」，只有显式启用受限通道的 Continue 才带这张网卡。
+pub const TOOLS_NIC_DEVICE: &str =
+    "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=";
+/// Tools 只读 CD-ROM 的固定独立盘位与 drive id。与系统盘 `ide.0`、安装介质
+/// `ide.1` 分开，Continue 绝不复用安装介质槽位；设备白名单精确匹配此串，禁止
+/// bootindex/可写等改变引导语义的选项。
+pub const TOOLS_CD_DRIVE_ID: &str = "tools-cd0";
+pub const TOOLS_CD_DEVICE: &str = "ide-cd,bus=ide.2,unit=0,drive=tools-cd0";
 
 /// 控制台会话阶段文案（界面展示，不含内部阶段代号）。
 pub const UBUNTU_CONSOLE_PHASE: &str = "Ubuntu 控制台";
@@ -45,6 +73,13 @@ pub struct UbuntuPlanInputs {
     pub iso: Option<PathBuf>,
     /// 本机独立系统盘；`Trial` 时为 None。
     pub disk: Option<PathBuf>,
+    /// 仅 `Continue` 且用户主动启用 Tools 时给出的固定宿主回环端口。
+    /// 端口由 GuestChannelService 在 QEMU 启动前预分配并持久化；这里只
+    /// 接受 1..=65535，其他模式必须严格为 None。
+    pub tools_host_port: Option<u16>,
+    /// 仅 Continue+Tools 且用户显式选择、启动前完整校验通过的 Tools 只读 ISO。
+    /// 试用/安装/断网 Continue 必须为 None，不能从目录扫描或旧状态隐式挂载。
+    pub tools_iso: Option<PathBuf>,
 }
 
 /// 校验通过的启动方案。
@@ -110,6 +145,31 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
             "只有安装与从系统盘启动才允许挂载系统盘",
         ));
     }
+    if let Some(port) = inputs.tools_host_port {
+        if inputs.mode != crate::ubuntu::UbuntuMode::Continue {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                "只有从系统盘启动才允许接入受限 Tools 通道",
+                "试用与安装保持断网；Tools 通道仅在正常系统盘启动且用户启用 Tools 时建立",
+            ));
+        }
+        if port == 0 {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                "Tools 宿主回环端口必须非 0",
+                "先由宿主通道预分配固定端口，再生成启动参数",
+            ));
+        }
+    }
+    if inputs.tools_iso.is_some()
+        && (inputs.mode != crate::ubuntu::UbuntuMode::Continue || inputs.tools_host_port.is_none())
+    {
+        return Err(blocked(
+            ErrorCode::InvalidInput,
+            "只有 Continue 且启用受限 Tools 通道时才允许挂载 Tools 只读介质",
+            "普通断网 Continue、试用与安装不挂载 Tools；仅在用户显式选择并启用受限通道后作为只读 CD-ROM 挂载",
+        ));
+    }
     for (label, path) in [
         ("QEMU 程序", Some(&inputs.engine)),
         ("EDK2 code", Some(&inputs.code)),
@@ -117,6 +177,7 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
         ("QEMU share", inputs.share.as_ref()),
         ("安装介质", inputs.iso.as_ref()),
         ("系统盘", inputs.disk.as_ref()),
+        ("Tools 只读介质", inputs.tools_iso.as_ref()),
     ] {
         if let Some(path) = path
             && !path.is_absolute()
@@ -140,15 +201,36 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
     push_pair(&mut args, "-cpu", "host");
     push_pair(&mut args, "-m", &inputs.memory_mib.to_string());
     push_pair(&mut args, "-smp", &inputs.cpus.to_string());
-    // `-nodefaults` 去掉默认网卡、串口、显卡与 USB 控制器：本轮两种路径都不接
-    // 网络，也不给宿主任何默认设备成为数据通道。
+    // `-nodefaults` 去掉默认网卡、串口、显卡与 USB 控制器：没有 Tools 的路径
+    // 不接网络，也不给宿主任何默认设备成为数据通道。Continue+Tools 只显式加入
+    // 一条限制在固定 guestfwd 与固定宿主回环端口的网络。
     args.push("-nodefaults".to_owned());
     // `-S`：来宾先停在复位状态；只有 QMP 握手完成并显式 `cont` 成功后才执行。
     // 这样启动参数/设备创建失败时能证明“来宾没有跑过”，未交付的自有盘可安全重试。
     args.push("-S".to_owned());
     push_pair(&mut args, "-display", "none");
     push_pair(&mut args, "-monitor", "none");
-    push_pair(&mut args, "-nic", "none");
+    if let Some(port) = inputs.tools_host_port {
+        // restrict=on 切断来宾到外网、局域网与宿主其他服务的路径；guestfwd 是
+        // 唯一例外，且目标只能是固定 guest 别名与端口。宿主侧 chardev 只连接
+        // 127.0.0.1 上预分配的 Tools 监听端口；不使用 hostfwd，也不接受用户地址。
+        push_pair(
+            &mut args,
+            "-netdev",
+            &format!(
+                "user,id={TOOLS_NETDEV_ID},restrict=on,ipv6=off,guestfwd=tcp:{TOOLS_GUEST_ADDRESS}:{TOOLS_GUEST_PORT}-chardev:{TOOLS_CHARDEV_ID}"
+            ),
+        );
+        push_pair(
+            &mut args,
+            "-chardev",
+            &format!(
+                "socket,id={TOOLS_CHARDEV_ID},host={TOOLS_HOST_ADDRESS},port={port},reconnect-ms=1000"
+            ),
+        );
+    } else {
+        push_pair(&mut args, "-nic", "none");
+    }
     push_pair(&mut args, "-qmp", "stdio");
     push_pair(
         &mut args,
@@ -192,6 +274,23 @@ pub fn build_boot_plan(inputs: &UbuntuPlanInputs) -> Result<UbuntuBootPlan> {
         );
         push_pair(&mut args, "-device", "ide-hd,bus=ide.0,unit=0,drive=disk0");
     }
+    if let Some(tools_iso) = &inputs.tools_iso {
+        // Tools 只读介质固定独立 CD-ROM 盘位（ide.2），与系统盘 ide.0 分离；
+        // 只读 raw + 精确设备串，无 bootindex；Continue 的启动顺序仍固定 order=c。
+        push_pair(
+            &mut args,
+            "-drive",
+            &format!(
+                "file={},media=cdrom,format=raw,readonly=on,if=none,id={TOOLS_CD_DRIVE_ID}",
+                tools_iso.display()
+            ),
+        );
+        push_pair(&mut args, "-device", TOOLS_CD_DEVICE);
+    }
+    if inputs.tools_host_port.is_some() {
+        // 网卡设备固定：不暴露可改的 netdev 名、MAC 或设备类型。
+        push_pair(&mut args, "-device", TOOLS_NIC_DEVICE);
+    }
     push_pair(&mut args, "-device", &format!("VGA,id={CONSOLE_DEVICE_ID}"));
 
     validate_ubuntu_args(&args, inputs)?;
@@ -210,6 +309,8 @@ const ALLOWED_SWITCHES: &[&str] = &[
     "-display",
     "-monitor",
     "-nic",
+    "-netdev",
+    "-chardev",
     "-qmp",
     "-boot",
     "-drive",
@@ -242,8 +343,13 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
     // 循环结束后再核对缺漏，避免只校验“出现过的参数”。
     let mut seen: Vec<DriveRole> = Vec::new();
     let mut attached_cd = false;
+    let mut attached_tools_cd = false;
     let mut attached_disk = false;
     let mut attached_console = false;
+    let mut attached_nic = false;
+    let mut nic_none = false;
+    let mut attached_netdev = false;
+    let mut attached_chardev = false;
     let mut paused_start = false;
     while index < args.len() {
         let switch = args[index].as_str();
@@ -287,7 +393,51 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
             "-cpu" if value != "host" => return Err(fixed_value("cpu", value)),
             "-display" if value != "none" => return Err(fixed_value("display", value)),
             "-monitor" if value != "none" => return Err(fixed_value("monitor", value)),
-            "-nic" if value != "none" => return Err(fixed_value("nic", value)),
+            "-nic" => {
+                if value != "none" {
+                    return Err(fixed_value("nic", value));
+                }
+                if nic_none || inputs.tools_host_port.is_some() {
+                    return Err(blocked(
+                        ErrorCode::InvalidInput,
+                        "`-nic none` 与启动方案不一致或被重复声明",
+                        "无 Tools 时固定 `-nic none`；Continue+Tools 使用显式受限网络",
+                    ));
+                }
+                nic_none = true;
+            }
+            "-netdev" => {
+                let Some(_) = inputs.tools_host_port else {
+                    return Err(blocked(
+                        ErrorCode::InvalidInput,
+                        "当前启动方案不允许 `-netdev`",
+                        "只有从系统盘启动且用户启用 Tools 时才允许固定 guestfwd 网络",
+                    ));
+                };
+                let expected = format!(
+                    "user,id={TOOLS_NETDEV_ID},restrict=on,ipv6=off,guestfwd=tcp:{TOOLS_GUEST_ADDRESS}:{TOOLS_GUEST_PORT}-chardev:{TOOLS_CHARDEV_ID}"
+                );
+                if value != expected.as_str() || attached_netdev {
+                    return Err(fixed_value("netdev", value));
+                }
+                attached_netdev = true;
+            }
+            "-chardev" => {
+                let Some(port) = inputs.tools_host_port else {
+                    return Err(blocked(
+                        ErrorCode::InvalidInput,
+                        "当前启动方案不允许 `-chardev`",
+                        "只有从系统盘启动且用户启用 Tools 时才允许固定回环 Tools 通道",
+                    ));
+                };
+                let expected = format!(
+                    "socket,id={TOOLS_CHARDEV_ID},host={TOOLS_HOST_ADDRESS},port={port},reconnect-ms=1000"
+                );
+                if value != expected.as_str() || attached_chardev {
+                    return Err(fixed_value("chardev", value));
+                }
+                attached_chardev = true;
+            }
             "-qmp" if value != "stdio" => return Err(fixed_value("qmp", value)),
             "-boot" if value != &format!("order={}", boot_order_for(inputs.mode)) => {
                 return Err(fixed_value("boot", value));
@@ -303,11 +453,23 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
                     }
                     attached_cd = true;
                 }
+                value if value == TOOLS_CD_DEVICE => {
+                    if attached_tools_cd || inputs.tools_iso.is_none() {
+                        return Err(device_repeat(value));
+                    }
+                    attached_tools_cd = true;
+                }
                 "ide-hd,bus=ide.0,unit=0,drive=disk0" => {
                     if attached_disk {
                         return Err(device_repeat(value));
                     }
                     attached_disk = true;
+                }
+                value if value == TOOLS_NIC_DEVICE => {
+                    if inputs.tools_host_port.is_none() || attached_nic {
+                        return Err(device_repeat(value));
+                    }
+                    attached_nic = true;
                 }
                 value if value == format!("VGA,id={CONSOLE_DEVICE_ID}") => {
                     if attached_console {
@@ -319,7 +481,7 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
                     return Err(blocked(
                         ErrorCode::InvalidInput,
                         format!("设备 `{value}` 不在允许清单内"),
-                        "只允许安装介质、系统盘与固定控制台；不要添加共享目录或宿主设备",
+                        "只允许安装介质、系统盘、固定受限 Tools 网卡与固定控制台；不要添加共享目录或宿主设备",
                     ));
                 }
             },
@@ -370,6 +532,13 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
             "安装与从系统盘启动必须挂载本次核对的系统盘",
         ));
     }
+    if inputs.tools_iso.is_some() && !seen.contains(&DriveRole::ToolsMedium) {
+        return Err(blocked(
+            ErrorCode::InvalidInput,
+            "启动参数缺少 Tools 只读介质",
+            "Continue+Tools 必须只读挂载本次校验通过的 Tools ISO",
+        ));
+    }
     if attached_cd != seen.contains(&DriveRole::Medium) {
         return Err(blocked(
             ErrorCode::InvalidInput,
@@ -383,6 +552,37 @@ pub fn validate_ubuntu_args(args: &[String], inputs: &UbuntuPlanInputs) -> Resul
             "硬盘设备与系统盘声明不一致",
             "系统盘的设备只能是 `ide-hd,bus=ide.0,unit=0,drive=disk0`",
         ));
+    }
+    if attached_tools_cd != seen.contains(&DriveRole::ToolsMedium) {
+        return Err(blocked(
+            ErrorCode::InvalidInput,
+            "Tools 光驱设备与只读介质声明不一致",
+            "Tools 介质只能挂载为独立固定槽位的只读 `ide-cd,bus=ide.2,unit=0,drive=tools-cd0`，不得作为引导设备",
+        ));
+    }
+    if inputs.tools_host_port.is_some() {
+        if !attached_netdev || !attached_chardev || !attached_nic {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                "受限 Tools 通道的参数不完整",
+                "固定 guestfwd、127.0.0.1 chardev 与 virtio 网卡必须同时恰好出现一次",
+            ));
+        }
+    } else {
+        if attached_netdev || attached_chardev || attached_nic {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                "启动方案未启用 Tools，却声明了网络设备",
+                "试用/安装与未启用 Tools 的 Continue 必须保持 `-nic none`",
+            ));
+        }
+        if !nic_none {
+            return Err(blocked(
+                ErrorCode::InvalidInput,
+                "启动参数缺少断开网络的 `-nic none`",
+                "未启用 Tools 时不得默认接入任何网络",
+            ));
+        }
     }
     if !paused_start {
         return Err(blocked(
@@ -425,8 +625,10 @@ enum DriveRole {
     Code,
     /// 本机可写 EDK2 vars 副本。
     Vars,
-    /// 已校验 ISO，必须只读 CD-ROM。
+    /// 已校验的安装/试用 ISO，必须只读 CD-ROM。
     Medium,
+    /// Continue+Tools 显式选择的 Tools 只读 ISO，独立固定 CD-ROM 槽位。
+    ToolsMedium,
     /// 本机系统盘，独占可写硬盘。
     Disk,
 }
@@ -438,6 +640,7 @@ impl DriveRole {
             Self::Code => "EDK2 code",
             Self::Vars => "EDK2 vars",
             Self::Medium => "安装介质",
+            Self::ToolsMedium => "Tools 只读介质",
             Self::Disk => "系统盘",
         }
     }
@@ -532,6 +735,13 @@ fn check_drive(
         roles.push(DriveRole::Medium);
     }
     if inputs
+        .tools_iso
+        .as_ref()
+        .is_some_and(|iso| file == iso.display().to_string())
+    {
+        roles.push(DriveRole::ToolsMedium);
+    }
+    if inputs
         .disk
         .as_ref()
         .is_some_and(|disk| file == disk.display().to_string())
@@ -603,6 +813,19 @@ fn check_drive(
                 ));
             }
         }
+        DriveRole::ToolsMedium => {
+            if fields.media.as_deref() != Some("cdrom")
+                || !fields.readonly
+                || fields.iface.as_deref() != Some("none")
+                || fields.id.as_deref() != Some(TOOLS_CD_DRIVE_ID)
+                || fields.unit.is_some()
+            {
+                return Err(role_violation(
+                    role,
+                    "必须是 `media=cdrom,readonly=on,if=none,id=tools-cd0`（独立只读 Tools 光驱）",
+                ));
+            }
+        }
         DriveRole::Disk => {
             if fields.media.is_some()
                 || fields.readonly
@@ -658,6 +881,8 @@ mod tests {
                 .then(|| PathBuf::from(r"D:\images\ubuntu-24.04.5.iso")),
             disk: matches!(mode, UbuntuMode::Install | UbuntuMode::Continue)
                 .then(|| PathBuf::from(r"C:\data\machines\m\disks\system.raw")),
+            tools_host_port: None,
+            tools_iso: None,
         }
     }
 
@@ -831,6 +1056,112 @@ mod tests {
         assert!(!joined.contains("-netdev"));
     }
 
+    /// Continue + Tools 的唯一网络模板：固定 guestfwd、固定限制模式与固定宿主
+    /// 回环端口；不允许 hostfwd、别的别名或别的网络后端。
+    #[test]
+    fn continue_with_tools_uses_one_restricted_guestfwd_channel() {
+        let mut base = inputs(UbuntuMode::Continue);
+        base.tools_host_port = Some(51_234);
+        let plan = build_boot_plan(&base).unwrap();
+        let args = plan.args();
+        let joined = args.join(" ");
+        assert!(joined.contains(
+            "-netdev user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev"
+        ));
+        assert!(joined.contains(
+            "-chardev socket,id=ubuntu-tools-chardev,host=127.0.0.1,port=51234,reconnect-ms=1000"
+        ));
+        assert!(joined.contains(TOOLS_NIC_DEVICE));
+        assert!(
+            TOOLS_NIC_DEVICE == "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile="
+        );
+        assert!(
+            TOOLS_NIC_DEVICE.ends_with(",romfile="),
+            "NIC must explicitly disable boot ROM"
+        );
+        assert!(
+            !joined.contains("pxe-virtio.rom") && !joined.contains("efi-virtio.rom"),
+            "fixed template must not reference external NIC firmware"
+        );
+        assert!(!joined.contains("-nic none"));
+        assert!(!joined.contains("hostfwd"));
+        assert!(!joined.contains("0.0.0.0"));
+        assert!(!joined.contains("10.0.2.2"));
+        assert_eq!(args.iter().filter(|arg| *arg == "-netdev").count(), 1);
+        assert_eq!(args.iter().filter(|arg| *arg == "-chardev").count(), 1);
+    }
+
+    /// 试用/安装不能带 Tools 通道；未启用 Tools 的 Continue 保持 `-nic none`。
+    #[test]
+    fn tools_network_is_refused_outside_enabled_continue() {
+        for mode in [UbuntuMode::Trial, UbuntuMode::Install] {
+            let mut base = inputs(mode);
+            base.tools_host_port = Some(51_234);
+            assert!(build_boot_plan(&base).is_err(), "{mode:?}");
+        }
+        let mut zero = inputs(UbuntuMode::Continue);
+        zero.tools_host_port = Some(0);
+        assert!(build_boot_plan(&zero).is_err());
+        let plain = build_boot_plan(&inputs(UbuntuMode::Continue)).unwrap();
+        let joined = plain.args().join(" ");
+        assert!(joined.contains("-nic none"));
+        assert!(!joined.contains("ubuntu-tools"));
+    }
+
+    /// 已启用 Tools 的模板被改成任意其它 chardev / netdev / 宿主端口 / 网卡 MAC /
+    /// 启动 ROM（空 romfile=）都必须拒绝。
+    #[test]
+    fn tools_network_template_rejects_extra_hosts_or_forwarding() {
+        let mut base = inputs(UbuntuMode::Continue);
+        base.tools_host_port = Some(51_234);
+        let args = build_boot_plan(&base).unwrap().args().to_vec();
+        for (needle, replacement) in [
+            (
+                "user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev",
+                "user,id=ubuntu-tools,restrict=on,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev",
+            ),
+            (
+                "user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev",
+                "user,id=ubuntu-tools,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev",
+            ),
+            (
+                "user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev",
+                "user,id=ubuntu-tools,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:2200-:22,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev",
+            ),
+            (
+                "socket,id=ubuntu-tools-chardev,host=127.0.0.1,port=51234,reconnect-ms=1000",
+                "socket,id=ubuntu-tools-chardev,host=0.0.0.0,port=51234,reconnect-ms=1000",
+            ),
+            (
+                "socket,id=ubuntu-tools-chardev,host=127.0.0.1,port=51234,reconnect-ms=1000",
+                "socket,id=ubuntu-tools-chardev,host=127.0.0.1,port=51235,reconnect-ms=1000",
+            ),
+            (
+                "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=",
+                "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=pxe-virtio.rom",
+            ),
+            (
+                "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=",
+                "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56",
+            ),
+            (
+                "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:56,romfile=",
+                "virtio-net-pci,netdev=ubuntu-tools,mac=52:54:00:12:34:57,romfile=",
+            ),
+        ] {
+            let mut modified = args.clone();
+            let position = modified
+                .iter()
+                .position(|arg| arg == needle)
+                .expect("template value");
+            modified[position] = replacement.to_owned();
+            assert!(
+                validate_ubuntu_args(&modified, &base).is_err(),
+                "{replacement} must be rejected"
+            );
+        }
+    }
+
     /// 安装路径同时挂 ISO 与这块新盘，并且从介质启动。
     #[test]
     fn install_plan_boots_from_medium_with_one_new_disk() {
@@ -973,5 +1304,103 @@ mod tests {
             build_boot_plan(&plan).unwrap_err().code(),
             ErrorCode::MemoryUnsupported
         );
+    }
+
+    /// Continue+Tools 显式选择只读 ISO 时：Q35 单系统盘 ide.0、Tools CD 独立固定
+    /// ide.2 只读槽位，启动顺序仍是硬盘 c，光盘无 bootindex、不能成为引导设备。
+    #[test]
+    fn continue_with_tools_iso_uses_fixed_read_only_slot_and_never_boots_cd() {
+        let mut base = inputs(UbuntuMode::Continue);
+        base.tools_host_port = Some(51_234);
+        base.tools_iso = Some(PathBuf::from(r"D:\images\TaoVM-Tools-0.1.0-linux-x64.iso"));
+        let plan = build_boot_plan(&base).unwrap();
+        let args = plan.args();
+        let joined = args.join(" ");
+        assert!(joined.contains("-machine q35"), "{joined}");
+        assert!(joined.contains("-boot order=c"), "{joined}");
+        assert!(
+            joined.contains(
+                r"file=D:\images\TaoVM-Tools-0.1.0-linux-x64.iso,media=cdrom,format=raw,readonly=on,if=none,id=tools-cd0"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains(TOOLS_CD_DEVICE), "{joined}");
+        assert!(joined.contains("ide-hd,bus=ide.0,unit=0,drive=disk0"));
+        assert!(!joined.contains("ide-cd,bus=ide.1"));
+        assert!(!joined.contains("bootindex"));
+        assert!(!joined.contains("order=d"));
+        assert!(!joined.contains("-nic none"));
+        assert!(joined.contains(
+            "-netdev user,id=ubuntu-tools,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:47823-chardev:ubuntu-tools-chardev"
+        ));
+        assert_eq!(args.iter().filter(|arg| *arg == "-boot").count(), 1);
+    }
+
+    /// Tools ISO 不属于试用/安装/断网 Continue；没有受限网络端口也不能单独挂载。
+    #[test]
+    fn tools_iso_is_rejected_without_continue_tools_route() {
+        let tools_iso = PathBuf::from(r"D:\images\TaoVM-Tools-0.1.0-linux-x64.iso");
+        for mode in [UbuntuMode::Trial, UbuntuMode::Install] {
+            let mut plan = inputs(mode);
+            plan.tools_iso = Some(tools_iso.clone());
+            assert!(build_boot_plan(&plan).is_err(), "{mode:?}");
+            plan.tools_host_port = Some(51_234);
+            assert!(build_boot_plan(&plan).is_err(), "{mode:?} with port");
+        }
+        let mut offline = inputs(UbuntuMode::Continue);
+        offline.tools_iso = Some(tools_iso);
+        assert!(build_boot_plan(&offline).is_err());
+        let offline_plan = build_boot_plan(&inputs(UbuntuMode::Continue)).unwrap();
+        let joined = offline_plan.args().join(" ");
+        assert!(!joined.contains("tools-cd0"), "{joined}");
+        assert!(!joined.contains("cdrom"), "{joined}");
+        assert!(joined.contains("-nic none"), "{joined}");
+    }
+
+    /// 白名单拒绝把 Tools ISO 改成可写/系统盘角色、换槽位、加 bootindex 或改启动顺序。
+    #[test]
+    fn tools_iso_template_rejects_role_swaps_boot_override_and_bootindex() {
+        let mut base = inputs(UbuntuMode::Continue);
+        base.tools_host_port = Some(51_234);
+        base.tools_iso = Some(PathBuf::from(r"D:\images\TaoVM-Tools-0.1.0-linux-x64.iso"));
+        let original = build_boot_plan(&base).unwrap().args().to_vec();
+        let drive_pos = original
+            .iter()
+            .position(|arg| arg.contains("id=tools-cd0"))
+            .expect("tools drive");
+        let device_pos = original
+            .iter()
+            .position(|arg| arg == TOOLS_CD_DEVICE)
+            .expect("tools device");
+        let boot_pos = original
+            .iter()
+            .position(|arg| arg == "order=c")
+            .expect("boot order");
+
+        let mut writable = original.clone();
+        writable[drive_pos] = writable[drive_pos].replace(",readonly=on", "");
+        assert!(validate_ubuntu_args(&writable, &base).is_err());
+
+        let mut disk_role = original.clone();
+        disk_role[drive_pos] = disk_role[drive_pos]
+            .replace(",media=cdrom", "")
+            .replace(",id=tools-cd0", ",id=disk0");
+        assert!(validate_ubuntu_args(&disk_role, &base).is_err());
+
+        let mut moved = original.clone();
+        moved[device_pos] = "ide-cd,bus=ide.1,unit=0,drive=tools-cd0".to_owned();
+        assert!(validate_ubuntu_args(&moved, &base).is_err());
+
+        let mut boot_cd = original.clone();
+        boot_cd[boot_pos] = "order=d".to_owned();
+        assert!(validate_ubuntu_args(&boot_cd, &base).is_err());
+
+        let mut bootindex = original.clone();
+        bootindex[device_pos].push_str(",bootindex=1");
+        assert!(validate_ubuntu_args(&bootindex, &base).is_err());
+
+        let mut missing_device = original.clone();
+        missing_device.drain(device_pos..device_pos + 2);
+        assert!(validate_ubuntu_args(&missing_device, &base).is_err());
     }
 }

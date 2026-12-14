@@ -610,6 +610,7 @@ impl SnapshotStore {
         cloned_spec.image = None;
         // 来宾工具授权/配对不是磁盘内容的一部分，克隆必须重新配对。
         cloned_spec.guest_tools = false;
+        cloned_spec.ubuntu_tools_network = false;
         cloned_spec.firmware = lock.firmware.clone();
 
         // 空间门禁在创建目标记录之前：拒绝时不在机器列表里留下一个空壳。

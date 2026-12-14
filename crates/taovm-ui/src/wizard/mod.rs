@@ -131,6 +131,10 @@ pub struct WizardView {
     network: NetworkMode,
     clipboard: ClipboardPolicy,
     guest_tools: bool,
+    /// Ubuntu Continue 固定受限 guestfwd 的显式启用位；旧机默认关闭。
+    ubuntu_tools_network: bool,
+    /// 用户是否主动改过 Tools 开关；未改过时跟随新系统默认（Ubuntu x64 默认关）。
+    tools_edited: bool,
     advanced_open: bool,
     error: Option<UiError>,
     busy: bool,
@@ -285,7 +289,9 @@ impl WizardView {
             bridge,
             network,
             clipboard: ClipboardPolicy::Bidirectional,
-            guest_tools: true,
+            guest_tools: MachineSpec::default_guest_tools(guest),
+            ubuntu_tools_network: false,
+            tools_edited: false,
             advanced_open: false,
             error: None,
             busy: false,
@@ -487,6 +493,14 @@ impl WizardView {
             self.last_auto_disk = next.disk_gb;
         }
         self.network = next.network;
+        // Ubuntu x64 的 Tools 网络入口默认关闭，必须由用户主动启用；其它
+        // 系统保持原有推荐默认。用户手动改过后不再被切换系统覆盖。
+        if !self.tools_edited {
+            self.guest_tools = MachineSpec::default_guest_tools(guest);
+        }
+        if !(self.family == GuestFamily::Linux && self.arch == GuestArch::X86_64) {
+            self.ubuntu_tools_network = false;
+        }
     }
 
     /// Read the catalog for step 2. Runs in the background; only the read model is
@@ -967,7 +981,8 @@ impl WizardView {
             .with_disk_gib(disk_gib)
             .with_network(network)
             .with_clipboard(self.clipboard)
-            .with_guest_tools(self.guest_tools);
+            .with_guest_tools(self.guest_tools)
+            .with_ubuntu_tools_network(self.ubuntu_tools_network);
         spec.display = taovm_domain::DisplayMode::Auto;
         // Only a real, applicable selection becomes a binding. "Later" leaves the
         // spec image-free, which the domain accepts and the store persists as an

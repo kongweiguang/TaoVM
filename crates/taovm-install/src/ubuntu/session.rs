@@ -70,6 +70,13 @@ pub struct UbuntuRunRecord {
     pub engine_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iso_sha256: Option<String>,
+    /// 本次 Continue 实际挂载的 Tools 只读介质证据；旧许可/未挂载时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_iso_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_iso_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_iso_version: Option<String>,
     pub vars_sha256: String,
     pub runtime_manifest_sha256: String,
     /// 运行时相对 `<data-root>/runtimes/` 的路径。存储相对路径，数据根可整体搬移；
@@ -132,6 +139,9 @@ pub struct UbuntuLaunchEvidence {
     pub args_sha256: String,
     pub engine_sha256: String,
     pub iso_sha256: Option<String>,
+    pub tools_iso_sha256: Option<String>,
+    pub tools_iso_manifest_sha256: Option<String>,
+    pub tools_iso_version: Option<String>,
     pub vars_sha256: String,
     pub runtime_manifest_sha256: String,
     /// 运行时相对 `<data-root>/runtimes/` 的路径。
@@ -160,6 +170,9 @@ impl UbuntuRunRecord {
             args_sha256: evidence.args_sha256,
             engine_sha256: evidence.engine_sha256,
             iso_sha256: evidence.iso_sha256,
+            tools_iso_sha256: evidence.tools_iso_sha256,
+            tools_iso_manifest_sha256: evidence.tools_iso_manifest_sha256,
+            tools_iso_version: evidence.tools_iso_version,
             vars_sha256: evidence.vars_sha256,
             runtime_manifest_sha256: evidence.runtime_manifest_sha256,
             runtime_rel: evidence.runtime_rel,
@@ -215,6 +228,20 @@ impl UbuntuRunRecord {
                 "Ubuntu 运行许可的介质摘要不是 64 位十六进制",
                 "重新导入并校验 ISO",
             ));
+        }
+        for (label, digest) in [
+            ("Tools 只读介质摘要", &self.tools_iso_sha256),
+            ("Tools 清单摘要", &self.tools_iso_manifest_sha256),
+        ] {
+            if let Some(value) = digest
+                && (value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(blocked(
+                    ErrorCode::StateCorrupt,
+                    format!("Ubuntu 运行许可的{label}不是 64 位十六进制"),
+                    "重新选择并验证 Tools 只读介质后重试",
+                ));
+            }
         }
         if self.phase == UbuntuRunPhase::Running && self.pid.is_none() {
             return Err(blocked(
@@ -462,6 +489,9 @@ mod tests {
                 args_sha256: "a".repeat(64),
                 engine_sha256: "b".repeat(64),
                 iso_sha256: Some("c".repeat(64)),
+                tools_iso_sha256: None,
+                tools_iso_manifest_sha256: None,
+                tools_iso_version: None,
                 vars_sha256: "d".repeat(64),
                 runtime_manifest_sha256: "e".repeat(64),
                 runtime_rel: "stambha/synthetic".to_owned(),

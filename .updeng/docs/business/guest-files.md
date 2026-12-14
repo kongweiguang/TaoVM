@@ -126,8 +126,11 @@ Windows 8.3 短名形状；公开操作打开文件后还按真实身份拒绝�
   倒退的动作序号，换新围栏时复位序号基线。
 - 宿主与来宾稳定码均以 `file_` 前缀开头；应用层映射 `file_not_enabled`/
   `file_not_connected` 为 `TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE`，`file_rejected` 为
-  `TAOVM_APP_INVALID_REQUEST`（消息保留内层 `file_*` 码），未运行时为
-  `TAOVM_APP_GUEST_NOT_RUNNING`。
+  `TAOVM_APP_INVALID_REQUEST`（消息保留内层 `file_*` 码），显式启用 Tools 后未运行时为
+  `TAOVM_APP_GUEST_NOT_RUNNING`。Ubuntu 控制面 `vm_create` 默认 `guest_tools=false`、
+  `ubuntu_tools_network=false` 且断网；Tools 未启用时文件操作（含只读列举）返回
+  `TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE`，不能误报为未运行；控制接口不自动开启
+  Tools 或受限网络，测试须显式构造 Tools 已启用且未运行的前提。
 
 ## 5. 超时、断线、撤销与接管
 
@@ -199,7 +202,8 @@ cargo xtask architecture
   覆盖短提交后、等待前通道停止/重建及同机后续提交的窄窗口，确认等待使用票面持有的原
   文件面与操作身份，且跨机使用被拒绝。
 - `taovm-control`：`guest_files_are_reachable_over_the_control_channel` 验证发现清单、
-  参数拒绝任意宿主路径/越界路径、未运行生命周期拒绝、接管期间写拒绝/只读可达；
+  参数拒绝任意宿主路径/越界路径、控制面新建 Ubuntu 默认断网/Tools 未启用返回通道不可用、
+  显式构造 Tools 已启用且未运行返回 NOT_RUNNING、接管期间写拒绝/只读可达；
   `file_read_keeps_owner_and_request_cancel_interrupts_it` 验证读操作保留真实 owner、
   请求级 Cancel 中断读取返回 `CANCELLED`，以及合法 `data_base64`（`/w==`）经响应
   脱敏出口逐字节不变；`real_channel_slow_file_poll_policy_is_timely_and_reports_outcome_unknown`

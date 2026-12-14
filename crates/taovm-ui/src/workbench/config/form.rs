@@ -778,6 +778,30 @@ impl Workbench {
                     )
                     .into_any_element()
             }
+            FieldId::UbuntuToolsNetwork => {
+                let supported = self.selected_machine().is_some_and(|machine| {
+                    machine.spec().guest.family == GuestFamily::Linux
+                        && machine.spec().guest.arch == taovm_domain::GuestArch::X86_64
+                });
+                if !supported {
+                    readonly_value(cx, "不适用（仅 Ubuntu x86_64）".to_owned())
+                } else if !editor.guest_tools {
+                    // 领域不变量要求受限通道位必须与 Tools 同时启用；关闭 Tools
+                    // 时禁止仅打开网络位，避免以后重新开启 Tools 自动带入网络。
+                    readonly_value(cx, "先启用 TaoVM Tools".to_owned())
+                } else {
+                    let enabled = editor.ubuntu_tools_network;
+                    Button::new("config-ubuntu-tools-network")
+                        .small()
+                        .compact()
+                        .selected(enabled)
+                        .label(if enabled { "已启用" } else { "关闭" })
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.set_config_ubuntu_tools_network(!enabled, cx)
+                        }))
+                        .into_any_element()
+                }
+            }
             FieldId::Firmware => {
                 let text = self
                     .selected_machine()

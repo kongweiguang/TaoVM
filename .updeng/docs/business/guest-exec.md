@@ -36,6 +36,13 @@
   但已随轮询应答发到网关的 `Start` 仍会在来宾下一次轮询取得 `Cancel` 之前落入 `apply`，
   存在一个 RTT 的启动窗口，随后由紧随其后的取消由来宾杀进程收敛；不能承诺撤销瞬间
   来宾进程已经不存在。
+- **前置条件与错误分层（Ubuntu 默认断网）**：控制面 `vm_create` 新建 Ubuntu/
+  Linux 机器沿用产品默认 `guest_tools=false`、`ubuntu_tools_network=false` 且网络断开，
+  不自动启用 Tools、不建立连接。Tools 未启用时 `guest_exec`/终端操作（含只读查询）
+  返回 `TAOVM_APP_GUEST_CHANNEL_UNAVAILABLE`（消息说明未启用 TaoVM Tools），不能
+  误报为未运行；只有用户显式启用 Tools 后，未运行或运行会话未确认才返回
+  `TAOVM_APP_GUEST_NOT_RUNNING`/通道未确认。控制接口不提供自动开启 Tools 的字段，
+  测试须显式构造“Tools 已启用且未运行”的机器，分别核对两类错误。
 - **发现清单的可用性**：`control_status`/`host_capabilities` 的
   `capabilities[guest_exec/terminal_*].available_now` 只有控制入口允许（写类还需未接管）
   且至少一台机器执行面已启用、已连接并已协商 `guest_exec` 时才为 true；无机器、无已连接
@@ -247,8 +254,9 @@
 - `taovm-manager`：330 通过、1 项既有测试忽略（另有 1 项共享目录端到端测试通过；
   产品执行策略最小允许列表与提权/shell 拒绝回归保留，P11 指标、P21 快照/克隆与 P17/P18 应用用例全部通过）。
 - `taovm-control`：72 单元 + 55 控制通道集成 + 2 桌面启动 + 7 屏幕通道；新增
-  `guest_exec_is_reachable_over_the_control_channel`（发现清单、参数形状、未运行
-  生命周期拒绝、只读终端列表、接管后写拒绝/读允许、恢复后重新可达）与
+  `guest_exec_is_reachable_over_the_control_channel`（发现清单、参数形状、Ubuntu
+  控制面默认断网且 Tools 未启用返回通道不可用、显式构造 Tools 已启用且未运行返回
+  NOT_RUNNING、只读终端列表、接管后写拒绝/读允许、恢复后重新可达）与
   `disable_and_revoke_all_do_not_leave_guest_exec_taken_over`（disable→enable 与
   revoke all→重配对仍可受理；只有 `takeover` 调一次接管钩子并置位，
   `terminal_read` 读回 `taken_over=true`，`resume-control` 后重新可达），
@@ -290,7 +298,8 @@
 - UI 展示执行面状态与允许列表编辑界面（当前为装配层固定的只读诊断集合）；续接批准卡已按协商事实披露命令能力与风险。
 - 真实来宾执行器验收、PTY、信号与窗口尺寸。
 - Linux 只读介质的真实 Ubuntu 挂载、`ubuntu_guestfwd` 固定端点 `10.0.2.100:47823`
-  可达性与第二只只读光驱接入；真实在 Linux 运行交叉编译出的 ELF、动态加载器/
+  可达性与真实 Q35 固定只读 `ide.2` CD-ROM 挂载/不从光盘引导；显式选择公共入口与
+  固定参数已离线回归，但真实在 Linux 运行交叉编译出的 ELF、动态加载器/
   glibc 实际加载与命令执行也未执行（仅在 Windows 上运行测试，Linux 夹具非执行位
   与目录所有者/祖先校验的真实内核行为仍未实机执行；见[Linux Tools 与只读介质](LinuxTools与只读介质.md)）。
 - 跨会话恢复终端、命令级二次确认、多客户端写入租约（按归属隔离）。

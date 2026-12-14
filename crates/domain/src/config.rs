@@ -396,6 +396,13 @@ pub struct MachineSpec {
     pub display: DisplayMode,
     pub shares: Vec<SharedFolder>,
     pub guest_tools: bool,
+    /// 仅 Ubuntu x86_64 Continue 使用的固定受限 guestfwd 通道显式启用位。
+    ///
+    /// 旧记录没有该字段，反序列化为 `false`：即使旧向导默认保存了
+    /// `guest_tools=true`，也不会在升级后静默变成带网络的 Continue。新机器由
+    /// 用户在向导或配置页主动开启；实际接线还要求 `guest_tools=true`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ubuntu_tools_network: bool,
     pub firmware: FirmwareSelection,
     /// Install medium chosen at creation. Optional because a machine may be saved
     /// without an image; P04 records predate the field and deserialize as `None`.
@@ -418,6 +425,21 @@ impl MachineSpec {
     /// 转发条目上限。每条规则都要进入 argv 与启动证据，条目过多既难核对，
     /// 也会让命令与证据文本变得不可读。
     pub const MAX_PORT_FORWARDS: usize = 16;
+
+    /// 新机器的 Tools 默认开关。
+    ///
+    /// Ubuntu x64 的 Continue 会把固定 guestfwd 作为 Tools 网络入口，这属于
+    /// 显式授权的网络能力，因此新建时默认关闭，必须由用户在向导或配置里主动
+    /// 打开；其它系统沿用原有“推荐启用”的默认值，不改变既有行为。
+    pub const fn default_guest_tools(guest: GuestProfile) -> bool {
+        !matches!(
+            (guest.family, guest.arch),
+            (
+                crate::guest::GuestFamily::Linux,
+                crate::guest::GuestArch::X86_64
+            )
+        )
+    }
 
     /// Recommended defaults from the plan: do not exhaust the host. macOS needs
     /// an explicit memory choice because the default is below its minimum.
@@ -443,7 +465,8 @@ impl MachineSpec {
             clipboard: ClipboardPolicy::Bidirectional,
             display: DisplayMode::Auto,
             shares: Vec::new(),
-            guest_tools: true,
+            guest_tools: Self::default_guest_tools(guest),
+            ubuntu_tools_network: false,
             firmware: FirmwareSelection::RuntimeDefault,
             image: None,
         }
@@ -503,6 +526,27 @@ impl MachineSpec {
         self
     }
 
+    /// 显式启用 Ubuntu Continue 的固定受限 Tools 网络通道；旧记录默认关闭。
+    pub fn with_ubuntu_tools_network(mut self, enabled: bool) -> Self {
+        self.ubuntu_tools_network = enabled;
+        self
+    }
+
+    /// 实际是否允许 Ubuntu Continue 接入固定受限 Tools 通道。
+    ///
+    /// 必须同时满足来宾为 Linux x86_64、用户启用 Tools 且显式开启本网络位；
+    /// 任何一项不满足都保持 `-nic none`，旧记录不会因旧默认被静默放开。
+    pub const fn ubuntu_continue_tools_enabled(&self) -> bool {
+        matches!(
+            (self.guest.family, self.guest.arch),
+            (
+                crate::guest::GuestFamily::Linux,
+                crate::guest::GuestArch::X86_64
+            )
+        ) && self.guest_tools
+            && self.ubuntu_tools_network
+    }
+
     /// 链式构造；最终必须经过 MachineSpec::validate。
     pub fn with_firmware(mut self, firmware: FirmwareSelection) -> Self {
         self.firmware = firmware;
@@ -533,6 +577,29 @@ impl MachineSpec {
                 format!("{host} 不支持 {}", self.guest),
             )
             .with_hint("选择当前宿主支持的系统与架构"));
+        }
+
+        if self.ubuntu_tools_network {
+            if !matches!(
+                (self.guest.family, self.guest.arch),
+                (
+                    crate::guest::GuestFamily::Linux,
+                    crate::guest::GuestArch::X86_64
+                )
+            ) {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidNetwork,
+                    "Ubuntu 受限 Tools 通道只适用于 Linux x86_64 来宾",
+                )
+                .with_hint("关闭该通道；其它系统不支持固定 guestfwd"));
+            }
+            if !self.guest_tools {
+                return Err(DomainError::new(
+                    ErrorCode::InvalidNetwork,
+                    "启用 Ubuntu 受限 Tools 通道需要同时启用 TaoVM Tools",
+                )
+                .with_hint("先启用 TaoVM Tools；关闭 Tools 时不得保留受限通道位"));
+            }
         }
 
         if !(Self::MIN_CPU..=Self::MAX_CPU).contains(&self.cpu_count) {
@@ -702,6 +769,8 @@ pub enum ConfigField {
     Display,
     Shares,
     GuestTools,
+    /// Ubuntu x86_64 Continue 的固定受限 Tools 通道显式启用位（NextStart）。
+    UbuntuToolsNetwork,
     /// 宿主回环端口转发列表。改动只影响下一次启动的 argv，因此为“下次启动生效”。
     PortForwards,
     Firmware,
@@ -725,6 +794,7 @@ impl ConfigField {
             Self::Display => "显示",
             Self::Shares => "共享目录",
             Self::GuestTools => "TaoVM Tools",
+            Self::UbuntuToolsNetwork => "Ubuntu 受限 Tools 通道",
             Self::PortForwards => "端口转发",
             Self::Firmware => "固件",
             Self::Image => "安装镜像",
@@ -742,6 +812,7 @@ impl ConfigField {
             | Self::Display
             | Self::Shares
             | Self::GuestTools
+            | Self::UbuntuToolsNetwork
             | Self::PortForwards => ChangeEffect::NextStart,
             Self::Firmware => ChangeEffect::RequiresStopped,
             Self::Image => ChangeEffect::RequiresStopped,
@@ -859,6 +930,14 @@ impl ConfigChange {
         Self::new(ConfigField::GuestTools, ConfigValue::Toggle(enabled))
     }
 
+    /// 构造 Ubuntu Continue 受限 Tools 通道显式开关变更。
+    pub fn ubuntu_tools_network(enabled: bool) -> Self {
+        Self::new(
+            ConfigField::UbuntuToolsNetwork,
+            ConfigValue::Toggle(enabled),
+        )
+    }
+
     /// 构造转发变更；候选配置保存时会重新校验 NAT、条目上限与端口重复。
     pub fn port_forwards(forwards: Vec<PortForward>) -> Self {
         Self::new(
@@ -924,6 +1003,21 @@ impl ConfigChange {
             }
             (ConfigField::GuestTools, ConfigValue::Toggle(enabled)) => {
                 next.guest_tools = *enabled;
+                if !*enabled {
+                    // 关闭 Tools 时同步撤销 Ubuntu 受限网络意愿，防止以后重新开启
+                    // Tools 时沿用旧通道位而不经过用户再次确认。
+                    next.ubuntu_tools_network = false;
+                }
+            }
+            (ConfigField::UbuntuToolsNetwork, ConfigValue::Toggle(enabled)) => {
+                if *enabled && !next.guest_tools {
+                    return Err(DomainError::new(
+                        ErrorCode::InvalidNetwork,
+                        "启用 Ubuntu 受限 Tools 通道需要同时启用 TaoVM Tools",
+                    )
+                    .with_hint("先启用 TaoVM Tools，再开启受限通道"));
+                }
+                next.ubuntu_tools_network = *enabled;
             }
             (ConfigField::Firmware, ConfigValue::Firmware(selection)) => {
                 next.firmware = selection.clone();
@@ -940,6 +1034,11 @@ impl ConfigChange {
         }
         Ok(next)
     }
+}
+
+/// serde 默认辅助：旧记录缺少 `ubuntu_tools_network` 时视为未启用。
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Deferred edits for the next successful start. Stored as an ordered list with
@@ -1254,6 +1353,10 @@ mod tests {
         }))
         .expect("legacy spec");
         assert!(legacy.port_forwards.is_empty());
+        assert!(
+            !legacy.ubuntu_tools_network,
+            "old records must not inherit the new Ubuntu Tools network opt-in"
+        );
 
         // 字段分类是“下次启动生效”：修改转发不需要关机，也不会需要重装。
         assert_eq!(ConfigField::PortForwards.effect(), ChangeEffect::NextStart);
@@ -1263,11 +1366,86 @@ mod tests {
         assert_eq!(changed.port_forwards, vec![forward]);
     }
 
+    /// 旧记录只有 `guest_tools=true`、没有新通道位时，升级后必须保持断网；只有显式
+    /// 启用 `ubuntu_tools_network` 才接入固定受限通道。
+    #[test]
+    fn legacy_ubuntu_guest_tools_does_not_enable_tools_network() {
+        let legacy: MachineSpec = serde_json::from_value(serde_json::json!({
+            "name": "旧 Ubuntu",
+            "description": "",
+            "guest": {"family": "linux", "arch": "x86_64"},
+            "cpu_count": 4,
+            "memory_mib": 4096,
+            "disk_gib": 20,
+            "network": {"mode": "disconnected"},
+            "clipboard": "disabled",
+            "display": {"mode": "auto"},
+            "shares": [],
+            "guest_tools": true,
+            "firmware": {"source": "runtime_default"},
+        }))
+        .expect("legacy ubuntu spec");
+        assert!(legacy.guest_tools);
+        assert!(!legacy.ubuntu_tools_network);
+        assert!(!legacy.ubuntu_continue_tools_enabled());
+
+        let opted_in = legacy.clone().with_ubuntu_tools_network(true);
+        assert!(opted_in.ubuntu_continue_tools_enabled());
+        assert_eq!(
+            ConfigField::UbuntuToolsNetwork.effect(),
+            ChangeEffect::NextStart
+        );
+        let changed = ConfigChange::ubuntu_tools_network(false)
+            .apply_to(&opted_in)
+            .expect("apply");
+        assert!(!changed.ubuntu_tools_network);
+    }
+
+    /// 受限通道位必须与 Tools 同时启用：禁止留下 Tools=false + 通道=true，
+    /// 关闭 Tools 时同步清除通道位，避免之后仅开 Tools 就自动启用网络。
+    #[test]
+    fn ubuntu_tools_network_requires_guest_tools() {
+        let guest = GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64);
+        let base = MachineSpec::new(MachineName::parse("Ubuntu 通道不变量").unwrap(), guest);
+        assert!(base.validate(HostPlatform::WindowsX64).is_ok());
+        assert!(
+            ConfigChange::ubuntu_tools_network(true)
+                .apply_to(&base)
+                .is_err()
+        );
+        let mut invalid = base.clone();
+        invalid.ubuntu_tools_network = true;
+        assert_eq!(
+            invalid
+                .validate(HostPlatform::WindowsX64)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidNetwork
+        );
+        let tools_on = ConfigChange::guest_tools(true).apply_to(&base).unwrap();
+        let channel_on = ConfigChange::ubuntu_tools_network(true)
+            .apply_to(&tools_on)
+            .unwrap();
+        assert!(channel_on.ubuntu_continue_tools_enabled());
+        let tools_off = ConfigChange::guest_tools(false)
+            .apply_to(&channel_on)
+            .unwrap();
+        assert!(!tools_off.guest_tools);
+        assert!(!tools_off.ubuntu_tools_network);
+        assert!(tools_off.validate(HostPlatform::WindowsX64).is_ok());
+    }
+
     /// Linux 的默认网络必须是断开：Ubuntu 路径固定 `-nic none`，默认 NAT 会在
     /// 建机时被家族范围拒绝。macOS/Windows 的默认保持 NAT。
     #[test]
     fn default_network_follows_the_family_engine() {
         assert_eq!(spec(GuestFamily::Linux).network, NetworkMode::Disconnected);
+        // 新建 Ubuntu x64 默认不启用 Tools；必须由用户主动打开才建立受限
+        // Tools 通道，其它系统沿用推荐默认。
+        assert!(!spec(GuestFamily::Linux).guest_tools);
+        assert!(!spec(GuestFamily::Linux).ubuntu_tools_network);
+        assert!(spec(GuestFamily::Macos).guest_tools);
+        assert!(spec(GuestFamily::Windows).guest_tools);
         // Linux ARM64 仍是未接入安装链的路径，默认值保持 NAT。
         let arm = MachineSpec::new(
             MachineName::parse("Linux ARM64").unwrap(),

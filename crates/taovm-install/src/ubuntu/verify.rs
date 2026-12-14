@@ -614,6 +614,54 @@ pub fn verify_media_identity(
     Ok(())
 }
 
+/// 复核 Tools 只读 ISO 与系统盘是两个不同文件，且 ISO 不在机器目录内。
+///
+/// 参数白名单比较的是路径字符串；链接、junction 或大小写差异可能让同一文件
+/// 以两个字符串出现，因此引擎/选择入口都用真实文件身份再核对一次。
+pub fn verify_tools_media_identity(
+    machine_dir: &Path,
+    tools_iso: Option<&Path>,
+    disk: Option<&Path>,
+) -> Result<()> {
+    let Some(tools_iso) = tools_iso else {
+        return Ok(());
+    };
+    let canonical_iso = fsx::canonicalize_existing(tools_iso, "Tools 只读介质")?;
+    let canonical_machine = fsx::canonicalize_existing(machine_dir, "机器目录")?;
+    if fsx::is_within(&canonical_machine, &canonical_iso) {
+        return Err(blocked(
+            ErrorCode::PathEscape,
+            "Tools 只读介质位于这台机器的目录内",
+            "ISO 应保留在用户选择的位置；不要在机器目录里伪造只读介质",
+        ));
+    }
+    if let Some(disk) = disk {
+        let canonical_disk = fsx::canonicalize_existing(disk, "系统盘")?;
+        if canonical_iso == canonical_disk {
+            return Err(blocked(
+                ErrorCode::PathConflict,
+                "Tools 只读介质与系统盘是同一个文件",
+                "Tools ISO 与系统盘必须是两个不同文件；重新选择介质",
+            ));
+        }
+        let same = same_file::is_same_file(&canonical_iso, &canonical_disk).map_err(|error| {
+            blocked(
+                ErrorCode::Io,
+                format!("比较 Tools 介质与系统盘身份失败：{error}"),
+                "确认两个文件仍可访问；不要用链接替换任一方",
+            )
+        })?;
+        if same {
+            return Err(blocked(
+                ErrorCode::PathConflict,
+                "Tools 只读介质与系统盘指向同一个文件身份（链接或硬链接）",
+                "Tools ISO 与系统盘必须是两个不同文件；重新选择介质",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 小写十六进制文本，供与镜像库/运行时摘要做字节级比较。
 fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

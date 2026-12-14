@@ -27,12 +27,15 @@ use crate::ubuntu::session::{
     UbuntuRunPhase, UbuntuRunRecord, UbuntuSnapshot, now_ms, read_session_record,
     write_abandoned_record, write_session_record,
 };
+use crate::ubuntu::tools_media::verify_selected_tools_media;
 use crate::ubuntu::verify::{
     UbuntuDiskSpec, UbuntuRuntime, create_system_disk, ensure_independent_vars,
     inspect_system_disk, runtime_rel_under, verify_iso_medium, verify_media_identity,
-    verify_ubuntu_runtime,
+    verify_tools_media_identity, verify_ubuntu_runtime,
 };
-use crate::ubuntu::{UbuntuDiskInfo, UbuntuMode, UbuntuStartReport, UbuntuStartRequest};
+use crate::ubuntu::{
+    UbuntuDiskInfo, UbuntuMode, UbuntuStartReport, UbuntuStartRequest, UbuntuToolsMediaSelection,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -61,6 +64,16 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(150);
 /// 默认礼貌关机宽限。Ubuntu 安装器可能正在写盘，先给它机会正常结束。
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
+
+/// Ubuntu 会话进入终态时的观察者。
+///
+/// 为什么需要它：来宾自然关机或崩溃没有用户点击，授权必须由监督线程直接
+/// 废止；同时领域 `RunSession` 也要结算。回调在状态锁外恰好一次执行，观察
+/// 者不得等待界面、不能 panic 传播。
+pub trait UbuntuTerminalObserver: Send + Sync {
+    /// 会话首次进入终态时在状态锁外回调；实现不得阻塞或等待界面。
+    fn session_terminated(&self, machine_id: Uuid, session: u64, state: &crate::runtime::RunState);
+}
 
 /// 启动失败。`may_have_started` 决定上层能否把状态回退成“已关机”。
 #[derive(Debug, Clone)]
@@ -215,6 +228,7 @@ pub struct UbuntuSession {
     work: Condvar,
     finished: AtomicBool,
     stop_grace: Duration,
+    terminal_observer: Option<Arc<dyn UbuntuTerminalObserver>>,
 }
 
 impl UbuntuSession {
@@ -224,6 +238,7 @@ impl UbuntuSession {
         session: u64,
         mode: UbuntuMode,
         stop_grace: Duration,
+        terminal_observer: Option<Arc<dyn UbuntuTerminalObserver>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             machine_id,
@@ -243,6 +258,7 @@ impl UbuntuSession {
             work: Condvar::new(),
             finished: AtomicBool::new(false),
             stop_grace,
+            terminal_observer,
         })
     }
 
@@ -357,6 +373,16 @@ impl UbuntuSession {
         if changed {
             self.work.notify_all();
             self.reject_pending_after_finish(&terminal);
+            if let Some(observer) = &self.terminal_observer {
+                // 观察者负责废止运行授权并关闭该代次通道；吸收 panic，确保
+                // 退出事实与许可写回不因观察者缺陷停在半途。
+                let machine_id = self.machine_id;
+                let session = self.session;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.session_terminated(machine_id, session, &terminal);
+                }));
+                let _ = result;
+            }
         }
         changed
     }
@@ -643,6 +669,8 @@ pub struct UbuntuEngine {
     /// 为什么需要注入点：真实的 `processes_with_image` 会看到并行测试自己 spawn 的
     /// QMP 夹具，使“无进程时允许放弃”的回归变成随机结果。生产路径仍用真实扫描。
     process_scan: Option<Arc<ProcessScanFn>>,
+    /// 终态回调；生产装配在启动前安装，只由监督线程触发。
+    terminal_observer: Mutex<Option<Arc<dyn UbuntuTerminalObserver>>>,
 }
 
 impl UbuntuEngine {
@@ -655,7 +683,24 @@ impl UbuntuEngine {
             stop_grace: DEFAULT_STOP_GRACE,
             runtime_source: Arc::new(VerifiedRuntimeSource),
             process_scan: None,
+            terminal_observer: Mutex::new(None),
         }
+    }
+
+    /// 安装终态观察者（生产接线为授权废止、来宾通道清理与领域结算）。
+    pub fn set_terminal_observer(&self, observer: Arc<dyn UbuntuTerminalObserver>) {
+        *self
+            .terminal_observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(observer);
+    }
+
+    /// 读取当前终态观察者；只在准备新会话时调用。
+    fn current_terminal_observer(&self) -> Option<Arc<dyn UbuntuTerminalObserver>> {
+        self.terminal_observer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// 隔离测试注入：替换运行时来源与停止宽限。
@@ -763,6 +808,31 @@ impl UbuntuEngine {
         request: UbuntuStartRequest,
         cancel: &InstallCancelToken,
     ) -> std::result::Result<UbuntuStartReport, UbuntuStartFailure> {
+        self.start_with_generation(request, None, cancel)
+    }
+
+    /// 以调用方预留的运行代次启动。
+    ///
+    /// 为什么需要显式代次：Ubuntu Continue 接入领域 `RunSession` 与
+    /// `RunSessionAuthority` 后，引擎会话编号必须与领域代次完全一致，否则
+    /// 配对持久化密钥的同代比较会拒绝真实连接。`None` 保留旧的自增编号
+    /// 行为供试用/安装与隔离测试使用。
+    pub fn start_with_generation(
+        &self,
+        request: UbuntuStartRequest,
+        explicit_generation: Option<u64>,
+        cancel: &InstallCancelToken,
+    ) -> std::result::Result<UbuntuStartReport, UbuntuStartFailure> {
+        if explicit_generation == Some(0) {
+            return Err(UbuntuStartFailure {
+                error: blocked(
+                    ErrorCode::InvalidInput,
+                    "运行代次必须大于 0",
+                    "由领域层预留会话代次后再调用引擎",
+                ),
+                may_have_started: false,
+            });
+        }
         let machine_id = request.machine_id;
         let dir = match self.machine_dir(machine_id) {
             Ok(dir) => dir,
@@ -825,6 +895,37 @@ impl UbuntuEngine {
         } else {
             None
         };
+        // Tools 只读介质只在 Continue+Tools 且用户显式选择时出现；每次启动前都在
+        // 写许可/建盘之前重新完整校验当前字节并与选择记录逐项绑定，变化/缺失/
+        // 取消都阻断启动。普通断网 Continue、试用与安装绝不解引用任何选择记录。
+        let tools_selection: Option<UbuntuToolsMediaSelection> = match (
+            request.mode,
+            request.tools_host_port,
+            request.tools_iso.as_ref(),
+        ) {
+            (UbuntuMode::Continue, Some(_), Some(selection)) => {
+                match verify_selected_tools_media(&dir, selection, cancel) {
+                    Ok(verified) => Some(verified),
+                    Err(error) => {
+                        return Err(UbuntuStartFailure {
+                            error,
+                            may_have_started: false,
+                        });
+                    }
+                }
+            }
+            (_, _, Some(_)) => {
+                return Err(UbuntuStartFailure {
+                    error: blocked(
+                        ErrorCode::InvalidInput,
+                        "只有 Continue 且启用受限 Tools 通道才允许挂载 Tools 只读介质",
+                        "普通断网 Continue、试用与安装不挂载 Tools；请先启用受限通道并显式选择介质",
+                    ),
+                    may_have_started: false,
+                });
+            }
+            (_, _, None) => None,
+        };
 
         // 运行时：批准条目 + 执行前闸门 + 机器锁一致性。纯读，不写文件。
         let runtime = match self
@@ -866,6 +967,10 @@ impl UbuntuEngine {
             share: runtime.share.clone(),
             iso: request.mode.uses_medium().then(|| request.iso.path.clone()),
             disk: (request.mode.uses_system_disk()).then(|| disk_path.clone()),
+            tools_host_port: request.tools_host_port,
+            tools_iso: tools_selection
+                .as_ref()
+                .map(|selection| PathBuf::from(&selection.path)),
         }) {
             Ok(plan) => plan,
             Err(error) => {
@@ -940,6 +1045,15 @@ impl UbuntuEngine {
                 args_sha256: plan.args_sha256().to_owned(),
                 engine_sha256: runtime.engine_sha256.clone(),
                 iso_sha256: iso_receipt.as_ref().map(|receipt| receipt.sha256.clone()),
+                tools_iso_sha256: tools_selection
+                    .as_ref()
+                    .map(|selection| selection.iso_sha256.clone()),
+                tools_iso_manifest_sha256: tools_selection
+                    .as_ref()
+                    .map(|selection| selection.manifest_sha256.clone()),
+                tools_iso_version: tools_selection
+                    .as_ref()
+                    .map(|selection| selection.version.clone()),
                 vars_sha256: planned_vars_sha256,
                 runtime_manifest_sha256: runtime.manifest_sha256.clone(),
                 runtime_rel,
@@ -1003,10 +1117,22 @@ impl UbuntuEngine {
         // 参数白名单比较的是字符串；这里再按真实文件身份确认“ISO ≠ 系统盘”，
         // 且系统盘位于本机 disks/。链接或不同路径写法无法绕过。
         let iso_path = request.mode.uses_medium().then(|| request.iso.path.clone());
+        let tools_iso_path = tools_selection
+            .as_ref()
+            .map(|selection| PathBuf::from(&selection.path));
         let disk_path = disk
             .as_ref()
             .map(|_| dir.join(crate::ubuntu::verify::SYSTEM_DISK_REL));
         if let Err(error) = verify_media_identity(&dir, iso_path.as_deref(), disk_path.as_deref()) {
+            let error = finish_unstarted(&dir, &mut record, error);
+            return Err(UbuntuStartFailure {
+                error,
+                may_have_started: false,
+            });
+        }
+        if let Err(error) =
+            verify_tools_media_identity(&dir, tools_iso_path.as_deref(), disk_path.as_deref())
+        {
             let error = finish_unstarted(&dir, &mut record, error);
             return Err(UbuntuStartFailure {
                 error,
@@ -1027,11 +1153,21 @@ impl UbuntuEngine {
             });
         }
 
+        let session_id = match explicit_generation {
+            Some(generation) => {
+                // 避免后续自动分配撞上已显式使用的代次。
+                self.next_session
+                    .fetch_max(generation.saturating_add(1), Ordering::SeqCst);
+                generation
+            }
+            None => self.next_session.fetch_add(1, Ordering::SeqCst),
+        };
         let session = UbuntuSession::prepare(
             machine_id,
-            self.next_session.fetch_add(1, Ordering::SeqCst),
+            session_id,
             request.mode,
             self.stop_grace,
+            self.current_terminal_observer(),
         );
         {
             let mut sessions = self
@@ -1050,15 +1186,29 @@ impl UbuntuEngine {
             plan,
             runtime,
             iso: iso_path.clone(),
+            tools_iso: tools_iso_path.clone(),
             disk: disk_path.clone(),
             canceller: cancel,
+            tools_host_port: request.tools_host_port,
         };
         let spawned = std::thread::Builder::new()
             .name(format!("taovm-ubuntu-{}", &machine_id.to_string()[..8]))
             .spawn(move || supervise(supervisor, sender));
         if let Err(error) = spawned {
-            // 监督线程没建起来：没有进程，也没有执行过 spawn。把意图恢复为“可复用”，
-            // 否则这块盘会永远停在“可能已使用”。
+            // 监督线程没建起来：没有进程，也没有执行过 spawn。移除刚插入的
+            // 未完成会话句柄，避免活动会话表永远把它当成仍在启动；把意图恢复为
+            // “可复用”，否则这块盘会永远停在“可能已使用”。
+            let mut sessions = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if sessions
+                .get(&machine_id)
+                .is_some_and(|active| active.session() == session.session())
+            {
+                sessions.remove(&machine_id);
+            }
+            drop(sessions);
             recovery.spawn_intent = false;
             let error = finish_unstarted(
                 &dir,
@@ -1389,8 +1539,10 @@ struct SupervisorInput {
     runtime: UbuntuRuntime,
     /// 仅用于失败诊断脱敏；不参与启动参数生成。
     iso: Option<PathBuf>,
+    tools_iso: Option<PathBuf>,
     disk: Option<PathBuf>,
     canceller: InstallCancelToken,
+    tools_host_port: Option<u16>,
 }
 
 /// 监督线程：spawn → 写 Running 许可 → QMP 握手 → 控制台 → 主循环。
@@ -1405,8 +1557,10 @@ fn supervise(
         plan,
         runtime,
         iso,
+        tools_iso,
         disk,
         canceller,
+        tools_host_port,
     } = input;
     let work_dir = machine_dir.join("ubuntu");
     // 记录 spawn 前的日志长度：失败时只读本次进程新增的 stderr，避免把旧运行的
@@ -1527,6 +1681,7 @@ fn supervise(
                 &machine_dir,
                 &runtime,
                 iso.as_deref(),
+                tools_iso.as_deref(),
                 disk.as_deref(),
                 log_offset,
             )
@@ -1587,6 +1742,7 @@ fn supervise(
                 &machine_dir,
                 &runtime,
                 iso.as_deref(),
+                tools_iso.as_deref(),
                 disk.as_deref(),
                 log_offset,
             )
@@ -1632,6 +1788,7 @@ fn supervise(
                 &machine_dir,
                 &runtime,
                 iso.as_deref(),
+                tools_iso.as_deref(),
                 disk.as_deref(),
                 log_offset,
             )
@@ -1693,8 +1850,12 @@ fn supervise(
         args_sha256: plan.args_sha256().to_owned(),
         engine_sha256: runtime.engine_sha256.clone(),
         iso_sha256: record.iso_sha256.clone().unwrap_or_default(),
+        tools_iso_sha256: record.tools_iso_sha256.clone(),
+        tools_iso_manifest_sha256: record.tools_iso_manifest_sha256.clone(),
+        tools_iso_version: record.tools_iso_version.clone(),
         vars_sha256: record.vars_sha256.clone(),
         console_session,
+        tools_host_port,
         disk: record.disk_rel.as_ref().map(|rel| UbuntuDiskInfo {
             rel_path: rel.clone(),
             size_bytes: inspect_system_disk(&machine_dir)
@@ -1829,6 +1990,7 @@ fn engine_failure_detail(
     machine_dir: &Path,
     runtime: &UbuntuRuntime,
     iso: Option<&Path>,
+    tools_iso: Option<&Path>,
     disk: Option<&Path>,
     log_offset: u64,
 ) -> Option<String> {
@@ -1847,6 +2009,9 @@ fn engine_failure_detail(
     }
     if let Some(iso) = iso {
         redactions.push((iso, "<安装介质>"));
+    }
+    if let Some(tools_iso) = tools_iso {
+        redactions.push((tools_iso, "<Tools 只读介质>"));
     }
     if let Some(disk) = disk {
         redactions.push((disk, "<系统盘>"));
@@ -2801,6 +2966,7 @@ mod tests {
             1,
             UbuntuMode::Continue,
             Duration::from_millis(10),
+            None,
         );
         assert!(session.set_state(crate::runtime::RunState::Running));
         session.set_console_session(Some(1));
@@ -3096,6 +3262,9 @@ mod tests {
                 args_sha256: "a".repeat(64),
                 engine_sha256: "b".repeat(64),
                 iso_sha256: Some("c".repeat(64)),
+                tools_iso_sha256: None,
+                tools_iso_manifest_sha256: None,
+                tools_iso_version: None,
                 vars_sha256: "d".repeat(64),
                 runtime_manifest_sha256: "e".repeat(64),
                 runtime_rel: "synthetic".to_owned(),

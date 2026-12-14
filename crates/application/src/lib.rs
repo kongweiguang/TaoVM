@@ -145,7 +145,7 @@ pub use runtime::{
 pub use service::{
     AdvanceOperationRequest, BindRuntimeRequest, ControlResult, CreateMachineRequest, MachineList,
     MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
-    StartResult, UpdateResult,
+    StartResult, UbuntuLaunchPreview, UbuntuSessionStart, UpdateResult,
 };
 pub use shares::{
     ShareEvidenceStore, SharedFolderAccess, SharedFolderApprovalView, SharedFolderCandidateView,
@@ -170,7 +170,7 @@ pub use snapshot::{
 pub use taovm_domain::MachineId;
 pub use ubuntu::{
     MAX_UBUNTU_DISK_GIB, MIN_UBUNTU_DISK_GIB, UbuntuInstallGateway, UbuntuInstallStatus,
-    UbuntuMode, UbuntuSessionView, UbuntuStartRequest,
+    UbuntuMode, UbuntuSessionView, UbuntuStartRequest, UbuntuToolsMediaView,
 };
 pub use windows::{
     WINDOWS_11_MIN_CPU, WINDOWS_11_MIN_DISK_GIB, WINDOWS_11_MIN_MEMORY_MIB,
