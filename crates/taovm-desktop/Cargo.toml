@@ -19,6 +19,7 @@ taovm-application.workspace = true
 # The desktop owns the local control host; the CLI and MCP server are clients.
 taovm-control.workspace = true
 taovm-manager.workspace = true
+taovm-platform-clipboard.workspace = true
 taovm-ui.workspace = true
 
 # Windows Shell Link（COM）是本入口唯一的平台导出，由 `src/shell_link.rs` 独占。

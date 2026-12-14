@@ -18,14 +18,18 @@ use std::sync::Arc;
 use taovm_application::{
     GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
     GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRevokeOutcome,
-    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, MachineRepository,
-    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
+    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestTextStatus,
+    MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
 };
-use taovm_domain::{LifecycleState, MachineId, Timestamp};
+use taovm_domain::{
+    ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
+};
 use taovm_guest_host::{
     GuestChannelService, GuestHostError, GuestHostStatus, ListenerState, PairingOffer,
     generate_run_secret,
 };
+use taovm_transfer::ClipboardDirection;
+use taovm_transfer_session::TextSyncStatus;
 
 /// 系统 CSPRNG 适配器。
 ///
@@ -196,6 +200,38 @@ impl GuestChannelHost for ManagerGuestHost {
             .map_err(channel_error)
     }
 
+    /// 把领域方向换算成数据面方向；关闭仍保留文本能力声明，但协调器拒绝
+    /// 收发并由状态报告 `direction_disabled`。
+    fn start_with_clipboard(
+        &self,
+        id: MachineId,
+        credential: &GuestRunCredential,
+        clipboard: DomainClipboardPolicy,
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
+        let direction = match clipboard {
+            DomainClipboardPolicy::Disabled => taovm_transfer::ClipboardDirection::Off,
+            DomainClipboardPolicy::HostToGuest => taovm_transfer::ClipboardDirection::HostToGuest,
+            DomainClipboardPolicy::GuestToHost => taovm_transfer::ClipboardDirection::GuestToHost,
+            DomainClipboardPolicy::Bidirectional => taovm_transfer::ClipboardDirection::Both,
+        };
+        let binding =
+            taovm_guest_host::RunBinding::new(credential.generation(), credential.expose_secret())
+                .map_err(channel_error)?;
+        self.service
+            .start_with_text_policy(
+                id.as_uuid(),
+                binding,
+                taovm_transfer::ClipboardPolicy {
+                    direction,
+                    allow_text: true,
+                    allow_images: false,
+                    allow_files: false,
+                },
+            )
+            .map(channel_status)
+            .map_err(channel_error)
+    }
+
     /// 开启一次性配对窗口；配对码只返回给调用方显示一次。
     fn begin_pairing(&self, id: MachineId) -> Result<GuestPairingCode, GuestChannelError> {
         self.service
@@ -263,6 +299,72 @@ impl GuestChannelHost for ManagerGuestHost {
         Ok(self
             .service
             .stop_if_generation(id.as_uuid(), expected_generation))
+    }
+
+    /// 文本状态原样透传就绪与 blocker；界面不得自行推断“已就绪”。
+    fn text_status(&self, id: MachineId) -> Result<GuestTextStatus, GuestChannelError> {
+        Ok(guest_text_status(
+            self.service.text_sync_status(id.as_uuid()),
+        ))
+    }
+
+    /// 显式发送文本；适配器的稳定错误码原样上抛。
+    fn text_send(&self, id: MachineId, text: String) -> Result<(), GuestChannelError> {
+        self.service
+            .send_text(id.as_uuid(), text)
+            .map(|_| ())
+            .map_err(channel_error)
+    }
+
+    /// 焦点变化立即取消滞留文本；失败不能伪装成已停止。
+    fn text_focus(&self, id: MachineId, focused: bool) -> Result<(), GuestChannelError> {
+        self.service
+            .set_text_focus(id.as_uuid(), focused)
+            .map(|_| ())
+            .map_err(channel_error)
+    }
+
+    /// 暂停/恢复；暂停取消滞留文本。
+    fn text_suspend(&self, id: MachineId, suspended: bool) -> Result<(), GuestChannelError> {
+        self.service
+            .set_text_suspended(id.as_uuid(), suspended)
+            .map(|_| ())
+            .map_err(channel_error)
+    }
+
+    /// 轮询真实系统剪贴板；未聚焦/未 pause 时适配器不会读取。
+    fn text_poll_local(&self, id: MachineId) -> Result<bool, GuestChannelError> {
+        self.service
+            .poll_local_text(id.as_uuid())
+            .map_err(channel_error)
+    }
+
+    /// 系统锁屏/解锁：交给宿主适配器对所有通道生效。
+    fn text_locked(&self, locked: bool) -> Result<(), GuestChannelError> {
+        self.service
+            .set_system_locked(locked)
+            .map(|_| ())
+            .map_err(channel_error)
+    }
+}
+
+/// 文本协调器状态 → 应用视图。
+fn guest_text_status(status: TextSyncStatus) -> GuestTextStatus {
+    GuestTextStatus {
+        ready: status.ready,
+        blocker: status.blocker.map(|blocker| blocker.code().to_owned()),
+        direction: match status.direction {
+            ClipboardDirection::Off => "off",
+            ClipboardDirection::HostToGuest => "host_to_guest",
+            ClipboardDirection::GuestToHost => "guest_to_host",
+            ClipboardDirection::Both => "both",
+        }
+        .to_owned(),
+        pending: status.pending,
+        applied: status.applied,
+        suppressed: status.suppressed,
+        cancelled: status.cancelled,
+        last_error: status.last_error.map(str::to_owned),
     }
 }
 

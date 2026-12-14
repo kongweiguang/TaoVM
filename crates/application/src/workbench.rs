@@ -1354,6 +1354,34 @@ pub trait WorkbenchBackend: Send + Sync {
     fn apps_take_pending_shortcut(&self) -> Result<Option<HostShortcut>, ServiceError> {
         Ok(None)
     }
+
+    /// 报告窗口/应用焦点；锁屏与切换应用都会先失焦并取消滞留文本。
+    fn guest_text_focus(&self, _id: MachineId, _focused: bool) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// 报告虚拟机暂停/恢复；暂停取消滞留文本并停止自动剪贴板读取。
+    fn guest_text_suspend(&self, _id: MachineId, _suspended: bool) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// 轮询真实系统剪贴板一次；只有内容变化时才排入当前焦点机器。
+    fn guest_text_tick(&self, _id: MachineId) -> Result<bool, ServiceError> {
+        Ok(false)
+    }
+
+    /// 用户显式发送文本；未就绪时返回稳定错误，不伪造成功。
+    fn guest_send_text(&self, _id: MachineId, _text: String) -> Result<(), ServiceError> {
+        Err(ServiceError::new(
+            ServiceErrorCode::GuestChannelUnavailable,
+            "当前后端没有启用文本剪贴板",
+        ))
+    }
+
+    /// 独立的系统锁屏/解锁探测；返回状态是否变化，供界面刷新快照。
+    fn guest_text_session_tick(&self) -> Result<bool, ServiceError> {
+        Ok(false)
+    }
 }
 
 /// The default `WorkbenchBackend` answer for app operations. Keeping one text

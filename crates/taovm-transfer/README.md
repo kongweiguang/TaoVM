@@ -17,8 +17,8 @@
 - 路径：只接受相对路径；逐段拒绝符号链接、目录联接与 Windows 重解析点。
 
 不包含：命令执行、SSH、终端、真实系统剪贴板、OS 挂载、网络传输、虚拟机启动、
-UI、目录递归传输、拖放事件本身。产品宿主目前**不声明**传输能力（P13 才接线），
-因此本 crate 的能力在实际通道上不会被协商。
+UI、目录递归传输、拖放事件本身。产品宿主默认**不声明**传输能力；P13b 只有在
+显式注入窄文本适配器且就绪时才声明 `clipboard_text`，图片/文件能力仍未接入。
 
 ## 目录
 
@@ -75,6 +75,9 @@ let receipt = guest.receive_clipboard(guest_session, offer, &mut clipboard_sink)
 let outcome = host.handle_receipt(host_session, receipt)?;
 ```
 
+用户显式发送时可以调用 `send_text_explicit`：它只跳过“刚应用摘要”的回环
+窗口（允许 A→B→A），能力、方向、焦点、长度上限与 pending 上限仍全部校验。
+
 文件传输、附件引用与挂载批准见 `integrations/transfer-channel.md`。
 
 ## 关键约束
@@ -85,7 +88,8 @@ let outcome = host.handle_receipt(host_session, receipt)?;
   与会话目录。
 - 测试只使用 `tempfile` 临时目录、进程内合成内容与 `MemoryClipboard`；
   不访问用户目录、系统剪贴板、真实虚拟机、网络或外部命令。
-- 当前 73 个数据面测试全部通过；另有 `taovm-transfer-session` 的 11 个真 TLS 集成测试。
+- 当前 74 个数据面测试全部通过；另有 `taovm-transfer-session` 的 15 个文本协调器
+  单元测试与 11 个真 TLS 集成测试。
   跨连接恢复仅限同一 `TransferService` 生命周期，进程退出/`shutdown` 会清除
   恢复暂存，不实现跨进程持久化。
 - 未实现的能力不会伪装成可用：真实 OS 剪贴板写入、macOS 实机、

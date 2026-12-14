@@ -538,7 +538,7 @@ impl Workbench {
             DetailTab::Connection => self.render_connection(machine, cx),
             DetailTab::Snapshots => self.render_snapshots(cx),
             DetailTab::Activity => self.render_activity(machine, cx),
-            DetailTab::Interop => self.render_interop(machine, cx),
+            DetailTab::Interop => self.render_interop(cx),
         };
         content.child(body).into_any_element()
     }

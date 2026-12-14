@@ -610,12 +610,17 @@ fn adopted_live_session_is_never_reported_as_controllable() {
     );
     let snapshot = backend.guest_interop(machine.id()).unwrap();
     assert!(!snapshot.can_begin_pairing);
-    assert!(
-        snapshot.blockers.iter().any(|blocker| matches!(
-            blocker.code,
-            taovm_application::GuestBlockerCode::NoRunSession
-                | taovm_application::GuestBlockerCode::RunCredentialUnavailable
-        )),
+    // 机器已关机时“先启动”与“没有运行会话”是同一个原因；快照只保留一条，
+    // 不再重复报 no_run_session。仍然必须把配对阻断。
+    assert_eq!(
+        snapshot.blockers.len(),
+        1,
+        "one merged reason expected: {:?}",
+        snapshot.blockers
+    );
+    assert_eq!(
+        snapshot.blockers[0].code,
+        taovm_application::GuestBlockerCode::MachineNotRunning,
         "pairing must stay blocked without a delivered secret: {:?}",
         snapshot.blockers
     );

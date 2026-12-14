@@ -39,6 +39,9 @@ taovm-guest-host.workspace = true
 taovm-apps.workspace = true
 taovm-apps-protocol.workspace = true
 taovm-apps-host.workspace = true
+taovm-transfer.workspace = true
+taovm-transfer-session.workspace = true
+taovm-platform-clipboard.workspace = true
 
 [dev-dependencies]
 # Manager tests build a tiny synthetic IPSW and exercise corrupted catalog/machine

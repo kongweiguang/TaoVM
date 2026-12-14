@@ -131,6 +131,8 @@ HostReply:
 - 落点 `ClipboardSink::apply` 返回错误 → 回执 `sink_unavailable`；附件暂存保留，
   发送端可用新的 `content_id` 重试。
 - 内容 UUID 重放返回 `duplicate_content`；刚应用的内容原样发回也返回该原因。
+  用户显式发送可调用 `send_text_explicit` 只跳过“刚应用摘要”窗口（仍执行
+  能力、方向、焦点、上限与 pending 校验），用于 A→B→A。
 - A→B→A 是合法的再次复制，必须按 A/B/A 正常应用；不要按历史摘要判回环。
 - 宿主在焦点不匹配时发送会得到 `focus_lost`；接收时返回 `focus_lost` 回执。
 - 本地取消调用 `cancel_clipboard`；用户执行新的复制动作或主动停止发送时调用
@@ -360,6 +362,7 @@ file_transfer
 - `cargo clippy --all-targets -- -D warnings`；
 - `cargo test`：73 个数据面测试（27 单元 + 17 剪贴板 + 12 文件 + 8 恢复 + 9 会话线格式）；
 - `taovm-transfer-session` 另有 11 个真 TLS 集成测试：文本/图片、文件断线续传、能力/帧上限、取消、并发重连、宿主→来宾动作与挂载发现、恢复取消、迟到回执、旧连接未关时的立即恢复/取消与撤销清理。
+- P13b 文本同步的协调器单测与宿主回环 TLS 验收见 `business/文本同步.md` 与 `integrations/transfer-session.md`。
 - 两个本地自建隔离目录的真实文件读写、排他提交、取消、同会话续传与跨连接恢复；
 - 会话级附件/恢复配额、未知字段拒绝、A→B→A 合法重复制；
 - 进程内 `MemoryClipboard` 的文本/图片/文件落点，不涉及系统剪贴板。

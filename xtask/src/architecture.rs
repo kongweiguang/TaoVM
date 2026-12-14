@@ -19,7 +19,7 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 26] = [
+const EXPECTED_MEMBERS: [&str; 27] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
@@ -36,6 +36,7 @@ const EXPECTED_MEMBERS: [&str; 26] = [
     "guest-protocol",
     "taovm-transfer",
     "taovm-transfer-session",
+    "taovm-platform-clipboard",
     "taovm-tools",
     "taovm-guest-host",
     "taovm-secure-store",
@@ -52,7 +53,7 @@ const EXPECTED_MEMBERS: [&str; 26] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 53] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 61] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -109,6 +110,10 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 53] = [
     // P12: the assembly layer is the only place that knows both the application
     // port and the adapter that binds a listener. The UI never sees the adapter.
     ("taovm-manager", "taovm-guest-host"),
+    ("taovm-manager", "taovm-transfer"),
+    ("taovm-manager", "taovm-transfer-session"),
+    ("taovm-manager", "taovm-platform-clipboard"),
+    ("taovm-desktop", "taovm-platform-clipboard"),
     ("taovm-ui", "taovm-application"),
     ("taovm-ui", "taovm-domain"),
     ("taovm-application", "taovm-domain"),
@@ -121,12 +126,19 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 53] = [
     ("taovm-tools", "guest-protocol"),
     ("taovm-tools", "taovm-transfer"),
     ("taovm-tools", "taovm-transfer-session"),
+    ("taovm-tools", "taovm-platform-clipboard"),
+    // 平台剪贴板只依赖接线端口，不依赖宿主/存储/UI。
+    ("taovm-platform-clipboard", "taovm-transfer-session"),
     // Data plane wiring only depends on the authenticated session facts.
     ("taovm-transfer-session", "guest-protocol"),
     ("taovm-transfer-session", "taovm-transfer"),
     // The host adapter uses the protocol authority; it must never depend on the
-    // application layer, storage, the UI or an engine.
+    // application layer, storage, the UI or an engine. P13b adds the narrow
+    // text data plane so the host can bridge a paired session to a single
+    // clipboard adapter without duplicating the transfer state machine.
     ("taovm-guest-host", "guest-protocol"),
+    ("taovm-guest-host", "taovm-transfer"),
+    ("taovm-guest-host", "taovm-transfer-session"),
     // Platform keystore adapter shared by the host service and the guest tool.
     ("taovm-secure-store", "guest-protocol"),
     ("taovm-guest-host", "taovm-secure-store"),
@@ -143,7 +155,7 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 22] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 23] = [
     ("taovm-domain", &["serde", "uuid"]),
     (
         "taovm-application",
@@ -215,6 +227,10 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 22] = [
             "taovm-apps",
             "taovm-apps-protocol",
             "taovm-apps-host",
+            // 文本数据面与共享适配器句柄；管理器不直接调用 OS 剪贴板。
+            "taovm-transfer",
+            "taovm-transfer-session",
+            "taovm-platform-clipboard",
             // Managed copies stream and hash next to the catalog and keep a
             // free-space reserve; these stay adapter concerns, not layer deps.
             "sha2",
@@ -337,6 +353,7 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 22] = [
             "taovm-secure-store",
             "taovm-transfer",
             "taovm-transfer-session",
+            "taovm-platform-clipboard",
             "time",
             "uuid",
             "zeroize",
@@ -350,10 +367,25 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 22] = [
         &[
             "fs2",
             "guest-protocol",
+            "serde_json",
             "sha2",
             "taovm-secure-store",
+            "taovm-transfer",
+            "taovm-transfer-session",
             "uuid",
             "zeroize",
+        ],
+    ),
+    // Platform text clipboard: only the narrow adapter port; no UI/storage.
+    (
+        "taovm-platform-clipboard",
+        &[
+            "arboard",
+            "clipboard-win",
+            "objc2-core-foundation",
+            "objc2-core-graphics",
+            "taovm-transfer-session",
+            "windows-sys",
         ],
     ),
     // Platform keystore adapter; it must never depend on the UI or storage layers.
@@ -491,18 +523,43 @@ const PLATFORM_PACKAGES: [&str; 9] = [
 ];
 const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 
-/// 主控批准的两个 `unsafe` 例外模块：窄 API `GetExtendedTcpTable`（P11d）与
+/// 主控批准的单文件平台例外：窄 API `GetExtendedTcpTable`（P11d）、Windows
+/// Shell Link COM（P19）与会话锁屏查询（P13c）。
 ///
 /// 为什么用源码扫描而不是只依赖 lint：workspace lint 已从 `forbid` 降为 `deny`，
 /// 目的是让模块内的 `#![allow(unsafe_code)]` 生效；如果没有这条门禁，任何人都可以用
 /// 同一个属性把例外搬到别的文件，而在清单里看不出来。扫描只认 `unsafe` 这个单词的
 /// 语义用法，注释里提到它不算（文档要能解释边界）。
-/// Windows Shell Link COM（P19）。例外是“这两个文件”，不是“这两个 crate”：
-/// 同目录新增模块、或把 `#![allow(unsafe_code)]` 搬到别处，都会被下面的扫描拒绝。
-const APPROVED_UNSAFE_SOURCES: [&str; 2] = [
+///
+/// 例外是“这几个文件”，不是“这几个 crate”：同目录新增模块、或把
+/// `#![allow(unsafe_code)]` 搬到别处，都会被下面的扫描拒绝。清单不允许通配符或
+/// 目录，新增用途只能加一个具体路径，且该文件必须自己写 `#![allow(unsafe_code)]`
+/// ——两项都改才算放行，不能靠放宽 workspace lint 隐式生效。
+const CLIPBOARD_SESSION_SOURCE: &str = "crates/taovm-platform-clipboard/src/session.rs";
+
+const APPROVED_UNSAFE_SOURCES: [&str; 3] = [
     "crates/taovm-install/src/listener_windows.rs",
     "crates/taovm-desktop/src/shell_link.rs",
+    CLIPBOARD_SESSION_SOURCE,
 ];
+
+/// 剪贴板会话例外的用途凭据：这两条公开 API 是该文件唯一被批准的 FFI。
+///
+/// 为什么在门禁里认 API 名称：文件级白名单只能说明“位置”被批准，不能说明
+/// “用途”仍是会话状态查询。要求两条名称同时出现在**代码**里（注释与文档串
+/// 不算），才能把例外钉在 WTS/CGSession 上；换成别的平台调用就该重新审核，
+/// 而不是沿用旧许可。
+const APPROVED_SESSION_APIS: [&str; 2] = [
+    "WTSQuerySessionInformationW",
+    "CGSessionCopyCurrentDictionary",
+];
+
+/// 剪贴板适配器的清单必须保持 `unsafe_code = "deny"`，而不是 `allow`。
+///
+/// 为什么单独检查：单文件例外靠模块内属性生效；如果清单把整 crate 改成
+/// `allow`，`session.rs` 之外的模块就不再被编译器拒绝，门禁的“其余仍 deny”
+/// 前提会被悄悄取消。
+const CLIPBOARD_MANIFEST: &str = "crates/taovm-platform-clipboard/Cargo.toml";
 
 /// 例外模块必须显式携带的属性；文件级扫描无法替代它。
 const UNSAFE_ALLOW_ATTRIBUTE: &str = "#![allow(unsafe_code)]";
@@ -1289,6 +1346,8 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
         "crates/guest-protocol/src/lib.rs",
         "crates/taovm-transfer/src/lib.rs",
         "crates/taovm-transfer-session/src/lib.rs",
+        "crates/taovm-platform-clipboard/src/lib.rs",
+        "crates/taovm-platform-clipboard/src/session.rs",
         "crates/taovm-tools/src/main.rs",
         "crates/taovm-guest-host/src/lib.rs",
         "crates/taovm-secure-store/src/lib.rs",
@@ -1319,11 +1378,11 @@ fn check_repository_files(model: &WorkspaceModel, violations: &mut Vec<String>) 
     check_unsafe_sources(model, violations);
 }
 
-/// 扫描本仓库工作区包的 Cargo 源，只允许唯一已批准模块使用 `unsafe`。
+/// 扫描本仓库工作区包的 Cargo 源，只允许白名单里的单文件平台模块使用 `unsafe`。
 ///
 /// 为什么在架构门禁里做：`deny(unsafe_code)` 只能阻止“未显式放行”的代码，
 /// 无法阻止有人在新文件顶部再写一行 `#![allow(unsafe_code)]`。这里把例外钉成
-/// 一个固定路径，新增用途必须先改计划与这条规则。
+/// 固定路径清单，新增用途必须先改计划与这条规则。
 ///
 /// 为什么不能直接从 `crates/` 递归：测试会在包根下生成临时副本（例如
 /// `crates/taovm-stambha/tmp/tests/real-copy-*/...`），那不是本仓库的源，
@@ -1353,6 +1412,10 @@ fn check_unsafe_sources(model: &WorkspaceModel, violations: &mut Vec<String>) {
         };
         violations.extend(unsafe_source_violations(&relative, &content));
     }
+    // 白名单只圈定文件；这里再确认整个适配器 crate 仍用 `deny`，否则单文件
+    // 例外的“其余仍拒绝”前提会失效。
+    let manifest = std::fs::read_to_string(model.root.join(CLIPBOARD_MANIFEST)).unwrap_or_default();
+    violations.extend(clipboard_manifest_violations(&manifest));
 }
 
 /// 一个包的 Cargo 源边界。
@@ -1414,16 +1477,69 @@ fn unsafe_source_violations(relative: &str, content: &str) -> Vec<String> {
             index + 1
         ));
     }
-    if approved
-        && !content
-            .lines()
-            .any(|line| line.trim() == UNSAFE_ALLOW_ATTRIBUTE)
+    if !approved {
+        return violations;
+    }
+    if !content
+        .lines()
+        .any(|line| line.trim() == UNSAFE_ALLOW_ATTRIBUTE)
     {
         violations.push(format!(
             "`{relative}` 缺少 `{UNSAFE_ALLOW_ATTRIBUTE}`：例外必须显式写出，不能靠放宽 workspace lint 隐式生效"
         ));
     }
+    // 用途凭据：例外批准的是会话锁屏查询，而不是任意平台调用。
+    if relative == CLIPBOARD_SESSION_SOURCE {
+        for api in APPROVED_SESSION_APIS {
+            if !uses_approved_api(content, api) {
+                violations.push(format!(
+                    "`{relative}` 缺少已批准的会话查询 API `{api}`（代码里必须实际调用）：该例外只用于 WTS/CGSession 锁屏状态"
+                ));
+            }
+        }
+    }
     violations
+}
+
+/// 该文件是否在**代码**里调用某个已批准 API；注释与文档串不算。
+///
+/// 为什么不能直接 `content.contains`：例外审批的是“调用”，不是“提及”。
+/// 注释里写一句“曾经用过 `CGSessionCopyCurrentDictionary`”或文档把它列为历史
+/// 说明，都不能证明它还在调用；只认去掉注释、遮住字面量后的代码行，才能让
+/// “换成别的平台调用”真的触发重新审核。
+fn uses_approved_api(content: &str, api: &str) -> bool {
+    content.lines().any(|line| {
+        let code = strip_literals(strip_line_comment(line));
+        contains_word(&code, api)
+    })
+}
+
+/// 纯函数：剪贴板适配器清单必须保留逐 crate 的 `deny`，不能降成 `allow`。
+///
+/// 为什么看清单而不是源码：模块内属性只能在一个 crate 里生效；如果把 crate
+/// 级 lint 改成 `allow`，新增的其它模块就能直接写 `unsafe`，而单文件门禁只能
+/// 发现“白名单外出现 unsafe”这一种情况，无法阻止整 crate 放宽。
+fn clipboard_manifest_violations(manifest: &str) -> Vec<String> {
+    let value: toml::Value = match toml::from_str(manifest) {
+        Ok(value) => value,
+        Err(error) => {
+            return vec![format!("`{CLIPBOARD_MANIFEST}` 无法解析为 TOML：{error}")];
+        }
+    };
+    let declared = value
+        .get("lints")
+        .and_then(|lints| lints.get("rust"))
+        .and_then(|rust| rust.get("unsafe_code"))
+        .and_then(|lint| lint.as_str());
+    match declared {
+        Some("deny") => Vec::new(),
+        Some(actual) => vec![format!(
+            "`{CLIPBOARD_MANIFEST}` 的 `unsafe_code` 为 `{actual}`：只允许 `session.rs` 单文件例外，其余模块必须保持 `deny`"
+        )],
+        None => vec![format!(
+            "`{CLIPBOARD_MANIFEST}` 缺少 `[lints.rust] unsafe_code = \"deny\"`：单文件例外不能靠 workspace 默认值隐式生效"
+        )],
+    }
 }
 
 /// 把字符串与字符字面量遮成空串，只保留代码骨架。
@@ -1987,7 +2103,7 @@ version = "0.1.0"
     }
 
     #[test]
-    /// 除了主控批准的单一模块，其它源码出现 `unsafe` 一律阻断。
+    /// 除了主控批准的单文件平台模块，其它源码出现 `unsafe` 一律阻断。
     ///
     /// 注释、文档与 `PathUnsafe`/`path_unsafe` 这类标识符不是语言用法，不能误报，
     /// 否则解释边界本身就会变成违规。
@@ -2017,12 +2133,28 @@ version = "0.1.0"
         assert!(messages.is_empty(), "{messages:?}");
 
         // 例外是“这一个文件”，不是“这个 crate”：同目录新增模块即使带 allow
-        // 属性也必须被拒绝，新增用途只能走单独审查。
+        // 属性也必须被拒绝，新增用途只能走单独审查。P13c 的剪贴板适配器同样
+        // 只有 `session.rs` 获准，`desktop.rs`/`lib.rs` 都不能自行开例外。
         let sibling = unsafe_source_violations(
             "crates/taovm-install/src/listener_helper.rs",
             "#![allow(unsafe_code)]\nunsafe { }\n",
         );
         assert!(!sibling.is_empty(), "新增模块必须单独审查：{sibling:?}");
+
+        let clipboard_sibling = unsafe_source_violations(
+            "crates/taovm-platform-clipboard/src/desktop.rs",
+            "#![allow(unsafe_code)]\nunsafe { set_text(); }\n",
+        );
+        assert!(
+            !clipboard_sibling.is_empty(),
+            "剪贴板的其它模块必须保持拒绝：{clipboard_sibling:?}"
+        );
+        assert!(
+            clipboard_sibling
+                .iter()
+                .all(|violation| violation.contains(CLIPBOARD_SESSION_SOURCE)),
+            "拒绝信息必须点名唯一获准位置：{clipboard_sibling:?}"
+        );
     }
 
     /// 回归主控 CI 的失败形状：扫描必须按 Cargo 源边界，而不是递归包根。
@@ -2035,6 +2167,14 @@ version = "0.1.0"
     fn unsafe_scan_follows_cargo_sources_not_package_roots() {
         let root = test_root().join("unsafe-scan-fixture-v1");
         let install_dir = root.join("crates/taovm-install");
+        // 剪贴板清单也会被门禁读取；固定写成 `deny`，让这个用例只关心扫描边界。
+        std::fs::create_dir_all(root.join("crates/taovm-platform-clipboard"))
+            .expect("create clipboard fixture dir");
+        std::fs::write(
+            root.join(CLIPBOARD_MANIFEST),
+            "[lints.rust]\nunsafe_code = \"deny\"\n",
+        )
+        .expect("write clipboard manifest");
         let write = |relative: &str, content: &str| {
             let path = install_dir.join(relative);
             std::fs::create_dir_all(path.parent().expect("parent")).expect("create fixture dir");
@@ -2202,6 +2342,95 @@ version = "0.1.0"
         let desktop_sibling =
             unsafe_source_violations("crates/taovm-desktop/src/main.rs", "unsafe { }\n");
         assert!(!desktop_sibling.is_empty(), "{desktop_sibling:?}");
+    }
+
+    #[test]
+    /// 剪贴板会话例外的用途凭据：只有同时出现 WTS 与 CGSession 两条公开 API，
+    /// 才能证明这个文件的 `unsafe` 仍是锁屏状态查询。
+    ///
+    /// 为什么要这条测试：文件级白名单无法区分“同一文件里换了用途”。若只保留
+    /// 一条平台调用（例如删掉 macOS 分支），下一个人就可能在余下位置写别的 FFI
+    /// 而门禁仍然通过；缺任何一条都必须重新审核。
+    fn clipboard_session_exception_must_stay_wts_cgsession() {
+        let content = "#![allow(unsafe_code)]\n\
+WTSQuerySessionInformationW();\nCGSessionCopyCurrentDictionary();\nunsafe { }\n";
+        assert!(
+            unsafe_source_violations(CLIPBOARD_SESSION_SOURCE, content).is_empty(),
+            "两条 API 都在时应当放行"
+        );
+
+        let missing_cgsession =
+            "#![allow(unsafe_code)]\nWTSQuerySessionInformationW();\nunsafe { }\n";
+        let violations = unsafe_source_violations(CLIPBOARD_SESSION_SOURCE, missing_cgsession);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("CGSessionCopyCurrentDictionary")),
+            "缺少 CGSession 必须阻断：{violations:?}"
+        );
+
+        let missing_wts = "#![allow(unsafe_code)]\nCGSessionCopyCurrentDictionary();\nunsafe { }\n";
+        let violations = unsafe_source_violations(CLIPBOARD_SESSION_SOURCE, missing_wts);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("WTSQuerySessionInformationW")),
+            "缺少 WTS 必须阻断：{violations:?}"
+        );
+    }
+
+    #[test]
+    /// 只在注释/文档里提到 API 不能满足用途凭据：例外审批的是调用，不是提及。
+    ///
+    /// 为什么单独钉这条：旧实现用 `content.contains(api)`，把 API 名写进注释或
+    /// 文档串也能“通过”，等于把“文件里换了用途”的风险留在了门禁里。
+    fn clipboard_session_api_credentials_must_be_code_not_comments() {
+        // 整个固件必须写在同一物理行：行级扫描会把多行字符串里单独成行的
+        // `unsafe` 当成真实用法，那是门禁自己的限制，不能让测试踩中。
+        let comments_only = "#![allow(unsafe_code)]\n// 曾经调用 WTSQuerySessionInformationW 与 CGSessionCopyCurrentDictionary\n/// 文档：`WTSQuerySessionInformationW`、`CGSessionCopyCurrentDictionary`\nunsafe { }\n";
+        let violations = unsafe_source_violations(CLIPBOARD_SESSION_SOURCE, comments_only);
+        assert!(
+            violations
+                .iter()
+                .filter(|violation| violation.contains("缺少已批准的会话查询 API"))
+                .count()
+                == 2,
+            "注释里的 API 名不能当作调用：{violations:?}"
+        );
+
+        // 字符串字面量里的同名文本也只是说明，不是调用。
+        let literal_only =
+            "#![allow(unsafe_code)]\nlet note = \"WTSQuerySessionInformationW\";\nunsafe { }\n";
+        let violations = unsafe_source_violations(CLIPBOARD_SESSION_SOURCE, literal_only);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("WTSQuerySessionInformationW")),
+            "字符串字面量不能代替调用：{violations:?}"
+        );
+    }
+
+    #[test]
+    /// 适配器清单必须保留逐 crate 的 `deny`；改成 `allow` 或省略都算放宽例外。
+    fn clipboard_manifest_must_keep_deny() {
+        let deny = "[lints.rust]\nunsafe_code = \"deny\"\n";
+        assert!(clipboard_manifest_violations(deny).is_empty());
+
+        let allow = "[lints.rust]\nunsafe_code = \"allow\"\n";
+        assert!(
+            clipboard_manifest_violations(allow)
+                .iter()
+                .any(|violation| violation.contains("allow")),
+            "allow 必须被拒绝"
+        );
+
+        let missing = "[package]\nname = \"taovm-platform-clipboard\"\n";
+        assert!(
+            clipboard_manifest_violations(missing)
+                .iter()
+                .any(|violation| violation.contains("unsafe_code")),
+            "缺少声明必须被拒绝"
+        );
     }
 
     #[test]

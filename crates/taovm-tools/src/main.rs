@@ -20,6 +20,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -35,13 +36,17 @@ use guest_protocol::secure_store::{MemorySecureStore, SecureStore};
 use guest_protocol::secure_store::{ProtectedFileStore, SecureStoreKey};
 use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
 use serde::Deserialize;
+use taovm_platform_clipboard::shared_platform_text_clipboard;
 use taovm_transfer::MemoryClipboard;
 use taovm_transfer::{
     ClipboardDirection, ClipboardPolicy, Destination, FileName, MountAccess, MountId, MountRequest,
-    RecoveryDirection, RelativePath, ServiceConfig, TransferError, TransferLimits, TransferService,
-    UserConfirmation,
+    RecoveryDirection, RelativePath, SendOutcome, ServiceConfig, TransferError, TransferLimits,
+    TransferService, UserConfirmation,
 };
-use taovm_transfer_session::{GuestTransferSession, IntegrationError};
+use taovm_transfer_session::{
+    ClipboardReadiness, GuestTransferSession, InMemoryTextClipboard, IntegrationError, TextSync,
+    TextSyncBlocker, TextSyncError, shared_text_clipboard,
+};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -145,7 +150,56 @@ struct TransferConfig {
     staging_root: PathBuf,
     /// 来宾只读源目录；文件发送只读该目录下的相对路径。
     source_root: PathBuf,
+    /// 可选的文本同步验收配置；缺省时仍只做显式文件/文本操作。
+    #[serde(default)]
+    text_sync: Option<TextSyncConfig>,
     plan: Vec<TransferOp>,
+}
+
+/// 来宾文本同步的隔离验收配置。
+///
+/// 只驱动进程内假适配器与合成焦点/锁屏状态；真实 macOS 剪贴板与 TCC 授权
+/// 不在这里，也不得因为给出了本配置就声称已系统就绪。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+struct TextSyncConfig {
+    /// 进程内假适配器（测试/验收）或真实系统剪贴板（产品来宾）。
+    #[serde(default)]
+    adapter: TextAdapter,
+    #[serde(default = "default_text_direction")]
+    direction: ClipboardDirection,
+    #[serde(default = "default_readiness")]
+    readiness: ClipboardReadiness,
+    #[serde(default = "default_true")]
+    focused: bool,
+    #[serde(default)]
+    locked: bool,
+}
+
+/// 文本同步适配器选择。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TextAdapter {
+    /// 进程内内存适配器；测试/隔离验收默认。
+    #[default]
+    Memory,
+    /// 真实系统剪贴板；只允许在真实来宾/桌面环境使用。
+    System,
+}
+
+/// 未配置方向时使用双向文本，与产品默认一致。
+fn default_text_direction() -> ClipboardDirection {
+    ClipboardDirection::Both
+}
+
+/// 验收适配器默认就绪；权限缺失必须显式写 `permission_required`。
+fn default_readiness() -> ClipboardReadiness {
+    ClipboardReadiness::Ready
+}
+
+/// 焦点默认开启；来宾没有多虚拟机焦点，但仍可用它验证失焦取消路径。
+fn default_true() -> bool {
+    true
 }
 
 impl fmt::Debug for TransferConfig {
@@ -154,6 +208,7 @@ impl fmt::Debug for TransferConfig {
             .debug_struct("TransferConfig")
             .field("staging_root_configured", &true)
             .field("source_root_configured", &true)
+            .field("text_sync_configured", &self.text_sync.is_some())
             .field("plan_ops", &self.plan.len())
             .finish()
     }
@@ -177,6 +232,11 @@ enum TransferOp {
         max_chunks: Option<usize>,
     },
     ReceiveHost,
+    /// 持续轮询宿主动作与本地剪贴板；`ticks` 只用于有界验收，产品省略。
+    RunTextSync {
+        #[serde(default)]
+        ticks: Option<u32>,
+    },
     CloseData,
     OpenData,
     ResumeFile,
@@ -258,6 +318,7 @@ enum ToolError {
     Protocol(ProtocolError),
     Transfer(TransferError),
     Integration(IntegrationError),
+    TextSync(TextSyncError),
     Io(std::io::Error),
     /// 受保护输入不可用；携带稳定码与下一步动作。
     Input {
@@ -273,6 +334,7 @@ impl ToolError {
             Self::Protocol(error) => error.code(),
             Self::Transfer(error) => error.code(),
             Self::Integration(_) => "transfer_session_error",
+            Self::TextSync(error) => error.code(),
             Self::Io(_) => "io_error",
             Self::Input { code, .. } => code,
         }
@@ -284,6 +346,7 @@ impl ToolError {
             Self::Protocol(error) => error.user_action(),
             Self::Transfer(_) => "检查数据通道配置、暂存目录与双方能力",
             Self::Integration(_) => "检查两端能力协商与数据通道状态",
+            Self::TextSync(_) => "检查焦点、锁屏、系统剪贴板权限与文本方向",
             Self::Io(_) => "检查文件路径与权限",
             Self::Input { action, .. } => action,
         }
@@ -294,6 +357,7 @@ impl ToolError {
         match self {
             Self::Protocol(error) => exit_code(error),
             Self::Transfer(_) | Self::Integration(_) => 6,
+            Self::TextSync(_) => 6,
             Self::Io(_) | Self::Input { .. } => 2,
         }
     }
@@ -305,6 +369,7 @@ impl fmt::Display for ToolError {
             Self::Protocol(error) => error.fmt(formatter),
             Self::Transfer(error) => error.fmt(formatter),
             Self::Integration(error) => error.fmt(formatter),
+            Self::TextSync(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
             Self::Input { code, action } => write!(formatter, "{code}（{action}）"),
         }
@@ -326,6 +391,12 @@ impl From<TransferError> for ToolError {
 impl From<IntegrationError> for ToolError {
     fn from(error: IntegrationError) -> Self {
         Self::Integration(error)
+    }
+}
+
+impl From<TextSyncError> for ToolError {
+    fn from(error: TextSyncError) -> Self {
+        Self::TextSync(error)
     }
 }
 
@@ -572,21 +643,68 @@ fn parse_pairing_code(code: &str) -> Result<PairingToken, ProtocolError> {
 
 /// 顺序执行显式数据面计划；每个操作都在已认证 P12 会话上重新校验。
 fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Result<(), ToolError> {
-    fs::create_dir_all(&transfer.staging_root)?;
-    if !transfer.source_root.is_dir() {
+    let TransferConfig {
+        staging_root,
+        source_root,
+        text_sync: text_config,
+        plan,
+    } = transfer;
+    fs::create_dir_all(&staging_root)?;
+    if !source_root.is_dir() {
         return Err(TransferError::InvalidInput {
             reason: "transfer source_root must be an existing directory",
         }
         .into());
     }
     let mut service = TransferService::new(ServiceConfig {
-        staging_root: transfer.staging_root.clone(),
+        staging_root: staging_root.clone(),
         limits: TransferLimits::default(),
     })?;
+    // 文本同步只在显式配置时启用，且适配器是进程内内存实现；没有真实
+    // macOS 剪贴板/TCC 授权时，`readiness` 必须写成 permission_required。
+    let mut text_sync = match &text_config {
+        Some(config) => {
+            let clipboard = match config.adapter {
+                TextAdapter::Memory => shared_text_clipboard(Arc::new(Mutex::new(
+                    InMemoryTextClipboard::new(config.readiness),
+                ))),
+                TextAdapter::System => shared_platform_text_clipboard()
+                    .ok_or(TextSyncError::NotReady(TextSyncBlocker::AdapterUnavailable))?,
+            };
+            Some(TextSync::new(
+                clipboard,
+                ClipboardPolicy {
+                    direction: config.direction,
+                    allow_text: true,
+                    allow_images: false,
+                    allow_files: false,
+                },
+                TransferLimits::default(),
+            )?)
+            .map(|sync| match config.adapter {
+                TextAdapter::System => {
+                    match taovm_platform_clipboard::platform_session_lock_probe() {
+                        Some(probe) => sync.with_lock_probe(probe),
+                        // 系统适配器拿不到会话探测时不允许落在“调用方自报解锁”：
+                        // 宁可持续保持锁定，也不在没有证据时读写系统剪贴板。
+                        None => sync,
+                    }
+                }
+                // 内存适配器只用于验收：锁屏状态由计划里的 locked 字段/平台查询
+                // 作为调用方权威证据，不接触真实剪贴板。
+                TextAdapter::Memory => sync.with_caller_lock_evidence(),
+            })
+        }
+        None => None,
+    };
+    let direction = text_config
+        .as_ref()
+        .map(|config| config.direction)
+        .unwrap_or(ClipboardDirection::Both);
     let mut current: Option<GuestTransferSession> = None;
     let mut source_mount: Option<MountId> = None;
 
-    for op in transfer.plan {
+    for op in plan {
         match op {
             TransferOp::OpenData => {
                 if current.is_some() {
@@ -601,7 +719,7 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                 service.set_clipboard_policy(
                     session.transfer_session(),
                     ClipboardPolicy {
-                        direction: ClipboardDirection::Both,
+                        direction,
                         allow_text: true,
                         allow_images: true,
                         allow_files: true,
@@ -610,14 +728,55 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                 if source_mount.is_none() {
                     source_mount = Some(add_source_mount(
                         &mut service,
-                        &transfer.source_root,
+                        &source_root,
                         session.host_machine(),
                     )?);
                 }
+                let text_capability = session
+                    .capabilities()
+                    .iter()
+                    .any(|name| name == taovm_transfer::CAPABILITY_CLIPBOARD_TEXT);
+                let text_status = if let Some(sync) = text_sync.as_mut() {
+                    let Some(config) = text_config.as_ref() else {
+                        return Err(TextSyncError::NotReady(TextSyncBlocker::NotBound).into());
+                    };
+                    // 能力未协商时不把整条数据通道判死：其他文件/图片能力仍
+                    // 可用，但文本状态必须明确显示 capability_missing。
+                    match sync.bind(&session.grant()?) {
+                        Ok(()) => {}
+                        Err(taovm_transfer_session::TextSyncError::NotReady(
+                            TextSyncBlocker::CapabilityMissing,
+                        )) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    let initial_locked = match config.adapter {
+                        TextAdapter::System => true,
+                        TextAdapter::Memory => config.locked,
+                    };
+                    sync.set_locked(&mut service, initial_locked)?;
+                    sync.set_focus(&mut service, config.focused)?;
+                    Some(sync.status(&mut service))
+                } else {
+                    None
+                };
+                let text_blocker = if text_status.is_some() && !text_capability {
+                    Some(TextSyncBlocker::CapabilityMissing)
+                } else {
+                    text_status.as_ref().and_then(|status| status.blocker)
+                };
                 emit(serde_json::json!({
                     "event": "transfer_ready",
                     "host_generation": session.host_generation(),
                     "capabilities": session.capabilities(),
+                    // 适配器事实必须出现在事件里：memory 只能用于验收，真实来宾
+                    // 验收若看到 memory 就应立即判为无效证据，而不是看配置猜。
+                    "text_adapter": text_config.as_ref().map(|config| match config.adapter {
+                        TextAdapter::System => "system",
+                        TextAdapter::Memory => "memory",
+                    }),
+                    "text_capability": text_capability,
+                    "text_ready": text_status.as_ref().is_some_and(|status| status.ready),
+                    "text_blocker": text_blocker,
                 }));
                 current = Some(session);
             }
@@ -629,6 +788,9 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     .into());
                 };
                 session.close(&mut service)?;
+                if let Some(sync) = text_sync.as_mut() {
+                    sync.unbind();
+                }
                 emit(serde_json::json!({ "event": "data_session_closed" }));
             }
             TransferOp::ReceiveHost => {
@@ -638,15 +800,96 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     }
                     .into());
                 };
-                let mut sink = MemoryClipboard::default();
-                let handled = session.receive_host_actions(&mut service, &mut sink)?;
-                emit(serde_json::json!({
-                    "event": "host_actions_received",
-                    "handled": handled,
-                    "texts": sink.texts().len(),
-                    "images": sink.images().len(),
-                    "host_mounts": session.host_mounts().len(),
-                }));
+                let _handled = if let Some(sync) = text_sync.as_mut() {
+                    let handled = session.receive_host_actions_synced(&mut service, sync)?;
+                    let status = sync.status(&mut service);
+                    emit(serde_json::json!({
+                        "event": "host_actions_received",
+                        "handled": handled,
+                        "applied_total": status.applied,
+                        "suppressed_total": status.suppressed,
+                        "text_ready": status.ready,
+                        "host_mounts": session.host_mounts().len(),
+                    }));
+                    handled
+                } else {
+                    let mut sink = MemoryClipboard::default();
+                    let handled = session.receive_host_actions(&mut service, &mut sink)?;
+                    emit(serde_json::json!({
+                        "event": "host_actions_received",
+                        "handled": handled,
+                        "texts": sink.texts().len(),
+                        "images": sink.images().len(),
+                        "host_mounts": session.host_mounts().len(),
+                    }));
+                    handled
+                };
+            }
+            TransferOp::RunTextSync { ticks } => {
+                let Some(sync) = text_sync.as_mut() else {
+                    return Err(TextSyncError::NotReady(TextSyncBlocker::NotBound).into());
+                };
+                // 无界运行由 launchd/终端生命周期约束；`ticks` 只用于验收，
+                // 防止测试计划永远不返回。
+                let limit = ticks.unwrap_or(u32::MAX);
+                let mut reported_locked = false;
+                for _ in 0..limit {
+                    // 来宾锁屏状态必须由平台证据决定；Unknown 也按锁屏。
+                    let lock = taovm_platform_clipboard::session_lock_state();
+                    let locked = lock.blocks_sync();
+                    sync.set_locked(&mut service, locked)?;
+                    if locked {
+                        if !reported_locked {
+                            emit(serde_json::json!({
+                                "event": "text_sync_blocked",
+                                "blocker": if lock == taovm_platform_clipboard::SessionLockState::Unknown {
+                                    "lock_unknown"
+                                } else {
+                                    "locked"
+                                },
+                            }));
+                            reported_locked = true;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    reported_locked = false;
+
+                    let status = sync.status(&mut service);
+                    if !status.ready {
+                        if status.blocker == Some(TextSyncBlocker::Locked)
+                            || status.blocker == Some(TextSyncBlocker::Busy)
+                        {
+                            thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                        emit(serde_json::json!({
+                            "event": "text_sync_unavailable",
+                            "blocker": status.blocker,
+                        }));
+                        return Err(TextSyncError::NotReady(
+                            status.blocker.unwrap_or(TextSyncBlocker::NotBound),
+                        )
+                        .into());
+                    }
+                    let Some(session) = current.as_mut() else {
+                        return Err(TransferError::InvalidInput {
+                            reason: "no open data session",
+                        }
+                        .into());
+                    };
+                    session.receive_host_actions_synced(&mut service, sync)?;
+                    let outcome = session.poll_local_text(&mut service, sync)?;
+                    let status = sync.status(&mut service);
+                    if outcome.is_some() {
+                        emit(serde_json::json!({
+                            "event": "text_sync_local_sent",
+                            "applied_total": status.applied,
+                            "suppressed_total": status.suppressed,
+                        }));
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
             }
             TransferOp::SendText { text } => {
                 let Some(session) = current.as_mut() else {
@@ -656,11 +899,20 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                     .into());
                 };
                 let byte_len = text.len();
-                let outcome = session.send_text(&mut service, text)?;
+                let outcome = if let Some(sync) = text_sync.as_mut() {
+                    session.send_text_synced(&mut service, sync, text, true)?
+                } else {
+                    session.send_text(&mut service, text)?
+                };
+                let rejected = match &outcome {
+                    SendOutcome::Rejected { reason, .. } => Some(reason.code()),
+                    _ => None,
+                };
                 emit(serde_json::json!({
                     "event": "transfer_text_sent",
                     "bytes": byte_len,
-                    "confirmed": matches!(outcome, taovm_transfer::SendOutcome::Confirmed { .. }),
+                    "confirmed": matches!(outcome, SendOutcome::Confirmed { .. }),
+                    "rejected": rejected,
                 }));
             }
             TransferOp::SendImage { path, name } => {
@@ -792,6 +1044,9 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
     }
     if let Some(session) = current {
         session.close(&mut service)?;
+        if let Some(sync) = text_sync.as_mut() {
+            sync.unbind();
+        }
     }
     Ok(())
 }
@@ -1148,6 +1403,42 @@ mod tests {
     fn transfer_channel_is_off_by_default() {
         assert!(config().transfer.is_none());
         assert_eq!(config().reconnect_attempts, 0);
+    }
+
+    /// 文本同步验收配置必须显式、严格，且 Debug 不带方向/权限之外的正文。
+    #[test]
+    fn text_sync_config_is_explicit_and_strict() {
+        let mut value = config_json();
+        value["transfer"] = serde_json::json!({
+            "staging_root": "C:\\Temp\\taovm-stage",
+            "source_root": "C:\\Temp\\taovm-source",
+            "text_sync": {
+                "adapter": "system",
+                "direction": "guest_to_host",
+                "readiness": "permission_required",
+                "focused": false,
+                "locked": true
+            },
+            "plan": [{ "op": "open_data" }]
+        });
+        let config: CommandConfig = serde_json::from_value(value.clone()).unwrap();
+        let text = config
+            .transfer
+            .as_ref()
+            .and_then(|transfer| transfer.text_sync.as_ref())
+            .expect("text sync must be explicit");
+        assert_eq!(text.direction, ClipboardDirection::GuestToHost);
+        assert_eq!(text.adapter, TextAdapter::System);
+        assert_eq!(text.readiness, ClipboardReadiness::PermissionRequired);
+        assert!(!text.focused);
+        assert!(text.locked);
+        let rendered = format!("{:?}", config.transfer);
+        assert!(!rendered.contains("permission_required"));
+        assert!(!rendered.contains("guided"));
+
+        // 任意未知字段（尤其是正文/秘密）必须被拒绝。
+        value["transfer"]["text_sync"]["text"] = serde_json::json!("不应该出现");
+        assert!(serde_json::from_value::<CommandConfig>(value).is_err());
     }
 
     /// 客户端上报代次（包括 u64::MAX）属于旧协议字段，必须被拒绝。

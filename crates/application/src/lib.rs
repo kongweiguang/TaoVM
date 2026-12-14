@@ -68,7 +68,7 @@ pub use guest::{
     GuestInteropService, GuestInteropSnapshot, GuestPairedIdentity, GuestPairingCode,
     GuestPairingStarted, GuestPairingWindow, GuestRevokeOutcome, GuestRevokeResult,
     GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestRunReconciliation,
-    GuestStepState, RunSecretIssuer, RunSecretSource, RunSessionAuthority,
+    GuestStepState, GuestTextStatus, RunSecretIssuer, RunSecretSource, RunSessionAuthority,
 };
 pub use image::{
     ImageImportObserver, ImageImportPhase, ImageImportProgress, ImageImportRequest,

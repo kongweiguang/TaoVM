@@ -22,7 +22,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use taovm_domain::{GuestFamily, LifecycleState, Machine, MachineId, Timestamp};
+use taovm_domain::{ClipboardPolicy, GuestFamily, LifecycleState, Machine, MachineId, Timestamp};
 
 use crate::error::{ServiceError, ServiceErrorCode};
 use crate::ports::MachineRepository;
@@ -551,6 +551,60 @@ pub struct GuestRevokeResult {
     pub outcome: GuestRevokeOutcome,
 }
 
+/// 文本同步就绪状态（宿主适配器事实）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestTextStatus {
+    /// 只有系统适配器、会话、焦点、锁屏、方向都允许时才为 true。
+    pub ready: bool,
+    /// 未就绪原因码；ready 时为 `None`。
+    pub blocker: Option<String>,
+    /// 方向码：`off` / `host_to_guest` / `guest_to_host` / `both`。
+    pub direction: String,
+    /// 尚未确认的文本条数。
+    pub pending: usize,
+    /// 已写入本地剪贴板的文本数。
+    pub applied: u64,
+    /// 因重复/回环抑制的条数。
+    pub suppressed: u64,
+    /// 因生命周期事件取消的条数。
+    pub cancelled: u64,
+    /// 最近一次自动同步被“内容本身”拒绝的稳定原因码。
+    ///
+    /// 只保存码（如 `limit_exceeded`、`duplicate_content`），不保存正文、
+    /// 摘要或路径；内容变化或成功发送后由协调器清空。界面用它给出可见、
+    /// 准确的下一步，而不是让一次被拒的复制静默消失。
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl GuestTextStatus {
+    /// 未启用/未绑定时的明确状态；不能显示就绪。
+    pub fn unavailable(blocker: impl Into<String>) -> Self {
+        Self {
+            ready: false,
+            blocker: Some(blocker.into()),
+            direction: "off".to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for GuestTextStatus {
+    /// 默认关闭且未就绪；避免序列化出空方向。
+    fn default() -> Self {
+        Self {
+            ready: false,
+            blocker: None,
+            direction: "off".to_owned(),
+            pending: 0,
+            applied: 0,
+            suppressed: 0,
+            cancelled: 0,
+            last_error: None,
+        }
+    }
+}
+
 /// 通道宿主端口：由 `taovm-guest-host` 适配器实现。
 ///
 /// 端口只接受来自应用层的运行凭据；实现必须拒绝非回环监听，并把持久身份
@@ -565,6 +619,16 @@ pub trait GuestChannelHost: Send + Sync {
         id: MachineId,
         credential: &GuestRunCredential,
     ) -> Result<GuestChannelStatus, GuestChannelError>;
+
+    /// 启动通道并应用该机器的剪贴板方向；默认实现忽略方向，供旧适配器兼容。
+    fn start_with_clipboard(
+        &self,
+        id: MachineId,
+        credential: &GuestRunCredential,
+        _clipboard: ClipboardPolicy,
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
+        self.start(id, credential)
+    }
 
     /// 开启一次性配对窗口并返回配对码；这是用户的显式动作。
     fn begin_pairing(&self, id: MachineId) -> Result<GuestPairingCode, GuestChannelError>;
@@ -607,6 +671,39 @@ pub trait GuestChannelHost: Send + Sync {
         id: MachineId,
         expected_generation: u64,
     ) -> Result<bool, GuestChannelError>;
+
+    /// 当前文本同步状态；未启用/未连接时返回明确的未就绪状态。
+    fn text_status(&self, _id: MachineId) -> Result<GuestTextStatus, GuestChannelError> {
+        Ok(GuestTextStatus::unavailable("not_configured"))
+    }
+
+    /// 用户显式发送文本；必须经过宿主文本协调器的全部准入。
+    fn text_send(&self, _id: MachineId, _text: String) -> Result<(), GuestChannelError> {
+        Err(GuestChannelError::new(
+            "text_sync_unavailable",
+            "该宿主适配器没有启用文本剪贴板",
+        ))
+    }
+
+    /// 报告窗口焦点；失焦/锁屏应取消滞留文本。
+    fn text_focus(&self, _id: MachineId, _focused: bool) -> Result<(), GuestChannelError> {
+        Ok(())
+    }
+
+    /// 报告虚拟机暂停/恢复；暂停应取消滞留文本。
+    fn text_suspend(&self, _id: MachineId, _suspended: bool) -> Result<(), GuestChannelError> {
+        Ok(())
+    }
+
+    /// 轮询真实系统剪贴板；只有内容变化才返回 `true`。
+    fn text_poll_local(&self, _id: MachineId) -> Result<bool, GuestChannelError> {
+        Ok(false)
+    }
+
+    /// 系统锁屏/解锁（独立于窗口焦点）；锁屏时取消所有通道的滞留文本。
+    fn text_locked(&self, _locked: bool) -> Result<(), GuestChannelError> {
+        Ok(())
+    }
 }
 
 /// 一次性配对码。
@@ -763,6 +860,8 @@ pub struct GuestInteropSnapshot {
     pub channel: GuestChannelStatus,
     /// 当前阻断项。
     pub blockers: Vec<GuestBlocker>,
+    /// 文本剪贴板真实就绪状态。
+    pub text: GuestTextStatus,
     /// 安装与首次配对引导。
     pub bootstrap: GuestBootstrap,
     /// 只读说明（监听范围、能力边界、安全存储平台差异）。
@@ -884,10 +983,21 @@ impl GuestInteropService {
             ));
         }
         let can_begin_pairing = blockers.is_empty();
+        let mut text = match self.channels.text_status(id) {
+            Ok(status) => status,
+            Err(error) => GuestTextStatus::unavailable(error.code()),
+        };
+        if !is_running(&machine) {
+            // 通道停止后不能沿用上一代的“已就绪”；保留计数但明确不可用。
+            let cancelled = text.cancelled;
+            text = GuestTextStatus::unavailable("not_running");
+            text.cancelled = cancelled;
+        }
         let bootstrap = bootstrap_for(machine.spec().guest.family);
         let mut notes = vec![
-            "通道只在 127.0.0.1 上监听；TaoVM 不会为来宾通道开放局域网或公网地址。".to_owned(),
-            "传输能力（剪贴板/文件）在后续阶段接入；当前只协商配对、连接状态、心跳与撤销。"
+            "通道只在 127.0.0.1 上监听，不会对局域网或公网开放。".to_owned(),
+            "配对必须由你主动开始；TaoVM 不会自动信任未知证书。".to_owned(),
+            "能力按双方协商启用：当前包含配对、连接状态、心跳、撤销与纯文本剪贴板；图片与文件传输尚未接入。"
                 .to_owned(),
             "持久身份按平台保护：Windows 使用 DPAPI；其他平台在 Keychain 适配前保持未就绪。"
                 .to_owned(),
@@ -899,11 +1009,13 @@ impl GuestInteropService {
             );
         }
         if channel.listening && channel.paired_guests.is_empty() {
-            notes.push("正在回环地址等待来宾发起首次配对；未配对的证书不会完成握手。".to_owned());
+            notes.push("正在等待来宾发起首次配对；未配对的证书不会完成握手。".to_owned());
         }
         if channel.listener_error.is_some() {
-            notes.push("通道监听失败；不会回退到非回环地址，也不会把失败当成已启动。".to_owned());
+            notes.push("通道监听失败；不会回退到非回环地址。".to_owned());
         }
+        // 文本状态由专用卡片展示（带真实原因码的中文说明与计数）；不再把
+        // 原始 `not_running` 之类的原因码写进说明，也不在关机时重复报一次。
         Ok(GuestInteropSnapshot {
             machine_id: machine.id(),
             machine_name: machine.name().as_str().to_owned(),
@@ -911,6 +1023,7 @@ impl GuestInteropService {
             observation_confirmed,
             channel,
             blockers,
+            text,
             bootstrap,
             notes,
             can_begin_pairing,
@@ -1118,8 +1231,9 @@ impl GuestInteropService {
         credential: &GuestRunCredential,
     ) -> Result<(), ServiceError> {
         let generation = credential.generation();
+        let machine = self.machine(id)?;
         self.channels
-            .start(id, credential)
+            .start_with_clipboard(id, credential, machine.spec().clipboard)
             .map_err(map_channel_error)?;
         let still_authorized = matches!(
             self.credentials.state(id),
@@ -1202,6 +1316,47 @@ impl GuestInteropService {
         self.machine(id)?;
         self.channels.stop(id).map_err(map_channel_error)?;
         self.snapshot(id)
+    }
+
+    /// 报告窗口焦点；这是文本同步停止/清除的入口之一。
+    pub fn text_focus(&self, id: MachineId, focused: bool) -> Result<(), ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .text_focus(id, focused)
+            .map_err(map_channel_error)
+    }
+
+    /// 报告虚拟机暂停/恢复；暂停取消滞留文本。
+    pub fn text_suspend(&self, id: MachineId, suspended: bool) -> Result<(), ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .text_suspend(id, suspended)
+            .map_err(map_channel_error)
+    }
+
+    /// 轮询真实系统剪贴板并排入当前焦点机器的文本队列。
+    pub fn text_poll_local(&self, id: MachineId) -> Result<bool, ServiceError> {
+        self.machine(id)?;
+        self.channels.text_poll_local(id).map_err(map_channel_error)
+    }
+
+    /// 系统锁屏/解锁：不依赖窗口焦点，锁屏时取消全部通道的滞留文本。
+    pub fn text_set_locked(&self, locked: bool) -> Result<(), ServiceError> {
+        self.channels.text_locked(locked).map_err(map_channel_error)
+    }
+
+    /// 用户显式发送文本；长度、方向、焦点、锁屏与系统权限均由宿主协调器校验。
+    pub fn text_send(&self, id: MachineId, text: String) -> Result<(), ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        if !is_running(&machine) {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "虚拟机不在运行/暂停状态，不能发送文本",
+            )
+            .with_hint("启动虚拟机并完成配对后再发送"));
+        }
+        self.channels.text_send(id, text).map_err(map_channel_error)
     }
 
     /// 拒绝在关闭了 Tools 的机器上开始配对/重连。
@@ -1318,8 +1473,8 @@ impl GuestInteropService {
         if !running {
             blockers.push(GuestBlocker::new(
                 GuestBlockerCode::MachineNotRunning,
-                format!("虚拟机当前是{}", machine.state().label()),
-                "启动虚拟机并等待引擎确认运行状态；TaoVM 不会显示假运行状态",
+                format!("虚拟机{}", machine.state().label()),
+                "先启动虚拟机；还没有安装的，请先完成安装",
             ));
         } else if !observation_confirmed {
             blockers.push(GuestBlocker::new(
@@ -1341,18 +1496,27 @@ impl GuestInteropService {
             // 状态，真正的签发发生在用户点击后的 `require_credential`。
             GuestRunCredentialState::Available(_)
             | GuestRunCredentialState::ReadyToIssue { .. } => {}
-            GuestRunCredentialState::NoSession { reason } => blockers.push(GuestBlocker::new(
-                GuestBlockerCode::NoRunSession,
-                reason.clone(),
-                "先启动虚拟机；没有运行会话就没有本次运行绑定",
-            )),
-            GuestRunCredentialState::Unavailable { reason, hint } => {
+            // 机器未运行时，“没有会话”与上一条“先启动”是同一个原因；会话未经
+            // 引擎确认时，凭据侧也会给出同一句“尚未确认”。这两种情况都不再
+            // 重复报一条，只保留最具体的阻断。
+            GuestRunCredentialState::NoSession { reason } if running && observation_confirmed => {
+                blockers.push(GuestBlocker::new(
+                    GuestBlockerCode::NoRunSession,
+                    reason.clone(),
+                    "在概览页确认运行会话后再发起配对",
+                ));
+            }
+            GuestRunCredentialState::NoSession { .. } => {}
+            GuestRunCredentialState::Unavailable { reason, hint }
+                if running && observation_confirmed =>
+            {
                 blockers.push(GuestBlocker::new(
                     GuestBlockerCode::RunCredentialUnavailable,
                     reason.clone(),
                     hint.clone(),
                 ));
             }
+            GuestRunCredentialState::Unavailable { .. } => {}
         }
         if let Some(error) = &channel.listener_error {
             blockers.push(GuestBlocker::new(
@@ -1484,32 +1648,23 @@ fn map_channel_error(error: GuestChannelError) -> ServiceError {
 fn bootstrap_for(family: GuestFamily) -> GuestBootstrap {
     let mut steps = vec![
         GuestBootstrapStep {
-            title: "准备 TaoVM Tools 安装介质".to_owned(),
-            detail: "来宾安装包与只读挂载属于安装/镜像阶段；本快照不内置安装包，也不会假装已挂载。"
-                .to_owned(),
+            title: "安装 TaoVM Tools".to_owned(),
+            detail: "安装包由安装流程提供；当前快照不内置安装介质。".to_owned(),
             state: GuestStepState::Unavailable,
         },
         GuestBootstrapStep {
             title: "在来宾中启动 Tools 并选择配对".to_owned(),
-            detail: "首次引导不依赖 SSH：Tools 主动连接宿主的回环转发地址。真实来宾与转发通道尚未验收。"
-                .to_owned(),
+            detail: "不需要 SSH；Tools 主动连接宿主回环地址。".to_owned(),
             state: GuestStepState::Unverified,
         },
         GuestBootstrapStep {
-            title: "输入宿主显示的一次性配对码".to_owned(),
-            detail: "只在本窗口有效，成功后立即作废；输入时去掉分组分隔符，不要把配对码写入文件、命令行或日志。"
-                .to_owned(),
+            title: "输入一次性配对码并确认身份".to_owned(),
+            detail: "配对码只在本窗口有效、成功后作废；确认后登记来宾 UUID 与证书指纹。".to_owned(),
             state: GuestStepState::NeedsUser,
         },
         GuestBootstrapStep {
-            title: "确认并建立持久身份".to_owned(),
-            detail: "确认后登记来宾机器 UUID 与证书指纹；Windows 上用 DPAPI 保护，换机器或换用户都无法解开。"
-                .to_owned(),
-            state: GuestStepState::NeedsUser,
-        },
-        GuestBootstrapStep {
-            title: "协商能力并显示连接状态".to_owned(),
-            detail: "本版本协商配对、连接状态、心跳与撤销；剪贴板与文件传输在后续阶段接入，未协商就不会被使用。"
+            title: "协商能力并连接".to_owned(),
+            detail: "本版本协商配对、连接状态、心跳、撤销与纯文本剪贴板；图片与文件传输尚未接入。"
                 .to_owned(),
             state: GuestStepState::Ready,
         },
@@ -1517,9 +1672,8 @@ fn bootstrap_for(family: GuestFamily) -> GuestBootstrap {
     if family == GuestFamily::Macos {
         steps.push(GuestBootstrapStep {
             title: "完成 macOS 首次登录与系统授权".to_owned(),
-            detail:
-                "系统密码、Apple 许可与辅助功能授权由用户自行完成；TCC/Accessibility 路径尚未验收。"
-                    .to_owned(),
+            detail: "系统密码、Apple 许可与辅助功能授权由你完成；TCC/Accessibility 尚未验收。"
+                .to_owned(),
             state: GuestStepState::Unverified,
         });
     }
@@ -1947,12 +2101,100 @@ mod tests {
             snapshot.blockers[0].code,
             GuestBlockerCode::MachineNotRunning
         );
+        // 关机只有一个原因：不再额外报一条“没有运行会话”。
+        assert_eq!(snapshot.blockers.len(), 1, "{:?}", snapshot.blockers);
+        assert!(
+            !snapshot
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == GuestBlockerCode::NoRunSession)
+        );
+        // 一句话告诉用户先启动或先安装。
+        assert!(snapshot.blockers[0].hint.contains("启动"));
+        assert!(snapshot.blockers[0].hint.contains("安装"));
         let error = service.begin_pairing(id).unwrap_err();
         assert_eq!(error.code(), ServiceErrorCode::GuestNotRunning);
         assert!(
             host.calls.lock().unwrap().is_empty(),
             "a stopped machine must not reach the host adapter"
         );
+    }
+
+    /// 真实管理器在关机时给“无会话”凭据；这一条不能与“先启动”重复。
+    #[test]
+    fn stopped_machine_does_not_repeat_the_no_session_cause() {
+        let machine = stopped_machine();
+        let id = machine.id();
+        let (service, _, _, _) = service(
+            machine,
+            Preset::NoSession {
+                reason: "虚拟机当前是已关机".to_owned(),
+            },
+        );
+        let snapshot = service.snapshot(id).unwrap();
+        assert_eq!(snapshot.blockers.len(), 1, "{:?}", snapshot.blockers);
+        assert_eq!(
+            snapshot.blockers[0].code,
+            GuestBlockerCode::MachineNotRunning
+        );
+    }
+
+    /// 普通文案不得再声称“剪贴板后续接入”，也不得把关机原因码写进说明。
+    #[test]
+    fn interop_copy_matches_the_negotiated_text_capability() {
+        let machine = stopped_machine();
+        let id = machine.id();
+        let (service, _, _, _) = service(machine, available());
+        let snapshot = service.snapshot(id).unwrap();
+        assert!(
+            snapshot
+                .notes
+                .iter()
+                .all(|note| !note.contains("在后续阶段接入") && !note.contains("当前只协商")),
+            "stale capability copy: {:?}",
+            snapshot.notes
+        );
+        assert!(
+            snapshot
+                .notes
+                .iter()
+                .any(|note| note.contains("纯文本剪贴板")),
+            "text capability must be named: {:?}",
+            snapshot.notes
+        );
+        assert!(
+            snapshot
+                .notes
+                .iter()
+                .all(|note| !note.contains("not_running")),
+            "raw reason codes must stay out of user copy: {:?}",
+            snapshot.notes
+        );
+        let negotiation = snapshot
+            .bootstrap
+            .steps
+            .iter()
+            .find(|step| step.state == GuestStepState::Ready)
+            .expect("negotiation step");
+        assert!(negotiation.detail.contains("纯文本剪贴板"));
+        assert!(!negotiation.detail.contains("在后续阶段接入"));
+    }
+
+    /// 首次引导保持“可执行步骤 + 真实状态”，不堆叠开发叙述。
+    #[test]
+    fn bootstrap_steps_stay_actionable_and_honest() {
+        let linux = bootstrap_for(GuestFamily::Linux);
+        assert_eq!(linux.steps.len(), 4);
+        assert_eq!(linux.steps[0].state, GuestStepState::Unavailable);
+        assert_eq!(linux.steps[1].state, GuestStepState::Unverified);
+        assert_eq!(linux.steps[2].state, GuestStepState::NeedsUser);
+        assert_eq!(linux.steps[3].state, GuestStepState::Ready);
+        assert!(!linux.steps.iter().any(|step| step.title.contains("macOS")));
+        let macos = bootstrap_for(GuestFamily::Macos);
+        assert_eq!(macos.steps.len(), linux.steps.len() + 1);
+        assert!(macos.steps.last().is_some_and(
+            |step| step.title.contains("macOS") && step.state == GuestStepState::Unverified
+        ));
     }
 
     /// 配置关闭 Tools 时：即使有真实运行会话与运行秘密，也不能开始配对。
@@ -2600,6 +2842,28 @@ mod tests {
         );
         assert!(host.calls.lock().unwrap().is_empty());
         assert!(service.snapshot(id).unwrap().observation_confirmed);
+    }
+
+    /// 会话未确认时，凭据侧会返回同义的“未确认”；不能因此多报一条。
+    #[test]
+    fn unconfirmed_session_does_not_repeat_the_credential_cause() {
+        let machine = running_machine();
+        let (service, _, host, _) = service(machine.clone(), available());
+        let credential = GuestRunCredentialState::Unavailable {
+            reason: "运行会话尚未被引擎观测确认".to_owned(),
+            hint: "在概览页重新观察当前会话；未确认的会话不能作为配对依据".to_owned(),
+        };
+        let (blockers, can_begin) =
+            service.blockers(&machine, false, &credential, &GuestChannelStatus::default());
+        assert!(!can_begin);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert_eq!(blockers[0].code, GuestBlockerCode::SessionUnverified);
+        assert!(
+            !blockers
+                .iter()
+                .any(|blocker| blocker.code == GuestBlockerCode::RunCredentialUnavailable)
+        );
+        assert!(host.calls.lock().unwrap().is_empty());
     }
 
     #[test]

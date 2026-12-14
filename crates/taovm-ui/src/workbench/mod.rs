@@ -66,6 +66,17 @@ pub(super) fn install_ready_from_status(status: Option<&RestoreInstallStatus>) -
 }
 
 /// 运行期控制动作。每个动作对应一个真实应用用例，不在界面里直接改状态。
+/// 单 worker 的下一步：目标与已应用状态一致时收敛，否则把最新目标交给 worker。
+///
+/// 该函数只表达顺序语义，不执行系统调用；真正的后台调用由 `Workbench` 的单一
+/// worker 串行完成，避免多个焦点任务交错后留下 focused=true。
+fn next_focus_step(
+    desired: Option<MachineId>,
+    sent: Option<MachineId>,
+) -> Option<(Option<MachineId>, Option<MachineId>)> {
+    (desired != sent).then_some((desired, sent))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LifecycleAction {
     Pause,
@@ -233,6 +244,16 @@ pub struct Workbench {
     /// 收起侧栏前列表是否有焦点。重新展开时恢复它，而不是每次都跳到搜索框。
     sidebar_restore_list_focus: bool,
     search: Entity<InputState>,
+    /// 显式发送文本的输入框；内容只在内存，成功发送后清空。
+    text_input: Entity<InputState>,
+    /// 主窗口当前是否在前台；锁屏也会让窗口失活，因此同时用于停止文本同步。
+    window_active: bool,
+    /// 当前目标焦点（希望后端处于的机器）；由单一 worker 串行投递。
+    text_focus_machine: Option<MachineId>,
+    /// 当前已通知后端的文本焦点机器；由单一 worker 串行投递。
+    text_focus_sent: Option<MachineId>,
+    /// 焦点 worker 是否仍在运行；避免每次事件各自 spawn 导致乱序。
+    text_focus_worker: bool,
     /// Image library toolbar inputs. They live with the view so switching pages or
     /// opening the wizard never loses a path the user was about to import.
     image_search: Entity<InputState>,
@@ -377,6 +398,9 @@ impl Workbench {
         let list_focus = cx.focus_handle();
         let sidebar_toggle_focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索虚拟机"));
+        let text_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("要发送到虚拟机的文本（不会自动回车）")
+        });
         let image_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索镜像"));
         let image_path = cx.new(|cx| {
             InputState::new(window, cx)
@@ -527,7 +551,17 @@ impl Workbench {
             window.focus(&initial_focus, cx);
         });
 
-        Self {
+        let window_active = window.is_window_active();
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if this.window_active != active {
+                this.window_active = active;
+                this.sync_text_focus(cx);
+            }
+        }));
+
+        let workbench = Self {
             backend,
             control,
             control_snapshot,
@@ -538,6 +572,11 @@ impl Workbench {
             sidebar_toggle_focus,
             sidebar_restore_list_focus: false,
             search,
+            text_input,
+            window_active,
+            text_focus_machine: None,
+            text_focus_sent: None,
+            text_focus_worker: false,
             image_search,
             image_path,
             image_expected,
@@ -596,7 +635,179 @@ impl Workbench {
             edge_scroll_direction: None,
             _subscriptions: subscriptions,
             _appearance_subscription: appearance_subscription,
+        };
+        workbench.start_text_tick(cx);
+        workbench
+    }
+
+    /// 把“当前选中机器 + 主窗口是否前台”同步给文本协调器。
+    ///
+    /// 只有前台才允许自动读取剪贴板；切换选择/失焦都会先取消旧机器。锁屏
+    /// 会让窗口失活，因此与普通切换应用走同一条停止/清除路径。
+    fn sync_text_focus(&mut self, cx: &mut Context<Self>) {
+        let next = if self.effective_active(cx) {
+            self.selected
+        } else {
+            None
+        };
+        if self.text_focus_machine == next {
+            return;
         }
+        self.text_focus_machine = next;
+        self.interop.mark_snapshot_stale();
+        cx.notify();
+        if self.text_focus_worker {
+            return;
+        }
+        self.text_focus_worker = true;
+        self.spawn_text_focus_worker(cx);
+    }
+
+    /// 重新声明当前焦点；用于通道重建/暂停恢复后强制再发一次。
+    fn reset_text_focus(&mut self, cx: &mut Context<Self>) {
+        self.text_focus_machine = None;
+        self.text_focus_sent = None;
+        self.sync_text_focus(cx);
+    }
+
+    /// 单一 worker 串行投递焦点，最后事件胜出。
+    ///
+    /// 每次 `sync_text_focus` 只更新目标，不再各自 spawn 后台任务；worker 在
+    /// 每次调用前重读目标，因此“切出→切回→切出”最终一定落在最后一次失焦，
+    /// 不会出现两个任务交错后适配器仍为 focused=true。
+    fn spawn_text_focus_worker(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let step = this.update(cx, |this, cx| {
+                    let desired = this.text_focus_machine;
+                    let sent = this.text_focus_sent;
+                    match next_focus_step(desired, sent) {
+                        Some(step) => Some(step),
+                        None => {
+                            this.text_focus_worker = false;
+                            if this.page == WorkspacePage::Machines
+                                && this.tab == DetailTab::Interop
+                                && !this.interop_loading()
+                            {
+                                this.refresh_interop(cx);
+                            }
+                            None
+                        }
+                    }
+                });
+                let Ok(Some((desired, sent))) = step else {
+                    break;
+                };
+                let backend = backend.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        match desired {
+                            Some(id) => backend.guest_text_focus(id, true),
+                            None => match sent {
+                                Some(id) => backend.guest_text_focus(id, false),
+                                None => Ok(()),
+                            },
+                        }
+                    })
+                    .await;
+                let ok = result.is_ok();
+                let _ = this.update(cx, |this, cx| {
+                    if ok {
+                        this.text_focus_sent = desired;
+                    } else {
+                        // 失败时停止 worker，避免无界重试；下一次焦点事件可重开。
+                        this.text_focus_worker = false;
+                    }
+                    cx.notify();
+                });
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 主窗口或该机器的独立桌面窗口在前台即视为“正在查看该虚拟机”。
+    ///
+    /// 设置/向导等子窗口不在 `desktop_windows` 中，主窗口失活时文本同步会
+    /// 停止；独立桌面窗口则允许继续同步，因为用户确实在看这台虚拟机。
+    fn effective_active(&self, cx: &mut Context<Self>) -> bool {
+        if self.window_active {
+            return true;
+        }
+        let Some(handle) = self
+            .selected
+            .and_then(|id| self.desktop_windows.get(&id))
+            .copied()
+        else {
+            return false;
+        };
+        handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    }
+
+    /// 每 500ms 轮询一次真实系统剪贴板；只在主窗口或独立桌面窗口前台且选中
+    /// 机器时执行。
+    fn start_text_tick(&self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                // 锁屏探测必须独立于窗口焦点：即使失活回调没有触发，也要
+                // 停止同步；Unknown 由后端按锁屏处理。
+                let session_backend = backend.clone();
+                let locked_changed = cx
+                    .background_spawn(async move { session_backend.guest_text_session_tick() })
+                    .await;
+                if matches!(locked_changed, Ok(true)) {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.page == WorkspacePage::Machines
+                            && this.tab == DetailTab::Interop
+                            && !this.interop_loading()
+                        {
+                            this.refresh_interop(cx);
+                        }
+                    });
+                }
+                let target = this.update(cx, |this, cx| {
+                    // 独立桌面窗口切换没有主窗口 activation 回调，定时器
+                    // 重新计算一次有效焦点即可收敛。
+                    this.sync_text_focus(cx);
+                    this.text_focus_machine
+                });
+                let id = match target {
+                    Ok(Some(id)) => id,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                let backend = backend.clone();
+                let queued = cx
+                    .background_spawn(async move { backend.guest_text_tick(id) })
+                    .await;
+                // 内容级拒绝`Err` 与发送成功`Ok(true)` 都要刷新快照：前者把
+                // `text.last_error` 变成页面上的可见提示；`Ok(false)`（无变化/
+                // 未聚焦）不必重绘。
+                let rejected = queued.is_err();
+                if !matches!(queued, Ok(false)) {
+                    let _ = this.update(cx, |this, cx| {
+                        // 拒绝提示不能被一次正在进行的快照请求吞掉：即使 loading
+                        // 也重新取一次（快照按代数丢弃旧响应，不会错配）。
+                        if this.page == WorkspacePage::Machines
+                            && this.tab == DetailTab::Interop
+                            && (rejected || !this.interop_loading())
+                        {
+                            this.refresh_interop(cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// Called by the wizard after a successful save. The record is already in
@@ -880,6 +1091,10 @@ impl Workbench {
         // render loads this machine's launcher instead of showing the previous
         // one's entries while a request is in flight.
         self.reset_apps_panel();
+        // 输入框内容属于上一台机器；切换选择必须清空，避免误发给新机器。
+        self.text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.sync_text_focus(cx);
         if window.bounds().size.width < px(900.) {
             self.preferences.sidebar_collapsed = true;
             self.sidebar_restore_list_focus = false;
@@ -938,7 +1153,7 @@ impl Workbench {
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => this.apply_machine_list(list, preferred),
+                    Ok(list) => this.apply_machine_list(list, preferred, cx),
                     Err(error) => {
                         this.error = Some(ShownError::with_retry(
                             error.into(),
@@ -964,6 +1179,7 @@ impl Workbench {
         &mut self,
         list: taovm_application::MachineList,
         preferred: Option<MachineId>,
+        cx: &mut Context<Self>,
     ) {
         let previous_selection = self.selected;
         self.machines = list.machines;
@@ -977,6 +1193,7 @@ impl Workbench {
         if let Some(id) = selected {
             self.preferences.last_selected = Some(id);
         }
+        self.sync_text_focus(cx);
         if !self.initial_focus_applied && self.selected.is_some() {
             self.initial_focus_applied = true;
             self.focus_list_pending = true;
@@ -1376,6 +1593,9 @@ impl Workbench {
                 // re-read the authoritative record instead of assuming.
                 let preferred = this.selected;
                 this.reload_machines(cx, preferred);
+                // 启动成功可能新建/复用了通道；重新声明一次焦点，否则宿主侧
+                // TextSync 仍会停在“未绑定”。
+                this.reset_text_focus(cx);
                 cx.notify();
             });
         })
@@ -1534,6 +1754,9 @@ impl Workbench {
                 // authoritative record instead of assuming the action failed.
                 let preferred = this.selected;
                 this.reload_machines(cx, preferred);
+                // 生命周期动作会清除后端的焦点/暂停状态；重新按当前窗口与
+                // 选择同步一次，避免恢复后仍停在旧的“暂停”状态。
+                this.reset_text_focus(cx);
                 cx.notify();
             });
         })
@@ -2065,7 +2288,9 @@ fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoE
 
 #[cfg(test)]
 mod tests {
-    use super::{Workbench, about_scroll_height, dialog_width, install_ready_from_status};
+    use super::{
+        Workbench, about_scroll_height, dialog_width, install_ready_from_status, next_focus_step,
+    };
     use crate::shortcuts;
     use gpui_kit::component::input::{Escape, Search};
     use gpui_kit::{KeyBinding, KeyContext, Keymap, Keystroke, px};
@@ -2083,6 +2308,19 @@ mod tests {
         status.stage = Some("ready".to_owned());
         assert_eq!(install_ready_from_status(Some(&status)), Some(true));
         assert_eq!(install_ready_from_status(None), None);
+    }
+
+    /// 焦点 worker 最后一事件胜出：目标变化时不能沿用旧 sent 收敛。
+    #[test]
+    fn focus_steps_keep_the_last_desired_target() {
+        let a = MachineId::new_v4();
+        let b = MachineId::new_v4();
+        assert_eq!(next_focus_step(Some(a), None), Some((Some(a), None)));
+        assert_eq!(next_focus_step(Some(a), Some(a)), None);
+        // 失焦请求不能被旧的 focused 状态吞掉。
+        assert_eq!(next_focus_step(None, Some(a)), Some((None, Some(a))));
+        // 旧请求完成前又切到 B：worker 必须继续处理 B。
+        assert_eq!(next_focus_step(Some(b), Some(a)), Some((Some(b), Some(a))));
     }
 
     /// 790×600 是验收最小窗口：侧栏走图标轨 + 236px 抽屉；抽屉不能窄到

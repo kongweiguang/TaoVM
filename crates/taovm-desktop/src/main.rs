@@ -39,6 +39,7 @@ use taovm_application::{LocalControlHost, WindowGeometry, WorkbenchPreferences};
 use taovm_control::{ControlService, HostOptions, UnavailableControlHost};
 use taovm_manager::Manager;
 use taovm_manager::paths::default_data_root;
+use taovm_platform_clipboard::shared_platform_text_clipboard;
 use taovm_ui::workbench::handoff::handoff_channel;
 use taovm_ui::workbench::{PreferencesSnapshot, WorkbenchStartup};
 use taovm_ui::{PRODUCT_NAME, Workbench, appearance, shortcuts};
@@ -383,7 +384,11 @@ fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, no
             ),
         );
     }
-    let manager = match Manager::open_with_apps(root.clone(), apps_mode) {
+    let manager = match Manager::open_with_apps_and_text_clipboard(
+        root.clone(),
+        apps_mode,
+        shared_platform_text_clipboard(),
+    ) {
         Ok(manager) => manager,
         Err(error) if error.is_instance_busy() => {
             hand_off_to_running_workbench(&root, open_shortcut.as_deref(), notify);

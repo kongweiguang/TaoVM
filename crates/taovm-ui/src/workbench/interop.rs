@@ -12,7 +12,7 @@
 //! - 撤销与停止通道都需要显式确认；确认面板内联在本页，不弹独立窗口。
 //! - 任何失败都保留 wire code 与 hint，不折叠成"操作失败"。
 
-use ::gpui::{AppContext as _, Context};
+use ::gpui::{AppContext as _, Context, Window};
 use std::time::Duration;
 use taovm_application::{
     GuestBlockerCode, GuestChannelStatus, GuestInteropSnapshot, GuestPairingCode,
@@ -197,6 +197,12 @@ impl InteropPanel {
         true
     }
 
+    /// 焦点/窗口状态改变后丢弃旧快照，但保留配对码；下一次渲染会重新读取
+    /// 真实的 text 状态。不能清配对码，否则切换焦点会误报授权失效。
+    pub(super) fn mark_snapshot_stale(&mut self) {
+        self.snapshot = None;
+    }
+
     /// 当前配对码状态：未生成 / 仍有效（剩余秒数）/ 已过期。
     fn code_state(&self) -> PairingCodeState<'_> {
         let Some(code) = self.code.as_ref() else {
@@ -306,6 +312,68 @@ pub(super) fn channel_state_label(channel: &GuestChannelStatus) -> &'static str 
     "未启动"
 }
 
+/// 非运行状态下的一句话提示：先启动/安装，或先等待状态稳定。
+///
+/// 为什么按生命周期分开：`Starting`/`Stopping`/`Unknown` 不是“已关机”，
+/// 一律让用户去启动会给出错误动作；只有停机、崩溃与未知才需要确认后启动。
+pub(super) fn not_running_hint(lifecycle: LifecycleState) -> &'static str {
+    match lifecycle {
+        LifecycleState::Starting
+        | LifecycleState::Pausing
+        | LifecycleState::Resuming
+        | LifecycleState::Stopping => "等待虚拟机进入稳定的运行状态后再配对。",
+        LifecycleState::Unknown => "先在概览页确认虚拟机状态；确认运行后再配对。",
+        _ => "先启动虚拟机；首次使用还需要在来宾中安装并配对 TaoVM Tools。",
+    }
+}
+
+/// 运行中但还没有连接时的说明；与“能力未接入/未验证”区分。
+pub(super) fn not_connected_hint() -> &'static str {
+    "尚未连接。完成配对后，这里显示当前连接与协商能力。"
+}
+
+/// 文本同步 blocker → 中文说明；未知码原样显示，不猜测。
+pub(super) fn text_blocker_label(code: &str) -> String {
+    match code {
+        "not_running" => "虚拟机未运行".to_owned(),
+        "not_bound" => "配对并连接后可用".to_owned(),
+        "capability_missing" => "双方没有协商文本剪贴板能力".to_owned(),
+        "permission_required" => "系统剪贴板权限或图形会话未就绪".to_owned(),
+        "busy" => "系统剪贴板正被其他程序占用；稍后重试".to_owned(),
+        "adapter_unavailable" => "当前平台没有可用的文本剪贴板适配器".to_owned(),
+        "locked" => "系统已锁屏，或无法确认会话状态".to_owned(),
+        "unfocused" => "主窗口未聚焦（锁屏也会触发）".to_owned(),
+        "suspended" => "虚拟机已暂停".to_owned(),
+        "direction_disabled" => "剪贴板方向已关闭".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// 方向码 → 中文说明。
+pub(super) fn text_direction_label(code: &str) -> String {
+    match code {
+        "off" => "关闭".to_owned(),
+        "host_to_guest" => "仅宿主到来宾".to_owned(),
+        "guest_to_host" => "仅来宾到宿主".to_owned(),
+        "both" => "双向".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// 自动同步的“内容级拒绝”→ 中文说明；未知码原样显示。
+///
+/// 这里的码只描述“这份内容为什么没发出去”，不是通道未就绪：通道仍可正常
+/// 同步其它文本，复制新内容后会自动重试。文案不包含正文、大小原文或路径。
+pub(super) fn text_error_label(code: &str) -> String {
+    match code {
+        "limit_exceeded" => "超过 24 KiB 文本上限，未发送".to_owned(),
+        "duplicate_content" => "与最近一次同步的内容重复，已抑制".to_owned(),
+        "unsupported_capability" => "双方未协商文本剪贴板能力，未发送".to_owned(),
+        "policy_denied" => "本地策略拒绝了这份内容".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 /// 协议能力名 → 中文标签。未知名称原样返回，不做猜测性归类。
 pub(super) fn capability_label(name: &str) -> String {
     match name {
@@ -313,7 +381,7 @@ pub(super) fn capability_label(name: &str) -> String {
         "connection_state" => "连接状态".to_owned(),
         "heartbeat" => "心跳".to_owned(),
         "revocation" => "撤销".to_owned(),
-        "clipboard_text" => "文本剪贴板（未接入）".to_owned(),
+        "clipboard_text" => "文本剪贴板".to_owned(),
         "clipboard_image" => "图片剪贴板（未接入）".to_owned(),
         "clipboard_files" => "文件剪贴板（未接入）".to_owned(),
         "file_transfer" => "文件传输（未接入）".to_owned(),
@@ -444,6 +512,9 @@ impl Workbench {
                         );
                         if accepted {
                             this.show_toast("配对窗口已开启", ToastKind::Info, cx);
+                            // 通道可能刚刚建立；重新声明当前窗口焦点，让文本
+                            // 协调器绑定到这次运行。
+                            this.reset_text_focus(cx);
                             // 到期时重绘一次，页面会把“剩余 N 秒”切成“已过期”，
                             // 而不是把申请时的倒计时一直停在那里。
                             let wait = Duration::from_millis(wait_ms.saturating_add(250));
@@ -518,6 +589,7 @@ impl Workbench {
                     .interop
                     .apply(generation, result.map_err(UiError::from), None)
                 {
+                    this.reset_text_focus(cx);
                     this.show_toast("来宾通道已恢复监听", ToastKind::Info, cx);
                 }
                 cx.notify();
@@ -649,6 +721,51 @@ impl Workbench {
         .detach();
     }
 
+    /// 显式发送前的唯一文本检查：只排除空串，绝不 trim 或改写正文。
+    ///
+    /// 脚本、heredoc 和缩进对首尾空白敏感，界面不能替用户“清理”内容。
+    pub(super) fn sendable_text(value: &str) -> Option<&str> {
+        if value.is_empty() { None } else { Some(value) }
+    }
+
+    /// 显式发送一段文本；内容只从内存输入框读取，成功后立即清空。
+    ///
+    /// 不自动追加回车；是否执行由用户在来宾中决定。未就绪时后端会拒绝，
+    /// 界面只显示稳定错误码，不修改系统剪贴板。
+    pub(super) fn interop_send_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        let text = Self::sendable_text(&self.text_input.read(cx).value()).map(str::to_owned);
+        let Some(text) = text else {
+            self.show_toast("请输入要发送的文本", ToastKind::Info, cx);
+            return;
+        };
+        // 先清空输入框，避免正文长期留在界面状态；失败时用户可重新输入。
+        self.text_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.busy = Some(BusyKind::Mutation);
+        let backend = self.backend.clone();
+        let id = machine.id();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.guest_send_text(id, text) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(()) => this.show_toast("文本已交给来宾通道", ToastKind::Info, cx),
+                    Err(error) => this.interop.error = Some(error.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 放弃确认。
     pub(super) fn interop_dismiss_confirm(&mut self, cx: &mut Context<Self>) {
         self.interop.confirm = None;
@@ -737,10 +854,58 @@ mod tests {
     #[test]
     fn unknown_protocol_names_are_shown_verbatim() {
         assert_eq!(capability_label("pairing"), "配对");
-        assert_eq!(capability_label("clipboard_text"), "文本剪贴板（未接入）");
+        assert_eq!(capability_label("clipboard_text"), "文本剪贴板");
         assert_eq!(capability_label("future_capability"), "future_capability");
         assert_eq!(close_reason_label("superseded"), "被同一机器的新会话取代");
         assert_eq!(close_reason_label("future_reason"), "future_reason");
+    }
+
+    /// 显式发送只拒绝空串，首尾空白与 heredoc 必须逐字节保留。
+    #[test]
+    fn explicit_text_is_not_trimmed() {
+        let text = "\n  cat <<'EOF'\n    原样正文  \nEOF\n";
+        assert_eq!(Workbench::sendable_text(text), Some(text));
+        assert_eq!(Workbench::sendable_text("   "), Some("   "));
+        assert_eq!(Workbench::sendable_text(""), None);
+    }
+
+    /// 文本状态/方向必须用真实原因说明；未知码原样显示。
+    #[test]
+    fn text_status_labels_are_explicit() {
+        assert_eq!(text_blocker_label("not_running"), "虚拟机未运行");
+        assert_eq!(text_blocker_label("not_bound"), "配对并连接后可用");
+        assert!(text_blocker_label("permission_required").contains("权限"));
+        assert!(text_blocker_label("busy").contains("占用"));
+        assert!(text_blocker_label("unfocused").contains("未聚焦"));
+        assert_eq!(text_blocker_label("future_blocker"), "future_blocker");
+        assert_eq!(text_direction_label("both"), "双向");
+        assert_eq!(text_direction_label("off"), "关闭");
+        assert_eq!(text_direction_label("future_direction"), "future_direction");
+    }
+
+    /// 关机提示只给“启动/安装”，未连接提示不得暗示能力未接入。
+    #[test]
+    fn stopped_and_disconnected_hints_are_actionable() {
+        let stopped = not_running_hint(LifecycleState::Stopped);
+        assert!(stopped.contains("启动"));
+        assert!(stopped.contains("安装"));
+        assert!(!stopped.contains("no_run_session"));
+        assert!(!stopped.contains("not_running"));
+        assert!(not_running_hint(LifecycleState::Starting).contains("等待"));
+        assert!(not_running_hint(LifecycleState::Unknown).contains("确认"));
+        let disconnected = not_connected_hint();
+        assert!(disconnected.contains("尚未连接"));
+        assert!(!disconnected.contains("未接入"));
+        assert!(!disconnected.contains("未验证"));
+    }
+
+    /// 自动同步的内容级拒绝必须有可读、可执行的中文说明；未知码原样显示。
+    #[test]
+    fn text_error_labels_are_explicit() {
+        assert!(text_error_label("limit_exceeded").contains("上限"));
+        assert!(text_error_label("duplicate_content").contains("重复"));
+        assert!(text_error_label("unsupported_capability").contains("能力"));
+        assert_eq!(text_error_label("future_error"), "future_error");
     }
 
     /// 指纹缩写不能截断成空串，也不能把完整指纹当作缩写返回。
@@ -945,6 +1110,7 @@ mod tests {
             lifecycle: taovm_domain::LifecycleState::Running,
             observation_confirmed: true,
             channel: GuestChannelStatus::default(),
+            text: taovm_application::GuestTextStatus::default(),
             blockers: Vec::new(),
             bootstrap: taovm_application::GuestBootstrap {
                 family: taovm_domain::GuestFamily::Linux,

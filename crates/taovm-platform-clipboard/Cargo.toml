@@ -1,0 +1,57 @@
+# @author kongweiguang
+#
+# 平台文本剪贴板适配器。系统 API 只允许在这一层出现；上层只看到
+# `TextClipboardIo` 的读写/就绪两个动作。arboard 内部使用各平台官方 API
+# （Windows clipboard-win、macOS NSPasteboard），不在本仓库手写 unsafe FFI。
+
+[package]
+name = "taovm-platform-clipboard"
+description = "TaoVM 平台文本剪贴板适配（Windows / macOS）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+taovm-transfer-session.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# 只使用文本能力，关闭默认的 image-data 特性，避免引入图像编解码。
+# 版本固定在 Cargo.lock 中已解析的 3.6.1，离线构建可复现。
+arboard = { version = "=3.6.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# CGSessionCopyCurrentDictionary 是公开的 CoreGraphics 会话状态 API；
+# 读取 CGSSessionScreenIsLocked，不读桌面/剪贴板正文。
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = [
+    "alloc",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
+    "CGSession",
+] }
+
+[target.'cfg(windows)'.dependencies]
+# WTS 会话状态是 Windows 官方锁屏查询 API；只在 Windows 编译。
+windows-sys = { version = "=0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_System_RemoteDesktop",
+] }
+# 无内容探测：OpenClipboard/CloseClipboard 只验证当前会话能否取得剪贴板，
+# 不读取正文；与 arboard 内部同源。
+clipboard-win = "=5.5.0"
+
+# 本 crate 是唯一需要一次受审计 FFI 的平台适配层；其他 crate 仍继承 workspace
+# 的 `forbid(unsafe_code)`。这里用 `deny` 并只允许 `session` 模块的 WTS 调用，
+# 防止 unsafe 扩散。
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

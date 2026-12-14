@@ -18,6 +18,8 @@ members = [
     "crates/guest-protocol",
     "crates/taovm-transfer",
     "crates/taovm-transfer-session",
+    # 平台文本剪贴板只暴露窄适配端口；系统 API 不进入 UI/应用层。
+    "crates/taovm-platform-clipboard",
     "crates/taovm-tools",
     "crates/taovm-guest-host",
     "crates/taovm-secure-store",
@@ -75,6 +77,8 @@ taovm-install = { path = "crates/taovm-install" }
 # The host pairing adapter is the only crate allowed to open a listener; the
 # application layer talks to it through a port so a use case cannot bind a socket.
 taovm-guest-host = { path = "crates/taovm-guest-host" }
+# 平台文本剪贴板适配器：系统 API 只在这一层出现，宿主/来宾共用同一窄端口。
+taovm-platform-clipboard = { path = "crates/taovm-platform-clipboard" }
 # 平台安全存储（Windows DPAPI）由宿主适配器与来宾工具共用；它只实现
 # `guest-protocol` 的 `SecureStore` 端口，不包含任何明文回退。
 taovm-secure-store = { path = "crates/taovm-secure-store" }
@@ -170,10 +174,13 @@ thiserror = "2"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]
-# `deny` 而不是 `forbid`：为 P11d 主控批准的单一 Windows 平台模块
-# （`crates/taovm-install/src/listener_windows.rs`，窄 API `GetExtendedTcpTable`）
-# 留一个有名字的例外。该文件用 `#![allow(unsafe_code)]` 显式开启，其余模块没有
-# 这个属性就仍被拒绝；`cargo xtask architecture` 另外检查“除它以外没有 unsafe”。
+# `deny` 而不是 `forbid`：为主控批准的三个单文件平台模块留一个有名字的例外——
+# P11d 的 `crates/taovm-install/src/listener_windows.rs`（窄 API
+# `GetExtendedTcpTable`）、P19 的 `crates/taovm-desktop/src/shell_link.rs`
+# （Windows Shell Link COM）与 P13c 的 `crates/taovm-platform-clipboard/src/session.rs`
+# （WTS/CGSession 会话锁屏状态）。三个文件各自用 `#![allow(unsafe_code)]` 显式
+# 开启，其余模块没有这个属性仍被拒绝；`cargo xtask architecture` 另外检查
+# “除这三份文件以外没有 unsafe”，并确认剪贴板清单仍是 `deny`。
 unsafe_code = "deny"
 unused_must_use = "deny"
 

@@ -68,8 +68,12 @@ use taovm_domain::{
     ClientHolder, ClientKind, ConfigChange, ConfigField, ConfigValue, HostPlatform, LifecycleState,
     Machine, MachineId, MachineName, MachineSpec, OperationId, RuntimeId, SnapshotId,
 };
-use taovm_guest_host::{GuestChannelService, GuestChannelSettings, PlatformStoreFactory};
+use taovm_guest_host::{
+    GuestChannelService, GuestChannelSettings, PlatformStoreFactory, TextSyncSettings,
+};
 use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
+use taovm_transfer::{ClipboardPolicy, TransferLimits};
+use taovm_transfer_session::SharedTextClipboard;
 
 /// Why [`Manager`] could not open. The desktop entry needs to tell "this data root
 /// is already open" from a real startup failure: only the first case may be turned
@@ -247,7 +251,9 @@ impl Manager {
     /// manager host and restricted IPC, so MCP/CLI processes and a second desktop
     /// launch must reach the running manager instead of opening a second one.
     pub fn open(data_root: PathBuf) -> Result<Self, ManagerError> {
-        Self::open_with_apps(data_root, AppsChannelMode::Production)
+        // 默认不注入平台剪贴板：测试、无图形会话和未适配平台必须保持文本同步
+        // 关闭。桌面入口通过 `open_with_apps_and_text_clipboard` 显式注入真实适配器。
+        Self::open_with_apps_and_text_clipboard(data_root, AppsChannelMode::Production, None)
     }
 
     /// Open with an explicit app adapter mode.
@@ -259,6 +265,34 @@ impl Manager {
     pub fn open_with_apps(
         data_root: PathBuf,
         apps_mode: AppsChannelMode,
+    ) -> Result<Self, ManagerError> {
+        Self::open_with_apps_and_text_clipboard(data_root, apps_mode, None)
+    }
+
+    /// 打开管理器并注入可选的平台文本剪贴板（应用通道按生产模式装配）。
+    ///
+    /// 只有桌面入口会传入真实适配器；适配器只负责读写系统剪贴板，是否就绪
+    /// 仍由宿主适配器在通道启动时检查。`None` 表示不启用文本同步。
+    pub fn open_with_text_clipboard(
+        data_root: PathBuf,
+        text_clipboard: Option<SharedTextClipboard>,
+    ) -> Result<Self, ManagerError> {
+        Self::open_with_apps_and_text_clipboard(
+            data_root,
+            AppsChannelMode::Production,
+            text_clipboard,
+        )
+    }
+
+    /// 同时装配应用通道与文本剪贴板的唯一入口。
+    ///
+    /// 为什么只有一个内部函数：两个可选能力都在 `open` 的同一段装配代码里
+    /// 决定端口与适配器；分开复制会让“桌面注入了文本适配器却忘记应用模式”
+    /// 这类接线错误只能靠运行期发现。桌面入口走这里，测试与 CLI 只传默认值。
+    pub fn open_with_apps_and_text_clipboard(
+        data_root: PathBuf,
+        apps_mode: AppsChannelMode,
+        text_clipboard: Option<SharedTextClipboard>,
     ) -> Result<Self, ManagerError> {
         let host = current_host_platform()?;
         let root = DataRoot::open(&data_root).map_err(ManagerError::from)?;
@@ -352,7 +386,12 @@ impl Manager {
             notices.push(format!("恢复跳过了损坏或有冲突的记录：{}", issue.message));
         }
 
-        let guest = build_guest_service(&data_root, store.clone(), Arc::new(guest_credentials))?;
+        let guest = build_guest_service(
+            &data_root,
+            store.clone(),
+            Arc::new(guest_credentials),
+            text_clipboard,
+        )?;
         // P14c 连接区域：每机一份 SSH 连接记录与单点服务检测。记录文件在数据根内，
         // 检测适配器只连用户在表单里填写的单个端点。
         let ssh = Arc::new(taovm_application::SshConnectionService::new(
@@ -373,6 +412,8 @@ impl Manager {
             active_downloads: Arc::new(Mutex::new(Vec::new())),
             coordination: Mutex::new(()),
             guest,
+            text_focus: Mutex::new(None),
+            text_locked: Mutex::new(None),
             runtime_engine: runtime_engine.clone(),
             ssh,
             network_scope,
@@ -441,8 +482,24 @@ fn build_guest_service(
     data_root: &Path,
     store: Arc<SqliteStore>,
     credentials: Arc<crate::guest::ManagerRunCredentials>,
+    text_clipboard: Option<SharedTextClipboard>,
 ) -> Result<Arc<GuestInteropService>, ManagerError> {
-    let settings = GuestChannelSettings::in_data_root(data_root);
+    let mut settings = GuestChannelSettings::in_data_root(data_root);
+    if let Some(clipboard) = text_clipboard {
+        let staging_root = settings.channel_root.join("text-sync");
+        settings = settings.with_text_sync(TextSyncSettings {
+            // 每台机器在 `text_data_plane` 里再分自己的子目录；这里只提供
+            // 同一数据根下的隔离父目录。
+            staging_root,
+            clipboard,
+            policy: ClipboardPolicy::default(),
+            limits: TransferLimits::default(),
+            // 每次读写前由 TextSync 重新查询 WTS/CGSession，而不是只靠 UI tick。
+            lock_probe: taovm_platform_clipboard::platform_session_lock_probe(),
+            // 产品宿主不接受“嵌入方自报解锁”：没有平台探测就保持锁定。
+            caller_lock_evidence: false,
+        });
+    }
     // 通道根目录同时是每台机器的平台安全存储目录的父目录（`guest/<uuid>/`）。
     let channel_root = settings.channel_root.clone();
     let channels =
@@ -485,6 +542,12 @@ pub struct ManagerBackend {
     guest: Arc<GuestInteropService>,
     /// P14c：每机 SSH 连接记录与单点检测。会话事实只在内存里，不落盘。
     ssh: Arc<taovm_application::SshConnectionService>,
+    /// 当前由工作台窗口聚焦并允许文本同步的机器。
+    ///
+    /// 剪贴板轮询只读这一台；切换/失焦会先清掉它，避免历史内容被送去新机器。
+    text_focus: Mutex<Option<MachineId>>,
+    /// 上一次系统锁屏状态；只用于避免重复刷新界面，实际锁屏调用每 tick 都执行。
+    text_locked: Mutex<Option<bool>>,
     /// 正常运行引擎；控制台路由与引擎端口共用同一份会话表。
     runtime_engine: Arc<WorkbenchEngine>,
     /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
@@ -992,7 +1055,13 @@ impl WorkbenchBackend for ManagerBackend {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<ControlResult, ServiceError> {
-        self.service.pause_machine(id, holder, cancel)
+        let result = self.service.pause_machine(id, holder, cancel);
+        // 暂停后立刻停止文本同步并清除滞留；恢复由 resume 重新打开。忽略
+        // “通道未启动”等无状态错误，但不会把文本失败伪装成暂停成功。
+        if result.is_ok() {
+            let _ = self.guest.text_suspend(id, true);
+        }
+        result
     }
 
     /// Resume uses the same holder and generation rules as pause.
@@ -1002,7 +1071,11 @@ impl WorkbenchBackend for ManagerBackend {
         holder: ClientHolder,
         cancel: &CancelToken,
     ) -> Result<ControlResult, ServiceError> {
-        self.service.resume_machine(id, holder, cancel)
+        let result = self.service.resume_machine(id, holder, cancel);
+        if result.is_ok() {
+            let _ = self.guest.text_suspend(id, false);
+        }
+        result
     }
 
     /// 来宾重启保持同一会话/代次；失败时不回退成已关机。
@@ -1778,6 +1851,77 @@ impl WorkbenchBackend for ManagerBackend {
     ) -> Result<(), ServiceError> {
         let generation = self.apps_generation(id)?;
         self.apps.send_input(id, generation, key, event)
+    }
+
+    /// 焦点转移：先取消旧机器的文本，再只允许当前机器自动读取剪贴板。
+    fn guest_text_focus(&self, id: MachineId, focused: bool) -> Result<(), ServiceError> {
+        if focused {
+            // 先让适配器绑定焦点；失败时不把 manager 的轮询闸门打开。
+            self.guest.text_focus(id, true)?;
+            let mut current = self
+                .text_focus
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *current = Some(id);
+            return Ok(());
+        }
+        {
+            let mut current = self
+                .text_focus
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *current == Some(id) {
+                *current = None;
+            }
+        }
+        self.guest.text_focus(id, false)
+    }
+
+    /// 暂停/恢复：暂停同时清掉焦点，避免恢复前自动读取历史剪贴板。
+    fn guest_text_suspend(&self, id: MachineId, suspended: bool) -> Result<(), ServiceError> {
+        if suspended {
+            let mut current = self
+                .text_focus
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *current == Some(id) {
+                *current = None;
+            }
+        }
+        self.guest.text_suspend(id, suspended)
+    }
+
+    /// 只轮询当前焦点机器；没有焦点时不读系统剪贴板。
+    fn guest_text_tick(&self, id: MachineId) -> Result<bool, ServiceError> {
+        let focused = *self
+            .text_focus
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if focused != Some(id) {
+            return Ok(false);
+        }
+        self.guest.text_poll_local(id)
+    }
+
+    /// 显式发送文本；应用用例再做一次生命周期与 Tools 开关检查。
+    fn guest_send_text(&self, id: MachineId, text: String) -> Result<(), ServiceError> {
+        self.guest.text_send(id, text)
+    }
+
+    /// 独立的系统锁屏探测：与窗口焦点无关，Unknown 也按锁屏停止。
+    fn guest_text_session_tick(&self) -> Result<bool, ServiceError> {
+        let locked = taovm_platform_clipboard::session_lock_state().blocks_sync();
+        let changed = {
+            let mut last = self
+                .text_locked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let changed = *last != Some(locked);
+            *last = Some(locked);
+            changed
+        };
+        self.guest.text_set_locked(locked)?;
+        Ok(changed)
     }
 }
 

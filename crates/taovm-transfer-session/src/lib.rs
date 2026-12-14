@@ -12,6 +12,15 @@
 
 #![forbid(unsafe_code)]
 
+mod textsync;
+
+pub use taovm_transfer::SinkError;
+pub use textsync::{
+    ClipboardReadiness, InMemoryTextClipboard, QueuedText, SessionLockProbe, SessionLockState,
+    SharedTextClipboard, SuppressionReason, TextClipboardIo, TextSync, TextSyncBinding,
+    TextSyncBlocker, TextSyncError, TextSyncStatus, shared_text_clipboard,
+};
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,11 +30,11 @@ use guest_protocol::guest::GuestSession;
 use guest_protocol::identity::PeerIdentity;
 use serde::{Deserialize, Serialize};
 use taovm_transfer::{
-    AttachmentKind, ChunkAck, ClipboardOffer, ClipboardPolicy, ClipboardReceipt, ClipboardSink,
-    CommitReceipt, Destination, FileAccept, FileChunk, FileName, FileOffer, Generation,
-    MemoryClipboard, MountId, RecoverableSummary, RelativePath, ResumePoint, Role, SendOutcome,
-    ServiceConfig, SessionGrant, SessionId, SessionOptions, TransferError, TransferLimits,
-    TransferService,
+    AttachmentKind, ChunkAck, ClipboardKind, ClipboardOffer, ClipboardPolicy, ClipboardReceipt,
+    ClipboardSink, CommitReceipt, Destination, FileAccept, FileChunk, FileName, FileOffer,
+    Generation, MemoryClipboard, MountId, RecoverableSummary, RelativePath, ResumePoint, Role,
+    SendOutcome, ServiceConfig, SessionGrant, SessionId, SessionOptions, TransferError,
+    TransferLimits, TransferService,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -45,6 +54,22 @@ pub enum IntegrationError {
     /// 对端返回固定原因码。
     #[error("peer transfer error: {0}")]
     Remote(String),
+    /// 文本同步准入/接收错误。
+    #[error("text sync error: {0}")]
+    TextSync(#[from] TextSyncError),
+}
+
+impl IntegrationError {
+    /// 稳定原因码；宿主/工具用它映射到用户可见阻断，不暴露内部错误链。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Protocol(error) => error.code(),
+            Self::Transfer(error) => error.code(),
+            Self::Json(_) => "encode_error",
+            Self::Remote(_) => "remote_error",
+            Self::TextSync(error) => error.code(),
+        }
+    }
 }
 
 /// 来宾发起的单次数据面请求。
@@ -205,6 +230,27 @@ pub enum HostReply {
     },
 }
 
+/// 宿主数据面分发错误：区分 P13 状态机与文本协调器，统一映射为稳定码。
+#[derive(Debug, Error)]
+enum DataDispatchError {
+    /// P13 数据面错误。
+    #[error(transparent)]
+    Transfer(#[from] TransferError),
+    /// 文本同步准入/接收错误。
+    #[error(transparent)]
+    Text(#[from] TextSyncError),
+}
+
+impl DataDispatchError {
+    /// 线上回执使用的稳定原因码；不包含正文或路径。
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Transfer(error) => error.code(),
+            Self::Text(error) => error.code(),
+        }
+    }
+}
+
 /// 宿主持久数据面状态（跨多个 P12 数据连接复用恢复区）。
 pub struct HostTransferState {
     service: TransferService,
@@ -221,6 +267,15 @@ pub struct HostTransferState {
     mounts_sent: BTreeSet<SessionId>,
     /// 新数据会话的剪贴板策略；默认仅文本。
     clipboard_policy: ClipboardPolicy,
+    /// 可选的文本同步协调器；未配置时保持 P12/P13 原有的 MemoryClipboard 路径。
+    text_sync: Option<TextSync>,
+    /// 宿主当前是否聚焦这台机器的文本通道。
+    ///
+    /// 为什么记在这里而不是只看 `TextSync`：焦点事件常常早于 P13 会话（用户先
+    /// 选中/启动机器，来宾随后才连上）。那时 `TextSync` 已有聚焦标记，但数据面
+    /// 的 `FocusRouter` 还没有可设置的 peer；只在 `open` 时把这个意图落到数据面，
+    /// 才能让“聚焦在先”和“连接在先”都真正可发送。
+    text_focused: bool,
 }
 
 /// 宿主主动发起的单个任务状态。
@@ -250,7 +305,18 @@ impl HostTransferState {
             guest_mounts: BTreeMap::new(),
             mounts_sent: BTreeSet::new(),
             clipboard_policy: ClipboardPolicy::default(),
+            text_sync: None,
+            text_focused: false,
         }
+    }
+
+    /// 启用系统文本同步协调器。
+    ///
+    /// 只有宿主显式提供窄适配器时才调用；未启用时数据面继续使用进程内
+    /// `MemoryClipboard`，不会把任何内容写进真实系统剪贴板。
+    pub fn with_text_sync(mut self, text_sync: TextSync) -> Self {
+        self.text_sync = Some(text_sync);
+        self
     }
 
     /// 显式启用图片/文件剪贴板时由宿主配置调用；未调用则保持仅文本。
@@ -279,6 +345,230 @@ impl HostTransferState {
         self.sessions.iter().next_back().copied()
     }
 
+    /// 文本同步当前绑定的 P13 会话。
+    ///
+    /// 只返回最新认证会话；宿主服务用它向当前来宾发送文本，避免把动作发到
+    /// 已经关闭或已被接管的数据连接。
+    pub fn active_text_session(&self) -> Option<SessionId> {
+        self.text_sync
+            .as_ref()
+            .and_then(TextSync::binding)
+            .and_then(|binding| SessionId::new(binding.session_id()).ok())
+    }
+
+    /// 读取文本同步状态；未启用时返回 `None`，由宿主适配器映射成不可用。
+    ///
+    /// 就绪必须同时包含“数据面焦点确实指向当前绑定的对端”：`TextSync` 只管
+    /// 自己的聚焦标记，无法知道 `TransferService` 的焦点代次。如果两者不一致
+    /// （例如会话重建后还没重新报告焦点），状态必须报 `unfocused`，不能继续
+    /// 显示就绪——否则界面会给出一个必然以 `focus_lost` 失败的“发送文本”。
+    pub fn text_status(&mut self) -> Option<TextSyncStatus> {
+        let Self {
+            service, text_sync, ..
+        } = self;
+        let mut status = text_sync.as_mut()?.status(service);
+        if status.ready
+            && let Some(binding) = text_sync.as_ref().and_then(TextSync::binding)
+            && binding.role() == Role::Host
+            && service.focused_machine() != Some(binding.peer().machine)
+        {
+            status.ready = false;
+            status.blocker = Some(TextSyncBlocker::Unfocused);
+        }
+        Some(status)
+    }
+
+    /// 宿主显式发送文本；只有当前绑定的文本会话可以接收。
+    ///
+    /// 与自动事件不同，显式发送允许把刚收到并粘贴过的内容再发回去，但仍要
+    /// 通过能力、方向、焦点、锁屏、权限与长度上限检查。
+    pub fn queue_host_text_checked(
+        &mut self,
+        text: String,
+        explicit: bool,
+    ) -> Result<QueuedText, TextSyncError> {
+        let session = self
+            .active_text_session()
+            .ok_or(TextSyncError::NotReady(TextSyncBlocker::NotBound))?;
+        let Self {
+            service,
+            text_sync,
+            host_tasks,
+            ..
+        } = self;
+        let sync = text_sync
+            .as_mut()
+            .ok_or(TextSyncError::NotReady(TextSyncBlocker::NotBound))?;
+        let offer = sync.queue_text(service, text, explicit)?;
+        host_tasks
+            .entry(session)
+            .or_default()
+            .push_back(HostTask::Text {
+                offer: offer.clone(),
+                sent: false,
+            });
+        Ok(QueuedText { offer, explicit })
+    }
+
+    /// 报告宿主窗口焦点并同步数据面焦点代次。
+    ///
+    /// 失去焦点会取消全部待确认文本并停止接收；重新聚焦不会自动重发，用户
+    /// 需要重新复制或显式发送。返回因本次失焦取消的数量。
+    pub fn set_text_focus(&mut self, focused: bool) -> Result<usize, IntegrationError> {
+        // 先记录意图：焦点事件常常早于 P13 会话，那时无 peer 可设；`open` 会在
+        // 会话建立时把同一个意图落到数据面焦点，使两种顺序等价。
+        self.text_focused = focused;
+        let peer = self
+            .text_sync
+            .as_ref()
+            .and_then(TextSync::binding)
+            .map(|binding| binding.peer().machine);
+        let session = self.active_text_session();
+        let cancelled = {
+            let Self {
+                service, text_sync, ..
+            } = self;
+            text_sync
+                .as_mut()
+                .map(|sync| sync.set_focus(service, focused))
+                .transpose()?
+                .unwrap_or(0)
+        };
+        if focused {
+            if let Some(peer) = peer {
+                self.service.set_focus(peer)?;
+                if let Some(session) = session {
+                    // 焦点切换会推进代次；会话必须显式重新绑定，不能靠“同一台
+                    // 机器”自动恢复。
+                    let _ = self.service.bind_focus(session);
+                }
+            }
+        } else {
+            self.service.clear_focus();
+            // 只有失焦才清空宿主文本队列；重新聚焦时清空会丢掉用户仍在
+            // 等待投递的内容。
+            self.drop_text_tasks();
+        }
+        Ok(cancelled)
+    }
+
+    /// 报告系统锁屏状态；锁屏立即取消滞留文本。
+    pub fn set_text_locked(&mut self, locked: bool) -> Result<usize, IntegrationError> {
+        let cancelled = {
+            let Self {
+                service, text_sync, ..
+            } = self;
+            text_sync
+                .as_mut()
+                .map(|sync| sync.set_locked(service, locked))
+                .transpose()?
+                .unwrap_or(0)
+        };
+        if locked {
+            // 兼容未启用协调器的旧队列：直接取消任务与数据面 pending，
+            // 不能只把队列项丢掉而留下可被对端回执“复活”的 offer。
+            let extra = self.cancel_text_pending();
+            return Ok(cancelled.saturating_add(extra));
+        }
+        Ok(cancelled)
+    }
+
+    /// 报告暂停/恢复；暂停取消滞留文本，恢复不自动重发。
+    pub fn set_text_suspended(&mut self, suspended: bool) -> Result<usize, IntegrationError> {
+        let cancelled = {
+            let Self {
+                service, text_sync, ..
+            } = self;
+            text_sync
+                .as_mut()
+                .map(|sync| sync.set_suspended(service, suspended))
+                .transpose()?
+                .unwrap_or(0)
+        };
+        if suspended {
+            let _ = self.cancel_text_pending();
+        }
+        Ok(cancelled)
+    }
+
+    /// 读取系统剪贴板，把真正变化自动排入宿主文本队列。
+    ///
+    /// 只对已绑定/聚焦/未暂停的文本协调器读取；没有变化、历史基线或回环
+    /// 抑制时返回 `None`，不会生成 offer。
+    pub fn poll_local_text(&mut self) -> Result<Option<QueuedText>, TextSyncError> {
+        let session = self
+            .active_text_session()
+            .ok_or(TextSyncError::NotReady(TextSyncBlocker::NotBound))?;
+        let Self {
+            service,
+            text_sync,
+            host_tasks,
+            ..
+        } = self;
+        let sync = text_sync
+            .as_mut()
+            .ok_or(TextSyncError::NotReady(TextSyncBlocker::NotBound))?;
+        let Some(offer) = sync.poll_local(service)? else {
+            return Ok(None);
+        };
+        let queued = QueuedText {
+            offer: offer.clone(),
+            explicit: false,
+        };
+        host_tasks
+            .entry(session)
+            .or_default()
+            .push_back(HostTask::Text { offer, sent: false });
+        Ok(Some(queued))
+    }
+
+    /// 取消全部待确认文本；返回实际取消数量。
+    ///
+    /// 宿主任务队列与数据面 pending 是两处状态：本方法先移除队列里的文本
+    /// 动作，再让协调器取消数据面记录。已关闭/已取消的记录按幂等处理。
+    pub fn cancel_text_pending(&mut self) -> usize {
+        let queued = self.drop_text_tasks_pairs();
+        let Self {
+            service, text_sync, ..
+        } = self;
+        let mut cancelled = text_sync
+            .as_mut()
+            .and_then(|sync| sync.cancel_all(service).ok())
+            .unwrap_or(0);
+        for (session, content_id) in queued {
+            if let Ok(session) = SessionId::new(session)
+                && service.cancel_clipboard(session, content_id).is_ok()
+            {
+                cancelled = cancelled.saturating_add(1);
+            }
+        }
+        cancelled
+    }
+
+    /// 清空队列中的文本任务，但不调用数据面；调用方负责取消 pending。
+    fn drop_text_tasks(&mut self) -> usize {
+        self.drop_text_tasks_pairs().len()
+    }
+
+    /// 移除并返回队列中的文本任务 `(session, content_id)`。
+    fn drop_text_tasks_pairs(&mut self) -> Vec<(Uuid, Uuid)> {
+        let mut removed = Vec::new();
+        for (session, queue) in &mut self.host_tasks {
+            let mut keep = VecDeque::new();
+            while let Some(task) = queue.pop_front() {
+                match task {
+                    HostTask::Text { offer, .. } => {
+                        removed.push((session.as_uuid(), offer.content_id));
+                    }
+                    other => keep.push_back(other),
+                }
+            }
+            *queue = keep;
+        }
+        self.host_tasks.retain(|_, queue| !queue.is_empty());
+        removed
+    }
+
     /// 指定会话可恢复的共享文件数量。
     pub fn recoverable_count_for(&self, session: SessionId) -> usize {
         self.service
@@ -300,6 +590,9 @@ impl HostTransferState {
         self.session_peers.clear();
         self.guest_mounts.clear();
         self.mounts_sent.clear();
+        if let Some(sync) = self.text_sync.as_mut() {
+            sync.unbind();
+        }
         Ok(())
     }
 
@@ -331,13 +624,48 @@ impl HostTransferState {
         };
         let session = self
             .service
-            .open_session(grant, SessionOptions::default())?;
+            .open_session(grant.clone(), SessionOptions::default())?;
         if let Err(error) = self
             .service
             .set_clipboard_policy(session, self.clipboard_policy.clone())
         {
             let _ = self.service.close_session(session);
             return Err(error.into());
+        }
+        // 文本同步只接受本次认证会话事实。来宾可能没有请求 `clipboard_text`
+        // （例如只用文件能力）：此时文本协调器保持未绑定，但**不能**关闭
+        // 整条数据会话，否则会误伤文件传输。只有真正的配置/状态错误才关闭。
+        if let Some(sync) = self.text_sync.as_mut() {
+            match sync.bind(&grant) {
+                Ok(()) => {}
+                Err(TextSyncError::NotReady(TextSyncBlocker::CapabilityMissing)) => {
+                    sync.unbind();
+                }
+                Err(error) => {
+                    let _ = self.service.close_session(session);
+                    return Err(error.into());
+                }
+            }
+        }
+        // 焦点可能早于会话设置：把 `set_text_focus` 记录的意图落到数据面焦点。
+        // 为什么必须在 `open` 里做：UI 的焦点事件常在来宾连上之前发出，那时没有
+        // peer 可设置；只靠随后的“再次聚焦”不会发生（同一目标被视为已投递）。
+        // 不聚焦时显式清掉旧焦点，避免上一代残留让新会话看起来被聚焦。
+        if self.text_focused {
+            let focus_result = self
+                .service
+                .set_focus(peer_machine)
+                .and_then(|_| self.service.bind_focus(session));
+            if let Err(error) = focus_result {
+                // 会话已经建立但无法被数据面聚焦：关掉它，让上层看到失败，
+                // 而不是留下一个“状态就绪、每次发送都 focus_lost”的半成品。
+                let _ = self.service.close_session(session);
+                return Err(error.into());
+            }
+        } else {
+            // 没有通过适配器报告聚焦时保持数据面现状：嵌入方/验收可能已经自行
+            // 设置了焦点，只有能对上本对端时才补绑本会话的代次。
+            let _ = self.service.bind_focus(session);
         }
         self.sessions.insert(session);
         self.session_peers.insert(session, peer_machine);
@@ -352,6 +680,17 @@ impl HostTransferState {
         self.guest_mounts.remove(&session);
         self.mounts_sent.remove(&session);
         let _ = self.service.close_session(session);
+        // 只解绑属于这条会话的文本协调器；新连接可能已经绑定了新会话，
+        // 旧连接的迟到关闭不能把新绑定清掉。
+        if self
+            .text_sync
+            .as_ref()
+            .and_then(TextSync::binding)
+            .is_some_and(|binding| binding.session_id() == session.as_uuid())
+            && let Some(sync) = self.text_sync.as_mut()
+        {
+            sync.unbind();
+        }
     }
 
     /// 宿主发起文本；返回内容标识供迟到 ack 回归核对。
@@ -562,7 +901,12 @@ impl HostTransferState {
                 let Some(position) = position else {
                     return Ok(());
                 };
-                self.service.handle_receipt(session, receipt)?;
+                let outcome = self.service.handle_receipt(session, receipt)?;
+                // 协调器的 `pending` 是界面“待确认”的唯一来源：不回执它就会
+                // 每条成功文本累加一次，并让取消路径去取消早已完成的 id。
+                if let Some(sync) = self.text_sync.as_mut() {
+                    sync.on_receipt(&outcome);
+                }
                 let now_empty = {
                     let queue = self.host_tasks.get_mut(&session).ok_or(
                         TransferError::TransferNotFound {
@@ -688,12 +1032,22 @@ impl HostTransferState {
         &mut self,
         session: SessionId,
         request: GuestRequest,
-    ) -> Result<HostReply, TransferError> {
+    ) -> Result<HostReply, DataDispatchError> {
         match request {
             GuestRequest::Clipboard { offer } => {
-                let receipt =
+                // 文本走协调器，先核对绑定/焦点/锁屏/权限再触碰落点；图片和
+                // 文件仍走原有数据面路径。
+                let receipt = if offer.content.kind() == ClipboardKind::Text {
+                    if let Some(sync) = self.text_sync.as_mut() {
+                        sync.receive(&mut self.service, session, offer)?
+                    } else {
+                        self.service
+                            .receive_clipboard(session, offer, &mut self.clipboard)?
+                    }
+                } else {
                     self.service
-                        .receive_clipboard(session, offer, &mut self.clipboard)?;
+                        .receive_clipboard(session, offer, &mut self.clipboard)?
+                };
                 Ok(HostReply::ClipboardReceipt { receipt })
             }
             GuestRequest::FileOffer { offer } => {
@@ -716,7 +1070,8 @@ impl HostTransferState {
                 {
                     return Err(TransferError::TransferNotFound {
                         transfer: transfer_id,
-                    });
+                    }
+                    .into());
                 }
                 let point = self
                     .service
@@ -734,7 +1089,7 @@ impl HostTransferState {
                     Err(TransferError::TransferNotFound { .. }) if is_recoverable => {
                         self.service.cancel_recoverable(transfer_id)?
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 };
                 Ok(HostReply::Cancelled {
                     cancelled: report.cancelled,
@@ -909,6 +1264,21 @@ impl GuestTransferSession {
         &self.capabilities
     }
 
+    /// 重建本会话的 P13 认证事实。
+    ///
+    /// 只使用 P12 已认证的机器 UUID、宿主代次与能力；文本协调器不接受调用方
+    /// 自报的身份，因此必须由会话本身给出这份事实。
+    pub fn grant(&self) -> Result<SessionGrant, IntegrationError> {
+        Ok(SessionGrant {
+            session_id: self.session_id(),
+            local: context_identity(self.guest_machine, self.host_generation)?,
+            peer: context_identity(self.host_machine, self.host_generation)?,
+            role: Role::Guest,
+            protocol_major: taovm_transfer::SUPPORTED_PROTOCOL_MAJOR,
+            capabilities: self.capabilities.clone(),
+        })
+    }
+
     /// 宿主通过第一个 Poll 公布的挂载标识（不含路径）。
     pub fn host_mounts(&self) -> &[Uuid] {
         &self.host_mounts
@@ -942,6 +1312,63 @@ impl GuestTransferSession {
             _ => return Err(IntegrationError::Remote("unexpected_reply".to_owned())),
         };
         Ok(service.handle_receipt(self.session, receipt)?)
+    }
+
+    /// 经文本协调器发送纯文本。
+    ///
+    /// 与直接 `send_text` 的区别：先做权限/焦点/锁屏/重复抑制准入，再构造
+    /// offer；显式发送允许把刚收到并粘贴过的内容发回去。远端拒绝或连接错误
+    /// 时清理本地 pending，避免留下永远等不到回执的文本。
+    pub fn send_text_synced(
+        &mut self,
+        service: &mut TransferService,
+        sync: &mut TextSync,
+        text: String,
+        explicit: bool,
+    ) -> Result<SendOutcome, IntegrationError> {
+        let offer = sync.queue_text(service, text, explicit)?;
+        self.send_offer_synced(service, sync, offer)
+    }
+
+    /// 发送一个已通过协调器准入的文本 offer。
+    ///
+    /// 远端拒绝或连接错误时清理本地 pending；回执必须绑定本会话，最后由
+    /// 协调器移除跟踪。自动轮询与显式发送共用这条路径。
+    pub fn send_offer_synced(
+        &mut self,
+        service: &mut TransferService,
+        sync: &mut TextSync,
+        offer: ClipboardOffer,
+    ) -> Result<SendOutcome, IntegrationError> {
+        let content_id = offer.content_id;
+        let reply = match self.request(GuestRequest::Clipboard { offer }) {
+            Ok(reply) => reply,
+            Err(error) => {
+                // 对端拒绝时本地 pending 已不可能完成；取消它并保留原始错误，
+                // 不能把“已发送但未确认”当成成功。
+                let _ = sync.cancel(service, content_id);
+                return Err(error);
+            }
+        };
+        let receipt = match reply {
+            HostReply::ClipboardReceipt { receipt } => receipt,
+            _ => return Err(IntegrationError::Remote("unexpected_reply".to_owned())),
+        };
+        let outcome = service.handle_receipt(self.session, receipt)?;
+        sync.on_receipt(&outcome);
+        Ok(outcome)
+    }
+
+    /// 轮询本地系统剪贴板；只有内容变化才发送，返回本次结果。
+    pub fn poll_local_text(
+        &mut self,
+        service: &mut TransferService,
+        sync: &mut TextSync,
+    ) -> Result<Option<SendOutcome>, IntegrationError> {
+        let Some(offer) = sync.poll_local(service)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.send_offer_synced(service, sync, offer)?))
     }
 
     /// 发送图片剪贴板：先传附件，再发引用 offer，最后核对回执。
@@ -1003,6 +1430,58 @@ impl GuestTransferSession {
                 HostAction::Mounts { mounts } => {
                     self.host_mounts = mounts;
                     // 回报来宾已批准挂载，仅 UUID；宿主据此构造文件目的地。
+                    let guest_mounts = service
+                        .mounts()
+                        .filter(|mount| mount.remote_machine() == self.host_machine)
+                        .map(|mount| mount.id().as_uuid())
+                        .collect::<Vec<_>>();
+                    ack = Some(GuestAck::Mounts {
+                        mounts: guest_mounts,
+                    });
+                }
+            }
+            handled = handled.saturating_add(1);
+        }
+    }
+
+    /// 经文本协调器接收宿主主动文本与文件动作。
+    ///
+    /// 文本 offer 先由协调器核对绑定/锁屏/权限/焦点与方向，并写入窄适配器；
+    /// 被本地策略拒绝时仍返回拒绝回执，让宿主清掉对应排队动作。文件动作保持
+    /// 原有状态机，不经过文本适配器。
+    pub fn receive_host_actions_synced(
+        &mut self,
+        service: &mut TransferService,
+        sync: &mut TextSync,
+    ) -> Result<usize, IntegrationError> {
+        let mut ack: Option<GuestAck> = None;
+        let mut handled = 0usize;
+        loop {
+            let reply = self.request(GuestRequest::Poll { ack: ack.take() })?;
+            let action = match reply {
+                HostReply::Action { action } => action,
+                _ => return Err(IntegrationError::Remote("unexpected_reply".to_owned())),
+            };
+            match action {
+                HostAction::Idle => return Ok(handled),
+                HostAction::ClipboardOffer { offer } => {
+                    let receipt = sync.receive(service, self.session, offer)?;
+                    ack = Some(GuestAck::ClipboardReceipt { receipt });
+                }
+                HostAction::FileOffer { offer } => {
+                    let accept = service.accept_file(self.session, offer)?;
+                    ack = Some(GuestAck::FileAccept { accept });
+                }
+                HostAction::FileChunk { chunk } => {
+                    let ack_value = service.receive_chunk(self.session, chunk)?;
+                    ack = Some(GuestAck::ChunkAck { ack: ack_value });
+                }
+                HostAction::FileFinish { transfer_id } => {
+                    let receipt = service.finish_file(self.session, transfer_id)?;
+                    ack = Some(GuestAck::Commit { receipt });
+                }
+                HostAction::Mounts { mounts } => {
+                    self.host_mounts = mounts;
                     let guest_mounts = service
                         .mounts()
                         .filter(|mount| mount.remote_machine() == self.host_machine)

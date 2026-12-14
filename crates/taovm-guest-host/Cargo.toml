@@ -16,12 +16,21 @@ publish.workspace = true
 # 平台安全存储（DPAPI）由独立适配器提供，宿主与来宾工具共用同一份实现。
 taovm-secure-store.workspace = true
 guest-protocol.workspace = true
+# 文本数据面只通过 taovm-transfer-session 的窄适配端口接入；宿主不直接
+# 读写系统剪贴板，也不复制数据面状态机。
+taovm-transfer.workspace = true
+taovm-transfer-session.workspace = true
+# DataHandler 的载荷类型来自 serde_json；这里只转发，不解析业务字段。
+serde_json.workspace = true
 # 每台机器的 owner 锁使用操作系统文件锁；进程崩溃时由 OS 释放，不依赖超时。
 fs2.workspace = true
 # 运行绑定摘要只用于判断同代次是否仍是同一次运行，不保存秘密本体。
 sha2.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

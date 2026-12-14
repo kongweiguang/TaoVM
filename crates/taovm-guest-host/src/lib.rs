@@ -60,6 +60,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use fs2::FileExt;
+use guest_protocol::capability::{Capability, CapabilityOffer};
 use guest_protocol::crypto::RunSecret;
 use guest_protocol::error::ProtocolError;
 use guest_protocol::host::{
@@ -70,7 +71,12 @@ use guest_protocol::pairing::PairingToken;
 use guest_protocol::secure_store::{SecureStore, StoreError};
 use guest_protocol::session::ChannelPolicy;
 use guest_protocol::wire::unix_ms_now;
-use guest_protocol::{SessionDataContext, SessionObserver};
+use guest_protocol::{DataHandler, SessionDataContext, SessionObserver};
+use taovm_transfer::{ClipboardPolicy, ServiceConfig, TransferLimits, TransferService};
+use taovm_transfer_session::{
+    ClipboardReadiness, HostDataHandler, HostTransferState, SessionLockProbe, SharedTextClipboard,
+    TextSync, TextSyncBlocker, TextSyncStatus,
+};
 use uuid::Uuid;
 
 /// 监听准入：限制 TLS 完成前的并发连接数与线程数。
@@ -195,16 +201,71 @@ pub struct GuestChannelSettings {
     pub channel_root: PathBuf,
     /// 协议策略（心跳、握手/帧超时、配对窗口与并发上限）。
     pub policy: ChannelPolicy,
+    /// 可选的文本同步配置；缺省表示宿主不声明剪贴板能力。
+    pub text_sync: Option<TextSyncSettings>,
+}
+
+/// 宿主文本同步配置。
+///
+/// 系统剪贴板只能通过 `clipboard` 这个窄句柄进入数据面；没有真实适配器时
+/// 不要构造这个配置，否则产品会声称具备文本能力却无法写入系统。
+#[derive(Clone)]
+pub struct TextSyncSettings {
+    /// P13 暂存根；文本本身不落盘，但数据面仍需一个隔离暂存目录。
+    pub staging_root: PathBuf,
+    /// 系统文本剪贴板适配器（或验收用内存适配器）。
+    pub clipboard: SharedTextClipboard,
+    /// 方向与类型策略；必须允许文本。
+    pub policy: ClipboardPolicy,
+    /// 资源上限；只能收紧数据面默认值。
+    pub limits: TransferLimits,
+    /// 系统锁屏查询；每次读写前由协调器调用，不能只靠定时器。
+    pub lock_probe: Option<Arc<dyn SessionLockProbe>>,
+    /// 没有平台探测时是否允许嵌入方自己报告锁屏状态。
+    ///
+    /// 默认 `false`：没有 WTS/CGSession 证据就永不解锁，文本同步保持不可用。
+    /// 只有“本进程就是会话权威”的装配（来宾工具内部会话服务、离线验收的
+    /// 内存适配器）才显式设为 `true`；产品宿主不得用它绕过平台证据。
+    pub caller_lock_evidence: bool,
+}
+
+impl fmt::Debug for TextSyncSettings {
+    /// 不输出适配器内容或路径细节；只说明是否配置与方向。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TextSyncSettings")
+            .field("staging_root_configured", &true)
+            .field("direction", &self.policy.direction)
+            .field("allow_text", &self.policy.allow_text)
+            .finish()
+    }
+}
+
+impl TextSyncSettings {
+    /// 当前系统适配器是否具备写入能力。
+    pub fn readiness(&self) -> ClipboardReadiness {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .readiness()
+    }
 }
 
 impl GuestChannelSettings {
     /// 在数据根下建立默认设置。策略使用协议库审核过的默认值，不在产品里
-    /// 另设一套"更宽松"的时间参数。
+    /// 另设一套"更宽松"的时间参数。文本同步默认关闭。
     pub fn in_data_root(data_root: impl AsRef<std::path::Path>) -> Self {
         Self {
             channel_root: data_root.as_ref().join(CHANNEL_DIR),
             policy: ChannelPolicy::DEFAULT,
+            text_sync: None,
         }
+    }
+
+    /// 显式启用文本同步；只有真实适配器就绪时才建议调用。
+    pub fn with_text_sync(mut self, text_sync: TextSyncSettings) -> Self {
+        self.text_sync = Some(text_sync);
+        self
     }
 }
 
@@ -480,6 +541,21 @@ impl GuestHostError {
             .with_hint("查看通道错误后重试启动；不会回退到非回环监听")
     }
 
+    /// 文本同步没有配置或没有已认证的数据会话。
+    pub fn text_sync_not_ready(code: &'static str) -> Self {
+        Self::new("text_sync_not_ready", format!("文本同步未就绪：{code}"))
+            .with_hint("确认虚拟机已聚焦、未锁屏、已授权系统剪贴板并已建立数据会话")
+    }
+
+    /// 文本数据面初始化失败（暂存目录、配额或适配器配置）。
+    pub fn text_sync_failed(code: &'static str) -> Self {
+        Self::new(
+            "text_sync_failed",
+            format!("文本同步数据面无法启动：{code}"),
+        )
+        .with_hint("检查隔离暂存目录与系统适配器；未就绪时不会声明剪贴板能力")
+    }
+
     /// 平台没有安全存储实现。
     pub fn store_unavailable() -> Self {
         Self::new(
@@ -665,6 +741,50 @@ impl SessionObserver for ChannelObserver {
     }
 }
 
+/// 组合观察者与数据面的连接处理器。
+///
+/// 没有数据面时等价于原观察者：只记录已认证事实，收到应用数据仍按协议错误
+/// 关闭；有数据面时先建立 P13 会话，失败则不发送 SessionAccept。
+struct ChannelHandler<'a> {
+    observer: &'a mut ChannelObserver,
+    data: Option<HostDataHandler>,
+}
+
+impl DataHandler for ChannelHandler<'_> {
+    /// 先建立数据面，再记录连接；数据面失败时不留下“已打开”的假状态。
+    fn on_open(
+        &mut self,
+        context: &SessionDataContext,
+    ) -> guest_protocol::error::ProtocolResult<()> {
+        if let Some(data) = self.data.as_mut() {
+            data.on_open(context)?;
+        }
+        self.observer.on_open(context);
+        Ok(())
+    }
+
+    /// 有数据面时交给 P13；没有时明确拒绝应用帧，不静默丢弃。
+    fn on_data(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> guest_protocol::error::ProtocolResult<Option<serde_json::Value>> {
+        match self.data.as_mut() {
+            Some(data) => data.on_data(payload),
+            None => Err(ProtocolError::ProtocolViolation {
+                reason: "application data is not enabled on this channel",
+            }),
+        }
+    }
+
+    /// 会话结束先清数据面，再更新观察者；两者都必须幂等。
+    fn on_close(&mut self) {
+        if let Some(data) = self.data.as_mut() {
+            data.on_close();
+        }
+        self.observer.on_close();
+    }
+}
+
 /// 一台机器的通道。
 struct Channel {
     host_uuid: Uuid,
@@ -691,6 +811,12 @@ struct Channel {
     admission: Arc<Admission>,
     accept: Option<JoinHandle<()>>,
     monitor: Arc<Mutex<Monitor>>,
+    /// 宿主文本同步配置；始终保留，用于在未绑定/未授权时报告真实状态。
+    text_settings: Option<TextSyncSettings>,
+    /// 文本数据面；只有启动时系统适配器已就绪才会创建。
+    data: Option<Arc<Mutex<HostTransferState>>>,
+    /// 本次通道使用的文本方向策略；变化需要重建通道。
+    text_policy: Option<ClipboardPolicy>,
 }
 
 impl Channel {
@@ -727,6 +853,28 @@ impl Channel {
             last_failure: monitor.last_failure.clone(),
             registry_error: None,
         }
+    }
+
+    /// 文本同步状态；没有配置/未授权时也必须返回明确原因，不能显示就绪。
+    fn text_status(&self) -> TextSyncStatus {
+        if let Some(data) = &self.data {
+            let mut state = lock(data);
+            if let Some(status) = state.text_status() {
+                return status;
+            }
+        }
+        let Some(settings) = &self.text_settings else {
+            return TextSyncStatus::unavailable(TextSyncBlocker::AdapterUnavailable);
+        };
+        let blocker = match settings.readiness() {
+            ClipboardReadiness::Ready => TextSyncBlocker::NotBound,
+            ClipboardReadiness::PermissionRequired => TextSyncBlocker::PermissionRequired,
+            ClipboardReadiness::Busy => TextSyncBlocker::Busy,
+            ClipboardReadiness::AdapterUnavailable => TextSyncBlocker::AdapterUnavailable,
+        };
+        let mut status = TextSyncStatus::unavailable(blocker);
+        status.direction = settings.policy.direction;
+        status
     }
 
     /// 停止监听并等待线程退出。
@@ -794,11 +942,18 @@ fn serve_connection(
     tcp: TcpStream,
     stop: Arc<AtomicBool>,
     monitor: Arc<Mutex<Monitor>>,
+    data: Option<Arc<Mutex<HostTransferState>>>,
 ) {
     let mut observer = ChannelObserver {
         monitor: Arc::clone(&monitor),
     };
-    let result = authority.serve_with_observer(tcp, stop, &mut observer);
+    // 数据面只在显式启用文本同步且系统适配器就绪时存在；否则处理器仍只
+    // 观察事实，应用帧按协议错误关闭。
+    let mut handler = ChannelHandler {
+        observer: &mut observer,
+        data: data.map(HostDataHandler::new),
+    };
+    let result = authority.serve_with_data(tcp, stop, &mut handler);
     match result {
         Ok(report) => {
             let mut guard = lock(&monitor);
@@ -909,6 +1064,12 @@ pub struct GuestChannelService {
     settings: GuestChannelSettings,
     stores: Arc<dyn SecretStoreFactory>,
     channels: Mutex<BTreeMap<Uuid, Channel>>,
+    /// 宿主当前聚焦的文本机器。
+    ///
+    /// 为什么记在服务层而不只存在 `HostTransferState`：焦点事件可能早于通道
+    /// 启动（用户先选中，互通页还没启动），那时没有 `Channel` 可写入；把意图
+    /// 留在这里，`text_data_plane` 创建时再注入，两种顺序才真正等价。
+    text_focus: Mutex<Option<Uuid>>,
 }
 
 impl fmt::Debug for GuestChannelService {
@@ -933,11 +1094,76 @@ impl GuestChannelService {
         settings.policy.validate().map_err(|error| {
             GuestHostError::invalid_input(error.to_string(), "使用协议库默认策略")
         })?;
+        if let Some(text) = &settings.text_sync {
+            if !text.policy.allow_text {
+                return Err(GuestHostError::invalid_input(
+                    "文本同步必须允许纯文本",
+                    "设置 allow_text=true；方向可以是关闭以外的四态",
+                ));
+            }
+            text.limits.validate().map_err(|error| {
+                GuestHostError::invalid_input(
+                    format!("文本数据面上限无效：{}", error.code()),
+                    "使用默认上限或只收紧各项上限",
+                )
+            })?;
+        }
         Ok(Self {
             settings,
             stores,
             channels: Mutex::new(BTreeMap::new()),
+            text_focus: Mutex::new(None),
         })
+    }
+
+    /// 构造文本数据面；只在启动时适配器已就绪的路径调用。
+    ///
+    /// 暂存根由配置显式给出并限制在调用方选择的隔离目录；文本不落盘，服务
+    /// 只创建自己的 `sessions`/`recoverable` 子目录。失败必须阻止声明能力。
+    fn text_data_plane(
+        &self,
+        machine: Uuid,
+        policy: &ClipboardPolicy,
+    ) -> Result<Arc<Mutex<HostTransferState>>, GuestHostError> {
+        let settings = self
+            .settings
+            .text_sync
+            .as_ref()
+            .ok_or_else(|| GuestHostError::text_sync_failed("not_configured"))?;
+        // 每台机器一个子目录：同一服务的多个通道共享系统适配器，但不能共享
+        // 会话/恢复暂存目录，否则清理与恢复记录会跨机器相互影响。
+        let staging_root = settings.staging_root.join(machine.hyphenated().to_string());
+        std::fs::create_dir_all(&staging_root)
+            .map_err(|_| GuestHostError::text_sync_failed("staging_create_failed"))?;
+        let service = TransferService::new(ServiceConfig {
+            staging_root,
+            limits: settings.limits.clone(),
+        })
+        .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
+        let sync = TextSync::new(
+            Arc::clone(&settings.clipboard),
+            policy.clone(),
+            settings.limits.clone(),
+        )
+        .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
+        let sync = match settings.lock_probe.as_ref() {
+            Some(probe) => sync.with_lock_probe(Arc::clone(probe)),
+            // 没有探测时只有装配显式声明“嵌入方是会话权威”才启用调用方证据；
+            // 否则协调器保持锁定，宁可永不同步，也不在没有证据时读写。
+            None if settings.caller_lock_evidence => sync.with_caller_lock_evidence(),
+            None => sync,
+        };
+        let mut state = HostTransferState::new(service)
+            .with_clipboard_policy(policy.clone())
+            .with_text_sync(sync);
+        // 焦点可能早于通道启动：把服务层记录的意图注入新数据面。没有这一步，
+        // “先选机器 → 再启动通道 → 来宾连上”会永远停在未聚焦。
+        if *lock(&self.text_focus) == Some(machine) {
+            state
+                .set_text_focus(true)
+                .map_err(|error| GuestHostError::text_sync_failed(error.code()))?;
+        }
+        Ok(Arc::new(Mutex::new(state)))
     }
 
     /// 当前策略。
@@ -956,6 +1182,167 @@ impl GuestChannelService {
             Some(channel) => channel.status(),
             None => self.offline_status(machine),
         }
+    }
+
+    /// 文本同步状态；通道不存在时明确报告未绑定，而非“就绪”。
+    pub fn text_sync_status(&self, machine: Uuid) -> TextSyncStatus {
+        let channels = lock(&self.channels);
+        match channels.get(&machine) {
+            Some(channel) => channel.text_status(),
+            None => TextSyncStatus::unavailable(TextSyncBlocker::NotBound),
+        }
+    }
+
+    /// 宿主显式发送文本到当前来宾。
+    ///
+    /// 只有已认证、已绑定且满足焦点/锁屏/权限/方向条件的会话才会返回内容
+    /// 标识；这里不读取、不写入真实系统剪贴板，只把队列交给数据面。
+    pub fn send_text(&self, machine: Uuid, text: String) -> Result<Uuid, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        let status = channel.text_status();
+        if !status.ready {
+            return Err(GuestHostError::text_sync_not_ready(
+                status
+                    .blocker
+                    .map(TextSyncBlocker::code)
+                    .unwrap_or("not_bound"),
+            ));
+        }
+        let data = channel
+            .data
+            .as_ref()
+            .ok_or_else(|| GuestHostError::text_sync_not_ready("not_bound"))?;
+        let mut state = lock(data);
+        let queued = state
+            .queue_host_text_checked(text, true)
+            .map_err(|error| GuestHostError::text_sync_not_ready(error.code()))?;
+        Ok(queued.offer.content_id)
+    }
+
+    /// 报告虚拟机窗口焦点；失焦会取消该机器滞留文本。
+    ///
+    /// 焦点是全局事实，即使通道尚未启动也要记住（见 `text_focus`）：先选机器、
+    /// 后启动通道、再等来宾连上，这条常见路径不应依赖界面重发。
+    pub fn set_text_focus(&self, machine: Uuid, focused: bool) -> Result<usize, GuestHostError> {
+        {
+            let mut intent = lock(&self.text_focus);
+            if focused {
+                *intent = Some(machine);
+            } else if *intent == Some(machine) {
+                *intent = None;
+            }
+        }
+        let channels = lock(&self.channels);
+        let Some(target) = channels.get(&machine) else {
+            // 未启动的机器没有可取消的文本；焦点事件不应把“没通道”变成错误。
+            return Ok(0);
+        };
+        let mut cancelled = 0usize;
+        if focused {
+            // 焦点是全局事实：聚焦一台机器时把其它机器置为失焦，避免每个
+            // 通道各自持有一个 TextSync 时后台虚拟机继续接收剪贴板。
+            for (candidate, channel) in channels.iter() {
+                let Some(data) = &channel.data else {
+                    continue;
+                };
+                let wanted = *candidate == machine;
+                cancelled = cancelled.saturating_add(
+                    lock(data)
+                        .set_text_focus(wanted)
+                        .map_err(|error| GuestHostError::text_sync_failed(error.code()))?,
+                );
+            }
+        } else if let Some(data) = &target.data {
+            cancelled = cancelled.saturating_add(
+                lock(data)
+                    .set_text_focus(false)
+                    .map_err(|error| GuestHostError::text_sync_failed(error.code()))?,
+            );
+        }
+        Ok(cancelled)
+    }
+
+    /// 系统锁屏/解锁：锁屏时取消所有通道的滞留文本。
+    ///
+    /// 锁屏是整机事件，不能只清理当前窗口；各通道没有数据面时跳过，不把
+    /// “未启用文本”当成错误。
+    pub fn set_system_locked(&self, locked: bool) -> Result<usize, GuestHostError> {
+        let channels = lock(&self.channels);
+        let mut cancelled = 0usize;
+        for channel in channels.values() {
+            let Some(data) = &channel.data else {
+                continue;
+            };
+            cancelled = cancelled.saturating_add(
+                lock(data)
+                    .set_text_locked(locked)
+                    .map_err(|error| GuestHostError::text_sync_failed(error.code()))?,
+            );
+        }
+        Ok(cancelled)
+    }
+
+    /// 报告单台机器的锁屏状态；用于按机器隔离的验收/诊断入口。
+    pub fn set_text_locked(&self, machine: Uuid, locked: bool) -> Result<usize, GuestHostError> {
+        let channels = lock(&self.channels);
+        let Some(channel) = channels.get(&machine) else {
+            return Ok(0);
+        };
+        let Some(data) = &channel.data else {
+            return Ok(0);
+        };
+        lock(data)
+            .set_text_locked(locked)
+            .map_err(|error| GuestHostError::text_sync_failed(error.code()))
+    }
+
+    /// 取消该机器全部滞留文本；返回实际取消数量。
+    pub fn cancel_text_pending(&self, machine: Uuid) -> usize {
+        let channels = lock(&self.channels);
+        let Some(channel) = channels.get(&machine) else {
+            return 0;
+        };
+        channel
+            .data
+            .as_ref()
+            .map(|data| lock(data).cancel_text_pending())
+            .unwrap_or(0)
+    }
+
+    /// 报告虚拟机暂停/恢复；暂停取消滞留文本并停止自动读取。
+    pub fn set_text_suspended(
+        &self,
+        machine: Uuid,
+        suspended: bool,
+    ) -> Result<usize, GuestHostError> {
+        let channels = lock(&self.channels);
+        let Some(channel) = channels.get(&machine) else {
+            return Ok(0);
+        };
+        let Some(data) = &channel.data else {
+            return Ok(0);
+        };
+        lock(data)
+            .set_text_suspended(suspended)
+            .map_err(|error| GuestHostError::text_sync_failed(error.code()))
+    }
+
+    /// 轮询该机器当前绑定的系统剪贴板；只有内容变化才排入发送队列。
+    pub fn poll_local_text(&self, machine: Uuid) -> Result<bool, GuestHostError> {
+        let channels = lock(&self.channels);
+        let Some(channel) = channels.get(&machine) else {
+            return Ok(false);
+        };
+        let Some(data) = &channel.data else {
+            return Ok(false);
+        };
+        lock(data)
+            .poll_local_text()
+            .map(|queued| queued.is_some())
+            .map_err(|error| GuestHostError::text_sync_not_ready(error.code()))
     }
 
     /// 离线状态：只读注册表，不绑定端口、不打开宿主权威。
@@ -993,6 +1380,19 @@ impl GuestChannelService {
         machine: Uuid,
         binding: RunBinding,
     ) -> Result<GuestHostStatus, GuestHostError> {
+        self.start_with_text_policy(machine, binding, ClipboardPolicy::default())
+    }
+
+    /// 启动通道并使用调用方给出的文本方向策略。
+    ///
+    /// 方向来自该机器的用户配置（关闭/单向/双向）；策略变化会让同代次的
+    /// 现有通道重建，避免界面显示新方向而实际数据面仍用旧方向。
+    pub fn start_with_text_policy(
+        &self,
+        machine: Uuid,
+        binding: RunBinding,
+        text_policy: ClipboardPolicy,
+    ) -> Result<GuestHostStatus, GuestHostError> {
         if machine.is_nil() {
             return Err(GuestHostError::invalid_input(
                 "虚拟机 UUID 不能为空",
@@ -1000,12 +1400,28 @@ impl GuestChannelService {
             ));
         }
         let binding_digest = binding.digest();
+        let expected_text_policy = self
+            .settings
+            .text_sync
+            .as_ref()
+            .map(|_| text_policy.clone());
+        let text_ready_now = self
+            .settings
+            .text_sync
+            .as_ref()
+            .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
         let mut channels = lock(&self.channels);
         if let Some(existing) = channels.get(&machine) {
             let healthy = lock(&existing.listener_error).is_none()
                 && existing.listener_addr.is_some()
                 && existing.run_generation == binding.generation()
-                && existing.binding_digest == binding_digest;
+                && existing.binding_digest == binding_digest
+                && existing.text_policy == expected_text_policy
+                // 启动时未授权、现在刚授权：旧的“无数据面”通道不能复用，
+                // 否则界面永远停在 permission_required。
+                && (expected_text_policy.is_none()
+                    || existing.data.is_some()
+                    || !text_ready_now);
             if healthy {
                 return Ok(existing.status());
             }
@@ -1038,6 +1454,28 @@ impl GuestChannelService {
             ProtocolError::Store { .. } => GuestHostError::store_failed(),
             other => GuestHostError::open_failed(other.code()),
         })?;
+        // 只有系统适配器现在就绪时才声明文本能力：权限未授予却先协商成功，
+        // 会让界面把“协议已谈好”误当成“可以同步”。运行中权限被撤销时，
+        // 数据面仍会拒绝写入并在状态里报告未就绪。
+        let text_ready = self
+            .settings
+            .text_sync
+            .as_ref()
+            .is_some_and(|text| text.readiness() == ClipboardReadiness::Ready);
+        let authority = if text_ready {
+            authority
+                .with_capabilities(
+                    CapabilityOffer::implemented().with_optional(&[Capability::ClipboardText]),
+                )
+                .map_err(|error| GuestHostError::open_failed(error.code()))?
+        } else {
+            authority
+        };
+        let data = if text_ready {
+            Some(self.text_data_plane(machine, &text_policy)?)
+        } else {
+            None
+        };
 
         // 监听地址写死为 IPv4 回环；没有可注入的绑定地址，因此不存在
         // "误配成 0.0.0.0" 的路径。
@@ -1070,6 +1508,7 @@ impl GuestChannelService {
             Arc::clone(&monitor),
             Arc::clone(&listener_error),
             Arc::clone(&admission),
+            data.clone(),
         )?;
         let channel = Channel {
             host_uuid,
@@ -1085,6 +1524,12 @@ impl GuestChannelService {
             admission,
             accept: Some(accept),
             monitor,
+            text_settings: self.settings.text_sync.clone().map(|mut settings| {
+                settings.policy = text_policy;
+                settings
+            }),
+            data,
+            text_policy: expected_text_policy,
         };
         let status = channel.status();
         channels.insert(machine, channel);
@@ -1148,6 +1593,11 @@ impl GuestChannelService {
                     GuestHostError::from_protocol(&error)
                 }
             })?;
+            // 撤销后立即清掉该机器数据面与滞留文本；即使 P12 关闭回调稍后才
+            // 到达，也不能让旧排队的文本继续写入宿主剪贴板。
+            if let Some(data) = &channel.data {
+                let _ = lock(data).revoke_guest(machine);
+            }
             return Ok(report.was_paired);
         }
         // 离线路径：与 start 使用同一把 owner 锁。另一个实例正在运行通道时
@@ -1312,6 +1762,7 @@ fn spawn_acceptor(
     monitor: Arc<Mutex<Monitor>>,
     listener_error: Arc<Mutex<Option<String>>>,
     admission: Arc<Admission>,
+    data: Option<Arc<Mutex<HostTransferState>>>,
 ) -> Result<JoinHandle<()>, GuestHostError> {
     thread::Builder::new()
         .name("taovm-guest-accept".to_owned())
@@ -1331,6 +1782,7 @@ fn spawn_acceptor(
                         let worker_authority = Arc::clone(&authority);
                         let worker_stop = Arc::clone(&stop);
                         let worker_monitor = Arc::clone(&monitor);
+                        let worker_data = data.clone();
                         match thread::Builder::new()
                             .name("taovm-guest-serve".to_owned())
                             .spawn(move || {
@@ -1342,6 +1794,7 @@ fn spawn_acceptor(
                                     tcp,
                                     worker_stop,
                                     worker_monitor,
+                                    worker_data,
                                 );
                             }) {
                             Ok(handle) => workers.push(handle),
@@ -1401,6 +1854,11 @@ mod tests {
     use guest_protocol::secure_store::{MemorySecureStore, StoreError};
     use guest_protocol::session::HeartbeatPolicy;
     use std::path::PathBuf;
+    use taovm_transfer::{ClipboardDirection, RejectReason, SendOutcome};
+    use taovm_transfer_session::{
+        GuestTransferSession, InMemoryTextClipboard, TextSync, shared_text_clipboard,
+    };
+    use tempfile::TempDir;
 
     /// 对端指纹文本；只用于断言配对记录与连接行指向同一身份。
     fn peer_fingerprint(peer: &PeerIdentity) -> String {
@@ -1529,6 +1987,7 @@ mod tests {
                 heartbeat: HeartbeatPolicy::from_millis(100, 400).unwrap(),
                 ..ChannelPolicy::DEFAULT
             },
+            text_sync: None,
         }
     }
 
@@ -2414,6 +2873,7 @@ mod tests {
                 max_concurrent_connections: 1,
                 ..ChannelPolicy::DEFAULT
             },
+            text_sync: None,
         };
         let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
         let machine = Uuid::new_v4();
@@ -2460,5 +2920,492 @@ mod tests {
         let mut session = blocked.open_session().unwrap();
         session.run_heartbeats(1).unwrap();
         assert!(service.admitted_connections(machine).unwrap() <= 1);
+    }
+
+    /// 焦点在先：宿主在来宾连上之前就报告聚焦，两个方向都必须真实可达。
+    ///
+    /// 这是 P1 的回归用例。旧实现只在 `TextSync` 已绑定会话时才设数据面焦点，
+    /// 而真实顺序是“用户先选中/启动 → 来宾后连上”；结果状态显示就绪，每条
+    /// 发送却返回 `focus_lost`。这里用真回环 TLS 覆盖：
+    /// 1. 焦点在 `open_session` 之前报告；
+    /// 2. 来宾→宿主的回执确认并写入宿主落点；
+    /// 3. 宿主→来宾送达并回执后，**宿主 pending 归零**（P2 回归）；
+    /// 4. 断线与撤销后绑定清空、状态不再就绪。
+    #[test]
+    fn text_focus_before_connect_is_reachable_and_pending_clears() {
+        let host_staging = TempDir::new().unwrap();
+        let guest_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let guest_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: false,
+            allow_files: false,
+        };
+        let settings = settings("text-focus-first").with_text_sync(TextSyncSettings {
+            staging_root: host_staging.path().to_path_buf(),
+            clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+            policy: policy.clone(),
+            limits: TransferLimits::default(),
+            lock_probe: None,
+            caller_lock_evidence: true,
+        });
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x52u8; 32];
+        // 最早的一种顺序：通道还没启动（没有 `Channel`、没有 `HostTransferState`）
+        // 就报告焦点；服务层必须记住这个意图。
+        service.set_text_focus(machine, true).unwrap();
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        service.set_system_locked(false).unwrap();
+        // 来宾还没连上、文本绑定仍为 None 时状态应明确是未绑定，而不是假就绪。
+        assert_eq!(
+            service.text_sync_status(machine).blocker,
+            Some(TextSyncBlocker::NotBound)
+        );
+        service.set_text_focus(machine, true).unwrap();
+
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::ClipboardText]);
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        let mut guest_service = TransferService::new(ServiceConfig {
+            staging_root: guest_staging.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut session = GuestTransferSession::open(p12, &mut guest_service).unwrap();
+        let mut guest_sync = TextSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        guest_sync.bind(&session.grant().unwrap()).unwrap();
+        guest_sync.set_focus(&mut guest_service, true).unwrap();
+        guest_sync.set_locked(&mut guest_service, false).unwrap();
+
+        // 焦点在先 + 连接在先最终落到同一份数据面焦点：状态必须就绪。
+        let status = service.text_sync_status(machine);
+        assert!(
+            status.ready,
+            "focus-before-connect must leave the data plane reachable: {status:?}"
+        );
+
+        // 来宾 → 宿主：确认回执，并写入宿主落点。
+        let text = "来宾到宿主\n👋";
+        let outcome = session
+            .send_text_synced(&mut guest_service, &mut guest_sync, text.to_owned(), true)
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(host_clipboard.lock().unwrap().last_text(), Some(text));
+
+        // 宿主 → 来宾：受理后 pending=1，投递并收到回执后必须归零。
+        let content_id = service
+            .send_text(machine, "宿主到来宾 ✅".to_owned())
+            .unwrap();
+        assert!(!content_id.is_nil());
+        assert_eq!(service.text_sync_status(machine).pending, 1);
+        session
+            .receive_host_actions_synced(&mut guest_service, &mut guest_sync)
+            .unwrap();
+        assert_eq!(
+            guest_clipboard.lock().unwrap().last_text(),
+            Some("宿主到来宾 ✅")
+        );
+        assert_eq!(
+            service.text_sync_status(machine).pending,
+            0,
+            "宿主收到回执后 pending 必须归零"
+        );
+
+        // 断线：会话关闭后文本绑定解绑，状态不再就绪且没有滞留。
+        session.close(&mut guest_service).unwrap();
+        let status = service.text_sync_status(machine);
+        assert!(!status.ready, "断线后不得继续报就绪：{status:?}");
+        assert_eq!(status.pending, 0);
+
+        // 撤销：真实撤销入口清掉配对与文本绑定。
+        let fingerprint = service
+            .status(machine)
+            .paired_guests
+            .first()
+            .expect("paired guest")
+            .fingerprint
+            .clone();
+        service.revoke(machine, &fingerprint).unwrap();
+        assert!(!service.text_sync_status(machine).ready);
+    }
+
+    /// 文本同步在真实回环 TLS 上双向工作，并在焦点/锁屏/撤销时取消滞留。
+    ///
+    /// 适配器是内存实现：不读真实系统剪贴板，也不启动真实来宾；焦点事件
+    /// 完全由测试合成。这里验证的是宿主适配器、P12 会话与 P13 协调器的接线。
+    #[test]
+    fn text_sync_host_bridges_paired_session_with_fake_adapter() {
+        let host_staging = TempDir::new().unwrap();
+        let guest_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let guest_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let policy = ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: false,
+            allow_files: false,
+        };
+        let settings = settings("text-sync").with_text_sync(TextSyncSettings {
+            staging_root: host_staging.path().to_path_buf(),
+            clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+            policy: policy.clone(),
+            limits: TransferLimits::default(),
+            lock_probe: None,
+            // 合成适配器验收：本测试就是会话权威（产品由平台探测驱动）。
+            caller_lock_evidence: true,
+        });
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x51u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        // 产品由 WTS/CGSession 探测后解锁；测试显式合成“已解锁”证据。
+        service.set_system_locked(false).unwrap();
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::ClipboardText]);
+        client.pair(&token_from(&offer)).unwrap();
+        let p12 = client.open_session().unwrap();
+        assert!(
+            p12.capabilities()
+                .iter()
+                .any(|name| name == "clipboard_text"),
+            "host must advertise text only when the fake adapter is ready"
+        );
+
+        let mut guest_service = TransferService::new(ServiceConfig {
+            staging_root: guest_staging.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut session = GuestTransferSession::open(p12, &mut guest_service).unwrap();
+        let mut guest_sync = TextSync::new(
+            shared_text_clipboard(Arc::clone(&guest_clipboard)),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        // 来宾侧验收模拟器：测试本身就是会话权威（产品由 WTS/CGSession 探测）。
+        .with_caller_lock_evidence();
+        guest_sync.bind(&session.grant().unwrap()).unwrap();
+        guest_sync.set_focus(&mut guest_service, true).unwrap();
+        guest_sync.set_locked(&mut guest_service, false).unwrap();
+
+        // 宿主默认未聚焦：必须先报告焦点，状态才可显示就绪。
+        assert!(!service.text_sync_status(machine).ready);
+        service.set_text_focus(machine, true).unwrap();
+        assert!(service.text_sync_status(machine).ready);
+
+        let text = "第一行\n第二行 👋\tend";
+        let outcome = session
+            .send_text_synced(&mut guest_service, &mut guest_sync, text.to_owned(), true)
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Confirmed { .. }));
+        assert_eq!(host_clipboard.lock().unwrap().last_text(), Some(text));
+
+        // 宿主 → 来宾：队列、轮询、回执与本地落点。
+        let content_id = service
+            .send_text(machine, "宿主回复\n✅".to_owned())
+            .unwrap();
+        assert!(!content_id.is_nil());
+        session
+            .receive_host_actions_synced(&mut guest_service, &mut guest_sync)
+            .unwrap();
+        assert_eq!(
+            guest_clipboard.lock().unwrap().last_text(),
+            Some("宿主回复\n✅")
+        );
+        // 连接在先的顺序同样要求回执后 pending 归零（P2 回归）。
+        assert_eq!(
+            service.text_sync_status(machine).pending,
+            0,
+            "连接在先：回执后宿主 pending 必须归零"
+        );
+
+        // 锁屏：来宾发送得到明确的拒绝回执，宿主落点不被写入。
+        service.set_text_locked(machine, true).unwrap();
+        assert!(!service.text_sync_status(machine).ready);
+        let outcome = session
+            .send_text_synced(
+                &mut guest_service,
+                &mut guest_sync,
+                "锁屏文本".to_owned(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SendOutcome::Rejected {
+                reason: RejectReason::PolicyDenied,
+                ..
+            }
+        ));
+        assert_eq!(host_clipboard.lock().unwrap().last_text(), Some(text));
+        service.set_text_locked(machine, false).unwrap();
+
+        // 失焦：同样拒绝，且不写宿主剪贴板。
+        service.set_text_focus(machine, false).unwrap();
+        let outcome = session
+            .send_text_synced(
+                &mut guest_service,
+                &mut guest_sync,
+                "失焦文本".to_owned(),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SendOutcome::Rejected {
+                reason: RejectReason::FocusLost,
+                ..
+            }
+        ));
+        assert_eq!(host_clipboard.lock().unwrap().last_text(), Some(text));
+        service.set_text_focus(machine, true).unwrap();
+
+        // 已聚焦时重复报告聚焦不能丢弃仍在队列里的宿主动作。
+        service.send_text(machine, "聚焦保持".to_owned()).unwrap();
+        service.set_text_focus(machine, true).unwrap();
+        session
+            .receive_host_actions_synced(&mut guest_service, &mut guest_sync)
+            .unwrap();
+        assert_eq!(
+            guest_clipboard.lock().unwrap().last_text(),
+            Some("聚焦保持")
+        );
+
+        // 宿主已排队但未确认的文本在锁屏时取消，来宾轮询拿不到。
+        service
+            .send_text(machine, "滞留宿主文本".to_owned())
+            .unwrap();
+        service.set_text_locked(machine, true).unwrap();
+        assert_eq!(service.cancel_text_pending(machine), 0);
+        session
+            .receive_host_actions_synced(&mut guest_service, &mut guest_sync)
+            .unwrap();
+        assert_eq!(
+            guest_clipboard.lock().unwrap().last_text(),
+            Some("聚焦保持")
+        );
+        service.set_text_locked(machine, false).unwrap();
+
+        // 撤销：数据面解绑，旧会话不能再写宿主；状态不得显示就绪。
+        let fingerprint = peer_fingerprint(&client.identity().peer_identity());
+        assert!(service.revoke(machine, &fingerprint).unwrap());
+        assert!(!service.text_sync_status(machine).ready);
+        assert!(
+            session
+                .send_text_synced(
+                    &mut guest_service,
+                    &mut guest_sync,
+                    "撤销后".to_owned(),
+                    true,
+                )
+                .is_err()
+        );
+        assert_eq!(host_clipboard.lock().unwrap().writes(), 1);
+    }
+
+    /// 多虚拟机焦点隔离：只有当前焦点机器能写入宿主剪贴板。
+    #[test]
+    fn text_sync_routes_only_the_focused_machine() {
+        let host_staging = TempDir::new().unwrap();
+        let guest_a = TempDir::new().unwrap();
+        let guest_b = TempDir::new().unwrap();
+        let clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let machine_a = Uuid::new_v4();
+        let machine_b = Uuid::new_v4();
+        let secret_a = [0x61u8; 32];
+        let secret_b = [0x62u8; 32];
+        let policy = ClipboardPolicy::default();
+        // 一个服务、两个通道：焦点必须由服务统一路由，不能各通道各自为政。
+        let service = service_with_settings(
+            settings("text-sync-focus").with_text_sync(TextSyncSettings {
+                staging_root: host_staging.path().to_path_buf(),
+                clipboard: shared_text_clipboard(Arc::clone(&clipboard)),
+                policy: policy.clone(),
+                limits: TransferLimits::default(),
+                lock_probe: None,
+                caller_lock_evidence: true,
+            }),
+            Arc::new(MemoryStores::default()),
+        );
+        let addr_a = listening(&service, machine_a, RunBinding::new(1, secret_a).unwrap());
+        let addr_b = listening(&service, machine_b, RunBinding::new(1, secret_b).unwrap());
+        // 合成解锁证据；锁屏/权限路径由 TextSync 单测覆盖。
+        service.set_system_locked(false).unwrap();
+        let offer_a = service.begin_pairing(machine_a).unwrap();
+        let offer_b = service.begin_pairing(machine_b).unwrap();
+        let mut client_a = guest(machine_a, addr_a, secret_a, &[Capability::ClipboardText]);
+        let mut client_b = guest(machine_b, addr_b, secret_b, &[Capability::ClipboardText]);
+        client_a.pair(&token_from(&offer_a)).unwrap();
+        client_b.pair(&token_from(&offer_b)).unwrap();
+
+        let mut service_a = TransferService::new(ServiceConfig {
+            staging_root: guest_a.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut service_b = TransferService::new(ServiceConfig {
+            staging_root: guest_b.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut session_a =
+            GuestTransferSession::open(client_a.open_session().unwrap(), &mut service_a).unwrap();
+        let mut session_b =
+            GuestTransferSession::open(client_b.open_session().unwrap(), &mut service_b).unwrap();
+        let mut sync_a = TextSync::new(
+            shared_text_clipboard(Arc::new(Mutex::new(InMemoryTextClipboard::ready()))),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        let mut sync_b = TextSync::new(
+            shared_text_clipboard(Arc::new(Mutex::new(InMemoryTextClipboard::ready()))),
+            policy.clone(),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        sync_a.bind(&session_a.grant().unwrap()).unwrap();
+        sync_b.bind(&session_b.grant().unwrap()).unwrap();
+        sync_a.set_focus(&mut service_a, true).unwrap();
+        sync_b.set_focus(&mut service_b, true).unwrap();
+        sync_a.set_locked(&mut service_a, false).unwrap();
+        sync_b.set_locked(&mut service_b, false).unwrap();
+
+        // 聚焦 A 时同一服务里的 B 必须被置为失焦。
+        service.set_text_focus(machine_a, true).unwrap();
+        assert!(service.text_sync_status(machine_a).ready);
+        assert!(!service.text_sync_status(machine_b).ready);
+
+        session_a
+            .send_text_synced(&mut service_a, &mut sync_a, "来自 A".to_owned(), true)
+            .unwrap();
+        assert_eq!(clipboard.lock().unwrap().last_text(), Some("来自 A"));
+        let written = clipboard.lock().unwrap().writes();
+        let rejected = session_b
+            .send_text_synced(&mut service_b, &mut sync_b, "来自 B".to_owned(), true)
+            .unwrap();
+        assert!(matches!(
+            rejected,
+            SendOutcome::Rejected {
+                reason: RejectReason::FocusLost,
+                ..
+            }
+        ));
+        assert_eq!(clipboard.lock().unwrap().writes(), written);
+
+        // 切到 B 后 A 对称失焦；只有被接受的内容写入宿主。
+        service.set_text_focus(machine_b, true).unwrap();
+        let rejected = session_a
+            .send_text_synced(&mut service_a, &mut sync_a, "再次 A".to_owned(), true)
+            .unwrap();
+        assert!(matches!(
+            rejected,
+            SendOutcome::Rejected {
+                reason: RejectReason::FocusLost,
+                ..
+            }
+        ));
+        session_b
+            .send_text_synced(&mut service_b, &mut sync_b, "来自 B".to_owned(), true)
+            .unwrap();
+        assert_eq!(clipboard.lock().unwrap().last_text(), Some("来自 B"));
+    }
+
+    /// 系统权限未授予时不协商文本能力，也不报告就绪。
+    #[test]
+    fn text_sync_permission_missing_does_not_advertise_capability_or_ready() {
+        let host_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::new(
+            ClipboardReadiness::PermissionRequired,
+        )));
+        let settings = settings("text-sync-permission").with_text_sync(TextSyncSettings {
+            staging_root: host_staging.path().to_path_buf(),
+            clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+            policy: ClipboardPolicy::default(),
+            limits: TransferLimits::default(),
+            lock_probe: None,
+            // 合成适配器验收：本测试就是会话权威（产品由平台探测驱动）。
+            caller_lock_evidence: true,
+        });
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x52u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::ClipboardText]);
+        client.pair(&token_from(&offer)).unwrap();
+        let session = client.open_session().unwrap();
+        assert!(
+            !session
+                .capabilities()
+                .iter()
+                .any(|name| name == "clipboard_text"),
+            "permission missing must not advertise text"
+        );
+        let status = service.text_sync_status(machine);
+        assert!(!status.ready);
+        assert_eq!(status.blocker, Some(TextSyncBlocker::PermissionRequired));
+        let error = service
+            .send_text(machine, "不应该发送".to_owned())
+            .unwrap_err();
+        assert_eq!(error.code(), "text_sync_not_ready");
+        assert_eq!(host_clipboard.lock().unwrap().writes(), 0);
+    }
+
+    /// 来宾没有请求文本能力时，宿主文本协调器保持未绑定，但数据会话仍建立。
+    ///
+    /// 回归点：不能因为宿主启用了文本同步就拒绝只使用文件/其他能力的来宾。
+    #[test]
+    fn text_sync_does_not_block_sessions_without_text_capability() {
+        let host_staging = TempDir::new().unwrap();
+        let host_clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        let settings = settings("text-sync-no-cap").with_text_sync(TextSyncSettings {
+            staging_root: host_staging.path().to_path_buf(),
+            clipboard: shared_text_clipboard(Arc::clone(&host_clipboard)),
+            policy: ClipboardPolicy::default(),
+            limits: TransferLimits::default(),
+            lock_probe: None,
+            // 合成适配器验收：本测试就是会话权威（产品由平台探测驱动）。
+            caller_lock_evidence: true,
+        });
+        let service = service_with_settings(settings, Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let secret = [0x53u8; 32];
+        let addr = listening(&service, machine, RunBinding::new(1, secret).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let mut client = guest(machine, addr, secret, &[Capability::FileTransfer]);
+        client.pair(&token_from(&offer)).unwrap();
+        let session = client.open_session().expect("session must still open");
+        assert!(
+            !session
+                .capabilities()
+                .iter()
+                .any(|name| name == "clipboard_text"),
+            "text was not requested, so it must not be negotiated"
+        );
+        let status = service.text_sync_status(machine);
+        assert!(!status.ready);
+        assert_eq!(status.blocker, Some(TextSyncBlocker::NotBound));
+        assert_eq!(
+            service
+                .send_text(machine, "不应该发送".to_owned())
+                .unwrap_err()
+                .code(),
+            "text_sync_not_ready"
+        );
+        assert_eq!(host_clipboard.lock().unwrap().writes(), 0);
     }
 }

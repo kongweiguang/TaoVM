@@ -27,11 +27,12 @@ P12 新增可选能力名：`clipboard_text`、`clipboard_image`、`clipboard_fi
 
 宿主用 `HostAuthority::with_capabilities(...)` 设置声明；来宾用
 `GuestClient::set_capabilities(...)` 设置。默认 `implemented()` 只包含基础能力。
-**产品宿主适配器（`taovm-guest-host`）当前不声明任何传输能力**：数据面接线
-与界面属于 P13，宿主收到 Data 帧会按协议错误关闭。`taovm-tools` 需要显式
-提供 `transfer` 对象才会启用数据面；两端都缺省关闭，不存在隐式开放共享
-目录、系统剪贴板或文件能力的路径。隔离验收用的宿主启动配置（含
-`enable_transfer`）不随本仓库发布。
+产品宿主适配器（`taovm-guest-host`）默认不声明任何传输能力；只有显式配置
+`GuestChannelSettings::with_text_sync(...)` 且启动时系统适配器 `readiness`
+为 `Ready`，才声明 `clipboard_text` 并创建 P13 数据面。`clipboard_image`、
+`clipboard_files`、`file_transfer` 仍只能通过显式能力配置用于隔离验收，
+产品宿主不声明。`taovm-tools` 需要显式提供 `transfer` 对象才会启用数据面；
+两端都缺省关闭，不存在隐式开放共享目录、系统剪贴板或文件能力的路径。
 
 ## 3. 数据帧
 
@@ -100,6 +101,62 @@ authority.serve_with_data(tcp, stop, &mut handler)?;
 关闭 P13 会话并保留可恢复共享文件。P12 撤销后，宿主调用
 `HostTransferState::revoke_guest(machine)` 清除该机器会话与恢复区。
 
+### 4.1 文本同步（P13b/P13c/P13d）
+
+文本协调器是可选层，不复制数据面状态机：
+
+```rust,ignore
+let sync = TextSync::new(
+    shared_text_clipboard(platform_adapter), // 产品必须注入真实适配器
+    ClipboardPolicy { direction: ClipboardDirection::Both, allow_text: true, .. },
+    TransferLimits::default(),
+)?
+.with_lock_probe(platform_session_lock_probe().expect("受支持平台"));
+let state = Arc::new(Mutex::new(
+    HostTransferState::new(service)
+        .with_clipboard_policy(policy)
+        .with_text_sync(sync),
+));
+```
+
+- `HostTransferState::open` 在 P13 会话建立后调用 `TextSync::bind`。能力缺失
+  （来宾没请求 `clipboard_text`）时**不关闭会话**，只让文本协调器保持未绑定：
+  关掉整条数据会话会误伤文件/图片传输。只有其它绑定错误才关闭会话。
+- 焦点可能先于会话到达（用户先选中/启动，来宾后连上）。`set_text_focus(true)`
+  会记住意图，`open` 把它落到数据面焦点并绑定本会话的焦点代次；两种顺序
+  都能真实发送。“连接在先、焦点在后”仍由同一个入口补上。
+- `GuestChannelService` 新增 `text_sync_status`、`send_text`、`set_text_focus`、
+  `set_text_locked`、`set_system_locked`、`set_text_suspended`、`cancel_text_pending`、
+  `poll_local_text`；状态一定带 `ready`、blocker 与 `last_error`（最近一次内容级
+  拒绝的稳定原因码，不降低 `ready`）；`ready` 还要求数据面焦点确实指向当前对端，
+  避免“显示就绪、发送必 `focus_lost`”。聚焦一台机器会同步把同一服务里的其它
+  机器置为失焦。
+- 桌面入口通过
+  `Manager::open_with_apps_and_text_clipboard(root, apps_mode, shared_platform_text_clipboard())`
+  同时注入应用通道模式与真实 Windows/macOS 适配器；管理器测试调用
+  `Manager::open` 不注入任何系统剪贴板。
+- Windows 工作台用 `observe_window_activation` 与 500ms 轮询驱动焦点/失焦/
+  暂停/恢复；锁屏由独立 WTS `WTSSessionInfoEx` 查询驱动（`Unknown` 也停止，
+  每次读写前由 `SessionLockProbe` 重查）；macOS 宿主/来宾使用公开 CGSession
+  字典，字典缺失/缺键/值非布尔一律 `Unknown`（保守不可用）。UI 展示
+  `GuestInteropSnapshot.text`，未就绪时不显示发送按钮；Busy 与
+  PermissionRequired 分开显示。
+- 来宾用 `GuestTransferSession::send_text_synced`（显式）和
+  `receive_host_actions_synced`（接收）；两者仍走同一 P12 请求/Poll 通道。
+  宿主收到 `GuestAck::ClipboardReceipt` 时同时把结果交给 `TextSync::on_receipt`，
+  `pending` 随回执归零（否则界面“待确认”会一直累加）。
+- 宿主侧事件入口不变（`set_text_focus`/`set_text_locked`/`set_text_suspended`/
+  `poll_local_text`），但解锁语义在 P13c 收紧：有 `SessionLockProbe` 时
+  `set_text_locked(false)` 必须由探测当前值确认，探测为 `Locked/Unknown` 就
+  拒绝且保持锁定；没有探测时只有装配把 `TextSyncSettings::caller_lock_evidence`
+  显式设为 `true`（或直接调用 `TextSync::with_caller_lock_evidence()`）后才接受
+  调用方报告。管理器注入平台探测且保持该字段为 `false`。这样“忘记注入探测”
+  只会导致永不同步，而不会静默读写锁屏后的剪贴板。
+- 解锁/恢复焦点/恢复暂停后的第一份内容只当基线；取基线失败时标记保留，
+  下一次成功读取仍只记基线（不补发历史）。详见业务文档 6.1。
+- 方向、重复/回环抑制、长度、取消、锁屏/失焦/接管/撤销/换代行为见
+  [文本同步业务文档](../business/文本同步.md)。
+
 产品入口 `taovm-host-acceptance` 的启动配置新增：
 
 ```json
@@ -113,6 +170,21 @@ authority.serve_with_data(tcp, stop, &mut handler)?;
 `enable_transfer` 缺省为 `false`。启用时 `transfer_staging` 必填；
 `transfer_share` 只在宿主明确给出时以读写权限加入挂载，否则仅提供剪贴板。
 宿主数据会话关闭后只输出计数事件，不输出文本、图片或文件内容。
+
+P13b 产品宿主的文本同步是另一个显式配置：
+
+```rust,ignore
+GuestChannelSettings::in_data_root(data_root).with_text_sync(TextSyncSettings {
+    staging_root,
+    clipboard: shared_text_clipboard(adapter),
+    policy: ClipboardPolicy { direction: ClipboardDirection::Both, allow_text: true, .. },
+    limits: TransferLimits::default(),
+})
+```
+
+未配置时状态为 `adapter_unavailable`；配置后若适配器不是 `Ready`，不声明
+`clipboard_text`，`text_sync_status` 返回 `permission_required` 或
+`adapter_unavailable`，不会显示就绪。
 
 来宾：
 
@@ -136,6 +208,12 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
   "transfer": {
     "staging_root": "<隔离暂存目录>",
     "source_root": "<来宾只读源目录>",
+    "text_sync": {
+      "direction": "both",
+      "readiness": "ready",
+      "focused": true,
+      "locked": false
+    },
     "plan": [
       {"op": "open_data"},
       {"op": "receive_host"},
@@ -151,8 +229,11 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 }
 ```
 
-计划只支持上述固定操作，不接受任意命令、真实系统剪贴板、目录递归或拖放。
-`max_chunks` 用于有界断线恢复验收；正常发送省略该字段。
+`text_sync` 缺省关闭；给出时只使用进程内假适配器与合成焦点/锁屏，
+`readiness=permission_required` 会阻止文本就绪与绑定；`system` 适配器启动时
+默认 locked，由 `run_text_sync` 的 CGSession 证据解锁。计划只支持上述固定操作，
+不接受任意命令、真实系统剪贴板、目录递归或拖放。`max_chunks` 用于有界断线
+恢复验收；正常发送省略该字段。
 
 ## 5. 流程
 
@@ -213,6 +294,18 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 9. 连续入队两条宿主动作，迟到回执不删除第二条；
 10. 旧 TCP 未关闭时新会话立即 Resume；
 11. 旧 TCP 未关闭时新会话立即 Cancel 恢复记录。
+12. P13b 文本同步：宿主配置假适配器后，在真实回环 TLS 上双向发送中文/多行/
+    emoji；锁屏与失焦返回拒绝且不写宿主；宿主持久文本在锁屏时取消；撤销解绑
+    数据面；适配器权限缺失时不协商 `clipboard_text`、不报告就绪、不写入；
+    来宾未请求文本能力时数据会话仍建立；两台虚拟机只有当前焦点能写入宿主。
+    真实平台适配器代码在 `taovm-platform-clipboard`，但开发测试只使用 fake。
+13. P13c 解锁证据：`textsync` 的 `unproven_unlock_never_touches_the_clipboard`
+    断言无证据解锁被拒且剪贴板读/写计数为 0；
+    `late_unlock_baseline_survives_a_busy_clipboard` 断言取基线失败也不补发；
+    `interleaved_lifecycle_events_never_expose_or_replay_clipboard` 把锁定、
+    接管、失焦与暂停交错在一起；`focus_switch_routes_only_the_current_machine`
+    断言失焦机器不读取共用适配器。平台 crate 的纯映射测试覆盖 macOS
+    缺键/非布尔与 WTS 未定义标志，均在合成输入上运行。
 
 真实双进程 TLS 数据面验收在隔离工作区完成（`host-acceptance` 未随本仓库发布）：
 宿主与来宾工具各自显式启用数据通道，来宾发送文本/图片、部分文件后断线，新会话
@@ -223,7 +316,15 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 管理。
 ## 8. 未验证
 
-- macOS/Windows 真实系统剪贴板、首次授权提示、真实图片格式转换。
+- Windows/macOS 真实系统剪贴板的实际读写、首次授权提示与错误分类；适配器
+  已通过 Windows 编译，但开发测试禁止真正读写，macOS 交叉检查受本机缺少
+  C 工具链（`ring` 构建脚本）阻断。
+- 真实 macOS 来宾的 TCC/辅助功能授权、Keychain、LaunchAgent；桌面入口已注入
+  真实 `TextClipboardIo`，但没有在真实操作系统会话中验收。
+- Windows 锁屏由独立 WTS 查询驱动；查询代码已编译通过，但未在真实锁屏
+  会话执行。`Unknown` 按锁屏停止，不继续读写。macOS CGSession 分支不在
+  真实 Mac 上运行：只用一个只含 objc2 依赖的最小目标做了 `aarch64-apple-darwin`
+  类型检查；“字典缺失/值非布尔即不可用”由合成映射测试保证，不是实机结论。
+- 真实来宾端 `system` 适配器与 `run_text_sync` 的长时间运行、权限首次提示。
 - 真实虚拟机内挂载、跨进程续传、目录传输、拖放事件。
-- macOS 端 Tools 安装、跨 VM 管理通道。
 - 多来宾并发调度、按时间/地址限流、长时间稳定性。

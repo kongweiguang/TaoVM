@@ -20,6 +20,7 @@ serde_json.workspace = true
 taovm-secure-store.workspace = true
 taovm-transfer.workspace = true
 taovm-transfer-session.workspace = true
+taovm-platform-clipboard.workspace = true
 rpassword.workspace = true
 time.workspace = true
 uuid.workspace = true

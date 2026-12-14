@@ -672,6 +672,30 @@ impl TransferService {
         session_id: SessionId,
         text: String,
     ) -> Result<ClipboardOffer, TransferError> {
+        self.send_text_inner(session_id, text, false)
+    }
+
+    /// 用户显式发送纯文本。
+    ///
+    /// 与自动剪贴板事件不同，用户明确点击“发送文本”时允许把刚收到的内容
+    /// 再发回去（A→B→A）。只跳过“刚应用摘要”的回环窗口；能力、方向、焦点、
+    /// 长度上限与 pending 数量仍然全部生效，且新 offer 仍有独立内容标识，
+    /// 不会被对端的 content_id 去重误伤。
+    pub fn send_text_explicit(
+        &mut self,
+        session_id: SessionId,
+        text: String,
+    ) -> Result<ClipboardOffer, TransferError> {
+        self.send_text_inner(session_id, text, true)
+    }
+
+    /// 文本发送的共用校验；两条入口只差回环窗口策略。
+    fn send_text_inner(
+        &mut self,
+        session_id: SessionId,
+        text: String,
+        allow_echo: bool,
+    ) -> Result<ClipboardOffer, TransferError> {
         let limits = self.limits.clone();
         validate_text(&text, limits.max_clipboard_text_bytes)?;
         let content = ClipboardContent::Text { text };
@@ -684,7 +708,14 @@ impl TransferService {
         let session = sessions
             .get_mut(&session_id)
             .ok_or(TransferError::SessionClosed)?;
-        build_clipboard_offer(session, focus, content, CAPABILITY_CLIPBOARD_TEXT, limits)
+        build_clipboard_offer(
+            session,
+            focus,
+            content,
+            CAPABILITY_CLIPBOARD_TEXT,
+            limits,
+            allow_echo,
+        )
     }
 
     /// 用已确认的图片附件发送剪贴板图片。
@@ -719,8 +750,14 @@ impl TransferService {
             mime: ImageMime::Png,
             attachment,
         };
-        let offer =
-            build_clipboard_offer(session, focus, content, CAPABILITY_CLIPBOARD_IMAGE, limits)?;
+        let offer = build_clipboard_offer(
+            session,
+            focus,
+            content,
+            CAPABILITY_CLIPBOARD_IMAGE,
+            limits,
+            false,
+        )?;
         // 附件已进入 pending offer，发送端不再保留该传输，避免长期累积。
         session.outgoing.remove(&transfer_id);
         Ok(offer)
@@ -781,8 +818,14 @@ impl TransferService {
             entries.push(reference);
         }
         let content = ClipboardContent::Files { entries };
-        let offer =
-            build_clipboard_offer(session, focus, content, CAPABILITY_CLIPBOARD_FILES, limits)?;
+        let offer = build_clipboard_offer(
+            session,
+            focus,
+            content,
+            CAPABILITY_CLIPBOARD_FILES,
+            limits,
+            false,
+        )?;
         for transfer_id in transfer_ids {
             session.outgoing.remove(transfer_id);
         }
@@ -2023,12 +2066,16 @@ fn remove_file_count(path: &Path) -> usize {
 }
 
 /// 发送端把能力、方向、焦点、回环与帧大小检查集中在一处。
+///
+/// `allow_echo` 只供用户的显式文本动作使用：它跳过“刚应用摘要”检查，但仍
+/// 执行其他全部校验；自动路径必须保持 false，否则会打开回环。
 fn build_clipboard_offer(
     session: &mut SessionState,
     focus: &FocusRouter,
     content: ClipboardContent,
     capability: &'static str,
     limits: &TransferLimits,
+    allow_echo: bool,
 ) -> Result<ClipboardOffer, TransferError> {
     session.ensure_capability(capability)?;
     if !session.policy.allows_send(session.grant.role) {
@@ -2047,7 +2094,7 @@ fn build_clipboard_offer(
         return Err(TransferError::FocusLost);
     }
     let digest = content.content_digest();
-    if session.echo_suppressed(&digest) {
+    if !allow_echo && session.echo_suppressed(&digest) {
         return Err(TransferError::DuplicateContent);
     }
     if session.pending_offers.len() >= limits.max_pending_clipboard_offers {

@@ -550,7 +550,10 @@ impl ClipboardReceipt {
     }
 
     /// 构造拒绝回执。
-    pub(crate) fn rejected(offer: &ClipboardOffer, reason: RejectReason) -> Self {
+    ///
+    /// 公开给文本同步协调器：锁屏/失焦/方向关闭等本地策略拒绝仍需回执，
+    /// 让发送端清理排队动作；回执只带稳定原因，不带正文。
+    pub fn rejected(offer: &ClipboardOffer, reason: RejectReason) -> Self {
         Self {
             session_id: offer.session_id,
             content_id: offer.content_id,

@@ -330,6 +330,41 @@ fn duplicate_and_echo_are_suppressed() {
     assert_eq!(sink.applied_count(), 2);
 }
 
+/// 用户显式发送允许 A→B→A，但仍保留其他校验；自动事件仍抑制回环。
+#[test]
+fn explicit_send_bypasses_only_the_echo_window() {
+    let mut pair = Pair::new();
+    let mut sink = MemoryClipboard::default();
+    let offer = pair
+        .host
+        .send_text(pair.host_session, "explicit loop".to_owned())
+        .unwrap();
+    let receipt = pair
+        .guest
+        .receive_clipboard(pair.guest_session, offer, &mut sink)
+        .unwrap();
+    assert_eq!(receipt.status, ReceiptStatus::Applied);
+
+    // 自动路径仍然把刚应用内容判为回环。
+    assert!(matches!(
+        pair.guest
+            .send_text(pair.guest_session, "explicit loop".to_owned()),
+        Err(TransferError::DuplicateContent)
+    ));
+
+    // 用户显式发送同一段内容：合法回传，接收端正常应用。
+    let offer = pair
+        .guest
+        .send_text_explicit(pair.guest_session, "explicit loop".to_owned())
+        .unwrap();
+    let receipt = pair
+        .host
+        .receive_clipboard(pair.host_session, offer, &mut sink)
+        .unwrap();
+    assert_eq!(receipt.status, ReceiptStatus::Applied);
+    assert_eq!(sink.applied_count(), 2);
+}
+
 /// A→B→A 是合法的再次复制：接收端必须依次写入 A/B/A，不能把第三次判为回环。
 #[test]
 fn legitimate_recopy_a_b_a_is_applied() {

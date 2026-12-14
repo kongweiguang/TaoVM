@@ -235,6 +235,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "arboard"
+version = "3.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0348a1c054491f4bfe6ab86a7b6ab1e44e45d899005de92f58b3df180b36ddaf"
+dependencies = [
+ "clipboard-win",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "parking_lot",
+ "percent-encoding",
+ "windows-sys 0.52.0",
+ "x11rb",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -973,6 +990,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "clipboard-win"
+version = "5.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f"
+dependencies = [
+ "error-code",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1633,6 +1659,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "error-code"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+
+[[package]]
 name = "etagere"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2009,6 +2041,16 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "gethostname"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
+dependencies = [
+ "rustix",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -6718,6 +6760,7 @@ dependencies = [
  "taovm-application",
  "taovm-control",
  "taovm-manager",
+ "taovm-platform-clipboard",
  "taovm-ui",
  "uuid",
  "windows 0.62.2",
@@ -6751,8 +6794,12 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "guest-protocol",
+ "serde_json",
  "sha2 0.10.9",
  "taovm-secure-store",
+ "taovm-transfer",
+ "taovm-transfer-session",
+ "tempfile",
  "uuid",
  "zeroize",
 ]
@@ -6827,8 +6874,11 @@ dependencies = [
  "taovm-images",
  "taovm-infrastructure",
  "taovm-install",
+ "taovm-platform-clipboard",
  "taovm-restore",
  "taovm-stambha",
+ "taovm-transfer",
+ "taovm-transfer-session",
  "uuid",
  "zip",
 ]
@@ -6844,6 +6894,18 @@ dependencies = [
  "taovm-cli",
  "taovm-control",
  "tokio",
+]
+
+[[package]]
+name = "taovm-platform-clipboard"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "clipboard-win",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "taovm-transfer-session",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6890,6 +6952,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "taovm-platform-clipboard",
  "taovm-secure-store",
  "taovm-transfer",
  "taovm-transfer-session",
@@ -8787,6 +8850,23 @@ dependencies = [
  "libc",
  "pkg-config",
 ]
+
+[[package]]
+name = "x11rb"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
+dependencies = [
+ "gethostname",
+ "rustix",
+ "x11rb-protocol",
+]
+
+[[package]]
+name = "x11rb-protocol"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "x509-parser"

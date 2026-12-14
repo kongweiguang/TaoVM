@@ -48,6 +48,9 @@ mounts() / mount(MountId)                          读取已批准挂载
 - 方向四态：`off`、`host_to_guest`、`guest_to_host`、`both`。
 - 默认双向文本；图片、文件默认关闭。
 - 发送端 pending 记录、接收端 `Applied` 回执、发送端摘要核对。
+- `send_text` 对“刚应用摘要”原样回发返回 `duplicate_content`；
+  `send_text_explicit` 只跳过该回环窗口，供用户主动 A→B→A；能力、方向、
+  焦点、上限与 pending 数量仍全部校验。
 - 同一内容 UUID 重放返回 `duplicate_content`；刚应用摘要原样发回也返回
   `duplicate_content`。
 - 合法地 A→B→A 再次复制同一段内容会被正常应用；不再按历史摘要误判回环。
@@ -225,6 +228,14 @@ cargo test
 - `taovm-transfer-session/tests/tls_transfer.rs`：真实 P12 TLS 上的文本/图片、文件
   断线续传（恢复配额 1）、能力/应用帧上限、取消、并发重连、宿主→来宾动作与
   挂载发现、恢复取消、迟到回执、旧连接未关时的立即恢复/取消，以及撤销清理。
+- `taovm-transfer-session` 文本协调器（26 个单元）与 `taovm-guest-host` 回环 TLS
+  文本同步（5 个）：权限/方向/重复回环/取消/旧会话隔离/锁屏失焦接管撤销换代，
+  “来宾未请求文本能力时数据会话仍建立”、“多虚拟机焦点只路由当前机器”、
+  焦点先于连接时双向可达与回执后 `pending` 归零；P13e 追加内容级拒绝只提示
+  一次、临时失败下个 tick 重试的定向回归。
+- `taovm-platform-clipboard`：Windows 6 / macOS 5 个不触碰系统剪贴板的
+  映射/失败关闭/锁屏 unknown 单测；Windows 编译通过，macOS 分支只用仅含
+  objc2 依赖的最小目标做了 `aarch64-apple-darwin` 类型检查（不链接）。
 - 隔离工作区的宿主/来宾双进程验收（未随本仓库发布，由主控复验）：双方显式启用数据能力
   协商、文本/图片、部分文件断线恢复提交与撤销清理；全量由主控执行，本轮
   数据面单项按授权单独执行通过。
