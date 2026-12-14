@@ -15,8 +15,9 @@ use std::fmt;
 
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SigningKey,
 };
+use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -480,6 +481,57 @@ impl Identity {
             fingerprint: self.facts.fingerprint.clone(),
         }
     }
+
+    /// 用持久身份私钥签一份设备刷新转录（P12i）。
+    ///
+    /// 只允许来宾身份：宿主用自己的私钥签的是 TLS 握手与配对证明，不应与
+    /// 设备续期共用同一个签名入口。签名内容前置领域前缀，防止这里产生的
+    /// 签名被当成其他协议路径的证明。返回 ASN.1 DER 编码的 ECDSA P-256 签名。
+    pub fn sign_refresh_proof(&self, transcript: &[u8]) -> ProtocolResult<Vec<u8>> {
+        if self.role != IdentityRole::Guest {
+            return Err(ProtocolError::InvalidInput {
+                reason: "only guest identities may sign device refresh proofs",
+            });
+        }
+        let key_pair = KeyPair::from_pkcs8_der_and_sign_algo(
+            &PrivatePkcs8KeyDer::from(self.key_pkcs8.as_slice()),
+            &PKCS_ECDSA_P256_SHA256,
+        )
+        .map_err(|_| ProtocolError::Crypto {
+            reason: "stored identity key could not be loaded for signing",
+        })?;
+        let mut message =
+            Vec::with_capacity(crate::crypto::REFRESH_PROOF_PREFIX.len() + transcript.len());
+        message.extend_from_slice(crate::crypto::REFRESH_PROOF_PREFIX);
+        message.extend_from_slice(transcript);
+        key_pair.sign(&message).map_err(|_| ProtocolError::Crypto {
+            reason: "device refresh proof signing failed",
+        })
+    }
+}
+
+/// 用对端证书公钥校验设备刷新签名。
+///
+/// 只接受 ECDSA P-256：证书角色与机器绑定已由 TLS 校验器完成，这里只回答
+/// “这份签名与该证书、该转录是否匹配”。任何解析/算法/验签失败都返回
+/// `false`，不区分原因，避免把内部细节交给拒绝帧。
+///
+/// 之所以用证书再解析一次而不是只看指纹：指纹证明“是哪张证书”，签名需要
+/// 公钥本体；重新从已认证的 DER 取公钥不会引入新的信任输入。
+pub fn verify_refresh_proof(cert_der: &[u8], transcript: &[u8], signature: &[u8]) -> bool {
+    let Ok((_, certificate)) = X509Certificate::from_der(cert_der) else {
+        return false;
+    };
+    let Ok(PublicKey::EC(point)) = certificate.public_key().parsed() else {
+        return false;
+    };
+    let mut message =
+        Vec::with_capacity(crate::crypto::REFRESH_PROOF_PREFIX.len() + transcript.len());
+    message.extend_from_slice(crate::crypto::REFRESH_PROOF_PREFIX);
+    message.extend_from_slice(transcript);
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, point.data())
+        .verify(&message, signature)
+        .is_ok()
 }
 
 /// 构建自签证书并解析事实，集中处理有效期、SAN 与 EKU。
@@ -899,5 +951,42 @@ mod tests {
         let error = Identity::from_record(&record).unwrap_err();
         assert_eq!(error.code(), "guest_identity_reset_required");
         assert!(error.user_action().contains("reset_guest_identity"));
+    }
+
+    /// 设备刷新签名只对“这张证书 + 这份转录”成立。
+    ///
+    /// 回归点：刷新证明必须包含 TLS exporter 与客户端随机数；抹掉其中任何
+    /// 一项都会让旧连接的签名在新连接上可用，等于把新鲜性证明降级成长期凭证。
+    #[test]
+    fn refresh_proof_is_bound_to_the_transcript_and_certificate() {
+        let guest = Identity::generate(IdentityRole::Guest, Uuid::from_u128(401)).unwrap();
+        let host = Identity::generate(IdentityRole::Host, Uuid::from_u128(402)).unwrap();
+        let transcript = b"refresh-proof-transcript";
+        let signature = guest.sign_refresh_proof(transcript).unwrap();
+        let cert = guest.cert_chain()[0].as_ref().to_vec();
+        assert!(verify_refresh_proof(&cert, transcript, &signature));
+        assert!(!verify_refresh_proof(&cert, b"other", &signature));
+        // 换成宿主证书（或其他身份）必须验不过。
+        assert!(!verify_refresh_proof(
+            host.cert_chain()[0].as_ref(),
+            transcript,
+            &signature
+        ));
+        // 截断/篡改签名必须验不过。
+        assert!(!verify_refresh_proof(
+            &cert,
+            transcript,
+            &signature[..signature.len() - 1]
+        ));
+    }
+
+    /// 宿主身份不能签设备刷新证明：签名入口按角色收窄。
+    #[test]
+    fn only_guest_identities_sign_refresh_proofs() {
+        let host = Identity::generate(IdentityRole::Host, Uuid::from_u128(403)).unwrap();
+        assert_eq!(
+            host.sign_refresh_proof(b"transcript").unwrap_err().code(),
+            "invalid_input"
+        );
     }
 }

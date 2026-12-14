@@ -261,6 +261,25 @@ const RUN_CREDENTIAL_RECEIPT_PREFIX: &[u8] = b"taovm-run-credential-receipt-v1";
 /// 运行凭据 nonce 长度（XChaCha20-Poly1305）。
 const RUN_CREDENTIAL_NONCE_LEN: usize = 24;
 
+/// 设备续期包装密钥的 HKDF 用途标签。
+///
+/// 与配对交付分开：同一 TLS exporter 在两个用途上派生出的密钥互不等价。
+pub const REFRESH_CREDENTIAL_KEY_DOMAIN: &[u8] = b"taovm/device-refresh/v1/run-credential-key";
+
+/// 设备续期 HKDF 的固定输入密钥材料。
+///
+/// 不含秘密：真正的熵来自每连接唯一的 TLS exporter（作为 salt）。
+const REFRESH_CREDENTIAL_IKM: &[u8] = b"taovm-device-refresh-v1";
+
+/// 设备续期附加认证数据前缀；变更必须同时升级协议次版本。
+const REFRESH_CREDENTIAL_PREFIX: &[u8] = b"taovm-device-refresh-grant-v1";
+
+/// 设备刷新证明的签名领域前缀。
+///
+/// 与 TLS 握手签名、配对证明分开，同一身份密钥不会在不同协议路径上产生
+/// 可互換的签名。
+pub const REFRESH_PROOF_PREFIX: &[u8] = b"taovm-device-refresh-proof-v1";
+
 /// 密封运行凭据长度：32 字节秘密 + 16 字节认证标签。
 const RUN_CREDENTIAL_LEN: usize = 48;
 
@@ -437,6 +456,119 @@ impl std::fmt::Debug for RunCredentialKey {
     /// 固定打码，禁止通过 Debug 把包装密钥写进日志。
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("RunCredentialKey(«redacted»)")
+    }
+}
+
+/// 设备续期（P12i）的运行凭据包装密钥。
+///
+/// 与配对交付的区别：没有一次性凭证可用，密钥只能来自**本连接**的 TLS
+/// exporter。因此它保证“只有这条已由持久身份完成双向认证的连接能解出宿主
+/// 本次运行的秘密”；跨连接重放密文必然解不开。授权本身由证书、注册表、
+/// 单次活跃会话回执与本机用户批准决定，这个密钥只负责交付的机密性与通道绑定。`Debug` 打码，
+/// 离开作用域由 `Zeroizing` 清零。
+pub struct RefreshCredentialKey(Zeroizing<[u8; 32]>);
+
+impl RefreshCredentialKey {
+    /// 由 TLS exporter 派生刷新包装密钥。
+    ///
+    /// HKDF 用 exporter 作为 salt，固定领域标签作为输入密钥材料；不引入
+    /// 任何长期共享秘密，避免把“设备续期”变成一个新的可泄露凭证。
+    pub fn derive(exporter: &[u8; 32]) -> ProtocolResult<Self> {
+        let hkdf = Hkdf::<Sha256>::new(Some(exporter), REFRESH_CREDENTIAL_IKM);
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(REFRESH_CREDENTIAL_KEY_DOMAIN, key.as_mut())
+            .map_err(|_| ProtocolError::Crypto {
+                reason: "refresh credential key derivation failed",
+            })?;
+        Ok(Self(key))
+    }
+
+    /// 构造 AEAD 实例；密钥只在构造函数内部短暂存在。
+    fn cipher(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(&Key::from(*self.0))
+    }
+
+    /// 附加认证数据：固定前缀 + 刷新签署转录。
+    fn aad(transcript: &[u8]) -> Vec<u8> {
+        let mut aad = Vec::with_capacity(REFRESH_CREDENTIAL_PREFIX.len() + transcript.len());
+        aad.extend_from_slice(REFRESH_CREDENTIAL_PREFIX);
+        aad.extend_from_slice(transcript);
+        aad
+    }
+
+    /// 加密运行秘密；nonce 每次重新随机生成。
+    pub fn seal(
+        &self,
+        transcript: &[u8],
+        secret: &RunSecret,
+    ) -> ProtocolResult<SealedRunCredential> {
+        let nonce_bytes = random_nonce()?;
+        let nonce = XNonce::from({
+            let mut bytes = [0u8; RUN_CREDENTIAL_NONCE_LEN];
+            bytes.copy_from_slice(&nonce_bytes[..RUN_CREDENTIAL_NONCE_LEN]);
+            bytes
+        });
+        let ciphertext = self
+            .cipher()
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: secret.as_bytes(),
+                    aad: &Self::aad(transcript),
+                },
+            )
+            .map_err(|_| ProtocolError::Crypto {
+                reason: "refresh credential sealing failed",
+            })?;
+        let ciphertext: [u8; RUN_CREDENTIAL_LEN] =
+            ciphertext
+                .as_slice()
+                .try_into()
+                .map_err(|_| ProtocolError::Crypto {
+                    reason: "refresh credential length is unexpected",
+                })?;
+        Ok(SealedRunCredential {
+            nonce: *nonce.as_ref(),
+            ciphertext,
+        })
+    }
+
+    /// 解密运行秘密；通道不同、转录不一致或密文被改都返回固定原因。
+    pub fn open(
+        &self,
+        transcript: &[u8],
+        sealed: &SealedRunCredential,
+    ) -> ProtocolResult<RunSecret> {
+        let plaintext = Zeroizing::new(
+            self.cipher()
+                .decrypt(
+                    &XNonce::from(sealed.nonce),
+                    Payload {
+                        msg: &sealed.ciphertext,
+                        aad: &Self::aad(transcript),
+                    },
+                )
+                .map_err(|_| ProtocolError::Crypto {
+                    reason: "refresh credential decryption failed",
+                })?,
+        );
+        let mut bytes: [u8; 32] =
+            plaintext
+                .as_slice()
+                .try_into()
+                .map_err(|_| ProtocolError::Crypto {
+                    reason: "refresh credential plaintext length is unexpected",
+                })?;
+        let secret = RunSecret::from_bytes(bytes);
+        bytes.zeroize();
+        Ok(secret)
+    }
+}
+
+impl std::fmt::Debug for RefreshCredentialKey {
+    /// 固定打码，禁止通过 Debug 把包装密钥写进日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RefreshCredentialKey(«redacted»)")
     }
 }
 

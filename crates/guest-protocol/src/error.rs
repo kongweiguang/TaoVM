@@ -12,6 +12,7 @@ use std::io::ErrorKind;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::version::ProtocolRange;
 
@@ -38,6 +39,12 @@ pub enum DenialReason {
     PairingAttemptsExhausted,
     /// 来宾没有在时限内回执“已收到运行秘密”，宿主因此没有登记本次配对。
     PairingNotConfirmed,
+    /// 已配对设备的刷新证明不合法（签名、转录或通道绑定不匹配）。
+    RefreshProofInvalid,
+    /// 本机用户拒绝了本次续接请求，或批准已过期/已被消费。
+    RefreshRejected,
+    /// 已经有另一条待处理/已批准的续接请求占用这台来宾；本次不覆盖它。
+    RefreshConflict,
     /// 对端证书的机器身份未在宿主注册表中。
     IdentityUnknown,
     /// 对端身份已被撤销；长期凭据立即失效。
@@ -71,6 +78,9 @@ impl DenialReason {
             Self::PairingTokenMismatch => "pairing_token_mismatch",
             Self::PairingAttemptsExhausted => "pairing_attempts_exhausted",
             Self::PairingNotConfirmed => "pairing_not_confirmed",
+            Self::RefreshProofInvalid => "refresh_proof_invalid",
+            Self::RefreshRejected => "refresh_rejected",
+            Self::RefreshConflict => "refresh_conflict",
             Self::IdentityUnknown => "identity_unknown",
             Self::IdentityRevoked => "identity_revoked",
             Self::MachineIdentityMismatch => "machine_identity_mismatch",
@@ -85,10 +95,10 @@ impl DenialReason {
 
     /// 是否可以由客户端自动重试。
     ///
-    /// 身份、代次与认证类拒绝必须人工处理：自动重试只会放大锁定与误报，
-    /// 不能掩盖失败；只有并发繁忙或宿主内部临时失败可以稍后重试。
+    /// 身份、代次与认证类拒绝必须人工处理；`RefreshConflict` 是“另一条请求
+    /// 正在占用”的临时状态，可以按退避重试，不能覆盖已有批准。
     pub fn retryable(self) -> bool {
-        matches!(self, Self::Busy | Self::Internal)
+        matches!(self, Self::Busy | Self::Internal | Self::RefreshConflict)
     }
 
     /// 给用户的下一步动作，保持固定文案以避免把内部状态或敏感值带进界面。
@@ -103,6 +113,15 @@ impl DenialReason {
             Self::PairingAttemptsExhausted => "配对尝试次数已用尽，请在宿主端重新生成凭证",
             Self::PairingNotConfirmed => {
                 "来宾未确认收到运行秘密，本次没有登记；请在来宾完成输入后重试或重新生成配对码"
+            }
+            Self::RefreshProofInvalid => {
+                "刷新证明无效；不要在多个进程间复制身份文件，必要时重新配对"
+            }
+            Self::RefreshRejected => {
+                "本次接入请求已被拒绝或已过期；请在互通页重新发起并选择允许，或重新配对"
+            }
+            Self::RefreshConflict => {
+                "这台来宾已有待处理的接入请求；请先在互通页处理它，或等待它过期后再试"
             }
             Self::IdentityUnknown => "先在宿主端确认配对，再建立连接",
             Self::IdentityRevoked => "来宾身份已被撤销，需在宿主端重新配对",
@@ -252,6 +271,18 @@ pub enum ProtocolError {
     /// “宿主拒绝了这份秘密”分开；两者面对的动作相同，但诊断含义不同。
     #[error("no run credential for the current host run")]
     RunCredentialMissing,
+    /// 续接请求已送达宿主，但需要本机用户在互通页明确批准。
+    ///
+    /// 它不是认证失败：身份、注册表、目标与当前代次都已校验通过，缺的只是
+    /// 宿主用户对“这台已配对设备接入本次运行”的一次性同意。调用方应带着
+    /// `request_id` 在有效期内重试，而不是重新配对或隐式代批。
+    #[error("device continuation awaits local user approval")]
+    RefreshApprovalPending {
+        /// 宿主分配的请求标识。
+        request_id: Uuid,
+        /// 当前请求的剩余有效期。
+        expires_in_ms: u64,
+    },
     /// 已配对记录的宿主身份与当前对端不一致。
     #[error("host identity does not match paired record")]
     HostIdentityMismatch,
@@ -362,6 +393,7 @@ impl ProtocolError {
             Self::StaleGeneration => "stale_generation",
             Self::RunBindingMismatch => "run_binding_mismatch",
             Self::RunCredentialMissing => "run_credential_missing",
+            Self::RefreshApprovalPending { .. } => "refresh_requires_approval",
             Self::HostIdentityMismatch => "host_identity_mismatch",
             Self::PairingConfirmationFailed => "pairing_confirmation_failed",
             Self::PeerRejectedChannel => "peer_rejected_channel",
@@ -400,6 +432,12 @@ impl ProtocolError {
                     | ErrorKind::ConnectionReset
                     | ErrorKind::BrokenPipe
                     | ErrorKind::UnexpectedEof
+                    // 宿主暂时不可达（通道未启动、端口重新绑定中）属于可重试的
+                    // 连接层问题：把它当成身份拒绝会让代理误要求重新配对。
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::NetworkDown
             ),
             _ => false,
         }
@@ -421,6 +459,9 @@ impl ProtocolError {
             Self::RunBindingMismatch => "使用宿主本次启动提供的运行绑定；旧快照不能复用当前通道",
             Self::RunCredentialMissing => {
                 "在宿主互通页生成一次性配对码，并在 TaoVM Tools 的受保护输入中重新输入一次"
+            }
+            Self::RefreshApprovalPending { .. } => {
+                "在宿主互通页查看请求接入的设备并选择允许或拒绝；不要在命令行或配置里代批"
             }
             Self::HostIdentityMismatch => "宿主身份已变化，需在宿主端重新配对",
             Self::PairingConfirmationFailed => "宿主未能证明配对凭证，核对凭证与系统时间后重试",
@@ -462,6 +503,8 @@ impl ProtocolError {
             Self::RunBindingMismatch => DenialReason::RunBindingMismatch,
             // 来宾本地缺少凭据不是宿主可判断的状态；不能借拒绝帧把它报给对端。
             Self::RunCredentialMissing => DenialReason::MalformedRequest,
+            // 等待用户批准是本地与宿主的交互状态，不是可发送的拒绝原因。
+            Self::RefreshApprovalPending { .. } => DenialReason::MalformedRequest,
             Self::NotPaired => DenialReason::MalformedRequest,
             _ => DenialReason::Internal,
         }

@@ -20,11 +20,13 @@ use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::application::validate_application_payload;
 use crate::capability::{Capability, CapabilityOffer};
 use crate::crypto::{
-    GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, PairingToken, RunCredentialKey, RunSecret,
-    SealedRunCredential, from_hex, pairing_proof, random_nonce, run_proof, to_hex,
+    GUEST_PROOF_DOMAIN, HOST_PROOF_DOMAIN, PairingToken, RefreshCredentialKey, RunCredentialKey,
+    RunSecret, SealedRunCredential, from_hex, pairing_proof, random_nonce, run_proof, to_hex,
     verify_pairing_proof,
 };
 use crate::error::{CloseReason, DenialReason, ProtocolError, ProtocolResult};
@@ -37,7 +39,8 @@ use crate::transport::TlsChannel;
 use crate::version::{ProtocolRange, ProtocolVersion};
 use crate::wire::{
     Close, DataFrame, GuestFrame, Hello, HostFrame, Intent, PairingChallenge, PairingGrant,
-    PairingProof, PairingReceipt, Ping, RunProofTranscript, SessionDenied, SessionOpen,
+    PairingProof, PairingReceipt, Ping, RefreshConfirm, RefreshGrantTranscript, RefreshProof,
+    RefreshProofTranscript, RunProofTranscript, SessionAccept, SessionDenied, SessionOpen,
 };
 
 /// 来宾配对记录槽位。
@@ -45,6 +48,19 @@ const GUEST_REGISTRY_SLOT: &str = "pairing.guest.v1";
 
 /// 对外暴露的来宾配对槽位名，供诊断与测试预置记录使用。
 pub const GUEST_PAIRING_SLOT: &str = GUEST_REGISTRY_SLOT;
+
+/// 来宾侧持久运行凭据槽位。
+///
+/// 与配对记录分开存放：配对记录是长期授权事实，运行凭据只对宿主当前一次
+/// 运行有效。分开后，宿主换代时清掉失效凭据不会连带删除“已配对”事实，
+/// 诊断与界面仍能区分“需要新配对码”和“从未配对”。
+const GUEST_RUN_CREDENTIAL_SLOT: &str = "credential.guest.v1";
+
+/// 对外暴露的持久运行凭据槽位名，供诊断与测试预置、断言使用。
+pub const GUEST_RUN_CREDENTIAL_SLOT_NAME: &str = GUEST_RUN_CREDENTIAL_SLOT;
+
+/// 持久运行凭据的记录版本；不认识的版本按损坏拒绝，不猜测字段。
+const RUN_CREDENTIAL_VERSION: u16 = 1;
 
 /// 固定 TLS 服务器名；信任来自证书指纹，主机名不参与判断。
 const TLS_SERVER_NAME: &str = "taovm-host.invalid";
@@ -67,6 +83,139 @@ pub struct PairedHostRecord {
     pub host_generation_floor: u64,
 }
 
+/// 来宾侧持久运行凭据。
+///
+/// 为什么需要它：`taovm-tools --agent` 由 launchd 启动，没有控制终端，不能
+/// 输入一次性配对码。用户手动完成首次配对后，代理只能在**同一个宿主运行代次**
+/// 内恢复连接；跨代次必须重新配对，不提供自动续期，也不把凭据变成长期通行证。
+///
+/// 保护与约束：
+/// - 记录只经 [`SecureStore`] 读写（产品实现是 Windows DPAPI / macOS Keychain），
+///   本类型不负责落盘，也不出现在命令行、环境变量、日志或普通文件里；
+/// - 记录把来宾机器 UUID、宿主身份（UUID + 指纹）、配对标识、宿主代次与秘密
+///   绑在一起，加载时逐项比对；任何一项不符都拒绝，不做“尽量兼容”；
+/// - `Debug` 固定打码，`Drop` 清零秘密文本。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct StoredRunCredential {
+    /// 记录格式版本。
+    pub version: u16,
+    /// 本来宾身份的机器 UUID；必须等于当前持久身份。
+    pub guest_machine_uuid: Uuid,
+    /// 凭据所属宿主的持久身份。
+    pub host: PeerIdentity,
+    /// 配对标识；必须等于当前配对记录，防止把上一次配对的秘密用于新记录。
+    pub pairing_id: Uuid,
+    /// 宿主本次运行代次；只在同代次内有效。
+    pub host_generation: u64,
+    /// 写入时间（Unix 毫秒）；只用于诊断，不参与认证。
+    pub stored_at_unix_ms: u64,
+    /// 32 字节运行秘密的十六进制文本；由平台安全存储密封。
+    pub run_secret_hex: String,
+}
+
+impl std::fmt::Debug for StoredRunCredential {
+    /// 只输出绑定事实，绝不输出秘密文本：记录会被打印进诊断或测试日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredRunCredential")
+            .field("version", &self.version)
+            .field("guest_machine_uuid", &self.guest_machine_uuid)
+            .field("host", &self.host)
+            .field("pairing_id", &self.pairing_id)
+            .field("host_generation", &self.host_generation)
+            .field("run_secret", &"«redacted»")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for StoredRunCredential {
+    /// 记录一旦离开作用域就清零秘密文本，避免它残留在堆缓冲或转储里。
+    fn drop(&mut self) {
+        self.run_secret_hex.zeroize();
+    }
+}
+
+impl StoredRunCredential {
+    /// 用配对交付的秘密构造记录。
+    ///
+    /// 拒绝 nil 机器 UUID 与 0 代次：域里代次从 1 开始，0 只可能来自手工构造或
+    /// 损坏输入；把它写进持久层会让后续校验失去意义。
+    fn new(identity_machine_uuid: Uuid, record: &PairedHostRecord, secret: &RunSecret) -> Self {
+        Self {
+            version: RUN_CREDENTIAL_VERSION,
+            guest_machine_uuid: identity_machine_uuid,
+            host: record.host.clone(),
+            pairing_id: record.pairing_id,
+            host_generation: record.host_generation_floor,
+            stored_at_unix_ms: crate::wire::unix_ms_now(),
+            run_secret_hex: secret.to_hex(),
+        }
+    }
+
+    /// 把记录解出为可用的运行秘密，或给出稳定的拒绝原因。
+    ///
+    /// 校验顺序固定为“格式 → 本机身份 → 配对记录 → 代次下界”：拒绝原因因此
+    /// 稳定可测，也不会在身份不符时先去解释一个无意义的代次差异。
+    fn open_for(
+        &self,
+        identity_machine_uuid: Uuid,
+        record: &PairedHostRecord,
+    ) -> Result<RunSecret, &'static str> {
+        if self.version != RUN_CREDENTIAL_VERSION {
+            return Err("credential_version_unsupported");
+        }
+        if self.guest_machine_uuid.is_nil() || self.guest_machine_uuid != identity_machine_uuid {
+            return Err("credential_identity_mismatch");
+        }
+        if self.host.machine_uuid.is_nil()
+            || self.pairing_id.is_nil()
+            || self.host_generation == 0
+            || Fingerprint::from_hex(self.host.fingerprint.as_str()).is_err()
+        {
+            return Err("credential_corrupt");
+        }
+        // 配对记录是唯一授权事实：凭据必须属于同一次配对与同一台宿主。
+        // 否则一份旧配对（或攻击者植入的“同机不同宿主”）记录会被当成可用凭据。
+        if self.host != record.host || self.pairing_id != record.pairing_id {
+            return Err("credential_pairing_mismatch");
+        }
+        if self.host_generation < record.host_generation_floor {
+            return Err("credential_stale_generation");
+        }
+        let mut bytes =
+            Zeroizing::new(from_hex(&self.run_secret_hex).map_err(|_| "credential_corrupt")?);
+        let mut array: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "credential_corrupt")?;
+        bytes.zeroize();
+        let secret = RunSecret::from_bytes(array);
+        array.zeroize();
+        Ok(secret)
+    }
+}
+
+/// 持久运行凭据的加载结果。
+///
+/// 不携带秘密本体：调用方只需要知道“能不能用、为什么不能用”，秘密留在客户端
+/// 内存里，不经过事件、日志或界面。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredRunCredentialState {
+    /// 没有记录：从未配对，或凭据已被丢弃。
+    Missing,
+    /// 已装入内存，只对 `host_generation` 有效。
+    Loaded {
+        /// 凭据绑定的宿主运行代次。
+        host_generation: u64,
+    },
+    /// 有记录但不适用于当前身份、配对或代次；调用方必须要求重新配对。
+    Rejected {
+        /// 稳定原因码。
+        reason: &'static str,
+    },
+}
+
 /// 配对成功报告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingReport {
@@ -80,6 +229,67 @@ pub struct PairingReport {
     pub capabilities: Vec<String>,
     /// 宿主本次运行代次（权威值）。
     pub host_generation: u64,
+}
+
+/// 单次轮询待批连接时等待宿主响应的切片上界。
+///
+/// 切片必须短：代理在两次 `retry_refresh` 之间需要能检查停止标志、按退避
+/// 睡眠并重新读取界面状态；同时连接本身保持打开，批准只绑定这条会话。
+const REFRESH_POLL_SLICE: Duration = Duration::from_millis(120);
+
+/// 待批连接在来宾进程内的最长保留上界。
+///
+/// 比宿主硬上界多留关闭余量；即使对端不发送 FIN，客户端也不会无限占用
+/// 连接或内存。超过后关闭连接并按同一尝试重新发起新请求（新确认码）。
+const REFRESH_PENDING_LOCAL_MAX: Duration =
+    Duration::from_millis(crate::host::REFRESH_SESSION_MAX_MS + 10_000);
+
+/// 已建立但仍等待本机用户批准的续接会话。
+///
+/// 连接与一次性确认码只留在当前进程内存：确认码不进持久槽、错误或事件，
+/// 由调用方通过 [`GuestClient::take_pending_confirmation`] 取走后只展示在
+/// 交互终端或系统界面；连接本身使批准绑定到这一个活跃会话。
+struct PendingRefresh {
+    channel: TlsChannel,
+    tracker: PhaseTracker,
+    record: PairedHostRecord,
+    request_id: Uuid,
+    /// 宿主告知的剩余待批时间；用于本地硬上界判断与状态回报。
+    expires_in_ms: u64,
+    received_at: Instant,
+    exporter: [u8; 32],
+    client_nonce_hex: String,
+    attempt_nonce: String,
+    /// 当前活跃会话的一次性确认码；只用于在同一条连接上回执/轮询，
+    /// 不落盘、不进日志，会话结束后随结构体一起清零。
+    confirmation_code: Zeroizing<String>,
+}
+
+impl PendingRefresh {
+    /// 按宿主给出的待批窗口与本地上界计算当前剩余毫秒数。
+    fn remaining_ms(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.received_at).as_millis() as u64;
+        let advertised = self.expires_in_ms.saturating_sub(elapsed);
+        let hard = REFRESH_PENDING_LOCAL_MAX
+            .saturating_sub(now.saturating_duration_since(self.received_at))
+            .as_millis() as u64;
+        advertised.min(hard)
+    }
+}
+
+/// 轮询待批连接的结果；用于区分继续等待、会话就绪、连接丢失与终局。
+enum PendingPoll {
+    /// 会话已建立（凭据已解开并持久化）。
+    Session(Box<GuestSession>),
+    /// 仍在等待用户决定。
+    Pending {
+        request_id: Uuid,
+        expires_in_ms: u64,
+    },
+    /// 连接被宿主关闭/超时；需要释放旧会话并发起新请求（新确认码）。
+    Lost,
+    /// 终局错误（拒绝、撤销、协议违规等）。
+    Terminal(ProtocolError),
 }
 
 /// 来宾配对与连接客户端。
@@ -106,6 +316,22 @@ pub struct GuestClient {
     versions: ProtocolRange,
     capabilities: CapabilityOffer,
     retry: RetryPolicy,
+    /// 本次续接尝试的随机标识；同一尝试在短暂网络失败后重试时保持不变。
+    ///
+    /// 它只用于让宿主的批准绑定到“这一份证明”，不持久化、不前进，因此
+    /// 不会被持钥副本推高水位锁死。成功或终局拒绝后清空。
+    refresh_attempt: Option<String>,
+    /// 宿主返回的临时单次会话确认码；只用于在当前进程内经交互终端或
+    /// 系统界面展示给用户。
+    ///
+    /// 不进入文件、错误、事件或日志：错误类型不携带它，调用方通过
+    /// [`Self::take_pending_confirmation`] 显式取走后只在用户可见渠道展示。
+    pending_confirmation: Option<Zeroizing<String>>,
+    /// 正在等待本机用户批准的活跃连接。
+    ///
+    /// 与确认码分开：确认码取走后连接仍保留，以便批准到达时在同一条会话上
+    /// 收到接受帧；连接断开即释放，不允许后续连接接手批准。
+    pending_refresh: Option<PendingRefresh>,
 }
 
 impl std::fmt::Debug for GuestClient {
@@ -172,6 +398,9 @@ impl GuestClient {
             versions: ProtocolRange::CURRENT,
             capabilities: CapabilityOffer::implemented(),
             retry: RetryPolicy::DEFAULT,
+            refresh_attempt: None,
+            pending_confirmation: None,
+            pending_refresh: None,
         })
     }
 
@@ -206,10 +435,109 @@ impl GuestClient {
     /// 丢弃内存中的运行凭据。
     ///
     /// 宿主拒绝运行绑定、代次已换或调用方显式重置时使用：旧秘密不能继续
-    /// 用于下一次连接，必须重新配对。
+    /// 用于下一次连接，必须重新配对。持久槽由 [`Self::forget_run_credential`]
+    /// 显式删除；认证失败路径使用内部 `discard_run_credential` 一并清理。
     pub fn clear_run_credential(&mut self) {
         self.run_secret = None;
         self.credential_generation = None;
+    }
+
+    /// 加载并验证持久运行凭据。
+    ///
+    /// 只做本地校验：不连接网络，也不抬高任何授权。`Loaded` 只说明这份秘密
+    /// 属于当前身份、当前配对与当前代次下界；宿主仍会用运行证明重新认证，
+    /// 宿主拒绝时凭据随即作废。
+    pub fn load_stored_run_credential(&mut self) -> ProtocolResult<StoredRunCredentialState> {
+        let stored = match self.store.get(GUEST_RUN_CREDENTIAL_SLOT).map_err(|error| {
+            ProtocolError::Store {
+                reason: error.code(),
+            }
+        })? {
+            Some(bytes) => bytes,
+            None => return Ok(StoredRunCredentialState::Missing),
+        };
+        let stored: StoredRunCredential = match serde_json::from_slice(&stored) {
+            Ok(stored) => stored,
+            Err(_) => {
+                return Ok(StoredRunCredentialState::Rejected {
+                    reason: "credential_corrupt",
+                });
+            }
+        };
+        // 没有配对记录时凭据无法证明属于哪次授权：不能仅凭记录里的字段放行。
+        let Some(record) = self.record.as_ref() else {
+            return Ok(StoredRunCredentialState::Rejected {
+                reason: "credential_without_pairing",
+            });
+        };
+        match stored.open_for(self.identity.machine_uuid(), record) {
+            Ok(secret) => {
+                self.run_secret = Some(secret);
+                self.credential_generation = Some(stored.host_generation);
+                Ok(StoredRunCredentialState::Loaded {
+                    host_generation: stored.host_generation,
+                })
+            }
+            Err(reason) => Ok(StoredRunCredentialState::Rejected { reason }),
+        }
+    }
+
+    /// 把当前内存中的运行凭据写入平台安全存储。
+    ///
+    /// 只在用户完成配对后由工具显式调用：协议层不擅自持久化，测试与嵌入方可以
+    /// 继续使用纯内存凭据。写入的是带本机身份、宿主身份、配对标识与代次绑定的
+    /// 记录；失败即返回存储错误，绝不退回普通文件。
+    pub fn persist_run_credential(&mut self) -> ProtocolResult<()> {
+        let record = self.record.clone().ok_or(ProtocolError::NotPaired)?;
+        let secret = self
+            .run_secret
+            .as_ref()
+            .ok_or(ProtocolError::RunCredentialMissing)?;
+        let generation = self
+            .credential_generation
+            .ok_or(ProtocolError::RunCredentialMissing)?;
+        if generation != record.host_generation_floor {
+            // 内存凭据与配对记录不属于同一次运行：写下去只会让下次加载失败。
+            return Err(ProtocolError::StaleGeneration);
+        }
+        let stored = StoredRunCredential::new(self.identity.machine_uuid(), &record, secret);
+        let mut bytes =
+            Zeroizing::new(
+                serde_json::to_vec(&stored).map_err(|_| ProtocolError::Store {
+                    reason: "run credential serialization failed",
+                })?,
+            );
+        let result = self
+            .store
+            .put(GUEST_RUN_CREDENTIAL_SLOT, &bytes)
+            .map_err(|error| ProtocolError::Store {
+                reason: error.code(),
+            });
+        bytes.zeroize();
+        result
+    }
+
+    /// 删除持久运行凭据并清空内存（显式动作）。
+    ///
+    /// 用于“凭据已被宿主明确拒绝”“用户重新配对”这类确定不可复用的场景；
+    /// 删除失败会返回错误，调用方必须如实显示，不能悄悄继续使用旧秘密。
+    pub fn forget_run_credential(&mut self) -> ProtocolResult<()> {
+        self.clear_run_credential();
+        self.store
+            .remove(GUEST_RUN_CREDENTIAL_SLOT)
+            .map_err(|error| ProtocolError::Store {
+                reason: error.code(),
+            })
+    }
+
+    /// 作废凭据：内存与持久槽一起清理，删除失败不影响已得到的认证错误。
+    ///
+    /// 为什么吞掉存储错误：调用点正在返回“宿主明确拒绝”这一权威结论；把它
+    /// 换成存储错误会让用户以为是本地故障。残留的陈旧槽不会变得可用——加载
+    /// 时会按代次下界与配对记录重新拒绝。
+    fn discard_run_credential(&mut self) {
+        self.clear_run_credential();
+        let _ = self.store.remove(GUEST_RUN_CREDENTIAL_SLOT);
     }
 
     /// 来宾身份。
@@ -286,7 +614,7 @@ impl GuestClient {
         if let Err(error) = &result
             && revokes_run_credential(error)
         {
-            self.clear_run_credential();
+            self.discard_run_credential();
         }
         map_first_response(result)
     }
@@ -332,6 +660,7 @@ impl GuestClient {
             // 配对不提交运行证明：本次运行的秘密可能还没有（首次配对），
             // 旧秘密也不该成为授权的先决条件。
             run_proof: None,
+            refresh: None,
         }))?;
 
         let challenge = self.read_challenge(&mut channel)?;
@@ -517,13 +846,466 @@ impl GuestClient {
 
     /// 会话建立主体。
     fn open_session_inner(&mut self) -> ProtocolResult<GuestSession> {
-        let mut record = self.record.clone().ok_or(ProtocolError::NotPaired)?;
+        let record = self.record.clone().ok_or(ProtocolError::NotPaired)?;
         // 先看本地凭据，再碰网络：没有凭据时直接给出“需要一次性配对”的
         // 明确原因，不把失败伪装成宿主拒绝或网络问题。
         let run_secret = self
             .run_secret
             .clone()
             .ok_or(ProtocolError::RunCredentialMissing)?;
+        let (mut channel, tracker) = self.connect_channel(&record)?;
+        let exporter = channel.exporter()?;
+        let client_nonce_hex = to_hex(&random_nonce()?);
+        let run_transcript = RunProofTranscript {
+            intent: Intent::Connect,
+            machine_uuid: self.identity.machine_uuid(),
+            client_nonce: client_nonce_hex.clone(),
+        };
+        let run_binding = run_proof(&run_secret, &exporter, &run_transcript.to_bytes()?)?;
+        channel.send(&GuestFrame::Hello(Hello {
+            intent: Intent::Connect,
+            versions: self.versions,
+            capabilities: self.capabilities.clone(),
+            machine_uuid: self.identity.machine_uuid(),
+            fingerprint: self.identity.fingerprint().clone(),
+            client_nonce: client_nonce_hex,
+            run_proof: Some(to_hex(&run_binding)),
+            refresh: None,
+        }))?;
+        channel.send(&GuestFrame::SessionOpen(SessionOpen {
+            pairing_id: record.pairing_id,
+            machine_uuid: self.identity.machine_uuid(),
+            fingerprint: self.identity.fingerprint().clone(),
+        }))?;
+
+        let accept = read_accept(&mut channel, &mut self.pending_confirmation)?;
+        self.finish_session(channel, tracker, record, accept, None)
+    }
+
+    /// 用持久身份发起一次续接请求（协议 3.3）。
+    ///
+    /// 只在旧运行秘密被宿主拒绝（宿主受控重启/换代）后调用。证明绑定本连接的
+    /// TLS exporter 与一次性尝试随机数；**它本身不授权**：宿主会在这条连接上
+    /// 下发单次会话确认码，等本机用户在互通页显式批准后才在同一条连接上交付
+    /// 新凭据。连接在等待期间保持打开，因此批准只绑定这一条活跃会话。
+    pub fn refresh_session(&mut self) -> ProtocolResult<GuestSession> {
+        if let Some(pending) = &self.pending_refresh {
+            return Err(ProtocolError::RefreshApprovalPending {
+                request_id: pending.request_id,
+                expires_in_ms: pending.remaining_ms(Instant::now()),
+            });
+        }
+        if self.refresh_attempt.is_none() {
+            self.refresh_attempt = Some(to_hex(&random_nonce()?));
+        }
+        self.run_refresh_attempt(None)
+    }
+
+    /// 带着宿主返回的请求标识重试续接。
+    ///
+    /// 有活跃待批连接时在同一条连接上限定等待一个短切片（有界）并读取用户
+    /// 决定；连接丢失时关闭旧会话并重新发起新请求（新确认码）。批准由本机
+    /// 用户在宿主完成；工具不代批、不从控制面绕过。
+    pub fn retry_refresh(&mut self, request_id: Uuid) -> ProtocolResult<GuestSession> {
+        self.run_refresh_attempt(Some(request_id))
+    }
+
+    /// 是否有进行中的续接尝试（用于在等待批准期间保留同一随机数）。
+    pub fn has_refresh_attempt(&self) -> bool {
+        self.refresh_attempt.is_some()
+    }
+
+    /// 取走宿主下发的临时单次会话确认码。
+    ///
+    /// 调用方只能在当前进程内经**交互终端或系统界面**展示给用户，不得写入
+    /// 文件、事件、日志或自动化证据；取走后客户端不再保留。
+    pub fn take_pending_confirmation(&mut self) -> Option<Zeroizing<String>> {
+        self.pending_confirmation.take()
+    }
+
+    /// 关闭并丢弃尚未完成的待批连接。
+    ///
+    /// 释放连接会让宿主守卫释放该连接名下的请求；未消费的批准不能留给
+    /// 后续连接冒领。
+    fn drop_pending_refresh(&mut self) {
+        if let Some(mut pending) = self.pending_refresh.take() {
+            pending.channel.shutdown();
+        }
+    }
+
+    /// 执行一次续接连接或轮询，并按错误类别清理尝试状态。
+    fn run_refresh_attempt(&mut self, request_id: Option<Uuid>) -> ProtocolResult<GuestSession> {
+        let record = self.record.clone().ok_or(ProtocolError::NotPaired)?;
+        let attempt_nonce = self
+            .refresh_attempt
+            .clone()
+            .ok_or(ProtocolError::InvalidInput {
+                reason: "no device refresh attempt in progress",
+            })?;
+        let result = if let Some(id) = request_id
+            && self
+                .pending_refresh
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == id)
+        {
+            match self.poll_pending_refresh() {
+                PendingPoll::Session(session) => Ok(*session),
+                PendingPoll::Pending {
+                    request_id,
+                    expires_in_ms,
+                } => Err(ProtocolError::RefreshApprovalPending {
+                    request_id,
+                    expires_in_ms,
+                }),
+                PendingPoll::Lost => {
+                    // 连接被关闭/过期/重新请求：释放旧会话并立即发起新请求，
+                    // 让调用方看到新请求的新确认码，而不是无限重试旧连接。
+                    self.drop_pending_refresh();
+                    map_first_response(self.refresh_attempt_inner(
+                        &record,
+                        &attempt_nonce,
+                        Some(id),
+                    ))
+                }
+                PendingPoll::Terminal(error) => {
+                    self.drop_pending_refresh();
+                    Err(error)
+                }
+            }
+        } else {
+            self.drop_pending_refresh();
+            map_first_response(self.refresh_attempt_inner(&record, &attempt_nonce, request_id))
+        };
+        match &result {
+            // 终局：成功或明确拒绝后不再用同一尝试重试；网络/超时保留尝试。
+            Ok(_) => {
+                self.refresh_attempt = None;
+                self.pending_confirmation = None;
+            }
+            Err(error) if refresh_attempt_is_terminal(error) => {
+                self.refresh_attempt = None;
+                self.pending_confirmation = None;
+                self.drop_pending_refresh();
+            }
+            // 竞争者占用：保留尝试随机数，但旧确认码与旧连接不再有效；
+            // 下一次重试会重新发起请求（需要新的用户批准与确认码）。
+            Err(ProtocolError::Denied(DenialReason::RefreshConflict)) => {
+                self.pending_confirmation = None;
+                self.drop_pending_refresh();
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// 续接主体：签名一次尝试并建立连接；收到 `RefreshPending` 时在同一
+    /// 连接上回执确认码，然后保留连接等待用户决定。
+    fn refresh_attempt_inner(
+        &mut self,
+        record: &PairedHostRecord,
+        attempt_nonce: &str,
+        request_id: Option<Uuid>,
+    ) -> ProtocolResult<GuestSession> {
+        let record = record.clone();
+        let (mut channel, tracker) = self.connect_channel(&record)?;
+        let exporter = match channel.exporter() {
+            Ok(exporter) => exporter,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        let client_nonce_hex = match random_nonce() {
+            Ok(nonce) => to_hex(&nonce),
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        let transcript = RefreshProofTranscript {
+            intent: Intent::Connect,
+            machine_uuid: self.identity.machine_uuid(),
+            client_nonce: client_nonce_hex.clone(),
+            exporter: to_hex(&exporter),
+            attempt_nonce: attempt_nonce.to_owned(),
+            request_id,
+        };
+        let signature = match self.identity.sign_refresh_proof(&transcript.to_bytes()?) {
+            Ok(signature) => signature,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        let send = (|| -> ProtocolResult<()> {
+            channel.send(&GuestFrame::Hello(Hello {
+                intent: Intent::Connect,
+                versions: self.versions,
+                capabilities: self.capabilities.clone(),
+                machine_uuid: self.identity.machine_uuid(),
+                fingerprint: self.identity.fingerprint().clone(),
+                client_nonce: client_nonce_hex.clone(),
+                run_proof: None,
+                refresh: Some(RefreshProof {
+                    attempt_nonce: attempt_nonce.to_owned(),
+                    request_id,
+                    signature: to_hex(&signature),
+                }),
+            }))?;
+            channel.send(&GuestFrame::SessionOpen(SessionOpen {
+                pairing_id: record.pairing_id,
+                machine_uuid: self.identity.machine_uuid(),
+                fingerprint: self.identity.fingerprint().clone(),
+            }))
+        })();
+        if let Err(error) = send {
+            channel.shutdown();
+            return Err(error);
+        }
+
+        let response = match channel.recv::<HostFrame>() {
+            Ok(response) => response,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        match response {
+            HostFrame::SessionAccept(accept) => {
+                // 没有请求标识却收到凭据：宿主越过了用户批准，必须拒绝。
+                let Some(request_id) = request_id else {
+                    channel.shutdown();
+                    return Err(ProtocolError::ProtocolViolation {
+                        reason: "host issued a refresh credential without an approved request",
+                    });
+                };
+                self.finish_refresh_accept(
+                    channel,
+                    tracker,
+                    record,
+                    accept,
+                    exporter,
+                    &client_nonce_hex,
+                    attempt_nonce,
+                    request_id,
+                )
+            }
+            HostFrame::RefreshPending(pending) => {
+                let code = Zeroizing::new(pending.confirmation_code.clone());
+                let confirm = RefreshConfirm {
+                    request_id: pending.request_id,
+                    confirmation_code: pending.confirmation_code,
+                };
+                if confirm.validate().is_err() {
+                    channel.shutdown();
+                    return Err(ProtocolError::ProtocolViolation {
+                        reason: "host sent a malformed refresh confirmation code",
+                    });
+                }
+                if let Err(error) = channel.send(&GuestFrame::RefreshConfirm(confirm)) {
+                    channel.shutdown();
+                    return Err(error);
+                }
+                self.pending_confirmation = Some(code.clone());
+                self.pending_refresh = Some(PendingRefresh {
+                    channel,
+                    tracker,
+                    record,
+                    request_id: pending.request_id,
+                    expires_in_ms: pending.expires_in_ms,
+                    received_at: Instant::now(),
+                    exporter,
+                    client_nonce_hex,
+                    attempt_nonce: attempt_nonce.to_owned(),
+                    confirmation_code: code,
+                });
+                Err(ProtocolError::RefreshApprovalPending {
+                    request_id: pending.request_id,
+                    expires_in_ms: pending.expires_in_ms,
+                })
+            }
+            HostFrame::SessionDenied(SessionDenied { reason, .. }) => {
+                let _ = channel.send(&GuestFrame::Close(Close {
+                    reason: CloseReason::ClientClosed,
+                }));
+                channel.shutdown();
+                Err(ProtocolError::Denied(reason))
+            }
+            HostFrame::Close(close) => {
+                channel.shutdown();
+                Err(ProtocolError::Closed(close.reason))
+            }
+            _ => {
+                channel.shutdown();
+                Err(ProtocolError::ProtocolViolation {
+                    reason: "unexpected host frame during refresh request",
+                })
+            }
+        }
+    }
+
+    /// 在已建立的待批连接上等待一个短切片，读取批准/拒绝/新请求状态。
+    ///
+    /// 每次最多等待 `REFRESH_POLL_SLICE`，并有本地硬上界；因此轮询与清理
+    /// 都有可测上界，不会让一个失联连接无限占用客户端资源。
+    fn poll_pending_refresh(&mut self) -> PendingPoll {
+        let poll_result = {
+            let Some(pending) = self.pending_refresh.as_mut() else {
+                return PendingPoll::Lost;
+            };
+            if pending.received_at.elapsed() >= REFRESH_PENDING_LOCAL_MAX {
+                return PendingPoll::Lost;
+            }
+            if pending.channel.set_io_timeout(REFRESH_POLL_SLICE).is_err() {
+                return PendingPoll::Lost;
+            }
+            // 每次轮询先在同一条连接上重发同一确认回执：宿主收到后才会把
+            // 已生效的批准转成接受帧，因此接受帧总是在来宾正读取时到达，
+            // 不会因代理睡眠时长超过心跳窗口而被宿主提前关闭。
+            let poll = RefreshConfirm {
+                request_id: pending.request_id,
+                confirmation_code: pending.confirmation_code.as_str().to_owned(),
+            };
+            if pending
+                .channel
+                .send(&GuestFrame::RefreshConfirm(poll))
+                .is_err()
+            {
+                return PendingPoll::Lost;
+            }
+            pending.channel.recv::<HostFrame>()
+        };
+        match poll_result {
+            Ok(HostFrame::SessionAccept(accept)) => {
+                let Some(pending) = self.pending_refresh.take() else {
+                    return PendingPoll::Lost;
+                };
+                let PendingRefresh {
+                    channel,
+                    tracker,
+                    record,
+                    request_id,
+                    exporter,
+                    client_nonce_hex,
+                    attempt_nonce,
+                    ..
+                } = pending;
+                match self.finish_refresh_accept(
+                    channel,
+                    tracker,
+                    record,
+                    accept,
+                    exporter,
+                    &client_nonce_hex,
+                    &attempt_nonce,
+                    request_id,
+                ) {
+                    Ok(session) => PendingPoll::Session(Box::new(session)),
+                    Err(error) => PendingPoll::Terminal(error),
+                }
+            }
+            Ok(HostFrame::SessionDenied(SessionDenied { reason, .. })) => {
+                self.drop_pending_refresh();
+                PendingPoll::Terminal(ProtocolError::Denied(reason))
+            }
+            Ok(HostFrame::Close(close)) => {
+                self.drop_pending_refresh();
+                match close.reason {
+                    CloseReason::ServerShutdown | CloseReason::Revoked => {
+                        PendingPoll::Terminal(ProtocolError::Closed(close.reason))
+                    }
+                    _ => PendingPoll::Lost,
+                }
+            }
+            Ok(_) => {
+                self.drop_pending_refresh();
+                PendingPoll::Terminal(ProtocolError::ProtocolViolation {
+                    reason: "unexpected host frame while waiting for approval",
+                })
+            }
+            Err(ProtocolError::Timeout { .. }) => {
+                let Some(pending) = self.pending_refresh.as_ref() else {
+                    return PendingPoll::Lost;
+                };
+                PendingPoll::Pending {
+                    request_id: pending.request_id,
+                    expires_in_ms: pending.remaining_ms(Instant::now()),
+                }
+            }
+            Err(ProtocolError::Closed(reason)) => {
+                self.drop_pending_refresh();
+                match reason {
+                    CloseReason::ServerShutdown | CloseReason::Revoked => {
+                        PendingPoll::Terminal(ProtocolError::Closed(reason))
+                    }
+                    _ => PendingPoll::Lost,
+                }
+            }
+            Err(ProtocolError::PeerClosed)
+            | Err(ProtocolError::Tls { .. })
+            | Err(ProtocolError::Io { .. }) => PendingPoll::Lost,
+            Err(error) => {
+                self.drop_pending_refresh();
+                PendingPoll::Terminal(error)
+            }
+        }
+    }
+
+    /// 解开来宾凭据并在接受帧校验后建立刷新会话；失败时关闭同一条连接。
+    ///
+    /// 凭据密封转录绑定会话标识、双方身份、宿主代次、客户端随机数、尝试
+    /// 随机数与请求标识；这些事实全部来自这条活跃连接的已认证交换。
+    #[allow(clippy::too_many_arguments)]
+    fn finish_refresh_accept(
+        &mut self,
+        mut channel: TlsChannel,
+        tracker: PhaseTracker,
+        record: PairedHostRecord,
+        accept: SessionAccept,
+        exporter: [u8; 32],
+        client_nonce_hex: &str,
+        attempt_nonce: &str,
+        request_id: Uuid,
+    ) -> ProtocolResult<GuestSession> {
+        let Some(credential) = accept.run_credential.clone() else {
+            channel.shutdown();
+            return Err(ProtocolError::ProtocolViolation {
+                reason: "host did not return an approved refresh credential",
+            });
+        };
+        let secret = match (|| -> ProtocolResult<RunSecret> {
+            let key = RefreshCredentialKey::derive(&exporter)?;
+            let grant = RefreshGrantTranscript::new(
+                accept.session_id,
+                accept.peer.clone(),
+                self.identity.peer_identity(),
+                accept.host_generation,
+                client_nonce_hex,
+                attempt_nonce,
+                request_id,
+                &accept.capabilities,
+            );
+            let sealed = SealedRunCredential::from_hex(&credential.nonce, &credential.ciphertext)?;
+            key.open(&grant.to_bytes()?, &sealed)
+        })() {
+            Ok(secret) => secret,
+            Err(error) => {
+                channel.shutdown();
+                return Err(error);
+            }
+        };
+        self.finish_session(channel, tracker, record, accept, Some(secret))
+    }
+
+    /// 建立到已配对宿主的 TCP + TLS 通道，并核对固定宿主身份。
+    ///
+    /// 连接与握手错误沿原有分类折叠：只有“服务端证书未通过本机固定指纹”
+    /// 才是宿主身份变化，其他中断不能伪装成身份变更。两条会话路径（运行
+    /// 证明与设备刷新）共用这一段，避免刷新路径出现一套更宽松的对端校验。
+    fn connect_channel(
+        &self,
+        record: &PairedHostRecord,
+    ) -> ProtocolResult<(TlsChannel, PhaseTracker)> {
         let tcp = TcpStream::connect_timeout(&self.peer_addr, self.policy.handshake_timeout)?;
         let _ = tcp.set_nodelay(true);
         let config = tls::client_config(
@@ -543,16 +1325,12 @@ impl GuestClient {
             self.policy.frame_timeout,
         )
         .map_err(|error| match error {
-            // 只有“服务端证书没通过本机固定指纹校验”才是宿主身份变化。
-            // 其他握手失败（对端拒绝来宾证书、注册表丢失、连接中断）不能
-            // 伪装成身份变更，否则会给出“已换了宿主身份”的错误建议。
             ProtocolError::Tls { detail, .. } if server_certificate_rejected(&detail) => {
                 ProtocolError::HostIdentityMismatch
             }
             other => other,
         })?;
         tracker.transition(Phase::TcpConnected)?;
-
         let facts = channel.peer_facts()?;
         if facts.fingerprint != record.host.fingerprint
             || facts.machine_uuid != record.host.machine_uuid
@@ -561,46 +1339,22 @@ impl GuestClient {
             return Err(ProtocolError::HostIdentityMismatch);
         }
         tracker.transition(Phase::SecureChannel)?;
+        Ok((channel, tracker))
+    }
 
-        let exporter = channel.exporter()?;
-        let client_nonce_hex = to_hex(&random_nonce()?);
-        let run_transcript = RunProofTranscript {
-            intent: Intent::Connect,
-            machine_uuid: self.identity.machine_uuid(),
-            client_nonce: client_nonce_hex.clone(),
-        };
-        let run_binding = run_proof(&run_secret, &exporter, &run_transcript.to_bytes()?)?;
-        channel.send(&GuestFrame::Hello(Hello {
-            intent: Intent::Connect,
-            versions: self.versions,
-            capabilities: self.capabilities.clone(),
-            machine_uuid: self.identity.machine_uuid(),
-            fingerprint: self.identity.fingerprint().clone(),
-            client_nonce: client_nonce_hex,
-            run_proof: Some(to_hex(&run_binding)),
-        }))?;
-        channel.send(&GuestFrame::SessionOpen(SessionOpen {
-            pairing_id: record.pairing_id,
-            machine_uuid: self.identity.machine_uuid(),
-            fingerprint: self.identity.fingerprint().clone(),
-        }))?;
-
-        let accept = match channel.recv::<HostFrame>()? {
-            HostFrame::SessionAccept(accept) => accept,
-            HostFrame::SessionDenied(SessionDenied { reason, .. }) => {
-                channel.shutdown();
-                return Err(ProtocolError::Denied(reason));
-            }
-            other => {
-                channel.shutdown();
-                return Err(ProtocolError::ProtocolViolation {
-                    reason: match other {
-                        HostFrame::Close(_) => "host closed before session accept",
-                        _ => "unexpected frame during session open",
-                    },
-                });
-            }
-        };
+    /// 校验接受帧并建立会话；`refreshed` 为 Some 时是设备刷新路径。
+    ///
+    /// 两条路径共用全部接受帧检查（对端身份、版本、代次下界、能力）；差别
+    /// 只在凭据来源：刷新路径把本连接密封交付的新秘密写入内存与平台安全
+    /// 存储，写入失败就关掉连接，不留下“本次能用、下次又没有”的假状态。
+    fn finish_session(
+        &mut self,
+        mut channel: TlsChannel,
+        mut tracker: PhaseTracker,
+        mut record: PairedHostRecord,
+        accept: SessionAccept,
+        refreshed: Option<RunSecret>,
+    ) -> ProtocolResult<GuestSession> {
         accept.validate()?;
         if accept.peer != record.host {
             channel.shutdown();
@@ -620,9 +1374,11 @@ impl GuestClient {
             channel.shutdown();
             return Err(ProtocolError::StaleGeneration);
         }
-        // 配对交付的凭据只对同一代次有效：宿主换代后即使碰巧复用秘密，
-        // 也不能把旧凭据当成新运行的授权。
-        if let Some(expected) = self.credential_generation
+        // 配对交付/刷新得到的凭据只对同一代次有效：宿主换代后即使碰巧
+        // 复用秘密，也不能把旧凭据当成新运行的授权。刷新路径刚拿到的新
+        // 秘密正是当前代次的，不需要再比旧代次。
+        if refreshed.is_none()
+            && let Some(expected) = self.credential_generation
             && accept.host_generation != expected
         {
             channel.shutdown();
@@ -637,7 +1393,19 @@ impl GuestClient {
                 channel.shutdown();
                 return Err(error);
             }
-            self.record = Some(record);
+            self.record = Some(record.clone());
+        }
+
+        if let Some(secret) = refreshed {
+            // 先落盘再返回会话：持久化失败时用户仍可以用旧路径配对，但不会
+            // 出现“界面显示已续期、重启后又回到旧凭据”的隐形状态。
+            self.run_secret = Some(secret);
+            self.credential_generation = Some(accept.host_generation);
+            if let Err(error) = self.persist_run_credential() {
+                channel.shutdown();
+                self.clear_run_credential();
+                return Err(error);
+            }
         }
 
         let heartbeat = HeartbeatPolicy::from_millis(
@@ -653,12 +1421,7 @@ impl GuestClient {
             session_id: accept.session_id,
             host_generation: accept.host_generation,
             local_machine_uuid: self.identity.machine_uuid(),
-            peer: self
-                .record
-                .as_ref()
-                .ok_or(ProtocolError::NotPaired)?
-                .host
-                .clone(),
+            peer: record.host.clone(),
             protocol: accept.protocol,
             capabilities: accept.capabilities,
             heartbeat,
@@ -769,6 +1532,65 @@ fn server_certificate_rejected(detail: &str) -> bool {
     detail.contains("invalid peer certificate")
 }
 
+/// 读取接受或拒绝帧。
+///
+/// 拒绝原因原样上浮（调用方需要区分撤销/冲突/拒绝与瞬时错误）；其他帧按
+/// 协议违规折叠。`RefreshPending` 的确认码只能存进调用方的临时槽位，
+/// **不进入错误**，避免它被日志或自动化证据带走。
+fn read_accept(
+    channel: &mut TlsChannel,
+    pending_confirmation: &mut Option<Zeroizing<String>>,
+) -> ProtocolResult<SessionAccept> {
+    match channel.recv::<HostFrame>()? {
+        HostFrame::SessionAccept(accept) => Ok(accept),
+        HostFrame::SessionDenied(SessionDenied { reason, .. }) => {
+            channel.shutdown();
+            Err(ProtocolError::Denied(reason))
+        }
+        HostFrame::RefreshPending(pending) => {
+            *pending_confirmation = Some(Zeroizing::new(pending.confirmation_code));
+            channel.shutdown();
+            Err(ProtocolError::RefreshApprovalPending {
+                request_id: pending.request_id,
+                expires_in_ms: pending.expires_in_ms,
+            })
+        }
+        other => {
+            channel.shutdown();
+            Err(ProtocolError::ProtocolViolation {
+                reason: match other {
+                    HostFrame::Close(_) => "host closed before session accept",
+                    _ => "unexpected frame during session open",
+                },
+            })
+        }
+    }
+}
+
+/// 续接尝试的终局错误：清掉一次性随机数，避免拿已作废的请求继续重试。
+///
+/// 网络错误、超时与 `busy` 不在此列：它们不改变批准，保留同一尝试随机数
+/// 才能在短暂断线后继续使用同一条用户批准。
+fn refresh_attempt_is_terminal(error: &ProtocolError) -> bool {
+    matches!(
+        error,
+        ProtocolError::Denied(DenialReason::RefreshRejected)
+            | ProtocolError::Denied(DenialReason::RefreshProofInvalid)
+            | ProtocolError::Denied(DenialReason::IdentityRevoked)
+            | ProtocolError::Denied(DenialReason::IdentityUnknown)
+            | ProtocolError::Denied(DenialReason::MachineIdentityMismatch)
+            | ProtocolError::Denied(DenialReason::StaleGeneration)
+            | ProtocolError::HostIdentityMismatch
+            | ProtocolError::MachineIdentityMismatch { .. }
+            | ProtocolError::IdentityUnknown
+            | ProtocolError::IdentityRevoked
+            | ProtocolError::StaleGeneration
+            | ProtocolError::NotPaired
+            | ProtocolError::GuestIdentityResetRequired { .. }
+            | ProtocolError::HostIdentityResetRequired { .. }
+    )
+}
+
 /// 把“首帧阶段的关闭/拒绝”折叠为稳定原因，便于工具区分可重试与需重新配对。
 fn map_first_response<T>(result: ProtocolResult<T>) -> ProtocolResult<T> {
     result.map_err(|error| match error {
@@ -786,6 +1608,12 @@ fn map_first_response<T>(result: ProtocolResult<T>) -> ProtocolResult<T> {
                 std::io::ErrorKind::WouldBlock
                     | std::io::ErrorKind::TimedOut
                     | std::io::ErrorKind::Interrupted
+                    // 连接层“暂时不可达”保留原始种类：上层据此重连；
+                    // 折叠成对端拒绝会让用户去做一次多余的重新配对。
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::NetworkDown
             ) =>
         {
             ProtocolError::PeerRejectedChannel

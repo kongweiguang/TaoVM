@@ -4,13 +4,17 @@
 //! 职责边界：只管理配对窗口、来宾注册表、撤销、宿主权威目标与运行绑定，
 //! 不执行来宾请求，不提供文件、剪贴板或命令接口。
 //!
-//! 授权模型（协议 3.2）：
+//! 授权模型（协议 3.3）：
 //! - 目标机器 UUID 由宿主配置，配对凭证只对这台机器有效；客户端自选 UUID
 //!   不会被登记。
 //! - 已持有运行秘密的连接必须证明它（Hello.run_proof）；首次配对的来宾还没有
 //!   这份秘密，因此配对阶段由一次性凭证的通道绑定证明承担授权，配对成功后
 //!   宿主在**同一条已认证通道**上把运行秘密密封交付给来宾。配对本身不开会话、
 //!   不传数据，仍受目标 UUID、无代次上报与注册表约束。
+//! - 3.3 起，已配对设备可以在旧运行秘密失效（宿主受控重启/换代）后，用
+//!   **持久身份签名的刷新证明**请求当前代次的运行秘密；没有持久计数/水位，
+//!   授权必须由本机用户对**单次活跃会话**显式批准（P12l），批准只在发起请求
+//!   的同一条连接上、来宾回执单次确认码后签发并被一次消费。
 //! - 运行代次只由宿主挑战/接受提供，来宾不上报；宿主不保存由客户端声明的
 //!   代次下界，因此不存在“上报 u64::MAX 永久锁死”的路径。
 //! - 持久注册表只保存持久机器身份；同机轮换写撤销表，注册表加载失败关闭。
@@ -30,11 +34,13 @@ use crate::application::{
     DataHandler, ObserverHandler, SessionDataContext, SessionObserver, validate_application_payload,
 };
 use crate::capability::{CapabilityOffer, CapabilitySet};
-use crate::crypto::{RunSecret, from_hex, random_nonce, run_proof, to_hex, verify_run_proof};
+use crate::crypto::{
+    RefreshCredentialKey, RunSecret, from_hex, random_nonce, run_proof, to_hex, verify_run_proof,
+};
 use crate::error::{CloseReason, DenialReason, ProtocolError, ProtocolResult};
 use crate::identity::{
     CertificateFacts, Fingerprint, Identity, IdentityRole, MachineIdentity, PeerIdentity,
-    load_or_create_identity,
+    load_or_create_identity, verify_refresh_proof,
 };
 use crate::pairing::{
     PairingBook, PairingToken, PairingTranscript, PairingTranscriptInput, PairingWindowInfo,
@@ -47,8 +53,8 @@ use crate::transport::TlsChannel;
 use crate::version::{ProtocolRange, ProtocolVersion};
 use crate::wire::{
     Close, DataFrame, GuestFrame, Hello, HostFrame, Intent, PairingProof, PairingReceipt, Pong,
-    RunCredential, RunProofTranscript, SessionAccept, SessionDenied, unix_ms_now,
-    validate_generation,
+    RefreshGrantTranscript, RefreshPending, RefreshProofTranscript, RunCredential,
+    RunProofTranscript, SessionAccept, SessionDenied, unix_ms_now, validate_generation,
 };
 
 /// 宿主注册表在安全存储中的槽位。
@@ -399,10 +405,531 @@ impl PeerResolver for HostPeerResolver {
     }
 }
 
+/// 续接请求的展示视图（不含任何凭据）。
+///
+/// 互通页用它让用户看清“哪台已配对设备、请求接入哪一次运行”，并与来宾
+/// 屏幕上的临时确认码对照；`approved` 表示已经允许、正在等待设备重试接入。
+#[derive(Clone, PartialEq, Eq)]
+pub struct RefreshRequestView {
+    /// 请求标识（批准/拒绝时回传）。
+    pub request_id: Uuid,
+    /// 请求接入的已配对设备。
+    pub guest: PeerIdentity,
+    /// 当前受控运行代次。
+    pub host_generation: u64,
+    /// 请求时间（Unix 毫秒）。
+    pub requested_at_unix_ms: u64,
+    /// 当前阶段（待批或已批准）的绝对到期时间（Unix 毫秒）。
+    ///
+    /// 界面用它与当前时间相减得到真实倒计时，而不是展示一份快照常量。
+    pub expires_at_unix_ms: u64,
+    /// 本机用户是否已经批准（等待设备重试接入）。
+    pub approved: bool,
+    /// 发起请求的来宾进程是否已在**同一条活跃会话**上回执本次单次确认码。
+    ///
+    /// 只有为 `true` 时才允许本机用户批准；界面必须如实显示等待确认，
+    /// 不能把“持有长期密钥”当成足以自动放行。
+    pub confirmed: bool,
+    /// 来宾与宿主对照用的临时单次会话确认码（6 位数字）。
+    ///
+    /// 只存在于发起请求的来宾进程内存、宿主内存与用户可见界面/交互终端；
+    /// 不是授权凭证，不得进入文件、事件、日志或自动化证据。
+    pub confirmation_code: String,
+}
+
+impl std::fmt::Debug for RefreshRequestView {
+    /// 确认码固定打码，避免调试输出把它带进日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefreshRequestView")
+            .field("request_id", &self.request_id)
+            .field("guest", &self.guest)
+            .field("host_generation", &self.host_generation)
+            .field("requested_at_unix_ms", &self.requested_at_unix_ms)
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field("approved", &self.approved)
+            .field("confirmed", &self.confirmed)
+            .field("confirmation_code", &"«redacted»")
+            .finish()
+    }
+}
+
+/// 续接批准操作失败：请求不存在、已过期、已被消费或已批准（不能重新请求）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshApprovalError {
+    /// 没有匹配的待批请求，或该请求已经批准。
+    Unknown,
+}
+
+impl std::fmt::Display for RefreshApprovalError {
+    /// 只输出固定原因，不包含请求内容。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("refresh request is unknown, expired, or already approved")
+    }
+}
+
+impl std::error::Error for RefreshApprovalError {}
+
+/// 待批请求的有效期（用户需要在这个时间内看到并操作）。
+///
+/// 公开为毫秒常量：代理轮询间隔与界面倒计时必须有可测上界，配置校验直接
+/// 引用这个常量，避免轮询间隔被配到与有效期相等导致批准永远来不及兑换。
+pub const REFRESH_PENDING_TTL_MS: u64 = 180_000;
+/// 批准后的独立有效期；与待批窗口解耦，批准不会因为待批到期而消失。
+pub const REFRESH_APPROVAL_TTL_MS: u64 = 60_000;
+/// 单个续接会话从发起到硬清理的总上界：待批 + 两段批准窗口。
+///
+/// 无论用户重复批准或设备断线重连，单条请求都不会超过这个单调时间上界；
+/// 到期后 `prune` 必然删除请求，挂起连接也随之关闭。
+pub const REFRESH_SESSION_MAX_MS: u64 = REFRESH_PENDING_TTL_MS + 2 * REFRESH_APPROVAL_TTL_MS;
+/// 等待来宾在同一连接上回执确认码的上限。
+const REFRESH_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// 等待批准/拒绝期间检查停止、撤销与批准状态的轮询切片。
+///
+/// 100ms 让停止、撤销与界面决定都能在一个可测的短上界内生效，同时不会
+/// 把等待批准变成忙轮询。
+const REFRESH_WAIT_SLICE: Duration = Duration::from_millis(100);
+const REFRESH_PENDING_TTL: Duration = Duration::from_millis(REFRESH_PENDING_TTL_MS);
+const REFRESH_APPROVAL_TTL: Duration = Duration::from_millis(REFRESH_APPROVAL_TTL_MS);
+/// 拒绝后向同一请求回送终局原因的有效期。
+const REFRESH_REJECTED_TTL: Duration = Duration::from_secs(60);
+
+/// 一条待批或已批准的续接请求。
+#[derive(Debug, Clone)]
+struct RefreshRequest {
+    request_id: Uuid,
+    guest: PeerIdentity,
+    host_generation: u64,
+    /// 发起这条请求的连接实例；批准与确认只属于这条活跃会话。
+    ///
+    /// 另一个进程/新连接即使拿到同一身份与尝试随机数，也只能得到冲突，
+    /// 不能冒领为这条会话给出的批准。
+    owner: Uuid,
+    /// 本次尝试的随机标识；防止把一个批准用给另一份证明。
+    attempt_nonce: String,
+    /// 来宾与宿主用户对照的单次会话确认码；不写文件、日志或事件。
+    confirmation_code: String,
+    /// 发起请求的来宾进程是否已在同一连接上回执确认码。
+    confirmed: bool,
+    requested_at_unix_ms: u64,
+    /// 当前阶段（待批/已批准）的截止时间；批准时延长到批准结束。
+    expires_at: Instant,
+    approved_until: Option<Instant>,
+    /// 单条请求的绝对硬上界；任何批准都不能把会话等待延长超过它。
+    hard_deadline: Instant,
+}
+
+/// 被拒绝的请求：只保留固定窗口，用来给同一请求回送终局原因。
+#[derive(Debug, Clone)]
+struct RejectedRefresh {
+    request_id: Uuid,
+    fingerprint: Fingerprint,
+    until: Instant,
+}
+
+/// 一次续接请求的判定结果。
+#[derive(Clone, PartialEq, Eq)]
+enum RefreshResolution {
+    /// 用户已批准且请求被本次消费。
+    Approved { request_id: Uuid },
+    /// 等待用户批准（或批准已过期，可重新批准）。
+    Pending {
+        request_id: Uuid,
+        expires_in_ms: u64,
+        confirmation_code: String,
+    },
+    /// 另一条请求正占用这台来宾；不覆盖已有批准。
+    Conflict { retry_after_ms: u64 },
+    /// 用户拒绝了这条请求。
+    Rejected,
+}
+
+impl fmt::Debug for RefreshResolution {
+    /// 确认码不进入调试输出。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Approved { request_id } => formatter
+                .debug_struct("Approved")
+                .field("request_id", request_id)
+                .finish(),
+            Self::Pending {
+                request_id,
+                expires_in_ms,
+                ..
+            } => formatter
+                .debug_struct("Pending")
+                .field("request_id", request_id)
+                .field("expires_in_ms", expires_in_ms)
+                .field("confirmation_code", &"«redacted»")
+                .finish(),
+            Self::Conflict { retry_after_ms } => formatter
+                .debug_struct("Conflict")
+                .field("retry_after_ms", retry_after_ms)
+                .finish(),
+            Self::Rejected => formatter.write_str("Rejected"),
+        }
+    }
+}
+
+/// 生成 6 位临时确认码。
+///
+/// 用系统随机源并按十进制取模，只用于人工对照；它不是授权材料，也不保存。
+fn fresh_confirmation_code() -> ProtocolResult<String> {
+    let nonce = random_nonce()?;
+    let value = u32::from_be_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]) % 1_000_000;
+    Ok(format!("{value:06}"))
+}
+
+/// 宿主内存中的续接批准状态。
+///
+/// 为什么是内存而不是持久水位：授权决定必须由本机用户对**这一条请求**做出，
+/// 不能靠来宾自行递增的计数器；内存状态随通道停止/代次终止一起消失，正好
+/// 满足“离线/接管/超时后作废”。
+#[derive(Debug)]
+struct RefreshBook {
+    request: Option<RefreshRequest>,
+    rejected: Option<RejectedRefresh>,
+    pending_ttl: Duration,
+    approval_ttl: Duration,
+}
+
+impl RefreshBook {
+    /// 用默认有效期创建。
+    fn new(pending_ttl: Duration, approval_ttl: Duration) -> Self {
+        Self {
+            request: None,
+            rejected: None,
+            pending_ttl,
+            approval_ttl,
+        }
+    }
+
+    /// 清理过期条目。
+    ///
+    /// 批准到期不等于请求到期：批准失效后回到“待批”，并给用户一个新的待批
+    /// 窗口，但任何阶段都不越过 `hard_deadline`；到达硬上界必然删除请求，
+    /// 使单条请求的清理时间有可测上界。
+    fn prune(&mut self, now: Instant) {
+        if let Some(request) = self.request.as_mut() {
+            if now >= request.hard_deadline {
+                self.request = None;
+            } else {
+                if request.approved_until.is_some_and(|until| now >= until) {
+                    request.approved_until = None;
+                    request.expires_at = (now + self.pending_ttl).min(request.hard_deadline);
+                }
+                if now >= request.expires_at {
+                    self.request = None;
+                }
+            }
+        }
+        if self
+            .rejected
+            .as_ref()
+            .is_some_and(|rejected| now >= rejected.until)
+        {
+            self.rejected = None;
+        }
+    }
+
+    /// 当前展示视图；已批准时给出批准剩余时间。
+    fn view(&mut self, now: Instant) -> Option<RefreshRequestView> {
+        self.prune(now);
+        let request = self.request.as_ref()?;
+        let (expires_at, approved) = match request.approved_until {
+            Some(until) if now < until => (until, true),
+            _ => (request.expires_at, false),
+        };
+        Some(RefreshRequestView {
+            request_id: request.request_id,
+            guest: request.guest.clone(),
+            host_generation: request.host_generation,
+            requested_at_unix_ms: request.requested_at_unix_ms,
+            expires_at_unix_ms: unix_ms_now()
+                .saturating_add(duration_ms(expires_at.saturating_duration_since(now))),
+            approved,
+            confirmed: request.confirmed,
+            confirmation_code: request.confirmation_code.clone(),
+        })
+    }
+
+    /// 批准指定请求；只对当前这一条有效，并延长请求寿命到批准结束。
+    ///
+    /// 只有发起请求的来宾进程已在同一连接回执确认码（`confirmed`）后才允许
+    /// 批准：长期密钥只能证明设备身份，不能单独构成本次接入的授权。
+    fn approve(&mut self, now: Instant, request_id: Uuid) -> Result<(), RefreshApprovalError> {
+        self.prune(now);
+        let Some(request) = self.request.as_mut() else {
+            return Err(RefreshApprovalError::Unknown);
+        };
+        if request.request_id != request_id || !request.confirmed {
+            return Err(RefreshApprovalError::Unknown);
+        }
+        let until = (now + self.approval_ttl).min(request.hard_deadline);
+        if until <= now {
+            return Err(RefreshApprovalError::Unknown);
+        }
+        request.approved_until = Some(until);
+        request.expires_at = request.expires_at.max(until);
+        Ok(())
+    }
+
+    /// 清除当前**未批准**的请求（界面的“重新请求”）。
+    ///
+    /// 已批准的请求不能被清除：它正在被设备兑换，清除会制造“界面说允许、
+    /// 设备却拿不到”的竞态。此时返回 `Unknown`，由界面如实显示。
+    fn restart(&mut self, now: Instant, request_id: Uuid) -> Result<(), RefreshApprovalError> {
+        self.prune(now);
+        let Some(request) = self.request.as_ref() else {
+            return Err(RefreshApprovalError::Unknown);
+        };
+        if request.request_id != request_id || request.approved_until.is_some() {
+            return Err(RefreshApprovalError::Unknown);
+        }
+        self.request = None;
+        Ok(())
+    }
+
+    /// 拒绝指定请求；对该请求终局，设备需要重新发起。
+    fn reject(&mut self, now: Instant, request_id: Uuid) -> Result<(), RefreshApprovalError> {
+        self.prune(now);
+        let Some(request) = self.request.as_ref() else {
+            return Err(RefreshApprovalError::Unknown);
+        };
+        if request.request_id != request_id {
+            return Err(RefreshApprovalError::Unknown);
+        }
+        let rejected = RejectedRefresh {
+            request_id,
+            fingerprint: request.guest.fingerprint.clone(),
+            until: now + REFRESH_REJECTED_TTL,
+        };
+        self.request = None;
+        self.rejected = Some(rejected);
+        Ok(())
+    }
+
+    /// 判定一次续接证明，并在批准时原子消费批准。
+    ///
+    /// 关键约束：只要有一条**未被撤销**的请求在，任何不匹配的尝试（其他实例、
+    /// 旧请求、无请求标识）都得到 `Conflict`，而不是替换请求。否则同密钥克隆
+    /// 每次连接都会覆盖真机已获得的批准。
+    fn resolve(
+        &mut self,
+        now: Instant,
+        guest: &PeerIdentity,
+        host_generation: u64,
+        attempt_nonce: &str,
+        request_id: Option<Uuid>,
+        owner: Uuid,
+    ) -> ProtocolResult<RefreshResolution> {
+        self.prune(now);
+        if let (Some(rejected), Some(requested)) = (&self.rejected, request_id)
+            && rejected.request_id == requested
+            && rejected.fingerprint == guest.fingerprint
+            && now < rejected.until
+        {
+            return Ok(RefreshResolution::Rejected);
+        }
+        if let Some(request) = self.request.as_mut() {
+            if request.owner == owner
+                && request_id == Some(request.request_id)
+                && request.guest == *guest
+                && request.host_generation == host_generation
+                && request.attempt_nonce == attempt_nonce
+            {
+                if let Some(until) = request.approved_until
+                    && now < until
+                {
+                    let request_id = request.request_id;
+                    // 消费批准：同一个批准只能用一次。
+                    self.request = None;
+                    return Ok(RefreshResolution::Approved { request_id });
+                }
+                return Ok(RefreshResolution::Pending {
+                    request_id: request.request_id,
+                    expires_in_ms: duration_ms(request.expires_at.saturating_duration_since(now)),
+                    confirmation_code: request.confirmation_code.clone(),
+                });
+            }
+            // 其他连接/进程（即使持有同一长期密钥）只能得到冲突，不能覆盖
+            // 当前活跃会话的待批请求或已获批请求。
+            return Ok(RefreshResolution::Conflict {
+                retry_after_ms: duration_ms(request.expires_at.saturating_duration_since(now)),
+            });
+        }
+        // 没有活动请求：为这条连接新建一条待批请求。
+        let request_id = Uuid::new_v4();
+        let confirmation_code = fresh_confirmation_code()?;
+        self.request = Some(RefreshRequest {
+            request_id,
+            guest: guest.clone(),
+            host_generation,
+            owner,
+            attempt_nonce: attempt_nonce.to_owned(),
+            confirmation_code: confirmation_code.clone(),
+            confirmed: false,
+            requested_at_unix_ms: unix_ms_now(),
+            expires_at: now + self.pending_ttl,
+            approved_until: None,
+            hard_deadline: now + self.pending_ttl + self.approval_ttl * 2,
+        });
+        Ok(RefreshResolution::Pending {
+            request_id,
+            expires_in_ms: duration_ms(self.pending_ttl),
+            confirmation_code,
+        })
+    }
+
+    /// 一次等待循环看到的状态；确认与批准都只对当前连接实例有效。
+    fn decision(&mut self, now: Instant, request_id: Uuid, owner: Uuid) -> RefreshWait {
+        self.prune(now);
+        if let Some(rejected) = &self.rejected
+            && rejected.request_id == request_id
+            && now < rejected.until
+        {
+            return RefreshWait::Rejected;
+        }
+        let Some(request) = self.request.as_ref() else {
+            return RefreshWait::Gone;
+        };
+        if request.request_id != request_id || request.owner != owner {
+            return RefreshWait::Gone;
+        }
+        if request.approved_until.is_some_and(|until| now < until) {
+            return RefreshWait::Approved;
+        }
+        if request.confirmed {
+            RefreshWait::Waiting
+        } else {
+            RefreshWait::Gone
+        }
+    }
+
+    /// 原子取走并消费已经生效的批准；返回 `true` 表示本次连接可以签发凭据。
+    fn take_approved(&mut self, now: Instant, request_id: Uuid, owner: Uuid) -> bool {
+        self.prune(now);
+        let Some(request) = self.request.as_ref() else {
+            return false;
+        };
+        if request.request_id != request_id
+            || request.owner != owner
+            || !request.confirmed
+            || request.approved_until.is_none_or(|until| now >= until)
+        {
+            return false;
+        }
+        self.request = None;
+        true
+    }
+
+    /// 来宾在当前活跃连接上回执单次确认码；只接受与请求完全匹配的一次。
+    #[allow(clippy::too_many_arguments)]
+    fn confirm(
+        &mut self,
+        now: Instant,
+        request_id: Uuid,
+        owner: Uuid,
+        guest: &PeerIdentity,
+        host_generation: u64,
+        attempt_nonce: &str,
+        code: &str,
+    ) -> Result<(), RefreshApprovalError> {
+        self.prune(now);
+        let Some(request) = self.request.as_mut() else {
+            return Err(RefreshApprovalError::Unknown);
+        };
+        if request.request_id != request_id
+            || request.owner != owner
+            || request.guest != *guest
+            || request.host_generation != host_generation
+            || request.attempt_nonce != attempt_nonce
+            || !constant_time_code_eq(&request.confirmation_code, code)
+        {
+            return Err(RefreshApprovalError::Unknown);
+        }
+        request.confirmed = true;
+        Ok(())
+    }
+
+    /// 连接结束时释放它名下的待批/已批请求：审批不能留给后续连接冒领。
+    fn release_owner(&mut self, owner: Uuid) {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|request| request.owner == owner)
+        {
+            self.request = None;
+        }
+    }
+
+    /// 清除某台来宾的待批/已批/拒绝记录。
+    fn clear_for(&mut self, fingerprint: &Fingerprint) {
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|request| &request.guest.fingerprint == fingerprint)
+        {
+            self.request = None;
+        }
+        if self
+            .rejected
+            .as_ref()
+            .is_some_and(|rejected| &rejected.fingerprint == fingerprint)
+        {
+            self.rejected = None;
+        }
+    }
+}
+
+/// 等待循环中观察到的决定状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshWait {
+    /// 已确认但用户尚未允许/拒绝。
+    Waiting,
+    /// 用户已允许且仍在有效期内。
+    Approved,
+    /// 用户已拒绝。
+    Rejected,
+    /// 过期、被清除或不再属于当前连接。
+    Gone,
+}
+
+/// 常量时间比较 6 位单次确认码，避免把逐字节提前返回带进验证路径。
+fn constant_time_code_eq(expected: &str, received: &str) -> bool {
+    let expected = expected.as_bytes();
+    let received = received.as_bytes();
+    if expected.len() != received.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(received) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+/// 连接持有的续接会话守卫：任何退出路径都会释放该连接名下的请求。
+///
+/// 放弃未消费的批准是刻意的：批准绑定单次活跃会话，连接结束后不能由
+/// 另一个进程/新连接接手。
+struct RefreshSessionGuard {
+    shared: Arc<HostShared>,
+    owner: Uuid,
+}
+
+impl Drop for RefreshSessionGuard {
+    /// 连接结束即按 owner 清理，不留下无主批准。
+    fn drop(&mut self) {
+        lock(&self.shared.refresh).release_owner(self.owner);
+    }
+}
 /// 宿主内部共享状态。
 struct HostShared {
     registry: Mutex<HostRegistry>,
     pairing: Mutex<PairingBook>,
+    /// 待批/已批的续接请求；只存内存，随通道停止一起消失。
+    refresh: Mutex<RefreshBook>,
     store: Mutex<Box<dyn SecureStore>>,
     policy: ChannelPolicy,
     active_connections: AtomicUsize,
@@ -547,6 +1074,7 @@ impl HostAuthority {
         let shared = Arc::new(HostShared {
             registry: Mutex::new(registry),
             pairing: Mutex::new(PairingBook::new()),
+            refresh: Mutex::new(RefreshBook::new(REFRESH_PENDING_TTL, REFRESH_APPROVAL_TTL)),
             store: Mutex::new(store),
             policy,
             active_connections: AtomicUsize::new(0),
@@ -572,6 +1100,19 @@ impl HostAuthority {
         capabilities.validate_shape()?;
         self.capabilities = capabilities;
         Ok(self)
+    }
+
+    /// 只给测试使用：缩短续接待批/批准的有效期，避免用例等待分钟级窗口。
+    ///
+    /// 生产路径不暴露该入口，避免把“长窗口批准”变成可配置项。
+    #[doc(hidden)]
+    pub fn with_refresh_ttls(self, pending: Duration, approval: Duration) -> Self {
+        {
+            let mut book = lock(&self.shared.refresh);
+            book.pending_ttl = pending;
+            book.approval_ttl = approval;
+        }
+        self
     }
 
     /// 宿主身份。
@@ -643,6 +1184,9 @@ impl HostAuthority {
         if report.was_paired {
             self.shared.revocation_epoch.fetch_add(1, Ordering::SeqCst);
         }
+        drop(guard);
+        // 撤销后待批/已批的续接立即作废：旧请求不能在被撤销的身份上复活。
+        self.clear_refresh_requests(fingerprint);
         Ok(report)
     }
 
@@ -790,6 +1334,75 @@ impl HostAuthority {
         Ok(record)
     }
 
+    /// 当前待批/已批的续接请求（供互通页展示）。
+    ///
+    /// 只暴露请求标识、已配对设备身份与有效期；不含任何凭据或转录材料。
+    pub fn pending_refresh(&self) -> Option<RefreshRequestView> {
+        lock(&self.shared.refresh).view(Instant::now())
+    }
+
+    /// 批准当前一条续接请求（只能由本机用户在互通页显式操作）。
+    ///
+    /// 批准只对目标机器、已配对身份、当前受控代次与这条已由来宾当前连接
+    /// 回执确认码的活跃请求有效；有效期短，且只能被一次续接消费。控制面/CLI
+    /// 不暴露该入口，避免隐式代批。
+    pub fn approve_refresh(&self, request_id: Uuid) -> Result<(), RefreshApprovalError> {
+        lock(&self.shared.refresh).approve(Instant::now(), request_id)
+    }
+
+    /// 拒绝当前一条续接请求。拒绝对该请求是终局的，设备需重新发起新的请求。
+    pub fn reject_refresh(&self, request_id: Uuid) -> Result<(), RefreshApprovalError> {
+        lock(&self.shared.refresh).reject(Instant::now(), request_id)
+    }
+
+    /// 清除当前**未批准**的请求，让设备按自己的退避重新发起（界面的“重新请求”）。
+    ///
+    /// 已批准的请求不能被清除：它正在被设备兑换，清除会制造“界面说允许、
+    /// 设备却拿不到”的竞态。
+    pub fn restart_refresh_request(&self, request_id: Uuid) -> Result<(), RefreshApprovalError> {
+        lock(&self.shared.refresh).restart(Instant::now(), request_id)
+    }
+
+    /// 清掉某台来宾的续接请求与拒绝记录（正常连接/配对/撤销后调用）。
+    fn clear_refresh_requests(&self, fingerprint: &Fingerprint) {
+        lock(&self.shared.refresh).clear_for(fingerprint);
+    }
+
+    /// 交付一次已批准的续接：密封**当前**代次的运行秘密。
+    ///
+    /// 批准已在 `resolve` 中原子消费；这里只做密封。传入的会话事实全部来自
+    /// 本次已认证连接，不接受请求方自报。参数即密封转录的字段，拆结构体只会
+    /// 在唯一调用点增加中转；局部放行参数数量检查。
+    #[allow(clippy::too_many_arguments)]
+    fn seal_refresh_credential(
+        &self,
+        session_id: Uuid,
+        peer: &PeerIdentity,
+        exporter: &[u8; 32],
+        client_nonce: &str,
+        attempt_nonce: &str,
+        request_id: Uuid,
+        capabilities: &[String],
+    ) -> ProtocolResult<RunCredential> {
+        let key = RefreshCredentialKey::derive(exporter)?;
+        let grant = RefreshGrantTranscript::new(
+            session_id,
+            self.identity.peer_identity(),
+            peer.clone(),
+            self.run_generation,
+            client_nonce,
+            attempt_nonce,
+            request_id,
+            capabilities,
+        );
+        let sealed = key.seal(&grant.to_bytes()?, &self.run_secret)?;
+        Ok(RunCredential {
+            host_generation: self.run_generation,
+            nonce: sealed.nonce_hex(),
+            ciphertext: sealed.ciphertext_hex(),
+        })
+    }
+
     /// 处理一条已接受的 TCP 连接。
     pub fn serve(
         &self,
@@ -892,9 +1505,9 @@ impl HostAuthority {
             if !verify_run_proof(&expected, &received) {
                 return self.deny(&mut channel, DenialReason::RunBindingMismatch);
             }
-        } else if hello.intent != Intent::Pair {
+        } else if hello.intent == Intent::Connect && hello.refresh.is_none() {
             // `Hello::validate` 已拒绝这种组合；保留这道分支，避免将来
-            // 放宽输入校验时静默接受一个没有运行证明的会话。
+            // 放宽输入校验时静默接受一个没有任何证明的会话。
             return self.deny(&mut channel, DenialReason::RunBindingMismatch);
         }
 
@@ -928,7 +1541,9 @@ impl HostAuthority {
             crate::wire::Intent::Connect => self.handle_connect(
                 &mut channel,
                 &mut tracker,
+                &hello,
                 &facts,
+                &exporter,
                 protocol,
                 capabilities,
                 stop,
@@ -949,6 +1564,211 @@ impl HostAuthority {
         }));
         channel.close_after_rejection();
         Err(ProtocolError::Denied(reason))
+    }
+
+    /// 等发起续接请求的同一连接回执单次确认码，并等待本机用户批准/拒绝。
+    ///
+    /// 批准只绑定这条活跃会话：连接一结束（超时、关闭、被替换、重新请求）
+    /// 请求就由守卫释放，后续连接不能接手未消费的批准。确认值只在来宾进程
+    /// 内存与用户可见终端/界面上出现；这里只做常量时间比对，不把它写进日志。
+    /// 等待分 100ms 切片，既能及时响应停止/撤销/用户操作，又使等待有明确
+    /// 上界：确认最多 5 秒，之后到待批/批准的硬上界（`REFRESH_SESSION_MAX_MS`）。
+    #[allow(clippy::too_many_arguments)]
+    fn await_refresh_session(
+        &self,
+        channel: &mut TlsChannel,
+        record: &PairedGuestRecord,
+        request_id: Uuid,
+        owner: Uuid,
+        confirmation_code: &str,
+        attempt_nonce: &str,
+        stop: &AtomicBool,
+    ) -> ProtocolResult<()> {
+        let confirm_deadline = Instant::now() + REFRESH_CONFIRM_TIMEOUT;
+        loop {
+            self.refresh_wait_check(channel, record, stop)?;
+            if Instant::now() >= confirm_deadline {
+                channel.shutdown();
+                return Err(ProtocolError::Timeout {
+                    stage: "refresh_confirm",
+                });
+            }
+            channel.set_io_timeout(REFRESH_WAIT_SLICE)?;
+            match channel.recv::<GuestFrame>() {
+                Ok(GuestFrame::RefreshConfirm(confirm)) => {
+                    if confirm.validate().is_err()
+                        || !constant_time_code_eq(confirmation_code, &confirm.confirmation_code)
+                    {
+                        return self.deny(channel, DenialReason::MalformedRequest);
+                    }
+                    let now = Instant::now();
+                    let accepted = {
+                        lock(&self.shared.refresh).confirm(
+                            now,
+                            request_id,
+                            owner,
+                            &record.guest,
+                            self.run_generation,
+                            attempt_nonce,
+                            &confirm.confirmation_code,
+                        )
+                    };
+                    match accepted {
+                        Ok(()) => break,
+                        Err(_) => {
+                            // 确认码不匹配或请求已不存在：不泄露内部状态；若恰好是
+                            // 已撤销/已停止/用户已拒绝，明确回送对应终局原因。
+                            self.refresh_wait_check(channel, record, stop)?;
+                            let wait = lock(&self.shared.refresh).decision(
+                                Instant::now(),
+                                request_id,
+                                owner,
+                            );
+                            if wait == RefreshWait::Rejected {
+                                let _ = channel.send(&HostFrame::SessionDenied(SessionDenied {
+                                    reason: DenialReason::RefreshRejected,
+                                    retry_after_ms: None,
+                                }));
+                                channel.close_after_rejection();
+                                return Err(ProtocolError::Denied(DenialReason::RefreshRejected));
+                            }
+                            return self.deny(channel, DenialReason::MalformedRequest);
+                        }
+                    }
+                }
+                Ok(_) => return self.deny(channel, DenialReason::MalformedRequest),
+                Err(ProtocolError::Timeout { .. }) => continue,
+                Err(error) => {
+                    channel.shutdown();
+                    return Err(error);
+                }
+            }
+        }
+
+        // 确认已回执：等待本机用户决定。切片读取同时发现来宾提前关闭或发送
+        // 意外帧，避免一个失联连接长时间占着请求。批准生效后不主动提前写
+        // 接受帧，而是等来宾下一次同连接回执（轮询）到达时立即返回，让接受帧
+        // 落在来宾正读取的短窗口内，不受代理睡眠时长影响。
+        loop {
+            self.refresh_wait_check(channel, record, stop)?;
+            let now = Instant::now();
+            let decision = { lock(&self.shared.refresh).decision(now, request_id, owner) };
+            match decision {
+                RefreshWait::Waiting | RefreshWait::Approved => {}
+                RefreshWait::Rejected => {
+                    let _ = channel.send(&HostFrame::SessionDenied(SessionDenied {
+                        reason: DenialReason::RefreshRejected,
+                        retry_after_ms: None,
+                    }));
+                    channel.close_after_rejection();
+                    return Err(ProtocolError::Denied(DenialReason::RefreshRejected));
+                }
+                RefreshWait::Gone => {
+                    // 过期、重新请求、撤销或硬上界：关闭连接，不签发凭据。
+                    channel.shutdown();
+                    return Err(ProtocolError::Timeout {
+                        stage: "refresh_decision",
+                    });
+                }
+            }
+            channel.set_io_timeout(REFRESH_WAIT_SLICE)?;
+            match channel.recv::<GuestFrame>() {
+                Ok(GuestFrame::RefreshConfirm(confirm)) => {
+                    if confirm.validate().is_err()
+                        || !constant_time_code_eq(confirmation_code, &confirm.confirmation_code)
+                    {
+                        return self.deny(channel, DenialReason::MalformedRequest);
+                    }
+                    let now = Instant::now();
+                    let confirmed = {
+                        lock(&self.shared.refresh).confirm(
+                            now,
+                            request_id,
+                            owner,
+                            &record.guest,
+                            self.run_generation,
+                            attempt_nonce,
+                            &confirm.confirmation_code,
+                        )
+                    };
+                    if confirmed.is_err() {
+                        // 请求已被拒绝/过期/撤销：回到循环顶部按真实决定处理；
+                        // 不把已拒绝的请求误报为协议损坏。
+                        continue;
+                    }
+                    let decision = lock(&self.shared.refresh).decision(now, request_id, owner);
+                    match decision {
+                        RefreshWait::Approved => {
+                            let taken = lock(&self.shared.refresh).take_approved(
+                                Instant::now(),
+                                request_id,
+                                owner,
+                            );
+                            if taken {
+                                return Ok(());
+                            }
+                            channel.shutdown();
+                            return Err(ProtocolError::Timeout {
+                                stage: "refresh_decision",
+                            });
+                        }
+                        RefreshWait::Rejected => {
+                            let _ = channel.send(&HostFrame::SessionDenied(SessionDenied {
+                                reason: DenialReason::RefreshRejected,
+                                retry_after_ms: None,
+                            }));
+                            channel.close_after_rejection();
+                            return Err(ProtocolError::Denied(DenialReason::RefreshRejected));
+                        }
+                        RefreshWait::Gone => {
+                            channel.shutdown();
+                            return Err(ProtocolError::Timeout {
+                                stage: "refresh_decision",
+                            });
+                        }
+                        RefreshWait::Waiting => {}
+                    }
+                }
+                Ok(GuestFrame::Close(close)) => {
+                    let _ = channel.send(&HostFrame::Close(Close {
+                        reason: close.reason,
+                    }));
+                    channel.shutdown();
+                    return Err(ProtocolError::Closed(close.reason));
+                }
+                Ok(_) => return self.deny(channel, DenialReason::MalformedRequest),
+                Err(ProtocolError::Timeout { .. }) => {}
+                Err(error) => {
+                    channel.shutdown();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// 等待续接决定期间的停止/撤销检查：与活动会话使用同一套判据。
+    fn refresh_wait_check(
+        &self,
+        channel: &mut TlsChannel,
+        record: &PairedGuestRecord,
+        stop: &AtomicBool,
+    ) -> ProtocolResult<()> {
+        if stop.load(Ordering::Relaxed) {
+            let _ = channel.send(&HostFrame::Close(Close {
+                reason: CloseReason::ServerShutdown,
+            }));
+            channel.shutdown();
+            return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
+        }
+        if self.is_revoked(&record.guest.fingerprint) {
+            let _ = channel.send(&HostFrame::SessionDenied(SessionDenied {
+                reason: DenialReason::IdentityRevoked,
+                retry_after_ms: None,
+            }));
+            channel.close_after_rejection();
+            return Err(ProtocolError::Denied(DenialReason::IdentityRevoked));
+        }
+        Ok(())
     }
 
     /// 完成配对握手。
@@ -1115,6 +1935,8 @@ impl HostAuthority {
                 committed_at_unix_ms: unix_ms_now(),
             },
         ))?;
+        // 新配对已完成旧请求不再有意义；同一身份重新配对应从干净状态开始。
+        self.clear_refresh_requests(&peer.fingerprint);
         tracker.transition(Phase::Closing)?;
         tracker.transition(Phase::Closed)?;
         channel.shutdown();
@@ -1139,7 +1961,9 @@ impl HostAuthority {
         &self,
         channel: &mut TlsChannel,
         tracker: &mut PhaseTracker,
+        hello: &Hello,
         facts: &CertificateFacts,
+        exporter: &[u8; 32],
         protocol: ProtocolVersion,
         capabilities: CapabilitySet,
         stop: Arc<AtomicBool>,
@@ -1168,6 +1992,100 @@ impl HostAuthority {
         }
 
         let session_id = Uuid::new_v4();
+        // 续接路径（P12j）：先验证持久身份签名与一次性尝试随机数，再交给
+        // **本机用户批准**。没有批准时只返回请求标识并关闭，绝不签发凭据；
+        // 批准被原子消费后才密封当前代次的运行秘密。普通 Connect 的
+        // 同代次运行证明仍直接放行，不需要批准。
+        let approved = match &hello.refresh {
+            None => None,
+            Some(proof) => {
+                let certificate = channel.peer_certificate()?;
+                let transcript = RefreshProofTranscript {
+                    intent: Intent::Connect,
+                    machine_uuid: facts.machine_uuid,
+                    client_nonce: hello.client_nonce.clone(),
+                    exporter: to_hex(exporter),
+                    attempt_nonce: proof.attempt_nonce.clone(),
+                    request_id: proof.request_id,
+                };
+                let signature = from_hex(&proof.signature)?;
+                if !verify_refresh_proof(&certificate, &transcript.to_bytes()?, &signature) {
+                    return self.deny(channel, DenialReason::RefreshProofInvalid);
+                }
+                let decision = {
+                    let mut book = lock(&self.shared.refresh);
+                    let owner = Uuid::new_v4();
+                    let resolved = book.resolve(
+                        Instant::now(),
+                        &record.guest,
+                        self.run_generation,
+                        &proof.attempt_nonce,
+                        proof.request_id,
+                        owner,
+                    )?;
+                    (owner, resolved)
+                };
+                let (owner, decision) = decision;
+                match decision {
+                    RefreshResolution::Rejected => {
+                        return self.deny(channel, DenialReason::RefreshRejected);
+                    }
+                    RefreshResolution::Conflict { retry_after_ms } => {
+                        // 另一条活跃会话正占用这台来宾：不覆盖、不发凭据；
+                        // 告诉调用方按退避重试，而不是让它以为身份失败。
+                        let _ = channel.send(&HostFrame::SessionDenied(SessionDenied {
+                            reason: DenialReason::RefreshConflict,
+                            retry_after_ms: Some(retry_after_ms),
+                        }));
+                        channel.close_after_rejection();
+                        return Err(ProtocolError::Denied(DenialReason::RefreshConflict));
+                    }
+                    RefreshResolution::Pending {
+                        request_id,
+                        expires_in_ms,
+                        confirmation_code,
+                    } => {
+                        // 守住这条连接名下的请求：任何退出路径都会释放它，
+                        // 防止批准留给后续连接冒领。
+                        let _guard = RefreshSessionGuard {
+                            shared: Arc::clone(&self.shared),
+                            owner,
+                        };
+                        channel.send(&HostFrame::RefreshPending(RefreshPending {
+                            request_id,
+                            expires_in_ms,
+                            confirmation_code: confirmation_code.clone(),
+                        }))?;
+                        self.await_refresh_session(
+                            channel,
+                            &record,
+                            request_id,
+                            owner,
+                            &confirmation_code,
+                            &proof.attempt_nonce,
+                            stop.as_ref(),
+                        )?;
+                        Some((request_id, proof.attempt_nonce.clone()))
+                    }
+                    RefreshResolution::Approved { request_id } => {
+                        Some((request_id, proof.attempt_nonce.clone()))
+                    }
+                }
+            }
+        };
+        let run_credential = match approved {
+            None => None,
+            Some((request_id, attempt_nonce)) => Some(self.seal_refresh_credential(
+                session_id,
+                &peer,
+                exporter,
+                &hello.client_nonce,
+                &attempt_nonce,
+                request_id,
+                &capabilities.names(),
+            )?),
+        };
+
         if let Some(handler) = handler.as_deref_mut() {
             let context = SessionDataContext {
                 session_id,
@@ -1191,7 +2109,11 @@ impl HostAuthority {
             host_generation: self.run_generation,
             heartbeat_interval_ms: duration_ms(self.shared.policy.heartbeat.interval),
             heartbeat_timeout_ms: duration_ms(self.shared.policy.heartbeat.timeout),
+            run_credential,
         }))?;
+        // 该设备已经接入（运行证明或一次已消费的批准）；任何残留的待批请求
+        // 都作废，避免旧请求在新会话期间被误批准。
+        self.clear_refresh_requests(&record.guest.fingerprint);
         {
             let mut sessions = lock(&self.shared.sessions);
             sessions.insert(facts.machine_uuid, session_id);
@@ -1755,6 +2677,7 @@ mod tests {
                 fingerprint: guest.fingerprint().clone(),
                 client_nonce: client_nonce.clone(),
                 run_proof: None,
+                refresh: None,
             }))
             .unwrap();
 
@@ -1940,5 +2863,278 @@ mod tests {
                 .iter()
                 .all(|peer| peer.fingerprint != second_fingerprint)
         );
+    }
+
+    /// 续接状态机：确认码回执后才能批准；批准只对同一条请求/活跃连接有效、
+    /// 只消费一次；竞争者不能覆盖批准。
+    #[test]
+    fn refresh_book_rejects_competitors_and_keeps_approvals() {
+        let mut book = RefreshBook::new(Duration::from_secs(60), Duration::from_secs(10));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"ab".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "11".repeat(32);
+        let owner = Uuid::new_v4();
+        let (request_id, code) = match book.resolve(now, &guest, 3, &nonce, None, owner).unwrap() {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        // 未回执单次确认码前不允许批准：长期密钥本身不足以放行。
+        assert!(book.approve(now, request_id).is_err());
+        // 错误确认码/其他连接不能确认这条请求。
+        assert!(
+            book.confirm(now, request_id, owner, &guest, 3, &nonce, "000000")
+                .is_err()
+        );
+        assert!(
+            book.confirm(now, request_id, Uuid::new_v4(), &guest, 3, &nonce, &code)
+                .is_err()
+        );
+        book.confirm(now, request_id, owner, &guest, 3, &nonce, &code)
+            .unwrap();
+        // 竞争者（不同随机数或无请求标识）得到 Conflict，不覆盖待批请求。
+        match book
+            .resolve(now, &guest, 3, &"22".repeat(32), None, Uuid::new_v4())
+            .unwrap()
+        {
+            RefreshResolution::Conflict { .. } => {}
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        // 原请求可批准。
+        book.approve(now, request_id).unwrap();
+        // 已批准时竞争对手（即使拿着同一请求标识/随机数）也不能顶掉批准。
+        match book
+            .resolve(now, &guest, 3, &nonce, Some(request_id), Uuid::new_v4())
+            .unwrap()
+        {
+            RefreshResolution::Conflict { .. } => {}
+            other => panic!("a competitor must not replace an approval, got {other:?}"),
+        }
+        // 本机同一活跃连接兑换，批准被原子消费。
+        match book
+            .resolve(now, &guest, 3, &nonce, Some(request_id), owner)
+            .unwrap()
+        {
+            RefreshResolution::Approved { request_id: id } => assert_eq!(id, request_id),
+            other => panic!("expected approved, got {other:?}"),
+        }
+        assert!(book.approve(now, request_id).is_err());
+    }
+
+    /// 批准有效期独立于待批有效期：待批到期不会删除批准；批准到期回到待批。
+    #[test]
+    fn refresh_approval_outlives_the_pending_window() {
+        let mut book = RefreshBook::new(Duration::from_secs(60), Duration::from_secs(10));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"cd".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "33".repeat(32);
+        let owner = Uuid::new_v4();
+        let (request_id, code) = match book.resolve(now, &guest, 3, &nonce, None, owner).unwrap() {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        book.confirm(now, request_id, owner, &guest, 3, &nonce, &code)
+            .unwrap();
+        // 在待批窗口即将结束时批准。
+        let near = now + Duration::from_secs(59);
+        book.approve(near, request_id).unwrap();
+        // 原本的待批到期时间已过：批准必须仍在。
+        let after_pending = now + Duration::from_secs(61);
+        let view = book
+            .view(after_pending)
+            .expect("an approval must outlive the pending window");
+        assert!(view.approved);
+        assert!(view.confirmed);
+        assert!(!view.confirmation_code.is_empty());
+        // 批准本身到期后回到待批，而不是消失。
+        let after_approval = near + Duration::from_secs(11);
+        let view = book
+            .view(after_approval)
+            .expect("request returns to pending");
+        assert!(!view.approved);
+        assert_eq!(view.request_id, request_id);
+        // 仍可用同一请求重新批准并兑换。
+        book.approve(after_approval, request_id).unwrap();
+        match book
+            .resolve(after_approval, &guest, 3, &nonce, Some(request_id), owner)
+            .unwrap()
+        {
+            RefreshResolution::Approved { request_id: id } => assert_eq!(id, request_id),
+            other => panic!("expected approved, got {other:?}"),
+        }
+    }
+
+    /// 拒绝是终局；拒绝窗口过后才允许新请求，且新请求有不同的确认码。
+    #[test]
+    fn refresh_book_expires_rejection_and_rotates_confirmation() {
+        let mut book = RefreshBook::new(Duration::from_secs(60), Duration::from_secs(5));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"ef".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "44".repeat(32);
+        let owner = Uuid::new_v4();
+        let (request_id, code) = match book.resolve(now, &guest, 3, &nonce, None, owner).unwrap() {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        book.reject(now, request_id).unwrap();
+        assert!(matches!(
+            book.resolve(now, &guest, 3, &nonce, Some(request_id), Uuid::new_v4())
+                .unwrap(),
+            RefreshResolution::Rejected
+        ));
+        let after = now + REFRESH_REJECTED_TTL + Duration::from_millis(1);
+        let (new_id, new_code) = match book
+            .resolve(after, &guest, 3, &nonce, Some(request_id), Uuid::new_v4())
+            .unwrap()
+        {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected a fresh request, got {other:?}"),
+        };
+        assert_ne!(new_id, request_id);
+        assert_ne!(new_code, code, "a new request must carry a new code");
+    }
+
+    /// 界面“重新请求”只能清除未批准的请求；已批准的请求不能被清除。
+    #[test]
+    fn refresh_restart_only_clears_unapproved_requests() {
+        let mut book = RefreshBook::new(Duration::from_secs(60), Duration::from_secs(10));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"aa".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "55".repeat(32);
+        let owner = Uuid::new_v4();
+        let (request_id, code) = match book.resolve(now, &guest, 3, &nonce, None, owner).unwrap() {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        book.confirm(now, request_id, owner, &guest, 3, &nonce, &code)
+            .unwrap();
+        book.approve(now, request_id).unwrap();
+        assert!(book.restart(now, request_id).is_err());
+        // 已批准期间竞争者仍得到 Conflict，不能顶掉批准。
+        match book
+            .resolve(now, &guest, 3, &"66".repeat(32), None, Uuid::new_v4())
+            .unwrap()
+        {
+            RefreshResolution::Conflict { .. } => {}
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        // 批准到期后请求回到待批（同一请求）；用户可选择“重新请求”。
+        let later = now + Duration::from_secs(71);
+        let view = book.view(later).expect("request returns to pending");
+        assert!(!view.approved);
+        assert_eq!(view.request_id, request_id);
+        book.restart(later, request_id).unwrap();
+        let fresh = match book
+            .resolve(later, &guest, 3, &"66".repeat(32), None, Uuid::new_v4())
+            .unwrap()
+        {
+            RefreshResolution::Pending { request_id, .. } => request_id,
+            other => panic!("expected pending, got {other:?}"),
+        };
+        assert_ne!(fresh, request_id);
+        book.restart(later, fresh).unwrap();
+        assert!(book.view(later).is_none());
+    }
+
+    /// 撤销/正常接入清掉该设备的待批与拒绝记录。
+    #[test]
+    fn refresh_book_clears_for_the_guest() {
+        let mut book = RefreshBook::new(Duration::from_secs(60), Duration::from_secs(5));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"ee".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "77".repeat(32);
+        let owner = Uuid::new_v4();
+        let (request_id, code) = match book.resolve(now, &guest, 3, &nonce, None, owner).unwrap() {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        book.confirm(now, request_id, owner, &guest, 3, &nonce, &code)
+            .unwrap();
+        assert!(book.view(now).is_some());
+        book.clear_for(&guest.fingerprint);
+        assert!(book.view(now).is_none());
+        assert!(book.approve(now, request_id).is_err());
+    }
+
+    /// 单次活跃会话约束：连接结束释放未消费批准，新连接只能得到新请求/新码；
+    /// 且单条请求在硬上界到达后必然清理，重复批准不能无限拖长。
+    #[test]
+    fn refresh_session_is_bound_to_one_owner_and_hard_bounded() {
+        let mut book = RefreshBook::new(Duration::from_secs(30), Duration::from_secs(10));
+        let guest = PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"12".repeat(32)).unwrap(),
+        };
+        let now = Instant::now();
+        let nonce = "88".repeat(32);
+        let owner = Uuid::new_v4();
+        let (request_id, code) = match book.resolve(now, &guest, 3, &nonce, None, owner).unwrap() {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected pending, got {other:?}"),
+        };
+        book.confirm(now, request_id, owner, &guest, 3, &nonce, &code)
+            .unwrap();
+        book.approve(now, request_id).unwrap();
+        // 已批准但连接结束：请求与批准一起释放，后来连接不能接手。
+        book.release_owner(owner);
+        assert!(book.view(now).is_none());
+        assert!(book.approve(now, request_id).is_err());
+        let (fresh, _) = match book
+            .resolve(now, &guest, 3, &nonce, Some(request_id), Uuid::new_v4())
+            .unwrap()
+        {
+            RefreshResolution::Pending {
+                request_id,
+                confirmation_code,
+                ..
+            } => (request_id, confirmation_code),
+            other => panic!("expected a new pending request, got {other:?}"),
+        };
+        assert_ne!(fresh, request_id);
+        // 硬上界 = 待批 + 2 * 批准；不断重批也只能走到硬上界。
+        let hard = now + book.pending_ttl + book.approval_ttl * 2;
+        assert!(book.view(hard).is_none());
     }
 }

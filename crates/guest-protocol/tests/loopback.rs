@@ -9,16 +9,23 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::fs;
 use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use guest_protocol::capability::CapabilityOffer;
 use guest_protocol::crypto::RunSecret;
 use guest_protocol::error::{DenialReason, ProtocolError, ProtocolResult};
-use guest_protocol::guest::{GUEST_PAIRING_SLOT, GuestClient, PairedHostRecord};
+use guest_protocol::guest::{
+    GUEST_PAIRING_SLOT, GUEST_RUN_CREDENTIAL_SLOT_NAME, GuestClient, PairedHostRecord,
+    StoredRunCredential, StoredRunCredentialState,
+};
 use guest_protocol::host::{HostAuthority, ServeOutcome, ServeReport};
 use guest_protocol::identity::{Identity, IdentityRole, PeerIdentity, load_or_create_identity};
 use guest_protocol::pairing::PairingToken;
@@ -26,8 +33,9 @@ use guest_protocol::secure_store::{MemorySecureStore, SecureStore, StoreError};
 use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
 use guest_protocol::wire::unix_ms_now;
 use guest_protocol::{CloseReason, Fingerprint};
+use tempfile::TempDir;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 fn policy() -> ChannelPolicy {
     ChannelPolicy {
@@ -93,6 +101,11 @@ struct Harness {
     stop: Arc<AtomicBool>,
     reports: Arc<Mutex<Vec<ProtocolResult<ServeReport>>>>,
     join: Option<JoinHandle<()>>,
+    /// 每条已接受连接的工作线程。
+    ///
+    /// 续接请求等待用户批准时会保持连接打开，顺序处理会让第二个实例的
+    /// 冲突检查永远排不到，因此测试装置与产品适配器一样并发处理连接。
+    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Harness {
@@ -133,12 +146,20 @@ impl Harness {
         let thread_authority = Arc::clone(&authority);
         let thread_stop = Arc::clone(&stop);
         let thread_reports = Arc::clone(&reports);
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let accept_workers = Arc::clone(&workers);
         let join = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((tcp, _peer)) => {
-                        let result = thread_authority.serve(tcp, Arc::clone(&thread_stop));
-                        thread_reports.lock().unwrap().push(result);
+                        let authority = Arc::clone(&thread_authority);
+                        let stop = Arc::clone(&thread_stop);
+                        let reports = Arc::clone(&thread_reports);
+                        let handle = thread::spawn(move || {
+                            let result = authority.serve(tcp, stop);
+                            reports.lock().unwrap().push(result);
+                        });
+                        accept_workers.lock().unwrap().push(handle);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -157,6 +178,7 @@ impl Harness {
             stop,
             reports,
             join: Some(join),
+            workers,
         }
     }
 
@@ -192,6 +214,34 @@ impl Drop for Harness {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        for worker in workers {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// 等待宿主看到来宾在同一条活跃连接上的单次确认回执。
+///
+/// 确认帧由连接线程异步处理；测试必须等它落定后再批准，避免把调度竞态
+/// 误当成授权失败。等待有 3 秒上界。
+fn wait_refresh_confirmed(
+    authority: &HostAuthority,
+    request_id: Uuid,
+) -> guest_protocol::host::RefreshRequestView {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(view) = authority.pending_refresh()
+            && view.request_id == request_id
+            && view.confirmed
+        {
+            return view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the guest confirmation on the active session"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1129,10 +1179,996 @@ fn re_pairing_after_a_host_restart_uses_the_new_code() {
     let mut session = client.open_session().unwrap();
     session.run_heartbeats(1).unwrap();
 
-    // 同一份持久存储的新进程仍需要新码（凭据只在内存中）。
+    // 未显式写入持久凭据时，同一份持久存储的新进程仍需要新码。
     let mut restarted = guest_from_store_without_secret(&store, target, harness.addr, policy());
     assert_eq!(
         restarted.open_session().unwrap_err().code(),
         "run_credential_missing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P12h：后台入口的持久运行凭据与受保护存储替身
+// ---------------------------------------------------------------------------
+
+/// 密封文件头；与 `taovm-secure-store` 的格式无关，只用于测试替身自校验。
+const SEALED_MAGIC: &[u8] = b"TAOVMTEST1";
+
+/// XChaCha20-Poly1305 nonce 长度。
+const SEALED_NONCE: usize = 24;
+
+/// 受保护存储替身：目录里只有密文，主密钥只存在于本测试进程内存。
+///
+/// 为什么自建替身而不直接用 `ProtectedFileStore`：后者只在 crate 单元测试或
+/// `test-store` feature 且显式环境门禁下可用，集成测试不应为跑用例打开门禁
+/// 变量。这里复现同样的保护属性（密文落盘、密钥不落盘、槽位参与 AAD、换密钥
+/// 解不开），并让“关闭后重新打开”等价于来宾进程重启——`--agent` 恢复连接
+/// 正是靠这份持久状态，不能在纯内存里“验证”。
+struct SealedStore {
+    root: PathBuf,
+    cipher: XChaCha20Poly1305,
+}
+
+impl SealedStore {
+    /// 打开（必要时创建）目录；同一目录 + 同一密钥等价于同一台机器的同一用户。
+    fn open(root: &Path, key: &Key) -> Self {
+        fs::create_dir_all(root).unwrap();
+        Self {
+            root: root.to_path_buf(),
+            cipher: XChaCha20Poly1305::new(key),
+        }
+    }
+
+    /// 槽位 → 文件；测试里直接使用槽位名，便于断言“哪个文件对应哪个槽位”。
+    fn path(&self, slot: &str) -> PathBuf {
+        self.root.join(format!("{slot}.sealed"))
+    }
+
+    /// 附加认证数据绑定槽位名，防止互换两个密文文件。
+    fn aad(slot: &str) -> Vec<u8> {
+        let mut aad = SEALED_MAGIC.to_vec();
+        aad.extend_from_slice(slot.as_bytes());
+        aad
+    }
+}
+
+impl SecureStore for SealedStore {
+    /// 读取并认证解密；文件不存在返回 `None`，其余异常一律按解密失败处理。
+    fn get(&mut self, slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let sealed = match fs::read(self.path(slot)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if sealed.len() <= SEALED_MAGIC.len() + SEALED_NONCE || !sealed.starts_with(SEALED_MAGIC) {
+            return Err(StoreError::Decrypt);
+        }
+        let nonce =
+            XNonce::try_from(&sealed[SEALED_MAGIC.len()..SEALED_MAGIC.len() + SEALED_NONCE])
+                .map_err(|_| StoreError::Decrypt)?;
+        let plaintext = self
+            .cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &sealed[SEALED_MAGIC.len() + SEALED_NONCE..],
+                    aad: &Self::aad(slot),
+                },
+            )
+            .map_err(|_| StoreError::Decrypt)?;
+        Ok(Some(Zeroizing::new(plaintext)))
+    }
+
+    /// 随机 nonce 加密后覆盖写入；测试里不追求原子替换，只保证只有密文落盘。
+    fn put(&mut self, slot: &str, value: &[u8]) -> Result<(), StoreError> {
+        let mut entropy =
+            guest_protocol::crypto::random_nonce().map_err(|_| StoreError::Encoding)?;
+        let mut nonce_bytes = [0u8; SEALED_NONCE];
+        nonce_bytes.copy_from_slice(&entropy[..SEALED_NONCE]);
+        entropy.zeroize();
+        let nonce = XNonce::from(nonce_bytes);
+        nonce_bytes.zeroize();
+        let ciphertext = self
+            .cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: value,
+                    aad: &Self::aad(slot),
+                },
+            )
+            .map_err(|_| StoreError::Encoding)?;
+        let mut sealed = Vec::with_capacity(SEALED_MAGIC.len() + SEALED_NONCE + ciphertext.len());
+        sealed.extend_from_slice(SEALED_MAGIC);
+        sealed.extend_from_slice(nonce.as_slice());
+        sealed.extend_from_slice(&ciphertext);
+        fs::write(self.path(slot), sealed)?;
+        Ok(())
+    }
+
+    /// 删除密文文件；不存在视为成功。
+    fn remove(&mut self, slot: &str) -> Result<(), StoreError> {
+        match fs::remove_file(self.path(slot)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// 测试主密钥；只留在进程内存，不写入任何文件或日志。
+fn sealed_key() -> Key {
+    Key::from(guest_protocol::crypto::random_nonce().unwrap())
+}
+
+/// 用持久存储替身构造来宾客户端，不注入任何运行秘密（模拟代理启动）。
+fn sealed_client(
+    root: &Path,
+    key: &Key,
+    machine_uuid: Uuid,
+    addr: SocketAddr,
+    policy: ChannelPolicy,
+) -> GuestClient {
+    let mut loader = SealedStore::open(root, key);
+    let identity = load_or_create_identity(&mut loader, IdentityRole::Guest, machine_uuid).unwrap();
+    GuestClient::new(
+        identity,
+        Box::new(SealedStore::open(root, key)),
+        addr,
+        policy,
+    )
+    .unwrap()
+}
+
+/// 直接读写槽位，用于构造“被篡改/被恢复”的持久记录。
+fn sealed_handle(root: &Path, key: &Key) -> SealedStore {
+    SealedStore::open(root, key)
+}
+
+/// 读出已持久化的运行凭据；没有就失败，避免测试在错误状态下继续。
+fn read_credential(store: &mut SealedStore) -> StoredRunCredential {
+    let bytes = store
+        .get(GUEST_RUN_CREDENTIAL_SLOT_NAME)
+        .unwrap()
+        .expect("run credential must be persisted");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// 写回（可能是伪造的）运行凭据。
+fn write_credential(store: &mut SealedStore, credential: &StoredRunCredential) {
+    store
+        .put(
+            GUEST_RUN_CREDENTIAL_SLOT_NAME,
+            &serde_json::to_vec(credential).unwrap(),
+        )
+        .unwrap();
+}
+
+/// 交互式首次配对 + 持久化，返回凭据记录与来宾指纹。
+fn pair_and_persist(
+    harness: &Harness,
+    root: &Path,
+    key: &Key,
+) -> (StoredRunCredential, Fingerprint) {
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    let mut client = sealed_client(
+        root,
+        key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert!(!client.has_run_credential());
+    client.pair(&token).unwrap();
+    client.persist_run_credential().unwrap();
+    let fingerprint = client.identity().fingerprint().clone();
+    let mut store = sealed_handle(root, key);
+    let credential = read_credential(&mut store);
+    drop(client);
+    (credential, fingerprint)
+}
+
+/// 首次配对后，新进程（后台代理）用受保护存储里的凭据恢复会话。
+///
+/// 这是 P12h 的核心路径：终端里的手动配对把凭据写进平台安全存储，之后没有
+/// 控制终端的 `--agent` 才能在同一宿主代次内重连；磁盘上不能出现秘密本体。
+#[test]
+fn persisted_credential_recovers_a_session_after_an_agent_restart() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let (credential, _fingerprint) = pair_and_persist(&harness, root.path(), &key);
+    assert_eq!(credential.host_generation, 1);
+    assert_eq!(credential.guest_machine_uuid, harness.target_machine_uuid);
+
+    // “进程重启”：新客户端、新存储句柄，没有注入秘密。
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert!(!agent.has_run_credential());
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { host_generation: 1 }
+    );
+    let mut session = agent.open_session().unwrap();
+    session.run_heartbeats(2).unwrap();
+    drop(session);
+
+    // 磁盘上只有密文：秘密本体与它的十六进制表示都不能出现在任何文件里。
+    let secret = harness.run_secret.as_bytes();
+    let secret_hex = harness.run_secret.to_hex();
+    for entry in fs::read_dir(root.path()).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            !bytes.windows(secret.len()).any(|window| window == secret),
+            "sealed store must not contain the run secret: {path:?}"
+        );
+        assert!(
+            !bytes
+                .windows(secret_hex.len())
+                .any(|window| window == secret_hex.as_bytes()),
+            "sealed store must not contain the run secret hex: {path:?}"
+        );
+    }
+
+    // 同一份持久凭据还能再次恢复：恢复不依赖上一次进程里的内存状态。
+    let mut again = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert!(matches!(
+        again.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+    let mut session = again.open_session().unwrap();
+    session.run_heartbeats(1).unwrap();
+}
+
+/// 宿主换代后持久凭据立即失效：第一次被拒即清除，不再拿死凭据重试。
+#[test]
+fn persisted_credential_is_dropped_after_host_generation_change() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    // 本地只能看到“属于代次 1”；宿主拒绝必须由真实握手决定。
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { host_generation: 1 }
+    );
+    assert_eq!(
+        agent.open_session().unwrap_err().code(),
+        "run_binding_mismatch"
+    );
+    // 拒绝后持久槽被清除：下一次代理启动直接要求重新配对，而不是再撞一次。
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Missing
+    );
+    let mut store = sealed_handle(root.path(), &key);
+    assert!(store.get(GUEST_RUN_CREDENTIAL_SLOT_NAME).unwrap().is_none());
+}
+
+/// 撤销后持久凭据同样不能拿到会话，并且被清除。
+#[test]
+fn persisted_credential_is_dropped_after_revocation() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let (_credential, fingerprint) = pair_and_persist(&harness, root.path(), &key);
+    assert!(harness.authority.revoke(&fingerprint).unwrap().was_paired);
+
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+    assert_eq!(agent.open_session().unwrap_err().code(), "identity_revoked");
+    // 代理在 `PairingRequired` 分支显式丢弃凭据：撤销不可能通过重试恢复。
+    agent.forget_run_credential().unwrap();
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Missing
+    );
+    // 丢弃后连本地前置条件都不满足：不会再开套接字。
+    assert_eq!(
+        agent.open_session().unwrap_err().code(),
+        "run_credential_missing"
+    );
+}
+
+/// 记录与本机身份、宿主身份、配对标识、代次逐项绑定；任一项不符都本地拒绝。
+#[test]
+fn persisted_credential_binds_machine_host_pairing_and_generation() {
+    let harness = Harness::with_store(
+        SharedStore::new(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        3,
+        RunSecret::generate().unwrap(),
+        policy(),
+    );
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let (original, _fingerprint) = pair_and_persist(&harness, root.path(), &key);
+    assert_eq!(original.host_generation, 3);
+
+    // 1) 复制到另一台机器（来宾 UUID 不同）：本地就拒绝，不碰网络。
+    let mut forged = original.clone();
+    forged.guest_machine_uuid = Uuid::new_v4();
+    let mut store = sealed_handle(root.path(), &key);
+    write_credential(&mut store, &forged);
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Rejected {
+            reason: "credential_identity_mismatch"
+        }
+    );
+
+    // 2) 冒充另一台宿主：与已配对记录不符，不能借“格式正确”放行。
+    let mut forged = original.clone();
+    forged.host = PeerIdentity {
+        machine_uuid: Uuid::new_v4(),
+        fingerprint: Fingerprint::from_hex(&"cd".repeat(32)).unwrap(),
+    };
+    write_credential(&mut store, &forged);
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Rejected {
+            reason: "credential_pairing_mismatch"
+        }
+    );
+
+    // 3) 另一种配对的记录（pairing_id 不同）：同样不属于当前授权。
+    let mut forged = original.clone();
+    forged.pairing_id = Uuid::new_v4();
+    write_credential(&mut store, &forged);
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Rejected {
+            reason: "credential_pairing_mismatch"
+        }
+    );
+
+    // 4) 低于已接受的代次下界（旧快照）：本地拒绝，不尝试连接。
+    let mut forged = original.clone();
+    forged.host_generation = 2;
+    write_credential(&mut store, &forged);
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Rejected {
+            reason: "credential_stale_generation"
+        }
+    );
+
+    // 5) 未知记录版本：按损坏拒绝，不猜测字段。
+    let mut forged = original.clone();
+    forged.version = 99;
+    write_credential(&mut store, &forged);
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Rejected {
+            reason: "credential_version_unsupported"
+        }
+    );
+
+    // 恢复原记录后仍可正常加载：前面几次拒绝没有破坏授权事实。
+    write_credential(&mut store, &original);
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+}
+
+/// 伪造的运行秘密格式合法但并非宿主签发：本地放行，宿主拒绝，随后本地清除。
+#[test]
+fn forged_run_secret_is_rejected_by_the_host_and_dropped_locally() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let (original, _fingerprint) = pair_and_persist(&harness, root.path(), &key);
+
+    let mut forged = original.clone();
+    let other = RunSecret::generate().unwrap();
+    forged.run_secret_hex = other.to_hex();
+    let mut store = sealed_handle(root.path(), &key);
+    write_credential(&mut store, &forged);
+
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+    assert_eq!(
+        agent.open_session().unwrap_err().code(),
+        "run_binding_mismatch"
+    );
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Missing
+    );
+}
+
+/// 撤销前复制的数据目录（旧快照）不能把撤销“恢复”成可用授权。
+#[test]
+fn restored_snapshot_cannot_reuse_a_revoked_authorization() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let snapshot = TempDir::new().unwrap();
+    let key = sealed_key();
+    let (_credential, fingerprint) = pair_and_persist(&harness, root.path(), &key);
+
+    // 停机快照：只复制密封文件，不带走任何进程内状态。
+    for entry in fs::read_dir(root.path()).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), snapshot.path().join(entry.file_name())).unwrap();
+    }
+    assert!(harness.authority.revoke(&fingerprint).unwrap().was_paired);
+
+    // 快照里的凭据与配对记录在“本地”看起来都有效；宿主注册表才是权威事实。
+    let mut agent = sealed_client(
+        snapshot.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+    assert_eq!(agent.open_session().unwrap_err().code(), "identity_revoked");
+    // 代理在 `PairingRequired` 分支丢弃凭据；快照目录随之失效。
+    agent.forget_run_credential().unwrap();
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Missing
+    );
+}
+
+/// 没有配对记录时，一份“格式完整”的凭据记录不能单独构成授权。
+#[test]
+fn planted_credential_without_a_pairing_record_is_rejected() {
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let machine = Uuid::new_v4();
+    let mut store = SealedStore::open(root.path(), &key);
+    let identity = load_or_create_identity(&mut store, IdentityRole::Guest, machine).unwrap();
+    let planted = StoredRunCredential {
+        version: 1,
+        guest_machine_uuid: machine,
+        host: PeerIdentity {
+            machine_uuid: Uuid::new_v4(),
+            fingerprint: Fingerprint::from_hex(&"ab".repeat(32)).unwrap(),
+        },
+        pairing_id: Uuid::new_v4(),
+        host_generation: 1,
+        stored_at_unix_ms: unix_ms_now(),
+        run_secret_hex: RunSecret::generate().unwrap().to_hex(),
+    };
+    write_credential(&mut store, &planted);
+
+    let mut client = GuestClient::new(
+        identity,
+        Box::new(SealedStore::open(root.path(), &key)),
+        "127.0.0.1:9".parse().unwrap(),
+        policy(),
+    )
+    .unwrap();
+    assert_eq!(
+        client.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Rejected {
+            reason: "credential_without_pairing"
+        }
+    );
+    // 没有凭据就不碰网络：未配对状态不会先建 TCP 再失败。
+    assert_eq!(client.open_session().unwrap_err().code(), "not_paired");
+}
+
+/// 宿主暂时不可达（连接被拒）必须保留为可重试的连接错误。
+///
+/// 回归：`map_first_response` 曾把 `ConnectionRefused` 折叠成
+/// `peer_rejected_channel`；后台代理会据此误判为“宿主不认凭据”并要求重新配对，
+/// 实际上通道只是暂时没在监听。
+#[test]
+fn connection_refused_stays_a_retryable_io_error() {
+    let harness = Harness::new();
+    let target = harness.target_machine_uuid;
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+    let addr = harness.addr;
+    // 关闭监听线程后端口不再接受连接，模拟“宿主通道暂时不可用”。
+    drop(harness);
+
+    let mut agent = sealed_client(root.path(), &key, target, addr, policy());
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+    let error = agent.open_session().unwrap_err();
+    assert_eq!(error.code(), "io_error");
+    assert!(
+        error.retryable(),
+        "a temporarily closed port must stay retryable"
+    );
+    // 可重试错误不改变凭据：再次连接仍可用，不需要重新配对。
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+}
+
+/// 写入失败时配对仍然成立，但不能留下"已持久化"的假状态。
+///
+/// 这是代理的失败降级路径：宿主已登记、内存凭据可用；若持久化失败，工具
+/// 输出 `reconnect_credential_unavailable`，下一次代理启动会得到
+/// `stored_credential_missing` 而不是拿着半个记录去试。
+#[test]
+fn persist_failure_keeps_the_pairing_but_no_stored_credential() {
+    /// 只失败一次凭据槽位写入的存储包装；其余读写原样委派。
+    struct FailingCredentialPut {
+        inner: SealedStore,
+    }
+
+    impl SecureStore for FailingCredentialPut {
+        fn get(&mut self, slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            self.inner.get(slot)
+        }
+
+        fn put(&mut self, slot: &str, value: &[u8]) -> Result<(), StoreError> {
+            if slot == GUEST_RUN_CREDENTIAL_SLOT_NAME {
+                return Err(StoreError::Io {
+                    kind: std::io::ErrorKind::Other,
+                });
+            }
+            self.inner.put(slot, value)
+        }
+
+        fn remove(&mut self, slot: &str) -> Result<(), StoreError> {
+            self.inner.remove(slot)
+        }
+    }
+
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let mut loader = sealed_handle(root.path(), &key);
+    let identity = load_or_create_identity(
+        &mut loader,
+        IdentityRole::Guest,
+        harness.target_machine_uuid,
+    )
+    .unwrap();
+    let mut client = GuestClient::new(
+        identity,
+        Box::new(FailingCredentialPut {
+            inner: sealed_handle(root.path(), &key),
+        }),
+        harness.addr,
+        policy(),
+    )
+    .unwrap();
+
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    client.pair(&token).unwrap();
+    assert_eq!(
+        client.persist_run_credential().unwrap_err().code(),
+        "secure_store_failure"
+    );
+    // 内存凭据仍在：本次运行可以继续用；但重启后没有可用记录。
+    assert!(client.has_run_credential());
+    let mut session = client.open_session().unwrap();
+    session.run_heartbeats(1).unwrap();
+    drop(session);
+    assert_eq!(
+        client.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Missing
+    );
+    let mut store = sealed_handle(root.path(), &key);
+    assert!(store.get(GUEST_RUN_CREDENTIAL_SLOT_NAME).unwrap().is_none());
+    // 宿主侧已登记：这不是"配对失败"，而是本地恢复能力降级。
+    assert_eq!(harness.authority.paired_guests().len(), 1);
+}
+
+/// 没有内存凭据时不能伪造一份持久记录。
+#[test]
+fn persist_without_a_run_credential_is_refused() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let mut client = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    // 未配对本身就是稳定拒绝原因。
+    assert_eq!(
+        client.persist_run_credential().unwrap_err().code(),
+        "not_paired"
+    );
+
+    // 已配对但内存凭据被丢弃：不能再凭空写出一份可用的持久记录。
+    let token = PairingToken::generate().unwrap();
+    harness.authority.arm_pairing(token.clone()).unwrap();
+    client.pair(&token).unwrap();
+    client.clear_run_credential();
+    assert_eq!(
+        client.persist_run_credential().unwrap_err().code(),
+        "run_credential_missing"
+    );
+    let mut store = sealed_handle(root.path(), &key);
+    assert!(store.get(GUEST_RUN_CREDENTIAL_SLOT_NAME).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// P12j：续接需要本机用户一次性批准
+// ---------------------------------------------------------------------------
+
+/// 续接请求先进入“等待本机用户批准”，未批准绝不签发凭据；批准只消费一次。
+#[test]
+fn refresh_requires_local_user_approval_before_issuing_a_credential() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { host_generation: 1 }
+    );
+    assert_eq!(
+        agent.open_session().unwrap_err().code(),
+        "run_binding_mismatch"
+    );
+    let pending_error = agent.refresh_session().unwrap_err();
+    // 确认码只通过专用读取口提供，错误文本/Debug 不得包含它。
+    let debug = format!("{pending_error:?}");
+    assert!(!debug.contains("confirmation"));
+    let pending = match pending_error {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected approval pending, got {other:?}"),
+    };
+    let confirmation = agent
+        .take_pending_confirmation()
+        .expect("a pending request must carry a confirmation code");
+    // 未批准：重试仍是同一请求，不发凭据。
+    let error = agent.retry_refresh(pending).unwrap_err();
+    assert_eq!(error.code(), "refresh_requires_approval");
+    assert_eq!(agent.run_credential_generation(), None);
+
+    // 宿主状态里能看到请求、设备身份与同一确认码，代次是当前受控代次。
+    let view = harness
+        .authority
+        .pending_refresh()
+        .expect("pending request");
+    assert_eq!(view.request_id, pending);
+    assert_eq!(view.guest.machine_uuid, harness.target_machine_uuid);
+    assert_eq!(view.host_generation, 2);
+    assert_eq!(view.confirmation_code, *confirmation);
+    assert!(!view.approved);
+    let viewed = wait_refresh_confirmed(&harness.authority, pending);
+    assert_eq!(viewed.request_id, pending);
+    assert!(viewed.confirmed);
+    assert!(!viewed.approved);
+
+    harness.authority.approve_refresh(pending).unwrap();
+    let mut session = agent.retry_refresh(pending).unwrap();
+    session.run_heartbeats(1).unwrap();
+    drop(session);
+    assert_eq!(agent.run_credential_generation(), Some(2));
+
+    // 批准已被原子消费：没有残留请求，旧请求不能再次批准。
+    assert!(harness.authority.pending_refresh().is_none());
+    assert!(harness.authority.approve_refresh(pending).is_err());
+
+    // 新凭据已持久化：新进程直接 Connect，不需要再次批准。
+    let mut next = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert_eq!(
+        next.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { host_generation: 2 }
+    );
+    let mut session = next.open_session().unwrap();
+    session.run_heartbeats(1).unwrap();
+}
+
+/// 同一密钥的第二个实例不能顶掉真机待批的请求，也不能复用已批准请求。
+///
+/// 回归点：单槽曾经对任何不匹配的尝试整体替换，克隆每次连接都会覆盖真机
+/// 已获得的批准；现在批准绑定单次活跃会话，竞争者只得到 `refresh_conflict`，
+/// 真机会话消费批准后后来者也必须重新经过用户批准（新请求/新确认码）。
+#[test]
+fn a_second_instance_cannot_replace_a_pending_or_approved_request() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+
+    let mut first = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    let pending = match first.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected approval pending, got {other:?}"),
+    };
+    let confirmation = first
+        .take_pending_confirmation()
+        .expect("the genuine request must carry a confirmation code");
+    wait_refresh_confirmed(&harness.authority, pending);
+    // 第二个实例共享同一持久身份与存储，但有自己的尝试随机数。
+    let mut second = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert_eq!(
+        second.refresh_session().unwrap_err().code(),
+        "refresh_conflict"
+    );
+    let view = harness
+        .authority
+        .pending_refresh()
+        .expect("the genuine request must remain");
+    assert_eq!(view.request_id, pending);
+    assert_eq!(view.confirmation_code, *confirmation);
+    assert!(view.confirmed);
+    assert!(!view.approved);
+
+    // 批准真机请求后，真机在同一条连接上兑换成功并消费批准。
+    harness.authority.approve_refresh(pending).unwrap();
+    let mut session = first.retry_refresh(pending).unwrap();
+    session.run_heartbeats(1).unwrap();
+    assert_eq!(first.run_credential_generation(), Some(2));
+    assert!(harness.authority.pending_refresh().is_none());
+    assert!(harness.authority.approve_refresh(pending).is_err());
+
+    // 批准已被消费：后来者即使持有同一密钥也只能发起自己的新请求，
+    // 需要新的用户批准与新确认码，不能拿旧批准或旧确认码接入。
+    let fresh = match second.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected a fresh pending request, got {other:?}"),
+    };
+    assert_ne!(fresh, pending);
+    assert_eq!(second.run_credential_generation(), None);
+    let fresh_view = wait_refresh_confirmed(&harness.authority, fresh);
+    assert_ne!(fresh_view.confirmation_code, *confirmation);
+    assert!(!fresh_view.approved);
+    assert_eq!(
+        second.retry_refresh(fresh).unwrap_err().code(),
+        "refresh_requires_approval"
+    );
+    assert_eq!(second.run_credential_generation(), None);
+}
+
+/// 结束待批连接会丢弃未消费的批准；后来者只能拿到新请求与新确认码。
+///
+/// 回归点：旧设计把确认码写入同一来宾用户下的公开文件，克隆可以覆写它
+/// 让用户误以为批准落在真机上；现在确认码只在发起连接的进程内存与交互
+/// 渠道出现，批准绑定单次活跃会话，连接断开即释放。
+#[test]
+fn abandoning_the_active_session_discards_its_approval_and_code() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+
+    let mut first = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    let pending = match first.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected approval pending, got {other:?}"),
+    };
+    let code = first
+        .take_pending_confirmation()
+        .expect("the active session must carry a one-time code");
+    wait_refresh_confirmed(&harness.authority, pending);
+    harness.authority.approve_refresh(pending).unwrap();
+    assert!(
+        harness
+            .authority
+            .pending_refresh()
+            .is_some_and(|view| view.approved)
+    );
+    // 真机放弃这条会话（没有兑换就退出/断开）：批准随之作废。
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if harness.authority.pending_refresh().is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing the active session must release its pending approval"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(harness.authority.approve_refresh(pending).is_err());
+
+    // 持有同一长期密钥的另一个进程只能发起自己的新请求，拿到新码且未批准。
+    let mut second = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    let fresh = match second.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected a fresh pending request, got {other:?}"),
+    };
+    assert_ne!(fresh, pending);
+    let fresh_view = wait_refresh_confirmed(&harness.authority, fresh);
+    assert_ne!(fresh_view.confirmation_code, *code);
+    assert!(!fresh_view.approved);
+    assert_eq!(
+        second.retry_refresh(fresh).unwrap_err().code(),
+        "refresh_requires_approval"
+    );
+    assert_eq!(second.run_credential_generation(), None);
+}
+
+/// 用户拒绝续接：该请求终局；配对记录保留，重新发起会得到新的请求。
+#[test]
+fn rejecting_the_continuation_keeps_the_pairing_and_issues_a_new_request() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    let pending = match agent.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected approval pending, got {other:?}"),
+    };
+    harness.authority.reject_refresh(pending).unwrap();
+    assert_eq!(
+        agent.retry_refresh(pending).unwrap_err().code(),
+        "refresh_rejected"
+    );
+    // 拒绝不是撤销：配对记录仍在。
+    let mut store = sealed_handle(root.path(), &key);
+    assert!(store.get(GUEST_PAIRING_SLOT).unwrap().is_some());
+    // 重新发起得到一条新请求（旧请求不能复用）。
+    let next = match agent.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected a new pending request, got {other:?}"),
+    };
+    assert_ne!(next, pending);
+}
+
+/// 凭据槽丢失但配对记录仍在时，续接同样需要批准，批准后恢复。
+#[test]
+fn refresh_recovers_a_lost_credential_only_after_approval() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    pair_and_persist(&harness, root.path(), &key);
+    let mut store = sealed_handle(root.path(), &key);
+    store.remove(GUEST_RUN_CREDENTIAL_SLOT_NAME).unwrap();
+
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Missing
+    );
+    let pending = match agent.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected approval pending, got {other:?}"),
+    };
+    assert_eq!(agent.run_credential_generation(), None);
+    wait_refresh_confirmed(&harness.authority, pending);
+    harness.authority.approve_refresh(pending).unwrap();
+    let mut session = agent.retry_refresh(pending).unwrap();
+    session.run_heartbeats(1).unwrap();
+    assert_eq!(agent.run_credential_generation(), Some(1));
+    assert!(matches!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+}
+
+/// 撤销会立刻作废待批准的续接请求；之后重试得到 `identity_revoked`。
+#[test]
+fn revocation_invalidates_a_pending_continuation_request() {
+    let harness = Harness::new();
+    let root = TempDir::new().unwrap();
+    let key = sealed_key();
+    let (_credential, fingerprint) = pair_and_persist(&harness, root.path(), &key);
+    let harness = harness.restart(2, RunSecret::generate().unwrap(), policy());
+    let mut agent = sealed_client(
+        root.path(),
+        &key,
+        harness.target_machine_uuid,
+        harness.addr,
+        policy(),
+    );
+    let pending = match agent.refresh_session().unwrap_err() {
+        ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+        other => panic!("expected approval pending, got {other:?}"),
+    };
+    assert!(harness.authority.revoke(&fingerprint).unwrap().was_paired);
+    assert!(harness.authority.pending_refresh().is_none());
+    assert!(harness.authority.approve_refresh(pending).is_err());
+    assert_eq!(
+        agent.retry_refresh(pending).unwrap_err().code(),
+        "identity_revoked"
     );
 }

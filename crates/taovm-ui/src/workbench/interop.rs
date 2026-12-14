@@ -13,10 +13,10 @@
 //! - 任何失败都保留 wire code 与 hint，不折叠成"操作失败"。
 
 use ::gpui::{AppContext as _, Context, Window};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use taovm_application::{
     GuestBlockerCode, GuestChannelStatus, GuestInteropSnapshot, GuestPairingCode,
-    GuestPairingWindow, GuestRevokeOutcome,
+    GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome,
 };
 use taovm_domain::{LifecycleState, Machine, MachineId, Timestamp};
 
@@ -38,6 +38,8 @@ pub(super) enum InteropConfirm {
     StopChannel,
     /// 重置本机通道身份与全部配对记录。
     ResetIdentity,
+    /// 重置本机固定回环端口（不删除身份与配对）。
+    ResetPort,
 }
 
 /// 互通页的取景器状态。
@@ -53,6 +55,20 @@ pub(super) struct InteropPanel {
     generation: u64,
     error: Option<UiError>,
     confirm: Option<InteropConfirm>,
+    /// 进入本页后是否还允许自动尝试一次监听恢复；失败后交给用户显式重试。
+    auto_reconnect: bool,
+    /// 本页是否已经安排过一次延迟重读（用于捕捉页面打开后才到的续接请求）。
+    delayed_refresh: bool,
+    /// 连续待批轮询的起始时间；从第一次观察到待批请求算起，跨快照重读
+    /// 与请求替换保持，直到待批消失或切换机器。
+    pending_poll_started: Option<Instant>,
+    /// 待批轮询的代数：切换机器或待批消失时递增，使旧定时循环退出。
+    pending_poll_epoch: u64,
+    /// 是否已有待批轮询循环在运行，避免每次重读都叠加一个新循环。
+    pending_ticker_running: bool,
+    /// 接入信息卡中的低频技术字段（完整指纹、宿主通道 UUID 等）是否展开。
+    /// 只影响当前页渲染，不持久化；切换机器时收起，避免把诊断字段当常态。
+    access_details_open: bool,
 }
 
 impl InteropPanel {
@@ -68,6 +84,15 @@ impl InteropPanel {
         self.error = None;
         self.confirm = None;
         self.loading = false;
+        // 每次进入/切换机器允许**一次**自动恢复监听与一次延迟重读；
+        // 避免端口冲突时每帧都发起失败动作。
+        self.auto_reconnect = true;
+        self.delayed_refresh = false;
+        // 切换机器重置待批轮询预算并使旧循环失效。
+        self.pending_poll_started = None;
+        self.pending_poll_epoch = self.pending_poll_epoch.wrapping_add(1);
+        self.pending_ticker_running = false;
+        self.access_details_open = false;
         // 代数递增，使上一台机器仍在飞行中的响应作废；只重置状态而不递增
         // 会把旧机器的事实写进新机器的页面。
         self.generation = self.generation.wrapping_add(1);
@@ -119,6 +144,20 @@ impl InteropPanel {
                     self.clear_code();
                 }
                 self.snapshot = Some(snapshot);
+                // 待批轮询预算：开始看到待批时起算；待批一旦消失就清理并
+                // 让旧循环退出（新请求重新起算）。同一待批期间无论重读多少次
+                // 快照都不重置起点，保证连续轮询有 15 分钟硬上界。
+                let has_pending = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|current| current.channel.pending_refresh.is_some());
+                if has_pending {
+                    if self.pending_poll_started.is_none() {
+                        self.pending_poll_started = Some(Instant::now());
+                    }
+                } else if self.pending_poll_started.take().is_some() {
+                    self.pending_poll_epoch = self.pending_poll_epoch.wrapping_add(1);
+                }
                 match code {
                     // 后端同时返回了码与“不可配对”时，不可配对优先：绝不展示
                     // 一个应用层已经判定用不了的授权。
@@ -161,12 +200,26 @@ impl InteropPanel {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return false;
         };
-        snapshot_is_stale(
+        if snapshot_is_stale(
             snapshot,
             machine.state(),
             machine.spec().guest_tools,
             current_generation(machine),
-        )
+        ) {
+            return true;
+        }
+        // 待批/已批准请求到期后必须重读：界面不能继续显示一个已失效的
+        // 倒计时，也不能让已过期的按钮继续可点。
+        snapshot
+            .channel
+            .pending_refresh
+            .as_ref()
+            .is_some_and(|request| request.expires_at <= now())
+    }
+
+    /// 面板是否达到待批自动轮询的 15 分钟硬上界。
+    fn pending_poll_exhausted(&self) -> bool {
+        pending_poll_exhausted(self.pending_poll_started, Instant::now())
     }
 
     /// 事实已不对应当前机器：丢弃快照与配对码，等待重新读取。
@@ -332,6 +385,128 @@ pub(super) fn not_connected_hint() -> &'static str {
     "尚未连接。完成配对后，这里显示当前连接与协商能力。"
 }
 
+/// 可通过“重置通道端口”恢复的稳定错误码。
+///
+/// 只认端口相关原因：监听权限失败、其它进程占用、端口记录损坏或与已配置
+/// 转发冲突。它们代表真实通道故障，界面据此才显出手抄端点与端口恢复入口，
+/// 不把普通网络/授权错误误当成端口异常。
+pub(super) fn recoverable_port_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "listener_port_in_use"
+            | "listener_port_corrupt"
+            | "listener_port_conflicts_with_forward"
+            | "listener_bind_failed"
+    )
+}
+
+/// 接入信息卡与端口异常的展示决策。
+///
+/// 仅依据快照中的真实事实与最近一次动作错误码计算，不推断、不修改授权：
+/// - 关机/未就绪且没有任何异常时不显示手抄卡，也不渲染空横线占位字段；
+/// - 运行中且存在真实可抄值（完整接入信息、配对引导或待批续接）时才显示；
+/// - 可恢复端口异常即使机器未运行也显示恢复卡，保留端口恢复入口与已有值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InteropAccessInfoState {
+    /// 是否渲染接入/端口异常卡。
+    pub show: bool,
+    /// 是否存在可恢复的端口异常（动作错误码、上次失败、监听失败或阻断项）。
+    pub port_anomaly: bool,
+    /// 宿主 UUID、完整指纹与固定端口是否都已有真实值。
+    pub complete_access: bool,
+}
+
+impl InteropAccessInfoState {
+    /// 根据真实快照与当前动作错误码推导展示状态。
+    pub(super) fn from_snapshot(snapshot: &GuestInteropSnapshot, error_code: Option<&str>) -> Self {
+        let running = matches!(
+            snapshot.lifecycle,
+            LifecycleState::Running | LifecycleState::Paused
+        );
+        let channel = &snapshot.channel;
+        let port_anomaly = error_code.is_some_and(recoverable_port_error_code)
+            || channel
+                .last_failure
+                .as_ref()
+                .is_some_and(|failure| recoverable_port_error_code(&failure.code))
+            || channel.listener_error.is_some()
+            || snapshot
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == GuestBlockerCode::ListenerFailed);
+        let complete_access = channel.host_uuid.is_some()
+            && channel.host_fingerprint.is_some()
+            && (channel.listener_port.is_some() || channel.listening);
+        let has_hand_copy = channel.listener_port.is_some()
+            || channel.guest_endpoint.is_some()
+            || channel.host_uuid.is_some()
+            || channel.host_fingerprint.is_some()
+            || channel.listening;
+        let pairing_guidance = running
+            && (snapshot.can_begin_pairing
+                || channel.pairing.is_some()
+                || channel.pending_refresh.is_some());
+        let show =
+            (running && (complete_access || pairing_guidance) && has_hand_copy) || port_anomaly;
+        Self {
+            show,
+            port_anomaly,
+            complete_access,
+        }
+    }
+}
+
+/// 是否显示“已配对的来宾”列表。
+///
+/// 有真实配对记录时总是显示（离线也能撤销）；没有记录时只在运行中给一句
+/// 引导，关机/未安装时不铺空提示。
+pub(super) fn show_paired_guests_card(snapshot: &GuestInteropSnapshot) -> bool {
+    let running = matches!(
+        snapshot.lifecycle,
+        LifecycleState::Running | LifecycleState::Paused
+    );
+    !snapshot.channel.paired_guests.is_empty() || running
+}
+
+/// 是否显示首次安装与配对步骤。
+///
+/// 只在运行中且尚未配对任何来宾时显示；关机页只保留一句生命周期提示。
+pub(super) fn show_bootstrap_card(snapshot: &GuestInteropSnapshot) -> bool {
+    let running = matches!(
+        snapshot.lifecycle,
+        LifecycleState::Running | LifecycleState::Paused
+    );
+    running && snapshot.channel.paired_guests.is_empty() && !snapshot.bootstrap.steps.is_empty()
+}
+
+/// 是否显示“维护”动作（重置端口 / 重置身份）。
+///
+/// 保留离线恢复入口：只要确实有持久状态（端口、宿主身份、配对记录）或可恢复
+/// 端口异常就显示；从未配置过的关机机器不摆无用按钮。
+pub(super) fn show_maintenance_actions(
+    snapshot: &GuestInteropSnapshot,
+    port_anomaly: bool,
+) -> bool {
+    let channel = &snapshot.channel;
+    !channel.listening
+        && (port_anomaly
+            || channel.listener_error.is_some()
+            || channel.listener_port.is_some()
+            || channel.host_uuid.is_some()
+            || !channel.paired_guests.is_empty())
+}
+
+/// 是否显示静态边界说明。
+///
+/// 说明只在运行中且页面需要作出接入判断时出现；关机/未安装时不把说明
+/// 卡片堆在页尾。
+pub(super) fn show_boundary_notes(snapshot: &GuestInteropSnapshot) -> bool {
+    matches!(
+        snapshot.lifecycle,
+        LifecycleState::Running | LifecycleState::Paused
+    )
+}
+
 /// 文本同步 blocker → 中文说明；未知码原样显示，不猜测。
 pub(super) fn text_blocker_label(code: &str) -> String {
     match code {
@@ -417,6 +592,36 @@ pub(super) fn pairing_countdown(window: &GuestPairingWindow) -> String {
     format!("剩余 {seconds} 秒 · 还可失败 {} 次", window.attempts_left)
 }
 
+/// 待批请求自动轮询的硬上界（秒）：从首次显示待批请求起最多 15 分钟。
+///
+/// 超时后停止自动重读/重绘，页面保留手动“刷新”入口并提示已暂停；
+/// 这避免一个长期挂起的请求让页面永久每两秒读一次后台状态。
+pub(super) const PENDING_POLL_MAX_SECONDS: u64 = 15 * 60;
+/// 与之对应的 1 秒 tick 次数上界。
+pub(super) const PENDING_POLL_MAX_TICKS: u32 = 900;
+
+/// 给定轮询起点与当前单调时间，待批自动轮询是否已到硬上界。
+///
+/// 抽成纯函数便于用合成时间验证 15 分钟上界，而不是在测试里真等 15 分钟。
+pub(super) fn pending_poll_exhausted(started: Option<Instant>, now: Instant) -> bool {
+    started.is_some_and(|start| {
+        now.saturating_duration_since(start) >= Duration::from_secs(PENDING_POLL_MAX_SECONDS)
+    })
+}
+
+/// 待批/已批准续接请求的剩余秒数（向上取整）；已过期返回 0。
+///
+/// 单独成函数是为了能用合成时间验证倒计时，而不是把快照里的常量
+/// 永远显示在界面上。
+pub(super) fn refresh_countdown(request: &GuestRefreshRequest, now: Timestamp) -> u64 {
+    let millis = request
+        .expires_at
+        .millis()
+        .saturating_sub(now.millis())
+        .max(0) as u64;
+    millis.div_ceil(1000)
+}
+
 /// 撤销结果的提示：只有真正移除记录时才提示成功。
 ///
 /// 对已撤销指纹重复点击是 no-op，界面不能给出“已撤销”的成功反馈，
@@ -453,7 +658,28 @@ impl Workbench {
         if self.interop.snapshot.is_none() && !self.interop.loading && self.interop.error.is_none()
         {
             self.request_interop_snapshot(machine.id(), cx);
+            return;
         }
+        // 主机侧已确认运行但页面拿到时尚未监听：自动尝试一次恢复，让用户
+        // 看到真实错误（例如端口冲突）而不是一个“未启动”的空页。
+        if let Some(snapshot) = &self.interop.snapshot
+            && self.interop.auto_reconnect
+            && self.busy.is_none()
+            && !self.interop.loading
+            && matches!(
+                snapshot.lifecycle,
+                LifecycleState::Running | LifecycleState::Paused
+            )
+            && !snapshot.channel.listening
+        {
+            self.interop.auto_reconnect = false;
+            self.interop_reconnect(cx);
+        }
+    }
+
+    /// 页面是否已经达到待批自动轮询的 15 分钟上界。
+    pub(super) fn interop_pending_poll_exhausted(&self) -> bool {
+        self.interop.pending_poll_exhausted()
     }
 
     /// 显式刷新（用户点击或失败后重试）。
@@ -477,7 +703,92 @@ impl Workbench {
             let _ = this.update(cx, |this, cx| {
                 this.interop
                     .apply(generation, result.map_err(UiError::from), None);
+                this.schedule_delayed_refresh(id, cx);
+                this.schedule_pending_ticker_if_needed(id, cx);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 页面打开/读取后安排一次 2 秒延迟重读。
+    ///
+    /// 续接请求可能刚好在页面打开之后到达；只靠首次快照会让用户等到下一次
+    /// 手动刷新才看到。只安排一次，且仍在同一台机器上才生效。
+    fn schedule_delayed_refresh(&mut self, id: MachineId, cx: &mut Context<Self>) {
+        if self.interop.delayed_refresh {
+            return;
+        }
+        self.interop.delayed_refresh = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.interop.machine == Some(id) && !this.interop.loading {
+                    this.request_interop_snapshot(id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 待批请求存在时每秒重绘、每两秒重读一次；代数变化/请求消失/超过
+    /// 15 分钟硬上界即停，且同一时间只允许一个循环运行。
+    ///
+    /// 为什么不用一次性定时器：批准有效期与待批有效期不同，用户可能随时
+    /// 点击、拒绝或让请求过期；只能持续看到真实状态，倒计时才不会停在
+    /// 申请时的常量上。旧实现每次重读都会递增 generation 并重新安排一个
+    /// 新的 900 次循环，实际没有上界；现在用独立的 pending_poll_epoch 与
+    /// 面板持有的起始时间，使重读不重置总预算。
+    fn schedule_pending_ticker_if_needed(&mut self, id: MachineId, cx: &mut Context<Self>) {
+        let pending = self
+            .interop
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.channel.pending_refresh.is_some());
+        if !pending || self.interop.pending_ticker_running || self.interop.pending_poll_exhausted()
+        {
+            return;
+        }
+        let Some(started) = self.interop.pending_poll_started else {
+            return;
+        };
+        let epoch = self.interop.pending_poll_epoch;
+        self.interop.pending_ticker_running = true;
+        cx.spawn(async move |this, cx| {
+            for tick in 0..PENDING_POLL_MAX_TICKS {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.interop.pending_poll_epoch != epoch {
+                        return false;
+                    }
+                    if pending_poll_exhausted(Some(started), Instant::now()) {
+                        return false;
+                    }
+                    let Some(snapshot) = this.interop.snapshot.as_ref() else {
+                        return false;
+                    };
+                    if snapshot.channel.pending_refresh.is_none() {
+                        return false;
+                    }
+                    cx.notify();
+                    // 每两秒重读一次：看到批准/拒绝/过期后的真实状态。
+                    // 重读不会重新开始预算：pending_poll_started 与 epoch 保留。
+                    if tick % 2 == 1 {
+                        this.interop.error = None;
+                        this.request_interop_snapshot(id, cx);
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+            // 仅当仍属于同一轮询周期时清掉运行标记；切换机器/待批消失
+            // 已重置标记，旧循环不能影响新周期。
+            let _ = this.update(cx, |this, _| {
+                if this.interop.pending_poll_epoch == epoch {
+                    this.interop.pending_ticker_running = false;
+                }
             });
         })
         .detach();
@@ -721,6 +1032,147 @@ impl Workbench {
         .detach();
     }
 
+    /// 请求确认重置固定回环端口。
+    ///
+    /// 与重置身份不同，它不删除配对记录；但来宾配置里的端点会变，所以
+    /// 必须二次确认。
+    pub(super) fn interop_ask_reset_port(&mut self, cx: &mut Context<Self>) {
+        self.interop.confirm = Some(InteropConfirm::ResetPort);
+        cx.notify();
+    }
+
+    /// 重置固定回环端口：下次启动重新选取，不删除身份与配对。
+    pub(super) fn interop_reset_channel_port(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        self.busy = Some(BusyKind::Mutation);
+        self.interop.confirm = None;
+        let generation = self.interop.begin();
+        let backend = self.backend.clone();
+        let id = machine.id();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.guest_reset_channel_port(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                if this
+                    .interop
+                    .apply(generation, result.map_err(UiError::from), None)
+                {
+                    this.show_toast(
+                        "通道端口已重置；请更新来宾配置里的端点",
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 允许一台已配对设备接入当前运行（用户显式点击，不是自动代批）。
+    pub(super) fn interop_approve_refresh(&mut self, request_id: String, cx: &mut Context<Self>) {
+        self.interop_decide_refresh(request_id, true, cx);
+    }
+
+    /// 拒绝一台已配对设备的接入请求。
+    pub(super) fn interop_reject_refresh(&mut self, request_id: String, cx: &mut Context<Self>) {
+        self.interop_decide_refresh(request_id, false, cx);
+    }
+
+    /// 清除当前未批准的请求，让设备按自己的退避重新发起。
+    ///
+    /// 它不批准、不拒绝，也不删除配对；已批准的请求不能被清除。
+    pub(super) fn interop_restart_refresh(&mut self, request_id: String, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        self.busy = Some(BusyKind::Mutation);
+        let generation = self.interop.begin();
+        let backend = self.backend.clone();
+        let id = machine.id();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { backend.guest_restart_refresh(id, &request_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                if this
+                    .interop
+                    .apply(generation, result.map_err(UiError::from), None)
+                {
+                    this.show_toast(
+                        "已清除当前请求；设备会在退避后重新发起",
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                this.schedule_pending_ticker_if_needed(id, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 批准/拒绝共用一条动作路径：都只接受页面当前展示的请求标识。
+    fn interop_decide_refresh(
+        &mut self,
+        request_id: String,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(machine) = self.selected_machine() else {
+            return;
+        };
+        self.busy = Some(BusyKind::Mutation);
+        let generation = self.interop.begin();
+        let backend = self.backend.clone();
+        let id = machine.id();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if approve {
+                        backend.guest_approve_refresh(id, &request_id)
+                    } else {
+                        backend.guest_reject_refresh(id, &request_id)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                if this
+                    .interop
+                    .apply(generation, result.map_err(UiError::from), None)
+                {
+                    this.show_toast(
+                        if approve {
+                            "已允许这台设备接入本次运行；凭据只在本代次有效"
+                        } else {
+                            "已拒绝本次接入请求；设备需要重新发起"
+                        },
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                this.schedule_pending_ticker_if_needed(id, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 显式发送前的唯一文本检查：只排除空串，绝不 trim 或改写正文。
     ///
     /// 脚本、heredoc 和缩进对首尾空白敏感，界面不能替用户“清理”内容。
@@ -780,6 +1232,7 @@ impl Workbench {
             }
             Some(InteropConfirm::StopChannel) => self.interop_stop(cx),
             Some(InteropConfirm::ResetIdentity) => self.interop_reset_identity(cx),
+            Some(InteropConfirm::ResetPort) => self.interop_reset_channel_port(cx),
             None => {}
         }
     }
@@ -792,6 +1245,19 @@ impl Workbench {
     /// 供渲染读取的一次性配对码状态：未生成 / 仍有效 / 已过期。
     pub(super) fn interop_code_state(&self) -> PairingCodeState<'_> {
         self.interop.code_state()
+    }
+
+    /// 接入信息卡中的完整核对字段是否展开。
+    pub(super) fn interop_access_details_open(&self) -> bool {
+        self.interop.access_details_open
+    }
+
+    /// 展开/收起完整接入信息（完整宿主指纹、宿主通道 UUID 等低频字段）。
+    ///
+    /// 只改当前页的展示状态，不触发任何授权或后端动作；切换机器时收起。
+    pub(super) fn interop_toggle_access_details(&mut self, cx: &mut Context<Self>) {
+        self.interop.access_details_open = !self.interop.access_details_open;
+        cx.notify();
     }
 
     /// 供渲染读取的错误。
@@ -823,7 +1289,9 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use taovm_application::{GuestConnection, GuestPairedIdentity, GuestPairingWindow};
+    use taovm_application::{
+        GuestBlocker, GuestChannelFailure, GuestConnection, GuestPairedIdentity, GuestPairingWindow,
+    };
 
     /// 通道状态标题必须区分"未启动 / 监听中 / 已连接 / 失败"。
     #[test]
@@ -931,6 +1399,98 @@ mod tests {
             attempts_left: 5,
         };
         assert!(pairing_countdown(&window).contains("剩余 180 秒"));
+    }
+
+    /// 续接请求倒计时用绝对到期时间计算，且过期返回 0。
+    #[test]
+    fn refresh_countdown_uses_the_absolute_deadline() {
+        let request = GuestRefreshRequest {
+            request_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            guest_machine_uuid: "22222222-2222-4222-8222-222222222222".to_owned(),
+            guest_fingerprint: "ab".repeat(32),
+            host_generation: 3,
+            requested_at: Timestamp::from_millis(1_000),
+            expires_at: Timestamp::from_millis(61_000),
+            approved: false,
+            confirmed: true,
+            confirmation_code: "123456".to_owned(),
+        };
+        // 同一份快照在不同时间渲染时倒计时必须变化。
+        assert_eq!(
+            refresh_countdown(&request, Timestamp::from_millis(1_000)),
+            60
+        );
+        assert_eq!(
+            refresh_countdown(&request, Timestamp::from_millis(30_500)),
+            31
+        );
+        assert_eq!(
+            refresh_countdown(&request, Timestamp::from_millis(61_000)),
+            0
+        );
+        assert_eq!(
+            refresh_countdown(&request, Timestamp::from_millis(90_000)),
+            0
+        );
+    }
+
+    /// 待批自动轮询预算有 15 分钟硬上界，且不因重复读快照而重置。
+    ///
+    /// 回归点：旧实现每次快照重读都递增 generation 并重新安排新的 900 次
+    /// 循环，页面只要还显示待批请求就能无上界地每 2 秒读一次。
+    #[test]
+    fn pending_poll_budget_is_hard_bounded_and_not_reset_by_rereads() {
+        let start = Instant::now();
+        let max = Duration::from_secs(PENDING_POLL_MAX_SECONDS);
+        assert_eq!(PENDING_POLL_MAX_SECONDS, 15 * 60);
+        assert_eq!(PENDING_POLL_MAX_TICKS as u64, PENDING_POLL_MAX_SECONDS);
+        assert!(!pending_poll_exhausted(None, start + max * 3));
+        assert!(!pending_poll_exhausted(Some(start), start));
+        assert!(!pending_poll_exhausted(
+            Some(start),
+            start + max - Duration::from_millis(1)
+        ));
+        assert!(pending_poll_exhausted(Some(start), start + max));
+        assert!(pending_poll_exhausted(
+            Some(start),
+            start + max + Duration::from_secs(1)
+        ));
+
+        let mut panel = InteropPanel::default();
+        let id = MachineId::new_v4();
+        panel.select_machine(id);
+        let mut snap = snapshot_for(id);
+        snap.channel.pending_refresh = Some(GuestRefreshRequest {
+            request_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            guest_machine_uuid: "22222222-2222-4222-8222-222222222222".to_owned(),
+            guest_fingerprint: "ab".repeat(32),
+            host_generation: 3,
+            requested_at: Timestamp::from_millis(1_000),
+            expires_at: Timestamp::from_millis(61_000),
+            approved: false,
+            confirmed: true,
+            confirmation_code: "123456".to_owned(),
+        });
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snap.clone()), None));
+        let started = panel
+            .pending_poll_started
+            .expect("first pending snapshot must start the budget");
+        // 快照重读前后不重置起点：同一待批期间总预算不变。
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snap), None));
+        assert_eq!(panel.pending_poll_started, Some(started));
+        // 待批消失后预算清空，旧轮询周期退出（epoch 变化）。
+        let epoch = panel.pending_poll_epoch;
+        let generation = panel.begin();
+        assert!(panel.apply(generation, Ok(snapshot_for(id)), None));
+        assert!(panel.pending_poll_started.is_none());
+        assert_ne!(panel.pending_poll_epoch, epoch);
+        // 切换机器同样重置预算并使旧循环失效。
+        let other = MachineId::new_v4();
+        panel.select_machine(other);
+        assert!(panel.pending_poll_started.is_none());
+        assert!(!panel.pending_ticker_running);
     }
 
     /// 切换机器必须丢弃上一台的快照与配对码，且旧代数结果被忽略。
@@ -1119,6 +1679,136 @@ mod tests {
             notes: Vec::new(),
             can_begin_pairing: true,
         }
+    }
+
+    /// 关机且没有任何真实接入值时，不展示手抄卡（也不产生空占位字段）。
+    ///
+    /// 回归点：未安装且关机时曾铺满整页空横线 UUID/指纹与协议配置；现在
+    /// 只依据快照真实事实决定是否展示。
+    #[test]
+    fn access_info_is_hidden_for_shutdown_without_real_values() {
+        let id = MachineId::new_v4();
+        let mut stopped = snapshot_for(id);
+        stopped.lifecycle = taovm_domain::LifecycleState::Stopped;
+        stopped.can_begin_pairing = false;
+        stopped.bootstrap.steps = Vec::new();
+        let state = InteropAccessInfoState::from_snapshot(&stopped, None);
+        assert!(!state.show);
+        assert!(!state.port_anomaly);
+        assert!(!state.complete_access);
+        assert!(stopped.channel.host_uuid.is_none());
+        assert!(stopped.channel.host_fingerprint.is_none());
+        assert!(stopped.channel.listener_port.is_none());
+        assert!(stopped.channel.guest_endpoint.is_none());
+        assert!(!show_paired_guests_card(&stopped));
+        assert!(!show_bootstrap_card(&stopped));
+        assert!(!show_boundary_notes(&stopped));
+        assert!(!show_maintenance_actions(&stopped, false));
+
+        // 运行中但还没有任何真实接入值（首次启动、通道尚未开始监听）：
+        // 不展示空卡，配对引导仍在“首次配对”卡里。
+        let running = snapshot_for(id);
+        assert!(running.can_begin_pairing);
+        assert!(!InteropAccessInfoState::from_snapshot(&running, None).show);
+    }
+
+    /// 运行中具备真实接入值才展示；完整核对字段按需展开状态不持久。
+    #[test]
+    fn access_info_shows_only_for_running_real_values_or_port_anomaly() {
+        let id = MachineId::new_v4();
+        let mut running = snapshot_for(id);
+        running.channel.host_uuid = Some("11111111-1111-4111-8111-111111111111".to_owned());
+        running.channel.host_fingerprint = Some("ab".repeat(32));
+        running.channel.listener_port = Some(54321);
+        running.channel.guest_endpoint = Some("10.0.2.2:54321".to_owned());
+        let state = InteropAccessInfoState::from_snapshot(&running, None);
+        assert!(state.show);
+        assert!(state.complete_access);
+        assert!(!state.port_anomaly);
+        assert!(show_paired_guests_card(&running));
+
+        // 停机的持久端口是真实事实但不是运行中的接入信息：默认不铺手抄卡，
+        // 但保留维护动作（重置端口/身份）。
+        let mut stopped = snapshot_for(id);
+        stopped.lifecycle = taovm_domain::LifecycleState::Stopped;
+        stopped.can_begin_pairing = false;
+        stopped.channel.listener_port = Some(54321);
+        stopped.channel.guest_endpoint = Some("10.0.2.2:54321".to_owned());
+        assert!(!InteropAccessInfoState::from_snapshot(&stopped, None).show);
+        assert!(show_maintenance_actions(&stopped, false));
+
+        // 运行中仅有固定端口与配对引导：只展示存在的真实值（无占位线），
+        // 不把未加载的宿主身份显示成空字段。
+        let mut partial = snapshot_for(id);
+        partial.channel.listener_port = Some(54321);
+        partial.channel.guest_endpoint = Some("10.0.2.2:54321".to_owned());
+        let state = InteropAccessInfoState::from_snapshot(&partial, None);
+        assert!(state.show);
+        assert!(!state.complete_access);
+
+        // 完整核对字段展开状态只在本页内；切机器收起。
+        let mut panel = InteropPanel::default();
+        panel.select_machine(id);
+        assert!(!panel.access_details_open);
+        panel.access_details_open = true;
+        let other = MachineId::new_v4();
+        panel.select_machine(other);
+        assert!(!panel.access_details_open);
+    }
+
+    /// 可恢复端口异常在停机时也显示恢复卡与已有的真实端点，不渲染空值。
+    #[test]
+    fn port_anomaly_shows_recovery_even_when_stopped() {
+        for code in [
+            "listener_port_in_use",
+            "listener_port_corrupt",
+            "listener_port_conflicts_with_forward",
+            "listener_bind_failed",
+        ] {
+            assert!(recoverable_port_error_code(code), "{code}");
+        }
+        for code in ["channel_busy", "identity_revoked", "io_error", ""] {
+            assert!(!recoverable_port_error_code(code), "{code}");
+        }
+
+        let id = MachineId::new_v4();
+        let mut stopped = snapshot_for(id);
+        stopped.lifecycle = taovm_domain::LifecycleState::Stopped;
+        stopped.can_begin_pairing = false;
+        stopped.channel.listener_port = Some(54321);
+        stopped.channel.guest_endpoint = Some("10.0.2.2:54321".to_owned());
+        let state = InteropAccessInfoState::from_snapshot(&stopped, Some("listener_port_in_use"));
+        assert!(state.show);
+        assert!(state.port_anomaly);
+        assert!(show_maintenance_actions(&stopped, true));
+
+        // 上次失败、监听错误与 ListenerFailed 阻断都属于真实端口异常证据。
+        let mut by_failure = stopped.clone();
+        by_failure.channel.last_failure = Some(GuestChannelFailure {
+            code: "listener_port_corrupt".to_owned(),
+            action: "重置通道端口".to_owned(),
+            at: Timestamp::from_millis(1),
+        });
+        assert!(InteropAccessInfoState::from_snapshot(&by_failure, None).port_anomaly);
+        let mut by_listener = stopped.clone();
+        by_listener.channel.listener_error = Some("监听失败：PermissionDenied".to_owned());
+        assert!(InteropAccessInfoState::from_snapshot(&by_listener, None).port_anomaly);
+        let mut by_blocker = stopped.clone();
+        by_blocker.blockers.push(GuestBlocker::new(
+            GuestBlockerCode::ListenerFailed,
+            "通道监听失败",
+            "重置通道端口后重试",
+        ));
+        assert!(InteropAccessInfoState::from_snapshot(&by_blocker, None).port_anomaly);
+
+        // 异常但没有任何已保存端口/身份：仍显示恢复卡（页面仅渲染恢复
+        // 消息与重置按钮，不渲染空占位值）。
+        let mut bare = snapshot_for(id);
+        bare.lifecycle = taovm_domain::LifecycleState::Stopped;
+        bare.can_begin_pairing = false;
+        let state = InteropAccessInfoState::from_snapshot(&bare, Some("listener_port_in_use"));
+        assert!(state.show);
+        assert!(state.port_anomaly);
     }
 
     /// 已配对记录里的指纹与配对时间只是展示数据，不应被改写。

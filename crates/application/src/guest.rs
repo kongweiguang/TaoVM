@@ -86,7 +86,8 @@ impl Drop for GuestRunCredential {
 pub enum GuestRunCredentialState {
     /// 可以配对：已经签发、来自引擎确认代次的秘密。
     Available(GuestRunCredential),
-    /// 引擎已确认该代次受控存活，但用户还没发起配对；签发发生在用户动作里。
+    /// 引擎已确认该代次受控存活，但还没签发本次运行秘密；签发发生在用户
+    /// 发起配对，或引擎确认后自动监听已配对设备时（两者都不产生新授权）。
     ReadyToIssue {
         /// 引擎确认的运行代次。
         generation: u64,
@@ -296,7 +297,10 @@ impl GuestRunCredentials for RunSecretIssuer {
         self.state_for(id)
     }
 
-    /// 用户动作路径：签发或复用同代次秘密。
+    /// 签发或复用同代次秘密。
+    ///
+    /// 调用点只有两个：用户发起配对/重连，或引擎确认运行后自动监听（只为
+    /// 已配对设备重连与请求批准；不开启配对窗口，也不授予新设备任何权限）。
     fn issue_for_pairing(&self, id: MachineId) -> GuestRunCredentialState {
         self.issue_for(id)
     }
@@ -460,6 +464,58 @@ pub struct GuestChannelFailure {
     pub at: Timestamp,
 }
 
+/// 待批准的续接请求（界面展示用，不含任何凭据）。
+///
+/// 它对应一台**已配对**设备请求接入当前运行的请求；用户必须看清设备身份与
+/// 临时确认码后选择允许或拒绝。批准只对这条请求与当前代次有效，且会被一次
+/// 续接消费；`confirmation_code` 只用于来宾/宿主用户相互对照，不进入序列化、
+/// 事件或日志。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct GuestRefreshRequest {
+    /// 请求标识（批准/拒绝/重新请求时回传）。
+    pub request_id: String,
+    /// 请求接入的来宾机器 UUID。
+    pub guest_machine_uuid: String,
+    /// 请求接入的来宾证书指纹（完整）。
+    pub guest_fingerprint: String,
+    /// 当前受控运行代次。
+    pub host_generation: u64,
+    /// 请求时间。
+    pub requested_at: Timestamp,
+    /// 当前阶段（待批或已批准）的绝对到期时间；界面据此逐帧计算倒计时。
+    pub expires_at: Timestamp,
+    /// 是否已批准、等待设备重试接入。
+    pub approved: bool,
+    /// 发起请求的来宾进程是否已在同一条活跃会话上回执单次确认码。
+    ///
+    /// 只有为 `true` 时界面才允许批准；长期密钥只证明设备身份，
+    /// 不能单独构成本次接入的授权。
+    #[serde(default)]
+    pub confirmed: bool,
+    /// 来宾与宿主对照用的单次会话确认码；不参与序列化。
+    #[serde(skip)]
+    pub confirmation_code: String,
+}
+
+impl std::fmt::Debug for GuestRefreshRequest {
+    /// 确认码固定打码，避免调试输出把它带进日志或测试证据。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GuestRefreshRequest")
+            .field("request_id", &self.request_id)
+            .field("guest_machine_uuid", &self.guest_machine_uuid)
+            .field("guest_fingerprint", &self.guest_fingerprint)
+            .field("host_generation", &self.host_generation)
+            .field("requested_at", &self.requested_at)
+            .field("expires_at", &self.expires_at)
+            .field("approved", &self.approved)
+            .field("confirmed", &self.confirmed)
+            .field("confirmation_code", &"«redacted»")
+            .finish()
+    }
+}
+
 /// 通道状态快照（适配器事实）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestChannelStatus {
@@ -478,6 +534,18 @@ pub struct GuestChannelStatus {
     pub host_fingerprint: Option<String>,
     /// 宿主权威运行代次。
     pub run_generation: Option<u64>,
+    /// 当前待批/已批的续接请求；只在本机用户需要决定时存在。
+    pub pending_refresh: Option<GuestRefreshRequest>,
+    /// 本机固定回环端口（首次开始配对时选取并持久化）。
+    ///
+    /// 通道未启动时也能读到它：互通页与后台入口据此给出手抄端点。
+    pub listener_port: Option<u16>,
+    /// 来宾可见的候选端点（Stambha 固定别名 + 本机端口）。
+    ///
+    /// 只是候选值，必须同时看 `guest_endpoint_verified`。
+    pub guest_endpoint: Option<String>,
+    /// 候选端点是否经过实测验证（当前没有证据时恒为 false）。
+    pub guest_endpoint_verified: bool,
     /// 当前配对窗口。
     pub pairing: Option<GuestPairingWindow>,
     /// 已配对来宾；通道未启动时来自平台安全存储的离线视图。
@@ -620,12 +688,16 @@ pub trait GuestChannelHost: Send + Sync {
         credential: &GuestRunCredential,
     ) -> Result<GuestChannelStatus, GuestChannelError>;
 
-    /// 启动通道并应用该机器的剪贴板方向；默认实现忽略方向，供旧适配器兼容。
+    /// 启动通道并应用该机器的剪贴板方向；`avoided_ports` 是这台机器已配置的
+    /// 宿主端口转发，固定回环端口不得与它们冲突。
+    ///
+    /// 默认实现忽略方向与避让端口，供旧适配器兼容；产品适配器必须实现它们。
     fn start_with_clipboard(
         &self,
         id: MachineId,
         credential: &GuestRunCredential,
         _clipboard: ClipboardPolicy,
+        _avoided_ports: &[u16],
     ) -> Result<GuestChannelStatus, GuestChannelError> {
         self.start(id, credential)
     }
@@ -649,6 +721,33 @@ pub trait GuestChannelHost: Send + Sync {
 
     /// 重置本机通道身份与配对记录（需要用户确认；通道必须已停止）。
     fn reset_identity(&self, id: MachineId) -> Result<GuestChannelStatus, GuestChannelError>;
+
+    /// 重置本机固定回环端口（需要用户确认；通道必须已停止）。
+    ///
+    /// 它不会删除身份或配对记录；下次启动重新选取端口，来宾配置里的
+    /// 端点会变，因此必须由用户显式触发。
+    fn reset_listener_port(&self, id: MachineId) -> Result<GuestChannelStatus, GuestChannelError>;
+
+    /// 批准当前一条续接请求（只能由本机用户在互通页操作）。
+    fn approve_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestChannelStatus, GuestChannelError>;
+
+    /// 拒绝当前一条续接请求；对该请求终局。
+    fn reject_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestChannelStatus, GuestChannelError>;
+
+    /// 清除当前**未批准**的请求，让设备按退避重新发起（界面的“重新请求”）。
+    fn restart_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestChannelStatus, GuestChannelError>;
 
     /// 停止通道（关闭监听与会话）；不删除持久身份。
     ///
@@ -1247,8 +1346,16 @@ impl GuestInteropService {
     ) -> Result<(), ServiceError> {
         let generation = credential.generation();
         let machine = self.machine(id)?;
+        // 固定回环端口不能与这台机器的宿主端口转发抢同一个端口：否则下次
+        // 启动时转发预检会以“端口被占用”失败，而占用者正是 TaoVM 自己。
+        let avoided: Vec<u16> = machine
+            .spec()
+            .port_forwards
+            .iter()
+            .map(|forward| forward.host_port())
+            .collect();
         self.channels
-            .start_with_clipboard(id, credential, machine.spec().clipboard)
+            .start_with_clipboard(id, credential, machine.spec().clipboard, &avoided)
             .map_err(map_channel_error)?;
         let still_authorized = matches!(
             self.credentials.state(id),
@@ -1321,6 +1428,100 @@ impl GuestInteropService {
         self.channels
             .reset_identity(id)
             .map_err(map_channel_error)?;
+        self.snapshot(id)
+    }
+
+    /// 重置本机固定回环端口（用户确认后的恢复路径，不删除身份与配对）。
+    ///
+    /// 用于端口被其他进程长期占用或端口记录损坏；它必须是用户显式动作，
+    /// 因为来宾配置里的端点会随之变化。通道运行中由适配器拒绝。
+    pub fn reset_channel_port(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .reset_listener_port(id)
+            .map_err(map_channel_error)?;
+        self.snapshot(id)
+    }
+
+    /// 批准一台已配对设备的续接请求（用户在互通页的显式动作）。
+    ///
+    /// 批准只对当前请求与当前代次有效，短时、一次消费；拒绝/撤销/接管或
+    /// 通道停止都会让请求作废。控制面不暴露该入口。
+    pub fn approve_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .approve_refresh(id, request_id)
+            .map_err(map_channel_error)?;
+        self.snapshot(id)
+    }
+
+    /// 拒绝一台已配对设备的续接请求；对该请求终局。
+    pub fn reject_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .reject_refresh(id, request_id)
+            .map_err(map_channel_error)?;
+        self.snapshot(id)
+    }
+
+    /// 清除当前未批准的续接请求，让设备重新发起（界面“重新请求”）。
+    ///
+    /// 它不批准、不拒绝，也不删除配对；已批准的请求不能被清除，
+    /// 界面会看到 `refresh_request_unknown` 并保留原请求。
+    pub fn restart_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.machine(id)?;
+        self.channels
+            .restart_refresh(id, request_id)
+            .map_err(map_channel_error)?;
+        self.snapshot(id)
+    }
+
+    /// 当前运行已具备条件时确保通道已监听（不开启配对窗口、不生成配对码）。
+    ///
+    /// 为什么由用例自动做：后台代理可能在来宾登录时就要连上；如果监听必须
+    /// 等用户点“重新连接”，代理会先耗尽重试预算。监听本身不授权新设备：
+    /// 配对窗口仍由用户主动开启，同代次连接仍需运行证明，跨代次仍需用户在
+    /// 互通页批准续接。
+    pub fn ensure_listening(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        let machine = self.machine(id)?;
+        if !is_running(&machine) {
+            return self.snapshot(id);
+        }
+        let confirmed = machine
+            .session()
+            .is_some_and(taovm_domain::RunSession::is_verified);
+        if !confirmed {
+            return self.snapshot(id);
+        }
+        self.require_guest_tools(&machine)?;
+        if self.channels.status(id).listening {
+            return self.snapshot(id);
+        }
+        let credential = match self.credentials.state(id) {
+            GuestRunCredentialState::Available(credential) => credential,
+            // 引擎已确认当前代次；为已配对设备签发本次运行秘密不是新授权，
+            // 只是让同代次重连与续接流程有可用通道。
+            GuestRunCredentialState::ReadyToIssue { .. } => {
+                match self.credentials.issue_for_pairing(id) {
+                    GuestRunCredentialState::Available(credential) => credential,
+                    _ => return self.snapshot(id),
+                }
+            }
+            _ => return self.snapshot(id),
+        };
+        self.start_channel_checked(id, &credential)?;
         self.snapshot(id)
     }
 
@@ -1720,8 +1921,8 @@ mod tests {
         CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
         ClientHolder, ClientKind, EngineObservation, EngineState, FirmwareDigests,
         FirmwareSelection, GuestArch, GuestProfile, HostPlatform, MachineName, MachineSpec,
-        RebindPolicy, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId, RuntimeKind,
-        RuntimeVersion, Sha256Hex,
+        PortForward, RebindPolicy, RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeId,
+        RuntimeKind, RuntimeVersion, Sha256Hex,
     };
 
     /// 单机仓储：只保存一台测试机器，按需返回。
@@ -1794,6 +1995,10 @@ mod tests {
         /// 把发放器置为非授权，就得到“凭据已复制、端口刚绑上、授权已被终止”
         /// 这一唯一要防的顺序，而不用睡将来赌调度。
         after_start: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// 每次启动收到的“需要避开的宿主端口”；用于验证与端口转发互斥。
+        avoided_ports: Mutex<Vec<Vec<u16>>>,
+        /// 批准/拒绝续接收到的请求标识（按调用顺序）。
+        refresh_requests: Mutex<Vec<String>>,
     }
 
     impl GuestChannelHost for RecordingHost {
@@ -1822,6 +2027,82 @@ mod tests {
                 hook();
             }
             Ok(snapshot)
+        }
+
+        fn start_with_clipboard(
+            &self,
+            id: MachineId,
+            credential: &GuestRunCredential,
+            _clipboard: ClipboardPolicy,
+            avoided_ports: &[u16],
+        ) -> Result<GuestChannelStatus, GuestChannelError> {
+            // 用例把机器配置里的端口转发转成避让列表；这里只记录，供测试断言。
+            self.avoided_ports
+                .lock()
+                .unwrap()
+                .push(avoided_ports.to_vec());
+            self.start(id, credential)
+        }
+
+        fn reset_listener_port(
+            &self,
+            _id: MachineId,
+        ) -> Result<GuestChannelStatus, GuestChannelError> {
+            self.calls.lock().unwrap().push("reset_listener_port");
+            if let Some(error) = self.reset_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            let mut status = self.status.lock().unwrap();
+            status.listener_port = None;
+            status.guest_endpoint = None;
+            Ok(status.clone())
+        }
+
+        fn approve_refresh(
+            &self,
+            _id: MachineId,
+            request_id: &str,
+        ) -> Result<GuestChannelStatus, GuestChannelError> {
+            self.calls.lock().unwrap().push("approve_refresh");
+            self.refresh_requests
+                .lock()
+                .unwrap()
+                .push(request_id.to_owned());
+            let mut status = self.status.lock().unwrap();
+            if let Some(request) = status.pending_refresh.as_mut() {
+                request.approved = true;
+            }
+            Ok(status.clone())
+        }
+
+        fn reject_refresh(
+            &self,
+            _id: MachineId,
+            request_id: &str,
+        ) -> Result<GuestChannelStatus, GuestChannelError> {
+            self.calls.lock().unwrap().push("reject_refresh");
+            self.refresh_requests
+                .lock()
+                .unwrap()
+                .push(request_id.to_owned());
+            let mut status = self.status.lock().unwrap();
+            status.pending_refresh = None;
+            Ok(status.clone())
+        }
+
+        fn restart_refresh(
+            &self,
+            _id: MachineId,
+            request_id: &str,
+        ) -> Result<GuestChannelStatus, GuestChannelError> {
+            self.calls.lock().unwrap().push("restart_refresh");
+            self.refresh_requests
+                .lock()
+                .unwrap()
+                .push(request_id.to_owned());
+            let mut status = self.status.lock().unwrap();
+            status.pending_refresh = None;
+            Ok(status.clone())
         }
 
         fn begin_pairing(&self, _id: MachineId) -> Result<GuestPairingCode, GuestChannelError> {
@@ -2996,6 +3277,99 @@ mod tests {
         let rendered = format!("{:?}", started.code);
         assert!(rendered.contains("redacted"));
         assert!(!rendered.contains("abab"));
+    }
+
+    /// 已确认运行就自动监听：代理不必等用户点“重新连接”。
+    #[test]
+    fn ensure_listening_starts_channel_for_a_confirmed_run() {
+        let machine = running_machine();
+        let id = machine.id();
+        let (service, _, host, _) = service(machine, available());
+        let snapshot = service.ensure_listening(id).unwrap();
+        assert!(snapshot.channel.listening);
+        assert_eq!(*host.calls.lock().unwrap(), vec!["start"]);
+        // 已监听时不重复绑定，也不开启配对窗口。
+        let again = service.ensure_listening(id).unwrap();
+        assert!(again.channel.pairing.is_none());
+        assert_eq!(*host.calls.lock().unwrap(), vec!["start"]);
+    }
+
+    /// 机器未运行时不自动监听，也不触达适配器。
+    #[test]
+    fn ensure_listening_does_nothing_for_a_stopped_machine() {
+        let machine = stopped_machine();
+        let id = machine.id();
+        let (service, _, host, _) = service(machine, available());
+        let snapshot = service.ensure_listening(id).unwrap();
+        assert!(!snapshot.channel.listening);
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    /// 固定端口启动必须把已配置的宿主端口转发作为避让列表。
+    #[test]
+    fn start_receives_configured_host_ports_to_avoid() {
+        let mut spec = spec();
+        spec.port_forwards = vec![PortForward::new(5555, 22).unwrap()];
+        let machine = running_machine_with(spec);
+        let id = machine.id();
+        let (service, _, host, _) = service(machine, available());
+        service.begin_pairing(id).unwrap();
+        assert_eq!(
+            *host.avoided_ports.lock().unwrap(),
+            vec![vec![5555u16]],
+            "the channel must avoid the machine's forwarded host ports"
+        );
+    }
+
+    /// 批准/拒绝续接只携带页面上的请求标识，不自行生成或代批。
+    #[test]
+    fn refresh_decisions_forward_the_request_id() {
+        let machine = running_machine();
+        let id = machine.id();
+        let (service, _, host, _) = service(machine, available());
+        host.status.lock().unwrap().pending_refresh = Some(GuestRefreshRequest {
+            request_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            guest_machine_uuid: "22222222-2222-4222-8222-222222222222".to_owned(),
+            guest_fingerprint: "ab".repeat(32),
+            host_generation: 3,
+            requested_at: Timestamp::from_millis(10),
+            expires_at: Timestamp::from_millis(70_000),
+            approved: false,
+            confirmed: true,
+            confirmation_code: "123456".to_owned(),
+        });
+        let snapshot = service
+            .approve_refresh(id, "11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        assert!(
+            snapshot
+                .channel
+                .pending_refresh
+                .as_ref()
+                .is_some_and(|request| request.approved)
+        );
+        service
+            .reject_refresh(id, "11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        assert_eq!(
+            *host.refresh_requests.lock().unwrap(),
+            vec![
+                "11111111-1111-4111-8111-111111111111".to_owned(),
+                "11111111-1111-4111-8111-111111111111".to_owned()
+            ]
+        );
+    }
+
+    /// 重置端口走适配器的显式恢复入口，不删除身份/配对。
+    #[test]
+    fn reset_channel_port_delegates_to_the_adapter() {
+        let machine = running_machine();
+        let id = machine.id();
+        let (service, _, host, _) = service(machine, available());
+        host.status.lock().unwrap().listener_port = Some(50000);
+        let snapshot = service.reset_channel_port(id).unwrap();
+        assert_eq!(snapshot.channel.listener_port, None);
+        assert!(host.calls.lock().unwrap().contains(&"reset_listener_port"));
     }
 
     #[test]

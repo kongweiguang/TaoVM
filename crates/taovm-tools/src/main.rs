@@ -9,10 +9,17 @@
 //! - 标准输入只承载**不含秘密**的 JSON 配置，标准输出只发结构化事件；
 //! - 本程序不提供任意命令执行；未配置 `transfer` 时不打开文件或剪贴板接口。
 //!
-//! 启动形态只有两种：无参数（交互式配对）与 `--agent`（LaunchAgent 占位入口，
-//! 见安装包说明）。其他参数一律拒绝，避免把秘密传到命令行。
+//! 启动形态只有两种：无参数（交互式配对）与 `--agent`（LaunchAgent 后台入口）。
+//! 其他参数一律拒绝，避免把秘密传到命令行。
+//!
+//! 后台入口的边界（P12h）：它不读一次性配对码，只用用户在终端里完成首次配对
+//! 后写入平台安全存储的**运行凭据**；该凭据绑定本机身份、宿主身份、配对标识
+//! 与宿主当前运行代次，换代、撤销或身份不符都要求重新配对。后台入口不创建
+//! 身份、不重置状态、不代替用户同意任何授权。
 
 #![forbid(unsafe_code)]
+
+mod agent;
 
 use std::fmt;
 use std::fs;
@@ -74,7 +81,7 @@ const STAMBHA_HOST_ALIAS: [u8; 4] = [10, 0, 2, 2];
 enum ToolMode {
     /// 用户在自己会话的终端里运行：从无回显终端读配对码。
     Interactive,
-    /// LaunchAgent 入口（本版本只报阻断原因，不伪造受保护输入）。
+    /// LaunchAgent 入口：只能用已持久化的运行凭据恢复连接，不能输入配对码。
     Agent,
 }
 
@@ -149,7 +156,11 @@ struct TransferConfig {
     /// 会话/恢复暂存目录，必须由调用方显式指定。
     staging_root: PathBuf,
     /// 来宾只读源目录；文件发送只读该目录下的相对路径。
-    source_root: PathBuf,
+    ///
+    /// 可选：后台代理只做文本互通时不需要文件源目录，但仍需要同一个
+    /// 数据面配置。给出时必须是一个已存在的目录。
+    #[serde(default)]
+    source_root: Option<PathBuf>,
     /// 可选：接收宿主共享文件的目标目录。
     ///
     /// 只有请求 `fetch_share` 时才需要；该目录作为来宾挂载授权，宿主只能写入
@@ -159,6 +170,8 @@ struct TransferConfig {
     /// 可选的文本同步验收配置；缺省时仍只做显式文件/文本操作。
     #[serde(default)]
     text_sync: Option<TextSyncConfig>,
+    /// 数据面操作计划；交互式验收按顺序执行，后台代理要求为空。
+    #[serde(default)]
     plan: Vec<TransferOp>,
 }
 
@@ -166,7 +179,7 @@ struct TransferConfig {
 ///
 /// 只驱动进程内假适配器与合成焦点/锁屏状态；真实 macOS 剪贴板与 TCC 授权
 /// 不在这里，也不得因为给出了本配置就声称已系统就绪。
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 struct TextSyncConfig {
     /// 进程内假适配器（测试/验收）或真实系统剪贴板（产品来宾）。
@@ -307,6 +320,11 @@ struct CommandConfig {
     /// 只有显式配置才启用隔离数据通道；缺省完全关闭。
     #[serde(default)]
     transfer: Option<TransferConfig>,
+    /// 后台代理参数；只在 `--agent` 形态生效，交互式配对忽略它。
+    ///
+    /// 仍然严格反序列化：一个配置文件不应该因为启动形态不同而接受不同字段。
+    #[serde(default)]
+    agent: AgentConfig,
     store: StoreConfig,
 }
 
@@ -326,8 +344,180 @@ impl fmt::Debug for CommandConfig {
             .field("reset_guest_identity", &self.reset_guest_identity)
             .field("host_fingerprint", &self.host_fingerprint)
             .field("transfer", &self.transfer)
+            .field("agent", &self.agent)
             .field("store", &self.store)
             .finish()
+    }
+}
+
+/// 后台代理参数（`--agent`）。
+///
+/// 默认值全部有上界：后台进程不能无限重试、不能忙等，也不能在宿主不可达时
+/// 变成常驻 CPU 负担。`max_ticks` 只用于有界验收，产品配置不填。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+struct AgentConfig {
+    /// 单次断线内最多尝试建立会话的次数（含首次）；达到上限就带着稳定原因退出。
+    #[serde(default = "default_agent_attempts")]
+    max_attempts: u32,
+    /// 首次失败后的总重试窗口毫秒；两个上界谁先到就停。
+    ///
+    /// 仅靠次数无法覆盖“握手超时 5 秒”的网络黑洞：12 次可能在窗口内
+    /// 只跑了几次；反过来，纯时间窗口又会在瞬时故障上刷太多次。
+    #[serde(default = "default_agent_retry_window_ms")]
+    retry_window_ms: u64,
+    /// 快速重试预算用完后，等待宿主出现的轮询间隔。
+    ///
+    /// 后台入口不能因为宿主晚启动就静默永久退出，也不能忙轮询：进入慢等待
+    /// 后按固定间隔重试，直到宿主出现、请求被拒绝或进程被停止。
+    #[serde(default = "default_agent_slow_retry_ms")]
+    slow_retry_ms: u64,
+    /// 等待本机用户批准续接时的轮询间隔。
+    #[serde(default = "default_agent_approval_poll_ms")]
+    approval_poll_ms: u64,
+    /// 等待批准时的最大轮询间隔。
+    ///
+    /// 用户未操作时按指数退避重试；上限必须明显小于批准有效期
+    /// （`guest_protocol::host::REFRESH_APPROVAL_TTL_MS`），否则一次退避就会跨过
+    /// 整个批准窗口，让界面显示“已允许”而代理永远来不及兑换。默认 5 秒，
+    /// 最大 10 秒，既不高频打扰宿主，也保证批准能被及时读到。
+    #[serde(default = "default_agent_approval_poll_max_ms")]
+    approval_poll_max_ms: u64,
+    /// 首次退避毫秒；之后指数增长并封顶 5 秒。
+    #[serde(default = "default_agent_backoff_ms")]
+    backoff_ms: u64,
+    /// 文本轮询间隔毫秒；同时决定心跳的发送频率上限。
+    #[serde(default = "default_agent_poll_ms")]
+    poll_ms: u64,
+    /// 最多处理多少个轮询周期后正常退出；只用于有界验收。
+    #[serde(default)]
+    max_ticks: Option<u32>,
+}
+
+/// 默认最多 12 次：配合 200ms 起、封顶 5 秒的退避，大约覆盖半分钟内
+/// 的连续失败；真正兜底的是 `retry_window_ms`，不是这个数字。
+fn default_agent_attempts() -> u32 {
+    12
+}
+
+/// 默认重试窗口 30 秒：足够熬过一次通道重启或端口重新绑定，又不会让
+/// 后台进程在无人监督时无限重连。
+fn default_agent_retry_window_ms() -> u64 {
+    30_000
+}
+
+/// 慢等待默认 30 秒一次：宿主还没开始监听时既不退出也不忙轮询。
+fn default_agent_slow_retry_ms() -> u64 {
+    30_000
+}
+
+/// 等待批准时默认每秒看一次结果。
+fn default_agent_approval_poll_ms() -> u64 {
+    1_000
+}
+
+/// 未操作时逐步退避到 5 秒一次：明显小于 60 秒批准有效期，
+/// 既避免高频重试，又保证界面已允许的请求能在有效期内被代理读到。
+fn default_agent_approval_poll_max_ms() -> u64 {
+    5_000
+}
+
+/// 默认 200ms 首次退避，与同一次运行内的交互式重连节奏一致。
+fn default_agent_backoff_ms() -> u64 {
+    200
+}
+
+/// 默认 250ms 轮询：文本变化足够及时，又不至于把通道变成忙轮询。
+fn default_agent_poll_ms() -> u64 {
+    250
+}
+
+impl Default for AgentConfig {
+    /// 全部使用有界默认值。
+    fn default() -> Self {
+        Self {
+            max_attempts: default_agent_attempts(),
+            retry_window_ms: default_agent_retry_window_ms(),
+            slow_retry_ms: default_agent_slow_retry_ms(),
+            approval_poll_ms: default_agent_approval_poll_ms(),
+            approval_poll_max_ms: default_agent_approval_poll_max_ms(),
+            backoff_ms: default_agent_backoff_ms(),
+            poll_ms: default_agent_poll_ms(),
+            max_ticks: None,
+        }
+    }
+}
+
+impl AgentConfig {
+    /// 校验边界。
+    ///
+    /// 上限不是“建议值”：后台入口没有任何交互式监督，过大的重试次数或
+    /// 过小的轮询间隔会把一次本地故障放大成持续重连或忙等。越界直接报错，
+    /// 不静默钳制，否则用户以为配置生效而实际不是。
+    fn validate(&self) -> Result<(), ToolError> {
+        let invalid = |code: &'static str, action: &'static str| ToolError::Mode {
+            code,
+            message: "后台代理参数超出允许范围",
+            action,
+        };
+        if !(1..=20).contains(&self.max_attempts) {
+            return Err(invalid(
+                "agent_attempts_out_of_range",
+                "把 agent.max_attempts 设为 1..=20",
+            ));
+        }
+        if !(1_000..=600_000).contains(&self.retry_window_ms) {
+            return Err(invalid(
+                "agent_window_out_of_range",
+                "把 agent.retry_window_ms 设为 1000..=600000",
+            ));
+        }
+        if !(1_000..=300_000).contains(&self.slow_retry_ms) {
+            return Err(invalid(
+                "agent_slow_retry_out_of_range",
+                "把 agent.slow_retry_ms 设为 1000..=300000",
+            ));
+        }
+        if !(100..=5_000).contains(&self.approval_poll_ms) {
+            return Err(invalid(
+                "agent_approval_poll_out_of_range",
+                "把 agent.approval_poll_ms 设为 100..=5000",
+            ));
+        }
+        // 最大轮询间隔必须同时满足：不小于初始值、不超过 10 秒且严格小于
+        // 宿主批准有效期（60 秒）。这样“批准后必有至少一次轮询落在窗口内”
+        // 是可计算的硬上界，不依赖默认值碰巧奏效。
+        let approval_poll_limit =
+            10_000u64.min(guest_protocol::host::REFRESH_APPROVAL_TTL_MS.saturating_sub(1));
+        if self.approval_poll_max_ms < self.approval_poll_ms
+            || !(100..=approval_poll_limit).contains(&self.approval_poll_max_ms)
+        {
+            return Err(invalid(
+                "agent_approval_poll_max_out_of_range",
+                "把 agent.approval_poll_max_ms 设为不小于 approval_poll_ms、且在 100..=10000 内（必须小于 60 秒批准有效期）",
+            ));
+        }
+        if !(50..=5_000).contains(&self.backoff_ms) {
+            return Err(invalid(
+                "agent_backoff_out_of_range",
+                "把 agent.backoff_ms 设为 50..=5000",
+            ));
+        }
+        if !(50..=5_000).contains(&self.poll_ms) {
+            return Err(invalid(
+                "agent_poll_out_of_range",
+                "把 agent.poll_ms 设为 50..=5000",
+            ));
+        }
+        if let Some(ticks) = self.max_ticks
+            && !(1..=1_000_000).contains(&ticks)
+        {
+            return Err(invalid(
+                "agent_ticks_out_of_range",
+                "把 agent.max_ticks 设为 1..=1000000，或删掉该字段",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -346,6 +536,12 @@ enum ToolError {
         code: &'static str,
         action: &'static str,
     },
+    /// 启动形态不允许的操作或参数越界；携带稳定码与下一步动作。
+    Mode {
+        code: &'static str,
+        message: &'static str,
+        action: &'static str,
+    },
 }
 
 impl ToolError {
@@ -354,10 +550,11 @@ impl ToolError {
         match self {
             Self::Protocol(error) => error.code(),
             Self::Transfer(error) => error.code(),
-            Self::Integration(_) => "transfer_session_error",
+            Self::Integration(error) => error.code(),
             Self::TextSync(error) => error.code(),
             Self::Io(_) => "io_error",
             Self::Input { code, .. } => code,
+            Self::Mode { code, .. } => code,
         }
     }
 
@@ -370,6 +567,7 @@ impl ToolError {
             Self::TextSync(_) => "检查焦点、锁屏、系统剪贴板权限与文本方向",
             Self::Io(_) => "检查文件路径与权限",
             Self::Input { action, .. } => action,
+            Self::Mode { action, .. } => action,
         }
     }
 
@@ -380,7 +578,18 @@ impl ToolError {
             Self::Transfer(_) | Self::Integration(_) => 6,
             Self::TextSync(_) => 6,
             Self::Io(_) | Self::Input { .. } => 2,
+            Self::Mode { .. } => 2,
         }
+    }
+}
+
+impl fmt::Debug for ToolError {
+    /// 只输出稳定码。
+    ///
+    /// 错误本体可能携带系统 IO 文本（含路径）；调试输出与测试断言只需要
+    /// 可判断的类别，不能成为泄漏路径的旁路。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.code())
     }
 }
 
@@ -393,6 +602,11 @@ impl fmt::Display for ToolError {
             Self::TextSync(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
             Self::Input { code, action } => write!(formatter, "{code}（{action}）"),
+            Self::Mode {
+                code,
+                message,
+                action,
+            } => write!(formatter, "{code}：{message}（{action}）"),
         }
     }
 }
@@ -457,6 +671,25 @@ fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<ToolMode, (
 
 /// 交互式入口：读**不含秘密**的配置，再走受保护的配对输入与会话流程。
 fn run_interactive() -> ExitCode {
+    let config = match read_config() {
+        Ok(config) => config,
+        Err(code) => return ExitCode::from(code),
+    };
+    match run(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            emit_error(error.code(), &error.to_string(), error.user_action());
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+/// 从标准输入读取**不含秘密**的配置。
+///
+/// 两种启动形态共用同一条配置通道：后台入口由 launchd 的 `StandardInPath`
+/// 提供文件（只有非秘密字段），交互式入口由调用方管道提供。任何秘密字段
+/// 都会被 `deny_unknown_fields` 拒绝。
+fn read_config() -> Result<CommandConfig, u8> {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         emit_error(
@@ -464,7 +697,7 @@ fn run_interactive() -> ExitCode {
             "无法读取配置",
             "重新运行并写入配置 JSON",
         );
-        return ExitCode::from(2);
+        return Err(2);
     }
     let config: CommandConfig = match serde_json::from_str(&input) {
         Ok(config) => config,
@@ -475,38 +708,34 @@ fn run_interactive() -> ExitCode {
                 "配置不是合法 JSON、包含未知字段或携带秘密",
                 "按对接说明提供配置；配对码与运行秘密不得出现在配置里",
             );
-            return ExitCode::from(2);
+            return Err(2);
         }
     };
     input.zeroize();
-    match run(config) {
-        Ok(()) => ExitCode::SUCCESS,
+    Ok(config)
+}
+
+/// LaunchAgent 入口。
+///
+/// launchd 没有控制终端：这里**不读**一次性配对码，只使用用户在终端里完成
+/// 首次配对后写入平台安全存储的运行凭据。没有可用凭据时输出稳定的
+/// `agent_pairing_required` 事件并退出（安装模板的 `KeepAlive=false` 避免
+/// 重启循环），而不是把失败伪装成“正在连接”或“已获系统授权”。
+fn run_agent() -> ExitCode {
+    let config = match read_config() {
+        Ok(config) => config,
+        Err(code) => return ExitCode::from(code),
+    };
+    match agent::run(config) {
+        Ok(stop) => {
+            emit(stop.event());
+            ExitCode::from(stop.exit_code())
+        }
         Err(error) => {
             emit_error(error.code(), &error.to_string(), error.user_action());
             ExitCode::from(error.exit_code())
         }
     }
-}
-
-/// LaunchAgent 入口。
-///
-/// launchd 没有控制终端，本轮也没有经过验证的来宾用户会话内受保护输入；
-/// 在那种环境里“读一行 stdin”等于把一次性码暴露给文件或日志，所以这里
-/// 只输出一条明确的阻断事件后正常退出（不触发 launchd 重启循环）：
-/// 配对必须由用户在终端窗口里完成。安装包默认不安装这个 LaunchAgent。
-fn run_agent() -> ExitCode {
-    emit(agent_unavailable_event());
-    ExitCode::SUCCESS
-}
-
-/// LaunchAgent 阻断事件；单独成函数以便单元测试断言它不含任何秘密字段。
-fn agent_unavailable_event() -> serde_json::Value {
-    serde_json::json!({
-        "event": "agent_unavailable",
-        "code": "protected_input_required",
-        "message": "后台代理没有控制终端，无法安全输入一次性配对码",
-        "action": "在来宾的终端里运行 TaoVM Tools 完成一次配对；不要把配对码写入文件或环境变量",
-    })
 }
 
 fn run(mut config: CommandConfig) -> Result<(), ToolError> {
@@ -519,16 +748,7 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
         ),
         None => None,
     };
-    let heartbeat =
-        HeartbeatPolicy::from_millis(config.heartbeat_interval_ms, config.heartbeat_timeout_ms)?;
-    let policy = ChannelPolicy {
-        heartbeat,
-        handshake_timeout: HANDSHAKE_TIMEOUT,
-        frame_timeout: FRAME_TIMEOUT,
-        pairing: guest_protocol::pairing::PairingPolicy::default(),
-        max_concurrent_connections: 2,
-    };
-    policy.validate()?;
+    let policy = channel_policy(&config)?;
     let mut store = build_store(&config.store)?;
     #[cfg(feature = "test-store")]
     if let StoreConfig::ProtectedFile { key_hex, .. } = &mut config.store {
@@ -574,6 +794,21 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
     let token = parse_pairing_code(&code)?;
     let report = client.pair(&token)?;
     drop(token);
+    // 首次配对后把运行凭据写入平台安全存储：这是后台入口在本代次内恢复连接的
+    // 唯一来源。写入失败不能包装成配对失败（宿主已登记、内存凭据可用），但必须
+    // 如实告知“重启后需要重新输入配对码”，否则用户会以为重启后还能连。
+    let reconnect_credential = match client.persist_run_credential() {
+        Ok(()) => true,
+        Err(error) => {
+            emit(serde_json::json!({
+                "event": "reconnect_credential_unavailable",
+                "code": error.code(),
+                "message": "配对已完成，但运行凭据未能写入平台安全存储",
+                "action": "检查平台安全存储后重新配对；在此之前重启需要新的配对码",
+            }));
+            false
+        }
+    };
     emit(serde_json::json!({
         "event": "paired",
         "host_machine_uuid": report.host.machine_uuid.to_string(),
@@ -583,6 +818,7 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
         "capabilities": report.capabilities,
         "host_generation": report.host_generation,
         "run_credential": client.run_credential_generation(),
+        "reconnect_credential": reconnect_credential,
     }));
 
     if let Some(transfer) = transfer {
@@ -594,6 +830,24 @@ fn run(mut config: CommandConfig) -> Result<(), ToolError> {
         config.idle_ms,
         config.reconnect_attempts,
     )
+}
+
+/// 来宾通道策略：交互式配对与后台代理共用同一组上下界。
+///
+/// 两种形态不能各自定义心跳/握手/配对窗口：后台入口是长期驻留的，用一套
+/// 更宽松的参数会绕过协议库审核过的边界。
+fn channel_policy(config: &CommandConfig) -> Result<ChannelPolicy, ToolError> {
+    let heartbeat =
+        HeartbeatPolicy::from_millis(config.heartbeat_interval_ms, config.heartbeat_timeout_ms)?;
+    let policy = ChannelPolicy {
+        heartbeat,
+        handshake_timeout: HANDSHAKE_TIMEOUT,
+        frame_timeout: FRAME_TIMEOUT,
+        pairing: guest_protocol::pairing::PairingPolicy::default(),
+        max_concurrent_connections: 2,
+    };
+    policy.validate()?;
+    Ok(policy)
 }
 
 /// 建立会话；在同一次运行内按次数上限重建，超限就用完即停。
@@ -663,6 +917,42 @@ fn parse_pairing_code(code: &str) -> Result<PairingToken, ProtocolError> {
     PairingToken::from_hex(&normalized)
 }
 
+/// 按配置构造文本协调器；交互式计划与后台代理共用同一套适配器规则。
+///
+/// 为什么单独抽出来：两条路径都必须满足同一条安全约束——系统适配器只能配
+/// 平台锁屏探测（拿不到就保持锁定），内存适配器只能作为验收替身并显式声明
+/// “调用方是会话权威”。复制一份就会在某次修改中让其中一条变成“自报解锁”。
+fn build_text_sync(config: &TextSyncConfig) -> Result<TextSync, ToolError> {
+    let clipboard = match config.adapter {
+        TextAdapter::Memory => shared_text_clipboard(Arc::new(Mutex::new(
+            InMemoryTextClipboard::new(config.readiness),
+        ))),
+        TextAdapter::System => shared_platform_text_clipboard()
+            .ok_or(TextSyncError::NotReady(TextSyncBlocker::AdapterUnavailable))?,
+    };
+    let sync = TextSync::new(
+        clipboard,
+        ClipboardPolicy {
+            direction: config.direction,
+            allow_text: true,
+            allow_images: false,
+            allow_files: false,
+        },
+        TransferLimits::default(),
+    )?;
+    Ok(match config.adapter {
+        TextAdapter::System => match taovm_platform_clipboard::platform_session_lock_probe() {
+            Some(probe) => sync.with_lock_probe(probe),
+            // 系统适配器拿不到会话探测时不允许落在“调用方自报解锁”：
+            // 宁可持续保持锁定，也不在没有证据时读写系统剪贴板。
+            None => sync,
+        },
+        // 内存适配器只用于验收：锁屏状态由计划里的 locked 字段/平台查询
+        // 作为调用方权威证据，不接触真实剪贴板。
+        TextAdapter::Memory => sync.with_caller_lock_evidence(),
+    })
+}
+
 /// 顺序执行显式数据面计划；每个操作都在已认证 P12 会话上重新校验。
 fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Result<(), ToolError> {
     let TransferConfig {
@@ -673,7 +963,9 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
         plan,
     } = transfer;
     fs::create_dir_all(&staging_root)?;
-    if !source_root.is_dir() {
+    if let Some(root) = &source_root
+        && !root.is_dir()
+    {
         return Err(TransferError::InvalidInput {
             reason: "transfer source_root must be an existing directory",
         }
@@ -691,41 +983,9 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
         staging_root: staging_root.clone(),
         limits: TransferLimits::default(),
     })?;
-    // 文本同步只在显式配置时启用，且适配器是进程内内存实现；没有真实
-    // macOS 剪贴板/TCC 授权时，`readiness` 必须写成 permission_required。
+    // 文本同步只在显式配置时启用；系统适配器未就绪时明确报 adapter_unavailable。
     let mut text_sync = match &text_config {
-        Some(config) => {
-            let clipboard = match config.adapter {
-                TextAdapter::Memory => shared_text_clipboard(Arc::new(Mutex::new(
-                    InMemoryTextClipboard::new(config.readiness),
-                ))),
-                TextAdapter::System => shared_platform_text_clipboard()
-                    .ok_or(TextSyncError::NotReady(TextSyncBlocker::AdapterUnavailable))?,
-            };
-            Some(TextSync::new(
-                clipboard,
-                ClipboardPolicy {
-                    direction: config.direction,
-                    allow_text: true,
-                    allow_images: false,
-                    allow_files: false,
-                },
-                TransferLimits::default(),
-            )?)
-            .map(|sync| match config.adapter {
-                TextAdapter::System => {
-                    match taovm_platform_clipboard::platform_session_lock_probe() {
-                        Some(probe) => sync.with_lock_probe(probe),
-                        // 系统适配器拿不到会话探测时不允许落在“调用方自报解锁”：
-                        // 宁可持续保持锁定，也不在没有证据时读写系统剪贴板。
-                        None => sync,
-                    }
-                }
-                // 内存适配器只用于验收：锁屏状态由计划里的 locked 字段/平台查询
-                // 作为调用方权威证据，不接触真实剪贴板。
-                TextAdapter::Memory => sync.with_caller_lock_evidence(),
-            })
-        }
+        Some(config) => Some(build_text_sync(config)?),
         None => None,
     };
     let direction = text_config
@@ -757,10 +1017,12 @@ fn run_transfer_plan(client: &mut GuestClient, transfer: TransferConfig) -> Resu
                         allow_files: true,
                     },
                 )?;
-                if source_mount.is_none() {
+                if source_mount.is_none()
+                    && let Some(root) = &source_root
+                {
                     source_mount = Some(add_mount(
                         &mut service,
-                        &source_root,
+                        root,
                         session.host_machine(),
                         MountAccess::ReadOnly,
                     )?);
@@ -1531,13 +1793,23 @@ mod tests {
         assert!(parse_arguments(vec!["--agent".to_owned(), "extra".to_owned()]).is_err());
     }
 
-    /// LaunchAgent 入口必须明确说明阻断原因，而不是伪造一次成功配对。
+    /// 后台入口不能靠“读 stdin 一行”配对：配置通道不含秘密，事件单列出来。
+    ///
+    /// 这条用例只验证配置层事实（agent 字段可独立解析、默认有界），真正的
+    /// 连接/重连行为由 `agent` 模块与回环集成测试覆盖。
     #[test]
-    fn agent_event_reports_the_blocker_without_secrets() {
-        let event = agent_unavailable_event();
-        assert_eq!(event["event"], "agent_unavailable");
-        assert_eq!(event["code"], "protected_input_required");
-        assert!(event.to_string().contains("终端"));
+    fn agent_section_is_optional_and_bounded() {
+        assert_eq!(config().agent, AgentConfig::default());
+        let mut value = config_json();
+        value["agent"] = serde_json::json!({ "max_attempts": 5, "poll_ms": 500 });
+        let parsed: CommandConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.agent.max_attempts, 5);
+        assert_eq!(parsed.agent.backoff_ms, default_agent_backoff_ms());
+        assert_eq!(parsed.agent.poll_ms, 500);
+        // 未知字段不会被静默忽略：agent 段同样严格。
+        let mut value = config_json();
+        value["agent"] = serde_json::json!({ "token": "11" });
+        assert!(serde_json::from_value::<CommandConfig>(value).is_err());
     }
 
     /// 平台存储的显式目录必须可配置（测试与本机诊断用）；缺省时不由命令行决定。

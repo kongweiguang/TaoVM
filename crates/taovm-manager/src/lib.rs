@@ -462,9 +462,10 @@ impl Manager {
         let termination: Arc<dyn RunTerminationListener> = backend.clone();
         runtime_engine.attach_run_session(run_authority.clone(), termination);
         // 恢复期收敛失败不回滚恢复结果：旧监听仍会在互通页显示为阻断，下一次
-        // 快照或生命周期动作会再按代次重试。
+        // 快照或生命周期动作会再按代次重试。收敛后为已确认的运行立即监听，
+        // 让后台代理在应用重开后也能连上。
         for id in stale_guest_machines {
-            let _ = backend.guest.reconcile_run(id);
+            backend.reconcile_guest_generation(id);
         }
         Ok(Self {
             backend,
@@ -727,6 +728,10 @@ impl ManagerBackend {
     /// `ChannelBindingStale`，且下一次生命周期或快照会再按代次重试。
     fn reconcile_guest_generation(&self, id: MachineId) {
         let _ = self.guest.reconcile_run(id);
+        // 引擎确认的运行一旦成立就立即监听：后台代理在来宾登录时就能连上，
+        // 不必等用户点“重新连接”。监听不授权新设备：配对窗口仍由用户开启，
+        // 同代次连接仍需运行证明，跨代次仍需用户在互通页批准续接。
+        let _ = self.guest.ensure_listening(id);
     }
 
     /// 停机后的互通收敛：旧监听关不掉时必须明确报错。
@@ -1839,6 +1844,41 @@ impl WorkbenchBackend for ManagerBackend {
     /// 重置本机通道身份；需要用户确认，且通道必须先停止。
     fn guest_reset_identity(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
         self.guest.reset_identity(id)
+    }
+
+    /// 重置固定回环端口；不删除身份与配对，只让下次启动重新选取。
+    fn guest_reset_channel_port(
+        &self,
+        id: MachineId,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.reset_channel_port(id)
+    }
+
+    /// 批准续接请求：只接受互通页当前显示的请求标识。
+    fn guest_approve_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.approve_refresh(id, request_id)
+    }
+
+    /// 拒绝续接请求：只接受互通页当前显示的请求标识。
+    fn guest_reject_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.reject_refresh(id, request_id)
+    }
+
+    /// 清除未批准的续接请求，让设备重新发起。
+    fn guest_restart_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.guest.restart_refresh(id, request_id)
     }
 
     /// 只读一致性检查；不登记任务租约，打开页面不会挡住启动。

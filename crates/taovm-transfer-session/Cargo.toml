@@ -22,6 +22,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# 受保护存储替身在测试里包装 `MemorySecureStore`，需要零化缓冲区类型。
+zeroize.workspace = true
 
 [lints]
 workspace = true

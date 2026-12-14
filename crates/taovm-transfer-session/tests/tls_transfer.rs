@@ -17,11 +17,11 @@ use std::time::Duration;
 use guest_protocol::capability::{Capability, CapabilityOffer};
 use guest_protocol::crypto::RunSecret;
 use guest_protocol::error::{DenialReason, ProtocolError};
-use guest_protocol::guest::GuestClient;
+use guest_protocol::guest::{GuestClient, StoredRunCredentialState};
 use guest_protocol::host::HostAuthority;
-use guest_protocol::identity::{Identity, IdentityRole};
+use guest_protocol::identity::{Identity, IdentityRole, load_or_create_identity};
 use guest_protocol::pairing::{PairingPolicy, PairingToken};
-use guest_protocol::secure_store::MemorySecureStore;
+use guest_protocol::secure_store::{MemorySecureStore, SecureStore, StoreError};
 use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
 use guest_protocol::wire::MAX_APPLICATION_BYTES;
 use serde_json::json;
@@ -32,11 +32,13 @@ use taovm_transfer::{
     TransferService, UserConfirmation,
 };
 use taovm_transfer_session::{
-    GuestAck, GuestRequest, GuestTransferSession, HostAction, HostDataHandler, HostReply,
-    HostTransferState, IntegrationError,
+    ClipboardReadiness, GuestAck, GuestRequest, GuestTransferSession, HostAction, HostDataHandler,
+    HostReply, HostTransferState, IntegrationError, SinkError, TextClipboardIo, TextSync,
+    shared_text_clipboard,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 fn p12_policy() -> ChannelPolicy {
     ChannelPolicy {
@@ -1651,4 +1653,223 @@ fn tls_share_fetch_resumes_after_disconnect() {
     assert!(digest.equals(&receipt.digest));
     assert_eq!(digest, taovm_transfer::Digest::of_bytes(&payload));
     session.close(&mut guest.service).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// P12h：后台代理从持久凭据恢复文本互通
+// ---------------------------------------------------------------------------
+
+/// 共享的来宾安全存储：模拟“同一台机器、同一个用户，重启进程后仍能读到
+/// 平台保护保存的槽位”。
+///
+/// 这里用内存实现而不是明文文件：测试只需要验证“凭据经 `SecureStore` 端口
+/// 持久化并可重新加载”，密封性由 `guest-protocol` 的受保护存储替身用例和
+/// `taovm-secure-store` 的真实 DPAPI 用例负责。
+#[derive(Clone, Default)]
+struct SharedGuestStore {
+    inner: Arc<Mutex<MemorySecureStore>>,
+}
+
+impl SharedGuestStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 槽位是否存在；用于断言持久凭据确实经过存储端口，而不是内存旁路。
+    fn has_slot(&self, slot: &str) -> bool {
+        self.inner.lock().unwrap().get(slot).unwrap().is_some()
+    }
+}
+
+impl SecureStore for SharedGuestStore {
+    fn get(&mut self, slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        self.inner.lock().unwrap().get(slot)
+    }
+
+    fn put(&mut self, slot: &str, value: &[u8]) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().put(slot, value)
+    }
+
+    fn remove(&mut self, slot: &str) -> Result<(), StoreError> {
+        self.inner.lock().unwrap().remove(slot)
+    }
+}
+
+/// 与协调器共享状态的文本剪贴板替身。
+///
+/// 与 `InMemoryTextClipboard` 等价（不触碰系统剪贴板），区别只是正文放在
+/// `Arc<Mutex<..>>` 里，测试可以在代理运行期间模拟“用户在来宾里复制了文本”。
+struct SharedClipboard {
+    text: Arc<Mutex<Option<String>>>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TextClipboardIo for SharedClipboard {
+    fn write_text(&mut self, text: &str) -> Result<(), SinkError> {
+        *self.text.lock().unwrap() = Some(text.to_owned());
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn read_text(&mut self) -> Result<Option<String>, SinkError> {
+        Ok(self.text.lock().unwrap().clone())
+    }
+
+    fn readiness(&self) -> ClipboardReadiness {
+        ClipboardReadiness::Ready
+    }
+}
+
+/// 用共享存储构造来宾客户端；不注入运行秘密（代理只能用持久凭据）。
+fn guest_from_shared_store(
+    store: &SharedGuestStore,
+    machine_uuid: Uuid,
+    addr: SocketAddr,
+    caps: CapabilityOffer,
+    policy: ChannelPolicy,
+) -> GuestClient {
+    let mut loader = store.clone();
+    let identity = load_or_create_identity(&mut loader, IdentityRole::Guest, machine_uuid).unwrap();
+    let mut client = GuestClient::new(identity, Box::new(store.clone()), addr, policy).unwrap();
+    client.set_capabilities(caps).unwrap();
+    client
+}
+
+/// 首次配对持久化凭据 → “进程重启” → 用持久凭据恢复 P12 会话与 P13 文本
+/// 数据面，并与宿主双向交换文本。
+///
+/// 为什么在数据面测试里再验一次：`guest-protocol` 的持久凭据用例只证明
+/// “能认证”；产品恢复时还必须把现有文本互通服务真的接回来，否则界面会
+/// 显示已连接却没有任何互通能力。
+#[test]
+fn tls_agent_recovers_text_sync_from_a_persisted_credential() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret,
+        text_caps(),
+        host_service,
+        token.clone(),
+    );
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .service_mut()
+        .set_focus(target)
+        .unwrap();
+
+    // 交互式首次配对：来宾没有注入运行秘密，凭据只能来自配对通道。
+    let store = SharedGuestStore::new();
+    let mut interactive =
+        guest_from_shared_store(&store, target, harness.addr, text_caps(), p12_policy());
+    assert!(!interactive.has_run_credential());
+    interactive.pair(&token).unwrap();
+    interactive.persist_run_credential().unwrap();
+    assert!(store.has_slot("credential.guest.v1"));
+    drop(interactive);
+
+    // “进程重启”：同一份持久存储，新客户端，只用已持久化的凭据。
+    let mut agent =
+        guest_from_shared_store(&store, target, harness.addr, text_caps(), p12_policy());
+    assert!(!agent.has_run_credential());
+    assert_eq!(
+        agent.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { host_generation: 1 }
+    );
+
+    let mut service = text_service(guest_staging.path(), TransferLimits::default());
+    let p12 = agent.open_session().unwrap();
+    let mut session = GuestTransferSession::open(p12, &mut service).unwrap();
+    service.set_focus(session.host_machine()).unwrap();
+    let shared_text = Arc::new(Mutex::new(None));
+    let shared_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clipboard = shared_text_clipboard(SharedClipboard {
+        text: Arc::clone(&shared_text),
+        writes: Arc::clone(&shared_writes),
+    });
+    let mut sync = TextSync::new(
+        clipboard,
+        ClipboardPolicy {
+            direction: ClipboardDirection::Both,
+            allow_text: true,
+            allow_images: false,
+            allow_files: false,
+        },
+        TransferLimits::default(),
+    )
+    .unwrap()
+    .with_caller_lock_evidence();
+    // 能力未协商时必须明确 blocker，而不是静默“就绪”。
+    sync.bind(&session.grant().unwrap()).unwrap();
+    sync.set_locked(&mut service, false).unwrap();
+    // 聚焦前就在剪贴板里的内容属于历史：聚焦时记录为基线，不得补发到宿主。
+    *shared_text.lock().unwrap() = Some("历史内容".to_owned());
+    sync.set_focus(&mut service, true).unwrap();
+    assert!(sync.status(&mut service).ready);
+
+    // 宿主 → 来宾：宿主动作经 P13 轮询写入来宾适配器。
+    let host_session = {
+        let state = harness.state();
+        let state = state.lock().unwrap();
+        state.latest_session().unwrap()
+    };
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .queue_host_text(host_session, "从宿主来".to_owned())
+        .unwrap();
+    let handled = session
+        .receive_host_actions_synced(&mut service, &mut sync)
+        .unwrap();
+    assert!(handled >= 1);
+    assert_eq!(shared_text.lock().unwrap().as_deref(), Some("从宿主来"));
+    assert_eq!(
+        shared_writes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "host text must be written exactly once"
+    );
+
+    // 来宾 → 宿主：历史内容不补发；随后复制的新文本由轮询发送并取得回执。
+    assert!(
+        session
+            .poll_local_text(&mut service, &mut sync)
+            .unwrap()
+            .is_none(),
+        "pre-focus clipboard content must stay a baseline"
+    );
+    *shared_text.lock().unwrap() = Some("从来宾去".to_owned());
+    let outcome = session.poll_local_text(&mut service, &mut sync).unwrap();
+    assert!(matches!(outcome, Some(SendOutcome::Confirmed { .. })));
+    assert_eq!(
+        harness.state().lock().unwrap().clipboard().last_text(),
+        Some("从来宾去")
+    );
+
+    session.close(&mut service).unwrap();
+
+    // 撤销后同一份持久凭据不能再恢复连接（代理会在此处要求重新配对）。
+    let fingerprint = agent.identity().fingerprint().clone();
+    assert!(harness.authority.revoke(&fingerprint).unwrap().was_paired);
+    let mut next = guest_from_shared_store(&store, target, harness.addr, text_caps(), p12_policy());
+    assert!(matches!(
+        next.load_stored_run_credential().unwrap(),
+        StoredRunCredentialState::Loaded { .. }
+    ));
+    assert_eq!(next.open_session().unwrap_err().code(), "identity_revoked");
+    next.forget_run_credential().unwrap();
+    assert!(!store.has_slot("credential.guest.v1"));
+    assert_eq!(
+        next.open_session().unwrap_err().code(),
+        "run_credential_missing"
+    );
 }

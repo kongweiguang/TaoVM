@@ -33,8 +33,59 @@
 
 pub use taovm_secure_store::{HOST_UUID_SLOT, PlatformSecretStore, is_platform_unsupported};
 
+/// 待批准的续接请求视图（互通页展示用）。
+pub use guest_protocol::host::RefreshRequestView;
+
 /// 通道数据根的目录名；每台虚拟机在 `<数据根>/guest/<uuid>/` 下拥有独立身份。
 pub const CHANNEL_DIR: &str = "guest";
+
+/// 固定回环端口的槽位（P12i）。
+///
+/// 端口本身不是秘密；放在平台安全存储里，是为了让“这台机器的端点”与身份、
+/// 配对记录同生命周期：数据根被复制到另一台机器时，端口不会被静默当成
+/// “已配置”，且重置身份时能一并清理。
+pub const LISTENER_PORT_SLOT: &str = "channel.listener.v1";
+
+/// Stambha 用户态 NAT 中映射到宿主回环的来宾侧固定别名。
+///
+/// 与 `taovm-tools` 的对端策略必须保持一致；这里只用于**展示候选端点**，
+/// 不代表该转发已经存在或可用。
+pub const STAMBHA_GUEST_HOST_ALIAS: &str = "10.0.2.2";
+
+/// 来宾可见的候选端点；没有实测证据前调用方必须同时看 `verified=false`。
+pub fn guest_endpoint(port: u16) -> String {
+    format!("{STAMBHA_GUEST_HOST_ALIAS}:{port}")
+}
+
+/// 持久化的监听端口（大端 2 字节）。
+///
+/// 不用 JSON：端口是固定宽度的单一值，用最小字节表示减少解析面，也不需要
+/// 为此给适配层引入新的序列化依赖。端口 0 与长度不符都按损坏拒绝。
+fn read_listener_port(store: &mut dyn SecureStore) -> Result<Option<u16>, GuestHostError> {
+    let bytes = match store.get(LISTENER_PORT_SLOT).map_err(store_error)? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    let bytes: [u8; 2] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| GuestHostError::listener_port_corrupt())?;
+    let port = u16::from_be_bytes(bytes);
+    if port == 0 {
+        return Err(GuestHostError::listener_port_corrupt());
+    }
+    Ok(Some(port))
+}
+
+/// 写入固定端口；只在监听成功绑定之后调用。
+fn write_listener_port(store: &mut dyn SecureStore, port: u16) -> Result<(), GuestHostError> {
+    if port == 0 {
+        return Err(GuestHostError::listener_port_corrupt());
+    }
+    store
+        .put(LISTENER_PORT_SLOT, &port.to_be_bytes())
+        .map_err(store_error)
+}
 
 /// 用系统 CSPRNG 生成 32 字节运行秘密。
 ///
@@ -496,6 +547,20 @@ pub struct GuestHostStatus {
     pub host_fingerprint: Option<String>,
     /// 宿主权威运行代次。
     pub run_generation: Option<u64>,
+    /// 当前待批/已批的续接请求（需要本机用户批准）；无请求时为 `None`。
+    pub pending_refresh: Option<RefreshRequestView>,
+    /// 本机固定回环端口（首次开始配对时选取并持久化）。
+    ///
+    /// 与 `listener` 不同：通道未启动时也能读到它，互通页与后台入口据此
+    /// 给出稳定端点。没有端口表示这台机器从未启动过通道。
+    pub listener_port: Option<u16>,
+    /// 来宾可见的候选端点（Stambha 固定别名 + 本机端口）。
+    ///
+    /// 只是候选值：没有 NAT 固定转发的实测证据前 `guest_endpoint_verified`
+    /// 恒为 false，界面必须标注“未验证”。
+    pub guest_endpoint: Option<String>,
+    /// 候选端点是否经过实测验证（当前实现没有任何证据，恒为 false）。
+    pub guest_endpoint_verified: bool,
     /// 当前配对窗口。
     pub pairing: Option<PairingWindowView>,
     /// 已配对来宾；通道未启动时来自平台安全存储的离线视图。
@@ -517,6 +582,10 @@ impl GuestHostStatus {
             host_uuid: None,
             host_fingerprint: None,
             run_generation: None,
+            pending_refresh: None,
+            listener_port: None,
+            guest_endpoint: None,
+            guest_endpoint_verified: false,
             pairing: None,
             paired_guests: Vec::new(),
             session: None,
@@ -645,6 +714,51 @@ impl GuestHostError {
     pub fn bind_failed() -> Self {
         Self::new("listener_bind_failed", "无法在回环地址上监听")
             .with_hint("检查本机端口资源与安全软件；TaoVM 不会改为对局域网监听")
+    }
+
+    /// 本机固定端口被其他进程占用。
+    ///
+    /// 不换端口、不连接占用者、不把端口开放给局域网：用户必须显式停止
+    /// 占用程序或选择重置端口，因为来宾配置里的端点也随之变化。
+    pub fn listener_port_in_use(port: u16) -> Self {
+        Self::new(
+            "listener_port_in_use",
+            format!("本机固定回环端口 {port} 已被其他进程占用"),
+        )
+        .with_hint("停止占用该端口的程序后重试；必须换端口时用“重置通道端口”（来宾需要在配置里更新端口）。TaoVM 不会随机改绑或信任占用者")
+    }
+
+    /// 本机固定端口记录损坏。
+    pub fn listener_port_corrupt() -> Self {
+        Self::new("listener_port_corrupt", "本机监听端口记录损坏")
+            .with_hint("用“重置通道端口”重新选取端口；这会改变来宾配置里的端点")
+    }
+
+    /// 本机固定端口与已配置的宿主端口转发冲突。
+    pub fn listener_port_conflicts_with_forward(port: u16) -> Self {
+        Self::new(
+            "listener_port_conflicts_with_forward",
+            format!("本机固定回环端口 {port} 与这台虚拟机已配置的端口转发冲突"),
+        )
+        .with_hint("修改或删除相同宿主端口的转发，或“重置通道端口”重新选取；不会自动换端口，也不会擅自改动你的转发")
+    }
+
+    /// 连续选取的临时端口都与已配置的转发冲突。
+    pub fn listener_port_selection_conflicts() -> Self {
+        Self::new(
+            "listener_port_conflicts_with_forward",
+            "连续选取的回环端口都与已配置的端口转发冲突",
+        )
+        .with_hint("减少相同范围的端口转发，或先停止这些转发再开始配对")
+    }
+
+    /// 续接批准/拒绝的请求已不存在、已过期或被后续请求取代。
+    pub fn refresh_request_unknown() -> Self {
+        Self::new(
+            "refresh_request_unknown",
+            "这条续接请求已不存在、已过期或被新的请求取代",
+        )
+        .with_hint("刷新互通页查看当前请求；只能批准页面上当前显示的那一条")
     }
 
     /// 通道或注册表正被另一个通道/实例占用。
@@ -874,6 +988,12 @@ impl Channel {
             host_uuid: Some(self.host_uuid),
             host_fingerprint: Some(self.host_fingerprint.clone()),
             run_generation: Some(self.run_generation),
+            pending_refresh: self.authority.pending_refresh(),
+            listener_port: self.listener_addr.map(|addr| addr.port()),
+            guest_endpoint: self.listener_addr.map(|addr| guest_endpoint(addr.port())),
+            // 没有 NAT 固定转发的实测证据：只能标记为未验证，不能把
+            // “策略允许 10.0.2.2”说成“来宾已经可达”。
+            guest_endpoint_verified: false,
             pairing: self.authority.pairing_info().map(|info| PairingWindowView {
                 expires_in_ms: info.expires_in_ms,
                 attempts_left: info.attempts_left,
@@ -1444,6 +1564,14 @@ impl GuestChannelService {
     /// 离线状态：只读注册表，不绑定端口、不打开宿主权威。
     fn offline_status(&self, machine: Uuid) -> GuestHostStatus {
         let mut status = GuestHostStatus::stopped();
+        // 端口不是秘密，也不需要宿主身份：离线时先读取它，互通页才能在
+        // 通道未启动（甚至虚拟机未运行）时给出手抄所需的稳定端点。
+        if let Ok(mut store) = self.stores.open(machine)
+            && let Ok(Some(port)) = read_listener_port(&mut *store)
+        {
+            status.listener_port = Some(port);
+            status.guest_endpoint = Some(guest_endpoint(port));
+        }
         match self.open_registry(machine) {
             Ok(registry) => {
                 status.paired_guests = registry
@@ -1476,10 +1604,14 @@ impl GuestChannelService {
         machine: Uuid,
         binding: RunBinding,
     ) -> Result<GuestHostStatus, GuestHostError> {
-        self.start_with_text_policy(machine, binding, ClipboardPolicy::default())
+        self.start_with_text_policy(machine, binding, ClipboardPolicy::default(), &[])
     }
 
-    /// 启动通道并使用调用方给出的文本方向策略。
+    /// 启动通道并使用调用方给出的文本方向策略与需要避开的宿主端口。
+    ///
+    /// `avoided_ports` 来自这台虚拟机已配置的宿主端口转发：固定端口与它们
+    /// 互斥，否则下一次启动时转发预检会以“端口被占用”拒绝，而占用者正是
+    /// TaoVM 自己的通道。
     ///
     /// 方向来自该机器的用户配置（关闭/单向/双向）；策略变化会让同代次的
     /// 现有通道重建，避免界面显示新方向而实际数据面仍用旧方向。
@@ -1488,8 +1620,9 @@ impl GuestChannelService {
         machine: Uuid,
         binding: RunBinding,
         text_policy: ClipboardPolicy,
+        avoided_ports: &[u16],
     ) -> Result<GuestHostStatus, GuestHostError> {
-        self.start_with_shares(machine, binding, text_policy, &[])
+        self.start_with_shares(machine, binding, text_policy, &[], avoided_ports)
     }
 
     /// 启动通道并安装已由本地用户确认的共享目录记录。
@@ -1503,6 +1636,7 @@ impl GuestChannelService {
         binding: RunBinding,
         text_policy: ClipboardPolicy,
         shares: &[ShareRecord],
+        avoided_ports: &[u16],
     ) -> Result<GuestHostStatus, GuestHostError> {
         if machine.is_nil() {
             return Err(GuestHostError::invalid_input(
@@ -1563,6 +1697,60 @@ impl GuestChannelService {
         // 会在身份槽缺失时生成新身份，这一步必须放在它之前。
         ensure_identity_recoverable(&mut *store, machine)?;
         let host_uuid = load_or_create_host_uuid(&mut *store)?;
+        // P12i：固定端口在打开宿主权威之前确定。先绑定再写盘：写盘失败就
+        // 放弃本次监听，不会留下“记录了一个自己没绑上的端口”。已存在的
+        // 固定端口被占用时明确阻断，不换端口、不信任占用者。
+        let persisted_port = read_listener_port(&mut *store)?;
+        let (listener, newly_selected_port) = match persisted_port {
+            Some(port) => {
+                // 固定端口与用户配置的宿主端口转发互斥：不静默换端口。
+                if avoided_ports.contains(&port) {
+                    return Err(GuestHostError::listener_port_conflicts_with_forward(port));
+                }
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AddrInUse {
+                        GuestHostError::listener_port_in_use(port)
+                    } else {
+                        GuestHostError::bind_failed()
+                    }
+                })?;
+                (listener, None)
+            }
+            None => {
+                // 首次选取：跳过与转发冲突的端口，但不把候选写入状态；
+                // 尝试次数有界，避免与大量转发冲突时无限重选。
+                let mut bound = None;
+                for _ in 0..8 {
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .map_err(|_| GuestHostError::bind_failed())?;
+                    let port = listener
+                        .local_addr()
+                        .map_err(|_| GuestHostError::bind_failed())?
+                        .port();
+                    if avoided_ports.contains(&port) {
+                        drop(listener);
+                        continue;
+                    }
+                    bound = Some((listener, Some(port)));
+                    break;
+                }
+                bound.ok_or_else(GuestHostError::listener_port_selection_conflicts)?
+            }
+        };
+        let listener_addr = listener
+            .local_addr()
+            .map_err(|_| GuestHostError::bind_failed())?;
+        // 只接受本机回环：绑定时写死 LOCALHOST，这里再核对实际地址。
+        if !listener_addr.ip().is_loopback() {
+            return Err(GuestHostError::bind_failed());
+        }
+        if let Some(port) = newly_selected_port {
+            write_listener_port(&mut *store, port)?;
+        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| GuestHostError::bind_failed())?;
+
         let authority = HostAuthority::open(
             host_uuid,
             machine,
@@ -1604,20 +1792,6 @@ impl GuestChannelService {
             None
         };
 
-        // 监听地址写死为 IPv4 回环；没有可注入的绑定地址，因此不存在
-        // "误配成 0.0.0.0" 的路径。
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|_| GuestHostError::bind_failed())?;
-        let addr = listener
-            .local_addr()
-            .map_err(|_| GuestHostError::bind_failed())?;
-        if !addr.ip().is_loopback() {
-            return Err(GuestHostError::bind_failed());
-        }
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| GuestHostError::bind_failed())?;
-
         let stop = Arc::new(AtomicBool::new(false));
         let listener_error = Arc::new(Mutex::new(None));
         let monitor = Arc::new(Mutex::new(Monitor::default()));
@@ -1645,7 +1819,7 @@ impl GuestChannelService {
             _owner: owner,
             authority,
             stop,
-            listener_addr: Some(addr),
+            listener_addr: Some(listener_addr),
             listener_error,
             #[cfg(test)]
             admission,
@@ -1695,6 +1869,60 @@ impl GuestChannelService {
             .ok_or_else(GuestHostError::not_started)?;
         channel.authority.disarm_pairing();
         Ok(())
+    }
+
+    /// 批准当前一条续接请求（只能由本机用户在互通页显式操作）。
+    ///
+    /// 批准绑定目标机器、已配对身份、当前受控代次与这一条请求；有效期短、
+    /// 只能被一次续接消费。控制面/CLI 不暴露该入口，避免隐式代批。
+    pub fn approve_refresh(
+        &self,
+        machine: Uuid,
+        request_id: Uuid,
+    ) -> Result<GuestHostStatus, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        channel
+            .authority
+            .approve_refresh(request_id)
+            .map_err(|_| GuestHostError::refresh_request_unknown())?;
+        Ok(channel.status())
+    }
+
+    /// 拒绝当前一条续接请求；对该请求终局，设备需要重新发起新的请求。
+    pub fn reject_refresh(
+        &self,
+        machine: Uuid,
+        request_id: Uuid,
+    ) -> Result<GuestHostStatus, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        channel
+            .authority
+            .reject_refresh(request_id)
+            .map_err(|_| GuestHostError::refresh_request_unknown())?;
+        Ok(channel.status())
+    }
+
+    /// 清除当前未批准的续接请求，让设备按自身退避重新发起（界面“重新请求”）。
+    pub fn restart_refresh(
+        &self,
+        machine: Uuid,
+        request_id: Uuid,
+    ) -> Result<GuestHostStatus, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels
+            .get(&machine)
+            .ok_or_else(GuestHostError::not_started)?;
+        channel
+            .authority
+            .restart_refresh_request(request_id)
+            .map_err(|_| GuestHostError::refresh_request_unknown())?;
+        Ok(channel.status())
     }
 
     /// 撤销某个来宾指纹。返回是否确实移除了配对记录。
@@ -1778,6 +2006,9 @@ impl GuestChannelService {
         for slot in [
             guest_protocol::identity::identity_slot(guest_protocol::identity::IdentityRole::Host),
             HOST_UUID_SLOT,
+            // 完整重置也清掉稳定端口：用户可能正是因为端口被占用才重置，
+            // 保留它会让“重置后仍不能启动”变成第二个谜题。
+            LISTENER_PORT_SLOT,
         ] {
             store
                 .remove(slot)
@@ -1785,6 +2016,36 @@ impl GuestChannelService {
         }
         guest_protocol::host::HostRegistryFile::reset(&mut *store)
             .map_err(|error| GuestHostError::reset_failed(error.code()))?;
+        Ok(self.offline_status(machine))
+    }
+
+    /// 重置本机固定回环端口；下次启动重新选取并持久化。
+    ///
+    /// 只在通道停止时允许（与重置身份共用 owner 锁）：换端口会改变来宾配置
+    /// 里的端点，所以它必须是用户的显式动作，也不能在端口被占用时被自动
+    /// 触发。重置后旧端口上的任何监听者都不会被当成这台机器的通道。
+    pub fn reset_listener_port(&self, machine: Uuid) -> Result<GuestHostStatus, GuestHostError> {
+        if machine.is_nil() {
+            return Err(GuestHostError::invalid_input(
+                "虚拟机 UUID 不能为空",
+                "使用已保存的虚拟机记录",
+            ));
+        }
+        {
+            let channels = lock(&self.channels);
+            if channels.contains_key(&machine) {
+                return Err(GuestHostError::reset_requires_stop());
+            }
+        }
+        let machine_root = self
+            .settings
+            .channel_root
+            .join(machine.hyphenated().to_string());
+        let _owner = ChannelOwnerLock::try_acquire(&machine_root)?;
+        let mut store = self.stores.open(machine).map_err(store_error)?;
+        store
+            .remove(LISTENER_PORT_SLOT)
+            .map_err(|_| GuestHostError::reset_failed("listener_port_remove_failed"))?;
         Ok(self.offline_status(machine))
     }
 
@@ -1799,7 +2060,9 @@ impl GuestChannelService {
         let channel = lock(&self.channels).remove(&machine);
         if let Some(channel) = channel {
             channel.shutdown();
-            return Ok(GuestHostStatus::stopped());
+            // 返回离线快照而不是空状态：固定端口是持久事实，界面停止后
+            // 仍需要显示同一个端点，不能因为它“看起来像已停止”而丢掉。
+            return Ok(self.offline_status(machine));
         }
         let machine_root = self
             .settings
@@ -1811,7 +2074,7 @@ impl GuestChannelService {
             return Ok(GuestHostStatus::stopped());
         }
         let _owner = ChannelOwnerLock::try_acquire(&machine_root)?;
-        Ok(GuestHostStatus::stopped())
+        Ok(self.offline_status(machine))
     }
 
     /// 仅当通道仍绑定到 `expected_generation` 时停止它。
@@ -2541,7 +2804,14 @@ mod tests {
         assert!(again.pairing.is_some(), "idempotent start keeps the window");
 
         service.stop(machine).unwrap();
-        assert_eq!(service.status(machine), GuestHostStatus::stopped());
+        let stopped = service.stop(machine).unwrap();
+        assert_eq!(stopped.listener_port, Some(addr.port()));
+        // 停止后不再监听，但固定端口仍然保留：离线快照与互通页要能给出
+        // 同一个端点，后台代理也能在重启后找回它。
+        let stopped = service.status(machine);
+        assert_eq!(stopped.listener, ListenerState::Stopped);
+        assert_eq!(stopped.listener_port, Some(addr.port()));
+        assert!(!stopped.is_listening());
         assert!(service.status(machine).pairing.is_none());
         let connect = TcpStream::connect_timeout(&addr, Duration::from_millis(300));
         assert!(connect.is_err(), "listener must be closed after stop");
@@ -3568,6 +3838,7 @@ mod tests {
                 RunBinding::new(1, secret).unwrap(),
                 ClipboardPolicy::default(),
                 std::slice::from_ref(&record),
+                &[],
             )
             .expect("share data plane starts before listening");
         let ListenerState::Listening(addr) = status.listener else {
@@ -3614,8 +3885,228 @@ mod tests {
                 RunBinding::new(1, [0x62u8; 32]).unwrap(),
                 ClipboardPolicy::default(),
                 std::slice::from_ref(&record),
+                &[],
             )
             .unwrap_err();
         assert_eq!(error.code(), "share_service_failed");
+    }
+
+    /// 固定端口在停止/重启后保持不变：后台代理能在同一机器上找回端点。
+    #[test]
+    fn stable_listener_port_survives_a_channel_restart() {
+        let service = service_with("stable-port", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let binding = || RunBinding::new(1, [1u8; 32]).unwrap();
+        let first = service.start(machine, binding()).unwrap();
+        let port = first
+            .listener_port
+            .expect("a running channel must expose its port");
+        // 候选端点必须标成未验证：策略允许 10.0.2.2 不等于 NAT 转发已存在。
+        assert_eq!(first.guest_endpoint, Some(format!("10.0.2.2:{port}")));
+        assert!(!first.guest_endpoint_verified);
+        service.stop(machine).unwrap();
+
+        let second = service.start(machine, binding()).unwrap();
+        assert_eq!(second.listener_port, Some(port));
+        service.stop(machine).unwrap();
+
+        // 宿主换代（新代次、新运行秘密）也必须落在同一端口：否则来宾的
+        // 后台入口在换代后找不到端点，刷新路径就无法真实发生。
+        let next_generation = service
+            .start(machine, RunBinding::new(2, [9u8; 32]).unwrap())
+            .unwrap();
+        assert_eq!(next_generation.listener_port, Some(port));
+        assert_eq!(next_generation.run_generation, Some(2));
+        service.stop(machine).unwrap();
+
+        // 通道未启动时也读得到同一个端口，互通页与代理配置据此填写。
+        let offline = service.status(machine);
+        assert_eq!(offline.listener_port, Some(port));
+        assert_eq!(offline.guest_endpoint, Some(format!("10.0.2.2:{port}")));
+        assert!(!offline.guest_endpoint_verified);
+        assert!(!offline.is_listening());
+    }
+
+    /// 固定端口被其他进程占用：明确阻断，不换端口、不信任占用者。
+    #[test]
+    fn occupied_stable_port_blocks_without_switching_ports() {
+        let service = service_with("occupied-port", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let binding = || RunBinding::new(1, [2u8; 32]).unwrap();
+        let first = service.start(machine, binding()).unwrap();
+        let port = first.listener_port.unwrap();
+        service.stop(machine).unwrap();
+
+        // 测试自己持有该端口的监听，模拟外部进程；不连接、不探测它。
+        let occupier = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let error = service.start(machine, binding()).unwrap_err();
+        assert_eq!(error.code(), "listener_port_in_use");
+        assert!(error.hint().unwrap().contains("重置通道端口"));
+        let status = service.status(machine);
+        assert_eq!(status.listener_port, Some(port));
+        assert!(!status.is_listening());
+
+        drop(occupier);
+        // 占用释放后同一端口恢复，不需要改配置。
+        let status = service.start(machine, binding()).unwrap();
+        assert_eq!(status.listener_port, Some(port));
+        service.stop(machine).unwrap();
+    }
+
+    /// 端口重置是显式动作：运行中拒绝；重置后选新端口（旧端口仍被占用时必然不同）。
+    #[test]
+    fn reset_listener_port_selects_a_new_endpoint_only_on_request() {
+        let service = service_with("reset-port", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let binding = || RunBinding::new(1, [3u8; 32]).unwrap();
+        let first = service.start(machine, binding()).unwrap();
+        let port = first.listener_port.unwrap();
+        assert_eq!(
+            service.reset_listener_port(machine).unwrap_err().code(),
+            "reset_requires_stop"
+        );
+        service.stop(machine).unwrap();
+
+        let occupier = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let status = service.reset_listener_port(machine).unwrap();
+        assert_eq!(status.listener_port, None);
+        let status = service.start(machine, binding()).unwrap();
+        let new_port = status.listener_port.unwrap();
+        assert_ne!(new_port, port, "reset must not reuse the blocked port");
+        drop(occupier);
+        service.stop(machine).unwrap();
+    }
+
+    /// 端口记录损坏时失败关闭，不猜端口；显式重置后可以重新选取。
+    #[test]
+    fn corrupt_listener_port_record_fails_closed_and_can_be_reset() {
+        let stores = Arc::new(MemoryStores::default());
+        let service = service_with_settings(
+            settings("corrupt-port"),
+            Arc::clone(&stores) as Arc<dyn SecretStoreFactory>,
+        );
+        let machine = Uuid::new_v4();
+        lock(&stores.handle(machine))
+            .put(LISTENER_PORT_SLOT, &[7u8, 7, 7])
+            .unwrap();
+        let error = service
+            .start(machine, RunBinding::new(1, [4u8; 32]).unwrap())
+            .unwrap_err();
+        assert_eq!(error.code(), "listener_port_corrupt");
+        // 离线状态不展示猜测值。
+        assert_eq!(service.status(machine).listener_port, None);
+
+        let status = service.reset_listener_port(machine).unwrap();
+        assert_eq!(status.listener_port, None);
+        let status = service
+            .start(machine, RunBinding::new(1, [4u8; 32]).unwrap())
+            .unwrap();
+        assert!(status.listener_port.is_some());
+        service.stop(machine).unwrap();
+    }
+
+    /// 完整身份重置也清掉固定端口：否则“重置后仍不能启动”会多一个原因。
+    #[test]
+    fn identity_reset_clears_the_stable_port() {
+        let service = service_with("reset-identity-port", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let status = service
+            .start(machine, RunBinding::new(1, [5u8; 32]).unwrap())
+            .unwrap();
+        assert!(status.listener_port.is_some());
+        service.stop(machine).unwrap();
+        let status = service.reset_local_identity(machine).unwrap();
+        assert_eq!(status.listener_port, None);
+    }
+
+    /// 固定端口与已配置的宿主端口转发互斥：不静默换端口，显式重置后才换。
+    #[test]
+    fn stable_port_never_collides_with_a_configured_forward() {
+        let service = service_with("port-forward", Arc::new(MemoryStores::default()));
+        let machine = Uuid::new_v4();
+        let binding = || RunBinding::new(1, [6u8; 32]).unwrap();
+        let first = service.start(machine, binding()).unwrap();
+        let port = first.listener_port.unwrap();
+        service.stop(machine).unwrap();
+        let error = service
+            .start_with_text_policy(machine, binding(), ClipboardPolicy::default(), &[port])
+            .unwrap_err();
+        assert_eq!(error.code(), "listener_port_conflicts_with_forward");
+        // 端口与配对状态都不变：不会偷偷换一个端口。
+        assert_eq!(service.status(machine).listener_port, Some(port));
+        // 去掉冲突后同一端口恢复。
+        let status = service
+            .start_with_text_policy(machine, binding(), ClipboardPolicy::default(), &[])
+            .unwrap();
+        assert_eq!(status.listener_port, Some(port));
+        service.stop(machine).unwrap();
+    }
+
+    /// 续接批准经适配器状态暴露；批准前不签发凭据，批准后可建立会话。
+    #[test]
+    fn continuation_requires_approval_through_the_service() {
+        let stores = Arc::new(MemoryStores::default());
+        let service = service_with("approval", stores);
+        let machine = Uuid::new_v4();
+        let addr = listening(&service, machine, RunBinding::new(1, [7u8; 32]).unwrap());
+        let offer = service.begin_pairing(machine).unwrap();
+        let store = guest_store();
+        let mut client = guest_from_unseeded(&store, machine, addr);
+        client.pair(&token_from(&offer)).unwrap();
+        client.persist_run_credential().unwrap();
+        let mut session = client.open_session().unwrap();
+        session.close().unwrap();
+        drop(client);
+
+        // 宿主受控重启：同端口、新代次、新秘密。旧凭据被拒，续接等待批准。
+        service.stop(machine).unwrap();
+        let addr = listening(&service, machine, RunBinding::new(2, [8u8; 32]).unwrap());
+        let mut agent = guest_from_unseeded(&store, machine, addr);
+        assert!(matches!(
+            agent.load_stored_run_credential().unwrap(),
+            guest_protocol::guest::StoredRunCredentialState::Loaded { host_generation: 1 }
+        ));
+        assert_eq!(
+            agent.open_session().unwrap_err().code(),
+            "run_binding_mismatch"
+        );
+        let pending = match agent.refresh_session().unwrap_err() {
+            ProtocolError::RefreshApprovalPending { request_id, .. } => request_id,
+            other => panic!("expected approval pending, got {other:?}"),
+        };
+        let status = service.status(machine);
+        let view = status.pending_refresh.expect("pending request");
+        assert_eq!(view.request_id, pending);
+        assert_eq!(view.guest.machine_uuid, machine);
+        assert_eq!(view.host_generation, 2);
+        assert!(!view.approved);
+        assert_eq!(agent.run_credential_generation(), None);
+        // 确认码回执由来宾活跃连接线程异步处理；等它落定后再批准，
+        // 并确认只有回执后批准才会被接受。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(view) = service.status(machine).pending_refresh
+                && view.confirmed
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guest must confirm the one-time code on its active session"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let approved = service.approve_refresh(machine, pending).unwrap();
+        assert!(
+            approved
+                .pending_refresh
+                .as_ref()
+                .is_some_and(|r| r.approved)
+        );
+        let mut session = agent.retry_refresh(pending).unwrap();
+        session.run_heartbeats(1).unwrap();
+        assert_eq!(agent.run_credential_generation(), Some(2));
+        assert!(service.status(machine).pending_refresh.is_none());
     }
 }

@@ -5,15 +5,23 @@
 
   设计取舍：
   - 用户级（~/Library/LaunchAgents），不要求 root，不写系统目录；
-  - 只传非敏感参数 "agent"；配对码与运行秘密都不出现在程序参数、环境变量或
-    任何文件里；
-  - KeepAlive=false：后台入口在没有受保护终端输入时会输出一条
-    agent_unavailable 后正常退出，若 KeepAlive 为 true 会造成无意义的重启循环；
-  - 安装脚本不自动 bootstrap，由用户显式执行 launchctl。
+  - ProgramArguments 只传一个非敏感参数（后台入口标记）；配对码不会出现在程序
+    参数、环境变量或任何文件里——后台入口根本不读配对码；
+  - 标准输入用 StandardInPath 指向安装脚本写入的**非秘密**配置 JSON；
+    该文件不含运行秘密或配对码，工具会拒绝任何秘密字段；
+  - KeepAlive=false：没有可用凭据时后台入口输出一条
+    agent_pairing_required 后正常退出，终局失败输出 agent_stopped；网络不可达时
+    进入慢等待而不是重启循环；KeepAlive 为 true 只会放大重启；
+  - 宿主侧端口按机器固定（P12i/P12j）：后台入口配置里的端点不会因重启而漂移，
+    且不会与虚拟机的宿主端口转发冲突；端口被占用时宿主明确阻断，不会随机换端口；
+  - 安装脚本不自动 bootstrap，由用户显式执行 launchctl；
+  - 本模板未在真实 macOS 来宾上加载验证；后台入口依赖登录 Keychain 访问，
+    首次读取是否弹系统授权对话框属于未验证项。
 
   占位符由 install-user.sh 替换：
-  __TAOVM_TOOLS_BIN__  安装后的 taovm-tools 绝对路径
-  __TAOVM_LOG_DIR__    用户日志目录（绝对路径，launchd 不展开 ~）
+  __TAOVM_TOOLS_BIN__      安装后的 taovm-tools 绝对路径
+  __TAOVM_AGENT_CONFIG__   后台入口配置 JSON（非秘密）的绝对路径
+  __TAOVM_LOG_DIR__        用户日志目录（绝对路径，launchd 不展开 ~）
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -25,6 +33,8 @@
         <string>__TAOVM_TOOLS_BIN__</string>
         <string>--agent</string>
     </array>
+    <key>StandardInPath</key>
+    <string>__TAOVM_AGENT_CONFIG__</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

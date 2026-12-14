@@ -115,17 +115,27 @@ pub struct Hello {
     /// 当前运行绑定证明（64 位十六进制）。
     ///
     /// 首次配对时来宾还没有运行秘密，因此可以为 `None`；宿主只在配对窗口内、
-    /// 用一次性凭证证明代替它。`Connect` 意图必须携带，否则宿主拒绝。
+    /// 用一次性凭证证明代替它。`Connect` 意图必须携带它，或者携带 `refresh`
+    /// 二选一：旧凭据已随宿主换代失效时，已配对设备用刷新证明换取**当前**
+    /// 代次的运行凭据（P12i）。
     #[serde(default)]
     pub run_proof: Option<String>,
+    /// 已配对设备的运行凭据刷新证明（仅在旧凭据失效时使用）。
+    ///
+    /// 刷新证明绑定本连接的 TLS exporter、客户端随机数与一次性尝试随机数：
+    /// 旧进程或旧快照不能重放一份已经用过的证明。它本身不授权，宿主还必须
+    /// 在本连接上收到单次确认回执并得到本机用户显式批准。它与 `run_proof` 互斥，
+    /// 且只允许出现在 `Connect`。
+    #[serde(default)]
+    pub refresh: Option<RefreshProof>,
 }
 
 impl Hello {
     /// 校验不可信字段的结构与语义。
     ///
     /// 来宾不上报代次；旧客户端若携带 `generation` 字段会被未知字段拒绝。
-    /// 运行证明只在「已持有运行秘密」时出现，但它是否必需由意图决定，
-    /// 这里只校验格式，避免把“缺字段”与“证明错误”混成一个拒绝原因。
+    /// 运行证明与刷新证明是两条互斥的路径，但两者都只在应用层按意图校验；
+    /// 这里只做形状检查，避免把“缺字段”与“证明错误”混成一个拒绝原因。
     pub fn validate(&self) -> ProtocolResult<()> {
         self.versions.validate()?;
         if self.machine_uuid.is_nil() {
@@ -146,9 +156,134 @@ impl Hello {
                     reason: "run proof must be 32 bytes",
                 });
             }
-        } else if self.intent != Intent::Pair {
+        }
+        if let Some(refresh) = &self.refresh {
+            refresh.validate()?;
+            if self.intent != Intent::Connect || self.run_proof.is_some() {
+                return Err(ProtocolError::InvalidInput {
+                    reason: "refresh proof is only valid for connect without a run proof",
+                });
+            }
+        }
+        if self.intent == Intent::Connect && self.run_proof.is_none() && self.refresh.is_none() {
             return Err(ProtocolError::InvalidInput {
-                reason: "connect requires a run proof",
+                reason: "connect requires a run proof or a refresh proof",
+            });
+        }
+        if self.intent == Intent::Pair && self.refresh.is_some() {
+            return Err(ProtocolError::InvalidInput {
+                reason: "pairing must not carry a refresh proof",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 已配对设备的运行凭据续接证明。
+///
+/// 签名覆盖领域前缀、连接意图、机器 UUID、客户端随机数、TLS exporter、
+/// 一次性尝试随机数与（可选）宿主批准请求标识。抄走一份旧证明到另一条连接、
+/// 另一个进程或回滚的快照上都验不过去；它 **不** 单独构成授权，
+/// 宿主还要有用户对本请求的批准。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RefreshProof {
+    /// 本次续接尝试的随机标识（64 位十六进制，32 字节）。
+    ///
+    /// 不用持久自增计数：计数只能拒绝“未前进”的旧状态，却挡不住持钥副本
+    /// 把水位推高造成锁死，也不能代替用户授权。
+    pub attempt_nonce: String,
+    /// 宿主上一次返回的批准请求标识；首次请求为省略。
+    #[serde(default)]
+    pub request_id: Option<Uuid>,
+    /// 身份私钥签名（ASN.1 DER 十六进制，约 70 字节）。
+    pub signature: String,
+}
+
+impl RefreshProof {
+    /// 一次性尝试随机数必须是 32 字节；签名长度限定在 DER ECDSA P-256 范围。
+    pub fn validate(&self) -> ProtocolResult<()> {
+        if from_hex(&self.attempt_nonce)?.len() != 32 {
+            return Err(ProtocolError::InvalidInput {
+                reason: "refresh attempt nonce must be 32 bytes",
+            });
+        }
+        let signature = from_hex(&self.signature)?;
+        if !(64..=80).contains(&signature.len()) {
+            return Err(ProtocolError::InvalidInput {
+                reason: "refresh signature must be 64..=80 bytes",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// 宿主提示：本次续接需要本机用户批准。
+///
+/// `confirmation_code` 是给**来宾与宿主用户相互核对**的临时值（6 位数字），
+/// 不是授权凭证：它只帮助用户分辨“请求是不是来自眼前这台来宾”，不能代替
+/// 身份、签名或批准。它不得进入事件、日志或自动化证据；`Debug` 固定打码。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RefreshPending {
+    /// 待批准的请求标识。
+    pub request_id: Uuid,
+    /// 自本帧发出起的剩余有效期。
+    pub expires_in_ms: u64,
+    /// 来宾与宿主对照用的临时确认码（6 位数字）。
+    pub confirmation_code: String,
+}
+
+impl std::fmt::Debug for RefreshPending {
+    /// 确认码只给用户目视对照，不进入调试输出。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefreshPending")
+            .field("request_id", &self.request_id)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .field("confirmation_code", &"«redacted»")
+            .finish()
+    }
+}
+
+/// 来宾在发起请求的同一条会话连接上回执单次确认码。
+///
+/// 为什么需要它：宿主把批准绑定到**单次活跃会话**而不是一个可被后续连接
+/// 复用的槽位。只有收到 `RefreshPending` 的那个来宾进程持有这份一次性挑战；
+/// 它在同一连接上回执后才允许本机用户批准，避免另一个持钥进程在新连接里
+/// 冒领批准。确认值只在进程内存与用户可见的交互终端/系统界面出现，不写
+/// 文件、日志或事件；`Debug` 固定打码。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RefreshConfirm {
+    /// 正在确认的请求标识。
+    pub request_id: Uuid,
+    /// 与宿主界面核对的 6 位单次确认码。
+    pub confirmation_code: String,
+}
+
+impl std::fmt::Debug for RefreshConfirm {
+    /// 单次确认码不进入调试输出。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefreshConfirm")
+            .field("request_id", &self.request_id)
+            .field("confirmation_code", &"«redacted»")
+            .finish()
+    }
+}
+
+impl RefreshConfirm {
+    /// 确认码必须是 6 位十进制数字，其它形状在比对之前就拒绝。
+    pub fn validate(&self) -> ProtocolResult<()> {
+        if self.confirmation_code.len() != 6
+            || !self
+                .confirmation_code
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+        {
+            return Err(ProtocolError::InvalidInput {
+                reason: "refresh confirmation code must be six digits",
             });
         }
         Ok(())
@@ -329,10 +464,15 @@ pub struct SessionAccept {
     pub heartbeat_interval_ms: u64,
     /// 静默超时。
     pub heartbeat_timeout_ms: u64,
+    /// 仅当本次连接使用刷新证明时携带：为**当前**代次重新密封的运行秘密。
+    ///
+    /// 它不改变旧的“配对交付”路径；普通 `Connect` 的接受帧该字段为 `None`。
+    #[serde(default)]
+    pub run_credential: Option<RunCredential>,
 }
 
 impl SessionAccept {
-    /// 校验心跳参数、代次与对端身份。
+    /// 校验心跳参数、代次、对端身份与可选的刷新凭据。
     pub fn validate(&self) -> ProtocolResult<()> {
         if self.peer.machine_uuid.is_nil() {
             return Err(ProtocolError::InvalidInput {
@@ -351,6 +491,14 @@ impl SessionAccept {
             return Err(ProtocolError::InvalidInput {
                 reason: "heartbeat timeout out of range",
             });
+        }
+        if let Some(credential) = &self.run_credential {
+            credential.validate()?;
+            if credential.host_generation != self.host_generation {
+                return Err(ProtocolError::InvalidInput {
+                    reason: "refresh credential generation does not match accept",
+                });
+            }
         }
         Ok(())
     }
@@ -400,6 +548,8 @@ pub enum GuestFrame {
     PairingProof(PairingProof),
     /// 配对回执：已解出运行秘密。
     PairingReceipt(PairingReceipt),
+    /// 续接请求的单次会话确认：在同一连接上回执收到的一次性确认码。
+    RefreshConfirm(RefreshConfirm),
     /// 会话请求。
     SessionOpen(SessionOpen),
     /// 心跳。
@@ -420,6 +570,8 @@ pub enum HostFrame {
     PairingGrant(PairingGrant),
     /// 配对已登记（回执校验通过并落盘后）。
     PairingCommitted(PairingCommitted),
+    /// 续接需要本机用户批准：只给请求标识与有效期，不发凭据。
+    RefreshPending(RefreshPending),
     /// 会话接受。
     SessionAccept(SessionAccept),
     /// 拒绝。
@@ -430,6 +582,104 @@ pub enum HostFrame {
     Close(Close),
     /// 认证会话内的应用数据。
     Data(DataFrame),
+}
+
+/// 设备刷新证明的签名转录。
+///
+/// 所有字段在发送 Hello 前双方已经知道（exporter 来自 TLS 握手），因此签名
+/// 不需要先看到接受帧。它不含宿主代次：宿主代次由宿主在签发凭据时写入 AAD，
+/// 避免来宾自报或抬高代次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RefreshProofTranscript {
+    /// 本次连接意图（只能是 `Connect`）。
+    pub intent: Intent,
+    /// 来宾持久机器 UUID。
+    pub machine_uuid: Uuid,
+    /// 来宾随机数（64 位十六进制）。
+    pub client_nonce: String,
+    /// TLS exporter（64 位十六进制）；每连接唯一。
+    pub exporter: String,
+    /// 本次续接尝试的随机标识（64 位十六进制）。
+    pub attempt_nonce: String,
+    /// 宿主上一次返回的批准请求标识；首次请求为省略。
+    pub request_id: Option<Uuid>,
+}
+
+impl RefreshProofTranscript {
+    /// 序列化为确定性字节；失败不退回部分字节。
+    pub fn to_bytes(&self) -> ProtocolResult<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| ProtocolError::Crypto {
+            reason: "refresh proof transcript serialization failed",
+        })
+    }
+}
+
+/// 刷新凭据的密封附加认证数据转录。
+///
+/// 由双方用接受帧里的已认证事实重建：会话标识、双方身份、宿主代次、客户端
+/// 随机数、引导计数与排序后的能力。密文不能跨连接、跨代次、跨机器重放。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RefreshGrantTranscript {
+    /// 本次连接意图。
+    pub intent: Intent,
+    /// 会话标识。
+    pub session_id: Uuid,
+    /// 宿主持久身份。
+    pub host: PeerIdentity,
+    /// 来宾持久身份。
+    pub guest: PeerIdentity,
+    /// 宿主当前运行代次。
+    pub host_generation: u64,
+    /// 来宾随机数（64 位十六进制）。
+    pub client_nonce: String,
+    /// 本次续接尝试的随机标识。
+    pub attempt_nonce: String,
+    /// 宿主批准的请求标识；只有获批准的请求才会签发凭据。
+    pub request_id: Uuid,
+    /// 协商后的能力名，已排序去重。
+    pub capabilities: Vec<String>,
+}
+
+impl RefreshGrantTranscript {
+    /// 构造并规范化能力列表：顺序不同不能导致两端 AAD 不同。
+    ///
+    /// 参数即转录字段；两端必须用同一份已认证事实构造，拆成 builder 只会
+    /// 增加漏填字段的风险。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        session_id: Uuid,
+        host: PeerIdentity,
+        guest: PeerIdentity,
+        host_generation: u64,
+        client_nonce: &str,
+        attempt_nonce: &str,
+        request_id: Uuid,
+        capabilities: &[String],
+    ) -> Self {
+        let mut capabilities = capabilities.to_vec();
+        capabilities.sort();
+        capabilities.dedup();
+        Self {
+            intent: Intent::Connect,
+            session_id,
+            host,
+            guest,
+            host_generation,
+            client_nonce: client_nonce.to_owned(),
+            attempt_nonce: attempt_nonce.to_owned(),
+            request_id,
+            capabilities,
+        }
+    }
+
+    /// 序列化为确定性字节。
+    pub fn to_bytes(&self) -> ProtocolResult<Vec<u8>> {
+        serde_json::to_vec(self).map_err(|_| ProtocolError::Crypto {
+            reason: "refresh grant transcript serialization failed",
+        })
+    }
 }
 
 /// 当前 Unix 毫秒时间戳；系统时间早于纪元时退化为 0，不 panic。
@@ -459,6 +709,7 @@ mod tests {
             fingerprint: Fingerprint::from_hex(&"aa".repeat(32)).unwrap(),
             client_nonce: "bb".repeat(32),
             run_proof: None,
+            refresh: None,
         };
         assert!(hello.validate().is_ok());
         hello.intent = Intent::Connect;
@@ -555,5 +806,28 @@ mod tests {
         let bytes = transcript.to_bytes().unwrap();
         let decoded: RunProofTranscript = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(decoded, transcript);
+    }
+
+    /// 单次会话确认帧只在同一条连接上回执，Debug/JSON 形状可核对且
+    /// 调试输出不泄露确认码。
+    #[test]
+    fn refresh_confirm_round_trips_and_redacts_debug() {
+        let confirm = RefreshConfirm {
+            request_id: Uuid::from_u128(7),
+            confirmation_code: "042731".to_owned(),
+        };
+        confirm.validate().unwrap();
+        let frame = GuestFrame::RefreshConfirm(confirm.clone());
+        let json = serde_json::to_string(&frame).unwrap();
+        let decoded: GuestFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, frame);
+        let debug = format!("{confirm:?}");
+        assert!(!debug.contains("042731"));
+        assert!(debug.contains("redacted"));
+        let invalid = RefreshConfirm {
+            confirmation_code: "12345x".to_owned(),
+            ..confirm
+        };
+        assert!(invalid.validate().is_err());
     }
 }

@@ -26,6 +26,10 @@ uuid.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+# 回环集成测试在隔离临时目录里放置密封存储替身，用例结束自动清理。
+tempfile.workspace = true
+
 [features]
 # 测试专用的加密文件存储（`ProtectedFileStore`）。它需要环境门禁与临时目录，
 # 不应进入发布构建；`taovm-tools` 只在开发/测试构建里引用它。

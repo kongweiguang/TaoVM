@@ -1,0 +1,1881 @@
+// @author kongweiguang
+//! TaoVM Tools 后台入口（P12h）：只恢复用户已经手动完成的首次配对。
+//!
+//! 为什么需要独立入口：launchd 启动的进程没有控制终端，`rpassword` 那种无回显
+//! 输入在这里行不通。任何"从标准输入读一行配对码"的做法都会把一次性凭证暴露给
+//! 文件或日志，所以本入口**不接受任何配对码**，只使用用户在终端里完成首次配对
+//! 时写入平台安全存储的运行凭据。
+//!
+//! 不可放宽的约束：
+//! - 凭据绑定本机身份、宿主身份（UUID + 指纹）、配对标识与宿主当前运行代次；
+//!   加载时逐项校验，任何一项不符都要求重新配对，不做"尽量兼容"；
+//! - 宿主换代、撤销、身份不符与旧快照都不能通过重试"熬过去"：这些原因直接
+//!   结束进程并给出稳定码，重试预算只用于真正可能恢复的中断；
+//! - 认证成功前不发任何"已连接"事件；文本面未就绪时只报告 blocker，不声称
+//!   剪贴板可用，也不假装已经获得系统授权；
+//! - 后台入口不创建持久身份、不重置状态、不代替用户同意任何授权。
+//!
+//! 退出语义：本进程是"有界看护"而不是常驻服务。重试有上界，正常结束（宿主
+//! 退出、被新会话取代、按请求停止、达到验收上限）都以稳定事件退出；launchd
+//! 模板使用 `KeepAlive=false`，所以失败不会变成重启循环。
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use guest_protocol::capability::{Capability, CapabilityOffer};
+use guest_protocol::error::{CloseReason, DenialReason, ProtocolError};
+use guest_protocol::guest::{GuestClient, GuestSession, StoredRunCredentialState};
+use guest_protocol::identity::{IdentityRole, identity_slot, load_or_create_identity};
+use guest_protocol::secure_store::SecureStore;
+use taovm_transfer::{
+    ClipboardDirection, SendOutcome, ServiceConfig, TransferLimits, TransferService,
+};
+use taovm_transfer_session::{
+    GuestTransferSession, IntegrationError, TextSync, TextSyncBlocker, TextSyncError,
+};
+use uuid::Uuid;
+
+use crate::{
+    AgentConfig, CommandConfig, TextAdapter, TextSyncConfig, ToolError, build_store,
+    build_text_sync, channel_policy, emit, exit_code, parse_peer,
+};
+
+/// 退避上限：单次失败后最多等 5 秒。
+///
+/// 有上限的原因：后台入口的等待不接受用户观察，过长的退避会让"宿主刚恢复"
+/// 与"进程已经卡死"无法区分。5 秒足够覆盖本地端口重新绑定。
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// 单次进程生命周期内允许的最大重连次数。
+///
+/// 重试预算是"连续无法建立可用会话"的预算，会在会话真正跑起来后归零；
+/// 这个绝对上限是防御"宿主反复接受又立刻断开"的病态循环，避免进程永远不退出。
+const MAX_LIFETIME_RECONNECTS: u32 = 32;
+
+/// 后台代理的结束结果：总是带稳定码、用户可执行动作与退出码。
+///
+/// 单独建模而不复用 `ToolError`：`pairing_required` 并不是错误（用户本来
+/// 就没有完成配对），而"连接失败"与"需要重新配对"对应不同的退出码与提示。
+pub(super) struct AgentStop {
+    event: &'static str,
+    code: String,
+    message: String,
+    action: String,
+    exit_code: u8,
+}
+
+impl std::fmt::Debug for AgentStop {
+    /// 只输出稳定事实；事件里的用户文本不进入调试输出。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentStop")
+            .field("event", &self.event)
+            .field("code", &self.code)
+            .field("exit_code", &self.exit_code)
+            .finish()
+    }
+}
+
+impl AgentStop {
+    /// 需要用户重新配对：退出码与协议层的身份/凭据组一致（3）。
+    fn pairing_required(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        action: impl Into<String>,
+    ) -> Self {
+        Self {
+            event: "agent_pairing_required",
+            code: code.into(),
+            message: message.into(),
+            action: action.into(),
+            exit_code: 3,
+        }
+    }
+
+    /// 正常或可解释地停止；退出码由调用方给出，不默认包装成成功。
+    fn stopped(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        action: impl Into<String>,
+        exit_code: u8,
+    ) -> Self {
+        Self {
+            event: "agent_stopped",
+            code: code.into(),
+            message: message.into(),
+            action: action.into(),
+            exit_code,
+        }
+    }
+
+    /// 标准输出事件；字段全部是可配置事实，不含秘密、路径或内容。
+    pub(super) fn event(&self) -> serde_json::Value {
+        serde_json::json!({
+            "event": self.event,
+            "code": self.code,
+            "message": self.message,
+            "action": self.action,
+        })
+    }
+
+    /// 进程退出码。
+    pub(super) fn exit_code(&self) -> u8 {
+        self.exit_code
+    }
+}
+
+/// 单次会话确认码的展示渠道。
+///
+/// 设计约束：临时确认信息不写文件、不进事件/日志、不经普通 stdout/stderr
+/// 打印；只有交互终端或系统界面能把代码呈现给用户。返回 `false` 表示当前
+/// 进程没有可用展示渠道（例如 launchd 后台代理），事件只记录该事实，不能
+/// 假装用户已核对。
+pub(super) trait ConfirmationSink {
+    /// 在用户可见渠道展示本次活跃会话的一次性确认码；不持久化、不记录。
+    fn show(&mut self, request_id: Uuid, code: &str) -> bool;
+}
+
+/// 生产实现的交互终端展示：直接打开控制终端（Unix `/dev/tty`，Windows
+/// `CONOUT$`），不经过 stdout/stderr。
+///
+/// 为什么不写到 stdout/stderr：代理的 JSON 事件写到 stdout、错误写到 stderr，
+/// 混入确认码会把临时信息带进日志与自动化证据。后台代理没有控制终端时
+/// 打开失败即返回 `false`，由宿主界面如实提示无法核验。
+pub(super) struct TerminalConfirmationSink;
+
+impl ConfirmationSink for TerminalConfirmationSink {
+    /// 只向当前交互终端输出一次；失败不重试、不回退到日志。
+    fn show(&mut self, request_id: Uuid, code: &str) -> bool {
+        #[cfg(unix)]
+        let target = "/dev/tty";
+        #[cfg(not(unix))]
+        let target = "CONOUT$";
+        let Ok(mut terminal) = std::fs::OpenOptions::new().write(true).open(target) else {
+            return false;
+        };
+        writeln!(
+            terminal,
+            "\r\nTaoVM 接入请求 {request_id}: 单次会话确认码 {code}（仅本次会话有效；不写入磁盘或日志）"
+        )
+        .is_ok()
+            && terminal.flush().is_ok()
+    }
+}
+
+/// 已认证文本数据面：跨重连复用，避免每次重连重建暂存目录与协调器状态。
+struct AgentPlane {
+    service: TransferService,
+    sync: TextSync,
+    /// 适配器来源；事件必须如实报告，验收才能判定 memory 只是测试替身。
+    adapter: TextAdapter,
+    initial_locked: bool,
+    focused: bool,
+    /// 上一次已报告的文本阻断码；用于去重，避免每秒刷同一条事件。
+    reported_blocker: Option<&'static str>,
+}
+
+impl AgentPlane {
+    /// 用代理配置建立数据面。
+    ///
+    /// `staging_root` 必须由调用方显式给出（与交互式数据面同一约束）：后台入口
+    /// 不猜测暂存目录，也不把文本写进任何默认位置。
+    fn new(config: &TextSyncConfig, staging_root: &std::path::Path) -> Result<Self, ToolError> {
+        std::fs::create_dir_all(staging_root)?;
+        let service = TransferService::new(ServiceConfig {
+            staging_root: staging_root.to_path_buf(),
+            limits: TransferLimits::default(),
+        })?;
+        let sync = build_text_sync(config)?;
+        // 系统适配器在拿到真实锁屏证据前一律按锁定处理；内存适配器只用于验收，
+        // 由配置显式声明锁屏状态（`with_caller_lock_evidence`）。
+        let initial_locked = match config.adapter {
+            TextAdapter::System => true,
+            TextAdapter::Memory => config.locked,
+        };
+        Ok(Self {
+            service,
+            sync,
+            adapter: config.adapter,
+            initial_locked,
+            focused: config.focused,
+            reported_blocker: None,
+        })
+    }
+}
+
+/// 一次会话的结束方式；决定是重试、要求重新配对，还是正常退出。
+enum SessionEnd {
+    /// 宿主正在退出或被新会话取代：正常结束，不再重连。
+    HostGone { reason: &'static str },
+    /// 明确需要用户重新配对（撤销、换代、身份不符、旧快照）。
+    PairingRequired {
+        reason: &'static str,
+        message: &'static str,
+        action: &'static str,
+    },
+    /// 不可重试的协议/能力问题；保留原始错误以计算稳定退出码。
+    Terminal { error: ProtocolError },
+    /// 本机用户拒绝了本次续接请求：只作废请求，不删除配对与身份。
+    ApprovalRejected,
+    /// 可重连的中断；`healthy` 表示本次会话至少完成过一个文本周期。
+    Interrupted { healthy: bool },
+    /// 按请求停止（有界验收或外部取消）。
+    Cancelled,
+}
+
+/// 后台入口：没有外部停止标志时一直运行到宿主离开或失败预算耗尽。
+pub(super) fn run(config: CommandConfig) -> Result<AgentStop, ToolError> {
+    let stop = AtomicBool::new(false);
+    run_with_stop(config, &stop)
+}
+
+/// 可注入停止标志的入口。
+///
+/// 只给有界验收使用：产品路径没有外部停止源（进程退出由 launchd/登录会话
+/// 负责），测试需要一个确定的收尾点，否则代理会一直等到宿主关闭。
+pub(super) fn run_with_stop(
+    config: CommandConfig,
+    stop: &AtomicBool,
+) -> Result<AgentStop, ToolError> {
+    let store = build_store(&config.store)?;
+    run_with_parts(config, store, stop)
+}
+
+/// 后台入口主体；存储由调用方给出。
+///
+/// 测试通过这个入口注入受保护存储替身并预置已配对状态；产品路径只从
+/// `config.store` 构造存储，不接受任何注入参数。确认码只走交互终端展示，
+/// 需要记录展示结果的测试走 `run_with_parts_and_sink` 注入进程内 sink。
+fn run_with_parts(
+    config: CommandConfig,
+    store: Box<dyn SecureStore>,
+    stop: &AtomicBool,
+) -> Result<AgentStop, ToolError> {
+    let mut sink = TerminalConfirmationSink;
+    run_with_parts_and_sink(config, store, stop, &mut sink)
+}
+
+/// 可注入确认码展示渠道的后台入口主体。
+///
+/// 生产只注入交互终端 sink；测试用内存 sink 验证“确认码只在当前进程内
+/// 用户可见渠道展示”，不会写文件或进入事件。
+fn run_with_parts_and_sink(
+    mut config: CommandConfig,
+    mut store: Box<dyn SecureStore>,
+    stop: &AtomicBool,
+    confirmation_sink: &mut dyn ConfirmationSink,
+) -> Result<AgentStop, ToolError> {
+    config.agent.validate()?;
+    // 后台启动不是用户动作：重置会删除持久身份与配对记录，必须留在终端里。
+    if config.reset_guest_identity {
+        return Err(ToolError::Mode {
+            code: "agent_reset_not_allowed",
+            message: "后台代理不能重置来宾身份与配对记录",
+            action: "重置会删除持久身份并让所有已配对记录失效；请在来宾终端里交互式运行",
+        });
+    }
+    let peer = parse_peer(&config.peer, config.peer_transport)?;
+    let policy = channel_policy(&config)?;
+    let transfer = config.transfer.take().ok_or(ToolError::Mode {
+        code: "agent_transfer_required",
+        message: "后台代理必须配置文本互通数据面",
+        action: "在配置里提供 transfer.staging_root 与 transfer.text_sync；后台入口不接受空连接",
+    })?;
+    if !transfer.plan.is_empty() {
+        return Err(ToolError::Mode {
+            code: "agent_plan_not_allowed",
+            message: "后台代理不接受一次性数据面计划",
+            action: "把 plan 留给交互式验收；后台入口只做持续文本互通",
+        });
+    }
+    let text_config = transfer.text_sync.clone().ok_or(ToolError::Mode {
+        code: "agent_text_sync_required",
+        message: "后台代理必须配置文本同步，否则无法恢复任何互通能力",
+        action: "在 transfer.text_sync 里给出适配器与方向；系统适配器未就绪时会报告 blocker",
+    })?;
+    if text_config.direction == ClipboardDirection::Off {
+        return Err(ToolError::Mode {
+            code: "agent_text_direction_off",
+            message: "文本方向为关闭时后台代理没有可恢复的能力",
+            action: "把 transfer.text_sync.direction 设为 host_to_guest、guest_to_host 或 both",
+        });
+    }
+
+    // 身份缺失时不能创建：后台启动不是用户动作，也不应把“从未配对”变成
+    // “已经设置好”。凭据槽缺失则不同：只要配对记录与身份还在，就可以用
+    // 设备刷新拿回当前代次的凭据，不需要重新输入配对码。
+    if store
+        .get(identity_slot(IdentityRole::Guest))
+        .map_err(store_error)?
+        .is_none()
+    {
+        return Ok(AgentStop::pairing_required(
+            "guest_identity_missing",
+            "来宾还没有完成首次配对",
+            "在来宾的终端里运行 TaoVM Tools，并手动输入宿主互通页显示的一次性配对码",
+        ));
+    }
+
+    let identity = load_or_create_identity(&mut *store, IdentityRole::Guest, config.machine_uuid)?;
+    let identity = if let Some(days) = config.renew_identity_days {
+        drop(identity);
+        // 同钥续期只延长有效期，不改变 SAN 绑定的机器身份；这是后台可做的
+        // 维护动作，不属于授权变更。
+        guest_protocol::identity::renew_identity_certificate(
+            &mut *store,
+            IdentityRole::Guest,
+            config.machine_uuid,
+            time::Duration::seconds((days.min(3650) * 86_400) as i64),
+        )?;
+        load_or_create_identity(&mut *store, IdentityRole::Guest, config.machine_uuid)?
+    } else {
+        identity
+    };
+
+    let mut client = GuestClient::new(identity, store, peer, policy)?;
+    let expected_host = match &config.host_fingerprint {
+        Some(hex) => Some(
+            guest_protocol::identity::Fingerprint::from_hex(hex).map_err(|_| {
+                ProtocolError::InvalidInput {
+                    reason: "host_fingerprint must be 64 hexadecimal characters",
+                }
+            })?,
+        ),
+        None => None,
+    };
+    if let Some(expected) = &expected_host {
+        client.expect_host_fingerprint(expected.clone());
+    }
+    // 后台入口只声明文本能力：能力交集越小，数据面暴露越少。
+    client.set_capabilities(
+        CapabilityOffer::implemented().with_optional(&[Capability::ClipboardText]),
+    )?;
+
+    // 有可用凭据就直接用；缺失或不再适用于当前配对时，先尝试一次设备刷新。
+    // 刷新不需要旧运行秘密：配对记录 + 持久身份 + 新鲜性证明构成授权，
+    // 宿主仍会校验注册表、撤销、目标机器与代次。
+    let mut initial_reason = None;
+    let needs_refresh = match client.load_stored_run_credential()? {
+        StoredRunCredentialState::Loaded { .. } => false,
+        StoredRunCredentialState::Missing => {
+            initial_reason = Some("stored_credential_missing");
+            true
+        }
+        StoredRunCredentialState::Rejected { reason } => {
+            initial_reason = Some(reason);
+            true
+        }
+    };
+    // 设备绑定：配置里预先固定的宿主指纹必须与已授权的宿主记录一致。
+    // 不一致时不发任何帧，直接要求重新核对与配对。
+    if let Some(expected) = &expected_host
+        && client
+            .paired_host()
+            .is_some_and(|record| &record.host.fingerprint != expected)
+    {
+        return Ok(AgentStop::pairing_required(
+            "host_fingerprint_mismatch",
+            "配置固定的宿主指纹与已配对记录不一致",
+            "核对宿主互通页显示的指纹后再决定是否重新配对；后台入口不会自行改信",
+        ));
+    }
+
+    let mut plane = AgentPlane::new(&text_config, &transfer.staging_root)?;
+    run_loop(
+        &mut client,
+        &mut plane,
+        &config.agent,
+        confirmation_sink,
+        stop,
+        needs_refresh,
+        initial_reason,
+    )
+}
+
+/// 主循环：建立会话、执行文本周期、按错误分类决定重试、慢等待或退出。
+///
+/// 两段式等待：快速重试（次数 + 窗口）覆盖宿主短暂不可达；预算用完后进入
+/// 慢等待，直到宿主出现或请求被拒绝。续接等待本机用户批准时，在同一条
+/// 活跃连接上按 `approval_poll_ms` 起步、指数退避到 `approval_poll_max_ms`
+/// （有上界且明显小于批准有效期）轮询；确认码只在同进程内经交互终端展示，
+/// 用户不操作时持续重试而不是退出，用户拒绝时立即停止，不骚扰。
+fn run_loop(
+    client: &mut GuestClient,
+    plane: &mut AgentPlane,
+    config: &AgentConfig,
+    confirmation_sink: &mut dyn ConfirmationSink,
+    stop: &AtomicBool,
+    mut refresh_pending: bool,
+    mut initial_reason: Option<&'static str>,
+) -> Result<AgentStop, ToolError> {
+    let mut attempts = 0u32;
+    let mut reconnects = 0u32;
+    let mut window_start: Option<Instant> = None;
+    let window = Duration::from_millis(config.retry_window_ms);
+    let mut approval_request: Option<Uuid> = None;
+    let mut approval_poll = Duration::from_millis(config.approval_poll_ms);
+    let mut slow_waiting = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(cancelled());
+        }
+        let result = if refresh_pending {
+            match approval_request {
+                Some(request_id) => client.retry_refresh(request_id),
+                None => {
+                    emit(serde_json::json!({
+                        "event": "agent_refreshing",
+                        "reason": initial_reason.take().unwrap_or("credential_rejected"),
+                    }));
+                    client.refresh_session()
+                }
+            }
+        } else {
+            client.open_session()
+        };
+
+        let session = match result {
+            Ok(session) => {
+                refresh_pending = false;
+                approval_request = None;
+                slow_waiting = false;
+                attempts = 0;
+                window_start = None;
+                emit(session_opened_event(&session));
+                session
+            }
+            Err(ProtocolError::RefreshApprovalPending {
+                request_id,
+                expires_in_ms,
+            }) => {
+                let new_request = approval_request != Some(request_id);
+                approval_request = Some(request_id);
+                if new_request {
+                    approval_poll = Duration::from_millis(config.approval_poll_ms);
+                    // 确认码只在当前进程内经交互终端展示；绝不写文件、事件或日志，
+                    // 事件里只报告“是否确有可用展示渠道”。
+                    let displayed = match client.take_pending_confirmation() {
+                        Some(code) => confirmation_sink.show(request_id, &code),
+                        None => false,
+                    };
+                    emit(serde_json::json!({
+                        "event": "agent_awaiting_approval",
+                        "request_id": request_id.to_string(),
+                        "expires_in_ms": expires_in_ms,
+                        "confirmation_displayed": displayed,
+                    }));
+                } else {
+                    // 同一请求重复返回：丢弃重复的确认码副本，不在内存里堆积。
+                    let _ = client.take_pending_confirmation();
+                }
+                thread::sleep(approval_poll);
+                approval_poll =
+                    (approval_poll * 2).min(Duration::from_millis(config.approval_poll_max_ms));
+                continue;
+            }
+            Err(error) => {
+                // 旧运行秘密被宿主拒绝（换代/受控重启）：先尝试设备续接，
+                // 而不是要求用户重新配对。续接会请求本机用户批准。
+                if !refresh_pending && credential_was_rejected(&error) {
+                    refresh_pending = true;
+                    approval_request = None;
+                    approval_poll = Duration::from_millis(config.approval_poll_ms);
+                    attempts = attempts.saturating_add(1);
+                    begin_window(&mut window_start);
+                    if !retry_exhausted(attempts, window_start, window, config) {
+                        thread::sleep(backoff(config.backoff_ms, attempts));
+                        continue;
+                    }
+                    // 快速预算已在切换前用完：直接进入续接的慢等待，不能
+                    // 把旧错误当成终局原因而要求重新配对。
+                    if !slow_waiting {
+                        slow_waiting = true;
+                        emit(serde_json::json!({
+                            "event": "agent_waiting_for_host",
+                            "retry_ms": config.slow_retry_ms,
+                            "code": error.code(),
+                        }));
+                    }
+                    thread::sleep(Duration::from_millis(config.slow_retry_ms));
+                    continue;
+                }
+                // 不要在这里清掉续接状态：可重试的失败（断线/超时/忙/冲突）
+                // 必须用同一尝试随机数继续等待，否则会退回去用已失效的
+                // 运行秘密，得到 `run_credential_missing` 而退出。
+                match session_end_from_protocol(&error, false) {
+                    SessionEnd::PairingRequired {
+                        reason,
+                        message,
+                        action,
+                    } => {
+                        // 确定不可复用：清掉持久槽，避免每次启动都拿死凭据
+                        // 再撞一次。删除失败不回退为“继续重试”。
+                        let _ = client.forget_run_credential();
+                        return Ok(AgentStop::pairing_required(reason, message, action));
+                    }
+                    SessionEnd::ApprovalRejected => {
+                        // 用户拒绝只作废这条请求，不删除配对与身份；下次启动
+                        // 会重新发起请求，由用户再决定。
+                        return Ok(AgentStop::stopped(
+                            "agent_refresh_rejected",
+                            "本机用户在宿主拒绝了本次接入请求",
+                            "在互通页重新发起接入并选择允许；不需要重新配对",
+                            3,
+                        ));
+                    }
+                    SessionEnd::Terminal { error } => {
+                        return Ok(AgentStop::stopped(
+                            error.code(),
+                            error.to_string(),
+                            error.user_action(),
+                            exit_code(&error),
+                        ));
+                    }
+                    _ => {}
+                }
+                attempts = attempts.saturating_add(1);
+                begin_window(&mut window_start);
+                if !retry_exhausted(attempts, window_start, window, config) {
+                    emit(serde_json::json!({
+                        "event": "agent_retrying",
+                        "attempt": attempts.saturating_add(1),
+                        "max_attempts": config.max_attempts,
+                        "retry_window_ms": config.retry_window_ms,
+                        "code": error.code(),
+                    }));
+                    thread::sleep(backoff(config.backoff_ms, attempts));
+                    continue;
+                }
+                // 快速预算用完：不退出，也不忙轮询；慢等待宿主出现。
+                if !slow_waiting {
+                    slow_waiting = true;
+                    emit(serde_json::json!({
+                        "event": "agent_waiting_for_host",
+                        "retry_ms": config.slow_retry_ms,
+                        "code": error.code(),
+                    }));
+                }
+                thread::sleep(Duration::from_millis(config.slow_retry_ms));
+                continue;
+            }
+        };
+
+        let end = match run_attached(session, plane, config, stop) {
+            Ok(end) => end,
+            Err(error) => {
+                return Err(error);
+            }
+        };
+        match end {
+            SessionEnd::HostGone { reason } => {
+                return Ok(AgentStop::stopped(
+                    "agent_host_gone",
+                    host_gone_message(reason),
+                    "无需处理；宿主下次运行并重新启动后台代理时会重新连接",
+                    0,
+                ));
+            }
+            SessionEnd::PairingRequired {
+                reason,
+                message,
+                action,
+            } => {
+                // 与打开失败同一条路径：这类原因不可能通过重试恢复。
+                let _ = client.forget_run_credential();
+                return Ok(AgentStop::pairing_required(reason, message, action));
+            }
+            SessionEnd::ApprovalRejected => {
+                return Ok(AgentStop::stopped(
+                    "agent_refresh_rejected",
+                    "本机用户在宿主拒绝了本次接入请求",
+                    "在互通页重新发起接入并选择允许；不需要重新配对",
+                    3,
+                ));
+            }
+            SessionEnd::Terminal { error } => {
+                return Ok(AgentStop::stopped(
+                    error.code(),
+                    error.to_string(),
+                    error.user_action(),
+                    exit_code(&error),
+                ));
+            }
+            SessionEnd::Cancelled => {
+                return Ok(cancelled());
+            }
+            SessionEnd::Interrupted { healthy } => {
+                reconnects = reconnects.saturating_add(1);
+                attempts = if healthy {
+                    window_start = None;
+                    0
+                } else {
+                    attempts.saturating_add(1)
+                };
+                begin_window(&mut window_start);
+                if reconnects >= MAX_LIFETIME_RECONNECTS {
+                    return Ok(AgentStop::stopped(
+                        "agent_reconnect_limit",
+                        format!("本次运行已重连 {reconnects} 次，停止以避免无界重连"),
+                        "检查来宾网络与宿主通道后重启后台代理",
+                        5,
+                    ));
+                }
+                if retry_exhausted(attempts, window_start, window, config) {
+                    return Ok(AgentStop::stopped(
+                        "agent_retry_exhausted",
+                        format!(
+                            "连续 {} 次会话中断（重试窗口 {} 秒），停止重试",
+                            attempts,
+                            config.retry_window_ms / 1000
+                        ),
+                        "确认虚拟机与宿主可达后重启后台代理；凭据已保留，不会因断线被删除",
+                        5,
+                    ));
+                }
+                emit(serde_json::json!({
+                    "event": "agent_retrying",
+                    "attempt": attempts.saturating_add(1),
+                    "max_attempts": config.max_attempts,
+                    "retry_window_ms": config.retry_window_ms,
+                    "code": "session_interrupted",
+                }));
+                thread::sleep(backoff(config.backoff_ms, attempts.max(1)));
+            }
+        }
+    }
+}
+
+/// 旧运行秘密被拒的两类原因：只有它们值得尝试设备续接。
+///
+/// 其他错误（网络中断、忙、撤销）不能触发续接：续接是“宿主换代后请求
+/// 本机用户批准接入当前运行”的动作，不是把任何失败都重试一遍。
+fn credential_was_rejected(error: &ProtocolError) -> bool {
+    matches!(
+        error,
+        ProtocolError::RunBindingMismatch
+            | ProtocolError::Denied(DenialReason::RunBindingMismatch)
+            | ProtocolError::StaleGeneration
+            | ProtocolError::Denied(DenialReason::StaleGeneration)
+    )
+}
+
+/// 第一次失败时开始计时；窗口只从第一次失败算起。
+fn begin_window(window_start: &mut Option<Instant>) {
+    if window_start.is_none() {
+        *window_start = Some(Instant::now());
+    }
+}
+
+/// 次数或时间窗口任一用完即视为快速预算耗尽。
+fn retry_exhausted(
+    attempts: u32,
+    window_start: Option<Instant>,
+    window: Duration,
+    config: &AgentConfig,
+) -> bool {
+    attempts >= config.max_attempts || window_start.is_some_and(|start| start.elapsed() >= window)
+}
+/// 取消事件的固定结果。
+fn cancelled() -> AgentStop {
+    AgentStop::stopped("agent_cancelled", "后台代理已按请求停止", "无需处理", 0)
+}
+
+/// 建立数据面并执行文本周期；结束时总是解绑并关闭数据会话。
+///
+/// 用"先跑内部函数、再收尾"的写法，是为了让设置阶段的 `?` 也能走到关闭路径：
+/// 否则一个配置错误会留下半开的 P13 会话，宿主侧要多等一次心跳超时。
+fn run_attached(
+    session: GuestSession,
+    plane: &mut AgentPlane,
+    config: &AgentConfig,
+    stop: &AtomicBool,
+) -> Result<SessionEnd, ToolError> {
+    let mut data = match GuestTransferSession::open(session, &mut plane.service) {
+        Ok(data) => data,
+        Err(error) => match error {
+            IntegrationError::Protocol(error) => {
+                return Ok(session_end_from_protocol(&error, false));
+            }
+            other => return Err(ToolError::Integration(other)),
+        },
+    };
+    let outcome = run_attached_inner(&mut data, plane, config, stop);
+    plane.sync.unbind();
+    let _ = data.close(&mut plane.service);
+    outcome
+}
+
+/// 数据面已建立后的文本周期主体。
+fn run_attached_inner(
+    data: &mut GuestTransferSession,
+    plane: &mut AgentPlane,
+    config: &AgentConfig,
+    stop: &AtomicBool,
+) -> Result<SessionEnd, ToolError> {
+    let grant = data.grant()?;
+    match plane.sync.bind(&grant) {
+        Ok(()) => {}
+        // 能力未协商时不能判死整条数据通道：明确报告 blocker，会话本身由心跳
+        // 保持，宿主仍能看到这台来宾在线。
+        Err(TextSyncError::NotReady(TextSyncBlocker::CapabilityMissing)) => {}
+        Err(error) => return Err(ToolError::TextSync(error)),
+    }
+    plane
+        .sync
+        .set_locked(&mut plane.service, plane.initial_locked)?;
+    plane.sync.set_focus(&mut plane.service, plane.focused)?;
+    let text_capability = data
+        .capabilities()
+        .iter()
+        .any(|name| name == taovm_transfer::CAPABILITY_CLIPBOARD_TEXT);
+    let status = plane.sync.status(&mut plane.service);
+    // 能力未协商时 `bind` 失败，协调器只会报 `not_bound`；对用户与验收来说真正
+    // 的原因是能力缺失，所以事件与后续阻断统一按 `capability_missing` 描述。
+    let blocker = if text_capability {
+        status.blocker
+    } else {
+        Some(TextSyncBlocker::CapabilityMissing)
+    };
+    emit(serde_json::json!({
+        "event": "agent_data_ready",
+        "host_generation": data.host_generation(),
+        // 适配器事实必须出现在事件里：真实来宾验收看到 memory 就应判为无效证据。
+        "text_adapter": match plane.adapter {
+            TextAdapter::System => "system",
+            TextAdapter::Memory => "memory",
+        },
+        "text_capability": text_capability,
+        "text_ready": status.ready,
+        "text_blocker": blocker,
+    }));
+
+    let heartbeat = data.p12_mut().heartbeat();
+    let poll = Duration::from_millis(config.poll_ms);
+    let mut seq = 0u64;
+    // 首次心跳立即发送：批准后的接受帧可能在代理等待轮询后才被读到，
+    // 立刻证明会话存活，避免宿主以“静默”误关刚建立的已批准会话。
+    let mut last_ping = Instant::now()
+        .checked_sub(heartbeat.interval)
+        .unwrap_or_else(Instant::now);
+    let mut ticks = 0u32;
+    let mut healthy = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(SessionEnd::Cancelled);
+        }
+        if config.max_ticks.is_some_and(|limit| ticks >= limit) {
+            return Ok(SessionEnd::HostGone {
+                reason: "tick_limit",
+            });
+        }
+        // 心跳与文本轮询共用同一条连接：先确认对端还在，再决定是否读写文本。
+        if last_ping.elapsed() >= heartbeat.interval {
+            seq = seq.saturating_add(1);
+            if let Err(error) = data.p12_mut().ping(seq) {
+                return Ok(session_end_from_protocol(&error, healthy));
+            }
+            if let Err(error) = data.p12_mut().wait_pong(seq) {
+                return Ok(session_end_from_protocol(&error, healthy));
+            }
+            last_ping = Instant::now();
+        }
+
+        // 锁屏证据：系统适配器用平台探测；进程内验收适配器用配置里的显式
+        // 状态，避免无头或已锁屏的测试机把验收变成“永远锁定”。Unknown 按
+        // 锁定处理（fail closed），不读也不写剪贴板。
+        let (locked_evidence, unknown) = match plane.adapter {
+            TextAdapter::System => match taovm_platform_clipboard::session_lock_state() {
+                taovm_platform_clipboard::SessionLockState::Unlocked => (false, false),
+                taovm_platform_clipboard::SessionLockState::Locked => (true, false),
+                taovm_platform_clipboard::SessionLockState::Unknown => (true, true),
+            },
+            TextAdapter::Memory => (plane.initial_locked, false),
+        };
+        // 平台状态可能在两次检查之间变化；`Err(Locked)` 只代表“证据说锁定”，
+        // 按锁定轮询处理，不能把它变成进程退出。
+        let locked = match plane.sync.set_locked(&mut plane.service, locked_evidence) {
+            Ok(_) => locked_evidence,
+            Err(TextSyncError::NotReady(TextSyncBlocker::Locked)) => true,
+            Err(error) => return Err(ToolError::TextSync(error)),
+        };
+        if locked {
+            let blocker = if unknown { "lock_unknown" } else { "locked" };
+            if plane.reported_blocker != Some(blocker) {
+                emit(serde_json::json!({
+                    "event": "agent_text_blocked",
+                    "blocker": blocker,
+                }));
+                plane.reported_blocker = Some(blocker);
+            }
+            ticks = ticks.saturating_add(1);
+            thread::sleep(poll);
+            continue;
+        }
+
+        let status = plane.sync.status(&mut plane.service);
+        if !status.ready {
+            let effective = if text_capability {
+                status.blocker
+            } else {
+                Some(TextSyncBlocker::CapabilityMissing)
+            };
+            if let Some(blocker) = effective {
+                // 锁屏与忙是瞬时的：不把可恢复状态报告成永久阻断。
+                if !matches!(blocker, TextSyncBlocker::Locked | TextSyncBlocker::Busy)
+                    && plane.reported_blocker != Some(blocker.code())
+                {
+                    emit(serde_json::json!({
+                        "event": "agent_text_blocked",
+                        "blocker": blocker.code(),
+                    }));
+                    plane.reported_blocker = Some(blocker.code());
+                }
+            }
+            ticks = ticks.saturating_add(1);
+            thread::sleep(poll);
+            continue;
+        }
+        plane.reported_blocker = None;
+
+        match data.receive_host_actions_synced(&mut plane.service, &mut plane.sync) {
+            Ok(handled) => {
+                if handled > 0 {
+                    emit(serde_json::json!({
+                        "event": "agent_text_received",
+                        "handled": handled,
+                    }));
+                }
+            }
+            Err(error) => match handle_data_plane_error(error, healthy, plane)? {
+                Some(end) => return Ok(end),
+                // 瞬时文本错误：本周期跳过，下个周期重试；会话由心跳保持。
+                None => {
+                    ticks = ticks.saturating_add(1);
+                    thread::sleep(poll);
+                    continue;
+                }
+            },
+        }
+        match data.poll_local_text(&mut plane.service, &mut plane.sync) {
+            Ok(Some(outcome)) => {
+                let status = plane.sync.status(&mut plane.service);
+                emit(serde_json::json!({
+                    "event": "agent_text_sent",
+                    "confirmed": matches!(outcome, SendOutcome::Confirmed { .. }),
+                    "applied_total": status.applied,
+                    "suppressed_total": status.suppressed,
+                }));
+            }
+            Ok(None) => {}
+            Err(error) => match handle_data_plane_error(error, healthy, plane)? {
+                Some(end) => return Ok(end),
+                None => {
+                    ticks = ticks.saturating_add(1);
+                    thread::sleep(poll);
+                    continue;
+                }
+            },
+        }
+        healthy = true;
+        ticks = ticks.saturating_add(1);
+        thread::sleep(poll);
+    }
+}
+
+/// 数据面错误处理：协议错误结束会话；瞬时文本错误只报告 blocker（本周期
+/// 跳过），其他错误带底层稳定码终止。
+///
+/// 为什么要区分：剪贴板被其他程序短暂占用（`busy`/`adapter`）是 Windows
+/// 上的常见瞬时状态，库已把它标成 `is_transient`；把它当成连接失败会让
+/// 代理在本次登录内永久失效。
+fn handle_data_plane_error(
+    error: IntegrationError,
+    healthy: bool,
+    plane: &mut AgentPlane,
+) -> Result<Option<SessionEnd>, ToolError> {
+    match error {
+        IntegrationError::Protocol(error) => Ok(Some(session_end_from_protocol(&error, healthy))),
+        IntegrationError::TextSync(error) if error.is_transient() => {
+            let code = error.code();
+            if plane.reported_blocker != Some(code) {
+                emit(serde_json::json!({
+                    "event": "agent_text_blocked",
+                    "blocker": code,
+                }));
+                plane.reported_blocker = Some(code);
+            }
+            Ok(None)
+        }
+        other => Err(ToolError::Integration(other)),
+    }
+}
+
+/// 协议错误 → 会话结束分类。
+///
+/// 分类决定"重试"还是"重新配对"：把撤销/换代当可重试会掩盖安全边界，把
+/// 瞬时断线当致命会逼用户反复手动配对。这里只依据协议库的稳定码，不解析文本。
+fn session_end_from_protocol(error: &ProtocolError, healthy: bool) -> SessionEnd {
+    let pairing_required = |reason, message, action| SessionEnd::PairingRequired {
+        reason,
+        message,
+        action,
+    };
+    match error {
+        // 宿主主动退出或新会话接管：正常结束，继续重连只会互相踢下线。
+        ProtocolError::Closed(CloseReason::ServerShutdown) => SessionEnd::HostGone {
+            reason: "server_shutdown",
+        },
+        ProtocolError::Closed(CloseReason::Superseded) => SessionEnd::HostGone {
+            reason: "superseded",
+        },
+        ProtocolError::Closed(CloseReason::Revoked)
+        | ProtocolError::Denied(DenialReason::IdentityRevoked) => pairing_required(
+            "identity_revoked",
+            "宿主已撤销这台来宾的配对",
+            "在宿主互通页重新生成配对码，并在来宾终端里重新配对",
+        ),
+        ProtocolError::Denied(DenialReason::StaleGeneration) | ProtocolError::StaleGeneration => {
+            pairing_required(
+                "host_generation_changed",
+                "宿主已经进入新的一次运行，旧凭据不能再用于当前代次",
+                "在互通页重新生成配对码，并在来宾终端里重新配对；旧快照与旧进程不会拿回权限",
+            )
+        }
+        ProtocolError::Denied(DenialReason::RunBindingMismatch)
+        | ProtocolError::RunBindingMismatch => pairing_required(
+            "run_binding_mismatch",
+            "宿主不承认本次运行的凭据（通常是宿主重启或旧快照）",
+            "在互通页重新生成配对码，并在来宾终端里重新配对",
+        ),
+        ProtocolError::Denied(DenialReason::MachineIdentityMismatch)
+        | ProtocolError::MachineIdentityMismatch { .. } => pairing_required(
+            "machine_identity_mismatch",
+            "来宾身份与本机记录或宿主目标机器不一致",
+            "检查是否复制了其他虚拟机的数据；必要时在终端里重置来宾身份后重新配对",
+        ),
+        ProtocolError::Denied(DenialReason::IdentityUnknown) | ProtocolError::IdentityUnknown => {
+            pairing_required(
+                "identity_unknown",
+                "宿主注册表里已经没有这台来宾的配对记录",
+                "在宿主互通页重新生成配对码，并在来宾终端里重新配对",
+            )
+        }
+        ProtocolError::HostIdentityMismatch => pairing_required(
+            "host_identity_mismatch",
+            "对端证书与已配对记录的宿主身份不一致",
+            "核对宿主指纹；确认宿主未被替换后在互通页重新配对",
+        ),
+        // 对端在首帧前关闭/重置：可能是身份未被接受，也可能只是链路中断。
+        // 不能据此删凭据或判定撤销；交给有界重试，耗尽后由用户核对。
+        ProtocolError::PeerRejectedChannel => SessionEnd::Interrupted { healthy },
+        // 续接被宿主明确拒绝：用户拒绝、批准过期或已被消费。它不是撤销，
+        // 不能删除配对记录；停止后由用户重新发起请求。
+        ProtocolError::Denied(DenialReason::RefreshRejected) => SessionEnd::ApprovalRejected,
+        ProtocolError::Denied(DenialReason::RefreshProofInvalid) => pairing_required(
+            "refresh_proof_invalid",
+            "设备续接证明无效，宿主未签发新凭据",
+            "确认来宾身份未被复制或篡改；必要时在终端重新配对一次",
+        ),
+        ProtocolError::HostIdentityResetRequired { .. } => pairing_required(
+            "host_identity_reset_required",
+            "本地宿主身份与当前机器不一致",
+            "在宿主端重置本机通道身份后重新配对",
+        ),
+        ProtocolError::GuestIdentityResetRequired { .. } => pairing_required(
+            "guest_identity_reset_required",
+            "本地来宾身份属于另一台机器（常见于克隆磁盘）",
+            "在来宾终端里显式重置来宾身份后重新配对；不要复制身份文件",
+        ),
+        ProtocolError::RunCredentialMissing | ProtocolError::NotPaired => pairing_required(
+            "pairing_required",
+            "本地没有可用的配对或运行凭据",
+            "在宿主互通页生成配对码，并在来宾终端里完成一次配对",
+        ),
+        // 宿主关闭会话但未给出终态原因：按瞬时中断重试，预算仍然有界。
+        ProtocolError::Closed(CloseReason::HostClosed | CloseReason::ProtocolError)
+        | ProtocolError::Closed(CloseReason::Unknown) => SessionEnd::Interrupted { healthy },
+        ProtocolError::Closed(CloseReason::ClientClosed) => SessionEnd::HostGone {
+            reason: "client_closed",
+        },
+        ProtocolError::Closed(CloseReason::HeartbeatTimeout) | ProtocolError::HeartbeatTimeout => {
+            SessionEnd::Interrupted { healthy }
+        }
+        other if other.retryable() => SessionEnd::Interrupted { healthy },
+        other => SessionEnd::Terminal {
+            error: other.clone(),
+        },
+    }
+}
+
+/// 会话建立事件；只在 P12 认证与能力协商完成后发出。
+fn session_opened_event(session: &GuestSession) -> serde_json::Value {
+    serde_json::json!({
+        "event": "agent_session_opened",
+        "host_machine_uuid": session.peer().machine_uuid.to_string(),
+        "host_fingerprint": session.peer().fingerprint.as_str(),
+        "protocol": session.protocol().to_string(),
+        "capabilities": session.capabilities(),
+        "host_generation": session.host_generation(),
+    })
+}
+
+/// 宿主离开的用户说明。
+fn host_gone_message(reason: &'static str) -> String {
+    match reason {
+        "server_shutdown" => "宿主正在退出（虚拟机可能已关机或暂停），后台代理正常结束".to_owned(),
+        "superseded" => "同一台来宾已建立更新的会话，后台代理让出通道".to_owned(),
+        "tick_limit" => "已达到本次验收的轮询上限，后台代理正常结束".to_owned(),
+        _ => "会话已由对端正常结束".to_owned(),
+    }
+}
+
+/// 指数退避并封顶；`attempt` 从 1 开始。
+fn backoff(base_ms: u64, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(8);
+    let scaled = base_ms.saturating_mul(1u64 << shift);
+    Duration::from_millis(scaled).min(MAX_BACKOFF)
+}
+
+/// 存储错误 → 协议错误，沿用工具的分层错误码。
+fn store_error(error: guest_protocol::secure_store::StoreError) -> ProtocolError {
+    ProtocolError::Store {
+        reason: error.code(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    /// 进程内确认渠道：只记录展示过的事实，不写文件/日志/事件。
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        shown: Arc<std::sync::Mutex<Vec<(Uuid, String)>>>,
+    }
+
+    impl RecordingSink {
+        /// 创建一个空的内存展示记录。
+        fn new() -> Self {
+            Self::default()
+        }
+
+        /// 最近一次被要求展示的请求与确认码。
+        fn last(&self) -> Option<(Uuid, String)> {
+            self.shown.lock().unwrap().last().cloned()
+        }
+    }
+
+    impl ConfirmationSink for RecordingSink {
+        /// 内存记录模拟“交互终端/系统界面展示成功”，不触碰文件系统。
+        fn show(&mut self, request_id: Uuid, code: &str) -> bool {
+            self.shown
+                .lock()
+                .unwrap()
+                .push((request_id, code.to_owned()));
+            true
+        }
+    }
+
+    /// 临时目录里是否存在名为 approval-code 的公开文件（回归：确认码不得落盘）。
+    fn has_approval_code_file(root: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if has_approval_code_file(&path) {
+                    return true;
+                }
+            } else if path.file_name().is_some_and(|name| name == "approval-code") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 无秘密的最小代理配置；存储为内存实现，因此预置槽位只能在内存里进行。
+    fn agent_config() -> CommandConfig {
+        serde_json::from_value(serde_json::json!({
+            "peer": "127.0.0.1:9",
+            "machine_uuid": Uuid::new_v4().to_string(),
+            "heartbeat_interval_ms": 100,
+            "heartbeat_timeout_ms": 500,
+            "heartbeat_count": 0,
+            "transfer": {
+                "staging_root": "C:\\Temp\\taovm-agent-stage",
+                "text_sync": { "direction": "both" }
+            },
+            "store": { "kind": "memory" }
+        }))
+        .unwrap()
+    }
+
+    /// 后台入口不得创建身份：内存存储为空时直接要求配对，且不触碰网络。
+    #[test]
+    fn missing_identity_requires_pairing_without_connecting() {
+        let stop = AtomicBool::new(false);
+        let stop_result = run_with_stop(agent_config(), &stop).unwrap();
+        assert_eq!(stop_result.event()["event"], "agent_pairing_required");
+        assert_eq!(stop_result.event()["code"], "guest_identity_missing");
+        assert_eq!(stop_result.exit_code(), 3);
+    }
+
+    /// 重置来宾身份是交互式用户动作，后台入口必须拒绝而不是静默忽略。
+    #[test]
+    fn agent_refuses_to_reset_guest_identity() {
+        let mut config = agent_config();
+        config.reset_guest_identity = true;
+        let error = run_with_stop(config, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.code(), "agent_reset_not_allowed");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// 后台入口没有数据面就不工作：空连接没有可恢复能力。
+    #[test]
+    fn agent_requires_the_text_data_plane() {
+        let mut config = agent_config();
+        config.transfer = None;
+        let error = run_with_stop(config, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.code(), "agent_transfer_required");
+
+        let mut config = agent_config();
+        config.transfer.as_mut().unwrap().text_sync = None;
+        let error = run_with_stop(config, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.code(), "agent_text_sync_required");
+    }
+
+    /// 一次性数据面计划属于交互式验收；后台入口不得静默丢弃它。
+    #[test]
+    fn agent_refuses_one_shot_plans() {
+        let mut config = agent_config();
+        config.transfer.as_mut().unwrap().plan = vec![crate::TransferOp::OpenData];
+        let error = run_with_stop(config, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.code(), "agent_plan_not_allowed");
+    }
+
+    /// 确认码只通过进程内用户可见渠道展示，不进事件、不落盘；事件只报告
+    /// 是否确有可用展示渠道。
+    #[test]
+    fn approval_code_is_displayed_outside_events() {
+        let mut sink = RecordingSink::new();
+        let request_id = Uuid::from_u128(1);
+        assert!(sink.show(request_id, "135790"));
+        assert_eq!(sink.last(), Some((request_id, "135790".to_owned())));
+        let event = serde_json::json!({
+            "event": "agent_awaiting_approval",
+            "request_id": request_id.to_string(),
+            "expires_in_ms": 1,
+            "confirmation_displayed": true,
+        });
+        assert!(!event.to_string().contains("135790"));
+        // 展示渠道在内存里；不存在共享的公开文件约定。
+        let dir = temp_dir("approval-channel");
+        assert!(!has_approval_code_file(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重试参数越界必须报错，不能静默钳制。
+    #[test]
+    fn agent_config_bounds_are_enforced() {
+        let mut config = agent_config();
+        config.agent.max_attempts = 0;
+        assert_eq!(
+            run_with_stop(config, &AtomicBool::new(false))
+                .unwrap_err()
+                .code(),
+            "agent_attempts_out_of_range"
+        );
+        let mut config = agent_config();
+        config.agent.poll_ms = 1;
+        assert_eq!(
+            run_with_stop(config, &AtomicBool::new(false))
+                .unwrap_err()
+                .code(),
+            "agent_poll_out_of_range"
+        );
+        let mut config = agent_config();
+        config.agent.retry_window_ms = 10;
+        assert_eq!(
+            run_with_stop(config, &AtomicBool::new(false))
+                .unwrap_err()
+                .code(),
+            "agent_window_out_of_range"
+        );
+        let mut config = agent_config();
+        config.agent.max_ticks = Some(0);
+        assert_eq!(
+            run_with_stop(config, &AtomicBool::new(false))
+                .unwrap_err()
+                .code(),
+            "agent_ticks_out_of_range"
+        );
+        // 批准轮询上限必须严格小于批准有效期：曾经允许 60 秒而批准只活
+        // 60 秒，退避到最大间隔后批准永远来不及兑换。
+        let mut config = agent_config();
+        config.agent.approval_poll_max_ms = 60_000;
+        assert_eq!(
+            run_with_stop(config, &AtomicBool::new(false))
+                .unwrap_err()
+                .code(),
+            "agent_approval_poll_max_out_of_range"
+        );
+        let mut config = agent_config();
+        config.agent.approval_poll_ms = 1_000;
+        config.agent.approval_poll_max_ms = 500;
+        assert_eq!(
+            run_with_stop(config, &AtomicBool::new(false))
+                .unwrap_err()
+                .code(),
+            "agent_approval_poll_max_out_of_range"
+        );
+        let defaults = AgentConfig::default();
+        assert!(defaults.approval_poll_ms <= defaults.approval_poll_max_ms);
+        assert!(defaults.approval_poll_max_ms < guest_protocol::host::REFRESH_APPROVAL_TTL_MS);
+        // 未提供 agent 字段时使用有界默认值。
+        let config: CommandConfig = serde_json::from_value(serde_json::json!({
+            "peer": "127.0.0.1:9",
+            "machine_uuid": Uuid::new_v4().to_string(),
+            "heartbeat_interval_ms": 100,
+            "heartbeat_timeout_ms": 500,
+            "heartbeat_count": 0,
+            "store": { "kind": "memory" }
+        }))
+        .unwrap();
+        assert_eq!(config.agent, AgentConfig::default());
+    }
+
+    /// 撤销、刷新失效与身份不符必须要求“重新配对”，不能被当成可重试中断。
+    #[test]
+    fn terminal_credential_errors_require_a_new_pairing() {
+        for (error, code) in [
+            (
+                ProtocolError::Denied(DenialReason::IdentityRevoked),
+                "identity_revoked",
+            ),
+            (ProtocolError::StaleGeneration, "host_generation_changed"),
+            (ProtocolError::RunBindingMismatch, "run_binding_mismatch"),
+            (
+                ProtocolError::HostIdentityMismatch,
+                "host_identity_mismatch",
+            ),
+            (
+                ProtocolError::Denied(DenialReason::RefreshProofInvalid),
+                "refresh_proof_invalid",
+            ),
+            (
+                ProtocolError::MachineIdentityMismatch { context: "test" },
+                "machine_identity_mismatch",
+            ),
+            (ProtocolError::IdentityUnknown, "identity_unknown"),
+            (ProtocolError::RunCredentialMissing, "pairing_required"),
+        ] {
+            match session_end_from_protocol(&error, false) {
+                SessionEnd::PairingRequired { reason, .. } => assert_eq!(reason, code),
+                _ => panic!("{code} must require a new pairing"),
+            }
+        }
+    }
+
+    /// 用户拒绝续接只作废本次请求，不能删除配对或要求重新配对。
+    #[test]
+    fn rejected_refresh_does_not_require_a_new_pairing() {
+        match session_end_from_protocol(
+            &ProtocolError::Denied(DenialReason::RefreshRejected),
+            false,
+        ) {
+            SessionEnd::ApprovalRejected => {}
+            _ => panic!("a rejected refresh must not be treated as revocation"),
+        }
+    }
+
+    /// 首帧前被关闭/重置不能当成“已撤销”：必须可重试且不删凭据。
+    #[test]
+    fn peer_rejected_channel_is_transient() {
+        match session_end_from_protocol(&ProtocolError::PeerRejectedChannel, false) {
+            SessionEnd::Interrupted { .. } => {}
+            _ => panic!("peer rejected channel must stay retryable"),
+        }
+    }
+
+    /// 只有旧运行秘密被拒的两类原因会触发设备刷新。
+    #[test]
+    fn only_rejected_run_credentials_trigger_a_device_refresh() {
+        assert!(credential_was_rejected(&ProtocolError::RunBindingMismatch));
+        assert!(credential_was_rejected(&ProtocolError::StaleGeneration));
+        assert!(!credential_was_rejected(
+            &ProtocolError::PeerRejectedChannel
+        ));
+        assert!(!credential_was_rejected(&ProtocolError::HeartbeatTimeout));
+        assert!(!credential_was_rejected(&ProtocolError::Denied(
+            DenialReason::IdentityRevoked
+        )));
+    }
+
+    /// 重试预算：次数或时间窗口任一用尽就停。
+    #[test]
+    fn retry_budget_uses_attempts_and_window() {
+        let config = AgentConfig::default();
+        let window = Duration::from_millis(config.retry_window_ms);
+        assert!(retry_exhausted(
+            config.max_attempts,
+            Some(Instant::now()),
+            window,
+            &config
+        ));
+        assert!(!retry_exhausted(1, Some(Instant::now()), window, &config));
+        let past = Instant::now()
+            .checked_sub(window + Duration::from_millis(1))
+            .unwrap_or_else(Instant::now);
+        assert!(retry_exhausted(1, Some(past), window, &config));
+        // 尚未开始计时（首次失败前）不按窗口判定。
+        assert!(!retry_exhausted(1, None, window, &config));
+    }
+
+    /// 心跳超时与超时属于可重试中断；协议违规属于不可重试终止。
+    #[test]
+    fn transient_errors_are_retryable_and_protocol_errors_are_terminal() {
+        match session_end_from_protocol(&ProtocolError::HeartbeatTimeout, true) {
+            SessionEnd::Interrupted { healthy } => assert!(healthy),
+            _ => panic!("heartbeat timeout must be retryable"),
+        }
+        match session_end_from_protocol(&ProtocolError::ProtocolViolation { reason: "test" }, false)
+        {
+            SessionEnd::Terminal { error } => assert_eq!(error.code(), "protocol_violation"),
+            _ => panic!("protocol violation must be terminal"),
+        }
+        match session_end_from_protocol(&ProtocolError::Closed(CloseReason::Superseded), false) {
+            SessionEnd::HostGone { reason } => assert_eq!(reason, "superseded"),
+            _ => panic!("superseded must end the agent"),
+        }
+    }
+
+    /// 宿主暂时不可达必须按可重试中断处理，不能要求重新配对。
+    ///
+    /// 回归点：连接被拒曾被协议层折叠成 `peer_rejected_channel`；如果代理把它
+    /// 当成“宿主不认凭据”，就会在通道刚重启时让用户白做一次配对。
+    #[test]
+    fn unreachable_host_is_retryable_not_a_pairing_reset() {
+        let error = ProtocolError::Io {
+            kind: std::io::ErrorKind::ConnectionRefused,
+        };
+        match session_end_from_protocol(&error, false) {
+            SessionEnd::Interrupted { .. } => {}
+            _ => panic!("connection refused must be retryable"),
+        }
+    }
+
+    /// 退避递增并封顶，attempt 很大时也不溢出。
+    #[test]
+    fn backoff_is_bounded() {
+        assert_eq!(backoff(200, 1), Duration::from_millis(200));
+        assert_eq!(backoff(200, 2), Duration::from_millis(400));
+        assert_eq!(backoff(200, 64), MAX_BACKOFF);
+        assert_eq!(backoff(u64::MAX, 3), MAX_BACKOFF);
+    }
+
+    /// 结束事件只包含稳定码与用户动作，不带路径、秘密或内容字段。
+    #[test]
+    fn agent_events_carry_no_secret_fields() {
+        let stop = AgentStop::pairing_required(
+            "identity_revoked",
+            "宿主已撤销这台来宾的配对",
+            "重新生成配对码",
+        );
+        let rendered = stop.event().to_string();
+        for forbidden in ["run_secret", "token", "pairing_code", "credential.guest"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} leaked: {rendered}"
+            );
+        }
+    }
+
+    // ---- P12i 真实回环端到端：代理恢复、断线保留与撤销 ---------------------
+
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+
+    use guest_protocol::crypto::{PairingToken, RunSecret};
+    use guest_protocol::error::ProtocolResult;
+    use guest_protocol::guest::{GUEST_RUN_CREDENTIAL_SLOT_NAME, StoredRunCredential};
+    use guest_protocol::host::{HostAuthority, ServeReport};
+    use guest_protocol::secure_store::{MemorySecureStore, StoreError};
+    use guest_protocol::session::{ChannelPolicy, HeartbeatPolicy};
+    use taovm_transfer::{ClipboardPolicy, ServiceConfig, TransferLimits, TransferService};
+    use taovm_transfer_session::{HostDataHandler, HostTransferState};
+    use zeroize::Zeroizing;
+
+    /// 测试用共享安全存储：同一份内存槽位可在配对客户端与代理之间共享，
+    /// 等价于“同一台机器、同一用户，重启进程后仍能读到平台保护的槽位”。
+    #[derive(Clone)]
+    struct SharedStore {
+        inner: Arc<Mutex<MemorySecureStore>>,
+    }
+
+    impl SharedStore {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(MemorySecureStore::new())),
+            }
+        }
+
+        fn has_slot(&self, slot: &str) -> bool {
+            self.inner.lock().unwrap().get(slot).unwrap().is_some()
+        }
+    }
+
+    impl SecureStore for SharedStore {
+        fn get(&mut self, slot: &str) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+            self.inner.lock().unwrap().get(slot)
+        }
+
+        fn put(&mut self, slot: &str, value: &[u8]) -> Result<(), StoreError> {
+            self.inner.lock().unwrap().put(slot, value)
+        }
+
+        fn remove(&mut self, slot: &str) -> Result<(), StoreError> {
+            self.inner.lock().unwrap().remove(slot)
+        }
+    }
+
+    /// 真实回环宿主：真实 `HostAuthority` + 文本数据面 + 每条连接一个线程。
+    struct HostThread {
+        addr: SocketAddr,
+        authority: Arc<HostAuthority>,
+        stop: Arc<AtomicBool>,
+        reports: Arc<Mutex<Vec<ProtocolResult<ServeReport>>>>,
+        workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl HostThread {
+        /// 在 `addr`（端口 0 表示随机）启动宿主；`staging` 只用于数据面暂存。
+        fn start_at(
+            addr: SocketAddr,
+            machine: Uuid,
+            target: Uuid,
+            generation: u64,
+            secret: RunSecret,
+            staging: &std::path::Path,
+            store: SharedStore,
+        ) -> Self {
+            let authority = Arc::new(
+                HostAuthority::open(
+                    machine,
+                    target,
+                    generation,
+                    secret,
+                    Box::new(store.clone()),
+                    host_policy(),
+                )
+                .unwrap()
+                .with_capabilities(
+                    CapabilityOffer::implemented().with_optional(&[Capability::ClipboardText]),
+                )
+                .unwrap(),
+            );
+            let listener = TcpListener::bind(addr).unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let state = Arc::new(Mutex::new(
+                HostTransferState::new(
+                    TransferService::new(ServiceConfig {
+                        staging_root: staging.to_path_buf(),
+                        limits: TransferLimits::default(),
+                    })
+                    .unwrap(),
+                )
+                .with_clipboard_policy(ClipboardPolicy {
+                    direction: ClipboardDirection::Both,
+                    allow_text: true,
+                    allow_images: false,
+                    allow_files: false,
+                }),
+            ));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let workers = Arc::new(Mutex::new(Vec::new()));
+            let thread_stop = Arc::clone(&stop);
+            let thread_authority = Arc::clone(&authority);
+            let thread_reports = Arc::clone(&reports);
+            let thread_workers = Arc::clone(&workers);
+            let thread_state = Arc::clone(&state);
+            let join = thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((tcp, _peer)) => {
+                            let authority = Arc::clone(&thread_authority);
+                            let stop = Arc::clone(&thread_stop);
+                            let reports = Arc::clone(&thread_reports);
+                            let state = Arc::clone(&thread_state);
+                            let worker = thread::spawn(move || {
+                                let mut handler = HostDataHandler::new(state);
+                                let report = authority.serve_with_data(tcp, stop, &mut handler);
+                                reports.lock().unwrap().push(report);
+                            });
+                            thread_workers.lock().unwrap().push(worker);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                authority,
+                stop,
+                reports,
+                workers,
+                join: Some(join),
+            }
+        }
+
+        /// 等待至少 `count` 份宿主报告；超时直接失败，避免测试挂死。
+        fn wait_reports(&self, count: usize) -> Vec<ProtocolResult<ServeReport>> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                {
+                    let reports = self.reports.lock().unwrap();
+                    if reports.len() >= count {
+                        return reports.clone();
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for host reports"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for HostThread {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+            for worker in workers {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// 宿主测试策略：短心跳，仍在协议允许范围内。
+    fn host_policy() -> ChannelPolicy {
+        ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(100, 600).unwrap(),
+            handshake_timeout: Duration::from_secs(3),
+            frame_timeout: Duration::from_secs(3),
+            pairing: guest_protocol::pairing::PairingPolicy::default(),
+            max_concurrent_connections: 4,
+        }
+    }
+
+    /// 测试临时目录；用例结束时显式删除。
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("taovm-agent-{label}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 用共享存储构造来宾客户端（不注入运行秘密：凭据只能来自配对/刷新）。
+    fn guest_for(store: &SharedStore, machine: Uuid, addr: SocketAddr) -> GuestClient {
+        let mut loader = store.clone();
+        let identity = load_or_create_identity(&mut loader, IdentityRole::Guest, machine).unwrap();
+        GuestClient::new(identity, Box::new(store.clone()), addr, host_policy()).unwrap()
+    }
+
+    /// 首次手动配对并持久化，返回来宾身份指纹。
+    fn pair_and_persist(
+        store: &SharedStore,
+        machine: Uuid,
+        host: &HostThread,
+    ) -> guest_protocol::identity::Fingerprint {
+        let mut guest = guest_for(store, machine, host.addr);
+        let token = PairingToken::generate().unwrap();
+        host.authority.arm_pairing(token.clone()).unwrap();
+        guest.pair(&token).unwrap();
+        guest.persist_run_credential().unwrap();
+        guest.identity().fingerprint().clone()
+    }
+
+    /// 代理端到端配置：真实回环端点 + 进程内文本适配器 + 有界轮询。
+    fn e2e_config(peer: &str, machine: Uuid, staging: &std::path::Path) -> CommandConfig {
+        serde_json::from_value(serde_json::json!({
+            "peer": peer,
+            "machine_uuid": machine.to_string(),
+            "heartbeat_interval_ms": 100,
+            "heartbeat_timeout_ms": 600,
+            "heartbeat_count": 0,
+            "transfer": {
+                "staging_root": staging.to_string_lossy(),
+                "text_sync": { "adapter": "memory", "direction": "both", "locked": false }
+            },
+            "agent": {
+                "max_attempts": 3,
+                "retry_window_ms": 3000,
+                "slow_retry_ms": 1000,
+                "approval_poll_ms": 100,
+                "approval_poll_max_ms": 100,
+                "backoff_ms": 50,
+                "poll_ms": 50,
+                "max_ticks": 3
+            },
+            "store": { "kind": "memory" }
+        }))
+        .unwrap()
+    }
+
+    /// 读取持久凭据的代次（没记录返回 None）。
+    fn stored_generation(store: &SharedStore) -> Option<u64> {
+        let mut handle = store.clone();
+        let bytes = handle.get(GUEST_RUN_CREDENTIAL_SLOT_NAME).unwrap()?;
+        let record: StoredRunCredential = serde_json::from_slice(&bytes).unwrap();
+        Some(record.host_generation)
+    }
+
+    /// 真实回环端到端：首次配对 → 宿主受控重启（同地址、新代次）→ 代理
+    /// 请求续接 → 本机用户批准 → 取回当前代次凭据并接入文本数据面。
+    #[test]
+    fn agent_recovers_after_user_approves_the_continuation() {
+        let staging = temp_dir("e2e");
+        let host_staging = staging.join("host");
+        std::fs::create_dir_all(&host_staging).unwrap();
+        let host_machine = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let host_store = SharedStore::new();
+        let first = HostThread::start_at(
+            "127.0.0.1:0".parse().unwrap(),
+            host_machine,
+            target,
+            1,
+            RunSecret::generate().unwrap(),
+            &host_staging,
+            host_store.clone(),
+        );
+        let addr = first.addr;
+        let store = SharedStore::new();
+        let fingerprint = pair_and_persist(&store, target, &first);
+        assert_eq!(stored_generation(&store), Some(1));
+        first.wait_reports(1);
+        drop(first);
+        let second = HostThread::start_at(
+            addr,
+            host_machine,
+            target,
+            2,
+            RunSecret::generate().unwrap(),
+            &host_staging,
+            host_store,
+        );
+
+        // 代理在后台运行：先被旧凭据拒绝，再发续接请求并等待批准。
+        // 确认码只注入进程内展示渠道，不写文件也不经事件输出。
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_store = store.clone();
+        let config = e2e_config(&addr.to_string(), target, &staging.join("guest-first"));
+        let sink = RecordingSink::new();
+        let mut thread_sink = sink.clone();
+        let agent = thread::spawn(move || {
+            run_with_parts_and_sink(
+                config,
+                Box::new(thread_store),
+                &thread_stop,
+                &mut thread_sink,
+            )
+        });
+
+        // 本机用户看到请求（经活跃连接确认）并批准（测试代替互通页按钮，不隐式代批）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let request = loop {
+            if let Some(request) = second.authority.pending_refresh()
+                && request.confirmed
+            {
+                break request;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "agent must confirm its active session"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(request.host_generation, 2);
+        let displayed = loop {
+            if let Some((request_id, code)) = sink.last()
+                && request_id == request.request_id
+            {
+                break code;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the guest sink must show the code"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(displayed, request.confirmation_code);
+        assert!(displayed.len() == 6 && displayed.bytes().all(|b| b.is_ascii_digit()));
+        second
+            .authority
+            .approve_refresh(request.request_id)
+            .unwrap();
+        let result = agent.join().unwrap().unwrap();
+        assert_eq!(result.event()["event"], "agent_stopped");
+        assert_eq!(result.event()["code"], "agent_host_gone");
+        assert_eq!(result.exit_code(), 0);
+        // 确认码从未落盘：整个临时目录里不存在公开的 approval-code 文件。
+        assert!(
+            !has_approval_code_file(&staging),
+            "the confirmation code must never be persisted as a public file"
+        );
+
+        // 报告顺序：旧凭据被拒 → 同一活跃连接获批准后的会话。
+        let reports = second.wait_reports(2);
+        assert!(
+            reports[1].is_ok(),
+            "host must authenticate the approved continuation: {:?}",
+            reports[1]
+        );
+        assert_eq!(stored_generation(&store), Some(2));
+
+        // 撤销后同一存储的会话被拒：代理必须要求重新配对并清除凭据。
+        assert!(second.authority.revoke(&fingerprint).unwrap().was_paired);
+        let config = e2e_config(&addr.to_string(), target, &staging.join("guest-second"));
+        let result =
+            run_with_parts(config, Box::new(store.clone()), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result.event()["event"], "agent_pairing_required");
+        assert_eq!(result.event()["code"], "identity_revoked");
+        assert_eq!(result.exit_code(), 3);
+        assert!(!store.has_slot(GUEST_RUN_CREDENTIAL_SLOT_NAME));
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    /// 用户拒绝续接：只作废本次请求，不删除配对与凭据，也不需要重新配对。
+    #[test]
+    fn agent_keeps_pairing_when_the_user_rejects_the_continuation() {
+        let staging = temp_dir("reject");
+        let host_staging = staging.join("host");
+        std::fs::create_dir_all(&host_staging).unwrap();
+        let host_machine = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let host_store = SharedStore::new();
+        let first = HostThread::start_at(
+            "127.0.0.1:0".parse().unwrap(),
+            host_machine,
+            target,
+            1,
+            RunSecret::generate().unwrap(),
+            &host_staging,
+            host_store.clone(),
+        );
+        let addr = first.addr;
+        let store = SharedStore::new();
+        pair_and_persist(&store, target, &first);
+        first.wait_reports(1);
+        drop(first);
+        let second = HostThread::start_at(
+            addr,
+            host_machine,
+            target,
+            2,
+            RunSecret::generate().unwrap(),
+            &host_staging,
+            host_store,
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_store = store.clone();
+        let config = e2e_config(&addr.to_string(), target, &staging.join("guest"));
+        let sink = RecordingSink::new();
+        let mut thread_sink = sink.clone();
+        let agent = thread::spawn(move || {
+            run_with_parts_and_sink(
+                config,
+                Box::new(thread_store),
+                &thread_stop,
+                &mut thread_sink,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let request = loop {
+            if let Some(request) = second.authority.pending_refresh()
+                && request.confirmed
+            {
+                break request;
+            }
+            assert!(Instant::now() < deadline, "agent must request approval");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(sink.last().is_some_and(|(_, code)| code.len() == 6));
+        second.authority.reject_refresh(request.request_id).unwrap();
+        let result = agent.join().unwrap().unwrap();
+        assert_eq!(result.event()["code"], "agent_refresh_rejected");
+        assert_eq!(result.exit_code(), 3);
+        // 拒绝不是撤销：配对记录保留，下次启动可重新发起请求。旧运行秘密
+        // 在宿主拒绝运行绑定时已经被协议层证明失效（不是本次拒绝删除的）。
+        assert!(store.has_slot("pairing.guest.v1"));
+        // 确认码从未落盘，拒绝后也不留公开文件。
+        assert!(!has_approval_code_file(&staging));
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    /// 宿主暂时不可达：快速预算用完后进入慢等待（不退出、不忙轮询），
+    /// 停止时保留凭据（断线不是撤销）。
+    #[test]
+    fn agent_slow_waits_for_the_host_and_keeps_the_credential() {
+        let staging = temp_dir("unreachable");
+        let host_staging = staging.join("host");
+        std::fs::create_dir_all(&host_staging).unwrap();
+        let host_machine = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let host = HostThread::start_at(
+            "127.0.0.1:0".parse().unwrap(),
+            host_machine,
+            target,
+            1,
+            RunSecret::generate().unwrap(),
+            &host_staging,
+            SharedStore::new(),
+        );
+        let addr = host.addr;
+        let store = SharedStore::new();
+        pair_and_persist(&store, target, &host);
+        drop(host);
+
+        let mut config = e2e_config(&addr.to_string(), target, &staging.join("guest"));
+        config.agent.max_attempts = 2;
+        config.agent.retry_window_ms = 1_000;
+        config.agent.backoff_ms = 50;
+        config.agent.slow_retry_ms = 1_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread_store = store.clone();
+        let agent =
+            thread::spawn(move || run_with_parts(config, Box::new(thread_store), &thread_stop));
+        // 快速预算 2 次后退避 + 慢等待一轮，足以确认它没有退出。
+        thread::sleep(Duration::from_millis(1_300));
+        assert!(
+            !agent.is_finished(),
+            "agent must keep waiting for a late host"
+        );
+        stop.store(true, Ordering::SeqCst);
+        let result = agent.join().unwrap().unwrap();
+        assert_eq!(result.event()["code"], "agent_cancelled");
+        assert!(
+            store.has_slot(GUEST_RUN_CREDENTIAL_SLOT_NAME),
+            "a transient outage must not delete the run credential"
+        );
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+}

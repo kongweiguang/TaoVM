@@ -489,9 +489,11 @@ impl Workbench {
     /// 默认视图——需要核对时（配对窗口、连接详情）才展示具体值。
     pub(super) fn render_interop(&self, cx: &mut Context<Self>) -> AnyElement {
         use super::super::interop::{
-            InteropConfirm, PairingCodeState, capability_label, channel_state_label,
-            close_reason_label, not_connected_hint, not_running_hint, pairing_countdown,
-            short_fingerprint, text_blocker_label, text_direction_label, text_error_label,
+            InteropAccessInfoState, InteropConfirm, PairingCodeState, capability_label,
+            channel_state_label, close_reason_label, not_connected_hint, not_running_hint,
+            pairing_countdown, recoverable_port_error_code, refresh_countdown, short_fingerprint,
+            show_bootstrap_card, show_boundary_notes, show_maintenance_actions,
+            show_paired_guests_card, text_blocker_label, text_direction_label, text_error_label,
         };
         use taovm_application::GuestStepState;
 
@@ -593,7 +595,7 @@ impl Workbench {
         );
 
         // 失败时保留可执行提示；原始 wire code 留给诊断入口，不进入默认视图。
-        if let Some(error) = error {
+        if let Some(error) = &error {
             page = page.child(
                 v_flex()
                     .gap_1()
@@ -640,6 +642,12 @@ impl Workbench {
                     "宿主身份与全部配对记录会被删除，所有来宾必须用新的配对码重新配对。这不会放宽认证要求，也不会删除虚拟机或磁盘。"
                         .to_owned(),
                     "确认重置",
+                ),
+                InteropConfirm::ResetPort => (
+                    "重置通道端口？".to_owned(),
+                    "下次启动会重新选取回环端口；已配对记录与宿主身份保留，但来宾配置里的端点需要更新。这不会删除虚拟机或磁盘。"
+                        .to_owned(),
+                    "确认重置端口",
                 ),
             };
             page = page.child(
@@ -701,6 +709,38 @@ impl Workbench {
             snapshot.lifecycle,
             LifecycleState::Running | LifecycleState::Paused
         );
+        // 接入信息只在“运行且有真实可抄值/配对引导”或“可恢复端口异常”时出现；
+        // 关机且未安装时不再用空横线占位字段铺满整页。状态完全来自快照证据。
+        let access_state = InteropAccessInfoState::from_snapshot(
+            &snapshot,
+            error.as_ref().map(|error| error.code.as_ref()),
+        );
+        let port_anomaly_message = if access_state.port_anomaly {
+            error
+                .as_ref()
+                .filter(|error| recoverable_port_error_code(error.code.as_ref()))
+                .map(|error| error.message.to_string())
+                .or_else(|| channel.listener_error.clone())
+                .or_else(|| {
+                    channel
+                        .last_failure
+                        .as_ref()
+                        .filter(|failure| recoverable_port_error_code(&failure.code))
+                        .map(|failure| failure.action.clone())
+                })
+                .or_else(|| {
+                    snapshot
+                        .blockers
+                        .iter()
+                        .find(|blocker| {
+                            blocker.code == taovm_application::GuestBlockerCode::ListenerFailed
+                        })
+                        .map(|blocker| format!("{}：{}", blocker.message, blocker.hint))
+                })
+                .unwrap_or_else(|| "通道端口存在可恢复异常；请重置通道端口后重试。".to_owned())
+        } else {
+            String::new()
+        };
 
         if !running {
             // 关机、启动中、停止中与未知状态的下一步不同：只给一句与当前
@@ -757,6 +797,131 @@ impl Workbench {
                 );
             }
             page = page.child(components::card(cx).child(status_card));
+
+            // 2.5) 待批准的续接请求：用户必须看清设备身份与单次会话确认信息后显式决定。
+            let pending_poll_paused = self.interop_pending_poll_exhausted();
+            if let Some(request) = channel.pending_refresh.clone() {
+                let approve_id = request.request_id.clone();
+                let reject_id = request.request_id.clone();
+                let restart_id = request.request_id.clone();
+                let remaining_seconds = refresh_countdown(&request, now());
+                let expired = remaining_seconds == 0;
+                let mut pending_card = v_flex()
+                    .p_4()
+                    .gap_2()
+                    .child(components::card_header(cx, "请求接入（需要你批准）"))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("一台已配对设备请求接入本次运行。已配对只证明它持有长期身份密钥，**长期密钥本身不足以自动接入**：这次运行仍需要你在这里显式允许。批准只绑定当前这一次活跃会话，连接结束、超时或拒绝后立即作废，且只使用一次；不会自动代批，命令行或 MCP 也没有入口。旧快照同样需要你就新请求作出决定。"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("下方 6 位单次会话确认码只在发起请求的来宾进程内存、交互终端/系统界面与这里出现；TaoVM 不把它写入文件、事件或日志。若来宾是后台代理且没有可用交互终端，它不会显示代码，此时只在你确认请求来自预期来宾程序时允许。注意：TaoVM 无法区分同一来宾用户下的所有进程，同一用户的另一个进程也可能先发起请求并让你看到它自己的新码；只批准你正在等待的那次接入。"),
+                    )
+                    .child(components::info_row(
+                        cx,
+                        "设备",
+                        format!(
+                            "{} · {}",
+                            short_fingerprint(&request.guest_fingerprint),
+                            request.guest_machine_uuid
+                        ),
+                        true,
+                    ))
+                    .child(hand_copy_block(cx, "设备指纹", request.guest_fingerprint.clone()))
+                    .child(hand_copy_block(
+                        cx,
+                        "单次会话确认码（与来宾交互终端核对）",
+                        request.confirmation_code.clone(),
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "会话确认",
+                        if request.confirmed {
+                            "发起请求的来宾进程已在当前活跃连接上回执本次代码"
+                        } else {
+                            "等待发起请求的来宾进程在当前连接上回执；未回执前不能批准"
+                        },
+                        false,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        "请求代次",
+                        request.host_generation.to_string(),
+                        true,
+                    ))
+                    .child(components::info_row(
+                        cx,
+                        if request.approved { "批准剩余" } else { "请求剩余" },
+                        if expired {
+                            "已过期，正在重新读取状态…".to_owned()
+                        } else {
+                            format!("{remaining_seconds} 秒")
+                        },
+                        false,
+                    ));
+                if pending_poll_paused && !expired {
+                    pending_card = pending_card.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "自动刷新已到 15 分钟上限并暂停；请点击右上角“刷新”查看最新状态。",
+                            ),
+                    );
+                }
+                if expired {
+                    // 过期后不再提供按钮：等下一次快照给出真实状态，
+                    // 不能对一条已失效的请求显示“可允许”。
+                } else if request.approved {
+                    pending_card = pending_card.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("已允许，等待设备在同一条活跃连接上领取结果…（批准只在本代次内有效）"),
+                    );
+                } else {
+                    pending_card = pending_card.child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("interop-approve-refresh")
+                                    .secondary()
+                                    .small()
+                                    .label("允许接入")
+                                    .disabled(busy || !request.confirmed)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.interop_approve_refresh(approve_id.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("interop-reject-refresh")
+                                    .ghost()
+                                    .small()
+                                    .label("拒绝")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.interop_reject_refresh(reject_id.clone(), cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("interop-restart-refresh")
+                                    .ghost()
+                                    .small()
+                                    .label("重新请求")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.interop_restart_refresh(restart_id.clone(), cx)
+                                    })),
+                            ),
+                    );
+                }
+                page = page.child(components::card(cx).child(pending_card));
+            }
 
             // 文本剪贴板：只展示真实协商后的状态；图片/文件不在本卡片里伪装。
             let text = &snapshot.text;
@@ -1067,70 +1232,184 @@ impl Workbench {
             page = page.child(components::card(cx).child(connection));
         }
 
-        // 已配对的来宾：离线也可撤销，因此关机时仍然展示。
-        let mut guests = v_flex()
-            .p_4()
-            .gap_2()
-            .child(components::card_header(cx, "已配对的来宾"));
-        if channel.paired_guests.is_empty() {
-            guests = guests.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("尚未配对来宾。配对需要来宾中运行 TaoVM Tools 与一次性配对码。"),
-            );
-        } else {
-            for guest in &channel.paired_guests {
-                let fingerprint = guest.fingerprint.clone();
-                guests = guests.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_3()
-                        .p_2()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .font_family("Cascadia Mono")
-                                        .text_size(px(11.5))
-                                        .child(short_fingerprint(&guest.fingerprint)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "协议 {} · 配对于 {}",
-                                            guest.protocol,
-                                            crate::model::relative_time(guest.paired_at, now())
-                                        )),
-                                )
-                                .child(chips(&guest.capabilities, cx)),
-                        )
-                        .child(
-                            Button::new(format!("interop-revoke-{fingerprint}"))
-                                .secondary()
-                                .small()
-                                .label("撤销")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.interop_ask_revoke(fingerprint.clone(), cx)
-                                })),
-                        ),
+        // 接入信息：需要时只展示真实存在的必要值，不再渲染“—”占位。
+        //
+        // 不做“复制到剪贴板”：不接触真实系统剪贴板，也不能把“已复制”
+        // 当成“已配置”。完整核对字段（宿主通道 UUID、完整宿主指纹、代次）
+        // 默认收起，按需展开；候选 NAT 端点永远带着真实验证状态。
+        if access_state.show {
+            let machine_uuid = snapshot.machine_id.to_string();
+            let loopback_endpoint = channel
+                .listener_port
+                .map(|port| format!("127.0.0.1:{port}"));
+            let guest_endpoint = channel.guest_endpoint.clone();
+            let has_hand_copy = loopback_endpoint.is_some() || guest_endpoint.is_some();
+            let has_low_frequency = channel.host_uuid.is_some()
+                || channel.host_fingerprint.is_some()
+                || channel.run_generation.is_some();
+            let details_open = self.interop_access_details_open();
+            let mut access_card = v_flex().p_4().gap_2().child(components::card_header(
+                cx,
+                if access_state.port_anomaly {
+                    "通道端口异常"
+                } else {
+                    "接入信息（手抄）"
+                },
+            ));
+            if access_state.port_anomaly {
+                access_card = access_card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().warning)
+                        .child(port_anomaly_message),
+                );
+            } else {
+                access_card = access_card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("仅在需要配置来宾 Tools 时抄录；完整核对字段默认收起。"),
                 );
             }
+            if has_hand_copy {
+                access_card = access_card.child(hand_copy_block(cx, "虚拟机 UUID", machine_uuid));
+                if let Some(endpoint) = guest_endpoint {
+                    let state = if channel.guest_endpoint_verified {
+                        "来宾端点已实测可达"
+                    } else {
+                        "来宾端点未验证：需要宿主侧转发到本机回环后使用。"
+                    };
+                    access_card = access_card
+                        .child(hand_copy_block(cx, "来宾端点", endpoint))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(state),
+                        );
+                }
+                if let Some(endpoint) = loopback_endpoint {
+                    access_card = access_card.child(hand_copy_block(cx, "宿主回环端点", endpoint));
+                }
+            }
+            if has_low_frequency {
+                access_card =
+                    access_card.child(
+                        h_flex().gap_2().child(
+                            Button::new("interop-access-details")
+                                .ghost()
+                                .small()
+                                .label(if details_open {
+                                    "收起完整信息"
+                                } else {
+                                    "完整核对信息"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.interop_toggle_access_details(cx)
+                                })),
+                        ),
+                    );
+                if details_open {
+                    if let Some(uuid) = channel.host_uuid.clone() {
+                        access_card = access_card.child(hand_copy_block(cx, "宿主通道 UUID", uuid));
+                    }
+                    if let Some(fingerprint) = channel.host_fingerprint.clone() {
+                        access_card =
+                            access_card.child(hand_copy_block(cx, "宿主指纹", fingerprint));
+                    }
+                    if let Some(generation) = channel.run_generation {
+                        access_card = access_card.child(components::info_row(
+                            cx,
+                            "运行代次",
+                            generation.to_string(),
+                            true,
+                        ));
+                    }
+                }
+            }
+            if access_state.port_anomaly && !channel.listening {
+                access_card = access_card.child(
+                    h_flex().gap_2().child(
+                        Button::new("interop-reset-port")
+                            .secondary()
+                            .small()
+                            .label("重置通道端口…")
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.interop_ask_reset_port(cx)),
+                            ),
+                    ),
+                );
+            }
+            page = page.child(components::card(cx).child(access_card));
         }
-        page = page.child(components::card(cx).child(guests));
 
-        // 首次安装与配对：已配对后不再重复整段引导。
-        if channel.paired_guests.is_empty() {
+        // 已配对的来宾：离线也可撤销，因此有记录时总是展示；空提示只在运行中。
+        if show_paired_guests_card(&snapshot) {
+            let mut guests = v_flex()
+                .p_4()
+                .gap_2()
+                .child(components::card_header(cx, "已配对的来宾"));
+            if channel.paired_guests.is_empty() {
+                guests = guests.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child("尚未配对来宾。配对需要来宾中运行 TaoVM Tools 与一次性配对码。"),
+                );
+            } else {
+                for guest in &channel.paired_guests {
+                    let fingerprint = guest.fingerprint.clone();
+                    guests = guests.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_3()
+                            .p_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .font_family("Cascadia Mono")
+                                            .text_size(px(11.5))
+                                            .child(short_fingerprint(&guest.fingerprint)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "协议 {} · 配对于 {}",
+                                                guest.protocol,
+                                                crate::model::relative_time(guest.paired_at, now())
+                                            )),
+                                    )
+                                    .child(chips(&guest.capabilities, cx)),
+                            )
+                            .child(
+                                Button::new(format!("interop-revoke-{fingerprint}"))
+                                    .secondary()
+                                    .small()
+                                    .label("撤销")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.interop_ask_revoke(fingerprint.clone(), cx)
+                                    })),
+                            ),
+                    );
+                }
+            }
+            page = page.child(components::card(cx).child(guests));
+        }
+
+        // 首次安装与配对：只在运行中且尚未配对时显示；关机页只保留生命周期提示。
+        if show_bootstrap_card(&snapshot) {
             let mut steps = v_flex().gap_2();
             for (index, step) in snapshot.bootstrap.steps.iter().enumerate() {
                 steps = steps.child(
@@ -1189,36 +1468,62 @@ impl Workbench {
             );
         }
 
-        // 边界与说明：只保留用户需要知道的权限与范围；重置身份只在可以执行的
-        // 时候出现，不再占一个永远禁用的按钮。
-        let mut notes = v_flex().gap_1();
-        for note in &snapshot.notes {
-            notes = notes.child(
-                div()
-                    .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("· {note}")),
-            );
-        }
-        let mut boundary = v_flex()
-            .p_4()
-            .gap_2()
-            .child(components::card_header(cx, "边界与说明"))
-            .child(notes);
-        if !channel.listening {
-            boundary = boundary.child(
-                h_flex().gap_2().child(
+        // 边界与维护：静态说明只在运行中出现；重置入口只在确有持久状态或
+        // 可恢复端口异常时出现，避免关机页堆满无用提示与按钮。
+        let show_notes = show_boundary_notes(&snapshot);
+        let has_persisted_state = channel.listener_port.is_some()
+            || channel.host_uuid.is_some()
+            || !channel.paired_guests.is_empty();
+        let show_actions = show_maintenance_actions(&snapshot, access_state.port_anomaly)
+            && (!access_state.port_anomaly || has_persisted_state);
+        if show_notes || show_actions {
+            let mut boundary = v_flex().p_4().gap_2().child(components::card_header(
+                cx,
+                if show_notes {
+                    "边界与说明"
+                } else {
+                    "维护"
+                },
+            ));
+            if show_notes {
+                for note in &snapshot.notes {
+                    boundary = boundary.child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("· {note}")),
+                    );
+                }
+            }
+            if show_actions {
+                let mut actions = h_flex().gap_2();
+                // 端口异常卡已经提供重置端口按钮时，这里只保留重置身份，
+                // 避免重复入口；无异常时仍在维护区保留端口恢复按钮。
+                if !access_state.port_anomaly {
+                    actions = actions.child(
+                        Button::new("interop-reset-port")
+                            .ghost()
+                            .small()
+                            .label("重置通道端口…")
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.interop_ask_reset_port(cx)),
+                            ),
+                    );
+                }
+                actions = actions.child(
                     Button::new("interop-reset")
                         .ghost()
                         .small()
                         .label("重置本机通道身份…")
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.interop_ask_reset(cx))),
-                ),
-            );
+                );
+                boundary = boundary.child(actions);
+            }
+            page = page.child(components::card(cx).child(boundary));
         }
-        page = page.child(components::card(cx).child(boundary));
 
         page.into_any_element()
     }
@@ -1431,4 +1736,30 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+/// 完整值的等宽展示块（标签 + 全宽值），供用户手工抄录。
+///
+/// 只渲染文本，不调用系统剪贴板：本阶段的“手抄即可用”不等于“已复制”，
+/// 也不能把界面上的一个按钮当成配置已经写入来宾。
+fn hand_copy_block(cx: &::gpui::App, label: &str, value: String) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .w_full()
+                .p_2()
+                .rounded(px(6.))
+                .bg(cx.theme().muted)
+                .font_family("Cascadia Mono")
+                .text_size(px(10.5))
+                .text_color(cx.theme().foreground)
+                .child(value),
+        )
 }

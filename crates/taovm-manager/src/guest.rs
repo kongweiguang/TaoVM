@@ -15,11 +15,14 @@
 
 use std::sync::Arc;
 
+use uuid::Uuid;
+
 use taovm_application::{
     GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
-    GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRevokeOutcome,
-    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestTextStatus,
-    MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
+    GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRefreshRequest,
+    GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
+    GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError,
+    ServiceErrorCode,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, LifecycleState, MachineId, Timestamp,
@@ -219,6 +222,7 @@ impl GuestChannelHost for ManagerGuestHost {
                 binding,
                 taovm_transfer::ClipboardPolicy::default(),
                 &records,
+                &[],
             )
             .map(channel_status)
             .map_err(channel_error)
@@ -231,6 +235,7 @@ impl GuestChannelHost for ManagerGuestHost {
         id: MachineId,
         credential: &GuestRunCredential,
         clipboard: DomainClipboardPolicy,
+        avoided_ports: &[u16],
     ) -> Result<GuestChannelStatus, GuestChannelError> {
         let direction = match clipboard {
             DomainClipboardPolicy::Disabled => taovm_transfer::ClipboardDirection::Off,
@@ -253,6 +258,7 @@ impl GuestChannelHost for ManagerGuestHost {
                     allow_files: false,
                 },
                 &records,
+                avoided_ports,
             )
             .map(channel_status)
             .map_err(channel_error)
@@ -269,6 +275,56 @@ impl GuestChannelHost for ManagerGuestHost {
     ) -> Result<(), GuestChannelError> {
         self.service
             .replace_share_grants(id.as_uuid(), records)
+            .map_err(channel_error)
+    }
+
+    /// 重置本机固定回环端口；不删除身份与配对记录。
+    fn reset_listener_port(&self, id: MachineId) -> Result<GuestChannelStatus, GuestChannelError> {
+        self.service
+            .reset_listener_port(id.as_uuid())
+            .map(channel_status)
+            .map_err(channel_error)
+    }
+
+    /// 批准当前续接请求；只接受页面上当前显示的那一条。
+    fn approve_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
+        let request_id = Uuid::parse_str(request_id)
+            .map_err(|_| GuestChannelError::new("invalid_request", "续接请求标识不是合法 UUID"))?;
+        self.service
+            .approve_refresh(id.as_uuid(), request_id)
+            .map(channel_status)
+            .map_err(channel_error)
+    }
+
+    /// 拒绝当前续接请求；对该请求终局。
+    fn reject_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
+        let request_id = Uuid::parse_str(request_id)
+            .map_err(|_| GuestChannelError::new("invalid_request", "续接请求标识不是合法 UUID"))?;
+        self.service
+            .reject_refresh(id.as_uuid(), request_id)
+            .map(channel_status)
+            .map_err(channel_error)
+    }
+
+    /// 清除未批准的续接请求，让设备重新发起（不批准、不拒绝）。
+    fn restart_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestChannelStatus, GuestChannelError> {
+        let request_id = Uuid::parse_str(request_id)
+            .map_err(|_| GuestChannelError::new("invalid_request", "续接请求标识不是合法 UUID"))?;
+        self.service
+            .restart_refresh(id.as_uuid(), request_id)
+            .map(channel_status)
             .map_err(channel_error)
     }
 
@@ -425,6 +481,20 @@ fn channel_status(status: GuestHostStatus) -> GuestChannelStatus {
         host_uuid: status.host_uuid.map(|uuid| uuid.to_string()),
         host_fingerprint: status.host_fingerprint,
         run_generation: status.run_generation,
+        listener_port: status.listener_port,
+        guest_endpoint: status.guest_endpoint,
+        guest_endpoint_verified: status.guest_endpoint_verified,
+        pending_refresh: status.pending_refresh.map(|request| GuestRefreshRequest {
+            request_id: request.request_id.to_string(),
+            guest_machine_uuid: request.guest.machine_uuid.to_string(),
+            guest_fingerprint: request.guest.fingerprint.as_str().to_owned(),
+            host_generation: request.host_generation,
+            requested_at: unix_ms(request.requested_at_unix_ms),
+            expires_at: unix_ms(request.expires_at_unix_ms),
+            approved: request.approved,
+            confirmed: request.confirmed,
+            confirmation_code: request.confirmation_code,
+        }),
         pairing: status.pairing.map(|window| GuestPairingWindow {
             expires_in_ms: window.expires_in_ms,
             attempts_left: window.attempts_left,
@@ -547,6 +617,10 @@ mod tests {
             host_uuid: Some(uuid_value().as_uuid()),
             host_fingerprint: Some("ab".repeat(32)),
             run_generation: Some(9),
+            pending_refresh: None,
+            listener_port: Some(51234),
+            guest_endpoint: Some("10.0.2.2:51234".to_owned()),
+            guest_endpoint_verified: false,
             pairing: Some(taovm_guest_host::PairingWindowView {
                 expires_in_ms: 1_000,
                 attempts_left: 2,
@@ -572,6 +646,10 @@ mod tests {
         assert!(converted.listening);
         assert_eq!(converted.address.as_deref(), Some("127.0.0.1:51234"));
         assert_eq!(converted.run_generation, Some(9));
+        // 端口与候选端点原样透传；端点未验证的事实不能被界面重新推断成“可达”。
+        assert_eq!(converted.listener_port, Some(51234));
+        assert_eq!(converted.guest_endpoint.as_deref(), Some("10.0.2.2:51234"));
+        assert!(!converted.guest_endpoint_verified);
         // 宿主指纹必须原样透传：它是用户交给来宾预固定的值，不能被截断或改写。
         let expected_fingerprint = "ab".repeat(32);
         assert_eq!(

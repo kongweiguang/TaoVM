@@ -1225,6 +1225,40 @@ pub trait WorkbenchBackend: Send + Sync {
     /// 实现不得因此放宽任何认证要求。
     fn guest_reset_identity(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
 
+    /// 重置本机固定回环端口（用户显式动作，不删除身份与配对）。
+    ///
+    /// 端口被其他进程长期占用或记录损坏时，界面用这个入口恢复；它不能让
+    /// 调用方隐式绕过端口冲突，也不能在通道运行时执行。
+    fn guest_reset_channel_port(&self, id: MachineId)
+    -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 批准一台已配对设备的续接请求（只能由本机用户在互通页操作）。
+    ///
+    /// 控制面/CLI 不调用该入口：它代表宿主用户对“这台设备接入本次运行”的
+    /// 一次性同意，不能由自动化代替。
+    fn guest_approve_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 拒绝一台已配对设备的续接请求；对该请求终局。
+    fn guest_reject_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// 清除未批准的续接请求，让设备按退避重新发起（不批准、不拒绝）。
+    ///
+    /// 已批准的请求不能被清除；实现必须返回明确错误，避免“界面已清除、
+    /// 设备正在兑换批准”的竞态。
+    fn guest_restart_refresh(
+        &self,
+        id: MachineId,
+        request_id: &str,
+    ) -> Result<GuestInteropSnapshot, ServiceError>;
+
     /// 停止来宾通道。不删除持久身份与配对记录；重新启动后可继续使用。
     fn guest_stop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
 

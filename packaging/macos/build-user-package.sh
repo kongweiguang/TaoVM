@@ -8,8 +8,8 @@
 #   系统目录），满足“普通用户安装、绝不自动安装”的约束；
 # - 只支持 aarch64-apple-darwin：当前目标来宾是 macOS ARM64，未验证的架构不做
 #   打包声明；
-# - 包内只有二进制、LaunchAgent 模板与用户安装脚本，**不含**任何密钥、配置、
-#   配对码或日志；
+# - 包内只有二进制、LaunchAgent 模板、示例配置与用户安装脚本，**不含**任何密钥、
+#   配对码、运行秘密或日志；示例配置只用占位值，不包含真实凭据。
 # - 构建失败即退出，不留下半成品；产物路径由调用方指定，不写用户数据目录。
 #
 # 用法：
@@ -88,6 +88,9 @@ install -m 0755 \
 install -m 0644 \
     "${SCRIPT_DIR}/README.md" \
     "${STAGE}/README.md"
+install -m 0644 \
+    "${SCRIPT_DIR}/agent-config.example.json" \
+    "${STAGE}/agent-config.example.json"
 
 mkdir -p "${OUT_DIR}"
 ARTIFACT="${OUT_DIR}/TaoVM-Tools-${VERSION}-${TARGET}.tar.gz"

@@ -80,9 +80,10 @@ pub use guest::{
     GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestBootstrapStep, GuestChannelError,
     GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
     GuestInteropService, GuestInteropSnapshot, GuestPairedIdentity, GuestPairingCode,
-    GuestPairingStarted, GuestPairingWindow, GuestRevokeOutcome, GuestRevokeResult,
-    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestRunReconciliation,
-    GuestStepState, GuestTextStatus, RunSecretIssuer, RunSecretSource, RunSessionAuthority,
+    GuestPairingStarted, GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome,
+    GuestRevokeResult, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
+    GuestRunReconciliation, GuestStepState, GuestTextStatus, RunSecretIssuer, RunSecretSource,
+    RunSessionAuthority,
 };
 pub use image::{
     ImageBootModes, ImageContainer, ImageImportObserver, ImageImportPhase, ImageImportProgress,

@@ -340,16 +340,32 @@ impl TlsChannel {
 
     /// 解析对端证书事实；证书已在握手中校验，这里仅提取已认证内容。
     pub(crate) fn peer_facts(&self) -> ProtocolResult<CertificateFacts> {
+        let first = self.peer_leaf_certificate()?;
+        CertificateFacts::parse(&first).map_err(ProtocolError::CertificateRejected)
+    }
+
+    /// 对端叶证书 DER（已由握手校验）。
+    ///
+    /// 设备刷新需要从已认证证书中取公钥验签；重新导出 DER 不会引入新的
+    /// 信任输入，调用方仍必须先比对指纹与注册表。
+    pub(crate) fn peer_certificate(&self) -> ProtocolResult<Vec<u8>> {
+        self.peer_leaf_certificate()
+    }
+
+    /// 取链上第一张证书；缺失视为证书事实不完整。
+    fn peer_leaf_certificate(&self) -> ProtocolResult<Vec<u8>> {
         let chain = self
             .stream
             .peer_certificates()
             .ok_or(ProtocolError::CertificateRejected(
                 crate::error::CertificateProblem::MissingMachineIdentity,
             ))?;
-        let first = chain.first().ok_or(ProtocolError::CertificateRejected(
-            crate::error::CertificateProblem::MissingMachineIdentity,
-        ))?;
-        CertificateFacts::parse(first).map_err(ProtocolError::CertificateRejected)
+        chain
+            .first()
+            .cloned()
+            .ok_or(ProtocolError::CertificateRejected(
+                crate::error::CertificateProblem::MissingMachineIdentity,
+            ))
     }
 
     /// 发送一帧。
@@ -728,6 +744,7 @@ mod tests {
                 fingerprint: guest.fingerprint().clone(),
                 client_nonce: "11".repeat(32),
                 run_proof: Some("22".repeat(32)),
+                refresh: None,
             }))
             .unwrap();
         channel

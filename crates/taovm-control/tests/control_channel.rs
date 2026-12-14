@@ -1655,6 +1655,41 @@ impl WorkbenchBackend for SlowWriteBackend {
         Err(fake_unused("guest_reset_identity"))
     }
 
+    /// Not used by the control-channel tests.
+    fn guest_reset_channel_port(
+        &self,
+        _id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_reset_channel_port"))
+    }
+
+    /// Not used by the control-channel tests.
+    fn guest_approve_refresh(
+        &self,
+        _id: MachineId,
+        _request_id: &str,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_approve_refresh"))
+    }
+
+    /// Not used by the control-channel tests.
+    fn guest_reject_refresh(
+        &self,
+        _id: MachineId,
+        _request_id: &str,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_reject_refresh"))
+    }
+
+    /// Not used by the control-channel tests.
+    fn guest_restart_refresh(
+        &self,
+        _id: MachineId,
+        _request_id: &str,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        Err(fake_unused("guest_restart_refresh"))
+    }
+
     fn guest_stop(
         &self,
         _id: MachineId,
