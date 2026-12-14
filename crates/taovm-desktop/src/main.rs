@@ -6,22 +6,41 @@
 //! manager assembly, window bounds and keybinding registration. All visual content
 //! and window-local interaction live in `taovm-ui`; persistence and use cases live
 //! below the manager. Running the application never writes into the repository.
+//!
+//! Two launch shapes exist on purpose:
+//!
+//! * a cold start opens the manager, the control host and the window;
+//! * a second launch for the same data root must **not** open a second manager. If
+//!   it carries a host shortcut it hands that one request to the running workbench
+//!   over the existing local control channel and exits; the workbench then asks the
+//!   user to confirm. It cannot open an app by itself, and it carries no client
+//!   identity, so pairing and authorization are untouched.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+// The Windows Shell Link export is the only platform module allowed to opt out of
+// the crate-wide `unsafe_code = deny`; every other module stays safe Rust.
+mod notice;
+mod shell_link;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     App, AppContext as _, Bounds, Global, Pixels, Subscription, TitlebarOptions, WindowBounds,
     WindowId, WindowOptions, point, px, size,
 };
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicIsize;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use taovm_application::{LocalControlHost, WindowGeometry, WorkbenchPreferences};
 use taovm_control::{ControlService, HostOptions, UnavailableControlHost};
 use taovm_manager::Manager;
 use taovm_manager::paths::default_data_root;
-use taovm_ui::workbench::PreferencesSnapshot;
+use taovm_ui::workbench::handoff::handoff_channel;
+use taovm_ui::workbench::{PreferencesSnapshot, WorkbenchStartup};
 use taovm_ui::{PRODUCT_NAME, Workbench, appearance, shortcuts};
 
 /// No-argument startup opens the window; the remaining modes are headless so a
@@ -40,6 +59,14 @@ enum Mode {
 struct Command {
     mode: Mode,
     data_dir: Option<PathBuf>,
+    /// Isolated app-channel fixture. It is accepted only together with an explicit
+    /// `--data-dir`, so a normal launch can never mix synthetic apps into a user
+    /// profile.
+    apps_fixture: bool,
+    /// Explicit host shortcut file. It is parsed only in Run mode, after the
+    /// manager is open; the parsed request is always queued for user confirmation
+    /// and never activated by the startup path.
+    open_shortcut: Option<PathBuf>,
 }
 
 /// Parse the documented flags. `--data-dir` accepts both `--data-dir PATH` and
@@ -48,6 +75,8 @@ struct Command {
 fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
     let mut mode = Mode::Run;
     let mut data_dir = None;
+    let mut apps_fixture = false;
+    let mut open_shortcut = None;
     let mut index = 0;
     while index < arguments.len() {
         let argument = &arguments[index];
@@ -74,6 +103,30 @@ fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
                 }
                 data_dir = Some(PathBuf::from(value));
             }
+            "--open-shortcut" => {
+                index += 1;
+                let value = arguments
+                    .get(index)
+                    .ok_or_else(|| "--open-shortcut 需要一个快捷方式文件参数".to_owned())?;
+                if value.is_empty() {
+                    return Err("--open-shortcut 不能为空".to_owned());
+                }
+                open_shortcut = Some(PathBuf::from(value));
+            }
+            // The fixture channel exists only for isolated native-window checks on
+            // a host without a macOS guest. It is compiled out of release builds:
+            // a production binary rejects the flag instead of selecting synthetic
+            // guest state. It also requires an explicit `--data-dir` below.
+            "--apps-fixture" => {
+                #[cfg(debug_assertions)]
+                {
+                    apps_fixture = true;
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    return Err("--apps-fixture 仅在测试构建中可用".to_owned());
+                }
+            }
             other if other.starts_with("--data-dir=") => {
                 let value = &other["--data-dir=".len()..];
                 if value.is_empty() {
@@ -81,11 +134,28 @@ fn parse_args(arguments: Vec<String>) -> Result<Command, String> {
                 }
                 data_dir = Some(PathBuf::from(value));
             }
+            other if other.starts_with("--open-shortcut=") => {
+                let value = &other["--open-shortcut=".len()..];
+                if value.is_empty() {
+                    return Err("--open-shortcut 不能为空".to_owned());
+                }
+                open_shortcut = Some(PathBuf::from(value));
+            }
             other => return Err(format!("未知参数：{other}")),
         }
         index += 1;
     }
-    Ok(Command { mode, data_dir })
+    if apps_fixture && data_dir.is_none() {
+        return Err(
+            "--apps-fixture 只能与 --data-dir 一起使用；隔离夹具不允许写入默认用户目录".to_owned(),
+        );
+    }
+    Ok(Command {
+        mode,
+        data_dir,
+        apps_fixture,
+        open_shortcut,
+    })
 }
 
 /// Use the persisted logical window bounds when they are sane and still on a
@@ -203,6 +273,20 @@ fn print_check(command: &Command) {
     println!(
         "engine: 已安装到 Ready 的 macOS ARM64 可启动/暂停/继续/重启/关机；其它宿主或来宾保持明确不可用"
     );
+    if command.apps_fixture {
+        println!(
+            "apps: 已启用隔离夹具（仅限 --data-dir 指定目录）；合成帧与按需发现的合成对话框，不含真实来宾或输入"
+        );
+    } else {
+        println!("apps: 应用目录与独立窗口未接入 macOS 应用助手通道；默认为未就绪，不显示模拟数据");
+    }
+    match command.open_shortcut.as_ref() {
+        Some(path) => println!(
+            "shortcut: {}（仅打印，未读取；Run 模式会先排队等待用户确认，.lnk 会同时带上导出时的 --data-dir）",
+            path.display()
+        ),
+        None => println!("shortcut: 未请求宿主快捷方式"),
+    }
     match command.data_dir.as_ref() {
         Some(path) => println!("data-dir: {}（仅打印，未创建）", path.display()),
         None => match default_data_root() {
@@ -216,9 +300,15 @@ fn print_check(command: &Command) {
 /// Print the documented entry-point surface without initializing GPUI.
 fn print_help() {
     println!("{PRODUCT_NAME} {}", env!("CARGO_PKG_VERSION"));
-    println!("用法: taovm-desktop [--data-dir <目录>] [--check | --help]");
+    println!("用法: taovm-desktop [--data-dir <目录>] [--open-shortcut <文件>] [--check | --help]");
     println!("  (无参数)              打开原生工作台窗口");
     println!("  --data-dir <目录>     使用隔离的数据根；默认使用本地用户 TaoVM 目录");
+    println!(
+        "  --open-shortcut <文件> 读取显式导出的宿主快捷方式并排队等待用户确认；不会自动打开应用"
+    );
+    println!("                         .lnk 同时带 --data-dir，所以只会在导出时的那个数据根里确认");
+    #[cfg(debug_assertions)]
+    println!("  --apps-fixture        仅限测试构建：启用应用目录夹具，必须与 --data-dir 同用");
     println!("  --check               打印平台、窗口约束与键盘路径，不打开窗口、不创建目录");
     println!("  --help                显示本说明");
 }
@@ -237,18 +327,122 @@ fn resolve_data_root(command: &Command) -> Result<PathBuf, String> {
     }
 }
 
+/// Whether a shortcut launch must refuse instead of creating a fresh data root.
+///
+/// A `.lnk` exported from a profile carries that profile as `--data-dir`. If the
+/// directory is gone (profile removed, drive unplugged) then starting normally
+/// would create an empty root and only afterwards report that the machine is
+/// unknown — a surprise new directory plus a misleading "shortcut is broken".
+/// Refusing before the manager opens keeps both facts explicit and writes nothing.
+/// A relative root is resolved against the working directory, exactly as the
+/// manager would resolve it.
+fn stale_shortcut_root(
+    open_shortcut: Option<&std::path::Path>,
+    root: &std::path::Path,
+) -> Option<String> {
+    open_shortcut?;
+    if root.is_dir() {
+        return None;
+    }
+    Some(format!(
+        "快捷方式指向的数据根不存在：{}；未创建新目录，也未打开工作台",
+        root.display()
+    ))
+}
+
 /// Open the manager, restore preferences and run the native application.
-fn run_app(root: PathBuf) {
-    let manager = match Manager::open(root) {
+///
+/// Startup order is deliberate: the manager (and therefore the data-root instance
+/// lock) comes first. A second launch for the same root never reaches the window
+/// code: it hands its one shortcut request to the running workbench and exits, so
+/// there is always exactly one manager per data root.
+fn run_app(root: PathBuf, apps_fixture: bool, open_shortcut: Option<PathBuf>, notify: bool) {
+    #[cfg(debug_assertions)]
+    let apps_mode = if apps_fixture {
+        taovm_manager::apps::AppsChannelMode::Fixture
+    } else {
+        taovm_manager::apps::AppsChannelMode::Production
+    };
+    // Release builds have exactly one adapter; the flag is rejected by the
+    // argument parser before this point.
+    #[cfg(not(debug_assertions))]
+    let apps_mode = {
+        let _ = apps_fixture;
+        taovm_manager::apps::AppsChannelMode::Production
+    };
+    // A shortcut launch is pinned to the profile it was exported from. Refuse
+    // before the manager opens rather than creating an empty root and then failing
+    // to find the machine.
+    if let Some(message) = stale_shortcut_root(open_shortcut.as_deref(), &root) {
+        fail_before_window(
+            Some(&root),
+            notify,
+            notice::LaunchProblem::new(
+                message,
+                "未创建任何目录；如需继续使用该入口，请在原数据根可用后重新导出",
+            ),
+        );
+    }
+    let manager = match Manager::open_with_apps(root.clone(), apps_mode) {
         Ok(manager) => manager,
+        Err(error) if error.is_instance_busy() => {
+            hand_off_to_running_workbench(&root, open_shortcut.as_deref(), notify);
+            return;
+        }
         Err(error) => {
-            eprintln!("无法打开 TaoVM 数据目录：{error}");
-            std::process::exit(startup_failure_exit_code());
+            fail_before_window(
+                Some(&root),
+                notify,
+                notice::LaunchProblem::new(
+                    error.message().to_owned(),
+                    error
+                        .hint()
+                        .unwrap_or("检查数据目录、权限与运行时状态后重试")
+                        .to_owned(),
+                ),
+            );
         }
     };
     let backend = manager.backend();
     let host = backend.host_platform();
+    // The wake-up is created before the control host starts, so a request that
+    // arrives immediately after the window opens still reaches the view. The view
+    // parks one future on it (no timer, no idle work); the manager only gets a
+    // non-blocking notifier, so the control-host thread never waits for the UI.
+    let (handoff_wake, handoff_events) = handoff_channel();
+    manager
+        .backend_handle()
+        .set_handoff_notifier(handoff_wake.notifier());
+    // The Shell Link folder picker needs an owner so it cannot fall behind the main
+    // window. The handle is captured once the GPUI window exists; the exporter
+    // reads it later, and `0` means "not available yet" (refused, not guessed).
+    let owner = Arc::new(AtomicIsize::new(0));
+    let shortcut_links: Arc<dyn taovm_application::HostShortcutLinkExporter> =
+        Arc::new(shell_link::PlatformShortcutLinkExporter::new(owner.clone()));
+    #[cfg(not(windows))]
+    let _ = &owner;
     let mut notices = manager.startup_notices();
+    // A shortcut request is decoded and queued here, but never activated on the
+    // startup path. A parse failure becomes a visible notice instead of an empty
+    // route; the workbench still opens so the user can fix or ignore it.
+    let queued_shortcut = match open_shortcut.as_ref() {
+        Some(path) => match backend.apps_read_shortcut(path.display().to_string()) {
+            Ok(shortcut) => Some(shortcut),
+            Err(error) => {
+                let hint = error
+                    .hint()
+                    .map(|hint| format!("；{hint}"))
+                    .unwrap_or_default();
+                notices.push(format!(
+                    "宿主快捷方式无法读取（{}）：{}{hint}",
+                    error.message(),
+                    error.wire_code()
+                ));
+                None
+            }
+        },
+        None => None,
+    };
     let preferences = match backend.load_preferences() {
         Ok(preferences) => preferences,
         Err(error) => {
@@ -347,6 +541,9 @@ fn run_app(root: PathBuf) {
             let control_for_window = control.clone();
             let preferences_for_window = preferences.clone();
             let notices_for_window = notices.clone();
+            let shortcut_for_window = queued_shortcut.clone();
+            let links_for_window = shortcut_links.clone();
+            let handoff_events_for_window = handoff_events.clone();
             let opened =
                 gpui_kit::open_window(window_options(cx, &preferences), cx, move |window, cx| {
                     cx.new(|cx| {
@@ -356,14 +553,33 @@ fn run_app(root: PathBuf) {
                             backend_for_window,
                             control_for_window,
                             host,
-                            preferences_for_window,
-                            notices_for_window,
+                            WorkbenchStartup {
+                                preferences: preferences_for_window,
+                                notices: notices_for_window,
+                                pending_shortcut: shortcut_for_window,
+                                shortcut_links: links_for_window,
+                                handoff_events: handoff_events_for_window,
+                            },
                         )
                     })
                 });
             match opened {
                 Ok((handle, workbench)) => {
                     let main_id = handle.window_id();
+                    // Capture the native handle so the Shell Link folder picker is
+                    // modal to this window instead of appearing behind it.
+                    #[cfg(windows)]
+                    {
+                        let owner_for_window = owner.clone();
+                        let _ = handle.update(cx, move |_, window, _| {
+                            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+                            if let Ok(raw) = window.window_handle()
+                                && let RawWindowHandle::Win32(win32) = raw.as_raw()
+                            {
+                                owner_for_window.store(win32.hwnd.get(), Ordering::SeqCst);
+                            }
+                        });
+                    }
                     cx.set_global(MainWindow(Some(main_id)));
                     workbench.update(cx, |view, cx| view.start(cx));
                 }
@@ -373,6 +589,123 @@ fn run_app(root: PathBuf) {
                 }
             }
         });
+}
+
+/// Deliver this launch's one shortcut request to the manager already serving the
+/// same data root, then return without opening a manager.
+///
+/// Why it lives here and not in the view: the hand-off happens before any window,
+/// any GPUI runtime and any manager exists, so the "one manager per data root"
+/// rule cannot be raced from the UI. Failures are reported honestly and never
+/// turned into "the app is opening"; a refusal keeps the request out of the queue
+/// and tells the user to use the workbench instead. Nothing here creates a client
+/// identity, a pairing record or a broader authorization, so a second launch can
+/// never widen who may control the machine.
+fn hand_off_to_running_workbench(
+    root: &std::path::Path,
+    open_shortcut: Option<&std::path::Path>,
+    notify: bool,
+) {
+    let Some(descriptor) = open_shortcut else {
+        fail_with(
+            Some(root),
+            notify,
+            notice::LaunchProblem::new(
+                "该数据目录已有 TaoVM 工作台在运行，本次没有启动第二个管理器，也没有新的请求",
+                "切换到已打开的窗口继续使用",
+            ),
+            false,
+        )
+    };
+    match taovm_control::deliver_shortcut_handoff(root, descriptor) {
+        Ok(outcome) if outcome.queued => {
+            eprintln!("{}", outcome.message);
+            eprintln!(
+                "桌面工作台会显示确认提示；确认前不会打开应用。若当前只有 CLI host 在运行，它不会代为确认。"
+            );
+        }
+        Ok(outcome) => {
+            fail_with(
+                Some(root),
+                notify,
+                notice::LaunchProblem::new(
+                    outcome.message,
+                    "从工作台的“管理应用”重新导出快捷方式，或在工作台里直接打开该应用",
+                ),
+                true,
+            );
+        }
+        Err(error) => {
+            fail_with(
+                Some(root),
+                notify,
+                notice::LaunchProblem::new(
+                    error.message().to_owned(),
+                    error
+                        .hint()
+                        .unwrap_or("确认工作台仍在运行，且本地控制通道未被其他程序占用")
+                        .to_owned(),
+                ),
+                true,
+            );
+        }
+    }
+}
+
+/// Report a pre-window failure and exit non-zero.
+///
+/// The native window appears only for an interactive launch of a shortcut or of a
+/// double-clicked executable; [`wants_native_notice`] owns that rule and the
+/// reasons. Every other case (explicit `--data-dir`, `--check`, a redirected or
+/// captured stderr) keeps the fast stderr-only exit plus the log line, so a
+/// script that reproduces the exact `.lnk` arguments is never blocked by a modal
+/// window. The log line is written whenever the root is writable, in both modes.
+fn fail_before_window(
+    root: Option<&std::path::Path>,
+    notify: bool,
+    problem: notice::LaunchProblem,
+) -> ! {
+    fail_with(root, notify, problem, true)
+}
+
+/// Shared exit path for the two failure styles above.
+fn fail_with(
+    root: Option<&std::path::Path>,
+    notify: bool,
+    problem: notice::LaunchProblem,
+    failure: bool,
+) -> ! {
+    if notify {
+        notice::report(root, &problem);
+    } else {
+        notice::report_without_window(root, &problem);
+    }
+    let code = if failure {
+        startup_failure_exit_code()
+    } else {
+        0
+    };
+    std::process::exit(code)
+}
+
+/// Whether a pre-window failure should be shown in a native window.
+///
+/// Three signals, and deliberately no user-facing switch:
+///
+/// * **Interactive stderr.** A redirected or captured stderr means a supervisor,
+///   harness or script is watching the process; that case must never be blocked by
+///   a modal window, even when it reproduces the exact `.lnk` arguments. A console
+///   created for a double-click *is* interactive, which is how a manual launch is
+///   told apart from a captured one.
+/// * **Shortcut launch** (`.lnk`) or **default-root launch** (double-clicking the
+///   executable): the user has no readable console, so silence looks like "nothing
+///   happened".
+/// * An explicit `--data-dir` without a shortcut is a supervised or scripted run.
+///
+/// `--check` and `--help` never reach this function: they exit in their own mode
+/// before any manager or window code runs.
+fn wants_native_notice(has_shortcut: bool, explicit_root: bool, interactive: bool) -> bool {
+    interactive && (has_shortcut || !explicit_root)
 }
 
 /// Keep headless modes out of the GUI path so `--check`/`--help` can run in a
@@ -397,7 +730,20 @@ fn main() -> ExitCode {
         }
         Mode::Run => match resolve_data_root(&command) {
             Ok(root) => {
-                run_app(root);
+                let notify = wants_native_notice(
+                    command.open_shortcut.is_some(),
+                    command.data_dir.is_some(),
+                    // A redirected stderr is the strongest std-only signal that a
+                    // supervisor is watching; it wins over the shortcut heuristic
+                    // so a scripted replay of `.lnk` arguments is never blocked.
+                    std::io::stderr().is_terminal(),
+                );
+                run_app(
+                    root,
+                    command.apps_fixture,
+                    command.open_shortcut.clone(),
+                    notify,
+                );
                 ExitCode::SUCCESS
             }
             Err(message) => {
@@ -420,26 +766,67 @@ mod tests {
             parse_args(Vec::new()).unwrap(),
             Command {
                 mode: Mode::Run,
-                data_dir: None
+                data_dir: None,
+                apps_fixture: false,
+                open_shortcut: None,
             }
         );
         assert_eq!(
             parse_args(vec!["--check".into()]).unwrap(),
             Command {
                 mode: Mode::Check,
-                data_dir: None
+                data_dir: None,
+                apps_fixture: false,
+                open_shortcut: None,
             }
         );
         assert_eq!(
             parse_args(vec!["--help".into()]).unwrap(),
             Command {
                 mode: Mode::Help,
-                data_dir: None
+                data_dir: None,
+                apps_fixture: false,
+                open_shortcut: None,
             }
         );
         assert!(parse_args(vec!["--check".into(), "--help".into()]).is_err());
         assert!(parse_args(vec!["--unknown".into()]).is_err());
         assert!(parse_args(vec!["--data-dir".into()]).is_err());
+        // The fixture must never be reachable without an explicit private root:
+        // a debug run against the default profile would mix synthetic apps into
+        // the user's own launcher.
+        assert!(parse_args(vec!["--apps-fixture".into()]).is_err());
+        assert!(
+            parse_args(vec![
+                "--apps-fixture".into(),
+                "--data-dir".into(),
+                "C:\\tmp\\taovm-p19b".into(),
+            ])
+            .unwrap()
+            .apps_fixture
+        );
+    }
+
+    /// A shortcut file is parsed later in Run mode; the argument parser only
+    /// records the path and still rejects an empty value.
+    #[test]
+    fn parses_open_shortcut_without_reading_it() {
+        let command = parse_args(vec![
+            "--open-shortcut".into(),
+            "C:\\tmp\\taovm-p19b\\shortcut.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            command.open_shortcut,
+            Some(PathBuf::from("C:\\tmp\\taovm-p19b\\shortcut.json"))
+        );
+        let joined = parse_args(vec![
+            "--open-shortcut=C:\\tmp\\taovm-p19b\\shortcut.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(joined.open_shortcut, command.open_shortcut);
+        assert!(parse_args(vec!["--open-shortcut".into()]).is_err());
+        assert!(parse_args(vec!["--open-shortcut=".into()]).is_err());
     }
 
     /// Both data-dir spellings must resolve to the same command and never create
@@ -465,11 +852,58 @@ mod tests {
         assert_eq!(joined.mode, Mode::Check);
     }
 
+    /// A shortcut launch and a double-clicked executable have no console the user
+    /// can read; an explicit `--data-dir` is a supervised run where stderr is the
+    /// whole story. The interactive-terminal check is what keeps a script that
+    /// reproduces the exact `.lnk` arguments out of a modal window: a captured
+    /// stderr never opens one, even though the shortcut flag is set.
+    #[test]
+    fn native_notice_is_limited_to_interactive_launches_without_a_console() {
+        // The `.lnk` case: shortcut + explicit root + a real console.
+        assert!(wants_native_notice(true, true, true));
+        // The reviewed contradiction: the same arguments, but captured output.
+        assert!(
+            !wants_native_notice(true, true, false),
+            "a script replaying .lnk arguments must not be blocked"
+        );
+        // Double-clicked executable, default root.
+        assert!(wants_native_notice(false, false, true));
+        assert!(!wants_native_notice(false, false, false));
+        // Supervised explicit root, with or without a shortcut.
+        assert!(!wants_native_notice(false, true, true));
+        assert!(!wants_native_notice(false, true, false));
+    }
+
     /// A startup failure must exit non-zero even on hosts where a normal quit
     /// exits zero; pin the explicit status.
     #[test]
     fn startup_failure_exit_code_is_one() {
         assert_eq!(startup_failure_exit_code(), 1);
+    }
+
+    /// A `.lnk` carries its own data root. If that root is gone, the launch must
+    /// refuse instead of creating an empty profile and then claiming the machine
+    /// is unknown.
+    #[test]
+    fn stale_shortcut_root_refuses_a_missing_profile() {
+        let base =
+            std::env::temp_dir().join(format!("taovm-p19b-stale-root-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let existing = base.join("profile");
+        std::fs::create_dir_all(&existing).unwrap();
+        let shortcut = base.join("shortcut.taovm-shortcut.json");
+
+        // No shortcut request: a normal launch keeps its old behaviour.
+        assert!(stale_shortcut_root(None, &existing).is_none());
+        assert!(stale_shortcut_root(None, &base.join("missing")).is_none());
+        // Shortcut + existing profile: the manager opens normally.
+        assert!(stale_shortcut_root(Some(&shortcut), &existing).is_none());
+        // Shortcut + missing profile: refuse before anything is created.
+        let missing = base.join("deleted-profile");
+        let message = stale_shortcut_root(Some(&shortcut), &missing).expect("refusal");
+        assert!(message.contains("数据根不存在"), "{message}");
+        assert!(!missing.exists(), "the guard must not create the root");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// The reviewed appearance values map one-to-one into persisted preferences.

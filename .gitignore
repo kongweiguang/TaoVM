@@ -68,6 +68,13 @@ runtime.lock
 
 # 本地工作台偏好（主题、侧栏、收藏）；真实产品在用户数据根生成
 ui-state.json
+# 本地常用应用布局；真实产品在用户数据根生成
+apps-state.json
+
+# Swift 助手构建产物（只在 macOS 上生成）
+swift/.build/
+swift/.swiftpm/
+.swiftpm/
 
 # SQLite 状态家族：主库、WAL、SHM 与回滚日志
 state.db

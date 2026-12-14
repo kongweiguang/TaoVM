@@ -297,8 +297,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if !self.started {
-            self.started = true;
-            self.reload_machines(cx, None);
+            // Why a full startup and not just the first list load: `render_shell` runs
+            // inside the window-creation frame, i.e. **before** the desktop entry gets
+            // the window back and calls `start`. Setting `started` here without
+            // running the rest made `start()` a no-op later, so the control poll and
+            // the hand-off wait never started: a second-launch request was queued and
+            // acknowledged while the banner never appeared and the window never
+            // changed a pixel (native probe 2026-12-14). Delegating to the single
+            // startup entry keeps the defensive render path and guarantees exactly one
+            // owner of the whole sequence.
+            self.start(cx);
         }
 
         if std::mem::take(&mut self.search_focus_pending) {

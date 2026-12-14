@@ -22,6 +22,8 @@
 //! * [`registry`] – the manager's paired-client records and revocation markers;
 //! * [`pipe`] – deterministic pipe naming for one data root;
 //! * [`dispatch`] – operation → use case mapping (shared by CLI and MCP);
+//! * [`handoff`] – second-launch hand-off of one host shortcut to the running
+//!   workbench (same pipe, same user proof, no client identity);
 //! * [`screen`] – 控制台观察与唯一键鼠写入权（经 P10 的唯一 QMP 会话）;
 //! * [`server`] – the manager host (accept, handshake, pairing, limits);
 //! * [`console`] – the user channel: approve pairing, revoke, take over, quit;
@@ -39,6 +41,7 @@ pub mod args;
 pub mod client;
 pub mod console;
 pub mod dispatch;
+pub mod handoff;
 pub mod identity;
 pub mod pipe;
 pub mod registry;
@@ -55,6 +58,7 @@ pub use args::*;
 pub use client::{ControlClient, HandshakeOutcome, LeaseHold, PairOutcome};
 pub use console::ConsoleCommand;
 pub use dispatch::DispatchContext;
+pub use handoff::{HandoffOutcome, deliver_shortcut_handoff};
 pub use identity::{
     ClientIdentity, IDENTITY_LOCK_FILE, INSTANCE_LOCK_FILE, IdentityOptions, InstanceLock,
     client_home_for_label, normalize_client_label, resolve_identity_home,

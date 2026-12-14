@@ -2464,3 +2464,223 @@ async fn manager_unavailable_hint_names_the_canonical_root() {
         "hint must quote the canonical root: {hint}"
     );
 }
+
+/// P19b：同一数据根第二次启动的交接，共享同一个控制通道与同一份用户证明。
+///
+/// 这里的五个用例共同证明“交接只排队、不授权、不越权”：
+///
+/// 1. 正确证明 + 合法描述文件 → `HandoffAccepted { queued: true }`，且请求被排队；
+/// 2. 错误证明（另一个 Windows 用户的令牌）→ `CHANNEL_USER_MISMATCH`；
+/// 3. 相对路径 → `BAD_FRAME`；
+/// 4. 控制操作目录里没有交接帧能触发的能力（它不是 `ControlOp`）；
+/// 5. 交接在 AI 控制入口**关闭**时仍然可用，而且不产生客户端身份或配对记录。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_queues_a_shortcut_for_the_closed_entry_without_pairing() {
+    let root = TempRoot::new("handoff-queue");
+    // Closed entry on purpose: a host shortcut belongs to the user, not to AI control.
+    let host = start_host_closed(&root).await;
+    let descriptor = write_handoff_descriptor(&root);
+
+    // The client never has an identity file, is never paired and never registers.
+    let control_dir = pipe::control_dir(&root.data());
+    let token = pipe::read_channel_token(&control_dir).expect("channel token");
+    let name = pipe::pipe_name(&root.data(), &token).expect("pipe name");
+    let stream = pipe::connect_client_pipe(&name).await.expect("connect");
+    let (read_half, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let nonce = wire::fresh_nonce().expect("nonce");
+    let proof = pipe::channel_proof(&token, pipe::HANDOFF_PROOF_ID, &nonce).expect("handoff proof");
+    wire::write_frame(
+        &mut writer,
+        &wire::ClientFrame::Handoff {
+            v: wire::PROTOCOL_VERSION,
+            client_nonce: nonce,
+            channel_proof: proof,
+            path: descriptor.display().to_string(),
+        },
+    )
+    .await
+    .expect("handoff frame");
+    match wire::read_frame::<_, _>(&mut reader)
+        .await
+        .expect("answer")
+        .expect("server answered")
+    {
+        wire::ServerFrame::HandoffAccepted { queued, message } => {
+            assert!(queued, "handoff must be queued: {message}");
+            // The answer never claims the app opened.
+            assert!(message.contains("等待用户确认"), "{message}");
+        }
+        other => panic!("unexpected handoff answer: {other:?}"),
+    }
+
+    // The request is waiting for the user; nothing was launched and no client exists.
+    let pending = host
+        .manager
+        .backend()
+        .apps_take_pending_shortcut()
+        .expect("take pending")
+        .expect("one queued request");
+    assert_eq!(pending.bundle().as_str(), "com.apple.Safari");
+    assert!(
+        host.manager
+            .backend()
+            .apps_take_pending_shortcut()
+            .expect("take pending again")
+            .is_none(),
+        "taking must consume the request exactly once"
+    );
+    let status = host.console.snapshot();
+    assert_eq!(status.paired_clients, 0, "handoff must not create a client");
+    assert!(
+        status.clients.is_empty(),
+        "handoff must not register a connection"
+    );
+    stop_host(host).await;
+}
+
+/// A caller that cannot decrypt this user's DPAPI channel token is refused before
+/// the manager looks at the path at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_from_another_user_token_is_refused() {
+    let root = TempRoot::new("handoff-foreign");
+    let host = start_host_closed(&root).await;
+    let descriptor = write_handoff_descriptor(&root);
+    let control_dir = pipe::control_dir(&root.data());
+    let token = pipe::read_channel_token(&control_dir).expect("channel token");
+    let name = pipe::pipe_name(&root.data(), &token).expect("pipe name");
+    let stream = pipe::connect_client_pipe(&name).await.expect("connect");
+    let (read_half, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let nonce = wire::fresh_nonce().expect("nonce");
+    // Same shape, different key: this is what another Windows account looks like
+    // from the manager's side.
+    let foreign = vec![7u8; token.len()];
+    let proof = pipe::channel_proof(&foreign, pipe::HANDOFF_PROOF_ID, &nonce).expect("proof");
+    wire::write_frame(
+        &mut writer,
+        &wire::ClientFrame::Handoff {
+            v: wire::PROTOCOL_VERSION,
+            client_nonce: nonce,
+            channel_proof: proof,
+            path: descriptor.display().to_string(),
+        },
+    )
+    .await
+    .expect("handoff frame");
+    match wire::read_frame::<_, _>(&mut reader)
+        .await
+        .expect("answer")
+        .expect("server answered")
+    {
+        wire::ServerFrame::Bye { error } => {
+            assert_eq!(error.code(), codes::CHANNEL_USER_MISMATCH)
+        }
+        other => panic!("foreign proof must be refused, got {other:?}"),
+    }
+    assert!(
+        host.manager
+            .backend()
+            .apps_take_pending_shortcut()
+            .expect("take pending")
+            .is_none(),
+        "a refused handoff must not queue anything"
+    );
+    stop_host(host).await;
+}
+
+/// Only one absolute path is accepted; a relative path cannot be resolved
+/// against the manager's working directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_refuses_a_relative_path() {
+    let root = TempRoot::new("handoff-relative");
+    let host = start_host_closed(&root).await;
+    let control_dir = pipe::control_dir(&root.data());
+    let token = pipe::read_channel_token(&control_dir).expect("channel token");
+    let name = pipe::pipe_name(&root.data(), &token).expect("pipe name");
+    let stream = pipe::connect_client_pipe(&name).await.expect("connect");
+    let (read_half, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let nonce = wire::fresh_nonce().expect("nonce");
+    let proof = pipe::channel_proof(&token, pipe::HANDOFF_PROOF_ID, &nonce).expect("proof");
+    wire::write_frame(
+        &mut writer,
+        &wire::ClientFrame::Handoff {
+            v: wire::PROTOCOL_VERSION,
+            client_nonce: nonce,
+            channel_proof: proof,
+            path: "shortcuts/relative.taovm-shortcut.json".to_owned(),
+        },
+    )
+    .await
+    .expect("handoff frame");
+    match wire::read_frame::<_, _>(&mut reader)
+        .await
+        .expect("answer")
+        .expect("server answered")
+    {
+        wire::ServerFrame::Bye { error } => assert_eq!(error.code(), codes::BAD_FRAME),
+        other => panic!("relative path must be refused, got {other:?}"),
+    }
+    stop_host(host).await;
+}
+
+/// Write one real descriptor through the manager's own store so the fixture cannot
+/// drift from the shipped document format.
+fn write_handoff_descriptor(root: &TempRoot) -> std::path::PathBuf {
+    let shortcut = taovm_application::HostShortcut::new(
+        taovm_domain::MachineId::new_v4(),
+        taovm_application::apps::BundleId::parse("com.apple.Safari").expect("bundle"),
+        taovm_application::apps::OpenMode::DetachedWindow,
+        "Safari",
+    )
+    .expect("shortcut");
+    let export = taovm_manager::apps::ShortcutStore::in_root(&root.data())
+        .export(&shortcut)
+        .expect("export descriptor");
+    std::path::PathBuf::from(export.path)
+}
+
+/// The desktop entry calls the blocking helper from a thread with no runtime.
+/// It must build its own short-lived runtime, report "queued" (never "opened"),
+/// and stay usable for a repeated double-click.
+#[test]
+fn blocking_handoff_helper_queues_without_a_client_identity() {
+    let root = TempRoot::new("handoff-helper");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("host runtime");
+    let hosted = runtime.block_on(start_host_closed(&root));
+    let descriptor = write_handoff_descriptor(&root);
+
+    // No ambient runtime on this thread: the helper owns its own.
+    let outcome = taovm_control::deliver_shortcut_handoff(&root.data(), &descriptor)
+        .expect("handoff accepted");
+    assert!(outcome.queued, "{}", outcome.message);
+    assert!(
+        outcome.message.contains("等待用户确认"),
+        "the helper must not claim the app opened: {}",
+        outcome.message
+    );
+
+    // A repeated double-click is accepted again but de-duplicated in the queue.
+    let again = taovm_control::deliver_shortcut_handoff(&root.data(), &descriptor)
+        .expect("second handoff accepted");
+    assert!(again.queued, "{}", again.message);
+    let backend = hosted.manager.backend();
+    assert!(
+        backend
+            .apps_take_pending_shortcut()
+            .expect("take")
+            .is_some()
+    );
+    assert!(
+        backend
+            .apps_take_pending_shortcut()
+            .expect("take again")
+            .is_none(),
+        "the same route must be queued once"
+    );
+    runtime.block_on(stop_host(hosted));
+}

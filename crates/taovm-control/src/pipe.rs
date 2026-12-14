@@ -212,6 +212,16 @@ pub fn pipe_name(data_root: &Path, token: &[u8]) -> Result<String, ControlError>
 /// auth proof so one cannot be replayed as the other.
 const CHANNEL_PROOF_DOMAIN: &[u8] = b"taovm.control.channel.v1";
 
+/// Pseudo client id used only by the second-launch hand-off proof.
+///
+/// A hand-off deliberately has no client identity: it is not a paired client, it
+/// gets no registry record and it can never send a [`crate::ControlOp`]. The proof
+/// is still computed through the same channel-token HMAC so the manager learns
+/// exactly one fact — the caller can decrypt this Windows user's token for this
+/// data root. The constant is not a UUID, so it can never collide with a real
+/// client id (`canonical_client_id` would reject it).
+pub const HANDOFF_PROOF_ID: &str = "taovm.launch.handoff";
+
 /// Proof that the caller can decrypt this Windows user's channel token.
 ///
 /// The token itself never crosses the pipe: both sides MAC the client id and the

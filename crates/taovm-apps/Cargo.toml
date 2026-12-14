@@ -1,0 +1,18 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-apps"
+description = "Guest app catalog, launch groups and multi-window proxy session rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Domain types are plain Rust; serialization lives in the protocol crate so the
+# catalog/session rules stay independent of the wire format.
+taovm-apps-protocol.workspace = true
+
+[lints]
+workspace = true

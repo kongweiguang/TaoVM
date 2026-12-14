@@ -19,7 +19,7 @@ use std::{
 pub const GPUI_PRE_VERSION: &str = "0.3.14";
 pub const GPUI_KIT_VERSION: &str = "0.11.0";
 
-const EXPECTED_MEMBERS: [&str; 23] = [
+const EXPECTED_MEMBERS: [&str; 26] = [
     "taovm-domain",
     "taovm-application",
     "taovm-infrastructure",
@@ -39,6 +39,11 @@ const EXPECTED_MEMBERS: [&str; 23] = [
     "taovm-tools",
     "taovm-guest-host",
     "taovm-secure-store",
+    // P17b 应用通道：线协议、目录/会话规则与宿主能力报告分成三个 crate，视图只能
+    // 经 `taovm-application` 的应用端口取状态。
+    "taovm-apps-protocol",
+    "taovm-apps",
+    "taovm-apps-host",
     "taovm-manager",
     "taovm-control",
     "taovm-desktop",
@@ -47,7 +52,7 @@ const EXPECTED_MEMBERS: [&str; 23] = [
     "taovm-ui",
     "xtask",
 ];
-const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 44] = [
+const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 53] = [
     ("taovm-desktop", "taovm-ui"),
     ("taovm-desktop", "taovm-manager"),
     ("taovm-desktop", "taovm-application"),
@@ -83,6 +88,18 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 44] = [
     ("taovm-install", "taovm-restore"),
     ("taovm-install", "taovm-stambha"),
     ("taovm-install", "taovm-images"),
+    // P17b：应用层消费已验证的 P17a 规则与能力报告，装配层是唯一可以选择适配器的
+    // 地方；视图不直接链接这三个 crate。
+    ("taovm-application", "taovm-apps"),
+    ("taovm-application", "taovm-apps-protocol"),
+    ("taovm-application", "taovm-apps-host"),
+    ("taovm-manager", "taovm-apps"),
+    ("taovm-manager", "taovm-apps-protocol"),
+    ("taovm-manager", "taovm-apps-host"),
+    // 规则 crate 只依赖线值；宿主状态 crate 的 dev-dependency 只用于合成端到端用例。
+    ("taovm-apps", "taovm-apps-protocol"),
+    ("taovm-apps-host", "taovm-apps-protocol"),
+    ("taovm-apps-host", "taovm-apps"),
     // P10 console: only the P09 execution adapter may serve the UI, and it
     // does so through the same QMP client. The console crate never owns a
     // process or a second channel.
@@ -126,9 +143,20 @@ const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-inf
 /// Direct dependencies each layer is allowed to declare. This is stricter than
 /// the edge rule: a new registry crate cannot be smuggled into the domain by a
 /// manifest edit, and application code cannot reach into storage or an engine.
-const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
+const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 22] = [
     ("taovm-domain", &["serde", "uuid"]),
-    ("taovm-application", &["serde", "taovm-domain"]),
+    (
+        "taovm-application",
+        &[
+            "serde",
+            "taovm-domain",
+            // P17b：应用层直接消费 P17a 的规则、线值与宿主能力报告；这三条边是
+            // 能力门禁的唯一来源，视图不得自行推导。
+            "taovm-apps",
+            "taovm-apps-protocol",
+            "taovm-apps-host",
+        ],
+    ),
     (
         "taovm-images",
         &[
@@ -183,6 +211,10 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
             "taovm-install",
             // 来宾配对适配器只由装配层引入，应用层经端口调用。
             "taovm-guest-host",
+            // P17b 应用适配器：只有装配层可以选生产通道或隔离夹具。
+            "taovm-apps",
+            "taovm-apps-protocol",
+            "taovm-apps-host",
             // Managed copies stream and hash next to the catalog and keep a
             // free-space reserve; these stay adapter concerns, not layer deps.
             "sha2",
@@ -192,6 +224,11 @@ const ALLOWED_DIRECT_DEPENDENCIES: [(&str, &[&str]); 19] = [
             "uuid",
         ],
     ),
+    // P17b：线协议是纯序列化，不带 I/O 或运行时；规则 crate 只依赖线值；
+    // 宿主状态 crate 只读线上的事实（dev-dependency 只用于合成端到端用例）。
+    ("taovm-apps-protocol", &["serde", "serde_json"]),
+    ("taovm-apps", &["taovm-apps-protocol"]),
+    ("taovm-apps-host", &["taovm-apps-protocol"]),
     // Runtime verification adapter: no UI, storage or platform crate. Process
     // identity uses `sysinfo`'s safe API instead of hand-written Win32 FFI.
     ("taovm-stambha", &["serde", "serde_json", "sha2", "sysinfo"]),
@@ -454,13 +491,18 @@ const PLATFORM_PACKAGES: [&str; 9] = [
 ];
 const EXPECTED_XTASK_ALIAS: &str = "run --locked -p xtask --";
 
-/// 唯一允许出现 `unsafe` 的源码：主控批准的窄 API `GetExtendedTcpTable` 模块。
+/// 主控批准的两个 `unsafe` 例外模块：窄 API `GetExtendedTcpTable`（P11d）与
 ///
 /// 为什么用源码扫描而不是只依赖 lint：workspace lint 已从 `forbid` 降为 `deny`，
 /// 目的是让模块内的 `#![allow(unsafe_code)]` 生效；如果没有这条门禁，任何人都可以用
 /// 同一个属性把例外搬到别的文件，而在清单里看不出来。扫描只认 `unsafe` 这个单词的
 /// 语义用法，注释里提到它不算（文档要能解释边界）。
-const APPROVED_UNSAFE_SOURCE: &str = "crates/taovm-install/src/listener_windows.rs";
+/// Windows Shell Link COM（P19）。例外是“这两个文件”，不是“这两个 crate”：
+/// 同目录新增模块、或把 `#![allow(unsafe_code)]` 搬到别处，都会被下面的扫描拒绝。
+const APPROVED_UNSAFE_SOURCES: [&str; 2] = [
+    "crates/taovm-install/src/listener_windows.rs",
+    "crates/taovm-desktop/src/shell_link.rs",
+];
 
 /// 例外模块必须显式携带的属性；文件级扫描无法替代它。
 const UNSAFE_ALLOW_ATTRIBUTE: &str = "#![allow(unsafe_code)]";
@@ -484,7 +526,7 @@ const UI_FORBIDDEN_DIRECT: [&str; 9] = PLATFORM_PACKAGES;
 /// crate, so the dependency-edge rule alone would allow `taovm-ui -> taovm-host`.
 /// This scan is the second lock: the view consumes the report contract from
 /// `taovm-application` and cannot spawn a process or hash a file itself.
-const UI_FORBIDDEN_IMPORTS: [&str; 9] = [
+const UI_FORBIDDEN_IMPORTS: [&str; 10] = [
     "std::fs",
     "std::process",
     "std::net",
@@ -494,6 +536,9 @@ const UI_FORBIDDEN_IMPORTS: [&str; 9] = [
     "taovm_stambha",
     "taovm_restore",
     "taovm_infrastructure",
+    // P17b：视图只消费 `taovm_application::apps` 的状态；规则、线值与能力报告
+    // 不允许被视图直接链接，否则界面会自己推导门禁。
+    "taovm_apps",
 ];
 
 /// Every package the reviewed snapshot consists of. Missing one is as much a
@@ -844,6 +889,11 @@ fn check_targets(model: &WorkspaceModel, violations: &mut Vec<String>) {
         "taovm-guest-host",
         "taovm-secure-store",
         "taovm-control",
+        // P17b：三个应用 crate 都只提供 lib；真实 helper 运行在来宾侧，宿主不能
+        // 因此获得一个额外的可执行入口。
+        "taovm-apps-protocol",
+        "taovm-apps",
+        "taovm-apps-host",
     ] {
         if !has_kind(name, "lib") {
             violations.push(format!("`{name}` 必须是 lib target"));
@@ -1347,7 +1397,7 @@ fn rust_source_files(path: &Path) -> Vec<PathBuf> {
 /// 只扫描去注释后的行；`PathUnsafe`、`path_unsafe` 这类标识符因大小写或下划线
 /// 相邻不构成单词边界，不会被误报。
 fn unsafe_source_violations(relative: &str, content: &str) -> Vec<String> {
-    let approved = relative == APPROVED_UNSAFE_SOURCE;
+    let approved = APPROVED_UNSAFE_SOURCES.contains(&relative);
     let mut violations = Vec::new();
     for (index, line) in content.lines().enumerate() {
         // 先去掉行注释，再遮住字符串/字符字面量：错误文本里写 “unsafe path”
@@ -1360,7 +1410,7 @@ fn unsafe_source_violations(relative: &str, content: &str) -> Vec<String> {
             continue;
         }
         violations.push(format!(
-            "`{relative}` 第 {} 行使用 `unsafe`：只允许 `{APPROVED_UNSAFE_SOURCE}`（主控批准的窄 API 模块）",
+            "`{relative}` 第 {} 行使用 `unsafe`：只允许 {APPROVED_UNSAFE_SOURCES:?}（主控批准的窄 API 模块）",
             index + 1
         ));
     }
@@ -1370,7 +1420,7 @@ fn unsafe_source_violations(relative: &str, content: &str) -> Vec<String> {
             .any(|line| line.trim() == UNSAFE_ALLOW_ATTRIBUTE)
     {
         violations.push(format!(
-            "`{APPROVED_UNSAFE_SOURCE}` 缺少 `{UNSAFE_ALLOW_ATTRIBUTE}`：例外必须显式写出，不能靠放宽 workspace lint 隐式生效"
+            "`{relative}` 缺少 `{UNSAFE_ALLOW_ATTRIBUTE}`：例外必须显式写出，不能靠放宽 workspace lint 隐式生效"
         ));
     }
     violations
@@ -1593,6 +1643,9 @@ mod tests {
                 vec![
                     dependency("serde", "serde"),
                     dependency("taovm-domain", "domain"),
+                    dependency("taovm-apps", "apps"),
+                    dependency("taovm-apps-protocol", "apps_protocol"),
+                    dependency("taovm-apps-host", "apps_host"),
                 ],
                 &["lib"],
             ),
@@ -1623,6 +1676,9 @@ mod tests {
                     dependency("taovm-restore", "restore"),
                     dependency("taovm-install", "install"),
                     dependency("taovm-guest-host", "guest_host"),
+                    dependency("taovm-apps", "apps"),
+                    dependency("taovm-apps-protocol", "apps_protocol"),
+                    dependency("taovm-apps-host", "apps_host"),
                 ],
                 &["lib"],
             ),
@@ -1813,6 +1869,24 @@ mod tests {
                     dependency("gpui-pre", "gpui"),
                     dependency("gpui-kit", "kit_alias"),
                 ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-apps-protocol",
+                vec![
+                    dependency("serde", "serde"),
+                    dependency("serde_json", "json"),
+                ],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-apps",
+                vec![dependency("taovm-apps-protocol", "protocol")],
+                &["lib"],
+            ),
+            workspace_package(
+                "taovm-apps-host",
+                vec![dependency("taovm-apps-protocol", "protocol")],
                 &["lib"],
             ),
             workspace_package("xtask", Vec::new(), &["bin"]),
@@ -2094,7 +2168,7 @@ version = "0.1.0"
     /// workspace lint 隐式编译，同样要让门禁失败。
     fn approved_module_requires_the_explicit_allow_attribute() {
         let without_attribute =
-            unsafe_source_violations(APPROVED_UNSAFE_SOURCE, "unsafe extern \"system\" {}\n");
+            unsafe_source_violations(APPROVED_UNSAFE_SOURCES[0], "unsafe extern \"system\" {}\n");
         assert!(
             without_attribute
                 .iter()
@@ -2103,10 +2177,31 @@ version = "0.1.0"
         );
 
         let with_attribute = unsafe_source_violations(
-            APPROVED_UNSAFE_SOURCE,
+            APPROVED_UNSAFE_SOURCES[0],
             "#![allow(unsafe_code)]\nunsafe extern \"system\" {}\n",
         );
         assert!(with_attribute.is_empty(), "{with_attribute:?}");
+
+        // 第二个例外（Shell Link COM）同样要求显式属性；少写就失败。
+        let shell_missing = unsafe_source_violations(
+            APPROVED_UNSAFE_SOURCES[1],
+            "unsafe { CoCreateInstance(); }\n",
+        );
+        assert!(
+            shell_missing
+                .iter()
+                .any(|violation| violation.contains(UNSAFE_ALLOW_ATTRIBUTE)),
+            "{shell_missing:?}"
+        );
+        let shell_ok = unsafe_source_violations(
+            APPROVED_UNSAFE_SOURCES[1],
+            "#![allow(unsafe_code)]\nunsafe { CoCreateInstance(); }\n",
+        );
+        assert!(shell_ok.is_empty(), "{shell_ok:?}");
+        // 例外不随 crate 扩大：desktop 里另一个模块写 unsafe 仍然被拒绝。
+        let desktop_sibling =
+            unsafe_source_violations("crates/taovm-desktop/src/main.rs", "unsafe { }\n");
+        assert!(!desktop_sibling.is_empty(), "{desktop_sibling:?}");
     }
 
     #[test]

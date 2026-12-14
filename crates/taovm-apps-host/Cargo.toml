@@ -1,0 +1,24 @@
+# @author kongweiguang
+
+[package]
+name = "taovm-apps-host"
+description = "Host capability and permission status for TaoVM single-app windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The status component consumes protocol messages but deliberately does not
+# depend on the catalog/session crate: it only needs the facts on the wire.
+taovm-apps-protocol.workspace = true
+
+[dev-dependencies]
+# The integration test composes catalog + session + status. Keeping this as a
+# dev-dependency preserves the runtime boundary: status does not import domain
+# rules, and the synthetic flow proves the three crates still fit together.
+taovm-apps.workspace = true
+
+[lints]
+workspace = true

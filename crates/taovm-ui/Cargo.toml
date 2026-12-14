@@ -9,11 +9,16 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The folder picker is a modal platform call. The view awaits its result on an
+# async channel while the blocking Shell Link work runs on a dedicated thread,
+# so a long-open dialog cannot occupy a GPUI executor worker.
+async-channel = "2"
 gpui.workspace = true
 gpui_kit.workspace = true
 # P10 只使用 `image` 的像素缓冲类型构造 GPUI `RenderImage`，不做解码；默认特性
 # 关闭避免额外编解码器。`gpui` 已依赖同版本，特性合并不会引入第二份。
-image = { version = "0.25", default-features = false }
+# P17b 启用 `png` 只为解码来宾应用目录的图标字节；`png` 已在锁文件中，不新增 crate。
+image = { version = "0.25", default-features = false, features = ["png"] }
 taovm-application.workspace = true
 taovm-domain.workspace = true
 

@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apps;
 mod console;
 mod engine;
 mod guest;
@@ -25,6 +26,7 @@ mod ssh;
 #[cfg(test)]
 mod tests;
 
+use crate::apps::{AppsChannelMode, AppsRuntime};
 use crate::engine::{RunTerminationListener, WorkbenchEngine, map_run_error};
 use crate::images::{ImageWorkspace, current_binding_in};
 use crate::paths::{VolumeKey, volume_key};
@@ -40,16 +42,20 @@ use taovm_application::{
     CancelToken, ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus,
     ControlResult, CreateMachineRequest, DisklessCheckResult, EngineAvailability,
     GuestInteropService, GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult,
-    ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
-    ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
-    ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationResult, PreservedDownload, RestoreInstallObserver,
-    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
-    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
-    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
-    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
-    StartResult, StoreError, UpdateResult, WorkbenchBackend, WorkbenchPreferences,
-    WorkspaceDiagnostics,
+    HostShortcut, HostShortcutExport, ImageDownloadObserver, ImageDownloadOutcome,
+    ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver, ImageImportRequest,
+    ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
+    MachineList, MachineRuntimeStatus, MachineService, ObservationResult, OperationResult,
+    PreservedDownload, RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult,
+    RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePreflightRequest,
+    RestorePreflightResult, RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult,
+    RunSecretIssuer, RunSessionAuthority, RuntimeImportRequest, RuntimeInspection,
+    RuntimeRegistration, ServiceError, ServiceErrorCode, ShortcutDispatch, StartResult, StoreError,
+    UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    apps::{
+        AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
+        AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
+    },
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
 use taovm_domain::{
@@ -59,12 +65,24 @@ use taovm_domain::{
 use taovm_guest_host::{GuestChannelService, GuestChannelSettings, PlatformStoreFactory};
 use taovm_infrastructure::{DataRoot, FileOperationLock, NoEngine, SqliteStore, SystemClock};
 
+/// Why [`Manager`] could not open. The desktop entry needs to tell "this data root
+/// is already open" from a real startup failure: only the first case may be turned
+/// into a hand-off to the running workbench.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagerErrorKind {
+    /// Any other startup problem (storage, recovery, guest service).
+    Startup,
+    /// The data-root instance lock is held by another process.
+    InstanceBusy,
+}
+
 /// Fatal startup failure. The desktop entry prints this and exits non-zero before
 /// opening a window, so a broken data root cannot look like an empty workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerError {
     message: String,
     hint: Option<String>,
+    kind: ManagerErrorKind,
 }
 
 impl ManagerError {
@@ -73,7 +91,26 @@ impl ManagerError {
         Self {
             message: message.into(),
             hint,
+            kind: ManagerErrorKind::Startup,
         }
+    }
+
+    /// The data root is already owned by another manager process.
+    ///
+    /// Kept as a typed reason instead of a string comparison so the desktop entry
+    /// cannot mistake a different storage failure for a running workbench and
+    /// silently drop the user's shortcut request.
+    fn instance_busy(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            hint: Some(hint.into()),
+            kind: ManagerErrorKind::InstanceBusy,
+        }
+    }
+
+    /// True only when another process holds this data root's manager lock.
+    pub fn is_instance_busy(&self) -> bool {
+        self.kind == ManagerErrorKind::InstanceBusy
     }
 
     /// 面向启动日志的中文说明；不包含凭据。
@@ -157,12 +194,9 @@ impl ManagerInstance {
                     || error.raw_os_error() == Some(33)
                     || error.raw_os_error() == Some(11) =>
             {
-                Err(ManagerError::new(
+                Err(ManagerError::instance_busy(
                     "该数据目录已有 TaoVM 管理器在运行",
-                    Some(
-                        "同一个数据目录只允许一个管理器；先关闭正在运行的工作台或管理器，再重试"
-                            .to_owned(),
-                    ),
+                    "同一个数据目录只允许一个管理器；先关闭正在运行的工作台或管理器，再重试",
                 ))
             }
             Err(error) => Err(ManagerError::new(
@@ -201,7 +235,25 @@ impl Manager {
     /// converts active sessions to "waiting for observation" and interrupts
     /// running tasks. It never starts an engine or auto-continues a task, which
     /// is what makes opening the workbench safe.
+    ///
+    /// A `Manager` is a process-local composition root: P19's activation
+    /// single-flight is **not** a cross-process authority. P15c owns the single
+    /// manager host and restricted IPC, so MCP/CLI processes and a second desktop
+    /// launch must reach the running manager instead of opening a second one.
     pub fn open(data_root: PathBuf) -> Result<Self, ManagerError> {
+        Self::open_with_apps(data_root, AppsChannelMode::Production)
+    }
+
+    /// Open with an explicit app adapter mode.
+    ///
+    /// `Production` is used by every normal launch. `Fixture` exists only for the
+    /// isolated native-window verification path and must be paired with a private
+    /// data root by the desktop entry; this function itself performs no I/O for
+    /// the fixture beyond the same JSON layout file.
+    pub fn open_with_apps(
+        data_root: PathBuf,
+        apps_mode: AppsChannelMode,
+    ) -> Result<Self, ManagerError> {
         let host = current_host_platform()?;
         let root = DataRoot::open(&data_root).map_err(ManagerError::from)?;
         let instance = ManagerInstance::acquire(&root)?;
@@ -306,6 +358,7 @@ impl Manager {
             runtime_engine: runtime_engine.clone(),
             ssh,
             network_scope,
+            apps: AppsRuntime::new(&data_root, apps_mode),
         });
         // 引擎唯一的存活接线：启动成功确认受控存活代次，终止/失接/被取代时
         // 废止授权；同一份终态事实同时关闭该代次的旧监听（不依赖界面刷新）。
@@ -416,6 +469,11 @@ pub struct ManagerBackend {
     runtime_engine: Arc<WorkbenchEngine>,
     /// 实际接入服务的引擎网络范围；配置保存与界面选项共用。
     network_scope: taovm_application::NetworkScope,
+    /// P17b：每台虚拟机的来宾应用目录、启动器布局与代理会话。每次调用都重新
+    /// 解析引擎代次，所以停在旧代次上的视图无法把窗口路由进重启后的来宾。
+    /// P19b：同一份运行时还保存“第二次启动交接过来、等待用户确认”的快捷方式
+    /// 队列；它只排队，从不自行激活。
+    apps: AppsRuntime,
 }
 
 /// One download or managed copy that is currently writing to disk.
@@ -1354,8 +1412,196 @@ impl WorkbenchBackend for ManagerBackend {
     fn guest_reset_identity(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
         self.guest.reset_identity(id)
     }
+
+    /// P17b：启动器与目录快照。代次在这里现读，不让视图缓存，所以重启前打开的
+    /// 窗口不会被当成当前会话。
+    fn apps_snapshot(&self, id: MachineId) -> Result<AppsSnapshot, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.snapshot(id, generation)
+    }
+
+    /// P17b：经选定的适配器刷新一次目录。
+    fn apps_refresh(&self, id: MachineId) -> Result<AppsSnapshot, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.refresh(id, generation)
+    }
+
+    /// P17b：加入固定应用并持久化手动顺序。
+    fn apps_add(
+        &self,
+        id: MachineId,
+        group: GroupKind,
+        bundles: Vec<String>,
+    ) -> Result<AppsMutation, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.add(id, generation, group, bundles)
+    }
+
+    /// P17b：移除一个固定应用。
+    fn apps_remove(
+        &self,
+        id: MachineId,
+        group: GroupKind,
+        bundle: String,
+    ) -> Result<AppsMutation, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.remove(id, generation, group, bundle)
+    }
+
+    /// P17b：在手动顺序内移动一个固定应用。
+    fn apps_move(
+        &self,
+        id: MachineId,
+        group: GroupKind,
+        bundle: String,
+        target: usize,
+    ) -> Result<AppsMutation, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.move_to(id, generation, group, bundle, target)
+    }
+
+    /// P17b：持久化启动器排序方式。
+    fn apps_set_sort(&self, id: MachineId, sort: AppsSort) -> Result<AppsSnapshot, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.set_sort(id, generation, sort)
+    }
+
+    /// P17b：把一次打开手势解析为窗口指令。
+    fn apps_open(
+        &self,
+        id: MachineId,
+        bundle: String,
+        mode: OpenMode,
+    ) -> Result<AppsOpenResult, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.open(id, generation, bundle, mode)
+    }
+
+    /// P19：显式导出一个固定应用。目录由管理器拥有，已有文件绝不覆盖。
+    fn apps_export_shortcut(
+        &self,
+        id: MachineId,
+        bundle: String,
+        mode: OpenMode,
+    ) -> Result<HostShortcutExport, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.export_shortcut(id, generation, bundle, mode)
+    }
+
+    /// P19：读取冷启动时用户显式指定的快捷方式文件。
+    fn apps_read_shortcut(&self, path: String) -> Result<HostShortcut, ServiceError> {
+        self.apps.read_shortcut(Path::new(&path))
+    }
+
+    /// P19：经与应用磁贴相同的后端与服务激活快捷方式。应用层会拒绝待确认
+    /// 的冷启动请求，所以这里不可能“顺手”跳过用户决定。
+    fn apps_activate_shortcut(
+        &self,
+        shortcut: HostShortcut,
+        dispatch: ShortcutDispatch,
+    ) -> Result<AppsOpenResult, ServiceError> {
+        let generation = self.apps_generation(shortcut.machine())?;
+        self.apps.activate_shortcut(&shortcut, dispatch, generation)
+    }
+
+    /// P19b：把同一数据根第二次启动带来的快捷方式请求排队等待确认。
+    ///
+    /// 只做三件事：限大小读取、严格解析、入一个去重且有上限的队列。它不激活、
+    /// 不启动应用、不修改布局，也不建立任何客户端身份；确认仍必须发生在正在运行
+    /// 的工作台里。
+    fn apps_queue_shortcut_handoff(&self, path: String) -> Result<HostShortcut, ServiceError> {
+        self.apps.accept_handoff(Path::new(&path))
+    }
+
+    /// P19b：取走一条等待确认的交接请求；没有则返回 `None`。
+    fn apps_take_pending_shortcut(&self) -> Result<Option<HostShortcut>, ServiceError> {
+        Ok(self.apps.take_pending_shortcut())
+    }
+
+    /// P17b：聚焦/关闭/重开/重试一个代理窗口。
+    fn apps_window_command(
+        &self,
+        id: MachineId,
+        key: AppsWindowKey,
+        command: AppsWindowCommand,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.window_command(id, generation, key, command)
+    }
+
+    /// P17b：开始通道重连；窗口与来宾应用都保留。只有适配器握手成功才返回 `Ok`。
+    fn apps_reconnect(&self, id: MachineId) -> Result<AppsSnapshot, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.reconnect(id, generation)
+    }
+
+    /// P17b：记录宿主侧代理尺寸。
+    fn apps_request_size(
+        &self,
+        id: MachineId,
+        key: AppsWindowKey,
+        width: u32,
+        height: u32,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.request_size(id, generation, key, width, height)
+    }
+
+    /// P18：一次已校验的帧轮询。运行时在适配器等待期间释放该机器的服务锁，
+    /// 使其他窗口保持响应。
+    fn apps_next_frame(
+        &self,
+        id: MachineId,
+        key: AppsWindowKey,
+        after_sequence: u64,
+        timeout_millis: u64,
+    ) -> Result<AppsFramePoll, ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps
+            .next_frame(id, generation, key, after_sequence, timeout_millis)
+    }
+
+    /// P18：经绑定的助教通道转发一次输入事件。
+    fn apps_send_input(
+        &self,
+        id: MachineId,
+        key: AppsWindowKey,
+        event: AppsInputEvent,
+    ) -> Result<(), ServiceError> {
+        let generation = self.apps_generation(id)?;
+        self.apps.send_input(id, generation, key, event)
+    }
 }
 
+impl ManagerBackend {
+    /// Install the view wake-up for a queued second-launch request.
+    ///
+    /// The desktop entry creates the channel before the control host starts, so a
+    /// request that arrives immediately after the window opens still wakes the view.
+    /// Nothing else in the product calls this: the wake-up is a view concern, and a
+    /// headless manager (`taovm-cli host`) simply has none.
+    pub fn set_handoff_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.apps.set_handoff_notifier(notifier);
+    }
+
+    /// 解析应用操作的路由代次。
+    ///
+    /// 该值每次调用都从机器记录现读。已关机的虚拟机得到 `None`，启动器页仍可用，
+    /// 但每个来宾操作都会以能力错误拒绝；不在仓储中的机器报告“找不到”，不编造
+    /// 一个代次。
+    fn apps_generation(&self, id: MachineId) -> Result<Option<u64>, ServiceError> {
+        let list = self.list_machines()?;
+        let machine = list
+            .machines
+            .into_iter()
+            .find(|machine| machine.id() == id)
+            .ok_or_else(|| {
+                ServiceError::new(ServiceErrorCode::NotFound, "找不到这台虚拟机")
+                    .with_hint("重新载入列表后再打开应用")
+            })?;
+        Ok(machine.session_generation())
+    }
+}
 /// Turn an explicit probe request into adapter options.
 ///
 /// The adapter accepts relative paths (they are joined to its working directory),

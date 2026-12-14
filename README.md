@@ -5,13 +5,13 @@
 
 本仓库不重复记录阶段状态。阶段划分、验收条件与唯一进度表见外层[实施计划](../../TaoVM-实施计划.md)与[实施进度](../../TaoVM-实施进度.md)；两份文件不在本仓库内。下文能力均为目标，未在真实环境验证前不承诺可用。
 
-## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库、P07e HTTPS 下载、P08b/P09 运行环境与恢复预检、P09d 安装执行接入、P10 正常生命周期、P15b CLI/MCP 控制）
+## 当前实现（P05 原生工作台、P04 持久化、P06b 宿主探测、P07b 本地镜像库、P07e HTTPS 下载、P08b/P09 运行环境与恢复预检、P09d 安装执行接入、P10 正常生命周期、P15b CLI/MCP 控制、P17b/P18/P19 常用应用与独立窗口）
 
 P15b 新增本地控制面与三个入口：`taovm-control` 提供命名管道、一次性配对、DPAPI 保护的长期授权、操作目录与桌面宿主线程；`taovm-cli` 与 `taovm-mcp` 都是经该通道调用同一批 `WorkbenchBackend` 用例的客户端。桌面工作台托管通道，并在“设置 → AI 与 MCP”提供真实的启用、逐客户端配对、撤销、一键停止与恢复入口；入口默认关闭，客户端无法自行批准。**每个 MCP 客户端一份身份**：片段带 `--client-label <名称>`，MCP 用名称派生出稳定目录；没有共享默认身份，未命名时拒绝启动，所以 Codex、Claude Desktop、Cursor 可以分别批准、分别撤销。名称只用于区分与撤销，授权仍由配对码与密钥决定。`manager-instance.lock` 保证同一数据根只允许一个管理器。控制接口覆盖虚拟机配置、电源请求、任务、能力、镜像库与安装状态（只读）；安装与破坏性重试仍必须由用户在机器页面逐项确认。电源请求由用例的真实预检决定：Windows x64 已接入运行引擎，但机器仍需完成 `Ready` 安装并绑定运行时；`host_info.engine.available=true` 只说明构建接入了引擎，不代替机器级门禁，未就绪时返回用例自身原因而不是“引擎不可用”。通道名由数据根与当前 Windows 用户的 DPAPI 通道令牌派生，连接前还要提交同一令牌的证明；其他账户无法解密或冒充，也不依赖“默认 DACL 已加固”这一未验证假设。设置页复制的 MCP 配置带规范绝对数据根（相对根会规范化，空格/中文按需加引号），从其他 cwd 启动的客户端也不会选错根；MCP 工具结果与 instructions 不回传数据根/身份目录等宿主绝对路径，配对提示只给身份选择器与“数据根用本配置中的同一目录”；`host_capabilities` 只发布脱敏报告（PowerShell 仅文件名、数据卷占位符、Vulkan 清单末级名、自由文本绝对路径为 `<路径>`）。首次生成身份由 `identity.lock` 文件锁串行化，跨进程也只会有一个 client_id；同一身份目录同时只允许一个 MCP 进程（`instance.lock`），复制同一份配置启动第二个宿主会被拒绝并提示换名称。`taovm-cli host` 在 stdin 结束时主动关闭通道；关闭不等待未结束的 accept/管道 I/O（桌面宿主最多等 2 秒）。桌面宿主线程在自己的 Tokio 运行时内绑定命名管道，`ControlService::start` 从 GPUI 主线程有界等待并确认后才开始服务，因此启动、退出和同根重开都不会在无 reactor 的 UI 线程创建 Tokio 资源。细节见[本地控制与配对](.updeng/docs/business/本地控制与配对.md)与[本地 CLI 与 MCP 控制接口](.updeng/docs/integrations/本地%20CLI%20与%20MCP%20控制接口.md)。
 
 P07b 新增产品镜像库 crate 与原生接线：`taovm-images` 负责 IPSW 清单识别、流式 SHA-256 与独立引用库；`taovm-application` 新增镜像读模型/导入端口，`taovm-manager` 是唯一适配器，`taovm-ui` 的镜像库页与四步建机第二步只调用应用端口。导入、哈希、目录扫描与重定位都在 GPUI 后台执行器运行，有阶段进度、取消与失败重试。P07b 阶段只接本地 IPSW 引用，不复制、不删除真实镜像；网络下载由 P07e 单独接入。
 
-P06b 把 P06a 隔离验收通过的只读宿主探测接入产品，形成 `taovm-host` 适配器、`taovm-application::host` 报告契约，以及设置·运行环境/开发与诊断的真实入口。P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；P09d/P10 已接入安装监督、安装/正常运行共用的同一 QMP 单帧观察窗口，以及已安装机器的启动/暂停/继续/重启/关机；P15b 已接入本地 CLI/MCP 控制通道，但入口默认关闭，需要用户逐客户端配对。剪贴板、共享目录、快照、单应用窗口与资源采样仍被明确阻断或标注为不可用。Tools 已有首次配对/撤销链路（协议 3.2，两阶段登记）；运行秘密由宿主按引擎确认的受控存活代次签发，不再依赖引擎向真实来宾注入秘密。真实来宾与安装介质仍未验收，因此不能声称“对真实来宾可用”。
+P06b 把 P06a 隔离验收通过的只读宿主探测接入产品，形成 `taovm-host` 适配器、`taovm-application::host` 报告契约，以及设置·运行环境/开发与诊断的真实入口。P05 把 GPUI 工作台接到 P04 的真实 SQLite 用例。当前构建可以创建、保存、搜索、收藏、排序和重命名虚拟机配置，切换机器并重启读回；P09d/P10 已接入安装监督、安装/正常运行共用的同一 QMP 单帧观察窗口，以及已安装机器的启动/暂停/继续/重启/关机；P15b 已接入本地 CLI/MCP 控制通道，但入口默认关闭，需要用户逐客户端配对。剪贴板、共享目录、快照与资源采样仍被明确阻断或标注为不可用；常用应用已在界面真实渲染代理窗口与输入路径，但真实 macOS 助手通道未接入，因此仍显示为未就绪。Tools 已有首次配对/撤销链路（协议 3.2，两阶段登记）；运行秘密由宿主按引擎确认的受控存活代次签发，不再依赖引擎向真实来宾注入秘密。真实来宾与安装介质仍未验收，因此不能声称“对真实来宾可用”。
 
 P08b/P09 已实现：
 
@@ -23,6 +23,8 @@ P08b/P09 已实现：
 - P09d 新增 `taovm-install` 执行适配器与机器页“恢复状态”卡片：已准备恢复目录 → 用户明确单次授权 → 后台制作介质与恢复/首次启动/设置助理监督；提供阶段进度、按机器/代次隔离的任务与状态、取消、重开进程对账（系统无进程/PID 复用/无权限分开，未确认启动可安全放弃）、绑定尝试号的显式重试、单一状态卡与同机并发改配置/启动保护。不同机器可独立预检/启动，仅 WHPX 临时分区自检在探测瞬间互斥。`WaitingForUser` 显示等待与停止入口；不把首帧当成功。真实介质制作、QEMU/首帧/设置助理仍未在本机验证，不写成可用。
 - P10b 新增 `taovm-console` 控制台后端与原生桌面窗口：只借用 `RealMachineDriver` 已持有的唯一 QMP 会话，`screendump` 取 PPM 单帧（只保留最新帧）、等比缩放/留白、绝对指针与 US 布局键鼠、失焦释放、用户接管、PPM 截图、会话代次重开与可观测停止。恢复/首次启动/设置助理期间可从概览、任务卡或右键菜单打开；关闭窗口只 detach，不停止虚拟机；“停止任务”走 P09 取消路径。画面明确标注 `qmp_screendump_ppm`、`verified_guest_pixels=false`，真实托管 vGPU 一致性与设置助理输入精度未验收。
 - P10d 新增正常运行引擎 `taovm-install::runtime` 与 `taovm-manager::engine` 适配器：只对安装到 `Ready` 的机器启动，启动前重新核对安装记录、介质回执、P04 锁、受信运行时与 WHPX；启动许可先落盘（`recovery/run-session.json`），再生成 boot plan、spawn、QMP 握手并登记进程身份。暂停/继续/重启在同一 QMP 会话确认，重启不换代次；停止按礼貌关机 → `quit` → `Child` 句柄回收。重开后只能按许可与进程身份对账：没有控制句柄时只能观察，无法证明时保持待确认并提供显式“放弃未确认运行”。CPU/内存按最新配置在下次启动生效；磁盘/身份/绑定仍按安装记录校验；非 NAT 网络与用户覆盖固件被拒绝（历史桥接配置可改回 NAT，不需要重装）。每次启动/停止/观察/放弃与工作台恢复都按机器代次清理过期 Tools 监听与秘密（`stop_if_generation`），不要求先打开互通页、不误关新一代。P12e/P12f 之后，引擎只提供受控存活事实：启动成功与“仍持有控制句柄且运行/暂停”的观察确认代次，停止/崩溃/失控（重开后只能观察、许可无法证明）废止；监督线程的会话终态回调还会在该代次结束后立即关掉旧监听，不依赖界面刷新，也不使用明文 token 或本地推算的秘密。真实 macOS 来宾启动/桌面/关机时序未实机验收。
+- P17b/P18 把 P17a 已验证的应用目录与会话规则接入产品：新增 `taovm-apps-protocol`、`taovm-apps`、`taovm-apps-host` 三个成员（原样复用，官方 165 项测试在新 workspace 复跑通过），`application::apps` 负责能力门禁、机器/代次路由、布局与快照、帧与输入校验及释放，`manager::apps` 负责 `apps-state.json`、生产默认“未接入”通道与仅测试构建的隔离夹具，`taovm-ui` 新增常用应用卡片（快速启动/单独打开分段、添加多选、管理排序）与多原生代理窗口（BGRA 单窗帧展示、输入只经绑定通道、焦点、跨 DPI 尺寸、换绑、重连、关闭保留来宾）。代理窗的输入带修饰键（⌘/Ctrl 不合并），宿主输入法的组合结果按 GPUI 文本输入协议一次提交一个 `Text` 事件，组合期间不转发按键，失焦/关闭丢弃未提交文本；文本与按键共用同一条“助手已声明且已授权”的门禁，协议 v1 未声明输入，因此该能力在界面仍是“未声明/不可用”，真实按键与中文组字未验收。断线重连由适配器重新握手，只有握手成功才显示“已重连”。真实 macOS 助手通道未合入，界面与 `--check` 保持“未就绪”，不显示模拟目录、图标或画面；`--apps-fixture --data-dir <私有目录>` 仅在测试/调试构建可用，缺少 `--data-dir` 时入口直接拒绝，发布构建拒绝该参数。
+- P19a/P19b 增加显式宿主入口：快捷方式描述文件只含机器 UUID、bundle、打开方式与标签，严格 schema 拒绝未知字段（包括 `command`/`args`），导出用 `create_new` 不覆盖；Windows `.lnk` 由受限 Shell Link 创建，只指向当前产品 exe，参数为 `--data-dir "<导出时的数据根>" --open-shortcut "<描述文件>"`（描述文件必须在根内），不写注册表、不建文件关联、不写桌面。带根的意义：一个入口只能交付到导出它的数据根，不会落到默认根去失败；导出根被删除后双击会在打开管理器前报错退出，不创建空目录。冷启动只排队、不自动打开；同一数据根第二次启动不再新建管理器，而是经现有本地控制通道把这一条请求交给已打开的工作台，由用户在工作台里显式确认——交接帧不属于控制操作目录、不建立客户端身份、也不要求 AI 控制入口已启用，因此既不能提升授权也不能接收任意命令。该能力仍以真实 macOS 助手为前置，双击 Explorer、目录选择器视觉、安装包快捷方式与真实 MCP 调用均未验收。
 - 运行时在 prepare/绑定前复用执行前闸门，扫描清单外文件与重解析点；媒体回执新增 installer/system/stela.cfg 的 SHA-256，并按阶段校验：恢复只校验 installer+system 的来源内容（system 仅在首次未写盘时做内容比对）；首次启动/设置助理只校验 installed-boot 与可写 system 盘的硬链接身份（拒绝同尺寸换盘，不把安装后已变化的 system.raw 与旧介质哈希比较）。`begin_launch` 前逐文件重验；同尺寸介质替换被拒绝。
 - prepare 在机器目录的 `recovery.prepare.lock` OS 锁下全程互斥，先在本次唯一的 `.recovery-prepare-<uuid>` 暂存目录构建，状态落盘后再发布为 `recovery/`；失败只清理本次暂存且不删除未知/已发布目录，崩溃留下的暂存不会被猜测回滚。
 - `xtask` 增加两个成员、manager→stambha/restore 与 restore→images 依赖边、lib-only、直接依赖白名单；UI 禁止导入两个适配器。
@@ -98,7 +100,7 @@ P04 已实现：
 - `taovm-manager`：唯一装配层；打开数据根并占用实例锁、修复投影、执行恢复、构造 `MachineService` 与运行引擎适配器（Windows x64 为 `WorkbenchEngine`，其余宿主为 `NoEngine`），并向 UI 暴露 `WorkbenchBackend`；偏好文件读写也在后台执行。
 - `xtask`：成员、lib-only 目标、层依赖白名单、源码越层导入扫描；UI/desktop 只依赖应用/领域/管理器，不依赖基础设施。
 
-未验证/未实现：真实 macOS 安装与启动、ISO 镜像的识别与入库（ISO 可下载但不入库）、桌面/单应用窗口、共享目录与快照、真实来宾上的 SSH 服务应答/指纹核对/登录、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入、P07e HTTPS 下载/托管复制与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 实现运行时导入、无盘 QMP 与恢复预检/准备，P09d 接入介质制作与恢复监督，但真实 `stela-dev`、QEMU/WHPX、首帧、设置助理和 Apple 签名尚未验证，不写成可用。P10d 已接入正常运行引擎，但启动仍需一台已 `Ready` 安装并绑定运行时的机器；未就绪时返回用例自身原因（缺运行时/介质/证据），状态保持已关机。P11c/P14c 把 NAT 回环端口转发（只绑 `127.0.0.1`、默认关闭、启动前真实独占绑定与进程内预留账本）与机器详情「连接」页接入本候选：转发报告只引用启动证据，只有受控会话的「已确认监听」能确认 NAT 来源，重开后的「已观察到监听」只展示事实与缺项；真实 QEMU 的 `info usernet` 只按主控无盘验收证据做确切文本回归，本轮没有启动真实来宾，也没有做 SSH 握手或登录。P11d 经主控批准，只在 `taovm-install` 的单一 Windows 模块用窄 API `GetExtendedTcpTable` 核对 IPv4 回环监听归属（只读系统表，不建连、不发包、不调外部命令）；它补的是「谁在听」，不替代 QEMU 自报，也不把「已观察到监听」升级成「已确认」。P15b 的 CLI/MCP 可执行程序与本地控制通道已构建，并通过（返工前）进程内与真实子进程用例（含通道令牌、用户证明、stdin EOF 关闭、非默认数据根配置、外部 CLI+MCP 链路）；P15c 返工新增逐客户端 MCP 身份、文件层首次生成锁、读帧取消保留半帧与 MCP 路径脱敏，相关回归由主控复跑。真实第三方 MCP 客户端、桌面设置页点击路径、第二个 Windows 账户的负向验收与真实 `Ready` 安装后的经通道启动/停止尚未执行；自定义管道 DACL 未实现，不能写成“DACL 已加固”。“保存配置”不会创建安装任务。
+未验证/未实现：真实 macOS 安装与启动、ISO 镜像的识别与入库（ISO 可下载但不入库）、完整桌面窗口与单应用窗口的真实采集/输入（单应用代理窗口、输入门禁与快捷方式已在宿主侧接入，macOS 助手通道未合入）、共享目录与快照、真实来宾上的 SSH 服务应答/指纹核对/登录、真实资源采样、删除与迁移入口。宿主探测只证明本机当前事实与显式资产的哈希/格式，不证明 macOS ARM 可启动；本地 IPSW 导入、P07e HTTPS 下载/托管复制与建机绑定只证明镜像引用、摘要和配置可用，不证明能安装或启动；P08b/P09 实现运行时导入、无盘 QMP 与恢复预检/准备，P09d 接入介质制作与恢复监督，但真实 `stela-dev`、QEMU/WHPX、首帧、设置助理和 Apple 签名尚未验证，不写成可用。P10d 已接入正常运行引擎，但启动仍需一台已 `Ready` 安装并绑定运行时的机器；未就绪时返回用例自身原因（缺运行时/介质/证据），状态保持已关机。P11c/P14c 把 NAT 回环端口转发（只绑 `127.0.0.1`、默认关闭、启动前真实独占绑定与进程内预留账本）与机器详情「连接」页接入本候选：转发报告只引用启动证据，只有受控会话的「已确认监听」能确认 NAT 来源，重开后的「已观察到监听」只展示事实与缺项；真实 QEMU 的 `info usernet` 只按主控无盘验收证据做确切文本回归，本轮没有启动真实来宾，也没有做 SSH 握手或登录。P11d 经主控批准，只在 `taovm-install` 的单一 Windows 模块用窄 API `GetExtendedTcpTable` 核对 IPv4 回环监听归属（只读系统表，不建连、不发包、不调外部命令）；它补的是「谁在听」，不替代 QEMU 自报，也不把「已观察到监听」升级成「已确认」。P15b 的 CLI/MCP 可执行程序与本地控制通道已构建，并通过（返工前）进程内与真实子进程用例（含通道令牌、用户证明、stdin EOF 关闭、非默认数据根配置、外部 CLI+MCP 链路）；P15c 返工新增逐客户端 MCP 身份、文件层首次生成锁、读帧取消保留半帧与 MCP 路径脱敏，相关回归由主控复跑。真实第三方 MCP 客户端、桌面设置页点击路径、第二个 Windows 账户的负向验收与真实 `Ready` 安装后的经通道启动/停止尚未执行；自定义管道 DACL 未实现，不能写成“DACL 已加固”。“保存配置”不会创建安装任务。
 
 未验证：可见窗口的视觉、焦点链、DPI、读屏、高对比度与多显示器由主控实机验收；领域/存储/管理器行为只在临时数据目录和无窗口测试中验证，未经真实引擎或用户数据验收。宿主探测在 P06a 隔离目录与本机真实运行时上只读复跑过，并确认使用官方商店 PowerShell 7.7；设置页可见交互、取消、Esc 关闭与真实点击仍需原生窗口验收。
 
@@ -110,6 +112,8 @@ Windows x64 是当前验收平台；macOS 是目标平台，P05 原生窗口尚�
 cargo run -p taovm-desktop
 cargo run -p taovm-desktop -- --data-dir <隔离临时目录>
 cargo run -p taovm-desktop -- --check
+# 仅隔离验证（仅测试/调试构建）：应用目录夹具必须配私有数据根；不含真实来宾或输入
+cargo run -p taovm-desktop -- --apps-fixture --data-dir <隔离临时目录>
 cargo run -p taovm-host --example probe -- --data-dir <绝对临时目录>
 cargo run -p taovm-host --example probe -- --data-dir <绝对临时目录> --runtime <绝对运行时目录> --firmware <绝对 efi> --compact
 cargo run --release -p taovm-manager --example import_image -- --ipsw <ipsw> --data-dir <绝对临时目录> --machine-name <名称>
@@ -121,6 +125,7 @@ cargo test -p taovm-stambha
 cargo test -p taovm-console
 cargo test -p taovm-restore
 cargo test -p taovm-images
+cargo test -p taovm-apps-protocol -p taovm-apps -p taovm-apps-host
 cargo test -p taovm-images --test real_ipsw -- --ignored --nocapture
 cargo test -p taovm-control
 cargo test -p taovm-mcp
@@ -134,7 +139,7 @@ cargo xtask ci
 
 `--check` 与 `--help` 不初始化 GPUI、不打开窗口，也不创建数据目录；`--data-dir` 只在该次运行和写入偏好时使用。默认数据根在 Windows 为 `%LOCALAPPDATA%\TaoVM`，macOS 为 `~/Library/Application Support/TaoVM`，Linux 按 `XDG_DATA_HOME`，不会回退到当前工作目录。
 
-`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、images、download、stambha、console、restore、install、host、manager、control、ui、desktop、cli、mcp、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域/control，control 可依赖 manager/应用/领域，cli 可依赖 control/manager/应用，mcp 可依赖 control/应用，manager 才可依赖基础设施、宿主探测适配器、镜像适配器、下载适配器、P08/P09 适配器与 P09d 执行适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2，`taovm-stambha` 只依赖 serde、serde_json、sha2 与 sysinfo，`taovm-restore` 只依赖 serde、serde_json、sha2、uuid、fs2、same-file、zip 与 `taovm-images`，`taovm-install` 只依赖 serde_json、same-file、uuid、`taovm-console`、`taovm-images`、`taovm-restore` 与 `taovm-stambha`，`taovm-console` 只依赖 serde_json 且不启动进程，`taovm-images` 与 `taovm-download` 不依赖任何 workspace crate（后者只用 reqwest/tokio/sha2/serde/serde_json/thiserror/fs2）；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_images`/`taovm_download`/`taovm_control`/`taovm_stambha`/`taovm_restore`/`taovm_infrastructure`。
+`cargo xtask ci` 串行执行 fmt、Clippy、测试、架构检查、桌面构建和无窗口 `--check`；任一步失败即停止并保留退出码，不递归 xtask。架构门禁读取真实 `cargo metadata` 与 `Cargo.lock`，按包名而非别名判断依赖；`[patch]`/`[replace]` 与 `.cargo/config.toml` 用 TOML 语义解析；GPUI 家族（含 `gpui`、`gpui-pre-*`、`gpui-kit-*`、`gpui-base`、`gpui-component`）只允许 UI crate 直接依赖。成员为 domain、application、infrastructure、images、download、stambha、console、restore、install、host、guest-protocol、transfer、transfer-session、tools、guest-host、secure-store、apps-protocol、apps、apps-host、manager、control、ui、desktop、cli、mcp、xtask；UI 可依赖应用/领域，桌面可依赖 UI/manager/应用/领域/control，control 可依赖 manager/应用/领域，cli 可依赖 control/manager/应用，mcp 可依赖 control/应用，manager 才可依赖基础设施、宿主探测适配器、镜像适配器、下载适配器、P08/P09 适配器、P09d 执行适配器与 P17b 应用适配器，`taovm-host` 只依赖应用层、serde、serde_json 与 sha2，`taovm-apps-protocol` 只依赖 serde/serde_json，`taovm-apps` 只依赖协议 crate，`taovm-apps-host` 只依赖协议 crate（其端到端测试仅以 dev-dependency 引用规则 crate），`taovm-stambha` 只依赖 serde、serde_json、sha2 与 sysinfo，`taovm-restore` 只依赖 serde、serde_json、sha2、uuid、fs2、same-file、zip 与 `taovm-images`，`taovm-install` 只依赖 serde_json、same-file、uuid、`taovm-console`、`taovm-images`、`taovm-restore` 与 `taovm-stambha`，`taovm-console` 只依赖 serde_json 且不启动进程，`taovm-images` 与 `taovm-download` 不依赖任何 workspace crate（后者只用 reqwest/tokio/sha2/serde/serde_json/thiserror/fs2）；UI 源码不得导入 `std::fs`/`std::process`/`std::net`/`taovm_host`/`taovm_images`/`taovm_download`/`taovm_control`/`taovm_stambha`/`taovm_restore`/`taovm_infrastructure`/`taovm_apps`（应用状态只经 `taovm_application::apps`）。
 
 P04 的 SQLite 通过 `rusqlite 0.43`（MIT）以 bundled 方式引入，内含 SQLite（public domain），Windows 与 macOS 使用同一版本；`uuid 1`（Apache-2.0/MIT）只用于强类型标识；`fs2 0.4`（MIT/Apache-2.0）提供进程崩溃自动释放的 OS 文件锁。首次构建会编译 SQLite，耗时高于纯 Rust crate。核心用例可用 `cargo test -p taovm-domain -p taovm-application -p taovm-infrastructure -p taovm-manager` 单独验证。
 
@@ -285,7 +290,7 @@ cargo test -p taovm-desktop --bin taovm-desktop
 
 ## 领域与持久化（P04）
 
-详细已实现行为见[原生工作台](.updeng/docs/business/原生工作台.md)、[领域模型与持久化](.updeng/docs/business/领域模型与持久化.md)、[镜像库](.updeng/docs/business/镜像库.md)、[运行环境、无盘检查与恢复预检](.updeng/docs/business/运行环境与恢复预检.md)、[全新安装与恢复执行](.updeng/docs/business/全新安装与恢复执行.md)与[本地控制与配对](.updeng/docs/business/本地控制与配对.md)，接入约定见[Manager 接入安装后端](.updeng/docs/integrations/Manager接入全新安装后端.md)与[本地 CLI 与 MCP 控制接口](.updeng/docs/integrations/本地%20CLI%20与%20MCP%20控制接口.md)，取舍见[P04 设计](.updeng/docs/design/P04-领域与持久化设计.md)。
+详细已实现行为见[原生工作台](.updeng/docs/business/原生工作台.md)、[常用应用与独立窗口](.updeng/docs/business/常用应用与独立窗口.md)、[领域模型与持久化](.updeng/docs/business/领域模型与持久化.md)、[镜像库](.updeng/docs/business/镜像库.md)、[运行环境、无盘检查与恢复预检](.updeng/docs/business/运行环境与恢复预检.md)、[全新安装与恢复执行](.updeng/docs/business/全新安装与恢复执行.md)与[本地控制与配对](.updeng/docs/business/本地控制与配对.md)，接入约定见[Manager 接入安装后端](.updeng/docs/integrations/Manager接入全新安装后端.md)、[本地 CLI 与 MCP 控制接口](.updeng/docs/integrations/本地%20CLI%20与%20MCP%20控制接口.md)与[应用助手通道接入](.updeng/docs/integrations/应用助手通道接入.md)，取舍见[P04 设计](.updeng/docs/design/P04-领域与持久化设计.md)、[P17b/P18 设计](.updeng/docs/design/P17b-P18-应用窗口接入设计.md)与[P19a/P19b 设计](.updeng/docs/design/P19a-宿主快捷方式与并发激活设计.md)。
 
 `MachineService` 是三个入口共用的用例接口。P05 已把这套装进 `taovm-manager`，桌面入口只打开数据根并取得 `WorkbenchBackend`：
 
@@ -384,6 +389,7 @@ Windows x64 上运行 macOS ARM64 是实验性技术路线，首条链路为 IPS
   ├── images/catalog.sqlite # P07b 镜像引用库（独立于 state.db）
   ├── cache/            # 无盘 QMP 日志（stambha-diagnostics/）等可再生数据
   ├── ui-state.json      # 主题、侧栏宽度/收起、排序、收藏、上次选择、窗口位置与显式探测路径；非权威
+  ├── apps-state.json    # 每台虚拟机的常用应用入口、手动顺序与排序方式；非权威，损坏时报告且不改写
   └── state.db
   ```
 

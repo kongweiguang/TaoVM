@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_shortcuts;
+pub mod apps;
 pub mod cancel;
 pub mod connection;
 pub mod console;
@@ -27,6 +29,19 @@ pub mod workbench;
 #[cfg(test)]
 mod tests;
 
+pub use app_shortcuts::{
+    HOST_SHORTCUT_SCHEMA, HOST_SHORTCUT_VERSION, HostShortcut, HostShortcutExport,
+    HostShortcutLinkCallback, HostShortcutLinkExporter, HostShortcutLinkOutcome,
+    MAX_HOST_SHORTCUT_BYTES, MAX_HOST_SHORTCUT_LABEL_CHARS, ShortcutDispatch,
+};
+pub use apps::{
+    AppsAdapterKind, AppsChannelError, AppsChannelErrorCode, AppsChannelStatus, AppsFrame,
+    AppsFramePoll, AppsFramePollRequest, AppsFrameRequest, AppsGroupView, AppsInputEvent,
+    AppsInputHold, AppsInputRequest, AppsKeyModifiers, AppsLayout, AppsLayoutEntry, AppsMutation,
+    AppsOpenReply, AppsOpenRequest, AppsOpenResult, AppsOpenStep, AppsPointerButton, AppsRawFrame,
+    AppsReconnectRequest, AppsService, AppsSlot, AppsSnapshot, AppsSort, AppsWindowCommand,
+    AppsWindowInfo, GuestAppsChannel, MAX_ICON_FETCHES, MAX_LAYOUT_ENTRIES, UnavailableAppsChannel,
+};
 pub use cancel::CancelToken;
 pub use connection::{
     ConnectionDraft, KERMINAL_SSH_URL, MAX_IDENTITY_PATH, MAX_SSH_USERNAME, SSH_LOOPBACK_HOST,
@@ -93,6 +108,9 @@ pub use service::{
     MachineService, ObservationResult, OperationResult, RecoveryEntry, RecoverySummary,
     StartResult, UpdateResult,
 };
+/// Re-exported so callers that construct typed routing values (for example a
+/// desktop test or a future CLI) do not need a direct domain dependency.
+pub use taovm_domain::MachineId;
 pub use workbench::{
     AppearanceMode, DEFAULT_SIDEBAR_WIDTH, EngineAvailability, MAX_SIDEBAR_WIDTH,
     MIN_SIDEBAR_WIDTH, MachineSort, PortForwardReportView, PortForwardRuleView,

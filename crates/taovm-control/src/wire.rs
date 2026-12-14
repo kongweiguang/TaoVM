@@ -586,6 +586,13 @@ pub const WITHHELD_OPS: [(&str, &str); 14] = [
     ),
 ];
 
+/// Maximum length of the descriptor path a launch hand-off may carry.
+///
+/// The descriptor always lives inside the product data root, so a few hundred
+/// characters cover long roots. The bound exists so the field cannot be used as a
+/// general-purpose data channel: the hand-off is one path, nothing else.
+pub const MAX_HANDOFF_PATH_CHARS: usize = 1024;
+
 /// Client greeting. `label` and `kind` are self-reported and only used for
 /// display/audit; they never grant access.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,6 +611,25 @@ pub enum ClientFrame {
         /// `PROTOCOL_MISMATCH` instead of a generic frame error.
         #[serde(default)]
         channel_proof: String,
+    },
+    /// A second launch of the desktop for the same data root hands over one host
+    /// shortcut instead of starting a second manager.
+    ///
+    /// Why this is not a `Request`: the hand-off has no client identity, no paired
+    /// secret and no place in [`ControlOp::ALL`]. It can only enqueue a request
+    /// that the running workbench shows to the user, so it cannot act on its own
+    /// and cannot be widened into an operation by editing a catalogue.
+    Handoff {
+        v: u32,
+        client_nonce: String,
+        /// Same channel-token proof as `hello`, computed over
+        /// [`crate::pipe::HANDOFF_PROOF_ID`]. It proves "same Windows user, same
+        /// data root" — the only claim this frame is allowed to make.
+        channel_proof: String,
+        /// Absolute path of a `taovm.host-shortcut` document. The manager reads it
+        /// with the same bounded, link-refusing parser a cold start uses; the
+        /// field itself carries no executable, argument or command.
+        path: String,
     },
     Auth {
         proof: String,
@@ -667,6 +693,15 @@ pub enum ServerFrame {
     },
     Bye {
         error: ControlError,
+    },
+    /// Answer to a launch hand-off.
+    ///
+    /// `queued` is false when the manager recognised the request but refused it
+    /// (for example the pending queue is full). Either way the answer is only
+    /// "the running workbench will ask the user"; it is never "the app opened".
+    HandoffAccepted {
+        queued: bool,
+        message: String,
     },
 }
 

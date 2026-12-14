@@ -1452,20 +1452,34 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let Some(ClientFrame::Hello {
-        v,
-        client_id,
-        client_nonce,
-        label,
-        kind,
-        channel_proof,
-    }) = read_timed(reader, HANDSHAKE_TIMEOUT).await?
-    else {
-        return Err(fail(
-            writer,
-            ControlError::new(codes::BAD_FRAME, "连接必须先发送 hello"),
-        )
-        .await);
+    let first = read_timed(reader, HANDSHAKE_TIMEOUT).await?;
+    let (v, client_id, client_nonce, label, kind, channel_proof) = match first {
+        Some(ClientFrame::Hello {
+            v,
+            client_id,
+            client_nonce,
+            label,
+            kind,
+            channel_proof,
+        }) => (v, client_id, client_nonce, label, kind, channel_proof),
+        // A second launch of the same data root hands over one shortcut instead of
+        // starting a second manager. It is answered by its own branch and never
+        // reaches the client/pairing path.
+        Some(ClientFrame::Handoff {
+            v,
+            client_nonce,
+            channel_proof,
+            path,
+        }) => {
+            return handoff_phase(writer, &shared, v, &client_nonce, &channel_proof, &path).await;
+        }
+        _ => {
+            return Err(fail(
+                writer,
+                ControlError::new(codes::BAD_FRAME, "连接必须先发送 hello"),
+            )
+            .await);
+        }
     };
     if v != PROTOCOL_VERSION {
         return Err(fail(
@@ -1638,6 +1652,116 @@ where
             .await
         }
     }
+}
+
+/// Answer a second-launch hand-off.
+///
+/// This path is deliberately narrow, and the narrowness is the authorization
+/// argument:
+///
+/// * the only identity claim is the channel-token proof (same Windows user, same
+///   data root). No paired secret, no client id, no registry record, no
+///   [`codes::AI_CONTROL_STOPPED`] gate: a host shortcut belongs to the user, not to
+///   AI control, so it must reach the workbench even while that entry is closed;
+/// * the payload is one absolute path, bounded to [`MAX_HANDOFF_PATH_CHARS`], and
+///   the manager re-reads it through the same strict `taovm.host-shortcut` parser a
+///   cold start uses (size limit, no links, `deny_unknown_fields`);
+/// * the outcome is only "queued for the user's confirmation". Nothing is opened,
+///   no machine is touched and no authorization is granted, so a same-user process
+///   cannot use this frame to act on its own;
+/// * one frame per connection: the answer closes the channel instead of leaving a
+///   session that could be reused for a second request.
+async fn handoff_phase<W>(
+    writer: &mut W,
+    shared: &Arc<Shared>,
+    version: u32,
+    client_nonce: &str,
+    channel_proof: &str,
+    path: &str,
+) -> Result<(), ControlError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if version != PROTOCOL_VERSION {
+        return Err(fail(
+            writer,
+            ControlError::new(
+                codes::PROTOCOL_MISMATCH,
+                format!("协议版本 {version} 与服务端 {PROTOCOL_VERSION} 不一致"),
+            ),
+        )
+        .await);
+    }
+    if !crate::wire::is_nonce(client_nonce) {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "客户端随机数格式不正确"),
+        )
+        .await);
+    }
+    let expected = crate::pipe::channel_proof(
+        &shared.channel_token,
+        crate::pipe::HANDOFF_PROOF_ID,
+        client_nonce,
+    )?;
+    if !proof_matches(&expected, channel_proof) {
+        return Err(fail(
+            writer,
+            ControlError::new(
+                codes::CHANNEL_USER_MISMATCH,
+                "交接请求无法证明与本管理器属于同一 Windows 用户",
+            )
+            .with_hint("用创建该数据根的 Windows 账户启动；快捷方式交接不接受其他用户或其他数据根"),
+        )
+        .await);
+    }
+    let invalid_path = path.is_empty()
+        || path.chars().count() > crate::wire::MAX_HANDOFF_PATH_CHARS
+        || path.chars().any(|character| character.is_control())
+        || !std::path::Path::new(path).is_absolute();
+    if invalid_path {
+        return Err(fail(
+            writer,
+            ControlError::new(codes::BAD_FRAME, "快捷方式交接只接受一个绝对文件路径")
+                .with_hint("重新从“管理应用”导出快捷方式；手工改写的路径不会被接受"),
+        )
+        .await);
+    }
+    // The manager reads and validates the document. It is bounded to 16 KiB but it
+    // is still file I/O, so it runs off the host runtime like every other
+    // operation; a stuck network path cannot stall the accept loop.
+    let backend = shared.backend.clone();
+    let requested = path.to_owned();
+    let queued =
+        tokio::task::spawn_blocking(move || backend.apps_queue_shortcut_handoff(requested))
+            .await
+            .map_err(|_| ControlError::new(codes::INTERNAL, "快捷方式交接任务异常终止"))?;
+    let (queued_ok, message) = match queued {
+        Ok(shortcut) => (
+            true,
+            format!(
+                "已交给正在运行的管理器：{}（等待用户确认，未打开）",
+                shortcut.label()
+            ),
+        ),
+        Err(error) => (false, error.message().to_owned()),
+    };
+    // The user-facing line stays in the host log so a support bundle shows whether
+    // a hand-off arrived. It carries the label or the refusal reason, never the
+    // descriptor path.
+    shared.say(if queued_ok {
+        "已接收第二次启动的快捷方式请求（等待用户确认）".to_owned()
+    } else {
+        format!("拒绝了第二次启动的快捷方式请求：{message}")
+    });
+    write_frame(
+        writer,
+        &ServerFrame::HandoffAccepted {
+            queued: queued_ok,
+            message,
+        },
+    )
+    .await
 }
 
 /// One-time pairing on the same connection.

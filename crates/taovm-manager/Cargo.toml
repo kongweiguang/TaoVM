@@ -35,6 +35,10 @@ taovm-install.workspace = true
 uuid.workspace = true
 # 来宾配对适配器：唯一会绑定回环监听的组件，只由装配层引入。
 taovm-guest-host.workspace = true
+# P17b 应用适配器：只有装配层可以决定用生产通道还是隔离夹具，并持久化启动器状态。
+taovm-apps.workspace = true
+taovm-apps-protocol.workspace = true
+taovm-apps-host.workspace = true
 
 [dev-dependencies]
 # Manager tests build a tiny synthetic IPSW and exercise corrupted catalog/machine

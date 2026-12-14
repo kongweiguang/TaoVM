@@ -13,6 +13,11 @@
 //! background executor, so making every method async would force a runtime into
 //! the CLI and MCP entry points without adding a capability.
 
+use crate::app_shortcuts::{HostShortcut, HostShortcutExport, ShortcutDispatch};
+use crate::apps::{
+    AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
+    AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
+};
 use crate::cancel::CancelToken;
 use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
 use crate::guest::{GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult};
@@ -38,8 +43,8 @@ use crate::runtime::{
     RuntimeRegistration,
 };
 use crate::{
-    ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, StartResult,
-    UpdateResult,
+    ControlResult, MachineList, ObservationResult, OperationResult, ServiceError, ServiceErrorCode,
+    StartResult, UpdateResult,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1039,6 +1044,187 @@ pub trait WorkbenchBackend: Send + Sync {
 
     /// 停止来宾通道。不删除持久身份与配对记录；重新启动后可继续使用。
     fn guest_stop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
+
+    /// P17b：一台虚拟机的启动器与目录快照。
+    ///
+    /// 合同：在后台执行器上运行；不采集画面、不注入输入、不启动应用进程。已关机的
+    /// 虚拟机仍返回已保存的启动器配置，但来宾行不可用。默认实现报告“本后端没有应用
+    /// 通道”，让 CLI/MCP 入口诚实失败，而不是显示一个空目录。
+    fn apps_snapshot(&self, _id: MachineId) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 通过适配器刷新来宾应用目录。适配器失败必须返回原因；空列表表示“来宾没有
+    /// 应用”，而不是“没有通道”。
+    fn apps_refresh(&self, _id: MachineId) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 向一个启动分组加入固定应用并持久化顺序。
+    fn apps_add(
+        &self,
+        _id: MachineId,
+        _group: GroupKind,
+        _bundles: Vec<String>,
+    ) -> Result<AppsMutation, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 从一个启动分组移除一个固定应用。
+    fn apps_remove(
+        &self,
+        _id: MachineId,
+        _group: GroupKind,
+        _bundle: String,
+    ) -> Result<AppsMutation, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 把固定应用移动到手动顺序的绝对位置。
+    fn apps_move(
+        &self,
+        _id: MachineId,
+        _group: GroupKind,
+        _bundle: String,
+        _target: usize,
+    ) -> Result<AppsMutation, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 持久化启动器排序方式。
+    fn apps_set_sort(&self, _id: MachineId, _sort: AppsSort) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 解析一次打开手势。结果告诉调用方是“聚焦已有宿主窗口”还是“附着新代理”，
+    /// 它从不表示“采集已开始”。
+    fn apps_open(
+        &self,
+        _id: MachineId,
+        _bundle: String,
+        _mode: OpenMode,
+    ) -> Result<AppsOpenResult, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 显式把一个固定应用导出为宿主快捷方式描述文件。
+    ///
+    /// 后端只写自己的数据根，且从不覆盖已有文件。描述文件只含机器 UUID、bundle、
+    /// 打开方式与标签，不含可执行文件、参数或命令。界面不得自动调用它。
+    fn apps_export_shortcut(
+        &self,
+        _id: MachineId,
+        _bundle: String,
+        _mode: OpenMode,
+    ) -> Result<HostShortcutExport, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 读取用户在启动时显式指定的一个快捷方式文件。
+    ///
+    /// 这是外部文件唯一的入口。实现必须在返回路由前完成大小、链接与严格 schema
+    /// 校验；解析失败不得退化成空路由或默认快捷方式。
+    fn apps_read_shortcut(&self, _path: String) -> Result<HostShortcut, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 经与应用磁贴相同的服务激活一个快捷方式。
+    ///
+    /// 冷启动只预先排队 [`ShortcutDispatch::PendingUserConfirmation`]，实现必须拒绝它。
+    /// 只有工作台里的显式确认才能传 [`ShortcutDispatch::Confirmed`]；P19 的 MCP 接入在
+    /// 取得 P15 授权后也必须调用同一方法，而不是新建第二套应用服务。
+    fn apps_activate_shortcut(
+        &self,
+        _shortcut: HostShortcut,
+        _dispatch: ShortcutDispatch,
+    ) -> Result<AppsOpenResult, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 向一个代理窗口提交聚焦/关闭/重开/重试命令。
+    fn apps_window_command(
+        &self,
+        _id: MachineId,
+        _key: AppsWindowKey,
+        _command: AppsWindowCommand,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 开始或完成通道重连。实现必须保留宿主窗口，且不得重启来宾应用。
+    ///
+    /// 合同：只有适配器完成助教握手后才能返回 `Ok`；适配器拒绝时返回错误并把
+    /// 会话留在 `Reconnecting`，调用方不得把它描述成“已重连”。
+    fn apps_reconnect(&self, _id: MachineId) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 记录一次宿主侧代理尺寸（跨 DPI 缩放）。
+    fn apps_request_size(
+        &self,
+        _id: MachineId,
+        _key: AppsWindowKey,
+        _width: u32,
+        _height: u32,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 为一个代理窗口轮询一帧已校验的画面。
+    ///
+    /// 合同：在后台执行器上运行；实现不得在适配器等待期间持有应用状态锁，否则同一
+    /// 虚拟机其他窗口的聚焦/输入/关闭会被一次帧超时卡住。返回的 `Frame` 已通过身份、
+    /// 代次与预算校验；`Idle` 表示“暂无画面”，不得渲染成错误。像素为 BGRA8，长度
+    /// 为 `width * height * 4`。
+    fn apps_next_frame(
+        &self,
+        _id: MachineId,
+        _key: AppsWindowKey,
+        _after_sequence: u64,
+        _timeout_millis: u64,
+    ) -> Result<AppsFramePoll, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 把一次输入事件转发给已获得焦点且已出首帧的代理窗口。
+    ///
+    /// 实现必须在适配器看到事件前重验能力、窗口代次与焦点门禁，并在失焦、关闭、
+    /// 重连、换绑或通道失败时释放已按下的键。
+    fn apps_send_input(
+        &self,
+        _id: MachineId,
+        _key: AppsWindowKey,
+        _event: AppsInputEvent,
+    ) -> Result<(), ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 把同一数据根第二次启动带来的快捷方式请求排队，等待工作台里的用户确认。
+    ///
+    /// 合同：只限大小读取、严格解析并入队；不激活、不启动应用、不修改布局、不建立
+    /// 客户端身份。默认拒绝：本后端没有交接通道时不假装已经接收。
+    fn apps_queue_shortcut_handoff(&self, _path: String) -> Result<HostShortcut, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 取走一条等待用户确认的宿主快捷方式请求（同一数据根的第二次启动交接）。
+    ///
+    /// 合同：只返回已经过严格解析的请求，并把它从队列中移除；不激活、不读文件、
+    /// 不改变应用状态。默认 `None` 表示“这个后端没有交接通道”，界面因此不会显示
+    /// 一个永远为空的确认横幅。取走语义让确认只发生一次，重复轮询不会重复排队。
+    fn apps_take_pending_shortcut(&self) -> Result<Option<HostShortcut>, ServiceError> {
+        Ok(None)
+    }
+}
+
+/// The default `WorkbenchBackend` answer for app operations. Keeping one text
+/// source avoids a CLI entry point inventing a different "unsupported" story.
+fn apps_not_supported() -> ServiceError {
+    ServiceError::new(
+        ServiceErrorCode::CapabilityUnverified,
+        "当前后端未接入应用目录与独立窗口",
+    )
+    .with_hint("使用 TaoVM 工作台并接入 macOS 应用助手后再试")
 }
 
 #[cfg(test)]

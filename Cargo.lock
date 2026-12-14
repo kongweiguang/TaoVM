@@ -6638,7 +6638,33 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "taovm-apps",
+ "taovm-apps-host",
+ "taovm-apps-protocol",
  "taovm-domain",
+]
+
+[[package]]
+name = "taovm-apps"
+version = "0.1.0"
+dependencies = [
+ "taovm-apps-protocol",
+]
+
+[[package]]
+name = "taovm-apps-host"
+version = "0.1.0"
+dependencies = [
+ "taovm-apps",
+ "taovm-apps-protocol",
+]
+
+[[package]]
+name = "taovm-apps-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6688,10 +6714,13 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
+ "raw-window-handle",
  "taovm-application",
  "taovm-control",
  "taovm-manager",
  "taovm-ui",
+ "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -6788,6 +6817,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "taovm-application",
+ "taovm-apps",
+ "taovm-apps-host",
+ "taovm-apps-protocol",
  "taovm-domain",
  "taovm-download",
  "taovm-guest-host",
@@ -6897,6 +6929,7 @@ dependencies = [
 name = "taovm-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gpui-kit",
  "gpui-pre",
  "image",

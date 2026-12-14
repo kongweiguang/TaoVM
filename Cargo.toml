@@ -21,6 +21,11 @@ members = [
     "crates/taovm-tools",
     "crates/taovm-guest-host",
     "crates/taovm-secure-store",
+    # P17b 应用通道：协议、目录/会话规则与宿主能力报告各成一个 crate。视图只经
+    # `taovm-application` 的应用端口取状态，所以线格式、采集与输入规则不会漏进 GPUI 回调。
+    "crates/taovm-apps-protocol",
+    "crates/taovm-apps",
+    "crates/taovm-apps-host",
     "crates/taovm-desktop",
     "crates/taovm-manager",
     "crates/taovm-control",
@@ -50,6 +55,11 @@ taovm-control = { path = "crates/taovm-control" }
 taovm-cli = { path = "crates/taovm-cli" }
 taovm-mcp = { path = "crates/taovm-mcp" }
 taovm-host = { path = "crates/taovm-host" }
+# P17b/P18：已验证的 P17a 组件原样进入产品依赖图。规则、线值与应用层端口分开，
+# 让“目录去重/启动计划/会话状态机”留在规则 crate，视图无法夹带线类型。
+taovm-apps-protocol = { path = "crates/taovm-apps-protocol" }
+taovm-apps = { path = "crates/taovm-apps" }
+taovm-apps-host = { path = "crates/taovm-apps-host" }
 taovm-domain = { path = "crates/domain" }
 taovm-application = { path = "crates/application" }
 taovm-infrastructure = { path = "crates/infrastructure" }

@@ -79,6 +79,9 @@ impl Workbench {
         }
 
         let selected = self.selected_machine();
+        // A shortcut request is fixed above the scroll area: a request that the user
+        // must confirm cannot be scrolled out of view or hidden behind a long page.
+        let pending_shortcut = self.render_pending_shortcut(cx);
         let header: AnyElement = match self.page {
             WorkspacePage::Machines => {
                 if let Some(machine) = selected.as_ref() {
@@ -164,6 +167,19 @@ impl Workbench {
             .min_w_0()
             .h_full()
             .flex_col()
+            .when_some(pending_shortcut, |this, banner| {
+                this.child(
+                    div()
+                        .w_full()
+                        .px(horizontal)
+                        .pt(if metrics.compact_height {
+                            px(10.)
+                        } else {
+                            px(16.)
+                        })
+                        .child(banner),
+                )
+            })
             .child(header)
             .when_some(tabs, |this, tabs| this.child(tabs))
             .child(content_area)
@@ -502,7 +518,7 @@ impl Workbench {
     /// Content for the selected machine. Error banners are local to the page so
     /// retry does not require reopening the application.
     fn render_machine_content(
-        &self,
+        &mut self,
         machine: &Machine,
         cx: &mut Context<Self>,
         metrics: LayoutMetrics,
@@ -649,7 +665,7 @@ impl Workbench {
     /// Overview: honest desktop preview, configuration summary and capability
     /// limitations. The preview deliberately contains no simulated guest image.
     fn render_overview(
-        &self,
+        &mut self,
         machine: &Machine,
         cx: &mut Context<Self>,
         metrics: LayoutMetrics,
@@ -961,38 +977,7 @@ impl Workbench {
                     ),
             );
 
-        let apps = components::card(cx)
-            .child(
-                components::card_header(cx, "常用应用").child(
-                    Button::new("apps-manage")
-                        .ghost()
-                        .compact()
-                        .label("管理")
-                        .disabled(true)
-                        .tooltip("需要 TaoVM Tools 与来宾应用目录"),
-                ),
-            )
-            .child(
-                v_flex()
-                    .px_4()
-                    .pb_3()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child("暂无应用目录"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(
-                                "应用发现与独立应用窗口暂未接入；Tools 配对在虚拟机详情页的互通里。\
-                                 这里不会放置示例应用图标。",
-                            ),
-                    ),
-            );
+        let apps = self.render_apps_card(machine, cx);
 
         let rebind_panel = if self.image_rebind_open {
             Some(self.render_image_rebind_panel(machine, cx))

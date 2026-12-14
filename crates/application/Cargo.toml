@@ -15,6 +15,12 @@ path = "src/lib.rs"
 [dependencies]
 serde.workspace = true
 taovm-domain.workspace = true
+# P17b: the verified P17a rules, wire values and capability report are consumed
+# by the application layer only. The view never links them directly, so a wire
+# type or a capture rule cannot leak into a GPUI callback.
+taovm-apps.workspace = true
+taovm-apps-protocol.workspace = true
+taovm-apps-host.workspace = true
 
 # The host-environment contract is serialized in tests to prove a stored report
 # round-trips; production code only needs `serde` itself.

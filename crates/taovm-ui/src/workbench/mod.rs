@@ -10,9 +10,11 @@
 //! and every callback updates through a weak entity so closing the window never
 //! delivers a result into a dead view.
 
+mod apps;
 mod config;
 mod connection;
 mod dialogs;
+pub mod handoff;
 pub(crate) mod images;
 mod installation;
 mod interop;
@@ -46,9 +48,9 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use taovm_application::{
-    ControlChannelState, ControlHostSnapshot, LoadIssue, LocalControlHost, RestoreInstallStatus,
-    ServiceError, ServiceErrorCode, WindowGeometry, WorkbenchBackend, WorkbenchPreferences,
-    suggested_file_name,
+    ControlChannelState, ControlHostSnapshot, HostShortcut, LoadIssue, LocalControlHost,
+    RestoreInstallStatus, ServiceError, ServiceErrorCode, WindowGeometry, WorkbenchBackend,
+    WorkbenchPreferences, suggested_file_name,
 };
 use taovm_domain::{HostPlatform, Machine, MachineId};
 
@@ -240,6 +242,26 @@ pub struct Workbench {
     download_dir: Entity<InputState>,
     download_name: Entity<InputState>,
     download_expected: Entity<InputState>,
+    /// P17b add-app picker query. It lives with the view so switching tabs or
+    /// refreshing the catalog never loses what the user was searching for.
+    apps_query: Entity<InputState>,
+    apps: apps::AppsPanel,
+    /// Platform port for Windows `.lnk` creation. The desktop entry owns the
+    /// Shell Link API; the view only calls it after an explicit export click.
+    shortcut_links: Arc<dyn taovm_application::HostShortcutLinkExporter>,
+    /// A host shortcut (cold start or a second launch handed over by the local
+    /// control channel) waits here until the user confirms it. Keeping the request
+    /// out of the app service is what prevents an automatic launch.
+    pending_shortcut: Option<apps::PendingHostShortcut>,
+    /// Wake-up for a request queued by a second launch while this window is open.
+    /// The manager signals once per newly queued request; the view parks one future
+    /// on it, so an idle workbench costs no timer and schedules no frame.
+    handoff_events: handoff::HandoffEvents,
+    /// Whether the waiting task is running; one per window.
+    handoff_wait_active: bool,
+    /// A pull is in flight; a second wake must not take a second request and show
+    /// the first one twice.
+    handoff_pull_in_flight: bool,
     images: ImageLibraryState,
     /// Inline "change install image" panel on the overview. It is per selected
     /// machine and closes on selection changes.
@@ -310,6 +332,20 @@ pub struct Workbench {
     _appearance_subscription: Subscription,
 }
 
+/// Startup values assembled by the desktop entry. Grouping them keeps the view
+/// constructor readable and gives the platform link exporter one explicit seam.
+pub struct WorkbenchStartup {
+    pub preferences: WorkbenchPreferences,
+    pub notices: Vec<String>,
+    /// A shortcut parsed by the desktop entry for *this* launch. It is only ever
+    /// queued here: the workbench is the sole place that may confirm it.
+    pub pending_shortcut: Option<HostShortcut>,
+    pub shortcut_links: Arc<dyn taovm_application::HostShortcutLinkExporter>,
+    /// Wake-up for a request queued later by a second launch of the same data root.
+    /// The desktop entry owns the sending half and installs it in the manager.
+    pub handoff_events: handoff::HandoffEvents,
+}
+
 impl Workbench {
     /// Build the view from already-loaded preferences. Reading the preferences
     /// file is the desktop entry's job: the UI never opens files itself, and the
@@ -320,9 +356,15 @@ impl Workbench {
         backend: Arc<dyn WorkbenchBackend>,
         control: Arc<dyn LocalControlHost>,
         host: HostPlatform,
-        mut preferences: WorkbenchPreferences,
-        startup_notices: Vec<String>,
+        startup: WorkbenchStartup,
     ) -> Self {
+        let WorkbenchStartup {
+            mut preferences,
+            notices: startup_notices,
+            pending_shortcut,
+            shortcut_links,
+            handoff_events,
+        } = startup;
         preferences.normalize();
         appearance::sync_system_appearance(window.appearance(), cx);
         let control_snapshot = control.snapshot();
@@ -350,6 +392,8 @@ impl Workbench {
         });
         let download_expected = cx
             .new(|cx| InputState::new(window, cx).placeholder("可选：官方校验页的 64 位 SHA-256"));
+        let apps_query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用名称或 bundle 标识"));
 
         let mut subscriptions = vec![cx.subscribe_in(
             &search,
@@ -391,6 +435,28 @@ impl Workbench {
                 cx.notify();
             },
         ));
+
+        // The app picker filters on every keystroke; without this the field would
+        // update its text but the row list would stay stale.
+        subscriptions.push(cx.subscribe_in(
+            &apps_query,
+            window,
+            |_this, _input, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+
+        // A wake can be lost while the process sleeps, the window is hidden or the
+        // desktop swallows a repaint. Activation is a real user event, so it is the
+        // cheapest honest catch-up: pull once, without stealing focus and without a
+        // timer. An idle, unfocused window stays completely quiet.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.pull_pending_handoff(cx);
+            }
+        }));
 
         let bounds_subscription = cx.observe_window_bounds(window, |this, window, _cx| {
             let bounds = window.bounds();
@@ -475,6 +541,13 @@ impl Workbench {
             download_dir,
             download_name,
             download_expected,
+            apps_query,
+            apps: apps::AppsPanel::default(),
+            shortcut_links,
+            pending_shortcut: pending_shortcut.map(apps::PendingHostShortcut::new),
+            handoff_events,
+            handoff_wait_active: false,
+            handoff_pull_in_flight: false,
             images: ImageLibraryState::default(),
             image_rebind_open: false,
             machines: Vec::new(),
@@ -567,6 +640,73 @@ impl Workbench {
         self.started = true;
         self.reload_machines(cx, None);
         self.start_control_poll(cx);
+        self.start_handoff_wait(cx);
+        // A request may already be queued from before the window existed (or from a
+        // wake that arrived while the view was being built); one pull at start is
+        // cheap and makes the banner appear on the first frame when that happens.
+        self.pull_pending_handoff(cx);
+    }
+
+    /// Wait for a hand-off queued by a second launch and show it.
+    ///
+    /// Why not a timer loop: the hand-off arrives while the window may be idle and
+    /// unfocused, and a foreground timer is only serviced when the app is already
+    /// busy. A native probe showed the request accepted (`已交给正在运行的管理器：
+    /// Safari`) with the banner never appearing and no pixel change for 12 s. The
+    /// manager now signals once per newly queued request, and this future parks on a
+    /// capacity-1 channel: no timer, no idle work, no frame while nothing arrives.
+    ///
+    /// The wake still carries no payload: the request is pulled from the backend
+    /// (the single authority) and the user still has to confirm it.
+    fn start_handoff_wait(&mut self, cx: &mut Context<Self>) {
+        if self.handoff_wait_active {
+            return;
+        }
+        self.handoff_wait_active = true;
+        let events = self.handoff_events.clone();
+        cx.spawn(async move |this, cx| {
+            while events.recv().await {
+                // Stop as soon as the view is gone instead of waking a dead entity.
+                if this
+                    .update(cx, |this, cx| this.pull_pending_handoff(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Take one queued request and show it, if no banner is already shown.
+    ///
+    /// One banner at a time is the user-facing rule; the manager queue keeps the
+    /// rest in order and the next pull happens right after the user confirms or
+    /// dismisses the current request (and on window activation, which covers a wake
+    /// lost while the process was sleeping).
+    fn pull_pending_handoff(&mut self, cx: &mut Context<Self>) {
+        if !handoff::should_pull(self.pending_shortcut.is_some(), self.handoff_pull_in_flight) {
+            return;
+        }
+        self.handoff_pull_in_flight = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let taken = cx
+                .background_spawn(
+                    async move { backend.apps_take_pending_shortcut().ok().flatten() },
+                )
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.handoff_pull_in_flight = false;
+                if let Some(shortcut) = taken
+                    && this.pending_shortcut.is_none()
+                {
+                    this.pending_shortcut = Some(apps::PendingHostShortcut::new(shortcut));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Keep the status bar in step with the control channel.
@@ -731,6 +871,10 @@ impl Workbench {
         self.rename = None;
         self.rename_error = None;
         self.image_rebind_open = false;
+        // The app snapshot belongs to one machine. Drop the panel state so the next
+        // render loads this machine's launcher instead of showing the previous
+        // one's entries while a request is in flight.
+        self.reset_apps_panel();
         if window.bounds().size.width < px(900.) {
             self.preferences.sidebar_collapsed = true;
             self.sidebar_restore_list_focus = false;
@@ -1867,6 +2011,10 @@ impl Render for Workbench {
     /// GPUI's render entry point delegates to the shell composition. Keeping the
     /// layout in one method makes it obvious that the root does not scroll.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Proxy windows are created here because a background callback has no
+        // `Window` to open one with. The queue is filled by the app section and by
+        // adapter-reported dialog records.
+        self.flush_app_proxy_windows(window, cx);
         self.render_shell(window, cx)
     }
 }
