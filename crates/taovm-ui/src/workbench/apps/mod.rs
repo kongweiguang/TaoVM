@@ -48,8 +48,8 @@ use taovm_application::app_shortcuts::{
 };
 use taovm_application::apps::{
     AppCapability, AppsMutation, AppsOpenResult, AppsOpenStep, AppsSnapshot, AppsSort,
-    AppsWindowInfo, AppsWindowKey, BundleId, CapabilityStatus, GroupKind, MAX_LAYOUT_ENTRIES,
-    OpenMode, StreamPhase, WindowRole,
+    AppsWindowInfo, AppsWindowInstance, AppsWindowKey, AppsWindowOwnerId, BundleId,
+    CapabilityStatus, GroupKind, MAX_LAYOUT_ENTRIES, OpenMode, StreamPhase, WindowRole,
 };
 use taovm_domain::{Machine, MachineId};
 
@@ -273,6 +273,7 @@ impl Default for AppsPanel {
             selected: Vec::new(),
             manage_open: false,
             windows: HashMap::new(),
+            reserved_owners: HashMap::new(),
             pending_windows: Vec::new(),
             pending_activate: Vec::new(),
             icons: HashMap::new(),
@@ -311,6 +312,9 @@ pub(super) struct AppsPanel {
     /// unique only inside one guest session, so a bare key would collide between
     /// two machines; each entry also keeps the creation session and guest identity.
     windows: HashMap<(MachineId, AppsWindowKey), HostWindowEntry>,
+    /// 工作台发起 Reattach 时先领取、待随后创建宿主窗口沿用的所有权。
+    /// 受控重附着与窗口创建因此共用同一份所有权，不会互相误判为新实例。
+    reserved_owners: HashMap<(MachineId, AppsWindowKey), AppsWindowOwnerId>,
     /// Main/dialog proxies that must be created on the next render, because a
     /// background callback has no `Window` to open one with.
     pending_windows: Vec<(MachineId, AppsWindowKey)>,
@@ -461,6 +465,8 @@ impl Workbench {
         match result {
             Ok(snapshot) => {
                 let snapshot_machine = snapshot.machine;
+                let snapshot_machine_generation = snapshot.machine_generation;
+                let snapshot_session_generation = snapshot.session_generation;
                 let snapshot_stamp = HostWindowStamp {
                     machine_generation: snapshot.machine_generation,
                     session_generation: snapshot.session_generation,
@@ -510,14 +516,13 @@ impl Workbench {
                     .collect();
                 for (key, entry) in stale {
                     self.apps.windows.remove(&key);
-                    let _ = entry
-                        .handle
-                        .update(cx, |_, window, _| window.remove_window());
-                    self.clear_host_window_record(
+                    self.retire_proxy_window(
                         key.0,
+                        key.1,
                         entry.machine_generation,
                         entry.session_generation,
-                        key.1,
+                        entry.handle,
+                        cx,
                     );
                 }
                 // 助手重连保留真实宿主窗口但推高会话代次：以每个存活条目自身的
@@ -574,6 +579,15 @@ impl Workbench {
                     && !self.apps.loading;
                 self.apps.snapshot = Some(snapshot);
                 self.apps.error = None;
+                // 面板快照也推进整台机器所有代理窗口的会话代次（含系统自动重连
+                // 后尚未自己刷新快照的窗口），使其后续关闭/输入/帧轮询使用新守护。
+                self.sync_proxy_session_generation(
+                    snapshot_machine,
+                    snapshot_machine_generation,
+                    snapshot_session_generation,
+                    None,
+                    cx,
+                );
                 for (machine, key) in survivors {
                     let _ = self.report_observed_host_window(
                         machine,
@@ -1008,7 +1022,28 @@ impl Workbench {
                 }
                 LocalOpenHostAction::Reattach => {
                     // 仅独立窗口模式：会话记录仍在但宿主窗口已消失时重新附着。
-                    reattach = Some(entry);
+                    // 先领取新所有权并作为随后新窗口的所有权，旧窗口的迟到回调
+                    // 与关闭会被唯一所有权表拒绝；受控 Reattach 也带同一所有权。
+                    let owner = AppsWindowOwnerId::generate();
+                    match self.backend.apps_claim_window_owner(entry.0, key, owner) {
+                        Ok(()) => {
+                            if let Some(info) = snapshot.window(key) {
+                                let expected = AppsWindowInstance::from_window_info(info);
+                                self.apps.reserved_owners.insert(entry, owner);
+                                reattach = Some((
+                                    entry.0,
+                                    key,
+                                    owner,
+                                    expected,
+                                    stamp.machine_generation,
+                                    stamp.session_generation,
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            self.apps.error = Some(error.into());
+                        }
+                    }
                 }
                 LocalOpenHostAction::CreateWindow => {
                     if !self.apps.pending_windows.contains(&entry) {
@@ -1032,11 +1067,16 @@ impl Workbench {
             );
         }
         self.show_toast(notice, ToastKind::Info, cx);
-        if let Some((machine, key)) = reattach {
-            self.dispatch_apps_command(
+        if let Some((machine, key, owner, expected, machine_generation, session_generation)) =
+            reattach
+        {
+            self.dispatch_reattach_command(
                 machine,
                 key,
-                taovm_application::apps::AppsWindowCommand::Reattach,
+                owner,
+                machine_generation,
+                session_generation,
+                expected,
                 true,
                 Some("窗口记录仍在，宿主窗口已关闭；正在重新附着".into()),
                 cx,
@@ -1044,14 +1084,16 @@ impl Workbench {
         }
     }
 
-    /// Dispatch one window command from the workbench (not the proxy window) and
-    /// optionally open the host window again when the record returns to a live
-    /// phase. Used for the reattach path where the host window vanished.
-    fn dispatch_apps_command(
+    /// 以作业领取的所有权派发受控 Reattach，成功后复用同一所有权创建新窗口。
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_reattach_command(
         &mut self,
         machine: MachineId,
         key: AppsWindowKey,
-        command: taovm_application::apps::AppsWindowCommand,
+        owner: AppsWindowOwnerId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        expected: AppsWindowInstance,
         open_after: bool,
         notice: Option<SharedString>,
         cx: &mut Context<Self>,
@@ -1060,7 +1102,16 @@ impl Workbench {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { backend.apps_window_command(machine, key, command) })
+                .background_spawn(async move {
+                    backend.apps_window_command_owned(
+                        machine,
+                        machine_generation,
+                        session_generation,
+                        owner,
+                        expected,
+                        taovm_application::apps::AppsWindowCommand::Reattach,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.apps_response_is_current(request) {
@@ -1081,12 +1132,17 @@ impl Workbench {
                             if !this.apps.pending_windows.contains(&entry) {
                                 this.apps.pending_windows.push(entry);
                             }
+                        } else if this.apps.reserved_owners.get(&(machine, key)) == Some(&owner) {
+                            this.apps.reserved_owners.remove(&(machine, key));
                         }
                         if let Some(notice) = notice {
                             this.show_toast(notice, ToastKind::Info, cx);
                         }
                     }
                     Err(error) => {
+                        if this.apps.reserved_owners.get(&(machine, key)) == Some(&owner) {
+                            this.apps.reserved_owners.remove(&(machine, key));
+                        }
                         this.apps.error = Some(error.into());
                     }
                 }
@@ -1174,6 +1230,38 @@ impl Workbench {
                 entry.session_generation,
                 key.1,
             );
+        }
+    }
+
+    /// 程序化销毁一条宿主代理窗口：同步撤销本地授权与展示记录，再把带原
+    /// 代次/实例身份的远程 Close 只异步派发一次。视图 owner 的幂等闸保证
+    /// 这里的按钮/钩子/程序化销毁与后续析构不会重复调用后端，也不阻塞 UI。
+    fn retire_proxy_window(
+        &mut self,
+        machine: MachineId,
+        key: AppsWindowKey,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if super::dialogs::window_exists(cx, handle) {
+            let closed = handle
+                .downcast::<proxy::AppsWindowView>()
+                .is_some_and(|view| {
+                    view.update(cx, |view, window, cx| {
+                        view.close_retaining(cx);
+                        window.remove_window();
+                    })
+                    .is_ok()
+                });
+            if closed {
+                return;
+            }
+        }
+        self.clear_host_window_record(machine, machine_generation, session_generation, key);
+        if super::dialogs::window_exists(cx, handle) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
 
@@ -1367,14 +1455,13 @@ impl Workbench {
         };
         if entry.machine_generation != machine_generation {
             if let Some(stale) = self.apps.windows.remove(&(machine, key)) {
-                let _ = stale
-                    .handle
-                    .update(cx, |_, window, _| window.remove_window());
-                self.clear_host_window_record(
+                self.retire_proxy_window(
                     machine,
+                    key,
                     stale.machine_generation,
                     stale.session_generation,
-                    key,
+                    stale.handle,
+                    cx,
                 );
             }
             return;
@@ -1397,6 +1484,53 @@ impl Workbench {
                 AppWindowOutcome::Presented,
                 cx,
             );
+        }
+        // 发起重连的代理窗口已刷新，但同机其他代理窗口可能还没轮询到快照；
+        // 同步推进它们的会话代次，随后关闭不会因旧代次被静默忽略而遗留流。
+        self.sync_proxy_session_generation(
+            machine,
+            machine_generation,
+            session_generation,
+            Some(key),
+            cx,
+        );
+    }
+
+    /// 把已确认的新会话代次同步到同机全部宿主条目与尚未更新的代理视图。
+    ///
+    /// 只在同引擎代次内单调推进；同步不会反向降低较新代次，也不触碰正在
+    /// 发出事件的源视图（避免重入更新）。
+    fn sync_proxy_session_generation(
+        &mut self,
+        machine: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        skip_key: Option<AppsWindowKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let handles: Vec<AnyWindowHandle> = self
+            .apps
+            .windows
+            .iter_mut()
+            .filter_map(|((entry_machine, key), entry)| {
+                if *entry_machine != machine || entry.machine_generation != machine_generation {
+                    return None;
+                }
+                if entry.session_generation < session_generation {
+                    entry.session_generation = session_generation;
+                }
+                if Some(*key) == skip_key {
+                    return None;
+                }
+                Some(entry.handle)
+            })
+            .collect();
+        for handle in handles {
+            if let Some(view) = handle.downcast::<proxy::AppsWindowView>() {
+                let _ = view.update(cx, |view, _, cx| {
+                    view.sync_session_generation(machine_generation, session_generation, cx);
+                });
+            }
         }
     }
 
@@ -1502,7 +1636,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let key = identity.key;
-        if let Some(existing) = self.apps.windows.get(&(machine, key)).cloned() {
+        let replacement = if let Some(existing) = self.apps.windows.get(&(machine, key)).cloned() {
             if super::dialogs::window_exists(cx, existing.handle)
                 && existing.matches_identity(stamp.machine_generation, identity)
             {
@@ -1516,17 +1650,32 @@ impl Workbench {
                 }
                 return;
             }
-            self.apps.windows.remove(&(machine, key));
-            if super::dialogs::window_exists(cx, existing.handle) {
-                let _ = existing
-                    .handle
-                    .update(cx, |_, window, _| window.remove_window());
+            Some(existing)
+        } else {
+            None
+        };
+        // 新建窗口优先沿用受控 Reattach 已领取的所有权；否则领取新令牌。
+        // 登记必须在回收旧窗口之前完成，旧视图的后台写回会被唯一表拒绝。
+        let owner = if let Some(owner) = self.apps.reserved_owners.remove(&(machine, key)) {
+            owner
+        } else {
+            let owner = AppsWindowOwnerId::generate();
+            if let Err(error) = self.backend.apps_claim_window_owner(machine, key, owner) {
+                self.apps.error = Some(error.into());
+                cx.notify();
+                return;
             }
-            self.clear_host_window_record(
+            owner
+        };
+        if let Some(existing) = replacement {
+            self.apps.windows.remove(&(machine, key));
+            self.retire_proxy_window(
                 machine,
+                key,
                 existing.machine_generation,
                 existing.session_generation,
-                key,
+                existing.handle,
+                cx,
             );
         }
         let machine_name = self
@@ -1552,6 +1701,9 @@ impl Workbench {
         options.focus = activate;
         let backend = self.backend.clone();
         let role = identity.role;
+        let stream_id = identity.stream_id;
+        let owner_pid = identity.owner_pid;
+        let bundle_id = identity.bundle_id.clone();
         let title_for_view: SharedString = title.clone().into();
         let machine_for_view: SharedString = machine_name.into();
         match gpui_kit::open_window(options, cx, move |window, cx| {
@@ -1566,6 +1718,10 @@ impl Workbench {
                         session_generation: stamp.session_generation,
                         machine_name: machine_for_view,
                         key,
+                        owner,
+                        stream_id,
+                        owner_pid,
+                        bundle_id,
                         title: title_for_view,
                         role,
                     },
@@ -1596,7 +1752,14 @@ impl Workbench {
                 );
                 if !accepted {
                     self.apps.windows.remove(&(machine, key));
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    self.retire_proxy_window(
+                        machine,
+                        key,
+                        stamp.machine_generation,
+                        stamp.session_generation,
+                        handle,
+                        cx,
+                    );
                     return;
                 }
                 // The proxy notifies after commands that change the session's
@@ -2732,6 +2895,7 @@ mod tests {
         let bundle = BundleId::parse("com.apple.Safari").unwrap();
         let info = AppsWindowInfo {
             key: 42,
+            stream_id: taovm_application::apps::StreamId::new(1).unwrap(),
             owner_pid: 900,
             bundle_id: bundle.clone(),
             display_name: Some("Safari".to_owned()),

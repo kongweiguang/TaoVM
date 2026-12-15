@@ -19,15 +19,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use uuid::Uuid;
 
 use taovm_application::{
-    CancelToken, GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus,
-    GuestConnection, GuestExecAuditEntry, GuestExecMode, GuestExecOutput, GuestExecOutputChunk,
-    GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
-    GuestFileEntry, GuestFileFailure, GuestFileListing, GuestFileMoveResult, GuestFilePending,
-    GuestFilePendingContext, GuestFileRead, GuestFileStatus, GuestFileUploadResult,
-    GuestFileWaitResource, GuestFileWriteResult, GuestImageStatus, GuestPairedIdentity,
-    GuestPairingCode, GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome,
-    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestTextStatus,
-    MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
+    CancelToken, GUEST_DROP_DIRECTORY_LABEL, GuestChannelError, GuestChannelFailure,
+    GuestChannelHost, GuestChannelStatus, GuestConnection, GuestDropFile, GuestDropPhase,
+    GuestDropPreview, GuestDropProgress, GuestDropRejected, GuestExecAuditEntry, GuestExecMode,
+    GuestExecOutput, GuestExecOutputChunk, GuestExecPhase, GuestExecRequest, GuestExecStatus,
+    GuestExecTerminal, GuestFileCompletion, GuestFileEntry, GuestFileFailure, GuestFileListing,
+    GuestFileMoveResult, GuestFilePending, GuestFilePendingContext, GuestFileRead, GuestFileStatus,
+    GuestFileUploadResult, GuestFileWaitResource, GuestFileWriteResult, GuestImageStatus,
+    GuestPairedIdentity, GuestPairingCode, GuestPairingWindow, GuestRefreshRequest,
+    GuestRevokeOutcome, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
+    GuestTextStatus, MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError,
+    ServiceErrorCode, guest_drop_message,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, GuestFamily, LifecycleState, MachineId, Timestamp,
@@ -1251,6 +1253,98 @@ impl GuestChannelHost for ManagerGuestHost {
     fn file_stop_client(&self, id: MachineId, client: Option<&str>) -> usize {
         self.service.file_stop_client(id.as_uuid(), client)
     }
+
+    /// 预检用户拖放的宿主普通文件；应用层随后补上机器名与目标展示名。
+    fn drop_prepare(
+        &self,
+        id: MachineId,
+        paths: &[String],
+    ) -> Result<GuestDropPreview, GuestChannelError> {
+        let job_id = Uuid::new_v4();
+        let parsed: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+        let preview = self
+            .service
+            .drop_prepare(id.as_uuid(), job_id, &parsed)
+            .map_err(channel_error)?;
+        let total_bytes = preview
+            .files
+            .iter()
+            .fold(0u64, |sum, file| sum.saturating_add(file.byte_len));
+        Ok(GuestDropPreview {
+            job_id: job_id.to_string(),
+            machine_id: id,
+            machine_name: String::new(),
+            directory_label: GUEST_DROP_DIRECTORY_LABEL.to_owned(),
+            files: preview
+                .files
+                .into_iter()
+                .map(|file| GuestDropFile {
+                    name: file.name,
+                    byte_len: file.byte_len,
+                })
+                .collect(),
+            rejected: preview
+                .rejected
+                .into_iter()
+                .map(|rejected| GuestDropRejected {
+                    message: guest_drop_message(&rejected.code),
+                    name: rejected.name,
+                    code: rejected.code,
+                })
+                .collect(),
+            total_bytes,
+        })
+    }
+
+    /// 确认开始时解析作业 UUID；非法标识在触达适配器前拒绝。
+    fn drop_confirm(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, GuestChannelError> {
+        let job_id = parse_drop_job(job_id)?;
+        let progress = self
+            .service
+            .drop_confirm(id.as_uuid(), job_id)
+            .map_err(channel_error)?;
+        Ok(guest_drop_progress(id, progress))
+    }
+
+    /// 读取拖放进度；终态由宿主服务保留直到界面关闭。
+    fn drop_progress(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, GuestChannelError> {
+        let job_id = parse_drop_job(job_id)?;
+        let progress = self
+            .service
+            .drop_progress(id.as_uuid(), job_id)
+            .map_err(channel_error)?;
+        Ok(guest_drop_progress(id, progress))
+    }
+
+    /// 取消拖放作业；返回取消后的终态进度。
+    fn drop_cancel(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, GuestChannelError> {
+        let job_id = parse_drop_job(job_id)?;
+        let progress = self
+            .service
+            .drop_cancel(id.as_uuid(), job_id)
+            .map_err(channel_error)?;
+        Ok(guest_drop_progress(id, progress))
+    }
+
+    /// 关闭终态进度条目；运行中作业由服务拒绝。
+    fn drop_dismiss(&self, id: MachineId, job_id: &str) -> Result<(), GuestChannelError> {
+        let job_id = parse_drop_job(job_id)?;
+        self.service
+            .drop_dismiss(id.as_uuid(), job_id)
+            .map_err(channel_error)
+    }
 }
 
 impl ManagerGuestHost {
@@ -1367,6 +1461,42 @@ pub(crate) fn product_exec_channel_policy() -> ExecPolicy {
         }
     }
     ExecPolicy::restricted(&programs)
+}
+
+/// 解析宿主进程内生成的拖放作业标识；非法字符串直接拒绝为输入错误。
+fn parse_drop_job(job_id: &str) -> Result<Uuid, GuestChannelError> {
+    Uuid::parse_str(job_id.trim())
+        .map_err(|_| GuestChannelError::new("invalid_input", "拖放作业标识必须是 UUID"))
+}
+
+/// 把宿主适配器的拖放进度换算成应用/DTO 视图；不包含路径、正文或摘要。
+fn guest_drop_progress(
+    id: MachineId,
+    progress: taovm_guest_host::HostDropProgress,
+) -> GuestDropProgress {
+    let message = progress.error.as_deref().map(guest_drop_message);
+    GuestDropProgress {
+        job_id: progress.job_id.to_string(),
+        machine_id: id,
+        machine_name: String::new(),
+        directory_label: GUEST_DROP_DIRECTORY_LABEL.to_owned(),
+        phase: match progress.phase {
+            taovm_guest_host::HostDropPhase::Queued => GuestDropPhase::Queued,
+            taovm_guest_host::HostDropPhase::Running => GuestDropPhase::Running,
+            taovm_guest_host::HostDropPhase::Completed => GuestDropPhase::Completed,
+            taovm_guest_host::HostDropPhase::Cancelled => GuestDropPhase::Cancelled,
+            taovm_guest_host::HostDropPhase::Failed => GuestDropPhase::Failed,
+        },
+        total_files: progress.total_files,
+        completed_files: progress.completed_files,
+        current_file: progress.current_file,
+        current_bytes_sent: progress.current_bytes_sent,
+        current_bytes_total: progress.current_bytes_total,
+        failed_file: progress.failed_file,
+        error: progress.error,
+        message,
+        cancelled: progress.cancelled,
+    }
 }
 
 /// 应用层请求 → 规则层请求；`request_id` 只接受 UUID（幂等键的线上形状）。

@@ -32,10 +32,12 @@ use guest_protocol::secure_store::SecureStore;
 use taovm_guest_exec::{ExecFence, GuestExecHost};
 use taovm_guest_files::{FileFence, GuestFileHost};
 use taovm_transfer::{
-    ClipboardDirection, SendOutcome, ServiceConfig, TransferLimits, TransferService,
+    ClipboardDirection, MountAccess, MountId, PathIdentity, SendOutcome, ServiceConfig,
+    TransferLimits, TransferService,
 };
 use taovm_transfer_session::{
-    GuestTransferSession, ImageSync, IntegrationError, TextSync, TextSyncBlocker, TextSyncError,
+    ClipboardReadiness, GuestTransferSession, ImageSync, IntegrationError, TextSync,
+    TextSyncBlocker, TextSyncError,
 };
 use uuid::Uuid;
 
@@ -185,6 +187,93 @@ struct AgentPlane {
     apps_config: Option<AppsConfig>,
     /// 可选的来宾文件配置；根在来宾本地授权，与文本/命令共用同一条会话。
     files_config: Option<FilesConfig>,
+    /// 可选的本机只读源目录（供既有共享取回/发送使用）。
+    source_root: Option<std::path::PathBuf>,
+    /// 用户显式配置的来宾可写下载目录；拖放上传的唯一目标。
+    download_root: Option<std::path::PathBuf>,
+}
+
+/// 期望保留/安装的一个来宾本地普通挂载（只存在宿主本机）。
+struct AgentMountSpec {
+    configured: std::path::PathBuf,
+    canonical: std::path::PathBuf,
+    access: MountAccess,
+    identity: PathIdentity,
+}
+
+/// 按当前配置协调同一来宾的普通挂载：未变化的根保留原 MountId 与目录身份，
+/// 只移除不再配置/权限变化/身份变化的旧挂载。
+///
+/// 为什么不能在每次重连时全部删除重建：P14 的共享文件恢复记录按 MountId
+/// 绑定，删除挂载会取消在途传输并清掉恢复暂存，导致断线续传永久丢失；保留
+/// 同身份挂载才能让新会话继续恢复。根链接检查在每次连接前重新执行，避免配置
+/// 目录在重连间隔内被换成符号链接/Windows junction。
+fn ensure_agent_mounts(
+    service: &mut TransferService,
+    host_machine: Uuid,
+    source_root: Option<&std::path::Path>,
+    download_root: Option<&std::path::Path>,
+) -> Result<Option<MountId>, ToolError> {
+    let mut desired = Vec::new();
+    for (root, access) in [
+        (source_root, MountAccess::ReadOnly),
+        (download_root, MountAccess::ReadWrite),
+    ] {
+        let Some(root) = root else {
+            continue;
+        };
+        crate::validate_guest_root_directory(root)?;
+        if access == MountAccess::ReadWrite {
+            crate::ensure_private_directory(root, false)?;
+        }
+        let canonical = std::fs::canonicalize(root)?;
+        let identity = PathIdentity::of_path(root)?;
+        desired.push(AgentMountSpec {
+            configured: root.to_path_buf(),
+            canonical,
+            access,
+            identity,
+        });
+    }
+    let existing: Vec<(MountId, std::path::PathBuf, MountAccess, PathIdentity)> = service
+        .mounts()
+        .filter(|mount| mount.remote_machine() == host_machine)
+        .map(|mount| {
+            (
+                mount.id(),
+                mount.root().to_path_buf(),
+                mount.access(),
+                mount.identity(),
+            )
+        })
+        .collect();
+    let mut kept: Vec<Option<MountId>> = vec![None; desired.len()];
+    for (mount_id, root, access, identity) in &existing {
+        if let Some(index) = desired.iter().position(|spec| {
+            spec.canonical == *root && spec.access == *access && spec.identity == *identity
+        }) {
+            kept[index] = Some(*mount_id);
+        }
+    }
+    for (mount_id, root, access, identity) in existing {
+        let retain = desired.iter().any(|spec| {
+            spec.canonical == root && spec.access == access && spec.identity == identity
+        });
+        if !retain {
+            service.remove_local_mount(mount_id)?;
+        }
+    }
+    let mut download_mount = None;
+    for (index, spec) in desired.iter().enumerate() {
+        let mount_id = match kept[index] {
+            Some(mount_id) => mount_id,
+            None => crate::add_mount(service, &spec.configured, host_machine, spec.access)?,
+        };
+        if spec.access == MountAccess::ReadWrite {
+            download_mount = Some(mount_id);
+        }
+    }
+    Ok(download_mount)
 }
 
 impl AgentPlane {
@@ -195,11 +284,23 @@ impl AgentPlane {
     fn new(
         config: &TextSyncConfig,
         staging_root: &std::path::Path,
+        source_root: Option<std::path::PathBuf>,
+        download_root: Option<std::path::PathBuf>,
         exec_config: Option<ExecConfig>,
         apps_config: Option<AppsConfig>,
         files_config: Option<FilesConfig>,
     ) -> Result<Self, ToolError> {
         crate::ensure_private_directory(staging_root, true)?;
+        // 与交互式计划相同：下载目录必须由用户显式给出且是真实私有目录；
+        // 后台代理绝不自动创建/猜测一个可写落点。先按配置路径本身拒绝链接/
+        // 重解析点，绝不先 canonicalize 再交给挂载层。
+        if let Some(root) = download_root.as_ref() {
+            crate::validate_guest_root_directory(root)?;
+            crate::ensure_private_directory(root, false)?;
+        }
+        if let Some(root) = source_root.as_ref() {
+            crate::validate_guest_root_directory(root)?;
+        }
         let service = TransferService::new(ServiceConfig {
             staging_root: staging_root.to_path_buf(),
             limits: TransferLimits::default(),
@@ -223,6 +324,8 @@ impl AgentPlane {
             exec_config,
             apps_config,
             files_config,
+            source_root,
+            download_root,
         })
     }
 }
@@ -403,12 +506,31 @@ fn run_with_parts_and_sink(
             action: "把 plan 留给交互式验收；后台入口只做持续文本互通",
         });
     }
-    let text_config = transfer.text_sync.clone().ok_or(ToolError::Mode {
-        code: "agent_text_sync_required",
-        message: "后台代理必须配置文本同步，否则无法恢复任何互通能力",
-        action: "在 transfer.text_sync 里给出适配器与方向；系统适配器未就绪时会报告 blocker",
-    })?;
-    if text_config.direction == ClipboardDirection::Off {
+    let text_configured = transfer.text_sync.is_some();
+    let text_config = match transfer.text_sync.clone() {
+        Some(config) => config,
+        // 只配置了下载/源目录时允许后台代理专门接收用户拖放上传：内部仍构造
+        // 一个方向关闭且不声明 clipboard_text 的内存文本协调器占位，剪贴板
+        // 路径保持未就绪，仅文件数据面可用。
+        None if transfer.download_root.is_some() || transfer.source_root.is_some() => {
+            TextSyncConfig {
+                adapter: TextAdapter::Memory,
+                direction: ClipboardDirection::Off,
+                readiness: ClipboardReadiness::Ready,
+                focused: true,
+                locked: false,
+                images: false,
+            }
+        }
+        None => {
+            return Err(ToolError::Mode {
+                code: "agent_text_sync_required",
+                message: "后台代理必须配置文本同步或可写 download_root，否则无法恢复任何互通能力",
+                action: "在 transfer.text_sync 里给出适配器与方向，或配置 download_root 用于接收拖放文件",
+            });
+        }
+    };
+    if text_configured && text_config.direction == ClipboardDirection::Off {
         return Err(ToolError::Mode {
             code: "agent_text_direction_off",
             message: "文本方向为关闭时后台代理没有可恢复的能力",
@@ -464,8 +586,17 @@ fn run_with_parts_and_sink(
     // 后台入口按配置声明最小可选能力：文本互通必需；只有显式开启图片且
     // 适配器就绪时才声明 clipboard_image 与底层 file_transfer；显式配置 exec
     // 时再声明 guest_exec（不配置就不声明，能力交集越小数据面暴露越少）。
-    let mut optional = vec![Capability::ClipboardText];
-    if transfer.text_sync.as_ref().is_some_and(|text| text.images)
+    let mut optional = Vec::new();
+    if text_configured {
+        optional.push(Capability::ClipboardText);
+    }
+    if !optional.contains(&Capability::FileTransfer) {
+        // 拖放上传共用现有 P13 分块文件面：只要显式配置了 transfer，就要声明
+        // file_transfer，否则宿主无法把用户拖入的文件传到 guest download_root。
+        optional.push(Capability::FileTransfer);
+    }
+    if text_configured
+        && transfer.text_sync.as_ref().is_some_and(|text| text.images)
         && crate::configured_image_adapter_ready(&transfer)
     {
         optional.extend([Capability::ClipboardImage, Capability::FileTransfer]);
@@ -513,6 +644,8 @@ fn run_with_parts_and_sink(
     let mut plane = AgentPlane::new(
         &text_config,
         &transfer.staging_root,
+        transfer.source_root.clone(),
+        transfer.download_root.clone(),
         config.exec.clone(),
         config.apps.clone(),
         config.files.clone(),
@@ -880,6 +1013,17 @@ fn run_attached(
             }));
         }
     }
+    // 把本机显式配置的目录登记为 P13 来宾挂载，再打开数据会话：source_root
+    // 只读，download_root 显式读写；宿主只会看到 UUID 与可写子集，看不到路径。
+    // 协调而非全删重建：同身份挂载保留原 MountId 以维持 P14 恢复暂存；
+    // 只清理不再配置/权限或身份变化的旧挂载，且每次重连重新校验根链接。
+    let host_machine = session.peer().machine_uuid;
+    let download_mount = ensure_agent_mounts(
+        &mut plane.service,
+        host_machine,
+        plane.source_root.as_deref(),
+        plane.download_root.as_deref(),
+    )?;
     let mut data = match GuestTransferSession::open(session, &mut plane.service) {
         Ok(data) => data,
         Err(error) => match error {
@@ -889,6 +1033,7 @@ fn run_attached(
             other => return Err(ToolError::Integration(other)),
         },
     };
+    data.set_download_mount(download_mount);
     let mut apps_relay =
         crate::attach_apps_relay(data.p12_mut(), plane.apps_config.as_ref(), false)?;
     let outcome = run_attached_inner(
@@ -1126,7 +1271,24 @@ fn run_attached_inner(
                     plane.reported_blocker = Some(blocker.code());
                 }
             }
+            // 文本未就绪/未协商时仍消费宿主动作：拖放文件不依赖剪贴板，
+            // 否则宿主的 FileOffer 会永远卡在队列里直到超时。
+            let drained = match data.receive_host_actions_synced_limited_with_image(
+                &mut plane.service,
+                &mut plane.sync,
+                plane.image_sync.as_mut(),
+                crate::HOST_ACTION_SLICE,
+            ) {
+                Ok(handled) => handled,
+                Err(error) => match handle_data_plane_error(error, healthy, plane)? {
+                    Some(end) => return Ok(end),
+                    None => 0,
+                },
+            };
             ticks = ticks.saturating_add(1);
+            if drained > 0 {
+                continue;
+            }
             thread::sleep(tick_sleep);
             continue;
         }
@@ -1523,6 +1685,91 @@ mod tests {
         config.transfer.as_mut().unwrap().text_sync = None;
         let error = run_with_stop(config, &AtomicBool::new(false)).unwrap_err();
         assert_eq!(error.code(), "agent_text_sync_required");
+    }
+
+    /// 重连协调挂载必须保留未变化根的 MountId（P14 恢复区按 MountId 绑定），
+    /// 只移除不再配置的旧挂载，不能每次重连全删重建。
+    #[test]
+    fn agent_mount_reconcile_preserves_unchanged_mount_ids() {
+        let base = tempfile::Builder::new()
+            .prefix("taovm-agent-mount-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let source = base.path().join("source");
+        let download = base.path().join("download");
+        let staging = base.path().join("staging");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&download).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&download, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut service = TransferService::new(ServiceConfig {
+            staging_root: staging,
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let host = Uuid::new_v4();
+        let first_download = ensure_agent_mounts(
+            &mut service,
+            host,
+            Some(source.as_path()),
+            Some(download.as_path()),
+        )
+        .unwrap()
+        .unwrap();
+        let first_ids: Vec<MountId> = service
+            .mounts()
+            .filter(|mount| mount.remote_machine() == host)
+            .map(|mount| mount.id())
+            .collect();
+        assert_eq!(first_ids.len(), 2);
+        let second_download = ensure_agent_mounts(
+            &mut service,
+            host,
+            Some(source.as_path()),
+            Some(download.as_path()),
+        )
+        .unwrap()
+        .unwrap();
+        let second_ids: Vec<MountId> = service
+            .mounts()
+            .filter(|mount| mount.remote_machine() == host)
+            .map(|mount| mount.id())
+            .collect();
+        assert_eq!(first_download, second_download);
+        assert_eq!(
+            first_ids, second_ids,
+            "unchanged mounts must keep their ids"
+        );
+        // 移除 source_root 配置只删除只读源挂载，当前下载挂载 id 保持不变。
+        let third_download =
+            ensure_agent_mounts(&mut service, host, None, Some(download.as_path()))
+                .unwrap()
+                .unwrap();
+        assert_eq!(third_download, first_download);
+        let remaining: Vec<MountId> = service
+            .mounts()
+            .filter(|mount| mount.remote_machine() == host)
+            .map(|mount| mount.id())
+            .collect();
+        assert_eq!(remaining, vec![first_download]);
+    }
+
+    /// 只配置可写 download_root 的后台代理也允许启动到配对检查：用于无文本
+    /// 能力的来宾接收用户拖放上传，不因缺少 text_sync 被误判为无能力。
+    #[test]
+    fn agent_accepts_download_root_without_text_sync() {
+        let mut config = agent_config();
+        let transfer = config.transfer.as_mut().unwrap();
+        transfer.text_sync = None;
+        transfer.download_root = Some(std::path::PathBuf::from("C:\\Temp\\taovm-download"));
+        assert!(config.transfer.as_ref().unwrap().text_sync.is_none());
+        let stop = run_with_stop(config, &AtomicBool::new(false)).unwrap();
+        assert_eq!(stop.event()["event"], "agent_pairing_required");
+        assert_eq!(stop.event()["code"], "guest_identity_missing");
     }
 
     /// 一次性数据面计划属于交互式验收；后台入口不得静默丢弃它。

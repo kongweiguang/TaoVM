@@ -15,6 +15,7 @@ mod apps;
 mod config;
 mod connection;
 mod dialogs;
+pub(crate) mod drop;
 pub mod handoff;
 pub(crate) mod images;
 mod installation;
@@ -434,6 +435,8 @@ pub struct Workbench {
     settings_entity: Option<Entity<crate::settings::SettingsView>>,
     /// P10 每台机器最多一个桌面观察窗口；关闭窗口不停止虚拟机。
     desktop_windows: HashMap<MachineId, AnyWindowHandle>,
+    /// 用户拖放上传到已认证来宾的面板状态；不持久化路径或授权。
+    guest_drop: drop::GuestDropUi,
     sidebar_drag: Option<SidebarDragStart>,
     /// 行拖拽的当前可视落点；为空表示没有正在预览的落点。
     sidebar_drop: Option<sidebar::SidebarDropTarget>,
@@ -804,6 +807,7 @@ impl Workbench {
             settings_window: None,
             settings_entity: None,
             desktop_windows: HashMap::new(),
+            guest_drop: drop::GuestDropUi::default(),
             sidebar_drag: None,
             sidebar_drop: None,
             context_menu: sidebar::ContextMenuSlot::default(),
@@ -1514,6 +1518,9 @@ impl Workbench {
             }
             return true;
         }
+        // 切换选中机器时先解绑上一台的拖放面板：未确认预览释放一次性授权，
+        // 运行中任务按旧目标取消，绝不会把文件改投给新选中的机器。
+        drop::detach_on_machine_change(self, Some(id), cx);
         self.selected = Some(id);
         self.preferences.last_selected = Some(id);
         self.config = None;
@@ -2374,6 +2381,7 @@ impl Workbench {
             crate::model::CloseDecision::Allow => {
                 // 关闭主窗口会退出应用；先让采样心跳在下一个检查点停下，并丢掉
                 // 只属于这个窗口的缓存，避免退出过程中再读一次进程表。
+                drop::release_on_exit(self, cx);
                 self.stop_metrics();
                 // Closing the main window quits the app. Stop a settings probe that
                 // may still be waiting on PowerShell or hashing files so quitting
@@ -2493,7 +2501,9 @@ impl Workbench {
                                                     });
                                                 }
                                                 // “放弃并退出”绕过了正常关窗路径，
-                                                // 必须同样停掉资源采样心跳并丢弃在途结果。
+                                                // 必须同样释放拖放 owner、停掉资源采样心跳并
+                                                // 丢弃在途结果，不能把清理绑在按钮回调上。
+                                                drop::release_on_exit(this, cx);
                                                 this.stop_metrics();
                                                 window.close_dialog(cx);
                                                 cx.quit();
@@ -2732,6 +2742,45 @@ impl Workbench {
             }
             RetryAction::SaveConfig => self.save_config(window, cx),
         }
+    }
+}
+
+impl Workbench {
+    /// 主窗口根级拖放入口；镜像库页面保留自己的导入拖放，不做来宾上传。
+    pub(super) fn on_guest_drop(&mut self, paths: &::gpui::ExternalPaths, cx: &mut Context<Self>) {
+        if self.page == WorkspacePage::Images {
+            return;
+        }
+        drop::handle_external_paths(self, paths, cx);
+    }
+}
+
+impl drop::GuestDropHost for Workbench {
+    /// 工作台把拖放面板状态放在视图内，关闭窗口即丢弃。
+    fn guest_drop_ui(&mut self) -> &mut drop::GuestDropUi {
+        &mut self.guest_drop
+    }
+
+    /// 只通过应用层后端访问拖放，不直接操作套接字或文件系统。
+    fn guest_drop_backend(&self) -> Arc<dyn WorkbenchBackend> {
+        self.backend.clone()
+    }
+
+    /// 目标固定为当前选中的机器；镜像页/未选择时不做来宾投放。
+    fn guest_drop_machine(&self) -> Option<(MachineId, String)> {
+        if self.page == WorkspacePage::Images {
+            return None;
+        }
+        let machine = self
+            .machines
+            .iter()
+            .find(|machine| Some(machine.id()) == self.selected)?;
+        Some((machine.id(), machine.name().as_str().to_owned()))
+    }
+
+    /// 结果只更新本窗口面板。
+    fn guest_drop_notify(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 }
 

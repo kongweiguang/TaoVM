@@ -13,11 +13,12 @@
 //! - 没有画面、通道断开、会话代次变化都显示原因与重试，不伪造“已就绪”。
 
 use crate::workbench::disabled_menu_item;
+use crate::workbench::drop::{self, GuestDropUi};
 use ::gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, FocusHandle, Focusable, ImageSource,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels, Render,
-    RenderImage, ScrollDelta, SharedString, Styled as _, StyledImage as _, Subscription, Window,
-    div, img, point, px, size,
+    AnyElement, App, AppContext as _, Bounds, Context, ExternalPaths, FocusHandle, Focusable,
+    ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels,
+    Render, RenderImage, ScrollDelta, SharedString, Styled as _, StyledImage as _, Subscription,
+    Window, div, img, point, px, size,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -79,6 +80,8 @@ pub struct DesktopView {
     status_generation: u64,
     frame_loop_started: bool,
     started: bool,
+    /// 桌面观察窗口的拖放上传面板；目标固定为本窗口对应的虚拟机。
+    guest_drop: GuestDropUi,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,6 +117,9 @@ impl DesktopView {
         window.on_window_should_close(cx, move |_window, cx| {
             if let Some(view) = weak.upgrade() {
                 view.update(cx, |this, cx| {
+                    // 关闭观察窗口必须同时解绑拖放：后端作业独立于窗口生命
+                    // 周期，不取消会继续向固定来宾写入或保留未确认源授权。
+                    drop::release_on_exit(this, cx);
                     this.detach_async(cx);
                 });
             }
@@ -149,6 +155,7 @@ impl DesktopView {
             status_generation: 0,
             frame_loop_started: false,
             started: false,
+            guest_drop: GuestDropUi::default(),
             _subscriptions: vec![activation],
         }
     }
@@ -178,8 +185,11 @@ impl DesktopView {
         .detach();
     }
 
-    /// 菜单“关闭窗口”：先异步 detach，再关闭原生窗口；与标题栏关闭同一语义。
-    fn close_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 菜单/页脚“关闭窗口”：先释放拖放作业与授权、异步 detach，再关闭原生
+    /// 窗口。`remove_window` 不经过 `on_window_should_close`，因此清理必须
+    /// 在这里显式执行，不能只依赖平台关闭钩子。
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        drop::release_on_exit(self, cx);
         self.detach_async(cx);
         window.remove_window();
     }
@@ -1266,6 +1276,28 @@ impl DesktopView {
     }
 }
 
+impl drop::GuestDropHost for DesktopView {
+    /// 窗口关闭即丢弃拖放面板与一次性源授权；运行中任务由宿主断开清理。
+    fn guest_drop_ui(&mut self) -> &mut GuestDropUi {
+        &mut self.guest_drop
+    }
+
+    /// 只通过应用层后端上传，不直接打开文件或网络。
+    fn guest_drop_backend(&self) -> Arc<dyn WorkbenchBackend> {
+        self.backend.clone()
+    }
+
+    /// 桌面窗口属于固定一台虚拟机，不随后续焦点改变目标。
+    fn guest_drop_machine(&self) -> Option<(MachineId, String)> {
+        Some((self.machine_id, self.machine_name.to_string()))
+    }
+
+    /// 进度/预览变化只通知本窗口重绘。
+    fn guest_drop_notify(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+}
+
 impl Focusable for DesktopView {
     /// 根焦点句柄用于 Canvas 键鼠交接；控件获得焦点时仍由控件处理按键。
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1278,10 +1310,15 @@ impl Render for DesktopView {
         let header = self.render_header(window, cx);
         let canvas = self.render_canvas(cx);
         let footer = self.render_footer(cx);
+        let guest_drop_panel = drop::render_guest_drop_panel(&self.guest_drop, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().background)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                drop::handle_external_paths(this, paths, cx)
+            }))
             .child(header)
+            .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .child(canvas)
             .child(footer)
     }

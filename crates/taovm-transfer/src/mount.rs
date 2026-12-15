@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::digest::{Digest, DigestHasher};
 use crate::error::TransferError;
-use crate::path::canonical_directory;
+use crate::limits::TransferLimits;
+use crate::path::{FileName, PathIdentity, canonical_directory, is_link_or_reparse};
 
 /// 最近待批准请求上限；防止调用方不断申请而不处理。
 const MAX_PENDING_APPROVALS: usize = 32;
@@ -505,6 +506,284 @@ impl MountRegistry {
     }
 }
 
+/// 一次性拖放源授权标识。
+///
+/// 该标识只存在于宿主进程内：它把用户刚刚拖入的宿主文件绑定到一次传输，
+/// 既不进入持久共享台账，也不会被序列化到任何来宾帧里。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DropFileId(Uuid);
+
+impl DropFileId {
+    /// 生成新的随机授权标识；只有服务内部能为一次拖放签发。
+    pub(crate) fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+
+    /// 读取底层 UUID，供宿主内部任务表关联。
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl fmt::Debug for DropFileId {
+    /// 只显示随机标识，不携带任何宿主路径。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "DropFileId({})", self.0)
+    }
+}
+
+/// 一次拖放源授权的公开描述；不包含宿主本地路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropFileGrant {
+    id: DropFileId,
+    machine: Uuid,
+    name: FileName,
+    byte_len: u64,
+}
+
+impl DropFileGrant {
+    /// 宿主内部关联一次传输的授权标识。
+    pub fn id(&self) -> DropFileId {
+        self.id
+    }
+
+    /// 该授权只允许发送给这台来宾。
+    pub fn machine(&self) -> Uuid {
+        self.machine
+    }
+
+    /// 经过跨平台名称校验的展示/落点名称。
+    pub fn name(&self) -> &FileName {
+        &self.name
+    }
+
+    /// 授权时确认的普通文件字节数。
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+}
+
+/// 拖放源校验失败原因。
+///
+/// 单独建枚举而不是复用泛化 I/O 错误：界面必须能明确告诉用户“目录不支持”、
+/// “符号链接/重解析点被拒绝”等具体原因，而不是统一显示读取失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropSourceError {
+    /// 路径不是绝对路径。
+    NotAbsolute,
+    /// 首版不支持目录拖放。
+    Directory,
+    /// 符号链接或 Windows 重解析点/目录联接。
+    LinkOrReparse,
+    /// 普通文件之外的对象（设备、管道等）。
+    NotRegularFile,
+    /// 多硬链接文件可能把内容带出授权范围。
+    HardLink,
+    /// 名称不是合法 UTF-8 或不满足跨平台单段名称限制。
+    InvalidName,
+    /// 超过单文件字节上限。
+    TooLarge { limit: u64 },
+    /// 读取元数据/打开文件失败。
+    Io { kind: std::io::ErrorKind },
+    /// 授权后文件被替换或大小变化。
+    FileChanged,
+}
+
+impl DropSourceError {
+    /// 稳定原因码；界面与测试只依赖该码，不解析底层错误文本。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotAbsolute => "drop_not_absolute",
+            Self::Directory => "drop_directory",
+            Self::LinkOrReparse => "drop_link_or_reparse",
+            Self::NotRegularFile => "drop_not_regular_file",
+            Self::HardLink => "drop_hard_link",
+            Self::InvalidName => "drop_invalid_name",
+            Self::TooLarge { .. } => "drop_too_large",
+            Self::Io { .. } => "drop_io_error",
+            Self::FileChanged => "drop_file_changed",
+        }
+    }
+
+    /// 稳定的英文原因，供日志/诊断使用；不包含宿主绝对路径。
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::NotAbsolute => "drop source path must be absolute",
+            Self::Directory => "directories are not supported by drag-drop upload",
+            Self::LinkOrReparse => "symbolic link or reparse point is not allowed",
+            Self::NotRegularFile => "drop source is not a regular file",
+            Self::HardLink => "hard-linked file is not allowed",
+            Self::InvalidName => "drop source file name is not valid",
+            Self::TooLarge { .. } => "drop source exceeds the file size limit",
+            Self::Io { .. } => "drop source could not be read",
+            Self::FileChanged => "drop source changed after authorization",
+        }
+    }
+}
+
+impl fmt::Display for DropSourceError {
+    /// 输出稳定码与原因，不把路径或文件内容带进日志。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code(), self.reason())
+    }
+}
+
+impl std::error::Error for DropSourceError {}
+
+/// 已通过校验的一次性拖放源；路径只在宿主本地保存。
+pub(crate) struct ValidatedDropSource {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: PathIdentity,
+    pub(crate) name: FileName,
+    pub(crate) byte_len: u64,
+}
+
+impl fmt::Debug for ValidatedDropSource {
+    /// 调试输出不包含宿主路径，只保留名称、大小与身份是否绑定。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ValidatedDropSource")
+            .field("name", &self.name.as_str())
+            .field("byte_len", &self.byte_len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 把系统错误收敛为不泄露路径的拖放源错误。
+fn io_drop_error(error: std::io::Error) -> DropSourceError {
+    DropSourceError::Io { kind: error.kind() }
+}
+
+/// 映射身份查询错误：链接/重解析点保留专门原因，其余按 I/O 处理。
+fn identity_drop_error(error: TransferError) -> DropSourceError {
+    match error {
+        TransferError::PathRejected { reason }
+            if reason.contains("symbolic link") || reason.contains("reparse") =>
+        {
+            DropSourceError::LinkOrReparse
+        }
+        TransferError::Io { kind } => DropSourceError::Io { kind },
+        _ => DropSourceError::FileChanged,
+    }
+}
+
+/// 打开宿主文件本身而不是链接目标。
+///
+/// Windows 通过 crate 内的窄句柄适配使用 `FILE_FLAG_OPEN_REPARSE_POINT`；
+/// Unix 在打开前用 `symlink_metadata` 拒绝链接，打开后再比较句柄与路径身份，
+/// 缩小检查与打开之间的替换窗口。
+fn open_drop_file(path: &Path) -> Result<std::fs::File, DropSourceError> {
+    #[cfg(windows)]
+    {
+        crate::win_file_identity::open_read_no_follow(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                DropSourceError::LinkOrReparse
+            } else if error.kind() == std::io::ErrorKind::InvalidInput {
+                DropSourceError::NotRegularFile
+            } else {
+                io_drop_error(error)
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path).map_err(io_drop_error)
+    }
+}
+
+/// 校验并打开一个只需要读取的拖放源。
+///
+/// 授权与真正发送前都调用这里：先看 `symlink_metadata`（不跟随链接）明确指出
+/// 目录/链接/特殊文件，再打开文件并比较路径与句柄身份；任何不一致都说明文件在
+/// 校验后被替换，拒绝继续发送。
+pub(crate) fn open_validated_drop_source(
+    path: &Path,
+) -> Result<(std::fs::File, PathIdentity, u64), DropSourceError> {
+    if !path.is_absolute() {
+        return Err(DropSourceError::NotAbsolute);
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(io_drop_error)?;
+    if is_link_or_reparse(&metadata) {
+        return Err(DropSourceError::LinkOrReparse);
+    }
+    if metadata.is_dir() {
+        return Err(DropSourceError::Directory);
+    }
+    if !metadata.is_file() {
+        return Err(DropSourceError::NotRegularFile);
+    }
+    let file = open_drop_file(path)?;
+    let opened_metadata = file.metadata().map_err(io_drop_error)?;
+    if !opened_metadata.is_file() {
+        return Err(DropSourceError::NotRegularFile);
+    }
+    let listed_identity = PathIdentity::of_path(path).map_err(identity_drop_error)?;
+    let opened_identity = PathIdentity::of_file(&file).map_err(identity_drop_error)?;
+    if listed_identity != opened_identity {
+        let current = std::fs::symlink_metadata(path).map_err(io_drop_error)?;
+        return Err(if is_link_or_reparse(&current) {
+            DropSourceError::LinkOrReparse
+        } else {
+            DropSourceError::FileChanged
+        });
+    }
+    crate::path::reject_hard_linked_file(&file).map_err(|error| match error {
+        TransferError::PathRejected { reason } if reason.contains("hard-linked") => {
+            DropSourceError::HardLink
+        }
+        other => identity_drop_error(other),
+    })?;
+    // 打开后再次确认路径仍指向同一真实文件，避免授权/发送读取到刚被换成链接的
+    // 另一个对象；这里仍与既有挂载传输保持同等级的 TOCTOU 边界。
+    let current = std::fs::symlink_metadata(path).map_err(io_drop_error)?;
+    if is_link_or_reparse(&current) {
+        return Err(DropSourceError::LinkOrReparse);
+    }
+    if PathIdentity::of_path(path).map_err(identity_drop_error)? != opened_identity {
+        return Err(DropSourceError::FileChanged);
+    }
+    Ok((file, opened_identity, opened_metadata.len()))
+}
+
+/// 校验一个宿主拖放源并返回一次性授权描述。
+///
+/// 只接受绝对路径的普通文件；目录、符号链接/重解析点、特殊文件、多硬链接、
+/// 非法跨平台名称与超限文件都在这里明确拒绝。桌面/Explorer 原生扩展不在本层。
+pub(crate) fn validate_drop_source(
+    path: &Path,
+    remote_machine: Uuid,
+    limits: &TransferLimits,
+) -> Result<(ValidatedDropSource, DropFileGrant), DropSourceError> {
+    if remote_machine.is_nil() {
+        return Err(DropSourceError::InvalidName);
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(DropSourceError::InvalidName)
+        .and_then(|name| FileName::parse(name).map_err(|_| DropSourceError::InvalidName))?;
+    let (_file, identity, byte_len) = open_validated_drop_source(path)?;
+    if byte_len > limits.max_file_bytes {
+        return Err(DropSourceError::TooLarge {
+            limit: limits.max_file_bytes,
+        });
+    }
+    let id = DropFileId::generate();
+    let grant = DropFileGrant {
+        id,
+        machine: remote_machine,
+        name: name.clone(),
+        byte_len,
+    };
+    let source = ValidatedDropSource {
+        path: path.to_path_buf(),
+        identity,
+        name,
+        byte_len,
+    };
+    Ok((source, grant))
+}
+
 /// 计算批准摘要。
 ///
 /// 每个字段带长度前缀，避免路径与 UUID 拼接产生歧义；摘要只用于证明批准
@@ -637,6 +916,117 @@ mod tests {
                 .confirm(other, UserConfirmation::approve(request))
                 .is_err()
         );
+    }
+
+    /// 拖放源只接受绝对路径普通文件；目录、符号链接/重解析点、硬链接与
+    /// 超限文件在授权阶段明确拒绝，不能混入后续传输流程。
+    #[test]
+    fn drop_source_validation_rejects_non_regular_and_unsafe_sources() {
+        let base = service_root();
+        let limits = TransferLimits::default();
+        let machine = Uuid::from_u128(7);
+        let file = base.path().join("正常 文件.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let (_source, grant) = validate_drop_source(&file, machine, &limits).unwrap();
+        assert_eq!(grant.name().as_str(), "正常 文件.txt");
+        assert_eq!(grant.byte_len(), 5);
+
+        let relative = Path::new("relative.txt");
+        assert_eq!(
+            validate_drop_source(relative, machine, &limits).unwrap_err(),
+            DropSourceError::NotAbsolute
+        );
+        let directory = base.path().join("目录");
+        std::fs::create_dir(&directory).unwrap();
+        assert_eq!(
+            validate_drop_source(&directory, machine, &limits).unwrap_err(),
+            DropSourceError::Directory
+        );
+        let link = base.path().join("链接.txt");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&file, &link).is_ok();
+        #[cfg(not(windows))]
+        let created = std::os::unix::fs::symlink(&file, &link).is_ok();
+        if created {
+            assert_eq!(
+                validate_drop_source(&link, machine, &limits).unwrap_err(),
+                DropSourceError::LinkOrReparse
+            );
+        }
+        let hard = base.path().join("硬链接.txt");
+        if std::fs::hard_link(&file, &hard).is_ok() {
+            assert_eq!(
+                validate_drop_source(&hard, machine, &limits).unwrap_err(),
+                DropSourceError::HardLink
+            );
+        }
+        let oversized = base.path().join("大文件.txt");
+        std::fs::write(&oversized, b"hello").unwrap();
+        let small = TransferLimits {
+            max_file_bytes: 3,
+            ..TransferLimits::default()
+        };
+        assert_eq!(
+            validate_drop_source(&oversized, machine, &small).unwrap_err(),
+            DropSourceError::TooLarge { limit: 3 }
+        );
+    }
+
+    /// 祖先目录是符号链接/重解析点时，即使末级是真实目录也必须拒绝挂载。
+    #[test]
+    fn ancestor_link_chain_is_rejected_for_mounts() {
+        let base = service_root();
+        let real_parent = base.path().join("real-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        let real_child = real_parent.join("download");
+        std::fs::create_dir(&real_child).unwrap();
+        let link_parent = base.path().join("link-parent");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_dir(&real_parent, &link_parent).is_ok();
+        #[cfg(not(windows))]
+        let created = std::os::unix::fs::symlink(&real_parent, &link_parent).is_ok();
+        if !created {
+            return;
+        }
+        let linked_child = link_parent.join("download");
+        assert!(crate::path::validate_real_directory_chain(&linked_child).is_err());
+        assert!(crate::path::canonical_directory(&linked_child).is_err());
+        // POSIX 尾部 `/` 或 `/.` 不得让 symlink_metadata 跟随末级链接绕过检查。
+        let trailing = PathBuf::from(format!("{}/", linked_child.display()));
+        let dot = PathBuf::from(format!("{}/.", linked_child.display()));
+        assert!(crate::path::validate_real_directory_chain(&trailing).is_err());
+        assert!(crate::path::validate_real_directory_chain(&dot).is_err());
+        let link_root_trailing = PathBuf::from(format!("{}/", link_parent.display()));
+        assert!(crate::path::canonical_directory(&link_root_trailing).is_err());
+        let link_root_dot = PathBuf::from(format!("{}/.", link_parent.display()));
+        assert!(crate::path::canonical_directory(&link_root_dot).is_err());
+        let staging = base.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let mut ledger = ApprovalLedger::new(std::fs::canonicalize(&staging).unwrap());
+        assert!(
+            ledger
+                .request(MountRequest::new(&linked_child, Uuid::from_u128(7)))
+                .is_err()
+        );
+    }
+
+    /// macOS 只放行固定系统根别名（/var、/tmp、/etc -> private/*）；用户链接
+    /// 仍由通用链检查拒绝，且尾部 `/` / `/.` 不改变判定。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_system_aliases_are_allowed_but_user_links_are_not() {
+        assert!(crate::path::validate_real_directory_chain(Path::new("/tmp")).is_ok());
+        if Path::new("/var/tmp").is_dir() {
+            assert!(crate::path::validate_real_directory_chain(Path::new("/var/tmp")).is_ok());
+        }
+        let base = service_root();
+        let real = base.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = base.path().join("user-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(crate::path::validate_real_directory_chain(&link).is_err());
+        let trailing = PathBuf::from(format!("{}/", link.display()));
+        assert!(crate::path::validate_real_directory_chain(&trailing).is_err());
     }
 
     /// 暂存区不能被挂载；父目录覆盖暂存区也必须拒绝。

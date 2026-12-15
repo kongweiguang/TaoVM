@@ -21,16 +21,18 @@ use crate::app_control::{
 use crate::app_shortcuts::{HostShortcut, HostShortcutExport, ShortcutDispatch};
 use crate::apps::{
     AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
-    AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
+    AppsWindowCommand, AppsWindowGuard, AppsWindowInstance, AppsWindowKey, AppsWindowOwnerId,
+    GroupKind, OpenMode,
 };
 use crate::cancel::CancelToken;
 use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
 use crate::guest::{
-    GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestChannelStatus, GuestExecAuditEntry,
-    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
-    GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileStatus,
-    GuestFileUploadResult, GuestFileWriteResult, GuestImageStatus, GuestInteropReadOnly,
-    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, GuestTextStatus,
+    GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestChannelStatus, GuestDropPreview,
+    GuestDropProgress, GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus,
+    GuestExecTerminal, GuestFileCompletion, GuestFileListing, GuestFileMoveResult,
+    GuestFilePending, GuestFileRead, GuestFileStatus, GuestFileUploadResult, GuestFileWriteResult,
+    GuestImageStatus, GuestInteropReadOnly, GuestInteropSnapshot, GuestPairingStarted,
+    GuestRevokeResult, GuestTextStatus,
 };
 use crate::host::{HostProbeRequest, HostReport};
 use crate::image::{
@@ -2274,6 +2276,57 @@ pub trait WorkbenchBackend: Send + Sync {
         Err(apps_not_supported())
     }
 
+    /// 按原引擎代次、会话代次与完整窗口实例身份受控关闭一个代理流。
+    ///
+    /// 合同：实现必须在释放输入或停止采集前核对原代次、所有权与实例身份；
+    /// 同一所有权在显式恢复后换 stream 仍由该窗口关闭，新所有权会拒绝旧窗口
+    /// 迟到的命令。界面在后台线程调用一次，不把阻塞等待放回主线程。
+    fn apps_claim_window_owner(
+        &self,
+        _id: MachineId,
+        _key: AppsWindowKey,
+        _owner: AppsWindowOwnerId,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// 按窗口所有权执行显式恢复类命令；旧所有权/旧实例不能作用于新窗口。
+    fn apps_window_command_owned(
+        &self,
+        _id: MachineId,
+        _machine_generation: Option<u64>,
+        _session_generation: u64,
+        _owner: AppsWindowOwnerId,
+        _expected: AppsWindowInstance,
+        _command: AppsWindowCommand,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 关闭命令始终携带原窗口所有权；旧窗口的命令不得误关同键新实例。
+    fn apps_close_window(
+        &self,
+        _id: MachineId,
+        _machine_generation: Option<u64>,
+        _session_generation: u64,
+        _owner: AppsWindowOwnerId,
+        _instance: AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 在窗口所有权内重连通道；旧窗口的迟到重连不影响同键新实例。
+    fn apps_reconnect_owned(
+        &self,
+        _id: MachineId,
+        _machine_generation: Option<u64>,
+        _session_generation: u64,
+        _owner: AppsWindowOwnerId,
+        _expected: AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        Err(apps_not_supported())
+    }
+
     /// 开始或完成通道重连。实现必须保留宿主窗口，且不得重启来宾应用。
     ///
     /// 合同：只有适配器完成助教握手后才能返回 `Ok`；适配器拒绝时返回错误并把
@@ -2293,6 +2346,21 @@ pub trait WorkbenchBackend: Send + Sync {
         Err(apps_not_supported())
     }
 
+    /// 受控尺寸上报：旧窗口或旧 stream 的迟到尺寸不得改写同键新窗口。
+    #[allow(clippy::too_many_arguments)]
+    fn apps_request_size_owned(
+        &self,
+        _id: MachineId,
+        _machine_generation: Option<u64>,
+        _session_generation: u64,
+        _owner: AppsWindowOwnerId,
+        _expected: AppsWindowInstance,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), ServiceError> {
+        Err(apps_not_supported())
+    }
+
     /// 为一个代理窗口轮询一帧已校验的画面。
     ///
     /// 合同：在后台执行器上运行；实现不得在适配器等待期间持有应用状态锁，否则同一
@@ -2309,6 +2377,18 @@ pub trait WorkbenchBackend: Send + Sync {
         Err(apps_not_supported())
     }
 
+    /// 受控帧轮询：携带原所有权与原 stream 守护，旧请求迟到失败/陈旧帧
+    /// 不得影响同键新窗口或系统重连后的新代次 stream。
+    fn apps_next_frame_owned(
+        &self,
+        _id: MachineId,
+        _guard: AppsWindowGuard,
+        _after_sequence: u64,
+        _timeout_millis: u64,
+    ) -> Result<AppsFramePoll, ServiceError> {
+        Err(apps_not_supported())
+    }
+
     /// 把一次输入事件转发给已获得焦点且已出首帧的代理窗口。
     ///
     /// 实现必须在适配器看到事件前重验能力、窗口代次与焦点门禁，并在失焦、关闭、
@@ -2317,6 +2397,19 @@ pub trait WorkbenchBackend: Send + Sync {
         &self,
         _id: MachineId,
         _key: AppsWindowKey,
+        _event: AppsInputEvent,
+    ) -> Result<(), ServiceError> {
+        Err(apps_not_supported())
+    }
+
+    /// 受控输入：旧窗口的迟到输入不得命中同键新窗口的新 stream。
+    fn apps_send_input_owned(
+        &self,
+        _id: MachineId,
+        _machine_generation: Option<u64>,
+        _session_generation: u64,
+        _owner: AppsWindowOwnerId,
+        _expected: AppsWindowInstance,
         _event: AppsInputEvent,
     ) -> Result<(), ServiceError> {
         Err(apps_not_supported())
@@ -2608,6 +2701,47 @@ pub trait WorkbenchBackend: Send + Sync {
     /// 停止某客户端（或全部）的活跃文件操作；不置接管态。
     fn guest_file_stop_client(&self, _owner: Option<&str>) -> usize {
         0
+    }
+
+    /// 预检一次宿主→来宾拖放上传：只校验普通文件并确认来宾公布了可写下载根。
+    fn guest_drop_prepare(
+        &self,
+        _id: MachineId,
+        _paths: Vec<String>,
+    ) -> Result<GuestDropPreview, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 确认并开始已预检的拖放作业。
+    fn guest_drop_confirm(
+        &self,
+        _id: MachineId,
+        _job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 读取拖放进度或终态。
+    fn guest_drop_progress(
+        &self,
+        _id: MachineId,
+        _job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 取消拖放作业并清理未提交暂存。
+    fn guest_drop_cancel(
+        &self,
+        _id: MachineId,
+        _job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        Err(file_backend_unavailable())
+    }
+
+    /// 关闭终态拖放进度面板。
+    fn guest_drop_dismiss(&self, _id: MachineId, _job_id: &str) -> Result<(), ServiceError> {
+        Err(file_backend_unavailable())
     }
 
     /// 独立的系统锁屏/解锁探测；返回状态是否变化，供界面刷新快照。

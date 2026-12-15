@@ -1116,6 +1116,143 @@ pub struct GuestFileMoveResult {
     pub overwritten: bool,
 }
 
+/// 来宾下载目录的展示名；不把来宾绝对路径暴露给宿主界面或通道。
+pub const GUEST_DROP_DIRECTORY_LABEL: &str = "下载目录";
+
+/// 预检通过的一个普通文件（只含名称与大小，不含宿主路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GuestDropFile {
+    /// 单段文件名。
+    pub name: String,
+    /// 普通文件字节数。
+    pub byte_len: u64,
+}
+
+/// 预检明确拒绝的一个拖入项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GuestDropRejected {
+    /// 展示名（不含宿主路径）。
+    pub name: String,
+    /// 稳定原因码。
+    pub code: String,
+    /// 面向用户的中文原因。
+    pub message: String,
+}
+
+/// 拖放预检结果：界面在真正发送前展示目标机器、目标目录与已有拒绝原因。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GuestDropPreview {
+    /// 本次预检作业标识。
+    pub job_id: String,
+    /// 目标机器标识。
+    pub machine_id: MachineId,
+    /// 目标机器名称。
+    pub machine_name: String,
+    /// 来宾已授权下载目录的展示名（不暴露来宾绝对路径）。
+    pub directory_label: String,
+    /// 可发送的普通文件。
+    pub files: Vec<GuestDropFile>,
+    /// 明确拒绝的项与中文原因。
+    pub rejected: Vec<GuestDropRejected>,
+    /// 可发送文件总字节数。
+    pub total_bytes: u64,
+}
+
+/// 拖放作业阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestDropPhase {
+    /// 等待用户确认。
+    Queued,
+    /// 正在分块发送。
+    Running,
+    /// 全部提交成功。
+    Completed,
+    /// 用户取消或切焦点/断开清理。
+    Cancelled,
+    /// 被拒绝或失败；原因在 progress.error。
+    Failed,
+}
+
+/// 拖放上传进度与结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GuestDropProgress {
+    /// 作业标识。
+    pub job_id: String,
+    /// 目标机器。
+    pub machine_id: MachineId,
+    /// 目标机器名称。
+    pub machine_name: String,
+    /// 来宾下载目录展示名。
+    pub directory_label: String,
+    /// 当前阶段。
+    pub phase: GuestDropPhase,
+    /// 文件总数。
+    pub total_files: usize,
+    /// 已提交文件数。
+    pub completed_files: usize,
+    /// 当前文件名。
+    pub current_file: Option<String>,
+    /// 当前文件已发送字节数。
+    pub current_bytes_sent: u64,
+    /// 当前文件总字节数。
+    pub current_bytes_total: u64,
+    /// 失败文件名（若有）。
+    pub failed_file: Option<String>,
+    /// 稳定原因码（若有）。
+    pub error: Option<String>,
+    /// 面向用户的中文失败原因（若有）。
+    pub message: Option<String>,
+    /// 是否被取消/清理中止。
+    pub cancelled: bool,
+}
+
+/// 把拖放/传输稳定原因码翻成面向用户的中文说明。
+///
+/// 界面不解析内部错误文本；未知码保留原因码本体，便于诊断且不伪造失败。
+pub fn guest_drop_message(code: &str) -> String {
+    match code {
+        "drop_not_absolute" => "只支持本地绝对路径文件".to_owned(),
+        "drop_directory" => "首版不支持拖放文件夹；请拖入普通文件".to_owned(),
+        "drop_link_or_reparse" => "符号链接或 Windows 重解析点不能拖入".to_owned(),
+        "drop_not_regular_file" => "只能拖入普通文件".to_owned(),
+        "drop_hard_link" => "拒绝硬链接文件，避免把范围外内容带入".to_owned(),
+        "drop_invalid_name" => "文件名不符合跨平台命名限制".to_owned(),
+        "drop_too_large" | "limit_exceeded" => "文件超过大小上限".to_owned(),
+        "drop_io_error" => "无法读取该文件".to_owned(),
+        "drop_file_changed" => "文件在发送前发生变化，请重新拖入".to_owned(),
+        "drop_not_connected" => "来宾尚未连接已配对 Tools".to_owned(),
+        "drop_capability_missing" | "unsupported_capability" => "双方未协商文件传输能力".to_owned(),
+        "drop_no_download_mount" => {
+            "来宾没有公布可写的下载挂载；请在来宾 Tools 配置可写的 download_root".to_owned()
+        }
+        "drop_download_mount_read_only" => "来宾公布的下载挂载是只读的，传输前已拒绝".to_owned(),
+        "drop_download_mount_ambiguous" => "来宾公布了多个可写挂载且未指定当前下载目录".to_owned(),
+        "drop_download_mount_changed" => "来宾当前下载挂载已变化，请重新连接或重新拖入".to_owned(),
+        "outcome_unknown" => {
+            "最终提交结果不确定：文件可能已写入来宾下载目录，请先确认后再重试".to_owned()
+        }
+        "session_closed_partial" => {
+            "连接已断开：已提交的前缀文件保留在来宾下载目录，其余未完成并已清理".to_owned()
+        }
+        "already_exists" | "drop_already_exists" => {
+            "来宾下载目录已有同名文件，默认不覆盖".to_owned()
+        }
+        "access_denied" | "drop_access_denied" => "来宾拒绝写入目标下载目录".to_owned(),
+        "digest_mismatch" => "摘要核对失败，未提交目标文件".to_owned(),
+        "session_closed" | "drop_not_found" => "连接已断开，未提交的半成品已清理".to_owned(),
+        "focus_lost" => "窗口失焦或已切换到其它虚拟机，上传已取消".to_owned(),
+        "suspended" => "虚拟机已暂停，上传已取消".to_owned(),
+        "cancelled" => "已取消上传".to_owned(),
+        "drop_rejected" => "来宾拒绝本次拖放上传".to_owned(),
+        other => format!("传输被拒绝（{other}）"),
+    }
+}
+
 /// 票面携带的不透明等待资源（进程内 Any，不进入协议）。
 ///
 /// 应用层不依赖 guest-host，因此用类型擦除资源让装配层把实际持有原操作身份与
@@ -1735,6 +1872,65 @@ pub trait GuestChannelHost: Send + Sync {
     /// 停止某客户端的活跃文件操作（撤销/禁用/关停）；不置接管态。
     fn file_stop_client(&self, _id: MachineId, _client: Option<&str>) -> usize {
         0
+    }
+
+    /// 预检用户拖放的宿主文件，绑定目标来宾已公布的可写下载挂载。
+    ///
+    /// 与 `file_*` 不同，拖放是用户显式动作，不经过 AI 控制面策略；实现只
+    /// 应调用专用拖放口，不得自动授权宿主共享目录。
+    fn drop_prepare(
+        &self,
+        _id: MachineId,
+        _paths: &[String],
+    ) -> Result<GuestDropPreview, GuestChannelError> {
+        Err(GuestChannelError::new(
+            "drop_not_supported",
+            "该宿主适配器没有接入拖放上传",
+        ))
+    }
+
+    /// 确认并开始已预检的拖放作业；返回当前进度。
+    fn drop_confirm(
+        &self,
+        _id: MachineId,
+        _job_id: &str,
+    ) -> Result<GuestDropProgress, GuestChannelError> {
+        Err(GuestChannelError::new(
+            "drop_not_supported",
+            "该宿主适配器没有接入拖放上传",
+        ))
+    }
+
+    /// 读取拖放进度或终态。
+    fn drop_progress(
+        &self,
+        _id: MachineId,
+        _job_id: &str,
+    ) -> Result<GuestDropProgress, GuestChannelError> {
+        Err(GuestChannelError::new(
+            "drop_not_supported",
+            "该宿主适配器没有接入拖放上传",
+        ))
+    }
+
+    /// 取消拖放作业并请求来宾清理未提交暂存。
+    fn drop_cancel(
+        &self,
+        _id: MachineId,
+        _job_id: &str,
+    ) -> Result<GuestDropProgress, GuestChannelError> {
+        Err(GuestChannelError::new(
+            "drop_not_supported",
+            "该宿主适配器没有接入拖放上传",
+        ))
+    }
+
+    /// 释放终态进度条目。
+    fn drop_dismiss(&self, _id: MachineId, _job_id: &str) -> Result<(), GuestChannelError> {
+        Err(GuestChannelError::new(
+            "drop_not_supported",
+            "该宿主适配器没有接入拖放上传",
+        ))
     }
 }
 
@@ -3209,6 +3405,96 @@ impl GuestInteropService {
             .sum()
     }
 
+    /// 预检一次用户拖放：校验宿主普通文件并确认来宾公布了可写下载挂载。
+    ///
+    /// 走专用拖放入口，不经过 AI 控制面策略，也不创建宿主共享挂载；返回值
+    /// 只含文件名/大小与目标展示名，宿主路径留在进程内。
+    pub fn drop_prepare(
+        &self,
+        id: MachineId,
+        paths: &[String],
+    ) -> Result<GuestDropPreview, ServiceError> {
+        let machine = self.require_file_machine(id)?;
+        let mut preview = self
+            .channels
+            .drop_prepare(id, paths)
+            .map_err(map_channel_error)?;
+        preview.machine_id = id;
+        preview.machine_name = machine.name().as_str().to_owned();
+        preview.directory_label = GUEST_DROP_DIRECTORY_LABEL.to_owned();
+        for rejected in &mut preview.rejected {
+            rejected.message = guest_drop_message(&rejected.code);
+        }
+        preview.total_bytes = preview
+            .files
+            .iter()
+            .fold(0u64, |sum, file| sum.saturating_add(file.byte_len));
+        Ok(preview)
+    }
+
+    /// 用户确认后开始拖放作业；返回起始进度。
+    pub fn drop_confirm(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        let machine = self.require_file_machine(id)?;
+        let mut progress = self
+            .channels
+            .drop_confirm(id, job_id)
+            .map_err(map_channel_error)?;
+        self.fill_drop_progress(&machine, &mut progress);
+        Ok(progress)
+    }
+
+    /// 读取拖放进度；即使机器已停止也允许读回终态原因。
+    pub fn drop_progress(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        let machine = self.machine(id)?;
+        let mut progress = self
+            .channels
+            .drop_progress(id, job_id)
+            .map_err(map_channel_error)?;
+        self.fill_drop_progress(&machine, &mut progress);
+        Ok(progress)
+    }
+
+    /// 取消拖放作业；连接已断时仍返回终态或明确断开原因。
+    pub fn drop_cancel(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        let machine = self.machine(id)?;
+        let mut progress = self
+            .channels
+            .drop_cancel(id, job_id)
+            .map_err(map_channel_error)?;
+        self.fill_drop_progress(&machine, &mut progress);
+        Ok(progress)
+    }
+
+    /// 关闭终态进度面板；运行中作业由适配器拒绝，必须先取消。
+    pub fn drop_dismiss(&self, id: MachineId, job_id: &str) -> Result<(), ServiceError> {
+        let _ = self.machine(id)?;
+        self.channels
+            .drop_dismiss(id, job_id)
+            .map_err(map_channel_error)
+    }
+
+    /// 统一补齐目标名称与中文错误说明，避免每个适配器重复拼 UI 文案。
+    fn fill_drop_progress(&self, machine: &Machine, progress: &mut GuestDropProgress) {
+        progress.machine_id = machine.id();
+        progress.machine_name = machine.name().as_str().to_owned();
+        progress.directory_label = GUEST_DROP_DIRECTORY_LABEL.to_owned();
+        if let Some(code) = progress.error.clone() {
+            progress.message = Some(guest_drop_message(&code));
+        }
+    }
+
     /// 来宾命令类用例的共同前置：Tools 启用、虚拟机在运行/暂停且会话已确认。
     ///
     /// 与文本发送同一套门槛；不复用 `require_credential`（那是配对/运行秘密
@@ -3600,7 +3886,16 @@ fn map_channel_error(error: GuestChannelError) -> ServiceError {
         | "exec_not_enabled"
         | "exec_not_connected"
         | "file_not_enabled"
-        | "file_not_connected" => ServiceErrorCode::GuestChannelUnavailable,
+        | "file_not_connected"
+        | "drop_not_connected"
+        | "drop_capability_missing"
+        | "drop_not_supported" => ServiceErrorCode::GuestChannelUnavailable,
+        "drop_not_found" => ServiceErrorCode::InvalidState,
+        "drop_no_download_mount"
+        | "drop_download_mount_read_only"
+        | "drop_download_mount_ambiguous"
+        | "drop_download_mount_changed"
+        | "drop_rejected" => ServiceErrorCode::InvalidRequest,
         // 文件请求级取消/撤销保持 CANCELLED；已派发目标变更结果不确定映射为
         // 不可盲目重试的状态错误，消息仍保留具体 file_* 原因码。
         "file_rejected" if error.message().contains("file_cancelled") => {
@@ -5865,6 +6160,31 @@ mod tests {
         assert!(rendered.contains("redacted"));
         assert!(!rendered.contains("42"));
         assert!(GuestRunCredential::new(0, [0u8; 32]).is_none());
+    }
+
+    /// 拖放原因的稳定映射：目录/链接/目标缺失/只读/同名都有明确中文说明；
+    /// 未接入拖放口的替身后端返回可分类的通道错误而不是假成功。
+    #[test]
+    fn drop_messages_and_default_port_fail_closed() {
+        for (code, needle) in [
+            ("drop_directory", "文件夹"),
+            ("drop_link_or_reparse", "重解析点"),
+            ("drop_no_download_mount", "download_root"),
+            ("drop_download_mount_read_only", "只读"),
+            ("already_exists", "不覆盖"),
+            ("session_closed", "清理"),
+        ] {
+            let message = guest_drop_message(code);
+            assert!(message.contains(needle), "{code}: {message}");
+        }
+        let machine = running_machine();
+        let id = machine.id();
+        let (service, _, _host, _) = service(machine, available());
+        let error = service
+            .drop_prepare(id, &["/tmp/not-used".to_owned()])
+            .unwrap_err();
+        assert_eq!(error.code(), ServiceErrorCode::GuestChannelUnavailable);
+        assert!(error.message().contains("drop_not_supported"));
     }
 
     /// 文件端口默认拒绝明确返回 `file_not_enabled`，匿名写请求在应用层拒绝。

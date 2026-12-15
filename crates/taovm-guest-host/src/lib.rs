@@ -151,6 +151,10 @@ pub use taovm_guest_files::{
     FileFence, FileOperationState, FileOperationView, FilePoll, FileRequest,
     FileResult as FileOutcome,
 };
+pub use taovm_transfer_session::{
+    DROP_DIRECTORY_LABEL, HostDropFile, HostDropPhase, HostDropPreview, HostDropProgress,
+    HostDropRejected,
+};
 
 /// 监听准入：限制 TLS 完成前的并发连接数与线程数。
 ///
@@ -2625,6 +2629,158 @@ impl GuestChannelService {
                 last_error: None,
             },
         }
+    }
+
+    /// 取当前机器的文本/文件数据面；拖放只走已认证 P13 会话，不新建监听或共享。
+    fn drop_data_plane(
+        &self,
+        machine: Uuid,
+    ) -> Result<Arc<Mutex<HostTransferState>>, GuestHostError> {
+        let channels = lock(&self.channels);
+        let channel = channels.get(&machine).ok_or_else(|| {
+            GuestHostError::new("drop_not_connected", "来宾尚未连接已配对 Tools")
+                .with_hint("启动虚拟机并在来宾中运行已配对的 TaoVM Tools 后重试")
+        })?;
+        channel.data.clone().ok_or_else(|| {
+            GuestHostError::new("drop_capability_missing", "数据通道未启用文件传输能力")
+                .with_hint("宿主启用共享/文件数据面并确认来宾 Tools 已配置 transfer")
+        })
+    }
+
+    /// 预检用户拖放的宿主文件并绑定来宾已公布的可写下载挂载。
+    ///
+    /// 这里只签发一次性源授权与返回预览，不启动传输；目录/链接/只读目标
+    /// 都会在真正发送前得到稳定原因。宿主路径不会进入任何通道帧。
+    pub fn drop_prepare(
+        &self,
+        machine: Uuid,
+        job_id: Uuid,
+        paths: &[std::path::PathBuf],
+    ) -> Result<HostDropPreview, GuestHostError> {
+        let data = self.drop_data_plane(machine)?;
+        let mut state = lock(&data);
+        state
+            .prepare_host_drop(job_id, machine, paths)
+            .map_err(|error| {
+                let reason = match &error {
+                    taovm_transfer::TransferError::AccessDenied { reason } => *reason,
+                    _ => "",
+                };
+                if reason.contains("not connected") {
+                    GuestHostError::new("drop_not_connected", "来宾尚未连接已配对 Tools")
+                } else if reason.contains("no published writable") {
+                    GuestHostError::new("drop_no_download_mount", "来宾没有公布可写的下载挂载")
+                        .with_hint(
+                            "在来宾 Tools 的 transfer 配置中提供可写 download_root 并重新连接",
+                        )
+                } else if reason.contains("read-only") {
+                    GuestHostError::new(
+                        "drop_download_mount_read_only",
+                        "来宾公布的下载挂载是只读的，已拒绝传输",
+                    )
+                    .with_hint("来宾需要显式提供可写 download_root，而不是只读共享目录")
+                } else if reason.contains("ambiguous") {
+                    GuestHostError::new(
+                        "drop_download_mount_ambiguous",
+                        "来宾公布了多个可写挂载且未指定当前下载目录",
+                    )
+                    .with_hint("在来宾 Tools 中显式指定唯一的 download_root 后重新连接")
+                } else if reason.contains("changed") || reason.contains("no longer available") {
+                    GuestHostError::new(
+                        "drop_download_mount_changed",
+                        "来宾当前下载挂载已变化，请重新连接或重新拖入",
+                    )
+                    .with_hint("来宾 Tools 的 download_root 可能已替换，请重新连接后重试")
+                } else if matches!(
+                    error,
+                    taovm_transfer::TransferError::UnsupportedCapability { .. }
+                ) {
+                    GuestHostError::new("drop_capability_missing", "双方未协商文件传输能力")
+                        .with_hint("确认宿主与来宾 Tools 都启用了 transfer/file_transfer")
+                } else {
+                    GuestHostError::new("drop_rejected", error.code())
+                }
+            })
+    }
+
+    /// 用户确认后开始拖放上传；不等待传输完成，后续由来宾 Poll 驱动。
+    pub fn drop_confirm(
+        &self,
+        machine: Uuid,
+        job_id: Uuid,
+    ) -> Result<HostDropProgress, GuestHostError> {
+        let data = self.drop_data_plane(machine)?;
+        let mut state = lock(&data);
+        state
+            .confirm_host_drop(job_id)
+            .map_err(|error| match error {
+                taovm_transfer::TransferError::TransferNotFound { .. } => {
+                    GuestHostError::new("drop_not_found", "拖放作业不存在或已结束")
+                }
+                taovm_transfer::TransferError::AccessDenied { reason }
+                    if reason.contains("read-only") =>
+                {
+                    GuestHostError::new(
+                        "drop_download_mount_read_only",
+                        "来宾公布的下载挂载是只读的，已拒绝传输",
+                    )
+                }
+                taovm_transfer::TransferError::AccessDenied { reason }
+                    if reason.contains("ambiguous") =>
+                {
+                    GuestHostError::new(
+                        "drop_download_mount_ambiguous",
+                        "来宾公布了多个可写挂载且未指定当前下载目录",
+                    )
+                }
+                taovm_transfer::TransferError::AccessDenied { reason }
+                    if reason.contains("changed") || reason.contains("no longer available") =>
+                {
+                    GuestHostError::new(
+                        "drop_download_mount_changed",
+                        "来宾当前下载挂载已变化，请重新连接或重新拖入",
+                    )
+                }
+                taovm_transfer::TransferError::AccessDenied { .. } => {
+                    GuestHostError::new("drop_no_download_mount", "来宾没有公布可写的下载挂载")
+                }
+                other => GuestHostError::new("drop_rejected", other.code()),
+            })
+    }
+
+    /// 读取拖放进度或终态；供界面轮询，不改变状态。
+    pub fn drop_progress(
+        &self,
+        machine: Uuid,
+        job_id: Uuid,
+    ) -> Result<HostDropProgress, GuestHostError> {
+        let data = self.drop_data_plane(machine)?;
+        let state = lock(&data);
+        state
+            .host_drop_progress(job_id)
+            .ok_or_else(|| GuestHostError::new("drop_not_found", "拖放作业不存在或已结束"))
+    }
+
+    /// 取消拖放作业并通知来宾清理当前入站暂存。
+    pub fn drop_cancel(
+        &self,
+        machine: Uuid,
+        job_id: Uuid,
+    ) -> Result<HostDropProgress, GuestHostError> {
+        let data = self.drop_data_plane(machine)?;
+        let mut state = lock(&data);
+        state
+            .cancel_host_drop(job_id)
+            .ok_or_else(|| GuestHostError::new("drop_not_found", "拖放作业不存在或已结束"))
+    }
+
+    /// 界面关闭终态进度条目；运行中作业必须先取消。
+    pub fn drop_dismiss(&self, machine: Uuid, job_id: Uuid) -> Result<(), GuestHostError> {
+        let data = self.drop_data_plane(machine)?;
+        let mut state = lock(&data);
+        state
+            .dismiss_host_drop(job_id)
+            .map_err(|error| GuestHostError::new("drop_rejected", error.code()))
     }
 
     /// 取文件面；未配置/未连接给出可区分阻断。

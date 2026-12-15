@@ -277,6 +277,48 @@ let handled = transfer.receive_host_actions(&mut service, &mut sink)?;
 恢复验收；正常发送省略该字段。`SendImage` 先校验有界 PNG，再经显式图片协调器
 （若配置）发送。
 
+### 4.2 宿主拖放上传（P13/P14）
+
+- 宿主 UI 通过 `WorkbenchBackend::guest_drop_prepare/confirm/progress/cancel/dismiss`
+  进入专用拖放口，不经过 AI 控制面的 `ControlPolicy`/客户端授权，也不会自动
+  确认宿主共享挂载。后端由 `GuestChannelService::drop_*` 实现，只操作已认证
+  P13 会话内存状态。
+- 预检先检查会话/能力/来宾已公布可写挂载（`GuestAck::Mounts.writable`），再
+  逐个校验宿主普通文件并签发一次性源授权；目录/链接/重解析点/硬链接/超限
+  文件返回稳定码 `drop_*`，界面翻成中文原因。
+- 确认后作业按 FIFO 逐文件生成 `FileOffer`（`recoverable=false`，仅含名称、
+  大小、摘要与来宾挂载 UUID），复用现有分块/摘要/排他提交；同名由来宾返回
+  `GuestAck::FileRejected { code: "already_exists" }`，原文件不变。
+- 进度来自真实分块发送计数；取消/失焦/暂停/断开删除宿主传输、排队
+  `HostAction::Cancel` 清理来宾未提交暂存并释放剩余授权。来宾关闭会话时非
+  恢复传输的 `.part` 直接丢弃，不进入恢复区。整文件 SHA-256 在 `HostTransferState`
+  锁外按块执行并逐块检查作业取消标记：释放锁前的短阶段只校验身份/打开源句柄，
+  取消/关闭可立即同步撤销剩余授权并中止哈希，不会等待整文件读完；被取消/替换/
+  断线的预备句柄在重新取锁提交前复验失败后丢弃，不插入新传输。
+- 来宾 Tools 的 `transfer.download_root` 仍是唯一写入目标：需要来宾本地显式
+  配置真实私有目录（拒绝符号链接/重解析点，不在挂载前 canonicalize）；
+  `taovm-tools` 后台代理/交互式计划会将目录登记为挂载、移除旧普通挂载，并在
+  `Mounts` 回执中上报可写 UUID 与显式 `download` 目标；文本未就绪/忙/锁定路径
+  仍继续消费宿主动作，避免拖放文件被剪贴板状态阻塞。
+- 窗口侧：确认失败/预检响应过期会 dismiss 后端 Queued 作业；主工作台、桌面
+  观察窗口与应用代理窗口关闭/退出时取消运行中作业并释放预览授权；UI 采用统一
+  资源拥有者（`GuestDropUi` 内的 drop cleanup owner 与代理窗口 `ProxyWindowOwner`）
+  在析构时同步撤销本地授权/展示记录，覆盖按钮、平台钩子、工作台程序化
+  `remove_window`（快照失效/代次变化/同键重建）及主窗口“放弃并退出”。代理窗口
+  为每个新建宿主窗口登记唯一所有权，管理器建窗只短锁登记、不等待机器服务锁；
+  关闭与 Reopen/Retry/Rebind/Reattach/Reconnect、焦点/输入/尺寸以及帧轮询都携带
+  所有权与原 stream 守护，并在服务锁内按同一唯一所有权表线性化校验：旧帧轮询的
+  迟到失败/陈旧帧只退场，不标记新流失败也不释放新窗输入；系统重连推进代次时
+  工作台同步通知同机其他代理窗口，旧代次快照/结果单调不得回退。关闭先同步撤销
+  本地状态，若还有在途恢复命令则在后台等其完成（即使视图已销毁也计入）并采用
+  新会话/身份后，只异步派发一次带原所有权的 `apps_close_window`；同一所有权下
+  即使视图尚未刷新快照，Close 仍关闭它当前拥有的代理流（含重连后的新代次流），
+  不会因旧会话代次静默失效而遗留采集。新建同键窗口登记新所有权后，旧窗口的
+  全部迟到写回被拒绝；Reattach 由工作台领取所有权并让随后新窗口沿用。受控操作
+  不在 UI 线程等待 input4 的 `release_held`/`stop_capture`；界面轮询只接受当前
+  代次的目标，切机不串目标。终态拖放摘要写入后端有界表，会话关闭后仍可由 UI
+  轮询到并以 dismiss 确认消费。
+
 ## 5. 流程
 
 - 文本：`send_text` → `ClipboardOffer` 请求 → 宿主 `receive_clipboard`（内存落点）

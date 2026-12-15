@@ -64,7 +64,9 @@ pub use apps::{
     AppsInputHold, AppsInputRequest, AppsKeyModifiers, AppsLayout, AppsLayoutEntry, AppsMutation,
     AppsOpenReply, AppsOpenRequest, AppsOpenResult, AppsOpenStep, AppsPointerButton, AppsRawFrame,
     AppsReconnectRequest, AppsService, AppsSlot, AppsSnapshot, AppsSort, AppsWindowCommand,
-    AppsWindowInfo, GuestAppsChannel, MAX_ICON_FETCHES, MAX_LAYOUT_ENTRIES, UnavailableAppsChannel,
+    AppsWindowGuard, AppsWindowInfo, AppsWindowInstance, AppsWindowOwnerId, AppsWindowOwners,
+    GuestAppsChannel, MAX_ICON_FETCHES, MAX_LAYOUT_ENTRIES, UnavailableAppsChannel,
+    claim_window_owner_in,
 };
 pub use cancel::CancelToken;
 pub use connection::{
@@ -86,8 +88,9 @@ pub use control::{
 };
 pub use error::{ServiceError, ServiceErrorCode};
 pub use guest::{
-    GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestBootstrapStep, GuestChannelError,
-    GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
+    GUEST_DROP_DIRECTORY_LABEL, GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestBootstrapStep,
+    GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus, GuestConnection,
+    GuestDropFile, GuestDropPhase, GuestDropPreview, GuestDropProgress, GuestDropRejected,
     GuestExecAuditEntry, GuestExecFailure, GuestExecMode, GuestExecOutput, GuestExecOutputChunk,
     GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
     GuestFileEntry, GuestFileFailure, GuestFileListing, GuestFileMoveResult, GuestFilePending,
@@ -97,7 +100,7 @@ pub use guest::{
     GuestPairingStarted, GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome,
     GuestRevokeResult, GuestRunCredential, GuestRunCredentialState, GuestRunCredentials,
     GuestRunReconciliation, GuestStepState, GuestTextStatus, RunSecretIssuer, RunSecretSource,
-    RunSessionAuthority,
+    RunSessionAuthority, guest_drop_message,
 };
 pub use image::{
     ImageBootModes, ImageContainer, ImageImportObserver, ImageImportPhase, ImageImportProgress,

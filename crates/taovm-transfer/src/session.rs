@@ -37,8 +37,9 @@ use crate::identity::{
 };
 use crate::limits::TransferLimits;
 use crate::mount::{
-    ApprovalLedger, ApprovalRequestId, MountGrant, MountId, MountRegistry, MountRequest,
-    UserApproval, UserConfirmation,
+    ApprovalLedger, ApprovalRequestId, DropFileGrant, DropFileId, DropSourceError, MountGrant,
+    MountId, MountRegistry, MountRequest, UserApproval, UserConfirmation, ValidatedDropSource,
+    open_validated_drop_source, validate_drop_source,
 };
 use crate::path::{
     FileName, RelativePath, ResolveMode, ResolvedPath, canonical_directory, is_link_or_reparse,
@@ -53,7 +54,8 @@ use crate::share::{ShareId, ShareListing, ShareRecord, list_directory, open_shar
 use crate::transfer::{
     ChunkAck, CommitReceipt, Destination, FileAccept, FileChunk, FileOffer, IncomingLocation,
     IncomingRecoveryParts, IncomingTransfer, OutgoingTransfer, ReadyAttachment, ResumePoint,
-    ResumeState, SendState, TransferCancelReport, hash_open_file, hash_staged_file,
+    ResumeState, SendState, TransferCancelReport, hash_open_file, hash_open_file_cancellable,
+    hash_staged_file,
 };
 
 /// 恢复目录所有权标记文件；只用于识别本服务创建的恢复目录。
@@ -334,9 +336,50 @@ pub struct TransferService {
     /// 由持久化共享台账安装的挂载；同步时只增删这一集合，不误删一次性
     /// 挂载批准添加的其它挂载。
     share_mounts: BTreeSet<MountId>,
+    /// 用户拖放产生的一次性源文件授权；不进入挂载表、不持久化、不带宿主路径上线。
+    drop_sources: BTreeMap<DropFileId, DropSourceRecord>,
     ledger: ApprovalLedger,
     sessions: BTreeMap<SessionId, SessionState>,
     recoverable: RecoveryStore,
+}
+
+/// 拖放发送预备结果；包含已打开的源句柄，可在释放外层状态锁后计算摘要。
+///
+/// 不暴露源路径；摘要失败或被取消时直接丢弃句柄，授权已在预备阶段消费，
+/// 不会留下可再次发送的授权或半成品传输。
+pub struct DropSendPreparation {
+    session_id: SessionId,
+    machine: Uuid,
+    file: std::fs::File,
+    name: FileName,
+    byte_len: u64,
+    origin: EndpointIdentity,
+    target: EndpointIdentity,
+    destination: Destination,
+    chunk_bytes: usize,
+}
+
+impl DropSendPreparation {
+    /// 在工作线程中流式计算 SHA-256，并逐块检查取消标记。
+    ///
+    /// 为什么需要独立方法：外层 `HostTransferState` 互斥锁不能跨整文件读取
+    /// 持锁；该方法不接触任何共享状态，取消时返回错误由调用方按当前作业
+    /// 状态决定丢弃还是失败。
+    pub fn hash(&mut self, cancelled: impl Fn() -> bool) -> Result<Digest, TransferError> {
+        let (hashed_len, digest) = hash_open_file_cancellable(&mut self.file, cancelled)?;
+        if hashed_len != self.byte_len {
+            return Err(TransferError::InvalidState {
+                reason: "source file changed while hashing",
+            });
+        }
+        Ok(digest)
+    }
+}
+
+/// 宿主本地的拖放源记录；路径与真实身份都只留在宿主进程内。
+struct DropSourceRecord {
+    machine: Uuid,
+    source: ValidatedDropSource,
 }
 
 impl TransferService {
@@ -380,6 +423,7 @@ impl TransferService {
             focus: FocusRouter::new(),
             mounts: MountRegistry::default(),
             share_mounts: BTreeSet::new(),
+            drop_sources: BTreeMap::new(),
             sessions: BTreeMap::new(),
             recoverable: RecoveryStore::default(),
         })
@@ -900,6 +944,23 @@ impl TransferService {
         if !self.share_mounts.remove(&mount_id) {
             return Err(TransferError::TransferNotFound {
                 transfer: share_id.as_uuid(),
+            });
+        }
+        self.remove_mount(mount_id)
+    }
+
+    /// 移除一个由本机用户显式安装的普通挂载（不是持久化共享）。
+    ///
+    /// 来宾 Tools 在重连或配置根变化时用它替换旧的 source/download 挂载，保证
+    /// 同一会话只保留当前授权根并重新绑定目录身份；持久化共享必须走
+    /// `revoke_share`，不能借这个入口绕过共享台账与撤销语义。
+    pub fn remove_local_mount(
+        &mut self,
+        mount_id: MountId,
+    ) -> Result<CleanupReport, TransferError> {
+        if self.share_mounts.contains(&mount_id) {
+            return Err(TransferError::AccessDenied {
+                reason: "persistent share mounts must be revoked through the share ledger",
             });
         }
         self.remove_mount(mount_id)
@@ -1483,6 +1544,7 @@ impl TransferService {
             byte_len,
             digest,
             chunk_bytes: limits.chunk_bytes,
+            recoverable: true,
         };
         offer.validate_shape(limits)?;
         session.outgoing.insert(
@@ -1490,6 +1552,221 @@ impl TransferService {
             OutgoingTransfer::from_file(offer.clone(), file, source_mount_id, source_path),
         );
         Ok(offer)
+    }
+
+    /// 为用户拖放的文件签发一次性源授权。
+    ///
+    /// 授权只绑定目标来宾机器与宿主本地真实文件，不加入挂载表也不持久化；
+    /// 目录、符号链接/重解析点、硬链接、非法名称与超限文件在这里直接拒绝。
+    /// 该动作属于宿主本地用户投放，不经过 AI 控制面策略，也不要求共享目录。
+    pub fn authorize_drop_file(
+        &mut self,
+        remote_machine: Uuid,
+        path: &Path,
+    ) -> Result<DropFileGrant, DropSourceError> {
+        if self.drop_sources.len() >= 128 {
+            return Err(DropSourceError::Io {
+                kind: std::io::ErrorKind::Other,
+            });
+        }
+        let (source, grant) = validate_drop_source(path, remote_machine, &self.limits)?;
+        self.drop_sources.insert(
+            grant.id(),
+            DropSourceRecord {
+                machine: remote_machine,
+                source,
+            },
+        );
+        Ok(grant)
+    }
+
+    /// 释放尚未进入传输的一次性拖放源授权；用户取消确认或窗口关闭时调用。
+    ///
+    /// 未知/已消费的标识按幂等处理，避免旧界面回调误伤后续任务。
+    pub fn release_drop_file(&mut self, id: DropFileId) -> bool {
+        self.drop_sources.remove(&id).is_some()
+    }
+
+    /// 释放某台来宾所有未消费的拖放源授权；断开/撤销时避免留下悬挂授权。
+    pub fn release_drop_files_for_machine(&mut self, machine: Uuid) -> usize {
+        let before = self.drop_sources.len();
+        self.drop_sources
+            .retain(|_, record| record.machine != machine);
+        before.saturating_sub(self.drop_sources.len())
+    }
+
+    /// 由一次性拖放源创建发往来宾已批准挂载的传输。
+    ///
+    /// 一次授权只能消费一次；这里重新打开源文件并核对授权时记录的真实身份与
+    /// 大小，拒绝授权后被替换成链接/其它文件的情况。目的地固定为来宾已公布
+    /// 的挂载与源文件名，宿主路径不会出现在 offer 中，同名由接收端排他拒绝。
+    ///
+    /// 拆成 prepare/hash/commit 三步，是为了让调用方在持有状态锁时只做简短
+    /// 校验，把可能遍历 4 GiB 的摘要计算放到锁外；取消标记可在每块读取前
+    /// 中止哈希，避免“阻塞式假取消”。
+    pub fn begin_drop_send(
+        &mut self,
+        session_id: SessionId,
+        drop_id: DropFileId,
+        destination_mount: MountId,
+    ) -> Result<FileOffer, TransferError> {
+        let mut preparation = self.prepare_drop_send(session_id, drop_id, destination_mount)?;
+        let digest = preparation.hash(|| false)?;
+        self.commit_drop_send(preparation, digest)
+    }
+
+    /// 拖放发送第一阶段：在短锁内消费一次授权、复核源文件身份/大小、会话
+    /// 与活跃传输配额，并打开源文件句柄；不做整文件哈希。
+    pub fn prepare_drop_send(
+        &mut self,
+        session_id: SessionId,
+        drop_id: DropFileId,
+        destination_mount: MountId,
+    ) -> Result<DropSendPreparation, TransferError> {
+        let record = self
+            .drop_sources
+            .remove(&drop_id)
+            .ok_or(TransferError::AccessDenied {
+                reason: "drop source authorization is not available",
+            })?;
+        let Self {
+            sessions, limits, ..
+        } = self;
+        let session = sessions
+            .get_mut(&session_id)
+            .ok_or(TransferError::SessionClosed)?;
+        if session.grant.role != Role::Host {
+            return Err(TransferError::AccessDenied {
+                reason: "drop upload is only available from the host",
+            });
+        }
+        if session.grant.peer.machine != record.machine {
+            return Err(TransferError::AccessDenied {
+                reason: "drop source belongs to another guest",
+            });
+        }
+        session.ensure_capability(CAPABILITY_FILE_TRANSFER)?;
+        // 授权后源文件若被替换成链接/目录或内容对象变化，按“来源已变化”
+        // 稳定拒绝，不把底层路径细节带进通道。
+        let (file, identity, byte_len) =
+            open_validated_drop_source(&record.source.path).map_err(|_| {
+                TransferError::InvalidState {
+                    reason: "drop source changed after authorization",
+                }
+            })?;
+        if identity != record.source.identity || byte_len != record.source.byte_len {
+            return Err(TransferError::InvalidState {
+                reason: "drop source changed after authorization",
+            });
+        }
+        if byte_len > limits.max_file_bytes {
+            return Err(TransferError::LimitExceeded {
+                limit: "file_bytes",
+            });
+        }
+        let active = session
+            .outgoing
+            .values()
+            .filter(|transfer| matches!(transfer.state, SendState::Sending | SendState::Sent))
+            .count();
+        if active >= limits.max_active_transfers {
+            return Err(TransferError::LimitExceeded {
+                limit: "active_transfers",
+            });
+        }
+        let destination_path = RelativePath::parse(record.source.name.as_str())?;
+        Ok(DropSendPreparation {
+            session_id,
+            machine: record.machine,
+            file,
+            name: record.source.name,
+            byte_len,
+            origin: session.grant.local,
+            target: session.grant.peer,
+            destination: Destination::Mount {
+                mount_id: destination_mount,
+                path: destination_path,
+            },
+            chunk_bytes: limits.chunk_bytes,
+        })
+    }
+
+    /// 拖放发送第二阶段：把已打开源句柄的摘要与元数据落地为 outgoing 传输；
+    /// 此阶段只做内存校验和插入，不在此锁内读整文件。
+    pub fn commit_drop_send(
+        &mut self,
+        preparation: DropSendPreparation,
+        digest: Digest,
+    ) -> Result<FileOffer, TransferError> {
+        let DropSendPreparation {
+            session_id,
+            machine,
+            file,
+            name,
+            byte_len,
+            origin,
+            target,
+            destination,
+            chunk_bytes,
+        } = preparation;
+        let Self {
+            sessions, limits, ..
+        } = self;
+        let session = sessions
+            .get_mut(&session_id)
+            .ok_or(TransferError::SessionClosed)?;
+        if session.grant.role != Role::Host {
+            return Err(TransferError::AccessDenied {
+                reason: "drop upload is only available from the host",
+            });
+        }
+        if session.grant.peer.machine != machine {
+            return Err(TransferError::AccessDenied {
+                reason: "drop source belongs to another guest",
+            });
+        }
+        session.ensure_capability(CAPABILITY_FILE_TRANSFER)?;
+        let active = session
+            .outgoing
+            .values()
+            .filter(|transfer| matches!(transfer.state, SendState::Sending | SendState::Sent))
+            .count();
+        if active >= limits.max_active_transfers {
+            return Err(TransferError::LimitExceeded {
+                limit: "active_transfers",
+            });
+        }
+        let offer = FileOffer {
+            session_id: session.grant.session_id,
+            transfer_id: Uuid::new_v4(),
+            origin,
+            target,
+            destination,
+            name,
+            byte_len,
+            digest,
+            chunk_bytes,
+            recoverable: false,
+        };
+        offer.validate_shape(limits)?;
+        session.outgoing.insert(
+            offer.transfer_id,
+            OutgoingTransfer::from_drop(offer.clone(), file),
+        );
+        Ok(offer)
+    }
+
+    /// 某条会话是否已协商指定可选能力；拖放目标预检在传输前拒绝缺失能力。
+    pub fn session_has_capability(&self, session_id: SessionId, capability: &str) -> bool {
+        self.sessions
+            .get(&session_id)
+            .is_some_and(|session| session.has_capability(capability))
+    }
+
+    /// 读取一条发送传输的已发送/总字节数，供界面向导进度。
+    pub fn send_progress(&self, session_id: SessionId, transfer_id: Uuid) -> Option<(u64, u64)> {
+        let transfer = self.sessions.get(&session_id)?.outgoing.get(&transfer_id)?;
+        Some(transfer.sent_progress())
     }
 
     /// 从内存字节创建剪贴板附件传输。
@@ -1565,6 +1842,7 @@ impl TransferService {
             byte_len,
             digest,
             chunk_bytes: limits.chunk_bytes,
+            recoverable: true,
         };
         offer.validate_shape(limits)?;
         session.outgoing.insert(
@@ -2152,6 +2430,7 @@ impl TransferService {
     /// 与 `Drop` 共用清理路径；调用后服务不应继续使用。返回清理计数，便于
     /// 进程退出前写脱敏诊断。
     pub fn shutdown(&mut self) -> CleanupReport {
+        self.drop_sources.clear();
         let session_ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         let mut report = CleanupReport::default();
         for session_id in session_ids {
@@ -2190,6 +2469,8 @@ impl TransferService {
         for session_id in session_ids {
             report.merge(self.finish_session(session_id, false)?);
         }
+        self.drop_sources
+            .retain(|_, record| record.machine != machine);
         let recoverable_ids: Vec<Uuid> = self
             .recoverable
             .entries()

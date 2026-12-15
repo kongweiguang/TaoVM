@@ -603,6 +603,19 @@ pub(super) fn capability_label(name: &str) -> String {
     }
 }
 
+/// 拖放面板的标题行：始终同时标明目标机器与目标目录展示名。
+///
+/// 为什么不拼接任何路径：宿主/来宾绝对路径都不进入界面文案，用户只需确认
+/// 文件将发送到哪台虚拟机的哪一个语义目录；目录详情由应用层校验。
+pub(super) fn drop_target_line(machine_name: &str, directory_label: &str) -> String {
+    format!("拖放到「{machine_name}」· 来宾{directory_label}")
+}
+
+/// 被拒绝的拖入项说明：保留单段文件名与稳定中文原因，不回显宿主路径。
+pub(super) fn drop_rejected_line(name: &str, message: &str) -> String {
+    format!("已拒绝 {name}：{message}")
+}
+
 /// 连接关闭原因码 → 中文说明。
 pub(super) fn close_reason_label(code: &str) -> String {
     match code {

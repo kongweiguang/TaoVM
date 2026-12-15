@@ -27,7 +27,12 @@ pub use textsync::{
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use guest_protocol::application::{DataHandler, SessionDataContext};
 use guest_protocol::error::{ProtocolError, ProtocolResult};
@@ -36,11 +41,11 @@ use guest_protocol::identity::PeerIdentity;
 use serde::{Deserialize, Serialize};
 use taovm_transfer::{
     AttachmentKind, ChunkAck, CleanupReport, ClipboardContent, ClipboardKind, ClipboardOffer,
-    ClipboardPolicy, ClipboardReceipt, ClipboardSink, CommitReceipt, Destination, FileAccept,
-    FileChunk, FileName, FileOffer, Generation, MemoryClipboard, MountId, RecoverableSummary,
-    RejectReason, RelativePath, ResumePoint, Role, SendOutcome, ServiceConfig, SessionGrant,
-    SessionId, SessionOptions, ShareListing, ShareRecord, TransferError, TransferLimits,
-    TransferService,
+    ClipboardPolicy, ClipboardReceipt, ClipboardSink, CommitReceipt, Destination, DropFileId,
+    DropSendPreparation, FileAccept, FileChunk, FileName, FileOffer, Generation, MemoryClipboard,
+    MountId, RecoverableSummary, RejectReason, RelativePath, ResumePoint, Role, SendOutcome,
+    ServiceConfig, SessionGrant, SessionId, SessionOptions, ShareListing, ShareRecord,
+    TransferError, TransferLimits, TransferService,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -181,6 +186,26 @@ pub enum GuestAck {
     Mounts {
         /// 来宾挂载 UUID（不含路径）。
         mounts: Vec<Uuid>,
+        /// 其中明确允许写入的挂载 UUID（例如来宾配置的 download_root）。
+        ///
+        /// 旧来宾不带该字段时按空集处理：宿主只能把拖放文件写入来宾
+        /// 明确公布的可写下载挂载，不能用“有挂载”推断可写。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        writable: Vec<Uuid>,
+        /// 来宾明确指定的当前下载目标；存在时宿主只能写这一个挂载，
+        /// 不得按 UUID 顺序在多个可写挂载间自行挑选。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        download: Option<Uuid>,
+    },
+    /// 来宾拒绝某个宿主发起的文件 offer（例如同名、只读、无目标根）。
+    ///
+    /// 与服务端错误不同，这是一条确认帧：仅拒绝当前传输并让宿主展示稳定
+    /// 原因，不能因此关闭整条多路复用数据会话。
+    FileRejected {
+        /// 被拒绝的传输标识。
+        transfer_id: Uuid,
+        /// 稳定原因码。
+        code: String,
     },
 }
 
@@ -310,6 +335,150 @@ impl DataDispatchError {
     }
 }
 
+/// 来宾已公布的下载目录展示名；来宾绝对路径从不进入通道。
+pub const DROP_DIRECTORY_LABEL: &str = "下载目录";
+
+/// 拖放预检通过的一个普通文件描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct HostDropFile {
+    /// 单段文件名称。
+    pub name: String,
+    /// 普通文件字节数。
+    pub byte_len: u64,
+}
+
+/// 预检阶段明确拒绝的一个拖入项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct HostDropRejected {
+    /// 展示名（不包含宿主路径）。
+    pub name: String,
+    /// 稳定拒绝原因码。
+    pub code: String,
+}
+
+/// 拖放预检结果；job 只在宿主进程内存在，确认前不创建任何传输。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct HostDropPreview {
+    /// 宿主生成的作业标识，用于确认/取消/进度查询。
+    pub job_id: Uuid,
+    /// 目标来宾机器。
+    pub machine: Uuid,
+    /// 可发送的普通文件。
+    pub files: Vec<HostDropFile>,
+    /// 被明确拒绝的项及原因码。
+    pub rejected: Vec<HostDropRejected>,
+}
+
+/// 一次拖放上传作业的阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostDropPhase {
+    /// 已预检，等待用户确认。
+    Queued,
+    /// 正在确认目标与分块发送。
+    Running,
+    /// 所有文件已提交。
+    Completed,
+    /// 用户取消或焦点/断开清理。
+    Cancelled,
+    /// 至少一个文件被拒或源文件失效。
+    Failed,
+}
+
+/// 拖放上传进度；不包含宿主路径、正文或摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct HostDropProgress {
+    /// 作业标识。
+    pub job_id: Uuid,
+    /// 目标来宾机器。
+    pub machine: Uuid,
+    /// 当前阶段。
+    pub phase: HostDropPhase,
+    /// 文件总数。
+    pub total_files: usize,
+    /// 已提交文件数。
+    pub completed_files: usize,
+    /// 当前/下一个文件名。
+    pub current_file: Option<String>,
+    /// 当前文件已发送字节数。
+    pub current_bytes_sent: u64,
+    /// 当前文件总字节数。
+    pub current_bytes_total: u64,
+    /// 失败文件名（若有）。
+    pub failed_file: Option<String>,
+    /// 稳定失败原因码（若有）。
+    pub error: Option<String>,
+    /// 是否由取消/焦点切换/断开清理中止。
+    pub cancelled: bool,
+}
+
+/// 宿主机拖放作业上限；终态在界面关闭/淘汰或会话关闭时释放，避免长生命周期
+/// 进程按每次拖放累积文件名与失败码。
+const MAX_HOST_DROP_JOBS: usize = 16;
+/// 未确认预览的有效期；窗口在预检响应前消失时由服务端兜底释放一次性授权。
+const MAX_QUEUED_DROP_AGE: Duration = Duration::from_secs(120);
+/// 来宾会话只为共享取回核对保留有限个已提交回执，防止拖放次数无界增长。
+const MAX_GUEST_COMPLETED_FILES: usize = 32;
+
+/// 提交回执返回前的取消请求：不能把可能已提交的文件显示成“已取消并清理”。
+struct PendingDropCancel {
+    phase: HostDropPhase,
+    error: Option<String>,
+    cancelled: bool,
+}
+
+/// 拖放作业中的单个已授权文件（只在宿主内存）。
+#[derive(Clone)]
+struct HostDropGrant {
+    id: DropFileId,
+    name: FileName,
+    byte_len: u64,
+}
+
+/// 拖放作业状态机；只在宿主进程内跟随一次 P13 会话。
+struct HostDropJob {
+    session: SessionId,
+    machine: Uuid,
+    target_mount: Uuid,
+    files: Vec<HostDropGrant>,
+    next_index: usize,
+    active: Option<(usize, Uuid)>,
+    /// 正在锁外计算摘要的文件下标；此时 active 尚未产生，防止再次进入准备。
+    preparing: Option<usize>,
+    /// 锁外摘要时逐块检查的取消标记；取消/失败/换代立即置位，不等待锁。
+    cancel: Arc<AtomicBool>,
+    phase: HostDropPhase,
+    completed_files: usize,
+    failed_file: Option<String>,
+    error: Option<String>,
+    cancelled: bool,
+    /// 创建时刻；用于过期未确认预检清理与终态条目有界淘汰。
+    created_at: Instant,
+    /// 在 FileFinish 已发出后收到的取消请求，等来宾提交回执再决定真实结果。
+    pending_cancel: Option<PendingDropCancel>,
+}
+
+/// 一次宿主轮询的结果：普通动作，或需要在释放状态锁后计算摘要的拖放预备。
+enum HostPollStep {
+    Action(HostAction),
+    PrepareDrop(DropPreparationWork),
+}
+
+/// 已从会话/作业中预留的一次拖放哈希工作。
+///
+/// 它携带作业与下标快照，完成时在锁内核对作业仍是同一个 Running 预备
+/// 且未取消；否则直接丢弃句柄，绝不在取消后的新作业上插入传输。
+struct DropPreparationWork {
+    job_id: Uuid,
+    next_index: usize,
+    cancel: Arc<AtomicBool>,
+    preparation: DropSendPreparation,
+}
+
 /// 宿主持久数据面状态（跨多个 P12 数据连接复用恢复区）。
 pub struct HostTransferState {
     service: TransferService,
@@ -328,6 +497,14 @@ pub struct HostTransferState {
     pending_cancels: BTreeMap<SessionId, VecDeque<Uuid>>,
     /// 来宾已批准的挂载标识，宿主据此构造文件目的地。
     guest_mounts: BTreeMap<SessionId, Vec<Uuid>>,
+    /// 来宾公布的可写挂载子集；拖放目标只允许从中选择。
+    guest_writable_mounts: BTreeMap<SessionId, Vec<Uuid>>,
+    /// 来宾明确指定的当前下载挂载 UUID；过期/移除时清除。
+    guest_download_mount: BTreeMap<SessionId, Uuid>,
+    /// 待确认或已确认的拖放作业，按 job_id 索引并保留终态供界面读取。
+    drop_jobs: BTreeMap<Uuid, HostDropJob>,
+    /// 每条会话当前正在执行的拖放作业，保证一次只顺序发送一组文件。
+    active_drop_sessions: BTreeMap<SessionId, Uuid>,
     /// 已向各会话发送过挂载标识，避免重复。
     mounts_sent: BTreeSet<SessionId>,
     /// 新数据会话的剪贴板策略；默认仅文本。
@@ -375,6 +552,10 @@ impl HostTransferState {
             host_tasks: BTreeMap::new(),
             session_peers: BTreeMap::new(),
             guest_mounts: BTreeMap::new(),
+            guest_writable_mounts: BTreeMap::new(),
+            guest_download_mount: BTreeMap::new(),
+            drop_jobs: BTreeMap::new(),
+            active_drop_sessions: BTreeMap::new(),
             pending_cancels: BTreeMap::new(),
             mounts_sent: BTreeSet::new(),
             clipboard_policy: ClipboardPolicy::default(),
@@ -700,6 +881,9 @@ impl HostTransferState {
             // 等待投递的内容。图片附件任务同样随失焦取消。
             self.drop_text_tasks();
             self.drop_image_tasks();
+            // 拖放上传绑定当前焦点窗口：切焦点/失焦后不继续向原目标写文件，
+            // 并通过待发取消让来宾清掉已经写入的半成品。
+            self.cancel_active_drops("focus_lost", true, HostDropPhase::Cancelled);
         }
         Ok(cancelled)
     }
@@ -758,6 +942,7 @@ impl HostTransferState {
         if suspended {
             let _ = self.cancel_text_pending();
             let _ = self.cancel_image_pending();
+            self.cancel_active_drops("suspended", true, HostDropPhase::Cancelled);
         }
         Ok(cancelled)
     }
@@ -1014,8 +1199,15 @@ impl HostTransferState {
         self.host_tasks.clear();
         self.session_peers.clear();
         self.guest_mounts.clear();
+        self.guest_writable_mounts.clear();
+        self.guest_download_mount.clear();
+        self.active_drop_sessions.clear();
+        for job in std::mem::take(&mut self.drop_jobs).into_values() {
+            job.cancel.store(true, Ordering::Release);
+        }
         self.pending_cancels.clear();
         self.mounts_sent.clear();
+        self.service.release_drop_files_for_machine(machine);
         if let Some(sync) = self.text_sync.as_mut() {
             sync.unbind();
         }
@@ -1118,11 +1310,109 @@ impl HostTransferState {
     /// 关闭指定 P13 会话；只影响该连接自己的暂存。
     fn close(&mut self, session: SessionId) {
         self.sessions.remove(&session);
-        self.host_tasks.remove(&session);
         self.session_peers.remove(&session);
         self.guest_mounts.remove(&session);
+        self.guest_writable_mounts.remove(&session);
+        self.guest_download_mount.remove(&session);
         self.pending_cancels.remove(&session);
         self.mounts_sent.remove(&session);
+        let session_jobs: Vec<Uuid> = self
+            .drop_jobs
+            .iter()
+            .filter(|(_, job)| job.session == session)
+            .map(|(id, _)| *id)
+            .collect();
+        // 终态作业只保留无授权的有界摘要，直至 UI 通过 dismiss 确认消费或
+        // 上限淘汰；close 不得抢先删除 UI 尚未观测的成功/失败前缀结果。
+        // 仅对进行中作业判定是否保留或清理。
+        #[derive(Clone)]
+        struct ClosedDropOutcome {
+            failed_file: Option<String>,
+            error: &'static str,
+            cancelled: bool,
+        }
+        let retained: Vec<(Uuid, ClosedDropOutcome)> = session_jobs
+            .iter()
+            .filter_map(|job_id| {
+                let job = self.drop_jobs.get(job_id)?;
+                if matches!(
+                    job.phase,
+                    HostDropPhase::Completed | HostDropPhase::Cancelled | HostDropPhase::Failed
+                ) {
+                    return None;
+                }
+                let active_finish = job.active.and_then(|(index, transfer_id)| {
+                    self.host_file_finish_sent(session, transfer_id)
+                        .then_some((index, transfer_id))
+                });
+                if let Some((index, _)) = active_finish {
+                    let name = job
+                        .files
+                        .get(index)
+                        .map(|file| file.name.as_str().to_owned());
+                    return Some((
+                        *job_id,
+                        ClosedDropOutcome {
+                            failed_file: name,
+                            error: "outcome_unknown",
+                            cancelled: false,
+                        },
+                    ));
+                }
+                // 多文件作业已经提交了前缀：即使后续文件正在传输/处于切换
+                // 间隙或尚未收到 FileFinish，也必须保留 completed_files，
+                // 不能把整个作业删除导致用户不知道前面文件已落盘。
+                if job.completed_files > 0 {
+                    let name = job
+                        .active
+                        .and_then(|(index, _)| job.files.get(index))
+                        .or_else(|| job.files.get(job.next_index))
+                        .map(|file| file.name.as_str().to_owned());
+                    return Some((
+                        *job_id,
+                        ClosedDropOutcome {
+                            failed_file: name,
+                            error: "session_closed_partial",
+                            cancelled: true,
+                        },
+                    ));
+                }
+                None
+            })
+            .collect();
+        self.active_drop_sessions.remove(&session);
+        for job_id in session_jobs {
+            self.release_drop_remaining_grants(job_id);
+            let terminal = self.drop_jobs.get(&job_id).is_some_and(|job| {
+                matches!(
+                    job.phase,
+                    HostDropPhase::Completed | HostDropPhase::Cancelled | HostDropPhase::Failed
+                )
+            });
+            if terminal {
+                // 保持终态摘要不变，等待 UI 读取并经 guest_drop_dismiss 消费。
+                continue;
+            }
+            if let Some((_, outcome)) = retained.iter().find(|(id, _)| *id == job_id) {
+                if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+                    job.active = None;
+                    job.preparing = None;
+                    job.cancel.store(true, Ordering::Release);
+                    job.pending_cancel = None;
+                    job.phase = HostDropPhase::Failed;
+                    job.cancelled = outcome.cancelled;
+                    job.error = Some(outcome.error.to_owned());
+                    job.failed_file = outcome.failed_file.clone();
+                }
+            } else {
+                if let Some(job) = self.drop_jobs.get(&job_id) {
+                    job.cancel.store(true, Ordering::Release);
+                }
+                self.drop_jobs.remove(&job_id);
+            }
+        }
+        self.prune_drop_jobs(Instant::now());
+        self.host_tasks.remove(&session);
         let _ = self.service.close_session(session);
         // 只解绑属于这条会话的文本协调器；新连接可能已经绑定了新会话，
         // 旧连接的迟到关闭不能把新绑定清掉。
@@ -1215,6 +1505,9 @@ impl HostTransferState {
     }
 
     /// 宿主发起到来宾已批准挂载；来宾挂载标识来自 `guest_mounts` 的握手发现。
+    ///
+    /// 目标必须是来宾同时公布为可写的挂载；只读挂载在创建传输前就拒绝，
+    /// 避免进入接受阶段才失败或误把共享源目录当下载目录。
     pub fn queue_host_file_to_guest(
         &mut self,
         session: SessionId,
@@ -1223,15 +1516,7 @@ impl HostTransferState {
         source_path: RelativePath,
         name: FileName,
     ) -> Result<(), TransferError> {
-        if !self
-            .guest_mounts
-            .get(&session)
-            .is_some_and(|mounts| mounts.contains(&guest_mount))
-        {
-            return Err(TransferError::AccessDenied {
-                reason: "guest mount was not advertised for this session",
-            });
-        }
+        self.ensure_guest_writable_mount(session, guest_mount)?;
         let destination_path = RelativePath::parse(name.as_str())?;
         let destination = Destination::Mount {
             mount_id: MountId::try_from(guest_mount)?,
@@ -1246,6 +1531,711 @@ impl HostTransferState {
             .get(&session)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// 来宾公布的可写挂载标识；拖放目标只能从中选择。
+    pub fn guest_writable_mounts(&self, session: SessionId) -> &[Uuid] {
+        self.guest_writable_mounts
+            .get(&session)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// 确认来宾挂载已公布、明确可写，且没有偏离来宾指定的当前下载目标。
+    fn ensure_guest_writable_mount(
+        &self,
+        session: SessionId,
+        guest_mount: Uuid,
+    ) -> Result<(), TransferError> {
+        let advertised = self
+            .guest_mounts
+            .get(&session)
+            .is_some_and(|mounts| mounts.contains(&guest_mount));
+        let writable = self
+            .guest_writable_mounts
+            .get(&session)
+            .is_some_and(|mounts| mounts.contains(&guest_mount));
+        if !(advertised && writable) {
+            return Err(TransferError::AccessDenied {
+                reason: if advertised {
+                    "guest download mount is read-only"
+                } else {
+                    "guest has no published writable download mount"
+                },
+            });
+        }
+        if let Some(expected) = self.guest_download_mount.get(&session).copied()
+            && expected != guest_mount
+        {
+            return Err(TransferError::AccessDenied {
+                reason: "guest download mount changed",
+            });
+        }
+        Ok(())
+    }
+
+    /// 选出当前会话唯一的来宾下载目标；存在来宾显式指定的 download 时只认它。
+    ///
+    /// 旧来宾没有 download 字段时仅当可写候选恰好一个才接受，多个候选一律拒绝，
+    /// 绝不按 UUID 排序猜一个目标。
+    fn select_guest_download_mount(&self, session: SessionId) -> Result<Uuid, TransferError> {
+        let all = self
+            .guest_mounts
+            .get(&session)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let writable = self
+            .guest_writable_mounts
+            .get(&session)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(explicit) = self.guest_download_mount.get(&session).copied() {
+            if all.contains(&explicit) && writable.contains(&explicit) {
+                return Ok(explicit);
+            }
+            return Err(TransferError::AccessDenied {
+                reason: "guest download mount is no longer available",
+            });
+        }
+        let candidates: Vec<Uuid> = writable
+            .iter()
+            .filter(|id| all.contains(id))
+            .copied()
+            .collect();
+        match candidates.as_slice() {
+            [id] => Ok(*id),
+            [] => Err(TransferError::AccessDenied {
+                reason: if all.is_empty() {
+                    "guest has no published writable download mount"
+                } else {
+                    "guest download mount is read-only"
+                },
+            }),
+            _ => Err(TransferError::AccessDenied {
+                reason: "guest download mount is ambiguous",
+            }),
+        }
+    }
+
+    /// 释放过期未确认预览并淘汰最旧的终态作业，保证作业表有硬上限。
+    fn prune_drop_jobs(&mut self, now: Instant) {
+        let expired: Vec<Uuid> = self
+            .drop_jobs
+            .iter()
+            .filter(|(_, job)| {
+                job.phase == HostDropPhase::Queued
+                    && now.saturating_duration_since(job.created_at) >= MAX_QUEUED_DROP_AGE
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for job_id in expired {
+            self.release_drop_remaining_grants(job_id);
+            if let Some(job) = self.drop_jobs.get(&job_id) {
+                job.cancel.store(true, Ordering::Release);
+            }
+            self.drop_jobs.remove(&job_id);
+        }
+        while self.drop_jobs.len() >= MAX_HOST_DROP_JOBS {
+            let victim = self
+                .drop_jobs
+                .iter()
+                .filter(|(_, job)| {
+                    matches!(
+                        job.phase,
+                        HostDropPhase::Completed | HostDropPhase::Cancelled | HostDropPhase::Failed
+                    ) && job.active.is_none()
+                })
+                .min_by_key(|(_, job)| job.created_at)
+                .map(|(id, _)| *id);
+            let Some(victim) = victim else {
+                break;
+            };
+            self.release_drop_remaining_grants(victim);
+            self.drop_jobs.remove(&victim);
+        }
+    }
+
+    /// 当前作业是否已发出 FileFinish（最后分块已结束，等待来宾提交回执）。
+    fn host_file_finish_sent(&self, session: SessionId, transfer_id: Uuid) -> bool {
+        self.host_tasks.get(&session).is_some_and(|queue| {
+            queue.iter().any(|task| {
+                matches!(
+                    task,
+                    HostTask::File {
+                        transfer_id: id,
+                        sent_finish: true,
+                        ..
+                    } if *id == transfer_id
+                )
+            })
+        })
+    }
+
+    /// 为一次用户拖放做预检：确认目标来宾会话/能力/可写下载挂载，再逐个
+    /// 校验宿主普通文件并签发一次性源授权。
+    ///
+    /// 预检不创建传输、不写目标；目录/链接/其它对象只记录明确拒绝原因，
+    /// 不影响同批普通文件。宿主绝对路径只留在 TransferService 与作业表内部，
+    /// 进入线上帧的只有文件名、大小与来宾挂载 UUID。
+    pub fn prepare_host_drop(
+        &mut self,
+        job_id: Uuid,
+        machine: Uuid,
+        paths: &[PathBuf],
+    ) -> Result<HostDropPreview, TransferError> {
+        if job_id.is_nil() || machine.is_nil() {
+            return Err(TransferError::InvalidInput {
+                reason: "drop job and machine must not be nil",
+            });
+        }
+        let now = Instant::now();
+        self.prune_drop_jobs(now);
+        if self.drop_jobs.len() >= MAX_HOST_DROP_JOBS {
+            return Err(TransferError::LimitExceeded { limit: "drop_jobs" });
+        }
+        if self.drop_jobs.contains_key(&job_id) {
+            return Err(TransferError::InvalidInput {
+                reason: "drop job id is already in use",
+            });
+        }
+        let session = self
+            .sessions
+            .iter()
+            .rev()
+            .find(|session| self.session_peers.get(session) == Some(&machine))
+            .copied()
+            .ok_or(TransferError::AccessDenied {
+                reason: "guest drop channel is not connected",
+            })?;
+        if !self
+            .service
+            .session_has_capability(session, "file_transfer")
+        {
+            return Err(TransferError::UnsupportedCapability {
+                capability: "file_transfer",
+            });
+        }
+        let target_mount = self.select_guest_download_mount(session)?;
+        // 同一会话只保留一个待确认预览：新投放取代旧预览并立即释放旧授权，
+        // 避免多窗口/失效界面累积 Queued 作业。
+        let stale_queued: Vec<Uuid> = self
+            .drop_jobs
+            .iter()
+            .filter(|(_, job)| job.session == session && job.phase == HostDropPhase::Queued)
+            .map(|(id, _)| *id)
+            .collect();
+        for stale_id in stale_queued {
+            self.release_drop_remaining_grants(stale_id);
+            self.drop_jobs.remove(&stale_id);
+        }
+        let mut files = Vec::new();
+        let mut rejected = Vec::new();
+        for path in paths {
+            let display_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "<invalid>".to_owned());
+            match self.service.authorize_drop_file(machine, path) {
+                Ok(grant) => {
+                    files.push(HostDropGrant {
+                        id: grant.id(),
+                        name: grant.name().clone(),
+                        byte_len: grant.byte_len(),
+                    });
+                }
+                Err(error) => rejected.push(HostDropRejected {
+                    name: display_name,
+                    code: error.code().to_owned(),
+                }),
+            }
+        }
+        let preview = HostDropPreview {
+            job_id,
+            machine,
+            files: files
+                .iter()
+                .map(|file| HostDropFile {
+                    name: file.name.as_str().to_owned(),
+                    byte_len: file.byte_len,
+                })
+                .collect(),
+            rejected,
+        };
+        if !files.is_empty() {
+            self.drop_jobs.insert(
+                job_id,
+                HostDropJob {
+                    session,
+                    machine,
+                    target_mount,
+                    files,
+                    next_index: 0,
+                    active: None,
+                    preparing: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    phase: HostDropPhase::Queued,
+                    completed_files: 0,
+                    failed_file: None,
+                    error: None,
+                    cancelled: false,
+                    created_at: now,
+                    pending_cancel: None,
+                },
+            );
+        }
+        Ok(preview)
+    }
+
+    /// 用户确认后把预检作业标记为运行；真正第一个 offer 在下一次来宾 Poll 时发出。
+    ///
+    /// 事务性再检查：会话仍打开、能力仍存在、目标挂载仍可写且没有其它拖放作业
+    /// 占用该会话，任何一项失败都不启动，也不把文件写到别的机器或旧会话。
+    pub fn confirm_host_drop(&mut self, job_id: Uuid) -> Result<HostDropProgress, TransferError> {
+        self.prune_drop_jobs(Instant::now());
+        let (session, machine, target_mount, phase) = self
+            .drop_jobs
+            .get(&job_id)
+            .map(|job| (job.session, job.machine, job.target_mount, job.phase))
+            .ok_or(TransferError::TransferNotFound { transfer: job_id })?;
+        if phase != HostDropPhase::Queued {
+            return self
+                .host_drop_progress(job_id)
+                .ok_or(TransferError::TransferNotFound { transfer: job_id });
+        }
+        let validation = (|| -> Result<(), TransferError> {
+            if !self.sessions.contains(&session)
+                || self.session_peers.get(&session) != Some(&machine)
+            {
+                return Err(TransferError::SessionClosed);
+            }
+            if !self
+                .service
+                .session_has_capability(session, "file_transfer")
+            {
+                return Err(TransferError::UnsupportedCapability {
+                    capability: "file_transfer",
+                });
+            }
+            self.ensure_guest_writable_mount(session, target_mount)?;
+            if self.active_drop_sessions.contains_key(&session) {
+                return Err(TransferError::InvalidState {
+                    reason: "another drop upload is already running",
+                });
+            }
+            Ok(())
+        })();
+        if let Err(error) = validation {
+            // 确认被拒时立即释放 Queued 作业与一次性源授权：调用方无需再猜
+            // job 生命周期，重复失败也不会耗尽授权配额。
+            self.release_drop_remaining_grants(job_id);
+            self.drop_jobs.remove(&job_id);
+            return Err(error);
+        }
+        if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+            job.phase = HostDropPhase::Running;
+        }
+        self.active_drop_sessions.insert(session, job_id);
+        self.host_drop_progress(job_id)
+            .ok_or(TransferError::TransferNotFound { transfer: job_id })
+    }
+
+    /// 读取拖放作业进度；终态保留到界面关闭，断开/撤销也会落为可见失败。
+    pub fn host_drop_progress(&self, job_id: Uuid) -> Option<HostDropProgress> {
+        let job = self.drop_jobs.get(&job_id)?;
+        let (active_index, sent, total) = match job.active {
+            Some((index, transfer_id)) => {
+                let (sent, total) = self
+                    .service
+                    .send_progress(job.session, transfer_id)
+                    .unwrap_or((0, 0));
+                (Some(index), sent, total)
+            }
+            None => (None, 0, 0),
+        };
+        let current_file = active_index
+            .or(job.preparing)
+            .or_else(|| (job.phase == HostDropPhase::Running).then_some(job.next_index))
+            .and_then(|index| job.files.get(index))
+            .map(|file| file.name.as_str().to_owned());
+        let current_bytes_total = active_index
+            .or(job.preparing)
+            .and_then(|index| job.files.get(index))
+            .map(|file| file.byte_len)
+            .unwrap_or(total);
+        Some(HostDropProgress {
+            job_id,
+            machine: job.machine,
+            phase: job.phase,
+            total_files: job.files.len(),
+            completed_files: job.completed_files,
+            current_file,
+            current_bytes_sent: sent,
+            current_bytes_total,
+            failed_file: job.failed_file.clone(),
+            error: job.error.clone(),
+            cancelled: job.cancelled,
+        })
+    }
+
+    /// 释放作业中尚未消费的源授权。
+    fn release_drop_remaining_grants(&mut self, job_id: Uuid) {
+        let ids: Vec<DropFileId> = self
+            .drop_jobs
+            .get(&job_id)
+            .map(|job| {
+                job.files
+                    .iter()
+                    .skip(job.next_index)
+                    .map(|file| file.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            self.service.release_drop_file(id);
+        }
+    }
+
+    /// 内部取消/失败收敛：删除当前传输、排队来宾取消并释放剩余源授权。
+    ///
+    /// 已发出的 offer/分块由 HostAction::Cancel 通知来宾清理入站暂存；未发出的
+    /// 文件不会生成任何目标文件。若 FileFinish 已经发出，来宾可能已提交文件，
+    /// 此时取消只能记为“提交后收尾”，不能删任务并宣称已清理。
+    fn stop_host_drop(
+        &mut self,
+        job_id: Uuid,
+        phase: HostDropPhase,
+        error: Option<&str>,
+        cancelled: bool,
+    ) -> Option<HostDropProgress> {
+        let (session, active_opt, terminal) = {
+            let job = self.drop_jobs.get(&job_id)?;
+            let terminal = matches!(
+                job.phase,
+                HostDropPhase::Completed | HostDropPhase::Cancelled | HostDropPhase::Failed
+            );
+            (job.session, job.active, terminal)
+        };
+        if terminal {
+            return self.host_drop_progress(job_id);
+        }
+        if cancelled
+            && active_opt
+                .map(|(_, transfer_id)| self.host_file_finish_sent(session, transfer_id))
+                .unwrap_or(false)
+        {
+            // 最终提交已发给来宾：保留任务等待 Commit，Commit 到达后再决定真实
+            // 结果；先把取消意图记在作业上并释放尚未发送的后续文件授权。
+            if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+                job.pending_cancel = Some(PendingDropCancel {
+                    phase,
+                    error: error.map(str::to_owned),
+                    cancelled,
+                });
+            }
+            self.release_drop_remaining_grants(job_id);
+            return self.host_drop_progress(job_id);
+        }
+        let active_transfer = {
+            let job = self.drop_jobs.get_mut(&job_id)?;
+            let active = job.active.take();
+            job.preparing = None;
+            job.cancel.store(true, Ordering::Release);
+            job.phase = phase;
+            job.error = error.map(str::to_owned);
+            job.cancelled = cancelled;
+            job.pending_cancel = None;
+            active.map(|(_, transfer_id)| transfer_id)
+        };
+        if let Some(transfer_id) = active_transfer {
+            if let Some(queue) = self.host_tasks.get_mut(&session) {
+                queue.retain(|task| {
+                    !matches!(
+                        task,
+                        HostTask::File { transfer_id: id, .. } if *id == transfer_id
+                    )
+                });
+                if queue.is_empty() {
+                    self.host_tasks.remove(&session);
+                }
+            }
+            let _ = self.service.cancel_file(session, transfer_id);
+            if self.sessions.contains(&session) {
+                self.record_pending_cancel(session, transfer_id);
+            }
+        }
+        self.release_drop_remaining_grants(job_id);
+        if self.active_drop_sessions.get(&session) == Some(&job_id) {
+            self.active_drop_sessions.remove(&session);
+        }
+        self.host_drop_progress(job_id)
+    }
+
+    /// 处理一次已提交的拖放传输：推进到下一文件或完成整个作业。
+    ///
+    /// 只在传输确属当前活动拖放作业时生效；其它文件/图片任务提交不影响拖放状态。
+    fn finish_drop_transfer(
+        &mut self,
+        session: SessionId,
+        transfer_id: Uuid,
+        failure: Option<&str>,
+    ) {
+        let Some(job_id) = self.active_drop_sessions.get(&session).copied() else {
+            return;
+        };
+        let matches_active = self
+            .drop_jobs
+            .get(&job_id)
+            .is_some_and(|job| job.active.is_some_and(|(_, active)| active == transfer_id));
+        if !matches_active {
+            return;
+        }
+        if failure.is_some() {
+            if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+                job.active = None;
+            }
+            let _ = self.stop_host_drop(job_id, HostDropPhase::Failed, failure, false);
+            return;
+        }
+        let done = {
+            let Some(job) = self.drop_jobs.get_mut(&job_id) else {
+                return;
+            };
+            job.active = None;
+            job.completed_files = job.completed_files.saturating_add(1);
+            let pending = job.pending_cancel.take();
+            if let Some(pending) = pending {
+                // 已经提交的文件计入完成数；若所有文件都已提交，这次取消来得
+                // 太晚，按真实完成态报告，不能显示成“已取消并清理”。
+                if job.completed_files >= job.files.len() {
+                    job.phase = HostDropPhase::Completed;
+                    job.error = None;
+                    job.cancelled = false;
+                } else {
+                    job.phase = pending.phase;
+                    job.error = pending.error;
+                    job.cancelled = pending.cancelled;
+                }
+                true
+            } else if job.next_index >= job.files.len() {
+                job.phase = HostDropPhase::Completed;
+                true
+            } else {
+                false
+            }
+        };
+        if done {
+            self.release_drop_remaining_grants(job_id);
+            if self.active_drop_sessions.get(&session) == Some(&job_id) {
+                self.active_drop_sessions.remove(&session);
+            }
+        }
+    }
+
+    /// 用户取消拖放作业；等待确认或传输中都可取消，幂等返回终态进度。
+    pub fn cancel_host_drop(&mut self, job_id: Uuid) -> Option<HostDropProgress> {
+        self.stop_host_drop(job_id, HostDropPhase::Cancelled, None, true)
+    }
+
+    /// 关闭面板/丢弃未确认预览时释放作业条目；未确认作业释放全部一次性
+    /// 源授权后移除，运行中作业仍必须先取消，避免隐藏仍在发送的传输。
+    pub fn dismiss_host_drop(&mut self, job_id: Uuid) -> Result<(), TransferError> {
+        let phase = self
+            .drop_jobs
+            .get(&job_id)
+            .map(|job| job.phase)
+            .ok_or(TransferError::TransferNotFound { transfer: job_id })?;
+        if phase == HostDropPhase::Running {
+            return Err(TransferError::InvalidState {
+                reason: "drop upload is still active",
+            });
+        }
+        if phase == HostDropPhase::Queued {
+            self.release_drop_remaining_grants(job_id);
+        }
+        if let Some(job) = self.drop_jobs.get(&job_id) {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.drop_jobs.remove(&job_id);
+        Ok(())
+    }
+
+    /// 失去焦点/暂停/断开时取消全部未完成的拖放，避免用户切到别的虚拟机后
+    /// 仍在后台写入原目标或残留来宾暂存。
+    fn cancel_active_drops(&mut self, reason: &str, cancelled: bool, phase: HostDropPhase) {
+        // 只取消已经确认并在发送的作业；未确认的预览不占用传输，保留给用户
+        // 返回窗口后继续确认或取消（真正切换机器由界面显式释放预览）。
+        let jobs: Vec<Uuid> = self
+            .drop_jobs
+            .iter()
+            .filter(|(_, job)| job.phase == HostDropPhase::Running)
+            .map(|(id, _)| *id)
+            .collect();
+        for job_id in jobs {
+            let _ = self.stop_host_drop(job_id, phase, Some(reason), cancelled);
+        }
+    }
+
+    /// 在队列空闲时为当前会话推进拖放作业的下一文件。
+    fn next_drop_action(
+        &mut self,
+        session: SessionId,
+    ) -> Result<Option<HostPollStep>, TransferError> {
+        let Some(job_id) = self.active_drop_sessions.get(&session).copied() else {
+            return Ok(None);
+        };
+        let (target_mount, phase, active, preparing, next_index, file, cancel) = {
+            let job = self
+                .drop_jobs
+                .get(&job_id)
+                .ok_or(TransferError::TransferNotFound { transfer: job_id })?;
+            (
+                job.target_mount,
+                job.phase,
+                job.active,
+                job.preparing,
+                job.next_index,
+                job.files.get(job.next_index).cloned(),
+                job.cancel.clone(),
+            )
+        };
+        if phase != HostDropPhase::Running || active.is_some() || preparing.is_some() {
+            return Ok(None);
+        }
+        let Some(file) = file else {
+            if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+                job.phase = HostDropPhase::Completed;
+                job.preparing = None;
+            }
+            if self.active_drop_sessions.get(&session) == Some(&job_id) {
+                self.active_drop_sessions.remove(&session);
+            }
+            return Ok(None);
+        };
+        let destination_mount = MountId::try_from(target_mount)?;
+        if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+            job.next_index = next_index.saturating_add(1);
+            job.preparing = Some(next_index);
+        }
+        match self
+            .service
+            .prepare_drop_send(session, file.id, destination_mount)
+        {
+            Ok(preparation) => Ok(Some(HostPollStep::PrepareDrop(DropPreparationWork {
+                job_id,
+                next_index,
+                cancel,
+                preparation,
+            }))),
+            Err(error) => {
+                let code = error.code().to_owned();
+                if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+                    job.failed_file = Some(file.name.as_str().to_owned());
+                    job.error = Some(code.clone());
+                    job.phase = HostDropPhase::Failed;
+                    job.cancelled = false;
+                    job.active = None;
+                    job.preparing = None;
+                    job.cancel.store(true, Ordering::Release);
+                }
+                self.release_drop_remaining_grants(job_id);
+                if self.active_drop_sessions.get(&session) == Some(&job_id) {
+                    self.active_drop_sessions.remove(&session);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// 锁外摘要完成后的提交：仅当作业仍是同一个 Running 预备且未取消时，
+    /// 才把摘要写入传输并返回 FileOffer；取消/换代后丢弃句柄、不产生流。
+    fn finish_drop_send_prepared(
+        &mut self,
+        session: SessionId,
+        work: DropPreparationWork,
+        hashed: Result<Digest, TransferError>,
+    ) -> HostAction {
+        let still_current = self.sessions.contains(&session)
+            && self.active_drop_sessions.get(&session) == Some(&work.job_id)
+            && self.drop_jobs.get(&work.job_id).is_some_and(|job| {
+                job.session == session
+                    && job.phase == HostDropPhase::Running
+                    && job.active.is_none()
+                    && job.preparing == Some(work.next_index)
+                    && !work.cancel.load(Ordering::Acquire)
+            });
+        if !still_current {
+            return HostAction::Idle;
+        }
+        let digest = match hashed {
+            Ok(digest) => digest,
+            Err(error) => {
+                let code = error.code().to_owned();
+                let failed_name = self
+                    .drop_jobs
+                    .get(&work.job_id)
+                    .and_then(|job| job.files.get(work.next_index))
+                    .map(|file| file.name.as_str().to_owned());
+                if let Some(job) = self.drop_jobs.get_mut(&work.job_id) {
+                    job.failed_file = failed_name;
+                    job.error = Some(code);
+                    job.phase = HostDropPhase::Failed;
+                    job.cancelled = false;
+                    job.active = None;
+                    job.preparing = None;
+                    job.cancel.store(true, Ordering::Release);
+                }
+                self.release_drop_remaining_grants(work.job_id);
+                if self.active_drop_sessions.get(&session) == Some(&work.job_id) {
+                    self.active_drop_sessions.remove(&session);
+                }
+                return HostAction::Idle;
+            }
+        };
+        match self.service.commit_drop_send(work.preparation, digest) {
+            Ok(offer) => {
+                let transfer_id = offer.transfer_id;
+                if let Some(job) = self.drop_jobs.get_mut(&work.job_id) {
+                    job.preparing = None;
+                    job.active = Some((work.next_index, transfer_id));
+                }
+                self.push_host_task(
+                    session,
+                    HostTask::File {
+                        transfer_id,
+                        offer: offer.clone(),
+                        sent_offer: true,
+                        sent_finish: false,
+                        clipboard_after: None,
+                        share_source: None,
+                        synced_image: false,
+                    },
+                );
+                HostAction::FileOffer { offer }
+            }
+            Err(error) => {
+                let code = error.code().to_owned();
+                let failed_name = self
+                    .drop_jobs
+                    .get(&work.job_id)
+                    .and_then(|job| job.files.get(work.next_index))
+                    .map(|file| file.name.as_str().to_owned());
+                if let Some(job) = self.drop_jobs.get_mut(&work.job_id) {
+                    job.failed_file = failed_name;
+                    job.error = Some(code);
+                    job.phase = HostDropPhase::Failed;
+                    job.cancelled = false;
+                    job.active = None;
+                    job.preparing = None;
+                    job.cancel.store(true, Ordering::Release);
+                }
+                self.release_drop_remaining_grants(work.job_id);
+                if self.active_drop_sessions.get(&session) == Some(&work.job_id) {
+                    self.active_drop_sessions.remove(&session);
+                }
+                HostAction::Idle
+            }
+        }
     }
 
     /// 宿主发起图片剪贴板；先传附件，再发引用。
@@ -1276,11 +2266,13 @@ impl HostTransferState {
     }
 
     /// 处理来宾对上一宿主动作的确认，并产出下一动作。
+    /// 拖放新文件的整文件摘要不在本锁内执行：这里只返回预备工作，由数据
+    /// 处理器释放锁后哈希、再回到锁内提交。
     fn host_poll(
         &mut self,
         session: SessionId,
         ack: Option<GuestAck>,
-    ) -> Result<HostAction, TransferError> {
+    ) -> Result<HostPollStep, TransferError> {
         if let Some(ack) = ack {
             self.apply_host_ack(session, ack)?;
         }
@@ -1298,7 +2290,7 @@ impl HostTransferState {
             {
                 self.pending_cancels.remove(&session);
             }
-            return Ok(HostAction::Cancel { transfer_id });
+            return Ok(HostPollStep::Action(HostAction::Cancel { transfer_id }));
         }
         // 队列为空时先下发宿主挂载标识；来宾用 Mounts 确认回报自己的挂载。
         let queue_empty = self
@@ -1317,7 +2309,7 @@ impl HostTransferState {
                 .map(|mount| mount.id().as_uuid())
                 .collect::<Vec<_>>();
             self.mounts_sent.insert(session);
-            return Ok(HostAction::Mounts { mounts });
+            return Ok(HostPollStep::Action(HostAction::Mounts { mounts }));
         }
         let Some(task) = self
             .host_tasks
@@ -1325,12 +2317,15 @@ impl HostTransferState {
             .and_then(|queue| queue.front())
             .cloned()
         else {
-            return Ok(HostAction::Idle);
+            if let Some(step) = self.next_drop_action(session)? {
+                return Ok(step);
+            }
+            return Ok(HostPollStep::Action(HostAction::Idle));
         };
         match task {
             HostTask::Text { offer, sent } => {
                 if sent {
-                    return Ok(HostAction::Idle);
+                    return Ok(HostPollStep::Action(HostAction::Idle));
                 }
                 if let Some(HostTask::Text { sent, .. }) = self
                     .host_tasks
@@ -1339,7 +2334,7 @@ impl HostTransferState {
                 {
                     *sent = true;
                 }
-                Ok(HostAction::ClipboardOffer { offer })
+                Ok(HostPollStep::Action(HostAction::ClipboardOffer { offer }))
             }
             HostTask::File {
                 transfer_id,
@@ -1357,13 +2352,13 @@ impl HostTransferState {
                     {
                         *sent_offer = true;
                     }
-                    return Ok(HostAction::FileOffer { offer });
+                    return Ok(HostPollStep::Action(HostAction::FileOffer { offer }));
                 }
                 if sent_finish {
-                    return Ok(HostAction::Idle);
+                    return Ok(HostPollStep::Action(HostAction::Idle));
                 }
                 if let Some(chunk) = self.service.next_chunk(session, transfer_id)? {
-                    return Ok(HostAction::FileChunk { chunk });
+                    return Ok(HostPollStep::Action(HostAction::FileChunk { chunk }));
                 }
                 self.service.finish_send(session, transfer_id)?;
                 if let Some(HostTask::File { sent_finish, .. }) = self
@@ -1373,7 +2368,7 @@ impl HostTransferState {
                 {
                     *sent_finish = true;
                 }
-                Ok(HostAction::FileFinish { transfer_id })
+                Ok(HostPollStep::Action(HostAction::FileFinish { transfer_id }))
             }
         }
     }
@@ -1492,6 +2487,8 @@ impl HostTransferState {
                 if now_empty {
                     self.host_tasks.remove(&session);
                 }
+                // 若这是拖放作业当前文件，推进计数并在全部完成后收尾。
+                self.finish_drop_transfer(session, receipt.transfer_id, None);
             }
             GuestAck::Cancel { transfer_id } => {
                 let position = self.host_tasks.get(&session).and_then(|queue| {
@@ -1530,9 +2527,89 @@ impl HostTransferState {
                 if now_empty {
                     self.host_tasks.remove(&session);
                 }
+                let failed_id = self
+                    .active_drop_sessions
+                    .get(&session)
+                    .copied()
+                    .filter(|job_id| {
+                        self.drop_jobs
+                            .get(job_id)
+                            .is_some_and(|job| job.active.is_some_and(|(_, id)| id == transfer_id))
+                    });
+                if let Some(job_id) = failed_id {
+                    let _ = self.stop_host_drop(
+                        job_id,
+                        HostDropPhase::Cancelled,
+                        Some("cancelled"),
+                        true,
+                    );
+                }
             }
-            GuestAck::Mounts { mounts } => {
+            GuestAck::FileRejected { transfer_id, code } => {
+                let position = self.host_tasks.get(&session).and_then(|queue| {
+                    queue.iter().position(|task| {
+                        matches!(task, HostTask::File { transfer_id: id, .. } if *id == transfer_id)
+                    })
+                });
+                let Some(position) = position else {
+                    // 迟到拒绝不推进队列，也不影响后续动作。
+                    return Ok(());
+                };
+                let drop_job = self
+                    .active_drop_sessions
+                    .get(&session)
+                    .copied()
+                    .filter(|job_id| {
+                        self.drop_jobs
+                            .get(job_id)
+                            .is_some_and(|job| job.active.is_some_and(|(_, id)| id == transfer_id))
+                    });
+                if let Some(queue) = self.host_tasks.get_mut(&session) {
+                    queue.remove(position);
+                    if queue.is_empty() {
+                        self.host_tasks.remove(&session);
+                    }
+                }
+                let _ = self.service.cancel_file(session, transfer_id);
+                if let Some(sync) = self.image_sync.as_mut() {
+                    sync.on_transfer_cancelled(transfer_id);
+                }
+                if let Some(job_id) = drop_job {
+                    if let Some(job) = self.drop_jobs.get_mut(&job_id) {
+                        let failed_name = job
+                            .active
+                            .and_then(|(index, _)| job.files.get(index))
+                            .map(|file| file.name.as_str().to_owned());
+                        let failed_name = failed_name.or_else(|| {
+                            job.files
+                                .get(job.next_index.saturating_sub(1))
+                                .map(|file| file.name.as_str().to_owned())
+                        });
+                        job.failed_file = failed_name;
+                        job.active = None;
+                    }
+                    let _ = self.stop_host_drop(job_id, HostDropPhase::Failed, Some(&code), false);
+                }
+            }
+            GuestAck::Mounts {
+                mounts,
+                writable,
+                download,
+            } => {
+                let writable: Vec<Uuid> = writable
+                    .into_iter()
+                    .filter(|id| mounts.contains(id))
+                    .collect();
+                if let Some(download) = download
+                    && mounts.contains(&download)
+                    && writable.contains(&download)
+                {
+                    self.guest_download_mount.insert(session, download);
+                } else {
+                    self.guest_download_mount.remove(&session);
+                }
                 self.guest_mounts.insert(session, mounts);
+                self.guest_writable_mounts.insert(session, writable);
             }
         }
         Ok(())
@@ -1761,10 +2838,13 @@ impl HostTransferState {
                 );
                 Ok(HostReply::ShareQueued { transfer_id })
             }
-            GuestRequest::Poll { ack } => {
-                let action = self.host_poll(session, ack)?;
-                Ok(HostReply::Action { action })
-            }
+            GuestRequest::Poll { ack } => match self.host_poll(session, ack)? {
+                HostPollStep::Action(action) => Ok(HostReply::Action { action }),
+                HostPollStep::PrepareDrop(_) => Err(TransferError::InvalidState {
+                    reason: "拖放摘要必须由宿主数据处理器在锁外执行",
+                }
+                .into()),
+            },
         }
     }
 }
@@ -1824,21 +2904,42 @@ impl DataHandler for HostDataHandler {
                 });
             }
         };
-        let mut state = self.lock();
-        let Some(session) = self.session else {
-            return serde_json::to_value(HostReply::Error {
-                code: "session_mismatch".to_owned(),
-            })
-            .map(Some)
-            .map_err(|_| ProtocolError::FrameInvalid {
-                reason: "transfer reply serialization failed",
-            });
-        };
-        let reply = match state.dispatch(session, request) {
-            Ok(reply) => reply,
-            Err(error) => HostReply::Error {
-                code: error.code().to_owned(),
-            },
+        let reply = {
+            let mut state = self.lock();
+            let Some(session) = self.session else {
+                return serde_json::to_value(HostReply::Error {
+                    code: "session_mismatch".to_owned(),
+                })
+                .map(Some)
+                .map_err(|_| ProtocolError::FrameInvalid {
+                    reason: "transfer reply serialization failed",
+                });
+            };
+            match request {
+                GuestRequest::Poll { ack } => match state.host_poll(session, ack) {
+                    Ok(HostPollStep::Action(action)) => HostReply::Action { action },
+                    Ok(HostPollStep::PrepareDrop(mut work)) => {
+                        // 整文件哈希在锁外进行，取消/换代/新作业都不会等待它；
+                        // 若期间作业被取消，提交前会按原 job/下标/取消标记拒绝。
+                        drop(state);
+                        let cancel = work.cancel.clone();
+                        let hashed = work.preparation.hash(|| cancel.load(Ordering::Acquire));
+                        let mut state = self.lock();
+                        HostReply::Action {
+                            action: state.finish_drop_send_prepared(session, work, hashed),
+                        }
+                    }
+                    Err(error) => HostReply::Error {
+                        code: error.code().to_owned(),
+                    },
+                },
+                request => match state.dispatch(session, request) {
+                    Ok(reply) => reply,
+                    Err(error) => HostReply::Error {
+                        code: error.code().to_owned(),
+                    },
+                },
+            }
         };
         serde_json::to_value(reply)
             .map(Some)
@@ -1864,11 +2965,15 @@ pub struct GuestTransferSession {
     host_generation: u64,
     capabilities: Vec<String>,
     host_mounts: Vec<Uuid>,
-    /// 本会话已完成并提交的文件回执，按 transfer id 保存。
+    /// 本会话持续上报的当前下载目标；由工具显式设置当前 download_root。
+    download_mount: Option<Uuid>,
+    /// 本会话已完成并提交的文件回执，按 transfer id 保存（有界最近记录）。
     ///
     /// 为什么需要：取回请求只是“已受理”，工具/调用方必须在收完所有动作后
     /// 用回执核对目标文件的大小与摘要；只看 Poll 结束会把丢失的传输误报成功。
     completed_files: BTreeMap<Uuid, CommitReceipt>,
+    /// 已完成回执的插入顺序，超限时淘汰最旧，避免拖放次数长期累积。
+    completed_order: VecDeque<Uuid>,
     /// 有界接收切片结尾还没发出的宿主动作确认。
     ///
     /// P13 用一个独立的 Poll 请求携带上一个动作的 ack；切片返回后不能丢
@@ -1907,7 +3012,9 @@ impl GuestTransferSession {
             host_generation,
             capabilities,
             host_mounts: Vec::new(),
+            download_mount: None,
             completed_files: BTreeMap::new(),
+            completed_order: VecDeque::new(),
             pending_host_ack: None,
         })
     }
@@ -1962,9 +3069,74 @@ impl GuestTransferSession {
         &self.host_mounts
     }
 
+    /// 设置当前下载目标；只在仍属于本机只读/读写挂载且可写时上线。
+    pub fn set_download_mount(&mut self, mount: Option<MountId>) {
+        self.download_mount = mount.map(MountId::as_uuid);
+    }
+
+    /// 记录一条已完成回执，按上限淘汰最旧条目，防止长会话无界增长。
+    fn remember_completed(&mut self, transfer_id: Uuid, receipt: CommitReceipt) {
+        if self.completed_files.insert(transfer_id, receipt).is_none() {
+            self.completed_order.push_back(transfer_id);
+        }
+        while self.completed_order.len() > MAX_GUEST_COMPLETED_FILES {
+            if let Some(oldest) = self.completed_order.pop_front() {
+                self.completed_files.remove(&oldest);
+            }
+        }
+    }
+
+    /// 移除一条已完成回执并同步顺序表；用于取消/迟到清理。
+    fn forget_completed(&mut self, transfer_id: Uuid) {
+        self.completed_files.remove(&transfer_id);
+        self.completed_order.retain(|id| *id != transfer_id);
+    }
+
+    /// 处理宿主取消动作：已提交到挂载的文件无法回滚，不能删除回执或宣称
+    /// 已清理；只有仍在入站/剪贴板暂存的传输才走取消清理。
+    fn handle_host_cancel(&mut self, service: &mut TransferService, transfer_id: Uuid) {
+        let committed_mount = self
+            .completed_files
+            .get(&transfer_id)
+            .is_some_and(|receipt| matches!(receipt.destination, Destination::Mount { .. }));
+        if committed_mount {
+            return;
+        }
+        let _ = service.cancel_received_transfer(self.session, transfer_id);
+        self.forget_completed(transfer_id);
+    }
+
+    /// 构造挂载回执：只上报 UUID、可写子集与明确的当前下载目标。
+    fn mount_ack(&self, service: &TransferService) -> GuestAck {
+        let mut mounts = Vec::new();
+        let mut writable = Vec::new();
+        for mount in service
+            .mounts()
+            .filter(|mount| mount.remote_machine() == self.host_machine)
+        {
+            mounts.push(mount.id().as_uuid());
+            if mount.access().allows_write() {
+                writable.push(mount.id().as_uuid());
+            }
+        }
+        let download = self
+            .download_mount
+            .filter(|id| mounts.contains(id) && writable.contains(id));
+        GuestAck::Mounts {
+            mounts,
+            writable,
+            download,
+        }
+    }
+
     /// 本会话已完成并提交的文件回执。
     pub fn completed_file(&self, transfer_id: Uuid) -> Option<&CommitReceipt> {
         self.completed_files.get(&transfer_id)
+    }
+
+    /// 当前保留的已完成回执条数；上限固定，供诊断与有界性回归核对。
+    pub fn completed_file_count(&self) -> usize {
+        self.completed_files.len()
     }
 
     /// 借出 P12 会话，用于帧上限/撤销等回归。
@@ -2464,12 +3636,24 @@ impl GuestTransferSession {
                     ack = Some(GuestAck::ClipboardReceipt { receipt });
                 }
                 HostAction::Cancel { transfer_id } => {
-                    let _ = service.cancel_received_transfer(self.session, transfer_id);
-                    self.completed_files.remove(&transfer_id);
+                    self.handle_host_cancel(service, transfer_id);
                 }
                 HostAction::FileOffer { offer } => {
-                    let accept = service.accept_file(self.session, offer)?;
-                    ack = Some(GuestAck::FileAccept { accept });
+                    let transfer_id = offer.transfer_id;
+                    match service
+                        .validate_file_offer(self.session, &offer)
+                        .and_then(|_| service.accept_file(self.session, offer))
+                    {
+                        Ok(accept) => ack = Some(GuestAck::FileAccept { accept }),
+                        Err(error) => {
+                            // 同名/只读/权限等拒绝只针对当前 offer 回执，不能让
+                            // 整条多路复用会话把其它文本/文件动作一起关掉。
+                            ack = Some(GuestAck::FileRejected {
+                                transfer_id,
+                                code: error.code().to_owned(),
+                            });
+                        }
+                    }
                 }
                 HostAction::FileChunk { chunk } => {
                     let ack_value = service.receive_chunk(self.session, chunk)?;
@@ -2477,20 +3661,12 @@ impl GuestTransferSession {
                 }
                 HostAction::FileFinish { transfer_id } => {
                     let receipt = service.finish_file(self.session, transfer_id)?;
-                    self.completed_files.insert(transfer_id, receipt.clone());
+                    self.remember_completed(transfer_id, receipt.clone());
                     ack = Some(GuestAck::Commit { receipt });
                 }
                 HostAction::Mounts { mounts } => {
                     self.host_mounts = mounts;
-                    // 回报来宾已批准挂载，仅 UUID；宿主据此构造文件目的地。
-                    let guest_mounts = service
-                        .mounts()
-                        .filter(|mount| mount.remote_machine() == self.host_machine)
-                        .map(|mount| mount.id().as_uuid())
-                        .collect::<Vec<_>>();
-                    ack = Some(GuestAck::Mounts {
-                        mounts: guest_mounts,
-                    });
+                    ack = Some(self.mount_ack(service));
                 }
             }
             handled = handled.saturating_add(1);
@@ -2574,34 +3750,45 @@ impl GuestTransferSession {
                     ack = Some(GuestAck::ClipboardReceipt { receipt });
                 }
                 HostAction::Cancel { transfer_id } => {
-                    let _ = service.cancel_received_transfer(self.session, transfer_id);
-                    self.completed_files.remove(&transfer_id);
+                    self.handle_host_cancel(service, transfer_id);
                 }
                 HostAction::FileOffer { offer } => {
-                    service.validate_file_offer(self.session, &offer)?;
+                    let transfer_id = offer.transfer_id;
                     let is_image = matches!(
                         offer.destination,
                         Destination::Clipboard {
                             attachment: AttachmentKind::Image
                         }
                     );
-                    let denied = if is_image {
-                        match image_sync.as_deref_mut() {
-                            Some(sync) => sync.precheck_attachment(service, self.session).err(),
-                            None => None,
-                        }
-                    } else {
-                        None
-                    };
-                    if denied.is_some() {
-                        // 图片协调器锁屏/权限/策略拒绝时不接受附件，不落盘；
-                        // 用 Cancel 确认让宿主回收该传输，不留下暂存配额。
-                        ack = Some(GuestAck::Cancel {
-                            transfer_id: offer.transfer_id,
+                    if let Err(error) = service.validate_file_offer(self.session, &offer) {
+                        ack = Some(GuestAck::FileRejected {
+                            transfer_id,
+                            code: error.code().to_owned(),
                         });
                     } else {
-                        let accept = service.accept_file(self.session, offer)?;
-                        ack = Some(GuestAck::FileAccept { accept });
+                        let denied = if is_image {
+                            match image_sync.as_deref_mut() {
+                                Some(sync) => sync.precheck_attachment(service, self.session).err(),
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if denied.is_some() {
+                            // 图片协调器锁屏/权限/策略拒绝时不接受附件，不落盘；
+                            // 用 Cancel 确认让宿主回收该传输，不留下暂存配额。
+                            ack = Some(GuestAck::Cancel { transfer_id });
+                        } else {
+                            match service.accept_file(self.session, offer) {
+                                Ok(accept) => ack = Some(GuestAck::FileAccept { accept }),
+                                Err(error) => {
+                                    ack = Some(GuestAck::FileRejected {
+                                        transfer_id,
+                                        code: error.code().to_owned(),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 HostAction::FileChunk { chunk } => {
@@ -2639,20 +3826,13 @@ impl GuestTransferSession {
                         ack = Some(GuestAck::Cancel { transfer_id });
                     } else {
                         let receipt = service.finish_file(self.session, transfer_id)?;
-                        self.completed_files.insert(transfer_id, receipt.clone());
+                        self.remember_completed(transfer_id, receipt.clone());
                         ack = Some(GuestAck::Commit { receipt });
                     }
                 }
                 HostAction::Mounts { mounts } => {
                     self.host_mounts = mounts;
-                    let guest_mounts = service
-                        .mounts()
-                        .filter(|mount| mount.remote_machine() == self.host_machine)
-                        .map(|mount| mount.id().as_uuid())
-                        .collect::<Vec<_>>();
-                    ack = Some(GuestAck::Mounts {
-                        mounts: guest_mounts,
-                    });
+                    ack = Some(self.mount_ack(service));
                 }
             }
             handled = handled.saturating_add(1);
@@ -3067,5 +4247,111 @@ mod tests {
             assert_eq!(mapped.code(), expected, "remote code {remote}");
             assert_eq!(mapped.is_transient(), transient, "remote code {remote}");
         }
+    }
+
+    /// 拖放摘要必须在状态锁外计算：哈希线程停在块读取前时，取消仍能立即
+    /// 获取状态锁、同步撤销授权并中止哈希，且取消后的作业不会再插入传输。
+    #[test]
+    fn drop_hash_runs_outside_state_lock_and_cancel_aborts_without_waiting() {
+        use std::sync::atomic::AtomicUsize;
+        use taovm_transfer::{
+            EndpointIdentity, Generation, ServiceConfig, SessionGrant, TransferLimits,
+        };
+        use tempfile::TempDir;
+
+        let staging = TempDir::new().unwrap();
+        let source_dir = TempDir::new().unwrap();
+        let source = source_dir.path().join("payload.bin");
+        std::fs::write(&source, vec![7u8; 128 * 1024]).unwrap();
+        let host_machine = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let service = TransferService::new(ServiceConfig {
+            staging_root: staging.path().to_path_buf(),
+            limits: TransferLimits::default(),
+        })
+        .unwrap();
+        let mut state = HostTransferState::new(service);
+        let grant = SessionGrant {
+            session_id: Uuid::new_v4(),
+            local: EndpointIdentity {
+                machine: host_machine,
+                generation: Generation::new(1).unwrap(),
+            },
+            peer: EndpointIdentity {
+                machine: target,
+                generation: Generation::new(1).unwrap(),
+            },
+            role: Role::Host,
+            protocol_major: taovm_transfer::SUPPORTED_PROTOCOL_MAJOR,
+            capabilities: vec![taovm_transfer::CAPABILITY_FILE_TRANSFER.to_owned()],
+        };
+        let session = state
+            .service
+            .open_session(grant, SessionOptions::default())
+            .unwrap();
+        state.sessions.insert(session);
+        state.session_peers.insert(session, target);
+        let mount = Uuid::new_v4();
+        state.guest_mounts.insert(session, vec![mount]);
+        state.guest_writable_mounts.insert(session, vec![mount]);
+        state.guest_download_mount.insert(session, mount);
+        state.mounts_sent.insert(session);
+        let job_id = Uuid::new_v4();
+        state
+            .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+            .unwrap();
+        state.confirm_host_drop(job_id).unwrap();
+
+        let HostPollStep::PrepareDrop(mut work) = state.next_drop_action(session).unwrap().unwrap()
+        else {
+            panic!("应返回可在状态锁外计算摘要的拖放预备");
+        };
+        let cancel = work.cancel.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hash_thread = std::thread::spawn(move || {
+            let result = work.preparation.hash(|| {
+                if calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                }
+                cancel.load(Ordering::Acquire)
+            });
+            (work, result)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("哈希应已读取首块并停在第二块前");
+        // 若摘要仍在 HostTransferState 锁内，这里的同步取消会被整文件哈希阻塞。
+        let progress = state.cancel_host_drop(job_id).expect("取消必须立即可用");
+        assert_eq!(progress.phase, HostDropPhase::Cancelled);
+        assert!(progress.cancelled);
+        release_tx.send(()).unwrap();
+        let (work, result) = hash_thread.join().unwrap();
+        assert!(result.is_err(), "取消标记必须中止后续块读取");
+        let action = state.finish_drop_send_prepared(session, work, result);
+        assert!(matches!(action, HostAction::Idle));
+        assert_eq!(
+            state.host_drop_progress(job_id).unwrap().phase,
+            HostDropPhase::Cancelled
+        );
+        assert!(!state.active_drop_sessions.contains_key(&session));
+        assert!(
+            state
+                .host_tasks
+                .get(&session)
+                .is_none_or(|queue| queue.is_empty()),
+            "取消后的预备工作不得插入任何传输动作"
+        );
+        let grant_id = state.drop_jobs.get(&job_id).unwrap().files[0].id;
+        let reused =
+            state
+                .service
+                .begin_drop_send(session, grant_id, MountId::try_from(mount).unwrap());
+        assert!(
+            matches!(reused, Err(TransferError::AccessDenied { .. })),
+            "取消后原一次性授权不得再次启动传输"
+        );
     }
 }

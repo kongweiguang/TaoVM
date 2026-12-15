@@ -133,6 +133,23 @@ pub struct FileOffer {
     pub digest: Digest,
     /// 发送端选择的分块大小。
     pub chunk_bytes: usize,
+    /// 断线后是否允许进入共享文件恢复区。
+    ///
+    /// 一次性拖放源没有持久共享授权，断开后必须在两端删除其半成品；缺省为
+    /// `true` 让旧帧/共享挂载保持原有恢复语义，且为 `true` 时不写入线上字段，
+    /// 避免改变既有 FileOffer 形状。
+    #[serde(default = "default_recoverable", skip_serializing_if = "is_true")]
+    pub recoverable: bool,
+}
+
+/// 旧帧缺省仍按共享传输处理，保持线格式向后兼容。
+fn default_recoverable() -> bool {
+    true
+}
+
+/// 仅当字段需要显式禁用恢复语义时才序列化。
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl std::fmt::Debug for FileOffer {
@@ -148,6 +165,7 @@ impl std::fmt::Debug for FileOffer {
             .field("byte_len", &self.byte_len)
             .field("digest", &self.digest)
             .field("chunk_bytes", &self.chunk_bytes)
+            .field("recoverable", &self.recoverable)
             .finish_non_exhaustive()
     }
 }
@@ -400,6 +418,14 @@ impl OutgoingTransfer {
         Self::new(offer, Source::Memory(Cursor::new(bytes)), None, None)
     }
 
+    /// 从一次性拖放源创建发送状态。
+    ///
+    /// 源挂载与相对路径都为空：发送源是用户刚刚授权的一次性文件，不是持久共享；
+    /// 断开时不能进入恢复区，必须丢弃半成品并释放源句柄。
+    pub(crate) fn from_drop(offer: FileOffer, file: File) -> Self {
+        Self::new(offer, Source::File(file), None, None)
+    }
+
     /// 创建发送状态；调用方已完成文件校验与摘要计算。
     fn new(
         offer: FileOffer,
@@ -447,7 +473,8 @@ impl OutgoingTransfer {
     ///
     /// 只保留共享挂载文件；剪贴板附件属于临时数据，断开即清理。
     pub(crate) fn is_recoverable(&self) -> bool {
-        self.sent_bytes > 0
+        self.offer.recoverable
+            && self.sent_bytes > 0
             && matches!(self.state, SendState::Sending | SendState::Sent)
             && matches!(self.offer.destination, Destination::Mount { .. })
             && self.source_mount.is_some()
@@ -465,6 +492,11 @@ impl OutgoingTransfer {
             self.sent_bytes,
             self.sent_seq,
         ))
+    }
+
+    /// 已发送字节与总字节数；宿主进度查询只返回计数，不暴露内容。
+    pub(crate) fn sent_progress(&self) -> (u64, u64) {
+        (self.sent_bytes, self.offer.byte_len)
     }
 
     /// 读取下一块。
@@ -768,7 +800,8 @@ impl IncomingTransfer {
     /// 只保留共享挂载文件的接收暂存；剪贴板附件是临时数据。零字节暂存没有
     /// 恢复价值，直接丢弃，避免占用恢复配额。
     pub(crate) fn is_recoverable(&self) -> bool {
-        self.received > 0
+        self.offer.recoverable
+            && self.received > 0
             && matches!(
                 self.state,
                 IncomingState::Receiving | IncomingState::Suspended
@@ -1129,13 +1162,22 @@ pub(crate) fn hash_staged_file(path: &Path) -> Result<(u64, Digest, DigestHasher
 /// 计算已打开文件的长度与摘要，并把偏移重置到开头。
 ///
 /// 调用方已确认它是授权范围内的普通文件；这里只负责流式读取，不重新解析
-/// 路径，避免检查对象与读取对象不一致。
-pub(crate) fn hash_open_file(file: &mut File) -> Result<(u64, Digest), TransferError> {
+/// 路径，避免检查对象与读取对象不一致。`cancelled` 在每块读取前检查，供
+/// 拖放取消在后台哈希期间立即中止，而不是等整文件读完才生效。
+pub(crate) fn hash_open_file_cancellable(
+    file: &mut File,
+    cancelled: impl Fn() -> bool,
+) -> Result<(u64, Digest), TransferError> {
     file.seek(SeekFrom::Start(0)).map_err(TransferError::io)?;
     let mut hasher = DigestHasher::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        if cancelled() {
+            return Err(TransferError::InvalidState {
+                reason: "drop source hashing cancelled",
+            });
+        }
         let read = file.read(&mut buffer).map_err(TransferError::io)?;
         if read == 0 {
             break;
@@ -1149,6 +1191,14 @@ pub(crate) fn hash_open_file(file: &mut File) -> Result<(u64, Digest), TransferE
     }
     file.seek(SeekFrom::Start(0)).map_err(TransferError::io)?;
     Ok((total, hasher.finish()))
+}
+
+/// 计算已打开文件的长度与摘要，并把偏移重置到开头。
+///
+/// 不可取消的旧入口仍供共享文件发送等路径使用；拖放发送走可取消版本，
+/// 在释放状态锁后计算摘要。
+pub(crate) fn hash_open_file(file: &mut File) -> Result<(u64, Digest), TransferError> {
+    hash_open_file_cancellable(file, || false)
 }
 
 /// 排他提交暂存文件到目标。
@@ -1225,6 +1275,7 @@ mod tests {
             byte_len: 10,
             digest: Digest::of_bytes(b"1234567890"),
             chunk_bytes: 0,
+            recoverable: true,
         };
         assert_eq!(offer.chunk_count(), 0);
     }

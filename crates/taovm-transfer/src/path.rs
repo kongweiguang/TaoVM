@@ -9,7 +9,7 @@
 //! `O_NOFOLLOW` 或平台 no-reparse 句柄；本阶段用“提交前再次解析 + 排他创建”
 //! 把覆盖风险降到可测范围，平台级加固列入后续集成。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -525,10 +525,106 @@ fn unix_created(metadata: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+/// 校验一个绝对目录路径的整条祖先链：任何一段都不能是符号链接、Windows
+/// junction 或其它重解析点，每一段都必须是真实目录。
+///
+/// 为什么不能只检查末级：`/link_parent/download` 或 `C:\junction_parent\download`
+/// 的末级是真实目录，但中间段会把挂载绑定到预期根之外的目录。这里从文件系统
+/// 根开始逐段 `symlink_metadata`，在规范化之前就拒绝祖先链接。
+/// 把绝对路径按组件重新拼成无尾部 `/`、无 `.` 的规范形态。
+///
+/// 为什么不能直接用原 path 的 `ancestors()`：POSIX 上 `symlink_metadata("/a/link/")`
+/// 与 `"/a/link/."` 会跟随末级符号链接并返回目标元数据，导致末级/祖先检查
+/// 看不到 link。组件重建会丢弃尾部分隔符与 `.`，并且显式拒绝 `..` 与相对路径。
+fn lexical_absolute_components(path: &Path) -> Result<PathBuf, TransferError> {
+    if !path.is_absolute() {
+        return Err(TransferError::PathRejected {
+            reason: "path must be absolute",
+        });
+    }
+    let mut normalized = PathBuf::new();
+    let mut has_root = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => {
+                normalized.push(component.as_os_str());
+                has_root = true;
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir | Component::ParentDir => {
+                return Err(TransferError::PathRejected {
+                    reason: "dot components are not allowed in mount roots",
+                });
+            }
+        }
+    }
+    if !has_root {
+        return Err(TransferError::PathRejected {
+            reason: "path must be absolute",
+        });
+    }
+    Ok(normalized)
+}
+
+/// macOS 只允许穿过固定的系统根别名（`/var`、`/tmp`、`/etc` -> `private/*`）。
+///
+/// 其它平台一律返回 false；即使 macOS 也必须核对链接目标恰为对应
+/// `private/...`，不能把任意用户符号链接当成系统别名放过。
+#[cfg(target_os = "macos")]
+fn is_allowed_system_alias(path: &Path) -> bool {
+    let expected = match path.to_str() {
+        Some("/var") => Path::new("private/var"),
+        Some("/tmp") => Path::new("private/tmp"),
+        Some("/etc") => Path::new("private/etc"),
+        _ => return false,
+    };
+    std::fs::read_link(path).is_ok_and(|target| target == expected)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_allowed_system_alias(_path: &Path) -> bool {
+    false
+}
+
+/// 校验一个绝对目录路径的整条祖先链：除 macOS 固定系统别名外，任何一段都不能是
+/// 符号链接、Windows junction 或其它重解析点，每一段都必须是真实目录。
+///
+/// 组件先做词法规范化，避免尾部 `/` 或 `/.` 让 POSIX `symlink_metadata` 跟随
+/// 末级链接；然后再从根到末级逐段检查。
+pub fn validate_real_directory_chain(path: &Path) -> Result<(), TransferError> {
+    let normalized = lexical_absolute_components(path)?;
+    let mut ancestors: Vec<&Path> = normalized.ancestors().collect();
+    ancestors.reverse();
+    for component in ancestors {
+        if component.parent().is_none() {
+            // 文件系统根（Unix 的 `/`、Windows 的 `C:\` 或 UNC 根）本身没有
+            // 可替换的父目录，跳过；其余每一段都必须存在且是非链接目录。
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(component).map_err(TransferError::io)?;
+        if is_link_or_reparse(&metadata) {
+            if is_allowed_system_alias(component) {
+                continue;
+            }
+            return Err(TransferError::PathRejected {
+                reason: "path contains a symbolic link or reparse point",
+            });
+        }
+        if !metadata.is_dir() {
+            return Err(TransferError::PathRejected {
+                reason: "path component is not a directory",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// 校验并规范化一个用户批准的目录。
 ///
-/// 先拒绝链接再规范化，保证批准的对象就是最终目录；随后再次确认规范化结果
-/// 是真实目录。挂载根不跟随重解析点，和子路径规则保持一致。
+/// 先拒绝末级链接与整条祖先链中的链接/重解析点，再规范化，保证批准的对象
+/// 就是最终目录；随后再次确认规范化结果是真实目录。挂载根不跟随重解析点，
+/// 和子路径规则保持一致。
 pub(crate) fn canonical_directory(path: &Path) -> Result<PathBuf, TransferError> {
     let metadata = std::fs::symlink_metadata(path).map_err(TransferError::io)?;
     if is_link_or_reparse(&metadata) {
@@ -541,6 +637,7 @@ pub(crate) fn canonical_directory(path: &Path) -> Result<PathBuf, TransferError>
             reason: "mount root is not a directory",
         });
     }
+    validate_real_directory_chain(path)?;
     let canonical = std::fs::canonicalize(path).map_err(TransferError::io)?;
     let canonical_metadata = std::fs::symlink_metadata(&canonical).map_err(TransferError::io)?;
     if !canonical_metadata.is_dir() {

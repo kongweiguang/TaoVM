@@ -29,15 +29,17 @@
 use crate::app_shortcuts::{HostShortcut, ShortcutDispatch};
 use crate::{ServiceError, ServiceErrorCode};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
 use taovm_apps::{
     AppCatalog, AppError, AppErrorCode, AppGroups, FrameDecision, GroupSort, GuestAppSession,
     InputDecision, InputRejection, LaunchPlan, ProxyClose, SessionState, plan_launch,
 };
 use taovm_apps_host::{HostPlatform, HostStatus};
-use taovm_apps_protocol::{
-    AppListEntry, FrameBudget, FrameHeader, Generation, HelperErrorCode, StreamId,
-};
+use taovm_apps_protocol::{AppListEntry, FrameBudget, FrameHeader, Generation, HelperErrorCode};
 // Re-exported so the view names one surface (`taovm_application::apps`) instead of
 // importing the rule, protocol and host-status crates directly. That keeps the
 // dependency direction checkable, not just conventional.
@@ -47,7 +49,9 @@ pub use taovm_apps::{
 pub use taovm_apps_host::{
     AppCapability, CapabilityEntry, CapabilityReport, CapabilityStatus, Limitation, Readiness,
 };
-pub use taovm_apps_protocol::{BundleId, IconBytes, OpenMode, OpenOutcome, WindowRef, WindowRole};
+pub use taovm_apps_protocol::{
+    BundleId, IconBytes, OpenMode, OpenOutcome, StreamId, WindowRef, WindowRole,
+};
 
 /// Host window key named at the backend contract. It is the same value the rule
 /// layer uses; the alias exists so a reader of the trait sees the app domain.
@@ -640,6 +644,8 @@ pub struct AppsFramePollRequest {
     pub stream_id: StreamId,
     pub after_sequence: u64,
     pub timeout_millis: u64,
+    /// 受控代理帧轮询的原始所有权/代次/实例守护；旧式调用为空。
+    pub guard: Option<AppsWindowGuard>,
 }
 
 impl AppsFramePollRequest {
@@ -952,6 +958,9 @@ pub struct AppsGroupView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppsWindowInfo {
     pub key: WindowKey,
+    /// 当前代理流的实例标识：同代次内同键窗口可能被重开/换绑为新 stream，
+    /// 延迟关闭必须靠它区分旧宿主窗口与新实例，而不是只看窗口键。
+    pub stream_id: StreamId,
     /// 来宾窗口拥有者进程号：与 key/bundle 一起构成完整窗口身份，窗口号复用
     /// 但进程不同的“同号新窗口”不能被当成旧宿主窗口的延续。
     pub owner_pid: u32,
@@ -967,6 +976,104 @@ pub struct AppsWindowInfo {
     /// frame and its generation is current. The view uses this to show the input
     /// state instead of guessing from focus alone.
     pub input_ready: bool,
+}
+
+/// 一次代理流实例的完整关闭身份。
+///
+/// 只带机器代次和窗口键仍不够：助手重连保留宿主窗口、或同一来宾会话里同键
+/// 窗口被重开/换绑时，旧 `Close` 可能晚于新 stream 到达。这里把会话代次之外的
+/// `stream_id`、pid、bundle、角色一起固定下来，后端在释放按住输入或停止采集前
+/// 必须逐项匹配当前记录，防止旧回调误关同键新窗。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppsWindowInstance {
+    pub key: WindowKey,
+    pub stream_id: StreamId,
+    pub owner_pid: u32,
+    pub bundle_id: BundleId,
+    pub role: WindowRole,
+}
+
+impl AppsWindowInstance {
+    /// 从权威窗口记录构造实例身份；调用方必须使用同一会话快照里的记录，
+    /// 不能在界面缓存里自行拼接键或代次。
+    pub fn from_window_info(info: &AppsWindowInfo) -> Self {
+        Self {
+            key: info.key,
+            stream_id: info.stream_id,
+            owner_pid: info.owner_pid,
+            bundle_id: info.bundle_id.clone(),
+            role: info.role,
+        }
+    }
+}
+
+/// 一次宿主代理窗口实例的唯一所有权标识。
+///
+/// 为什么不能只比 stream：同一宿主窗口的 Reopen/Retry/Rebind/Reattach 会换
+/// stream，但关闭与显式恢复类命令仍属于同一窗口所有权；而同键新开的宿主窗口
+/// 必须能拒绝旧窗口迟到的命令。每个新建宿主窗口领一个新标识，后端据此把
+/// 命令与关闭都收敛到新所有者，旧所有者不能漏流或改写新窗。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AppsWindowOwnerId(u64);
+
+static NEXT_APP_WINDOW_OWNER: AtomicU64 = AtomicU64::new(1);
+
+impl AppsWindowOwnerId {
+    /// 生成进程内单调递增的所有权标识；较新的标识可以接管同键窗口，旧标识
+    /// 随后到达的恢复/关闭命令会被拒绝。
+    pub fn generate() -> Self {
+        Self(NEXT_APP_WINDOW_OWNER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// 读取原始值，供诊断与测试断言使用。
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// 每个运行时一份的唯一所有权表，由管理器登记、应用服务在服务锁内复验。
+///
+/// 为什么不保存在服务结构体内部：建窗登记发生在 UI 线程，不能去等可能正阻塞在
+/// 远程 stop_capture 的服务锁；把同一份 `Arc` 共享给两端后，UI 只短暂锁表，
+/// 所有窗口写回则在服务锁内与这张唯一表做线性化判定，不再有锁外检查/第二张表。
+pub type AppsWindowOwners = Arc<Mutex<BTreeMap<WindowKey, AppsWindowOwnerId>>>;
+
+/// 在建窗路径登记较新的所有权；较旧的令牌不能回退覆盖同键新窗口。
+pub fn claim_window_owner_in(
+    owners: &AppsWindowOwners,
+    key: WindowKey,
+    owner: AppsWindowOwnerId,
+) -> bool {
+    let mut owners = lock_owner_map(owners);
+    match owners.get(&key) {
+        Some(current) if *current > owner => false,
+        _ => {
+            owners.insert(key, owner);
+            true
+        }
+    }
+}
+
+/// 锁内读取唯一所有权表；毒化只来自测试/外部 panic，恢复以避免永久拒绝。
+fn lock_owner_map(
+    owners: &AppsWindowOwners,
+) -> MutexGuard<'_, BTreeMap<WindowKey, AppsWindowOwnerId>> {
+    owners
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 一次受控窗口写回的统一身份快照。
+///
+/// 所有异步代理操作（焦点/输入/尺寸/恢复/重连/重附着/关闭/帧轮询）都带
+/// 同一组原引擎代次、会话代次、窗口所有权与 stream 实例；服务锁内由同一个
+/// 检查函数线性化复验，避免每个入口各写一套判断。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppsWindowGuard {
+    pub machine_generation: Option<u64>,
+    pub session_generation: u64,
+    pub owner: AppsWindowOwnerId,
+    pub instance: AppsWindowInstance,
 }
 
 /// Everything the overview and the proxy windows render in one value.
@@ -1104,6 +1211,8 @@ pub struct AppsService {
     next_stream: u64,
     notice: Option<String>,
     rejected_rows: u16,
+    /// 每个窗口键当前所属宿主代理窗口所有权；与管理器共享同一张唯一表。
+    window_owners: AppsWindowOwners,
     /// Keys and buttons that were pressed through this service and have not been
     /// released yet, with the identity and stream they were sent to. They are
     /// released on focus loss, close, rebind, reconnect or an input failure.
@@ -1133,8 +1242,16 @@ impl AppsService {
             next_stream: 1,
             notice: None,
             rejected_rows: 0,
+            window_owners: Arc::new(Mutex::new(BTreeMap::new())),
             held: Vec::new(),
         }
+    }
+
+    /// 使用运行时共享的唯一所有权表；管理器创建服务时调用，使建窗登记与
+    /// 服务锁内的写回判定看到同一份状态。
+    pub fn with_window_owners(mut self, owners: AppsWindowOwners) -> Self {
+        self.window_owners = owners;
+        self
     }
 
     /// Current layout, ready to persist.
@@ -1172,6 +1289,7 @@ impl AppsService {
         self.catalog = AppCatalog::empty();
         self.next_stream = 1;
         self.rejected_rows = 0;
+        lock_owner_map(&self.window_owners).clear();
         if had_windows {
             let reason = match (previous, self.machine_generation) {
                 (Some(old), Some(new)) => {
@@ -1311,6 +1429,7 @@ impl AppsService {
                     });
                 AppsWindowInfo {
                     key,
+                    stream_id: stream.stream_id(),
                     owner_pid: stream.window().owner_pid,
                     bundle_id: stream.window().bundle_id.clone(),
                     display_name: self
@@ -1327,6 +1446,12 @@ impl AppsService {
                 }
             })
             .collect()
+    }
+
+    /// 当前应用服务绑定的引擎代次；受控关闭在没有代次解析器的隔离测试里
+    /// 用它核对调用方带来的原代次，不依赖界面重新猜测当前代次。
+    pub const fn machine_generation(&self) -> Option<u64> {
+        self.machine_generation
     }
 
     /// Requirement for any operation that needs a live guest: a bound machine
@@ -1896,21 +2021,7 @@ impl AppsService {
                 }
             }
             AppsWindowCommand::Close => {
-                self.release_held();
-                // Stop capture before the rule layer retires the stream. A
-                // failed stop is ignored on purpose: the proxy must still close,
-                // and a dead helper has no stream left to leak.
-                self.stop_capture_for(key);
-                let close: ProxyClose = self
-                    .session
-                    .close_proxy(key)
-                    .map_err(app_error_to_service)?;
-                if close.retained {
-                    self.notice = Some(
-                        "已关闭宿主窗口；来宾应用与未保存内容保留，重新打开会复用同一窗口"
-                            .to_owned(),
-                    );
-                }
+                self.close_proxy_now(key)?;
             }
             AppsWindowCommand::Reopen => {
                 let _ = self.require_routing()?;
@@ -1971,6 +2082,202 @@ impl AppsService {
         Ok(self.snapshot())
     }
 
+    /// 受控关闭一个代理流：只有调用方带来的原引擎代次、原会话代次与完整
+    /// `AppsWindowInstance` 仍对应当前记录时才释放输入、停止采集并关闭。
+    ///
+    /// 为什么把复验放在应用层：旧宿主窗口的异步关闭可能与重启、重连或同键
+    /// 重开并发；若只按 `(machine, key)` 命中当前记录，迟到的旧回调会把刚绑定
+    /// 的新代理置为 `ProxyClosed`。不匹配时返回当前快照但绝不产生远程副作用，
+    /// 已关闭的同一实例也不重复发送停止采集。
+    pub fn close_window_if_current(
+        &mut self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        expected: &AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        let (matches, already_closed) = match self.session.window(expected.key) {
+            Some(stream) => (
+                self.machine_generation == expected_machine_generation
+                    && self.session.generation().get() == expected_session_generation
+                    && stream.stream_id() == expected.stream_id
+                    && stream.role() == expected.role
+                    && stream.window().owner_pid == expected.owner_pid
+                    && stream.window().bundle_id.matches(&expected.bundle_id),
+                stream.phase() == StreamPhase::ProxyClosed,
+            ),
+            None => (false, false),
+        };
+        if !matches || already_closed {
+            return Ok(self.snapshot());
+        }
+        self.close_proxy_now(expected.key)?;
+        Ok(self.snapshot())
+    }
+
+    /// 登记一个新建宿主窗口的所有权；较旧的令牌不能回退覆盖较新的同键窗口。
+    /// 服务与管理器共享同一张唯一表；UI 建窗只短暂锁表，服务锁内的所有窗口
+    /// 写回都在这张表上做线性化判定。
+    pub fn claim_window_owner(&mut self, key: WindowKey, owner: AppsWindowOwnerId) -> bool {
+        claim_window_owner_in(&self.window_owners, key, owner)
+    }
+
+    /// 服务锁内核对窗口写回的唯一守护：原引擎/会话代次、当前登记所有权与
+    /// 完整 stream 实例必须同时匹配。所有旧窗口的焦点、输入、尺寸、恢复、
+    /// 重连与重附着都先经过这里，任何一项不匹配都不产生副作用。
+    fn check_window_write(
+        &self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: &AppsWindowInstance,
+    ) -> Result<(), ServiceError> {
+        if self.machine_generation != expected_machine_generation
+            || self.session.generation().get() != expected_session_generation
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleGeneration,
+                "代理窗口写回属于旧引擎或会话代次；当前窗口未被改动",
+            ));
+        }
+        if lock_owner_map(&self.window_owners)
+            .get(&expected.key)
+            .is_none_or(|current| *current != owner)
+        {
+            return Err(ServiceError::new(
+                ServiceErrorCode::StaleGeneration,
+                "代理窗口所有权已变化；旧窗口写回已忽略",
+            ));
+        }
+        let matches = self.session.window(expected.key).is_some_and(|stream| {
+            stream.stream_id() == expected.stream_id
+                && stream.role() == expected.role
+                && stream.window().owner_pid == expected.owner_pid
+                && stream.window().bundle_id.matches(&expected.bundle_id)
+        });
+        if !matches {
+            return Err(ServiceError::new(
+                ServiceErrorCode::InvalidState,
+                "代理窗口实例已变化；旧窗口写回已忽略",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 按宿主窗口所有权执行写回类命令（焦点、显式恢复与重附着）。
+    ///
+    /// 只有唯一所有权表仍登记这份所有权且当前记录仍是调用时观察到的原 stream
+    /// 实例时，命令才能改变代理状态；旧窗口命令不能命中同键新窗口或新流。
+    pub fn window_command_owned(
+        &mut self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: &AppsWindowInstance,
+        command: AppsWindowCommand,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        self.check_window_write(
+            expected_machine_generation,
+            expected_session_generation,
+            owner,
+            expected,
+        )?;
+        self.window_command(expected.key, command)
+    }
+
+    /// 受控关闭：同一引擎代次下，所有权仍属于该宿主窗口时直接关闭它当前
+    /// 拥有的代理流（包括系统重连推进会话代次后重启的流）；会话代次不参与
+    /// 关闭拒绝，避免其他窗口未刷新快照时 Close 被静默忽略而遗留活动流。
+    /// 同键新窗口已登记新所有权或引擎换代时不产生远程副作用。
+    pub fn close_window_owned(
+        &mut self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: &AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        let _ = expected_session_generation;
+        if self.machine_generation != expected_machine_generation {
+            return Ok(self.snapshot());
+        }
+        if lock_owner_map(&self.window_owners)
+            .get(&expected.key)
+            .is_none_or(|current| *current != owner)
+        {
+            return Ok(self.snapshot());
+        }
+        let (matches_guest, already_closed) = match self.session.window(expected.key) {
+            Some(stream) => (
+                stream.role() == expected.role
+                    && stream.window().owner_pid == expected.owner_pid
+                    && stream.window().bundle_id.matches(&expected.bundle_id),
+                stream.phase() == StreamPhase::ProxyClosed,
+            ),
+            None => (false, false),
+        };
+        if !matches_guest || already_closed {
+            return Ok(self.snapshot());
+        }
+        self.close_proxy_now(expected.key)?;
+        Ok(self.snapshot())
+    }
+
+    /// 受控输入：旧窗口或旧 stream 的输入事件不得命中同键新窗口的新流。
+    pub fn send_input_owned(
+        &mut self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: &AppsWindowInstance,
+        event: AppsInputEvent,
+    ) -> Result<(), ServiceError> {
+        self.check_window_write(
+            expected_machine_generation,
+            expected_session_generation,
+            owner,
+            expected,
+        )?;
+        self.send_input(expected.key, event)
+    }
+
+    /// 受控尺寸上报：旧窗口的迟到尺寸不能改写同键新窗口的尺寸账本。
+    pub fn request_size_owned(
+        &mut self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: &AppsWindowInstance,
+        width: u32,
+        height: u32,
+    ) -> Result<(), ServiceError> {
+        self.check_window_write(
+            expected_machine_generation,
+            expected_session_generation,
+            owner,
+            expected,
+        )?;
+        let _ = self.request_size(expected.key, width, height)?;
+        Ok(())
+    }
+
+    /// 真正执行一次代理关闭的公共路径；调用前由命令或受控关闭完成身份核对。
+    /// 先释放按住输入再停止采集，失败也继续关闭代理，避免死 helper 阻断退场。
+    fn close_proxy_now(&mut self, key: WindowKey) -> Result<(), ServiceError> {
+        self.release_held();
+        // Stop capture before the rule layer retires the stream. A failed stop
+        // is ignored on purpose: the proxy must still close, and a dead helper
+        // has no stream left to leak.
+        self.stop_capture_for(key);
+        let close: ProxyClose = self
+            .session
+            .close_proxy(key)
+            .map_err(app_error_to_service)?;
+        if close.retained {
+            self.notice =
+                Some("已关闭宿主窗口；来宾应用与未保存内容保留，重新打开会复用同一窗口".to_owned());
+        }
+        Ok(())
+    }
+
     /// Record an adapter-reported capture failure against a window. Late
     /// failures for an already closed proxy are acknowledged but do not revive
     /// the window.
@@ -1984,6 +2291,24 @@ impl AppsService {
             .map_err(app_error_to_service)?;
         self.release_held();
         Ok(self.snapshot())
+    }
+
+    /// 在窗口所有权内开始通道重连：旧引擎/会话/所有权或窗口记录失效时
+    /// 不触碰新会话；成功后同窗口恢复类命令与关闭都由同一协调器收敛。
+    pub fn reconnect_owned(
+        &mut self,
+        expected_machine_generation: Option<u64>,
+        expected_session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: &AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        self.check_window_write(
+            expected_machine_generation,
+            expected_session_generation,
+            owner,
+            expected,
+        )?;
+        self.reconnect()
     }
 
     /// Begin reconnect and let the adapter re-establish the helper session.
@@ -2261,7 +2586,49 @@ impl AppsService {
             stream_id: stream.stream_id(),
             after_sequence,
             timeout_millis: timeout_millis.clamp(50, 5_000),
+            guard: None,
         }))
+    }
+
+    /// 受控帧轮询：先用统一窗口守护核对所有权与当前 stream，再把同一守护
+    /// 写进请求票据；结果或失败回写时仍会再次校验，旧帧/旧失败不能污染新流。
+    pub fn frame_poll_request_owned(
+        &self,
+        guard: &AppsWindowGuard,
+        after_sequence: u64,
+        timeout_millis: u64,
+    ) -> Result<Option<AppsFramePollRequest>, ServiceError> {
+        self.check_window_write(
+            guard.machine_generation,
+            guard.session_generation,
+            guard.owner,
+            &guard.instance,
+        )?;
+        let Some(mut request) =
+            self.frame_poll_request(guard.instance.key, after_sequence, timeout_millis)?
+        else {
+            return Ok(None);
+        };
+        request.guard = Some(guard.clone());
+        Ok(Some(request))
+    }
+
+    /// 帧轮询等待结束后的票据复验：代次、所有权与当前 stream 必须仍是原值。
+    fn frame_poll_ticket_is_current(&self, request: &AppsFramePollRequest) -> bool {
+        if let Some(guard) = &request.guard {
+            return self
+                .check_window_write(
+                    guard.machine_generation,
+                    guard.session_generation,
+                    guard.owner,
+                    &guard.instance,
+                )
+                .is_ok();
+        }
+        request.session_generation == self.session.generation().get()
+            && self.session.window(request.key).is_some_and(|stream| {
+                stream.stream_id() == request.stream_id && stream.window() == &request.window
+            })
     }
 
     /// Phase 3: validate one polled frame. A ticket whose session or stream
@@ -2272,6 +2639,9 @@ impl AppsService {
         request: &AppsFramePollRequest,
         raw: Option<AppsRawFrame>,
     ) -> Result<AppsFramePoll, ServiceError> {
+        if !self.frame_poll_ticket_is_current(request) {
+            return Ok(AppsFramePoll::Idle);
+        }
         let Some(raw) = raw else {
             return Ok(AppsFramePoll::Idle);
         };
@@ -2313,6 +2683,11 @@ impl AppsService {
         request: &AppsFramePollRequest,
         error: &AppsChannelError,
     ) -> Result<AppsFramePoll, ServiceError> {
+        if !self.frame_poll_ticket_is_current(request) {
+            // 旧代次/旧所有权/旧 stream 的失败只让旧请求退场，不标记当前流
+            // 失败，也不释放新窗口按住的输入。
+            return Ok(AppsFramePoll::NotStreaming);
+        }
         if matches!(error.code(), AppsChannelErrorCode::Failed) || error.helper().is_some() {
             let failure = capture_failure_from_error(error);
             let _ = self.session.note_capture_failure(request.key, failure);
@@ -3760,6 +4135,579 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.windows[0].phase, StreamPhase::AwaitingFirstFrame);
         assert_eq!(channel.capture_starts().len(), 2);
+    }
+
+    /// 受控关闭必须用原引擎代次、会话代次与完整窗口实例复验：旧窗口的迟到
+    /// Close 在重启/重连或同键重开后到达时不得关闭新代理，也不能重复停止采集。
+    #[test]
+    fn guarded_close_rejects_stale_generation_and_same_key_new_instance() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        let safari = window(21, 4242, "com.apple.Safari");
+        channel.set_windows(vec![safari.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_safari(&mut service);
+        let generation = service.session_generation();
+        assert!(
+            service
+                .accept_frame(&frame_header(&safari, generation, 1, 0, 32, 16), 0)
+                .is_accepted()
+        );
+        service
+            .window_command(key, AppsWindowCommand::Focus)
+            .unwrap();
+        service
+            .send_input(
+                key,
+                AppsInputEvent::Key {
+                    key: "shift".to_owned(),
+                    modifiers: AppsKeyModifiers {
+                        shift: true,
+                        ..AppsKeyModifiers::none()
+                    },
+                    pressed: true,
+                },
+            )
+            .unwrap();
+        let snapshot = service.snapshot();
+        let original = AppsWindowInstance::from_window_info(snapshot.window(key).unwrap());
+        let live_phase = snapshot.window(key).unwrap().phase;
+        let machine_generation = service.machine_generation();
+        let session_generation = service.session_generation();
+        let wrong_stream = AppsWindowInstance {
+            stream_id: StreamId::new(999).unwrap(),
+            ..original.clone()
+        };
+        let wrong_owner = AppsWindowInstance {
+            owner_pid: 9999,
+            ..original.clone()
+        };
+
+        for (machine, session, instance) in [
+            (Some(6), session_generation, &original),
+            (machine_generation, session_generation + 1, &original),
+            (machine_generation, session_generation, &wrong_stream),
+            (machine_generation, session_generation, &wrong_owner),
+        ] {
+            let unchanged = service
+                .close_window_if_current(machine, session, instance)
+                .unwrap();
+            assert_eq!(
+                unchanged.windows[0].phase, live_phase,
+                "过期关闭不得改动当前代理"
+            );
+            assert!(
+                channel.capture_stops().is_empty(),
+                "身份不匹配时不得停止当前 stream"
+            );
+            assert!(
+                channel.release_calls().is_empty(),
+                "身份不匹配时不得释放当前窗口按住的输入"
+            );
+        }
+
+        let closed = service
+            .close_window_if_current(machine_generation, session_generation, &original)
+            .unwrap();
+        assert_eq!(closed.windows[0].phase, StreamPhase::ProxyClosed);
+        assert_eq!(channel.capture_stops().len(), 1);
+        assert_eq!(channel.release_calls().len(), 1);
+        // 同一实例的重复关闭是幂等的，不再向助手发送第二次 stop_capture。
+        service
+            .close_window_if_current(machine_generation, session_generation, &original)
+            .unwrap();
+        assert_eq!(channel.capture_stops().len(), 1);
+        assert_eq!(channel.release_calls().len(), 1);
+
+        // 同为机器代次/会话代次/窗口键，但重开得到新 stream：旧 Close 必须失效。
+        let reopened = service
+            .window_command(key, AppsWindowCommand::Reopen)
+            .unwrap();
+        let new_instance = AppsWindowInstance::from_window_info(reopened.window(key).unwrap());
+        assert_ne!(new_instance.stream_id, original.stream_id);
+        let stops_after_reopen = channel.capture_stops().len();
+        let unchanged = service
+            .close_window_if_current(machine_generation, session_generation, &original)
+            .unwrap();
+        assert_eq!(unchanged.windows[0].phase, StreamPhase::AwaitingFirstFrame);
+        assert_eq!(channel.capture_stops().len(), stops_after_reopen);
+        let closed = service
+            .close_window_if_current(machine_generation, session_generation, &new_instance)
+            .unwrap();
+        assert_eq!(closed.windows[0].phase, StreamPhase::ProxyClosed);
+        assert_eq!(channel.capture_stops().len(), stops_after_reopen + 1);
+    }
+
+    /// 同一窗口所有权在 Reopen 换新 stream 后仍由它关闭当前流；新开的同键
+    /// 宿主窗口取得更新所有权后，旧窗口的迟到 Close/恢复命令既不关闭也不
+    /// 重开或改写新实例。
+    #[test]
+    fn owned_close_converges_recovery_and_new_owner_rejects_stale_commands() {
+        let channel = TestChannel::new();
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_safari(&mut service);
+        let machine_generation = service.machine_generation();
+        let session_generation = service.session_generation();
+        let snapshot = service.snapshot();
+        let first = AppsWindowInstance::from_window_info(snapshot.window(key).unwrap());
+        let owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key, owner));
+
+        let closed = service
+            .close_window_owned(machine_generation, session_generation, owner, &first)
+            .unwrap();
+        assert_eq!(closed.windows[0].phase, StreamPhase::ProxyClosed);
+        let reopened = service
+            .window_command_owned(
+                machine_generation,
+                session_generation,
+                owner,
+                &first,
+                AppsWindowCommand::Reopen,
+            )
+            .unwrap();
+        let reopened_instance = AppsWindowInstance::from_window_info(reopened.window(key).unwrap());
+        assert_ne!(reopened_instance.stream_id, first.stream_id);
+        let stops_before_close = channel.capture_stops().len();
+        let closed = service
+            .close_window_owned(machine_generation, session_generation, owner, &first)
+            .unwrap();
+        assert_eq!(
+            closed.windows[0].phase,
+            StreamPhase::ProxyClosed,
+            "同一所有权应关闭 Reopen 后的当前流，而不是被旧 stream 拒绝"
+        );
+        assert_eq!(channel.capture_stops().len(), stops_before_close + 1);
+
+        // 新建同键宿主窗口：更新的所有权栅栏拒绝旧窗口的一切恢复与关闭。
+        let new_owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key, new_owner));
+        assert!(!service.claim_window_owner(key, owner));
+        let reopened_again = service
+            .window_command_owned(
+                machine_generation,
+                session_generation,
+                new_owner,
+                &reopened_instance,
+                AppsWindowCommand::Reopen,
+            )
+            .unwrap();
+        let new_instance =
+            AppsWindowInstance::from_window_info(reopened_again.window(key).unwrap());
+        let live_phase = reopened_again.window(key).unwrap().phase;
+        let stops_after_reopen = channel.capture_stops().len();
+        let unchanged = service
+            .close_window_owned(machine_generation, session_generation, owner, &first)
+            .unwrap();
+        assert_eq!(unchanged.window(key).unwrap().phase, live_phase);
+        assert_eq!(channel.capture_stops().len(), stops_after_reopen);
+        let stale = service
+            .window_command_owned(
+                machine_generation,
+                session_generation,
+                owner,
+                &new_instance,
+                AppsWindowCommand::Retry,
+            )
+            .unwrap_err();
+        assert_eq!(stale.code(), ServiceErrorCode::StaleGeneration);
+        let closed_new = service
+            .close_window_owned(
+                machine_generation,
+                session_generation,
+                new_owner,
+                &new_instance,
+            )
+            .unwrap();
+        assert_eq!(closed_new.windows[0].phase, StreamPhase::ProxyClosed);
+    }
+
+    /// 显式重连也必须绑定原窗口所有权：成功推进会话代次后同所有权仍能关闭
+    /// 当前流，而新同键窗口登记所有权后旧重连被拒绝、不影响新实例。
+    #[test]
+    fn owned_reconnect_tracks_session_generation_and_rejects_stale_owner() {
+        let channel = TestChannel::new();
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        channel.set_windows(vec![window(21, 4242, "com.apple.Safari")]);
+        let mut service = service(channel);
+        service.refresh().unwrap();
+        let key = open_safari(&mut service);
+        let machine_generation = service.machine_generation();
+        let before = service.session_generation();
+        let snapshot = service.snapshot();
+        let instance = AppsWindowInstance::from_window_info(snapshot.window(key).unwrap());
+        let owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key, owner));
+        let reconnected = service
+            .reconnect_owned(machine_generation, before, owner, &instance)
+            .unwrap();
+        assert!(reconnected.session_generation > before);
+
+        let new_owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key, new_owner));
+        let stale = service
+            .reconnect_owned(
+                machine_generation,
+                reconnected.session_generation,
+                owner,
+                &instance,
+            )
+            .unwrap_err();
+        assert_eq!(stale.code(), ServiceErrorCode::StaleGeneration);
+        let closed = service
+            .close_window_owned(
+                machine_generation,
+                reconnected.session_generation,
+                owner,
+                &instance,
+            )
+            .unwrap();
+        assert_eq!(
+            closed.window(key).unwrap().phase,
+            StreamPhase::AwaitingFirstFrame,
+            "旧所有权关闭不得影响新实例"
+        );
+        let closed = service
+            .close_window_owned(
+                machine_generation,
+                reconnected.session_generation,
+                new_owner,
+                &instance,
+            )
+            .unwrap();
+        assert_eq!(closed.windows[0].phase, StreamPhase::ProxyClosed);
+    }
+
+    /// 旧窗口的迟到 FocusLost、输入、尺寸与重连写回都被服务锁内的唯一所有权
+    /// 守护拒绝：既不清掉同键新窗口的焦点/按住状态，也不改写其尺寸或会话代次。
+    #[test]
+    fn stale_window_callbacks_cannot_touch_same_key_new_window() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        channel.push_entry(
+            BundleId::parse("com.apple.Safari").unwrap(),
+            AppDisplayName::parse("Safari").unwrap(),
+        );
+        let safari = window(21, 4242, "com.apple.Safari");
+        channel.set_windows(vec![safari.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key = open_safari(&mut service);
+        let machine_generation = service.machine_generation();
+        let session_generation = service.session_generation();
+        let snapshot = service.snapshot();
+        let instance = AppsWindowInstance::from_window_info(snapshot.window(key).unwrap());
+        let old_owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key, old_owner));
+
+        assert!(
+            service
+                .accept_frame(&frame_header(&safari, session_generation, 1, 0, 32, 16), 0)
+                .is_accepted()
+        );
+        service
+            .window_command_owned(
+                machine_generation,
+                session_generation,
+                old_owner,
+                &instance,
+                AppsWindowCommand::Focus,
+            )
+            .unwrap();
+        service
+            .send_input_owned(
+                machine_generation,
+                session_generation,
+                old_owner,
+                &instance,
+                AppsInputEvent::Key {
+                    key: "shift".to_owned(),
+                    modifiers: AppsKeyModifiers {
+                        shift: true,
+                        ..AppsKeyModifiers::none()
+                    },
+                    pressed: true,
+                },
+            )
+            .unwrap();
+        service
+            .request_size_owned(
+                machine_generation,
+                session_generation,
+                old_owner,
+                &instance,
+                800,
+                600,
+            )
+            .unwrap();
+        let input_calls = channel.input_calls().len();
+        let snapshot = service.snapshot();
+        assert!(snapshot.window(key).unwrap().focused);
+        assert_eq!(
+            snapshot.window(key).unwrap().size,
+            Some(Size::new(800, 600).unwrap())
+        );
+
+        // 新窗口复用同一个活动 stream：唯一所有权表切到新窗口。
+        let new_owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key, new_owner));
+        let stale_focus = service
+            .window_command_owned(
+                machine_generation,
+                session_generation,
+                old_owner,
+                &instance,
+                AppsWindowCommand::FocusLost,
+            )
+            .unwrap_err();
+        assert_eq!(stale_focus.code(), ServiceErrorCode::StaleGeneration);
+        let stale_input = service
+            .send_input_owned(
+                machine_generation,
+                session_generation,
+                old_owner,
+                &instance,
+                AppsInputEvent::Key {
+                    key: "a".to_owned(),
+                    modifiers: AppsKeyModifiers::none(),
+                    pressed: true,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(stale_input.code(), ServiceErrorCode::StaleGeneration);
+        let stale_size = service
+            .request_size_owned(
+                machine_generation,
+                session_generation,
+                old_owner,
+                &instance,
+                1024,
+                768,
+            )
+            .unwrap_err();
+        assert_eq!(stale_size.code(), ServiceErrorCode::StaleGeneration);
+        let stale_reconnect = service
+            .reconnect_owned(machine_generation, session_generation, old_owner, &instance)
+            .unwrap_err();
+        assert_eq!(stale_reconnect.code(), ServiceErrorCode::StaleGeneration);
+        let unchanged = service.snapshot();
+        assert!(unchanged.window(key).unwrap().focused);
+        assert_eq!(
+            unchanged.window(key).unwrap().size,
+            Some(Size::new(800, 600).unwrap())
+        );
+        assert_eq!(channel.input_calls().len(), input_calls);
+        assert!(channel.release_calls().is_empty());
+        assert_eq!(unchanged.session_generation, session_generation);
+
+        // 新所有权保有同一活动流上的正常焦点/尺寸写回。
+        service
+            .request_size_owned(
+                machine_generation,
+                session_generation,
+                new_owner,
+                &instance,
+                900,
+                600,
+            )
+            .unwrap();
+        service
+            .window_command_owned(
+                machine_generation,
+                session_generation,
+                new_owner,
+                &instance,
+                AppsWindowCommand::FocusLost,
+            )
+            .unwrap();
+        let updated = service.snapshot();
+        assert!(!updated.window(key).unwrap().focused);
+        assert_eq!(
+            updated.window(key).unwrap().size,
+            Some(Size::new(900, 600).unwrap())
+        );
+        assert_eq!(channel.release_calls().len(), 1);
+    }
+
+    /// 两窗口同一会话：A 重连推进代次后，B 的迟到帧失败/陈旧帧不得污染 B 的
+    /// 新代次 stream，也不释放 B 的按住输入；B 用旧会话代次的 Close 仍应关闭
+    /// 自己当前拥有的代理，新窗口重开后的流不受旧所有权/旧请求影响。
+    #[test]
+    fn two_windows_reconnect_close_and_stale_frame_failure_converge() {
+        let channel = TestChannel::new();
+        channel.with_report(ready_report_with_input());
+        for (bundle, name) in [
+            ("com.apple.Safari", "Safari"),
+            ("com.apple.TextEdit", "文本编辑"),
+        ] {
+            channel.push_entry(
+                BundleId::parse(bundle).unwrap(),
+                AppDisplayName::parse(name).unwrap(),
+            );
+        }
+        let safari = window(21, 4242, "com.apple.Safari");
+        let editor = window(22, 4242, "com.apple.TextEdit");
+        channel.set_windows(vec![safari, editor.clone()]);
+        let mut service = service(channel.clone());
+        service.refresh().unwrap();
+        let key_a = open_safari(&mut service);
+        let key_b = open_detached(&mut service, "com.apple.TextEdit");
+        let machine_generation = service.machine_generation();
+        let session1 = service.session_generation();
+        let snapshot = service.snapshot();
+        let instance_a = AppsWindowInstance::from_window_info(snapshot.window(key_a).unwrap());
+        let instance_b = AppsWindowInstance::from_window_info(snapshot.window(key_b).unwrap());
+        let owner_a = AppsWindowOwnerId::generate();
+        let owner_b = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key_a, owner_a));
+        assert!(service.claim_window_owner(key_b, owner_b));
+
+        // B 在重连前发出的帧轮询票据绑定旧会话代次与旧 stream。
+        let guard_b_old = AppsWindowGuard {
+            machine_generation,
+            session_generation: session1,
+            owner: owner_b,
+            instance: instance_b.clone(),
+        };
+        let stale_poll = service
+            .frame_poll_request_owned(&guard_b_old, 0, 100)
+            .unwrap()
+            .expect("B 应能发出受控帧轮询");
+
+        let reconnected = service
+            .reconnect_owned(machine_generation, session1, owner_a, &instance_a)
+            .unwrap();
+        let session2 = reconnected.session_generation;
+        assert!(session2 > session1);
+        assert_eq!(
+            reconnected.window(key_b).unwrap().phase,
+            StreamPhase::AwaitingFirstFrame,
+            "A 重连重启整机存活窗口的采集流"
+        );
+        assert!(
+            service
+                .accept_frame(
+                    &frame_header(&editor, session2, instance_b.stream_id.get(), 0, 32, 16),
+                    0,
+                )
+                .is_accepted()
+        );
+        service
+            .window_command_owned(
+                machine_generation,
+                session2,
+                owner_b,
+                &instance_b,
+                AppsWindowCommand::Focus,
+            )
+            .unwrap();
+        service
+            .send_input_owned(
+                machine_generation,
+                session2,
+                owner_b,
+                &instance_b,
+                AppsInputEvent::Key {
+                    key: "shift".to_owned(),
+                    modifiers: AppsKeyModifiers {
+                        shift: true,
+                        ..AppsKeyModifiers::none()
+                    },
+                    pressed: true,
+                },
+            )
+            .unwrap();
+        let input_calls = channel.input_calls().len();
+        let release_calls = channel.release_calls().len();
+        let late_failure = AppsChannelError::new(AppsChannelErrorCode::Failed, "迟到帧失败");
+        assert_eq!(
+            service
+                .frame_poll_failed(&stale_poll, &late_failure)
+                .unwrap(),
+            AppsFramePoll::NotStreaming
+        );
+        let unchanged = service.snapshot();
+        let b = unchanged.window(key_b).unwrap();
+        assert_eq!(b.phase, StreamPhase::Streaming);
+        assert!(b.focused);
+        assert_eq!(channel.input_calls().len(), input_calls);
+        assert_eq!(channel.release_calls().len(), release_calls);
+        let stale_frame = AppsRawFrame {
+            header: frame_header(&editor, session1, instance_b.stream_id.get(), 1, 32, 16),
+            pixels: vec![0u8; 32 * 16 * 4],
+        };
+        assert_eq!(
+            service
+                .frame_poll_result(&stale_poll, Some(stale_frame))
+                .unwrap(),
+            AppsFramePoll::Idle
+        );
+
+        // 新窗口尚未刷新 B 快照时（仍携带旧会话代次），关闭仍必须命中
+        // B 当前拥有的代理，而不是被会话代次静默拒绝而遗留采集流。
+        let closed = service
+            .close_window_owned(machine_generation, session1, owner_b, &instance_b)
+            .unwrap();
+        assert_eq!(
+            closed.window(key_b).unwrap().phase,
+            StreamPhase::ProxyClosed
+        );
+
+        // 同键新窗口重开：新所有权/新 stream 不受旧 Close、旧请求失败影响。
+        let new_owner = AppsWindowOwnerId::generate();
+        assert!(service.claim_window_owner(key_b, new_owner));
+        let reopened = service
+            .window_command_owned(
+                machine_generation,
+                session2,
+                new_owner,
+                &instance_b,
+                AppsWindowCommand::Reopen,
+            )
+            .unwrap();
+        let new_info = reopened.window(key_b).unwrap();
+        assert_eq!(new_info.phase, StreamPhase::AwaitingFirstFrame);
+        let new_instance = AppsWindowInstance::from_window_info(new_info);
+        assert_ne!(new_instance.stream_id, instance_b.stream_id);
+        let unchanged = service
+            .close_window_owned(machine_generation, session2, owner_b, &instance_b)
+            .unwrap();
+        assert_eq!(
+            unchanged.window(key_b).unwrap().phase,
+            StreamPhase::AwaitingFirstFrame
+        );
+        assert_eq!(
+            service
+                .frame_poll_failed(&stale_poll, &late_failure)
+                .unwrap(),
+            AppsFramePoll::NotStreaming
+        );
+        let unchanged = service.snapshot();
+        assert_eq!(
+            unchanged.window(key_b).unwrap().phase,
+            StreamPhase::AwaitingFirstFrame
+        );
+        let closed = service
+            .close_window_owned(machine_generation, session2, new_owner, &new_instance)
+            .unwrap();
+        assert_eq!(
+            closed.window(key_b).unwrap().phase,
+            StreamPhase::ProxyClosed
+        );
     }
 
     /// A permission refusal from the capture start is a visible window failure,

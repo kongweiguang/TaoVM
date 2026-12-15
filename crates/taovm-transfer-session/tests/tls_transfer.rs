@@ -2038,3 +2038,1688 @@ fn tls_agent_recovers_text_sync_from_a_persisted_credential() {
         "run_credential_missing"
     );
 }
+
+/// 统计目录内所有普通文件数量；用于验证取消/断开后不留下半成品文件。
+fn count_staging_files(path: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if metadata.is_dir() {
+            total += count_staging_files(&entry_path);
+        } else if metadata.is_file() {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// 宿主拖放普通文件（多选、中文名、长名、跨多个分块）到已认证来宾的
+/// 可写下载挂载：只在确认后分块发送，核对 SHA-256，目录明确拒绝且原因稳定。
+#[test]
+fn tls_host_drop_uploads_regular_files_through_writable_download_mount() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    let _download_mount = add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    // 再放一个只读源挂载，确认宿主不会把只读挂载当下载目标。
+    let _readonly_mount = add_mount(
+        &mut guest_service,
+        host_files.path(),
+        host_machine,
+        MountAccess::ReadOnly,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let chinese = host_files.path().join("中文 报告.txt");
+    fs::write(&chinese, "中文内容🙂".as_bytes()).unwrap();
+    let long_name = format!("long-{}.bin", "名称".repeat(20));
+    let long = host_files.path().join(&long_name);
+    let large: Vec<u8> = (0..70_000u32).map(|value| (value % 251) as u8).collect();
+    fs::write(&long, &large).unwrap();
+    let directory = host_files.path().join("子目录");
+    fs::create_dir(&directory).unwrap();
+    let link = host_files.path().join("链接.txt");
+    let link_created = {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&chinese, &link).is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(&chinese, &link).is_ok()
+        }
+    };
+    let mut dropped = vec![chinese.clone(), long.clone(), directory];
+    if link_created {
+        dropped.push(link);
+    }
+
+    let job_id = Uuid::new_v4();
+    let preview = harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &dropped)
+        .unwrap();
+    assert_eq!(preview.files.len(), 2);
+    assert_eq!(preview.files[0].name, "中文 报告.txt");
+    assert!(preview.files[1].name.contains("名称"));
+    assert_eq!(preview.rejected.len(), if link_created { 2 } else { 1 });
+    assert_eq!(preview.rejected[0].code, "drop_directory");
+    if link_created {
+        assert_eq!(preview.rejected[1].code, "drop_link_or_reparse");
+    }
+    // 宿主路径不随预览/线上 offer 外泄：预览序列化只含名称与大小。
+    let preview_json = serde_json::to_string(&preview).unwrap();
+    assert!(!preview_json.contains(&host_files.path().to_string_lossy().to_string()));
+    // 预检不启动传输：目标目录仍为空。
+    assert!(!guest_download.path().join("中文 报告.txt").exists());
+
+    let progress = harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    assert_eq!(
+        progress.phase,
+        taovm_transfer_session::HostDropPhase::Running
+    );
+    assert_eq!(progress.total_files, 2);
+
+    // 首个真实 FileOffer 也只含名称/大小/摘要与来宾挂载 UUID。
+    let HostAction::FileOffer { offer } = action(poll(&mut session, None)) else {
+        panic!("expected drop file offer");
+    };
+    let offer_json = serde_json::to_string(&offer).unwrap();
+    assert!(!offer_json.contains(&host_files.path().to_string_lossy().to_string()));
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let mut ack = Some(GuestAck::FileAccept { accept });
+    loop {
+        match action(poll(&mut session, ack.take())) {
+            HostAction::FileChunk { chunk } => {
+                let chunk_ack = guest
+                    .service
+                    .receive_chunk(session.transfer_session(), chunk)
+                    .unwrap();
+                ack = Some(GuestAck::ChunkAck { ack: chunk_ack });
+            }
+            HostAction::FileFinish { transfer_id } => {
+                let receipt = guest
+                    .service
+                    .finish_file(session.transfer_session(), transfer_id)
+                    .unwrap();
+                ack = Some(GuestAck::Commit { receipt });
+            }
+            HostAction::FileOffer { offer } => {
+                let accept = guest
+                    .service
+                    .accept_file(session.transfer_session(), offer)
+                    .unwrap();
+                ack = Some(GuestAck::FileAccept { accept });
+            }
+            HostAction::Idle => break,
+            HostAction::Cancel { .. }
+            | HostAction::Mounts { .. }
+            | HostAction::ClipboardOffer { .. } => {}
+        }
+    }
+    // 已处理的首个 offer/其余文件由真实接收循环完成，确保预演路径与真实一致。
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let finished = harness
+        .state()
+        .lock()
+        .unwrap()
+        .host_drop_progress(job_id)
+        .unwrap();
+    assert_eq!(
+        finished.phase,
+        taovm_transfer_session::HostDropPhase::Completed,
+        "{finished:?}"
+    );
+    assert_eq!(finished.completed_files, 2);
+
+    assert_eq!(
+        fs::read(guest_download.path().join("中文 报告.txt")).unwrap(),
+        "中文内容🙂".as_bytes()
+    );
+    let written = fs::read(guest_download.path().join(&long_name)).unwrap();
+    assert_eq!(written, large);
+    assert_eq!(
+        taovm_transfer::Digest::of_bytes(&written),
+        taovm_transfer::Digest::of_bytes(&large)
+    );
+    assert!(!guest_download.path().join("子目录").exists());
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+    // 作业绑定原会话，不会自动出现在另一台机器名下。
+    assert!(
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .prepare_host_drop(Uuid::new_v4(), Uuid::new_v4(), &[chinese])
+            .is_err()
+    );
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 来宾没有公布可写下载挂载、或只公布了只读挂载时，在创建任何传输前拒绝，
+/// 并区分缺失与只读原因；同时验证读取已公布挂载时只认可写子集。
+#[test]
+fn tls_host_drop_rejects_missing_or_read_only_download_mount_before_transfer() {
+    let host_files = TempDir::new().unwrap();
+    let file = host_files.path().join("a.txt");
+    fs::write(&file, b"abc").unwrap();
+
+    // 只有只读挂载（例如只配置了 source_root）：宿主必须给出只读原因。
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        host_files.path(),
+        host_machine,
+        MountAccess::ReadOnly,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let error = harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(Uuid::new_v4(), target, std::slice::from_ref(&file))
+        .unwrap_err();
+    match error {
+        TransferError::AccessDenied { reason } => assert!(reason.contains("read-only")),
+        other => panic!("expected read-only rejection, got {other:?}"),
+    }
+    assert!(
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .host_drop_progress(Uuid::new_v4())
+            .is_none()
+    );
+    session.close(&mut guest.service).unwrap();
+
+    // 没有任何来宾挂载：给出“尚未公布可写下载挂载”原因。
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let error = harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(Uuid::new_v4(), target, &[file])
+        .unwrap_err();
+    match error {
+        TransferError::AccessDenied { reason } => {
+            assert!(reason.contains("no published writable"))
+        }
+        other => panic!("expected missing-target rejection, got {other:?}"),
+    }
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 同名文件默认不覆盖：来宾拒绝 offer 并清理入站暂存，原文件保持不变，
+/// 进度显示稳定 already_exists 原因，且不会破坏同一会话后续能力。
+#[test]
+fn tls_host_drop_same_name_rejected_without_overwrite_or_partial_file() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+
+    fs::write(guest_download.path().join("keep.txt"), b"original").unwrap();
+    let source = host_files.path().join("keep.txt");
+    fs::write(&source, b"replacement").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[source])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let progress = harness
+        .state()
+        .lock()
+        .unwrap()
+        .host_drop_progress(job_id)
+        .unwrap();
+    assert_eq!(
+        progress.phase,
+        taovm_transfer_session::HostDropPhase::Failed,
+        "{progress:?}"
+    );
+    assert_eq!(progress.error.as_deref(), Some("already_exists"));
+    assert_eq!(progress.failed_file.as_deref(), Some("keep.txt"));
+    assert_eq!(
+        fs::read(guest_download.path().join("keep.txt")).unwrap(),
+        b"original"
+    );
+    assert_eq!(fs::read_dir(guest_download.path()).unwrap().count(), 1);
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+    // 会话仍可用：下一次宿主文本/文件动作不会因同名拒绝被中断。
+    assert!(
+        session
+            .receive_host_actions(&mut guest.service, &mut sink)
+            .is_ok()
+    );
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 传输中取消：宿主删除当前传输并排队取消，来宾收到 Cancel 清理未提交暂存；
+/// 目标目录不出现部分文件，进度落为 Cancelled。
+#[test]
+fn tls_host_drop_cancel_cleans_partial_staging() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+
+    let source = host_files.path().join("large-cancel.bin");
+    fs::write(&source, vec![7u8; 120_000]).unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[source])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    // 只处理 Offer + 第一块，确保来宾已写下一部分暂存。
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 2)
+            .unwrap(),
+        2
+    );
+    assert!(!guest_download.path().join("large-cancel.bin").exists());
+    let cancelled = harness
+        .state()
+        .lock()
+        .unwrap()
+        .cancel_host_drop(job_id)
+        .unwrap();
+    assert_eq!(
+        cancelled.phase,
+        taovm_transfer_session::HostDropPhase::Cancelled
+    );
+    assert!(cancelled.cancelled);
+    // 下一轮 Poll 送出 ChunkAck 后再取到 Cancel，来宾清理入站暂存。
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    assert!(!guest_download.path().join("large-cancel.bin").exists());
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 断开连接：未完成的拖放传输不进入恢复区，两端暂存清理；进度保留断开原因，
+/// 不把断开显示为成功，也不留下目标半成品。
+#[test]
+fn tls_host_drop_disconnect_cleans_partial_staging() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+
+    let source = host_files.path().join("large-disconnect.bin");
+    fs::write(&source, vec![3u8; 120_000]).unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[source])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 2)
+            .unwrap(),
+        2
+    );
+    // 来宾侧已写入部分暂存；关闭连接后必须清理，且不进入恢复区。
+    assert!(count_staging_files(guest_staging.path()) > 0);
+    session.close(&mut guest.service).unwrap();
+    let state = harness.state();
+    let mut closed = false;
+    for _ in 0..100 {
+        let (orphan_job, live_session) = {
+            let guard = state.lock().unwrap();
+            (
+                guard.host_drop_progress(job_id).is_some(),
+                guard.sessions().next().is_some(),
+            )
+        };
+        if !orphan_job && !live_session {
+            closed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        closed,
+        "host must observe session loss and drop the unfinished job"
+    );
+    assert!(!guest_download.path().join("large-disconnect.bin").exists());
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+    assert_eq!(state.lock().unwrap().recoverable_count(), 0);
+}
+
+/// 失焦/切换目标会取消正在进行的拖放并清理来宾入站暂存；作业不会继续
+/// 写入原目标，更不会改写到其它机器。
+#[test]
+fn tls_host_drop_focus_loss_cancels_without_cross_target_residue() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+
+    let source = host_files.path().join("focus.bin");
+    fs::write(&source, vec![5u8; 120_000]).unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[source])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 2)
+            .unwrap(),
+        2
+    );
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .set_text_focus(false)
+        .unwrap();
+    let progress = harness
+        .state()
+        .lock()
+        .unwrap()
+        .host_drop_progress(job_id)
+        .unwrap();
+    assert_eq!(
+        progress.phase,
+        taovm_transfer_session::HostDropPhase::Cancelled
+    );
+    assert_eq!(progress.error.as_deref(), Some("focus_lost"));
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    assert!(!guest_download.path().join("focus.bin").exists());
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+    // 同一会话不会再为该作业返回任何 FileOffer/Chunk。
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 4)
+            .unwrap(),
+        0
+    );
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 来宾明确指定当前 download_root 时宿主只写该挂载；来宾同时公布多个可写
+/// 挂载却未指定唯一目标时在传输前拒绝（不得按 UUID 排序猜目标）。
+#[test]
+fn tls_host_drop_uses_explicit_guest_download_mount_and_rejects_ambiguous() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let first_download = TempDir::new().unwrap();
+    let second_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        first_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let second_mount = add_mount(
+        &mut guest_service,
+        second_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    session.set_download_mount(Some(second_mount));
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+
+    let source = host_files.path().join("targeted.txt");
+    fs::write(&source, b"to second").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    assert!(!first_download.path().join("targeted.txt").exists());
+    assert_eq!(
+        fs::read(second_download.path().join("targeted.txt")).unwrap(),
+        b"to second"
+    );
+    session.close(&mut guest.service).unwrap();
+
+    // 新会话不指定 download 字段且存在两个可写挂载：宿主必须拒绝歧义。
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let error = harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(Uuid::new_v4(), target, &[source])
+        .unwrap_err();
+    match error {
+        TransferError::AccessDenied { reason } => assert!(reason.contains("ambiguous")),
+        other => panic!("expected ambiguous download rejection, got {other:?}"),
+    }
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 确认失败/新预检取代旧预览时必须立即删除 Queued 作业并释放一次性授权，
+/// 反复失败不会耗尽 128 条源授权配额。
+#[test]
+fn tls_host_drop_confirm_failure_and_stale_preview_release_authorizations() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let source = host_files.path().join("a.txt");
+    fs::write(&source, b"abc").unwrap();
+
+    let running_job = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(running_job, target, std::slice::from_ref(&source))
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(running_job)
+        .unwrap();
+
+    // 第二个 Queued 预览会被下一次预检取代并释放旧授权。
+    let old_preview = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(old_preview, target, std::slice::from_ref(&source))
+        .unwrap();
+    let new_preview = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(new_preview, target, std::slice::from_ref(&source))
+        .unwrap();
+    assert!(
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .host_drop_progress(old_preview)
+            .is_none()
+    );
+
+    // 运行中作业占用会话时反复确认失败：每次都必须删除 Queued 作业并释放
+    // 授权，超过 128 次仍可继续预检（不会触发 drop_too_large/授权耗尽）。
+    for _ in 0..140 {
+        let job_id = Uuid::new_v4();
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+            .unwrap();
+        let error = harness
+            .state()
+            .lock()
+            .unwrap()
+            .confirm_host_drop(job_id)
+            .unwrap_err();
+        assert!(matches!(error, TransferError::InvalidState { .. }));
+        assert!(
+            harness
+                .state()
+                .lock()
+                .unwrap()
+                .host_drop_progress(job_id)
+                .is_none()
+        );
+    }
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .cancel_host_drop(running_job)
+        .unwrap();
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 拖放作业表与来宾已完成回执表都有硬上限：重复成功上传 40 次后宿主旧终态
+/// 被淘汰、来宾只保留最近 32 条回执，均不无界增长。
+#[test]
+fn tls_host_drop_terminal_jobs_and_guest_receipts_are_bounded() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+
+    let mut job_ids = Vec::new();
+    for index in 0..40u32 {
+        let source = host_files.path().join(format!("loop-{index}.txt"));
+        fs::write(&source, format!("payload-{index}")).unwrap();
+        let job_id = Uuid::new_v4();
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+            .unwrap();
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .confirm_host_drop(job_id)
+            .unwrap();
+        session
+            .receive_host_actions(&mut guest.service, &mut sink)
+            .unwrap();
+        job_ids.push(job_id);
+        assert_eq!(
+            harness
+                .state()
+                .lock()
+                .unwrap()
+                .host_drop_progress(job_id)
+                .unwrap()
+                .phase,
+            taovm_transfer_session::HostDropPhase::Completed
+        );
+    }
+    // 旧终态作业已被上限淘汰，最近一个仍保留。
+    assert!(
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .host_drop_progress(job_ids[0])
+            .is_none()
+    );
+    assert!(
+        harness
+            .state()
+            .lock()
+            .unwrap()
+            .host_drop_progress(*job_ids.last().unwrap())
+            .is_some()
+    );
+    // 来宾回执只保留最近 32 条，不超过硬上限。
+    assert_eq!(session.completed_file_count(), 32);
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 最后文件已发出 FileFinish 后用户才取消：取消不能抢先宣称已清理，必须等
+/// Commit 回执并报告真实完成态（文件确实已写入下载目录）。
+#[test]
+fn tls_host_drop_late_cancel_after_finish_reports_commit_truthfully() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let source = host_files.path().join("late.txt");
+    fs::write(&source, b"commit me").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+
+    let HostAction::FileOffer { offer } = action(poll(&mut session, None)) else {
+        panic!("expected offer");
+    };
+    let transfer_id = offer.transfer_id;
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let HostAction::FileChunk { chunk } =
+        action(poll(&mut session, Some(GuestAck::FileAccept { accept })))
+    else {
+        panic!("expected single chunk");
+    };
+    let chunk_ack = guest
+        .service
+        .receive_chunk(session.transfer_session(), chunk)
+        .unwrap();
+    let HostAction::FileFinish {
+        transfer_id: finished_id,
+    } = action(poll(
+        &mut session,
+        Some(GuestAck::ChunkAck { ack: chunk_ack }),
+    ))
+    else {
+        panic!("expected finish");
+    };
+    assert_eq!(finished_id, transfer_id);
+    // 来宾已提交到下载目录，但 Commit 回执尚未送到宿主；此时用户取消。
+    let receipt = guest
+        .service
+        .finish_file(session.transfer_session(), transfer_id)
+        .unwrap();
+    let progress = harness
+        .state()
+        .lock()
+        .unwrap()
+        .cancel_host_drop(job_id)
+        .unwrap();
+    assert_eq!(
+        progress.phase,
+        taovm_transfer_session::HostDropPhase::Running,
+        "commit in flight must not be reported as cancelled/cleaned"
+    );
+    assert!(!progress.cancelled);
+    // 迟到的 Commit 到达后按真实完成态结算。
+    assert!(matches!(
+        action(poll(&mut session, Some(GuestAck::Commit { receipt }))),
+        HostAction::Idle
+    ));
+    let done = harness
+        .state()
+        .lock()
+        .unwrap()
+        .host_drop_progress(job_id)
+        .unwrap();
+    assert_eq!(done.phase, taovm_transfer_session::HostDropPhase::Completed);
+    assert_eq!(done.completed_files, 1);
+    assert!(!done.cancelled);
+    assert!(done.error.is_none());
+    assert_eq!(
+        fs::read(guest_download.path().join("late.txt")).unwrap(),
+        b"commit me"
+    );
+    session.close(&mut guest.service).unwrap();
+}
+
+/// 多文件作业在第一个文件 FileFinish 后取消：第一个已提交必须计入真实完成数，
+/// 其余文件不再发送且授权释放，界面文案不能写成“全部取消并清理”。
+#[test]
+fn tls_host_drop_late_cancel_between_files_reports_completed_prefix() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let first = host_files.path().join("first.txt");
+    let second = host_files.path().join("second.txt");
+    fs::write(&first, b"first").unwrap();
+    fs::write(&second, b"second").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[first, second])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+
+    let HostAction::FileOffer { offer } = action(poll(&mut session, None)) else {
+        panic!("expected first offer");
+    };
+    let first_id = offer.transfer_id;
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let HostAction::FileChunk { chunk } =
+        action(poll(&mut session, Some(GuestAck::FileAccept { accept })))
+    else {
+        panic!("expected first chunk");
+    };
+    let chunk_ack = guest
+        .service
+        .receive_chunk(session.transfer_session(), chunk)
+        .unwrap();
+    let HostAction::FileFinish { transfer_id } = action(poll(
+        &mut session,
+        Some(GuestAck::ChunkAck { ack: chunk_ack }),
+    )) else {
+        panic!("expected first finish");
+    };
+    assert_eq!(transfer_id, first_id);
+    let receipt = guest
+        .service
+        .finish_file(session.transfer_session(), transfer_id)
+        .unwrap();
+    let pending = harness
+        .state()
+        .lock()
+        .unwrap()
+        .cancel_host_drop(job_id)
+        .unwrap();
+    assert_eq!(
+        pending.phase,
+        taovm_transfer_session::HostDropPhase::Running
+    );
+    // 提交回执之后作业按“已提交 1/2、其余未发送”结算，不发送第二个文件。
+    assert!(matches!(
+        action(poll(&mut session, Some(GuestAck::Commit { receipt }))),
+        HostAction::Idle
+    ));
+    let done = harness
+        .state()
+        .lock()
+        .unwrap()
+        .host_drop_progress(job_id)
+        .unwrap();
+    assert_eq!(done.phase, taovm_transfer_session::HostDropPhase::Cancelled);
+    assert!(done.cancelled);
+    assert_eq!(done.completed_files, 1);
+    assert_eq!(done.total_files, 2);
+    assert!(done.error.is_none());
+    assert_eq!(
+        fs::read(guest_download.path().join("first.txt")).unwrap(),
+        b"first"
+    );
+    assert!(!guest_download.path().join("second.txt").exists());
+    assert_eq!(
+        session
+            .receive_host_actions_limited(&mut guest.service, &mut sink, 4)
+            .unwrap(),
+        0
+    );
+    session.close(&mut guest.service).unwrap();
+}
+
+/// FileFinish 已发出后连接断开：来宾可能已提交，宿主必须报告结果不确定
+/// （outcome_unknown），不能谎称取消并清理了目标。
+#[test]
+fn tls_host_drop_disconnect_after_finish_reports_outcome_unknown() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let source = host_files.path().join("unknown.txt");
+    fs::write(&source, b"maybe committed").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+
+    let HostAction::FileOffer { offer } = action(poll(&mut session, None)) else {
+        panic!("expected offer");
+    };
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let HostAction::FileChunk { chunk } =
+        action(poll(&mut session, Some(GuestAck::FileAccept { accept })))
+    else {
+        panic!("expected chunk");
+    };
+    let chunk_ack = guest
+        .service
+        .receive_chunk(session.transfer_session(), chunk)
+        .unwrap();
+    let HostAction::FileFinish { transfer_id } = action(poll(
+        &mut session,
+        Some(GuestAck::ChunkAck { ack: chunk_ack }),
+    )) else {
+        panic!("expected finish");
+    };
+    // 来宾提交成功但来不及回执；关闭连接后宿主进入结果不确定态。
+    let _receipt = guest
+        .service
+        .finish_file(session.transfer_session(), transfer_id)
+        .unwrap();
+    session.close(&mut guest.service).unwrap();
+    let state = harness.state();
+    let mut observed = None;
+    for _ in 0..100 {
+        let progress = state.lock().unwrap().host_drop_progress(job_id);
+        if let Some(progress) = progress
+            && progress.phase == taovm_transfer_session::HostDropPhase::Failed
+            && progress.error.as_deref() == Some("outcome_unknown")
+        {
+            observed = Some(progress);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let observed = observed.expect("disconnect after finish must report outcome_unknown");
+    assert!(!observed.cancelled);
+    assert_eq!(observed.failed_file.as_deref(), Some("unknown.txt"));
+    assert_eq!(
+        fs::read(guest_download.path().join("unknown.txt")).unwrap(),
+        b"maybe committed"
+    );
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+}
+
+/// 多文件作业已提交第一个文件、第二个文件尚未完成时断线：作业不能被删除，
+/// 必须保留已提交前缀与失败原因，界面才能告知用户第一个文件已落盘。
+#[test]
+fn tls_host_drop_disconnect_after_partial_commit_keeps_completed_prefix() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let first = host_files.path().join("prefix.bin");
+    let second = host_files.path().join("tail.bin");
+    fs::write(&first, b"prefix").unwrap();
+    fs::write(&second, vec![6u8; 90_000]).unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[first.clone(), second])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+
+    // 完成第一个文件。
+    let HostAction::FileOffer { offer } = action(poll(&mut session, None)) else {
+        panic!("expected first offer");
+    };
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let HostAction::FileChunk { chunk } =
+        action(poll(&mut session, Some(GuestAck::FileAccept { accept })))
+    else {
+        panic!("expected first chunk");
+    };
+    let chunk_ack = guest
+        .service
+        .receive_chunk(session.transfer_session(), chunk)
+        .unwrap();
+    let HostAction::FileFinish { transfer_id } = action(poll(
+        &mut session,
+        Some(GuestAck::ChunkAck { ack: chunk_ack }),
+    )) else {
+        panic!("expected first finish");
+    };
+    let receipt = guest
+        .service
+        .finish_file(session.transfer_session(), transfer_id)
+        .unwrap();
+    // 提交回执让宿主推进到第二个文件并开始发送分块。
+    let HostAction::FileOffer { offer } =
+        action(poll(&mut session, Some(GuestAck::Commit { receipt })))
+    else {
+        panic!("expected second offer");
+    };
+    let accept = guest
+        .service
+        .accept_file(session.transfer_session(), offer)
+        .unwrap();
+    let HostAction::FileChunk { chunk } =
+        action(poll(&mut session, Some(GuestAck::FileAccept { accept })))
+    else {
+        panic!("expected second chunk");
+    };
+    let _chunk_ack = guest
+        .service
+        .receive_chunk(session.transfer_session(), chunk)
+        .unwrap();
+    // 第二个文件尚未结束就断线。
+    session.close(&mut guest.service).unwrap();
+    let state = harness.state();
+    let mut observed = None;
+    for _ in 0..120 {
+        let progress = state.lock().unwrap().host_drop_progress(job_id);
+        if let Some(progress) = progress
+            && progress.phase == taovm_transfer_session::HostDropPhase::Failed
+            && progress.error.as_deref() == Some("session_closed_partial")
+        {
+            observed = Some(progress);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let observed = observed.expect("partial prefix job must be retained after close");
+    assert_eq!(observed.completed_files, 1);
+    assert_eq!(observed.total_files, 2);
+    assert!(observed.cancelled);
+    assert_eq!(
+        fs::read(guest_download.path().join("prefix.bin")).unwrap(),
+        b"prefix"
+    );
+    assert!(!guest_download.path().join("tail.bin").exists());
+    assert_eq!(count_staging_files(guest_staging.path()), 0);
+}
+
+/// 终态摘要（Completed）在会话关闭后必须保留到 UI 读取并经 dismiss 消费；
+/// close 只清理绑定会话/授权，不得抢删尚未观测的结果。
+#[test]
+fn tls_host_drop_completed_summary_survives_close_until_consumed() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let source = host_files.path().join("done.txt");
+    fs::write(&source, b"done").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, std::slice::from_ref(&source))
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    // 不先读取进度，直接断开会话；随后 UI 仍应能观测 Completed。
+    session.close(&mut guest.service).unwrap();
+    let state = harness.state();
+    let mut observed = None;
+    for _ in 0..100 {
+        {
+            let guard = state.lock().unwrap();
+            if guard.sessions().next().is_none() {
+                observed = guard.host_drop_progress(job_id);
+                if observed.is_some() {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let observed = observed.expect("completed summary must survive session close");
+    assert_eq!(
+        observed.phase,
+        taovm_transfer_session::HostDropPhase::Completed
+    );
+    assert_eq!(observed.completed_files, 1);
+    assert_eq!(
+        fs::read(guest_download.path().join("done.txt")).unwrap(),
+        b"done"
+    );
+    // 显式消费后条目才释放，避免终态摘要无界累积。
+    assert!(state.lock().unwrap().dismiss_host_drop(job_id).is_ok());
+    assert!(state.lock().unwrap().host_drop_progress(job_id).is_none());
+}
+
+/// 已部分提交前缀后失败（FileRejected）的 Failed 摘要也必须跨 close 保留，
+/// 并携带 completed_files，供 UI 展示已落盘前缀。
+#[test]
+fn tls_host_drop_failed_prefix_summary_survives_close_until_consumed() {
+    let host_staging = TempDir::new().unwrap();
+    let guest_staging = TempDir::new().unwrap();
+    let host_files = TempDir::new().unwrap();
+    let guest_download = TempDir::new().unwrap();
+    let host_machine = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let secret = RunSecret::generate().unwrap();
+    let token = PairingToken::generate().unwrap();
+    let host_service = text_service(host_staging.path(), TransferLimits::default());
+    let harness = HostHarness::start(
+        host_machine,
+        target,
+        secret.clone(),
+        transfer_caps(),
+        host_service,
+        token.clone(),
+    );
+    let mut guest_service = text_service(guest_staging.path(), TransferLimits::default());
+    add_mount(
+        &mut guest_service,
+        guest_download.path(),
+        host_machine,
+        MountAccess::ReadWrite,
+    );
+    let mut guest = GuestFixture::pair(
+        harness.addr,
+        host_machine,
+        target,
+        secret,
+        transfer_caps(),
+        guest_service,
+        &token,
+    );
+    let mut session = guest.open_data();
+    let mut sink = MemoryClipboard::default();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let first = host_files.path().join("prefix.txt");
+    let duplicate = host_files.path().join("dup.txt");
+    fs::write(&first, b"prefix").unwrap();
+    fs::write(&duplicate, b"new").unwrap();
+    fs::write(guest_download.path().join("dup.txt"), b"old").unwrap();
+    let job_id = Uuid::new_v4();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .prepare_host_drop(job_id, target, &[first, duplicate])
+        .unwrap();
+    harness
+        .state()
+        .lock()
+        .unwrap()
+        .confirm_host_drop(job_id)
+        .unwrap();
+    session
+        .receive_host_actions(&mut guest.service, &mut sink)
+        .unwrap();
+    let state = harness.state();
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .host_drop_progress(job_id)
+            .unwrap()
+            .phase,
+        taovm_transfer_session::HostDropPhase::Failed
+    );
+    session.close(&mut guest.service).unwrap();
+    let mut observed = None;
+    for _ in 0..100 {
+        {
+            let guard = state.lock().unwrap();
+            if guard.sessions().next().is_none() {
+                observed = guard.host_drop_progress(job_id);
+                if observed.is_some() {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let observed = observed.expect("failed prefix summary must survive session close");
+    assert_eq!(
+        observed.phase,
+        taovm_transfer_session::HostDropPhase::Failed
+    );
+    assert_eq!(observed.completed_files, 1);
+    assert_eq!(observed.total_files, 2);
+    assert_eq!(observed.error.as_deref(), Some("already_exists"));
+    assert_eq!(
+        fs::read(guest_download.path().join("prefix.txt")).unwrap(),
+        b"prefix"
+    );
+    assert_eq!(
+        fs::read(guest_download.path().join("dup.txt")).unwrap(),
+        b"old"
+    );
+    assert!(state.lock().unwrap().dismiss_host_drop(job_id).is_ok());
+    assert!(state.lock().unwrap().host_drop_progress(job_id).is_none());
+}

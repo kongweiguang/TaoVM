@@ -404,6 +404,8 @@ impl Workbench {
         }
 
         let toast = self.render_toast(cx);
+        let guest_drop_panel =
+            crate::workbench::drop::render_guest_drop_panel(&self.guest_drop, cx);
         v_flex()
             .id("taovm-workbench")
             .relative()
@@ -415,9 +417,15 @@ impl Workbench {
             .on_action(cx.listener(Self::on_rename_selected))
             .on_action(cx.listener(Self::on_show_about))
             .on_action(cx.listener(Self::on_close_overlay))
+            .on_drop(
+                cx.listener(|this, paths: &::gpui::ExternalPaths, _window, cx| {
+                    this.on_guest_drop(paths, cx)
+                }),
+            )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_title_bar(cx, metrics))
+            .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .child(body)
             .child(self.render_status_bar(cx, metrics))
             .when_some(toast, |this, toast| this.child(toast))

@@ -56,17 +56,17 @@ use taovm_application::{
     ActivityEvent, ActivityKind, ActivityRecord, AppAttachCommand, AppControlOutcome,
     AppOpenCommand, AppWindowFocusCommand, AppWindowOutcome, AppWindowRecord, CancelToken,
     ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus, ControlResult,
-    CreateMachineRequest, DisklessCheckResult, EngineAvailability, GuestExecAuditEntry,
-    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
-    GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileStatus,
-    GuestFileUploadResult, GuestFileWriteResult, GuestInteropReadOnly, GuestInteropService,
-    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, HostShortcut, HostShortcutExport,
-    HostWindowObservation, HostWindowPull, ImageDownloadObserver, ImageDownloadOutcome,
-    ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver, ImageImportRequest,
-    ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
-    MachineList, MachineRuntimeStatus, MachineService, ObservationResult, OperationGuard,
-    OperationResult, PreservedDownload, RestoreInstallObserver, RestoreInstallRequest,
-    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    CreateMachineRequest, DisklessCheckResult, EngineAvailability, GuestDropPreview,
+    GuestDropProgress, GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus,
+    GuestExecTerminal, GuestFileCompletion, GuestFileListing, GuestFileMoveResult,
+    GuestFilePending, GuestFileRead, GuestFileStatus, GuestFileUploadResult, GuestFileWriteResult,
+    GuestInteropReadOnly, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
+    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowObservation, HostWindowPull,
+    ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
+    ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
+    ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
+    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
+    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
     RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
@@ -83,7 +83,8 @@ use taovm_application::{
     WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
-        AppsWindowCommand, AppsWindowKey, GroupKind, OpenMode,
+        AppsWindowCommand, AppsWindowGuard, AppsWindowInstance, AppsWindowKey, AppsWindowOwnerId,
+        GroupKind, OpenMode,
     },
     host::{HostProbeRequest, HostReport, MAX_FIRMWARE_PATHS},
 };
@@ -3322,7 +3323,63 @@ impl WorkbenchBackend for ManagerBackend {
         self.apps.window_command(id, None, key, command)
     }
 
+    /// 用原代次与完整窗口实例身份受控关闭代理；旧回调不会命中同键新窗。
+    fn apps_claim_window_owner(
+        &self,
+        id: MachineId,
+        key: AppsWindowKey,
+        owner: AppsWindowOwnerId,
+    ) -> Result<(), ServiceError> {
+        let _ = self.apps.claim_window_owner(id, key, owner);
+        Ok(())
+    }
+
+    /// 显式恢复类命令按窗口所有权与当前实例收敛；旧窗口命令不作用于新实例。
+    fn apps_window_command_owned(
+        &self,
+        id: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: AppsWindowInstance,
+        command: AppsWindowCommand,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        self.apps.window_command_owned(
+            id,
+            machine_generation,
+            session_generation,
+            owner,
+            expected,
+            command,
+        )
+    }
+
+    /// 按窗口所有权受控关闭；同一窗口在途恢复收敛后再关闭当前流。
+    fn apps_close_window(
+        &self,
+        id: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        owner: AppsWindowOwnerId,
+        instance: AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        self.apps
+            .close_window_owned(id, machine_generation, session_generation, owner, instance)
+    }
+
     /// P17b：开始通道重连；窗口与来宾应用都保留。只有适配器握手成功才返回 `Ok`。
+    fn apps_reconnect_owned(
+        &self,
+        id: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: AppsWindowInstance,
+    ) -> Result<AppsSnapshot, ServiceError> {
+        self.apps
+            .reconnect_owned(id, machine_generation, session_generation, owner, expected)
+    }
+
     fn apps_reconnect(&self, id: MachineId) -> Result<AppsSnapshot, ServiceError> {
         let generation = self.apps_generation(id)?;
         self.apps.reconnect(id, generation)
@@ -3337,6 +3394,29 @@ impl WorkbenchBackend for ManagerBackend {
         height: u32,
     ) -> Result<AppsSnapshot, ServiceError> {
         self.apps.request_size(id, None, key, width, height)
+    }
+
+    /// 受控尺寸上报；唯一所有权与 stream 检查在服务锁内完成。
+    #[allow(clippy::too_many_arguments)]
+    fn apps_request_size_owned(
+        &self,
+        id: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: AppsWindowInstance,
+        width: u32,
+        height: u32,
+    ) -> Result<(), ServiceError> {
+        self.apps.request_size_owned(
+            id,
+            machine_generation,
+            session_generation,
+            owner,
+            expected,
+            width,
+            height,
+        )
     }
 
     /// P18：一次已校验的帧轮询。运行时在适配器等待期间释放该机器的服务锁，
@@ -3354,6 +3434,18 @@ impl WorkbenchBackend for ManagerBackend {
             .next_frame(id, None, key, after_sequence, timeout_millis)
     }
 
+    /// 受控帧轮询；旧请求的迟到失败或陈旧帧不污染新窗口/新代次流。
+    fn apps_next_frame_owned(
+        &self,
+        id: MachineId,
+        guard: AppsWindowGuard,
+        after_sequence: u64,
+        timeout_millis: u64,
+    ) -> Result<AppsFramePoll, ServiceError> {
+        self.apps
+            .next_frame_owned(id, guard, after_sequence, timeout_millis)
+    }
+
     /// P18：经绑定的助教通道转发一次输入事件。
     fn apps_send_input(
         &self,
@@ -3362,6 +3454,26 @@ impl WorkbenchBackend for ManagerBackend {
         event: AppsInputEvent,
     ) -> Result<(), ServiceError> {
         self.apps.send_input(id, None, key, event)
+    }
+
+    /// 受控输入；旧窗口或旧 stream 不能命中同键新窗口的新流。
+    fn apps_send_input_owned(
+        &self,
+        id: MachineId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        owner: AppsWindowOwnerId,
+        expected: AppsWindowInstance,
+        event: AppsInputEvent,
+    ) -> Result<(), ServiceError> {
+        self.apps.send_input_owned(
+            id,
+            machine_generation,
+            session_generation,
+            owner,
+            expected,
+            event,
+        )
     }
 
     /// 焦点转移：先取消旧机器的文本，再只允许当前机器自动读取剪贴板。
@@ -3704,6 +3816,48 @@ impl WorkbenchBackend for ManagerBackend {
     /// 停止某客户端（或全部）的活跃文件操作。
     fn guest_file_stop_client(&self, owner: Option<&str>) -> usize {
         self.guest.file_stop_client(owner)
+    }
+
+    /// 预检一次用户拖放上传；用户手势直接进入专用口，不经过 AI 控制面策略，
+    /// 也不写入或持久化宿主共享授权。
+    fn guest_drop_prepare(
+        &self,
+        id: MachineId,
+        paths: Vec<String>,
+    ) -> Result<GuestDropPreview, ServiceError> {
+        self.guest.drop_prepare(id, &paths)
+    }
+
+    /// 确认并开始已预检的拖放作业。
+    fn guest_drop_confirm(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        self.guest.drop_confirm(id, job_id)
+    }
+
+    /// 读取拖放进度或终态。
+    fn guest_drop_progress(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        self.guest.drop_progress(id, job_id)
+    }
+
+    /// 取消拖放作业并清理来宾未提交暂存。
+    fn guest_drop_cancel(
+        &self,
+        id: MachineId,
+        job_id: &str,
+    ) -> Result<GuestDropProgress, ServiceError> {
+        self.guest.drop_cancel(id, job_id)
+    }
+
+    /// 关闭终态拖放进度面板。
+    fn guest_drop_dismiss(&self, id: MachineId, job_id: &str) -> Result<(), ServiceError> {
+        self.guest.drop_dismiss(id, job_id)
     }
 
     /// 独立的系统锁屏探测：与窗口焦点无关，Unknown 也按锁屏停止。

@@ -77,14 +77,19 @@ pub use image::{
 };
 pub use limits::TransferLimits;
 pub use mount::{
-    ApprovalRequestId, MountAccess, MountGrant, MountId, MountRequest, UserApproval,
-    UserConfirmation,
+    ApprovalRequestId, DropFileGrant, DropFileId, DropSourceError, MountAccess, MountGrant,
+    MountId, MountRequest, UserApproval, UserConfirmation,
 };
-pub use path::{FileName, PathIdentity, RelativePath, is_link_or_reparse, reject_hard_linked_file};
+pub use path::{
+    FileName, PathIdentity, RelativePath, is_link_or_reparse, reject_hard_linked_file,
+    validate_real_directory_chain,
+};
 pub use policy::{ClipboardDirection, ClipboardKind, ClipboardPolicy};
 pub use recovery::{RecoverableSummary, RecoveryDirection};
 pub use secure_fs::{SecureDir, SecureEntry, SecureEntryKind, SecureFsError};
-pub use session::{CleanupReport, ServiceConfig, SessionOptions, TransferService};
+pub use session::{
+    CleanupReport, DropSendPreparation, ServiceConfig, SessionOptions, TransferService,
+};
 pub use share::{
     MAX_DIRECTORY_ENTRIES, RevokedShare, SHARE_SCHEMA_VERSION, ShareApprovalPreview,
     ShareConfirmation, ShareEntry, ShareEntryKind, ShareGrant, ShareId, ShareLedger,

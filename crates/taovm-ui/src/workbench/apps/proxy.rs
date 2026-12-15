@@ -22,12 +22,14 @@
 
 use super::geometry;
 use super::input::{HeldModifiers, ImeComposition, utf16_len};
+use crate::workbench::drop::{self, GuestDropUi};
 use crate::{components, error::UiError};
 use ::gpui::{
     AnyElement, AppContext as _, Bounds, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, StyledImage as _, Subscription,
-    UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, img, point, px, size,
+    ExternalPaths, FocusHandle, Focusable, ImageSource, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, Pixels, Render, SharedString, Styled as _, StyledImage as _,
+    Subscription, UTF16Selection, Window, WindowBounds, WindowOptions, canvas, div, img, point, px,
+    size,
 };
 use gpui_kit::TitlebarOptions;
 use gpui_kit::assets::IconName;
@@ -37,13 +39,20 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
-use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use taovm_application::apps::{
     AppCapability, AppsFramePoll, AppsInputEvent, AppsPointerButton, AppsSnapshot,
-    AppsWindowCommand, AppsWindowInfo, AppsWindowKey, CapabilityStatus, CaptureFailure, Limitation,
-    Size, StreamPhase, WindowRole,
+    AppsWindowCommand, AppsWindowGuard, AppsWindowInfo, AppsWindowInstance, AppsWindowKey,
+    AppsWindowOwnerId, BundleId, CapabilityStatus, CaptureFailure, Limitation, Size, StreamId,
+    StreamPhase, WindowRole,
 };
-use taovm_application::{ServiceError, WorkbenchBackend};
+use taovm_application::{ServiceError, ServiceErrorCode, WorkbenchBackend};
 use taovm_domain::MachineId;
 
 /// How long one frame poll may wait in the adapter. Short enough that focus and
@@ -133,6 +142,10 @@ pub(super) struct ProxyRequest {
     pub session_generation: u64,
     pub machine_name: SharedString,
     pub key: AppsWindowKey,
+    pub owner: AppsWindowOwnerId,
+    pub stream_id: StreamId,
+    pub owner_pid: u32,
+    pub bundle_id: BundleId,
     pub title: SharedString,
     pub role: WindowRole,
 }
@@ -206,6 +219,416 @@ pub(super) enum AppsWindowEvent {
 
 impl ::gpui::EventEmitter<AppsWindowEvent> for AppsWindowView {}
 
+/// 一个代理窗口的统一资源拥有者：持有后端清理所需身份与幂等关闭标记。
+///
+/// 为什么需要它：工作台会在快照失效/代次变化/同键重建时直接
+/// `remove_window()`，不会触发平台关闭钩子，也不可能逐个按钮回调。
+/// 关闭与显式恢复类命令都登记在同一个所有权状态里：本地展示记录同步清理，
+/// 在途恢复完成后才异步派发一次带原窗口所有权的受控 Close，任一顺序都不漏流。
+struct ProxyWindowOwner {
+    coordinator: Arc<ProxyCloseCoordinator>,
+    local_closed: bool,
+}
+
+/// 显式恢复命令开始时的所有权与实例快照；与统一帧/写回守护共用同一结构。
+type ProxyCommandBooking = AppsWindowGuard;
+
+/// 发给后端的一次受控关闭请求，保留发起该窗口时的所有权身份。
+#[derive(Clone)]
+struct RemoteCloseRequest {
+    machine: MachineId,
+    machine_generation: Option<u64>,
+    session_generation: u64,
+    owner: AppsWindowOwnerId,
+    instance: AppsWindowInstance,
+}
+
+/// 一个宿主代理窗口的关闭/恢复收敛状态。
+///
+/// `in_flight` 记录已经发出但尚未返回的显式恢复命令；关闭请求只把 `closed`
+/// 置位，必须等在途命令落定并采纳其结果中的新会话/身份后再派发一次 Close。
+/// 这样无论先到 Close 还是先完成 Reopen/Retry/Rebind，都不会留下无宿主流。
+struct ProxyCloseState {
+    machine_generation: Option<u64>,
+    session_generation: u64,
+    instance: AppsWindowInstance,
+    in_flight: usize,
+    closed: bool,
+    remote_dispatched: bool,
+}
+
+impl ProxyCloseState {
+    /// 建立一份窗口所有权状态；引擎代次在建窗时冻结，快照只能更新同代次身份。
+    fn new(
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        instance: AppsWindowInstance,
+    ) -> Self {
+        Self {
+            machine_generation,
+            session_generation,
+            instance,
+            in_flight: 0,
+            closed: false,
+            remote_dispatched: false,
+        }
+    }
+}
+
+/// 判断一份权威快照是否仍是这个宿主代理窗口绑定的同一来宾实例。
+///
+/// 同代次同键的新实例只有 `stream_id` 不同，必须允许同一宿主窗口在自己的
+/// 重开/重试后更新到新 stream；但跨引擎代次、不同 pid/bundle/角色或未经显式
+/// 换绑的陌生窗口绝不能被旧视图采纳，否则旧 Close 会带上新实例身份。
+fn close_identity_adopts_record(
+    original_machine_generation: Option<u64>,
+    original: &AppsWindowInstance,
+    snapshot_machine_generation: Option<u64>,
+    record: &AppsWindowInfo,
+    allow_rebind: bool,
+) -> bool {
+    if snapshot_machine_generation != original_machine_generation || record.key != original.key {
+        return false;
+    }
+    let same_guest = record.owner_pid == original.owner_pid
+        && record.bundle_id.matches(&original.bundle_id)
+        && record.role == original.role;
+    same_guest || (allow_rebind && record.bundle_id.matches(&original.bundle_id))
+}
+
+/// 在不阻塞 UI 的独立工作线程上执行一次远程收尾动作。
+///
+/// 线程创建失败时绝不回退到调用线程同步等待：本地授权与展示记录已经撤销，
+/// 远端清理由会话/管理器关闭兜底，界面不能因此冻结。
+fn spawn_remote_thread(action: impl FnOnce() + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("taovm-app-close".to_owned())
+        .spawn(action);
+    let _ = spawned;
+}
+
+/// 把一次窗口关闭请求派发到工作线程；带窗口所有权身份，旧窗口不会命中新窗。
+fn spawn_remote_close(backend: Arc<dyn WorkbenchBackend>, request: RemoteCloseRequest) {
+    spawn_remote_thread(move || {
+        let _ = backend.apps_close_window(
+            request.machine,
+            request.machine_generation,
+            request.session_generation,
+            request.owner,
+            request.instance,
+        );
+    });
+}
+
+/// 把仍属于当前所有权与代次的快照身份收敛进关闭状态。
+///
+/// 会话代次在同引擎代次内单调递增：系统重连推高代次后，旧快照或旧回调不能
+/// 把协调器回退到旧代次；只有当前或更新的快照才能更新身份。
+fn observe_proxy_snapshot(
+    state: &mut ProxyCloseState,
+    machine_generation: Option<u64>,
+    session_generation: u64,
+    record: Option<&AppsWindowInfo>,
+    allow_rebind: bool,
+) {
+    if state.machine_generation != machine_generation
+        || session_generation < state.session_generation
+    {
+        return;
+    }
+    state.session_generation = session_generation;
+    let Some(record) = record else {
+        return;
+    };
+    if close_identity_adopts_record(
+        state.machine_generation,
+        &state.instance,
+        machine_generation,
+        record,
+        allow_rebind,
+    ) {
+        state.instance = AppsWindowInstance::from_window_info(record);
+    }
+}
+
+/// 登记一条已派发的显式恢复命令；关闭请求之后不再允许新的恢复命令。
+fn begin_proxy_command(
+    state: &mut ProxyCloseState,
+    owner: AppsWindowOwnerId,
+) -> Option<ProxyCommandBooking> {
+    if state.closed {
+        return None;
+    }
+    state.in_flight = state.in_flight.saturating_add(1);
+    Some(ProxyCommandBooking {
+        machine_generation: state.machine_generation,
+        session_generation: state.session_generation,
+        owner,
+        instance: state.instance.clone(),
+    })
+}
+
+/// 取出唯一一次远程 Close 请求；只有关闭已请求且所有在途恢复都已落定时才产生。
+fn take_remote_close(
+    state: &mut ProxyCloseState,
+    machine: MachineId,
+    owner: AppsWindowOwnerId,
+) -> Option<RemoteCloseRequest> {
+    if !state.closed || state.in_flight != 0 || state.remote_dispatched {
+        return None;
+    }
+    state.remote_dispatched = true;
+    Some(RemoteCloseRequest {
+        machine,
+        machine_generation: state.machine_generation,
+        session_generation: state.session_generation,
+        owner,
+        instance: state.instance.clone(),
+    })
+}
+
+/// 完成一条在途恢复命令：采纳同所有权的新身份，必要时补发唯一一次 Close。
+fn complete_proxy_command(
+    state: &mut ProxyCloseState,
+    machine: MachineId,
+    owner: AppsWindowOwnerId,
+    allow_rebind: bool,
+    result: Option<(Option<u64>, u64, Option<&AppsWindowInfo>)>,
+) -> Option<RemoteCloseRequest> {
+    if let Some((machine_generation, session_generation, record)) = result
+        && machine_generation == state.machine_generation
+        && session_generation >= state.session_generation
+        && let Some(record) = record
+        && close_identity_adopts_record(
+            state.machine_generation,
+            &state.instance,
+            machine_generation,
+            record,
+            allow_rebind,
+        )
+    {
+        state.session_generation = session_generation;
+        state.instance = AppsWindowInstance::from_window_info(record);
+    }
+    state.in_flight = state.in_flight.saturating_sub(1);
+    take_remote_close(state, machine, owner)
+}
+
+/// 请求关闭当前所有权；无在途命令时立即返回一次远程 Close，否则等待收敛。
+fn request_proxy_close(
+    state: &mut ProxyCloseState,
+    machine: MachineId,
+    owner: AppsWindowOwnerId,
+) -> Option<RemoteCloseRequest> {
+    state.closed = true;
+    take_remote_close(state, machine, owner)
+}
+
+/// 持有后端与共享状态的窗口关闭协调器，视图和后台命令任务共享同一所有权。
+struct ProxyCloseCoordinator {
+    backend: Arc<dyn WorkbenchBackend>,
+    machine: MachineId,
+    owner: AppsWindowOwnerId,
+    state: Mutex<ProxyCloseState>,
+}
+
+impl ProxyCloseCoordinator {
+    /// 建立协调器；初始身份来自建窗时已确认的窗口记录。
+    fn new(
+        backend: Arc<dyn WorkbenchBackend>,
+        machine: MachineId,
+        owner: AppsWindowOwnerId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        instance: AppsWindowInstance,
+    ) -> Self {
+        Self {
+            backend,
+            machine,
+            owner,
+            state: Mutex::new(ProxyCloseState::new(
+                machine_generation,
+                session_generation,
+                instance,
+            )),
+        }
+    }
+
+    /// 锁内状态只在极短临界区内复制/更新，不放任何后端调用。
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProxyCloseState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 从权威快照更新关闭身份；跨代次/陌生实例不会覆盖当前所有权身份。
+    fn observe_snapshot(
+        &self,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        record: Option<&AppsWindowInfo>,
+        allow_rebind: bool,
+    ) {
+        observe_proxy_snapshot(
+            &mut self.lock(),
+            machine_generation,
+            session_generation,
+            record,
+            allow_rebind,
+        );
+    }
+
+    /// 关闭已请求后拒绝再启动新的恢复命令。
+    fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// 登记一条显式恢复命令，返回派发时的所有权与原实例快照。
+    fn begin_command(&self) -> Option<ProxyCommandBooking> {
+        begin_proxy_command(&mut self.lock(), self.owner)
+    }
+
+    /// 为非恢复类窗口写回（焦点/输入/尺寸）取当前所有权与实例守护。
+    /// 关闭已请求或旧视图已退出时返回 None；真正线性化判定仍在服务端唯一表。
+    fn write_booking(&self) -> Option<ProxyCommandBooking> {
+        let state = self.lock();
+        if state.closed {
+            return None;
+        }
+        Some(ProxyCommandBooking {
+            machine_generation: state.machine_generation,
+            session_generation: state.session_generation,
+            owner: self.owner,
+            instance: state.instance.clone(),
+        })
+    }
+
+    /// 在途命令结束（无论视图是否仍存活）；若关闭在等待则派发唯一 Close。
+    fn complete_command(&self, allow_rebind: bool, result: &Result<AppsSnapshot, ServiceError>) {
+        self.complete_command_with_snapshot(allow_rebind, result.as_ref().ok());
+    }
+
+    /// 用权威身份快照完成在途命令；重连失败时界面仍会读回新会话戳快照，
+    /// 用它收敛关闭而不是等到旧会话代次误判。
+    fn complete_command_with_snapshot(&self, allow_rebind: bool, snapshot: Option<&AppsSnapshot>) {
+        let request = {
+            let mut state = self.lock();
+            let key = state.instance.key;
+            let view = snapshot.map(|snapshot| {
+                (
+                    snapshot.machine_generation,
+                    snapshot.session_generation,
+                    snapshot.window(key),
+                )
+            });
+            complete_proxy_command(&mut state, self.machine, self.owner, allow_rebind, view)
+        };
+        if let Some(request) = request {
+            spawn_remote_close(self.backend.clone(), request);
+        }
+    }
+
+    /// 读取同步清理本地展示记录所需的最新会话戳与窗口键。
+    fn local_identity(&self) -> (Option<u64>, u64, AppsWindowKey) {
+        let state = self.lock();
+        (
+            state.machine_generation,
+            state.session_generation,
+            state.instance.key,
+        )
+    }
+
+    /// 同步同机其他代理窗口在系统重连后的新会话代次。
+    ///
+    /// 所有权与 stream 实例不变（重连只推进会话代次并重启采集），所以这里只
+    /// 单调推高代次；已关闭、跨引擎代次或回退代次都不采纳。
+    fn sync_reconnect_generation(
+        &self,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+    ) -> bool {
+        let mut state = self.lock();
+        if state.closed
+            || state.machine_generation != machine_generation
+            || session_generation <= state.session_generation
+        {
+            return false;
+        }
+        state.session_generation = session_generation;
+        true
+    }
+
+    /// 请求关闭并可能立即返回远程 Close 请求；在途恢复由完成回调续接。
+    fn request_close(&self) -> Option<RemoteCloseRequest> {
+        request_proxy_close(&mut self.lock(), self.machine, self.owner)
+    }
+}
+
+impl ProxyWindowOwner {
+    /// 建立统一窗口所有权；后端、机器与所有权标识在视图生命周期内不变。
+    fn new(
+        backend: Arc<dyn WorkbenchBackend>,
+        machine: MachineId,
+        owner: AppsWindowOwnerId,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        instance: AppsWindowInstance,
+    ) -> Self {
+        Self {
+            coordinator: Arc::new(ProxyCloseCoordinator::new(
+                backend,
+                machine,
+                owner,
+                machine_generation,
+                session_generation,
+                instance,
+            )),
+            local_closed: false,
+        }
+    }
+
+    /// 从权威快照更新仍属于同一来宾实例的会话戳与 stream 身份；旧机器代次、
+    /// 陌生窗口或另一应用的记录不采纳，避免旧回调把新窗当成自己的关闭目标。
+    fn observe_snapshot(
+        &self,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        record: Option<&AppsWindowInfo>,
+        allow_rebind: bool,
+    ) {
+        self.coordinator.observe_snapshot(
+            machine_generation,
+            session_generation,
+            record,
+            allow_rebind,
+        );
+    }
+
+    /// 同步清除本地展示记录，并把远程关闭交给统一所有权协调器唯一派发。
+    fn close(&mut self) {
+        if !self.local_closed {
+            self.local_closed = true;
+            let (machine_generation, session_generation, key) = self.coordinator.local_identity();
+            let _ = self.coordinator.backend.apps_forget_host_window(
+                self.coordinator.machine,
+                machine_generation,
+                session_generation,
+                key,
+            );
+        }
+        if let Some(request) = self.coordinator.request_close() {
+            spawn_remote_close(self.coordinator.backend.clone(), request);
+        }
+    }
+}
+
+impl Drop for ProxyWindowOwner {
+    /// 视图被任何路径销毁时完成幂等收尾。
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// One proxy window view.
 pub(super) struct AppsWindowView {
     backend: Arc<dyn WorkbenchBackend>,
@@ -252,6 +675,14 @@ pub(super) struct AppsWindowView {
     frame_generation: u64,
     frame_loop_started: bool,
     started: bool,
+    /// 代理窗口的统一生命周期拥有者；程序化销毁也由 Drop 触发清理。
+    /// 拖放面板声明在 lifecycle 之前：即使视图被直接析构（退出/父窗口销毁），
+    /// 也是先同步撤销本地拖放授权，再由 lifecycle 异步派发一次远程 Close。
+    guest_drop: GuestDropUi,
+    lifecycle: ProxyWindowOwner,
+    /// 显式重绑进行中时才允许代理视图采纳换了 pid 的同应用窗口；普通快照
+    /// 不能用陌生实例替换关闭身份，否则旧 Close 会误关同键新窗。
+    rebind_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -266,6 +697,10 @@ impl AppsWindowView {
             session_generation,
             machine_name,
             key,
+            owner,
+            stream_id,
+            owner_pid,
+            bundle_id,
             title,
             role,
         } = request;
@@ -300,6 +735,14 @@ impl AppsWindowView {
         window.defer(cx, move |window, cx| {
             window.focus(&initial_focus, cx);
         });
+        let lifecycle_backend = backend.clone();
+        let instance = AppsWindowInstance {
+            key,
+            stream_id,
+            owner_pid,
+            bundle_id,
+            role,
+        };
 
         Self {
             backend,
@@ -332,6 +775,16 @@ impl AppsWindowView {
             frame_generation: 0,
             frame_loop_started: false,
             started: false,
+            guest_drop: GuestDropUi::default(),
+            lifecycle: ProxyWindowOwner::new(
+                lifecycle_backend,
+                machine,
+                owner,
+                machine_generation,
+                session_generation,
+                instance,
+            ),
+            rebind_pending: false,
             _subscriptions: vec![activation, bounds],
         }
     }
@@ -414,6 +867,13 @@ impl AppsWindowView {
     fn apply_snapshot(&mut self, result: Result<AppsSnapshot, ServiceError>) -> bool {
         match result {
             Ok(snapshot) => {
+                // 同引擎代次内会话代次单调递增：系统重连后旧快照延迟到达时
+                // 不得把协调器/视图退回旧代次，也不得重新贴回旧帧。
+                if snapshot.machine_generation == self.machine_generation
+                    && snapshot.session_generation < self.session_generation
+                {
+                    return false;
+                }
                 let stamp_changed = snapshot_updates_session_stamp(
                     self.machine_generation,
                     self.session_generation,
@@ -422,6 +882,12 @@ impl AppsWindowView {
                 );
                 self.machine_generation = snapshot.machine_generation;
                 self.session_generation = snapshot.session_generation;
+                self.lifecycle.observe_snapshot(
+                    snapshot.machine_generation,
+                    snapshot.session_generation,
+                    snapshot.window(self.key),
+                    self.rebind_pending,
+                );
                 // A new helper session generation invalidates every pixel. Keeping
                 // the old picture would show a frame from a previous guest process.
                 if snapshot.session_generation != self.frame_generation {
@@ -469,6 +935,35 @@ impl AppsWindowView {
         }
     }
 
+    /// 同机另一代理窗口重连成功后，工作台把新会话代次同步给尚未刷新快照的
+    /// 代理窗口：单调推进协调器守护、清掉旧代次画面并静默刷新完整快照。
+    pub(super) fn sync_session_generation(
+        &mut self,
+        machine_generation: Option<u64>,
+        session_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .lifecycle
+            .coordinator
+            .sync_reconnect_generation(machine_generation, session_generation)
+        {
+            return;
+        }
+        self.machine_generation = machine_generation;
+        self.session_generation = session_generation;
+        if self.frame_generation != session_generation {
+            self.frame_generation = session_generation;
+            self.render = None;
+            self.frame_seq = 0;
+            self.frame_size = None;
+            self.focus_sync_pending = true;
+            self.focus_sync_attempted_generation = 0;
+        }
+        self.reload_quiet(cx);
+        cx.notify();
+    }
+
     /// Queue one focus command. Focus never shares the mutation `busy` gate, so a
     /// retry or reconnect cannot swallow the activation that gives the window
     /// input focus.
@@ -485,12 +980,24 @@ impl AppsWindowView {
 
     /// Send one focus command and then apply the latest queued intent.
     fn send_focus(&mut self, command: AppsWindowCommand, cx: &mut Context<Self>) {
+        let Some(booking) = self.lifecycle.coordinator.write_booking() else {
+            self.focus = FocusQueue::default();
+            return;
+        };
         let backend = self.backend.clone();
         let id = self.machine;
-        let key = self.key;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { backend.apps_window_command(id, key, command) })
+                .background_spawn(async move {
+                    backend.apps_window_command_owned(
+                        id,
+                        booking.machine_generation,
+                        booking.session_generation,
+                        booking.owner,
+                        booking.instance,
+                        command,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let next = this.focus.complete();
@@ -524,10 +1031,17 @@ impl AppsWindowView {
     /// This path carries retry/reopen/rebind/adopt/close only; focus has its own
     /// queue so it is never blocked or dropped.
     fn send(&mut self, command: AppsWindowCommand, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.lifecycle.coordinator.is_closed() {
             return;
         }
+        let Some(booking) = self.lifecycle.coordinator.begin_command() else {
+            return;
+        };
         self.busy = true;
+        let allow_rebind = command == AppsWindowCommand::Rebind;
+        if allow_rebind {
+            self.rebind_pending = true;
+        }
         if matches!(
             command,
             AppsWindowCommand::Close
@@ -543,11 +1057,22 @@ impl AppsWindowView {
         }
         let backend = self.backend.clone();
         let id = self.machine;
-        let key = self.key;
+        let coordinator = self.lifecycle.coordinator.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { backend.apps_window_command(id, key, command) })
+                .background_spawn(async move {
+                    backend.apps_window_command_owned(
+                        id,
+                        booking.machine_generation,
+                        booking.session_generation,
+                        booking.owner,
+                        booking.instance,
+                        command,
+                    )
+                })
                 .await;
+            // 即使视图已销毁，协调器仍必须观测到命令结果并在关闭等待时补发 Close。
+            coordinator.complete_command(allow_rebind, &result);
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
@@ -559,10 +1084,12 @@ impl AppsWindowView {
                             this.notice = Some(SharedString::from(notice));
                         }
                         this.apply_snapshot(Ok(snapshot));
+                        this.rebind_pending = false;
                         this.emit_session_event(cx);
                     }
                     Err(error) => {
                         this.apply_snapshot(Err(error));
+                        this.rebind_pending = false;
                         this.reload_quiet(cx);
                     }
                 }
@@ -574,20 +1101,13 @@ impl AppsWindowView {
 
     /// Close only the host window. The guest window identity is retained by the
     /// session, so reopening does not relaunch the app.
-    fn close_retaining(&mut self, cx: &mut Context<Self>) {
-        let backend = self.backend.clone();
-        let id = self.machine;
-        let machine_generation = self.machine_generation;
-        let session_generation = self.session_generation;
-        let key = self.key;
-        // 宿主管家清除展示记录是纯内存短临界区，先同步执行，确保窗口关闭事件
-        // 返回前 `window_list` 不再看到旧 presented；旧会话戳由管理器忽略，
-        // 不误删新会话同键窗口。来宾代理 detach 仍放到后台，不阻塞主线程。
-        let _ = backend.apps_forget_host_window(id, machine_generation, session_generation, key);
-        cx.background_spawn(async move {
-            let _ = backend.apps_window_command(id, key, AppsWindowCommand::Close);
-        })
-        .detach();
+    /// 所有关闭入口先同步释放拖放授权/本地状态，再由 lifecycle 只异步派发一次
+    /// 受控 Close；重复调用由 owner.closed 幂等，不阻塞 UI 线程。
+    pub(super) fn close_retaining(&mut self, cx: &mut Context<Self>) {
+        self.input_queue.clear();
+        self.ime.cancel();
+        drop::release_on_exit(self, cx);
+        self.lifecycle.close();
     }
 
     /// Report the current client size as a guest size using the display scale.
@@ -603,14 +1123,24 @@ impl AppsWindowView {
             return;
         }
         self.last_size = Some(guest);
+        let Some(booking) = self.lifecycle.coordinator.write_booking() else {
+            return;
+        };
         let backend = self.backend.clone();
         let id = self.machine;
-        let key = self.key;
         // Size bookkeeping is advisory: a rejected size (for example because the
-        // record was reset) must not paint the window red, so the result is
-        // dropped on the background executor.
+        // window was replaced by a new owner) must not paint the window red, so
+        // the result is dropped on the background executor.
         cx.background_spawn(async move {
-            let _ = backend.apps_request_size(id, key, guest.0, guest.1);
+            let _ = backend.apps_request_size_owned(
+                id,
+                booking.machine_generation,
+                booking.session_generation,
+                booking.owner,
+                booking.instance,
+                guest.0,
+                guest.1,
+            );
         })
         .detach();
     }
@@ -623,22 +1153,46 @@ impl AppsWindowView {
     /// the reason, and re-reads the authoritative snapshot so the header cannot
     /// keep claiming the old "就绪" state.
     fn reconnect(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.lifecycle.coordinator.is_closed() {
             return;
         }
+        let Some(booking) = self.lifecycle.coordinator.begin_command() else {
+            return;
+        };
         self.busy = true;
         self.input_queue.clear();
         self.ime.cancel();
         let backend = self.backend.clone();
         let id = self.machine;
+        let coordinator = self.lifecycle.coordinator.clone();
         cx.spawn(async move |this, cx| {
+            let reconnect_backend = backend.clone();
             let result = cx
-                .background_spawn({
-                    let backend = backend.clone();
-                    async move { backend.apps_reconnect(id) }
+                .background_spawn(async move {
+                    reconnect_backend.apps_reconnect_owned(
+                        id,
+                        booking.machine_generation,
+                        booking.session_generation,
+                        booking.owner,
+                        booking.instance,
+                    )
                 })
                 .await;
             let refused = result.is_err();
+            // 重连失败时规则会话也已推进到新代次；在后台读回权威快照，
+            // 让在途关闭用新会话戳收敛，而不是被旧代次拒绝后留下流。
+            let probed = if refused {
+                let probe_backend = backend.clone();
+                cx.background_spawn(async move { probe_backend.apps_snapshot(id).ok() })
+                    .await
+            } else {
+                None
+            };
+            let identity = match &result {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => probed.as_ref(),
+            };
+            coordinator.complete_command_with_snapshot(false, identity);
             let alive = this.update(cx, |this, cx| {
                 this.busy = false;
                 match &result {
@@ -697,14 +1251,18 @@ impl AppsWindowView {
         cx.spawn(async move |this, cx| {
             loop {
                 let state = this.update(cx, |this, _| {
+                    let booking = this.lifecycle.coordinator.write_booking();
                     let phase = this
                         .snapshot
                         .as_ref()
                         .and_then(|snapshot| snapshot.window(key))
                         .map(|record| record.phase);
-                    (this.frame_seq, phase)
+                    (booking, this.frame_seq, phase)
                 });
-                let Ok((after_sequence, phase)) = state else {
+                let Ok((booking, after_sequence, phase)) = state else {
+                    break;
+                };
+                let Some(booking) = booking else {
                     break;
                 };
                 let Some(phase) = phase else {
@@ -724,9 +1282,9 @@ impl AppsWindowView {
                     .background_spawn({
                         let backend = backend.clone();
                         async move {
-                            backend.apps_next_frame(
+                            backend.apps_next_frame_owned(
                                 machine,
-                                key,
+                                booking,
                                 after_sequence,
                                 FRAME_TIMEOUT_MILLIS,
                             )
@@ -773,8 +1331,14 @@ impl AppsWindowView {
                         let _ = this.update(cx, |this, cx| this.reload_quiet(cx));
                     }
                     Err(error) => {
+                        let stale = matches!(
+                            error.code(),
+                            ServiceErrorCode::StaleGeneration | ServiceErrorCode::InvalidState
+                        );
                         let _ = this.update(cx, |this, cx| {
-                            this.error = Some(error.into());
+                            if !stale {
+                                this.error = Some(error.into());
+                            }
                             this.reload_quiet(cx);
                         });
                         cx.background_executor().timer(SESSION_RETRY).await;
@@ -821,16 +1385,28 @@ impl AppsWindowView {
         if self.input_busy {
             return;
         }
+        let Some(booking) = self.lifecycle.coordinator.write_booking() else {
+            self.input_queue.clear();
+            return;
+        };
         let Some(event) = self.input_queue.pop_front() else {
             return;
         };
         self.input_busy = true;
         let backend = self.backend.clone();
         let id = self.machine;
-        let key = self.key;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { backend.apps_send_input(id, key, event) })
+                .background_spawn(async move {
+                    backend.apps_send_input_owned(
+                        id,
+                        booking.machine_generation,
+                        booking.session_generation,
+                        booking.owner,
+                        booking.instance,
+                        event,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.input_busy = false;
@@ -993,9 +1569,10 @@ impl AppsWindowView {
 
     /// Close the host window through the footer button. The session keeps the
     /// guest window record.
+    ///
+    /// `remove_window` 不经过 `on_window_should_close`，统一 owner 已在此前
+    /// 同步完成拖放与 input4 清理；随后 window Drop 再调用 owner.close 幂等。
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input_queue.clear();
-        self.ime.cancel();
         self.close_retaining(cx);
         window.remove_window();
     }
@@ -1611,6 +2188,28 @@ impl EntityInputHandler for AppsWindowView {
     }
 }
 
+impl drop::GuestDropHost for AppsWindowView {
+    /// 代理窗口把拖放面板放在窗口本地，关闭后不保留任何授权。
+    fn guest_drop_ui(&mut self) -> &mut GuestDropUi {
+        &mut self.guest_drop
+    }
+
+    /// 复用已验证的 WorkbenchBackend，不另开通道或控制权限。
+    fn guest_drop_backend(&self) -> Arc<dyn WorkbenchBackend> {
+        self.backend.clone()
+    }
+
+    /// 代理窗口固定绑定创建它的来宾，不跟随其它窗口焦点。
+    fn guest_drop_machine(&self) -> Option<(MachineId, String)> {
+        Some((self.machine, self.machine_name.to_string()))
+    }
+
+    /// 仅通知本代理窗口重绘。
+    fn guest_drop_notify(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+}
+
 impl Render for AppsWindowView {
     /// Layout: fixed header/footer, the surface in between. The surface is the
     /// only flexible region, so a small window never clips the actions.
@@ -1639,10 +2238,15 @@ impl Render for AppsWindowView {
         }
         let error = self.error.clone();
         let notice = self.notice.clone();
+        let guest_drop_panel = drop::render_guest_drop_panel(&self.guest_drop, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().background)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                drop::handle_external_paths(this, paths, cx)
+            }))
             .child(self.render_header(cx))
+            .when_some(guest_drop_panel, |this, panel| this.child(panel))
             .when_some(error, |this, error| {
                 this.child(
                     div().px_4().pt_3().child(components::notice_panel(
@@ -1680,6 +2284,7 @@ mod tests {
     fn record(phase: StreamPhase, failure: Option<CaptureFailure>) -> AppsWindowInfo {
         AppsWindowInfo {
             key: 7,
+            stream_id: StreamId::new(1).unwrap(),
             owner_pid: 4000,
             bundle_id: BundleId::parse("com.apple.Safari").unwrap(),
             display_name: Some("Safari".to_owned()),
@@ -1863,5 +2468,167 @@ mod tests {
         assert_eq!(queue.request(AppsWindowCommand::Focus), None);
         assert_eq!(queue.complete(), Some(AppsWindowCommand::Focus));
         assert_eq!(queue.complete(), None);
+    }
+
+    /// 远程关闭工作线程不得阻塞调用线程；释放后应完成。
+    #[test]
+    fn remote_close_thread_does_not_block_caller() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        spawn_remote_thread(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            done_tx.send(()).unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("远程关闭应在线程中启动");
+        assert!(
+            done_rx.try_recv().is_err(),
+            "调用返回时远程关闭仍应被阻塞，证明 UI 线程未被等待"
+        );
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("放行后远程关闭应完成");
+    }
+
+    /// 同一窗口所有权下，无论在途 Reopen/Retry 先完成还是 Close 先到达，
+    /// 都必须等在途命令落定后用当前身份派发唯一一次 Close；关闭后拒绝新恢复，
+    /// 且新所有权的关闭请求携带新标识，旧窗口完成回调不会重复派发。
+    #[test]
+    fn close_and_inflight_recovery_converge_on_one_owner() {
+        let machine = MachineId::new_v4();
+        let original_info = record(StreamPhase::ProxyClosed, None);
+        let original = AppsWindowInstance::from_window_info(&original_info);
+        let mut reopened = original_info.clone();
+        reopened.stream_id = StreamId::new(2).unwrap();
+        reopened.phase = StreamPhase::AwaitingFirstFrame;
+        let owner = AppsWindowOwnerId::generate();
+        let newer_owner = AppsWindowOwnerId::generate();
+
+        // Close 先到：等待已派发的恢复命令完成，再关闭它产生的新 stream。
+        let mut state = ProxyCloseState::new(Some(3), 1, original.clone());
+        assert!(begin_proxy_command(&mut state, owner).is_some());
+        assert!(request_proxy_close(&mut state, machine, owner).is_none());
+        assert!(begin_proxy_command(&mut state, owner).is_none());
+        let close = complete_proxy_command(
+            &mut state,
+            machine,
+            owner,
+            false,
+            Some((Some(3), 1, Some(&reopened))),
+        )
+        .expect("恢复完成后应派发唯一 Close");
+        assert_eq!(close.owner, owner);
+        assert_eq!(close.instance.stream_id, reopened.stream_id);
+        assert!(request_proxy_close(&mut state, machine, owner).is_none());
+
+        // 恢复先完成：随后 Close 直接使用更新后的身份。
+        let mut state = ProxyCloseState::new(Some(3), 1, original.clone());
+        assert!(begin_proxy_command(&mut state, owner).is_some());
+        assert!(
+            complete_proxy_command(
+                &mut state,
+                machine,
+                owner,
+                false,
+                Some((Some(3), 1, Some(&reopened))),
+            )
+            .is_none()
+        );
+        let close =
+            request_proxy_close(&mut state, machine, owner).expect("关闭应关闭恢复后的当前 stream");
+        assert_eq!(close.instance.stream_id, reopened.stream_id);
+        assert!(request_proxy_close(&mut state, machine, owner).is_none());
+
+        // 新窗口所有权关闭请求携带新标识，且同一状态只派发一次。
+        let mut state = ProxyCloseState::new(Some(3), 1, original);
+        let close = request_proxy_close(&mut state, machine, newer_owner).unwrap();
+        assert_eq!(close.owner, newer_owner);
+        assert!(request_proxy_close(&mut state, machine, owner).is_none());
+    }
+
+    /// 旧视图只采纳原引擎代次与同一来宾实例的 stream 更新；同键陌生进程/应用
+    /// 或被机器重启替换的记录不能改写关闭身份，否则旧 Close 会误关新窗。
+    #[test]
+    fn close_identity_rejects_stale_generation_and_foreign_same_key_instance() {
+        let original_info = record(StreamPhase::Streaming, None);
+        let original = AppsWindowInstance::from_window_info(&original_info);
+        let mut reopened = original_info.clone();
+        reopened.stream_id = StreamId::new(2).unwrap();
+        assert!(close_identity_adopts_record(
+            Some(3),
+            &original,
+            Some(3),
+            &reopened,
+            false
+        ));
+        assert!(!close_identity_adopts_record(
+            Some(2),
+            &original,
+            Some(3),
+            &reopened,
+            false
+        ));
+        let mut foreign_pid = reopened.clone();
+        foreign_pid.owner_pid = 5000;
+        assert!(!close_identity_adopts_record(
+            Some(3),
+            &original,
+            Some(3),
+            &foreign_pid,
+            false
+        ));
+        assert!(close_identity_adopts_record(
+            Some(3),
+            &original,
+            Some(3),
+            &foreign_pid,
+            true
+        ));
+        let mut foreign_app = foreign_pid;
+        foreign_app.bundle_id = BundleId::parse("com.apple.Terminal").unwrap();
+        assert!(!close_identity_adopts_record(
+            Some(3),
+            &original,
+            Some(3),
+            &foreign_app,
+            true
+        ));
+    }
+
+    /// 系统重连推进会话代次后，旧快照或旧恢复命令的结果不能把协调器
+    /// 回退到旧代次；新代次快照仍会单调更新并采纳同窗口的当前 stream。
+    #[test]
+    fn stale_session_results_cannot_regress_owner_generation() {
+        let machine = MachineId::new_v4();
+        let original_info = record(StreamPhase::Streaming, None);
+        let original = AppsWindowInstance::from_window_info(&original_info);
+        let owner = AppsWindowOwnerId::generate();
+        let mut newer = original_info.clone();
+        newer.stream_id = StreamId::new(5).unwrap();
+
+        let mut state = ProxyCloseState::new(Some(3), 2, original.clone());
+        observe_proxy_snapshot(&mut state, Some(3), 1, Some(&newer), false);
+        assert_eq!(state.session_generation, 2);
+        assert_eq!(state.instance.stream_id, original.stream_id);
+        assert!(
+            complete_proxy_command(
+                &mut state,
+                machine,
+                owner,
+                false,
+                Some((Some(3), 1, Some(&newer))),
+            )
+            .is_none()
+        );
+        assert_eq!(state.session_generation, 2);
+        assert_eq!(state.instance.stream_id, original.stream_id);
+
+        observe_proxy_snapshot(&mut state, Some(3), 2, Some(&newer), false);
+        assert_eq!(state.session_generation, 2);
+        assert_eq!(state.instance.stream_id, newer.stream_id);
     }
 }

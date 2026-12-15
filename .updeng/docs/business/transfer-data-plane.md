@@ -140,6 +140,41 @@ mounts() / mount(MountId)                          读取已批准挂载
 - 进度百分比以外的 UI 事件；进度由 `ChunkAck.received_bytes` 推导。
 - 大文件性能基线；当前同步读取，调用方必须放到后台线程。
 
+## 5.1 宿主拖放上传（P13/P14）
+
+- 用户从资源管理器拖入主工作台/桌面观察窗口/来宾应用代理窗口的普通文件走
+  既有 P13 分块文件面：`TransferService::authorize_drop_file` 生成进程内
+  一次性源授权（不写入挂载表/共享台账），`prepare_drop_send` 在短锁内消费授权
+  并打开/核验源句柄，锁外流式计算摘要且在每块前检查取消标记，随后
+  `commit_drop_send` 在锁内按当前作业复验后才创建 `recoverable=false` 的
+  `Destination::Mount` 传输；宿主绝对路径不进入任何线上 DTO。取消/关闭可
+  同步撤销剩余授权并立即返回，不等待整文件哈希，也不留下取消后的新传输。
+- `GuestAck::Mounts` 增加可选 `writable` 子集（旧帧缺省为空），宿主准备的
+  拖放目标必须来自其中且必须是当前已认证会话；缺失/只读在创建传输前拒绝。
+- `FileOffer` 新增可选 `recoverable` 字段：缺省 `true` 且省略序列化保持旧形状；
+  拖放与剪贴板附件设 `false`，断线/取消不进入恢复区并清理两端暂存。
+- `close(session)` 只在没有已提交前缀且当前文件未发出 `FileFinish` 时删除进行中
+  拖放作业；若 `completed_files > 0` 保留为 `session_closed_partial`，发出
+  `FileFinish` 保留为 `outcome_unknown`；已完成/失败/取消等终态作业作为有界
+  无授权摘要保留到 dismiss 消费或上限淘汰，不因会话关闭丢失 UI 尚未观测的结果。
+- `validate_real_directory_chain` / `canonical_directory` 逐段拒绝祖先链接与
+  Windows 重解析点；先以组件重建去除尾部 `/` / `/.` 防止 POSIX 链接跟随绕过，
+  macOS 仅放行目标为 `private/{var,tmp,etc}` 的固定系统别名。来宾工具重连按
+  根/权限/身份协调挂载，保留未变化 MountId 以兼容 P14 共享恢复。
+- 新增 `GuestAck::FileRejected { transfer_id, code }`：来宾拒绝单条 offer（如同名
+  `already_exists`/只读）时不关闭多路复用会话，宿主把作业落为失败并展示原因。
+- `HostTransferState` 提供 `prepare_host_drop` / `confirm_host_drop` /
+  `host_drop_progress` / `cancel_host_drop` / `dismiss_host_drop` 作业状态机；
+  同会话一次顺序发送一组文件，失焦/暂停/断开前（尚未发出 `FileFinish`）会排队
+  `Cancel` 让来宾清理未提交暂存并释放未消费授权。`FileFinish` 发出后的取消
+  等待 Commit 回执按真实结果结算；断开则标记 `outcome_unknown`。同会话只保留
+  一个待确认预览，确认失败/过期/关闭均释放授权；作业表硬上限 16，来宾已完成
+  回执表硬上限 32，均淘汰最旧条目。
+- `GuestAck::Mounts` 增加可选 `download` 明确当前下载目标；多个可写挂载且未
+  指定 `download` 时宿主拒绝歧义。来宾配置根目录在 Tools 侧以 `symlink_metadata`
+  拒绝链接/重解析点，Windows 私有目录检查同样拒绝，且不先 `canonicalize` 再
+  挂载；重连时先移除旧普通挂载再按当前配置安装。
+
 ## 6. 挂载批准与路径
 
 已实现：

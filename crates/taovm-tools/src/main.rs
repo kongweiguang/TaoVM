@@ -60,7 +60,8 @@ use taovm_transfer::MemoryClipboard;
 use taovm_transfer::{
     ClipboardDirection, ClipboardPolicy, CommitReceipt, Destination, FileName, MountAccess,
     MountId, MountRequest, RecoveryDirection, RelativePath, SendOutcome, ServiceConfig,
-    TransferError, TransferLimits, TransferService, UserConfirmation,
+    TransferError, TransferLimits, TransferService, UserConfirmation, is_link_or_reparse,
+    validate_real_directory_chain,
 };
 use taovm_transfer_session::{
     ClipboardReadiness, GuestTransferSession, ImageSync, InMemoryTextClipboard, IntegrationError,
@@ -1867,21 +1868,11 @@ fn run_transfer_plan(
         plan,
     } = transfer;
     ensure_private_directory(&staging_root, true)?;
-    if let Some(root) = &source_root
-        && !root.is_dir()
-    {
-        return Err(TransferError::InvalidInput {
-            reason: "transfer source_root must be an existing directory",
-        }
-        .into());
+    if let Some(root) = source_root.as_ref() {
+        validate_guest_root_directory(root)?;
     }
     if let Some(root) = download_root.as_ref() {
-        if !root.is_dir() {
-            return Err(TransferError::InvalidInput {
-                reason: "transfer download_root must be an existing directory",
-            }
-            .into());
-        }
+        validate_guest_root_directory(root)?;
         ensure_private_directory(root, false)?;
     }
     let mut service = TransferService::new(ServiceConfig {
@@ -1964,6 +1955,8 @@ fn run_transfer_plan(
                         MountAccess::ReadWrite,
                     )?);
                 }
+                // 明确上报当前 download_root，宿主不会在多个可写挂载间猜目标。
+                session.set_download_mount(download_mount);
                 let grant = session.grant()?;
                 let text_capability = session
                     .capabilities()
@@ -2332,6 +2325,21 @@ fn run_transfer_plan(
                         if status.blocker == Some(TextSyncBlocker::Locked)
                             || status.blocker == Some(TextSyncBlocker::Busy)
                         {
+                            // 文本暂时不可用时仍取走拖放/文件动作，避免宿主的
+                            // FileOffer 与分块因剪贴板忙或锁定永久滞留。
+                            let drained = if let Some(session) = current.as_mut() {
+                                session.receive_host_actions_synced_limited_with_image(
+                                    &mut service,
+                                    &mut syncs.text,
+                                    syncs.image.as_mut(),
+                                    HOST_ACTION_SLICE,
+                                )?
+                            } else {
+                                0
+                            };
+                            if drained > 0 {
+                                continue;
+                            }
                             thread::sleep(Duration::from_millis(200));
                             continue;
                         }
@@ -2759,6 +2767,42 @@ fn insecure_transfer_directory() -> ToolError {
 /// （如 /tmp、/var/tmp）外不得对组/其他用户可写；直接父目录必须属于当前用户
 /// （或为 root 粘滞共享目录）。新建 staging 时以 0700 创建。任何一项不满足都明确
 /// 拒绝，不继续写入。
+/// 校验来宾本地显式配置的根目录必须是真实目录，而不是链接或重解析点。
+///
+/// 为什么不能在调用 `add_mount` 前先 `canonicalize`：那会先跟随符号链接/Windows
+/// junction 再交给挂载层，令挂载根的链接拒绝失效；这里用 `symlink_metadata`
+/// 直接检查配置路径本身，并让 `add_mount` 继续看到原始路径做二次拒绝。
+fn validate_guest_root_directory(path: &std::path::Path) -> Result<(), ToolError> {
+    if !path.is_absolute() {
+        return Err(TransferError::InvalidInput {
+            reason: "guest root must be an absolute path",
+        }
+        .into());
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&metadata) {
+        return Err(TransferError::InvalidInput {
+            reason: "guest root must not be a link or reparse point",
+        }
+        .into());
+    }
+    if !metadata.is_dir() {
+        return Err(TransferError::InvalidInput {
+            reason: "guest root must be an existing directory",
+        }
+        .into());
+    }
+    // 末级真实目录仍可能挂在符号链接/junction 祖先下（如 `/link_parent/download`
+    // 或 `C:\junction_parent\download`）；必须在挂载前逐段拒绝整条路径链。
+    if validate_real_directory_chain(path).is_err() {
+        return Err(TransferError::InvalidInput {
+            reason: "guest root path must not contain a link or reparse point",
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn ensure_private_directory(path: &std::path::Path, create: bool) -> Result<(), ToolError> {
     #[cfg(target_os = "linux")]
     {
@@ -2817,9 +2861,13 @@ fn ensure_private_directory(path: &std::path::Path, create: bool) -> Result<(), 
     {
         if create {
             fs::create_dir_all(path)?;
-        } else if !path.is_dir() {
+        }
+        // Windows 上 `is_dir` 会跟随目录联接/符号链接；私有目录检查必须用
+        // `symlink_metadata` 再加 `is_link_or_reparse`，不能把链接当真实目录。
+        let metadata = std::fs::symlink_metadata(path)?;
+        if is_link_or_reparse(&metadata) || !metadata.is_dir() {
             return Err(TransferError::InvalidInput {
-                reason: "transfer download_root must be an existing directory",
+                reason: "transfer directory must be a real directory",
             }
             .into());
         }
@@ -3177,6 +3225,62 @@ mod tests {
         error::codes,
     };
     use taovm_transfer::{AttachmentKind, Digest, EndpointIdentity, Generation};
+
+    /// 来宾本地配置的 source_root/download_root 必须是真实目录，且整条祖先链
+    /// 不能含符号链接或 Windows 重解析点/目录联接；夹具可用时必须拒绝。
+    #[test]
+    fn configured_guest_roots_reject_links_and_non_directories() {
+        let base = tempfile::Builder::new()
+            .prefix("taovm-root-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let real = base.path().join("download");
+        std::fs::create_dir(&real).unwrap();
+        assert!(validate_guest_root_directory(&real).is_ok());
+        let file = base.path().join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_guest_root_directory(&file).is_err());
+        assert!(validate_guest_root_directory(std::path::Path::new("relative")).is_err());
+        let link = base.path().join("link-download");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_dir(&real, &link).is_ok();
+        #[cfg(not(windows))]
+        let created = std::os::unix::fs::symlink(&real, &link).is_ok();
+        if created {
+            assert!(validate_guest_root_directory(&link).is_err());
+            assert!(ensure_private_directory(&link, false).is_err());
+            // 祖先段是链接、末级是真实目录时同样拒绝（/link_parent/download）。
+            let linked_parent_child = link.join("nested");
+            std::fs::create_dir(&linked_parent_child).unwrap();
+            assert!(validate_guest_root_directory(&linked_parent_child).is_err());
+            // 尾部 `/` 与 `/.` 不能绕过祖先链接检查。
+            assert!(
+                validate_guest_root_directory(&std::path::PathBuf::from(format!(
+                    "{}/",
+                    linked_parent_child.display()
+                )))
+                .is_err()
+            );
+            assert!(
+                validate_guest_root_directory(&std::path::PathBuf::from(format!(
+                    "{}/.",
+                    linked_parent_child.display()
+                )))
+                .is_err()
+            );
+            let staging = base.path().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            let mut service = TransferService::new(ServiceConfig {
+                staging_root: staging,
+                limits: TransferLimits::default(),
+            })
+            .unwrap();
+            assert!(
+                add_mount(&mut service, &link, Uuid::new_v4(), MountAccess::ReadOnly).is_err(),
+                "add_mount must still see the original link path and reject it"
+            );
+        }
+    }
 
     /// 实际 `--agent` 与交互式计划必须共用同一个策略绑定宿主边界：路径由
     /// [`build_exec_host`] 统一构造，不允许程序在 [`GuestExecHost`] 内就被策略

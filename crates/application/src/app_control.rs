@@ -33,7 +33,7 @@
 
 use crate::apps::{
     AppsOpenResult, AppsOpenStep, AppsSnapshot, AppsWindowInfo, AppsWindowKey, BundleId, OpenMode,
-    Size, WindowRole,
+    Size, StreamId, WindowRole,
 };
 use crate::cancel::CancelToken;
 use crate::error::{ServiceError, ServiceErrorCode};
@@ -136,6 +136,9 @@ impl AppWindowRequestKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppWindowIdentity {
     pub key: AppsWindowKey,
+    /// 该宿主代理窗口绑定的来宾 stream 实例；同一会话内同键重开后旧窗口的
+    /// 延迟关闭必须凭它识别新实例，不能误关新代理。
+    pub stream_id: StreamId,
     /// 来宾窗口拥有者进程号；与 key/bundle 共同防止旧宿主窗口被贴到复用窗口号上。
     pub owner_pid: u32,
     pub bundle_id: BundleId,
@@ -151,6 +154,7 @@ impl AppWindowIdentity {
     pub fn from_window_info(info: &AppsWindowInfo) -> Self {
         Self {
             key: info.key,
+            stream_id: info.stream_id,
             owner_pid: info.owner_pid,
             bundle_id: info.bundle_id.clone(),
             display_name: info.display_name.clone(),
@@ -662,6 +666,7 @@ mod tests {
             kind: AppWindowRequestKind::Ensure,
             identity: AppWindowIdentity {
                 key: 9,
+                stream_id: StreamId::new(3).unwrap(),
                 owner_pid: 4000,
                 bundle_id: BundleId::parse("com.apple.Safari").unwrap(),
                 display_name: Some("Safari".to_owned()),
