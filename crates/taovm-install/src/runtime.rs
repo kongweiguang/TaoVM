@@ -33,7 +33,7 @@ use crate::driver::{DriverSpawn, MachineDriver};
 use crate::error::{Result, blocked};
 use crate::forward::{LiveFacts, system_listener_ownership};
 use crate::plan::{
-    BootPlanner, CONSOLE_DEVICE_ID, FinalBootPlan, LaunchResources,
+    BootPlanner, CONSOLE_DEVICE_ID, FinalBootPlan, LaunchResources, REIMS_DISPLAY,
     finalize_boot_plan_with_resources,
 };
 use crate::ports::{PortLease, PortReservations, SystemLoopbackProbe};
@@ -2367,8 +2367,8 @@ fn run_launch_spec(
     }
 }
 
-/// 绑定控制台到唯一 QMP 通道。目录必须位于 recovery 内，防止 screendump 变成
-/// 任意写入口。
+/// 绑定控制台到唯一 QMP 通道。显式选择 Reims 的来宾显示头，与设置助理同源。
+/// 临时目录受 recovery 边界约束，防止 screendump 变成任意写入口。
 fn attach_console(
     layout: &RecoveryLayout,
     driver: &mut dyn MachineDriver,
@@ -2391,8 +2391,7 @@ fn attach_console(
         frame_max_age: Duration::from_millis(1500),
         screendump_root,
         screenshot_root,
-        // 与启动计划里的 VGA 设备 id 一致；正常运行只会出现这一块控制台。
-        screendump_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+        screendump_device: Some(REIMS_DISPLAY),
     };
     hub.begin_session("运行中", channel, options)
         .map_err(|error| {

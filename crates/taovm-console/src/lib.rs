@@ -31,7 +31,10 @@ pub use core::{
     DEFAULT_FRAME_MAX_AGE, MiceReport, PointerReport, ScreenshotReceipt, TypedReport,
 };
 pub use error::{ConsoleError, FrameFail, HubFail, InputFail, QmpFail, Result};
-pub use frame::{FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, ScreendumpLimits};
+pub use frame::{
+    FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, ScreendumpDevice,
+    ScreendumpLimits,
+};
 pub use gate::{FrameBinding, InputGate, InputSource};
 pub use geometry::{GuestPoint, Viewport, ViewportFit, ViewportPoint};
 pub use hub::{

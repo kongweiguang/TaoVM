@@ -5,7 +5,7 @@
 
 use super::common::{
     DESKTOP_READY, DEV_COMPLETE, FRAME_READY, FakeBootPlanner, FakeDriver, FakeMedia, Fixture,
-    assert_code,
+    assert_code, assert_installed_whpx_plan,
 };
 use crate::authorization::RetryAuthorization;
 use crate::driver::MachineDriver;
@@ -24,7 +24,7 @@ use taovm_restore::command::LaunchPhase;
 use taovm_restore::state::{ExitDecision, Stage};
 use taovm_restore::time::Timestamp;
 
-/// 合成固件失败仅在重新确认后继续同一设置助理；无确认时不能创建启动驱动。
+/// 合成固件失败必须重新授权，之后在原设置助理阶段使用安装后的 WHPX 计划。
 #[test]
 fn firmware_failure_retry_requires_grant_and_keeps_post_install_phase() {
     let fixture = Fixture::new("firmware-retry");
@@ -100,7 +100,9 @@ fn firmware_failure_retry_requires_grant_and_keeps_post_install_phase() {
     let mut resume = |phase: LaunchPhase| -> crate::Result<Box<dyn MachineDriver>> {
         phases.push(phase);
         Ok(Box::new(
-            FakeDriver::new(vec![FRAME_READY, DESKTOP_READY]).lines_at_exit(),
+            FakeDriver::new(vec![FRAME_READY, DESKTOP_READY])
+                .lines_at_exit()
+                .with_plan_assertion(assert_installed_whpx_plan),
         ))
     };
     let result = drive_until_settled(

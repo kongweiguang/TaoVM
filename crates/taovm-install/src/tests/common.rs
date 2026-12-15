@@ -10,7 +10,7 @@ use crate::authorization::{InstallAuthorization, RestoreMode};
 use crate::cancel::InstallCancelToken;
 use crate::driver::{DriverSpawn, MachineDriver, QmpEventInfo, QmpStatus, StopReport};
 use crate::media::{MediaExecutor, MediaRun};
-use crate::plan::BootPlanner;
+use crate::plan::{BootPlanner, FinalBootPlan};
 use crate::prepare::{PrepareOptions, PrepareRequest};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -720,6 +720,7 @@ pub struct FakeDriver {
     disk_samples: Vec<u64>,
     disk_queries: usize,
     spawn_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    plan_assertion: Option<fn(&FinalBootPlan)>,
     cleanup_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     console: Option<FakeConsoleChannel>,
 }
@@ -809,6 +810,7 @@ impl FakeDriver {
             disk_samples: Vec::new(),
             disk_queries: 0,
             spawn_count: None,
+            plan_assertion: None,
             cleanup_count: None,
             console: None,
         }
@@ -845,6 +847,12 @@ impl FakeDriver {
         counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
         self.spawn_count = Some(counter);
+        self
+    }
+
+    /// 允许测试在实际 spawn 交界核对生产最终计划，无需执行 QEMU。
+    pub fn with_plan_assertion(mut self, assertion: fn(&FinalBootPlan)) -> Self {
+        self.plan_assertion = Some(assertion);
         self
     }
 
@@ -889,12 +897,16 @@ impl MachineDriver for FakeDriver {
         None
     }
 
+    /// 从最终计划取得串口和 argv 证据，测试可在任何进程副作用前核对参数。
     fn spawn(
         &mut self,
         plan: &crate::plan::FinalBootPlan,
         spec: &LaunchSpec,
         cancel: &InstallCancelToken,
     ) -> Result<DriverSpawn, taovm_restore::Error> {
+        if let Some(assertion) = self.plan_assertion {
+            assertion(plan);
+        }
         self.serial_log = plan.serial_log().to_path_buf();
         self.qmp_socket = spec.qemu.qmp_socket.clone();
         self.args_sha256 = plan.args_sha256().to_owned();
@@ -996,6 +1008,39 @@ impl MachineDriver for FakeDriver {
 
     fn qmp_events(&self) -> Vec<QmpEventInfo> {
         Vec::new()
+    }
+}
+
+/// 在安装接续和正常运行入口锁定实测的 4 核 16 GiB 参数与产品控制台设备。
+pub fn assert_installed_whpx_plan(plan: &FinalBootPlan) {
+    let args = plan.args();
+    for (flag, value) in [
+        ("-accel", "whpx,kernel-irqchip=off"),
+        ("-cpu", "max,vendor=GenuineIntel"),
+        ("-m", "16384M"),
+        ("-smp", "cpus=4,sockets=1,cores=4,threads=1"),
+        (
+            "-machine",
+            "q35,smm=off,sata=off,usb=off,smbus=off,hpet=on,i8042=off,vmport=off,memory-backend=ram,max-ram-below-4g=1G",
+        ),
+        ("-object", "memory-backend-ram,id=ram,size=16384M,share=on"),
+        ("-device", "VGA,id=stela-console"),
+        ("-device", "reims-graphics-pci,id=gfx,x-hosted-arm64=on"),
+        ("-device", "virtio-blk-pci,drive=volume"),
+        ("-device", "nvme,drive=guest,serial=STELAANS"),
+        ("-display", "none"),
+        ("-qmp", "stdio"),
+        ("-serial", "chardev:uart"),
+    ] {
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value),
+            "missing {flag} {value}"
+        );
+    }
+    assert!(plan.uses_hosted_reims());
+    for forbidden in ["installer.raw", "isa-debug-exit"] {
+        assert!(!args.iter().any(|arg| arg.contains(forbidden)));
     }
 }
 

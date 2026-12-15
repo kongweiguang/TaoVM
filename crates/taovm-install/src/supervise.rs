@@ -790,8 +790,8 @@ fn attach_console(
         })
 }
 
-/// 控制台参数。临时帧与截图都落在 recovery 内；设备 ID 是固定常量，不来自
-/// 状态文件或用户输入。
+/// 控制台参数。临时帧与截图都落在 recovery 内。已安装系统的启动阶段必须
+/// 指定 Reims 来宾显示头，因为默认控制台仍可能显示固件日志。
 fn console_options(prepared: &PreparedInstall, phase: LaunchPhase) -> Result<ConsoleOptions> {
     let recovery = prepared.layout().recovery_dir();
     let screendump_root = prepared.layout().temp_dir().join("console");
@@ -803,12 +803,10 @@ fn console_options(prepared: &PreparedInstall, phase: LaunchPhase) -> Result<Con
         frame_max_age: Duration::from_millis(1500),
         screendump_root,
         screenshot_root,
-        // 恢复阶段的 VGA 没有固定 id；首次启动/设置助理使用 plan 里同一个
-        // `stela-console`。引擎拒绝 device 参数时，控制台会记录并回退一次。
         screendump_device: match phase {
             LaunchPhase::Restore => None,
             LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => {
-                Some(crate::plan::CONSOLE_DEVICE_ID.to_owned())
+                Some(crate::plan::REIMS_DISPLAY)
             }
         },
     })

@@ -34,6 +34,7 @@ const KILL_WAIT: Duration = Duration::from_secs(10);
 const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 /// stderr 尾部用于诊断的上限。
 const STDERR_TAIL_BYTES: u64 = 8 * 1024;
+const REIMS_VGPU_WINDOW: &str = "REIMS_VGPU_WINDOW";
 /// 允许传给子进程的环境变量键。路径型值还会额外检查落在各自根内。
 const ENV_ALLOWLIST: [&str; 13] = [
     "SystemRoot",
@@ -108,14 +109,15 @@ impl CommandSpec {
         Ok(spec)
     }
 
-    /// 构造 QEMU 调用。QEMU 的 stdout 必须是管道（QMP），stderr 写机器日志；
-    /// 程序路径由 `FinalBootPlan` 提供，调用方已核对它等于受信副本内的 QEMU。
+    /// 构造 QEMU 调用。QMP 独占 stdout。安装后 macOS 托管显卡的独立窗口
+    /// 会抢占前台焦点，因此由调用方按已校验的启动阶段关闭它。
     pub(crate) fn for_qemu(
         program: PathBuf,
         args: Vec<String>,
         cwd: PathBuf,
         workspace_root: &Path,
         stderr_log: PathBuf,
+        hosted_reims: bool,
     ) -> Result<Self> {
         let workspace_root =
             taovm_restore::fsx::canonicalize_existing(workspace_root, "QEMU workspace root")?;
@@ -123,6 +125,9 @@ impl CommandSpec {
         let cwd = ensure_directory(&cwd, &workspace_root, "QEMU working directory")?;
         let stderr = StdioTarget::File(ensure_log_path(&stderr_log, &workspace_root)?);
         let mut env = base_env(&program, &cwd);
+        if hosted_reims {
+            env.insert(REIMS_VGPU_WINDOW.to_owned(), "0".to_owned());
+        }
         // QEMU 只需要它自己的 bin 目录在 PATH；不继承用户的 Vulkan/QEMU_* 变量。
         let qemu_dir = program
             .parent()
@@ -142,7 +147,8 @@ impl CommandSpec {
         Ok(spec)
     }
 
-    /// 执行前自检：绝对路径、无换行参数、超时为正、环境键在白名单内。
+    /// 执行前自检：拒绝任意环境项；Reims 窗口只允许内部固定值 0，不能
+    /// 从媒体或 boot-plan 命令的环境合并入口传入。
     pub(crate) fn validate(&self) -> Result<()> {
         if !self.program.is_absolute() || !self.cwd.is_absolute() {
             return Err(blocked(
@@ -168,7 +174,9 @@ impl CommandSpec {
             }
         }
         for (key, value) in &self.env {
-            if !ENV_ALLOWLIST.contains(&key.as_str()) {
+            if !(ENV_ALLOWLIST.contains(&key.as_str())
+                || (key == REIMS_VGPU_WINDOW && value == "0"))
+            {
                 return Err(blocked(
                     ErrorCode::InvalidInput,
                     format!("environment variable {key:?} is not in the allowlist"),
@@ -908,7 +916,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// 环境白名单拒绝任意键；路径型值必须在 recovery 根内。
+    /// 外部命令仍不能设置 Reims 窗口或 Vulkan 覆盖项，路径值不得逃逸 recovery。
     #[test]
     fn command_spec_rejects_unlisted_env_and_escape() {
         let root = std::env::temp_dir().join(format!("taovm-install-env-{}", uuid::Uuid::new_v4()));
@@ -928,6 +936,14 @@ mod tests {
         let error = CommandSpec::from_process_command(&command, &root).expect_err("env");
         assert_eq!(error.code(), ErrorCode::InvalidInput);
 
+        let window_override = ProcessCommand {
+            env: BTreeMap::from([(REIMS_VGPU_WINDOW.to_owned(), "0".to_owned())]),
+            ..command.clone()
+        };
+        let error = CommandSpec::from_process_command(&window_override, &root)
+            .expect_err("only internal QEMU setup sets the Reims window");
+        assert_eq!(error.code(), ErrorCode::InvalidInput);
+
         let command = ProcessCommand {
             env: BTreeMap::from([("TEMP".to_owned(), "/outside".to_owned())]),
             ..command
@@ -935,6 +951,37 @@ mod tests {
         let error = CommandSpec::from_process_command(&command, &root).expect_err("escape");
         assert_eq!(error.code(), ErrorCode::PathEscape);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 只构造进程规格，验证固定无窗口值能通过最终执行校验且仅用于对应路径。
+    #[test]
+    fn hosted_qemu_spec_sets_the_fixed_reims_window_environment() {
+        let root = std::env::temp_dir().join(format!("taovm-install-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("root");
+        let exe = root.join("tool.exe");
+        std::fs::write(&exe, b"not executed").expect("exe");
+        for hosted_reims in [true, false] {
+            let mut spec = CommandSpec::for_qemu(
+                exe.clone(),
+                vec!["-qmp".to_owned(), "stdio".to_owned()],
+                root.clone(),
+                &root,
+                root.join("qemu.stderr"),
+                hosted_reims,
+            )
+            .expect("validated QEMU spec");
+            assert_eq!(
+                spec.env.get(REIMS_VGPU_WINDOW).map(String::as_str),
+                hosted_reims.then_some("0")
+            );
+            spec.env
+                .insert(REIMS_VGPU_WINDOW.to_owned(), "1".to_owned());
+            assert_eq!(
+                spec.validate().expect_err("window override").code(),
+                ErrorCode::InvalidInput
+            );
+        }
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     /// 参数中的换行必须被拒绝，防止通过 argv 注入第二行脚本/命令。

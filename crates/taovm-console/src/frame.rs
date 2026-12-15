@@ -279,15 +279,25 @@ impl ScreendumpDir {
     }
 }
 
-/// `screendump` 的 QMP 参数。始终带 `format=ppm`，不接受调用方改成 png。
-///
-/// `device` 只接受调用方给定的固定控制台 ID（例如 `stela-console`）；它不是
-/// 用户输入。真实引擎如果不支持该参数，`ConsoleCore` 会明确失败并用同一
-/// 参数集回退一次，不会让用户以为截到了另一块屏幕。
-pub fn screendump_arguments(path: &Path, device: Option<&str>) -> Value {
+/// 启动侧提供的固定显示选择器。需要来宾画面的会话必须明确区分独立显示设备与默认 VGA。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreendumpDevice {
+    /// 兼容以 VGA 为主的会话，允许引擎拒绝设备参数时改用默认控制台。
+    Preferred(String),
+    /// 只接收指定设备及显示头的画面，适用于同时存在固件 VGA 和来宾画面的会话。
+    Required { id: &'static str, head: u32 },
+}
+
+/// 固定使用 PPM 以缩短 QEMU 主循环的编码时间。精确选择时显式发送 head，避免套用默认输出。
+pub fn screendump_arguments(path: &Path, device: Option<&ScreendumpDevice>) -> Value {
     let filename = path.to_string_lossy().into_owned();
     match device {
-        Some(device) => json!({ "filename": filename, "format": "ppm", "device": device }),
+        Some(ScreendumpDevice::Preferred(id)) => {
+            json!({ "filename": filename, "format": "ppm", "device": id })
+        }
+        Some(ScreendumpDevice::Required { id, head }) => {
+            json!({ "filename": filename, "format": "ppm", "device": id, "head": head })
+        }
         None => json!({ "filename": filename, "format": "ppm" }),
     }
 }

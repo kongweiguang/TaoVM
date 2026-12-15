@@ -161,7 +161,7 @@ impl InputFail {
 }
 
 /// 控制台后端的全部失败。每个变体只带定位所需的最少信息，绝不携带输入正文。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ConsoleError {
     /// 会话门面拒绝：没有连接、会话代次过期、队列已满或会话已结束。
     /// 这些错误不是引擎协议失败，不能包装成 `qmp_*` 让调用方误以为通道坏了。

@@ -352,6 +352,8 @@ struct HubState {
     reset_sent: bool,
     ended: Option<String>,
     last_error: Option<ErrorInfo>,
+    /// 保留精确选屏的采集错误，由等待者区分显示头被拒绝和暂未出帧。
+    capture_error: Option<ConsoleError>,
     notes: Vec<String>,
 }
 
@@ -416,6 +418,7 @@ impl ConsoleHub {
                 reset_sent: false,
                 ended: None,
                 last_error: None,
+                capture_error: None,
                 notes: Vec::new(),
             }),
             work: Condvar::new(),
@@ -608,6 +611,7 @@ impl ConsoleHub {
         state.last_capture = None;
         state.ended = None;
         state.last_error = pointer_error;
+        state.capture_error = None;
         state.power_down_sent = false;
         state.reset_sent = false;
         state.notes.clear();
@@ -646,6 +650,7 @@ impl ConsoleHub {
         clear_refresh_pending(&mut state);
         state.last_capture = None;
         state.ended = Some(reason.to_owned());
+        state.capture_error = None;
         discard_pending_all(
             &mut state,
             &self.text_cancel,
@@ -799,8 +804,8 @@ impl ConsoleHub {
 
     /// 等待新帧。`after_seq` 是界面已经渲染的帧序号；只返回更新的一帧。
     ///
-    /// 超时返回 `Ok(None)`，界面显示“暂无画面/正在重试”，不把超时当成会话
-    /// 结束。每次等待都会请求监督线程采集下一帧，但帧预算仍只有 1 帧。
+    /// 精确选屏的采集错误直接返回。若等到超时，返回本轮观察中仍未恢复的最近一次错误。
+    /// 默认和兼容选择器沿用 `last_error` 报告采集失败。单纯等待超时返回 `Ok(None)`。
     pub fn wait_frame(
         &self,
         session: u64,
@@ -830,6 +835,7 @@ impl ConsoleHub {
         {
             return Ok(Some(frame.clone()));
         }
+        let previous_capture = state.last_capture;
         let schedule_changed = !state.capture_wanted;
         state.capture_wanted = true;
         self.work.notify_all();
@@ -841,6 +847,7 @@ impl ConsoleHub {
             state = self.lock();
         }
         loop {
+            require_session(&state, session)?;
             if let Some(frame) = &state.frame
                 && frame.marker.seq > after_seq
             {
@@ -862,6 +869,11 @@ impl ConsoleHub {
                 ));
             }
             let now = Instant::now();
+            if let Some(error) = &state.capture_error
+                && (state.last_capture != previous_capture || now >= deadline)
+            {
+                return Err(error.clone());
+            }
             if now >= deadline {
                 return Ok(None);
             }
@@ -1054,11 +1066,13 @@ impl ConsoleHub {
     /// 为什么只在这里发 QMP：`serve` 由监督线程串行调用并全程持有 state 锁，
     /// 同一会话最多只有一个 `screendump` 在途，不会并发；取消闭包在 QMP 返回后
     /// 的落盘读取/解析/入预算边界检查 detach 与切会话，旧帧会直接丢弃而不发布，
-    /// 断线则清空会话与待刷新标记，避免继续无限重试或把旧画面交给新观察。
+    /// 断线则清空会话与待刷新标记。精确选屏的失败另存供等待者读取，避免引擎
+    /// 明确拒绝显示头时仅向调用方报告超时。
     fn capture_once(&self, state: &mut HubState, channel: &mut dyn Channel, now: Instant) -> bool {
         let Some(core) = state.core.as_mut() else {
             return false;
         };
+        let requires_device = core.requires_screendump_device();
         let session = state.session;
         let result = core.capture_cancellable(channel, || {
             self.end_requested.load(Ordering::Acquire) || self.detach_pending_for(session)
@@ -1070,6 +1084,7 @@ impl ConsoleHub {
                 // 既有语义停止观察，不把一个已提交的完整帧伪造为未发生。
                 state.frame = state.core.as_ref().and_then(ConsoleCore::latest_frame);
                 state.last_error = None;
+                state.capture_error = None;
                 state.last_capture = Some(now);
                 state.capture_wanted = false;
                 clear_refresh_pending(state);
@@ -1091,6 +1106,9 @@ impl ConsoleHub {
                     state.ended = Some("QMP 通道已断开；控制台不能再发送输入".to_owned());
                     drain_pending_ended(state, &self.text_cancel);
                     self.clear_text_cancel_session();
+                    state.capture_error = None;
+                } else {
+                    state.capture_error = requires_device.then_some(error);
                 }
             }
         }
@@ -1330,8 +1348,8 @@ impl ConsoleHub {
         session != 0 && self.detach_session.load(Ordering::Acquire) == session
     }
 
-    /// 在监督线程里消费一次 detach。它不等待取帧，只在拿到状态锁后清空
-    /// 观察与排队输入，并释放仍按住的键；不发送 quit、不取消安装。
+    /// 监督线程在同一状态锁内清理已关闭的观察和排队输入，并释放仍按住的键。
+    /// 清空精确选屏的错误副本，让下一次观察在重新采集后报告结果。
     fn take_detach_for(&self, state: &mut HubState, channel: &mut dyn Channel) -> bool {
         let session = self.detach_session.load(Ordering::Acquire);
         if session == 0 {
@@ -1356,6 +1374,7 @@ impl ConsoleHub {
         }
         state.watching = false;
         state.capture_wanted = false;
+        state.capture_error = None;
         clear_refresh_pending(state);
         discard_pending_all(
             state,
@@ -1443,6 +1462,7 @@ mod tests {
     use super::*;
     use crate::core::MiceReport;
     use crate::error::QmpFail;
+    use crate::frame::ScreendumpDevice;
     use crate::geometry::{Viewport, ViewportPoint};
     use serde_json::{Value, json};
 
@@ -1594,6 +1614,56 @@ mod tests {
         hub.end_session("phase ended");
         assert!(!hub.status().attached);
         assert!(hub.status().ended.is_some());
+    }
+
+    /// 精确选屏拒绝要传给等待者，兼容选择器通过状态报告错误，重试成功后恢复帧交付。
+    #[test]
+    fn capture_wait_reports_required_display_failure_and_recovers() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-display-{}", std::process::id()));
+        for device in [
+            None,
+            Some(ScreendumpDevice::Preferred("ubuntu-console".to_owned())),
+            Some(ScreendumpDevice::Required { id: "gfx", head: 0 }),
+        ] {
+            let required = matches!(device, Some(ScreendumpDevice::Required { .. }));
+            let compatible = matches!(device, Some(ScreendumpDevice::Preferred(_)));
+            let hub = ConsoleHub::new();
+            let mut channel = TestChannel::new(32, 24);
+            let mut options = options(&root);
+            options.screendump_device = device;
+            let session = hub
+                .begin_session("运行中", &mut channel, options)
+                .expect("begin");
+            let now = Instant::now();
+            channel.screendump_fail = Some(QmpFail::CommandRejected);
+            hub.watch(session).expect("watch");
+            assert!(hub.serve(&mut channel, now));
+            let result = hub.wait_frame(session, 0, Duration::ZERO);
+            if required {
+                assert_eq!(
+                    result.expect_err("required display").code(),
+                    "qmp_command_rejected"
+                );
+            } else {
+                assert!(result.expect("compatible wait contract").is_none());
+            }
+            assert_eq!(
+                hub.status().last_error.expect("capture diagnostic").code,
+                "qmp_command_rejected"
+            );
+            assert!(hub.status().frame.is_none());
+            assert_eq!(channel.screendump_requests, 1 + usize::from(compatible));
+
+            channel.screendump_fail = None;
+            assert!(hub.serve(&mut channel, now + CAPTURE_INTERVAL));
+            let frame = hub
+                .wait_frame(session, 0, Duration::ZERO)
+                .expect("retry")
+                .expect("frame");
+            assert_eq!(frame.marker.session, session);
+            assert!(hub.status().last_error.is_none());
+        }
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     /// 帧只保留最新一帧，等待者拿到新序号；控制请求按顺序执行。

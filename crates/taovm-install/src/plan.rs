@@ -18,6 +18,7 @@ use crate::error::{Result, blocked};
 use crate::exec::{CommandSpec, run_to_completion};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use taovm_console::ScreendumpDevice;
 use taovm_restore::ErrorCode;
 use taovm_restore::command::{
     BootPlan, BootPlanExpectation, LaunchPhase, ProcessCommand, fingerprint_args, parse_boot_plan,
@@ -28,9 +29,26 @@ use taovm_restore::state::{AcceleratorPolicy, InstallRecord};
 use taovm_stambha::manifest::REL_QEMU;
 use taovm_stambha::plan::Accel;
 
-/// 首次启动/设置助理的图形控制台设备 ID。`screendump` 用它选择同一块
-/// 受控 VGA 控制台；恢复阶段没有该 id，控制台会使用默认控制台。
-pub const CONSOLE_DEVICE_ID: &str = "stela-console";
+/// 已安装 macOS 的 Reims 显示设备 ID。启动参数、运行报告和帧选择器共用此 ID。
+pub const CONSOLE_DEVICE_ID: &str = "gfx";
+/// Stela 的固件日志仍使用独立 VGA 设备。
+const FIRMWARE_CONSOLE_DEVICE_ID: &str = "stela-console";
+/// P09 首次启动/设置助理与 P10 运行都跟随 Reims 的主显示头。
+pub(crate) const REIMS_DISPLAY: ScreendumpDevice = ScreendumpDevice::Required {
+    id: CONSOLE_DEVICE_ID,
+    head: 0,
+};
+
+const WHPX_ACCEL: &str = "whpx,kernel-irqchip=off";
+const UPSTREAM_TCG_ACCEL: &str = "tcg,thread=multi";
+const UPSTREAM_MAX_CPU: &str = "max,vendor=GenuineIntel";
+const LOW_RAM_KEY: &str = "max-ram-below-4g";
+const INSTALLED_WHPX_LOW_RAM: &str = "1G";
+
+/// 同一记录里的 WHPX 策略跨阶段延续，兼容布局只用于已安装系统启动。
+const fn installed_whpx(phase: LaunchPhase, policy: AcceleratorPolicy) -> bool {
+    matches!(phase, LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant) && policy.is_whpx()
+}
 
 /// boot-plan 执行接口。生产实现启动固定引擎；测试替身只返回合成 JSON，
 /// 不启动任何外部程序。命令本身由 P09 `LaunchSpec` 构造，调用方不能替换程序。
@@ -439,6 +457,15 @@ impl FinalBootPlan {
         &self.args_sha256
     }
 
+    /// 托管显卡来自已安装 macOS 的阶段模板，WHPX 与显式 TCG 共用显示设备。
+    /// 用已校验的阶段派生进程环境，避免让两套启动策略分开决定如何显示。
+    pub(crate) const fn uses_hosted_reims(&self) -> bool {
+        matches!(
+            self.phase,
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant
+        )
+    }
+
     /// 仅测试：用既定的 argv 构造一个可交给 child fixture 的计划。生产代码
     /// 不能构造 `FinalBootPlan`，因此不存在伪造 argv 进入真实驱动的入口。
     #[cfg(test)]
@@ -686,7 +713,8 @@ enum MediaDevice {
     Nvme,
 }
 
-/// 主解析入口：只接受固定 flag 集合，拒绝未知/重复/越界项。
+/// 原始和最终计划共用槽位校验。低端 RAM 上限适用于重建后的 WHPX/max 组合，
+/// 上游 TCG 模板仍使用原有机器槽位。
 fn parse_qemu_plan(
     args: &[String],
     layout: &RecoveryLayout,
@@ -830,7 +858,10 @@ fn parse_qemu_plan(
 
     let accel = parse_accel(single("-accel")?)?;
     let cpu = parse_cpu(single("-cpu")?)?;
-    parse_machine(single("-machine")?, phase)?;
+    let needs_low_ram = installed_whpx(phase, record.accelerator_policy)
+        && accel == Accel::Whpx
+        && cpu == CpuSlot::MaxIntel;
+    parse_machine(single("-machine")?, phase, needs_low_ram)?;
     let memory_mib = parse_memory(single("-m")?)?;
     if memory_mib != resources.memory_mib {
         return Err(blocked(
@@ -975,7 +1006,8 @@ fn parse_qemu_plan(
 }
 
 impl ParsedQemu {
-    /// 从语义槽重建固定 argv。顺序固定，便于恒等比较和证据核对。
+    /// 从语义槽重建固定 argv。安装后 WHPX 只使用已核对的上游 CPU 模板，
+    /// 恢复与显式 TCG 策略保持各自原来的行为；顺序固定便于证据核对。
     fn rebuild(
         &self,
         layout: &RecoveryLayout,
@@ -991,27 +1023,33 @@ impl ParsedQemu {
                 "build media first",
             )
         })?;
-        let mut args = Vec::new();
-        match record.accelerator_policy {
-            AcceleratorPolicy::Whpx => {
-                args.extend(["-accel".to_owned(), "whpx,kernel-irqchip=off".to_owned()]);
-                args.extend(["-cpu".to_owned(), "host".to_owned()]);
-            }
-            AcceleratorPolicy::TcgCompatibility => {
-                // TCG 只是隔离验收兼容策略：必须先确认受信 boot-plan 原始模板就是
-                // 上游 `tcg,thread=multi` + `max,vendor=GenuineIntel`，再逐字重建；
-                // 模板变化时拒绝，不猜测/替换成其它参数，也不接受额外 accel 键。
+        let installed_whpx = installed_whpx(phase, record.accelerator_policy);
+        let (accel, cpu) = match record.accelerator_policy {
+            AcceleratorPolicy::Whpx if !installed_whpx => (WHPX_ACCEL, "host"),
+            AcceleratorPolicy::Whpx | AcceleratorPolicy::TcgCompatibility => {
+                let (profile, accel) = if installed_whpx {
+                    ("installed WHPX", WHPX_ACCEL)
+                } else {
+                    ("TCG compatibility", UPSTREAM_TCG_ACCEL)
+                };
                 if self.accel != Accel::Tcg || self.cpu != CpuSlot::MaxIntel {
                     return Err(blocked(
                         ErrorCode::InvalidInput,
-                        "TCG compatibility requires the reviewed boot-plan template -accel tcg,thread=multi and -cpu max,vendor=GenuineIntel",
-                        "update the reviewed TCG template explicitly; do not substitute unreviewed QEMU options",
+                        format!(
+                            "{profile} requires the reviewed boot-plan template -accel {UPSTREAM_TCG_ACCEL} and -cpu {UPSTREAM_MAX_CPU}"
+                        ),
+                        "use the reviewed runtime template with its original accelerator and CPU",
                     ));
                 }
-                args.extend(["-accel".to_owned(), "tcg,thread=multi".to_owned()]);
-                args.extend(["-cpu".to_owned(), "max,vendor=GenuineIntel".to_owned()]);
+                (accel, UPSTREAM_MAX_CPU)
             }
-        }
+        };
+        let mut args = vec![
+            "-accel".to_owned(),
+            accel.to_owned(),
+            "-cpu".to_owned(),
+            cpu.to_owned(),
+        ];
         args.push("-nodefaults".to_owned());
         if self.has_no_reboot {
             args.push("-no-reboot".to_owned());
@@ -1036,6 +1074,10 @@ impl ParsedQemu {
             format!("q35,smm=off,sata=off,usb=off,smbus=off,hpet=on,i8042={i8042},vmport=off");
         if phase != LaunchPhase::Restore {
             machine.push_str(",memory-backend=ram");
+            if installed_whpx {
+                // 受信 QEMU 的托管图形设备需要保留低端 MMIO 空间。
+                machine.push_str(&format!(",{LOW_RAM_KEY}={INSTALLED_WHPX_LOW_RAM}"));
+            }
         }
         args.extend(["-machine".to_owned(), machine]);
         args.extend(["-m".to_owned(), format!("{}M", resources.memory_mib)]);
@@ -1110,10 +1152,10 @@ impl ParsedQemu {
                     "virtio-blk-pci,drive=volume".to_owned(),
                 ]);
                 for device in [
-                    format!("VGA,id={CONSOLE_DEVICE_ID}"),
+                    format!("VGA,id={FIRMWARE_CONSOLE_DEVICE_ID}"),
                     "virtio-keyboard-pci".to_owned(),
                     "virtio-tablet-pci".to_owned(),
-                    "reims-graphics-pci,id=gfx,x-hosted-arm64=on".to_owned(),
+                    format!("reims-graphics-pci,id={CONSOLE_DEVICE_ID},x-hosted-arm64=on"),
                 ] {
                     args.extend(["-device".to_owned(), device]);
                 }
@@ -1456,7 +1498,7 @@ impl DeviceSlots {
             "VGA" => {
                 require_keys(&opts, &["id"], "VGA")?;
                 if let Some(id) = opts.get("id")
-                    && id != "stela-console"
+                    && id != FIRMWARE_CONSOLE_DEVICE_ID
                 {
                     return Err(blocked(
                         ErrorCode::InvalidInput,
@@ -1483,7 +1525,7 @@ impl DeviceSlots {
                     ));
                 }
                 require_keys(&opts, &["id", "x-hosted-arm64"], "reims-graphics-pci")?;
-                require_exact(opts.get("id"), "gfx", "reims id")?;
+                require_exact(opts.get("id"), CONSOLE_DEVICE_ID, "reims id")?;
                 require_exact(opts.get("x-hosted-arm64"), "on", "reims x-hosted-arm64")?;
                 if self.reims {
                     return Err(duplicate("reims graphics"));
@@ -1582,8 +1624,7 @@ enum CpuSlot {
     MaxIntel,
 }
 
-/// 解析 `-cpu`：允许真实预览的 max/vendor 或 host；重建按持久化加速器策略
-/// 选择固定值，TCG 兼容策略要求原始槽位精确为 max/vendor=GenuineIntel。
+/// 解析 `-cpu`：上游 max/Intel 和恢复用 host 共用解析器，配对由阶段策略校验。
 fn parse_cpu(value: &str) -> Result<CpuSlot> {
     let (model, opts) = parse_bare_options(value, "QEMU -cpu")?;
     match model.as_str() {
@@ -1604,10 +1645,9 @@ fn parse_cpu(value: &str) -> Result<CpuSlot> {
     }
 }
 
-/// 解析 `-machine`：只允许证据中出现的固定键；i8042 必须匹配阶段。
-struct MachineSlot;
-
-fn parse_machine(value: &str, phase: LaunchPhase) -> Result<MachineSlot> {
+/// 校验阶段设备选项与低端 RAM 上限。重建的安装后 WHPX/max 计划要求固定 1G，
+/// 原始模板、恢复阶段和 TCG 策略拒绝这一机器选项。
+fn parse_machine(value: &str, phase: LaunchPhase, needs_low_ram: bool) -> Result<()> {
     let (model, opts) = parse_bare_options(value, "QEMU -machine")?;
     if model != "q35" {
         return Err(blocked(
@@ -1627,6 +1667,7 @@ fn parse_machine(value: &str, phase: LaunchPhase) -> Result<MachineSlot> {
             "i8042",
             "vmport",
             "memory-backend",
+            LOW_RAM_KEY,
         ],
         "QEMU -machine",
     )?;
@@ -1664,7 +1705,12 @@ fn parse_machine(value: &str, phase: LaunchPhase) -> Result<MachineSlot> {
             "use the controlled hosted-GPU backend",
         ));
     }
-    Ok(MachineSlot)
+    if needs_low_ram {
+        require_exact(opts.get(LOW_RAM_KEY), INSTALLED_WHPX_LOW_RAM, LOW_RAM_KEY)?;
+    } else {
+        require_absent(&opts, &[LOW_RAM_KEY], "QEMU -machine")?;
+    }
+    Ok(())
 }
 
 /// 解析 `-m`：只接受 `<digits>M`，返回 MiB。

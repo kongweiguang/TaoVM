@@ -361,7 +361,7 @@ pub struct ResourcePlan {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcceleratorPolicy {
-    /// 产品默认：WHPX + `kernel-irqchip=off` + `-cpu host`。
+    /// 产品默认 WHPX；恢复使用 host CPU，安装后使用已审查的 max/Intel CPU。
     #[default]
     Whpx,
     /// 隔离验收专用：要求上游 boot-plan 原始模板为 `tcg,thread=multi` 与

@@ -46,7 +46,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use taovm_console::{
     Channel as ConsoleChannel, ConsoleError, ConsoleHub, ConsoleOptions, QmpFail as ConsoleQmpFail,
-    ScreendumpLimits,
+    ScreendumpDevice, ScreendumpLimits,
 };
 use taovm_restore::ErrorCode;
 use taovm_restore::fsx;
@@ -2259,7 +2259,7 @@ fn attach_console(
         frame_max_age: Duration::from_millis(1500),
         screendump_root,
         screenshot_root,
-        screendump_device: Some(CONSOLE_DEVICE_ID.to_owned()),
+        screendump_device: Some(ScreendumpDevice::Preferred(CONSOLE_DEVICE_ID.to_owned())),
     };
     hub.begin_session(UBUNTU_CONSOLE_PHASE, channel, options)
         .map_err(|error| {

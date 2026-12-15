@@ -291,6 +291,7 @@ impl RealMachineDriver {
 }
 
 impl MachineDriver for RealMachineDriver {
+    /// 启动前保持运行时与固件校验，并仅按已验证的阶段策略选择 GPU 环境。
     fn spawn(
         &mut self,
         plan: &FinalBootPlan,
@@ -426,6 +427,7 @@ impl MachineDriver for RealMachineDriver {
             plan.work_dir().to_path_buf(),
             &self.workspace_root,
             spec.qemu_stderr_log.clone(),
+            plan.uses_hosted_reims(),
         )?;
         let mut child = SupervisedChild::spawn(&command)?;
         let pid = child.pid();

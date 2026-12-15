@@ -15,8 +15,8 @@
 use crate::channel::Channel;
 use crate::error::{ConsoleError, FrameFail, HubFail, InputFail, QmpFail, Result};
 use crate::frame::{
-    FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, ScreendumpDir, ScreendumpLimits,
-    parse_ppm, read_screendump, screendump_arguments, write_screenshot,
+    FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, ScreendumpDevice, ScreendumpDir,
+    ScreendumpLimits, parse_ppm, read_screendump, screendump_arguments, write_screenshot,
 };
 use crate::gate::{FrameBinding, InputGate, InputSource};
 use crate::geometry::{GuestPoint, Viewport, ViewportFit, ViewportPoint};
@@ -57,9 +57,9 @@ pub struct ConsoleOptions {
     pub screendump_root: PathBuf,
     /// 用户显式截图的目标目录。必须位于机器数据目录内。
     pub screenshot_root: PathBuf,
-    /// 固定图形控制台设备 ID（例如 `stela-console`）。`None` 表示让引擎
+    /// 由启动侧指定的固定图形控制台设备。`None` 表示让引擎
     /// 选择默认控制台；该值不能来自用户输入或状态文件。
-    pub screendump_device: Option<String>,
+    pub screendump_device: Option<ScreendumpDevice>,
 }
 
 impl Default for ConsoleOptions {
@@ -356,7 +356,8 @@ impl ConsoleCore {
     /// 绑定一个会话代次与两个绝对目录，不发送任何 QMP 命令。
     ///
     /// 目录必须由调用方在机器 recovery/数据目录边界内校验；这里只拒绝相对
-    /// 路径并生成受控文件名，避免把 `screendump` 变成任意写入口。
+    /// 路径并生成受控文件名，避免把 `screendump` 变成任意写入口。固定选择器
+    /// 在首帧前也写入状态，便于区分正在等待的显示设备。
     pub fn attach(session: u64, options: ConsoleOptions) -> Result<Self> {
         if session == 0 {
             return Err(ConsoleError::hub(
@@ -372,6 +373,12 @@ impl ConsoleCore {
         }
         let screendump = ScreendumpDir::create(&options.screendump_root)?;
         let frame_max_age = options.frame_max_age;
+        let notes = match &options.screendump_device {
+            Some(ScreendumpDevice::Required { id, head }) => {
+                vec![format!("QMP 显示设备 {id} · head {head}")]
+            }
+            _ => Vec::new(),
+        };
         Ok(Self {
             options,
             screendump,
@@ -394,7 +401,7 @@ impl ConsoleCore {
             ai_grant_seq: 0,
             local_window: false,
             mice: None,
-            notes: Vec::new(),
+            notes,
             device_fallback_used: false,
             screenshot_seq: 0,
         })
@@ -508,12 +515,20 @@ impl ConsoleCore {
     /// 取一帧：`screendump`（PPM）→ 有界读取 → 严格解析 → 只保留最新。
     ///
     /// 临时文件无论成功失败都删除：QMP 只认路径，不认流；保留会让磁盘随刷新
-    /// 线性增长，也会留下来宾画面。设备参数被引擎拒绝时只回退一次“默认控制台”，
-    /// 并在快照里留下说明，避免用户误以为截到的是同一块屏幕。
+    /// 线性增长，也会留下来宾画面。仅兼容型选择器允许回退默认控制台；需要特定
+    /// 显示头的会话必须保留采集错误，避免把别的控制台像素交给来宾输入闸门。
     pub fn capture(&mut self, channel: &mut dyn Channel) -> Result<FrameMarker> {
         self.capture_cancellable(channel, || false)?.ok_or_else(|| {
             ConsoleError::hub(HubFail::Cancelled, "uncancellable capture was cancelled")
         })
+    }
+
+    /// 门面只向精确选屏会话的取帧等待者报告采集错误，兼容选择器沿用既有等待契约。
+    pub(crate) fn requires_screendump_device(&self) -> bool {
+        matches!(
+            self.options.screendump_device,
+            Some(ScreendumpDevice::Required { .. })
+        )
     }
 
     /// 可由 Hub 在关窗/切会话/断线边界取消的取帧入口。
@@ -550,7 +565,8 @@ impl ConsoleCore {
     }
 
     /// 在 QMP 命令、读取、解析和入预算前检查取消；每个检查点都保持临时文件
-    /// 可清理，并保证取消后不会推进帧预算或改写输入闸门绑定。
+    /// 可清理，并保证取消后不会推进帧预算或改写输入闸门绑定。固件 VGA 可能
+    /// 与来宾显示并存，只有兼容型选择器才允许在明确拒绝后改用默认控制台。
     fn capture_inner<F>(
         &mut self,
         channel: &mut dyn Channel,
@@ -569,17 +585,14 @@ impl ConsoleCore {
         let device = if self.device_fallback_used {
             None
         } else {
-            self.options.screendump_device.clone()
+            self.options.screendump_device.as_ref()
         };
-        let first = channel.execute(
-            "screendump",
-            Some(screendump_arguments(path, device.as_deref())),
-        );
+        let first = channel.execute("screendump", Some(screendump_arguments(path, device)));
         if let Err(error) = first {
             if cancelled() {
                 return Ok(None);
             }
-            let can_fallback = device.is_some()
+            let can_fallback = matches!(device, Some(ScreendumpDevice::Preferred(_)))
                 && error.is_command_rejected()
                 && !self.device_fallback_used
                 && channel.is_usable()
@@ -1690,6 +1703,7 @@ mod tests {
         mice: MiceReport,
         reject_device: bool,
         ppm: Vec<u8>,
+        dumps: Vec<Value>,
         events: Vec<Value>,
         requests: Vec<Vec<Value>>,
         request_times: Vec<Instant>,
@@ -1699,6 +1713,7 @@ mod tests {
     }
 
     impl ScriptedChannel {
+        /// 使用确定的图像尺寸，以便验证视口映射和帧标记。
         fn new(width: u32, height: u32) -> Self {
             let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
             ppm.extend(std::iter::repeat_n(9u8, (width * height * 3) as usize));
@@ -1710,6 +1725,7 @@ mod tests {
                 },
                 reject_device: false,
                 ppm,
+                dumps: Vec::new(),
                 events: Vec::new(),
                 requests: Vec::new(),
                 request_times: Vec::new(),
@@ -1721,6 +1737,7 @@ mod tests {
     }
 
     impl Channel for ScriptedChannel {
+        /// 记录拒绝前收到的请求，便于检查采集失败后仍使用指定显示头。
         fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
             if !self.usable {
                 return Err(ConsoleError::qmp(
@@ -1750,6 +1767,7 @@ mod tests {
                             "missing arguments",
                         ));
                     };
+                    self.dumps.push(arguments.clone());
                     if self.reject_device && arguments.get("device").is_some() {
                         return Err(ConsoleError::qmp(
                             "command",
@@ -1872,7 +1890,7 @@ mod tests {
         let mut channel = ScriptedChannel::new(64, 48);
         channel.reject_device = true;
         let mut options = options(&root);
-        options.screendump_device = Some("stela-console".to_owned());
+        options.screendump_device = Some(ScreendumpDevice::Preferred("stela-console".to_owned()));
         let mut console = ConsoleCore::attach(1, options).expect("core");
         let marker = console.capture(&mut channel).expect("fallback capture");
         assert_eq!(marker.seq, 1);
@@ -1886,6 +1904,74 @@ mod tests {
         // 回退后必须记住“不再发送 device”，否则下一帧会重复失败。
         let second = console.capture(&mut channel).expect("second capture");
         assert_eq!(second.seq, 2);
+    }
+
+    /// gfx 的尺寸决定键鼠绑定与截图，确保两个入口使用同一来宾帧。
+    #[test]
+    fn reims_capture_targets_head_zero_and_uses_the_selected_frame() {
+        let root = std::env::temp_dir().join(format!("taovm-reims-frame-{}", std::process::id()));
+        let mut channel = ScriptedChannel::new(1920, 1080);
+        let mut options = options(&root);
+        options.screendump_device = Some(ScreendumpDevice::Required { id: "gfx", head: 0 });
+        let mut console = ConsoleCore::attach(1, options).expect("core");
+        console.query_pointer(&mut channel).expect("pointer");
+        console.set_viewport(960.0, 540.0).expect("viewport");
+        console.focus_gained();
+        let frame = console.capture(&mut channel).expect("gfx frame");
+        assert_eq!(channel.dumps.len(), 1);
+        assert_eq!(channel.dumps[0]["device"], "gfx");
+        assert_eq!(channel.dumps[0]["head"], 0);
+        assert_eq!(channel.dumps[0]["format"], "ppm");
+        assert_eq!((frame.width, frame.height), (1920, 1080));
+        let click = console
+            .pointer_click(
+                &mut channel,
+                InputSource::Local,
+                frame.id(),
+                ViewportPoint { x: 480.0, y: 270.0 },
+                MouseButton::Left,
+            )
+            .expect("click");
+        assert_eq!(click.guest, GuestPoint { x: 960, y: 540 });
+        let typed = console
+            .type_text(&mut channel, InputSource::Local, frame.id(), "a")
+            .expect("keyboard input");
+        assert_eq!(typed.strokes, 1);
+        assert_eq!(
+            channel.events.last().expect("key up")["data"]["key"]["data"],
+            "a"
+        );
+        let shot = console.screenshot().expect("screenshot");
+        assert_eq!(shot.marker.id(), frame.id());
+        assert_eq!(shot.marker.checksum, frame.checksum);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// gfx 不可用时绝不能把默认 VGA 像素绑定成可操作的 macOS 帧。
+    #[test]
+    fn reims_capture_rejects_instead_of_falling_back_to_vga() {
+        let root = std::env::temp_dir().join(format!("taovm-reims-reject-{}", std::process::id()));
+        let mut channel = ScriptedChannel::new(64, 48);
+        channel.reject_device = true;
+        let mut options = options(&root);
+        options.screendump_device = Some(ScreendumpDevice::Required { id: "gfx", head: 0 });
+        let mut console = ConsoleCore::attach(1, options).expect("core");
+        assert!(console.capture(&mut channel).is_err());
+        assert_eq!(channel.dumps.len(), 1);
+        assert_eq!(channel.dumps[0]["device"], "gfx");
+        assert!(console.latest_frame().is_none());
+        assert!(console.capture(&mut channel).is_err());
+        assert_eq!(channel.dumps.len(), 2);
+        assert!(
+            channel
+                .dumps
+                .iter()
+                .all(|request| request["device"] == "gfx" && request["head"] == 0)
+        );
+        assert!(console.screenshot().is_err());
+        channel.reject_device = false;
+        assert!(console.capture(&mut channel).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 旧帧与失焦都被拒绝，且拒绝时一个输入事件都不发。

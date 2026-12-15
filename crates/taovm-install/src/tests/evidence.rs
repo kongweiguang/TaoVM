@@ -4,7 +4,7 @@
 //! `fixtures/*.json`，把占位路径替换为隔离临时目录后，运行生产
 //! `parse_boot_plan`/`finalize_boot_plan`。测试不访问任何外部证据目录。
 
-use super::common::{FakeMedia, Fixture, qemu_fixture_exe};
+use super::common::{FakeMedia, Fixture, assert_installed_whpx_plan, qemu_fixture_exe};
 use crate::driver::{MachineDriver, RealMachineDriver};
 use crate::plan::FinalBootPlan;
 use crate::prepare::PreparedInstall;
@@ -103,6 +103,9 @@ fn real_restore_plan_is_parsed_and_rebuilt() {
     let args = plan.args();
     assert!(args_contain(args, ("-accel", "whpx,kernel-irqchip=off")));
     assert!(args_contain(args, ("-cpu", "host")));
+    assert!(!args_any(args, "max-ram-below-4g"));
+    assert!(!args_any(args, "memory-backend=ram"));
+    assert!(!plan.uses_hosted_reims());
     assert!(args_contain(args, ("-monitor", "none")));
     assert!(args_contain(args, ("-nic", "none")));
     assert!(args_contain(args, ("-display", "none")));
@@ -133,7 +136,7 @@ fn real_restore_plan_is_parsed_and_rebuilt() {
 
 /// 显式 TCG 兼容策略只接受上游真实 boot-plan 的固定模板，重建后逐字保持
 /// `tcg,thread=multi` + `max,vendor=GenuineIntel`；模板变成其它 accel/cpu 时
-/// 必须拒绝，绝不把任意参数透传给 QEMU。默认 WHPX 回归由上一个用例守住。
+/// 必须拒绝。安装接续仍保持 TCG 自己的原有内存布局和进程环境。
 #[test]
 fn tcg_compatibility_requires_reviewed_template_and_rebuilds_exact_pair() {
     let mut fixture = Fixture::new("tcg-template");
@@ -167,6 +170,28 @@ fn tcg_compatibility_requires_reviewed_template_and_rebuilds_exact_pair() {
     assert!(args_contain(args, ("-cpu", "max,vendor=GenuineIntel")));
     assert!(!args_contain(args, ("-accel", "whpx,kernel-irqchip=off")));
     assert!(!args_contain(args, ("-cpu", "host")));
+
+    let installed = finalize_boot_plan(
+        prepared.layout(),
+        prepared.record(),
+        LaunchPhase::SetupAssistant,
+        sanitized_boot_plan(&fixture, &prepared, "preview3-boot.json"),
+        &fixture.runtime_dir,
+        true,
+        None,
+    )
+    .expect("finalize installed TCG");
+    assert!(args_contain(
+        installed.args(),
+        ("-accel", "tcg,thread=multi")
+    ));
+    assert!(args_contain(
+        installed.args(),
+        ("-cpu", "max,vendor=GenuineIntel")
+    ));
+    assert!(args_any(installed.args(), "memory-backend=ram"));
+    assert!(!args_any(installed.args(), "max-ram-below-4g"));
+    assert!(installed.uses_hosted_reims());
 
     let mut with_host_cpu = raw.clone();
     let cpu = with_host_cpu
@@ -208,8 +233,8 @@ fn tcg_compatibility_requires_reviewed_template_and_rebuilds_exact_pair() {
     fixture.cleanup();
 }
 
-/// 首次启动真实形状：FAT 引导卷 + virtio-blk；重建必须补上托管 GPU/内存后端，
-/// 不挂 installer，串口/QMP/路径仍受控。
+/// 从旧形状的持久化 WHPX 记录重开后，两个安装接续阶段均须通过最终计划校验，
+/// 沿用该机 UEFI 变量和现有介质路径。
 #[test]
 fn real_boot_plan_is_parsed_and_rebuilt_with_hosted_gpu() {
     let fixture = Fixture::new("evidence-boot");
@@ -222,39 +247,85 @@ fn real_boot_plan_is_parsed_and_rebuilt_with_hosted_gpu() {
     )
     .expect("media");
     ensure_uefi_vars(&fixture);
-    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-boot.json");
-    let plan = finalize_boot_plan(
-        prepared.layout(),
-        prepared.record(),
-        LaunchPhase::FirstBoot,
-        raw,
-        &fixture.runtime_dir,
-        true,
-        None,
+    drop(prepared);
+    let request = fixture.request();
+    let (prepared, _) = PreparedInstall::open(
+        &fixture.machine_dir,
+        request.authorization,
+        request.options,
+        Some(request.host),
+        request.catalog_trust,
     )
-    .expect("finalize boot");
-    let args = plan.args();
-    assert!(args_any(args, "virtio-blk-pci,drive=volume"));
-    assert!(!args_any(args, "usb-storage"));
-    assert!(!args_any(args, "installer.raw"));
-    assert!(
-        !args_any(args, "isa-debug-exit"),
-        "hosted GPU post-install must filter isa-debug-exit"
+    .expect("reopen existing WHPX record");
+    let legacy = serde_json::to_value(prepared.record()).expect("serialize WHPX record");
+    assert!(legacy.get("accelerator_policy").is_none());
+    assert_eq!(
+        prepared.record().accelerator_policy,
+        AcceleratorPolicy::Whpx
     );
-    assert!(args_any(
-        args,
-        "reims-graphics-pci,id=gfx,x-hosted-arm64=on"
-    ));
-    assert!(args_any(
-        args,
-        "memory-backend-ram,id=ram,size=16384M,share=on"
-    ));
-    assert!(args_any(args, "q35,") && args_any(args, "memory-backend=ram"));
-    assert!(args_any(args, "i8042=off"));
-    assert!(args_any(args, "file=fat:"));
-    assert!(args_contain(args, ("-qmp", "stdio")));
-    assert!(args_contain(args, ("-serial", "chardev:uart")));
-    assert_eq!(plan.phase(), LaunchPhase::FirstBoot);
+    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-boot.json");
+    for phase in [LaunchPhase::FirstBoot, LaunchPhase::SetupAssistant] {
+        let plan = finalize_boot_plan(
+            prepared.layout(),
+            prepared.record(),
+            phase,
+            raw.clone(),
+            &fixture.runtime_dir,
+            true,
+            None,
+        )
+        .expect("finalize installed WHPX");
+        assert_installed_whpx_plan(&plan);
+        assert_eq!(plan.phase(), phase);
+        assert!(!args_any(plan.args(), "usb-storage"));
+        assert!(args_any(plan.args(), "file=fat:"));
+        let vars = prepared.layout().recovery_dir().join("uefi-vars.fd");
+        let vars_arg = format!("if=pflash,format=raw,file={}", vars.display());
+        assert!(args_contain(plan.args(), ("-drive", vars_arg.as_str())));
+    }
+    drop(prepared);
+    fixture.cleanup();
+}
+
+/// 源模板只能带原版 accel/CPU 和机器槽位，固定低端内存选项由产品生成。
+#[test]
+fn installed_whpx_rejects_unreviewed_boot_templates() {
+    let fixture = Fixture::new("whpx-template-reject");
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare");
+    crate::produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("media");
+    ensure_uefi_vars(&fixture);
+    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-boot.json");
+    let machine = &raw.args[raw.args.iter().position(|arg| arg == "-machine").unwrap() + 1];
+    for (flag, wrong_value) in [
+        ("-accel", "whpx,kernel-irqchip=off".to_owned()),
+        ("-cpu", "host".to_owned()),
+        ("-cpu", "max,vendor=AuthenticAMD".to_owned()),
+        ("-cpu", "max,vendor=GenuineIntel,mtrr=off".to_owned()),
+        ("-machine", format!("{machine},max-ram-below-4g=1G")),
+        ("-machine", format!("{machine},max-ram-below-4g=2G")),
+    ] {
+        let mut modified = raw.clone();
+        let index = modified.args.iter().position(|arg| arg == flag).unwrap() + 1;
+        modified.args[index] = wrong_value;
+        let error = finalize_boot_plan(
+            prepared.layout(),
+            prepared.record(),
+            LaunchPhase::SetupAssistant,
+            modified,
+            &fixture.runtime_dir,
+            true,
+            None,
+        )
+        .expect_err(flag);
+        assert_eq!(error.code(), ErrorCode::InvalidInput, "{flag}: {error}");
+    }
+    drop(prepared);
     fixture.cleanup();
 }
 

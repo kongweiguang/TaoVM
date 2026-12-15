@@ -13,7 +13,7 @@ use crate::prepare::PreparedInstall;
 use crate::supervise::SupervisorSettings;
 use crate::tests::common::{
     DESKTOP_READY, DEV_COMPLETE, FRAME_READY, FakeBootPlanner, FakeDriver, FakeMedia, Fixture,
-    prime_scheduling_console, submit_scheduling_control,
+    assert_installed_whpx_plan, prime_scheduling_console, submit_scheduling_control,
 };
 use std::sync::atomic::AtomicUsize;
 use taovm_restore::command::{BootPlan, BootPlanExpectation, ProcessCommand};
@@ -146,7 +146,7 @@ fn engine(fixture: &Fixture) -> RuntimeEngine {
         })))
 }
 
-/// Ready 后正常启动也必须从原始回执派生独立配置，不能退回未加托管参数的源卷。
+/// 正常运行从已持久化的 Ready 记录重开，仍须交付相同托管计划和独立启动卷。
 #[test]
 fn normal_start_uses_staged_hosted_configuration() {
     let fixture = ready_fixture("normal-hosted-stage");
@@ -168,7 +168,9 @@ fn normal_start_uses_staged_hosted_configuration() {
                     source: source_in_factory.clone(),
                     seen: seen_in_factory.clone(),
                 }),
-                driver: Box::new(FakeDriver::new(vec![])),
+                driver: Box::new(
+                    FakeDriver::new(vec![]).with_plan_assertion(assert_installed_whpx_plan),
+                ),
             })
         })));
     engine
@@ -383,7 +385,7 @@ fn start_pause_resume_restart_stop_and_start_again() {
     fixture.cleanup();
 }
 
-/// 控制台借用同一 QMP 会话，能取到真实帧；关闭观察不停止虚拟机。
+/// 双显示夹具要求后台启动并严格匹配选择器。校验正常运行取的是 Reims 帧，关窗只结束观察。
 #[test]
 fn console_shares_the_only_qmp_session_and_serves_frames() {
     let fixture = ready_fixture("run-console");
@@ -400,7 +402,8 @@ fn console_shares_the_only_qmp_session_and_serves_frames() {
         .wait_frame(console.session, 0, Duration::from_secs(5))
         .expect("wait")
         .expect("frame");
-    assert_eq!((frame.marker.width, frame.marker.height), (64, 48));
+    assert_eq!((frame.marker.width, frame.marker.height), (1920, 1080));
+    assert_eq!(frame.pixels[0], 0x5A);
     assert!(console.hub.status().absolute_pointer);
 
     // 关窗只 detach；虚拟机仍在运行。

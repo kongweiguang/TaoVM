@@ -1507,9 +1507,7 @@ fn no_frame_reason(status: &ConsoleSessionStatus, since: Option<Instant>) -> Str
     if since.is_some_and(|started| started.elapsed() < NO_FRAME_GRACE) {
         return "已连接 QMP，正在等待第一帧…".to_owned();
     }
-    "已连接 QMP，但还没有可用帧。当前阶段可能没有图形控制台、引擎拒绝了 screendump，\
-     或真实桌面在托管 vGPU 上而这块 VGA 控制台是空白。可点击“重试”；关闭窗口不会停止虚拟机。"
-        .to_owned()
+    "已连接 QMP，正在等待当前显示设备出帧。请查看窗口下方的错误详情，或点击「重试」。".to_owned()
 }
 
 fn pointer_button(button: ::gpui::MouseButton) -> Option<ConsolePointerButton> {

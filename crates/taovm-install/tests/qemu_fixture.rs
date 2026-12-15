@@ -19,10 +19,21 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 只模拟受控 QMP 消息，不加载固件或磁盘，便于验证真实子进程协议接线。
+/// 模拟受控 QMP 消息。用不同尺寸区分 VGA 和 Reims，以便真实子进程测试检查选屏和后台环境。
 fn main() {
-    if std::env::args().nth(1).is_none() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.is_empty() {
         return;
+    }
+    let hosted = args
+        .windows(2)
+        .any(|pair| pair == ["-device", "reims-graphics-pci,id=gfx,x-hosted-arm64=on"]);
+    if hosted
+        && (std::env::var("REIMS_VGPU_WINDOW").as_deref() != Ok("0")
+            || !args.windows(2).any(|pair| pair == ["-display", "none"]))
+    {
+        eprintln!("fixture requires a headless hosted Reims launch");
+        std::process::exit(1);
     }
     let script = read_script();
     if let Some(script) = &script
@@ -68,14 +79,24 @@ fn main() {
                 write_line(&mut stdout, &response.to_string());
             }
             Some("screendump") => {
-                // P10 夹具：只写调用方给出的 PPM 路径，不加载固件/磁盘、不建窗口。
-                let filename = value
-                    .get("arguments")
-                    .and_then(|arguments| arguments.get("filename"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                let mut ppm = b"P6\n64 48\n255\n".to_vec();
-                ppm.extend(std::iter::repeat_n(0x2Au8, 64 * 48 * 3));
+                let arguments = &value["arguments"];
+                let reims = arguments["device"] == "gfx";
+                if reims && (!hosted || arguments["head"] != 0 || arguments["format"] != "ppm") {
+                    let response = serde_json::json!({
+                        "error": {"class": "GenericError", "desc": "fixture needs the Reims PPM head 0"},
+                        "id": id
+                    });
+                    write_line(&mut stdout, &response.to_string());
+                    continue;
+                }
+                let filename = arguments["filename"].as_str().unwrap_or_default();
+                let (width, height, color) = if reims {
+                    (1920, 1080, 0x5A)
+                } else {
+                    (64, 48, 0x2A)
+                };
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                ppm.extend(std::iter::repeat_n(color, width * height * 3));
                 match std::fs::write(filename, ppm) {
                     Ok(()) => {
                         let response = serde_json::json!({"return": {}, "id": id});
