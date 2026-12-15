@@ -565,6 +565,7 @@ pub(crate) fn unix_open_append_at(dir: &File, name: &str) -> io::Result<File> {
 }
 
 /// 相对目录句柄排他创建普通文件；`O_EXCL|O_NOFOLLOW` 防止覆盖或跟随链接。
+/// Darwin 的 `mode_t` 为 16 位；可变参数按 C 整型提升传递，权限值保持 0600。
 #[cfg(unix)]
 pub(crate) fn unix_create_new_at(dir: &File, name: &str) -> io::Result<File> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -574,7 +575,7 @@ pub(crate) fn unix_create_new_at(dir: &File, name: &str) -> io::Result<File> {
             dir.as_raw_fd(),
             name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::mode_t,
+            0o600 as libc::mode_t as libc::c_int,
         )
     };
     if fd < 0 {
