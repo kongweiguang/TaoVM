@@ -270,6 +270,21 @@ fn minimal_sidebar_scroll_delta(viewport: Bounds<Pixels>, row: Bounds<Pixels>) -
     }
 }
 
+/// 没有任何已测量 bounds 可用时的可靠滚动锚点。
+///
+/// GPUI `List` 在行模型 reset/宽度变化后尚未测量新行，无法判断目标是否已
+/// 在当前视口；此时若目标紧跟在分组标题后（典型为启动首屏第一台机器），
+/// 把锚点放到该标题上，标题与首行自然一起可见，不会把分组标题滚出；其他
+/// 未测量目标仍直接锚定目标行自身，保证远端选中必然进入布局视口，不依赖
+/// 任何像素高度估算。
+fn unmeasured_sidebar_reveal_anchor_index(rows: &[SidebarRow], target_index: usize) -> usize {
+    if target_index > 0 && matches!(rows.get(target_index - 1), Some(SidebarRow::Header { .. })) {
+        target_index - 1
+    } else {
+        target_index
+    }
+}
+
 /// 行模型变化时恢复滚动锚点：优先原顶部行；若该行被折叠/筛选移除，则向
 /// 下再向上找最近仍存在的行，避免折叠切换后直接跳回顶部。
 fn restored_sidebar_anchor(
@@ -539,12 +554,14 @@ impl Workbench {
 
     /// 让选中机器在完整侧栏中滚入视区，并尽量只滚必要距离。
     ///
-    /// 1. 任一重复行已完整可见（bounds 四边都在视口内）时不滚动，保持收藏行
-    ///    点击不跳到主列表副本；只露出几个像素不算完整可见。
+    /// 1. 目标行已完整可见（bounds 四边都在视口内）时不滚动；只露出几个像素
+    ///    不算完整可见。
     /// 2. 目标有已测量 bounds 时用 `minimal_sidebar_scroll_delta` 只滚到完整
     ///    露出：邻近下一行/部分可见行滚几像素到一行，不翻页置顶。
-    /// 3. 目标未测量（远端、宽度/首次布局清空 height hint）或侧栏刚重新显示
-    ///    时不能信任旧 bounds，直接 `scroll_to` 目标行下标锚点，保证远端可靠。
+    /// 3. 目标未测量（异步空列表变百台、宽度变化清空 height hint、列表 reset
+    ///    后尚无 bounds）或侧栏刚重新显示时不能信任旧 bounds：若目标紧跟分组
+    ///    标题则锚定该标题（首屏标题+首行一起显示），否则锚定目标行自身，
+    ///    远端选中仍必然进入视口。
     fn reveal_machine_in_full_sidebar(
         &self,
         id: MachineId,
@@ -565,8 +582,9 @@ impl Workbench {
             }
             return;
         }
+        let anchor = unmeasured_sidebar_reveal_anchor_index(&self.sidebar_rows, index);
         self.sidebar_list.scroll_to(ListOffset {
-            item_ix: index,
+            item_ix: anchor,
             offset_in_item: px(0.),
         });
     }
@@ -2406,6 +2424,7 @@ mod tests {
         SidebarHeader, SidebarRevealQueue, SidebarRow, build_sidebar_rows,
         favorite_button_element_id, machine_row_element_id, minimal_sidebar_scroll_delta,
         preferred_sidebar_reveal_index, restored_sidebar_anchor,
+        unmeasured_sidebar_reveal_anchor_index,
     };
     use crate::model::SidebarGroup;
     use ::gpui::{Bounds, ListAlignment, ListOffset, ListState, point, px, size};
@@ -2670,6 +2689,62 @@ mod tests {
             minimal_sidebar_scroll_delta(viewport, peeking_top),
             Some(px(-20.))
         );
+    }
+
+    /// 按真实启动顺序回归：空列表首帧→异步加载百台→全局选中首台机器排队
+    /// reveal；未测量时锚定“我的虚拟机”标题而非机器行，保证标题与首行一起
+    /// 可见。远端选中仍锚定目标行；短搜索结果清空恢复到同一 Header 顶部。
+    #[test]
+    fn initial_async_reveal_keeps_header_visible_while_remote_still_scrolls() {
+        let machines: Vec<Machine> = (0..100)
+            .map(|index| test_machine(&format!("Node {index:03}"), GuestFamily::Linux, index))
+            .collect();
+        let preferences = WorkbenchPreferences::default();
+        let empty_rows = build_sidebar_rows(&[], &[], "", &preferences);
+        assert!(matches!(
+            empty_rows.as_slice(),
+            [SidebarRow::Header {
+                header: SidebarHeader::Machines,
+                count: 0,
+                ..
+            }]
+        ));
+        let rows = build_sidebar_rows(&machines, &[], "", &preferences);
+
+        let mut queue = SidebarRevealQueue::default();
+        queue.request(machines[0].id());
+        let request = queue.take_full().expect("initial selection queues reveal");
+        let first_machine =
+            preferred_sidebar_reveal_index(&rows, request.id, request.preferred_group).unwrap();
+        assert_eq!(first_machine, 1);
+        let anchor = unmeasured_sidebar_reveal_anchor_index(&rows, first_machine);
+        assert_eq!(anchor, 0);
+        assert!(matches!(rows[anchor], SidebarRow::Header { .. }));
+
+        queue.request(machines[99].id());
+        let request = queue.take_full().expect("remote selection queues reveal");
+        let remote =
+            preferred_sidebar_reveal_index(&rows, request.id, request.preferred_group).unwrap();
+        assert_eq!(
+            unmeasured_sidebar_reveal_anchor_index(&rows, remote),
+            remote
+        );
+        let state = ListState::new(rows.len(), ListAlignment::Top, px(96.));
+        state.scroll_to(ListOffset {
+            item_ix: remote,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, remote);
+
+        let top = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        };
+        let filtered = build_sidebar_rows(&machines, &[], "Node 042", &preferences);
+        assert_eq!(filtered.len(), 2);
+        let restored = restored_sidebar_anchor(&filtered, top, &rows).unwrap();
+        assert_eq!(restored.item_ix, 0);
+        assert_eq!(restored.offset_in_item, px(0.));
     }
 
     /// 折叠移除原顶部行时向后续行回退锚点；原顶部仍在时保留行与像素偏移。
