@@ -945,6 +945,14 @@ pub trait WorkbenchBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// 一次读取返回活跃/已移除列表与损坏记录。
+    ///
+    /// 默认实现保留给只覆盖单项列表的测试/占位后端；生产管理器覆盖为同一次
+    /// 权威仓储读取，避免刷新侧栏时对全部机器做两遍解码或混用两次快照。
+    fn list_machines_and_removed(&self) -> Result<(MachineList, Vec<Machine>), ServiceError> {
+        Ok((self.list_machines()?, self.list_removed_machines()?))
+    }
+
     /// 无损从列表移除。实现必须先证明机器停机、没有活动会话/写入/任务，
     /// 并且受管目录身份可核对；只写移除标记，不改容器外的任何文件。
     fn remove_machine_from_list(

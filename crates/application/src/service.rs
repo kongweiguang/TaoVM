@@ -37,13 +37,20 @@ use taovm_domain::{
 };
 
 /// 活跃/已移除/内部全量列表共用同一排序口径，避免重开后行顺序变化。
-fn sort_machine_list(machines: &mut [Machine]) {
-    machines.sort_by(|left, right| {
-        left.name()
-            .key()
-            .cmp(&right.name().key())
+/// 名称 key 只计算一次：排序比较器里反复构造名称 key 会在每次列表刷新时
+/// 产生 O(n log n) 次 Unicode 折叠与分配。
+fn sort_machine_list(machines: &mut Vec<Machine>) {
+    let mut keyed: Vec<(String, Machine)> = machines
+        .drain(..)
+        .map(|machine| (machine.name().key(), machine))
+        .collect();
+    keyed.sort_by(|(left_key, left), (right_key, right)| {
+        left_key
+            .as_str()
+            .cmp(right_key.as_str())
             .then_with(|| left.id().cmp(&right.id()))
     });
+    machines.extend(keyed.into_iter().map(|(_, machine)| machine));
 }
 
 /// Create a machine from a fully specified desired configuration. The service
@@ -410,6 +417,36 @@ impl MachineService {
             .collect();
         sort_machine_list(&mut machines);
         Ok(machines)
+    }
+
+    /// 一次读取同时返回活跃列表、已移除列表与损坏记录。
+    ///
+    /// 工作台侧栏刷新若分两次调用 `list_machines_report`/`list_removed_machines`，
+    /// 会对同一 SQLite 全表做两次读取与 JSON 解码（100 台即 2×O(n)），且两次
+    /// 快照之间发生写入时活跃/已移除分组可能来自不同修订。
+    /// 所有列表仍来自同一权威 `load_all` 快照并按统一名称顺序排列，不缓存事实。
+    pub fn list_machines_and_removed_report(
+        &self,
+    ) -> Result<(MachineList, Vec<Machine>), ServiceError> {
+        let loaded = self.machines.load_all()?;
+        let mut active = Vec::new();
+        let mut removed = Vec::new();
+        for machine in loaded.machines {
+            if machine.is_removed() {
+                removed.push(machine);
+            } else {
+                active.push(machine);
+            }
+        }
+        sort_machine_list(&mut active);
+        sort_machine_list(&mut removed);
+        Ok((
+            MachineList {
+                machines: active,
+                issues: loaded.issues,
+            },
+            removed,
+        ))
     }
 
     /// 内部使用：同时返回活动与已移除机器及损坏记录，供镜像占用与跨机器

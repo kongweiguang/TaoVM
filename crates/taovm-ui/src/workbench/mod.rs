@@ -876,14 +876,17 @@ impl Workbench {
                     })
                     .await;
                 let ok = result.is_ok();
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update(cx, |this, _cx| {
                     if ok {
                         this.text_focus_sent = desired;
                     } else {
                         // 失败时停止 worker，避免无界重试；下一次焦点事件可重开。
                         this.text_focus_worker = false;
                     }
-                    cx.notify();
+                    // 这里只确认内部焦点投递结果，不改变任何可见字段；以前无条件
+                    // notify 会在每次选择机器后额外触发一次整窗重绘，100 台列表时
+                    // 直接把一次选择变成两帧成本。真正的互操作状态由下方显式
+                    // refresh_interop 自带结果通知。
                 });
                 if !ok {
                     break;
@@ -1564,11 +1567,7 @@ impl Workbench {
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    let active = backend.list_machines()?;
-                    let removed = backend.list_removed_machines()?;
-                    Ok::<_, ServiceError>((active, removed))
-                })
+                .background_spawn(async move { backend.list_machines_and_removed() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.request_generation != generation {
@@ -1677,6 +1676,7 @@ impl Workbench {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pref_save_in_flight = false;
+                let previous_error = this.pref_error.is_some();
                 let outcome: Result<(), UiError> = match result {
                     Ok(()) => {
                         this.pref_error = None;
@@ -1688,6 +1688,9 @@ impl Workbench {
                         Err(error)
                     }
                 };
+                let error_changed = previous_error != this.pref_error.is_some();
+                let mut defaults_changed = false;
+                let outcome_error = outcome.is_err();
                 if outcome.is_ok()
                     && let Some((request_id, defaults)) = this
                         .defaults_persistence
@@ -1703,6 +1706,7 @@ impl Workbench {
                         request_id,
                         state: DefaultsSaveState::Saved,
                     });
+                    defaults_changed = true;
                 }
                 if this.pref_dirty {
                     this.persist_preferences(cx);
@@ -1714,9 +1718,15 @@ impl Workbench {
                             request_id,
                             state: DefaultsSaveState::Failed(error.clone()),
                         });
+                        defaults_changed = true;
                     }
                 }
-                cx.notify();
+                // 普通偏好保存（尤其每次选择机器写入 last_selected）成功且无错误/
+                // 默认值反馈变化时，界面早已由调用方立即更新并重绘；后台落盘再
+                // notify 会强制整窗（含全部侧栏行）重绘一次，使选择 P95 约翻倍。
+                if error_changed || defaults_changed || outcome_error {
+                    cx.notify();
+                }
             });
         })
         .detach();

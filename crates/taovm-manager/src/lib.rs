@@ -1276,6 +1276,12 @@ impl WorkbenchBackend for ManagerBackend {
         self.service.list_removed_machines()
     }
 
+    /// 活跃与已移除机器共用一次全表读取与解码，侧栏刷新不再做双份 O(n) 工作，
+    /// 也保证两个分组来自同一个 SQLite 写事务边界。
+    fn list_machines_and_removed(&self) -> Result<(MachineList, Vec<Machine>), ServiceError> {
+        self.service.list_machines_and_removed_report()
+    }
+
     /// 无损从列表移除；只写聚合标记，不移动或删除磁盘。
     fn remove_machine_from_list(
         &self,

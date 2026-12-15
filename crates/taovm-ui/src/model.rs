@@ -7,9 +7,12 @@
 //! but it must not reimplement these rules in a callback.
 
 use ::gpui::{Pixels, Size, px};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use taovm_application::{
     EngineAvailability, MachineMetrics, MachineSort, MetricsReading, WorkbenchPreferences,
@@ -92,19 +95,36 @@ pub fn list_management_unavailable_reason(
 /// so clearing the query restores the whole list in one step.
 pub fn matches_query(machine: &Machine, query: &str) -> bool {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let mut haystack = String::new();
+    matches_query_lower(machine, &query, &mut haystack)
+}
+
+/// Linear-time matching against a query already trimmed/lowercased once per
+/// render. Reusing one lowercase buffer avoids O(n) temporary haystack strings
+/// on every sidebar frame (search, selection and scroll all re-render the list).
+fn matches_query_lower(machine: &Machine, query_lower: &str, haystack: &mut String) -> bool {
+    if query_lower.is_empty() {
         return true;
     }
+    haystack.clear();
     let spec = machine.spec();
-    let haystack = format!(
-        "{} {} {} {}",
+    for (index, part) in [
         spec.name.as_str(),
         spec.guest.family.label(),
         spec.guest.arch.label(),
-        spec.description
-    )
-    .to_lowercase();
-    haystack.contains(&query)
+        spec.description.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            haystack.push(' ');
+        }
+        for character in part.chars().flat_map(char::to_lowercase) {
+            haystack.push(character);
+        }
+    }
+    haystack.contains(query_lower)
 }
 
 /// Return filtered machines in display order. Sorting is stable through the
@@ -115,51 +135,63 @@ pub fn ordered_machines<'a>(
     sort: MachineSort,
     manual_order: &[MachineId],
 ) -> Vec<&'a Machine> {
-    let mut filtered: Vec<&Machine> = machines
+    let query_lower = query.trim().to_lowercase();
+    let mut manual_positions: HashMap<MachineId, usize> = HashMap::new();
+    if sort == MachineSort::Manual {
+        // 与旧 `.position` 保持一致：重复 id 取第一次出现的位置。
+        for (index, id) in manual_order.iter().enumerate() {
+            manual_positions.entry(*id).or_insert(index);
+        }
+    }
+    let mut haystack = String::new();
+    let mut filtered: Vec<(&'a Machine, String)> = machines
         .iter()
-        .filter(|machine| matches_query(machine, query))
+        .filter(|machine| matches_query_lower(machine, &query_lower, &mut haystack))
+        .map(|machine| (machine, machine.name().key()))
         .collect();
 
-    filtered.sort_by(|left, right| {
+    filtered.sort_by(|(left, left_key), (right, right_key)| {
         let order = match sort {
-            MachineSort::Name => left.name().key().cmp(&right.name().key()),
+            MachineSort::Name => left_key.as_str().cmp(right_key.as_str()),
             MachineSort::Recent => right
                 .updated_at()
                 .cmp(&left.updated_at())
-                .then_with(|| left.name().key().cmp(&right.name().key())),
+                .then_with(|| left_key.as_str().cmp(right_key.as_str())),
             MachineSort::Created => right
                 .created_at()
                 .cmp(&left.created_at())
-                .then_with(|| left.name().key().cmp(&right.name().key())),
+                .then_with(|| left_key.as_str().cmp(right_key.as_str())),
             MachineSort::Manual => {
-                let left_position = manual_order
-                    .iter()
-                    .position(|id| *id == left.id())
+                let left_position = manual_positions
+                    .get(&left.id())
+                    .copied()
                     .unwrap_or(usize::MAX);
-                let right_position = manual_order
-                    .iter()
-                    .position(|id| *id == right.id())
+                let right_position = manual_positions
+                    .get(&right.id())
+                    .copied()
                     .unwrap_or(usize::MAX);
                 left_position
                     .cmp(&right_position)
-                    .then_with(|| left.name().key().cmp(&right.name().key()))
+                    .then_with(|| left_key.as_str().cmp(right_key.as_str()))
             }
         };
         order.then_with(|| left.id().cmp(&right.id()))
     });
-    filtered
+    filtered.into_iter().map(|(machine, _)| machine).collect()
 }
 
 /// The favorites group keeps the same filtered order as the main list, so a
-/// favorite never changes position just because it is starred.
+/// favorite never changes position just because it is starred. Build the lookup
+/// set once instead of scanning favorites for every row on every render.
 pub fn favorite_machines<'a>(
     ordered: &[&'a Machine],
     preferences: &WorkbenchPreferences,
 ) -> Vec<&'a Machine> {
+    let favorites: HashSet<MachineId> = preferences.favorites.iter().copied().collect();
     ordered
         .iter()
         .copied()
-        .filter(|machine| preferences.is_favorite(machine.id()))
+        .filter(|machine| favorites.contains(&machine.id()))
         .collect()
 }
 
@@ -191,13 +223,9 @@ pub fn materialized_manual_order(
     visible: &[MachineId],
 ) -> Vec<MachineId> {
     let mut order: Vec<MachineId> = Vec::with_capacity(manual_order.len() + visible.len());
-    for id in manual_order {
-        if !order.contains(id) {
-            order.push(*id);
-        }
-    }
-    for id in visible {
-        if !order.contains(id) {
+    let mut seen: HashSet<MachineId> = HashSet::with_capacity(manual_order.len() + visible.len());
+    for id in manual_order.iter().chain(visible) {
+        if seen.insert(*id) {
             order.push(*id);
         }
     }
@@ -1209,6 +1237,62 @@ mod tests {
         let manual = vec![first.id(), second.id()];
         let by_manual = ordered_machines(&machines, "", MachineSort::Manual, &manual);
         assert_eq!(by_manual[0].id(), first.id());
+    }
+
+    /// 100 台规模的纯列表规则回归：手动排序按预计算名次执行、搜索按同一套
+    /// 大小写/描述规则过滤、收藏保持主列表顺序；不依赖实际耗时波动断言。
+    #[test]
+    fn large_manual_order_search_and_favorites_stay_consistent() {
+        let machines: Vec<Machine> = (0..100)
+            .map(|index| {
+                machine(
+                    &format!("Node {index:03}"),
+                    if index % 2 == 0 {
+                        GuestFamily::Linux
+                    } else {
+                        GuestFamily::Windows
+                    },
+                    index,
+                )
+            })
+            .collect();
+        let mut manual: Vec<MachineId> = machines.iter().map(Machine::id).rev().collect();
+        // 重复项与不在列表中的 id 不得改变已列机器的相对顺序。
+        manual.push(manual[0]);
+        manual.push(MachineId::new_v4());
+        let ordered = ordered_machines(&machines, "", MachineSort::Manual, &manual);
+        assert_eq!(ordered.len(), machines.len());
+        assert_eq!(ordered[0].id(), machines[99].id());
+        assert_eq!(ordered[99].id(), machines[0].id());
+
+        let filtered = ordered_machines(&machines, "linux", MachineSort::Name, &[]);
+        assert_eq!(filtered.len(), 50);
+        assert!(
+            filtered
+                .iter()
+                .all(|machine| machine.spec().guest.family == GuestFamily::Linux)
+        );
+
+        let mut preferences = WorkbenchPreferences::default();
+        for machine in machines.iter().step_by(7) {
+            preferences.toggle_favorite(machine.id());
+        }
+        let favorites = favorite_machines(&ordered, &preferences);
+        assert_eq!(favorites.len(), preferences.favorites.len());
+        for pair in favorites.windows(2) {
+            let left = ordered.iter().position(|m| m.id() == pair[0].id()).unwrap();
+            let right = ordered.iter().position(|m| m.id() == pair[1].id()).unwrap();
+            assert!(left < right);
+        }
+
+        let visible: Vec<MachineId> = machines.iter().take(10).map(Machine::id).collect();
+        let materialized = materialized_manual_order(&manual, &visible);
+        assert_eq!(materialized[0], manual[0]);
+        assert_eq!(
+            materialized.iter().filter(|id| **id == manual[0]).count(),
+            1
+        );
+        assert_eq!(materialized.len(), 101);
     }
 
     /// Favorites filter the already-ordered list and keep the same selection id.

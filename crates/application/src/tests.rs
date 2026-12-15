@@ -55,6 +55,7 @@ struct MemoryStore {
     machines: Mutex<BTreeMap<MachineId, Machine>>,
     runtimes: Mutex<CatalogRows>,
     issues: Mutex<Vec<LoadIssue>>,
+    loads: AtomicUsize,
 }
 
 impl MemoryStore {
@@ -89,6 +90,7 @@ fn map_domain(error: taovm_domain::DomainError) -> StoreError {
 impl MachineRepository for MemoryStore {
     /// 仓储端口实现：逐条解码；损坏项进入 issues，不遮蔽其他记录。
     fn load_all(&self) -> Result<LoadedMachines, StoreError> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
         Ok(LoadedMachines {
             machines: self.machines.lock().unwrap().values().cloned().collect(),
             issues: self.issues.lock().unwrap().clone(),
@@ -2449,6 +2451,40 @@ fn damaged_record_does_not_block_list_or_recovery() {
     assert_eq!(recovery.entries.len(), 1);
     assert_eq!(recovery.issues.len(), 1);
     assert!(h.service.get_machine(machine.id()).is_ok());
+}
+
+/// 侧栏刷新同时需要活跃与已移除列表：必须只做一次权威全表读取，且保持
+/// 两组的名称排序与损坏记录归属，不能因两次快照产生不一致分组。
+#[test]
+fn active_and_removed_list_share_one_store_read() {
+    let h = harness(FakeEngine::capable());
+    let kept = h
+        .service
+        .create_machine(CreateMachineRequest::new(spec()), &CancelToken::new())
+        .unwrap();
+    let removed = h
+        .service
+        .create_machine(
+            CreateMachineRequest::new(spec_with("已移除测试")),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    let removed = h
+        .service
+        .remove_machine_from_list(removed.id(), removed.revision(), &CancelToken::new())
+        .unwrap();
+    h.store.inject_issue(LoadIssue {
+        machine_id: None,
+        message: "损坏行".to_owned(),
+    });
+    h.store.loads.store(0, Ordering::SeqCst);
+    let (active, removed_list) = h.service.list_machines_and_removed_report().unwrap();
+    assert_eq!(h.store.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(active.machines.len(), 1);
+    assert_eq!(active.machines[0].id(), kept.id());
+    assert_eq!(active.issues.len(), 1);
+    assert_eq!(removed_list.len(), 1);
+    assert_eq!(removed_list[0].id(), removed.id());
 }
 
 /// A config edit during an in-flight start bumps the revision; the start

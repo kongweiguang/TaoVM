@@ -30,6 +30,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashSet;
 use taovm_application::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort, UbuntuMode};
 use taovm_domain::{LifecycleState, Machine, MachineId};
 
@@ -204,7 +205,14 @@ impl Workbench {
             self.preferences.sort,
             &self.preferences.manual_order,
         );
-        let favorites = favorite_machines(&ordered, &self.preferences);
+        // 收藏查找集合每次渲染只建一次；逐行 `Vec::contains` 在 100 台且
+        // 多收藏时是 O(n²)，而侧栏在搜索/滚动/选择/菜单每帧都会重建。
+        let favorite_ids: HashSet<MachineId> = self.preferences.favorites.iter().copied().collect();
+        let favorites: Vec<&Machine> = ordered
+            .iter()
+            .copied()
+            .filter(|machine| favorite_ids.contains(&machine.id()))
+            .collect();
         let tasks = self.active_task_count();
         let weak = cx.entity().downgrade();
         let current_sort = self.preferences.sort;
@@ -233,7 +241,7 @@ impl Workbench {
                     self.render_machine_row(
                         cx,
                         machine,
-                        self.preferences.is_favorite(machine.id()),
+                        favorite_ids.contains(&machine.id()),
                         SidebarGroup::Favorites,
                         index,
                     )
@@ -258,7 +266,7 @@ impl Workbench {
                 self.render_machine_row(
                     cx,
                     machine,
-                    self.preferences.is_favorite(machine.id()),
+                    favorite_ids.contains(&machine.id()),
                     SidebarGroup::Machines,
                     index,
                 )
@@ -354,6 +362,7 @@ impl Workbench {
             self.preferences.sort,
             &self.preferences.manual_order,
         );
+        let favorite_ids: HashSet<MachineId> = self.preferences.favorites.iter().copied().collect();
 
         let mut tiles = v_flex()
             .id("sidebar-rail-list")
@@ -368,7 +377,7 @@ impl Workbench {
             let id = machine.id();
             let selected = self.selected == Some(id);
             let state = machine.state();
-            let favorite = self.preferences.is_favorite(id);
+            let favorite = favorite_ids.contains(&id);
             let sort = self.preferences.sort;
             let console_active = self.console_active(id);
             let install_ready = self.install_ready(id);
@@ -689,13 +698,15 @@ impl Workbench {
             Some(indicator) if indicator.running => LifecycleState::Running,
             _ => state,
         };
-        let status_text = match ubuntu_session {
-            Some(indicator) if indicator.paused => "已暂停 · Ubuntu 会话".to_owned(),
-            Some(_) => "运行中 · Ubuntu 会话".to_owned(),
-            None => state.label().to_owned(),
+        let status_text: &'static str = match ubuntu_session {
+            Some(indicator) if indicator.paused => "已暂停 · Ubuntu 会话",
+            Some(_) => "运行中 · Ubuntu 会话",
+            None => state.label(),
         };
         let sort = self.preferences.sort;
-        let name = machine.name().as_str().to_owned();
+        // 名称与静态状态用引用计数的 SharedString：每行无需为拖拽 ghost 再复制
+        // 一份堆字符串，100 行列表每帧可少掉上百次分配。
+        let name: SharedString = machine.name().as_str().into();
         let family = machine.spec().guest.family;
         let meta = format!(
             "{} · {}",
@@ -732,7 +743,7 @@ impl Workbench {
             .on_drag(
                 SidebarRowDrag {
                     id,
-                    name: SharedString::from(name.clone()),
+                    name: name.clone(),
                     from: group,
                 },
                 |drag: &SidebarRowDrag, _offset, _window, cx| {
@@ -833,7 +844,7 @@ impl Workbench {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(status_text.clone()),
+                                            .child(status_text),
                                     )
                                     .child(
                                         div()
