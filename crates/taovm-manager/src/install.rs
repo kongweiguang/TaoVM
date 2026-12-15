@@ -30,7 +30,7 @@ use taovm_application::install::{
     RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePendingLaunch,
     RestorePhaseSummary, RestoreReconciliationKind, RestoreRetryConfirmation, RestoreRetryOffer,
 };
-use taovm_application::restore::{RestoreMode, RestorePreparationState};
+use taovm_application::restore::{RestoreAcceleratorPolicy, RestoreMode, RestorePreparationState};
 use taovm_application::{ActivityKind, CancelToken, ServiceError, ServiceErrorCode};
 use taovm_domain::{Machine, MachineId};
 use taovm_images::{Progress, ProgressPhase, ProgressSink};
@@ -436,6 +436,15 @@ impl ManagerBackend {
                     .media
                     .as_ref()
                     .map(|receipt| receipt.receipt_sha256.clone());
+                status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
+                if record.accelerator_policy
+                    == taovm_restore::state::AcceleratorPolicy::TcgCompatibility
+                {
+                    status.notes.push(
+                        "本机恢复使用显式 TCG 兼容策略（隔离验收）；默认 WHPX 路径未改变"
+                            .to_owned(),
+                    );
+                }
                 let action = record.next_action(&layout).unwrap_or_else(|error| {
                     NextAction::NeedsUserDecision {
                         reason: error.diagnostic.message,
@@ -468,6 +477,12 @@ impl ManagerBackend {
             .media
             .as_ref()
             .map(|receipt| receipt.receipt_sha256.clone());
+        status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
+        if record.accelerator_policy == taovm_restore::state::AcceleratorPolicy::TcgCompatibility {
+            status
+                .notes
+                .push("本机恢复使用显式 TCG 兼容策略（隔离验收）；默认 WHPX 路径未改变".to_owned());
+        }
         let action =
             record
                 .next_action(&layout)
@@ -488,6 +503,7 @@ impl ManagerBackend {
                     // 对账已写入退出事实；重新读取阶段与重试提议，避免显示旧值。
                     let (record, layout) = self.read_install_record(&machine_dir)?;
                     status.preparation_revision = Some(record.revision);
+                    status.accelerator_policy = map_accelerator_policy(record.accelerator_policy);
                     status.stage = Some(record.stage.as_str().to_owned());
                     status.stage_label = stage_label(record.stage).to_owned();
                     status.installation_label =
@@ -943,6 +959,18 @@ fn status_from_preparation(
         "尚无恢复目录".to_owned()
     };
     status
+}
+
+/// 把内部持久化策略映射为应用层只读状态字段，避免 UI/验收端解析 notes 文本。
+fn map_accelerator_policy(
+    policy: taovm_restore::state::AcceleratorPolicy,
+) -> RestoreAcceleratorPolicy {
+    match policy {
+        taovm_restore::state::AcceleratorPolicy::Whpx => RestoreAcceleratorPolicy::Whpx,
+        taovm_restore::state::AcceleratorPolicy::TcgCompatibility => {
+            RestoreAcceleratorPolicy::TcgCompatibility
+        }
+    }
 }
 
 /// 把 `Reconciliation` 映射成不含内部路径/类型名的显示事实。

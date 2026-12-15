@@ -312,6 +312,36 @@ pub struct ResourcePlan {
     pub development_restore: bool,
 }
 
+/// 启动加速器的显式兼容策略。默认 WHPX 保持产品既有路径；TCG 兼容策略只由
+/// 专用隔离验收入口在创建恢复目录时显式写入，并随安装记录持久化，后续阶段与
+/// 重开时沿用同一策略，避免中途回落 WHPX 或接受任意 QEMU 参数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceleratorPolicy {
+    /// 产品默认：WHPX + `kernel-irqchip=off` + `-cpu host`。
+    #[default]
+    Whpx,
+    /// 隔离验收专用：要求上游 boot-plan 原始模板为 `tcg,thread=multi` 与
+    /// `max,vendor=GenuineIntel`，并逐字重建同一对参数。
+    TcgCompatibility,
+}
+
+impl AcceleratorPolicy {
+    /// 稳定标签，用于状态注释与启动计划诊断；不代表能力认证。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Whpx => "whpx",
+            Self::TcgCompatibility => "tcg_compatibility",
+        }
+    }
+
+    /// 默认 WHPX 不写入新字段，保持旧状态 JSON 形状不变；只有显式 TCG 策略
+    /// 才在记录中出现，便于审计与后续阶段延续。
+    pub const fn is_whpx(&self) -> bool {
+        matches!(self, Self::Whpx)
+    }
+}
+
 /// Role of one media file. The restore phase uses installer+system; later phases
 /// use the installed boot volume and the writable system disk, whose content is
 /// expected to change after installation.
@@ -990,6 +1020,9 @@ pub struct InstallRecord {
     pub runtime: RuntimeIdentity,
     pub image: IpswIdentity,
     pub resources: ResourcePlan,
+    /// 显式加速器兼容策略；旧状态缺少该字段时按产品默认 WHPX 解码。
+    #[serde(default, skip_serializing_if = "AcceleratorPolicy::is_whpx")]
+    pub accelerator_policy: AcceleratorPolicy,
     pub p04: P04BindingRecord,
     /// Monotonic fact that a launch was authorized and may have accessed or
     /// written system.raw. Set before `begin_launch` returns and never cleared;
@@ -1030,6 +1063,7 @@ impl InstallRecord {
             runtime,
             image,
             resources,
+            accelerator_policy: AcceleratorPolicy::Whpx,
             p04,
             system_disk_exposed: false,
             media: None,
@@ -2475,5 +2509,26 @@ pub fn serial_mode_for(record: &InstallRecord) -> Option<SerialMode> {
         Stage::FirstBoot => Some(SerialMode::FirstBoot),
         Stage::SetupAssistant => Some(SerialMode::SetupAssistant),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod accelerator_policy_tests {
+    use super::AcceleratorPolicy;
+
+    /// 默认策略必须保持 WHPX，且 TCG 兼容策略可稳定序列化/反序列化；这是
+    /// prepare 持久化后跨阶段与重开沿用的基础，不依赖任何真实机器目录。
+    #[test]
+    fn accelerator_policy_defaults_to_whpx_and_round_trips_tcg() {
+        assert_eq!(AcceleratorPolicy::default(), AcceleratorPolicy::Whpx);
+        assert!(AcceleratorPolicy::Whpx.is_whpx());
+        assert_eq!(
+            serde_json::to_string(&AcceleratorPolicy::TcgCompatibility).expect("serialize"),
+            "\"tcg_compatibility\""
+        );
+        let parsed: AcceleratorPolicy =
+            serde_json::from_str("\"tcg_compatibility\"").expect("parse");
+        assert_eq!(parsed, AcceleratorPolicy::TcgCompatibility);
+        assert!(!parsed.is_whpx());
     }
 }

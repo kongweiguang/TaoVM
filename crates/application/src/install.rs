@@ -12,7 +12,7 @@
 //! - `installed` 不在这份契约里：只有 P09 状态机收到真实桌面/登录证据后才会
 //!   到达 Ready，应用层不能自行推断“安装成功”。
 
-use crate::restore::{RestoreMode, RestorePreparationState};
+use crate::restore::{RestoreAcceleratorPolicy, RestoreMode, RestorePreparationState};
 use serde::{Deserialize, Serialize};
 use taovm_domain::MachineId;
 
@@ -294,6 +294,10 @@ pub struct RestoreInstallStatus {
     pub machine_id: MachineId,
     pub recovery_exists: bool,
     pub mode: Option<RestoreMode>,
+    /// 持久化的加速器兼容策略；重开回读和服务/验收门禁直接核对此字段，
+    /// 不再只依赖可被截断/省略的自由文本 notes。
+    #[serde(default)]
+    pub accelerator_policy: RestoreAcceleratorPolicy,
     pub stage: Option<String>,
     pub stage_label: String,
     pub next_action: String,
@@ -333,6 +337,7 @@ impl RestoreInstallStatus {
             machine_id,
             recovery_exists: false,
             mode: None,
+            accelerator_policy: RestoreAcceleratorPolicy::Whpx,
             stage: None,
             stage_label: "尚未准备".to_owned(),
             next_action: "选择恢复模式并完成预检与准备".to_owned(),

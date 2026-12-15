@@ -19,6 +19,29 @@ pub enum RestoreMode {
     Standard,
 }
 
+/// 恢复启动计划使用的显式加速器策略。默认 WHPX 完全保持既有产品路径；
+/// TCG 兼容策略只供受控隔离验收入口在准备恢复目录时显式选择，不通过界面或任意
+/// QEMU 参数透传，并且必须随安装记录持久化后由全部后续阶段沿用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreAcceleratorPolicy {
+    /// 产品默认：WHPX，保持既有预检与启动参数改写。
+    #[default]
+    Whpx,
+    /// 隔离验收专用：要求上游 boot-plan 原始 TCG 模板后逐字重建固定参数。
+    TcgCompatibility,
+}
+
+impl RestoreAcceleratorPolicy {
+    /// 稳定字段文本，供日志与测试断言；不改变认证或能力结论。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Whpx => "whpx",
+            Self::TcgCompatibility => "tcg_compatibility",
+        }
+    }
+}
+
 impl RestoreMode {
     /// 界面文案；不暗示哪一种必然成功。
     pub const fn label(self) -> &'static str {

@@ -32,7 +32,7 @@ use taovm_restore::preflight::{
 use taovm_restore::preflight::{ReviewedSource, run_preflight_with_reviewed_sources};
 use taovm_restore::runtime::PREVIEW3_BUILD;
 use taovm_restore::space::{SpaceStatus, check_space};
-use taovm_restore::state::{InstallRecord, MediaReceipt, NextAction, Stage};
+use taovm_restore::state::{AcceleratorPolicy, InstallRecord, MediaReceipt, NextAction, Stage};
 use taovm_restore::{ErrorCode, Gates, Orchestrator};
 use uuid::Uuid;
 
@@ -42,6 +42,8 @@ use uuid::Uuid;
 pub struct PrepareOptions {
     policy: PreflightPolicy,
     trust: RuntimeTrust,
+    /// 初始恢复目录要持久化的加速器策略；默认 WHPX，TCG 只能由显式验收入口选择。
+    accelerator_policy: AcceleratorPolicy,
     /// 只用于隔离测试/嵌入调用方自带的来源表；生产默认 `None`，始终使用产品
     /// 内置的 Apple 参考记录，调用方无法通过请求数据扩展可信来源。
     #[cfg(test)]
@@ -57,6 +59,7 @@ impl PrepareOptions {
         Self {
             policy,
             trust,
+            accelerator_policy: AcceleratorPolicy::Whpx,
             reviewed_sources: None,
         }
     }
@@ -100,9 +103,19 @@ impl Default for PrepareOptions {
         Self {
             policy: PreflightPolicy::default(),
             trust: RuntimeTrust::preview3(),
+            accelerator_policy: AcceleratorPolicy::Whpx,
             #[cfg(test)]
             reviewed_sources: None,
         }
+    }
+}
+
+impl PrepareOptions {
+    /// 显式启用隔离验收用的 TCG 兼容策略。只影响新恢复目录写入的持久化策略；
+    /// 不跳过 WHPX/运行时/介质门禁，也不接受任何 QEMU 参数。
+    pub fn with_tcg_compatibility(mut self) -> Self {
+        self.accelerator_policy = AcceleratorPolicy::TcgCompatibility;
+        self
     }
 }
 
@@ -262,7 +275,11 @@ impl PreparedInstall {
         }
         ensure_preflight_gates(&report, &trusted)?;
 
-        let orchestrator = Orchestrator::prepare(&report, &preflight_request)?;
+        let orchestrator = Orchestrator::prepare_with_accelerator_policy(
+            &report,
+            &preflight_request,
+            request.options.accelerator_policy,
+        )?;
         let prepared = Self {
             orchestrator,
             authorization: request.authorization,
@@ -797,6 +814,11 @@ mod tests {
         assert_eq!(
             options.trust.policy().runtimes[0].manifest_sha256,
             taovm_stambha::preview3::PREVIEW3_MANIFEST_SHA256
+        );
+        assert_eq!(
+            options.accelerator_policy,
+            AcceleratorPolicy::Whpx,
+            "default preparation must remain WHPX"
         );
     }
 

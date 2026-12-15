@@ -18,7 +18,7 @@ use crate::layout::{PREPARE_LOCK_FILE, RecoveryLayout};
 use crate::p04::P04BindingRecord;
 use crate::preflight::{PreflightReport, PreflightRequest};
 use crate::runtime::{FIRMWARE_EFI, FIRMWARE_VARS, RuntimeIdentity};
-use crate::state::{InstallRecord, MediaReceipt, Stage};
+use crate::state::{AcceleratorPolicy, InstallRecord, MediaReceipt, Stage};
 use crate::time::Timestamp;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -268,6 +268,16 @@ impl StateStore {
         report: &PreflightReport,
         request: &PreflightRequest,
     ) -> Result<PreparedMachine> {
+        Self::prepare_with_accelerator_policy(report, request, AcceleratorPolicy::Whpx)
+    }
+
+    /// 与 `prepare` 相同，但把显式加速器兼容策略写入新状态；现有 WHPX 调用方
+    /// 继续走 `prepare`，不会因增加 TCG 验收路径改变默认行为。
+    pub fn prepare_with_accelerator_policy(
+        report: &PreflightReport,
+        request: &PreflightRequest,
+        accelerator_policy: AcceleratorPolicy,
+    ) -> Result<PreparedMachine> {
         let request = request.normalized()?;
         // A cheap marker check before creating the coordination file prevents the
         // lock from being written into an arbitrary directory. The full P04
@@ -358,7 +368,7 @@ impl StateStore {
             create_empty_file_new(&staging.os_lock_path())?;
 
             let now = Timestamp::now();
-            let record = InstallRecord::new(
+            let mut record = InstallRecord::new(
                 layout.machine_id(),
                 report.p04.display_name.clone(),
                 now,
@@ -368,6 +378,7 @@ impl StateStore {
                 report.resource_plan(&request),
                 report.p04.clone(),
             );
+            record.accelerator_policy = accelerator_policy;
             let lock = RestoreLockDocument::from_record(&record)?;
             write_json_new(&staging.state_path(), &record)?;
             write_json_new(&staging.restore_lock_path(), &lock)?;

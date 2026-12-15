@@ -1088,6 +1088,32 @@ pub trait WorkbenchBackend: Send + Sync {
         observer: Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError>;
 
+    /// Create P09 recovery with an explicit accelerator policy.
+    ///
+    /// The default implementation keeps every existing backend on WHPX and
+    /// rejects the TCG compatibility policy unless a concrete backend implements
+    /// it. Only the dedicated isolated acceptance entry calls this with
+    /// `TcgCompatibility`; normal UI/CLI preparation continues to use
+    /// `prepare_restore` and therefore cannot silently switch accelerators.
+    fn prepare_restore_with_accelerator(
+        &self,
+        request: RestorePreflightRequest,
+        accelerator: crate::RestoreAcceleratorPolicy,
+        cancel: &CancelToken,
+        observer: Arc<dyn RestorePrepareObserver>,
+    ) -> Result<RestorePrepareResult, ServiceError> {
+        match accelerator {
+            crate::RestoreAcceleratorPolicy::Whpx => {
+                self.prepare_restore(request, cancel, observer)
+            }
+            crate::RestoreAcceleratorPolicy::TcgCompatibility => Err(ServiceError::new(
+                ServiceErrorCode::CapabilityUnverified,
+                "当前后端不支持显式 TCG 兼容策略",
+            )
+            .with_hint("只有受控隔离验收入口可以显式选择 TCG；默认恢复仍使用 WHPX")),
+        }
+    }
+
     /// Read-only status of an existing P09 recovery directory.
     ///
     /// Reopening the workbench must show the prepared mode and stage instead of

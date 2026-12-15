@@ -12,8 +12,8 @@ use crate::layout::RecoveryLayout;
 use crate::preflight::{PreflightReport, PreflightRequest};
 use crate::serial::{SerialMode, SerialProgress, read_serial};
 use crate::state::{
-    ExitDecision, InstallRecord, LaunchAck, LaunchSpec, MediaReceipt, NextAction, Stage,
-    serial_mode_for,
+    AcceleratorPolicy, ExitDecision, InstallRecord, LaunchAck, LaunchSpec, MediaReceipt,
+    NextAction, Stage, serial_mode_for,
 };
 use crate::store::{OrchestratorEvent, PreparedMachine, StateStore};
 use crate::time::Timestamp;
@@ -30,7 +30,18 @@ pub struct Orchestrator {
 impl Orchestrator {
     /// 从预检报告创建全新机器。报告必须允许 prepare，且机器 ID 与请求一致。
     pub fn prepare(report: &PreflightReport, request: &PreflightRequest) -> Result<Self> {
-        let PreparedMachine { store, record } = StateStore::prepare(report, request)?;
+        Self::prepare_with_accelerator_policy(report, request, AcceleratorPolicy::Whpx)
+    }
+
+    /// 以显式加速器兼容策略创建全新机器。策略在 `prepare` 时写入并持久化，
+    /// 之后的 `open`/阶段规划只读取该记录，不能由调用方在启动阶段临时覆盖。
+    pub fn prepare_with_accelerator_policy(
+        report: &PreflightReport,
+        request: &PreflightRequest,
+        accelerator_policy: AcceleratorPolicy,
+    ) -> Result<Self> {
+        let PreparedMachine { store, record } =
+            StateStore::prepare_with_accelerator_policy(report, request, accelerator_policy)?;
         Ok(Self { store, record })
     }
 

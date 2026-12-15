@@ -41,7 +41,7 @@ pub use preflight::{
     run_preflight, run_preflight_with_reviewed_sources,
 };
 pub use state::{
-    CancelPolicy, ExitDecision, InstallRecord, LaunchAck, LaunchPermit, LaunchSpec, MediaFileRole,
-    MediaReceipt, NextAction, Stage,
+    AcceleratorPolicy, CancelPolicy, ExitDecision, InstallRecord, LaunchAck, LaunchPermit,
+    LaunchSpec, MediaFileRole, MediaReceipt, NextAction, Stage,
 };
 pub use store::RecoveryRunLock;

@@ -18,9 +18,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use taovm_application::host::{FeatureState, HostReport, Outcome as HostOutcome};
 use taovm_application::restore::{
-    RestoreCheck, RestoreCheckStatus, RestoreMode, RestorePreflightRequest, RestorePreflightResult,
-    RestorePreparationState, RestorePreparationStatus, RestorePrepareObserver, RestorePreparePhase,
-    RestorePrepareResult,
+    RestoreAcceleratorPolicy, RestoreCheck, RestoreCheckStatus, RestoreMode,
+    RestorePreflightRequest, RestorePreflightResult, RestorePreparationState,
+    RestorePreparationStatus, RestorePrepareObserver, RestorePreparePhase, RestorePrepareResult,
 };
 use taovm_application::{ActivityKind, CancelToken, ServiceError, ServiceErrorCode};
 use taovm_domain::{ImageBinding, Machine, MachineId};
@@ -723,16 +723,23 @@ impl ManagerBackend {
             .map(|(_, _, result)| result)
     }
 
-    /// Create only `machines/<uuid>/recovery/` after the gates pass. The IPSW is
-    /// streamed again and compared with the catalog binding before P09 is asked
-    /// to write. Progress, timeout, cancellation and file-change detection are
-    /// all part of this step; no media is built and no process starts.
-    pub(crate) fn prepare_restore(
+    /// 准备恢复目录并持久化显式加速器策略。预检、摘要重算、运行时/介质与
+    /// WHPX 临时分区门禁与默认 `prepare_restore` 完全相同；仅当调用方显式传入
+    /// `TcgCompatibility` 时把策略写进新安装记录，后续阶段只读取该记录，不再
+    /// 接受临时参数覆盖。
+    pub(crate) fn prepare_restore_with_accelerator_inner(
         &self,
         request: RestorePreflightRequest,
+        accelerator: RestoreAcceleratorPolicy,
         cancel: &CancelToken,
         observer: std::sync::Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError> {
+        let accelerator_policy = match accelerator {
+            RestoreAcceleratorPolicy::Whpx => restore::state::AcceleratorPolicy::Whpx,
+            RestoreAcceleratorPolicy::TcgCompatibility => {
+                restore::state::AcceleratorPolicy::TcgCompatibility
+            }
+        };
         cancel.check()?;
         self.ensure_no_install_session(request.machine_id, "准备恢复目录")?;
         // 预检前的取消/并发拒绝不记“已开始”；进入准备流程后记录开始，后续
@@ -770,8 +777,12 @@ impl ManagerBackend {
         // request that arrived before this point stops here, so no directory is
         // published; a request during the publish is reported after it returns.
         cancel.check()?;
-        let orchestrator = restore::Orchestrator::prepare(&report, &p09_request)
-            .map_err(|error| map_restore_error(error, ServiceErrorCode::RestorePrepareFailed))?;
+        let orchestrator = restore::Orchestrator::prepare_with_accelerator_policy(
+            &report,
+            &p09_request,
+            accelerator_policy,
+        )
+        .map_err(|error| map_restore_error(error, ServiceErrorCode::RestorePrepareFailed))?;
         let cancellation_ignored = cancel.is_cancelled();
         let stage = orchestrator.record().stage.as_str().to_owned();
         let next_action = orchestrator

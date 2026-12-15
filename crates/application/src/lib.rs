@@ -138,8 +138,8 @@ pub use ports::{
     StartRequest, StoreError, StoreErrorCode,
 };
 pub use restore::{
-    NoopRestorePrepareObserver, RestoreCheck, RestoreCheckStatus, RestoreMode,
-    RestorePreflightRequest, RestorePreflightResult, RestorePreparationState,
+    NoopRestorePrepareObserver, RestoreAcceleratorPolicy, RestoreCheck, RestoreCheckStatus,
+    RestoreMode, RestorePreflightRequest, RestorePreflightResult, RestorePreparationState,
     RestorePreparationStatus, RestorePrepareObserver, RestorePreparePhase, RestorePrepareResult,
 };
 pub use runtime::{

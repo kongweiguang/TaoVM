@@ -24,7 +24,7 @@ use taovm_restore::command::{
     validate_restore_qemu_args,
 };
 use taovm_restore::layout::RecoveryLayout;
-use taovm_restore::state::InstallRecord;
+use taovm_restore::state::{AcceleratorPolicy, InstallRecord};
 use taovm_stambha::manifest::REL_QEMU;
 use taovm_stambha::plan::Accel;
 
@@ -673,6 +673,8 @@ pub fn finalize_boot_plan_with_resources(
 /// 解析后的有限槽位。只保留重建需要的语义值，不保留原始字符串。
 #[derive(Debug, Clone)]
 struct ParsedQemu {
+    accel: Accel,
+    cpu: CpuSlot,
     has_isa_debug_exit: bool,
     has_no_reboot: bool,
 }
@@ -826,8 +828,8 @@ fn parse_qemu_plan(
         ));
     }
 
-    parse_accel(single("-accel")?)?;
-    parse_cpu(single("-cpu")?)?;
+    let accel = parse_accel(single("-accel")?)?;
+    let cpu = parse_cpu(single("-cpu")?)?;
     parse_machine(single("-machine")?, phase)?;
     let memory_mib = parse_memory(single("-m")?)?;
     if memory_mib != resources.memory_mib {
@@ -965,6 +967,8 @@ fn parse_qemu_plan(
     devices.ensure(phase)?;
 
     Ok(ParsedQemu {
+        accel,
+        cpu,
         has_isa_debug_exit: devices.isa_debug_exit,
         has_no_reboot,
     })
@@ -988,8 +992,26 @@ impl ParsedQemu {
             )
         })?;
         let mut args = Vec::new();
-        args.extend(["-accel".to_owned(), "whpx,kernel-irqchip=off".to_owned()]);
-        args.extend(["-cpu".to_owned(), "host".to_owned()]);
+        match record.accelerator_policy {
+            AcceleratorPolicy::Whpx => {
+                args.extend(["-accel".to_owned(), "whpx,kernel-irqchip=off".to_owned()]);
+                args.extend(["-cpu".to_owned(), "host".to_owned()]);
+            }
+            AcceleratorPolicy::TcgCompatibility => {
+                // TCG 只是隔离验收兼容策略：必须先确认受信 boot-plan 原始模板就是
+                // 上游 `tcg,thread=multi` + `max,vendor=GenuineIntel`，再逐字重建；
+                // 模板变化时拒绝，不猜测/替换成其它参数，也不接受额外 accel 键。
+                if self.accel != Accel::Tcg || self.cpu != CpuSlot::MaxIntel {
+                    return Err(blocked(
+                        ErrorCode::InvalidInput,
+                        "TCG compatibility requires the reviewed boot-plan template -accel tcg,thread=multi and -cpu max,vendor=GenuineIntel",
+                        "update the reviewed TCG template explicitly; do not substitute unreviewed QEMU options",
+                    ));
+                }
+                args.extend(["-accel".to_owned(), "tcg,thread=multi".to_owned()]);
+                args.extend(["-cpu".to_owned(), "max,vendor=GenuineIntel".to_owned()]);
+            }
+        }
         args.push("-nodefaults".to_owned());
         if self.has_no_reboot {
             args.push("-no-reboot".to_owned());
@@ -1554,15 +1576,26 @@ fn parse_accel(value: &str) -> Result<Accel> {
     }
 }
 
-/// 解析 `-cpu`：允许真实预览的 max/vendor 或 host；重建固定 host。
-fn parse_cpu(value: &str) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CpuSlot {
+    Host,
+    MaxIntel,
+}
+
+/// 解析 `-cpu`：允许真实预览的 max/vendor 或 host；重建按持久化加速器策略
+/// 选择固定值，TCG 兼容策略要求原始槽位精确为 max/vendor=GenuineIntel。
+fn parse_cpu(value: &str) -> Result<CpuSlot> {
     let (model, opts) = parse_bare_options(value, "QEMU -cpu")?;
     match model.as_str() {
         "max" => {
             require_keys(&opts, &["vendor"], "max cpu")?;
-            require_exact(opts.get("vendor"), "GenuineIntel", "cpu vendor")
+            require_exact(opts.get("vendor"), "GenuineIntel", "cpu vendor")?;
+            Ok(CpuSlot::MaxIntel)
         }
-        "host" => require_keys(&opts, &[], "host cpu"),
+        "host" => {
+            require_keys(&opts, &[], "host cpu")?;
+            Ok(CpuSlot::Host)
+        }
         other => Err(blocked(
             ErrorCode::InvalidInput,
             format!("unsupported QEMU cpu model {other:?}"),

@@ -65,22 +65,23 @@ use taovm_application::{
     ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
     ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
     ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
-    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
-    RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
-    RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
-    RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
-    SharedFolderApprovalView, SharedFolderChange, SharedFolderService, SharedFolderView,
-    ShortcutDispatch, SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport,
-    SnapshotCloneRequest, SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport,
-    SnapshotDeleteRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
-    SnapshotOrigin, SnapshotPortableExportReadiness, SnapshotPortableExportReport,
-    SnapshotPortableExportRequest, SnapshotPortableImportReadiness, SnapshotPortableImportReport,
-    SnapshotPortableImportRequest, SnapshotPortableImportStatus, SnapshotReadiness,
-    SnapshotRestoreReport, SnapshotRestoreRequest, SnapshotRestoreStatus, SnapshotRunId,
-    SnapshotService, SnapshotTaskStatus, SnapshotVerifyReport, SnapshotWorkspace, StartResult,
-    StoreError, UbuntuInstallStatus, UbuntuStartRequest, UpdateResult, WindowsInstallRequest,
-    WindowsPreflightResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    ObservationResult, OperationGuard, OperationResult, PreservedDownload,
+    RestoreAcceleratorPolicy, RestoreInstallObserver, RestoreInstallRequest, RestoreInstallResult,
+    RestoreInstallStatus, RestoreLaunchAbandonRequest, RestorePreflightRequest,
+    RestorePreflightResult, RestorePreparationStatus, RestorePrepareObserver, RestorePrepareResult,
+    RunSecretIssuer, RunSessionAuthority, RuntimeImportRequest, RuntimeInspection,
+    RuntimeRegistration, ServiceError, ServiceErrorCode, SharedFolderApprovalView,
+    SharedFolderChange, SharedFolderService, SharedFolderView, ShortcutDispatch,
+    SnapshotCloneObserver, SnapshotCloneReadiness, SnapshotCloneReport, SnapshotCloneRequest,
+    SnapshotCloneStatus, SnapshotCreateRequest, SnapshotDeleteReport, SnapshotDeleteRequest,
+    SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver, SnapshotOrigin,
+    SnapshotPortableExportReadiness, SnapshotPortableExportReport, SnapshotPortableExportRequest,
+    SnapshotPortableImportReadiness, SnapshotPortableImportReport, SnapshotPortableImportRequest,
+    SnapshotPortableImportStatus, SnapshotReadiness, SnapshotRestoreReport, SnapshotRestoreRequest,
+    SnapshotRestoreStatus, SnapshotRunId, SnapshotService, SnapshotTaskStatus,
+    SnapshotVerifyReport, SnapshotWorkspace, StartResult, StoreError, UbuntuInstallStatus,
+    UbuntuStartRequest, UpdateResult, WindowsInstallRequest, WindowsPreflightResult,
+    WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
     apps::{
         AppsFramePoll, AppsInputEvent, AppsMutation, AppsOpenResult, AppsSnapshot, AppsSort,
         AppsWindowCommand, AppsWindowGuard, AppsWindowInstance, AppsWindowKey, AppsWindowOwnerId,
@@ -2022,8 +2023,33 @@ impl WorkbenchBackend for ManagerBackend {
         cancel: &CancelToken,
         observer: std::sync::Arc<dyn RestorePrepareObserver>,
     ) -> Result<RestorePrepareResult, ServiceError> {
+        self.prepare_restore_with_accelerator(
+            request,
+            RestoreAcceleratorPolicy::Whpx,
+            cancel,
+            observer,
+        )
+    }
+
+    /// Prepare the recovery directory while persisting an explicit accelerator
+    /// policy. All existing gates still run unchanged; only the dedicated
+    /// isolated acceptance command calls this with TCG compatibility, while the
+    /// normal workbench path above always requests the WHPX default.
+    fn prepare_restore_with_accelerator(
+        &self,
+        request: RestorePreflightRequest,
+        accelerator: RestoreAcceleratorPolicy,
+        cancel: &CancelToken,
+        observer: std::sync::Arc<dyn RestorePrepareObserver>,
+    ) -> Result<RestorePrepareResult, ServiceError> {
         let machine_id = request.machine_id;
-        let result = ManagerBackend::prepare_restore(self, request, cancel, observer);
+        let result = ManagerBackend::prepare_restore_with_accelerator_inner(
+            self,
+            request,
+            accelerator,
+            cancel,
+            observer,
+        );
         match &result {
             Ok(_) => {
                 self.record_activity_code(machine_id, ActivityKind::InstallFinished, "PREPARED");

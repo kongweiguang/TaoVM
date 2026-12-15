@@ -21,7 +21,7 @@ use taovm_restore::command::{
     BootPlan, BootPlanExpectation, LaunchPhase, ProcessCommand, QemuRequirements,
     RuntimeCommandPaths, parse_boot_plan,
 };
-use taovm_restore::state::{LaunchPermit, LaunchSpec, Stage};
+use taovm_restore::state::{AcceleratorPolicy, LaunchPermit, LaunchSpec, Stage};
 use taovm_restore::time::Timestamp;
 use uuid::Uuid;
 
@@ -123,7 +123,88 @@ fn real_restore_plan_is_parsed_and_rebuilt() {
     assert!(args.iter().any(|arg| arg.contains("uefi-vars.fd")));
     assert!(args_any(args, "-no-reboot"));
     assert_eq!(plan.phase(), LaunchPhase::Restore);
+    assert_eq!(
+        prepared.record().accelerator_policy,
+        AcceleratorPolicy::Whpx
+    );
     assert_eq!(prepared.record().stage, Stage::MediaReady);
+    fixture.cleanup();
+}
+
+/// 显式 TCG 兼容策略只接受上游真实 boot-plan 的固定模板，重建后逐字保持
+/// `tcg,thread=multi` + `max,vendor=GenuineIntel`；模板变成其它 accel/cpu 时
+/// 必须拒绝，绝不把任意参数透传给 QEMU。默认 WHPX 回归由上一个用例守住。
+#[test]
+fn tcg_compatibility_requires_reviewed_template_and_rebuilds_exact_pair() {
+    let mut fixture = Fixture::new("tcg-template");
+    fixture.options = fixture.options.clone().with_tcg_compatibility();
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare tcg");
+    assert_eq!(
+        prepared.record().accelerator_policy,
+        AcceleratorPolicy::TcgCompatibility
+    );
+    crate::produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("media");
+    ensure_uefi_vars(&fixture);
+    let raw = sanitized_boot_plan(&fixture, &prepared, "preview3-restore.json");
+    let plan = finalize_boot_plan(
+        prepared.layout(),
+        prepared.record(),
+        LaunchPhase::Restore,
+        raw.clone(),
+        &fixture.runtime_dir,
+        true,
+        None,
+    )
+    .expect("finalize tcg");
+    let args = plan.args();
+    assert!(args_contain(args, ("-accel", "tcg,thread=multi")));
+    assert!(args_contain(args, ("-cpu", "max,vendor=GenuineIntel")));
+    assert!(!args_contain(args, ("-accel", "whpx,kernel-irqchip=off")));
+    assert!(!args_contain(args, ("-cpu", "host")));
+
+    let mut with_host_cpu = raw.clone();
+    let cpu = with_host_cpu
+        .args
+        .iter()
+        .position(|value| value == "-cpu")
+        .expect("-cpu slot");
+    with_host_cpu.args[cpu + 1] = "host".to_owned();
+    let error = finalize_boot_plan(
+        prepared.layout(),
+        prepared.record(),
+        LaunchPhase::Restore,
+        with_host_cpu,
+        &fixture.runtime_dir,
+        true,
+        None,
+    )
+    .expect_err("TCG must reject non-reviewed CPU template");
+    assert_eq!(error.code(), ErrorCode::InvalidInput);
+
+    let mut with_whpx = raw;
+    let accel = with_whpx
+        .args
+        .iter()
+        .position(|value| value == "-accel")
+        .expect("-accel slot");
+    with_whpx.args[accel + 1] = "whpx,kernel-irqchip=off".to_owned();
+    let error = finalize_boot_plan(
+        prepared.layout(),
+        prepared.record(),
+        LaunchPhase::Restore,
+        with_whpx,
+        &fixture.runtime_dir,
+        true,
+        None,
+    )
+    .expect_err("TCG must reject mismatched accelerator template");
+    assert_eq!(error.code(), ErrorCode::InvalidInput);
     fixture.cleanup();
 }
 
