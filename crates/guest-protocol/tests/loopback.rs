@@ -1768,6 +1768,7 @@ fn pre_handshake_recovery_survives_loopback_disconnect() {
     });
 
     let (_store, mut client) = new_unpaired_guest(target, addr, recovery_policy());
+    client.enable_ubuntu_guestfwd_pre_handshake_recovery();
     let started = Instant::now();
     let report = client.pair(&token).unwrap();
     assert_eq!(report.host_generation, 1);
@@ -1821,6 +1822,7 @@ fn pre_handshake_recovery_survives_timeout() {
     });
 
     let (_store, mut client) = new_unpaired_guest(target, addr, recovery_policy());
+    client.enable_ubuntu_guestfwd_pre_handshake_recovery();
     let started = Instant::now();
     let report = client.pair(&token).unwrap();
     let elapsed = started.elapsed();
@@ -1837,6 +1839,48 @@ fn pre_handshake_recovery_survives_timeout() {
     assert!(matches!(served.outcome, ServeOutcome::Paired { .. }));
     assert_eq!(authority.paired_guests().len(), 1);
     assert!(!authority.pairing_accepts_unknown_peer());
+}
+
+/// 回归：两种模式隔离——默认直连/回环客户端未显式选择 Ubuntu guestfwd 时
+/// 首握手超时只尝试一次，返回原 `timeout`，不得自动建立第二条连接。
+#[test]
+fn pre_handshake_recovery_is_disabled_for_direct_pairing() {
+    let target = Uuid::new_v4();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let first = accept_with_timeout(&listener, Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        loop {
+            match listener.accept() {
+                Ok((_second, _peer)) => {
+                    drop(first);
+                    return false;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        drop(first);
+                        return true;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("listener accept failed: {error}"),
+            }
+        }
+    });
+    let (_store, mut client) = new_unpaired_guest(target, addr, recovery_policy());
+    let token = PairingToken::generate().unwrap();
+    let error = client.pair(&token).unwrap_err();
+    assert_eq!(
+        error.code(),
+        "timeout",
+        "direct pairing must keep the original timeout classification"
+    );
+    assert!(
+        server.join().unwrap(),
+        "direct pairing must not attempt a second handshake"
+    );
 }
 
 /// 宿主暂时不可达（连接被拒）必须保留为可重试的连接错误。

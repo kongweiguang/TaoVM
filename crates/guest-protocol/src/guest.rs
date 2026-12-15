@@ -65,13 +65,15 @@ const RUN_CREDENTIAL_VERSION: u16 = 1;
 /// 固定 TLS 服务器名；信任来自证书指纹，主机名不参与判断。
 const TLS_SERVER_NAME: &str = "taovm-host.invalid";
 
-/// 首次配对在发出任何配对协议帧前，最多进行两次 TCP/TLS 握手尝试。
+/// 显式 Ubuntu guestfwd 配对在发出任何配对协议帧前，最多两次 TCP/TLS 握手尝试。
 ///
-/// 为什么只在握手前恢复：宿主对 QEMU guestfwd 提前连接最多等待 120 秒，超时后
-/// 关闭旧 TCP，由 chardev 按 `reconnect-ms=1000` 重连；来宾恰在重连空窗发起
-/// TLS 时 ClientHello 可能丢失并以 `timeout at handshake` 结束，此时宿主没有
-/// 会话失败记录。配对码在 TLS 握手完成前不会进入 Hello/PairingProof，因此最多
-/// 一次传输重建不会重复消耗或提交码；进入配对交换后绝不自动重试。
+/// 为什么只在握手前恢复且必须显式开启：宿主对 QEMU guestfwd 提前连接最多等待
+/// 120 秒，超时后关闭旧 TCP，由 chardev 按 `reconnect-ms=1000` 重连；来宾恰在
+/// 重连空窗发起 TLS 时 ClientHello 可能丢失并以 `timeout at handshake` 结束，
+/// 此时宿主没有会话失败记录。普通直连没有该空窗，默认重试会改变其超时/拒绝
+/// 语义。只有显式选择 Ubuntu guestfwd 的客户端才开启恢复；配对码在 TLS 握手
+/// 完成前不会进入 Hello/PairingProof，因此最多一次传输重建不会重复消耗或提交
+/// 码；进入配对交换后绝不自动重试。
 const PRE_HANDSHAKE_MAX_ATTEMPTS: u32 = 2;
 
 /// 两次预握手尝试之间的固定退避。
@@ -331,6 +333,11 @@ pub struct GuestClient {
     versions: ProtocolRange,
     capabilities: CapabilityOffer,
     retry: RetryPolicy,
+    /// 是否允许仅针对显式 Ubuntu guestfwd 的配对前有界握手恢复。
+    ///
+    /// 默认关闭以保留普通直连/回环与既有准入回归的单次握手错误语义；只有
+    /// 产品配置显式选择 `peer_transport=ubuntu_guestfwd` 时才由工具打开。
+    pre_handshake_recovery: bool,
     /// 本次续接尝试的随机标识；同一尝试在短暂网络失败后重试时保持不变。
     ///
     /// 它只用于让宿主的批准绑定到“这一份证明”，不持久化、不前进，因此
@@ -413,6 +420,7 @@ impl GuestClient {
             versions: ProtocolRange::CURRENT,
             capabilities: CapabilityOffer::implemented(),
             retry: RetryPolicy::DEFAULT,
+            pre_handshake_recovery: false,
             refresh_attempt: None,
             pending_confirmation: None,
             pending_refresh: None,
@@ -435,6 +443,16 @@ impl GuestClient {
     /// 一次性凭证：指纹只回答“是不是这台机器”，凭证才回答“是否经过用户授权”。
     pub fn expect_host_fingerprint(&mut self, fingerprint: Fingerprint) {
         self.expected_host = Some(fingerprint);
+    }
+
+    /// 仅在显式 Ubuntu guestfwd 传输上启用配对前的有界握手恢复。
+    ///
+    /// 为什么需要显式开关：QEMU guestfwd 在 120 秒预连接空闲关闭后存在 chardev
+    /// 重连空窗，需要跨空窗重建 TLS 握手；普通直连/回环没有该空窗，默认重试会
+    /// 改变原有超时与拒绝分类（例如准入满时首握手必须仍返回 `timeout`）。本方法
+    /// 不改变认证、撤销、配对码或停止条件，也不授权任何后续会话操作。
+    pub fn enable_ubuntu_guestfwd_pre_handshake_recovery(&mut self) {
+        self.pre_handshake_recovery = true;
     }
 
     /// 当前是否持有本次运行凭据（不暴露秘密本体）。
@@ -634,13 +652,19 @@ impl GuestClient {
         map_first_response(result)
     }
 
-    /// 建立配对使用的 TCP + TLS 通道；只在任何配对协议帧发送前有限恢复。
+    /// 建立配对使用的 TCP + TLS 通道；只有显式 Ubuntu guestfwd 才有限恢复。
     ///
-    /// 为什么把恢复限制在这里：失败发生在 `TlsChannel::connect` 内时，一次性配对码
-    /// 还没有参与 Hello/PairingProof，宿主也尚未消费任何配对阶段状态；重建 TCP/TLS
-    /// 只是跨过 chardev 重连空窗。返回已建立通道后，配对交换的所有错误直接上浮，
-    /// 绝不重试、不重放码，也不执行任何会话操作。
+    /// 为什么把恢复限制在这里并要求显式 opt-in：失败发生在 `TlsChannel::connect`
+    /// 内时，一次性配对码还没有参与 Hello/PairingProof，宿主也尚未消费任何配对
+    /// 阶段状态；重建 TCP/TLS 只是跨过 chardev 重连空窗。返回已建立通道后，配对
+    /// 交换的所有错误直接上浮，绝不重试、不重放码，也不执行任何会话操作。未开启
+    /// opt-in 的普通直连始终只尝试一次，保持原有错误分类。
     fn connect_pairing_channel(&self) -> ProtocolResult<TlsChannel> {
+        let max_attempts = if self.pre_handshake_recovery {
+            PRE_HANDSHAKE_MAX_ATTEMPTS
+        } else {
+            1
+        };
         let mut attempt = 1u32;
         loop {
             let result = (|| -> ProtocolResult<TlsChannel> {
@@ -664,10 +688,7 @@ impl GuestClient {
             })();
             match result {
                 Ok(channel) => return Ok(channel),
-                Err(error)
-                    if attempt < PRE_HANDSHAKE_MAX_ATTEMPTS
-                        && pre_handshake_recoverable(&error) =>
-                {
+                Err(error) if attempt < max_attempts && pre_handshake_recoverable(&error) => {
                     attempt += 1;
                     std::thread::sleep(PRE_HANDSHAKE_RECOVERY_DELAY);
                 }
@@ -676,7 +697,8 @@ impl GuestClient {
         }
     }
 
-    /// 配对主体：先完成有界预握手恢复，再在唯一一条通道上提交配对证明。
+    /// 配对主体：显式 Ubuntu guestfwd 可先做有界预握手恢复，再在唯一一条通道上
+    /// 提交配对证明；默认直连保持单次尝试。
     ///
     /// 进入 Hello/PairingProof 之后任何失败都直接返回，不自动重试配对；已送到
     /// 配对阶段的码即使对端已消费或连接中断也不会被第二次发送。
@@ -2010,6 +2032,7 @@ mod tests {
             policy,
         )
         .unwrap();
+        client.enable_ubuntu_guestfwd_pre_handshake_recovery();
         let token = PairingToken::generate().unwrap();
         let error = client.pair(&token).unwrap_err();
         proof_rx.recv_timeout(Duration::from_secs(2)).unwrap();

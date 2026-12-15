@@ -1015,6 +1015,9 @@ fn run(mut config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
     };
     // 构造时不带运行秘密：它只能来自下面这条已认证的配对通道。
     let mut client = GuestClient::new(identity, store, peer, policy)?;
+    if transport_enables_pre_handshake_recovery(config.peer_transport) {
+        client.enable_ubuntu_guestfwd_pre_handshake_recovery();
+    }
     if let Some(expected) = expected_host {
         client.expect_host_fingerprint(expected);
     }
@@ -2923,6 +2926,14 @@ fn add_mount(
 /// 额外只开放固定端点 `10.0.2.100:47823`（与任务 A 启动模板同步，端口不匹配
 /// 也拒绝）。任何其他地址（包括 10.0.2.3、局域网、公网、`0.0.0.0`、组播、
 /// IPv6 未指定）都拒绝，不做 DNS 解析、不扫描、不回退。
+/// 只有显式 `peer_transport=ubuntu_guestfwd` 才启用配对前握手恢复。
+///
+/// 为什么按显式传输配置而不是端点地址判断：回环/Stambha NAT 直连必须保持
+/// 原单次握手与超时分类；用户填写的端点本身不能作为放宽重试语义的依据。
+fn transport_enables_pre_handshake_recovery(transport: PeerTransport) -> bool {
+    transport == PeerTransport::UbuntuGuestfwd
+}
+
 fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAddr> {
     let peer: SocketAddr = value.parse().map_err(|_| ProtocolError::InvalidInput {
         reason: "peer must be an ip:port address",
@@ -3255,6 +3266,21 @@ mod tests {
         assert!(rendered.contains("peer"));
         assert!(!rendered.contains("run_secret"));
         assert!(!rendered.contains("token"));
+    }
+
+    /// 回归：配对前握手恢复只能由显式 ubuntu_guestfwd 打开；默认回环与
+    /// stambha_nat 直连保持原有单次握手和错误分类。
+    #[test]
+    fn pre_handshake_recovery_requires_explicit_ubuntu_guestfwd_transport() {
+        assert!(!transport_enables_pre_handshake_recovery(
+            PeerTransport::Loopback
+        ));
+        assert!(!transport_enables_pre_handshake_recovery(
+            PeerTransport::StambhaNat
+        ));
+        assert!(transport_enables_pre_handshake_recovery(
+            PeerTransport::UbuntuGuestfwd
+        ));
     }
 
     /// 默认传输方式必须是回环：只有显式选择 stambha_nat 才允许固定别名。
