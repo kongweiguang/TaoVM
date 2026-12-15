@@ -303,6 +303,21 @@ pub fn produce_media<E: MediaExecutor>(
             &quarantine_remediation(quarantined.as_deref()),
         ));
     }
+    // stela-dev 只生成启动配置；像上游启动器一样，先补入绑定运行时的 EFI，
+    // 但绝不覆盖已有文件。介质尚未登记，失败继续保留完整现场。
+    let efi_result = prepared.refresh_trust().and_then(|()| {
+        crate::boot_efi::ensure_boot_efi(
+            prepared.layout(),
+            prepared.record(),
+            &receipt,
+            prepared.trusted_runtime(),
+            cancel,
+        )
+    });
+    if let Err(error) = efi_result {
+        quarantined = quarantine_media(prepared, &install_dir)?;
+        return Err(error.with_remediation(quarantine_remediation(quarantined.as_deref())));
+    }
     prepared
         .orchestrator_mut()
         .record_media(receipt.clone(), Timestamp::now())?;
@@ -509,6 +524,8 @@ mod tests {
                 role: MediaFileRole::Installer,
             }],
             system_disk_link: None,
+            installer_disk_link: None,
+            installer_verified_allocation: None,
             installer_retired: false,
             validated_at: Timestamp::from_unix_ms(0),
         };

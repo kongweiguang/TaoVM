@@ -81,8 +81,8 @@ let result: RestoreInstallResult =
 5. 构造绑定机器/模式的 `InstallAuthorization`。
 6. 解析已登记运行时副本、镜像库当前引用与实时来源证据；记录的运行时/IPSW 路径必须与当前引用一致。
 7. 现场宿主探测（含一次临时空 WHPX 分区自检）与 `PreparedInstall::open`。
-8. 无回执时制作介质；制作前重新哈希 IPSW、复核受信副本与实时来源。
-9. 启动前再次探测宿主，按持久化状态决定是否需要显式重试授权。
+8. 无回执时制作介质；制作前重新哈希 IPSW、复核受信副本与实时来源，并检查完整的真实空间硬线。
+9. 启动前再次探测宿主，按持久化状态决定是否需要显式重试授权；现有介质经阶段校验后按固定角色的同卷实际分配量抵扣，空间不足或取消均在启动许可提交前返回。介质摘要的字节进度通过独立接收器转给安装观察者，不冒充 IPSW 或串口进度。
 10. `drive_with_defaults` 自动衔接恢复/首次启动/设置助理；`retry_required` 不自动重跑。
 11. 结果返回后重新读取持久化状态；界面以状态为准，不把结果对象当第二份状态；每台机器独立保存任务，完成回写按 machine id，不按当前选中。
 
@@ -106,7 +106,8 @@ let result: RestoreInstallResult =
 | 已有后台任务 | `TAOVM_APP_OPERATION_IN_PROGRESS` |
 | IPSW/运行时/回执/来源不符 | `TAOVM_APP_RESTORE_INSTALL_FAILED`（消息带 P09 稳定原因） |
 | 用户取消 | `TAOVM_APP_CANCELLED` |
-| 状态机要求重试 | 返回 `Ok(RestoreInstallResult { retry_required: true, .. })`，不当作失败自动重试 |
+| 状态机要求重试 | 返回 `Ok(RestoreInstallResult { retry_required: true, .. })`，不自动重试 |
+| 状态机失败或阻断 | 结果 `stage` 保留终态，`fault` 优先显示持久化原因；活动记录为失败，重开状态的下一步保留诊断 |
 
 错误对象带 `hint`；UI 展示原因与下一步，不自动重试破坏性动作。
 

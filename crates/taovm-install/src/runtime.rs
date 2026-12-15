@@ -2061,6 +2061,7 @@ fn run_boot_plan_command(
 }
 
 /// 监督线程：计划 → spawn → 握手 → 控制台 → 串行控制/退出。
+/// 持有恢复锁时才可修复启动 EFI；计划返回后再核验，避免使用变化的引导文件。
 fn supervise(
     session: Arc<RunSession>,
     launch: RunLaunch,
@@ -2077,20 +2078,41 @@ fn supervise(
         mut driver,
     } = launch;
     let layout = preflight.layout.clone();
+    let mut boot_stage: Option<crate::boot_stage::BootStage> = None;
 
     let started = (|| -> Result<(FinalBootPlan, DriverSpawn)> {
         // 启动前重新校验 boot volume 内容（系统盘已被来宾写入，不按初始哈希重算）
         // 与 NVRAM 身份；与安装阶段同一套实现，不允许“正常运行放宽一点”。
         verify_installed_media(&preflight.record)?;
-        ensure_uefi_vars_for(&layout, &preflight.trusted)?;
-        let raw = planner.plan(
-            &preflight.boot_plan_command,
-            &preflight.boot_plan_expectation,
-            &cancel,
-        )?;
-        let plan = finalize_boot_plan_with_resources(
+        let media = preflight.record.media.as_ref().ok_or_else(|| {
+            blocked(
+                ErrorCode::MediaReceiptMissing,
+                "missing media receipt",
+                "inspect recovery state",
+            )
+        })?;
+        crate::boot_efi::ensure_boot_efi(
             &layout,
             &preflight.record,
+            media,
+            &preflight.trusted,
+            &cancel,
+        )?;
+        let stage = crate::boot_stage::BootStage::create(
+            &layout,
+            &preflight.record,
+            &preflight.trusted,
+            &cancel,
+        )?;
+        let command = stage.command(&preflight.boot_plan_command)?;
+        let plan_record = stage.plan_record(&preflight.record)?;
+        stage.verify(&cancel)?;
+        boot_stage = Some(stage);
+        ensure_uefi_vars_for(&layout, &preflight.trusted)?;
+        let raw = planner.plan(&command, &preflight.boot_plan_expectation, &cancel)?;
+        let plan = finalize_boot_plan_with_resources(
+            &layout,
+            &plan_record,
             RUN_PLAN_PHASE,
             raw,
             &preflight.trusted.root,
@@ -2099,6 +2121,11 @@ fn supervise(
             preflight.resources,
         )?;
         ensure_uefi_vars_for(&layout, &preflight.trusted)?;
+        crate::boot_efi::verify_boot_efi(&layout, &preflight.record, &preflight.trusted, &cancel)?;
+        if let Some(stage) = &mut boot_stage {
+            stage.verify(&cancel)?;
+            stage.retain_until_reclaimed();
+        }
         let spec = run_launch_spec(&layout, &preflight, record.permit_id);
         let spawn = driver.spawn(&plan, &spec, &cancel)?;
         Ok((plan, spawn))
@@ -2141,6 +2168,11 @@ fn supervise(
     if let Err(error) = write_session_record(&layout, &record) {
         // 记录失败时不能继续：重启对账会看不到这个进程。按句柄停止并报告未知。
         let mut exit = stop_driver(&mut *driver, &session, &cancel, true, session.stop_grace());
+        if exit.reclaimed
+            && let Some(stage) = &mut boot_stage
+        {
+            stage.reclaimed();
+        }
         exit.reason = RunExitReason::LaunchFailed;
         // 写回失败时也要尝试保留进程身份；只有真正回收才写 Exited。
         let reclaimed = persist_exit(&layout, &mut record, &exit, "启动记录写入失败");
@@ -2159,6 +2191,11 @@ fn supervise(
 
     if let Err(error) = driver.handshake(&cancel) {
         let mut exit = stop_driver(&mut *driver, &session, &cancel, true, session.stop_grace());
+        if exit.reclaimed
+            && let Some(stage) = &mut boot_stage
+        {
+            stage.reclaimed();
+        }
         exit.reason = RunExitReason::LaunchFailed;
         let reclaimed = persist_exit(
             &layout,
@@ -2293,6 +2330,11 @@ fn supervise(
             }
         }
         session.wait_for_work(IDLE_WAIT);
+    }
+    if matches!(session.current_state(), RunState::Exited(ref exit) if exit.reclaimed)
+        && let Some(stage) = &mut boot_stage
+    {
+        stage.reclaimed();
     }
     // 线程结束时确保控制台不留下“仍连接”的假状态。
     session.end_console("运行会话结束");

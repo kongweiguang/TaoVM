@@ -10,7 +10,10 @@ use crate::command::LaunchPhase;
 use crate::error::{Diagnostic, Error, ErrorCode, Result};
 use crate::layout::RecoveryLayout;
 use crate::preflight::{PreflightReport, PreflightRequest};
-use crate::serial::{SerialMode, SerialProgress, read_serial};
+use crate::serial::{
+    SerialMode, SerialProgress, progress_has_meaningful_change, read_serial_from,
+    read_serial_tail_from,
+};
 use crate::state::{
     AcceleratorPolicy, ExitDecision, InstallRecord, LaunchAck, LaunchSpec, MediaReceipt,
     NextAction, Stage, serial_mode_for,
@@ -25,6 +28,8 @@ use taovm_images::{CancelToken as ImageCancelToken, NoopProgress, ProgressSink};
 pub struct Orchestrator {
     store: StateStore,
     record: InstallRecord,
+    /// 原始文件增长独立于完整行消费偏移，只在当前持锁会话中跟踪。
+    observed_serial_size: Option<u64>,
 }
 
 impl Orchestrator {
@@ -42,14 +47,22 @@ impl Orchestrator {
     ) -> Result<Self> {
         let PreparedMachine { store, record } =
             StateStore::prepare_with_accelerator_policy(report, request, accelerator_policy)?;
-        Ok(Self { store, record })
+        Ok(Self {
+            store,
+            record,
+            observed_serial_size: None,
+        })
     }
 
     /// 打开已有机器；状态损坏/机器繁忙时拒绝，不自动修复。
     pub fn open(machine_dir: &Path) -> Result<Self> {
         let store = StateStore::open(machine_dir)?;
         let record = store.load()?;
-        Ok(Self { store, record })
+        Ok(Self {
+            store,
+            record,
+            observed_serial_size: None,
+        })
     }
 
     /// 当前内存状态。调用方只读；修改必须走本类型的方法以持久化。
@@ -62,15 +75,50 @@ impl Orchestrator {
         self.store.layout()
     }
 
-    /// 重新从磁盘读取状态；外部只读检查后使用。
+    /// 重新从磁盘读取状态；重置会话内串口大小基线，避免旧观测掩盖未消费分片。
     pub fn refresh(&mut self) -> Result<()> {
         self.record = self.store.load()?;
+        self.observed_serial_size = None;
         Ok(())
     }
 
     /// 下一步动作；不生成 permit，不执行命令。
     pub fn next_action(&self) -> Result<NextAction> {
         self.record.next_action(self.layout())
+    }
+
+    /// 持锁保存固件终态与显式确认，再开放同一安装后阶段；旧修订不能重复消费。
+    pub fn rearm_post_install_firmware_retry(
+        &mut self,
+        machine_id: uuid::Uuid,
+        phase: LaunchPhase,
+        next_attempt: u32,
+        revision: u64,
+        now: Timestamp,
+    ) -> Result<()> {
+        let before = self.record.clone();
+        if let Err(error) = self.record.rearm_post_install_firmware_retry(
+            machine_id,
+            phase,
+            next_attempt,
+            revision,
+            now.clone(),
+        ) {
+            self.record = before;
+            return Err(error);
+        }
+        let to = self.record.stage;
+        self.commit_at(
+            &now,
+            "post_install_firmware_retry_confirmed",
+            Some(before.stage),
+            Some(to),
+            &format!(
+                "phase={} previous_attempt={} next_attempt={next_attempt} revision={revision}",
+                phase.as_str(),
+                next_attempt - 1
+            ),
+        )
     }
 
     /// 显式退役恢复专用 installer.raw。只在已完成恢复/已安装阶段可用；只删这一个
@@ -113,18 +161,55 @@ impl Orchestrator {
         cancel: &ImageCancelToken,
         progress: &mut dyn ProgressSink,
     ) -> Result<LaunchSpec> {
+        self.begin_launch_inner(phase, now, cancel, progress, None)
+    }
+
+    /// 安装执行把可取消的介质校验和空间预算合并为一次事务；任一失败都保留
+    /// 原状态，不能先持久化许可再报告空间不足。
+    pub fn begin_launch_with_space(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+        policy: &crate::space::SpacePolicy,
+    ) -> Result<LaunchSpec> {
+        self.begin_launch_inner(phase, now, cancel, progress, Some(policy))
+    }
+
+    /// 保持成功才提交、失败恢复内存状态的既有事务边界。
+    fn begin_launch_inner(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+        policy: Option<&crate::space::SpacePolicy>,
+    ) -> Result<LaunchSpec> {
         let serial_size = self.serial_size()?;
         let before = self.record.clone();
         // 先克隆布局，避免可变借用 record 时同时借用 store 中的 layout。
         let layout = self.layout().clone();
-        let spec = match self.record.begin_launch_with(
-            phase,
-            now.clone(),
-            serial_size,
-            &layout,
-            cancel,
-            progress,
-        ) {
+        let result = match policy {
+            Some(policy) => self.record.begin_launch_with_space(
+                phase,
+                now.clone(),
+                serial_size,
+                &layout,
+                cancel,
+                progress,
+                policy,
+            ),
+            None => self.record.begin_launch_with(
+                phase,
+                now.clone(),
+                serial_size,
+                &layout,
+                cancel,
+                progress,
+            ),
+        };
+        let spec = match result {
             Ok(spec) => spec,
             Err(error) => {
                 self.record = before;
@@ -146,6 +231,7 @@ impl Orchestrator {
                 spec.boot_plan_command.display()
             ),
         )?;
+        self.observed_serial_size = Some(serial_size);
         Ok(spec)
     }
 
@@ -167,9 +253,18 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// 从当前阶段偏移读取新增串口行、提交进度并返回解析结果。
-    /// 没有新字节时不提交状态，避免无意义地刷新 revision。
+    /// 从当前阶段偏移读取新增串口行、提交进度并返回累计解析结果。没有新字节
+    /// 不提交；只有普通遥测、耗时变化而没有阶段/百分比/证据变化时也不重写状态，
+    /// 避免高频落盘，同时仍在内存中记录偏移与串口增长时间。终态阶段不再合并新证据，
+    /// 直接返回保留进度，避免尾读抛出“stage has no serial mode”覆盖原始失败。
     pub fn poll_serial(&mut self, now: Timestamp) -> Result<SerialProgress> {
+        if !matches!(
+            self.record.stage,
+            Stage::Restoring | Stage::FirstBoot | Stage::SetupAssistant
+        ) && let Some(progress) = self.record.last_progress()
+        {
+            return Ok(progress.clone());
+        }
         let mode = serial_mode_for(&self.record).ok_or_else(|| {
             Error::new(
                 ErrorCode::StageTransitionInvalid,
@@ -177,22 +272,109 @@ impl Orchestrator {
             )
         })?;
         let offset = self.current_log_offset()?;
-        let (progress, next_offset) = read_serial(&self.layout().serial_log(), offset, mode)?;
-        if next_offset == offset {
-            return Ok(self.record.last_progress().cloned().unwrap_or(progress));
+        let previous = self.record.last_progress().cloned();
+        let (progress, next_offset) =
+            read_serial_from(&self.layout().serial_log(), offset, mode, previous.as_ref())?;
+        let observed = self.serial_size()?;
+        let last_observed = self.observed_serial_size.unwrap_or(offset);
+        if observed < last_observed {
+            return Err(Error::new(
+                ErrorCode::SerialUnreadable,
+                "serial log became shorter than the previously observed size",
+            ));
         }
-        self.observe_serial(progress.clone(), next_offset, now)?;
-        Ok(progress)
+        self.observed_serial_size = Some(observed);
+        if observed > last_observed {
+            self.note_serial_growth(now.clone());
+        }
+        if next_offset == offset {
+            return Ok(previous.unwrap_or(progress));
+        }
+        self.apply_serial_progress(progress, next_offset, now)
+    }
+
+    /// 未完成行也表示串口仍有增长；仅记录字节活动，不推进完整行偏移，也不把
+    /// 任意分片当成能够延长看门狗的安装进展。
+    fn note_serial_growth(&mut self, now: Timestamp) {
+        match self.record.stage {
+            Stage::Restoring => {
+                if let Some(restore) = self.record.restore.as_mut() {
+                    restore.wrote_any = true;
+                    restore.last_serial_growth_at = now;
+                }
+            }
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                if let Some(post) = self.record.post_install.as_mut() {
+                    post.last_serial_growth_at = now;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 在确认进程已结束后只读最后的完整行和无换行尾行；由 `on_process_exit`
+    /// 统一合并，避免首帧提前改变阶段导致首次启动按设置助理退出结算。
+    pub fn read_serial_tail(&self) -> Result<(SerialProgress, u64)> {
+        let (mode, offset) = self.record.serial_attempt_cursor().ok_or_else(|| {
+            Error::new(
+                ErrorCode::StageTransitionInvalid,
+                format!("stage {} has no serial cursor", self.record.stage.as_str()),
+            )
+        })?;
+        read_serial_tail_from(
+            &self.layout().serial_log(),
+            offset,
+            mode,
+            self.record.last_progress(),
+        )
     }
 
     /// 合并外部已解析的串口进度，供模拟后端/测试使用。`next_offset` 必须来自
-    /// 同一份 serial.log，且不小于已记录偏移。
+    /// 同一份 serial.log，且不小于已记录偏移；无有意义变化时不追加事件或写盘。
     pub fn observe_serial(
         &mut self,
         progress: SerialProgress,
         next_offset: u64,
         now: Timestamp,
     ) -> Result<()> {
+        self.apply_serial_progress(progress, next_offset, now)
+            .map(|_| ())
+    }
+
+    /// 记录当前 QEMU 系统盘写入计数；只更新内存，下一次状态提交或退出时一并保存，
+    /// 避免每次 QMP 采样都写状态文件。重开后旧进程必须先对账，不能直接续用计数。
+    pub fn observe_disk_writes(&mut self, bytes: u64, now: Timestamp) {
+        self.record.observe_disk_writes(bytes, now);
+    }
+
+    /// 在退出结算前持久化首个监督故障，重开后仍可解释停止原因；已有根因优先。
+    pub fn record_supervision_fault(
+        &mut self,
+        diagnostic: Diagnostic,
+        now: Timestamp,
+    ) -> Result<()> {
+        if self.record.record_supervision_fault(diagnostic.clone()) {
+            let stage = self.record.stage;
+            self.commit_at(
+                &now,
+                "supervision_fault",
+                Some(stage),
+                Some(stage),
+                &diagnostic.message,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 应用串口观察并按需持久化：先合并到内存状态，再只在阶段、失败/完成证据
+    /// 或真实进度变化时提交状态与事件。普通遥测仍会推进内存偏移和串口活动时间，
+    /// 后续任何真实变化/退出提交都会一并落盘，且不丢失退出前证据。
+    fn apply_serial_progress(
+        &mut self,
+        progress: SerialProgress,
+        next_offset: u64,
+        now: Timestamp,
+    ) -> Result<SerialProgress> {
         let before = self.record.clone();
         if let Err(error) = self
             .record
@@ -201,23 +383,23 @@ impl Orchestrator {
             self.record = before;
             return Err(error);
         }
-        let from = before.stage;
-        let to = self.record.stage;
-        self.commit_at(
-            &now,
-            "serial_progress",
-            Some(from),
-            Some(to),
-            &format!(
+        let merged = self.record.last_progress().cloned().unwrap_or(progress);
+        let meaningful = serial_state_changed(&before, &self.record)
+            || progress_has_meaningful_change(before.last_progress(), &merged);
+        if meaningful {
+            let from = before.stage;
+            let to = self.record.stage;
+            let detail = format!(
                 "stage={} phase={} percent={} step={:?} failure={:?}",
                 to.as_str(),
-                progress.phase_key,
-                progress.percent,
-                progress.step,
-                progress.failure.as_ref().map(|failure| failure.kind)
-            ),
-        )?;
-        Ok(())
+                merged.phase_key,
+                merged.percent,
+                merged.step,
+                merged.failure.as_ref().map(|failure| failure.kind)
+            );
+            self.commit_at(&now, "serial_progress", Some(from), Some(to), &detail)?;
+        }
+        Ok(merged)
     }
 
     /// 处理 QEMU 退出并返回自动续接/重试/失败决策。
@@ -349,8 +531,8 @@ impl Orchestrator {
         }
     }
 
-    /// 提交当前内存状态并追加事件。提交失败时调用方应恢复旧快照；事件写入失败
-    /// 不影响已发布状态（诊断日志是辅助，不是业务真相）。
+    /// 提交当前内存状态并追加事件。提交失败时重新读盘并重置串口观察基线；事件
+    /// 写入失败不影响已发布状态（诊断日志是辅助，不是业务真相）。
     fn commit_at(
         &mut self,
         now: &Timestamp,
@@ -372,6 +554,7 @@ impl Orchestrator {
                 if let Ok(current) = self.store.load() {
                     self.record = current;
                 }
+                self.observed_serial_size = None;
                 Err(error)
             }
         }
@@ -385,5 +568,40 @@ impl Orchestrator {
     /// 当前阶段对应的串口解析模式；无串口阶段返回 None。
     pub fn serial_mode(&self) -> Option<SerialMode> {
         serial_mode_for(&self.record)
+    }
+}
+
+/// 判断状态机证据（而不只是串口字节）是否发生变化；用于避免普通遥测触发提交，
+/// 同时确保失败、完成、阶段推进和重试标记一定会落盘。
+fn serial_state_changed(before: &InstallRecord, after: &InstallRecord) -> bool {
+    if before.stage != after.stage
+        || before.last_error != after.last_error
+        || before.notices != after.notices
+    {
+        return true;
+    }
+    let restore_changed = match (&before.restore, &after.restore) {
+        (Some(before), Some(after)) => {
+            before.completion != after.completion
+                || before.retry_pending != after.retry_pending
+                || before.last_error != after.last_error
+                || before.user_stopped != after.user_stopped
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if restore_changed {
+        return true;
+    }
+    match (&before.post_install, &after.post_install) {
+        (Some(before), Some(after)) => {
+            before.stage != after.stage
+                || before.repair_restarted != after.repair_restarted
+                || before.retry_pending != after.retry_pending
+                || before.last_error != after.last_error
+                || before.user_stopped != after.user_stopped
+        }
+        (None, None) => false,
+        _ => true,
     }
 }

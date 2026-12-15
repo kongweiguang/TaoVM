@@ -23,10 +23,10 @@ use crate::prepare::PreparedInstall;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use taovm_console::{ConsoleHub, ConsoleOptions, ScreendumpLimits};
-use taovm_images::NoopProgress;
+use taovm_images::{NoopProgress, ProgressSink};
 use taovm_restore::command::LaunchPhase;
 use taovm_restore::layout::RecoveryLayout;
-use taovm_restore::serial::{SerialProgress, read_serial};
+use taovm_restore::serial::SerialProgress;
 use taovm_restore::state::{ExitDecision, LaunchAck, NextAction, Stage, serial_mode_for};
 use taovm_restore::time::Timestamp;
 use taovm_restore::{Diagnostic, ErrorCode};
@@ -176,8 +176,8 @@ pub fn run_phase(
     )
 }
 
-/// 带可选控制台的阶段监督。控制台只借用 `driver` 已建立的唯一 QMP 通道；
-/// 本函数不会启动第二个进程，也不会在界面关闭时停止虚拟机。
+/// 保留原有带控制台的入口和签名；未提供介质观察者时使用空接收器，取消仍有效。
+/// 控制台只借用 `driver` 已建立的唯一 QMP 通道。
 #[allow(clippy::too_many_arguments)]
 pub fn run_phase_with_console(
     prepared: &mut PreparedInstall,
@@ -190,6 +190,35 @@ pub fn run_phase_with_console(
     settings: &SupervisorSettings,
     console: Option<&ConsoleHub>,
 ) -> Result<PhaseOutcome> {
+    run_phase_with_console_and_media_progress(
+        prepared,
+        phase,
+        retry,
+        planner,
+        driver,
+        cancel,
+        progress,
+        settings,
+        console,
+        &mut NoopProgress,
+    )
+}
+
+/// 介质摘要进度与串口进度分开传递，避免把文件读取伪装成来宾安装进度。
+/// 旧入口仍使用空接收器，取消始终由同一个安装令牌驱动。
+#[allow(clippy::too_many_arguments)]
+pub fn run_phase_with_console_and_media_progress(
+    prepared: &mut PreparedInstall,
+    phase: LaunchPhase,
+    retry: Option<&crate::authorization::RetryAuthorization>,
+    planner: &mut dyn BootPlanner,
+    driver: &mut dyn MachineDriver,
+    cancel: &InstallCancelToken,
+    progress: &mut dyn FnMut(&SerialProgress),
+    settings: &SupervisorSettings,
+    console: Option<&ConsoleHub>,
+    media_progress: &mut dyn ProgressSink,
+) -> Result<PhaseOutcome> {
     prepared.ensure_authorized_for_phase(phase)?;
     ensure_next_action_matches(prepared, phase, retry)?;
     prepared.ensure_launch_host()?;
@@ -198,6 +227,33 @@ pub fn run_phase_with_console(
     // Launching，状态就代表“可能已写盘”；而预留活到本阶段结束，安装路径与正常
     // 运行路径因此共用同一个端口空间。安装器阶段不转发，租约为空。
     let port_lease = prepared.reserve_forward_ports(phase)?;
+    if phase != LaunchPhase::Restore {
+        let media = prepared.media_receipt().ok_or_else(|| {
+            blocked(
+                ErrorCode::MediaReceiptMissing,
+                "missing media receipt",
+                "inspect recovery state",
+            )
+        })?;
+        crate::boot_efi::ensure_boot_efi(
+            prepared.layout(),
+            prepared.record(),
+            media,
+            prepared.trusted_runtime(),
+            cancel,
+        )?;
+    }
+    // 暂存卷必须在所有权门禁之后创建，并持续到本次子进程确认退出。
+    let mut boot_stage = if phase == LaunchPhase::Restore {
+        None
+    } else {
+        Some(crate::boot_stage::BootStage::create(
+            prepared.layout(),
+            prepared.record(),
+            prepared.trusted_runtime(),
+            cancel,
+        )?)
+    };
     prepared.set_observed_phase(match phase {
         LaunchPhase::Restore => crate::ObservedPhase::Restore,
         LaunchPhase::FirstBoot => crate::ObservedPhase::FirstBoot,
@@ -205,11 +261,14 @@ pub fn run_phase_with_console(
     });
 
     let started = Instant::now();
-    let spec = prepared.orchestrator_mut().begin_launch_with(
+    let start_wall = Timestamp::now();
+    let space_policy = prepared.launch_space_policy();
+    let spec = prepared.orchestrator_mut().begin_launch_with_space(
         phase,
-        Timestamp::now(),
+        start_wall.clone(),
         &cancel.images(),
-        &mut NoopProgress,
+        media_progress,
+        &space_policy,
     )?;
     let attempt = spec.attempt;
 
@@ -219,9 +278,31 @@ pub fn run_phase_with_console(
     if let Err(error) = ensure_uefi_vars(prepared) {
         return Err(abort_launch_error(prepared, error));
     }
+    if phase != LaunchPhase::Restore
+        && let Err(error) = crate::boot_efi::verify_boot_efi(
+            prepared.layout(),
+            prepared.record(),
+            prepared.trusted_runtime(),
+            cancel,
+        )
+    {
+        return Err(abort_launch_error(prepared, error));
+    }
+    if let Some(stage) = &boot_stage
+        && let Err(error) = stage.verify(cancel)
+    {
+        return Err(abort_launch_error(prepared, error));
+    }
 
     // boot-plan 失败时状态仍是 Launching；必须先写回一次进程退出，避免状态卡住。
-    let raw = match planner.plan(&spec.boot_plan_command, &spec.boot_plan_expectation, cancel) {
+    let command = match &boot_stage {
+        Some(stage) => match stage.command(&spec.boot_plan_command) {
+            Ok(command) => command,
+            Err(error) => return Err(abort_launch_error(prepared, error)),
+        },
+        None => spec.boot_plan_command.clone(),
+    };
+    let raw = match planner.plan(&command, &spec.boot_plan_expectation, cancel) {
         Ok(raw) => raw,
         Err(error) => return Err(abort_launch_error(prepared, error)),
     };
@@ -233,9 +314,16 @@ pub fn run_phase_with_console(
             && facts.whpx_partition_passed == Some(true)
             && facts.whpx_partition_released
     });
+    let plan_record = match &boot_stage {
+        Some(stage) => match stage.plan_record(prepared.record()) {
+            Ok(record) => record,
+            Err(error) => return Err(abort_launch_error(prepared, error)),
+        },
+        None => prepared.record().clone(),
+    };
     let plan = match finalize_boot_plan(
         prepared.layout(),
-        prepared.record(),
+        &plan_record,
         phase,
         raw,
         &prepared.trusted_runtime().root,
@@ -251,6 +339,22 @@ pub fn run_phase_with_console(
     if let Err(error) = ensure_uefi_vars(prepared) {
         return Err(abort_launch_error(prepared, error));
     }
+    if phase != LaunchPhase::Restore
+        && let Err(error) = crate::boot_efi::verify_boot_efi(
+            prepared.layout(),
+            prepared.record(),
+            prepared.trusted_runtime(),
+            cancel,
+        )
+    {
+        return Err(abort_launch_error(prepared, error));
+    }
+    if let Some(stage) = &mut boot_stage {
+        if let Err(error) = stage.verify(cancel) {
+            return Err(abort_launch_error(prepared, error));
+        }
+        stage.retain_until_reclaimed();
+    }
 
     let spawn = match driver.spawn(&plan, &spec, cancel) {
         Ok(spawn) => spawn,
@@ -259,12 +363,12 @@ pub fn run_phase_with_console(
     let ack = LaunchAck {
         permit_id: spec.permit.id,
         pid: spawn.pid,
-        started_at: Timestamp::now(),
+        started_at: monotonic_timestamp(&start_wall, started.elapsed()),
         qemu_args_sha256: spawn.args_sha256.clone(),
         qmp_socket: spawn.qmp_socket.clone(),
         // 记录 PID 的启动时间；读取失败保持 None，之后对账会把它当成“无法证明”
         // 而不是“已退出”或“仍可启动”。
-        process_start_time: taovm_stambha::process::ProcessIdentity::capture(spawn.pid).start_time,
+        process_start_time: driver.process_start_time(spawn.pid),
         // 记录本次真正写入 argv 的转发规则：重开之后可以用它回答“运行中的会话
         // 开过哪些转发”，而不是拿新配置反推。安装器阶段始终为空。
         port_forwards: if taovm_restore::network::NetworkPlan::forwards_in_phase(phase) {
@@ -292,7 +396,9 @@ pub fn run_phase_with_console(
     let mut last_progress = baseline_progress(prepared);
     let mut poll_count = 0u64;
     let mut waiting_reported = false;
-    let mut stop_reason: String;
+    let mut waiting_reason: Option<String> = None;
+    let mut ready_reported = false;
+    let mut stop_reason = String::new();
     let mut fault: Option<Diagnostic> = None;
     let mut exit: Option<taovm_stambha::process::ExitInfo> = None;
     let mut final_serial_offset: Option<u64> = None;
@@ -302,9 +408,12 @@ pub fn run_phase_with_console(
     // 返回。不能留下 Launching/Running 的假运行态。
     if let Err(error) = driver.handshake(cancel) {
         if cancel.is_cancelled() {
-            prepared
+            if let Err(stop_error) = prepared
                 .orchestrator_mut()
-                .mark_user_stopped(Timestamp::now())?;
+                .mark_user_stopped(monotonic_timestamp(&start_wall, started.elapsed()))
+            {
+                fault.get_or_insert(stop_error.diagnostic);
+            }
             stop_reason = "user_cancelled".to_owned();
         } else {
             fault = Some(error.diagnostic.clone());
@@ -324,9 +433,12 @@ pub fn run_phase_with_console(
         }
         loop {
             if cancel.is_cancelled() {
-                prepared
+                if let Err(error) = prepared
                     .orchestrator_mut()
-                    .mark_user_stopped(Timestamp::now())?;
+                    .mark_user_stopped(monotonic_timestamp(&start_wall, started.elapsed()))
+                {
+                    fault.get_or_insert(error.diagnostic);
+                }
                 stop_reason = "user_cancelled".to_owned();
                 break;
             }
@@ -335,21 +447,25 @@ pub fn run_phase_with_console(
             // 通道失败只记录到门面，真正停止仍由下面的 P09 路径决定。
             serve_console(driver, console);
 
-            let maybe_exit = driver.try_wait()?;
+            let maybe_exit = match driver.try_wait() {
+                Ok(maybe_exit) => maybe_exit,
+                Err(error) => {
+                    fault.get_or_insert(error.diagnostic);
+                    stop_reason = "process_probe_failed".to_owned();
+                    break;
+                }
+            };
             if let Some(exit_info) = maybe_exit {
                 // 关键顺序：进程退出时先“只读”新增串口，再让 on_process_exit 统一
-                // 合并。若先 poll_serial，帧就绪会把阶段从 FirstBoot 改成
-                // SetupAssistant，退出决策就会误用后一个阶段的语义。
+                // 合并。终态也允许只读尾读；尾读错误不能阻止退出结算。
                 match read_new_serial(prepared) {
                     Ok((serial, next_offset)) => {
-                        progress(&serial);
+                        emit_serial_progress(progress, &serial, waiting_reason.as_deref());
                         last_progress = serial;
                         final_serial_offset = Some(next_offset);
                     }
                     Err(error) => {
-                        fault = Some(error.diagnostic.clone());
-                        stop_reason = "serial_unreadable".to_owned();
-                        break;
+                        fault.get_or_insert(error.diagnostic);
                     }
                 }
                 exit = Some(exit_info);
@@ -357,79 +473,162 @@ pub fn run_phase_with_console(
                 break;
             }
 
-            match prepared.orchestrator_mut().poll_serial(Timestamp::now()) {
-                Ok(serial) => {
-                    progress(&serial);
-                    last_progress = serial;
-                }
-                Err(error) => {
-                    fault = Some(error.diagnostic.clone());
-                    stop_reason = "serial_unreadable".to_owned();
-                    break;
-                }
-            }
+            poll_count = poll_count.saturating_add(1);
+            let sample_qmp = settings.qmp_status_every > 0
+                && poll_count.is_multiple_of(u64::from(settings.qmp_status_every));
 
-            if let Some(diagnostic) = prepared
-                .orchestrator_mut()
-                .evaluate_timers(Timestamp::now())
-            {
-                fault = Some(diagnostic);
-                stop_reason = "timer_expired".to_owned();
+            let current_stage = prepared.record().stage;
+            if matches!(current_stage, Stage::Failed | Stage::Blocked) {
+                // 终态已经由串口或状态机确定；立即停止子进程并进入统一退出结算，
+                // 不再调用 poll_serial/current_serial_offset 把“无活动串口阶段”
+                // 误报成新的串口故障。
+                stop_reason.clear();
                 break;
             }
-
-            match prepared.orchestrator_mut().next_action()? {
-                NextAction::Stop { reason, diagnostic } => {
-                    fault = Some(diagnostic);
-                    stop_reason = reason;
-                    break;
-                }
-                NextAction::WaitingForUser { reason } if !waiting_reported => {
-                    // Setup Assistant 首帧已出现。保持 QEMU 运行，让用户通过桌面
-                    // 窗口完成设置；任务卡必须显示“等待用户”并允许停止。
-                    if let Some(hub) = console {
-                        hub.set_phase("设置助理（等待用户）");
-                        hub.note("设置助理已出现；完成初始化后停止任务即可保留已安装系统盘");
-                    }
-                    let mut waiting = last_progress.clone();
-                    waiting.phase_key = "waiting_for_user".to_owned();
-                    waiting.step = Some(reason);
-                    progress(&waiting);
-                    waiting_reported = true;
-                }
-                NextAction::WaitingForUser { .. } => {}
-                NextAction::Done { stage } if stage.is_terminal_success() => {
-                    // 串口已经看到桌面/登录。不要在这里 stop：桌面窗口仍要可用，
-                    // 用户明确停止后由 P09 按句柄回收并写回进程退出。
+            let terminal_ready = current_stage == Stage::Ready;
+            if terminal_ready {
+                if !ready_reported {
                     if let Some(hub) = console {
                         hub.set_phase("已就绪（虚拟机仍在运行）");
                         hub.note("系统已到达就绪；关闭桌面窗口不会停止虚拟机，停止任务才回收进程");
                     }
+                    ready_reported = true;
                 }
-                _ => {}
+            } else {
+                match prepared
+                    .orchestrator_mut()
+                    .poll_serial(monotonic_timestamp(&start_wall, started.elapsed()))
+                {
+                    Ok(serial) => {
+                        emit_serial_progress(progress, &serial, waiting_reason.as_deref());
+                        if serial.desktop_or_login_ready || serial.failure.is_some() {
+                            waiting_reason = None;
+                        }
+                        last_progress = serial;
+                        if matches!(prepared.record().stage, Stage::Failed | Stage::Blocked) {
+                            // 串口刚推进到失败/阻断终态：原失败证据已持久化，
+                            // 直接停止子进程并按终态结算，不产生伪串口故障。
+                            stop_reason.clear();
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if matches!(
+                            prepared.record().stage,
+                            Stage::Failed | Stage::Blocked | Stage::Ready
+                        ) {
+                            stop_reason.clear();
+                        } else {
+                            fault.get_or_insert(error.diagnostic);
+                            stop_reason = "serial_unreadable".to_owned();
+                        }
+                        break;
+                    }
+                }
+
+                // 先采样系统盘再判超时，避免恰好到期时漏掉本轮有效写入。
+                if sample_qmp {
+                    match driver.query_guest_disk_written() {
+                        Ok(Some(bytes)) => prepared.orchestrator_mut().observe_disk_writes(
+                            bytes,
+                            monotonic_timestamp(&start_wall, started.elapsed()),
+                        ),
+                        Ok(None) => {}
+                        Err(error) => {
+                            fault.get_or_insert(error.diagnostic);
+                            stop_reason = "qmp_blockstats_failed".to_owned();
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(diagnostic) = prepared
+                    .orchestrator_mut()
+                    .evaluate_timers(monotonic_timestamp(&start_wall, started.elapsed()))
+                {
+                    fault.get_or_insert(diagnostic);
+                    stop_reason = "timer_expired".to_owned();
+                    break;
+                }
+
+                match prepared.orchestrator_mut().next_action() {
+                    Ok(NextAction::Stop { reason, diagnostic }) => {
+                        fault.get_or_insert(diagnostic);
+                        stop_reason = reason;
+                        break;
+                    }
+                    Ok(NextAction::WaitingForUser { reason }) if !waiting_reported => {
+                        // Setup Assistant 首帧已出现。保持 QEMU 运行，让用户通过桌面
+                        // 窗口完成设置；根据状态机动作在回调中维持等待文案，
+                        // 不把展示用文案伪装成串口日志写入状态。
+                        if let Some(hub) = console {
+                            hub.set_phase("设置助理（等待用户）");
+                            hub.note("设置助理已出现；完成初始化后停止任务即可保留已安装系统盘");
+                        }
+                        let mut waiting = last_progress.clone();
+                        waiting.phase_key = "waiting_for_user".to_owned();
+                        waiting.step = Some(reason.clone());
+                        progress(&waiting);
+                        last_progress = waiting;
+                        waiting_reason = Some(reason);
+                        waiting_reported = true;
+                    }
+                    Ok(NextAction::WaitingForUser { .. }) => {}
+                    Ok(NextAction::Done { stage }) if stage.is_terminal_success() => {
+                        // 串口已经看到桌面/登录。不要在这里 stop：桌面窗口仍要可用，
+                        // 用户明确停止后由 P09 按句柄回收并写回进程退出。
+                        if let Some(hub) = console {
+                            hub.set_phase("已就绪（虚拟机仍在运行）");
+                            hub.note(
+                                "系统已到达就绪；关闭桌面窗口不会停止虚拟机，停止任务才回收进程",
+                            );
+                        }
+                        ready_reported = true;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        fault.get_or_insert(error.diagnostic);
+                        stop_reason = "state_unreadable".to_owned();
+                        break;
+                    }
+                }
             }
 
-            poll_count = poll_count.saturating_add(1);
-            if settings.qmp_status_every > 0
-                && poll_count.is_multiple_of(u64::from(settings.qmp_status_every))
-            {
+            if sample_qmp {
                 match driver.query_status() {
                     Ok(_status) => qmp_status_queries = qmp_status_queries.saturating_add(1),
                     Err(error) => {
                         // 用户取消同时让 QMP 返回错误时，按用户意图记录 Stopped；
                         // 不要把取消包装成 QMP 故障或重试。
                         if cancel.is_cancelled() {
-                            prepared
-                                .orchestrator_mut()
-                                .mark_user_stopped(Timestamp::now())?;
+                            if let Err(stop_error) =
+                                prepared
+                                    .orchestrator_mut()
+                                    .mark_user_stopped(monotonic_timestamp(
+                                        &start_wall,
+                                        started.elapsed(),
+                                    ))
+                            {
+                                fault.get_or_insert(stop_error.diagnostic);
+                            }
                             stop_reason = "user_cancelled".to_owned();
-                        } else if let Some(exit_info) = driver.try_wait()? {
-                            exit = Some(exit_info);
-                            fault = Some(error.diagnostic.clone());
-                            stop_reason = "qmp_lost_after_exit".to_owned();
                         } else {
-                            fault = Some(error.diagnostic.clone());
-                            stop_reason = "qmp_lost".to_owned();
+                            let qmp_diagnostic = error.diagnostic;
+                            match driver.try_wait() {
+                                Ok(Some(exit_info)) => {
+                                    exit = Some(exit_info);
+                                    fault.get_or_insert(qmp_diagnostic);
+                                    stop_reason = "qmp_lost_after_exit".to_owned();
+                                }
+                                Ok(None) => {
+                                    fault.get_or_insert(qmp_diagnostic);
+                                    stop_reason = "qmp_lost".to_owned();
+                                }
+                                Err(_) => {
+                                    fault.get_or_insert(qmp_diagnostic);
+                                    stop_reason = "process_probe_failed".to_owned();
+                                }
+                            }
                         }
                         break;
                     }
@@ -454,6 +653,11 @@ pub fn run_phase_with_console(
             return Err(error);
         }
     };
+    if stop.exit.is_some()
+        && let Some(stage) = &mut boot_stage
+    {
+        stage.reclaimed();
+    }
     console_guard.finish("QEMU 已停止");
     let qmp_events = driver.qmp_events();
     if exit.is_none() {
@@ -468,27 +672,64 @@ pub fn run_phase_with_console(
     }
 
     // 最后一次串口扫描必须发生在 on_process_exit 之前，避免丢掉退出前写入的
-    // 完成/桌面标记。进程退出路径已经用只读扫描拿到 next_offset，不能再提交一次。
+    // 完成/桌面标记。即使已是终态，也要扫描停止期间写入的尾部证据；
+    // 尾读失败不能跳过退出结算或覆盖已保存的原始失败。
+    if final_serial_offset.is_none() {
+        match read_new_serial(prepared) {
+            Ok((serial, offset)) => {
+                emit_serial_progress(progress, &serial, waiting_reason.as_deref());
+                last_progress = serial;
+                final_serial_offset = Some(offset);
+            }
+            Err(error) => {
+                if fault.is_none() && prepared.record().last_error.is_none() {
+                    fault = Some(error.diagnostic);
+                }
+            }
+        }
+    }
     let serial_bytes = if let Some(offset) = final_serial_offset {
         offset
     } else {
-        if let Ok(serial) = prepared.orchestrator_mut().poll_serial(Timestamp::now()) {
-            progress(&serial);
-            last_progress = serial;
-        }
-        // 日志被截断/轮转时 on_process_exit 不能收到倒退的偏移；使用已记录偏移
-        // 作为下界，把“无法读取新字节”保留为 fault，而不是让状态卡在 Running。
-        let observed = prepared.orchestrator_mut().serial_size()?;
-        let recorded = current_serial_offset(prepared)?;
+        let observed = match prepared.orchestrator_mut().serial_size() {
+            Ok(observed) => observed,
+            Err(error) => {
+                if fault.is_none() && prepared.record().last_error.is_none() {
+                    fault = Some(error.diagnostic);
+                }
+                0
+            }
+        };
+        let recorded = match current_serial_offset(prepared) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                if fault.is_none() && prepared.record().last_error.is_none() {
+                    fault = Some(error.diagnostic);
+                }
+                observed
+            }
+        };
+        // 日志被截断/轮转时 on_process_exit 不能收到倒退的偏移；使用已记录
+        // 偏移作为下界，把“无法读取新字节”保留为附加 fault 而不是卡在 Running。
         observed.max(recorded)
     };
     let exit_code = exit.as_ref().and_then(|info| info.code);
+    let fault_commit = if let Some(diagnostic) = &fault {
+        prepared.orchestrator_mut().record_supervision_fault(
+            diagnostic.clone(),
+            monotonic_timestamp(&start_wall, started.elapsed()),
+        )
+    } else {
+        Ok(())
+    };
     let decision = prepared.orchestrator_mut().on_process_exit(
         exit_code,
         &last_progress,
         serial_bytes,
-        Timestamp::now(),
+        monotonic_timestamp(&start_wall, started.elapsed()),
     )?;
+    // 即使诊断提交失败也先尝试写回进程已退出，避免留下假的 Running 状态。
+    fault_commit?;
 
     let report = PhaseReport {
         phase,
@@ -513,6 +754,13 @@ pub fn run_phase_with_console(
         report,
         fault,
     })
+}
+
+/// 活动监督使用单调时钟推导时间戳，防止系统时钟回拨使超时无限延后；
+/// 基准仍保留 UTC 形式，以便记录与既有状态格式兼容。
+fn monotonic_timestamp(base: &Timestamp, elapsed: Duration) -> Timestamp {
+    let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+    Timestamp::from_unix_ms(base.unix_ms.saturating_add(elapsed_ms))
 }
 
 /// 把控制台会话接到当前阶段。只借用驱动已建立的 QMP 通道；目录必须位于
@@ -883,7 +1131,7 @@ pub fn drive_with_defaults(
     drive_with_defaults_and_console(prepared, retry, cancel, progress, settings, None)
 }
 
-/// 带控制台的生产入口：真实驱动、唯一 QMP 通道、同样的阶段门禁。
+/// 保留原有带控制台的生产入口；调用方无需进度时复用相同的阶段门禁。
 pub fn drive_with_defaults_and_console(
     prepared: &mut PreparedInstall,
     retry: Option<&crate::authorization::RetryAuthorization>,
@@ -891,6 +1139,28 @@ pub fn drive_with_defaults_and_console(
     progress: &mut dyn FnMut(&SerialProgress),
     settings: &SupervisorSettings,
     console: Option<&ConsoleHub>,
+) -> Result<DriveReport> {
+    drive_with_defaults_console_and_media_progress(
+        prepared,
+        retry,
+        cancel,
+        progress,
+        settings,
+        console,
+        &mut NoopProgress,
+    )
+}
+
+/// 生产执行额外暴露介质摘要进度，让上层显示真实字节数并能及时响应取消。
+#[allow(clippy::too_many_arguments)]
+pub fn drive_with_defaults_console_and_media_progress(
+    prepared: &mut PreparedInstall,
+    retry: Option<&crate::authorization::RetryAuthorization>,
+    cancel: &InstallCancelToken,
+    progress: &mut dyn FnMut(&SerialProgress),
+    settings: &SupervisorSettings,
+    console: Option<&ConsoleHub>,
+    media_progress: &mut dyn ProgressSink,
 ) -> Result<DriveReport> {
     let mut planner = crate::plan::RealBootPlanner::new(prepared.trusted_runtime().root.clone())?;
     let layout = prepared.layout().clone();
@@ -907,7 +1177,7 @@ pub fn drive_with_defaults_and_console(
             trusted_manifest.clone(),
         )?) as Box<dyn MachineDriver>)
     };
-    drive_until_settled_with_console(
+    drive_until_settled_console_and_media_progress(
         prepared,
         retry,
         &mut planner,
@@ -916,6 +1186,7 @@ pub fn drive_with_defaults_and_console(
         progress,
         settings,
         console,
+        media_progress,
     )
 }
 
@@ -942,8 +1213,8 @@ pub fn drive_until_settled(
     )
 }
 
-/// 自动衔接恢复 → 首次启动 → 设置助理，并把同一个控制台门面传给每个阶段。
-/// 每个阶段结束会关闭该阶段会话；下一阶段建立新代次，旧帧与旧坐标不会复用。
+/// 保留原有自动衔接接口；每阶段共用控制台门面并在结束时关闭对应会话，
+/// 未提供介质观察者不改变取消与门禁。
 #[allow(clippy::too_many_arguments)]
 pub fn drive_until_settled_with_console(
     prepared: &mut PreparedInstall,
@@ -954,6 +1225,32 @@ pub fn drive_until_settled_with_console(
     progress: &mut dyn FnMut(&SerialProgress),
     settings: &SupervisorSettings,
     console: Option<&ConsoleHub>,
+) -> Result<DriveReport> {
+    drive_until_settled_console_and_media_progress(
+        prepared,
+        retry,
+        planner,
+        make_driver,
+        cancel,
+        progress,
+        settings,
+        console,
+        &mut NoopProgress,
+    )
+}
+
+/// 所有阶段共用介质进度接收器，但每个阶段仍独立校验、核算与提交许可。
+#[allow(clippy::too_many_arguments)]
+pub fn drive_until_settled_console_and_media_progress(
+    prepared: &mut PreparedInstall,
+    retry: Option<&crate::authorization::RetryAuthorization>,
+    planner: &mut dyn BootPlanner,
+    make_driver: &mut dyn FnMut(LaunchPhase) -> Result<Box<dyn MachineDriver>>,
+    cancel: &InstallCancelToken,
+    progress: &mut dyn FnMut(&SerialProgress),
+    settings: &SupervisorSettings,
+    console: Option<&ConsoleHub>,
+    media_progress: &mut dyn ProgressSink,
 ) -> Result<DriveReport> {
     let mut phases = Vec::new();
     let mut decisions = Vec::new();
@@ -994,7 +1291,7 @@ pub fn drive_until_settled_with_console(
             });
         }
         let mut driver = make_driver(phase)?;
-        let outcome = run_phase_with_console(
+        let outcome = run_phase_with_console_and_media_progress(
             prepared,
             phase,
             retry,
@@ -1004,6 +1301,7 @@ pub fn drive_until_settled_with_console(
             progress,
             settings,
             console,
+            media_progress,
         )?;
         phases.push(outcome.report);
         decisions.push(outcome.decision.clone());
@@ -1077,8 +1375,7 @@ fn stop_driver(driver: &mut dyn MachineDriver, cancel: &InstallCancelToken) -> R
 /// 只用于尚未 spawn 或已按句柄回收的路径；失败时返回原始错误，调用方需对账。
 fn abort_launch(prepared: &mut PreparedInstall) -> Result<ExitDecision> {
     let now = Timestamp::now();
-    let progress = prepared.orchestrator_mut().poll_serial(now.clone())?;
-    let serial_bytes = prepared.orchestrator_mut().serial_size()?;
+    let (progress, serial_bytes) = prepared.orchestrator_mut().read_serial_tail()?;
     prepared
         .orchestrator_mut()
         .on_process_exit(None, &progress, serial_bytes, now)
@@ -1109,7 +1406,18 @@ fn ensure_next_action_matches(
     let is_retry = matches!(
         &action,
         NextAction::RetryRestore | NextAction::RetryFirstBoot | NextAction::RetrySetupAssistant
-    );
+    ) || match phase {
+        LaunchPhase::Restore => prepared
+            .record()
+            .restore
+            .as_ref()
+            .is_some_and(|value| value.attempt > 0),
+        LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => prepared
+            .record()
+            .post_install
+            .as_ref()
+            .is_some_and(|value| value.attempt > 0),
+    };
     if is_retry {
         let grant = retry.ok_or_else(|| {
             blocked(
@@ -1187,46 +1495,50 @@ pub(crate) fn qemu_share_dir_for(runtime_root: &Path) -> Result<Option<std::path
 }
 
 /// 只读扫描当前阶段的新增串口，不提交状态。用于“进程已退出”的分支，保证
-/// `on_process_exit` 仍按退出前的阶段解释证据。
-fn read_new_serial(prepared: &PreparedInstall) -> Result<(SerialProgress, u64)> {
-    let record = prepared.record();
-    let mode = serial_mode_for(record).ok_or_else(|| {
-        blocked(
-            ErrorCode::StageTransitionInvalid,
-            format!("stage {} has no serial mode", record.stage.as_str()),
-            "inspect the state machine; do not invent serial evidence",
-        )
-    })?;
-    let offset = current_serial_offset(prepared)?;
-    read_serial(&prepared.layout().serial_log(), offset, mode)
+/// `on_process_exit` 仍按退出前的阶段解释证据；以已持久化进度为基线，避免退出
+/// 前没有新字节或只有普通遥测时把最后阶段/百分比覆盖成默认 booting。
+fn read_new_serial(prepared: &mut PreparedInstall) -> Result<(SerialProgress, u64)> {
+    prepared.orchestrator_mut().read_serial_tail()
+}
+
+/// 将监督进度转发给调用方：等待设置助理期间保持 waiting_for_user 展示键与
+/// 原因，后续普通轮询不得把它覆盖成普通阶段进度；真正就绪或失败后交回真实进度。
+fn emit_serial_progress(
+    callback: &mut dyn FnMut(&SerialProgress),
+    serial: &SerialProgress,
+    waiting_reason: Option<&str>,
+) {
+    if let Some(reason) = waiting_reason
+        && !serial.desktop_or_login_ready
+        && serial.failure.is_none()
+    {
+        let mut waiting = serial.clone();
+        waiting.phase_key = "waiting_for_user".to_owned();
+        waiting.step = Some(reason.to_owned());
+        callback(&waiting);
+        return;
+    }
+    callback(serial);
 }
 
 /// 读取已持久化的串口偏移，供只读扫描与“日志截断后仍写回 Exit”使用。
+/// 终态仍从产生该终态的最后尝试取偏移，所以清理阶段不再报 stage has no serial offset。
 fn current_serial_offset(prepared: &PreparedInstall) -> Result<u64> {
     let record = prepared.record();
+    if let Some((_, offset)) = record.serial_attempt_cursor() {
+        return Ok(offset);
+    }
     match record.stage {
-        Stage::Restoring => record
-            .restore
-            .as_ref()
-            .map(|restore| restore.log_offset)
-            .ok_or_else(|| {
-                blocked(
-                    ErrorCode::StateCorrupt,
-                    "restoring stage has no restore attempt",
-                    "inspect the recovery; do not reset offsets",
-                )
-            }),
-        Stage::FirstBoot | Stage::SetupAssistant => record
-            .post_install
-            .as_ref()
-            .map(|post| post.log_offset)
-            .ok_or_else(|| {
-                blocked(
-                    ErrorCode::StateCorrupt,
-                    "post-install stage has no state",
-                    "inspect the recovery; do not reset offsets",
-                )
-            }),
+        Stage::Restoring => Err(blocked(
+            ErrorCode::StateCorrupt,
+            "restoring stage has no restore attempt",
+            "inspect the recovery; do not reset offsets",
+        )),
+        Stage::FirstBoot | Stage::SetupAssistant => Err(blocked(
+            ErrorCode::StateCorrupt,
+            "post-install stage has no state",
+            "inspect the recovery; do not reset offsets",
+        )),
         _ => Err(blocked(
             ErrorCode::StageTransitionInvalid,
             "stage has no serial offset",
@@ -1235,20 +1547,38 @@ fn current_serial_offset(prepared: &PreparedInstall) -> Result<u64> {
     }
 }
 
-/// 当前阶段的初始串口进度；用于没有新字节时的稳定基线。
+/// 当前阶段的初始串口进度；用于没有新字节时的稳定基线。阶段/重试启动时
+/// `begin_launch` 已清空旧进度，因此这里只会延续同一阶段已确认的累计证据。
 fn baseline_progress(prepared: &PreparedInstall) -> SerialProgress {
-    serial_mode_for(prepared.record())
-        .map(SerialProgress::new)
-        .unwrap_or_else(|| {
-            SerialProgress::new(taovm_restore::serial::SerialMode::Restore {
-                development_restore: prepared.record().resources.development_restore,
-            })
-        })
+    let record = prepared.record();
+    let mode = serial_mode_for(record)
+        .or_else(|| record.serial_attempt_cursor().map(|(mode, _)| mode))
+        .unwrap_or(taovm_restore::serial::SerialMode::Restore {
+            development_restore: record.resources.development_restore,
+        });
+    record
+        .last_progress()
+        .cloned()
+        .unwrap_or_else(|| SerialProgress::new(mode))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 监督的时间只随单调耗时前进，不受期间系统时间调整影响。
+    #[test]
+    fn p09_watchdog_uses_elapsed_time_from_fixed_origin() {
+        let origin = Timestamp::from_unix_ms(1_000_000);
+        assert_eq!(
+            monotonic_timestamp(&origin, Duration::from_secs(30)).unix_ms,
+            1_030_000
+        );
+        assert_eq!(
+            monotonic_timestamp(&origin, Duration::from_secs(60)).unix_ms,
+            1_060_000
+        );
+    }
 
     /// 监督默认轮询不应为零，否则会在状态机无进展时空转。
     #[test]

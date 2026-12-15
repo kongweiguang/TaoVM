@@ -178,11 +178,111 @@ impl RestoreInstallProgress {
         self
     }
 
-    /// 串口百分比与步骤；percent 由 P09 串口解析给出，不自行估算。
+    /// 串口百分比与步骤；percent 由 P09 串口解析给出，不自行估算。负值表示
+    /// 尚无可靠百分比，必须保留为 None，不能 clamp 成假 0%；只有真实 0..=100
+    /// 数值才显示，超过 100 才截到 100。空步骤不保留。
     pub fn with_serial(mut self, percent: i32, step: Option<String>) -> Self {
-        self.percent = Some(percent.clamp(0, 100) as u8);
-        self.step = step;
+        self.percent = (percent >= 0).then(|| percent.min(100) as u8);
+        self.step = step.filter(|step| !step.trim().is_empty());
         self
+    }
+
+    /// 把上游串口步骤标识映射为简短中文；遇到尚未收录的新步骤返回 None，
+    /// 调用方必须回退到阶段文字/通用说明，而不是崩溃、猜进度或显示原始日志。
+    pub fn serial_step_label(step: &str) -> Option<&'static str> {
+        let normalized = step
+            .trim()
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_");
+        if normalized.is_empty() {
+            return None;
+        }
+        if normalized.starts_with("prepare_for_system_image") {
+            Some("正在准备系统镜像写入")
+        } else if normalized.starts_with("init_gigalocker") {
+            Some("正在初始化系统盘加密卷")
+        } else if normalized.starts_with("init_permanent_update_volume") {
+            Some("正在初始化永久更新卷")
+        } else if normalized.starts_with("format_")
+            || normalized.starts_with("clean_")
+            || normalized.starts_with("clear_")
+            || normalized.starts_with("create_filesystem_partitions")
+            || normalized.starts_with("mount_system_partition")
+            || normalized.starts_with("unmount_unconditionally")
+            || normalized.starts_with("fsck_filesystems")
+            || normalized.starts_with("preload_keys_for_fsck")
+            || normalized.starts_with("reload_filesystem_partitions")
+            || normalized.starts_with("find_volumes_after_format")
+            || normalized.starts_with("mount_filesystem")
+        {
+            Some("正在分区并格式化虚拟系统盘")
+        } else if normalized.starts_with("fdr_recover") {
+            Some("正在通过 FDR 恢复设备固件")
+        } else if normalized.starts_with("restore_system_image") {
+            Some("正在写入 macOS 系统镜像")
+        } else if normalized.starts_with("load_sep_os") {
+            Some("正在加载 SEP 安全系统")
+        } else if normalized.starts_with("read_persistent_files")
+            || normalized.starts_with("write_persistent_files")
+        {
+            Some("正在处理系统持久文件")
+        } else if normalized.starts_with("create_protected_filesystems")
+            || normalized.starts_with("create_production_")
+            || normalized.starts_with("create_volume_group")
+            || normalized.starts_with("reserve_overprov_space")
+            || normalized.starts_with("install_regulatory_images")
+            || normalized.starts_with("read_new_os_build_version")
+            || normalized.starts_with("install_splat")
+            || normalized.starts_with("generate_boot_policies")
+            || normalized.starts_with("preserve_source_boot_objects")
+            || normalized.starts_with("generate_default_local_policy")
+            || normalized.starts_with("populate_")
+            || normalized.starts_with("bless_")
+            || normalized.starts_with("install_kernel_cache")
+            || normalized.starts_with("write_ticket")
+            || normalized.starts_with("attest_restore")
+            || normalized.starts_with("set_nvram_variables")
+            || normalized.starts_with("persistent_boot_args")
+            || normalized.starts_with("set_boot_command")
+            || normalized.starts_with("recovery_os_")
+            || normalized.starts_with("mount_recovery_")
+        {
+            Some("正在生成启动策略与恢复分区")
+        } else if normalized.starts_with("seal_")
+            || normalized.starts_with("create_system_snapshot")
+            || normalized.starts_with("set_bootable")
+            || normalized.starts_with("set_autoboot_delay")
+            || normalized.starts_with("unmount_filesystems")
+            || normalized.starts_with("cleanup_")
+        {
+            Some("正在密封系统卷并创建系统快照")
+        } else if normalized.starts_with("bundle_repair_restarting") {
+            Some("图形组件已就绪，正在重启进入设置助理")
+        } else if normalized.starts_with("bundle_repair") {
+            Some("正在准备图形驱动目录")
+        } else {
+            None
+        }
+    }
+
+    /// 当前步骤对应的中文活动说明；未知步骤安全回退到现有 detail 或阶段文案。
+    pub fn activity_label(&self) -> String {
+        if let Some(label) = self.step_label() {
+            return label.to_owned();
+        }
+        let detail = self.detail.trim();
+        if detail.is_empty() {
+            self.phase.label().to_owned()
+        } else {
+            detail.to_owned()
+        }
+    }
+
+    /// 当前原始步骤的已知中文标签；未知步骤返回 None，供界面安全回退。
+    pub fn step_label(&self) -> Option<&'static str> {
+        self.step.as_deref().and_then(Self::serial_step_label)
     }
 }
 
@@ -526,5 +626,50 @@ mod tests {
         assert!(!RestoreInstallPhase::BuildingMedia.writes_system_disk());
         assert!(RestoreInstallPhase::Restore.runs_vm());
         assert!(RestoreInstallPhase::SetupAssistant.writes_system_disk());
+    }
+
+    /// 负百分比必须保持未知而不是 clamp 成 0%；真实 0% 仍保留。
+    #[test]
+    fn serial_progress_negative_percent_is_unknown_not_zero() {
+        let unknown = RestoreInstallProgress::new(RestoreInstallPhase::Restore, "正在恢复系统")
+            .with_serial(-1, Some("format_media".to_owned()));
+        assert_eq!(unknown.percent, None);
+        assert_eq!(unknown.step.as_deref(), Some("format_media"));
+        let zero = RestoreInstallProgress::new(RestoreInstallPhase::Restore, "正在恢复系统")
+            .with_serial(0, Some("format_media".to_owned()));
+        assert_eq!(zero.percent, Some(0));
+        let capped = RestoreInstallProgress::new(RestoreInstallPhase::Restore, "正在恢复系统")
+            .with_serial(150, None);
+        assert_eq!(capped.percent, Some(100));
+        assert_eq!(capped.step, None);
+    }
+
+    /// 实际 TCG 步骤必须映射为中文活动，未知步骤安全回退到阶段文案。
+    #[test]
+    fn tcg_steps_map_to_chinese_and_unknown_falls_back() {
+        for (step, expected) in [
+            ("prepare_for_system_image", "系统镜像"),
+            ("init_gigalocker", "加密卷"),
+            ("init_permanent_update_volume", "更新卷"),
+            ("format_media", "格式化"),
+            ("fdr_recover", "FDR"),
+        ] {
+            let label = RestoreInstallProgress::serial_step_label(step).expect(step);
+            assert!(label.contains(expected), "{step} => {label}");
+        }
+        assert_eq!(
+            RestoreInstallProgress::serial_step_label("format media"),
+            Some("正在分区并格式化虚拟系统盘")
+        );
+        assert_eq!(
+            RestoreInstallProgress::serial_step_label("future_unknown_step"),
+            None
+        );
+        let known = RestoreInstallProgress::new(RestoreInstallPhase::Restore, "正在恢复系统")
+            .with_serial(-1, Some("prepare_for_system_image".to_owned()));
+        assert_eq!(known.activity_label(), "正在准备系统镜像写入");
+        let unknown = RestoreInstallProgress::new(RestoreInstallPhase::Restore, "正在恢复系统")
+            .with_serial(-1, Some("future_unknown_step".to_owned()));
+        assert_eq!(unknown.activity_label(), "正在恢复系统");
     }
 }

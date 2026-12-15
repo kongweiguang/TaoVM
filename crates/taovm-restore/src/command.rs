@@ -537,9 +537,34 @@ fn has_flag_value(args: &[String], flag: &str, value: &str) -> bool {
         .any(|pair| pair[0] == flag && pair[1] == value)
 }
 
-/// 校验介质路径都位于机器 install 目录内，且安装盘与系统盘不是同一文件。
-/// 这是“安装介质不得指向用户镜像或旧机磁盘”的最后一道检查。
+/// 保留原有严格入口：未知阶段的调用方必须提供实际存在且不同于系统盘的安装盘。
 pub fn validate_media_paths(machine: &RecoveryLayout, media: &MediaPaths) -> Result<()> {
+    validate_media_paths_inner(machine, media, false)
+}
+
+/// 只有明确退场且处于后续启动阶段时，才允许安装盘缺席；恢复阶段仍必须
+/// 检查真实安装盘，不能借退场标志跳过路径或同文件保护。
+pub(crate) fn validate_media_paths_for_phase(
+    machine: &RecoveryLayout,
+    media: &MediaPaths,
+    phase: LaunchPhase,
+    installer_retired: bool,
+) -> Result<()> {
+    if phase == LaunchPhase::Restore && installer_retired {
+        return Err(Error::new(
+            ErrorCode::MediaFileMissing,
+            "retired installer cannot be used for restore",
+        ));
+    }
+    validate_media_paths_inner(machine, media, installer_retired)
+}
+
+/// 所有阶段都检查受控目录与启动卷；未退场的安装盘还须与系统盘逐一规范化比较。
+fn validate_media_paths_inner(
+    machine: &RecoveryLayout,
+    media: &MediaPaths,
+    installer_retired: bool,
+) -> Result<()> {
     // 回执校验会把 install 目录规范化成 Windows 扩展路径；这里也规范化后再比较，
     // 避免 `C:\...` 与 `\\?\C:\...` 被误判为不同目录。
     let install =
@@ -569,7 +594,9 @@ pub fn validate_media_paths(machine: &RecoveryLayout, media: &MediaPaths) -> Res
             ),
         ));
     }
-    if same_canonical_path(&media.installer_raw, &media.system_raw, "media files")? {
+    if !installer_retired
+        && same_canonical_path(&media.installer_raw, &media.system_raw, "media files")?
+    {
         return Err(Error::new(
             ErrorCode::MediaReceiptMismatch,
             "installer.raw and system.raw must be different files",

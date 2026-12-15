@@ -186,7 +186,25 @@ pub(crate) fn next_action_text(action: &restore::state::NextAction) -> String {
         NextAction::Stop { reason, .. } => format!("需要停止当前阶段：{reason}"),
         NextAction::WaitingForUser { reason } => format!("等待用户处理：{reason}"),
         NextAction::Done { .. } => "恢复准备已完成（不代表系统已安装）".to_owned(),
-        NextAction::NeedsUserDecision { reason, .. } => format!("需要用户决定：{reason}"),
+        NextAction::NeedsUserDecision { reason, diagnostic } => match diagnostic {
+            Some(diagnostic) => format!(
+                "需要用户决定：{reason}；{}",
+                terminal_diagnostic_text(diagnostic)
+            ),
+            None => format!("需要用户决定：{reason}"),
+        },
+    }
+}
+
+/// 将状态机的稳定诊断映射到简短说明；不直接暴露可能含本地路径的原始错误。
+pub(crate) fn terminal_diagnostic_text(diagnostic: &restore::error::Diagnostic) -> String {
+    use restore::ErrorCode;
+    match diagnostic.code {
+        ErrorCode::FdrDenied => "Apple 设备授权被拒绝（FDR）；本次恢复不能继续".to_owned(),
+        ErrorCode::RestoreRefused => "恢复服务拒绝了本次请求；请查看串口日志".to_owned(),
+        ErrorCode::FirmwareFatal => "固件报告致命错误；请查看串口日志".to_owned(),
+        ErrorCode::RestoreIncomplete => "恢复未完成；保留介质并检查重试条件".to_owned(),
+        code => format!("恢复遇到问题（{}）", code.as_str()),
     }
 }
 

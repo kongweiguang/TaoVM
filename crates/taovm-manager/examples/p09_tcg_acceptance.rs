@@ -1,24 +1,24 @@
 // @author kongweiguang
 //!
-//! 受控隔离的 P09 TCG 兼容验收入口。
+//! 受控隔离的 P09 WHPX/TCG 兼容验收入口。
 //!
 //! 该命令只走现有 Manager/WorkbenchBackend 安装流程：导入只读 IPSW 与已批准的
 //! preview.3 运行时、创建全新机器、执行无盘 QMP/恢复预检、准备恢复目录（显式
-//! 写入 `TcgCompatibility` 策略）并运行标准媒体制作/恢复/首次启动/设置助理。
-//! 默认 WHPX 路径不变；这里必须显式传 `--tcg-compat`，且只接受工作区内固定的
-//! `tcg,thread=multi` + `max,vendor=GenuineIntel` 上游模板。命令不接受磁盘、
+//! 写入所选加速器策略）并运行媒体制作/恢复/首次启动/设置助理。必须显式选择
+//! `--whpx` 或 `--tcg-compat`；TCG 只接受工作区内固定的 `tcg,thread=multi` +
+//! `max,vendor=GenuineIntel` 上游模板。命令不接受磁盘、
 //! 旧恢复目录或任意 QEMU 参数，数据根必须不存在或为空，绝不覆盖旧介质/旧盘。
 //!
 //! 用法（占位路径由主控替换为全新隔离目录）：
 //! ```text
-//! cargo run -p taovm-manager --example p09_tcg_acceptance -- \
-//!   --data-root <全新的绝对数据根目录> \
-//!   --runtime <已批准的 preview.3 目录> \
-//!   --ipsw <原始 26B131 IPSW 文件> \
-//!   --machine-name tcg-acceptance \
-//!   --restore-mode standard \
-//!   --tcg-compat \
-//!   --confirm-apple-terms --confirm-network-signing --confirm-trusted-source \
+//! cargo run -p taovm-manager --example p09_tcg_acceptance -- `
+//!   --data-root <全新的绝对数据根目录> `
+//!   --runtime <已批准的 preview.3 目录> `
+//!   --ipsw <原始 26B131 IPSW 文件> `
+//!   --machine-name p09-acceptance `
+//!   --restore-mode development `
+//!   --whpx `
+//!   --confirm-apple-terms --confirm-network-signing --confirm-trusted-source `
 //!   --stop-on-setup-assistant
 //! ```
 
@@ -55,20 +55,22 @@ struct Args {
     ipsw: PathBuf,
     machine_name: String,
     mode: RestoreMode,
+    accelerator_policy: RestoreAcceleratorPolicy,
     apple_terms: bool,
     network_signing: bool,
     trusted_source: bool,
     stop: StopPlan,
 }
 
-/// Parse the reviewed command line. Unknown flags, missing confirmations and
-/// non-absolute paths are rejected before opening any data root.
+/// Reject ambiguous accelerator selection, missing confirmations and unsafe paths
+/// before opening any data root; neither accelerator is an implicit default.
 fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     let mut data_root = None;
     let mut runtime = None;
     let mut ipsw = None;
     let mut machine_name = None;
     let mut mode = None;
+    let mut whpx = false;
     let mut tcg_compat = false;
     let mut apple_terms = false;
     let mut network_signing = false;
@@ -99,6 +101,7 @@ fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
                     }
                 });
             }
+            "--whpx" => whpx = true,
             "--tcg-compat" => tcg_compat = true,
             "--confirm-apple-terms" => apple_terms = true,
             "--confirm-network-signing" => network_signing = true,
@@ -132,9 +135,11 @@ fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     }
     let machine_name = machine_name.ok_or("必须显式给出 --machine-name")?;
     let mode = mode.ok_or("必须显式给出 --restore-mode")?;
-    if !tcg_compat {
-        return Err("必须显式传 --tcg-compat；本命令不会把默认 WHPX 改成 TCG".to_owned());
-    }
+    let accelerator_policy = match (whpx, tcg_compat) {
+        (true, false) => RestoreAcceleratorPolicy::Whpx,
+        (false, true) => RestoreAcceleratorPolicy::TcgCompatibility,
+        _ => return Err("必须在 --whpx 和 --tcg-compat 中显式选择且只能选择一个".to_owned()),
+    };
     if !(apple_terms && network_signing && trusted_source) {
         return Err(
             "必须同时传 --confirm-apple-terms、--confirm-network-signing、--confirm-trusted-source；命令不会代替用户确认"
@@ -162,6 +167,7 @@ fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
         ipsw,
         machine_name,
         mode,
+        accelerator_policy,
         apple_terms,
         network_signing,
         trusted_source,
@@ -169,10 +175,10 @@ fn parse_args(raw: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     })
 }
 
-/// Usage text kept on one place so rejection messages never suggest defaults.
+/// Show mutually exclusive choices so rejection messages never suggest defaults.
 fn usage() -> String {
     "用法：--data-root <全新绝对目录> --runtime <批准的 preview.3 目录> --ipsw <原始 26B131 IPSW> \
-     --machine-name <名称> --restore-mode development|standard --tcg-compat \
+     --machine-name <名称> --restore-mode development|standard (--whpx | --tcg-compat) \
      --confirm-apple-terms --confirm-network-signing --confirm-trusted-source \
      (--stop-on-setup-assistant | --cancel-after-seconds <正整数>)"
         .to_owned()
@@ -337,13 +343,14 @@ impl AcceptanceObserver {
 }
 
 impl RestoreInstallObserver for AcceptanceObserver {
-    /// Only emit stable stage/percent/step fields; never dump serial/qemu logs.
+    /// Only emit the stable phase and concise human activity; never dump serial/
+    /// qemu logs or invent a percentage when progress is unknown.
     fn observe(&self, progress: RestoreInstallProgress) {
-        let step = progress.step.as_deref().unwrap_or("");
+        let activity = progress.activity_label();
         if let Some(percent) = progress.percent {
-            eprintln!("[install] {} {percent}% {step}", progress.phase.label());
+            eprintln!("[install] {} {percent}% {activity}", progress.phase.label());
         } else {
-            eprintln!("[install] {} {step}", progress.phase.label());
+            eprintln!("[install] {} {activity}", progress.phase.label());
         }
         if self.stop_on_setup_assistant
             && progress.detail.starts_with("设置助理已出现")
@@ -400,16 +407,18 @@ fn print_status(status: &taovm_application::RestoreInstallStatus) -> Result<(), 
     Ok(())
 }
 
-/// 重开后的安全门禁：只接受持久化 TCG 策略、阶段一致、无活动/待确认启动、
+/// 重开后的安全门禁：只接受持久化策略与显式选择一致、阶段一致、无活动/待确认启动、
 /// 已对账回收且可重新启动的状态；任何一项不成立都必须让验收失败。
 fn validate_reopened_status(
     status: &taovm_application::RestoreInstallStatus,
     expected_stage: &str,
+    expected_policy: RestoreAcceleratorPolicy,
 ) -> Result<(), String> {
-    if status.accelerator_policy != RestoreAcceleratorPolicy::TcgCompatibility {
+    if status.accelerator_policy != expected_policy {
         return Err(format!(
-            "重开后加速器策略不是 TCG 兼容策略：{:?}",
-            status.accelerator_policy
+            "重开后加速器策略与选择不一致：expected={} actual={}",
+            expected_policy.as_str(),
+            status.accelerator_policy.as_str()
         ));
     }
     if !status.recovery_exists
@@ -449,7 +458,7 @@ fn validate_reopened_status(
     Ok(())
 }
 
-/// 运行完整隔离验收入口：所有前置失败立刻返回，不清理现场、不重放旧状态。
+/// 运行完整隔离验收入口：显式策略必须持久化并重开核对；失败不清理或重放旧状态。
 fn run(args: Args) -> Result<(), String> {
     ensure_fresh_data_root(&args.data_root)?;
     ensure_sources_outside_root(&args)?;
@@ -579,7 +588,7 @@ fn run(args: Args) -> Result<(), String> {
     let prepared: RestorePrepareResult = backend
         .prepare_restore_with_accelerator(
             preflight_request,
-            RestoreAcceleratorPolicy::TcgCompatibility,
+            args.accelerator_policy,
             &cancel,
             Arc::new(PrepareProgress) as Arc<dyn RestorePrepareObserver>,
         )
@@ -587,18 +596,24 @@ fn run(args: Args) -> Result<(), String> {
     if !prepared.prepared {
         return Err("恢复目录未准备成功；拒绝启动".to_owned());
     }
-    println!(
-        "prepared: stage={} next_action={} installation_label={} accelerator_policy=tcg_compatibility",
-        prepared.stage, prepared.next_action, prepared.installation_label
-    );
-
     let status_before = backend
         .restore_install_status(machine.id())
         .map_err(|error| format!("读取恢复状态失败：{error}"))?;
     print_status(&status_before)?;
-    if status_before.accelerator_policy != RestoreAcceleratorPolicy::TcgCompatibility {
-        return Err("准备后的持久化加速器策略不是 TCG 兼容策略；拒绝启动".to_owned());
+    if status_before.accelerator_policy != args.accelerator_policy {
+        return Err(format!(
+            "准备后的持久化加速器策略与选择不一致：expected={} actual={}；拒绝启动",
+            args.accelerator_policy.as_str(),
+            status_before.accelerator_policy.as_str()
+        ));
     }
+    println!(
+        "prepared: stage={} next_action={} installation_label={} accelerator_policy={}",
+        prepared.stage,
+        prepared.next_action,
+        prepared.installation_label,
+        status_before.accelerator_policy.as_str()
+    );
     if !status_before.start_allowed() {
         return Err("恢复状态不满足启动条件；避免绕过状态机".to_owned());
     }
@@ -697,7 +712,7 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     // 6) 关闭本进程的 Manager 后重新打开，验证与 GPUI 重开相同的只读状态回读；
-    // 安装记录中的持久化策略仍为 TCG，后续正常启动不会回落 WHPX。
+    // 安装记录中的持久化策略必须仍与本次显式选择一致。
     backend
         .restore_install_status(machine.id())
         .map_err(|error| format!("重开前读取恢复状态失败：{error}"))?;
@@ -711,7 +726,7 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(|error| format!("重开后读取恢复状态失败：{error}"))?;
     println!("reopen_status:");
     print_status(&status)?;
-    validate_reopened_status(&status, &result.stage)?;
+    validate_reopened_status(&status, &result.stage, args.accelerator_policy)?;
     println!(
         "acceptance: accelerator_policy={} setup_assistant_seen={} controlled_stop={} reached_ready={} source_unchanged=true",
         status.accelerator_policy.as_str(),
@@ -729,6 +744,79 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("p09_tcg_acceptance: {message}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Supply absolute placeholders without opening data or requiring real media.
+    fn valid_args() -> Vec<OsString> {
+        let path = std::env::current_dir().expect("current directory must be absolute");
+        vec![
+            "--data-root".into(),
+            path.clone().into_os_string(),
+            "--runtime".into(),
+            path.clone().into_os_string(),
+            "--ipsw".into(),
+            path.into_os_string(),
+            "--machine-name".into(),
+            "parser-test".into(),
+            "--restore-mode".into(),
+            "development".into(),
+            "--confirm-apple-terms".into(),
+            "--confirm-network-signing".into(),
+            "--confirm-trusted-source".into(),
+            "--stop-on-setup-assistant".into(),
+        ]
+    }
+
+    /// Both choices must parse explicitly; omission or both orders of conflict fail.
+    #[test]
+    fn accelerator_requires_exactly_one_choice() {
+        for (flag, expected) in [
+            ("--whpx", RestoreAcceleratorPolicy::Whpx),
+            ("--tcg-compat", RestoreAcceleratorPolicy::TcgCompatibility),
+        ] {
+            let mut raw = valid_args();
+            raw.push(flag.into());
+            let args = parse_args(raw).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(args.accelerator_policy, expected);
+            assert_eq!(args.mode, RestoreMode::Development);
+        }
+        for flags in [
+            &[][..],
+            &["--whpx", "--tcg-compat"][..],
+            &["--tcg-compat", "--whpx"][..],
+        ] {
+            let mut raw = valid_args();
+            raw.extend(flags.iter().map(|flag| OsString::from(*flag)));
+            match parse_args(raw) {
+                Err(error) => assert!(error.contains("--whpx") && error.contains("--tcg-compat")),
+                Ok(_) => panic!("ambiguous accelerator selection was accepted"),
+            }
+        }
+    }
+
+    /// Neither accelerator may bypass any of the three explicit authorizations.
+    #[test]
+    fn both_accelerators_require_all_confirmations() {
+        for accelerator in ["--whpx", "--tcg-compat"] {
+            for missing in [
+                "--confirm-apple-terms",
+                "--confirm-network-signing",
+                "--confirm-trusted-source",
+            ] {
+                let mut raw = valid_args();
+                raw.retain(|arg| arg.as_os_str() != std::ffi::OsStr::new(missing));
+                raw.push(accelerator.into());
+                match parse_args(raw) {
+                    Err(error) => assert!(error.contains(missing)),
+                    Ok(_) => panic!("missing confirmation {missing} was accepted"),
+                }
+            }
         }
     }
 }

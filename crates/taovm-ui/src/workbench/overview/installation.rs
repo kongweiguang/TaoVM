@@ -384,9 +384,24 @@ fn retry_block_reason(
 }
 
 /// One progress line. Serial percent and byte progress are separate facts; the
-/// line never invents a percentage when only one of them is known.
+/// line never invents a percentage when only one of them is known. Known TCG
+/// steps show a concise Chinese activity label, while unknown future steps fall
+/// back to the phase label plus the raw identifier for diagnostics.
 fn progress_line(progress: &RestoreInstallProgress) -> String {
-    let mut parts = vec![progress.phase.label().to_owned(), progress.detail.clone()];
+    let phase_label = progress.phase.label();
+    let detail = progress.detail.trim();
+    let step_label = progress.step_label();
+    let activity = if !detail.is_empty() && detail != phase_label && Some(detail) != step_label {
+        detail
+    } else if let Some(label) = step_label {
+        label
+    } else {
+        detail
+    };
+    let mut parts = vec![phase_label.to_owned()];
+    if !activity.is_empty() && activity != phase_label {
+        parts.push(activity.to_owned());
+    }
     if let Some(percent) = progress.percent {
         parts.push(format!("{percent}%"));
     } else if let (Some(processed), Some(total)) = (progress.processed_bytes, progress.total_bytes)
@@ -395,10 +410,37 @@ fn progress_line(progress: &RestoreInstallProgress) -> String {
     } else if let Some(processed) = progress.processed_bytes {
         parts.push(progress_bytes(processed, None));
     }
-    if let Some(step) = progress.step.as_deref().filter(|step| !step.is_empty()) {
+    // 未知步骤没有中文映射时才追加原始标识；失败/等待等已有人工说明时不再
+    // 拼接原始串口文本，避免界面和记录被技术字段淹没。
+    if step_label.is_none()
+        && (detail.is_empty() || detail == phase_label)
+        && let Some(step) = progress
+            .step
+            .as_deref()
+            .map(str::trim)
+            .filter(|step| !step.is_empty())
+    {
         parts.push(step.to_owned());
     }
     parts.join(" · ")
+}
+
+/// 将监督层稳定停止原因映射为简洁中文，避免结果行直接露出内部英文枚举值，
+/// 让失败/取消后的退出状态与重试入口可读。
+fn stop_reason_label(reason: Option<&str>) -> String {
+    match reason.map(str::trim) {
+        Some("process_exited") => "进程已退出".to_owned(),
+        Some("user_cancelled") => "用户请求停止".to_owned(),
+        Some("timer_expired") => "等待超时".to_owned(),
+        Some("serial_unreadable") => "串口日志不可读".to_owned(),
+        Some("qmp_handshake_failed") => "QMP 握手失败".to_owned(),
+        Some("qmp_lost") => "QMP 连接丢失".to_owned(),
+        Some("qmp_lost_after_exit") => "进程退出后 QMP 连接丢失".to_owned(),
+        Some("terminated_by_handle") => "已按进程句柄终止".to_owned(),
+        Some("qmp_stopped") => "已通过 QMP 停止".to_owned(),
+        Some(other) if !other.is_empty() => other.to_owned(),
+        _ => "无停止原因".to_owned(),
+    }
 }
 
 /// Severity color for a restore check. Text labels are always shown beside it.
@@ -1464,7 +1506,7 @@ impl Workbench {
                     .text_size(px(11.5))
                     .line_height(px(16.))
                     .text_color(cx.theme().danger)
-                    .child(format!("监督故障：{fault}")),
+                    .child(format!("安装/恢复失败：{fault}")),
             );
         }
         if result.retry_required {
@@ -1493,7 +1535,7 @@ impl Workbench {
                         } else {
                             "未确认清理"
                         },
-                        phase.stop_reason.as_deref().unwrap_or("无停止原因")
+                        stop_reason_label(phase.stop_reason.as_deref())
                     )
                 })
                 .collect::<Vec<_>>()
@@ -2403,6 +2445,53 @@ mod tests {
         let line = progress_line(&bytes);
         assert!(line.contains("2.0 / 4.0 GiB"));
         assert!(!line.contains('%'));
+    }
+
+    /// 未知进度下必须显示实际步骤的中文说明且绝不出现假 0%；未知步骤安全
+    /// 回退到阶段文字并保留原始标识，不因后续新步骤出现而失效。
+    #[test]
+    fn progress_line_humanizes_known_tcg_steps_without_inventing_percent() {
+        for (step, expected) in [
+            ("prepare_for_system_image", "系统镜像"),
+            ("init_gigalocker", "加密卷"),
+            ("init_permanent_update_volume", "更新卷"),
+            ("format_media", "格式化"),
+            ("fdr_recover", "FDR"),
+        ] {
+            let progress = RestoreInstallProgress::new(
+                taovm_application::RestoreInstallPhase::Restore,
+                "正在恢复系统",
+            )
+            .with_serial(-1, Some(step.to_owned()));
+            let line = progress_line(&progress);
+            assert!(
+                !line.contains('%'),
+                "unknown percent must not show %: {line}"
+            );
+            assert!(line.contains(expected), "{step} => {line}");
+            assert!(
+                !line.contains(step),
+                "known step should be humanized: {line}"
+            );
+        }
+        let unknown = RestoreInstallProgress::new(
+            taovm_application::RestoreInstallPhase::Restore,
+            "正在恢复系统",
+        )
+        .with_serial(-1, Some("future_step".to_owned()));
+        let line = progress_line(&unknown);
+        assert!(line.contains("正在恢复系统"));
+        assert!(line.contains("future_step"));
+        assert!(!line.contains('%'));
+    }
+
+    /// 退出原因必须以中文说明，不能把内部 stop_reason 枚举直接展示给用户。
+    #[test]
+    fn install_result_stop_reasons_are_human_readable() {
+        assert_eq!(stop_reason_label(Some("process_exited")), "进程已退出");
+        assert_eq!(stop_reason_label(Some("user_cancelled")), "用户请求停止");
+        assert_eq!(stop_reason_label(Some("timer_expired")), "等待超时");
+        assert_eq!(stop_reason_label(None), "无停止原因");
     }
 
     /// 重试提议必须让下一步文案指向显式确认，而不是直接开始。

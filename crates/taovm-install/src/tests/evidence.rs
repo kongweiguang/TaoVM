@@ -356,7 +356,7 @@ fn malformed_or_escaping_plan_is_rejected() {
 }
 
 /// 真实 `RealMachineDriver` 子进程/QMP 路径：用 harness=false 的本地 QMP fixture
-/// 承载重建出的 preview.3 argv，验证 spawn→handshake→query-status→quit/stop。
+/// 承载重建出的 preview.3 argv，验证状态与系统盘采样复用同一 QMP 会话。
 /// fixture 不是 QEMU，不执行任何虚拟化；只验证驱动接线与按句柄回收。
 #[test]
 fn real_driver_uses_rebuilt_argv_and_qmp_child_fixture() {
@@ -444,6 +444,15 @@ fn real_driver_uses_rebuilt_argv_and_qmp_child_fixture() {
     let status = driver.query_status().expect("query-status");
     assert_eq!(status.status, "running");
     assert!(status.running);
+    assert_eq!(
+        driver.query_guest_disk_written().expect("blockstats"),
+        Some(2 * 1024 * 1024)
+    );
+    assert_eq!(
+        driver.query_guest_disk_written().expect("blockstats again"),
+        Some(4 * 1024 * 1024)
+    );
+    assert!(driver.query_status().expect("same QMP session").running);
     let stop = driver.request_stop(&fixture.cancel).expect("stop");
     let exit = stop.exit.expect("exit after quit");
     assert_eq!(exit.code, Some(0));

@@ -19,6 +19,7 @@ use crate::error::{Result, blocked};
 use std::path::Path;
 use taovm_restore::fsx::absolutize;
 use taovm_restore::layout::RecoveryLayout;
+use taovm_restore::serial::SerialProgress;
 use taovm_restore::state::{ExitDecision, InstallRecord, NextAction, ProcessState, Stage};
 use taovm_restore::time::Timestamp;
 use taovm_restore::{ErrorCode, Orchestrator};
@@ -133,6 +134,14 @@ impl Reconciliation {
 /// 打开已有 recovery 并对账。会取得 recovery OS 锁；另一个进程持有锁时返回
 /// `MachineBusy`，不会并发修改状态。
 pub fn reconcile(machine_dir: &Path) -> Result<Reconciliation> {
+    reconcile_with_probe(machine_dir, &taovm_stambha::process::probe_process)
+}
+
+/// 进程事实由调用方提供，生产使用系统探测，测试注入合成事实，避免查询真实进程。
+pub(crate) fn reconcile_with_probe(
+    machine_dir: &Path,
+    probe: &dyn Fn(u32) -> taovm_stambha::process::ProcessProbe,
+) -> Result<Reconciliation> {
     let machine_dir = absolutize(machine_dir)?;
     let mut orchestrator = Orchestrator::open(&machine_dir)?;
     let layout = RecoveryLayout::open(&machine_dir)?;
@@ -153,7 +162,7 @@ pub fn reconcile(machine_dir: &Path) -> Result<Reconciliation> {
             media_ready: record.media.is_some(),
         });
     };
-    let classification = classify_process(process, &taovm_stambha::process::probe_process);
+    let classification = classify_process(process, probe);
     match classification {
         ProcessClassification::Launching {
             permit_id,
@@ -181,8 +190,7 @@ pub fn reconcile(machine_dir: &Path) -> Result<Reconciliation> {
         ProcessClassification::Gone => {
             // 进程已不在；先扫描串口，再让状态机依据证据决定后续。退出码未知是
             // 诚实事实：调用方不能把 None 当成 0。
-            let progress = orchestrator.poll_serial(Timestamp::now())?;
-            let serial_bytes = orchestrator.serial_size()?;
+            let (progress, serial_bytes) = final_serial_or_terminal(&orchestrator)?;
             let decision = orchestrator.on_process_exit(
                 None,
                 &progress,
@@ -199,7 +207,26 @@ pub fn reconcile(machine_dir: &Path) -> Result<Reconciliation> {
     }
 }
 
-/// 当前活动阶段与进程状态。没有活动进程时为 None。
+/// 串口不可读时仅对已有终态和已保存证据使用原偏移结算；活动阶段必须继续
+/// 返回原始错误，不能用缺失证据猜测成功或自动重试。
+fn final_serial_or_terminal(orchestrator: &Orchestrator) -> Result<(SerialProgress, u64)> {
+    match orchestrator.read_serial_tail() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let record = orchestrator.record();
+            if matches!(record.stage, Stage::Failed | Stage::Blocked | Stage::Ready)
+                && let Some(previous) = record.last_progress()
+                && let Some((_, offset)) = record.serial_attempt_cursor()
+            {
+                return Ok((previous.clone(), offset));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// 当前活动进程的实际启动阶段与状态。首帧可能提前推进展示阶段，不能据此
+/// 错报退出的是哪次启动；旧记录仍按原有阶段展示。
 fn active_process(record: &taovm_restore::state::InstallRecord) -> Option<(String, &ProcessState)> {
     if let Some(restore) = &record.restore
         && restore.process.is_active()
@@ -209,7 +236,9 @@ fn active_process(record: &taovm_restore::state::InstallRecord) -> Option<(Strin
     if let Some(post) = &record.post_install
         && post.process.is_active()
     {
-        let phase = if post.stage == Stage::FirstBoot {
+        let phase = if post.launch_phase == Some(taovm_restore::command::LaunchPhase::FirstBoot)
+            || (post.launch_phase.is_none() && post.stage == Stage::FirstBoot)
+        {
             "first_boot"
         } else {
             "setup_assistant"
@@ -468,8 +497,7 @@ pub(crate) fn abandon_unreconciled_launch_with_scan(
             }
         }
     }
-    let progress = orchestrator.poll_serial(Timestamp::now())?;
-    let serial_bytes = orchestrator.serial_size()?;
+    let (progress, serial_bytes) = final_serial_or_terminal(&orchestrator)?;
     orchestrator.on_process_exit(None, &progress, serial_bytes, Timestamp::now())
 }
 

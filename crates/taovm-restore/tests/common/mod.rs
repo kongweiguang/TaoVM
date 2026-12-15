@@ -408,12 +408,12 @@ pub fn append_serial(orchestrator: &Orchestrator, text: &str) {
     file.write_all(text.as_bytes()).expect("append serial");
 }
 
-/// 构造与 LaunchSpec permit 匹配的 ACK；参数指纹复用生产函数。
+/// 构造与许可匹配的 ACK；固定为请求时间，保证合成时钟测试可重复。
 pub fn ack_for(spec: &LaunchSpec, pid: u32) -> LaunchAck {
     LaunchAck {
         permit_id: spec.permit.id,
         pid,
-        started_at: Timestamp::now(),
+        started_at: spec.permit.requested_at.clone(),
         qemu_args_sha256: spec.boot_plan_command.fingerprint(),
         qmp_socket: spec.qemu.qmp_socket.clone(),
         process_start_time: None,

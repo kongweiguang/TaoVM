@@ -19,6 +19,7 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// 只模拟受控 QMP 消息，不加载固件或磁盘，便于验证真实子进程协议接线。
 fn main() {
     if std::env::args().nth(1).is_none() {
         return;
@@ -34,6 +35,7 @@ fn main() {
     let reject_cont = script.as_ref().is_some_and(|script| script.reject_cont);
     let running = Arc::new(AtomicBool::new(true));
     spawn_script(script, running.clone());
+    let mut guest_written = 0u64;
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -156,6 +158,17 @@ fn main() {
                     });
                     write_line(&mut stdout, &response.to_string());
                 }
+            }
+            Some("query-blockstats") => {
+                guest_written += 2 * 1024 * 1024;
+                let response = serde_json::json!({
+                    "return": [
+                        {"device": "volume", "stats": {"wr_bytes": 900000000}},
+                        {"device": "guest", "stats": {"wr_bytes": guest_written}}
+                    ],
+                    "id": id
+                });
+                write_line(&mut stdout, &response.to_string());
             }
             Some("query-status") => {
                 let active = running.load(Ordering::SeqCst);

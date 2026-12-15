@@ -360,6 +360,24 @@ impl PreparedInstall {
         self.orchestrator.next_action()
     }
 
+    /// 只有已验证的单次重试授权才可恢复固件终态；编排器持锁核对旧修订并保存历史。
+    pub fn rearm_post_install_firmware_retry(
+        &mut self,
+        retry: &crate::authorization::RetryAuthorization,
+        revision: u64,
+        now: taovm_restore::time::Timestamp,
+    ) -> Result<()> {
+        self.ensure_authorized_for_phase(retry.phase())?;
+        retry.ensure(self.record())?;
+        self.orchestrator.rearm_post_install_firmware_retry(
+            retry.machine_id(),
+            retry.phase(),
+            retry.expected_attempt(),
+            revision,
+            now,
+        )
+    }
+
     /// 本次会话使用的显式授权。
     pub fn authorization(&self) -> &InstallAuthorization {
         &self.authorization
@@ -384,6 +402,12 @@ impl PreparedInstall {
     /// 真正启动 QEMU 前重新探测内存/WHPX/分区，避免把数小时前的值当作当前值。
     pub fn update_host_facts(&mut self, host: HostFacts) {
         self.host = Some(host);
+    }
+
+    /// 合成夹具调整卷空间以测试阶段门禁；生产策略不能由请求覆盖。
+    #[cfg(test)]
+    pub(crate) fn replace_space_policy(&mut self, space: taovm_restore::space::SpacePolicy) {
+        self.options.policy.space = space;
     }
 
     /// 当前阶段的只读观察点。`run_phase` 在持久化 launch 前更新；Manager 的
@@ -439,8 +463,8 @@ impl PreparedInstall {
         )
     }
 
-    /// 启动前的宿主事实门禁：WHPX、内存余量与数据根空间必须现场成立。
-    /// 调用方传入的 `HostFacts` 是 P06/P08 的探测结果，不是授权本身。
+    /// 启动前核对宿主 WHPX 与内存事实；空间在介质核验后、发放许可前检查，
+    /// 避免为计算抵扣重复读取安装盘。`HostFacts` 不是用户授权。
     pub(crate) fn ensure_launch_host(&self) -> Result<()> {
         let host = self.host.as_ref().ok_or_else(|| {
             blocked(
@@ -492,19 +516,12 @@ impl PreparedInstall {
                 "close other workloads or reduce the guest memory in P04; do not overcommit",
             ));
         }
-        let space = check_space(self.layout().data_root(), &self.options.policy.space)?;
-        if space.status == SpaceStatus::Fail {
-            return Err(blocked(
-                ErrorCode::DiskSpaceInsufficient,
-                format!(
-                    "data root has only {:.1} GiB free; the hard minimum is {:.1} GiB",
-                    space.free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    space.min_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                ),
-                "free space or choose another data root; the adapter will not delete user data",
-            ));
-        }
         Ok(())
+    }
+
+    /// 把已确认策略交给介质校验事务；生产调用方无法以此覆盖真实剩余空间。
+    pub(crate) fn launch_space_policy(&self) -> taovm_restore::space::SpacePolicy {
+        self.options.policy.space.clone()
     }
 
     /// 介质制作前再次确认 IPSW 仍是 P04 绑定的那一份。状态里的摘要只是上次

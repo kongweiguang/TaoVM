@@ -9,6 +9,26 @@ use taovm_images::NoopProgress;
 use taovm_restore::ErrorCode;
 use taovm_restore::state::Stage;
 
+/// 真实 preview.3 的 installed-boot 只有配置，必须另补已绑定的固件才能首启。
+#[test]
+fn new_media_has_trusted_installed_boot_efi() {
+    let fixture = Fixture::new("installed-boot-efi");
+    let (mut prepared, _) = PreparedInstall::prepare(fixture.request()).expect("prepare");
+    let report = produce_media(
+        &mut prepared,
+        &mut FakeMedia::ok(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("media");
+    let actual = std::fs::read(report.boot_volume.join("EFI/BOOT/BOOTX64.EFI"))
+        .expect("installed boot EFI must be generated");
+    let expected = std::fs::read(fixture.runtime_dir.join("firmware/stambha.efi"))
+        .expect("synthetic trusted runtime EFI");
+    assert_eq!(actual, expected);
+    fixture.cleanup();
+}
+
 /// 第一次失败必须把整个 install/ 隔离到 media-failed-*，第二次尝试使用新的
 /// install/ 并成功；失败现场仍然存在。
 #[test]

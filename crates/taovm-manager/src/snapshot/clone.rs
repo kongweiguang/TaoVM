@@ -1478,6 +1478,8 @@ pub(super) fn build_receipt(
             },
         ],
         system_disk_link: Some(install.join(SYSTEM_DISK_LINK)),
+        installer_disk_link: None,
+        installer_verified_allocation: None,
         installer_retired: true,
         validated_at: taovm_restore::time::Timestamp::now(),
     };

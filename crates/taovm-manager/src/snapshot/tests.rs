@@ -460,6 +460,8 @@ fn write_recovery(
             },
         ],
         system_disk_link: Some(install.join("system.raw.taovm-id")),
+        installer_disk_link: None,
+        installer_verified_allocation: None,
         installer_retired: true,
         validated_at: RestoreTimestamp::from_unix_ms(1),
     };

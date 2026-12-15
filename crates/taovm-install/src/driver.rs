@@ -63,6 +63,20 @@ pub struct QmpEventInfo {
     pub reason: Option<String>,
 }
 
+/// `guest` 是计划校验后绑定 system.raw 的唯一 drive id；其他盘、父节点和重复项
+/// 都不能作为系统盘进展，缺失或畸形统计则返回无证据。
+fn guest_disk_written(value: &serde_json::Value) -> Option<u64> {
+    let mut matches = value
+        .as_array()?
+        .iter()
+        .filter(|entry| entry.get("device").and_then(serde_json::Value::as_str) == Some("guest"));
+    let entry = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    entry.get("stats")?.get("wr_bytes")?.as_u64()
+}
+
 /// QEMU 驱动接口。生产实现持有真实子进程/QMP；测试替身按脚本推进，不启动
 /// 外部程序。命令计划在进入驱动前已由 `finalize_boot_plan` 校验。
 pub trait MachineDriver: Send {
@@ -74,10 +88,19 @@ pub trait MachineDriver: Send {
         spec: &LaunchSpec,
         cancel: &InstallCancelToken,
     ) -> Result<DriverSpawn>;
+    /// 生产驱动保留启动时间以防 PID 复用；合成驱动可覆盖此入口，避免测试
+    /// 查询宿主真实进程。缺失时间仍按现有身份不可证明规则处理。
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        taovm_stambha::process::ProcessIdentity::capture(pid).start_time
+    }
     /// 建立 QMP 会话；失败不改变“进程已启动”的事实，由监督层停止并写回。
     fn handshake(&mut self, cancel: &InstallCancelToken) -> Result<()>;
     /// 采样 QMP 状态；只作证据，不能据此推断安装成功/失败。
     fn query_status(&mut self) -> Result<QmpStatus>;
+    /// 可选采样本次 QEMU 的受控系统盘累计写入；无此能力时不得伪造进度。
+    fn query_guest_disk_written(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// 非阻塞查询进程退出；返回 Some 后监督层只读扫描串口再写回状态。
     fn try_wait(&mut self) -> Result<Option<ExitInfo>>;
     /// 先尝试 QMP quit，再按句柄等待/终止；返回真实退出证据。
@@ -463,6 +486,26 @@ impl MachineDriver for RealMachineDriver {
         Ok(QmpStatus { status, running })
     }
 
+    /// 使用现有唯一 QMP 会话查询系统盘统计；明确不支持时退回串口证据，
+    /// 通道错误仍交给监督层停止并保留诊断。
+    fn query_guest_disk_written(&mut self) -> Result<Option<u64>> {
+        let qmp = self.qmp.as_mut().ok_or_else(|| {
+            blocked(
+                ErrorCode::ProcessFailed,
+                "QMP session is not available for query-blockstats",
+                "reconcile the process before continuing",
+            )
+        })?;
+        match qmp.qmp().execute("query-blockstats") {
+            Ok(value) => Ok(guest_disk_written(&value)),
+            Err(taovm_stambha::Error::Qmp {
+                kind: taovm_stambha::QmpFail::CommandRejected | taovm_stambha::QmpFail::Unsupported,
+                ..
+            }) => Ok(None),
+            Err(error) => Err(map_stambha("QMP query-blockstats", error)),
+        }
+    }
+
     fn try_wait(&mut self) -> Result<Option<ExitInfo>> {
         self.child
             .as_mut()
@@ -580,6 +623,24 @@ pub fn validate_qmp_socket(layout: &RecoveryLayout, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只有精确匹配且唯一的系统盘统计能续期，安装介质与格式错误必须忽略。
+    #[test]
+    fn p09_blockstats_selects_only_unambiguous_guest_disk() {
+        let stats = serde_json::json!([
+            {"device": "volume", "stats": {"wr_bytes": 999999999}},
+            {"device": "guest", "stats": {"wr_bytes": 1234567}}
+        ]);
+        assert_eq!(guest_disk_written(&stats), Some(1234567));
+        for bad in [
+            serde_json::json!([{"device":"volume", "stats":{"wr_bytes":10}}]),
+            serde_json::json!([{"device":"guest", "stats":{"wr_bytes":-1}}]),
+            serde_json::json!([{"device":"guest", "stats":{"wr_bytes":1}}, {"device":"guest", "stats":{"wr_bytes":2}}]),
+            serde_json::json!({"device":"guest", "stats":{"wr_bytes":10}}),
+        ] {
+            assert_eq!(guest_disk_written(&bad), None);
+        }
+    }
 
     /// QMP 端点必须位于 recovery；不接受外部路径作为状态证据。
     #[test]

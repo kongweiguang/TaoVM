@@ -27,6 +27,8 @@
 //! IPSW/运行时/介质与脚本化驱动。
 
 pub mod authorization;
+mod boot_efi;
+mod boot_stage;
 pub mod cancel;
 pub mod driver;
 pub mod error;
@@ -76,7 +78,8 @@ pub use runtime::{
 pub use supervise::{
     DriveReport, PhaseOutcome, PhaseReport, SupervisorSettings, drive_until_settled,
     drive_until_settled_with_console, drive_with_defaults, drive_with_defaults_and_console,
-    run_phase, run_phase_with_console, run_phase_with_defaults,
+    drive_with_defaults_console_and_media_progress, run_phase, run_phase_with_console,
+    run_phase_with_defaults,
 };
 pub use taovm_restore::preflight::{HostFacts, MediaAuthorization};
 pub use taovm_restore::{Error, ErrorCode};

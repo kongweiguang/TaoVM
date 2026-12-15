@@ -423,15 +423,31 @@ pub fn arg_value(command: &ProcessCommand, flag: &str) -> Option<String> {
 /// 合成介质执行器。成功时写完整回执；失败时留下部分目录，验证隔离/重试。
 pub struct FakeMedia {
     pub failures_left: u32,
+    /// 回执中的恢复模式必须与准备请求一致；标准恢复失败回归需要 false。
+    pub development_restore: bool,
 }
 
 impl FakeMedia {
     pub fn ok() -> Self {
-        Self { failures_left: 0 }
+        Self {
+            failures_left: 0,
+            development_restore: true,
+        }
+    }
+
+    /// 标准恢复介质回执；只用于验证非开发模式的 FDR 拒绝等终态回归。
+    pub fn standard() -> Self {
+        Self {
+            failures_left: 0,
+            development_restore: false,
+        }
     }
 
     pub fn failing_once() -> Self {
-        Self { failures_left: 1 }
+        Self {
+            failures_left: 1,
+            development_restore: true,
+        }
     }
 }
 
@@ -467,7 +483,7 @@ impl MediaExecutor for FakeMedia {
                 "installer": "installer.raw",
                 "boot_volume": "installed-boot",
                 "disk": "system.raw",
-                "development_restore": true,
+                "development_restore": self.development_restore,
             }))
             .expect("receipt json"),
         )
@@ -689,6 +705,8 @@ impl BootPlanner for FakeBootPlanner {
 /// 也不读取真实日志以外的任何东西。
 pub struct FakeDriver {
     lines: Vec<String>,
+    serial_chunks: Vec<String>,
+    tail_on_stop: Option<String>,
     polls: u32,
     exit_after: u32,
     exit: ExitInfo,
@@ -699,7 +717,10 @@ pub struct FakeDriver {
     cancel: Option<InstallCancelToken>,
     lines_at_exit: bool,
     fail_qmp: bool,
+    disk_samples: Vec<u64>,
+    disk_queries: usize,
     spawn_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    cleanup_count: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     console: Option<FakeConsoleChannel>,
 }
 
@@ -764,9 +785,12 @@ impl taovm_console::Channel for FakeConsoleChannel {
 }
 
 impl FakeDriver {
+    /// 默认按行输出，分片回归可显式指定每轮原始字节，避免启动任何真实进程。
     pub fn new(lines: Vec<&str>) -> Self {
         Self {
             lines: lines.into_iter().map(str::to_owned).collect(),
+            serial_chunks: Vec::new(),
+            tail_on_stop: None,
             polls: 0,
             exit_after: 3,
             exit: ExitInfo {
@@ -782,7 +806,10 @@ impl FakeDriver {
             cancel: None,
             lines_at_exit: false,
             fail_qmp: false,
+            disk_samples: Vec::new(),
+            disk_queries: 0,
             spawn_count: None,
+            cleanup_count: None,
             console: None,
         }
     }
@@ -799,6 +826,19 @@ impl FakeDriver {
         self
     }
 
+    /// 每次进程探测追加一个原始片段，包括退出当轮；不自动添加换行，便于模拟
+    /// 跨轮分片及进程退出时没有换行的最终日志。
+    pub fn with_serial_chunks(mut self, chunks: Vec<&str>) -> Self {
+        self.serial_chunks = chunks.into_iter().map(str::to_owned).collect();
+        self
+    }
+
+    /// 停止时追加尾块，模拟终态形成与子进程结束之间的日志竞态。
+    pub fn with_tail_on_stop(mut self, tail: &str) -> Self {
+        self.tail_on_stop = Some(tail.to_owned());
+        self
+    }
+
     /// 共享 spawn 计数；用于断言“无显式重试授权时没有启动新进程”。
     pub fn with_spawn_counter(
         mut self,
@@ -808,9 +848,24 @@ impl FakeDriver {
         self
     }
 
+    /// 共享收尾计数；用于断言终态失败/阻断后确实调用了停止或终止子进程。
+    pub fn with_cleanup_counter(
+        mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.cleanup_count = Some(counter);
+        self
+    }
+
     /// 让 query-status 返回错误，验证监督层按句柄停止而不是把 QMP 错误当成功。
     pub fn fail_qmp(mut self) -> Self {
         self.fail_qmp = true;
+        self
+    }
+
+    /// 提供系统盘累计写入样本，验证监督与状态机的接线而不启动真实 QEMU。
+    pub fn with_disk_samples(mut self, samples: Vec<u64>) -> Self {
+        self.disk_samples = samples;
         self
     }
 
@@ -829,6 +884,11 @@ impl FakeDriver {
 }
 
 impl MachineDriver for FakeDriver {
+    /// 合成 PID 不关联宿主进程；不访问系统进程表。
+    fn process_start_time(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+
     fn spawn(
         &mut self,
         plan: &crate::plan::FinalBootPlan,
@@ -874,9 +934,23 @@ impl MachineDriver for FakeDriver {
         })
     }
 
+    /// 每轮返回下一个系统盘样本，缺失时明确返回无证据。
+    fn query_guest_disk_written(&mut self) -> Result<Option<u64>, taovm_restore::Error> {
+        let sample = self.disk_samples.get(self.disk_queries).copied();
+        self.disk_queries += 1;
+        Ok(sample)
+    }
+
+    /// 脚本按探测轮次输出，模拟仍运行或恰好在最后分片后退出的子进程。
     fn try_wait(&mut self) -> Result<Option<ExitInfo>, taovm_restore::Error> {
         self.polls = self.polls.saturating_add(1);
         let exited = self.polls >= self.exit_after;
+        if !self.serial_chunks.is_empty() {
+            if let Some(chunk) = self.serial_chunks.get((self.polls - 1) as usize) {
+                self.write_serial(chunk)?;
+            }
+            return Ok(exited.then(|| self.exit.clone()));
+        }
         if self.polls == 1 && !self.lines_at_exit {
             self.write_lines()?;
             if let Some(cancel) = &self.cancel {
@@ -893,10 +967,17 @@ impl MachineDriver for FakeDriver {
         Ok(None)
     }
 
+    /// 停止仅回收合成进程；可在退出时追加日志以重现尾读竞态。
     fn request_stop(
         &mut self,
         _cancel: &InstallCancelToken,
     ) -> Result<StopReport, taovm_restore::Error> {
+        if let Some(tail) = &self.tail_on_stop {
+            self.write_serial(tail)?;
+        }
+        if let Some(counter) = &self.cleanup_count {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(StopReport {
             quit: "synthetic".to_owned(),
             exit: Some(self.exit.clone()),
@@ -905,6 +986,9 @@ impl MachineDriver for FakeDriver {
     }
 
     fn terminate(&mut self) -> Result<ExitInfo, taovm_restore::Error> {
+        if let Some(counter) = &self.cleanup_count {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(self.exit.clone())
     }
 
@@ -923,6 +1007,11 @@ impl FakeDriver {
             data.push_str(line);
             data.push('\n');
         }
+        self.write_serial(&data)
+    }
+
+    /// 只向当前合成机器的串口追加原始文本，不改变调用方提供的分片边界。
+    fn write_serial(&self, data: &str) -> Result<(), taovm_restore::Error> {
         if data.is_empty() {
             return Ok(());
         }

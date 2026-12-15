@@ -15,7 +15,7 @@
 //!
 //! 没有在这里执行真实安装：测试只覆盖拒绝路径、状态映射与并发/授权边界。
 
-use crate::restore::{map_restore_error, next_action_text, stage_label};
+use crate::restore::{map_restore_error, next_action_text, stage_label, terminal_diagnostic_text};
 use crate::{ManagerBackend, runtime::ensure_real_runtime_dir};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -38,10 +38,11 @@ use taovm_install::console::ConsoleHub;
 use taovm_install::{
     InstallAuthorization, InstallCancelToken, ObservedPhase, PrepareOptions, PreparedInstall,
     Reconciliation, RestoreMode as InstallRestoreMode, RetryAuthorization, SupervisorSettings,
-    drive_with_defaults_and_console, produce_media_with_default, reconcile,
+    drive_with_defaults_console_and_media_progress, produce_media_with_default, reconcile,
 };
 use taovm_restore::command::LaunchPhase;
 use taovm_restore::preflight::{CatalogTrustEvidence, MediaAuthorization};
+use taovm_restore::serial::SerialFailureKind;
 use taovm_restore::state::{InstallRecord, NextAction, Stage};
 use taovm_restore::time::Timestamp;
 
@@ -182,6 +183,28 @@ impl ProgressSink for ImageProgressSink {
             value = value.with_bytes(progress.processed, progress.total);
         }
         self.0.emit(value);
+    }
+}
+
+/// 阶段启动前的介质读取尚未启动 QEMU；复用非运行态并显示真实介质字节进度，
+/// 不把它误标为 IPSW 哈希或来宾串口百分比。
+struct MediaProgressSink(Arc<InstallProgressCell>);
+
+impl ProgressSink for MediaProgressSink {
+    /// 镜像层每次回调只报告当前文件字节，不泄漏路径或猜测总安装百分比。
+    fn on_progress(&mut self, progress: Progress) {
+        if matches!(
+            progress.phase,
+            ProgressPhase::Hashing | ProgressPhase::Verifying
+        ) {
+            self.0.emit(
+                RestoreInstallProgress::new(
+                    RestoreInstallPhase::CheckingRuntime,
+                    "正在校验安装介质",
+                )
+                .with_bytes(progress.processed, progress.total),
+            );
+        }
     }
 }
 
@@ -562,7 +585,8 @@ impl ManagerBackend {
     }
 
     /// 执行一次完整的后台安装：打开已准备 recovery → 制作介质（如未制作）→
-    /// 分阶段监督。所有写入/启动前的重新校验在 `taovm-install` 内完成。
+    /// 分阶段监督。所有写入/启动前的重新校验在 `taovm-install` 内完成；终态
+    /// 固件重试必须先持锁核对用户确认并保留原始失败证据。
     pub(crate) fn run_restore_install(
         &self,
         request: RestoreInstallRequest,
@@ -816,27 +840,40 @@ impl ManagerBackend {
                 map_restore_error(error, ServiceErrorCode::RestoreInstallAuthorizationRequired)
             })?;
 
+        // 终态固件重试必须在独占恢复锁内消费已核对的确认，保存旧尝试后才开放同阶段。
+        if install.record().stage == Stage::Failed {
+            let (Some(grant), Some(offer)) = (retry.as_ref(), offer) else {
+                return Err(ServiceError::new(
+                    ServiceErrorCode::RestoreInstallBlocked,
+                    "终态没有经确认的安装后固件重试提议",
+                ));
+            };
+            cancel.check()?;
+            install
+                .rearm_post_install_firmware_retry(
+                    grant,
+                    offer.preparation_revision,
+                    Timestamp::now(),
+                )
+                .map_err(|error| {
+                    map_restore_error(error, ServiceErrorCode::RestoreInstallBlocked)
+                })?;
+        }
+
         let phase_watch = install.phase_watch();
+        let mut media_observer = MediaProgressSink(progress.clone());
         let mut serial_observer = move |serial: &taovm_restore::serial::SerialProgress| {
             let phase = observed_phase_to_install(phase_watch.load(Ordering::Relaxed));
-            let mut value = RestoreInstallProgress::new(phase, phase.label())
-                .with_serial(serial.percent, serial.step.clone());
-            if serial.phase_key == "waiting_for_user" {
-                value.detail =
-                    "设置助理已出现；可打开桌面窗口通过 QMP 单帧查看/操作（关闭窗口不停止虚拟机），也可停止任务"
-                        .to_owned();
-            } else if let Some(failure) = serial.failure.as_ref() {
-                value.detail = format!("串口报告异常：{failure:?}");
-            }
-            progress.emit(value);
+            progress.emit(restore_progress_from_serial(phase, serial));
         };
-        let report = drive_with_defaults_and_console(
+        let report = drive_with_defaults_console_and_media_progress(
             &mut install,
             retry.as_ref(),
             &install_cancel,
             &mut serial_observer,
             &SupervisorSettings::default(),
             Some(&active.console),
+            &mut media_observer,
         )
         .map_err(|error| map_restore_error(error, ServiceErrorCode::RestoreInstallFailed))?;
 
@@ -973,6 +1010,47 @@ fn map_accelerator_policy(
     }
 }
 
+/// 把 P09 串口进度转成应用层进度记录：负百分比保留为未知（不显示假 0%），
+/// 已知步骤映射为简短中文放到 detail，未知新步骤安全回退到阶段标签；等待用户
+/// 与失败信息也使用稳定中文，不把内部 Debug 文本直接写进实际记录。
+fn restore_progress_from_serial(
+    phase: RestoreInstallPhase,
+    serial: &taovm_restore::serial::SerialProgress,
+) -> RestoreInstallProgress {
+    let detail = serial
+        .step
+        .as_deref()
+        .and_then(RestoreInstallProgress::serial_step_label)
+        .unwrap_or_else(|| phase.label());
+    let mut value =
+        RestoreInstallProgress::new(phase, detail).with_serial(serial.percent, serial.step.clone());
+    if serial.phase_key == "waiting_for_user" {
+        value.detail =
+            "设置助理已出现；可打开桌面窗口通过 QMP 单帧查看/操作（关闭窗口不停止虚拟机），也可停止任务"
+                .to_owned();
+    } else if let Some(failure) = serial.failure.as_ref() {
+        value.detail = serial_failure_detail(failure);
+    }
+    value
+}
+
+/// 把串口失败类别转成可读中文并标出能否重试；完整细节仍留在 serial.log，
+/// 避免界面和验收记录出现原始 Rust Debug 结构或被误读成自动重试。
+fn serial_failure_detail(failure: &taovm_restore::serial::SerialFailure) -> String {
+    let message = match failure.kind {
+        SerialFailureKind::TransferIncomplete => "恢复传输未完成；保留介质与系统盘，可在确认后重试",
+        SerialFailureKind::FdrDenied => "Apple 设备授权被拒绝（FDR）；本次恢复不能继续",
+        SerialFailureKind::InstallRefused => "Apple 恢复服务拒绝了本次恢复请求；请查看串口日志",
+        SerialFailureKind::FirmwareFatal => "固件报告致命错误；请查看串口日志",
+        SerialFailureKind::Unknown => "串口报告安装异常；请查看串口日志",
+    };
+    if failure.retryable {
+        format!("{message}（可重试）")
+    } else {
+        format!("{message}（不可重试）")
+    }
+}
+
 /// 把 `Reconciliation` 映射成不含内部路径/类型名的显示事实。
 fn reconcile_kind(reconciliation: &Reconciliation) -> (RestoreReconciliationKind, String) {
     match reconciliation {
@@ -1005,12 +1083,19 @@ fn reconcile_kind(reconciliation: &Reconciliation) -> (RestoreReconciliationKind
             decision,
             percent,
             ..
-        } => (
-            RestoreReconciliationKind::ProcessGone,
-            format!(
-                "{phase} 原进程已退出（串口进度 {percent}%）；状态机结论 {decision:?}，退出码未由原始句柄提供"
-            ),
-        ),
+        } => {
+            let progress = if *percent < 0 {
+                "未知".to_owned()
+            } else {
+                format!("{percent}%")
+            };
+            (
+                RestoreReconciliationKind::ProcessGone,
+                format!(
+                    "{phase} 原进程已退出（串口进度 {progress}）；状态机结论 {decision:?}，退出码未由原始句柄提供"
+                ),
+            )
+        }
         Reconciliation::Unknown { stage, message } => (
             RestoreReconciliationKind::Unknown,
             format!("阶段 {} 的进程身份无法确认：{message}", stage.as_str()),
@@ -1018,8 +1103,8 @@ fn reconcile_kind(reconciliation: &Reconciliation) -> (RestoreReconciliationKind
     }
 }
 
-/// 从持久化进程状态提取“无法证明的启动许可”。只有在状态确实无法证明时才返回；
-/// 已证明仍在运行的进程必须等待/关闭，不能通过此入口放弃。
+/// 从持久化进程状态提取“无法证明的启动许可”。使用实际启动阶段，避免首帧
+/// 改变展示阶段后错报许可；已证明仍在运行的进程不能通过此入口放弃。
 fn pending_launch(record: &InstallRecord, detail: &str) -> Option<RestorePendingLaunch> {
     let (phase, process) = if let Some(restore) = record.restore.as_ref()
         && restore.process.is_active()
@@ -1028,7 +1113,9 @@ fn pending_launch(record: &InstallRecord, detail: &str) -> Option<RestorePending
     } else if let Some(post) = record.post_install.as_ref()
         && post.process.is_active()
     {
-        let phase = if post.stage == Stage::FirstBoot {
+        let phase = if post.launch_phase == Some(LaunchPhase::FirstBoot)
+            || (post.launch_phase.is_none() && post.stage == Stage::FirstBoot)
+        {
             RestoreInstallPhase::FirstBoot
         } else {
             RestoreInstallPhase::SetupAssistant
@@ -1245,6 +1332,7 @@ fn result_from_state(
 ) -> RestoreInstallResult {
     let record = install.record();
     let action = install.next_action().ok();
+    let fault = terminal_fault(record.stage, record.last_error.as_ref(), fault);
     RestoreInstallResult {
         machine_id: MachineId::from_uuid(record.machine_id),
         stage: record.stage.as_str().to_owned(),
@@ -1266,6 +1354,41 @@ fn result_from_state(
             "介质已制作或恢复阶段已到达都仍不代表系统安装成功；只有状态机的桌面/登录证据才是 Ready"
                 .to_owned(),
         ],
+    }
+}
+
+/// 终态失败必须带回持久化诊断；监督故障只在没有更具体的终态原因时使用。
+fn terminal_fault(
+    stage: Stage,
+    diagnostic: Option<&taovm_restore::error::Diagnostic>,
+    supervision_fault: Option<String>,
+) -> Option<String> {
+    if matches!(stage, Stage::Failed | Stage::Blocked) {
+        Some(
+            diagnostic
+                .map(terminal_diagnostic_text)
+                .or(supervision_fault)
+                .unwrap_or_else(|| "恢复失败或被阻止；请查看恢复状态".to_owned()),
+        )
+    } else {
+        supervision_fault
+    }
+}
+
+/// 活动记录以最终阶段为准；即使监督器没有独立 fault，失败终态也不能记为成功。
+pub(crate) fn restore_install_activity(
+    result: &RestoreInstallResult,
+) -> (ActivityKind, Option<&'static str>) {
+    if matches!(result.stage.as_str(), "failed" | "blocked") {
+        (ActivityKind::InstallFailed, Some("STATE_FAILED"))
+    } else if result.cancelled {
+        (ActivityKind::InstallCancelled, None)
+    } else if result.fault.is_some() {
+        (ActivityKind::InstallFailed, Some("FAULT"))
+    } else if result.retry_required {
+        (ActivityKind::InstallFailed, Some("RETRY_REQUIRED"))
+    } else {
+        (ActivityKind::InstallFinished, None)
     }
 }
 
@@ -1357,7 +1480,85 @@ fn short_hash(hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 对账的未知进度是哨兵值，不能作为负百分比展示。
+    #[test]
+    fn p09_review_reconcile_unknown_percent_is_not_displayed_as_negative() {
+        let value = Reconciliation::ProcessGone {
+            phase: "restore".to_owned(),
+            decision: taovm_restore::state::ExitDecision::RetryAvailable {
+                phase: LaunchPhase::Restore,
+            },
+            serial_bytes: 123,
+            percent: -1,
+        };
+        let (_, detail) = reconcile_kind(&value);
+        assert!(!detail.contains("-1%"), "{detail}");
+        assert!(detail.contains("未知"), "{detail}");
+    }
+
+    /// 失败状态重开后应保留可操作的 FDR 诊断，而非只显示通用用户决定。
+    #[test]
+    fn p09_review_failed_next_action_retains_fdr_diagnostic() {
+        let diagnostic = taovm_restore::Error::new(
+            taovm_restore::ErrorCode::FdrDenied,
+            "Apple denied device provisioning",
+        )
+        .diagnostic;
+        let action = NextAction::NeedsUserDecision {
+            reason: "stage failed".to_owned(),
+            diagnostic: Some(diagnostic),
+        };
+        let text = next_action_text(&action);
+        assert!(text.contains("FDR"), "{text}");
+    }
+
+    /// 持久化失败原因和活动级别都应反映 FDR 拒绝，即使监督层没有独立 fault。
+    #[test]
+    fn p09_review_terminal_failure_keeps_reason_and_failure_activity() {
+        let diagnostic =
+            taovm_restore::Error::new(taovm_restore::ErrorCode::FdrDenied, "denied").diagnostic;
+        assert!(
+            terminal_fault(Stage::Failed, Some(&diagnostic), None)
+                .unwrap()
+                .contains("FDR")
+        );
+        let result = RestoreInstallResult {
+            machine_id: MachineId::from_uuid(uuid::Uuid::new_v4()),
+            stage: "failed".to_owned(),
+            stage_label: "失败".to_owned(),
+            next_action: String::new(),
+            installation_label: String::new(),
+            media_built: true,
+            retry_required: false,
+            retry: None,
+            cancelled: false,
+            fault: None,
+            phases: Vec::new(),
+            notes: Vec::new(),
+        };
+        let (kind, code) = restore_install_activity(&result);
+        assert_eq!(kind, ActivityKind::InstallFailed);
+        assert_eq!(code, Some("STATE_FAILED"));
+    }
     use taovm_application::install::InstallConsent;
+
+    /// 介质校验的真实字节进度必须到达观察者，且不能伪装成已启动 VM 或 IPSW。
+    #[test]
+    fn media_progress_reports_bytes_before_vm_launch() {
+        let cell = Arc::new(InstallProgressCell::new(Arc::new(
+            taovm_application::install::NoopRestoreInstallObserver,
+        )));
+        let mut sink = MediaProgressSink(cell.clone());
+        sink.on_progress(Progress::new(ProgressPhase::Hashing, 25, Some(100)));
+        let observed = cell.snapshot();
+        assert_eq!(observed.phase, RestoreInstallPhase::CheckingRuntime);
+        assert!(!observed.phase.runs_vm());
+        assert_eq!(observed.processed_bytes, Some(25));
+        assert_eq!(observed.total_bytes, Some(100));
+        assert_eq!(observed.percent, None);
+        assert_eq!(observed.detail, "正在校验安装介质");
+    }
 
     /// 阶段原子映射必须可逆；未知值不能显示成“恢复完成”。
     #[test]
@@ -1446,6 +1647,7 @@ mod tests {
             attempt: 2,
             started_at: Timestamp::from_unix_ms(0),
             last_serial_growth_at: Timestamp::from_unix_ms(0),
+            progress_watch: Default::default(),
             log_offset: 0,
             wrote_any: true,
             development_restore: true,
@@ -1522,5 +1724,45 @@ mod tests {
     fn consent_gate_is_explicit() {
         assert!(!InstallConsent::new(true, true, false).all_confirmed());
         assert!(InstallConsent::new(true, true, true).all_confirmed());
+    }
+
+    /// 串口进度进入实际记录时：未知百分比保持 None、已知步骤是中文活动，
+    /// 未知步骤安全回退到阶段标签，失败信息为中文且标注能否重试。
+    #[test]
+    fn serial_progress_records_human_activity_without_fake_percent() {
+        let mut serial = taovm_restore::serial::SerialProgress::new(
+            taovm_restore::serial::SerialMode::Restore {
+                development_restore: true,
+            },
+        );
+        serial.percent = -1;
+        serial.step = Some("prepare_for_system_image".to_owned());
+        let progress = restore_progress_from_serial(RestoreInstallPhase::Restore, &serial);
+        assert_eq!(progress.percent, None);
+        assert_eq!(progress.detail, "正在准备系统镜像写入");
+        assert_eq!(progress.step.as_deref(), Some("prepare_for_system_image"));
+        assert_eq!(progress.activity_label(), "正在准备系统镜像写入");
+
+        serial.step = Some("future_unknown_step".to_owned());
+        let unknown = restore_progress_from_serial(RestoreInstallPhase::Restore, &serial);
+        assert_eq!(unknown.percent, None);
+        assert_eq!(unknown.detail, RestoreInstallPhase::Restore.label());
+        assert_eq!(unknown.step.as_deref(), Some("future_unknown_step"));
+        assert_eq!(
+            unknown.activity_label(),
+            RestoreInstallPhase::Restore.label()
+        );
+
+        serial.step = Some("fdr_recover".to_owned());
+        serial.failure = Some(taovm_restore::serial::SerialFailure {
+            kind: SerialFailureKind::TransferIncomplete,
+            message: "ignored".to_owned(),
+            retryable: true,
+            amr_error: None,
+            checkpoint_failure: None,
+        });
+        let failed = restore_progress_from_serial(RestoreInstallPhase::Restore, &serial);
+        assert!(failed.detail.contains("可重试"));
+        assert!(!failed.detail.contains("SerialFailure"));
     }
 }

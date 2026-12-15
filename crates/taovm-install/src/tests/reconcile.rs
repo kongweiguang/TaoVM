@@ -1,6 +1,7 @@
 // @author kongweiguang
 //!
-//! 重开对账与取消语义。使用合成状态和脚本化驱动，不启动真实 QEMU。
+//! 重开对账与取消语义。使用合成状态、注入的进程事实和脚本化驱动，
+//! 不启动或查询真实 QEMU 进程。
 
 use super::common::{
     DESKTOP_READY, DEV_COMPLETE, FRAME_READY, FakeBootPlanner, FakeDriver, FakeMedia, Fixture,
@@ -61,6 +62,62 @@ fn unacknowledged_launch_can_be_abandoned_only_with_matching_permit() {
     .expect("abandon");
     assert!(!launch_is_active(&fixture));
 
+    fixture.cleanup();
+}
+
+/// 放弃未确认的首次启动时，即便最终首帧没有换行，也要先按首次启动结算，
+/// 不能提前把状态改成设置助理后误判退出阶段。
+#[test]
+fn p09_abandon_first_boot_reads_unterminated_frame_before_settlement() {
+    let (fixture, mut prepared) = prepared_fixture("abandon-frame-tail");
+    let mut planner = FakeBootPlanner::new();
+    let mut restore = FakeDriver::new(vec![DEV_COMPLETE]).lines_at_exit();
+    crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut restore,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("restore");
+    let spec = prepared
+        .orchestrator_mut()
+        .begin_launch(LaunchPhase::FirstBoot, Timestamp::now())
+        .expect("first boot launch");
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(prepared.layout().serial_log())
+        .expect("serial");
+    file.write_all(FRAME_READY.as_bytes())
+        .expect("unterminated frame");
+    drop(file);
+    drop(prepared);
+    let qemu = fixture.runtime_dir.join("qemu/bin/qemu-system-x86_64.exe");
+    let decision = abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &spec.permit.id.to_string(),
+        &qemu,
+        &[],
+        &empty_scan,
+    )
+    .expect("abandon");
+    assert_eq!(decision, ExitDecision::LaunchSetupAssistant);
+    let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+    assert_eq!(reopened.record().stage, Stage::SetupAssistant);
+    assert!(
+        !reopened
+            .record()
+            .post_install
+            .as_ref()
+            .unwrap()
+            .process
+            .is_active()
+    );
+    drop(reopened);
     fixture.cleanup();
 }
 
@@ -183,6 +240,23 @@ fn prepared_fixture(prefix: &str) -> (Fixture, PreparedInstall) {
     (fixture, prepared)
 }
 
+/// 构造标准恢复夹具：FDR 拒绝只在非开发模式分类，因此介质回执也必须与标准
+/// 授权一致，不能拿开发恢复夹具冒充真实标准恢复失败路径。
+fn prepared_standard_fixture(prefix: &str) -> (Fixture, PreparedInstall) {
+    let fixture = Fixture::new(prefix);
+    let mut request = fixture.request();
+    request.authorization = fixture.authorization(crate::RestoreMode::Standard);
+    let (mut prepared, _) = PreparedInstall::prepare(request).expect("prepare standard restore");
+    produce_media(
+        &mut prepared,
+        &mut FakeMedia::standard(),
+        &fixture.cancel,
+        &mut NoopProgress,
+    )
+    .expect("standard media");
+    (fixture, prepared)
+}
+
 /// 没有活动进程时，重开只能得到 Idle；MediaReady 仍不是安装成功。
 #[test]
 fn idle_media_ready_is_not_installed() {
@@ -283,6 +357,23 @@ fn qmp_loss_stops_and_preserves_diagnosis() {
     )
     .expect("phase");
     assert!(outcome.fault.is_some(), "QMP loss must be reported");
+    let original = outcome.fault.as_ref().unwrap();
+    assert_eq!(
+        prepared
+            .record()
+            .last_error
+            .as_ref()
+            .map(|error| error.code),
+        Some(original.code)
+    );
+    assert_eq!(
+        prepared
+            .record()
+            .last_error
+            .as_ref()
+            .map(|error| &error.message),
+        Some(&original.message)
+    );
     assert_ne!(outcome.decision, ExitDecision::Ready);
     assert_ne!(prepared.record().stage, Stage::Ready);
     assert!(
@@ -434,6 +525,77 @@ fn retry_requires_explicit_attempt_bound_grant() {
 /// 监督中的取消：先记录请求，再按句柄停止，最后状态机给出 Stopped；不能把
 /// 取消包装成成功或失败。
 #[test]
+fn p09_cancel_reopen_requires_attempt_bound_retry_grant() {
+    let (fixture, mut prepared) = prepared_fixture("cancel-reopen-retry");
+    let mut planner = FakeBootPlanner::new();
+    let mut first = FakeDriver::new(vec![NO_MARKER]).cancel_on_first_poll();
+    let outcome = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut first,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("cancel first attempt");
+    assert_eq!(outcome.decision, ExitDecision::Stopped);
+    drop(prepared);
+    let request = fixture.request();
+    let (mut reopened, _) = PreparedInstall::open(
+        &fixture.machine_dir,
+        request.authorization,
+        request.options,
+        Some(request.host),
+        request.catalog_trust,
+    )
+    .expect("reopen");
+    let fresh_cancel = crate::InstallCancelToken::new();
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let count = spawns.clone();
+    let mut factory = move |_| -> crate::Result<Box<dyn crate::MachineDriver>> {
+        Ok(Box::new(
+            FakeDriver::new(vec![NO_MARKER]).with_spawn_counter(count.clone()),
+        ))
+    };
+    let report = drive_until_settled(
+        &mut reopened,
+        None,
+        &mut planner,
+        &mut factory,
+        &fresh_cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("without retry grant");
+    assert!(report.retry_required);
+    assert_eq!(spawns.load(Ordering::SeqCst), 0);
+    let grant = RetryAuthorization::explicit(
+        fixture.machine_id,
+        LaunchPhase::Restore,
+        2,
+        Timestamp::now(),
+    )
+    .expect("grant");
+    let report = drive_until_settled(
+        &mut reopened,
+        Some(&grant),
+        &mut planner,
+        &mut factory,
+        &fresh_cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("authorized retry");
+    assert!(report.retry_required);
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    drop(reopened);
+    fixture.cleanup();
+}
+
+/// 取消使用显式停止结果，不能把用户停止包装成成功或失败。
+#[test]
 fn cancellation_records_then_stops() {
     let (fixture, mut prepared) = prepared_fixture("cancel");
     let mut planner = FakeBootPlanner::new();
@@ -456,6 +618,654 @@ fn cancellation_records_then_stops() {
             .restore
             .as_ref()
             .is_some_and(|restore| restore.user_stopped)
+    );
+    fixture.cleanup();
+}
+
+/// 分片 FDR 拒绝在换行补齐或进程退出无换行时都必须进入失败并回收合成进程。
+#[test]
+fn p09_fragmented_fdr_failure_settles_with_and_without_final_newline() {
+    for (suffix, exit_after) in [(" SCRT failed\n", 4), (" SCRT failed", 2)] {
+        let (fixture, mut prepared) = prepared_standard_fixture("fragmented-fdr");
+        let mut planner = FakeBootPlanner::new();
+        let cleanup = Arc::new(AtomicUsize::new(0));
+        let mut driver = FakeDriver::new(Vec::new())
+            .with_serial_chunks(vec!["GUEST| DeviceAuth get", suffix])
+            .with_exit_after(exit_after)
+            .with_cleanup_counter(cleanup.clone());
+        let mut observed = Vec::new();
+        let outcome = crate::run_phase(
+            &mut prepared,
+            LaunchPhase::Restore,
+            None,
+            &mut planner,
+            &mut driver,
+            &fixture.cancel,
+            &mut |progress| observed.push(progress.clone()),
+            &settings(),
+        )
+        .expect("fragmented FDR failure settles");
+        assert_eq!(outcome.decision, ExitDecision::Failed);
+        assert!(outcome.fault.is_none(), "{:?}", outcome.fault);
+        assert_eq!(cleanup.load(Ordering::SeqCst), 1);
+        assert!(
+            observed
+                .first()
+                .is_some_and(|progress| !progress.fdr_denied)
+        );
+        assert!(observed.last().is_some_and(|progress| progress.fdr_denied));
+        assert_eq!(prepared.record().stage, Stage::Failed);
+        assert_eq!(
+            prepared
+                .record()
+                .last_error
+                .as_ref()
+                .map(|error| error.code),
+            Some(taovm_restore::ErrorCode::FdrDenied)
+        );
+        assert!(matches!(
+            prepared.next_action().expect("next action"),
+            taovm_restore::state::NextAction::NeedsUserDecision { .. }
+        ));
+        drop(prepared);
+        let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+        assert_eq!(reopened.record().stage, Stage::Failed);
+        assert!(
+            !reopened
+                .record()
+                .restore
+                .as_ref()
+                .unwrap()
+                .process
+                .is_active()
+        );
+        drop(reopened);
+        fixture.cleanup();
+    }
+}
+
+/// 首帧先持久化、首次启动进程之后消失时，重开对账仍按原启动阶段续接。
+#[test]
+fn p09_review_reconcile_first_boot_after_frame_continues_setup() {
+    let (fixture, mut prepared) = prepared_fixture("first-frame-gone");
+    let mut planner = FakeBootPlanner::new();
+    let mut restore = FakeDriver::new(vec![DEV_COMPLETE]).lines_at_exit();
+    let restored = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut restore,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("restore");
+    assert_eq!(restored.decision, ExitDecision::LaunchFirstBoot);
+    let spec = prepared
+        .orchestrator_mut()
+        .begin_launch(LaunchPhase::FirstBoot, Timestamp::now())
+        .expect("first boot");
+    prepared
+        .orchestrator_mut()
+        .acknowledge_launch(LaunchAck {
+            permit_id: spec.permit.id,
+            pid: 4242,
+            started_at: Timestamp::now(),
+            qemu_args_sha256: spec.boot_plan_command.fingerprint(),
+            qmp_socket: spec.qemu.qmp_socket.clone(),
+            process_start_time: Some(1),
+            port_forwards: Vec::new(),
+            port_check_passed: true,
+        })
+        .expect("ack");
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(prepared.layout().serial_log())
+        .unwrap();
+    file.write_all(b"ReimsGraphics: present 1 shown, status 0\n")
+        .unwrap();
+    drop(file);
+    prepared
+        .orchestrator_mut()
+        .poll_serial(Timestamp::now())
+        .expect("frame");
+    assert_eq!(prepared.record().stage, Stage::SetupAssistant);
+    drop(prepared);
+    let probe = |_: u32| taovm_stambha::process::ProcessProbe::NotRunning;
+    let result =
+        crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &probe).expect("reconcile");
+    assert!(
+        matches!(result, Reconciliation::ProcessGone { ref phase, decision: ExitDecision::LaunchSetupAssistant, .. } if phase == "first_boot")
+    );
+    let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+    assert!(matches!(
+        reopened.next_action().unwrap(),
+        taovm_restore::state::NextAction::LaunchSetupAssistant
+    ));
+    drop(reopened);
+    fixture.cleanup();
+}
+
+/// 先出现通用 AMR 拒绝、停止期间补入 FDR 证据时，终态须保留更具体原因。
+#[test]
+fn p09_review_terminal_tail_refines_refusal_to_fdr() {
+    let (fixture, mut prepared) = prepared_standard_fixture("terminal-tail-fdr");
+    let mut planner = FakeBootPlanner::new();
+    let cleanup = Arc::new(AtomicUsize::new(0));
+    let mut driver = FakeDriver::new(vec!["AMRError: 53"])
+        .with_tail_on_stop("GUEST| DeviceAuth get SCRT failed")
+        .with_cleanup_counter(cleanup.clone());
+    let outcome = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut driver,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("settle");
+    assert_eq!(outcome.decision, ExitDecision::Failed);
+    assert!(outcome.fault.is_none());
+    assert_eq!(cleanup.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        prepared.record().last_error.as_ref().map(|d| d.code),
+        Some(taovm_restore::ErrorCode::FdrDenied),
+        "progress={:?}, report={:?}",
+        prepared.record().last_progress(),
+        outcome.report
+    );
+    assert!(prepared.record().last_progress().unwrap().fdr_denied);
+    assert!(
+        !prepared
+            .record()
+            .restore
+            .as_ref()
+            .unwrap()
+            .process
+            .is_active()
+    );
+    drop(prepared);
+    let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+    assert_eq!(
+        reopened.record().last_error.as_ref().unwrap().code,
+        taovm_restore::ErrorCode::FdrDenied
+    );
+    drop(reopened);
+    fixture.cleanup();
+}
+
+/// 拒绝先到、完整传输中断证据在停止期间到达时，只开放用户显式重试。
+#[test]
+fn p09_review_terminal_tail_can_refine_transfer_without_automatic_retry() {
+    let (fixture, mut prepared) = prepared_standard_fixture("terminal-tail-transfer");
+    let mut planner = FakeBootPlanner::new();
+    let mut driver = FakeDriver::new(vec!["GUEST| INSTALL REFUSED: transfer interrupted"])
+        .with_tail_on_stop(
+            "GUEST| Transfer: incomplete - received 10 bytes\nGUEST| failed to install splat\n",
+        );
+    let outcome = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut driver,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("settle");
+    assert_eq!(
+        outcome.decision,
+        ExitDecision::RetryAvailable {
+            phase: LaunchPhase::Restore
+        }
+    );
+    assert_eq!(prepared.record().stage, Stage::Restoring);
+    assert!(matches!(
+        prepared.next_action().unwrap(),
+        taovm_restore::state::NextAction::RetryRestore
+    ));
+    assert!(
+        !prepared
+            .record()
+            .restore
+            .as_ref()
+            .unwrap()
+            .process
+            .is_active()
+    );
+    fixture.cleanup();
+}
+
+/// 取消发生在失败已持久化之后时，退出结算仍须保留原始失败而非报告成功。
+#[test]
+fn p09_review_cancel_after_failure_keeps_terminal_diagnostic() {
+    let (fixture, mut prepared) = prepared_standard_fixture("cancel-after-failure");
+    let spec = prepared
+        .orchestrator_mut()
+        .begin_launch(LaunchPhase::Restore, Timestamp::now())
+        .expect("launch");
+    prepared
+        .orchestrator_mut()
+        .acknowledge_launch(LaunchAck {
+            permit_id: spec.permit.id,
+            pid: 4242,
+            started_at: Timestamp::now(),
+            qemu_args_sha256: spec.boot_plan_command.fingerprint(),
+            qmp_socket: spec.qemu.qmp_socket.clone(),
+            process_start_time: None,
+            port_forwards: Vec::new(),
+            port_check_passed: true,
+        })
+        .expect("ack");
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(prepared.layout().serial_log())
+        .unwrap();
+    file.write_all(b"GUEST| DeviceAuth get SCRT failed\n")
+        .unwrap();
+    drop(file);
+    let progress = prepared
+        .orchestrator_mut()
+        .poll_serial(Timestamp::now())
+        .expect("failure");
+    assert_eq!(prepared.record().stage, Stage::Failed);
+    prepared
+        .orchestrator_mut()
+        .mark_user_stopped(Timestamp::now())
+        .expect("cancel");
+    let serial_bytes = prepared.orchestrator_mut().serial_size().unwrap();
+    let decision = prepared
+        .orchestrator_mut()
+        .on_process_exit(Some(1), &progress, serial_bytes, Timestamp::now())
+        .expect("settle");
+    assert_eq!(decision, ExitDecision::Failed);
+    assert_eq!(
+        prepared.record().last_error.as_ref().unwrap().code,
+        taovm_restore::ErrorCode::FdrDenied
+    );
+    assert!(
+        !prepared
+            .record()
+            .restore
+            .as_ref()
+            .unwrap()
+            .process
+            .is_active()
+    );
+    fixture.cleanup();
+}
+
+/// 已有失败证据且原进程可安全放弃时，损坏的合成串口不能阻止退出写回。
+#[test]
+fn p09_review_abandon_terminal_with_truncated_serial_settles() {
+    let (fixture, mut prepared) = prepared_standard_fixture("terminal-truncated");
+    let spec = prepared
+        .orchestrator_mut()
+        .begin_launch(LaunchPhase::Restore, Timestamp::now())
+        .expect("launch");
+    prepared
+        .orchestrator_mut()
+        .acknowledge_launch(LaunchAck {
+            permit_id: spec.permit.id,
+            pid: 4242,
+            started_at: Timestamp::now(),
+            qemu_args_sha256: spec.boot_plan_command.fingerprint(),
+            qmp_socket: spec.qemu.qmp_socket.clone(),
+            process_start_time: None,
+            port_forwards: Vec::new(),
+            port_check_passed: true,
+        })
+        .expect("ack");
+    use std::io::Write;
+    let serial = prepared.layout().serial_log();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&serial)
+        .expect("serial");
+    file.write_all(b"GUEST| DeviceAuth get SCRT failed\n")
+        .expect("failure");
+    drop(file);
+    prepared
+        .orchestrator_mut()
+        .poll_serial(Timestamp::now())
+        .expect("poll");
+    assert_eq!(prepared.record().stage, Stage::Failed);
+    std::fs::write(&serial, b"").expect("truncate synthetic serial");
+    drop(prepared);
+    let qemu = fixture.runtime_dir.join("qemu/bin/qemu-system-x86_64.exe");
+    let decision = abandon_unreconciled_launch_with_scan(
+        &fixture.machine_dir,
+        &spec.permit.id.to_string(),
+        &qemu,
+        &[],
+        &empty_scan,
+    )
+    .expect("settle terminal despite unreadable tail");
+    assert_eq!(decision, ExitDecision::Failed);
+    let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+    assert_eq!(
+        reopened.record().last_error.as_ref().unwrap().code,
+        taovm_restore::ErrorCode::FdrDenied
+    );
+    assert!(
+        !reopened
+            .record()
+            .restore
+            .as_ref()
+            .unwrap()
+            .process
+            .is_active()
+    );
+    drop(reopened);
+    fixture.cleanup();
+}
+
+/// 对账仅在进程消失且已有终态证据时容忍缺失/截断日志；活动阶段仍必须报错。
+#[test]
+fn p09_review_gone_process_terminal_unreadable_log_settles_only_terminal() {
+    for (terminal, missing) in [(true, false), (true, true), (false, false)] {
+        let (fixture, mut prepared) = prepared_standard_fixture("gone-tail");
+        let spec = prepared
+            .orchestrator_mut()
+            .begin_launch(LaunchPhase::Restore, Timestamp::now())
+            .expect("launch");
+        prepared
+            .orchestrator_mut()
+            .acknowledge_launch(LaunchAck {
+                permit_id: spec.permit.id,
+                pid: 4242,
+                started_at: Timestamp::now(),
+                qemu_args_sha256: spec.boot_plan_command.fingerprint(),
+                qmp_socket: spec.qemu.qmp_socket.clone(),
+                process_start_time: Some(1),
+                port_forwards: Vec::new(),
+                port_check_passed: true,
+            })
+            .expect("ack");
+        use std::io::Write;
+        let serial = prepared.layout().serial_log();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&serial)
+            .expect("serial");
+        file.write_all(if terminal {
+            b"GUEST| DeviceAuth get SCRT failed\n"
+        } else {
+            b"INSTALL PROGRESS step=format_media image=unknown elapsed=1 min\n"
+        })
+        .expect("serial data");
+        drop(file);
+        prepared
+            .orchestrator_mut()
+            .poll_serial(Timestamp::now())
+            .expect("poll");
+        assert_eq!(
+            prepared.record().stage,
+            if terminal {
+                Stage::Failed
+            } else {
+                Stage::Restoring
+            }
+        );
+        assert!(
+            taovm_restore::store::read_record(&fixture.machine_dir)
+                .unwrap()
+                .restore
+                .unwrap()
+                .log_offset
+                > 0,
+            "the recorded offset must exist before truncating the synthetic log"
+        );
+        if missing {
+            std::fs::remove_file(&serial).expect("remove synthetic log");
+        } else {
+            std::fs::write(&serial, b"").expect("truncate synthetic log");
+        }
+        drop(prepared);
+        let probe = |_: u32| taovm_stambha::process::ProcessProbe::NotRunning;
+        let result = crate::reconcile::reconcile_with_probe(&fixture.machine_dir, &probe);
+        if terminal {
+            assert!(matches!(
+                result.unwrap(),
+                Reconciliation::ProcessGone {
+                    decision: ExitDecision::Failed,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(
+                result.unwrap_err().code(),
+                taovm_restore::ErrorCode::SerialUnreadable
+            );
+        }
+        let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+        assert_eq!(
+            reopened
+                .record()
+                .restore
+                .as_ref()
+                .unwrap()
+                .process
+                .is_active(),
+            !terminal
+        );
+        if terminal {
+            assert_eq!(
+                reopened.record().last_error.as_ref().unwrap().code,
+                taovm_restore::ErrorCode::FdrDenied
+            );
+        }
+        drop(reopened);
+        fixture.cleanup();
+    }
+}
+
+/// 真实标准恢复的 FDR 拒绝序列：fdr_recover 后出现 DeviceAuth get SCRT failed，
+/// 终态失败的尾读与退出结算必须成功，子进程被清理，原始失败保留，重开无假 running。
+#[test]
+fn standard_fdr_denied_terminal_settles_failure_and_cleans_child() {
+    let (fixture, mut prepared) = prepared_standard_fixture("standard-fdr");
+    let mut planner = FakeBootPlanner::new();
+    let cleanup = Arc::new(AtomicUsize::new(0));
+    let mut driver = FakeDriver::new(vec![
+        "INSTALL PROGRESS step=fdr_recover image=unknown rate=unknown eta=unknown elapsed=1 min",
+        "GUEST| DeviceAuth get SCRT failed",
+    ])
+    .with_cleanup_counter(cleanup.clone());
+    let outcome = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut driver,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("terminal failure must settle instead of returning no-serial-offset error");
+    assert_eq!(outcome.decision, ExitDecision::Failed);
+    assert!(
+        outcome.fault.is_none(),
+        "terminal FdrDenied must not be masked by a tail-read fault: {:?}",
+        outcome.fault
+    );
+    assert_eq!(
+        cleanup.load(Ordering::SeqCst),
+        1,
+        "child must be stopped exactly once"
+    );
+    assert!(outcome.report.cleaned_up);
+    assert_eq!(outcome.report.stop_reason.as_deref(), Some("qmp_stopped"));
+    assert_eq!(
+        outcome.report.last_progress_step.as_deref(),
+        Some("fdr_recover")
+    );
+    assert_eq!(outcome.report.last_progress_percent, -1);
+    assert_eq!(prepared.record().stage, Stage::Failed);
+    let restore = prepared.record().restore.as_ref().expect("restore");
+    assert!(
+        matches!(
+            restore.process,
+            taovm_restore::state::ProcessState::Exited { .. }
+        ),
+        "persisted process must be settled Exited, got {:?}",
+        restore.process
+    );
+    let error = prepared
+        .record()
+        .last_error
+        .as_ref()
+        .expect("original failure preserved");
+    assert_eq!(error.code, taovm_restore::ErrorCode::FdrDenied);
+    assert_eq!(
+        restore
+            .last_progress
+            .as_ref()
+            .and_then(|progress| progress.failure.as_ref())
+            .map(|failure| failure.kind),
+        Some(taovm_restore::serial::SerialFailureKind::FdrDenied)
+    );
+    assert!(
+        matches!(
+            prepared.next_action().expect("next action"),
+            taovm_restore::state::NextAction::NeedsUserDecision { .. }
+        ),
+        "failed terminal must require user decision, not automatic retry"
+    );
+    drop(prepared);
+    let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+    assert_eq!(reopened.record().stage, Stage::Failed);
+    assert!(
+        reopened
+            .record()
+            .restore
+            .as_ref()
+            .is_some_and(|restore| !restore.process.is_active()),
+        "reopen must not show a fake running process"
+    );
+    drop(reopened);
+    let reconciliation = reconcile(&fixture.machine_dir).expect("reconcile");
+    assert!(
+        matches!(
+            reconciliation,
+            Reconciliation::Idle {
+                stage: Stage::Failed,
+                ..
+            }
+        ),
+        "unexpected reconciliation: {reconciliation:?}"
+    );
+    fixture.cleanup();
+}
+
+/// 错误模式终态（Blocked）同样经过统一清理与退出结算，不能留下假 running。
+#[test]
+fn wrong_mode_blocked_terminal_settles_without_fake_running() {
+    let (fixture, mut prepared) = prepared_fixture("blocked-terminal");
+    let mut planner = FakeBootPlanner::new();
+    let cleanup = Arc::new(AtomicUsize::new(0));
+    let mut driver = FakeDriver::new(vec![
+        "INSTALL protocol complete; restart into recoveryOS (Stela)",
+    ])
+    .with_cleanup_counter(cleanup.clone());
+    let outcome = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut driver,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("blocked terminal must settle");
+    assert!(matches!(outcome.decision, ExitDecision::NeedsUser { .. }));
+    assert!(outcome.fault.is_none());
+    assert_eq!(cleanup.load(Ordering::SeqCst), 1);
+    assert!(outcome.report.cleaned_up);
+    assert_eq!(prepared.record().stage, Stage::Blocked);
+    assert!(
+        prepared
+            .record()
+            .restore
+            .as_ref()
+            .is_some_and(|restore| !restore.process.is_active()),
+        "blocked terminal must not stay active"
+    );
+    drop(prepared);
+    let reopened = Orchestrator::open(&fixture.machine_dir).expect("reopen");
+    assert_eq!(reopened.record().stage, Stage::Blocked);
+    assert!(
+        reopened
+            .record()
+            .restore
+            .as_ref()
+            .is_some_and(|restore| !restore.process.is_active())
+    );
+    drop(reopened);
+    let reconciliation = reconcile(&fixture.machine_dir).expect("reconcile");
+    assert!(matches!(
+        reconciliation,
+        Reconciliation::Idle {
+            stage: Stage::Blocked,
+            ..
+        }
+    ));
+    fixture.cleanup();
+}
+
+/// 终态失败写在进程退出同一尾块时，只读尾读与退出结算也必须保留 FdrDenied
+/// 并清理子进程，不能被串口尾读异常替代。
+#[test]
+fn standard_fdr_denied_on_exit_tail_settles_failure() {
+    let (fixture, mut prepared) = prepared_standard_fixture("standard-fdr-tail");
+    let mut planner = FakeBootPlanner::new();
+    let cleanup = Arc::new(AtomicUsize::new(0));
+    let mut driver = FakeDriver::new(vec![
+        "INSTALL PROGRESS step=fdr_recover image=unknown rate=unknown eta=unknown elapsed=1 min",
+        "GUEST| DeviceAuth get SCRT failed",
+    ])
+    .lines_at_exit()
+    .with_cleanup_counter(cleanup.clone());
+    let outcome = crate::run_phase(
+        &mut prepared,
+        LaunchPhase::Restore,
+        None,
+        &mut planner,
+        &mut driver,
+        &fixture.cancel,
+        &mut |_| {},
+        &settings(),
+    )
+    .expect("exit-tail terminal failure must settle");
+    assert_eq!(outcome.decision, ExitDecision::Failed);
+    assert!(outcome.fault.is_none());
+    assert_eq!(cleanup.load(Ordering::SeqCst), 1);
+    assert!(outcome.report.cleaned_up);
+    assert_eq!(prepared.record().stage, Stage::Failed);
+    assert_eq!(
+        prepared
+            .record()
+            .last_error
+            .as_ref()
+            .map(|error| error.code),
+        Some(taovm_restore::ErrorCode::FdrDenied)
+    );
+    assert!(
+        prepared
+            .record()
+            .restore
+            .as_ref()
+            .is_some_and(|restore| matches!(
+                restore.process,
+                taovm_restore::state::ProcessState::Exited { .. }
+            ))
     );
     fixture.cleanup();
 }

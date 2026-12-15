@@ -14,7 +14,7 @@
 use crate::command::{
     BootPlanExpectation, LaunchPhase, MediaPaths, ProcessCommand, QemuRequirements,
     RuntimeCommandPaths, build_boot_plan_command, build_media_prepare_command,
-    validate_media_paths,
+    validate_media_paths_for_phase,
 };
 use crate::error::{Diagnostic, Error, ErrorCode, Result};
 use crate::fsx::{
@@ -26,7 +26,7 @@ use crate::layout::RecoveryLayout;
 use crate::network::LoopbackForward;
 use crate::p04::P04BindingRecord;
 use crate::runtime::RuntimeIdentity;
-use crate::serial::{SerialFailure, SerialMode, SerialProgress};
+use crate::serial::{SerialFailure, SerialMode, SerialProgress, merge_progress, progress_advances};
 use crate::time::{Timestamp, elapsed_ms};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -37,14 +37,16 @@ use uuid::Uuid;
 
 /// 状态文件 schema；字段含义变化必须递增。
 pub const RECORD_SCHEMA_VERSION: u32 = 1;
-/// 恢复总超时，上游默认 4 小时。
-pub const RESTORE_TOTAL_TIMEOUT_MS: i64 = 4 * 60 * 60 * 1000;
-/// 串口静置超时，上游默认 20 分钟。
-pub const RESTORE_SILENCE_TIMEOUT_MS: i64 = 20 * 60 * 1000;
-/// 首次启动总/静置超时，上游默认 20 分钟。
-pub const FIRST_BOOT_TIMEOUT_MS: i64 = 20 * 60 * 1000;
-/// 设置助理等待首帧的超时。
-pub const SETUP_FRAME_TIMEOUT_MS: i64 = 20 * 60 * 1000;
+/// 恢复总上限；即使磁盘持续写入也不能无限延长一次尝试。
+pub const RESTORE_TOTAL_TIMEOUT_MS: i64 = 24 * 60 * 60 * 1000;
+/// 连续没有有效进展的上限；任意串口字节与重复遥测不算进展。
+pub const RESTORE_SILENCE_TIMEOUT_MS: i64 = 60 * 60 * 1000;
+/// 首次启动和设置助理首帧前的受控总上限。
+pub const FIRST_BOOT_TIMEOUT_MS: i64 = 8 * 60 * 60 * 1000;
+/// 已显示首帧后由用户决定何时停止，不再执行等待首帧的上限。
+pub const SETUP_FRAME_TIMEOUT_MS: i64 = 8 * 60 * 60 * 1000;
+/// 系统盘累计写入至少增加 1 MiB 才刷新有效进展时间。
+pub const DISK_PROGRESS_BYTES: u64 = 1024 * 1024;
 /// 启动请求发出后等待 P08 回报 PID 的上限。
 pub const LAUNCH_ACK_TIMEOUT_MS: i64 = 5 * 60 * 1000;
 /// 同一阶段最多尝试次数，防止自动/人工重试无限循环。
@@ -242,6 +244,9 @@ pub struct RestoreAttempt {
     pub attempt: u32,
     pub started_at: Timestamp,
     pub last_serial_growth_at: Timestamp,
+    /// 新字段对旧状态默认空值；旧记录从本次启动时间起计算无进展时长。
+    #[serde(default)]
+    pub progress_watch: ProgressWatch,
     pub log_offset: u64,
     pub wrote_any: bool,
     pub development_restore: bool,
@@ -275,9 +280,15 @@ pub struct CompletionEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostInstallState {
     pub stage: Stage,
+    /// 记录实际启动进程所属阶段；首帧可提前推进展示阶段，退出仍须按启动阶段结算。
+    /// 旧记录没有此字段时保留未知，不能凭首帧猜测历史进程的启动阶段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_phase: Option<LaunchPhase>,
     pub attempt: u32,
     pub started_at: Timestamp,
     pub last_serial_growth_at: Timestamp,
+    #[serde(default)]
+    pub progress_watch: ProgressWatch,
     pub log_offset: u64,
     pub process: ProcessState,
     pub repair_restarted: bool,
@@ -293,6 +304,38 @@ pub struct PostInstallState {
     /// 启动前是否做过宿主端口独占绑定检查。
     #[serde(default)]
     pub port_check_passed: bool,
+}
+
+/// 同一进程尝试的有效进展时间及系统盘写入高水位；普通遥测不刷新。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressWatch {
+    pub last_progress_at: Option<Timestamp>,
+    pub disk_written_bytes: Option<u64>,
+}
+
+impl ProgressWatch {
+    /// 只接受向前的观测时间，避免时钟倒退把已经记录的进展时间倒拨。
+    fn advance(&mut self, now: &Timestamp) {
+        if self
+            .last_progress_at
+            .as_ref()
+            .is_none_or(|last| now.unix_ms > last.unix_ms)
+        {
+            self.last_progress_at = Some(now.clone());
+        }
+    }
+
+    /// 首次采样只建立基线，计数回退或不足 1 MiB 的增量不能续命。
+    fn observe_disk_writes(&mut self, bytes: u64, now: &Timestamp) {
+        match self.disk_written_bytes {
+            None => self.disk_written_bytes = Some(bytes),
+            Some(previous) if bytes.saturating_sub(previous) >= DISK_PROGRESS_BYTES => {
+                self.disk_written_bytes = Some(bytes);
+                self.advance(now);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 介质制作来源与 IPSW 路径；状态重开后无需再问 UI 要一次。
@@ -389,6 +432,14 @@ pub struct MediaReceipt {
     /// size or timestamp fallback is accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_disk_link: Option<PathBuf>,
+    /// 已核对内容后绑定的安装盘文件对象；后续空间核算用硬链接核对身份，
+    /// 不以时间戳假定文件内容不变。旧回执可缺省。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_disk_link: Option<PathBuf>,
+    /// 核验安装盘摘要前观察到的实际分配上限；后续即使同一文件增长，也不能把
+    /// 未核验时新增的占用全额抵扣。缺失表示需要重新核验，不能按逻辑长度推算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_verified_allocation: Option<u64>,
     /// Explicit retirement of the restore-only installer. Never set implicitly;
     /// a FirstBoot/Setup stage may retire it after promotion, while Restore
     /// still requires the source content.
@@ -549,6 +600,8 @@ impl MediaReceipt {
             receipt_sha256: receipt_digest.sha256,
             files,
             system_disk_link: Some(system_disk_link),
+            installer_disk_link: None,
+            installer_verified_allocation: None,
             installer_retired: false,
             validated_at: now,
         })
@@ -620,7 +673,7 @@ impl MediaReceipt {
 
     /// Hash only the requested roles. Missing required roles are a hard failure
     /// so a receipt cannot silently degrade to "nothing to check".
-    fn verify_roles(
+    pub(crate) fn verify_roles(
         &self,
         roles: &[MediaFileRole],
         cancel: &ImageCancelToken,
@@ -665,9 +718,8 @@ impl MediaReceipt {
         Ok(())
     }
 
-    /// Explicitly retire the restore-only installer after promotion. Only that
-    /// one regular file inside the install directory is removed; the writable
-    /// system disk, boot volume and all unknown paths are retained.
+    /// 显式退场安装盘时同时释放经过同文件核对的身份硬链接，否则该链接仍会占用
+    /// 磁盘。删除任一步失败时尽力恢复身份链接；身份不明时拒绝触碰未知文件。
     pub fn retire_installer(&mut self) -> Result<()> {
         if self.installer_retired {
             return Ok(());
@@ -694,9 +746,67 @@ impl MediaReceipt {
             )
             .with_remediation("do not remove links or unknown entries"));
         }
-        std::fs::remove_file(&self.installer_path).map_err(|error| {
-            Error::io(format!("remove {}", self.installer_path.display()), &error)
-        })?;
+        let identity = self.install_dir.join("installer.raw.taovm-id");
+        if self
+            .installer_disk_link
+            .as_ref()
+            .is_some_and(|path| *path != identity)
+        {
+            return Err(Error::new(
+                ErrorCode::MediaReceiptMismatch,
+                "installer identity path changed",
+            ));
+        }
+        let has_identity = match std::fs::symlink_metadata(&identity) {
+            Ok(metadata) => {
+                if crate::fsx::is_link_like(&metadata)
+                    || !metadata.is_file()
+                    || !same_file::is_same_file(&self.installer_path, &identity).map_err(
+                        |error| Error::io("compare installer identity before retirement", &error),
+                    )?
+                {
+                    return Err(Error::new(
+                        ErrorCode::MediaReceiptMismatch,
+                        "installer identity changed before retirement",
+                    ));
+                }
+                true
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && self.installer_disk_link.is_none() =>
+            {
+                false
+            }
+            Err(error) => {
+                return Err(Error::io(
+                    "stat installer identity before retirement",
+                    &error,
+                ));
+            }
+        };
+        if has_identity {
+            std::fs::remove_file(&identity)
+                .map_err(|error| Error::io("remove installer identity", &error))?;
+        }
+        if let Err(error) = std::fs::remove_file(&self.installer_path) {
+            if has_identity
+                && let Err(rollback) = std::fs::hard_link(&self.installer_path, &identity)
+            {
+                return Err(Error::new(
+                    ErrorCode::MediaReceiptMismatch,
+                    format!(
+                        "installer retirement failed ({error}); identity restoration failed ({rollback})"
+                    ),
+                ));
+            }
+            return Err(Error::io(
+                format!("remove {}", self.installer_path.display()),
+                &error,
+            ));
+        }
+        self.installer_disk_link = None;
+        self.installer_verified_allocation = None;
         self.installer_retired = true;
         Ok(())
     }
@@ -1006,6 +1116,14 @@ fn ensure_system_disk_link(install_dir: &Path, system_path: &Path) -> Result<Pat
     }
 }
 
+/// 显式重试前保存终结尝试，避免新的启动覆盖原始固件错误和进程证据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostInstallFirmwareFailure {
+    pub revision: u64,
+    pub post_install: PostInstallState,
+    pub diagnostic: Diagnostic,
+}
+
 /// 每机完整状态。字段只追加不重命名，`schema_version` 控制迁移。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRecord {
@@ -1033,6 +1151,9 @@ pub struct InstallRecord {
     pub media: Option<MediaReceipt>,
     pub restore: Option<RestoreAttempt>,
     pub post_install: Option<PostInstallState>,
+    /// 旧状态缺少此字段时为空；每次显式重试前保留完整终结尝试。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_install_firmware_failures: Vec<PostInstallFirmwareFailure>,
     pub last_error: Option<Diagnostic>,
     pub notices: Vec<String>,
 }
@@ -1069,9 +1190,102 @@ impl InstallRecord {
             media: None,
             restore: None,
             post_install: None,
+            post_install_firmware_failures: Vec::new(),
             last_error: None,
             notices: Vec::new(),
         }
+    }
+
+    /// 只对恢复已完成、两次进程均已结算且固件错误与安装后阶段一致的终态开放提议。
+    pub fn post_install_firmware_retry_phase(&self) -> Option<LaunchPhase> {
+        if self.stage != Stage::Failed || !self.system_disk_exposed || self.media.is_none() {
+            return None;
+        }
+        let restore = self.restore.as_ref()?;
+        if !matches!(restore.process, ProcessState::Exited { .. })
+            || !restore.completion.complete_marker_seen
+            || !restore.completion.promoted
+            || restore.completion.wrong_mode_marker_seen
+        {
+            return None;
+        }
+        let post = self.post_install.as_ref()?;
+        if !matches!(post.process, ProcessState::Exited { .. })
+            || post.attempt == 0
+            || post.attempt >= MAX_STAGE_ATTEMPTS
+        {
+            return None;
+        }
+        let phase = match post.stage {
+            Stage::FirstBoot => LaunchPhase::FirstBoot,
+            Stage::SetupAssistant => LaunchPhase::SetupAssistant,
+            _ => return None,
+        };
+        let diagnostic = self.last_error.as_ref()?;
+        let serial_failure = post.last_progress.as_ref()?.failure.as_ref()?;
+        if diagnostic.code != ErrorCode::FirmwareFatal
+            || diagnostic.retryable
+            || diagnostic.stage.as_deref() != Some(post.stage.as_str())
+            || post.last_error.as_ref() != Some(diagnostic)
+            || serial_failure.kind != crate::serial::SerialFailureKind::FirmwareFatal
+            || serial_failure.retryable
+        {
+            return None;
+        }
+        Some(phase)
+    }
+
+    /// 仅消费绑定机器、修订、阶段和下一次次数的显式确认；先保存旧证据再开放同阶段重试。
+    pub fn rearm_post_install_firmware_retry(
+        &mut self,
+        machine_id: Uuid,
+        phase: LaunchPhase,
+        next_attempt: u32,
+        revision: u64,
+        now: Timestamp,
+    ) -> Result<()> {
+        let eligible = self.post_install_firmware_retry_phase() == Some(phase);
+        let post = self.post_install.as_ref();
+        if !eligible
+            || self.machine_id != machine_id
+            || self.revision != revision
+            || post.and_then(|post| post.attempt.checked_add(1)) != Some(next_attempt)
+        {
+            return Err(Error::new(
+                ErrorCode::RetryNotAllowed,
+                "firmware retry confirmation does not match the settled post-install failure",
+            ));
+        }
+        let post = self
+            .post_install
+            .as_ref()
+            .expect("eligible post-install state");
+        let diagnostic = self
+            .last_error
+            .as_ref()
+            .expect("eligible firmware diagnostic");
+        self.post_install_firmware_failures
+            .push(PostInstallFirmwareFailure {
+                revision: self.revision,
+                post_install: post.clone(),
+                diagnostic: diagnostic.clone(),
+            });
+        self.stage = post.stage;
+        let post = self
+            .post_install
+            .as_mut()
+            .expect("eligible post-install state");
+        post.retry_pending = true;
+        post.last_error
+            .as_mut()
+            .expect("eligible post-install diagnostic")
+            .retryable = true;
+        self.last_error
+            .as_mut()
+            .expect("eligible firmware diagnostic")
+            .retryable = true;
+        self.updated_at = now;
+        Ok(())
     }
 
     /// 加载/提交前的一致性检查，防止手工编辑把状态推进到没有证据的阶段。
@@ -1162,6 +1376,22 @@ impl InstallRecord {
             return Err(Error::new(
                 ErrorCode::StateCorrupt,
                 "post-install state stage does not match record stage",
+            ));
+        }
+        if let Some(post) = &self.post_install
+            && let Some(phase) = post.launch_phase
+            && (phase == LaunchPhase::Restore
+                || (self.stage == Stage::FirstBoot && phase != LaunchPhase::FirstBoot)
+                || (self.stage == Stage::SetupAssistant
+                    && phase == LaunchPhase::FirstBoot
+                    && !post
+                        .last_progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.frame_ready)))
+        {
+            return Err(Error::new(
+                ErrorCode::StateCorrupt,
+                "post-install launch phase is inconsistent with its evidence",
             ));
         }
         Ok(())
@@ -1290,15 +1520,70 @@ impl InstallRecord {
         cancel: &ImageCancelToken,
         progress: &mut dyn ProgressSink,
     ) -> Result<LaunchSpec> {
+        self.begin_launch_inner(phase, now, serial_size, layout, cancel, progress, None)
+    }
+
+    /// 安装执行入口把空间门禁放在同一次可取消介质校验之后、状态变化之前；
+    /// 这样不会重复计算安装盘摘要，也不会因空间失败留下 Launching 许可。
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_launch_with_space(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        serial_size: u64,
+        layout: &RecoveryLayout,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+        policy: &crate::space::SpacePolicy,
+    ) -> Result<LaunchSpec> {
+        self.begin_launch_inner(
+            phase,
+            now,
+            serial_size,
+            layout,
+            cancel,
+            progress,
+            Some(policy),
+        )
+    }
+
+    /// 两种入口共用同一阶段转换，确保新增空间门禁不能绕过既有介质或许可校验。
+    #[allow(clippy::too_many_arguments)]
+    fn begin_launch_inner(
+        &mut self,
+        phase: LaunchPhase,
+        now: Timestamp,
+        serial_size: u64,
+        layout: &RecoveryLayout,
+        cancel: &ImageCancelToken,
+        progress: &mut dyn ProgressSink,
+        policy: Option<&crate::space::SpacePolicy>,
+    ) -> Result<LaunchSpec> {
         let permit_id = Uuid::new_v4();
-        if let Some(media) = &self.media {
+        if let Some(media) = &mut self.media {
             // Before the first launch/write, the original system.raw content is
             // still authoritative. Once a launch may have exposed the writable
             // disk, only the bound disk identity is checked; hashing old media
             // again would reject a legitimate restore retry. This fact is
             // persisted and monotonic, not derived from serial log progress.
             let verify_system_source = !self.system_disk_exposed;
-            media.verify_for_phase_with_policy(phase, verify_system_source, cancel, progress)?;
+            if let Some(policy) = policy {
+                media.verify_and_check_space(
+                    phase,
+                    verify_system_source,
+                    layout,
+                    policy,
+                    cancel,
+                    progress,
+                )?;
+            } else {
+                media.verify_for_phase_with_policy(
+                    phase,
+                    verify_system_source,
+                    cancel,
+                    progress,
+                )?;
+            }
         }
         match phase {
             LaunchPhase::Restore => self.begin_restore(now.clone(), serial_size, permit_id)?,
@@ -1352,7 +1637,7 @@ impl InstallRecord {
                     "restore already reached its completion marker; promote to first boot instead",
                 ));
             }
-            restore.attempt + 1
+            restore.attempt.saturating_add(1)
         } else {
             1
         };
@@ -1370,6 +1655,7 @@ impl InstallRecord {
             attempt,
             started_at: now.clone(),
             last_serial_growth_at: now.clone(),
+            progress_watch: ProgressWatch::default(),
             log_offset: serial_size,
             wrote_any: false,
             development_restore: self.resources.development_restore,
@@ -1424,7 +1710,9 @@ impl InstallRecord {
         let attempt = if transition_to_setup {
             1
         } else {
-            previous.as_ref().map_or(1, |post| post.attempt + 1)
+            previous
+                .as_ref()
+                .map_or(1, |post| post.attempt.saturating_add(1))
         };
         if attempt > MAX_STAGE_ATTEMPTS {
             return Err(Error::new(
@@ -1439,9 +1727,15 @@ impl InstallRecord {
         self.stage = phase_stage;
         self.post_install = Some(PostInstallState {
             stage: phase_stage,
+            launch_phase: Some(if phase_stage == Stage::FirstBoot {
+                LaunchPhase::FirstBoot
+            } else {
+                LaunchPhase::SetupAssistant
+            }),
             attempt,
             started_at: now.clone(),
             last_serial_growth_at: now.clone(),
+            progress_watch: ProgressWatch::default(),
             log_offset: serial_size,
             process: ProcessState::Launching {
                 permit_id,
@@ -1532,8 +1826,9 @@ impl InstallRecord {
         Ok(())
     }
 
-    /// 合并串口进度。恢复完成标记出现后不追认失败；错误模式标记直接阻断。
-    /// `next_offset` 必须不小于已记录偏移，否则说明日志被截断/轮转。
+    /// 合并串口进度。同一阶段/尝试内先与上一次进度合并，普通遥测和旧消息不能
+    /// 冲掉阶段、百分比或失败/完成证据；恢复完成标记出现后不追认失败；错误模式
+    /// 标记直接阻断。`next_offset` 必须不小于已记录偏移，否则说明日志被截断/轮转。
     pub fn observe_serial(
         &mut self,
         progress: SerialProgress,
@@ -1541,6 +1836,23 @@ impl InstallRecord {
         now: Timestamp,
     ) -> Result<()> {
         if self.stage == Stage::Restoring {
+            let (development_restore, previous) = {
+                let restore = self.restore.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::StateCorrupt,
+                        "restoring stage has no restore attempt",
+                    )
+                })?;
+                (restore.development_restore, restore.last_progress.clone())
+            };
+            let mode = SerialMode::Restore {
+                development_restore,
+            };
+            let progress = match previous.as_ref() {
+                Some(previous) => merge_progress(mode, previous, &progress),
+                None => progress,
+            };
+            let advanced = progress_advances(mode, previous.as_ref(), &progress);
             let restore = self.restore.as_mut().ok_or_else(|| {
                 Error::new(
                     ErrorCode::StateCorrupt,
@@ -1557,9 +1869,13 @@ impl InstallRecord {
                 restore.wrote_any = true;
                 restore.last_serial_growth_at = now.clone();
             }
+            if advanced {
+                restore.progress_watch.advance(&now);
+            }
             restore.log_offset = next_offset;
             restore.last_progress = Some(progress.clone());
             if progress.wrong_mode_marker_seen {
+                restore.completion.wrong_mode_marker_seen = true;
                 let diagnostic = Error::new(
                     ErrorCode::StageTransitionInvalid,
                     "serial log shows the completion marker for a different restore mode",
@@ -1594,6 +1910,20 @@ impl InstallRecord {
         }
         if matches!(self.stage, Stage::FirstBoot | Stage::SetupAssistant) {
             let stage = self.stage;
+            let mode = if stage == Stage::FirstBoot {
+                SerialMode::FirstBoot
+            } else {
+                SerialMode::SetupAssistant
+            };
+            let previous = self
+                .post_install
+                .as_ref()
+                .and_then(|post| post.last_progress.clone());
+            let progress = match previous.as_ref() {
+                Some(previous) => merge_progress(mode, previous, &progress),
+                None => progress,
+            };
+            let advanced = progress_advances(mode, previous.as_ref(), &progress);
             let post = self.post_install.as_mut().ok_or_else(|| {
                 Error::new(ErrorCode::StateCorrupt, "post-install stage has no state")
             })?;
@@ -1606,8 +1936,22 @@ impl InstallRecord {
             if next_offset > post.log_offset {
                 post.last_serial_growth_at = now.clone();
             }
+            if advanced {
+                post.progress_watch.advance(&now);
+            }
             post.log_offset = next_offset;
             post.last_progress = Some(progress.clone());
+            // 明确失败与桌面证据同批到达时先保留失败，不能把任务包装成 Ready。
+            if let Some(failure) = &progress.failure {
+                let diagnostic = diagnostic_from_failure(failure, stage);
+                post.retry_pending = failure.retryable;
+                post.last_error = Some(diagnostic.clone());
+                self.last_error = Some(diagnostic);
+                if !failure.retryable {
+                    self.stage = Stage::Failed;
+                }
+                return Ok(());
+            }
             if progress.desktop_or_login_ready {
                 post.retry_pending = false;
                 post.last_error = None;
@@ -1623,19 +1967,6 @@ impl InstallRecord {
             if progress.watchdog_reset {
                 push_notice(&mut self.notices, "watchdog_reset");
             }
-            if let Some(failure) = &progress.failure {
-                let diagnostic = diagnostic_from_failure(failure, self.stage);
-                if failure.retryable {
-                    post.retry_pending = true;
-                    post.last_error = Some(diagnostic.clone());
-                    self.last_error = Some(diagnostic);
-                } else {
-                    post.retry_pending = false;
-                    post.last_error = Some(diagnostic.clone());
-                    self.last_error = Some(diagnostic);
-                    self.stage = Stage::Failed;
-                }
-            }
             return Ok(());
         }
         Err(Error::new(
@@ -1647,7 +1978,8 @@ impl InstallRecord {
         ))
     }
 
-    /// 处理进程退出并决定自动续接/重试/失败。调用前应先合并本次串口进度。
+    /// 处理进程退出并决定自动续接/重试/失败。首次启动按实际启动阶段结算，
+    /// 取消与完成交错时只记录已完成事实，不自动启动下一阶段。
     pub fn on_process_exit(
         &mut self,
         exit_code: Option<i32>,
@@ -1657,17 +1989,33 @@ impl InstallRecord {
     ) -> Result<ExitDecision> {
         // 先用退出前的阶段确定这是哪一次尝试；串口合并可能把 FirstBoot 推进到
         // SetupAssistant，但退出的进程仍应走 first-boot 决策。
+        let unknown_legacy_launch = self.stage == Stage::SetupAssistant
+            && self
+                .post_install
+                .as_ref()
+                .is_some_and(|post| post.launch_phase.is_none());
         let phase = match self.stage {
             Stage::Restoring => LaunchPhase::Restore,
             Stage::FirstBoot => LaunchPhase::FirstBoot,
-            Stage::SetupAssistant => LaunchPhase::SetupAssistant,
+            Stage::SetupAssistant => self
+                .post_install
+                .as_ref()
+                .and_then(|post| post.launch_phase)
+                .unwrap_or(LaunchPhase::SetupAssistant),
             Stage::Ready => {
                 self.mark_any_active_process_exited(exit_code, now.clone())?;
                 return Ok(ExitDecision::Ready);
             }
             Stage::Failed => {
+                let transfer_retry = self.refine_failed_terminal_progress(progress, serial_size)?;
                 self.mark_any_active_process_exited(exit_code, now.clone())?;
-                return Ok(ExitDecision::Failed);
+                return if transfer_retry {
+                    Ok(ExitDecision::RetryAvailable {
+                        phase: LaunchPhase::Restore,
+                    })
+                } else {
+                    Ok(ExitDecision::Failed)
+                };
             }
             Stage::Blocked => {
                 self.mark_any_active_process_exited(exit_code, now.clone())?;
@@ -1695,15 +2043,145 @@ impl InstallRecord {
                 }),
             };
         }
+        // 退出决策必须使用已合并的持久进度：调用方可能只传入最后一块普通遥测，
+        // 若沿用原始入参，先前的失败/完成/帧证据会在退出瞬间被冲掉。
+        let effective = self
+            .last_progress()
+            .cloned()
+            .unwrap_or_else(|| progress.clone());
         self.mark_process_exited(phase, exit_code, now.clone())?;
         if self.user_stopped(phase) {
+            if phase == LaunchPhase::Restore && effective.complete_marker_seen {
+                self.promote_after_restore(serial_size, now)?;
+            } else if phase == LaunchPhase::FirstBoot && effective.frame_ready {
+                self.enter_setup_assistant(serial_size, now)?;
+            }
             return Ok(ExitDecision::Stopped);
         }
-        match phase {
-            LaunchPhase::Restore => self.exit_restore(progress, serial_size, now),
-            LaunchPhase::FirstBoot => self.exit_first_boot(progress, serial_size, now),
-            LaunchPhase::SetupAssistant => self.exit_setup_assistant(progress),
+        if unknown_legacy_launch {
+            // 旧记录在首帧后可能来自首次启动，也可能来自设置助理；两者退出
+            // 决策不同，不能仅凭展示阶段或 frame_ready 猜测并自动续接/重试。
+            let diagnostic = Error::new(
+                ErrorCode::LaunchNotReconciled,
+                "legacy post-install state does not identify the exited launch phase",
+            )
+            .with_remediation(
+                "inspect the original launch evidence before choosing the next action",
+            )
+            .at_stage(Stage::SetupAssistant.as_str())
+            .diagnostic;
+            self.last_error = Some(diagnostic.clone());
+            if let Some(post) = &mut self.post_install {
+                post.last_error = Some(diagnostic);
+                post.retry_pending = false;
+            }
+            return Ok(ExitDecision::NeedsUser {
+                reason: "legacy launch phase is unknown".to_owned(),
+            });
         }
+        match phase {
+            LaunchPhase::Restore => self.exit_restore(&effective, serial_size, now),
+            LaunchPhase::FirstBoot => self.exit_first_boot(&effective, serial_size, now),
+            LaunchPhase::SetupAssistant => self.exit_setup_assistant(&effective),
+        }
+    }
+
+    /// 失败已确定后补充同一尝试的尾部证据，不因迟到的完成标记伪造成功；
+    /// 通用拒绝仅能被更具体的 FDR 或完整传输中断证据修正，后者仍需显式重试；
+    /// 其他已确认的失败保持原诊断。
+    fn refine_failed_terminal_progress(
+        &mut self,
+        progress: &SerialProgress,
+        serial_size: u64,
+    ) -> Result<bool> {
+        let Some((mode, offset)) = self.serial_attempt_cursor() else {
+            return Ok(false);
+        };
+        if serial_size < offset {
+            return Err(Error::new(
+                ErrorCode::SerialUnreadable,
+                "serial log moved backwards",
+            ));
+        }
+        let Some(previous) = self.last_progress().cloned() else {
+            return Ok(false);
+        };
+        if self.last_error.is_none() {
+            let saved = self
+                .post_install
+                .as_ref()
+                .and_then(|post| post.last_error.clone())
+                .or_else(|| {
+                    self.restore
+                        .as_ref()
+                        .and_then(|restore| restore.last_error.clone())
+                });
+            let evidence = previous.failure.as_ref().map(|failure| {
+                let stage = match mode {
+                    SerialMode::Restore { .. } => Stage::Restoring,
+                    SerialMode::FirstBoot => Stage::FirstBoot,
+                    SerialMode::SetupAssistant => Stage::SetupAssistant,
+                };
+                diagnostic_from_failure(failure, stage)
+            });
+            self.last_error = saved.or(evidence);
+        }
+        let mut merged = merge_progress(mode, &previous, progress);
+        let mut previous_for_failure = previous.clone();
+        previous_for_failure.complete_marker_seen = false;
+        let mut incoming_for_failure = progress.clone();
+        incoming_for_failure.complete_marker_seen = false;
+        let candidate = merge_progress(mode, &previous_for_failure, &incoming_for_failure).failure;
+        let more_specific_fdr = self
+            .last_error
+            .as_ref()
+            .is_some_and(|d| d.code == ErrorCode::RestoreRefused)
+            && candidate
+                .as_ref()
+                .is_some_and(|failure| failure.kind == crate::serial::SerialFailureKind::FdrDenied);
+        let transfer_retry = self
+            .last_error
+            .as_ref()
+            .is_some_and(|d| d.code == ErrorCode::RestoreRefused)
+            && matches!(mode, SerialMode::Restore { .. })
+            && candidate.as_ref().is_some_and(|failure| {
+                failure.kind == crate::serial::SerialFailureKind::TransferIncomplete
+            })
+            && !merged.complete_marker_seen
+            && !merged.wrong_mode_marker_seen
+            && self
+                .restore
+                .as_ref()
+                .is_some_and(|restore| !restore.user_stopped);
+        merged.failure = if more_specific_fdr || transfer_retry {
+            candidate
+        } else {
+            previous.failure.clone().or(candidate)
+        };
+        if merged.complete_marker_seen && merged.failure.is_some() {
+            merged.percent = previous.percent.min(99);
+        }
+        if (more_specific_fdr || transfer_retry)
+            && let Some(failure) = &merged.failure
+        {
+            let diagnostic = diagnostic_from_failure(failure, Stage::Restoring);
+            self.last_error = Some(diagnostic.clone());
+            if let Some(restore) = &mut self.restore {
+                restore.last_error = Some(diagnostic);
+                restore.retry_pending = transfer_retry;
+            }
+        }
+        if let Some(post) = &mut self.post_install {
+            post.log_offset = serial_size;
+            post.last_progress = Some(merged);
+        } else if let Some(restore) = &mut self.restore {
+            restore.log_offset = serial_size;
+            restore.last_progress = Some(merged);
+        }
+        if transfer_retry {
+            self.stage = Stage::Restoring;
+        }
+        Ok(transfer_retry)
     }
 
     /// 把当前阶段进程标记为 Exited；保留原 permit 以证明是哪一次尝试退出。
@@ -1800,6 +2278,16 @@ impl InstallRecord {
                 phase: LaunchPhase::Restore,
             });
         }
+        // 保留触发停止的超时等原始诊断；不能用笼统的未完成覆盖它。
+        if self
+            .last_error
+            .as_ref()
+            .is_some_and(|error| error.retryable)
+        {
+            return Ok(ExitDecision::RetryAvailable {
+                phase: LaunchPhase::Restore,
+            });
+        }
         if wrote_any {
             let diagnostic = Error::new(ErrorCode::RestoreIncomplete, RESTORE_UNFINISHED_TEXT)
                 .retryable(true)
@@ -1856,16 +2344,32 @@ impl InstallRecord {
             return Ok(ExitDecision::LaunchSetupAssistant);
         }
         if self.attempt_exhausted(LaunchPhase::FirstBoot) {
-            let diagnostic = Error::new(
-                ErrorCode::ProcessFailed,
-                "ARM macOS exited during first-boot graphics setup; check serial.log",
-            )
-            .retryable(false)
-            .at_stage(Stage::FirstBoot.as_str())
-            .diagnostic;
+            let mut diagnostic = self.last_error.clone().unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessFailed,
+                    "ARM macOS exited during first-boot graphics setup; check serial.log",
+                )
+                .retryable(false)
+                .at_stage(Stage::FirstBoot.as_str())
+                .diagnostic
+            });
+            diagnostic.retryable = false;
+            if let Some(post) = &mut self.post_install {
+                post.retry_pending = false;
+                post.last_error = Some(diagnostic.clone());
+            }
             self.stage = Stage::Failed;
             self.last_error = Some(diagnostic);
             return Ok(ExitDecision::Failed);
+        }
+        if self
+            .last_error
+            .as_ref()
+            .is_some_and(|error| error.retryable)
+        {
+            return Ok(ExitDecision::RetryAvailable {
+                phase: LaunchPhase::FirstBoot,
+            });
         }
         let diagnostic = Error::new(
             ErrorCode::ProcessFailed,
@@ -1899,16 +2403,32 @@ impl InstallRecord {
             return Ok(ExitDecision::Failed);
         }
         if self.attempt_exhausted(LaunchPhase::SetupAssistant) {
-            let diagnostic = Error::new(
-                ErrorCode::ProcessFailed,
-                "ARM macOS exited during Setup Assistant; check serial.log",
-            )
-            .retryable(false)
-            .at_stage(Stage::SetupAssistant.as_str())
-            .diagnostic;
+            let mut diagnostic = self.last_error.clone().unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessFailed,
+                    "ARM macOS exited during Setup Assistant; check serial.log",
+                )
+                .retryable(false)
+                .at_stage(Stage::SetupAssistant.as_str())
+                .diagnostic
+            });
+            diagnostic.retryable = false;
+            if let Some(post) = &mut self.post_install {
+                post.retry_pending = false;
+                post.last_error = Some(diagnostic.clone());
+            }
             self.stage = Stage::Failed;
             self.last_error = Some(diagnostic);
             return Ok(ExitDecision::Failed);
+        }
+        if self
+            .last_error
+            .as_ref()
+            .is_some_and(|error| error.retryable)
+        {
+            return Ok(ExitDecision::RetryAvailable {
+                phase: LaunchPhase::SetupAssistant,
+            });
         }
         let message = if progress.frame_ready {
             "ARM macOS exited after showing Setup Assistant; open the VM again to continue"
@@ -1942,9 +2462,11 @@ impl InstallRecord {
         self.stage = Stage::FirstBoot;
         self.post_install = Some(PostInstallState {
             stage: Stage::FirstBoot,
+            launch_phase: None,
             attempt: 0,
             started_at: now.clone(),
             last_serial_growth_at: now,
+            progress_watch: ProgressWatch::default(),
             log_offset: serial_size,
             process: ProcessState::NotStarted,
             repair_restarted: false,
@@ -1962,21 +2484,23 @@ impl InstallRecord {
         Ok(())
     }
 
-    /// 首次启动进入设置助理；这是自动续接，不重新挂安装盘。
+    /// 首次启动进入设置助理；这是自动续接，不重新挂安装盘，并按新阶段清空旧
+    /// 串口进度，避免首次启动的帧/修复步骤被当成设置助理已经完成的证据。
     fn enter_setup_assistant(&mut self, serial_size: u64, now: Timestamp) -> Result<()> {
         let previous = self.post_install.clone();
         let repair_restarted = previous.as_ref().is_some_and(|post| post.repair_restarted);
-        let last_progress = previous.and_then(|post| post.last_progress);
         self.stage = Stage::SetupAssistant;
         self.post_install = Some(PostInstallState {
             stage: Stage::SetupAssistant,
+            launch_phase: None,
             attempt: 0,
             started_at: now.clone(),
             last_serial_growth_at: now,
+            progress_watch: ProgressWatch::default(),
             log_offset: serial_size,
             process: ProcessState::NotStarted,
             repair_restarted,
-            last_progress,
+            last_progress: None,
             user_stopped: false,
             retry_pending: false,
             last_error: None,
@@ -1989,30 +2513,130 @@ impl InstallRecord {
         Ok(())
     }
 
-    /// 标记用户主动停止；不把停止包装成失败，也不自动重启。
+    /// 只标记当前阶段的用户停止；已有故障证据不能因取消被擦除。
     pub fn mark_user_stopped(&mut self) {
-        if let Some(restore) = &mut self.restore {
-            restore.user_stopped = true;
-            restore.retry_pending = false;
+        match self.stage {
+            Stage::Restoring => {
+                if let Some(restore) = &mut self.restore {
+                    restore.user_stopped = true;
+                }
+            }
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                if let Some(post) = &mut self.post_install {
+                    post.user_stopped = true;
+                }
+            }
+            _ => {}
         }
-        if let Some(post) = &mut self.post_install {
-            post.user_stopped = true;
-            post.retry_pending = false;
+    }
+
+    /// QMP 系统盘写入量只属于当前运行中的尝试；没有基线时不把已有累计量当进展。
+    pub fn observe_disk_writes(&mut self, bytes: u64, now: Timestamp) {
+        match self.stage {
+            Stage::Restoring => {
+                if let Some(restore) = &mut self.restore
+                    && restore.process.is_running()
+                {
+                    restore.progress_watch.observe_disk_writes(bytes, &now);
+                }
+            }
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                if let Some(post) = &mut self.post_install
+                    && post.process.is_running()
+                {
+                    post.progress_watch.observe_disk_writes(bytes, &now);
+                }
+            }
+            _ => {}
         }
-        self.last_error = None;
+    }
+
+    /// 把监督故障放在当前尝试中；已有串口失败或超时优先，避免收尾错误覆盖根因。
+    pub fn record_supervision_fault(&mut self, mut diagnostic: Diagnostic) -> bool {
+        if self.last_error.is_some() {
+            return false;
+        }
+        diagnostic.stage = Some(self.stage.as_str().to_owned());
+        match self.stage {
+            Stage::Restoring => {
+                let Some(restore) = &mut self.restore else {
+                    return false;
+                };
+                restore.retry_pending = diagnostic.retryable;
+                restore.last_error = Some(diagnostic.clone());
+            }
+            Stage::FirstBoot | Stage::SetupAssistant => {
+                let Some(post) = &mut self.post_install else {
+                    return false;
+                };
+                post.retry_pending = diagnostic.retryable;
+                post.last_error = Some(diagnostic.clone());
+            }
+            _ => return false,
+        }
+        self.last_error = Some(diagnostic);
+        true
     }
 
     /// 当前阶段最近一次解析到的串口进度；没有新字节时轮询应返回它而不是初始值。
+    /// 终态（Ready/Failed/Blocked）仍返回最后一次尝试保留的证据，以便监督在
+    /// 停止子进程和退出结算时保留原始失败/完成记录，而不是退回初始进度。
     pub fn last_progress(&self) -> Option<&SerialProgress> {
         match self.stage {
             Stage::Restoring => self
                 .restore
                 .as_ref()
                 .and_then(|restore| restore.last_progress.as_ref()),
-            Stage::FirstBoot | Stage::SetupAssistant => self
+            Stage::FirstBoot | Stage::SetupAssistant | Stage::Ready => self
                 .post_install
                 .as_ref()
                 .and_then(|post| post.last_progress.as_ref()),
+            Stage::Failed | Stage::Blocked => self
+                .post_install
+                .as_ref()
+                .and_then(|post| post.last_progress.as_ref())
+                .or_else(|| {
+                    self.restore
+                        .as_ref()
+                        .and_then(|restore| restore.last_progress.as_ref())
+                }),
+            _ => None,
+        }
+    }
+
+    /// 返回产生当前/最近串口进度的尝试模式与已读偏移。安装后优先使用实际启动
+    /// 阶段，首帧提前改变展示阶段后尾读仍按原进程解析；旧记录沿用现有阶段。
+    pub fn serial_attempt_cursor(&self) -> Option<(SerialMode, u64)> {
+        let restore_cursor = |restore: &RestoreAttempt| {
+            (
+                SerialMode::Restore {
+                    development_restore: restore.development_restore,
+                },
+                restore.log_offset,
+            )
+        };
+        let post_cursor = |post: &PostInstallState| {
+            let mode = if post.launch_phase == Some(LaunchPhase::FirstBoot) {
+                SerialMode::FirstBoot
+            } else if post.stage == Stage::SetupAssistant {
+                SerialMode::SetupAssistant
+            } else {
+                SerialMode::FirstBoot
+            };
+            (mode, post.log_offset)
+        };
+        match self.stage {
+            Stage::Restoring => self.restore.as_ref().map(restore_cursor),
+            Stage::FirstBoot | Stage::SetupAssistant | Stage::Ready => self
+                .post_install
+                .as_ref()
+                .map(post_cursor)
+                .or_else(|| self.restore.as_ref().map(restore_cursor)),
+            Stage::Failed | Stage::Blocked => self
+                .post_install
+                .as_ref()
+                .map(post_cursor)
+                .or_else(|| self.restore.as_ref().map(restore_cursor)),
             _ => None,
         }
     }
@@ -2045,14 +2669,14 @@ impl InstallRecord {
     /// 检查超时。只写诊断并请求 P08 停止，不在这里杀进程；P08 拥有进程生命周期。
     pub fn evaluate_timers(&mut self, now: Timestamp) -> Option<Diagnostic> {
         let violation = {
-            let (phase, process, started_at, last_growth, frame_ready) = match self.stage {
+            let (phase, process, attempt_started_at, progress_at, frame_ready) = match self.stage {
                 Stage::Restoring => {
                     let restore = self.restore.as_ref()?;
                     (
                         LaunchPhase::Restore,
                         &restore.process,
                         &restore.started_at,
-                        &restore.last_serial_growth_at,
+                        restore.progress_watch.last_progress_at.as_ref(),
                         false,
                     )
                 }
@@ -2066,7 +2690,7 @@ impl InstallRecord {
                         },
                         &post.process,
                         &post.started_at,
-                        &post.last_serial_growth_at,
+                        post.progress_watch.last_progress_at.as_ref(),
                         post.last_progress
                             .as_ref()
                             .is_some_and(|progress| progress.frame_ready),
@@ -2074,6 +2698,13 @@ impl InstallRecord {
                 }
                 _ => return None,
             };
+            // 媒体验证/boot-plan 可能耗时很长，运行期预算从真实 ACK 开始，
+            // 不能把启动前的准备时间算成 QEMU 卡死。
+            let started_at = match process {
+                ProcessState::Running { started_at, .. } => started_at,
+                _ => attempt_started_at,
+            };
+            let last_growth = progress_at.unwrap_or(started_at);
             if let Some(diagnostic) = &self.last_error
                 && !diagnostic.retryable
             {
@@ -2095,7 +2726,7 @@ impl InstallRecord {
             {
                 Some((
                     ErrorCode::ProcessTimeout,
-                    "ARM macOS restore timed out (4 hour limit)",
+                    "ARM macOS restore timed out (24 hour total limit)",
                     phase,
                     true,
                 ))
@@ -2104,7 +2735,7 @@ impl InstallRecord {
             {
                 Some((
                     ErrorCode::ProcessTimeout,
-                    "ARM macOS restore timed out (serial log silent for 20 minutes)",
+                    "ARM macOS restore timed out (no effective progress for 60 minutes)",
                     phase,
                     true,
                 ))
@@ -2113,7 +2744,7 @@ impl InstallRecord {
             {
                 Some((
                     ErrorCode::ProcessTimeout,
-                    "ARM macOS first-boot setup timed out (20 minute limit)",
+                    "ARM macOS first-boot setup timed out (8 hour total limit)",
                     phase,
                     true,
                 ))
@@ -2122,7 +2753,7 @@ impl InstallRecord {
             {
                 Some((
                     ErrorCode::ProcessTimeout,
-                    "ARM macOS first-boot setup timed out (serial log silent for 20 minutes)",
+                    "ARM macOS first-boot setup timed out (no effective progress for 60 minutes)",
                     phase,
                     true,
                 ))
@@ -2132,7 +2763,17 @@ impl InstallRecord {
             {
                 Some((
                     ErrorCode::ProcessTimeout,
-                    "ARM macOS did not open its accelerated display window within 20 minutes",
+                    "ARM macOS did not open its display window within the 8 hour total limit",
+                    phase,
+                    true,
+                ))
+            } else if phase == LaunchPhase::SetupAssistant
+                && !frame_ready
+                && elapsed_ms(&now, last_growth) > RESTORE_SILENCE_TIMEOUT_MS
+            {
+                Some((
+                    ErrorCode::ProcessTimeout,
+                    "ARM macOS setup timed out (no effective progress for 60 minutes)",
                     phase,
                     true,
                 ))
@@ -2271,10 +2912,15 @@ impl InstallRecord {
                 reason: "stage is blocked pending user decision".to_string(),
                 diagnostic: self.last_error.clone(),
             }),
-            Stage::Failed => Ok(NextAction::NeedsUserDecision {
-                reason: "stage failed; inspect diagnosis before creating a new machine".to_string(),
-                diagnostic: self.last_error.clone(),
-            }),
+            Stage::Failed => match self.post_install_firmware_retry_phase() {
+                Some(LaunchPhase::FirstBoot) => Ok(NextAction::RetryFirstBoot),
+                Some(LaunchPhase::SetupAssistant) => Ok(NextAction::RetrySetupAssistant),
+                _ => Ok(NextAction::NeedsUserDecision {
+                    reason: "stage failed; inspect diagnosis before creating a new machine"
+                        .to_string(),
+                    diagnostic: self.last_error.clone(),
+                }),
+            },
             Stage::Preparing => Ok(NextAction::NeedsUserDecision {
                 reason: "machine preparation did not finish".to_string(),
                 diagnostic: self.last_error.clone(),
@@ -2282,12 +2928,21 @@ impl InstallRecord {
         }
     }
 
-    /// 根据最近错误决定是普通启动还是用户发起的重试；两者使用同一 `begin_launch`。
+    /// 根据已持久化的尝试而非错误文本分类；取消、无日志退出和启动失败也可能已写盘。
     fn launch_or_retry(&self, phase: LaunchPhase) -> NextAction {
-        let retry = self
-            .last_error
-            .as_ref()
-            .is_some_and(|error| error.retryable);
+        let retry = match phase {
+            LaunchPhase::Restore => self
+                .restore
+                .as_ref()
+                .is_some_and(|attempt| attempt.attempt > 0),
+            LaunchPhase::FirstBoot | LaunchPhase::SetupAssistant => self
+                .post_install
+                .as_ref()
+                .is_some_and(|attempt| attempt.attempt > 0),
+        };
+        if retry && self.attempt_exhausted(phase) {
+            return self.needs_user("stage attempt limit reached; inspect the retained evidence");
+        }
         match (phase, retry) {
             (LaunchPhase::Restore, false) => NextAction::LaunchRestore,
             (LaunchPhase::Restore, true) => NextAction::RetryRestore,
@@ -2369,7 +3024,7 @@ impl InstallRecord {
             Error::new(ErrorCode::MediaNotReady, "media receipt is not available")
         })?;
         let paths = media.paths();
-        validate_media_paths(layout, &paths)?;
+        validate_media_paths_for_phase(layout, &paths, phase, media.installer_retired)?;
         let runtime = RuntimeCommandPaths::new(&self.source.runtime_dir);
         let boot_plan_command = build_boot_plan_command(
             layout,

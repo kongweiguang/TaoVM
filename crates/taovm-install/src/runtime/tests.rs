@@ -146,6 +146,69 @@ fn engine(fixture: &Fixture) -> RuntimeEngine {
         })))
 }
 
+/// Ready 后正常启动也必须从原始回执派生独立配置，不能退回未加托管参数的源卷。
+#[test]
+fn normal_start_uses_staged_hosted_configuration() {
+    let fixture = ready_fixture("normal-hosted-stage");
+    let state = taovm_restore::store::read_prepared_state(&fixture.machine_dir)
+        .unwrap()
+        .unwrap();
+    let source = state.record.media.unwrap().boot_volume_path;
+    let config_path = source.join("EFI/stela/stela.cfg");
+    let original = std::fs::read(&config_path).unwrap();
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_in_factory = seen.clone();
+    let source_in_factory = source.clone();
+    let engine = RuntimeEngine::new(fixture.data_root.clone())
+        .with_trust(fixture.trust())
+        .with_process_probe(Arc::new(no_install_process))
+        .with_launch_factory(Arc::new(FnFactory(move |_preflight: &RunPreflight| {
+            Ok(RunLaunch {
+                planner: Box::new(NormalHostedPlanner {
+                    source: source_in_factory.clone(),
+                    seen: seen_in_factory.clone(),
+                }),
+                driver: Box::new(FakeDriver::new(vec![])),
+            })
+        })));
+    engine
+        .start(&request(&fixture, 1), fixture.cancel.clone())
+        .expect("normal start");
+    assert!(seen.load(Ordering::SeqCst));
+    let _ = wait_exit(&engine, fixture.machine_id, 1);
+    assert_eq!(std::fs::read(config_path).unwrap(), original);
+    fixture.cleanup();
+}
+
+struct NormalHostedPlanner {
+    source: PathBuf,
+    seen: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BootPlanner for NormalHostedPlanner {
+    /// 在正常运行入口核对副本与固定参数，随后仍交给生产计划校验。
+    fn plan(
+        &mut self,
+        command: &ProcessCommand,
+        expected: &BootPlanExpectation,
+        cancel: &InstallCancelToken,
+    ) -> Result<BootPlan> {
+        let boot = PathBuf::from(
+            &command
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--boot-volume")
+                .unwrap()[1],
+        );
+        assert_ne!(boot, self.source);
+        let cfg = std::fs::read_to_string(boot.join("EFI/stela/stela.cfg")).unwrap();
+        assert!(cfg.contains("--guest-network"));
+        assert!(cfg.contains("--hosted-reims-base 0x300000000"));
+        self.seen.store(true, Ordering::SeqCst);
+        FakeBootPlanner::new().plan(command, expected, cancel)
+    }
+}
+
 /// 轮询直到条件成立；超时 panic 时带上最后一次错误，便于定位。
 fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Result<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(10);

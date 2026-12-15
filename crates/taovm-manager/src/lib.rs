@@ -2089,20 +2089,14 @@ impl WorkbenchBackend for ManagerBackend {
         let machine_id = request.machine_id;
         let result = ManagerBackend::run_restore_install(self, request, cancel, observer);
         match &result {
-            Ok(value) if value.cancelled => {
-                self.record_activity(machine_id, ActivityKind::InstallCancelled);
+            Ok(value) => {
+                let (kind, code) = install::restore_install_activity(value);
+                if let Some(code) = code {
+                    self.record_activity_code(machine_id, kind, code);
+                } else {
+                    self.record_activity(machine_id, kind);
+                }
             }
-            Ok(value) if value.fault.is_some() => {
-                self.record_activity_code(machine_id, ActivityKind::InstallFailed, "FAULT");
-            }
-            Ok(value) if value.retry_required => {
-                self.record_activity_code(
-                    machine_id,
-                    ActivityKind::InstallFailed,
-                    "RETRY_REQUIRED",
-                );
-            }
-            Ok(_) => self.record_activity(machine_id, ActivityKind::InstallFinished),
             Err(error) if error.code() == ServiceErrorCode::Cancelled => {
                 self.record_activity(machine_id, ActivityKind::InstallCancelled);
             }
