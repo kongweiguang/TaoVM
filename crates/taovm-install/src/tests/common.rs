@@ -14,6 +14,11 @@ use crate::plan::BootPlanner;
 use crate::prepare::{PrepareOptions, PrepareRequest};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use taovm_console::{
+    Channel, ConsoleError, ConsoleHub, ConsoleOptions, Control, ControlReport, FrameId, QmpFail,
+};
 use taovm_restore::ErrorCode;
 use taovm_restore::command::{BootPlan, BootPlanExpectation, ProcessCommand};
 use taovm_restore::preflight::{
@@ -953,4 +958,135 @@ pub const NO_MARKER: &str = "STEP 10%";
 /// 断言错误码；失败时打印诊断信息，避免只看到“false”。
 pub fn assert_code(error: &taovm_restore::Error, expected: ErrorCode) {
     assert_eq!(error.code(), expected, "unexpected error: {error:?}");
+}
+
+/// 调度测试专用的最小控制台通道：只响应 query-mice、screendump 与
+/// input-send-event，像素为固定合成 PPM。它不启动进程、不联网、不触碰
+/// 真实 VM/用户数据，用于验证监督循环的唤醒与制约，而不是真实引擎行为。
+pub(crate) struct SchedulingConsoleChannel {
+    ppm: Vec<u8>,
+    pub(crate) events: Vec<serde_json::Value>,
+}
+
+impl SchedulingConsoleChannel {
+    /// 构造 8×8 合成通道；足够让控制台取得一帧并接受键鼠控制。
+    pub(crate) fn new() -> Self {
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        ppm.extend(std::iter::repeat_n(5u8, 8 * 8 * 3));
+        SchedulingConsoleChannel {
+            ppm,
+            events: Vec::new(),
+        }
+    }
+}
+
+impl Channel for SchedulingConsoleChannel {
+    /// 实现最小 QMP 子集；遇到未声明命令明确拒绝，不能把未知命令当作成功。
+    fn execute(
+        &mut self,
+        command: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> taovm_console::Result<serde_json::Value> {
+        match command {
+            "query-mice" => Ok(serde_json::json!({
+                "mice": [{
+                    "name": "scheduling-test-tablet",
+                    "index": 0,
+                    "current": true,
+                    "absolute": true
+                }]
+            })),
+            "screendump" => {
+                let path = arguments
+                    .and_then(|value| value.get("filename").cloned())
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .expect("screendump filename");
+                std::fs::write(path, &self.ppm)
+                    .map_err(|err| ConsoleError::io("scheduling screendump", &err))?;
+                Ok(serde_json::json!({}))
+            }
+            "input-send-event" => {
+                if let Some(events) = arguments
+                    .and_then(|value| value.get("events").cloned())
+                    .and_then(|value| value.as_array().cloned())
+                {
+                    self.events.extend(events);
+                }
+                Ok(serde_json::json!({}))
+            }
+            other => Err(ConsoleError::qmp(
+                "scheduling-test",
+                QmpFail::CommandRejected,
+                Some(other),
+                None,
+                "unsupported scheduling test command",
+            )),
+        }
+    }
+
+    /// 测试通道始终可用；断线路径由 taovm-console 自己的测试覆盖。
+    fn is_usable(&self) -> bool {
+        true
+    }
+}
+
+/// 在测试门面上建立隔离控制台会话并取得可绑定帧。
+///
+/// 采集时刻故意放在未来（模拟时间），后续调度提示与刷新期限不随真实时钟
+/// 抖动；这样既能确定性断言 timeout 封顶与 50 ms 提前刷新，又不需要睡眠。
+/// 同时设置视口与焦点，使后续指针/键盘控制能通过输入闸门。
+pub(crate) fn prime_scheduling_console(
+    hub: &Arc<ConsoleHub>,
+) -> (u64, SchedulingConsoleChannel, FrameId) {
+    let root =
+        std::env::temp_dir().join(format!("taovm-install-scheduling-{}", uuid::Uuid::new_v4()));
+    let options = ConsoleOptions {
+        screendump_root: root.join("frames"),
+        screenshot_root: root.join("shots"),
+        ..ConsoleOptions::default()
+    };
+    let mut channel = SchedulingConsoleChannel::new();
+    let session = hub
+        .begin_session("调度测试", &mut channel, options)
+        .expect("begin scheduling console");
+    hub.watch(session).expect("watch scheduling console");
+    assert!(
+        hub.wait_frame(session, 0, Duration::ZERO)
+            .expect("prime wait_frame")
+            .is_none()
+    );
+    let future = Instant::now() + Duration::from_secs(10);
+    assert!(hub.serve(&mut channel, future));
+    let frame = hub.status().frame.expect("primed frame").id();
+    submit_scheduling_control(
+        hub,
+        &mut channel,
+        session,
+        Control::SetViewport {
+            width: 8.0,
+            height: 8.0,
+        },
+    )
+    .expect("set scheduling viewport");
+    submit_scheduling_control(hub, &mut channel, session, Control::FocusGained)
+        .expect("focus scheduling console");
+    (session, channel, frame)
+}
+
+/// 模拟唯一监督线程执行一条控制；轮询用 `serve` 排空队列并返回真实回执，
+/// 不另建控制线程或第二条 QMP 路径。仅用于测试调度唤醒，不替代产品监督循环。
+pub(crate) fn submit_scheduling_control(
+    hub: &ConsoleHub,
+    channel: &mut SchedulingConsoleChannel,
+    session: u64,
+    control: Control,
+) -> taovm_console::Result<ControlReport> {
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| hub.submit(session, control, Duration::from_secs(2)));
+        while !call.is_finished() {
+            hub.serve(channel, Instant::now());
+            std::thread::yield_now();
+        }
+        call.join().expect("scheduling submit thread")
+    })
 }

@@ -13,6 +13,7 @@ use crate::prepare::PreparedInstall;
 use crate::supervise::SupervisorSettings;
 use crate::tests::common::{
     DESKTOP_READY, DEV_COMPLETE, FRAME_READY, FakeBootPlanner, FakeDriver, FakeMedia, Fixture,
+    prime_scheduling_console, submit_scheduling_control,
 };
 use std::sync::atomic::AtomicUsize;
 use taovm_restore::command::{BootPlan, BootPlanExpectation, ProcessCommand};
@@ -2796,4 +2797,299 @@ fn a_port_reserved_for_a_normal_run_blocks_the_install_phase_launch() {
     drop(lease);
     drop(prepared);
     fixture.cleanup();
+}
+
+/// 运行时监督线程在 ConsoleHub 输入/刷新与 detach 时被及时唤醒；空闲提示、
+/// 退出轮询上限与输入释放约束不被调度扩展破坏。
+#[test]
+fn runtime_supervisor_wakes_for_console_input_and_detach_release() {
+    let session = RunSession::prepare(Uuid::nil(), 1, Duration::from_millis(10), None, Vec::new());
+    session.set_state(RunState::Running);
+    let (console_session, mut channel, _frame) = prime_scheduling_console(&session.console);
+
+    // 空闲门面不产生额外唤醒：提示就是调用方 timeout。
+    let idle_hub = ConsoleHub::new();
+    assert_eq!(
+        idle_hub.wait_timeout_hint(Duration::from_millis(100)),
+        Duration::from_millis(100),
+        "idle hub must not shorten the supervisor idle wait"
+    );
+
+    // 观察基线为 200 ms，但不能把进程退出轮询上限 25 ms 拉长。
+    assert!(
+        session
+            .console
+            .wait_frame(console_session, 1, Duration::ZERO)
+            .expect("arm baseline")
+            .is_none()
+    );
+    assert_eq!(
+        session.console.wait_timeout_hint(Duration::from_millis(25)),
+        Duration::from_millis(25),
+        "baseline deadline must not starve exit/timeout polling"
+    );
+
+    // 清掉观察期限后等 2 s 的监督等待只可能被 Hub 输入钩子唤醒。
+    assert!(
+        session
+            .console
+            .serve(&mut channel, Instant::now() + Duration::from_secs(20))
+    );
+    assert_eq!(
+        session.console.wait_timeout_hint(Duration::from_secs(2)),
+        Duration::from_secs(2)
+    );
+
+    // 观察请求的到期时间在未来，也必须立即唤醒旧睡眠的监督线程重算期限。
+    let quiet_seq = session.console.status().frame.expect("quiet frame").seq;
+    let waiter = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            session.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    assert!(
+        session
+            .console
+            .wait_frame(console_session, quiet_seq, Duration::ZERO)
+            .expect("arm future baseline")
+            .is_none()
+    );
+    let elapsed = waiter.join().expect("observe waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "future observation request must wake supervisor to reschedule, took {elapsed:?}"
+    );
+    let hint = session.console.wait_timeout_hint(Duration::from_secs(2));
+    assert!(
+        hint > Duration::ZERO && hint <= Duration::from_millis(200),
+        "future observation must recompute to the 200 ms baseline, got {hint:?}"
+    );
+    assert!(
+        session
+            .console
+            .serve(&mut channel, Instant::now() + Duration::from_secs(25))
+    );
+    assert_eq!(
+        session.console.wait_timeout_hint(Duration::from_secs(2)),
+        Duration::from_secs(2)
+    );
+    let input_frame = session.console.status().frame.expect("quiet frame").id();
+
+    // Hub 排入输入必须通过注册的钩子立即唤醒正在等 2 s 的监督线程。
+    let waiter = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            session.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    let input_session = session.clone();
+    let input = std::thread::spawn(move || {
+        input_session.console.submit(
+            console_session,
+            taovm_console::Control::NamedKey {
+                frame: input_frame,
+                key: taovm_console::NamedKey::Return,
+            },
+            Duration::from_secs(2),
+        )
+    });
+    let elapsed = waiter.join().expect("input waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "ConsoleHub input must wake supervisor promptly, took {elapsed:?}"
+    );
+    while !input.is_finished() {
+        session.console.serve(&mut channel, Instant::now());
+        std::thread::yield_now();
+    }
+    input.join().expect("input thread").expect("input accepted");
+    assert_eq!(
+        session
+            .console
+            .wait_timeout_hint(Duration::from_millis(100)),
+        Duration::from_millis(50),
+        "applied input must schedule one 50 ms refresh instead of spinning"
+    );
+
+    submit_scheduling_control(
+        &session.console,
+        &mut channel,
+        console_session,
+        taovm_console::Control::PointerPress {
+            frame: input_frame,
+            at: taovm_console::ViewportPoint { x: 4.0, y: 4.0 },
+            button: taovm_console::MouseButton::Left,
+        },
+    )
+    .expect("press pointer");
+    assert!(channel.events.iter().any(|event| {
+        event.get("type").and_then(|value| value.as_str()) == Some("btn")
+            && event.pointer("/data/down") == Some(&serde_json::Value::Bool(true))
+    }));
+    channel.events.clear();
+    assert!(
+        session
+            .console
+            .serve(&mut channel, Instant::now() + Duration::from_secs(30))
+    );
+    assert_eq!(
+        session.console.wait_timeout_hint(Duration::from_secs(2)),
+        Duration::from_secs(2)
+    );
+
+    let waiter = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            session.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    session.console.detach(console_session);
+    let elapsed = waiter.join().expect("detach waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "detach must wake supervisor promptly, took {elapsed:?}"
+    );
+    assert!(session.console.serve(&mut channel, Instant::now()));
+    assert!(!session.console.status().watching);
+    assert!(session.console.status().attached);
+    assert!(
+        channel.events.iter().any(|event| {
+            event.get("type").and_then(|value| value.as_str()) == Some("btn")
+                && event.get("data").is_some_and(|data| {
+                    data.get("down") == Some(&serde_json::Value::Bool(false))
+                        && data.get("button").and_then(|value| value.as_str()) == Some("left")
+                })
+        }),
+        "detach cleanup must release held pointer input"
+    );
+}
+
+/// 运行时监督等待会被暂停控制、转发取证、停止请求与终态结束及时唤醒；
+/// 空闲等待实际阻塞（不忙等），且请求在唤醒后仍取到、不遗漏。
+#[test]
+fn runtime_supervisor_wakes_for_control_audit_stop_and_exit() {
+    let session = RunSession::prepare(Uuid::nil(), 1, Duration::from_millis(10), None, Vec::new());
+    session.set_state(RunState::Running);
+
+    // 暂停控制：唤醒等待者并在唯一监督线程取走请求，回复后调用成功。
+    let waiter = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            session.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    let control = std::thread::spawn({
+        let session = session.clone();
+        move || session.control(RunCommandKind::Pause)
+    });
+    let elapsed = waiter.join().expect("pause waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "pause control must wake supervisor promptly, took {elapsed:?}"
+    );
+    let request = session.take_request().expect("pause request queued");
+    assert_eq!(request.kind, RunCommandKind::Pause);
+    request
+        .reply
+        .expect("pause reply")
+        .send(Ok(()))
+        .expect("reply pause");
+    control
+        .join()
+        .expect("pause control thread")
+        .expect("pause confirmed");
+
+    // 转发取证 QMP 命令请求：唤醒后由监督线程取走并回复，不丢请求。
+    let waiter = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            session.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    let audit = std::thread::spawn({
+        let session = session.clone();
+        move || session.audit_forwards(Duration::from_secs(2))
+    });
+    let elapsed = waiter.join().expect("audit waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "audit QMP request must wake supervisor promptly, took {elapsed:?}"
+    );
+    let pending_audit = session.take_audit().expect("audit request queued");
+    pending_audit
+        .reply
+        .send(Ok("slirp-report".to_owned()))
+        .expect("reply audit");
+    assert_eq!(
+        audit
+            .join()
+            .expect("audit thread")
+            .expect("audit confirmed"),
+        "slirp-report"
+    );
+
+    // 停止请求（正常关机入口）立即唤醒且标志不丢。
+    let waiter = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            session.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    session.request_stop();
+    let elapsed = waiter.join().expect("stop waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "stop request must wake supervisor promptly, took {elapsed:?}"
+    );
+    assert!(session.stop_requested());
+
+    // 终态 finish 的通知同样唤醒等待；空闲等待实际阻塞，不忙轮询。
+    let exiting = RunSession::prepare(Uuid::nil(), 2, Duration::from_millis(10), None, Vec::new());
+    exiting.set_state(RunState::Running);
+    let waiter = {
+        let exiting = exiting.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            exiting.wait_for_work(Duration::from_secs(2));
+            started.elapsed()
+        })
+    };
+    exiting.finish(RunState::Exited(RunExit {
+        code: Some(0),
+        success: true,
+        terminated: false,
+        reason: RunExitReason::GuestShutdown,
+        waited_ms: 0,
+        reclaimed: true,
+    }));
+    let elapsed = waiter.join().expect("exit waiter");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "session finish must wake supervisor promptly, took {elapsed:?}"
+    );
+    assert!(exiting.is_finished());
+
+    let idle = RunSession::prepare(Uuid::nil(), 3, Duration::from_millis(10), None, Vec::new());
+    idle.set_state(RunState::Running);
+    let started = Instant::now();
+    idle.wait_for_work(Duration::from_millis(40));
+    let idle_elapsed = started.elapsed();
+    assert!(
+        idle_elapsed >= Duration::from_millis(10),
+        "idle wait must block instead of busy-spin: {idle_elapsed:?}"
+    );
+    assert!(idle_elapsed < Duration::from_secs(1));
 }

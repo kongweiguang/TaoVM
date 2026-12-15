@@ -28,9 +28,25 @@ use std::time::{Duration, Instant};
 /// 让“重开任务”也必然得到更大的代次，旧帧与旧回调可被明确拒绝。
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
-/// 单帧刷新间隔。20 ms 的 QMP `screendump` 路径在真实引擎上可能更慢；
-/// 200 ms 足以覆盖设置助理的交互反馈，也把 CPU/磁盘临时文件控制在 5 帧/秒。
+/// 空闲/基线取帧间隔。200 ms 覆盖设置助理的基线观察，把空闲 CPU/磁盘临时文件
+/// 控制在 5 帧/秒；它不再是输入后反馈的固定等待上限。
 pub const CAPTURE_INTERVAL: Duration = Duration::from_millis(200);
+/// 输入后提前刷新的最小间隔（50 ms，最坏调度等待压到目标 50 ms 内，最多 20 次/秒）。
+///
+/// 为什么不能为 0：连续键入/拖动如果每次输入都立刻 `screendump`，QMP 与临时文件
+/// 会被无界放大；为什么不是 200 ms：用户刚发送输入后最多再等 200 ms 才看到首帧，
+/// 达不到输入反馈目标。取 50 ms 作为所有采集的起始间隔下限，同时把连续输入的
+/// 刷新合并到同一时间片；真实 QMP 往返另计，必须在真实来宾上验收，不能据此宣称
+/// 实测延迟已达标。
+pub const INTERACTIVE_CAPTURE_INTERVAL: Duration = Duration::from_millis(50);
+/// 输入后的短合并窗口（16 ms，约一个 60 Hz 帧）。
+///
+/// 为什么需要它：输入成功返回后客户端可能还会用同一 `FrameId` 立即提交下一条
+/// 控制（窗口输入队列/集成方连续调用）；若同轮或立刻 `screendump`，新帧会重绑
+/// 输入闸门让紧随其后的旧帧控制被拒。延迟 16 ms 让这批同帧输入先落地再统一刷新，
+/// 仍为 50 ms 调度目标留下大部分 QMP/呈现余量；窗口以首个输入完成时刻为锚点，
+/// 后续输入不推迟到期，避免连续输入把刷新饿死。
+pub const INPUT_REFRESH_GRACE: Duration = Duration::from_millis(16);
 /// 待处理控制队列上限。界面只允许一个请求在途；上限是防止错误实现刷屏。
 pub const MAX_PENDING_CONTROLS: usize = 16;
 /// 每次唤醒最多处理的控制数，避免一个坏客户端长期占住监督线程。
@@ -242,6 +258,31 @@ fn is_typed_input(control: &Control) -> bool {
     typed_origin(control).is_some()
 }
 
+/// 成功执行后可能改变来宾画面的输入控制；只有这些控制才触发一次合并的
+/// 提前刷新。视口/焦点/接管/授权/截图/`ReleaseAll`/关机复位等不改变来宾
+/// 像素，若也算作刷新意图会在空闲或后台产生无意义的 `screendump`，因此明确排除；
+/// 鼠标抬起属于指针输入，释放拖拽同样会改变画面。
+fn is_picture_input(control: &Control) -> bool {
+    match control {
+        Control::PointerMove { .. }
+        | Control::PointerPress { .. }
+        | Control::PointerRelease { .. }
+        | Control::Text { .. }
+        | Control::NamedKey { .. }
+        | Control::Combo { .. }
+        | Control::Ai(AiInput::PointerMove { .. })
+        | Control::Ai(AiInput::PointerPress { .. })
+        | Control::Ai(AiInput::PointerRelease { .. })
+        | Control::Ai(AiInput::Text { .. })
+        | Control::Ai(AiInput::NamedKey { .. })
+        | Control::Ai(AiInput::Combo { .. }) => true,
+        Control::Wheel { notches, .. } | Control::Ai(AiInput::Wheel { notches, .. }) => {
+            *notches != 0
+        }
+        _ => false,
+    }
+}
+
 /// 在短锁内校验 session/旧 AiRelease，并按来源决定取消或排队。
 ///
 /// 关键顺序：先校验 session 和 grant，再递增 epoch；文本控制在自己的取消
@@ -297,6 +338,12 @@ struct HubState {
     phase: String,
     watching: bool,
     capture_wanted: bool,
+    /// 已成功发送来宾输入，等待一次合并的提前刷新；与 `capture_wanted`
+    /// 分离，空闲观察仍只按基线 200 ms 取帧，不因一次输入永久提高频率。
+    refresh_pending: bool,
+    /// 首个触发待刷新输入的完成时刻（按 serve 已消耗真实时间推进）；后续输入
+    /// 不重置它，避免连续输入无限顺延刷新的 16 ms 合并窗口。
+    refresh_requested_at: Option<Instant>,
     last_capture: Option<Instant>,
     frame: Option<Frame>,
     pending: VecDeque<Pending>,
@@ -334,6 +381,12 @@ pub struct ConsoleHub {
     /// 执行期间阻塞于 state 的并发 Enter/Text 不会在清理之后才入队执行。
     local_typed_abort: AtomicU64,
     ai_typed_abort: AtomicU64,
+    /// 外部监督循环的唤醒回调（运行时/Ubuntu 会话在自身条件变量上等待时用）。
+    /// 必须在释放 HubState 锁后调用，回调只允许通知条件变量，不得重入 Hub/QMP。
+    wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 帧提交短锁：与 detach/end_session 的取消标记串行化 Core 的最终取消检查
+    /// 与预算/闸门提交；只覆盖微秒级提交，不覆盖 QMP/读盘，所以关窗仍不等慢取帧。
+    capture_commit: Arc<Mutex<()>>,
 }
 
 impl Default for ConsoleHub {
@@ -353,6 +406,8 @@ impl ConsoleHub {
                 phase: "未连接".to_owned(),
                 watching: false,
                 capture_wanted: false,
+                refresh_pending: false,
+                refresh_requested_at: None,
                 last_capture: None,
                 frame: None,
                 pending: VecDeque::new(),
@@ -377,7 +432,65 @@ impl ConsoleHub {
             end_requested: AtomicBool::new(false),
             local_typed_abort: AtomicU64::new(0),
             ai_typed_abort: AtomicU64::new(0),
+            wake_hook: Mutex::new(None),
+            capture_commit: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// 注册外部监督循环回调；P09 安装监督直接等待本门面，无需注册。
+    ///
+    /// 回调可能由任意提交/观察线程触发，因此实现方只能做“取自身等待锁并
+    /// notify”这种非阻塞唤醒，不能调用 Hub/QMP 或等待文件/进程，避免锁反转
+    /// 或引入第二条监督路径。本方法在注册时只换回调引用，不触发任何工作。
+    pub fn set_wake_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let mut slot = self
+            .wake_hook
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *slot = Some(hook);
+    }
+
+    /// 给外部监督线程的等待提示：0 表示已有待处理控制或立即到期的采集，
+    /// 正数是最多可睡眠时长（调用方 timeout 与下一帧/刷新期限的较小值）。
+    ///
+    /// 为什么由 Hub 提供：运行时/Ubuntu 监督线程同时等待自身控制/停止/退出
+    /// 条件变量与唯一 QMP 通道；只看自身条件变量会漏掉输入后 50 ms 刷新，
+    /// 而直接睡到基线 200 ms 又会拉长进程退出检测。这里只读一次状态锁，
+    /// 不触发 QMP、不改变单线程边界，调用方仍以自身条件变量为唯一等待点。
+    pub fn wait_timeout_hint(&self, timeout: Duration) -> Duration {
+        let timeout = timeout.max(Duration::from_millis(1));
+        let state = self.lock();
+        if !state.pending.is_empty()
+            || (self.detach_pending_for(state.session)
+                && !self.end_requested.load(Ordering::Acquire))
+        {
+            return Duration::ZERO;
+        }
+        self.capture_wait(&state, Instant::now())
+            .map_or(timeout, |due| due.min(timeout))
+    }
+
+    /// 在释放 HubState 锁后唤醒外部监督线程；先克隆回调再调用，避免回调
+    /// 重入回调槽锁或与门面状态锁形成反向锁序。
+    fn wake_external(&self) {
+        let hook = {
+            let slot = self
+                .wake_hook
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            slot.as_ref().map(Arc::clone)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// 帧提交短锁；锁顺序固定为 `capture_commit → text_session`（持有
+    /// HubState 时先拿 state 再拿 commit），不覆盖 QMP/磁盘，避免与慢取帧互等。
+    fn capture_commit(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.capture_commit
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// 串行化 submit 的校验、epoch 递增/捕获与入队的短锁；不跨越 QMP 请求。
@@ -447,6 +560,7 @@ impl ConsoleHub {
         };
         let mut core = ConsoleCore::attach(next_session, options)?;
         core.set_text_cancel_state(self.text_cancel.clone());
+        core.set_capture_commit_gate(self.capture_commit.clone());
         let pointer = core.query_pointer(channel);
         let (pointer_error, pointer_note) = match pointer {
             Ok(mice) if mice.absolute => (None, None),
@@ -470,6 +584,7 @@ impl ConsoleHub {
         self.local_typed_abort.store(0, Ordering::Release);
         self.ai_typed_abort.store(0, Ordering::Release);
         {
+            let _commit = self.capture_commit();
             let _session = self.text_session();
             self.text_cancel
                 .session
@@ -489,6 +604,7 @@ impl ConsoleHub {
         state.phase = phase.to_owned();
         state.frame = None;
         state.capture_wanted = false;
+        clear_refresh_pending(&mut state);
         state.last_capture = None;
         state.ended = None;
         state.last_error = pointer_error;
@@ -513,6 +629,7 @@ impl ConsoleHub {
     /// 避免会话收尾被最长 30 s 的文本拖住或在半条命令后补发 Enter/Shift。
     pub fn end_session(&self, reason: &str) {
         {
+            let _commit = self.capture_commit();
             let _session = self.text_session();
             self.end_requested.store(true, Ordering::Release);
             if self.text_cancel.session.load(Ordering::Relaxed) != 0 {
@@ -526,6 +643,7 @@ impl ConsoleHub {
         state.frame = None;
         state.watching = false;
         state.capture_wanted = false;
+        clear_refresh_pending(&mut state);
         state.last_capture = None;
         state.ended = Some(reason.to_owned());
         discard_pending_all(
@@ -537,6 +655,8 @@ impl ConsoleHub {
         self.clear_text_cancel_session();
         self.end_requested.store(false, Ordering::Release);
         self.work.notify_all();
+        drop(state);
+        self.wake_external();
     }
 
     /// 更新阶段标签；不改变连接状态。
@@ -571,17 +691,26 @@ impl ConsoleHub {
     /// 当前会话的 detach 尚未被监督线程消费时拒绝建立观察：清理完成前
     /// watching/capture_wanted 不能先置真，否则新观察的输入会被旧清理误吞。
     pub fn watch(&self, session: u64) -> Result<()> {
-        let mut state = self.lock();
-        require_session(&state, session)?;
-        if self.detach_pending_for(session) {
-            return Err(ConsoleError::hub(
-                HubFail::NotAttached,
-                "console detach cleanup is pending; re-observe after it completes",
-            ));
+        let schedule_changed;
+        {
+            let mut state = self.lock();
+            require_session(&state, session)?;
+            if self.detach_pending_for(session) {
+                return Err(ConsoleError::hub(
+                    HubFail::NotAttached,
+                    "console detach cleanup is pending; re-observe after it completes",
+                ));
+            }
+            schedule_changed = !state.watching || !state.capture_wanted;
+            state.watching = true;
+            state.capture_wanted = true;
+            self.work.notify_all();
         }
-        state.watching = true;
-        state.capture_wanted = true;
-        self.work.notify_all();
+        // 即使观察期限在未来也唤醒外部监督线程：它可能正睡在旧 timeout 上，
+        // 需要立即重算到期时间；幂等重复 watch 不额外唤醒以控制后台负载。
+        if schedule_changed {
+            self.wake_external();
+        }
         Ok(())
     }
 
@@ -594,7 +723,9 @@ impl ConsoleHub {
         {
             // 校验 session、推进 epoch 与登记 detach 会话号必须在同一短锁内：
             // 否则旧 detach 可能在 end_session/begin_session 清标记后才写入，
-            // 留下跨代次残留
+            // 留下跨代次残留；与 Core 最终提交共用短锁，保证在途帧不会在
+            // detach 生效后仍进入预算/闸门绑定（锁只覆盖微秒级提交）。
+            let _commit = self.capture_commit();
             let _session = self.text_session();
             if self.text_cancel.session.load(Ordering::Relaxed) != session {
                 return;
@@ -603,6 +734,7 @@ impl ConsoleHub {
             self.detach_session.store(session, Ordering::Release);
         }
         self.work.notify_all();
+        self.wake_external();
     }
 
     /// 读取状态快照。
@@ -698,8 +830,16 @@ impl ConsoleHub {
         {
             return Ok(Some(frame.clone()));
         }
+        let schedule_changed = !state.capture_wanted;
         state.capture_wanted = true;
         self.work.notify_all();
+        if schedule_changed {
+            // 新观察请求即使期限在未来也要唤醒外部等待，避免沿用旧睡眠
+            // 上限导致采集延后；重复 wait_frame 不重复唤醒。
+            drop(state);
+            self.wake_external();
+            state = self.lock();
+        }
         loop {
             if let Some(frame) = &state.frame
                 && frame.marker.seq > after_seq
@@ -830,6 +970,7 @@ impl ConsoleHub {
                 note_text_enqueued(&self.text_cancel, origin);
                 self.work.notify_all();
             }
+            self.wake_external();
             (timeout_cancels, cancelled, receiver)
         };
         match receiver.recv_timeout(timeout) {
@@ -860,18 +1001,120 @@ impl ConsoleHub {
             "已请求停止；等待运行状态写回进程退出与阶段结果",
         );
         self.work.notify_all();
+        drop(state);
+        self.wake_external();
     }
 
-    /// 监督线程服务一次：按间隔采集最新帧，再串行应用少量控制命令。
+    /// 当前观察距离下一次最早可采集还有多久；`None` 表示当前无需采集。
     ///
-    /// 每个待处理控制之前都重新检查会话结束与 detach：长文本执行期间到
-    /// 来的停止请求会让当前文本在批间取消，随后排队的 Enter/Shift 必须
-    /// 被丢弃而不是继续投到半条命令上。返回值只表示本次是否有工作；
-    /// 调用方仍应在 `wait_for_work` 上阻塞，不能改成忙轮询。
+    /// 这是 `serve` 与 `wait_for_work` 共用的唯一调度口径：基线 200 ms 只在
+    /// 观察者继续要帧时生效；提前刷新必须同时满足“距上次采集至少 50 ms”与
+    /// “距首个输入完成至少 16 ms 合并窗口”，两者取较晚者；空闲/后台没有观察
+    /// 或请求时返回 `None`，不会为了刷新产生额外唤醒。用饱和时间差计算，避免
+    /// 测试注入较早单调时刻或系统时间异常时溢出/反向等待。
+    fn capture_wait(&self, state: &HubState, now: Instant) -> Option<Duration> {
+        if state.core.is_none()
+            || !state.watching
+            || self.detach_pending_for(state.session)
+            || self.end_requested.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        // 输入后的提前刷新挂起时，它必须主导采集期限：真实桌面持续有
+        // `capture_wanted`，若把基线剩余时间与刷新期限取最小值，基线到期
+        // （甚至为 0）会绕过 16 ms 合并窗口立即重绑新帧，拒绝同帧后续输入。
+        // 因此挂起刷新期间只按刷新约束等待；采集成功后两者一并清除并回到基线。
+        if state.refresh_pending {
+            let rate_remaining = state.last_capture.map_or(Duration::ZERO, |last| {
+                INTERACTIVE_CAPTURE_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+            });
+            let settle_remaining = state
+                .refresh_requested_at
+                .map_or(Duration::ZERO, |requested| {
+                    INPUT_REFRESH_GRACE.saturating_sub(now.saturating_duration_since(requested))
+                });
+            return Some(rate_remaining.max(settle_remaining));
+        }
+        if state.capture_wanted {
+            return Some(state.last_capture.map_or(Duration::ZERO, |last| {
+                CAPTURE_INTERVAL.saturating_sub(now.saturating_duration_since(last))
+            }));
+        }
+        None
+    }
+
+    /// 根据共享调度口径判断此刻是否可以发起一次有界采集。
+    fn capture_is_due(&self, state: &HubState, now: Instant) -> bool {
+        self.capture_wait(state, now)
+            .is_some_and(|wait| wait.is_zero())
+    }
+
+    /// 在状态锁内执行一次有界 `screendump` 并发布或丢弃结果。
+    ///
+    /// 为什么只在这里发 QMP：`serve` 由监督线程串行调用并全程持有 state 锁，
+    /// 同一会话最多只有一个 `screendump` 在途，不会并发；取消闭包在 QMP 返回后
+    /// 的落盘读取/解析/入预算边界检查 detach 与切会话，旧帧会直接丢弃而不发布，
+    /// 断线则清空会话与待刷新标记，避免继续无限重试或把旧画面交给新观察。
+    fn capture_once(&self, state: &mut HubState, channel: &mut dyn Channel, now: Instant) -> bool {
+        let Some(core) = state.core.as_mut() else {
+            return false;
+        };
+        let session = state.session;
+        let result = core.capture_cancellable(channel, || {
+            self.end_requested.load(Ordering::Acquire) || self.detach_pending_for(session)
+        });
+        match result {
+            Ok(Some(_)) => {
+                // Core 已在短提交锁内确认未被 detach/end 取消并完成入预算/绑帧，
+                // 这里发布同一帧；若 detach 在提交后才到达，随后 cleanup 仍按
+                // 既有语义停止观察，不把一个已提交的完整帧伪造为未发生。
+                state.frame = state.core.as_ref().and_then(ConsoleCore::latest_frame);
+                state.last_error = None;
+                state.last_capture = Some(now);
+                state.capture_wanted = false;
+                clear_refresh_pending(state);
+            }
+            Ok(None) => {
+                // 关窗/切会话在安全边界（含最终提交锁）取消了这次采集：不更新
+                // 时间戳、不发布旧帧；后续能否恢复由清理后的重新观察决定。
+                state.capture_wanted = false;
+                clear_refresh_pending(state);
+            }
+            Err(error) => {
+                state.last_error = Some(ErrorInfo::from_error(&error));
+                state.last_capture = Some(now);
+                state.capture_wanted = false;
+                clear_refresh_pending(state);
+                if error.is_session_dead() {
+                    state.core = None;
+                    state.frame = None;
+                    state.ended = Some("QMP 通道已断开；控制台不能再发送输入".to_owned());
+                    drain_pending_ended(state, &self.text_cancel);
+                    self.clear_text_cancel_session();
+                }
+            }
+        }
+        true
+    }
+
+    /// 监督线程服务一次：先处理到期/提前的有界采集，再串行应用少量控制命令。
+    ///
+    /// 输入优先：只有待处理输入清空后才采集，避免 screendump 重绑新帧导致队列里
+    /// 仍引用旧帧的 Enter/Shift/点击被误拒；输入成功后还保留 16 ms 合并窗口，
+    /// 让客户端紧随的同一帧控制先落地再统一刷新。本轮处理完最多
+    /// `MAX_CONTROLS_PER_TICK` 条控制后若队列已清空，再按调度口径补采一帧；刷新不会
+    /// 被正常输入节奏饿死，也不会抢占控制权。每个待处理控制之前都重新检查会话
+    /// 结束与 detach：长文本执行期间到来的停止请求会让当前文本在批间取消，随后
+    /// 排队的 Enter/Shift 必须被丢弃而不是继续投到半条命令上。一轮最多一次
+    /// `screendump`；post-control 到期判断用入口时间加上本次 serve 已耗真实时间，
+    /// 防止慢控制后的旧时间戳突破限速。返回值只表示本次是否有工作，调用方仍应在
+    /// `wait_for_work` 上阻塞，不能改成忙轮询。
     pub fn serve(&self, channel: &mut dyn Channel, now: Instant) -> bool {
         let mut did_work = false;
+        let serve_started = Instant::now();
         let mut state = self.lock();
         if state.core.is_none() {
+            clear_refresh_pending(&mut state);
             drain_pending_ended(&mut state, &self.text_cancel);
             let _ = self.take_detach_for(&mut state, channel);
             return false;
@@ -883,37 +1126,11 @@ impl ConsoleHub {
             self.work.notify_all();
             return true;
         }
-        let capture_due = state.watching
-            && state.capture_wanted
-            && state.pending.is_empty()
-            && state
-                .last_capture
-                .is_none_or(|last| now.duration_since(last) >= CAPTURE_INTERVAL);
-        if capture_due {
+        let mut captured_this_tick = false;
+        if state.pending.is_empty() && self.capture_is_due(&state, now) {
             did_work = true;
-            let result = {
-                let core = state.core.as_mut().expect("core checked");
-                core.capture(channel)
-            };
-            state.last_capture = Some(now);
-            state.capture_wanted = false;
-            match result {
-                Ok(_) => {
-                    let core = state.core.as_ref().expect("core checked");
-                    state.frame = core.latest_frame();
-                    state.last_error = None;
-                }
-                Err(error) => {
-                    state.last_error = Some(ErrorInfo::from_error(&error));
-                    if error.is_session_dead() {
-                        state.core = None;
-                        state.frame = None;
-                        state.ended = Some("QMP 通道已断开；控制台不能再发送输入".to_owned());
-                        drain_pending_ended(&mut state, &self.text_cancel);
-                        self.clear_text_cancel_session();
-                    }
-                }
-            }
+            captured_this_tick = true;
+            self.capture_once(&mut state, channel, now);
         }
         // 取帧期间窗口可能已经关闭；在发送任何排队输入前处理 detach。
         if self.take_detach_for(&mut state, channel) {
@@ -973,6 +1190,21 @@ impl ConsoleHub {
             note_text_finished(&self.text_cancel, origin);
             match result {
                 Ok(report) => {
+                    // 本地掠过在 AI 持权时会被忽略（report.pointer=None），
+                    // 不算真正发送到来宾的输入，不触发提前刷新。
+                    let picture_input = is_picture_input(&pending.control)
+                        && !matches!(
+                            &pending.control,
+                            Control::PointerMove { .. }
+                                | Control::Ai(AiInput::PointerMove { .. })
+                                if report.pointer.is_none()
+                        );
+                    if picture_input && !state.refresh_pending {
+                        // 以输入控制完成时的推进时刻为合并窗口起点；后续输入不推迟
+                        // 它，既让紧随的同帧输入先落地，也不让连续输入饿死刷新。
+                        state.refresh_pending = true;
+                        state.refresh_requested_at = Some(clock_now(now, serve_started));
+                    }
                     if report.power_down_sent {
                         state.power_down_sent = true;
                     }
@@ -997,6 +1229,7 @@ impl ConsoleHub {
                     if error.is_session_dead() {
                         state.core = None;
                         state.frame = None;
+                        clear_refresh_pending(&mut state);
                         state.ended = Some("QMP 通道已断开；控制台不能再发送输入".to_owned());
                         drain_pending_ended(&mut state, &self.text_cancel);
                         self.clear_text_cancel_session();
@@ -1006,6 +1239,30 @@ impl ConsoleHub {
                 }
             }
         }
+        if self.end_requested.load(Ordering::Acquire) {
+            if did_work {
+                self.work.notify_all();
+            }
+            return did_work;
+        }
+        // 长文本或最后一条输入期间也可能刚到达 detach；先消费清理，
+        // 不再为已关闭窗口安排或执行刷新。
+        if self.take_detach_for(&mut state, channel) {
+            self.work.notify_all();
+            return true;
+        }
+        if state.core.is_some() && state.watching {
+            // 控制可能耗时数百毫秒；post-control 到期判断与时间戳以入口时间
+            // 加上本次 serve 已消耗的真实时间推进，避免旧入口时间造成背靠背采集。
+            let capture_now = clock_now(now, serve_started);
+            if !captured_this_tick
+                && state.pending.is_empty()
+                && self.capture_is_due(&state, capture_now)
+            {
+                did_work = true;
+                self.capture_once(&mut state, channel, capture_now);
+            }
+        }
         if did_work {
             self.work.notify_all();
         }
@@ -1013,30 +1270,23 @@ impl ConsoleHub {
     }
 
     /// 阻塞到有请求、有一帧待采或超时。用于替代监督循环里的 `sleep`，避免
-    /// 为了低延迟输入改成忙轮询。
+    /// 为了低延迟输入改成忙轮询；同时把等待上限压到 `timeout`，防止提前刷新
+    /// 或基线间隔把监督线程自己的串口/状态轮询饿死。
     pub fn wait_for_work(&self, timeout: Duration) {
         let state = self.lock();
         if !state.pending.is_empty() {
             return;
         }
-        if state.watching && state.capture_wanted {
-            // 采集间隔未到时要睡到下一帧窗口，而不是立即返回形成忙轮询。
-            if let Some(last) = state.last_capture {
-                let due = last + CAPTURE_INTERVAL;
-                let now = Instant::now();
-                if now < due {
-                    let _ = self
-                        .work
-                        .wait_timeout(state, due - now)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    return;
-                }
-            }
+        let timeout = timeout.max(Duration::from_millis(1));
+        let wait = self
+            .capture_wait(&state, Instant::now())
+            .map_or(timeout, |due| due.min(timeout));
+        if wait.is_zero() {
             return;
         }
         let _ = self
             .work
-            .wait_timeout(state, timeout.max(Duration::from_millis(1)))
+            .wait_timeout(state, wait)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
 
@@ -1106,6 +1356,7 @@ impl ConsoleHub {
         }
         state.watching = false;
         state.capture_wanted = false;
+        clear_refresh_pending(state);
         discard_pending_all(
             state,
             &self.text_cancel,
@@ -1132,6 +1383,22 @@ fn require_session(state: &HubState, session: u64) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 成对清除提前刷新标记与合并窗口起点；会话切换、关窗清理和一次采集后都
+/// 必须成对清除，避免旧输入的完成时刻污染下一会话或下一次刷新窗口。
+fn clear_refresh_pending(state: &mut HubState) {
+    state.refresh_pending = false;
+    state.refresh_requested_at = None;
+}
+
+/// 把调用方传入的入口时间推进本次 serve 已消耗的真实时间。
+///
+/// 生产监督线程在循环入口传 `Instant::now()`，长文本分批或慢 QMP 输入后若
+/// 仍用入口时间记录 `last_capture`/刷新起点，会误判限速已过并触发背靠背
+/// `screendump`；测试注入模拟未来 `now` 时加极短真实耗时不破坏模拟时刻语义。
+fn clock_now(entry: Instant, serve_started: Instant) -> Instant {
+    entry.checked_add(serve_started.elapsed()).unwrap_or(entry)
 }
 
 /// 丢弃整个待处理队列并回报稳定错误；丢弃 Text 时同步归还来源计数，
@@ -1186,6 +1453,10 @@ mod tests {
         events: Vec<Value>,
         input_requests: usize,
         reject_input_at: Option<usize>,
+        screendump_requests: usize,
+        screendump_fail: Option<QmpFail>,
+        command_log: Vec<String>,
+        input_delay: Duration,
     }
 
     impl TestChannel {
@@ -1202,6 +1473,10 @@ mod tests {
                 events: Vec::new(),
                 input_requests: 0,
                 reject_input_at: None,
+                screendump_requests: 0,
+                screendump_fail: None,
+                command_log: Vec::new(),
+                input_delay: Duration::ZERO,
             }
         }
     }
@@ -1217,6 +1492,9 @@ mod tests {
                     "closed",
                 ));
             }
+            if matches!(command, "screendump" | "input-send-event") {
+                self.command_log.push(command.to_owned());
+            }
             match command {
                 "query-mice" => Ok(json!({
                     "mice": [{
@@ -1227,6 +1505,16 @@ mod tests {
                     }]
                 })),
                 "screendump" => {
+                    self.screendump_requests += 1;
+                    if let Some(kind) = self.screendump_fail {
+                        return Err(ConsoleError::qmp(
+                            "screendump",
+                            kind,
+                            Some("screendump"),
+                            None,
+                            "test screendump failure",
+                        ));
+                    }
                     let path = arguments
                         .and_then(|value| value.get("filename").cloned())
                         .and_then(|value| value.as_str().map(str::to_owned))
@@ -1236,6 +1524,9 @@ mod tests {
                     Ok(json!({}))
                 }
                 "input-send-event" => {
+                    if !self.input_delay.is_zero() {
+                        std::thread::sleep(self.input_delay);
+                    }
                     self.input_requests += 1;
                     if self.reject_input_at == Some(self.input_requests) {
                         return Err(ConsoleError::qmp(
@@ -1386,6 +1677,34 @@ mod tests {
             assert!(Instant::now() < deadline, "submit did not enqueue");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// 在显式模拟时刻服务一条已入队控制；线程只用于覆盖有界队列提交路径，
+    /// 调度时间完全由 `now` 注入，不依赖真实时钟差，测试可重复。
+    fn apply_control_and_serve(
+        hub: &ConsoleHub,
+        channel: &mut dyn Channel,
+        session: u64,
+        control: Control,
+        now: Instant,
+    ) -> std::result::Result<ControlReport, ConsoleError> {
+        std::thread::scope(|scope| {
+            let submit = scope.spawn(move || hub.submit(session, control, Duration::from_secs(2)));
+            wait_for_pending(hub);
+            hub.serve(channel, now);
+            submit.join().expect("submit thread")
+        })
+    }
+
+    /// 零超时 `wait_frame` 只设置观察者“还要下一帧”的标记并立即返回；
+    /// 用零超时代替真实等待，保证测试不引入时间抖动。
+    fn arm_next_frame(hub: &ConsoleHub, session: u64, after_seq: u64) {
+        assert!(
+            hub.wait_frame(session, after_seq, Duration::ZERO)
+                .expect("arm wait_frame")
+                .is_none(),
+            "armed frame request must not already have a newer frame"
+        );
     }
 
     /// 超时请求被标记取消；服务线程不会在之后执行它。
@@ -2003,6 +2322,30 @@ mod tests {
             !qcodes.contains(&"ret"),
             "discarded AI Enter must not be sent"
         );
+    }
+
+    /// 慢取帧通道：第一次 `screendump` 发出后阻塞，直到测试显式放行；
+    /// 用来确定性模拟取帧在途时发生关窗/切会话以及取消后的恢复。
+    struct BlockingCaptureChannel {
+        inner: TestChannel,
+        block_next_capture: bool,
+        started: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Channel for BlockingCaptureChannel {
+        fn execute(&mut self, command: &str, arguments: Option<Value>) -> Result<Value> {
+            if command == "screendump" && self.block_next_capture {
+                self.block_next_capture = false;
+                let _ = self.started.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(3));
+            }
+            self.inner.execute(command, arguments)
+        }
+
+        fn is_usable(&self) -> bool {
+            self.inner.is_usable()
+        }
     }
 
     /// 慢输入通道：第一个 `input-send-event` 发出后阻塞，直到测试显式放行；
@@ -2752,6 +3095,754 @@ mod tests {
             2,
             "only the post-cleanup Enter down/up pair may be emitted"
         );
+        hub.end_session("测试结束");
+    }
+
+    /// 输入后的有界提前刷新在模拟时间上早于基线 200 ms；冷却结束后首帧立即
+    /// 发起，且 `capture_wait` 暴露精确等待时长供 `wait_for_work` 使用，证明
+    /// 模拟前后差与真实时钟无关。
+    #[test]
+    fn interactive_refresh_beats_baseline_on_simulated_time() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        assert_eq!(channel.screendump_requests, 1);
+        assert_eq!(hub.status().frame.expect("frame").seq, 1);
+        arm_next_frame(&hub, session, 1);
+
+        // 没有输入时基线间隔仍是 200 ms：199 ms 不取帧。
+        assert!(!hub.serve(&mut channel, t0 + Duration::from_millis(199)));
+        assert_eq!(channel.screendump_requests, 1);
+
+        let focused = apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::FocusGained,
+            t0 + Duration::from_millis(5),
+        );
+        focused.expect("focus");
+        assert_eq!(channel.screendump_requests, 1);
+
+        let frame1 = hub.status().frame.expect("frame 1").id();
+        let input_at = t0 + Duration::from_millis(10);
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame: frame1,
+                key: crate::keys::NamedKey::Return,
+            },
+            input_at,
+        )
+        .expect("input");
+        assert_eq!(
+            channel.screendump_requests, 1,
+            "input refresh is rate limited"
+        );
+        let scheduled = {
+            let state = hub.lock();
+            hub.capture_wait(&state, input_at)
+        };
+        assert_eq!(
+            scheduled,
+            Some(Duration::from_millis(40)),
+            "interactive deadline t0+50 beats baseline t0+200"
+        );
+        // wait_for_work 会把调度等待再截断到轮询 timeout，避免饿死监督轮询。
+        assert_eq!(
+            scheduled.map_or(Duration::from_millis(10), |due| due
+                .min(Duration::from_millis(10))),
+            Duration::from_millis(10)
+        );
+        assert!(!hub.serve(&mut channel, t0 + Duration::from_millis(49)));
+        assert_eq!(channel.screendump_requests, 1);
+
+        let early_at = t0 + INTERACTIVE_CAPTURE_INTERVAL;
+        assert!(hub.serve(&mut channel, early_at));
+        assert_eq!(channel.screendump_requests, 2);
+        assert_eq!(hub.status().frame.expect("frame 2").seq, 2);
+        let baseline_at = t0 + CAPTURE_INTERVAL;
+        assert_eq!(
+            baseline_at.saturating_duration_since(early_at),
+            CAPTURE_INTERVAL - INTERACTIVE_CAPTURE_INTERVAL,
+            "simulated gain must be 150 ms versus the old baseline"
+        );
+        assert!(early_at.saturating_duration_since(input_at) <= Duration::from_millis(50));
+
+        // 冷却结束后再次输入，仍先经过 16 ms 合并窗口，再于窗口到期后刷新。
+        arm_next_frame(&hub, session, 2);
+        assert_eq!(
+            {
+                let state = hub.lock();
+                hub.capture_wait(&state, early_at + Duration::from_millis(10))
+            },
+            Some(Duration::from_millis(190))
+        );
+        let frame2 = hub.status().frame.expect("frame 2").id();
+        let later_input = early_at + Duration::from_millis(100);
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame: frame2,
+                key: crate::keys::NamedKey::Return,
+            },
+            later_input,
+        )
+        .expect("later input");
+        assert_eq!(channel.screendump_requests, 2, "merge grace delays capture");
+        assert_eq!(hub.status().frame.expect("frame 2").seq, 2);
+        assert!(hub.serve(&mut channel, later_input + Duration::from_millis(17)));
+        assert_eq!(channel.screendump_requests, 3);
+        assert_eq!(hub.status().frame.expect("frame 3").seq, 3);
+        hub.end_session("测试结束");
+    }
+
+    /// 连续输入被合并到 50 ms 冷却窗口：23 条等间隔输入只产生 4 次提前刷新，
+    /// 不会按输入条数放大 `screendump`。
+    #[test]
+    fn continuous_input_coalesces_to_bounded_refresh_rate() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-burst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        assert_eq!(channel.screendump_requests, 1);
+
+        for step in 1..=23u64 {
+            let at = t0 + Duration::from_millis(step * 10);
+            let frame = hub.status().frame.expect("frame").id();
+            arm_next_frame(&hub, session, frame.seq);
+            apply_control_and_serve(
+                &hub,
+                &mut channel,
+                session,
+                Control::NamedKey {
+                    frame,
+                    key: crate::keys::NamedKey::Return,
+                },
+                at,
+            )
+            .expect("input");
+        }
+        // 初始 1 帧 + 模拟 50/100/150/200 ms 各 1 帧；50 ms 最小间隔限定上界。
+        assert_eq!(channel.screendump_requests, 5);
+        assert_eq!(hub.status().frame.expect("frame").seq, 5);
+        assert!(
+            channel.screendump_requests < 23,
+            "continuous input must coalesce instead of capturing per input"
+        );
+        hub.end_session("测试结束");
+    }
+
+    /// 队列里超过单轮上限的输入仍先全部执行控制、等队列清空后才采集；采集
+    /// 不会提前替换帧绑定而误拒后续旧帧输入。
+    #[test]
+    fn queued_input_precedes_capture_and_never_invalidates_remaining_inputs() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-fair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        let frame = hub.status().frame.expect("frame").id();
+        arm_next_frame(&hub, session, frame.seq);
+        let log_before = channel.command_log.len();
+        let tick_at = t0 + Duration::from_millis(60);
+
+        std::thread::scope(|scope| {
+            let mut calls = Vec::new();
+            for expected in 1..=5 {
+                let hub_ref = &hub;
+                calls.push(scope.spawn(move || {
+                    hub_ref.submit(
+                        session,
+                        Control::NamedKey {
+                            frame,
+                            key: crate::keys::NamedKey::Return,
+                        },
+                        Duration::from_secs(2),
+                    )
+                }));
+                wait_for_pending_len(&hub, expected);
+            }
+            assert!(hub.serve(&mut channel, tick_at));
+            assert_eq!(channel.input_requests, 4);
+            assert_eq!(
+                channel.screendump_requests, 1,
+                "pending input blocks capture"
+            );
+            assert_eq!(hub.lock().pending.len(), 1);
+            assert_eq!(
+                channel.command_log[log_before..]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec![
+                    "input-send-event",
+                    "input-send-event",
+                    "input-send-event",
+                    "input-send-event"
+                ],
+                "controls must run before any capture"
+            );
+            assert!(hub.serve(&mut channel, tick_at));
+            assert_eq!(channel.input_requests, 5);
+            assert_eq!(
+                channel.screendump_requests, 1,
+                "merge grace keeps queued same-frame controls valid"
+            );
+            assert!(hub.lock().refresh_pending);
+            assert!(hub.serve(&mut channel, tick_at + Duration::from_millis(17)));
+            assert_eq!(
+                channel.screendump_requests, 2,
+                "capture resumes after queue and grace window"
+            );
+            let new_log: Vec<_> = channel.command_log[log_before..]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                new_log,
+                vec![
+                    "input-send-event",
+                    "input-send-event",
+                    "input-send-event",
+                    "input-send-event",
+                    "input-send-event",
+                    "screendump"
+                ],
+                "capture must be after all five queued controls"
+            );
+            for call in calls {
+                call.join().expect("join").expect("control ok");
+            }
+        });
+        hub.end_session("测试结束");
+    }
+
+    /// 长文本与接续 Enter 仍在同一轮完整发送；输入后的刷新只在冷却窗口之后
+    /// 触发一次，不拆断长文本、不把 Enter 挤到刷新后面，也不额外 screendump。
+    #[test]
+    fn long_text_and_follow_up_enter_finish_before_refresh() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(1280, 800);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        let frame = hub.status().frame.expect("frame").id();
+        let log_before = channel.command_log.len();
+
+        std::thread::scope(|scope| {
+            let hub_ref = &hub;
+            let text_call = scope.spawn(|| {
+                hub_ref.submit(
+                    session,
+                    Control::Text {
+                        frame,
+                        text: "ab".to_owned(),
+                    },
+                    Duration::from_secs(2),
+                )
+            });
+            wait_for_pending_len(&hub, 1);
+            let enter_call = scope.spawn(|| {
+                hub_ref.submit(
+                    session,
+                    Control::NamedKey {
+                        frame,
+                        key: crate::keys::NamedKey::Return,
+                    },
+                    Duration::from_secs(2),
+                )
+            });
+            wait_for_pending_len(&hub, 2);
+            assert!(hub.serve(&mut channel, t0 + Duration::from_millis(10)));
+            let typed = text_call
+                .join()
+                .expect("text join")
+                .expect("text ok")
+                .typed
+                .expect("typed report");
+            assert_eq!(typed.strokes, 2);
+            enter_call.join().expect("enter join").expect("enter ok");
+        });
+        assert_eq!(
+            channel.screendump_requests, 1,
+            "no capture during input tick"
+        );
+        let new_log: Vec<_> = channel.command_log[log_before..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            new_log
+                .iter()
+                .filter(|entry| **entry == "screendump")
+                .count(),
+            0
+        );
+        assert!(new_log.contains(&"input-send-event"));
+        assert!(hub.lock().refresh_pending);
+
+        assert!(hub.serve(&mut channel, t0 + INTERACTIVE_CAPTURE_INTERVAL));
+        assert_eq!(channel.screendump_requests, 2);
+        assert_eq!(
+            channel.command_log.last().map(String::as_str),
+            Some("screendump")
+        );
+        assert_eq!(hub.status().frame.expect("frame after input").seq, 2);
+        hub.end_session("测试结束");
+    }
+
+    /// 空闲观察、视口/焦点/接管等非画面输入控制不额外取帧；基线 200 ms
+    /// 间隔保持不变，输入后刷新只在真正发送了来宾输入后发生。
+    #[test]
+    fn idle_and_non_picture_controls_do_not_add_capture_load() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        assert_eq!(channel.screendump_requests, 1);
+
+        // 没有任何观察请求时，长时间空闲不抓帧（后台不增加负载）。
+        assert!(!hub.serve(&mut channel, t0 + Duration::from_secs(10)));
+        assert_eq!(channel.screendump_requests, 1);
+
+        arm_next_frame(&hub, session, 1);
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::SetViewport {
+                width: 64.0,
+                height: 48.0,
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .expect("viewport");
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::FocusGained,
+            t0 + Duration::from_millis(20),
+        )
+        .expect("focus");
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::Takeover,
+            t0 + Duration::from_millis(30),
+        )
+        .expect("takeover");
+        assert_eq!(channel.screendump_requests, 1);
+        assert!(!hub.lock().refresh_pending);
+        assert!(!hub.serve(&mut channel, t0 + INTERACTIVE_CAPTURE_INTERVAL));
+        assert_eq!(channel.screendump_requests, 1);
+        assert!(hub.serve(&mut channel, t0 + CAPTURE_INTERVAL));
+        assert_eq!(channel.screendump_requests, 2);
+        hub.end_session("测试结束");
+    }
+
+    /// 关窗先取消尚未执行的提前刷新；清理完成重新观察后，新输入仍能在冷却
+    /// 结束后恢复提前刷新，不会被旧刷新或旧 detach 吞掉。
+    #[test]
+    fn detach_cancels_pending_refresh_and_rewatch_recovers() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        let frame = hub.status().frame.expect("frame").id();
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .expect("input");
+        assert!(hub.lock().refresh_pending);
+        assert_eq!(channel.screendump_requests, 1);
+
+        hub.detach(session);
+        assert!(hub.serve(&mut channel, t0 + Duration::from_millis(60)));
+        assert_eq!(
+            channel.screendump_requests, 1,
+            "detach cancels early refresh"
+        );
+        assert!(!hub.status().watching);
+        assert!(!hub.lock().refresh_pending);
+        assert!(hub.status().attached);
+
+        hub.watch(session).expect("rewatch");
+        assert!(!hub.serve(&mut channel, t0 + Duration::from_millis(70)));
+        assert_eq!(channel.screendump_requests, 1);
+        let recovered_input = t0 + Duration::from_millis(130);
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            recovered_input,
+        )
+        .expect("input after rewatch");
+        assert_eq!(channel.screendump_requests, 1, "merge grace delays capture");
+        assert!(hub.serve(&mut channel, recovered_input + Duration::from_millis(17)));
+        assert_eq!(channel.screendump_requests, 2);
+        assert_eq!(hub.status().frame.expect("recovered frame").seq, 2);
+        assert!(hub.status().attached);
+        hub.end_session("测试结束");
+    }
+
+    /// 取帧在途时关窗：不能阻塞 detach，QMP 返回后的旧帧在安全边界被丢弃，
+    /// 不推进帧预算；重新观察后可成功取到下一帧。
+    #[test]
+    fn in_flight_capture_is_discarded_on_detach_and_recovered() {
+        let root = std::env::temp_dir().join(format!("taovm-hub-inflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let mut channel = BlockingCaptureChannel {
+            inner: TestChannel::new(32, 24),
+            block_next_capture: true,
+            started: started_tx,
+            release: release_rx,
+        };
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        let (worked, mut channel) = std::thread::scope(|scope| {
+            let hub_ref = &hub;
+            let serve = scope.spawn(move || (hub_ref.serve(&mut channel, t0), channel));
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("capture started");
+            let detach_at = Instant::now();
+            hub.detach(session);
+            assert!(
+                detach_at.elapsed() < Duration::from_millis(100),
+                "detach must not wait for in-flight capture"
+            );
+            release_tx.send(()).expect("release capture");
+            serve.join().expect("serve join")
+        });
+        assert!(worked);
+        assert!(!hub.status().watching);
+        assert!(hub.status().attached);
+        assert!(
+            hub.status().frame.is_none(),
+            "cancelled capture must not publish"
+        );
+        assert_eq!(channel.inner.screendump_requests, 1);
+
+        hub.watch(session).expect("rewatch");
+        assert!(hub.serve(&mut channel, t0 + Duration::from_millis(10)));
+        let frame = hub.status().frame.expect("recovered frame");
+        assert_eq!(frame.session, session);
+        assert_eq!(frame.seq, 2);
+        assert_eq!(channel.inner.screendump_requests, 2);
+        hub.end_session("测试结束");
+    }
+
+    /// 取帧在途时切会话：结束标记在落盘/解析边界取消旧帧，旧会话不发布
+    /// 画面，新会话重新建立观察后正常取帧。
+    #[test]
+    fn in_flight_capture_is_discarded_on_session_end_and_new_session_recovers() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-hub-end-inflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let mut channel = BlockingCaptureChannel {
+            inner: TestChannel::new(32, 24),
+            block_next_capture: true,
+            started: started_tx,
+            release: release_rx,
+        };
+        let old_session = hub
+            .begin_session("旧会话", &mut channel, options(&root))
+            .expect("begin old");
+        hub.watch(old_session).expect("watch old");
+        let t0 = Instant::now();
+        let (worked, channel) = std::thread::scope(|scope| {
+            let hub_ref = &hub;
+            let serve = scope.spawn(move || (hub_ref.serve(&mut channel, t0), channel));
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("capture started");
+            let end = scope.spawn(|| hub_ref.end_session("切换会话"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !hub.end_requested.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "end_session did not signal");
+                std::thread::yield_now();
+            }
+            release_tx.send(()).expect("release capture");
+            let serve_result = serve.join().expect("serve join");
+            end.join().expect("end join");
+            serve_result
+        });
+        assert!(worked);
+        assert!(!hub.status().attached);
+        assert!(
+            hub.status().frame.is_none(),
+            "old session frame must be dropped"
+        );
+        assert_eq!(hub.status().ended.as_deref(), Some("切换会话"));
+        assert_eq!(channel.inner.screendump_requests, 1);
+
+        let mut recovered_channel = TestChannel::new(32, 24);
+        let new_session = hub
+            .begin_session("新会话", &mut recovered_channel, options(&root))
+            .expect("begin new");
+        assert!(new_session > old_session);
+        hub.watch(new_session).expect("watch new");
+        assert!(hub.serve(&mut recovered_channel, t0 + Duration::from_millis(10)));
+        let frame = hub.status().frame.expect("new session frame");
+        assert_eq!(frame.session, new_session);
+        assert_eq!(recovered_channel.screendump_requests, 1);
+        assert!(hub.status().attached);
+        hub.end_session("测试结束");
+    }
+
+    /// 断线取帧失败会清除旧帧、待刷新标记与会话，之后不再重试 screendump；
+    /// 重新开始新会话后可以恢复取帧，不会复用断线前的旧帧。
+    #[test]
+    fn disconnect_cancels_refresh_and_new_session_recovers() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-hub-disconnect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(32, 24);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        let frame = hub.status().frame.expect("frame").id();
+        arm_next_frame(&hub, session, frame.seq);
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            t0 + Duration::from_millis(10),
+        )
+        .expect("input");
+        assert!(hub.lock().refresh_pending);
+        channel.screendump_fail = Some(QmpFail::Transport);
+
+        assert!(hub.serve(&mut channel, t0 + INTERACTIVE_CAPTURE_INTERVAL));
+        assert_eq!(channel.screendump_requests, 2);
+        let status = hub.status();
+        assert!(!status.attached);
+        assert!(status.frame.is_none());
+        assert!(status.ended.is_some());
+        assert_eq!(
+            status.last_error.as_ref().map(|error| error.code.as_str()),
+            Some("qmp_transport")
+        );
+        assert!(!hub.lock().refresh_pending);
+        assert!(!hub.serve(&mut channel, t0 + Duration::from_secs(1)));
+        assert_eq!(
+            channel.screendump_requests, 2,
+            "disconnect must stop retries"
+        );
+
+        let mut recovered_channel = TestChannel::new(32, 24);
+        let new_session = hub
+            .begin_session("恢复", &mut recovered_channel, options(&root))
+            .expect("begin recovered");
+        assert!(new_session > session);
+        hub.watch(new_session).expect("watch recovered");
+        assert!(hub.serve(&mut recovered_channel, t0 + Duration::from_millis(1001)));
+        let status = hub.status();
+        assert!(status.attached);
+        assert_eq!(status.frame.expect("recovered frame").session, new_session);
+        assert!(status.last_error.is_none());
+        assert_eq!(recovered_channel.screendump_requests, 1);
+        hub.end_session("测试结束");
+    }
+
+    /// 审查回归：输入成功后先经历 16 ms 合并窗口，连续两条引用同一旧帧的
+    /// 控制都能执行，不会被立即重绑的新帧拒绝；窗口到期后才采集下一帧。
+    #[test]
+    fn consecutive_same_frame_inputs_survive_refresh_grace() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-hub-same-frame-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        let frame = hub.status().frame.expect("frame").id();
+        // 真实桌面持续有下一帧等待（watch + wait_frame），基线到期不能抢在合并窗口前。
+        arm_next_frame(&hub, session, 1);
+        let input_at = t0 + Duration::from_millis(190);
+
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            input_at,
+        )
+        .expect("first input");
+        assert_eq!(
+            channel.screendump_requests, 1,
+            "first input must wait merge grace instead of rebinding immediately"
+        );
+        assert_eq!(
+            {
+                let state = hub.lock();
+                hub.capture_wait(&state, input_at)
+            },
+            Some(INPUT_REFRESH_GRACE),
+            "pending refresh must dominate the earlier baseline deadline"
+        );
+
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            input_at + Duration::from_millis(5),
+        )
+        .expect("second same-frame input must still be accepted");
+        assert_eq!(channel.input_requests, 2);
+        assert_eq!(channel.screendump_requests, 1);
+        assert!(
+            !hub.serve(&mut channel, t0 + CAPTURE_INTERVAL),
+            "baseline deadline at 200 ms must not bypass the 16 ms merge window"
+        );
+        assert_eq!(channel.screendump_requests, 1);
+        assert!(hub.serve(&mut channel, input_at + Duration::from_millis(17)));
+        assert_eq!(channel.screendump_requests, 2);
+        assert_eq!(hub.status().frame.expect("frame 2").seq, 2);
+        hub.end_session("测试结束");
+    }
+
+    /// 审查回归：慢控制结束后的 post-control 采集以入口时间加已耗真实时间
+    /// 记录 last_capture；下轮观察必须重新等待限速，不能立即背靠背 screendump。
+    #[test]
+    fn slow_control_advances_capture_timestamp_and_preserves_rate_limit() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-hub-slow-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hub = ConsoleHub::new();
+        let mut channel = TestChannel::new(64, 48);
+        let session = hub
+            .begin_session("测试", &mut channel, options(&root))
+            .expect("begin");
+        hub.watch(session).expect("watch");
+        let t0 = Instant::now();
+        assert!(hub.serve(&mut channel, t0));
+        hub.lock().core.as_mut().expect("core").focus_gained();
+        let frame = hub.status().frame.expect("frame").id();
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            t0,
+        )
+        .expect("first input");
+        assert!(hub.lock().refresh_pending);
+
+        channel.input_delay = Duration::from_millis(150);
+        let entry = t0 + Duration::from_millis(10);
+        apply_control_and_serve(
+            &hub,
+            &mut channel,
+            session,
+            Control::NamedKey {
+                frame,
+                key: crate::keys::NamedKey::Return,
+            },
+            entry,
+        )
+        .expect("slow input");
+        assert_eq!(channel.screendump_requests, 2);
+        assert_eq!(hub.status().frame.expect("frame 2").seq, 2);
+
+        arm_next_frame(&hub, session, 2);
+        let hint = hub.wait_timeout_hint(Duration::from_millis(300));
+        assert!(
+            hint >= Duration::from_millis(130),
+            "slow control must not leave a stale entry timestamp; hint={hint:?}"
+        );
+        assert!(hint <= Duration::from_millis(250));
+        assert_eq!(channel.screendump_requests, 2, "no back-to-back capture");
         hub.end_session("测试结束");
     }
 }

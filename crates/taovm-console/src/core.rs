@@ -28,8 +28,8 @@ use crate::input::{
 use crate::keys::{Modifier, NamedKey, StrokeKey, TypingPlan, plan_text};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 帧新鲜度窗口默认值：画面超过 1.5 s 就不再接受坐标。
@@ -330,6 +330,9 @@ pub struct ConsoleCore {
     ledger: PressLedger,
     /// 长文本取消与 AI 授权快照；Hub 提交时捕获 epoch。
     text_cancel: Arc<TextCancelState>,
+    /// 与 Hub 共享的短提交锁：只在最终取消检查+帧入预算/闸门绑定时持有，
+    /// 与 detach/end_session 的取消标记串行化；不覆盖 QMP/读盘以保持关窗非阻塞。
+    capture_commit: Arc<Mutex<()>>,
     /// 本地窗口视口。只由窗口的 `SetViewport` 修改。
     viewport: Option<Viewport>,
     /// AI 视口。只由控制面的 `SetAiViewport` 修改；与本地缩放互不影响。
@@ -384,6 +387,7 @@ impl ConsoleCore {
                 outstanding_local_texts: AtomicUsize::new(0),
                 outstanding_ai_texts: AtomicUsize::new(0),
             }),
+            capture_commit: Arc::new(Mutex::new(())),
             viewport: None,
             ai_viewport: None,
             ai_grant: 0,
@@ -405,6 +409,12 @@ impl ConsoleCore {
     /// 核心时使用私有默认快照，不影响现有构造契约。
     pub(crate) fn set_text_cancel_state(&mut self, state: Arc<TextCancelState>) {
         self.text_cancel = state;
+    }
+
+    /// 绑定与 Hub 共享的帧提交短锁，使最终取消检查与入预算/绑帧对
+    /// detach/end_session 原子可见；只在 Hub 建立会话时调用，不影响直接构造的核心。
+    pub(crate) fn set_capture_commit_gate(&mut self, gate: Arc<Mutex<()>>) {
+        self.capture_commit = gate;
     }
 
     /// 当前取消世代；原子读取不取锁，因此长文本持锁期间本地输入仍能取消。
@@ -501,29 +511,61 @@ impl ConsoleCore {
     /// 线性增长，也会留下来宾画面。设备参数被引擎拒绝时只回退一次“默认控制台”，
     /// 并在快照里留下说明，避免用户误以为截到的是同一块屏幕。
     pub fn capture(&mut self, channel: &mut dyn Channel) -> Result<FrameMarker> {
+        self.capture_cancellable(channel, || false)?.ok_or_else(|| {
+            ConsoleError::hub(HubFail::Cancelled, "uncancellable capture was cancelled")
+        })
+    }
+
+    /// 可由 Hub 在关窗/切会话/断线边界取消的取帧入口。
+    ///
+    /// 为什么不在 `execute` 中途强停 QMP：通道没有可重入取消协议，强行断开只会
+    /// 留下未知结果；这里只在命令返回后的落盘读取、解析、入预算和绑定等安全边界
+    /// 检查取消，把已完成但已过期的帧直接丢弃并照常清理临时文件。这样既不会把
+    /// 旧帧发布给新观察，也不会在取消后保留半帧或让磁盘临时文件泄漏。
+    pub(crate) fn capture_cancellable<F>(
+        &mut self,
+        channel: &mut dyn Channel,
+        cancelled: F,
+    ) -> Result<Option<FrameMarker>>
+    where
+        F: Fn() -> bool,
+    {
+        if cancelled() {
+            return Ok(None);
+        }
         let started = Instant::now();
         self.require_usable(channel, "screendump")?;
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         let session = self.session;
         let path = self.screendump.frame_path(session, seq)?;
-        let result = self.capture_inner(channel, &path, session, seq, started);
+        let result = self.capture_inner(channel, &path, session, seq, started, &cancelled);
         let cleanup = self.screendump.remove_transient(&path);
         match (result, cleanup) {
-            (Ok(marker), Ok(())) => Ok(marker),
+            (Ok(Some(marker)), Ok(())) => Ok(Some(marker)),
+            (Ok(None), Ok(())) => Ok(None),
             (Ok(_), Err(err)) => Err(err),
             (Err(err), _) => Err(err),
         }
     }
 
-    fn capture_inner(
+    /// 在 QMP 命令、读取、解析和入预算前检查取消；每个检查点都保持临时文件
+    /// 可清理，并保证取消后不会推进帧预算或改写输入闸门绑定。
+    fn capture_inner<F>(
         &mut self,
         channel: &mut dyn Channel,
         path: &Path,
         session: u64,
         seq: u64,
         capture_started: Instant,
-    ) -> Result<FrameMarker> {
+        cancelled: &F,
+    ) -> Result<Option<FrameMarker>>
+    where
+        F: Fn() -> bool,
+    {
+        if cancelled() {
+            return Ok(None);
+        }
         let device = if self.device_fallback_used {
             None
         } else {
@@ -534,10 +576,14 @@ impl ConsoleCore {
             Some(screendump_arguments(path, device.as_deref())),
         );
         if let Err(error) = first {
+            if cancelled() {
+                return Ok(None);
+            }
             let can_fallback = device.is_some()
                 && error.is_command_rejected()
                 && !self.device_fallback_used
-                && channel.is_usable();
+                && channel.is_usable()
+                && !cancelled();
             if !can_fallback {
                 return Err(error);
             }
@@ -547,14 +593,37 @@ impl ConsoleCore {
             );
             channel.execute("screendump", Some(screendump_arguments(path, None)))?;
         }
+        if cancelled() {
+            return Ok(None);
+        }
         let bytes = read_screendump(path, &self.options.limits)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let raw = parse_ppm(&bytes, &self.options.limits)?;
+        if cancelled() {
+            return Ok(None);
+        }
         let frame = Frame::new(session, seq, raw, unix_millis_now())?;
+        if cancelled() {
+            return Ok(None);
+        }
+        // 最终取消检查与帧预算/闸门绑定必须在同一短提交锁内完成：否则 detach
+        // 可在检查后、push/bind 前生效，让旧帧仍进入预算并被 status 暴露。锁不
+        // 覆盖上方 QMP/读盘，所以关窗无需等待慢取帧；锁内再检查一次取消，
+        // 与 Hub 写 detach/end 标记线性化。
+        let _commit = self
+            .capture_commit
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if cancelled() {
+            return Ok(None);
+        }
         let marker = frame.marker.clone();
         self.budget.push(frame);
         self.gate
             .bind_frame(marker.id(), capture_started, (marker.width, marker.height))?;
-        Ok(marker)
+        Ok(Some(marker))
     }
 
     /// 设置本地窗口视口。单位必须与窗口指针坐标一致；只影响本地输入。
@@ -2852,5 +2921,54 @@ mod tests {
         );
         assert_eq!(channel.requests.len(), 1);
         assert_eq!(channel.requests[0][0]["data"]["key"]["data"], "shift");
+    }
+
+    /// 审查回归：最终取消检查与帧入预算/闸门绑定受同一短提交锁保护；
+    /// 取消标记在检查后但提交前到达时，旧帧不能进入预算也不能绑定输入闸门。
+    #[test]
+    fn capture_commit_is_atomic_with_final_cancellation() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-core-commit-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut console = ConsoleCore::attach(1, options(&root)).expect("core");
+        let mut channel = ScriptedChannel::new(8, 8);
+        let gate = console.capture_commit.clone();
+        let held = gate.lock().unwrap_or_else(|poison| poison.into_inner());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let cancel_for_thread = cancelled.clone();
+        let checks_for_thread = checks.clone();
+        let (console, result) = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let result = console.capture_cancellable(&mut channel, || {
+                    checks_for_thread.fetch_add(1, Ordering::SeqCst);
+                    cancel_for_thread.load(Ordering::SeqCst)
+                });
+                (console, result)
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while checks.load(Ordering::SeqCst) < 6 {
+                assert!(
+                    Instant::now() < deadline,
+                    "capture did not reach the final commit boundary"
+                );
+                std::thread::yield_now();
+            }
+            cancelled.store(true, Ordering::SeqCst);
+            drop(held);
+            handle.join().expect("capture thread")
+        });
+        assert!(
+            result.expect("capture result").is_none(),
+            "final cancellation under commit lock must reject the frame"
+        );
+        assert!(
+            console.latest_frame().is_none(),
+            "cancelled frame must not enter the frame budget"
+        );
+        assert!(
+            console.gate.binding().is_none(),
+            "cancelled frame must not bind the input gate"
+        );
     }
 }

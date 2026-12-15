@@ -10,7 +10,7 @@
 |---|---|
 | `taovm-install::RealMachineDriver` | 拥有 QEMU 子进程与 `-qmp stdio`；提供唯一 `Channel`；停止只按 `Child` 句柄 |
 | `taovm-console::ConsoleCore` | 解析 PPM、保留最新帧、视口换算、键鼠事件、输入闸门、截图 |
-| `taovm-console::ConsoleHub` | 界面与监督线程之间的有界队列、最新帧、会话代次、detach/停止标记 |
+| `taovm-console::ConsoleHub` | 界面与监督线程之间的有界队列、最新帧、会话代次、detach/停止标记、外部监督唤醒钩子与调度提示 |
 | `taovm-manager` | 按机器找活动安装会话或正常运行会话；映射应用层纯值命令与稳定错误码；安装停止走 P09 取消令牌 |
 | 接入方（UI/CLI/MCP） | 只调用应用契约；不接触 QMP、进程、磁盘路径或像素文件 |
 
@@ -75,9 +75,12 @@ fn console_request_stop(
 ### 2.2 取帧
 
 - 必须在后台执行器调用，超时 `timeout_ms` 被限制在 1–5000 ms。
+- 观察者持续调用时，空闲/基线采集间隔为 `CAPTURE_INTERVAL=200 ms`；`console_control` 成功提交来宾输入（本地或 AI 的指针、按键、组合键、滚轮、文本）后，门面合并一次有界提前刷新，最小间隔 `INTERACTIVE_CAPTURE_INTERVAL=50 ms`，并保留 `INPUT_REFRESH_GRACE=16 ms` 短合并窗口（以首个输入完成时刻为锚点，后续输入不推迟到期）：需同时满足距上次采集至少 50 ms 与距首个输入至少 16 ms，两者取较晚者；刷新挂起期间即使持续有观察取帧请求，基线期限也不会越过该窗口提前采集。窗口内的连续同帧控制先落地，避免新帧立即重绑导致紧随其后的 `frame_seq` 旧帧输入被拒；连续输入只保留一个待刷新标记，最多约 20 次/秒，不按输入条数无限 `screendump`；视口、焦点、接管、授权、截图、`ReleaseAll` 和关机/复位不触发提前刷新（`PointerRelease` 属于指针输入，会合并刷新），空闲/后台与无观察请求不增加采集负载。
+- 采集与控制共用唯一执行线程并在同一状态锁内串行，一次只允许一个 `screendump` 在途；待处理控制队列未清空时先执行输入、不采集，避免新帧重绑导致引用旧帧的排队输入被拒绝。控制耗时较长时，post-control 采集时间戳按调用方入口时间加本次 `serve` 已耗真实时间推进，避免慢控制后突破 50 ms/200 ms 限速。关窗 `detach`、切会话或断线会取消待执行的提前刷新；在途取帧在 QMP 返回后的安全边界拒绝结果，最终取消检查+入预算/绑帧在短提交锁内与 detach/end 标记串行（不覆盖 QMP/读盘，关窗不等慢取帧），清理完成或新会话后可恢复采集。新的 `watch`/`wait_frame` 观察请求即使期限在未来也会唤醒外部监督线程重算睡眠期限。接入方仍只按 `after_seq` 取最新帧，不需要新接口。
 - 返回 `Ok(None)` 表示“在时限内没有新帧”，不是会话成功或失败；可稍后重试。
 - 返回 `Ok(Some(frame))` 时，`frame.info.session` 必须等于 `expected_session`，`seq` 大于 `after_seq`。
 - 像素只保留最新一份（`Arc<[u8]>` RGB24）；接入方渲染完旧帧必须丢弃。不得把帧序列化成 JSON 视频流。
+- 上述 50 ms 是调度目标，不是实测延迟承诺；真实 QMP 往返、来宾渲染与窗口呈现仍需实机验收。门面只保证自身调度：调用方必须以不超过刷新时限的周期调用 `serve`，用 `wait_for_work` 等待，或像当前运行时/Ubuntu 监督循环那样注册只做条件变量通知的唤醒钩子并用 `wait_timeout_hint` 合并等待；空闲时只阻塞一次，不能忙轮询或另起采集线程。进程自行退出仍由调用方有界轮询检测。
 
 ```json
 {
@@ -115,6 +118,8 @@ fn console_request_stop(
 
 `ConsoleControlResult` 返回 `status` 与本次实际发生的指针/键入/截图结果。未发生的动作保持 `None`。控制前必须至少取过一帧（`console_frame` 会 `watch`）；未观察时门面返回 `console_not_attached`，不会把输入排到旧会话。
 
+桌面窗口自身的本地输入队列在真正发送时才绑定当前已渲染帧；若仍因跨帧被后端闸门以 `input_frame_mismatch` 拒绝（写出前、非歧义），UI 会把原控制按顺序放回队首并等待更新帧后重发。该处理不改变后端闸门规则：外部/MCP 接入方仍必须使用当前帧，旧帧拒绝后只能重新取帧，不能自动重放。
+
 ### 2.4 停止
 
 `console_request_stop` 只有用户明确点击“停止任务”后调用，且**只对安装会话有效**。它：
@@ -140,6 +145,7 @@ console_control(id, S, SetViewport{...})
 console_control(id, S, FocusGained)
 console_control(id, S, PointerMove{frame_seq:1,...})
 console_control(id, S, Text{frame_seq:1,text:"ls"})
+  // 输入成功提交后合并一次有界提前刷新：先经过 16 ms 合并窗口，且距上次采集至少 50 ms
 console_frame(id, S, 1, 1500)
   → frame(seq=2) 或 Ok(None)（重试）
 console_control(id, S, Screenshot)
@@ -161,15 +167,15 @@ console_request_stop(id, S)         // 仅在用户明确停止时
 
 ## 5. 关闭、断开与重开
 
-- 窗口关闭：调用 `Detach`。它在 UI 侧异步提交，门面 `detach` 只写原子标记并唤醒监督线程，**不等待**正在进行的 QMP 取帧/磁盘写入；监督线程下一次 `serve` 停止观察、丢弃排队输入并释放按住的键。不发送 `quit`、不取消安装令牌。
-- 阶段切换：P09 结束当前 `ConsoleHub` 会话；下一阶段 `begin_session` 递增代次。旧 `expected_session` 返回 `console_stale_session`，接入方必须刷新状态并重新截图。
-- 进程退出/通道断开：`attached=false`，`ended` 给出原因；窗口保留本地最后画面但禁止输入。重新打开只读取状态，不重连已死亡的 stdio。
+- 窗口关闭：调用 `Detach`。它在 UI 侧异步提交，门面 `detach` 在短提交锁内写取消/detach 标记并唤醒监督线程，**不等待**正在进行的 QMP 取帧/磁盘写入（提交锁只覆盖微秒级最终提交）；同时取消待执行的输入后提前刷新，监督线程下一次 `serve` 停止观察、丢弃排队输入、在安全边界与最终提交锁内丢弃在途旧帧并释放按住的键。不发送 `quit`、不取消安装令牌。
+- 阶段切换：P09 结束当前 `ConsoleHub` 会话；下一阶段 `begin_session` 递增代次并清除旧待刷新标记。旧 `expected_session` 返回 `console_stale_session`，接入方必须刷新状态并重新截图。
+- 进程退出/通道断开：`attached=false`，`ended` 给出原因，待刷新标记被清除且不再重试 `screendump`；窗口保留本地最后画面但禁止输入。重新打开只读取状态，不重连已死亡的 stdio。
 - 重新打开：同一进程内仍运行的控制台门面会被重新读取；没有活动会话时明确返回 absent，不创建假窗口。
 - 重开客户端后，运行引擎没有控制句柄的会话只能由机器页“刷新状态”对账（进程身份仍一致时报告运行中但不可控制；无法证明时报 `TAOVM_APP_ENGINE_UNVERIFIED`）。
 
 ## 6. 安全边界
 
 - 控制台不建立 QMP 连接、不启动进程、不按 PID 操作；只借用 `RealMachineDriver` 已持有的 `QmpClient`。
-- `screendump` 临时文件与截图都限制在 `recovery/`；文件名由后端生成，脚本不能传入路径。
+- `screendump` 临时文件与截图都限制在 `recovery/`；文件名由后端生成，脚本不能传入路径。每次采集都在唯一监督线程内串行执行，同一会话最多一个 `screendump` 在途，不会为提前刷新另起采集线程或第二条 QMP。
 - 输入闸门拒绝旧帧、失焦、接管、留白和不可输入文本；后端的拒绝才是安全边界，界面预检只是提前提示。
 - 不读取系统剪贴板、不注入宿主键鼠、不访问真实用户资料或真实来宾。测试只用隔离 fixture 子进程，由其自身 `Child` 句柄 RAII 收尾。

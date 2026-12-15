@@ -52,6 +52,152 @@ const SESSION_RETRY: Duration = Duration::from_millis(700);
 /// 打开窗口后多久仍无画面才显示“暂无画面”的完整解释，避免首帧前闪错误。
 const NO_FRAME_GRACE: Duration = Duration::from_secs(3);
 
+/// 本地桌面输入队列状态机。
+///
+/// 为什么单独抽成不依赖 GPUI 的结构：输入事件在 UI 线程入队，控制回执与
+/// 新帧到达都在异步任务里交错。这里集中保证两点：第一，携带 `frame_seq` 的
+/// 本地控制在**真正发送时**绑定当前已渲染帧，而不是在事件入队时固化；第二，
+/// 若后端闸门仍因跨帧竞态以 `input_frame_mismatch` 拒绝（拒绝发生在写出前、
+/// 无副作用），把同一控制按原顺序放回队首并等待更新的帧渲染后再发，既不丢键
+/// 也不打乱后续按键顺序，且不会在旧帧上忙重试。外部/MCP 的闸门校验不变。
+struct LocalInputQueue {
+    queue: VecDeque<ConsoleControl>,
+    pending_pointer: Option<(f64, f64)>,
+    /// 队列清除代次：FocusLost/Takeover/Detach/会话切换时递增，阻止在途旧帧
+    /// 拒绝把已被停止动作取消的输入重新放回队列。
+    epoch: u64,
+    /// 最近一次旧帧被拒时使用的帧序号；必须等到界面渲染出更新帧（`seq > failed`）
+    /// 才允许重试，避免停留在同一帧上空转。
+    stale_retry_frame: Option<u64>,
+}
+
+/// 已经按当前渲染帧绑定、准备发送的一条本地控制。
+struct DispatchedInput {
+    control: ConsoleControl,
+    /// 绑定的帧序号；不携带帧的控制为 `None`。
+    bound_frame: Option<u64>,
+    /// 入队代次；用于判断回执到达前是否已经被停止/切会话清除。
+    epoch: u64,
+}
+
+impl LocalInputQueue {
+    /// 新建空队列；代次从 1 开始，0 保留为无令牌。
+    fn new() -> Self {
+        LocalInputQueue {
+            queue: VecDeque::new(),
+            pending_pointer: None,
+            epoch: 1,
+            stale_retry_frame: None,
+        }
+    }
+
+    /// 清除待发队列与待重试状态并推进代次；停止动作/会话切换后旧回执不能
+    /// 再把输入补回队列，也不能把旧坐标带到新帧/新会话。
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.pending_pointer = None;
+        self.stale_retry_frame = None;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// 排队一条控制；超过上限返回 `false`，由界面明确提示而不是静默丢弃。
+    fn push_back(&mut self, control: ConsoleControl) -> bool {
+        if self.queue.len() >= MAX_INPUT_QUEUE {
+            return false;
+        }
+        self.queue.push_back(control);
+        true
+    }
+
+    /// 插到队首（视口设置需要抢在随后的指针/键盘前）。
+    fn push_front(&mut self, control: ConsoleControl) {
+        self.queue.push_front(control);
+    }
+
+    /// 合并指针移动为最新位置；真正发送时再绑当前渲染帧。
+    fn set_pointer(&mut self, x: f64, y: f64) {
+        self.pending_pointer = Some((x, y));
+    }
+
+    /// 取出下一条待发控制并绑定当前已渲染帧。
+    ///
+    /// 若上一条控制因旧帧被拒，则只有 `frame_seq` 已经前进到更新帧后才放行
+    /// 队首重试项；同一帧重复调用返回 `None`，让帧循环驱动下一次发送而不是
+    /// 紧循环重试。
+    fn next(&mut self, frame_seq: u64) -> Option<DispatchedInput> {
+        if let Some(failed) = self.stale_retry_frame {
+            if frame_seq <= failed {
+                return None;
+            }
+            self.stale_retry_frame = None;
+        }
+        let mut control = if let Some(control) = self.queue.pop_front() {
+            control
+        } else {
+            let (x, y) = self.pending_pointer.take()?;
+            if frame_seq == 0 {
+                return None;
+            }
+            ConsoleControl::PointerMove { frame_seq, x, y }
+        };
+        let bound_frame = bind_control_frame(&mut control, frame_seq).then_some(frame_seq);
+        Some(DispatchedInput {
+            control,
+            bound_frame,
+            epoch: self.epoch,
+        })
+    }
+
+    /// 旧帧被闸门拒绝（未发送）后，把原控制放回队首并等待比失败帧更新的帧。
+    ///
+    /// 返回 `false` 表示期间已发生清除动作（失焦/接管/关窗/切会话），此时必须
+    /// 丢弃旧输入；返回 `true` 时后续按键仍排在该控制之后，顺序不重排。
+    fn retry_after_frame_mismatch(
+        &mut self,
+        control: ConsoleControl,
+        epoch: u64,
+        failed_frame_seq: u64,
+    ) -> bool {
+        if self.epoch != epoch {
+            return false;
+        }
+        self.queue.push_front(control);
+        self.stale_retry_frame = Some(failed_frame_seq);
+        true
+    }
+}
+
+/// 把帧绑定类本地控制改写到发送时的当前渲染帧；返回是否属于帧绑定控制。
+///
+/// 只改写本地窗口自己的控制值，不改后端闸门规则；窗口鼠标坐标是相对当前
+/// 画布视口的坐标，键盘/文本也不依赖旧帧像素，因此发送时绑定已渲染帧既保持
+/// 旧帧安全边界，也避免事件入队到异步发送之间自然跨帧导致误拒。
+fn bind_control_frame(control: &mut ConsoleControl, frame_seq: u64) -> bool {
+    match control {
+        ConsoleControl::PointerMove { frame_seq: seq, .. }
+        | ConsoleControl::PointerPress { frame_seq: seq, .. }
+        | ConsoleControl::Wheel { frame_seq: seq, .. }
+        | ConsoleControl::Text { frame_seq: seq, .. }
+        | ConsoleControl::NamedKey { frame_seq: seq, .. }
+        | ConsoleControl::Combo { frame_seq: seq, .. } => {
+            *seq = frame_seq;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 判断控制失败是否来自闸门的旧帧拒绝（`input_frame_mismatch`）。
+///
+/// 为什么解析稳定错误码前缀：应用层把控制台输入拒绝统一归类为
+/// `TAOVM_APP_CONSOLE_INPUT_REJECTED`，没有为 UI 暴露子码；该拒绝在写出任何
+/// 事件之前发生（`sent=false`、非 ambiguous），只对这种可安全重放的情况按
+/// 原顺序等待新帧重试。`input_stale_frame`、失焦、接管等其它拒绝绝不重试。
+fn is_frame_mismatch_rejection(error: &ServiceError) -> bool {
+    error.wire_code() == "TAOVM_APP_CONSOLE_INPUT_REJECTED"
+        && error.message().starts_with("input_frame_mismatch:")
+}
+
 /// 独立桌面观察窗口。
 pub struct DesktopView {
     backend: Arc<dyn WorkbenchBackend>,
@@ -71,8 +217,7 @@ pub struct DesktopView {
     viewport: Option<(f64, f64)>,
     last_viewport_sent: Option<(f64, f64)>,
     input_busy: bool,
-    input_queue: VecDeque<ConsoleControl>,
-    pending_pointer: Option<(f64, f64)>,
+    input: LocalInputQueue,
     no_frame_since: Option<Instant>,
     /// 已经为该会话补拉过一次完整状态（指针能力/焦点）。
     capability_session: u64,
@@ -148,8 +293,7 @@ impl DesktopView {
             viewport: None,
             last_viewport_sent: None,
             input_busy: false,
-            input_queue: VecDeque::new(),
-            pending_pointer: None,
+            input: LocalInputQueue::new(),
             no_frame_since: None,
             capability_session: 0,
             status_generation: 0,
@@ -254,8 +398,7 @@ impl DesktopView {
                     self.no_frame_since = None;
                     self.last_viewport_sent = None;
                     self.capability_session = 0;
-                    self.input_queue.clear();
-                    self.pending_pointer = None;
+                    self.input.clear();
                     status.frame = None;
                 }
                 self.error = status.last_error.clone();
@@ -436,34 +579,19 @@ impl DesktopView {
             control,
             ConsoleControl::FocusLost | ConsoleControl::Takeover | ConsoleControl::Detach
         ) {
-            self.input_queue.clear();
-            self.pending_pointer = None;
+            self.input.clear();
         }
-        if self.input_queue.len() >= MAX_INPUT_QUEUE {
+        if !self.input.push_back(control) {
             self.show_notice("输入过快，已丢弃本次操作；请稍后再试", cx);
             return;
         }
-        self.input_queue.push_back(control);
         self.flush_input(cx);
     }
 
-    /// 取出下一条要发送的控制。指针移动优先使用“最新位置”而不是逐条排队。
-    fn next_control(&mut self) -> Option<ConsoleControl> {
-        if let Some(control) = self.input_queue.pop_front() {
-            return Some(control);
-        }
-        let (x, y) = self.pending_pointer.take()?;
-        if self.frame_seq == 0 {
-            return None;
-        }
-        Some(ConsoleControl::PointerMove {
-            frame_seq: self.frame_seq,
-            x,
-            y,
-        })
-    }
-
     /// 串行提交控制命令；一次只允许一个在途，完成后再取下一条。
+    ///
+    /// 帧绑定在真正发送时由队列状态机完成；若仍被闸门以旧帧拒绝（未发送），
+    /// 同一控制按原顺序放回队首并等待更新的渲染帧，不让后续按键插队或丢失。
     fn flush_input(&mut self, cx: &mut Context<Self>) {
         if self.input_busy {
             return;
@@ -473,9 +601,13 @@ impl DesktopView {
         if self.session == 0 || !self.status.attached || !self.status.watching {
             return;
         }
-        let Some(control) = self.next_control() else {
+        let Some(dispatched) = self.input.next(self.frame_seq) else {
             return;
         };
+        let bound_frame = dispatched.bound_frame;
+        let retry_epoch = dispatched.epoch;
+        let retry_control = dispatched.control.clone();
+        let control = dispatched.control;
         let backend = self.backend.clone();
         let id = self.machine_id;
         let session = self.session;
@@ -505,11 +637,24 @@ impl DesktopView {
                     }
                     Err(error) => {
                         if this.session == session {
-                            this.error = Some(ConsoleErrorInfo {
-                                code: error.wire_code().to_owned(),
-                                message: error.message().to_owned(),
-                                ambiguous: false,
-                            });
+                            let stale_rejection =
+                                bound_frame.is_some() && is_frame_mismatch_rejection(&error);
+                            if stale_rejection {
+                                // 旧帧拒绝发生在写出前；放回队首等待新帧。若期间
+                                // 已失焦/接管/切会话清除队列（epoch 变化），旧控制
+                                // 直接丢弃且不再报旧错误。
+                                let _ = this.input.retry_after_frame_mismatch(
+                                    retry_control,
+                                    retry_epoch,
+                                    bound_frame.expect("frame bound"),
+                                );
+                            } else {
+                                this.error = Some(ConsoleErrorInfo {
+                                    code: error.wire_code().to_owned(),
+                                    message: error.message().to_owned(),
+                                    ambiguous: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -569,7 +714,7 @@ impl DesktopView {
             return;
         }
         self.last_viewport_sent = Some(viewport);
-        self.input_queue.push_front(ConsoleControl::SetViewport {
+        self.input.push_front(ConsoleControl::SetViewport {
             width: viewport.0,
             height: viewport.1,
         });
@@ -653,7 +798,7 @@ impl DesktopView {
         };
         self.ensure_viewport(cx);
         // 只保留最新位置；如果一次输入在途，后续移动不会排成“鼠标轨迹回放”。
-        self.pending_pointer = Some((x, y));
+        self.input.set_pointer(x, y);
         self.flush_input(cx);
     }
 
@@ -853,6 +998,7 @@ impl DesktopView {
     /// 重试状态/取帧；不重置到“假装已连接”。
     fn retry(&mut self, cx: &mut Context<Self>) {
         self.frame_seq = 0;
+        self.input.clear();
         self.no_frame_since = None;
         self.error = None;
         self.refresh_status(cx);
@@ -1486,5 +1632,142 @@ mod tests {
                 ConsoleModifier::Shift
             ]
         );
+    }
+
+    /// 审查回归：真实观察状态下本地队列在发送时绑定当前渲染帧；旧帧被拒时
+    /// 原控制按原顺序等待更新帧重试，不丢失、不重复、不被后续按键插队。
+    #[test]
+    fn local_queue_retargets_frame_at_dispatch_and_preserves_key_order() {
+        let mut input = LocalInputQueue::new();
+        for key in [
+            ConsoleNamedKey::Return,
+            ConsoleNamedKey::Tab,
+            ConsoleNamedKey::Return,
+        ] {
+            assert!(input.push_back(ConsoleControl::NamedKey { frame_seq: 1, key }));
+        }
+        let first = input.next(1).expect("first key");
+        assert_eq!(first.bound_frame, Some(1));
+        assert!(matches!(
+            &first.control,
+            ConsoleControl::NamedKey {
+                frame_seq: 1,
+                key: ConsoleNamedKey::Return,
+            }
+        ));
+
+        // 后端在异步回执期间已采集下一帧：闸门以旧帧拒绝第一条（未发送）。
+        assert!(input.retry_after_frame_mismatch(first.control.clone(), first.epoch, 1));
+        assert!(
+            input.next(1).is_none(),
+            "stale retry must wait for a newer rendered frame instead of spinning"
+        );
+        let retried = input.next(2).expect("retry after new frame");
+        assert_eq!(retried.bound_frame, Some(2));
+        assert!(matches!(
+            &retried.control,
+            ConsoleControl::NamedKey {
+                frame_seq: 2,
+                key: ConsoleNamedKey::Return,
+            }
+        ));
+
+        // 期间又渲染了新帧：后续按键在发送时改绑当前帧，顺序仍为 Tab → Return。
+        let second = input.next(3).expect("second key");
+        assert_eq!(second.bound_frame, Some(3));
+        assert!(matches!(
+            &second.control,
+            ConsoleControl::NamedKey {
+                frame_seq: 3,
+                key: ConsoleNamedKey::Tab,
+            }
+        ));
+        let third = input.next(3).expect("third key");
+        assert_eq!(third.bound_frame, Some(3));
+        assert!(matches!(
+            &third.control,
+            ConsoleControl::NamedKey {
+                frame_seq: 3,
+                key: ConsoleNamedKey::Return,
+            }
+        ));
+        assert!(
+            input.next(4).is_none(),
+            "queue must be empty after order replay"
+        );
+    }
+
+    /// 清除动作（失焦/接管/关窗/切会话）推进代次：在途旧帧拒绝不能把已取消
+    /// 输入放回队列；指针点击改绑新帧但坐标保持不变，合并指针始终用发送时帧。
+    #[test]
+    fn local_queue_clear_blocks_stale_replay_and_pointer_binds_current_frame() {
+        let mut input = LocalInputQueue::new();
+        assert!(input.push_back(ConsoleControl::PointerPress {
+            frame_seq: 1,
+            x: 10.0,
+            y: 20.0,
+            button: ConsolePointerButton::Left,
+        }));
+        let first = input.next(1).expect("press");
+        input.clear();
+        assert!(
+            !input.retry_after_frame_mismatch(first.control, first.epoch, 1),
+            "epoch change must invalidate stale retry"
+        );
+        assert!(input.next(2).is_none());
+
+        assert!(input.push_back(ConsoleControl::PointerPress {
+            frame_seq: 1,
+            x: 30.0,
+            y: 40.0,
+            button: ConsolePointerButton::Left,
+        }));
+        let rebound = input.next(7).expect("rebound press");
+        assert_eq!(rebound.bound_frame, Some(7));
+        assert!(matches!(
+            rebound.control,
+            ConsoleControl::PointerPress {
+                frame_seq: 7,
+                x,
+                y,
+                button: ConsolePointerButton::Left,
+            } if x == 30.0 && y == 40.0
+        ));
+
+        input.set_pointer(5.0, 6.0);
+        let moved = input.next(8).expect("merged pointer");
+        assert_eq!(moved.bound_frame, Some(8));
+        assert!(matches!(
+            moved.control,
+            ConsoleControl::PointerMove {
+                frame_seq: 8,
+                x,
+                y,
+            } if x == 5.0 && y == 6.0
+        ));
+    }
+
+    /// 只有非歧义的旧帧拒绝会触发原位重试；过期帧、失焦、接管等仍正常报错。
+    #[test]
+    fn frame_mismatch_retry_detection_is_narrow() {
+        use taovm_application::ServiceErrorCode;
+
+        let mismatch = ServiceError::new(
+            ServiceErrorCode::ConsoleInputRejected,
+            "input_frame_mismatch: input frame_mismatch (sent=false)",
+        );
+        assert!(is_frame_mismatch_rejection(&mismatch));
+        for message in [
+            "input_stale_frame: input stale frame (sent=false)",
+            "input_focus_lost: input focus lost (sent=false)",
+            "input_taken_over: input taken over (sent=false)",
+            "input_engine_rejected: input engine rejected (sent=true)",
+        ] {
+            let error = ServiceError::new(ServiceErrorCode::ConsoleInputRejected, message);
+            assert!(
+                !is_frame_mismatch_rejection(&error),
+                "only frame mismatch may be auto-retried: {message}"
+            );
+        }
     }
 }

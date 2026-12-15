@@ -74,7 +74,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(150);
 /// 默认礼貌关机宽限。真实来宾关机可能需要一段时间，超时后走 quit。
 const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
-/// 监督循环空闲等待；比忙轮询省 CPU，又能及时响应控制请求。
+/// 监督循环空闲等待上限；既避免忙轮询/增加空闲唤醒，也保留进程退出的
+/// 有界轮询。ConsoleHub 输入/刷新或控制/停止到达时会提前唤醒，不会被这个
+/// 常量拖住。
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 /// 逐字节轮询进程退出的间隔（只在停止路径使用，不进入常规循环）。
 const EXIT_POLL: Duration = Duration::from_millis(25);
@@ -2946,7 +2948,8 @@ pub struct RunSession {
 }
 
 impl RunSession {
-    /// 新建尚未启动的会话；pid 与状态由监督线程填写。
+    /// 新建尚未启动的会话；pid 与状态由监督线程填写，同时注册只唤醒自身
+    /// 条件变量、不访问 QMP 的 ConsoleHub 唤醒钩子。
     fn prepare(
         machine_id: Uuid,
         generation: u64,
@@ -2954,7 +2957,7 @@ impl RunSession {
         terminal_observer: Option<Arc<dyn RunTerminalObserver>>,
         forwards: Vec<LoopbackForward>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let session = Arc::new(Self {
             machine_id,
             generation,
             pid: AtomicU32::new(0),
@@ -2973,7 +2976,29 @@ impl RunSession {
             stop_grace,
             terminal_observer,
             terminal_notified: AtomicBool::new(false),
-        })
+        });
+        // 用 Weak 绑定 Hub 唤醒：监督线程等待自身控制/退出条件变量，Hub 的
+        // 输入/观察/detach/end_session 到达时只发一次通知即唤醒；Weak 避免
+        // session↔hub 循环引用，且不会增加第二条访问 QMP 的线程或路径。
+        let weak = Arc::downgrade(&session);
+        session.console.set_wake_hook(Arc::new(move || {
+            if let Some(session) = weak.upgrade() {
+                session.wake_supervisor();
+            }
+        }));
+        session
+    }
+
+    /// 唤醒监督线程而不执行任何控制/QMP：Hub 回调在自身状态锁外调用，
+    /// 这里必须持有 control 锁再 notify，与 wait_for_work 的“检查谓词→
+    /// wait_timeout”原子衔接，避免在两者之间丢失 Hub 输入唤醒；只做通知，
+    /// 不启动新线程、不改变会话状态。
+    fn wake_supervisor(&self) {
+        let _control = self
+            .control
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.work.notify_all();
     }
 
     /// 本次启动记录的转发规则（空表示没有配置或没有证据）。
@@ -3025,7 +3050,9 @@ impl RunSession {
         *state = exit;
         self.finished.store(true, Ordering::SeqCst);
         drop(state);
-        self.work.notify_all();
+        // 通过与 wait_for_work 相同的 control 锁通知：避免终态写入落在
+        // “谓词检查→wait_timeout”之间时丢失唤醒，同时仍唤醒 wait_terminal。
+        self.wake_supervisor();
         self.notify_terminated();
     }
 
@@ -3226,18 +3253,28 @@ impl RunSession {
             .take()
     }
 
-    /// 阻塞等待工作或超时。控制请求/停止会立即唤醒。
+    /// 阻塞等待工作或超时。控制请求/停止/转发取证、ConsoleHub 输入/观察/
+    /// detach/session 结束与 Hub 刷新期限都会及时唤醒；仍以调用方 timeout
+    /// 封顶（保留进程退出轮询），空闲时只睡一次，不忙轮询。
     fn wait_for_work(&self, timeout: Duration) {
         let control = self
             .control
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if control.pending.is_some() || control.stop_requested {
+        if self.finished.load(Ordering::SeqCst)
+            || control.pending.is_some()
+            || control.audit.is_some()
+            || control.stop_requested
+        {
+            return;
+        }
+        let wait = self.console.wait_timeout_hint(timeout);
+        if wait.is_zero() {
             return;
         }
         let _ = self
             .work
-            .wait_timeout(control, timeout.max(Duration::from_millis(1)))
+            .wait_timeout(control, wait)
             .unwrap_or_else(|poison| poison.into_inner());
     }
 

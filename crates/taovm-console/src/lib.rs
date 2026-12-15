@@ -35,7 +35,8 @@ pub use frame::{FRAME_MARKER_SCHEMA, Frame, FrameBudget, FrameId, FrameMarker, S
 pub use gate::{FrameBinding, InputGate, InputSource};
 pub use geometry::{GuestPoint, Viewport, ViewportFit, ViewportPoint};
 pub use hub::{
-    CAPTURE_INTERVAL, ConsoleHub, ErrorInfo, HubStatus, MAX_CONTROLS_PER_TICK, MAX_PENDING_CONTROLS,
+    CAPTURE_INTERVAL, ConsoleHub, ErrorInfo, HubStatus, INPUT_REFRESH_GRACE,
+    INTERACTIVE_CAPTURE_INTERVAL, MAX_CONTROLS_PER_TICK, MAX_PENDING_CONTROLS,
 };
 pub use input::{MouseButton, ReleaseReport};
 pub use keys::{Modifier, NamedKey, StrokeKey};
