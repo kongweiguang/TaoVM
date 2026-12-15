@@ -286,6 +286,12 @@ struct SessionState {
     assemblies: BTreeMap<StreamId, Assembly>,
     frames: BTreeMap<StreamId, Frame>,
     stream_errors: BTreeMap<StreamId, HelperErrorCode>,
+    /// Per-stream lifecycle order for queued StartCapture/StopCapture commands.
+    /// A priority StopCapture must not overtake an older queued StartCapture
+    /// for the same StreamId, otherwise reopening a stream could start after
+    /// its own stop was already consumed.
+    stream_commands: BTreeMap<RequestId, (StreamId, u64)>,
+    next_stream_seq: u64,
     next_request_id: u64,
 }
 
@@ -375,11 +381,26 @@ impl SessionState {
         Ok(())
     }
 
-    /// Pop the next command, always serving the priority queue first.
+    /// Pop the next eligible command, serving the priority queue first unless
+    /// its stream lifecycle predecessor is still queued ahead of it.
     fn pop_command(&mut self) -> Option<AppsRelayCommand> {
-        self.priority_commands
-            .pop_front()
-            .or_else(|| self.commands.pop_front())
+        let priority_index = self
+            .priority_commands
+            .iter()
+            .position(|command| self.command_eligible(command));
+        let command = if let Some(index) = priority_index {
+            self.priority_commands.remove(index)?
+        } else {
+            let normal_index = self
+                .commands
+                .iter()
+                .position(|command| self.command_eligible(command))?;
+            self.commands.remove(normal_index)?
+        };
+        if let AppsRelayCommand::Helper { request } = &command {
+            self.stream_commands.remove(&request.request_id());
+        }
+        Some(command)
     }
 
     /// Number of queued commands across both priorities.
@@ -400,8 +421,55 @@ impl SessionState {
                 false
             }
         }
-        remove_from(&mut self.priority_commands, request_id)
-            || remove_from(&mut self.commands, request_id)
+        let removed = remove_from(&mut self.priority_commands, request_id)
+            || remove_from(&mut self.commands, request_id);
+        if removed {
+            self.stream_commands.remove(&request_id);
+        }
+        removed
+    }
+
+    /// Allocate the next per-stream command sequence; sequence numbers order
+    /// StartCapture/StopCapture pairs for one stream across normal and priority
+    /// queues without letting unrelated streams block each other.
+    fn next_stream_seq(&mut self) -> Result<u64, RelayError> {
+        let value = self.next_stream_seq;
+        self.next_stream_seq = self.next_stream_seq.checked_add(1).ok_or_else(|| {
+            RelayError::new(
+                RelayErrorCode::Protocol,
+                "应用助手流命令序号已耗尽，请重连助手",
+            )
+        })?;
+        Ok(value)
+    }
+
+    /// Whether a queued command may be delivered now. Priority recovery still
+    /// wins globally, but a command never overtakes an older queued command for
+    /// the same StreamId: e.g. StopCapture issued for a reopened stream waits
+    /// until its StartCapture has been delivered, while a retained old stop is
+    /// delivered before the new start.
+    fn command_eligible(&self, command: &AppsRelayCommand) -> bool {
+        let AppsRelayCommand::Helper { request } = command else {
+            return true;
+        };
+        let Some(&(stream, seq)) = self.stream_commands.get(&request.request_id()) else {
+            return true;
+        };
+        !self
+            .priority_commands
+            .iter()
+            .chain(self.commands.iter())
+            .any(|queued| {
+                let AppsRelayCommand::Helper { request: other } = queued else {
+                    return false;
+                };
+                if other.request_id() == request.request_id() {
+                    return false;
+                }
+                self.stream_commands.get(&other.request_id()).is_some_and(
+                    |(other_stream, other_seq)| *other_stream == stream && *other_seq < seq,
+                )
+            })
     }
 }
 
@@ -430,6 +498,8 @@ impl AppsRelaySession {
                 assemblies: BTreeMap::new(),
                 frames: BTreeMap::new(),
                 stream_errors: BTreeMap::new(),
+                stream_commands: BTreeMap::new(),
+                next_stream_seq: 1,
                 next_request_id: 1,
             }),
             changed: Condvar::new(),
@@ -468,9 +538,11 @@ impl AppsRelaySession {
 
     /// Issue one helper request and wait for its response.
     ///
-    /// A timeout removes the command if it has not been picked up and marks the
-    /// id abandoned if it has. The helper's later response is then dropped
-    /// instead of completing a request the caller already gave up on.
+    /// A timeout normally removes the command if it has not been picked up and
+    /// marks the id abandoned if it has. Exception: an unpolled StopCapture is
+    /// retained in the bounded priority queue for eventual ordered delivery so
+    /// the old helper capture cannot become an orphan after a paused guest
+    /// resumes; its late response is still dropped as abandoned.
     pub fn issue(
         &self,
         request: HelperRequest,
@@ -547,6 +619,15 @@ impl AppsRelaySession {
             }
             _ => None,
         };
+        let retain_stop_on_timeout = matches!(&request, HelperRequest::StopCapture { .. });
+        let stream_order = match &request {
+            HelperRequest::StartCapture { stream_id, .. }
+            | HelperRequest::StopCapture { stream_id, .. } => {
+                let seq = state.next_stream_seq()?;
+                Some((*stream_id, seq))
+            }
+            _ => None,
+        };
         state.pending.insert(
             request_id,
             if matches!(request, HelperRequest::Input { .. }) {
@@ -555,7 +636,13 @@ impl AppsRelaySession {
                 PendingKind::Control
             },
         );
-        state.push_command(AppsRelayCommand::Helper { request })?;
+        if let Err(error) = state.push_command(AppsRelayCommand::Helper { request }) {
+            state.pending.remove(&request_id);
+            return Err(error);
+        }
+        if let Some((stream_id, seq)) = stream_order {
+            state.stream_commands.insert(request_id, (stream_id, seq));
+        }
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(response) = state.responses.remove(&request_id) {
@@ -591,19 +678,42 @@ impl AppsRelaySession {
         }
         state.pending.remove(&request_id);
         if let Some(stream_id) = touched_stream {
-            state.streams.remove(&stream_id);
+            // A timed-out StopCapture (or a timeout that retires a stream
+            // expectation) must release the capture evidence bookkeeping now:
+            // the late CaptureStopped/Error response will be ignored because the
+            // request id is no longer pending, and active_streams has no other
+            // decrement path. Only a started expectation owns one active slot.
+            let was_started = state
+                .streams
+                .remove(&stream_id)
+                .is_some_and(|expectation| expectation.started);
             state.assemblies.remove(&stream_id);
             state.frames.remove(&stream_id);
             state.stream_errors.remove(&stream_id);
+            if was_started {
+                state.status.record_capture_closed();
+            }
         }
-        let removed_queued = state.remove_queued_request(request_id);
+        let removed_queued = if retain_stop_on_timeout {
+            // A StopCapture that was still waiting in the priority queue is
+            // intentionally kept: deleting it would leave ScreenCaptureKit on
+            // the helper running with no owner after a paused/recovering guest
+            // resumes. Its request id is already removed from `pending`, so any
+            // late CaptureStopped response is ignored. Delivery stays bounded by
+            // the existing priority queue cap and per-stream lifecycle ordering
+            // ensures it runs before a later StartCapture for the same id.
+            false
+        } else {
+            state.remove_queued_request(request_id)
+        };
         if !removed_queued {
-            // The guest already took the command; drop the eventual response.
+            // The guest already took the command, or it is the retained stop;
+            // drop the eventual response either way.
             state.abandoned.insert(request_id);
         }
         Err(RelayError::new(
             RelayErrorCode::Timeout,
-            "应用助手未在期限内响应；命令已撤回或标记为丢弃",
+            "应用助手未在期限内响应；命令已撤回、保留待送达或标记为丢弃",
         ))
     }
 
@@ -812,6 +922,7 @@ impl AppsRelaySession {
         clear_streams(&mut state);
         state.commands.clear();
         state.priority_commands.clear();
+        state.stream_commands.clear();
         state.pending.clear();
         state.responses.clear();
         state.abandoned.clear();
@@ -859,6 +970,11 @@ impl AppsRelaySession {
             return;
         }
         let request_id = response.request_id();
+        // A response whose request already timed out or was withdrawn must not
+        // update capability evidence or stream expectations. Welcome and
+        // permission reports are internal handshake traffic without host-issued
+        // pending ids, so only request/response evidence uses this guard.
+        let live_request = request_id.is_some_and(|id| state.pending.contains_key(&id));
         let input_success = matches!(
             &response,
             HelperResponse::InputResult { accepted: true, .. }
@@ -896,26 +1012,37 @@ impl AppsRelaySession {
                 }
             }
             HelperResponse::Apps { .. } => {
-                let _ = state.status.record_catalog_loaded(&response);
+                // Late catalog/icon/open replies after a timeout must not turn
+                // an abandoned request into verified capability evidence.
+                if live_request {
+                    let _ = state.status.record_catalog_loaded(&response);
+                }
             }
             HelperResponse::Icon { .. } => {
-                let _ = state.status.record_icon_loaded(&response);
+                if live_request {
+                    let _ = state.status.record_icon_loaded(&response);
+                }
             }
             HelperResponse::OpenResult { .. } => {
-                let _ = state.status.record_open_result(&response);
+                if live_request {
+                    let _ = state.status.record_open_result(&response);
+                }
             }
             HelperResponse::FocusResult { .. } => {
                 // A stale/timed-out focus callback must not resurrect focus
                 // evidence after the caller already received a timeout/error.
-                let live = request_id.is_some_and(|id| state.pending.contains_key(&id));
-                if live {
+                if live_request {
                     let _ = state.status.record_focus_result(&response);
                 }
             }
             HelperResponse::CaptureStarted { .. } => {
-                let should_record = stream_id
-                    .and_then(|stream_id| state.streams.get(&stream_id))
-                    .is_some_and(|expectation| !expectation.started);
+                // Even if the same stream id was re-registered by a newer start,
+                // a late CaptureStarted for an abandoned request id must not
+                // mark that new expectation started or write capture evidence.
+                let should_record = live_request
+                    && stream_id
+                        .and_then(|stream_id| state.streams.get(&stream_id))
+                        .is_some_and(|expectation| !expectation.started);
                 let window = stream_id
                     .and_then(|stream_id| state.streams.get(&stream_id))
                     .map(|expectation| expectation.window.clone());
@@ -930,7 +1057,7 @@ impl AppsRelaySession {
                 }
             }
             HelperResponse::CaptureStopped { .. } => {
-                if let Some(stream_id) = stream_id {
+                if live_request && let Some(stream_id) = stream_id {
                     let started = state
                         .streams
                         .get(&stream_id)
@@ -951,18 +1078,33 @@ impl AppsRelaySession {
             HelperResponse::Error {
                 code, stream_id, ..
             } => {
-                state.status.record_helper_error(*code);
-                if let Some(stream_id) = stream_id {
-                    let started = state
-                        .streams
-                        .get(stream_id)
-                        .is_some_and(|expectation| expectation.started);
-                    state.streams.remove(stream_id);
-                    state.assemblies.remove(stream_id);
-                    state.frames.remove(stream_id);
-                    state.stream_errors.insert(*stream_id, *code);
-                    if started {
-                        state.status.record_capture_closed();
+                // Errors tied to an abandoned request id are stale callbacks:
+                // recording them could degrade permissions/evidence or close a
+                // stream after the caller already timed out. Unsolicited async
+                // errors without a request id still update state. A stream_id
+                // scopes the close to exactly that stream and decrements its
+                // active-stream accounting once; a request-scoped error without
+                // stream_id never closes other active streams.
+                let live_or_async = live_request
+                    || (request_id.is_none()
+                        && match stream_id {
+                            Some(stream_id) => state.streams.contains_key(stream_id),
+                            None => true,
+                        });
+                if live_or_async {
+                    state.status.record_helper_error(*code);
+                    if let Some(stream_id) = stream_id {
+                        let started = state
+                            .streams
+                            .get(stream_id)
+                            .is_some_and(|expectation| expectation.started);
+                        state.streams.remove(stream_id);
+                        state.assemblies.remove(stream_id);
+                        state.frames.remove(stream_id);
+                        state.stream_errors.insert(*stream_id, *code);
+                        if started {
+                            state.status.record_capture_closed();
+                        }
                     }
                 }
             }
@@ -1224,7 +1366,8 @@ mod tests {
     use crate::status::HelperState;
     use taovm_apps_protocol::{
         AppDisplayName, AppListEntry, BundleId, FrameHeader, Generation, HelperCapabilities,
-        HelperVersion, PermissionStatus, RequestId, WindowRef,
+        HelperErrorCode, HelperStage, HelperVersion, IconBytes, OpenMode, OpenOutcome,
+        PermissionStatus, RequestId, WindowRef,
     };
 
     /// Poll until one command is available. The caller may enqueue just after
@@ -1247,6 +1390,76 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("relay command did not arrive");
+    }
+
+    /// Start one stream through the live issue/poll/response path so tests can
+    /// exercise timeout and late-callback behavior against real stream state.
+    fn start_stream_live(session: &Arc<AppsRelaySession>, window: &WindowRef, stream: StreamId) {
+        let start = HelperRequest::StartCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream,
+            generation: Generation::new(1).unwrap(),
+            window: window.clone(),
+            budget: FrameBudget::single_app(),
+        };
+        let request_id = start.request_id();
+        let waiter = {
+            let session = Arc::clone(session);
+            std::thread::spawn(move || session.issue(start, Duration::from_secs(1)))
+        };
+        assert!(matches!(
+            poll_command(session),
+            AppsRelayCommand::Helper {
+                request: HelperRequest::StartCapture { .. }
+            }
+        ));
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStarted {
+                    request_id,
+                    stream_id: stream,
+                    generation: Generation::new(1).unwrap(),
+                    window: window.clone(),
+                    width: 320,
+                    height: 200,
+                },
+            })
+            .unwrap();
+        waiter.join().unwrap().unwrap();
+    }
+
+    /// Feed one complete synthetic BGRA frame into the relay for a started
+    /// stream; used to prove another stream's frames still pass after errors.
+    fn observe_frame(
+        session: &AppsRelaySession,
+        window: &WindowRef,
+        stream: StreamId,
+        sequence: u64,
+    ) {
+        let header = FrameHeader {
+            generation: Generation::new(1).unwrap(),
+            stream_id: stream,
+            sequence,
+            window_id: window.window_id,
+            owner_pid: window.owner_pid,
+            width: 16,
+            height: 16,
+            stride: 16 * 4,
+            timestamp_micros: sequence,
+        };
+        let mut payload = header.encode().to_vec();
+        payload.resize(FRAME_HEADER_LEN + header.pixel_bytes(), sequence as u8);
+        session
+            .observe(AppsRelayGuest::AppsFrame {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                stream_id: stream,
+                frame_sequence: sequence,
+                chunk_index: 0,
+                chunk_count: 1,
+                data: taovm_apps_protocol::ChunkBytes::new(payload).unwrap(),
+            })
+            .unwrap();
     }
 
     /// Build a helper ready for commands without touching a real process.
@@ -1457,6 +1670,21 @@ mod tests {
     #[test]
     fn chunked_control_response_is_reassembled() {
         let (_hub, session, _machine, _session_id, _generation) = ready_session();
+        let request = HelperRequest::ListApps {
+            request_id: session.next_request_id().unwrap(),
+            limit: 512,
+        };
+        let request_id = request.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(request, Duration::from_secs(1)))
+        };
+        assert!(matches!(
+            poll_command(&session),
+            AppsRelayCommand::Helper {
+                request: HelperRequest::ListApps { .. }
+            }
+        ));
         let apps = (0..512)
             .map(|index| {
                 AppListEntry::new(
@@ -1469,7 +1697,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let response = HelperResponse::Apps {
-            request_id: RequestId::new(99).unwrap(),
+            request_id,
             apps,
             truncated: false,
         };
@@ -1488,6 +1716,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        waiter.join().unwrap().unwrap();
         assert!(session.report().report.evidence.catalog_loaded);
     }
 
@@ -1875,9 +2104,590 @@ mod tests {
         assert!(!session.report().report.evidence.capture_started);
     }
 
+    /// A late CaptureStarted from an abandoned request must not mark a newer
+    /// request for the same stream id as started or write capture evidence.
+    #[test]
+    fn late_capture_started_for_reused_stream_is_ignored() {
+        let (_hub, session, _machine, _session_id, _generation) = ready_session();
+        let window = WindowRef::new(42, 900, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let stream = StreamId::new(1).unwrap();
+
+        let old = HelperRequest::StartCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream,
+            generation: Generation::new(1).unwrap(),
+            window: window.clone(),
+            budget: FrameBudget::single_app(),
+        };
+        let old_id = old.request_id();
+        let old_waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(old, Duration::from_millis(30)))
+        };
+        let _ = poll_command(&session);
+        assert_eq!(
+            old_waiter.join().unwrap().unwrap_err().code(),
+            RelayErrorCode::Timeout
+        );
+        assert!(!lock(&session.state).streams.contains_key(&stream));
+
+        let fresh = HelperRequest::StartCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream,
+            generation: Generation::new(1).unwrap(),
+            window: window.clone(),
+            budget: FrameBudget::single_app(),
+        };
+        let fresh_id = fresh.request_id();
+        let fresh_waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(fresh, Duration::from_secs(1)))
+        };
+        let _ = poll_command(&session);
+
+        // Old request completes late while the new request for the same stream
+        // id is still pending.
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStarted {
+                    request_id: old_id,
+                    stream_id: stream,
+                    generation: Generation::new(1).unwrap(),
+                    window: window.clone(),
+                    width: 320,
+                    height: 200,
+                },
+            })
+            .unwrap();
+        assert!(!session.report().report.evidence.capture_started);
+        assert!(
+            !lock(&session.state)
+                .streams
+                .get(&stream)
+                .is_some_and(|expectation| expectation.started),
+            "late response must not mark the new expectation started"
+        );
+
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStarted {
+                    request_id: fresh_id,
+                    stream_id: stream,
+                    generation: Generation::new(1).unwrap(),
+                    window,
+                    width: 320,
+                    height: 200,
+                },
+            })
+            .unwrap();
+        fresh_waiter.join().unwrap().unwrap();
+        assert!(session.report().report.evidence.capture_started);
+    }
+
+    /// Late Apps/Icon/OpenResult/Error responses for an abandoned request id
+    /// must not write capability evidence, degrade permissions or close an
+    /// unrelated active capture stream.
+    #[test]
+    fn late_metadata_and_error_after_timeout_do_not_write_evidence_or_close_stream() {
+        let (_hub, session, _machine, _session_id, _generation) = ready_session();
+        let window = WindowRef::new(42, 900, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let stream = StreamId::new(1).unwrap();
+        start_stream_live(&session, &window, stream);
+
+        let header = FrameHeader {
+            generation: Generation::new(1).unwrap(),
+            stream_id: stream,
+            sequence: 1,
+            window_id: window.window_id,
+            owner_pid: window.owner_pid,
+            width: 16,
+            height: 16,
+            stride: 16 * 4,
+            timestamp_micros: 1,
+        };
+        let mut payload = header.encode().to_vec();
+        payload.resize(FRAME_HEADER_LEN + header.pixel_bytes(), 7);
+        session
+            .observe(AppsRelayGuest::AppsFrame {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                stream_id: stream,
+                frame_sequence: 1,
+                chunk_index: 0,
+                chunk_count: 1,
+                data: taovm_apps_protocol::ChunkBytes::new(payload).unwrap(),
+            })
+            .unwrap();
+        assert_eq!(session.report().report.evidence.frames, 1);
+
+        let abandoned = HelperRequest::ListWindows {
+            request_id: session.next_request_id().unwrap(),
+            bundle_id: window.bundle_id.clone(),
+        };
+        let late_id = abandoned.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(abandoned, Duration::from_millis(30)))
+        };
+        let _ = poll_command(&session);
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err().code(),
+            RelayErrorCode::Timeout
+        );
+
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::Apps {
+                    request_id: late_id,
+                    apps: Vec::new(),
+                    truncated: false,
+                },
+            })
+            .unwrap();
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&16_u32.to_be_bytes());
+        png.extend_from_slice(&16_u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::Icon {
+                    request_id: late_id,
+                    bundle_id: window.bundle_id.clone(),
+                    width: 16,
+                    height: 16,
+                    png: IconBytes::new(png).unwrap(),
+                },
+            })
+            .unwrap();
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::OpenResult {
+                    request_id: late_id,
+                    bundle_id: window.bundle_id.clone(),
+                    mode: OpenMode::QuickLaunch,
+                    outcome: OpenOutcome::ActivatedExisting,
+                    window: None,
+                },
+            })
+            .unwrap();
+        for code in [
+            HelperErrorCode::CaptureFailed,
+            HelperErrorCode::AccessibilityNotGranted,
+        ] {
+            session
+                .observe(AppsRelayGuest::AppsControl {
+                    relay_version: taovm_apps_protocol::RELAY_VERSION,
+                    response: HelperResponse::Error {
+                        request_id: Some(late_id),
+                        stream_id: Some(stream),
+                        code,
+                        stage: HelperStage::Capture,
+                    },
+                })
+                .unwrap();
+        }
+
+        let report = session.report().report;
+        assert!(!report.evidence.catalog_loaded);
+        assert!(!report.evidence.icon_loaded);
+        assert!(!report.evidence.launch_confirmed);
+        assert!(report.evidence.capture_started);
+        assert_eq!(report.evidence.frames, 1);
+        assert_eq!(report.permissions.accessibility, PermissionStatus::Granted);
+        assert!(lock(&session.state).streams.contains_key(&stream));
+        let frame = session
+            .next_frame(stream, 0, Duration::from_millis(20))
+            .unwrap()
+            .expect("active stream frame must remain readable");
+        assert_eq!(frame.header.sequence, 1);
+    }
+
+    /// A timed-out StopCapture must decrement the active-stream ledger once;
+    /// late CaptureStopped/Error responses for that request cannot close the
+    /// remaining stream or clear its evidence.
+    #[test]
+    fn stop_timeout_releases_capture_accounting_once() {
+        let (_hub, session, _machine, _session_id, _generation) = ready_session();
+        let window = WindowRef::new(42, 900, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let first = StreamId::new(1).unwrap();
+        let second = StreamId::new(2).unwrap();
+        start_stream_live(&session, &window, first);
+        start_stream_live(&session, &window, second);
+        assert!(session.report().report.evidence.capture_started);
+
+        let stop = HelperRequest::StopCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: first,
+        };
+        let stop_id = stop.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(stop, Duration::from_millis(30)))
+        };
+        let _ = poll_command(&session);
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err().code(),
+            RelayErrorCode::Timeout
+        );
+        assert!(!lock(&session.state).streams.contains_key(&first));
+        assert!(lock(&session.state).streams.contains_key(&second));
+        assert!(
+            session.report().report.evidence.capture_started,
+            "closing one of two streams must keep capture evidence"
+        );
+
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStopped {
+                    request_id: stop_id,
+                    stream_id: first,
+                },
+            })
+            .unwrap();
+        for request_id in [Some(stop_id), None] {
+            session
+                .observe(AppsRelayGuest::AppsControl {
+                    relay_version: taovm_apps_protocol::RELAY_VERSION,
+                    response: HelperResponse::Error {
+                        request_id,
+                        stream_id: Some(first),
+                        code: HelperErrorCode::CaptureFailed,
+                        stage: HelperStage::Capture,
+                    },
+                })
+                .unwrap();
+        }
+        assert!(
+            lock(&session.state).streams.contains_key(&second),
+            "late stop callbacks must not close the remaining stream"
+        );
+        assert!(session.report().report.evidence.capture_started);
+
+        let stop_second = HelperRequest::StopCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: second,
+        };
+        let stop_second_id = stop_second.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(stop_second, Duration::from_secs(1)))
+        };
+        let _ = poll_command(&session);
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStopped {
+                    request_id: stop_second_id,
+                    stream_id: second,
+                },
+            })
+            .unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(!session.report().report.evidence.capture_started);
+        assert_eq!(session.report().report.evidence.frames, 0);
+
+        // A single-stream StopCapture timeout must also clear evidence directly.
+        let third = StreamId::new(3).unwrap();
+        start_stream_live(&session, &window, third);
+        assert!(session.report().report.evidence.capture_started);
+        let stop_third = HelperRequest::StopCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: third,
+        };
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(stop_third, Duration::from_millis(30)))
+        };
+        let _ = poll_command(&session);
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err().code(),
+            RelayErrorCode::Timeout
+        );
+        assert!(!session.report().report.evidence.capture_started);
+        assert_eq!(session.report().report.evidence.frames, 0);
+    }
+
+    /// A live request-scoped window error must not clear capture evidence or
+    /// freeze another window's frames; a stream-scoped error closes only that
+    /// stream and decrements its own active-stream accounting once.
+    #[test]
+    fn live_window_error_only_affects_target_stream_and_keeps_other_frames_flowing() {
+        let (_hub, session, _machine, _session_id, _generation) = ready_session();
+        let window_a =
+            WindowRef::new(42, 900, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let window_b =
+            WindowRef::new(43, 901, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let stream_a = StreamId::new(1).unwrap();
+        let stream_b = StreamId::new(2).unwrap();
+        start_stream_live(&session, &window_a, stream_a);
+        start_stream_live(&session, &window_b, stream_b);
+        observe_frame(&session, &window_a, stream_a, 1);
+        observe_frame(&session, &window_b, stream_b, 1);
+        assert_eq!(session.report().report.evidence.frames, 2);
+
+        // Real-time input/focus error with stream_id=None for window A: Swift
+        // responds with the live request id and a window_not_found/failed code;
+        // it must not clear B's stream or frame evidence.
+        let focus_a = HelperRequest::FocusWindow {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream_a,
+            window: window_a.clone(),
+        };
+        let focus_a_id = focus_a.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(focus_a, Duration::from_secs(1)))
+        };
+        let _ = poll_command(&session);
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::Error {
+                    request_id: Some(focus_a_id),
+                    stream_id: None,
+                    code: HelperErrorCode::WindowNotFound,
+                    stage: HelperStage::Focus,
+                },
+            })
+            .unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(lock(&session.state).streams.contains_key(&stream_a));
+        assert!(lock(&session.state).streams.contains_key(&stream_b));
+        assert!(session.report().report.evidence.capture_started);
+        assert_eq!(session.report().report.evidence.frames, 2);
+        observe_frame(&session, &window_b, stream_b, 2);
+        let frame = session
+            .next_frame(stream_b, 1, Duration::from_millis(50))
+            .unwrap()
+            .expect("window B frame must still be accepted");
+        assert_eq!(frame.header.sequence, 2);
+        assert_eq!(session.report().report.evidence.frames, 3);
+
+        // Stream-scoped capture error for A closes only A; B keeps flowing.
+        let focus_a_live = HelperRequest::FocusWindow {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream_a,
+            window: window_a,
+        };
+        let focus_a_live_id = focus_a_live.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(focus_a_live, Duration::from_secs(1)))
+        };
+        let _ = poll_command(&session);
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::Error {
+                    request_id: Some(focus_a_live_id),
+                    stream_id: Some(stream_a),
+                    code: HelperErrorCode::CaptureFailed,
+                    stage: HelperStage::Capture,
+                },
+            })
+            .unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(!lock(&session.state).streams.contains_key(&stream_a));
+        assert!(lock(&session.state).streams.contains_key(&stream_b));
+        assert!(session.report().report.evidence.capture_started);
+        observe_frame(&session, &window_b, stream_b, 3);
+        let frame = session
+            .next_frame(stream_b, 2, Duration::from_millis(50))
+            .unwrap()
+            .expect("window B frame must still be accepted after A closes");
+        assert_eq!(frame.header.sequence, 3);
+        assert_eq!(session.report().report.evidence.frames, 4);
+
+        let stop_b = HelperRequest::StopCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream_b,
+        };
+        let stop_b_id = stop_b.request_id();
+        let waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(stop_b, Duration::from_secs(1)))
+        };
+        let _ = poll_command(&session);
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStopped {
+                    request_id: stop_b_id,
+                    stream_id: stream_b,
+                },
+            })
+            .unwrap();
+        waiter.join().unwrap().unwrap();
+        assert!(!session.report().report.evidence.capture_started);
+        assert_eq!(session.report().report.evidence.frames, 0);
+    }
+
+    /// A timed-out unpolled StopCapture stays in the bounded priority queue
+    /// for eventual delivery; same-stream lifecycle order delivers the retained
+    /// old stop before a reopened StartCapture, and a later stop for the new
+    /// stream waits until that start is delivered (never stops the reopened
+    /// stream out of order).
+    #[test]
+    fn stop_timeout_keeps_bounded_delivery_ordered_before_reopened_stream() {
+        let (_hub, session, _machine, _session_id, _generation) = ready_session();
+        let window = WindowRef::new(42, 900, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let stream = StreamId::new(1).unwrap();
+        start_stream_live(&session, &window, stream);
+
+        let old_stop = HelperRequest::StopCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream,
+        };
+        let old_stop_id = old_stop.request_id();
+        assert_eq!(
+            session
+                .issue(old_stop, Duration::from_millis(30))
+                .unwrap_err()
+                .code(),
+            RelayErrorCode::Timeout,
+            "command was never polled; timeout must retain it for delivery"
+        );
+        assert!(!lock(&session.state).streams.contains_key(&stream));
+        assert!(!session.report().report.evidence.capture_started);
+        assert!(
+            lock(&session.state)
+                .priority_commands
+                .iter()
+                .any(|command| {
+                    matches!(
+                        command,
+                        AppsRelayCommand::Helper {
+                            request: HelperRequest::StopCapture { request_id, stream_id }
+                        } if *request_id == old_stop_id && *stream_id == stream
+                    )
+                })
+        );
+
+        let new_start = HelperRequest::StartCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream,
+            generation: Generation::new(1).unwrap(),
+            window: window.clone(),
+            budget: FrameBudget::single_app(),
+        };
+        let new_start_id = new_start.request_id();
+        let start_waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(new_start, Duration::from_secs(2)))
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&session.state).commands.iter().any(|command| {
+                matches!(
+                    command,
+                    AppsRelayCommand::Helper {
+                        request: HelperRequest::StartCapture { request_id, .. }
+                    } if *request_id == new_start_id
+                )
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "new start must be queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let new_stop = HelperRequest::StopCapture {
+            request_id: session.next_request_id().unwrap(),
+            stream_id: stream,
+        };
+        let new_stop_id = new_stop.request_id();
+        let stop_waiter = {
+            let session = Arc::clone(&session);
+            std::thread::spawn(move || session.issue(new_stop, Duration::from_secs(2)))
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&session.state)
+                .priority_commands
+                .iter()
+                .any(|command| {
+                    matches!(
+                        command,
+                        AppsRelayCommand::Helper {
+                            request: HelperRequest::StopCapture { request_id, .. }
+                        } if *request_id == new_stop_id
+                    )
+                })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "new stop must be queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Delivery order: retained old stop -> new start -> new stop.
+        assert!(matches!(
+            poll_command(&session),
+            AppsRelayCommand::Helper {
+                request: HelperRequest::StopCapture { request_id, stream_id }
+            } if request_id == old_stop_id && stream_id == stream
+        ));
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStopped {
+                    request_id: old_stop_id,
+                    stream_id: stream,
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            poll_command(&session),
+            AppsRelayCommand::Helper {
+                request: HelperRequest::StartCapture { request_id, stream_id, .. }
+            } if request_id == new_start_id && stream_id == stream
+        ));
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStarted {
+                    request_id: new_start_id,
+                    stream_id: stream,
+                    generation: Generation::new(1).unwrap(),
+                    window,
+                    width: 320,
+                    height: 200,
+                },
+            })
+            .unwrap();
+        start_waiter.join().unwrap().unwrap();
+        assert!(lock(&session.state).streams.contains_key(&stream));
+        assert!(session.report().report.evidence.capture_started);
+        assert!(matches!(
+            poll_command(&session),
+            AppsRelayCommand::Helper {
+                request: HelperRequest::StopCapture { request_id, .. }
+            } if request_id == new_stop_id
+        ));
+        session
+            .observe(AppsRelayGuest::AppsControl {
+                relay_version: taovm_apps_protocol::RELAY_VERSION,
+                response: HelperResponse::CaptureStopped {
+                    request_id: new_stop_id,
+                    stream_id: stream,
+                },
+            })
+            .unwrap();
+        stop_waiter.join().unwrap().unwrap();
+        assert!(!lock(&session.state).streams.contains_key(&stream));
+        assert!(!session.report().report.evidence.capture_started);
+    }
+
     /// Recovery commands (release/stop) preempt ordinary queued work and are
-    /// still accepted when the ordinary queue is full; a timed-out priority
-    /// command is withdrawn from its dedicated queue as well.
+    /// still accepted when the ordinary queue is full; a timed-out release
+    /// command is withdrawn from its dedicated queue.
     #[test]
     fn priority_recovery_commands_preempt_full_normal_queue() {
         let (_hub, session, _machine, _session_id, _generation) = ready_session();

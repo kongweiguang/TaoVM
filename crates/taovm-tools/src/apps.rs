@@ -350,6 +350,17 @@ impl HelperOutput {
         }
     }
 
+    /// Whether any helper control response is still waiting to be forwarded.
+    fn has_controls(&self) -> bool {
+        !lock(&self.inner).controls.is_empty()
+    }
+
+    /// Drop queued frames after the helper is reaped. Controls are kept so a
+    /// final response (for example `bye` for `shutdown`) can still be delivered.
+    fn clear_frames(&self) {
+        lock(&self.inner).frames.clear();
+    }
+
     /// Whether a queued frame exists for this stream.
     fn has_frame(&self, stream: StreamId) -> bool {
         lock(&self.inner).frames.contains_key(&stream)
@@ -464,7 +475,21 @@ impl AppsRelay {
     /// `MAX_CHUNKS_PER_TICK` frame chunks. Frames yield while a release/stop
     /// response is pending (bounded by `URGENT_CONTROL_WINDOW`).
     pub(crate) fn pump(&mut self, session: &mut GuestSession) -> Result<u64, AppsError> {
+        // If the helper already reached a terminal reader state, flush any
+        // final control response (e.g. `bye` for shutdown) before reporting
+        // `exited`; otherwise the host would wake waiters with NotReady and
+        // drop the response that was written just before EOF.
+        let terminal = matches!(
+            self.output.state(),
+            HelperProcessState::Missing
+                | HelperProcessState::Exited
+                | HelperProcessState::ProtocolError
+        );
+        if terminal && self.output.has_controls() {
+            self.pump_controls(session)?;
+        }
         self.report_state(session)?;
+        self.reap_dead_child();
         self.prune_urgent_controls();
         let poll = serde_json::to_value(AppsRelayGuest::AppsPoll {
             relay_version: RELAY_VERSION,
@@ -494,6 +519,37 @@ impl AppsRelay {
             self.pump_frames(session)?;
         }
         Ok(next_poll_ms.clamp(1, taovm_apps_protocol::MAX_POLL_INTERVAL_MS))
+    }
+
+    /// Reap a helper whose reader already reported a terminal state.
+    ///
+    /// The reader thread deliberately only publishes state; the relay main loop
+    /// kills/waits the child, clears stream and frame state, and marks the
+    /// handshake failed here. Control responses already queued are preserved so
+    /// a final `bye` can still be forwarded; later commands are settled with a
+    /// stable error and require an explicit `restart_helper`.
+    fn reap_dead_child(&mut self) {
+        if self.child.is_none() {
+            return;
+        }
+        if !matches!(
+            self.output.state(),
+            HelperProcessState::Missing
+                | HelperProcessState::Exited
+                | HelperProcessState::ProtocolError
+        ) {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.child.kill();
+            let _ = child.child.wait();
+        }
+        self.handshake = Handshake::Failed;
+        self.active_streams.clear();
+        self.outgoing.clear();
+        self.frame_cursor = None;
+        self.urgent_controls.clear();
+        self.output.clear_frames();
     }
 
     /// Drop urgent-control waivers whose response took too long. The host still
@@ -760,6 +816,19 @@ impl AppsRelay {
     fn handle_command(&mut self, command: AppsRelayCommand) -> Result<(), AppsError> {
         match command {
             AppsRelayCommand::Helper { request } => {
+                let available = self.child.is_some()
+                    && self.handshake != Handshake::Failed
+                    && self.output.state() == HelperProcessState::Running;
+                if !available {
+                    // Do not fabricate a helper answer. The host's capability
+                    // report already says the helper is unavailable; an error
+                    // response just settles the in-flight request promptly and
+                    // avoids mutating stream state for a command that was never
+                    // delivered.
+                    self.output
+                        .push_current_control(helper_unavailable_response(&request));
+                    return Ok(());
+                }
                 if is_urgent_request(&request) {
                     self.urgent_controls
                         .insert(request.request_id(), Instant::now() + URGENT_CONTROL_WINDOW);
@@ -777,20 +846,17 @@ impl AppsRelay {
                     }
                     _ => {}
                 }
-                if self.child.is_none() || self.handshake == Handshake::Failed {
-                    // Do not fabricate a helper answer. The host's capability
-                    // report already says the helper is unavailable; an error
-                    // response just settles the in-flight request promptly.
-                    let error = HelperResponse::Error {
-                        request_id: Some(request.request_id()),
-                        stream_id: None,
-                        code: HelperErrorCode::Internal,
-                        stage: HelperStage::Handshake,
-                    };
-                    self.output.push_current_control(error);
-                    return Ok(());
+                if self.write_request(&request).is_err() {
+                    // The helper can die between the reader's last state update
+                    // and this write. Reap it, settle the request with a stable
+                    // error, and keep the Tools session alive so the host can
+                    // explicitly send restart_helper after seeing `exited`.
+                    self.output.begin(HelperProcessState::Exited);
+                    self.reap_dead_child();
+                    self.output
+                        .push_current_control(helper_unavailable_response(&request));
                 }
-                self.write_request(&request)
+                Ok(())
             }
             AppsRelayCommand::RestartHelper => {
                 self.start_helper();
@@ -804,6 +870,19 @@ impl Drop for AppsRelay {
     /// Kill the helper on every exit path, including a session error.
     fn drop(&mut self) {
         self.stop_child();
+    }
+}
+
+/// Stable error used to settle a request when the helper process is unavailable.
+///
+/// It never carries guest paths or free text; the fixed code/stage lets the host
+/// map the failure without turning a dead child into a Tools session error.
+fn helper_unavailable_response(request: &HelperRequest) -> HelperResponse {
+    HelperResponse::Error {
+        request_id: Some(request.request_id()),
+        stream_id: None,
+        code: HelperErrorCode::Internal,
+        stage: HelperStage::Handshake,
     }
 }
 
@@ -896,22 +975,36 @@ fn helper_path() -> Option<PathBuf> {
 }
 
 /// Pure path rule used by tests. The file must be a regular file (not a symlink)
-/// so a link planted in a shared directory cannot redirect the launch.
+/// so a link planted in a shared directory cannot redirect the launch. On
+/// Windows the fixed sibling is the `.exe` form of the same name (used by the
+/// test-only fixture binary); the extensionless contract name is still checked
+/// first and no other directory or `PATH` lookup is allowed.
 fn helper_path_from(exe: &Path) -> Option<PathBuf> {
     let parent = exe.parent()?;
-    let candidate = parent.join(HELPER_BINARY);
-    let metadata = std::fs::symlink_metadata(&candidate).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return None;
+    #[cfg(windows)]
+    let candidates = [
+        parent.join(HELPER_BINARY),
+        parent.join(format!("{HELPER_BINARY}.exe")),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [parent.join(HELPER_BINARY)];
+    for candidate in candidates {
+        let Ok(metadata) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(candidate);
     }
-    Some(candidate)
+    None
 }
 
 /// Spawn the helper with no arguments, no inherited environment and piped stdio.
@@ -1407,5 +1500,41 @@ mod tests {
                 .as_str(),
             EXPECTED_HELPER_VERSION
         );
+    }
+
+    /// A command that arrives while no helper process is running must settle
+    /// with a bounded error response instead of fabricating stream state or
+    /// failing the whole authenticated Tools session.
+    #[test]
+    fn command_without_helper_settles_with_internal_error_and_no_stream_state() {
+        use taovm_apps_protocol::{BundleId, FrameBudget, Generation, WindowRef};
+
+        let mut relay = AppsRelay::new();
+        let window = WindowRef::new(42, 900, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let stream = StreamId::new(1).unwrap();
+        let request = HelperRequest::StartCapture {
+            request_id: RequestId::new(7).unwrap(),
+            stream_id: stream,
+            generation: Generation::new(1).unwrap(),
+            window,
+            budget: FrameBudget::single_app(),
+        };
+        relay
+            .handle_command(AppsRelayCommand::Helper { request })
+            .unwrap();
+        assert!(relay.active_streams.is_empty());
+        let response = relay
+            .output
+            .pop_control_prioritizing(&BTreeMap::new())
+            .expect("unavailable helper must settle the request");
+        assert!(matches!(
+            response,
+            HelperResponse::Error {
+                request_id: Some(id),
+                stream_id: None,
+                code: HelperErrorCode::Internal,
+                stage: HelperStage::Handshake,
+            } if id.get() == 7
+        ));
     }
 }

@@ -623,6 +623,12 @@ impl HostStatus {
 
     /// 记录助手错误。权限错误不会把未知权限改写成“已授权”；
     /// 错误只保存枚举，界面使用固定映射。
+    ///
+    /// 约束：采集流计数只能由 `record_capture_started` 与 `record_capture_closed`
+    /// 配对维护。单窗口的 `window_not_found`/`window_identity_mismatch`/`capture_failed`
+    /// 只由中继关闭对应流并调用一次 `record_capture_closed`，这里不得把全局
+    /// `active_streams` 清零；否则其他窗口的新帧会被 `record_frame_accepted` 永久拒绝。
+    /// 只有权限类错误才是全局事实，会降级对应权限与输入证据。
     pub fn record_helper_error(&mut self, code: HelperErrorCode) {
         self.last_error = Some(code);
         if code == HelperErrorCode::ScreenRecordingNotGranted {
@@ -634,16 +640,6 @@ impl HostStatus {
             // old input evidence so a later regrant must be re-verified.
             self.permissions.accessibility = PermissionStatus::NotDetermined;
             self.evidence.input_accepted = false;
-        }
-        if matches!(
-            code,
-            HelperErrorCode::WindowIdentityMismatch
-                | HelperErrorCode::WindowNotFound
-                | HelperErrorCode::CaptureFailed
-        ) {
-            self.active_streams = 0;
-            self.evidence.capture_started = false;
-            self.evidence.frames = 0;
         }
     }
 
@@ -1530,6 +1526,60 @@ mod tests {
         status.record_capture_closed();
         assert!(!status.evidence().capture_started);
         assert_eq!(status.report().readiness, Readiness::AvailableUnverified);
+    }
+
+    /// Single-window errors must not reset the global active-stream ledger or
+    /// reject frames from another still-active stream; only the relay closes
+    /// the affected stream with record_capture_closed.
+    #[test]
+    fn single_stream_error_does_not_clear_other_active_stream_evidence() {
+        let mut status = ready_status();
+        status
+            .record_capture_started(window(), &capture_started())
+            .unwrap();
+        let second_window =
+            WindowRef::new(43, 901, BundleId::parse("com.apple.Safari").unwrap()).unwrap();
+        let second_response = HelperResponse::CaptureStarted {
+            request_id: RequestId::new(4).unwrap(),
+            stream_id: StreamId::new(2).unwrap(),
+            generation: Generation::new(1).unwrap(),
+            window: second_window.clone(),
+            width: 800,
+            height: 600,
+        };
+        status
+            .record_capture_started(second_window, &second_response)
+            .unwrap();
+        assert!(status.record_frame_accepted());
+        for (offset, code) in [
+            HelperErrorCode::WindowNotFound,
+            HelperErrorCode::WindowIdentityMismatch,
+            HelperErrorCode::CaptureFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            status.record_helper_error(code);
+            assert!(status.evidence().capture_started, "{code:?}");
+            assert_eq!(status.evidence().frames, 1 + offset as u64, "{code:?}");
+            assert!(status.record_frame_accepted(), "{code:?}");
+        }
+        assert_eq!(status.report().readiness, Readiness::AvailableVerified);
+
+        // Global permission errors still downgrade their permission and input
+        // evidence, but do not erase the active capture ledger on their own.
+        status.record_helper_error(HelperErrorCode::AccessibilityNotGranted);
+        assert_eq!(
+            status.permissions().accessibility,
+            PermissionStatus::NotDetermined
+        );
+        assert!(status.evidence().capture_started);
+        assert_eq!(status.evidence().frames, 4);
+        status.record_capture_closed();
+        assert!(status.evidence().capture_started);
+        status.record_capture_closed();
+        assert!(!status.evidence().capture_started);
+        assert_eq!(status.evidence().frames, 0);
     }
 
     /// Closing the proxy clears capture evidence while keeping attempt history;

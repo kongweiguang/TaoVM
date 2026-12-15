@@ -178,6 +178,19 @@ const ALLOWED_WORKSPACE_EDGES: [(&str, &str); 73] = [
     // xtask 只依赖纯介质库做命令转发；门禁仍不依赖 UI/管理器/执行器等被检查代码。
     ("xtask", "taovm-linux-media"),
 ];
+/// Test-only workspace edges allowed exclusively as dev-dependencies.
+///
+/// Why separate from `ALLOWED_WORKSPACE_EDGES`: the production allowlist is keyed
+/// only by package names. Putting a test edge there would also permit moving the
+/// same dependency into `[dependencies]`, silently linking host adapters and the
+/// loopback listener into the guest Tools binary. These edges must keep
+/// `dependency.kind == "dev"` and never enter the shipped tools graph.
+const DEV_ONLY_WORKSPACE_EDGES: [(&str, &str); 2] = [
+    // P17/P18: the tools integration test re-enters the real Tools `--apps`
+    // code path and drives the loopback TLS host service + app relay in tests.
+    ("taovm-tools", "taovm-apps-host"),
+    ("taovm-tools", "taovm-guest-host"),
+];
 const UI_OWNERS: [&str; 2] = ["taovm-desktop", "taovm-ui"];
 const LAYER_CRATES: [&str; 3] = ["taovm-domain", "taovm-application", "taovm-infrastructure"];
 
@@ -1086,10 +1099,10 @@ fn check_edges(model: &WorkspaceModel, violations: &mut Vec<String>) {
         }
 
         for dependency in &package.dependencies {
-            if model.members.contains(&dependency.package)
-                && !ALLOWED_WORKSPACE_EDGES
-                    .contains(&(package.name.as_str(), dependency.package.as_str()))
-            {
+            let edge = (package.name.as_str(), dependency.package.as_str());
+            let allowed = ALLOWED_WORKSPACE_EDGES.contains(&edge)
+                || (dependency.kind == "dev" && DEV_ONLY_WORKSPACE_EDGES.contains(&edge));
+            if model.members.contains(&dependency.package) && !allowed {
                 violations.push(format!(
                     "workspace 依赖方向不允许：`{}` -> `{}`（声明键 `{}`，kind {}）",
                     package.name, dependency.package, dependency.key, dependency.kind
@@ -2969,6 +2982,43 @@ xtask = "run -p other --"
             .dependencies
             .push(dev_dependency("serde_json", "json"));
         assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+    }
+
+    /// Test-only edges for the tools integration harness must stay dev-only;
+    /// promoting either edge to a normal/build dependency must fail the gate.
+    #[test]
+    fn dev_only_workspace_edges_reject_normal_and_build_dependencies() {
+        let mut model = base_model();
+        let tools = model
+            .packages
+            .iter_mut()
+            .find(|package| package.name == "taovm-tools")
+            .expect("tools package");
+        tools
+            .dependencies
+            .push(dev_dependency("taovm-apps-host", "apps_host"));
+        tools
+            .dependencies
+            .push(dev_dependency("taovm-guest-host", "guest_host"));
+        assert!(validate(&model).is_empty(), "{:#?}", validate(&model));
+
+        for (package, key) in [
+            ("taovm-apps-host", "apps_host"),
+            ("taovm-guest-host", "guest_host"),
+        ] {
+            for kind in ["normal", "build"] {
+                let mut model = base_model();
+                let tools = model
+                    .packages
+                    .iter_mut()
+                    .find(|package| package.name == "taovm-tools")
+                    .expect("tools package");
+                let mut dependency = dependency(package, key);
+                dependency.kind = kind.to_owned();
+                tools.dependencies.push(dependency);
+                assert_violation(&model, &format!("`taovm-tools` -> `{package}`"));
+            }
+        }
     }
 
     /// `same-file` is a narrow file-object identity dependency for the restore

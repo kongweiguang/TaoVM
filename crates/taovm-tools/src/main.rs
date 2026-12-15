@@ -70,7 +70,7 @@ use taovm_transfer_session::{
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-mod apps;
+pub(crate) mod apps;
 mod system_runner;
 
 use system_runner::SystemRunner;
@@ -87,10 +87,10 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(200);
 /// 单次文件/图片分块切片上限。每片之后先推进共享会话上的应用控制与命令
 /// 轮询，再继续下一片；避免大文件把 Focus/ReleaseInput/StopCapture 或
 /// 首次助手握手拖到整文件结束。
-const TRANSFER_SLICE_CHUNKS: usize = 4;
+pub(crate) const TRANSFER_SLICE_CHUNKS: usize = 4;
 /// 后台代理/共享数据面每轮最多处理的宿主动作数；图片、文件分块与文本动作
 /// 都按同一上界切片，切片之间回到心跳、命令与应用轮询。
-const HOST_ACTION_SLICE: usize = 4;
+pub(crate) const HOST_ACTION_SLICE: usize = 4;
 
 /// Stambha 用户态 NAT 中固定映射到宿主的来宾侧别名。
 ///
@@ -113,7 +113,7 @@ const UBUNTU_GUESTFWD_PORT: u16 = 47823;
 /// 不再是配置字段：是否允许一次性配对码输入由运行环境决定（终端 / LaunchAgent），
 /// 不能让配置文件把工具切到一条没有任何受保护输入的路径。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ToolMode {
+pub(crate) enum ToolMode {
     /// 用户在自己会话的终端里运行：从无回显终端读配对码。
     Interactive,
     /// LaunchAgent 入口：只能用已持久化的运行凭据恢复连接，不能输入配对码。
@@ -130,7 +130,7 @@ enum ToolMode {
 /// 发布构建里连变体都不存在。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
-enum StoreConfig {
+pub(crate) enum StoreConfig {
     Memory,
     /// 平台安全存储；`path` 缺省使用本用户的持久数据目录。
     Platform {
@@ -152,7 +152,7 @@ enum StoreConfig {
 /// 这个例外必须由配置显式选择，因为“能连上”不等于“应该信任”。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum PeerTransport {
+pub(crate) enum PeerTransport {
     /// 只接受 `127.0.0.0/8` 与 `::1`。
     #[default]
     Loopback,
@@ -193,7 +193,7 @@ impl Drop for StoreConfig {
 /// 隔离数据通道配置。只有显式给出本对象才启用，默认完全不开放。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct TransferConfig {
+pub(crate) struct TransferConfig {
     /// 会话/恢复暂存目录，必须由调用方显式指定。
     staging_root: PathBuf,
     /// 来宾只读源目录；文件发送只读该目录下的相对路径。
@@ -222,7 +222,7 @@ struct TransferConfig {
 /// 不在这里，也不得因为给出了本配置就声称已系统就绪。
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct TextSyncConfig {
+pub(crate) struct TextSyncConfig {
     /// 进程内假适配器（测试/验收）或真实系统剪贴板（产品来宾）。
     #[serde(default)]
     adapter: TextAdapter,
@@ -242,7 +242,7 @@ struct TextSyncConfig {
 /// 文本同步适配器选择。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum TextAdapter {
+pub(crate) enum TextAdapter {
     /// 进程内内存适配器；测试/隔离验收默认。
     #[default]
     Memory,
@@ -286,7 +286,7 @@ impl fmt::Debug for TransferConfig {
 /// 中继与文本/共享/命令共用同一 P12 会话，不会另开连接把其他数据面踢下线。
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct AppsConfig {
+pub(crate) struct AppsConfig {
     /// 轮询上限；只用于有界验收，产品省略即一直随会话运行。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_polls: Option<u32>,
@@ -308,7 +308,7 @@ impl fmt::Debug for AppsConfig {
 /// “允许常用命令”。这一点与宿主的策略一致，两边都默认拒绝。
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct ExecConfig {
+pub(crate) struct ExecConfig {
     /// 允许执行的程序 basename（按统一规则去 `.exe` 比较；执行器仍只接受固定
     /// 受信系统目录中的规范化完整路径，脚本/启动器扩展名即使写入也不会执行）。
     allowed_programs: Vec<String>,
@@ -360,7 +360,7 @@ impl fmt::Debug for ExecConfig {
 /// 为只读，写权限必须显式选择 `read_write`。
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct FilesConfig {
+pub(crate) struct FilesConfig {
     /// 显式授权的根列表；空列表表示能力已启用但没有任何根可访问。
     roots: Vec<FileRootConfig>,
     /// 无动作时的轮询间隔毫秒。
@@ -415,7 +415,7 @@ impl fmt::Debug for FilesConfig {
 /// 固定数据面操作；不支持任意命令、真实剪贴板或目录递归。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "op")]
-enum TransferOp {
+pub(crate) enum TransferOp {
     SendText {
         text: String,
     },
@@ -463,7 +463,7 @@ enum TransferOp {
 /// 运行秘密只从配对通道交付。没有 `generation` 字段：来宾不上报代次。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct CommandConfig {
+pub(crate) struct CommandConfig {
     peer: String,
     #[serde(default)]
     peer_transport: PeerTransport,
@@ -547,7 +547,7 @@ impl fmt::Debug for CommandConfig {
 /// 变成常驻 CPU 负担。`max_ticks` 只用于有界验收，产品配置不填。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-struct AgentConfig {
+pub(crate) struct AgentConfig {
     /// 单次断线内最多尝试建立会话的次数（含首次）；达到上限就带着稳定原因退出。
     #[serde(default = "default_agent_attempts")]
     max_attempts: u32,
@@ -716,7 +716,7 @@ impl AgentConfig {
 ///
 /// 受保护输入不可用（无终端、读取失败）必须在认证之前就返回稳定原因：
 /// 不能退化为“从 stdin 读一行”，也不能提示用户把配对码放进配置。
-enum ToolError {
+pub(crate) enum ToolError {
     Protocol(ProtocolError),
     Transfer(TransferError),
     Integration(IntegrationError),
@@ -745,7 +745,7 @@ enum ToolError {
 
 impl ToolError {
     /// 稳定错误码；不包含路径、内容或秘密。
-    fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Protocol(error) => error.code(),
             Self::Transfer(error) => error.code(),
@@ -762,7 +762,7 @@ impl ToolError {
     }
 
     /// 面向用户的可执行动作。
-    fn user_action(&self) -> &'static str {
+    pub(crate) fn user_action(&self) -> &'static str {
         match self {
             Self::Protocol(error) => error.user_action(),
             Self::Transfer(_) => "检查数据通道配置、暂存目录与双方能力",
@@ -781,7 +781,7 @@ impl ToolError {
     }
 
     /// 退出码：认证/授权、配置与传输配置分开，便于自动化区分。
-    fn exit_code(&self) -> u8 {
+    pub(crate) fn exit_code(&self) -> u8 {
         match self {
             Self::Protocol(error) => exit_code(error),
             Self::Transfer(_) | Self::Integration(_) => 6,
@@ -902,7 +902,10 @@ fn main() -> ExitCode {
 }
 
 /// 只接受无参数、单个 `--agent` 或单个 `--apps`；其余组合都是配置错误。
-fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<ToolMode, ()> {
+///
+/// 集成测试二进制会把同一份产品源码作为私有模块编译并重新进入 `--apps`
+/// 分支；可见性仅限 crate 内，不扩大 CLI 入口，也不接受额外参数。
+pub(crate) fn parse_arguments(args: impl IntoIterator<Item = String>) -> Result<ToolMode, ()> {
     let mut iter = args.into_iter();
     match (iter.next(), iter.next()) {
         (None, _) => Ok(ToolMode::Interactive),
@@ -981,7 +984,25 @@ fn run_agent() -> ExitCode {
     }
 }
 
-fn run(mut config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
+/// 正常产品入口：一次性配对码只经受保护 TTY 读取。
+///
+/// 把读取函数作为参数注入只是为了集成测试二进制在子进程中通过私有管道
+/// 提供同一个一次性码；产品 `main` 永远只传 `read_pairing_code`，没有参数、
+/// 环境变量或文件来源的测试后门。
+fn run(config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
+    run_with_pairing_code(config, force_apps, read_pairing_code)
+}
+
+/// 执行真实 Tools 启动/配对/中继路径；`read_pairing` 由调用方提供。
+///
+/// 约束：产品 release 入口只传 TTY 读取器；测试侧只在集成测试二进制的
+/// 私有子进程函数中传入私有 stdin 管道读取器，配对码不进入命令行、环境、
+/// 文件或日志，也不存在可被 release 调用的额外入口。
+pub(crate) fn run_with_pairing_code(
+    mut config: CommandConfig,
+    force_apps: bool,
+    read_pairing: impl FnOnce() -> Result<Zeroizing<String>, ToolError>,
+) -> Result<(), ToolError> {
     let peer = parse_peer(&config.peer, config.peer_transport)?;
     let expected_host = match &config.host_fingerprint {
         Some(hex) => Some(
@@ -1061,9 +1082,9 @@ fn run(mut config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
         client.set_capabilities(CapabilityOffer::implemented().with_optional(&optional))?;
     }
 
-    // 一次性配对码只从控制终端读取：`rpassword` 直接打开 tty，不经过
-    // stdin/stdout 管道，因此既不污染 JSON 事件流，也不会落进配置管道。
-    let code = read_pairing_code()?;
+    // 一次性配对码只从调用方给定的受保护输入读取；产品入口给的是控制终端，
+    // 因此不会落进配置管道、命令行或 JSON 事件流。
+    let code = read_pairing()?;
     let token = parse_pairing_code(&code)?;
     let report = client.pair(&token)?;
     drop(token);
@@ -1115,7 +1136,7 @@ fn run(mut config: CommandConfig, force_apps: bool) -> Result<(), ToolError> {
 ///
 /// 两种形态不能各自定义心跳/握手/配对窗口：后台入口是长期驻留的，用一套
 /// 更宽松的参数会绕过协议库审核过的边界。
-fn channel_policy(config: &CommandConfig) -> Result<ChannelPolicy, ToolError> {
+pub(crate) fn channel_policy(config: &CommandConfig) -> Result<ChannelPolicy, ToolError> {
     let heartbeat =
         HeartbeatPolicy::from_millis(config.heartbeat_interval_ms, config.heartbeat_timeout_ms)?;
     let policy = ChannelPolicy {
@@ -1230,7 +1251,10 @@ fn exec_rejected_error(code: &str) -> ExecError {
 /// 帧分流给文本/共享数据面或执行面。交互式数据面计划与后台代理都把执行轮询并入
 /// 已有的会话循环：否则同一来宾的剪贴板/共享目录与命令终端各自开一条会话，后开的
 /// 会按 P12“同机新会话”规则把先开的踢下线（`superseded`）。
-fn pump_exec_round(host: &mut GuestExecHost, session: &mut GuestSession) -> Result<(), ToolError> {
+pub(crate) fn pump_exec_round(
+    host: &mut GuestExecHost,
+    session: &mut GuestSession,
+) -> Result<(), ToolError> {
     host.pump(unix_ms_now());
     let poll = host.poll();
     let reply = session.request_data(&encode_poll(&poll))?;
@@ -1250,7 +1274,7 @@ fn pump_exec_round(host: &mut GuestExecHost, session: &mut GuestSession) -> Resu
 ///
 /// `required=true` 只用于 `--apps`/仅应用模式；与文本/共享/命令组合时能力未协商只报
 /// `apps_relay_blocked`，不中断其他数据面，也不向宿主发送任何 apps 帧。
-fn attach_apps_relay(
+pub(crate) fn attach_apps_relay(
     session: &GuestSession,
     config: Option<&AppsConfig>,
     required: bool,
@@ -1282,7 +1306,7 @@ fn attach_apps_relay(
 }
 
 /// 在共享会话上推进一轮应用中继；返回宿主建议的下一次轮询毫秒。
-fn pump_apps_round(
+pub(crate) fn pump_apps_round(
     relay: &mut apps::AppsRelay,
     session: &mut GuestSession,
 ) -> Result<u64, ToolError> {
@@ -1495,7 +1519,10 @@ fn run_apps_session(client: &mut GuestClient, config: &AppsConfig) -> Result<(),
 /// 规范化完整文件路径（Windows/macOS/Linux 同一规则），拒绝 PATH/当前目录、
 /// 外部绝对路径、脚本扩展与重解析点；测试构建里 `SystemRunner` 自己还会拒绝
 /// 派生，保证测试不运行真实命令。
-fn build_exec_host(fence: ExecFence, config: &ExecConfig) -> Result<GuestExecHost, ToolError> {
+pub(crate) fn build_exec_host(
+    fence: ExecFence,
+    config: &ExecConfig,
+) -> Result<GuestExecHost, ToolError> {
     GuestExecHost::new(fence, config.policy(), Box::new(SystemRunner::new()))
         .map_err(ToolError::from)
 }
@@ -1504,7 +1531,10 @@ fn build_exec_host(fence: ExecFence, config: &ExecConfig) -> Result<GuestExecHos
 ///
 /// 文件面帧以 `guest_file_` 前缀路由，和文本/共享/命令帧共用同一条 TLS 连接；
 /// 任何交互式计划与后台代理都不能为它另开 `open_session()`。
-fn pump_file_round(host: &mut GuestFileHost, session: &mut GuestSession) -> Result<(), ToolError> {
+pub(crate) fn pump_file_round(
+    host: &mut GuestFileHost,
+    session: &mut GuestSession,
+) -> Result<(), ToolError> {
     let poll = host.poll(unix_ms_now());
     let reply = session.request_data(&encode_file_poll(&poll))?;
     let directive: FileDirective =
@@ -1780,12 +1810,12 @@ fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>, 
 /// “调用方是会话权威”。文本与图片共享同一个适配器句柄，但各自保存独立
 /// 的就绪/去环/取消状态；图片默认关闭，只有配置 `images=true` 且平台图片
 /// 适配器可用时才构造图片协调器并声明能力。
-struct ClipboardSyncs {
+pub(crate) struct ClipboardSyncs {
     text: TextSync,
     image: Option<ImageSync>,
 }
 
-fn build_clipboard_sync(config: &TextSyncConfig) -> Result<ClipboardSyncs, ToolError> {
+pub(crate) fn build_clipboard_sync(config: &TextSyncConfig) -> Result<ClipboardSyncs, ToolError> {
     let clipboard = match config.adapter {
         TextAdapter::Memory => shared_text_clipboard(Arc::new(Mutex::new(
             InMemoryTextClipboard::new(config.readiness),
@@ -1833,7 +1863,7 @@ fn build_clipboard_sync(config: &TextSyncConfig) -> Result<ClipboardSyncs, ToolE
 ///
 /// 内存适配器按配置的 readiness 判定；系统适配器必须由平台适配器明确报告
 /// 图片就绪（未验证的 macOS 等平台始终不可用），不能只看平台有文本实现。
-fn configured_image_adapter_ready(transfer: &TransferConfig) -> bool {
+pub(crate) fn configured_image_adapter_ready(transfer: &TransferConfig) -> bool {
     let Some(config) = transfer.text_sync.as_ref() else {
         return false;
     };
@@ -2772,7 +2802,7 @@ fn insecure_transfer_directory() -> ToolError {
 /// 为什么不能在调用 `add_mount` 前先 `canonicalize`：那会先跟随符号链接/Windows
 /// junction 再交给挂载层，令挂载根的链接拒绝失效；这里用 `symlink_metadata`
 /// 直接检查配置路径本身，并让 `add_mount` 继续看到原始路径做二次拒绝。
-fn validate_guest_root_directory(path: &std::path::Path) -> Result<(), ToolError> {
+pub(crate) fn validate_guest_root_directory(path: &std::path::Path) -> Result<(), ToolError> {
     if !path.is_absolute() {
         return Err(TransferError::InvalidInput {
             reason: "guest root must be an absolute path",
@@ -2803,7 +2833,10 @@ fn validate_guest_root_directory(path: &std::path::Path) -> Result<(), ToolError
     Ok(())
 }
 
-fn ensure_private_directory(path: &std::path::Path, create: bool) -> Result<(), ToolError> {
+pub(crate) fn ensure_private_directory(
+    path: &std::path::Path,
+    create: bool,
+) -> Result<(), ToolError> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -2955,7 +2988,7 @@ fn is_private_directory_mode(mode: u32) -> bool {
 ///
 /// 源目录固定只读；下载目录是来宾自己的落点，显式使用读写。两条路径都走
 /// 一次性批准流程，不是在配置里写一个路径就自动授权。
-fn add_mount(
+pub(crate) fn add_mount(
     service: &mut TransferService,
     root: &std::path::Path,
     host_machine: Uuid,
@@ -2982,7 +3015,7 @@ fn transport_enables_pre_handshake_recovery(transport: PeerTransport) -> bool {
     transport == PeerTransport::UbuntuGuestfwd
 }
 
-fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAddr> {
+pub(crate) fn parse_peer(value: &str, transport: PeerTransport) -> ProtocolResult<SocketAddr> {
     let peer: SocketAddr = value.parse().map_err(|_| ProtocolError::InvalidInput {
         reason: "peer must be an ip:port address",
     })?;
@@ -3038,7 +3071,7 @@ fn store_open_error(error: guest_protocol::secure_store::StoreError) -> ToolErro
 }
 
 /// 构造存储；`memory` 是显式测试替身，产品配置走平台安全存储。
-fn build_store(config: &StoreConfig) -> Result<Box<dyn SecureStore>, ToolError> {
+pub(crate) fn build_store(config: &StoreConfig) -> Result<Box<dyn SecureStore>, ToolError> {
     match config {
         StoreConfig::Memory => Ok(Box::new(MemorySecureStore::new())),
         StoreConfig::Platform { path } => {
@@ -3173,14 +3206,14 @@ fn run_session(
     Ok(())
 }
 
-fn emit(value: serde_json::Value) {
+pub(crate) fn emit(value: serde_json::Value) {
     match serde_json::to_string(&value) {
         Ok(line) => println!("{line}"),
         Err(_) => println!("{{\"event\":\"error\",\"code\":\"event_encoding_failed\"}}"),
     }
 }
 
-fn emit_error(code: &str, message: &str, action: &str) {
+pub(crate) fn emit_error(code: &str, message: &str, action: &str) {
     emit(serde_json::json!({
         "event": "error",
         "code": code,
@@ -3189,7 +3222,7 @@ fn emit_error(code: &str, message: &str, action: &str) {
     }));
 }
 
-fn exit_code(error: &ProtocolError) -> u8 {
+pub(crate) fn exit_code(error: &ProtocolError) -> u8 {
     match error.code() {
         "invalid_input" | "secure_store_failure" => 2,
         "pairing_not_armed"

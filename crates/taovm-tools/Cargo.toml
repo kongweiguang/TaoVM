@@ -34,9 +34,21 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# 应用助手宿主侧真实子进程回归：测试自己启动回环 TLS 配对宿主会话与
+# AppsRelayHub；集成测试二进制在隔离子进程中执行真实 Tools `--apps` 产品代码路径。
+# 仅作为 dev-dependency 进入测试构建，不进入发布版工具二进制依赖图。
+taovm-apps-host.workspace = true
+taovm-guest-host.workspace = true
 # 单元测试里的来宾“进程”只能是脚本化固定夹具：只对已登记命令返回固定输出，
 # 真正派生进程的 SystemRunner 在测试构建里直接拒绝。
 taovm-guest-exec = { workspace = true, features = ["test-runner"] }
+
+[[example]]
+# 仅由 `cargo test` 构建的模拟 helper 示例；集成测试把它复制到临时目录中固定
+# 同目录名 `taovm-apps-helper`（Windows 为 `.exe`），由真实 tools 路径启动。
+# 它不是 release 入口：`cargo build` 默认不构建 example。
+name = "taovm-apps-helper-fixture"
+path = "tests/fixtures/apps_helper_fixture.rs"
 
 [features]
 # 仅在开发/测试时可开启：引入 `guest-protocol` 的测试专用文件存储。
