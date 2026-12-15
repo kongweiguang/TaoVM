@@ -48,8 +48,9 @@ use crate::{
     shortcuts,
 };
 use ::gpui::{
-    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ParentElement as _,
-    Pixels, Render, ScrollHandle, SharedString, Styled as _, Subscription, Window, div, px,
+    AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, ListAlignment,
+    ListState, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
@@ -443,8 +444,21 @@ pub struct Workbench {
     /// 同时留下菜单实体，让 Esc 在菜单没拿到键盘焦点时也能关掉它。
     context_menu: sidebar::ContextMenuSlot,
 
-    /// 侧栏列表的滚动句柄。拖到上下边缘时按此句柄滚动视口。
-    list_scroll: ScrollHandle,
+    /// 侧栏完整列表的 GPUI 虚拟列表状态：只测量/渲染可见行，选中变化不重建。
+    sidebar_list: ListState,
+    /// 与上方虚拟列表同步的扁平行模型；仅用于索引可见行与恢复滚动锚点。
+    sidebar_rows: Vec<sidebar::SidebarRow>,
+    /// 折叠图标栏虚拟列表的滚动状态；格子固定高度，只在可见区渲染。
+    rail_scroll: UniformListScrollHandle,
+    /// 完整侧栏与图标栏各自的一次性滚入队列；只渲染图标栏不会消费完整
+    /// 侧栏请求，展开/重开完整侧栏时仍能定位选中行。
+    sidebar_reveal: sidebar::SidebarRevealQueue,
+    /// 完整侧栏自上次渲染后是否被图标栏/折叠态隐藏；重新出现首帧不能
+    /// 信任旧视口缓存判断“已可见”，必须用目标行锚点强制滚入。
+    sidebar_full_hidden: bool,
+    /// 上次完整侧栏宽度；宽度变化会令 GPUI 清空未测量行高度提示，
+    /// 这之后的首次远端定位同样绕过旧 bounds 判断。
+    sidebar_full_width: Option<f32>,
     /// 边缘自动滚动的代次。启动、停止与换方向都会递增，旧任务看到代差即退出。
     edge_scroll_generation: u64,
     /// 当前自动滚动方向：-1 向上、1 向下；`None` 表示没在滚。
@@ -793,7 +807,13 @@ impl Workbench {
             sidebar_drag: None,
             sidebar_drop: None,
             context_menu: sidebar::ContextMenuSlot::default(),
-            list_scroll: ScrollHandle::new(),
+            sidebar_list: ListState::new(0, ListAlignment::Top, px(96.))
+                .with_uniform_item_height(px(49.)),
+            sidebar_rows: Vec::new(),
+            rail_scroll: UniformListScrollHandle::new(),
+            sidebar_reveal: sidebar::SidebarRevealQueue::default(),
+            sidebar_full_hidden: true,
+            sidebar_full_width: None,
             edge_scroll_generation: 0,
             edge_scroll_direction: None,
             _subscriptions: subscriptions,
@@ -1162,6 +1182,7 @@ impl Workbench {
         self.tab = DetailTab::Overview;
         self.selected = Some(machine.id());
         self.preferences.last_selected = Some(machine.id());
+        self.sidebar_reveal.request(machine.id());
         self.config = None;
         self.rename = None;
         self.rename_error = None;
@@ -1520,6 +1541,7 @@ impl Workbench {
             // 而不是一个看不见的列表句柄。
             window.focus(&self.focus_handle, cx);
         }
+        self.sidebar_reveal.request(id);
         self.persist_preferences(cx);
         cx.notify();
         true
@@ -1647,6 +1669,9 @@ impl Workbench {
         if self.selected != previous_selection {
             // The rebind panel belongs to the previously selected machine.
             self.image_rebind_open = false;
+            if let Some(id) = self.selected {
+                self.sidebar_reveal.request(id);
+            }
         }
     }
 

@@ -17,8 +17,9 @@ use crate::{
     shortcuts,
 };
 use ::gpui::{
-    AnyElement, App, ClickEvent, Context, DismissEvent, DragMoveEvent, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, Bounds, ClickEvent, Context, DismissEvent, DragMoveEvent, IntoElement,
+    ListOffset, MouseButton, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString,
+    Styled as _, Subscription, Window, div, list, px, uniform_list,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
@@ -31,6 +32,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
+use std::rc::Rc;
 use taovm_application::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, MachineSort, UbuntuMode};
 use taovm_domain::{LifecycleState, Machine, MachineId};
 
@@ -51,6 +53,332 @@ impl Render for SidebarDragGhost {
 
 /// 侧栏分组直接取自 model：拖拽落点与收藏规则必须和可单测的规则用同一个类型。
 use crate::model::SidebarGroup;
+
+/// 虚拟列表每一项的初始高度提示。真实高度由 GPUI `List` 在首次可见时测量，
+/// 这里只让未渲染行的滚动条比例与远端滚入估算从第一帧起可用；
+/// 行内改名的错误/输入编辑后，可见行会在下一帧被重新测量。
+const SIDEBAR_ROW_HEIGHT_HINT: f32 = 49.;
+/// 折叠图标栏每个格子固定 40px：36px 按钮 + 4px 间隔；`uniform_list` 依赖统一行高。
+const RAIL_ITEM_HEIGHT: f32 = 40.;
+
+/// 侧栏分组标题类型。单独枚举是为了虚拟列表重建时按标题身份对齐滚动锚点，
+/// 而不是把标题当成普通机器行或依赖渲染顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidebarHeader {
+    Favorites,
+    Machines,
+    Removed,
+}
+
+impl SidebarHeader {
+    /// 稳定的元素 id 与折叠/无障碍共享。
+    fn id(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites",
+            Self::Machines => "machines",
+            Self::Removed => "removed",
+        }
+    }
+
+    /// 用户可见的分组名称。
+    fn label(self) -> &'static str {
+        match self {
+            Self::Favorites => "收藏",
+            Self::Machines => "我的虚拟机",
+            Self::Removed => "已移除",
+        }
+    }
+}
+
+/// 侧栏虚拟列表的一行。机器行只保存 id 与分组位置；真正渲染时按 id 从当前
+/// 权威快照查找，避免把整份 `Machine` 克隆进每个不可见条目导致 O(n) 堆分配。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SidebarRow {
+    Header {
+        header: SidebarHeader,
+        count: usize,
+        collapsed: bool,
+    },
+    Machine {
+        group: SidebarGroup,
+        index: usize,
+        group_len: usize,
+        id: MachineId,
+        favorite: bool,
+    },
+    Removed {
+        id: MachineId,
+    },
+    SearchEmpty,
+}
+
+/// 重建列表时用于恢复滚动锚点的稳定身份；选中变化不改变行模型，因此不会
+/// reset 虚拟列表或丢失滚动位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarRowKey {
+    Header(SidebarHeader),
+    Machine(SidebarGroup, MachineId),
+    Removed(MachineId),
+    SearchEmpty,
+}
+
+impl SidebarRow {
+    /// 行内容内部身份；分组计数/收藏标记变化不影响同一条机器/标题锚定。
+    fn key(&self) -> SidebarRowKey {
+        match self {
+            Self::Header { header, .. } => SidebarRowKey::Header(*header),
+            Self::Machine { group, id, .. } => SidebarRowKey::Machine(*group, *id),
+            Self::Removed { id } => SidebarRowKey::Removed(*id),
+            Self::SearchEmpty => SidebarRowKey::SearchEmpty,
+        }
+    }
+}
+
+/// 完整侧栏与图标栏分别保存一次性滚入请求。
+///
+/// 两栏可能只渲染其一（窄窗抽屉收起/宽窗收起）：图标栏消费不能清掉完整
+/// 侧栏的请求，否则随后展开完整侧栏时选中远端行不会滚入视区；反向亦然。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SidebarRevealRequest {
+    id: MachineId,
+    /// 用户点/右键的复制行所在分组；键盘与菜单选中为 None，优先主列表副本。
+    preferred_group: Option<SidebarGroup>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SidebarRevealQueue {
+    full: Option<SidebarRevealRequest>,
+    rail: Option<MachineId>,
+}
+
+impl SidebarRevealQueue {
+    /// 选中变化或创建/重载定位时同时排队，待对应栏实际渲染时各自消费。
+    pub(super) fn request(&mut self, id: MachineId) {
+        self.full = Some(SidebarRevealRequest {
+            id,
+            preferred_group: None,
+        });
+        self.rail = Some(id);
+    }
+
+    /// 点击/右键某一行时记录该行所属分组，部分可见时滚回被操作的那份副本，
+    /// 不跳到另一组的同名收藏行。
+    pub(super) fn prefer_full_group(&mut self, id: MachineId, group: SidebarGroup) {
+        if let Some(request) = self.full.as_mut()
+            && request.id == id
+        {
+            request.preferred_group = Some(group);
+        }
+    }
+
+    /// 完整侧栏消费自己的份；图标栏份保持不变，供稍后折叠/展开或图标栏重渲染。
+    pub(super) fn take_full(&mut self) -> Option<SidebarRevealRequest> {
+        self.full.take()
+    }
+
+    /// 图标栏消费自己的份；完整侧栏份保持不变，抽屉/展开时仍能定位选中行。
+    pub(super) fn take_rail(&mut self) -> Option<MachineId> {
+        self.rail.take()
+    }
+}
+
+/// 侧栏元素 id 必须带分组作用域：收藏机器会在收藏组与主列表各渲染一行，
+/// 若共享 GPUI element id，两行会共用 `pending_mouse_down`/点击/焦点状态，
+/// 导致点击被另一行清除、拖拽从错误分组出发或收藏按钮焦点串用。
+fn sidebar_group_scope(group: SidebarGroup) -> &'static str {
+    match group {
+        SidebarGroup::Favorites => "favorites",
+        SidebarGroup::Machines => "machines",
+    }
+}
+
+/// 机器行根元素 id：组作用域 + 机器 id，保证收藏复制行与主列表行完全隔离。
+fn machine_row_element_id(group: SidebarGroup, id: MachineId) -> String {
+    format!(
+        "machine-row-{}-{}",
+        sidebar_group_scope(group),
+        id.canonical()
+    )
+}
+
+/// 收藏按钮 id 同样按分组隔离，避免 `use_keyed_state` 复用同一个 FocusHandle。
+fn favorite_button_element_id(group: SidebarGroup, id: MachineId) -> String {
+    format!("favorite-{}-{}", sidebar_group_scope(group), id.canonical())
+}
+
+/// 返回某台机器在完整侧栏行模型中的所有下标；收藏会同时命中两行。
+fn sidebar_row_indices(rows: &[SidebarRow], id: MachineId) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(index, row)| match row {
+            SidebarRow::Machine { id: row_id, .. } | SidebarRow::Removed { id: row_id }
+                if *row_id == id =>
+            {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 远端滚入优先用户点击/右键的那份副本；否则优先主列表中的那一行，
+/// 其次收藏组或已移除行，避免键盘在“我的虚拟机”中移动时跳到顶部收藏副本。
+fn preferred_sidebar_reveal_index(
+    rows: &[SidebarRow],
+    id: MachineId,
+    preferred_group: Option<SidebarGroup>,
+) -> Option<usize> {
+    let indices = sidebar_row_indices(rows, id);
+    if let Some(group) = preferred_group
+        && let Some(index) = indices.iter().copied().find(|index| {
+            matches!(
+                rows[*index],
+                SidebarRow::Machine {
+                    group: row_group,
+                    ..
+                } if row_group == group
+            )
+        })
+    {
+        return Some(index);
+    }
+    indices
+        .iter()
+        .copied()
+        .find(|index| {
+            matches!(
+                rows[*index],
+                SidebarRow::Machine {
+                    group: SidebarGroup::Machines,
+                    ..
+                }
+            )
+        })
+        .or_else(|| indices.first().copied())
+}
+
+/// 当前行相对视口的最小滚动距离：完全可见返回 None；上方部分露出返回负值
+/// （向上滚以把行顶推回视口），下方露出返回正值。`ListState::scroll_by` 用
+/// 该像素增量只滚必要距离，不把邻近/部分可见行强制置顶。
+fn minimal_sidebar_scroll_delta(viewport: Bounds<Pixels>, row: Bounds<Pixels>) -> Option<Pixels> {
+    if row.top() < viewport.top() {
+        Some(row.top() - viewport.top())
+    } else if row.bottom() > viewport.bottom() {
+        Some(row.bottom() - viewport.bottom())
+    } else {
+        None
+    }
+}
+
+/// 行模型变化时恢复滚动锚点：优先原顶部行；若该行被折叠/筛选移除，则向
+/// 下再向上找最近仍存在的行，避免折叠切换后直接跳回顶部。
+fn restored_sidebar_anchor(
+    old_rows: &[SidebarRow],
+    old_top: ListOffset,
+    new_rows: &[SidebarRow],
+) -> Option<ListOffset> {
+    if let Some(key) = old_rows.get(old_top.item_ix).map(SidebarRow::key)
+        && let Some(index) = new_rows.iter().position(|row| row.key() == key)
+    {
+        return Some(ListOffset {
+            item_ix: index,
+            offset_in_item: old_top.offset_in_item.min(px(SIDEBAR_ROW_HEIGHT_HINT)),
+        });
+    }
+    old_rows
+        .iter()
+        .skip(old_top.item_ix.saturating_add(1))
+        .chain(
+            old_rows
+                .iter()
+                .take(old_top.item_ix.min(old_rows.len()))
+                .rev(),
+        )
+        .find_map(|row| {
+            new_rows
+                .iter()
+                .position(|candidate| candidate.key() == row.key())
+                .map(|item_ix| ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                })
+        })
+}
+
+/// 把当前机器/收藏/折叠/搜索状态折叠成虚拟列表行模型。
+///
+/// 纯函数便于无窗口测试分组、收藏重复行、空态与折叠后的行序列；渲染器只
+/// 渲染可见范围，因此模型本身不能再把每台机器预先构造成 GPUI 元素。
+pub(super) fn build_sidebar_rows(
+    machines: &[Machine],
+    removed_machines: &[Machine],
+    query: &str,
+    preferences: &taovm_application::WorkbenchPreferences,
+) -> Vec<SidebarRow> {
+    let ordered = ordered_machines(machines, query, preferences.sort, &preferences.manual_order);
+    let favorite_ids: HashSet<MachineId> = preferences.favorites.iter().copied().collect();
+    let favorite_rows: Vec<&Machine> = ordered
+        .iter()
+        .copied()
+        .filter(|machine| favorite_ids.contains(&machine.id()))
+        .collect();
+    let mut rows =
+        Vec::with_capacity(3 + favorite_rows.len() + ordered.len() + removed_machines.len());
+    if !favorite_rows.is_empty() {
+        rows.push(SidebarRow::Header {
+            header: SidebarHeader::Favorites,
+            count: favorite_rows.len(),
+            collapsed: preferences.favorites_collapsed,
+        });
+        if !preferences.favorites_collapsed {
+            let group_len = favorite_rows.len();
+            for (index, machine) in favorite_rows.iter().enumerate() {
+                rows.push(SidebarRow::Machine {
+                    group: SidebarGroup::Favorites,
+                    index,
+                    group_len,
+                    id: machine.id(),
+                    favorite: true,
+                });
+            }
+        }
+    }
+    rows.push(SidebarRow::Header {
+        header: SidebarHeader::Machines,
+        count: ordered.len(),
+        collapsed: preferences.machines_collapsed,
+    });
+    if !preferences.machines_collapsed {
+        let group_len = ordered.len();
+        for (index, machine) in ordered.iter().enumerate() {
+            rows.push(SidebarRow::Machine {
+                group: SidebarGroup::Machines,
+                index,
+                group_len,
+                id: machine.id(),
+                favorite: favorite_ids.contains(&machine.id()),
+            });
+        }
+    }
+    if !removed_machines.is_empty() {
+        rows.push(SidebarRow::Header {
+            header: SidebarHeader::Removed,
+            count: removed_machines.len(),
+            collapsed: preferences.removed_collapsed,
+        });
+        if !preferences.removed_collapsed {
+            rows.extend(
+                removed_machines
+                    .iter()
+                    .map(|machine| SidebarRow::Removed { id: machine.id() }),
+            );
+        }
+    }
+    if ordered.is_empty() && !query.is_empty() {
+        rows.push(SidebarRow::SearchEmpty);
+    }
+    rows
+}
 
 /// 当前拖拽的可视落点：分组内插入下标（0..=该组行数）。
 ///
@@ -190,123 +518,114 @@ impl ContextMenuSlot {
 }
 
 impl Workbench {
+    /// 同步虚拟列表的行模型。行序列变化（搜索/折叠/收藏/排序/移除）时才
+    /// reset 并重填统一高度提示；普通选中变化不改行模型，因此不重置滚动锚点，
+    /// 由 `List` 在下一帧只重绘可见行。旧顶部行若仍存在则恢复到新下标，避免
+    /// 拖放/改名/收藏切换时无故跳回顶部；不保留任何可能过期的尺寸事实。
+    fn sync_sidebar_rows(&mut self, rows: Vec<SidebarRow>) {
+        if self.sidebar_rows == rows {
+            return;
+        }
+        let old_rows = std::mem::take(&mut self.sidebar_rows);
+        let old_top = self.sidebar_list.logical_scroll_top();
+        let anchor = restored_sidebar_anchor(&old_rows, old_top, &rows);
+        self.sidebar_rows = rows;
+        self.sidebar_list
+            .reset_with_uniform_height(self.sidebar_rows.len(), px(SIDEBAR_ROW_HEIGHT_HINT));
+        if let Some(anchor) = anchor {
+            self.sidebar_list.scroll_to(anchor);
+        }
+    }
+
+    /// 让选中机器在完整侧栏中滚入视区，并尽量只滚必要距离。
+    ///
+    /// 1. 任一重复行已完整可见（bounds 四边都在视口内）时不滚动，保持收藏行
+    ///    点击不跳到主列表副本；只露出几个像素不算完整可见。
+    /// 2. 目标有已测量 bounds 时用 `minimal_sidebar_scroll_delta` 只滚到完整
+    ///    露出：邻近下一行/部分可见行滚几像素到一行，不翻页置顶。
+    /// 3. 目标未测量（远端、宽度/首次布局清空 height hint）或侧栏刚重新显示
+    ///    时不能信任旧 bounds，直接 `scroll_to` 目标行下标锚点，保证远端可靠。
+    fn reveal_machine_in_full_sidebar(
+        &self,
+        id: MachineId,
+        preferred_group: Option<SidebarGroup>,
+        force: bool,
+    ) {
+        let Some(index) = preferred_sidebar_reveal_index(&self.sidebar_rows, id, preferred_group)
+        else {
+            return;
+        };
+        let viewport = self.sidebar_list.viewport_bounds();
+        if !force
+            && viewport.size.height > px(0.)
+            && let Some(bounds) = self.sidebar_list.bounds_for_item(index)
+        {
+            if let Some(delta) = minimal_sidebar_scroll_delta(viewport, bounds) {
+                self.sidebar_list.scroll_by(delta);
+            }
+            return;
+        }
+        self.sidebar_list.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.),
+        });
+    }
+
     /// Full sidebar with labels. `width` is passed by the caller so the narrow
     /// drawer can use 236px even when the persisted wide width is larger.
+    ///
+    /// 使用 GPUI 原生 `list` 虚拟列表：只构建可见范围及 96px 过扫描带内的行，
+    /// 实际高度由 `List` 逐项测量；分组标题、搜索空态、折叠与删改行都作为
+    /// 同一行模型参与布局，不再每次交互为 100 台机器构造整套元素树。
     pub(super) fn render_sidebar_full(
-        &self,
+        &mut self,
         cx: &mut Context<Self>,
         _metrics: LayoutMetrics,
         width: Pixels,
     ) -> impl IntoElement {
         let query = self.query(cx);
-        let ordered = ordered_machines(
+        let rows = build_sidebar_rows(
             &self.machines,
+            &self.removed_machines,
             &query,
-            self.preferences.sort,
-            &self.preferences.manual_order,
+            &self.preferences,
         );
-        // 收藏查找集合每次渲染只建一次；逐行 `Vec::contains` 在 100 台且
-        // 多收藏时是 O(n²)，而侧栏在搜索/滚动/选择/菜单每帧都会重建。
-        let favorite_ids: HashSet<MachineId> = self.preferences.favorites.iter().copied().collect();
-        let favorites: Vec<&Machine> = ordered
-            .iter()
-            .copied()
-            .filter(|machine| favorite_ids.contains(&machine.id()))
-            .collect();
+        self.sync_sidebar_rows(rows);
+        let width_changed = self
+            .sidebar_full_width
+            .is_some_and(|last| (last - width.as_f32()).abs() > f32::EPSILON);
+        let force_reveal = self.sidebar_full_hidden || width_changed;
+        self.sidebar_full_hidden = false;
+        self.sidebar_full_width = Some(width.as_f32());
+        if let Some(request) = self.sidebar_reveal.take_full() {
+            self.reveal_machine_in_full_sidebar(request.id, request.preferred_group, force_reveal);
+        }
         let tasks = self.active_task_count();
         let weak = cx.entity().downgrade();
         let current_sort = self.preferences.sort;
-
-        let mut list = v_flex()
+        let machine_list = list(
+            self.sidebar_list.clone(),
+            cx.processor(|this, ix: usize, _window, cx| this.render_sidebar_row(ix, cx)),
+        )
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .px_2()
+        .pb_2();
+        let list_container = div()
             .id("sidebar-machine-list")
             .w_full()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .px_2()
-            .pb_2()
-            .gap_1();
-
-        if !favorites.is_empty() {
-            let count = favorites.len();
-            list = list.child(self.render_group_header(
-                "favorites",
-                "收藏",
-                count,
-                self.preferences.favorites_collapsed,
-                cx,
-            ));
-            if !self.preferences.favorites_collapsed {
-                list = list.children(favorites.iter().enumerate().map(|(index, machine)| {
-                    self.render_machine_row(
-                        cx,
-                        machine,
-                        favorite_ids.contains(&machine.id()),
-                        SidebarGroup::Favorites,
-                        index,
-                    )
-                }));
-                // 最后一行之后的落点也要有插入线，否则「拖到组末尾」看不见预览。
-                if let Some(line) = self.drop_line(SidebarGroup::Favorites, count, cx) {
-                    list = list.child(line);
-                }
-            }
-        }
-
-        let machine_count = ordered.len();
-        list = list.child(self.render_group_header(
-            "machines",
-            "我的虚拟机",
-            machine_count,
-            self.preferences.machines_collapsed,
-            cx,
-        ));
-        if !self.preferences.machines_collapsed {
-            list = list.children(ordered.iter().enumerate().map(|(index, machine)| {
-                self.render_machine_row(
-                    cx,
-                    machine,
-                    favorite_ids.contains(&machine.id()),
-                    SidebarGroup::Machines,
-                    index,
-                )
-            }));
-            if let Some(line) = self.drop_line(SidebarGroup::Machines, machine_count, cx) {
-                list = list.child(line);
-            }
-        }
-
-        let removed_count = self.removed_machines.len();
-        if removed_count > 0 {
-            list = list.child(self.render_group_header(
-                "removed",
-                "已移除",
-                removed_count,
-                self.preferences.removed_collapsed,
-                cx,
-            ));
-            if !self.preferences.removed_collapsed {
-                list = list.children(
-                    self.removed_machines
-                        .iter()
-                        .map(|machine| self.render_removed_row(cx, machine)),
-                );
-            }
-        }
-
-        if ordered.is_empty() && !query.is_empty() {
-            list = list.child(self.render_sidebar_empty(&query, cx));
-        }
-
-        list = list
+            .flex()
+            .flex_col()
             .track_focus(&self.list_focus)
-            // 行拖动时按这个句柄滚动视口（边缘自动滚动），也供“滚到可见”使用。
-            .track_scroll(&self.list_scroll)
             .on_key_down(cx.listener(Self::on_list_key_down))
             // 容器级 drop 是空区域与组头的兜底；行内 drop 已处理真实落点。
             .on_drop::<SidebarRowDrag>(cx.listener(|this, drag: &SidebarRowDrag, _window, cx| {
                 this.sidebar_row_dropped(drag.clone(), cx)
-            }));
+            }))
+            .child(machine_list);
 
         v_flex()
             .w(width)
@@ -345,16 +664,151 @@ impl Workbench {
                             ),
                     ),
             )
-            .child(list)
+            .child(list_container)
             .child(self.render_sidebar_footer(tasks, cx))
     }
 
-    /// Icon-only rail used when the sidebar is collapsed or the window is narrow.
-    pub(super) fn render_sidebar_rail(
+    /// 渲染虚拟列表中的一个侧栏行。只对可见索引调用；机器按 id 从当前权威
+    /// 列表查找，因此选中高亮/状态更新只需下一次可见行渲染，不重建整份列表。
+    fn render_sidebar_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.sidebar_rows.get(index) else {
+            return div().into_any_element();
+        };
+        match row {
+            SidebarRow::Header {
+                header,
+                count,
+                collapsed,
+            } => div()
+                .w_full()
+                .pb(px(4.))
+                .child(self.render_group_header(
+                    header.id(),
+                    header.label(),
+                    *count,
+                    *collapsed,
+                    cx,
+                ))
+                .into_any_element(),
+            SidebarRow::Machine {
+                group,
+                index,
+                group_len,
+                id,
+                favorite,
+            } => {
+                let Some(machine) = self.machines.iter().find(|machine| machine.id() == *id) else {
+                    return div().into_any_element();
+                };
+                self.render_machine_row(cx, machine, *favorite, *group, *index, *group_len)
+            }
+            SidebarRow::Removed { id } => {
+                let Some(machine) = self
+                    .removed_machines
+                    .iter()
+                    .find(|machine| machine.id() == *id)
+                else {
+                    return div().into_any_element();
+                };
+                div()
+                    .w_full()
+                    .pb(px(4.))
+                    .child(self.render_removed_row(cx, machine))
+                    .into_any_element()
+            }
+            SidebarRow::SearchEmpty => div()
+                .w_full()
+                .pb(px(4.))
+                .child(self.render_sidebar_empty("", cx))
+                .into_any_element(),
+        }
+    }
+
+    /// 图标栏单格。仅由 `uniform_list` 的可见范围调用，菜单与浮层登记
+    /// 继续走完整的 `machine_menu`/`ContextMenuSlot`，不为不可见机器构造按钮。
+    fn render_rail_tile(
         &self,
+        machine: &Machine,
+        favorite: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = machine.id();
+        let selected = self.selected == Some(id);
+        let state = machine.state();
+        let sort = self.preferences.sort;
+        let console_active = self.console_active(id);
+        let install_ready = self.install_ready(id);
+        let ubuntu_menu = self.ubuntu_menu_state(id);
+        let context_machine = machine.clone();
+        let menu_weak = cx.entity().downgrade();
+        // 图标栏与行共用同一份菜单与同一套浮层登记。
+        let menu_slot = self.context_menu.clone();
+        Button::new(format!("rail-machine-{}", id.canonical()))
+            .ghost()
+            .compact()
+            .w(px(40.))
+            .h(px(36.))
+            .selected(selected)
+            .tooltip(format!(
+                "{} · {}",
+                machine.name().as_str(),
+                machine.state().label()
+            ))
+            .accessibility_label(format!(
+                "{} {}",
+                machine.name().as_str(),
+                machine.state().label()
+            ))
+            .child(components::guest_tile(
+                machine.spec().guest.family,
+                px(22.),
+                cx,
+            ))
+            // 图标栏没有行内名称，右键必须能打开与完整侧栏一致的操作菜单：
+            // 只有 tooltip 时用户只能看到提示，拿不到“编辑配置/重命名”等入口。
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_machine(id, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    this.select_machine(id, window, cx);
+                }),
+            )
+            .context_menu(move |menu, _window, cx| {
+                let menu = machine_menu(
+                    menu,
+                    menu_weak.clone(),
+                    &context_machine,
+                    MachineMenuContext {
+                        favorite,
+                        sort,
+                        state,
+                        console_active,
+                        install_ready,
+                        ubuntu: ubuntu_menu,
+                    },
+                );
+                // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
+                // 登记不等焦点：菜单没拿到键盘焦点时，Esc 仍得由工作台关掉它。
+                menu_slot.attach(cx.entity().downgrade(), cx);
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// Icon-only rail used when the sidebar is collapsed or the window is narrow.
+    /// 使用 `uniform_list` 仅渲染可见格子；每格固定 40px 保证共享同一滚动
+    /// 坐标和高度测量，而不再为 100 台机器一次性创建 100 个带菜单的按钮。
+    pub(super) fn render_sidebar_rail(
+        &mut self,
         cx: &mut Context<Self>,
         _metrics: LayoutMetrics,
     ) -> impl IntoElement {
+        if self.preferences.sidebar_collapsed {
+            self.sidebar_full_hidden = true;
+        }
+        let rail_reveal = self.sidebar_reveal.take_rail();
         let query = self.query(cx);
         let ordered = ordered_machines(
             &self.machines,
@@ -362,86 +816,46 @@ impl Workbench {
             self.preferences.sort,
             &self.preferences.manual_order,
         );
-        let favorite_ids: HashSet<MachineId> = self.preferences.favorites.iter().copied().collect();
-
-        let mut tiles = v_flex()
-            .id("sidebar-rail-list")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .items_center()
-            .overflow_y_scroll()
-            .gap_1()
-            .py_1();
-        for machine in &ordered {
-            let id = machine.id();
-            let selected = self.selected == Some(id);
-            let state = machine.state();
-            let favorite = favorite_ids.contains(&id);
-            let sort = self.preferences.sort;
-            let console_active = self.console_active(id);
-            let install_ready = self.install_ready(id);
-            let ubuntu_menu = self.ubuntu_menu_state(id);
-            // `for machine in &ordered` 给出 `&&Machine`；直接 `.clone()` 会把
-            // 引用克隆一份并借出 `self`，菜单闭包需要 `'static` 的拥有值。
-            let context_machine = (*machine).clone();
-            let menu_weak = cx.entity().downgrade();
-            // 图标栏与行共用同一份菜单与同一套浮层登记。
-            let menu_slot = self.context_menu.clone();
-            tiles = tiles.child(
-                Button::new(format!("rail-machine-{}", id.canonical()))
-                    .ghost()
-                    .compact()
-                    .w(px(40.))
-                    .h(px(36.))
-                    .selected(selected)
-                    .tooltip(format!(
-                        "{} · {}",
-                        machine.name().as_str(),
-                        machine.state().label()
-                    ))
-                    .accessibility_label(format!(
-                        "{} {}",
-                        machine.name().as_str(),
-                        machine.state().label()
-                    ))
-                    .child(components::guest_tile(
-                        machine.spec().guest.family,
-                        px(22.),
-                        cx,
-                    ))
-                    // 图标栏没有行内名称，右键必须能打开与完整侧栏一致的操作菜单：
-                    // 只有 tooltip 时用户只能看到提示，拿不到“编辑配置/重命名”等入口。
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_machine(id, window, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, window, cx| {
-                            this.select_machine(id, window, cx);
-                        }),
-                    )
-                    .context_menu(move |menu, _window, cx| {
-                        let menu = machine_menu(
-                            menu,
-                            menu_weak.clone(),
-                            &context_machine,
-                            MachineMenuContext {
-                                favorite,
-                                sort,
-                                state,
-                                console_active,
-                                install_ready,
-                                ubuntu: ubuntu_menu,
-                            },
-                        );
-                        // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
-                        // 登记不等焦点：菜单没拿到键盘焦点时，Esc 仍得由工作台关掉它。
-                        menu_slot.attach(cx.entity().downgrade(), cx);
-                        menu
-                    }),
-            );
+        if let Some(id) = rail_reveal
+            && let Some(index) = ordered.iter().position(|machine| machine.id() == id)
+        {
+            self.rail_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
         }
+        let ordered_ids: Rc<Vec<MachineId>> = Rc::new(ordered.iter().map(|m| m.id()).collect());
+        let tiles = uniform_list(
+            "sidebar-rail-list",
+            ordered_ids.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(id) = ordered_ids.get(index).copied() else {
+                        continue;
+                    };
+                    let Some(machine) = this.machines.iter().find(|machine| machine.id() == id)
+                    else {
+                        continue;
+                    };
+                    let favorite = this.preferences.is_favorite(id);
+                    let tile = this.render_rail_tile(machine, favorite, cx);
+                    items.push(
+                        h_flex()
+                            .w_full()
+                            .h(px(RAIL_ITEM_HEIGHT))
+                            .items_center()
+                            .justify_center()
+                            .child(tile)
+                            .into_any_element(),
+                    );
+                }
+                items
+            }),
+        )
+        .track_scroll(&self.rail_scroll)
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .py_1();
 
         v_flex()
             .w(px(58.))
@@ -648,6 +1062,7 @@ impl Workbench {
         favorite: bool,
         group: SidebarGroup,
         index: usize,
+        group_len: usize,
     ) -> AnyElement {
         let id = machine.id();
         let selected = self.selected == Some(id);
@@ -661,23 +1076,28 @@ impl Workbench {
 
         if renaming {
             let input = self.rename.as_ref().expect("checked above").input.clone();
-            return v_flex()
+            return div()
                 .w_full()
-                .gap_1()
-                .p_1()
-                .rounded(px(8.))
-                .bg(cx.theme().list_active)
-                .border_1()
-                .border_color(cx.theme().list_active_border)
-                .child(Input::new(&input).small().w_full())
-                .when_some(self.rename_error.clone(), |this, error| {
-                    this.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().danger)
-                            .child(error.message),
-                    )
-                })
+                .pb(px(4.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .p_1()
+                        .rounded(px(8.))
+                        .bg(cx.theme().list_active)
+                        .border_1()
+                        .border_color(cx.theme().list_active_border)
+                        .child(Input::new(&input).small().w_full())
+                        .when_some(self.rename_error.clone(), |this, error| {
+                            this.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().danger)
+                                    .child(error.message),
+                            )
+                        }),
+                )
                 .into_any_element();
         }
 
@@ -716,7 +1136,7 @@ impl Workbench {
 
         let row = div()
             .id(::gpui::ElementId::Name(
-                format!("machine-row-{}", id.canonical()).into(),
+                machine_row_element_id(group, id).into(),
             ))
             .w_full()
             .h(px(45.))
@@ -780,16 +1200,21 @@ impl Workbench {
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 let double = matches!(event, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2);
-                if this.select_machine(id, window, cx) && double {
-                    // 记住双击发生在哪个分组：收藏行会在两组各渲染一份，
-                    // 不记住就会出现两个同步输入框。
-                    this.begin_rename_in(group, window, cx);
+                if this.select_machine(id, window, cx) {
+                    this.sidebar_reveal.prefer_full_group(id, group);
+                    if double {
+                        // 记住双击发生在哪个分组：收藏行会在两组各渲染一份，
+                        // 不记住就会出现两个同步输入框。
+                        this.begin_rename_in(group, window, cx);
+                    }
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
-                    this.select_machine(id, window, cx);
+                    if this.select_machine(id, window, cx) {
+                        this.sidebar_reveal.prefer_full_group(id, group);
+                    }
                 }),
             )
             .context_menu(move |menu, _window, cx| {
@@ -856,7 +1281,7 @@ impl Workbench {
                     )
                     .child(
                         components::icon_button(
-                            format!("favorite-{}", id.canonical()),
+                            favorite_button_element_id(group, id),
                             if favorite {
                                 IconName::StarFill
                             } else {
@@ -872,12 +1297,41 @@ impl Workbench {
                     ),
             );
 
-        v_flex()
+        // 虚拟列表要求每个可见项高度稳定：插入线用绝对定位画在固定 49px
+        // 行槽（45px 行 + 4px 间隔）内，不改变行高，拖动时不触发整表重测。
+        // 顶线画在目标行上沿，组末线画在最后一行下沿，语义与旧列表一致。
+        let top_line = self.sidebar_drop == Some(SidebarDropTarget { group, index });
+        let end_line = index + 1 == group_len
+            && self.sidebar_drop
+                == Some(SidebarDropTarget {
+                    group,
+                    index: group_len,
+                });
+        div()
             .w_full()
-            .when_some(self.drop_line(group, index, cx), |this, line| {
-                // 插入线只画在目标行上方；组末尾由列表尾部的同一函数补上，
-                // 避免相邻两行同时画线看起来很粗。
-                this.child(line)
+            .relative()
+            .pb(px(4.))
+            .when(top_line, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(cx.theme().ring),
+                )
+            })
+            .when(end_line, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(45.))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(cx.theme().ring),
+                )
             })
             .child(row)
             .into_any_element()
@@ -1109,21 +1563,9 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 1px 插入线。落点等于这一行的下标时返回线，否则 `None`；
-    /// 普通渲染不产生额外节点，拖动时也只重绘受影响的行。
-    fn drop_line(&self, group: SidebarGroup, index: usize, cx: &App) -> Option<AnyElement> {
-        (self.sidebar_drop == Some(SidebarDropTarget { group, index })).then(|| {
-            div()
-                .h(px(1.))
-                .w_full()
-                .flex_shrink_0()
-                .bg(cx.theme().ring)
-                .into_any_element()
-        })
-    }
-
     /// 记录新的拖拽落点。指针每次移动都会回调，只有落点真正变化时才请求重绘，
-    /// 否则 60Hz 的拖动会把整列行重新布局。
+    /// 否则 60Hz 的拖动会把整列行重新布局；虚拟列表只在拖动经过可见行时重绘，
+    /// 插入线作为行槽内绝对定位元素不改变已测量行高。
     fn update_sidebar_drop(&mut self, target: SidebarDropTarget, cx: &mut Context<Self>) {
         if self.sidebar_drop != Some(target) {
             self.sidebar_drop = Some(target);
@@ -1145,9 +1587,9 @@ impl Workbench {
 
     /// 拖到列表上下边缘时滚动视口。
     ///
-    /// 只按 `ScrollHandle` 的视口边界判定，不依赖行坐标：指针在组头、行间缝隙或
-    /// 列表底部空白处都能触发。向下滚动时偏移更负，合法区间是 `[-max.y, 0]`，
-    /// 走到边界立即停止，避免拖动结束前空转。
+    /// 虚拟列表没有外部 `ScrollHandle`：直接读取 `ListState` 最后一次布局的
+    /// 视口边界判定上/下 28px 区域，不依赖行坐标，组头、行间缝隙或底部空白都
+    /// 能触发；滚动本身通过 `scroll_by` 写回同一份列表滚动锚点。
     pub(super) fn update_edge_autoscroll(
         &mut self,
         pointer: ::gpui::Point<Pixels>,
@@ -1157,7 +1599,7 @@ impl Workbench {
             self.stop_edge_autoscroll();
             return;
         }
-        let bounds = self.list_scroll.bounds();
+        let bounds = self.sidebar_list.viewport_bounds();
         let edge = px(28.);
         let direction = if bounds.size.height <= px(0.) {
             None
@@ -1195,12 +1637,12 @@ impl Workbench {
                     if this.edge_scroll_generation != generation || !cx.has_active_drag() {
                         return false;
                     }
-                    let current = this.list_scroll.offset();
-                    let max = this.list_scroll.max_offset();
+                    let current = this.sidebar_list.scroll_px_offset_for_scrollbar().y;
+                    let max = this.sidebar_list.max_offset_for_scrollbar().y;
                     // 偏移向下更负；边界或不可滚动时返回 None，任务立即结束。
                     let Some(next_y) = crate::model::edge_scroll_next(
-                        current.y.as_f32(),
-                        max.y.as_f32(),
+                        current.as_f32(),
+                        max.as_f32(),
                         direction,
                         14.,
                     ) else {
@@ -1209,8 +1651,8 @@ impl Workbench {
                         this.edge_scroll_generation = this.edge_scroll_generation.wrapping_add(1);
                         return false;
                     };
-                    this.list_scroll
-                        .set_offset(::gpui::point(current.x, px(next_y)));
+                    // `scroll_by` 的正方向向下：旧偏移与下一拍的差即本次滚动像素。
+                    this.sidebar_list.scroll_by(px(current.as_f32() - next_y));
                     cx.notify();
                     true
                 });
@@ -1956,4 +2398,376 @@ fn ubuntu_machine_menu(
             }),
         )
         .item(disabled_menu_item("复制 SSH 命令", "远程登录暂不可用"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SidebarHeader, SidebarRevealQueue, SidebarRow, build_sidebar_rows,
+        favorite_button_element_id, machine_row_element_id, minimal_sidebar_scroll_delta,
+        preferred_sidebar_reveal_index, restored_sidebar_anchor,
+    };
+    use crate::model::SidebarGroup;
+    use ::gpui::{Bounds, ListAlignment, ListOffset, ListState, point, px, size};
+    use taovm_application::WorkbenchPreferences;
+    use taovm_domain::{
+        GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
+        MachineSpec, Timestamp,
+    };
+
+    /// 构造不触碰文件系统的合成机器，用于虚拟列表行模型和分组顺序回归。
+    fn test_machine(name: &str, family: GuestFamily, seed: i64) -> Machine {
+        let arch = if family == GuestFamily::Macos {
+            GuestArch::Aarch64
+        } else {
+            GuestArch::X86_64
+        };
+        Machine::create(
+            MachineId::new_v4(),
+            MachineSpec::new(
+                MachineName::parse(name).unwrap(),
+                GuestProfile::new(family, arch),
+            ),
+            HostPlatform::WindowsX64,
+            Timestamp::from_millis(seed),
+        )
+        .unwrap()
+    }
+
+    /// 虚拟行模型必须保持收藏重复行、分组折叠、搜索空态与已移除分组；
+    /// 选中变化不参与行模型，因此同步时不会重置滚动位置。
+    #[test]
+    fn virtual_rows_preserve_groups_collapse_search_and_removed() {
+        let linux = test_machine("Alpha Linux", GuestFamily::Linux, 10);
+        let windows = test_machine("Beta Windows", GuestFamily::Windows, 20);
+        let mut removed = test_machine("Gamma Removed", GuestFamily::Linux, 30);
+        removed
+            .remove_from_list(Timestamp::from_millis(40))
+            .unwrap();
+        let machines = vec![linux.clone(), windows.clone()];
+        let removed_machines = vec![removed.clone()];
+
+        let preferences = WorkbenchPreferences {
+            favorites: vec![windows.id()],
+            ..Default::default()
+        };
+        let rows = build_sidebar_rows(&machines, &removed_machines, "", &preferences);
+        assert!(matches!(
+            rows[0],
+            SidebarRow::Header {
+                header: SidebarHeader::Favorites,
+                count: 1,
+                collapsed: false
+            }
+        ));
+        assert!(matches!(
+            rows[1],
+            SidebarRow::Machine {
+                group: SidebarGroup::Favorites,
+                index: 0,
+                group_len: 1,
+                id,
+                favorite: true
+            } if id == windows.id()
+        ));
+        assert!(matches!(
+            rows[2],
+            SidebarRow::Header {
+                header: SidebarHeader::Machines,
+                count: 2,
+                collapsed: false
+            }
+        ));
+        assert_eq!(rows.len(), 7);
+        assert!(matches!(
+            rows[4],
+            SidebarRow::Machine {
+                group: SidebarGroup::Machines,
+                index: 1,
+                favorite: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows[5],
+            SidebarRow::Header {
+                header: SidebarHeader::Removed,
+                count: 1,
+                collapsed: false
+            }
+        ));
+        assert!(matches!(rows[6], SidebarRow::Removed { id } if id == removed.id()));
+
+        let collapsed_preferences = WorkbenchPreferences {
+            favorites: vec![windows.id()],
+            favorites_collapsed: true,
+            machines_collapsed: true,
+            removed_collapsed: true,
+            ..Default::default()
+        };
+        let collapsed =
+            build_sidebar_rows(&machines, &removed_machines, "", &collapsed_preferences);
+        assert_eq!(collapsed.len(), 3);
+        assert!(collapsed.iter().all(|row| matches!(
+            row,
+            SidebarRow::Header {
+                collapsed: true,
+                ..
+            }
+        )));
+
+        let no_favorites = WorkbenchPreferences::default();
+        let filtered = build_sidebar_rows(&machines, &removed_machines, "linux", &no_favorites);
+        assert!(matches!(
+            filtered[0],
+            SidebarRow::Header {
+                header: SidebarHeader::Machines,
+                count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            filtered[1],
+            SidebarRow::Machine { id, .. } if id == linux.id()
+        ));
+
+        let empty = build_sidebar_rows(
+            &machines,
+            &removed_machines,
+            "no-such-machine",
+            &no_favorites,
+        );
+        assert!(matches!(empty.last(), Some(SidebarRow::SearchEmpty)));
+        assert_eq!(
+            empty
+                .iter()
+                .filter(|row| matches!(row, SidebarRow::SearchEmpty))
+                .count(),
+            1
+        );
+    }
+
+    /// 100 台合成配置只生成一台一条的轻量行模型：分组标题 + 100 行，
+    /// 收藏只复制标记不把 Machine 元素复制到不可见项；折叠/搜索计数仍准确。
+    #[test]
+    fn hundred_machines_keep_row_model_linear() {
+        let machines: Vec<Machine> = (0..100)
+            .map(|index| test_machine(&format!("Node {index:03}"), GuestFamily::Linux, index))
+            .collect();
+        let preferences = WorkbenchPreferences::default();
+        let rows = build_sidebar_rows(&machines, &[], "", &preferences);
+        assert_eq!(rows.len(), 101);
+        assert!(matches!(
+            rows[0],
+            SidebarRow::Header {
+                header: SidebarHeader::Machines,
+                count: 100,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows[1],
+            SidebarRow::Machine {
+                index: 0,
+                group_len: 100,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rows[100],
+            SidebarRow::Machine {
+                index: 99,
+                group_len: 100,
+                ..
+            }
+        ));
+        let favorites: Vec<MachineId> = machines.iter().step_by(2).map(Machine::id).collect();
+        let preferences = WorkbenchPreferences {
+            favorites,
+            ..Default::default()
+        };
+        let rows = build_sidebar_rows(&machines, &[], "", &preferences);
+        assert_eq!(rows.len(), 152);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, SidebarRow::Machine { favorite: true, .. }))
+                .count(),
+            100
+        );
+    }
+
+    /// 收藏复制行必须在 GPUI 元素 id 上带分组作用域：行与收藏按钮都不能
+    /// 与主列表副本共享交互/FocusHandle 状态，否则点击、拖拽分组和焦点会串用。
+    #[test]
+    fn favorite_duplicate_rows_have_distinct_element_ids() {
+        let machine = test_machine("Shared", GuestFamily::Linux, 10);
+        let id = machine.id();
+        assert_ne!(
+            machine_row_element_id(SidebarGroup::Favorites, id),
+            machine_row_element_id(SidebarGroup::Machines, id)
+        );
+        assert_ne!(
+            favorite_button_element_id(SidebarGroup::Favorites, id),
+            favorite_button_element_id(SidebarGroup::Machines, id)
+        );
+        assert!(machine_row_element_id(SidebarGroup::Favorites, id).contains("favorites"));
+        assert!(favorite_button_element_id(SidebarGroup::Machines, id).contains("machines"));
+    }
+
+    /// 远端滚入优先主列表副本，并可直接用目标行下标设置锚点；不依赖未测量
+    /// 行的汇总高度（宽度变化/首次布局清空 size_hint 后仍有效）。
+    #[test]
+    fn remote_reveal_target_uses_stable_row_index() {
+        let machines: Vec<Machine> = (0..100)
+            .map(|index| test_machine(&format!("Node {index:03}"), GuestFamily::Linux, index))
+            .collect();
+        let target = machines[98].id();
+        let preferences = WorkbenchPreferences {
+            favorites: vec![target],
+            ..Default::default()
+        };
+        let rows = build_sidebar_rows(&machines, &[], "", &preferences);
+        let preferred = preferred_sidebar_reveal_index(&rows, target, None).unwrap();
+        assert!(matches!(
+            rows[preferred],
+            SidebarRow::Machine {
+                group: SidebarGroup::Machines,
+                ..
+            }
+        ));
+        let favorite_copy =
+            preferred_sidebar_reveal_index(&rows, target, Some(SidebarGroup::Favorites)).unwrap();
+        assert!(matches!(
+            rows[favorite_copy],
+            SidebarRow::Machine {
+                group: SidebarGroup::Favorites,
+                ..
+            }
+        ));
+        assert!(favorite_copy < preferred);
+        let state = ListState::new(rows.len(), ListAlignment::Top, px(96.));
+        state.scroll_to(ListOffset {
+            item_ix: preferred,
+            offset_in_item: px(0.),
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, preferred);
+    }
+
+    /// 邻近/部分可见行只计算补齐到视口边界的像素距离，不强制置顶；
+    /// 完全可见返回 None，视口上方部分露出返回负距离、下方返回正距离。
+    #[test]
+    fn minimal_scroll_only_reveals_partial_rows() {
+        let viewport = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(300.)));
+        let fully_visible = Bounds::new(point(px(8.), px(180.)), size(px(184.), px(49.)));
+        assert_eq!(minimal_sidebar_scroll_delta(viewport, fully_visible), None);
+        let peeking_bottom = Bounds::new(point(px(8.), px(371.)), size(px(184.), px(49.)));
+        assert_eq!(
+            minimal_sidebar_scroll_delta(viewport, peeking_bottom),
+            Some(px(20.))
+        );
+        let peeking_top = Bounds::new(point(px(8.), px(80.)), size(px(184.), px(49.)));
+        assert_eq!(
+            minimal_sidebar_scroll_delta(viewport, peeking_top),
+            Some(px(-20.))
+        );
+    }
+
+    /// 折叠移除原顶部行时向后续行回退锚点；原顶部仍在时保留行与像素偏移。
+    #[test]
+    fn row_model_changes_restore_or_fallback_scroll_anchor() {
+        let first = test_machine("Alpha", GuestFamily::Linux, 10);
+        let second = test_machine("Beta", GuestFamily::Windows, 20);
+        let old_rows = vec![
+            SidebarRow::Header {
+                header: SidebarHeader::Favorites,
+                count: 1,
+                collapsed: false,
+            },
+            SidebarRow::Machine {
+                group: SidebarGroup::Favorites,
+                index: 0,
+                group_len: 1,
+                id: second.id(),
+                favorite: true,
+            },
+            SidebarRow::Header {
+                header: SidebarHeader::Machines,
+                count: 2,
+                collapsed: false,
+            },
+            SidebarRow::Machine {
+                group: SidebarGroup::Machines,
+                index: 0,
+                group_len: 2,
+                id: first.id(),
+                favorite: false,
+            },
+            SidebarRow::Machine {
+                group: SidebarGroup::Machines,
+                index: 1,
+                group_len: 2,
+                id: second.id(),
+                favorite: true,
+            },
+        ];
+        let new_rows = vec![
+            SidebarRow::Header {
+                header: SidebarHeader::Favorites,
+                count: 1,
+                collapsed: true,
+            },
+            SidebarRow::Header {
+                header: SidebarHeader::Machines,
+                count: 2,
+                collapsed: false,
+            },
+            old_rows[3].clone(),
+            old_rows[4].clone(),
+        ];
+        let fallback = restored_sidebar_anchor(
+            &old_rows,
+            ListOffset {
+                item_ix: 1,
+                offset_in_item: px(20.),
+            },
+            &new_rows,
+        )
+        .unwrap();
+        assert_eq!(fallback.item_ix, 1);
+        assert_eq!(fallback.offset_in_item, px(0.));
+        let exact = restored_sidebar_anchor(
+            &old_rows,
+            ListOffset {
+                item_ix: 4,
+                offset_in_item: px(12.),
+            },
+            &new_rows,
+        )
+        .unwrap();
+        assert_eq!(exact.item_ix, 3);
+        assert_eq!(exact.offset_in_item, px(12.));
+    }
+
+    /// 仅图标栏渲染的帧消费 rail 请求，不能清掉完整侧栏请求；两者可各自
+    /// 独立消费，保证窄窗抽屉收起后再展开仍滚向选中机器。
+    #[test]
+    fn rail_only_frame_keeps_full_sidebar_reveal_pending() {
+        let machine = test_machine("Target", GuestFamily::Linux, 10);
+        let id = machine.id();
+        let mut queue = SidebarRevealQueue::default();
+        queue.request(id);
+        assert_eq!(queue.take_rail(), Some(id));
+        assert_eq!(queue.take_rail(), None);
+        let request = queue.take_full().expect("full reveal survives rail frame");
+        assert_eq!(request.id, id);
+        assert_eq!(request.preferred_group, None);
+        assert_eq!(queue.take_full(), None);
+
+        queue.request(id);
+        queue.prefer_full_group(id, SidebarGroup::Favorites);
+        let request = queue.take_full().expect("preferred row reveal");
+        assert_eq!(request.id, id);
+        assert_eq!(request.preferred_group, Some(SidebarGroup::Favorites));
+        assert_eq!(queue.take_rail(), Some(id));
+    }
 }
