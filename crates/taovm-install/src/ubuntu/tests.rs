@@ -74,6 +74,24 @@ impl UbuntuRuntimeSource for FakeRuntime {
     }
 }
 
+/// 在运行时解析期间取消，固定测试中“早期检查已通过、监督线程即将启动”的窗口。
+struct CancelDuringResolution {
+    runtime: UbuntuRuntime,
+    cancel: InstallCancelToken,
+}
+
+impl UbuntuRuntimeSource for CancelDuringResolution {
+    /// 测试替身只注入取消请求，仍把执行和回收交给真实监督线程。
+    fn resolve(
+        &self,
+        _data_root: &Path,
+        _pin: &UbuntuRuntimePin,
+    ) -> crate::error::Result<UbuntuRuntime> {
+        self.cancel.cancel();
+        Ok(self.runtime.clone())
+    }
+}
+
 /// 构造合成运行时：QEMU 指向夹具，固件文件是小型占位（沙盒不加载它们）。
 fn fake_runtime(root: &Path, data_root: &Path) -> (UbuntuRuntime, UbuntuRuntimePin) {
     let runtime_root = data_root.join("runtimes").join("synthetic").join("p20c");
@@ -504,6 +522,110 @@ fn explicit_generation_and_terminal_observer_are_wired() {
         &InstallCancelToken::new(),
     );
     assert!(zero.is_err());
+}
+
+/// 启动后 QMP 拒绝来宾运行时，失败返回前须按实际终态通知一次；重复停止
+/// 不能重新通知，也不能把启动错误包装成成功。
+#[test]
+fn terminal_observer_reports_launch_failure_once() {
+    let root = TempRoot::new("observer-launch-failure");
+    let machine_id = Uuid::new_v4();
+    let (engine, machine_dir) = engine_with_machine(&root, machine_id);
+    let observer = Arc::new(RecordingTerminalObserver::default());
+    engine.set_terminal_observer(observer.clone());
+    std::fs::create_dir_all(machine_dir.join("ubuntu")).unwrap();
+    std::fs::write(
+        machine_dir.join("ubuntu").join("fixture-script.json"),
+        r#"{"reject_cont":true}"#,
+    )
+    .unwrap();
+    let failure = engine
+        .start_with_generation(
+            UbuntuStartRequest {
+                machine_id,
+                mode: UbuntuMode::Trial,
+                cpus: 2,
+                memory_mib: 4096,
+                disk_gib: 0,
+                iso: synthetic_iso(root.path(), b"observer failure iso"),
+                runtime: fake_runtime(root.path(), root.path()).1,
+                whpx_ready: true,
+                tools_host_port: None,
+                tools_iso: None,
+            },
+            Some(19),
+            &InstallCancelToken::new(),
+        )
+        .expect_err("rejected cont must fail");
+    assert!(failure.error.to_string().contains("fixture rejected cont"));
+    let state = engine.observe(machine_id).unwrap().unwrap().state;
+    assert!(matches!(state, RunState::Exited(_)), "{state:?}");
+    assert_eq!(
+        *observer.calls.lock().unwrap(),
+        vec![(machine_id, 19, format!("{state:?}"))]
+    );
+    engine
+        .stop(machine_id, 19)
+        .expect("reclaimed failed session");
+    assert_eq!(observer.calls.lock().unwrap().len(), 1);
+}
+
+/// 创建会话前取消不会产生虚假的终态回调；启动过程中取消会由监督线程回收
+/// 夹具并在失败返回前通知一次，保留 Cancelled 错误码。
+#[test]
+fn terminal_observer_respects_cancellation_boundaries() {
+    let root = TempRoot::new("observer-cancel");
+    let machine_id = Uuid::new_v4();
+    root.machine(machine_id);
+    let (runtime, pin) = fake_runtime(root.path(), root.path());
+    let cancel = InstallCancelToken::new();
+    let engine = UbuntuEngine::new(root.path().to_path_buf()).with_test_runtime(
+        Arc::new(CancelDuringResolution {
+            runtime,
+            cancel: cancel.clone(),
+        }),
+        Duration::from_millis(600),
+    );
+    let observer = Arc::new(RecordingTerminalObserver::default());
+    engine.set_terminal_observer(observer.clone());
+    let request = UbuntuStartRequest {
+        machine_id,
+        mode: UbuntuMode::Trial,
+        cpus: 2,
+        memory_mib: 4096,
+        disk_gib: 0,
+        iso: synthetic_iso(root.path(), b"observer cancellation iso"),
+        runtime: pin,
+        whpx_ready: true,
+        tools_host_port: None,
+        tools_iso: None,
+    };
+    let early = InstallCancelToken::new();
+    early.cancel();
+    let failure = engine
+        .start_with_generation(request.clone(), Some(20), &early)
+        .expect_err("pre-cancelled start must fail");
+    assert_eq!(failure.error.code(), ErrorCode::Cancelled);
+    assert!(!failure.may_have_started);
+    assert!(observer.calls.lock().unwrap().is_empty());
+    assert!(engine.observe(machine_id).unwrap().is_none());
+
+    let failure = engine
+        .start_with_generation(request, Some(21), &cancel)
+        .expect_err("cancelled QMP handshake must fail");
+    assert_eq!(failure.error.code(), ErrorCode::Cancelled);
+    assert!(!failure.may_have_started);
+    let observation = engine.observe(machine_id).unwrap().unwrap();
+    assert_eq!(observation.generation, 21);
+    assert!(matches!(observation.state, RunState::Exited(_)));
+    assert_eq!(
+        *observer.calls.lock().unwrap(),
+        vec![(machine_id, 21, format!("{:?}", observation.state))]
+    );
+    engine
+        .stop(machine_id, 21)
+        .expect("cancelled session reclaimed");
+    assert_eq!(observer.calls.lock().unwrap().len(), 1);
 }
 
 /// QMP 接受握手但拒绝 cont 时：句柄确认回收后仍须清掉历史 PID，避免 PID 被

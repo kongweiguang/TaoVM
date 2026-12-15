@@ -70,7 +70,7 @@ const DEFAULT_STOP_GRACE: Duration = Duration::from_secs(45);
 ///
 /// 为什么需要它：来宾自然关机或崩溃没有用户点击，授权必须由监督线程直接
 /// 废止；同时领域 `RunSession` 也要结算。回调在状态锁外恰好一次执行，观察
-/// 者不得等待界面、不能 panic 传播。
+/// 者不得等待界面或同步等待同一会话的停止结果、不能 panic 传播。
 pub trait UbuntuTerminalObserver: Send + Sync {
     /// 会话首次进入终态时在状态锁外回调；实现不得阻塞或等待界面。
     fn session_terminated(&self, machine_id: Uuid, session: u64, state: &crate::runtime::RunState);
@@ -227,14 +227,18 @@ pub struct UbuntuSession {
     control: Mutex<SessionControl>,
     state: Mutex<crate::runtime::RunState>,
     work: Condvar,
+    /// 只与状态锁配对，避免监督循环的控制锁与停止等待共用条件变量。
+    terminal_changed: Condvar,
     finished: AtomicBool,
+    /// 在状态锁保护下发布，停止等待必须同时看到终态和观察者调用完成。
+    terminal_observer_finished: AtomicBool,
     stop_grace: Duration,
     terminal_observer: Option<Arc<dyn UbuntuTerminalObserver>>,
 }
 
 impl UbuntuSession {
-    /// 新建尚未启动的会话；pid 与状态由监督线程填写，同时注册只唤醒自身
-    /// 条件变量、不访问 QMP 的 ConsoleHub 唤醒钩子。
+    /// 新建尚未启动的会话；pid 与状态由监督线程填写，终态等待使用独立
+    /// 条件变量以免跨锁复用；ConsoleHub 钩子只唤醒自身，不访问 QMP。
     fn prepare(
         machine_id: Uuid,
         session: u64,
@@ -258,7 +262,9 @@ impl UbuntuSession {
             }),
             state: Mutex::new(crate::runtime::RunState::Starting),
             work: Condvar::new(),
+            terminal_changed: Condvar::new(),
             finished: AtomicBool::new(false),
+            terminal_observer_finished: AtomicBool::new(false),
             stop_grace,
             terminal_observer,
         });
@@ -373,8 +379,9 @@ impl UbuntuSession {
         })
     }
 
-    /// 记录终态；只接受第一个终态并在同一状态锁内设置 finished，重复/迟到的
-    /// 终态写入被忽略，避免已结束会话被改写成另一终态或活动态。
+    /// 只接受第一个终态，并先发布 finished 供观察者回收活动许可；观察者在
+    /// 状态锁外完成后才唤醒停止等待，避免停止返回时授权仍未结算。重复/迟到的
+    /// 终态被忽略，观察者 panic 也不能让等待者永久阻塞。
     fn finish(&self, terminal: crate::runtime::RunState) -> bool {
         debug_assert!(
             state_is_terminal(&terminal),
@@ -395,7 +402,7 @@ impl UbuntuSession {
         };
         if changed {
             // 与 wait_for_work 共用 control 锁通知，终态落在谓词检查与
-            // wait_timeout 之间时也不会丢失唤醒；同时唤醒 wait_terminal。
+            // wait_timeout 之间时也不会丢失唤醒。
             self.wake_supervisor();
             self.reject_pending_after_finish(&terminal);
             if let Some(observer) = &self.terminal_observer {
@@ -408,6 +415,15 @@ impl UbuntuSession {
                 }));
                 let _ = result;
             }
+            // 与 wait_terminal 使用同一状态锁发布完成并通知，避免等待者在
+            // 检查与休眠之间错过通知。finished 仍先于回调，供管理器回收机锁。
+            let _state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.terminal_observer_finished
+                .store(true, Ordering::SeqCst);
+            self.terminal_changed.notify_all();
         }
         changed
     }
@@ -472,7 +488,8 @@ impl UbuntuSession {
             .stop_requested
     }
 
-    /// 阻塞等待终态。与 P10c 相同：`Unverified` 不是超时，也不是已停止。
+    /// 等待终态及观察者完成，避免停止返回时通知仍在执行；`Unverified`
+    /// 不是超时，也不是已停止。观察者未完成时仍受调用方的等待上限约束。
     fn wait_terminal(&self, timeout: Duration) -> TerminalWait {
         let deadline = Instant::now() + timeout;
         let mut state = self
@@ -480,19 +497,21 @@ impl UbuntuSession {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         loop {
-            match &*state {
-                crate::runtime::RunState::Exited(exit) => {
-                    return TerminalWait::Exited(exit.clone());
+            if self.terminal_observer_finished.load(Ordering::SeqCst) {
+                match &*state {
+                    crate::runtime::RunState::Exited(exit) => {
+                        return TerminalWait::Exited(exit.clone());
+                    }
+                    crate::runtime::RunState::Unverified => return TerminalWait::Unverified,
+                    _ => {}
                 }
-                crate::runtime::RunState::Unverified => return TerminalWait::Unverified,
-                _ => {}
             }
             let now = Instant::now();
             if now >= deadline {
                 return TerminalWait::TimedOut;
             }
             let (next, _) = self
-                .work
+                .terminal_changed
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(|poison| poison.into_inner());
             state = next;
@@ -1280,23 +1299,21 @@ impl UbuntuEngine {
         }
     }
 
-    /// 停止会话并等待回收事实。
+    /// 停止会话并等待回收事实与终态观察者；已结束的会话也不能绕过回调。
     pub fn stop(&self, machine_id: Uuid, session_id: u64) -> Result<crate::runtime::RunExit> {
         let session = self.session(machine_id)?;
         session.ensure_session(session_id)?;
-        if session.is_finished() {
-            return match session.state() {
-                crate::runtime::RunState::Exited(exit) => Ok(exit),
-                _ => Err(blocked(
-                    ErrorCode::LaunchNotReconciled,
-                    "会话已结束但没有可引用的退出事实",
-                    "先刷新状态；必要时使用“放弃未确认运行”",
-                )),
-            };
+        let already_finished = session.is_finished();
+        if !already_finished {
+            session.request_stop();
         }
-        session.request_stop();
         match session.wait_terminal(STOP_TIMEOUT) {
             TerminalWait::Exited(exit) => Ok(exit),
+            TerminalWait::Unverified if already_finished => Err(blocked(
+                ErrorCode::LaunchNotReconciled,
+                "会话已结束但没有可引用的退出事实",
+                "先刷新状态；必要时使用“放弃未确认运行”",
+            )),
             TerminalWait::Unverified => Err(blocked(
                 ErrorCode::ProcessFailed,
                 "停止已请求，但未取得进程退出事实",
@@ -3021,6 +3038,234 @@ mod tests {
             waited_ms: 0,
             reclaimed: true,
         })
+    }
+
+    /// 用通道暂停回调，确定性检验终态发布与通知完成之间的先后顺序。
+    struct BlockingTerminalObserver {
+        entered: std::sync::mpsc::Sender<(Uuid, u64, crate::runtime::RunState)>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl UbuntuTerminalObserver for BlockingTerminalObserver {
+        /// 先报告回调已进入，再等待测试释放；不持有会话状态锁。
+        fn session_terminated(
+            &self,
+            machine_id: Uuid,
+            session: u64,
+            state: &crate::runtime::RunState,
+        ) {
+            self.entered
+                .send((machine_id, session, state.clone()))
+                .unwrap();
+            let _ = self.release.lock().unwrap().recv();
+        }
+    }
+
+    /// 即使终态已可观测，停止等待也必须等观察者完成；覆盖正常退出、
+    /// 用户停止、引擎失败与未确认回收，避免用调度时机或睡眠掩盖竞态。
+    #[test]
+    fn terminal_wait_observes_callback_completion() {
+        let mut failed_exit = match exited_state() {
+            crate::runtime::RunState::Exited(exit) => exit,
+            _ => unreachable!(),
+        };
+        failed_exit.success = false;
+        failed_exit.code = Some(1);
+        failed_exit.reason = crate::runtime::RunExitReason::EngineCrash;
+        let mut stopped_exit = failed_exit.clone();
+        stopped_exit.reason = crate::runtime::RunExitReason::UserStop;
+        for terminal in [
+            exited_state(),
+            crate::runtime::RunState::Exited(stopped_exit),
+            crate::runtime::RunState::Exited(failed_exit),
+            crate::runtime::RunState::Unverified,
+        ] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let observer = Arc::new(BlockingTerminalObserver {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            });
+            let session = UbuntuSession::prepare(
+                Uuid::nil(),
+                9,
+                UbuntuMode::Trial,
+                Duration::ZERO,
+                Some(observer),
+            );
+            let finishing = {
+                let session = Arc::clone(&session);
+                let terminal = terminal.clone();
+                std::thread::spawn(move || session.finish(terminal))
+            };
+            let observed = entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(observed, (Uuid::nil(), 9, terminal.clone()));
+            assert_eq!(session.state(), terminal);
+            let waited_for_callback = matches!(
+                session.wait_terminal(Duration::ZERO),
+                TerminalWait::TimedOut
+            );
+            let duplicate_rejected = !session.finish(crate::runtime::RunState::Unverified);
+            release_tx.send(()).unwrap();
+            assert!(finishing.join().unwrap());
+            assert!(
+                waited_for_callback,
+                "terminal wait returned before observer completed"
+            );
+            assert!(duplicate_rejected, "a second terminal must not be reported");
+            assert!(
+                entered_rx.try_recv().is_err(),
+                "observer must run exactly once"
+            );
+            match terminal {
+                crate::runtime::RunState::Exited(expected) => {
+                    match session.wait_terminal(Duration::ZERO) {
+                        TerminalWait::Exited(actual) => assert_eq!(actual, expected),
+                        _ => panic!("expected the confirmed exit"),
+                    }
+                }
+                crate::runtime::RunState::Unverified => assert!(matches!(
+                    session.wait_terminal(Duration::ZERO),
+                    TerminalWait::Unverified
+                )),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// 停止既可能先于终态到达，也可能撞上已发布终态的回调；两条路径都不能
+    /// 提前返回，否则调用者会在授权仍未撤销时开始后续工作。
+    #[test]
+    fn stop_waits_for_terminal_observer_on_both_paths() {
+        for terminal_first in [false, true] {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let session = UbuntuSession::prepare(
+                Uuid::nil(),
+                9,
+                UbuntuMode::Trial,
+                Duration::ZERO,
+                Some(Arc::new(BlockingTerminalObserver {
+                    entered: entered_tx,
+                    release: Mutex::new(release_rx),
+                })),
+            );
+            let engine = Arc::new(UbuntuEngine::new(PathBuf::new()));
+            engine
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(Uuid::nil(), Arc::clone(&session));
+            let finish = |session: &Arc<UbuntuSession>| {
+                let session = Arc::clone(session);
+                std::thread::spawn(move || session.finish(exited_state()))
+            };
+            let first_finish = terminal_first.then(|| finish(&session));
+            if terminal_first {
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+            let stopper = {
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    stopped_tx.send(engine.stop(Uuid::nil(), 9)).unwrap();
+                })
+            };
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let finishing = if let Some(finishing) = first_finish {
+                finishing
+            } else {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !session.stop_requested() {
+                    assert!(Instant::now() < deadline, "stop was not requested");
+                    std::thread::yield_now();
+                }
+                let finishing = finish(&session);
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                finishing
+            };
+            let early = stopped_rx.recv_timeout(Duration::from_millis(100));
+            let returned_early = early.is_ok();
+            release_tx.send(()).unwrap();
+            assert!(finishing.join().unwrap());
+            let stopped = match early {
+                Ok(result) => result,
+                Err(_) => stopped_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            };
+            stopper.join().unwrap();
+            assert!(
+                !returned_early,
+                "stop returned before the observer completed"
+            );
+            assert!(stopped.unwrap().reclaimed);
+            assert!(engine.stop(Uuid::nil(), 9).unwrap().reclaimed);
+            assert!(
+                entered_rx.try_recv().is_err(),
+                "repeated stop must not notify twice"
+            );
+        }
+    }
+
+    /// 观察者缺陷不能传播到监督线程或让停止调用一直等待。
+    #[test]
+    fn observer_panic_does_not_prevent_terminal_wait() {
+        struct PanicObserver;
+        impl UbuntuTerminalObserver for PanicObserver {
+            /// 模拟观察者失败，以验证退出事实仍能交付给等待者。
+            fn session_terminated(&self, _: Uuid, _: u64, _: &crate::runtime::RunState) {
+                panic!("observer fixture panic");
+            }
+        }
+        let session = UbuntuSession::prepare(
+            Uuid::nil(),
+            9,
+            UbuntuMode::Trial,
+            Duration::ZERO,
+            Some(Arc::new(PanicObserver)),
+        );
+        assert!(session.finish(exited_state()));
+        assert!(matches!(
+            session.wait_terminal(Duration::ZERO),
+            TerminalWait::Exited(_)
+        ));
+        assert!(!session.finish(crate::runtime::RunState::Unverified));
+    }
+
+    /// 未确认回收仍须区分“停止前已结束”和“本次停止未确认”，避免同步观察者
+    /// 后把已有的稳定错误码或未知状态改成成功。
+    #[test]
+    fn unverified_stop_keeps_existing_error_semantics() {
+        let engine = Arc::new(UbuntuEngine::new(PathBuf::new()));
+        let finished = test_session();
+        engine
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(Uuid::nil(), Arc::clone(&finished));
+        assert!(finished.finish(crate::runtime::RunState::Unverified));
+        let error = engine.stop(Uuid::nil(), 1).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::LaunchNotReconciled);
+
+        let pending = test_session();
+        engine
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(Uuid::nil(), Arc::clone(&pending));
+        let stopping = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || engine.stop(Uuid::nil(), 1))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pending.stop_requested() {
+            assert!(Instant::now() < deadline, "stop was not requested");
+            std::thread::yield_now();
+        }
+        assert!(pending.finish(crate::runtime::RunState::Unverified));
+        let error = stopping.join().unwrap().unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ProcessFailed);
     }
 
     /// 测试用拒绝错误。
