@@ -29,7 +29,7 @@ use crate::keys::{Modifier, NamedKey, StrokeKey, TypingPlan, plan_text};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 帧新鲜度窗口默认值：画面超过 1.5 s 就不再接受坐标。
@@ -306,11 +306,17 @@ pub struct CoreSnapshot {
 /// 长文本取消与 AI 授权快照。Hub 在提交控制时锁定一次并记录 epoch；
 /// 核心只在批间读取。独立小锁避免长文本持有 Hub 状态锁时本地输入
 /// 无法及时取消。
+///
+/// 为什么还要按来源记录尚未完成的文本数：本地长文本后的 Enter/Shift 必须
+/// 排在同一来源文本之后，不能像“本地抢占 AI”那样把本地文本从中间截断；
+/// 反过来，本地输入仍要立即取消正在排队或执行的 AI 长文本。
 #[derive(Debug)]
 pub(crate) struct TextCancelState {
     pub(crate) session: AtomicU64,
     pub(crate) epoch: AtomicU64,
     pub(crate) ai_grant: AtomicU64,
+    pub(crate) outstanding_local_texts: AtomicUsize,
+    pub(crate) outstanding_ai_texts: AtomicUsize,
 }
 
 /// 控制台核心。由一个执行线程独占；界面通过门面排队，不直接持有它。
@@ -375,6 +381,8 @@ impl ConsoleCore {
                 session: AtomicU64::new(session),
                 epoch: AtomicU64::new(0),
                 ai_grant: AtomicU64::new(0),
+                outstanding_local_texts: AtomicUsize::new(0),
+                outstanding_ai_texts: AtomicUsize::new(0),
             }),
             viewport: None,
             ai_viewport: None,
@@ -754,17 +762,37 @@ impl ConsoleCore {
         text: &str,
         cancel_epoch: u64,
     ) -> Result<TypedReport> {
-        self.check_gate(channel, source, frame)?;
-        let plan = plan_text(text)?;
-        self.send_plan(channel, source, &plan, cancel_epoch)
+        self.type_text_with_epoch_and_cancel(channel, source, frame, text, cancel_epoch, None)
     }
 
+    /// 单条文本自身的超时/取消标志与全局 epoch 分开：排队中的文本超时后
+    /// 只标记自己（或在执行时仅终止自己的后续批次），不能推进共享 epoch
+    /// 截断其它已排队/正在执行的文本。
+    fn type_text_with_epoch_and_cancel(
+        &mut self,
+        channel: &mut dyn Channel,
+        source: InputSource,
+        frame: FrameId,
+        text: &str,
+        cancel_epoch: u64,
+        per_text_cancel: Option<&AtomicBool>,
+    ) -> Result<TypedReport> {
+        self.check_gate(channel, source, frame)?;
+        let plan = plan_text(text)?;
+        self.send_plan(channel, source, &plan, cancel_epoch, per_text_cancel)
+    }
+
+    /// 发送完整文本计划。每个完整批次之后（包括最后一批与末尾独立
+    /// Shift up）都经过同一个批间边界再返回：这样调用方紧接着发送的
+    /// Enter/Shift 不会与前一批事件挤进同一个无间隔 QMP 突发，且在最后
+    /// 一次等待中仍能响应取消/切会话。
     fn send_plan(
         &mut self,
         channel: &mut dyn Channel,
         source: InputSource,
         plan: &TypingPlan,
         cancel_epoch: u64,
+        per_text_cancel: Option<&AtomicBool>,
     ) -> Result<TypedReport> {
         let needs_shift = plan.strokes().iter().any(|stroke| stroke.shift);
         if needs_shift {
@@ -773,27 +801,42 @@ impl ConsoleCore {
             self.ledger.press_key(source, "shift");
         }
         let mut sent_shift = false;
-        let mut result = self.send_plan_paced(channel, source, plan, cancel_epoch, &mut sent_shift);
+        let mut result = self.send_plan_paced(
+            channel,
+            source,
+            plan,
+            cancel_epoch,
+            per_text_cancel,
+            &mut sent_shift,
+        );
         if needs_shift {
             if !sent_shift {
                 // 首批前取消/被拒：没有对应的 Shift down，不能发裸 up。
                 self.ledger.release_key(source, "shift");
             } else {
-                if result.is_ok() {
-                    // 给来宾消费最后一批 Shift up 的时间，再发独立兜底 up。
-                    std::thread::sleep(TEXT_BATCH_INTERVAL);
-                }
                 let release = self.release_synthetic_modifier(channel, source, "shift");
+                // 已走到 Shift 释放路径时，即使原文本被取消或释放本身失败，
+                // 也先完成一次无条件批间安静期：独立 Shift up 可能已写出，
+                // 保留下来的本地 Enter/Shift 不能紧贴它发送。
+                let boundary =
+                    self.pause_text_batch(channel, cancel_epoch, plan.len(), per_text_cancel);
                 match (&mut result, release) {
                     (Ok(report), Ok(true)) => {
                         report.events = report.events.saturating_add(1);
                         report.requests = report.requests.saturating_add(1);
+                        boundary?;
                     }
-                    (Ok(_), Ok(false)) => {}
-                    (Ok(_), Err(error)) => return Err(error),
+                    (Ok(_), Ok(false)) => {
+                        boundary?;
+                    }
+                    (Ok(_), Err(error)) => {
+                        let _ = boundary;
+                        return Err(error);
+                    }
                     (Err(_), _) => {
-                        // 保留原始发送/取消错误；释放失败时账本已在 helper 内恢复，
-                        // 留给 AiRelease 或下一次会话收尾。
+                        // 保留原始发送/取消错误；boundary 已完成等待，不会把
+                        // 下一输入贴在刚发出的 Shift up 后面。
+                        let _ = boundary;
                     }
                 }
             }
@@ -808,6 +851,7 @@ impl ConsoleCore {
         source: InputSource,
         plan: &TypingPlan,
         cancel_epoch: u64,
+        per_text_cancel: Option<&AtomicBool>,
         sent_shift: &mut bool,
     ) -> Result<TypedReport> {
         let mut pending: Vec<Value> = Vec::new();
@@ -818,7 +862,7 @@ impl ConsoleCore {
         let mut requests = 0usize;
 
         for stroke in plan.strokes() {
-            self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes)?;
+            self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes, per_text_cancel)?;
             let events = stroke_events(*stroke);
             let stroke_shifted = stroke.shift;
             let batch_full = pending_strokes >= TEXT_STROKES_PER_REQUEST
@@ -837,7 +881,7 @@ impl ConsoleCore {
                     &mut requests,
                 )?;
                 pending_shifted = false;
-                self.pause_text_batch(channel, cancel_epoch, sent_strokes)?;
+                self.pause_text_batch(channel, cancel_epoch, sent_strokes, per_text_cancel)?;
             }
             if stroke_shifted {
                 pending_shifted = true;
@@ -858,6 +902,9 @@ impl ConsoleCore {
                 &mut sent_events,
                 &mut requests,
             )?;
+            // 末尾批次也要在返回前经过与中间批次相同的边界；否则下一控制
+            // 的 Enter/Shift 会在最终批请求返回后立刻写入，形成无间隔突发。
+            self.pause_text_batch(channel, cancel_epoch, sent_strokes, per_text_cancel)?;
         }
         Ok(TypedReport {
             strokes: sent_strokes,
@@ -920,12 +967,14 @@ impl ConsoleCore {
         }
     }
 
-    /// 批间检查通道与取消世代；取消来自本地输入、接管、释放或调用方超时。
+    /// 批间检查通道、共享取消世代与单条文本自己的取消标志。单条超时只
+    /// 影响自己，不推进共享 epoch，因此不会截断其它正在执行的文本。
     fn ensure_text_can_continue(
         &self,
         channel: &dyn Channel,
         cancel_epoch: u64,
         sent_strokes: usize,
+        per_text_cancel: Option<&AtomicBool>,
     ) -> Result<()> {
         if !channel.is_usable() {
             return Err(ConsoleError::input(
@@ -934,11 +983,13 @@ impl ConsoleCore {
                 "transport disconnected during paced typing",
             ));
         }
-        if self.current_text_epoch() != cancel_epoch {
+        if self.current_text_epoch() != cancel_epoch
+            || per_text_cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
             return Err(ConsoleError::input(
                 InputFail::Cancelled,
                 sent_strokes > 0,
-                "paced typing cancelled by newer local input, takeover, or caller timeout",
+                "paced typing cancelled by newer local input, takeover, caller timeout, or session end",
             ));
         }
         Ok(())
@@ -955,17 +1006,21 @@ impl ConsoleCore {
         )
     }
 
-    /// 批间节奏。sleep 发生在控制台执行线程，不在 UI 线程；最长延迟
-    /// TEXT_BATCH_INTERVAL 后就会重新检查取消世代/通道。
+    /// 批次边界节奏（中间批次与末尾批次共用）。sleep 发生在控制台执行
+    /// 线程，不在 UI 线程；最长延迟 TEXT_BATCH_INTERVAL 后就会重新检查
+    /// 取消世代/通道，期间接管、关窗、切会话都能在下一批前生效。
     fn pause_text_batch(
         &self,
         channel: &dyn Channel,
         cancel_epoch: u64,
         sent_strokes: usize,
+        per_text_cancel: Option<&AtomicBool>,
     ) -> Result<()> {
-        self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes)?;
+        // 边界等待必须发生在已经写出请求之后、下一请求之前；即使取消已经
+        // 到达，也要先完成安静期再返回错误，避免紧随其后的保留本地输入
+        // （如抢占 AI 后的 Enter）贴住刚发出的最后批次/独立 Shift up。
         std::thread::sleep(TEXT_BATCH_INTERVAL);
-        self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes)
+        self.ensure_text_can_continue(channel, cancel_epoch, sent_strokes, per_text_cancel)
     }
 
     /// 安全释放文本键入产生的合成修饰键。只在账本记录存在、且另一方没有
@@ -1216,6 +1271,18 @@ impl ConsoleCore {
         control: Control,
         text_epoch: Option<u64>,
     ) -> Result<ControlReport> {
+        self.apply_with_text_cancel(channel, control, text_epoch, None)
+    }
+
+    /// 执行一条控制；除共享 epoch 外，单条文本还携带自己的取消标志。
+    /// 该标志只终止这条文本，不推进共享 epoch（排队/执行中超时均如此）。
+    pub(crate) fn apply_with_text_cancel(
+        &mut self,
+        channel: &mut dyn Channel,
+        control: Control,
+        text_epoch: Option<u64>,
+        per_text_cancel: Option<&AtomicBool>,
+    ) -> Result<ControlReport> {
         let mut report = ControlReport::empty(self);
         match control {
             Control::SetViewport { width, height } => {
@@ -1277,12 +1344,13 @@ impl ConsoleCore {
                 }
                 AiInput::Text { frame, text } => {
                     let epoch = text_epoch.unwrap_or_else(|| self.current_text_epoch());
-                    report.typed = Some(self.type_text_with_epoch(
+                    report.typed = Some(self.type_text_with_epoch_and_cancel(
                         channel,
                         InputSource::Ai,
                         frame,
                         &text,
                         epoch,
+                        per_text_cancel,
                     )?);
                 }
                 AiInput::NamedKey { frame, key } => {
@@ -1318,12 +1386,13 @@ impl ConsoleCore {
             Control::Text { frame, text } => {
                 let _ = self.begin_local_input(channel);
                 let epoch = text_epoch.unwrap_or_else(|| self.current_text_epoch());
-                report.typed = Some(self.type_text_with_epoch(
+                report.typed = Some(self.type_text_with_epoch_and_cancel(
                     channel,
                     InputSource::Local,
                     frame,
                     &text,
                     epoch,
+                    per_text_cancel,
                 )?);
             }
             Control::NamedKey { frame, key } => {
@@ -1554,6 +1623,7 @@ mod tests {
         ppm: Vec<u8>,
         events: Vec<Value>,
         requests: Vec<Vec<Value>>,
+        request_times: Vec<Instant>,
         input_requests: usize,
         cancel_after_request: Option<(std::sync::Arc<TextCancelState>, usize)>,
         reject_input_once: bool,
@@ -1573,6 +1643,7 @@ mod tests {
                 ppm,
                 events: Vec::new(),
                 requests: Vec::new(),
+                request_times: Vec::new(),
                 input_requests: 0,
                 cancel_after_request: None,
                 reject_input_once: false,
@@ -1644,6 +1715,7 @@ mod tests {
                         .unwrap_or_default();
                     self.input_requests += 1;
                     self.requests.push(events.clone());
+                    self.request_times.push(Instant::now());
                     self.events.extend(events);
                     if let Some((state, at)) = &self.cancel_after_request
                         && self.input_requests == *at
@@ -2493,6 +2565,139 @@ mod tests {
         assert_eq!(qcodes(&channel.requests[2]), ["shift"]);
     }
 
+    /// 长文本（含 Shift 组与末尾独立 Shift up）返回前必须已经过末尾
+    /// 批间边界；接续 Enter 只能以完整 down/up 出现一次，且与前一批有间隔。
+    #[test]
+    fn long_text_terminal_batch_settles_before_follow_up_enter() {
+        let root = std::env::temp_dir().join(format!("taovm-core-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut channel = ScriptedChannel::new(1280, 800);
+        let mut console = core(&root);
+        console.focus_gained();
+        let marker = console.capture(&mut channel).expect("capture").id();
+        let line = "umask 077 && install -d -m 0700 /var/tmp/taovm-tools /var/tmp/taovm-tools/bin /var/tmp/taovm-tools/media";
+        let typed = console
+            .type_text(&mut channel, InputSource::Local, marker, line)
+            .expect("type long line");
+        assert_eq!(typed.strokes, line.chars().count());
+        assert_eq!(
+            channel.requests.last().expect("last text request")[0]["data"]["key"]["data"].as_str(),
+            Some("shift")
+        );
+        let last_text_time = *channel.request_times.last().expect("text time");
+        console
+            .press_key(&mut channel, InputSource::Local, marker, NamedKey::Return)
+            .expect("return");
+        let ret_requests: Vec<_> = channel
+            .requests
+            .iter()
+            .filter(|events| {
+                events
+                    .iter()
+                    .any(|event| event["data"]["key"]["data"] == json!("ret"))
+            })
+            .collect();
+        assert_eq!(
+            ret_requests.len(),
+            1,
+            "trailing Return must be sent exactly once"
+        );
+        assert_eq!(
+            ret_requests[0].len(),
+            2,
+            "Return must stay one complete key group"
+        );
+        assert_eq!(ret_requests[0][0]["data"]["down"], json!(true));
+        assert_eq!(ret_requests[0][1]["data"]["down"], json!(false));
+        let return_time = *channel.request_times.last().expect("return time");
+        assert!(
+            return_time.duration_since(last_text_time) >= Duration::from_millis(4),
+            "final text request must be followed by a settle boundary before Return"
+        );
+    }
+
+    /// 最后一批文本已写出、但在末尾边界等待时被取消：不能回报干净成功，
+    /// 这样调用方不会继续发送 Enter；错误必须是可能已写出的 ambiguous。
+    #[test]
+    fn cancellation_during_terminal_settle_is_ambiguous_not_success() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-core-tailcancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cancel = std::sync::Arc::new(TextCancelState {
+            session: std::sync::atomic::AtomicU64::new(1),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            ai_grant: std::sync::atomic::AtomicU64::new(0),
+            outstanding_local_texts: AtomicUsize::new(0),
+            outstanding_ai_texts: AtomicUsize::new(0),
+        });
+        let mut console = core(&root);
+        console.set_text_cancel_state(cancel.clone());
+        console.focus_gained();
+        let mut channel = ScriptedChannel::new(1280, 800);
+        channel.cancel_after_request = Some((cancel, 2));
+        let marker = console.capture(&mut channel).expect("capture").id();
+        let error = console
+            .type_text(&mut channel, InputSource::Local, marker, "A")
+            .expect_err("cancel after final release");
+        assert_eq!(error.code(), "input_cancelled");
+        assert!(error.is_ambiguous());
+        assert_eq!(
+            channel.requests.len(),
+            2,
+            "one batch plus trailing Shift up"
+        );
+        assert!(
+            channel
+                .events
+                .iter()
+                .all(|event| event["data"]["key"]["data"] != json!("ret")),
+            "a canceled text must never synthesize Enter"
+        );
+    }
+
+    /// 取消发生在独立 Shift up 释放期间：即使原文本结果已是取消，也必须
+    /// 先完成 Shift up 后的批间边界，保留下来的后续 Enter 不能紧贴它发送。
+    #[test]
+    fn canceled_shift_release_settles_before_follow_up_enter() {
+        let root =
+            std::env::temp_dir().join(format!("taovm-core-shiftboundary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cancel = std::sync::Arc::new(TextCancelState {
+            session: std::sync::atomic::AtomicU64::new(1),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            ai_grant: std::sync::atomic::AtomicU64::new(0),
+            outstanding_local_texts: AtomicUsize::new(0),
+            outstanding_ai_texts: AtomicUsize::new(0),
+        });
+        let mut console = core(&root);
+        console.set_text_cancel_state(cancel.clone());
+        console.focus_gained();
+        let mut channel = ScriptedChannel::new(1280, 800);
+        channel.cancel_after_request = Some((cancel, 2));
+        let marker = console.capture(&mut channel).expect("capture").id();
+        let error = console
+            .type_text(&mut channel, InputSource::Local, marker, "A")
+            .expect_err("cancel during Shift release");
+        assert_eq!(error.code(), "input_cancelled");
+        assert!(error.is_ambiguous());
+        assert_eq!(channel.requests.len(), 2, "batch plus Shift up");
+        let release_time = *channel.request_times.last().expect("release time");
+        console
+            .press_key(&mut channel, InputSource::Local, marker, NamedKey::Return)
+            .expect("follow-up Enter");
+        let return_time = *channel.request_times.last().expect("return time");
+        assert!(
+            return_time.duration_since(release_time) >= Duration::from_millis(4),
+            "follow-up Enter must be separated from the standalone Shift up"
+        );
+        assert_eq!(channel.requests.len(), 3);
+        let last: Vec<&str> = channel.requests[2]
+            .iter()
+            .filter_map(|event| event["data"]["key"]["data"].as_str())
+            .collect();
+        assert_eq!(last, vec!["ret", "ret"]);
+    }
+
     /// 本地输入/接管/超时通过取消世代在下一批前结束长文本；已发送部分
     /// 返回 input_cancelled 且 ambiguous=true，不虚报完整输入。
     #[test]
@@ -2503,6 +2708,8 @@ mod tests {
             session: std::sync::atomic::AtomicU64::new(1),
             epoch: std::sync::atomic::AtomicU64::new(0),
             ai_grant: std::sync::atomic::AtomicU64::new(0),
+            outstanding_local_texts: AtomicUsize::new(0),
+            outstanding_ai_texts: AtomicUsize::new(0),
         });
         let mut console = core(&root);
         console.set_text_cancel_state(cancel.clone());
@@ -2556,6 +2763,8 @@ mod tests {
             session: std::sync::atomic::AtomicU64::new(1),
             epoch: std::sync::atomic::AtomicU64::new(5),
             ai_grant: std::sync::atomic::AtomicU64::new(0),
+            outstanding_local_texts: AtomicUsize::new(0),
+            outstanding_ai_texts: AtomicUsize::new(0),
         });
         let mut console = core(&root);
         console.set_text_cancel_state(cancel.clone());
