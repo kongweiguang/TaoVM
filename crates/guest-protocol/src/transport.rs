@@ -79,6 +79,61 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 把超时向上取整到毫秒，避免微小调度抖动导致每块重复 setsockopt。
+///
+/// 套接字超时最终按毫秒粒度生效；若直接使用精确剩余纳秒，正常快路径每次
+/// 都会因几十微秒的 elapsed 变化而重设超时，给每个分块增加系统调用。向上
+/// 取整到毫秒既保证不早于剩余期限醒来，又让相同窗口命中缓存。
+fn ceil_timeout_millis(timeout: Duration) -> Duration {
+    let millis = timeout.as_nanos().div_ceil(1_000_000).max(1);
+    Duration::from_millis(millis.min(u128::from(u64::MAX)) as u64)
+}
+
+/// 计算一次底层阻塞 IO 的可等待时间。
+///
+/// 有端到端 deadline 时取“到 deadline 的剩余时间”与默认 IO 超时的较小值：
+/// 前者防止慢速连续字节或单个 TLS 记录分片拖过总期限，后者保证轮询切片仍
+/// 能按时返回以检查停止/撤销。deadline 已过直接返回 TimedOut，不再进入内核。
+fn bounded_io_wait(deadline: Option<Instant>, fallback: Duration) -> io::Result<Duration> {
+    let wait = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "io deadline expired",
+                ));
+            }
+            remaining.min(fallback)
+        }
+        None => fallback,
+    };
+    Ok(ceil_timeout_millis(wait))
+}
+
+/// 计算一次底层写操作的可等待时间。
+///
+/// 写方向与读方向不同：一次真实 socket 写超时后可能已有部分密文字节进入
+/// 内核，TLS 发送缓冲状态不再确定，不能像读切片那样重试。因此显式写期限
+/// 必须直接作为整帧总期限，不能被心跳轮询切片截短；无显式期限时才使用默认
+/// 写超时。deadline 已过直接返回 TimedOut，不再进入内核。
+fn bounded_write_wait(deadline: Option<Instant>, fallback: Duration) -> io::Result<Duration> {
+    let wait = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "io deadline expired",
+                ));
+            }
+            remaining
+        }
+        None => fallback,
+    };
+    Ok(ceil_timeout_millis(wait))
+}
+
 /// 持久宿主流的已读原始 TLS 记录缓冲。
 ///
 /// 必须按 TLS 记录边界交付给 rustls：直接让 `StreamOwned` 从 TCP 读会一次
@@ -129,6 +184,8 @@ pub(crate) struct PersistentServerStream {
     tcp: Arc<TcpStream>,
     read: Mutex<PersistentReadState>,
     preconnect_idle_timeout: Duration,
+    applied_read_timeout: Mutex<Option<Duration>>,
+    applied_write_timeout: Mutex<Option<Duration>>,
 }
 
 impl PersistentServerStream {
@@ -154,7 +211,39 @@ impl PersistentServerStream {
             tcp: Arc::new(tcp),
             read: Mutex::new(PersistentReadState::default()),
             preconnect_idle_timeout,
+            applied_read_timeout: Mutex::new(None),
+            applied_write_timeout: Mutex::new(None),
         })
+    }
+
+    /// 仅在目标超时变化时设置底层读超时，避免正常分块路径重复系统调用。
+    fn set_read_timeout_cached(&self, timeout: Duration) -> io::Result<()> {
+        let timeout = ceil_timeout_millis(timeout);
+        let mut applied = lock(&self.applied_read_timeout);
+        if *applied == Some(timeout) {
+            return Ok(());
+        }
+        self.tcp.set_read_timeout(Some(timeout))?;
+        *applied = Some(timeout);
+        Ok(())
+    }
+
+    /// 仅在目标超时变化时设置底层写超时，和读方向使用同一缓存口径。
+    fn set_write_timeout_cached(&self, timeout: Duration) -> io::Result<()> {
+        let timeout = ceil_timeout_millis(timeout);
+        let mut applied = lock(&self.applied_write_timeout);
+        if *applied == Some(timeout) {
+            return Ok(());
+        }
+        self.tcp.set_write_timeout(Some(timeout))?;
+        *applied = Some(timeout);
+        Ok(())
+    }
+
+    /// 外部直接改过共享套接字超时后使缓存失效，下一次读写重新应用。
+    fn invalidate_timeout_cache(&self) {
+        *lock(&self.applied_read_timeout) = None;
+        *lock(&self.applied_write_timeout) = None;
     }
 
     /// 判断缓冲开头是否已有一条完整 TLS 记录，返回其外层类型与总长度。
@@ -191,7 +280,7 @@ impl PersistentServerStream {
     /// 每次调用最多完成一次底层 `read` 或跨到一条记录末尾：若一条大记录只读到
     /// 半条就返回 `WouldBlock` 并把原始字节留在 `pending`，让外层可在每个切片
     /// 检查停止标志与总 deadline，避免慢速持续滴水把 worker/stop 无限拖住。
-    fn read_payload(&self, buffer: &mut [u8]) -> io::Result<usize> {
+    fn read_payload(&self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -199,6 +288,7 @@ impl PersistentServerStream {
         if let Some((_, total)) = Self::completed_first_record(&state.pending)? {
             return Ok(Self::deliver_record(&mut state, total, buffer));
         }
+        self.set_read_timeout_cached(timeout)?;
         let mut chunk = [0u8; 4096];
         match (&*self.tcp).read(&mut chunk) {
             Ok(0) => {
@@ -287,11 +377,9 @@ impl PersistentServerStream {
                 .saturating_duration_since(now)
                 .min(PERSISTENT_IDLE_POLL)
                 .max(Duration::from_millis(1));
-            self.tcp
-                .set_read_timeout(Some(slice))
+            self.set_read_timeout_cached(slice)
                 .map_err(ProtocolError::from)?;
-            self.tcp
-                .set_write_timeout(Some(slice))
+            self.set_write_timeout_cached(slice)
                 .map_err(ProtocolError::from)?;
             let mut state = lock(&self.read);
             match Self::completed_first_record(&state.pending) {
@@ -374,60 +462,244 @@ impl PersistentServerStream {
 }
 
 /// 把持久流的 TLS 记录缓冲接到 rustls 的 `StreamOwned`。
+///
+/// 与直连通道共用相同的读/写 deadline 约束：每次底层读写前按操作 deadline
+/// 与默认超时计算可等待量，慢速 TLS 分片无法在 rustls 内部循环中绕过总期限；
+/// 超时仍由共享缓存仅在变化时设置到底层套接字。
 struct PersistentServerSocket {
     stream: Arc<PersistentServerStream>,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
 }
 
 impl Read for PersistentServerSocket {
     /// 每次最多交付一条 TLS 记录负载，防止 rustls 预读下一次会话的记录。
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.read_payload(buffer)
+        let timeout = bounded_io_wait(self.read_deadline, self.read_timeout)?;
+        self.stream.read_payload(buffer, timeout)
     }
 }
 
 impl Write for PersistentServerSocket {
     /// 写方向直接落到同一条持久 TCP 流，握手与会话数据共用该连接。
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let timeout = bounded_write_wait(self.write_deadline, self.write_timeout)?;
+        self.stream.set_write_timeout_cached(timeout)?;
         let mut tcp = self.stream.tcp.as_ref();
         tcp.write(buffer)
     }
 
     /// 刷新持久 TCP 流；TLS 记录已在 `write` 前由 rustls 组装完成。
     fn flush(&mut self) -> io::Result<()> {
+        let _ = bounded_write_wait(self.write_deadline, self.write_timeout)?;
         let mut tcp = self.stream.tcp.as_ref();
         tcp.flush()
     }
 }
 
+/// 直接 TCP/TLS 通道底层的可截止 I/O 包装。
+///
+/// 为什么必须在 socket 层而不是外层循环限制：rustls `Stream::prepare_read`
+/// 会在一次 `read` 内循环调用 `complete_io`，单个 TLS 记录被 TCP 慢速拆片时，
+/// 外层 deadline 拿不到控制权。这里每次真实 `read`/`write` 都按操作 deadline
+/// 重新计算剩余等待；同时缓存已设置的超时，正常 16 KiB 分块快路径不会因为
+/// 微秒级剩余差异而重复 setsockopt。
+struct BoundedTcpStream {
+    tcp: TcpStream,
+    default_read_timeout: Duration,
+    default_write_timeout: Duration,
+    applied_read_timeout: Option<Duration>,
+    applied_write_timeout: Option<Duration>,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
+}
+
+impl BoundedTcpStream {
+    /// 包装已连接的 TCP，并初始化默认读写超时与已应用缓存。
+    fn new(tcp: TcpStream, read_timeout: Duration, write_timeout: Duration) -> io::Result<Self> {
+        let applied_read = ceil_timeout_millis(read_timeout);
+        let applied_write = ceil_timeout_millis(write_timeout);
+        tcp.set_read_timeout(Some(applied_read))?;
+        tcp.set_write_timeout(Some(applied_write))?;
+        Ok(Self {
+            tcp,
+            default_read_timeout: read_timeout,
+            default_write_timeout: write_timeout,
+            applied_read_timeout: Some(applied_read),
+            applied_write_timeout: Some(applied_write),
+            read_deadline: None,
+            write_deadline: None,
+        })
+    }
+
+    /// 更新默认读超时（仅记录，下一次读时按需应用到底层套接字）。
+    fn set_default_read_timeout(&mut self, timeout: Duration) {
+        self.default_read_timeout = timeout;
+    }
+
+    /// 更新默认写超时（仅记录，下一次写时按需应用到底层套接字）。
+    fn set_default_write_timeout(&mut self, timeout: Duration) {
+        self.default_write_timeout = timeout;
+    }
+
+    /// 设置/清除当前顶层读操作的端到端 deadline。
+    fn set_read_deadline(&mut self, deadline: Option<Instant>) {
+        self.read_deadline = deadline;
+    }
+
+    /// 设置/清除当前顶层写操作的端到端 deadline。
+    fn set_write_deadline(&mut self, deadline: Option<Instant>) {
+        self.write_deadline = deadline;
+    }
+
+    /// 仅在超时变化时设置底层读超时，避免正常分块重复系统调用。
+    fn apply_read_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        let timeout = ceil_timeout_millis(timeout);
+        if self.applied_read_timeout == Some(timeout) {
+            return Ok(());
+        }
+        self.tcp.set_read_timeout(Some(timeout))?;
+        self.applied_read_timeout = Some(timeout);
+        Ok(())
+    }
+
+    /// 仅在超时变化时设置底层写超时。
+    fn apply_write_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        let timeout = ceil_timeout_millis(timeout);
+        if self.applied_write_timeout == Some(timeout) {
+            return Ok(());
+        }
+        self.tcp.set_write_timeout(Some(timeout))?;
+        self.applied_write_timeout = Some(timeout);
+        Ok(())
+    }
+
+    /// 返回底层套接字引用，仅供关闭/拒绝收尾等不解析 TLS 的路径使用。
+    fn socket(&self) -> &TcpStream {
+        &self.tcp
+    }
+
+    /// 在可取消发送期间切换非阻塞模式；切换只影响就绪行为，不改变套接字超时值。
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        self.tcp.set_nonblocking(nonblocking)
+    }
+
+    /// 标记外部直接修改过 socket 超时，使下一次读写重新应用缓存值。
+    fn invalidate_timeout_cache(&mut self) {
+        self.applied_read_timeout = None;
+        self.applied_write_timeout = None;
+    }
+}
+
+impl Read for BoundedTcpStream {
+    /// 按当前操作 deadline 限制每次真实读取，供 rustls 内部循环检查。
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let timeout = bounded_io_wait(self.read_deadline, self.default_read_timeout)?;
+        self.apply_read_timeout(timeout)?;
+        self.tcp.read(buffer)
+    }
+}
+
+impl Write for BoundedTcpStream {
+    /// 按当前操作 deadline 限制每次真实写入，避免写方向被慢速对端拖住。
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let timeout = bounded_write_wait(self.write_deadline, self.default_write_timeout)?;
+        self.apply_write_timeout(timeout)?;
+        self.tcp.write(buffer)
+    }
+
+    /// 刷新底层 TCP 流前同样检查写 deadline。
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = bounded_write_wait(self.write_deadline, self.default_write_timeout)?;
+        self.tcp.flush()
+    }
+}
+
 /// TLS 通道，按方向持有对应的 rustls 状态机。
 enum TlsStream {
-    Client(StreamOwned<ClientConnection, TcpStream>),
-    Server(StreamOwned<ServerConnection, TcpStream>),
+    Client(StreamOwned<ClientConnection, BoundedTcpStream>),
+    Server(StreamOwned<ServerConnection, BoundedTcpStream>),
     PersistentServer(StreamOwned<ServerConnection, PersistentServerSocket>),
 }
 
 impl TlsStream {
-    /// 返回底层套接字，用于设置超时与关闭。
+    /// 返回底层套接字，用于关闭与拒绝收尾。
     fn socket(&self) -> &TcpStream {
         match self {
-            Self::Client(stream) => &stream.sock,
-            Self::Server(stream) => &stream.sock,
+            Self::Client(stream) => stream.sock.socket(),
+            Self::Server(stream) => stream.sock.socket(),
             Self::PersistentServer(stream) => stream.sock.stream.tcp.as_ref(),
         }
     }
 
-    /// 设置读超时；帧读取依赖它把无限阻塞变成可判定的超时。
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> ProtocolResult<()> {
-        self.socket()
-            .set_read_timeout(timeout)
-            .map_err(ProtocolError::from)
+    /// 更新默认读超时；直连包装器在下次真实读取时才应用，避免无 I/O 时
+    /// 也为每个设置调用 setsockopt。
+    fn set_read_timeout(&mut self, timeout: Duration) {
+        match self {
+            Self::Client(stream) => stream.sock.set_default_read_timeout(timeout),
+            Self::Server(stream) => stream.sock.set_default_read_timeout(timeout),
+            Self::PersistentServer(stream) => stream.sock.read_timeout = timeout,
+        }
     }
 
-    /// 设置写超时，避免对端停止读取时发送线程永久挂起。
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> ProtocolResult<()> {
-        self.socket()
-            .set_write_timeout(timeout)
-            .map_err(ProtocolError::from)
+    /// 更新默认写超时；与读方向保持同一延迟应用缓存口径。
+    fn set_write_timeout(&mut self, timeout: Duration) {
+        match self {
+            Self::Client(stream) => stream.sock.set_default_write_timeout(timeout),
+            Self::Server(stream) => stream.sock.set_default_write_timeout(timeout),
+            Self::PersistentServer(stream) => stream.sock.write_timeout = timeout,
+        }
+    }
+
+    /// 设置/清除当前顶层读操作 deadline，底层每次真实读取都会重查。
+    fn set_read_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Client(stream) => stream.sock.set_read_deadline(deadline),
+            Self::Server(stream) => stream.sock.set_read_deadline(deadline),
+            Self::PersistentServer(stream) => stream.sock.read_deadline = deadline,
+        }
+    }
+
+    /// 设置/清除当前顶层写操作 deadline，底层每次真实写入都会重查。
+    fn set_write_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Client(stream) => stream.sock.set_write_deadline(deadline),
+            Self::Server(stream) => stream.sock.set_write_deadline(deadline),
+            Self::PersistentServer(stream) => stream.sock.write_deadline = deadline,
+        }
+    }
+
+    /// 外部直接改过底层套接字超时后清空缓存，避免下次误以为仍生效。
+    fn invalidate_timeout_cache(&mut self) {
+        match self {
+            Self::Client(stream) => stream.sock.invalidate_timeout_cache(),
+            Self::Server(stream) => stream.sock.invalidate_timeout_cache(),
+            Self::PersistentServer(stream) => stream.sock.stream.invalidate_timeout_cache(),
+        }
+    }
+
+    /// 在可取消发送期间切换底层 TCP 的非阻塞模式。
+    ///
+    /// 非阻塞写返回 `WouldBlock` 时内核未接收新密文字节，rustls 的待写游标也
+    /// 未前进，因此可以安全检查取消条件后继续驱动；阻塞写超时则可能已写入
+    /// 部分字节，不能重试。
+    fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Client(stream) => stream.sock.set_nonblocking(nonblocking),
+            Self::Server(stream) => stream.sock.set_nonblocking(nonblocking),
+            Self::PersistentServer(stream) => stream.sock.stream.tcp.set_nonblocking(nonblocking),
+        }
+    }
+
+    /// 是否仍有已加密但尚未交给套接字的 TLS 输出。
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Client(stream) => stream.conn.wants_write(),
+            Self::Server(stream) => stream.conn.wants_write(),
+            Self::PersistentServer(stream) => stream.conn.wants_write(),
+        }
     }
 
     /// 完成握手直到状态机不再需要 IO。
@@ -536,12 +808,12 @@ impl TlsStream {
             Self::Client(stream) => {
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
-                let _ = stream.sock.shutdown(Shutdown::Write);
+                let _ = stream.sock.socket().shutdown(Shutdown::Write);
             }
             Self::Server(stream) => {
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
-                let _ = stream.sock.shutdown(Shutdown::Write);
+                let _ = stream.sock.socket().shutdown(Shutdown::Write);
             }
             Self::PersistentServer(_) => {}
         }
@@ -558,33 +830,42 @@ impl TlsStream {
     /// 的剩余量设置超时，整体耗时才真的有上界；被信号打断（`Interrupted`）时
     /// 同样回到循环顶部重新核对剩余时间。遇到 EOF、超时或任何错误都立即停止
     /// 等待，避免对端用不结束的数据流拖住拒绝路径。
-    fn discard_inbound(&self, limit: usize) {
-        let mut socket = self.socket();
+    fn discard_inbound(&mut self, limit: usize) {
         let deadline = Instant::now() + REJECTION_DRAIN_DEADLINE;
         let mut scratch = [0u8; 4096];
         let mut discarded = 0usize;
-        while discarded < limit {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            // 套接字读超时按毫秒计且 0 表示“无限等待”；不足 1ms 的剩余量必须
-            // 抬到 1ms，否则尾段会被截断成没有上界。
-            let slice = remaining.max(Duration::from_millis(1));
-            if socket.set_read_timeout(Some(slice)).is_err() {
-                break;
-            }
-            match socket.read(&mut scratch) {
-                Ok(0) => break,
-                Ok(read) => discarded = discarded.saturating_add(read),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+        {
+            let mut socket = self.socket();
+            while discarded < limit {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                // 套接字读超时按毫秒计且 0 表示“无限等待”；不足 1ms 的剩余量必须
+                // 抬到 1ms，否则尾段会被截断成没有上界。
+                let slice = ceil_timeout_millis(remaining);
+                if socket.set_read_timeout(Some(slice)).is_err() {
+                    break;
+                }
+                match socket.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(read) => discarded = discarded.saturating_add(read),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
             }
         }
+        self.invalidate_timeout_cache();
     }
 
     /// 关闭套接字；调用前必须已写完并排空入站字节。
     fn close_socket(&self) {
+        let _ = self.socket().shutdown(Shutdown::Both);
+    }
+
+    /// 传输进入不确定状态后的硬中止：不发 close_notify、不 flush 任何已排队
+    /// TLS 密文（其中可能含已超时的半帧请求），只关闭底层套接字。
+    fn abort(&mut self) {
         let _ = self.socket().shutdown(Shutdown::Both);
     }
 
@@ -597,12 +878,12 @@ impl TlsStream {
             Self::Client(stream) => {
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
-                let _ = stream.sock.shutdown(Shutdown::Both);
+                let _ = stream.sock.socket().shutdown(Shutdown::Both);
             }
             Self::Server(stream) => {
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
-                let _ = stream.sock.shutdown(Shutdown::Both);
+                let _ = stream.sock.socket().shutdown(Shutdown::Both);
             }
             Self::PersistentServer(_) => {}
         }
@@ -645,6 +926,9 @@ pub(crate) struct TlsChannel {
     stream: TlsStream,
     io_timeout: Duration,
     rx_buffer: Vec<u8>,
+    /// 真实发送失败后传输状态不再确定：必须禁用整条通道，禁止继续读写或
+    /// 在关闭时 flush残留 TLS 缓冲。
+    transport_failed: bool,
 }
 
 impl TlsChannel {
@@ -660,11 +944,9 @@ impl TlsChannel {
         io_timeout: Duration,
     ) -> ProtocolResult<Self> {
         // 监听得来的套接字在 Windows 上可能继承非阻塞模式；complete_io 依赖
-        // 阻塞读才能等齐 TLS 1.3 的后续 flight，因此显式恢复阻塞并设超时。
+        // 阻塞读才能等齐 TLS 1.3 的后续 flight，因此显式恢复阻塞并设初始超时。
         tcp.set_nonblocking(false).map_err(ProtocolError::from)?;
-        tcp.set_read_timeout(Some(handshake_timeout))
-            .map_err(ProtocolError::from)?;
-        tcp.set_write_timeout(Some(handshake_timeout))
+        let socket = BoundedTcpStream::new(tcp, handshake_timeout, handshake_timeout)
             .map_err(ProtocolError::from)?;
         let connection =
             ClientConnection::new(config, server_name).map_err(|error| ProtocolError::Tls {
@@ -672,11 +954,12 @@ impl TlsChannel {
                 detail: error.to_string(),
             })?;
         let mut channel = Self {
-            stream: TlsStream::Client(StreamOwned::new(connection, tcp)),
+            stream: TlsStream::Client(StreamOwned::new(connection, socket)),
             io_timeout,
             rx_buffer: Vec::new(),
+            transport_failed: false,
         };
-        channel.finish_handshake()?;
+        channel.finish_handshake(handshake_timeout)?;
         Ok(channel)
     }
 
@@ -688,20 +971,19 @@ impl TlsChannel {
         io_timeout: Duration,
     ) -> ProtocolResult<Self> {
         tcp.set_nonblocking(false).map_err(ProtocolError::from)?;
-        tcp.set_read_timeout(Some(handshake_timeout))
-            .map_err(ProtocolError::from)?;
-        tcp.set_write_timeout(Some(handshake_timeout))
+        let socket = BoundedTcpStream::new(tcp, handshake_timeout, handshake_timeout)
             .map_err(ProtocolError::from)?;
         let connection = ServerConnection::new(config).map_err(|error| ProtocolError::Tls {
             stage: "server-init",
             detail: error.to_string(),
         })?;
         let mut channel = Self {
-            stream: TlsStream::Server(StreamOwned::new(connection, tcp)),
+            stream: TlsStream::Server(StreamOwned::new(connection, socket)),
             io_timeout,
             rx_buffer: Vec::new(),
+            transport_failed: false,
         };
-        channel.finish_handshake()?;
+        channel.finish_handshake(handshake_timeout)?;
         Ok(channel)
     }
 
@@ -725,21 +1007,35 @@ impl TlsChannel {
         let mut channel = Self {
             stream: TlsStream::PersistentServer(StreamOwned::new(
                 connection,
-                PersistentServerSocket { stream },
+                PersistentServerSocket {
+                    stream,
+                    read_timeout: io_timeout,
+                    write_timeout: io_timeout,
+                    read_deadline: None,
+                    write_deadline: None,
+                },
             )),
             io_timeout,
             rx_buffer: Vec::new(),
+            transport_failed: false,
         };
         channel.finish_handshake_persistent(stop, handshake_deadline)?;
         Ok(channel)
     }
 
-    /// 完成握手并验证 ALPN。
+    /// 完成握手并验证 ALPN；直接握手同样受总 handshake_timeout 约束。
     ///
-    /// ALPN 不一致说明对端不是同一条协作通道（例如普通 HTTPS），即使证书
-    /// 有效也不能继续，否则后续帧语义没有保证。
-    fn finish_handshake(&mut self) -> ProtocolResult<()> {
-        self.stream.complete_handshake()?;
+    /// 为什么在顶层设置操作 deadline：rustls 握手 `complete_io` 内部会反复
+    /// 读写 socket，单靠单次 socket 超时无法限制整个握手，慢速 TLS 分片会
+    /// 延迟用户取消/认证失败收敛。
+    fn finish_handshake(&mut self, timeout: Duration) -> ProtocolResult<()> {
+        let deadline = Instant::now() + timeout;
+        self.stream.set_read_deadline(Some(deadline));
+        self.stream.set_write_deadline(Some(deadline));
+        let result = self.stream.complete_handshake();
+        self.stream.set_read_deadline(None);
+        self.stream.set_write_deadline(None);
+        result?;
         self.verify_handshake_complete()
     }
 
@@ -753,36 +1049,47 @@ impl TlsChannel {
         stop: &AtomicBool,
         handshake_deadline: Instant,
     ) -> ProtocolResult<()> {
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
-            }
-            let now = Instant::now();
-            if now >= handshake_deadline {
-                return Err(ProtocolError::Timeout { stage: "handshake" });
-            }
-            let slice = handshake_deadline
-                .saturating_duration_since(now)
-                .min(PERSISTENT_IDLE_POLL)
-                .max(Duration::from_millis(1));
-            self.stream.set_read_timeout(Some(slice))?;
-            self.stream.set_write_timeout(Some(slice))?;
-            match self.stream.complete_handshake_once() {
-                Ok(()) => break,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
+        self.stream.set_read_deadline(Some(handshake_deadline));
+        self.stream.set_write_deadline(None);
+        let outcome = (|| -> ProtocolResult<()> {
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
                 }
-                Err(error) => return Err(map_handshake_error(&error)),
+                let now = Instant::now();
+                if now >= handshake_deadline {
+                    return Err(ProtocolError::Timeout { stage: "handshake" });
+                }
+                let slice = handshake_deadline
+                    .saturating_duration_since(now)
+                    .min(PERSISTENT_IDLE_POLL)
+                    .max(Duration::from_millis(1));
+                // 持久握手仍需在一个短切片内返回以检查 stop；写失败会污染
+                // 传输状态，因此这里把写 deadline 也截到 slice，而不是等待
+                // 整个握手总期限。
+                self.stream.set_write_deadline(Some(now + slice));
+                self.stream.set_read_timeout(slice);
+                self.stream.set_write_timeout(slice);
+                match self.stream.complete_handshake_once() {
+                    Ok(()) => break,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(map_handshake_error(&error)),
+                }
             }
-        }
-        self.verify_handshake_complete()
+            self.verify_handshake_complete()
+        })();
+        self.stream.set_read_deadline(None);
+        self.stream.set_write_deadline(None);
+        outcome
     }
 
     /// 校验握手已结束且 ALPN 与协作通道一致，再恢复会话 IO 超时。
@@ -803,10 +1110,10 @@ impl TlsChannel {
         Ok(())
     }
 
-    /// 设置会话期读写超时。
+    /// 设置会话期默认读写超时；底部包装器只在超时变化时应用系统调用。
     pub(crate) fn set_io_timeout(&mut self, timeout: Duration) -> ProtocolResult<()> {
-        self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.set_write_timeout(Some(timeout))?;
+        self.stream.set_read_timeout(timeout);
+        self.stream.set_write_timeout(timeout);
         self.io_timeout = timeout;
         Ok(())
     }
@@ -846,18 +1153,304 @@ impl TlsChannel {
             ))
     }
 
-    /// 发送一帧。
-    pub(crate) fn send<T: Serialize>(&mut self, frame: &T) -> ProtocolResult<()> {
-        write_frame(&mut self.stream, frame)
+    /// 通道是否因真实发送失败而进入不可复用状态。
+    pub(crate) fn is_transport_failed(&self) -> bool {
+        self.transport_failed
     }
 
-    /// 接收一帧。
+    /// 拒绝在发送失败后的不确定传输上继续收发。
+    fn ensure_usable(&self) -> ProtocolResult<()> {
+        if self.transport_failed {
+            Err(ProtocolError::ProtocolViolation {
+                reason: "transport failed after send error; reconnect required",
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 真实写失败后的统一隔离：标记通道 poison、清掉读缓冲和期限，并直接
+    /// 中止底层套接字。不发送 close_notify、不 flush rustls 中可能残留的
+    /// 旧请求密文，防止后续清理或析构把半帧请求补发出去。
+    fn poison_transport(&mut self) {
+        self.transport_failed = true;
+        self.rx_buffer.clear();
+        self.stream.set_write_deadline(None);
+        self.stream.set_read_deadline(None);
+        self.stream.abort();
+    }
+
+    /// 发送一帧；整帧写操作受当前默认 io_timeout 的端到端 deadline 约束。
+    ///
+    /// 底层包装器在每次真实写后重查 deadline，慢速/不读对端不能通过多次部分
+    /// 写延长阻塞；正常分块命中超时缓存，不增加额外 setsockopt。
+    pub(crate) fn send<T: Serialize>(&mut self, frame: &T) -> ProtocolResult<()> {
+        let deadline = Instant::now() + self.io_timeout;
+        self.send_until(frame, deadline)
+    }
+
+    /// 在显式端到端 deadline 内发送一帧。
+    ///
+    /// 本地序列化/帧大小预检必须先于任何流写入完成：这类错误不改变传输状态，
+    /// 调用方仍可继续使用会话。只有真正开始写流后的任何超时或 IO/TLS 错误
+    /// 才使传输进入不确定状态，由 `poison_transport` 统一结束并禁用通道。
+    pub(crate) fn send_until<T: Serialize>(
+        &mut self,
+        frame: &T,
+        deadline: Instant,
+    ) -> ProtocolResult<()> {
+        self.ensure_usable()?;
+        let wire = encode_frame(frame)?;
+        self.stream.set_write_deadline(Some(deadline));
+        let outcome = write_encoded_frame(&mut self.stream, &wire);
+        self.stream.set_write_deadline(None);
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.poison_transport();
+                Err(error)
+            }
+        }
+    }
+
+    /// 在显式端到端期限内发送一帧，并在写就绪等待期间检查取消条件。
+    ///
+    /// 宿主活动会话的回复发送总期限是心跳总期限（可能达数百秒），但 stop 与
+    /// 撤销仍必须在短切片内生效。不能采用阻塞写超时切片重试：阻塞写超时可能
+    /// 已有部分密文字节进入内核，无法判断 rustls 待写缓冲是否能安全重试。这里
+    /// 在编码完成后把底层 socket 切到非阻塞：`WouldBlock` 只表示本次调用未接收
+    /// 任何新密文字节，rustls 游标未前进，可在检查取消/期限后安全继续驱动；
+    /// 取消、期限到期或真实 IO/TLS 错误仍统一 poison + abort，不 flush 残留帧。
+    pub(crate) fn send_until_cancellable<T, F>(
+        &mut self,
+        frame: &T,
+        deadline: Instant,
+        mut cancel: F,
+    ) -> ProtocolResult<()>
+    where
+        T: Serialize,
+        F: FnMut() -> Option<CloseReason>,
+    {
+        self.ensure_usable()?;
+        let wire = encode_frame(frame)?;
+        // 尚未触碰传输层就已满足取消条件：保持通道完好，交给宿主正常关闭。
+        if let Some(reason) = cancel() {
+            return Err(ProtocolError::Closed(reason));
+        }
+        self.stream
+            .set_nonblocking(true)
+            .map_err(ProtocolError::from)?;
+        self.stream.set_write_deadline(Some(deadline));
+        let outcome = (|| -> ProtocolResult<()> {
+            let mut offset = 0usize;
+            loop {
+                if let Some(reason) = cancel() {
+                    return Err(ProtocolError::Closed(reason));
+                }
+                if Instant::now() >= deadline {
+                    return Err(ProtocolError::Timeout { stage: "frame" });
+                }
+                let mut progressed = false;
+                if offset < wire.len() {
+                    match self.stream.write(&wire[offset..]) {
+                        Ok(0) => {}
+                        Ok(written) => {
+                            offset += written;
+                            progressed = true;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            progressed = true;
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if Instant::now() >= deadline {
+                                return Err(ProtocolError::Timeout { stage: "frame" });
+                            }
+                        }
+                        Err(error) => return Err(map_frame_io(error)),
+                    }
+                }
+                match self.stream.flush() {
+                    Ok(()) => {
+                        progressed = true;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        progressed = true;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if Instant::now() >= deadline {
+                            return Err(ProtocolError::Timeout { stage: "frame" });
+                        }
+                    }
+                    Err(error) => return Err(map_frame_io(error)),
+                }
+                if offset == wire.len() && !self.stream.wants_write() {
+                    return Ok(());
+                }
+                if !progressed {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ProtocolError::Timeout { stage: "frame" });
+                    }
+                    std::thread::sleep(
+                        remaining
+                            .min(Duration::from_millis(10))
+                            .max(Duration::from_millis(1)),
+                    );
+                }
+            }
+        })();
+        self.stream.set_write_deadline(None);
+        match outcome {
+            Ok(()) => {
+                if let Err(error) = self.stream.set_nonblocking(false) {
+                    self.poison_transport();
+                    return Err(ProtocolError::from(error));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                // 先尽力恢复阻塞模式再硬中止，避免持久共享流在异常退出后
+                // 仍残留非阻塞状态；恢复失败也不影响随后 abort 隔离。
+                let _ = self.stream.set_nonblocking(false);
+                self.poison_transport();
+                Err(error)
+            }
+        }
+    }
+
+    /// 接收一帧；整帧读取受当前默认 io_timeout 的端到端 deadline 约束。
     pub(crate) fn recv<T: DeserializeOwned>(&mut self) -> ProtocolResult<T> {
-        read_frame_buffered(&mut self.stream, &mut self.rx_buffer)
+        self.ensure_usable()?;
+        let deadline = Instant::now() + self.io_timeout;
+        self.stream.set_read_deadline(Some(deadline));
+        let outcome = read_frame_buffered(&mut self.stream, &mut self.rx_buffer);
+        self.stream.set_read_deadline(None);
+        outcome
+    }
+
+    /// 在端到端 deadline 内接收一个完整帧；IO 层每次真实读写都检查期限。
+    ///
+    /// 为什么不能只靠调用方在每次 `recv()` 之间检查：rustls `Stream::prepare_read`
+    /// 会在一次 `read` 内循环 `complete_io`，单个 TLS 记录被慢速 TCP 分片时外层
+    /// 拿不到控制权。这里给顶层 `stream.read` 设置总 deadline，底层包装器每次
+    /// socket 读取都按剩余期限收紧等待；外侧循环只负责切片超时后继续等待和
+    /// 解析缓冲帧，截止后尚未解析的字节留在缓冲区，由上层按会话失败处理。
+    pub(crate) fn recv_until<T: DeserializeOwned>(
+        &mut self,
+        deadline: Instant,
+    ) -> ProtocolResult<T> {
+        self.ensure_usable()?;
+        let outcome = (|| -> ProtocolResult<T> {
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ProtocolError::Timeout { stage: "frame" });
+                }
+                if let Some(frame) = take_frame(&mut self.rx_buffer)? {
+                    if Instant::now() >= deadline {
+                        return Err(ProtocolError::Timeout { stage: "frame" });
+                    }
+                    return Ok(frame);
+                }
+                self.stream.set_read_deadline(Some(deadline));
+                let mut chunk = [0u8; 4096];
+                let read_result = self.stream.read(&mut chunk);
+                self.stream.set_read_deadline(None);
+                match read_result {
+                    Ok(0) => return Err(ProtocolError::PeerClosed),
+                    Ok(read) => self.rx_buffer.extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(map_frame_io(error)),
+                }
+            }
+        })();
+        self.stream.set_read_deadline(None);
+        outcome
+    }
+
+    /// 做一次有界读取尝试，供需要在切片间检查 stop/撤销等状态的宿主循环使用。
+    ///
+    /// 返回 `Ok(Some(frame))` 表示组成完整帧，`Ok(None)` 表示等待切片到期或
+    /// 只读入部分字节（`rx_buffer` 保留）；底层包装器把本次等待限制在 wait，
+    /// 慢速 TLS 分片也不能占用超过该切片，调用方每次都能及时检查停止/撤销与
+    /// 总 deadline。
+    pub(crate) fn recv_step<T: DeserializeOwned>(
+        &mut self,
+        wait: Duration,
+    ) -> ProtocolResult<Option<T>> {
+        self.ensure_usable()?;
+        if let Some(frame) = take_frame(&mut self.rx_buffer)? {
+            return Ok(Some(frame));
+        }
+        let deadline = Instant::now() + wait;
+        self.stream.set_read_deadline(Some(deadline));
+        let mut chunk = [0u8; 4096];
+        let read_result = self.stream.read(&mut chunk);
+        self.stream.set_read_deadline(None);
+        match read_result {
+            Ok(0) => Err(ProtocolError::PeerClosed),
+            Ok(read) => {
+                self.rx_buffer.extend_from_slice(&chunk[..read]);
+                Ok(take_frame(&mut self.rx_buffer)?)
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    || matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(map_frame_io(error)),
+        }
+    }
+
+    /// 是否已有读入但尚未组成完整帧的部分字节。
+    ///
+    /// 读超时切片只返回 `Timeout` 并保留 `rx_buffer`；调用方用它区分纯空闲
+    /// 到期与已收到半帧的到期，不能丢弃部分读或从新的长度字段重新解析。
+    pub(crate) fn has_partial_frame(&self) -> bool {
+        !self.rx_buffer.is_empty()
+    }
+
+    /// 测试专用：把原始明文字节直接写入 TLS 流。
+    ///
+    /// 用于真实 TLS 夹具构造半帧、延迟补全与畸形帧；不改变线上格式，也
+    /// 不暴露到非测试构建。
+    #[cfg(test)]
+    pub(crate) fn write_plaintext_for_test(&mut self, bytes: &[u8]) -> ProtocolResult<()> {
+        self.stream.write_all(bytes).map_err(map_frame_io)?;
+        self.stream.flush().map_err(map_frame_io)
     }
 
     /// 尽力关闭 TLS 与会话。
+    ///
+    /// 发送失败后通道已 poison，只能硬中止；正常关闭仍发送 close_notify
+    /// 并刷新（只可能在所有帧发送成功后调用）。
     pub(crate) fn shutdown(&mut self) {
+        if self.transport_failed {
+            self.stream.abort();
+            return;
+        }
         self.stream.shutdown();
     }
 
@@ -867,6 +1460,10 @@ impl TlsChannel {
     /// 不读空/关闭共享 TCP：旧会话的入站残余记录由下一次会话前的重同步跳过，
     /// 下一次来宾连接可以继续使用同一 chardev；异常传输失败则由上层关闭 TCP。
     pub(crate) fn close_after_rejection(&mut self) {
+        if self.transport_failed {
+            self.stream.abort();
+            return;
+        }
         match &mut self.stream {
             TlsStream::PersistentServer(_) => {}
             TlsStream::Client(_) | TlsStream::Server(_) => {
@@ -874,6 +1471,16 @@ impl TlsChannel {
                 self.stream.discard_inbound(REJECTION_DRAIN_LIMIT);
                 self.stream.close_socket();
             }
+        }
+    }
+}
+
+impl Drop for TlsChannel {
+    /// 析构兜底：poison 后绝不能再由 Drop 触发 TLS 冲洗或 close_notify；
+    /// 正常通道的关闭语义仍由调用方显式 shutdown 决定。
+    fn drop(&mut self) {
+        if self.transport_failed {
+            self.stream.abort();
         }
     }
 }
@@ -908,10 +1515,12 @@ fn map_handshake_error(error: &io::Error) -> ProtocolError {
     }
 }
 
-/// 写入带长度前缀的帧。
+/// 把帧编码成完整线上字节（长度前缀 + JSON）并完成所有本地预检。
 ///
-/// 先完整序列化再写长度，避免超限请求在写出部分字节后才发现必须中止。
-pub(crate) fn write_frame<W: Write, T: Serialize>(writer: &mut W, frame: &T) -> ProtocolResult<()> {
+/// 为什么将编码与写流分开：序列化失败、空负载与单帧超限都属于本地确定性
+/// 错误，尚未触碰传输层，调用方不能因此结束会话；只有写入已编码字节后的
+/// 任何 IO/TLS 错误才会使传输状态不确定。
+fn encode_frame<T: Serialize>(frame: &T) -> ProtocolResult<Vec<u8>> {
     let payload = serde_json::to_vec(frame).map_err(|_| ProtocolError::FrameInvalid {
         reason: "serialization failed",
     })?;
@@ -930,12 +1539,26 @@ pub(crate) fn write_frame<W: Write, T: Serialize>(writer: &mut W, frame: &T) -> 
         size: payload.len(),
         limit: MAX_FRAME_BYTES,
     })?;
-    writer
-        .write_all(&length.to_be_bytes())
-        .map_err(map_frame_io)?;
-    writer.write_all(&payload).map_err(map_frame_io)?;
+    let mut wire = Vec::with_capacity(LENGTH_PREFIX + payload.len());
+    wire.extend_from_slice(&length.to_be_bytes());
+    wire.extend_from_slice(&payload);
+    Ok(wire)
+}
+
+/// 把已编码帧写入底层并刷新；这里只可能产生真实传输错误。
+fn write_encoded_frame<W: Write>(writer: &mut W, wire: &[u8]) -> ProtocolResult<()> {
+    writer.write_all(wire).map_err(map_frame_io)?;
     writer.flush().map_err(map_frame_io)?;
     Ok(())
+}
+
+/// 写入带长度前缀的帧；测试夹具与原始字节写入路径使用。
+///
+/// 先完整编码并预检，再开始写流，避免超限请求在写出部分字节后才发现必须中止。
+#[cfg(test)]
+pub(crate) fn write_frame<W: Write, T: Serialize>(writer: &mut W, frame: &T) -> ProtocolResult<()> {
+    let wire = encode_frame(frame)?;
+    write_encoded_frame(writer, &wire)
 }
 
 /// 读取带长度前缀的帧，并在分配前检查上限。
@@ -990,6 +1613,147 @@ fn take_frame<T: DeserializeOwned>(buffer: &mut Vec<u8>) -> ProtocolResult<Optio
         .map_err(|_| ProtocolError::FrameInvalid {
             reason: "payload is not valid JSON for this message",
         })
+}
+
+/// 测试专用 TCP 字节代理：用于在真实 TLS 之外构造“单个 TLS 记录被 TCP
+/// 慢速拆片”的夹具，不改变 TLS 认证或线上协议。
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(crate) mod test_net {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    /// 单向转发循环：未启用滴灌时整段转发，启用后逐字节写出并延迟，
+    /// 模拟同一 TLS 记录在 TCP 层被持续缓慢送达；stop 置位后在读超时内退出。
+    fn forward(
+        mut source: TcpStream,
+        mut destination: TcpStream,
+        drip: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let _ = source.set_read_timeout(Some(Duration::from_millis(20)));
+        let mut buffer = [0u8; 4096];
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match source.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if drip.load(Ordering::Relaxed) {
+                        for byte in &buffer[..read] {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if destination.write_all(&[*byte]).is_err() {
+                                return;
+                            }
+                            let _ = destination.flush();
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    } else if destination.write_all(&buffer[..read]).is_err() {
+                        return;
+                    } else {
+                        let _ = destination.flush();
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// 单连接 TCP 代理；可按方向启用逐字节 20ms 滴灌并保持真实 TLS 端到端。
+    pub(crate) struct DripProxy {
+        /// 监听地址，客户端应连接这里。
+        pub(crate) addr: SocketAddr,
+        drip_to_server: Arc<AtomicBool>,
+        drip_to_client: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl DripProxy {
+        /// 启动代理并连接到目标地址；接受第一条连接后转发双向字节。
+        pub(crate) fn start(target: SocketAddr) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let drip_to_server = Arc::new(AtomicBool::new(false));
+            let drip_to_client = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let up_drip = Arc::clone(&drip_to_server);
+            let down_drip = Arc::clone(&drip_to_client);
+            let join = thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let pair = loop {
+                    if thread_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((client, _peer)) => {
+                            let server = TcpStream::connect(target).unwrap();
+                            break (client, server);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "proxy accept timeout");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("proxy accept failed: {error}"),
+                    }
+                };
+                let (client, server) = pair;
+                let client_read = client.try_clone().unwrap();
+                let client_write = client.try_clone().unwrap();
+                let server_read = server.try_clone().unwrap();
+                let server_write = server.try_clone().unwrap();
+                let up_stop = Arc::clone(&thread_stop);
+                let down_stop = Arc::clone(&thread_stop);
+                let up = thread::spawn(move || {
+                    forward(client_read, server_write, up_drip, up_stop);
+                });
+                let down = thread::spawn(move || {
+                    forward(server_read, client_write, down_drip, down_stop);
+                });
+                let _ = up.join();
+                let _ = down.join();
+            });
+            Self {
+                addr,
+                drip_to_server,
+                drip_to_client,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        /// 启用/关闭代理向指定方向的逐字节滴灌。
+        pub(crate) fn set_drip(&self, to_server: bool, to_client: bool) {
+            self.drip_to_server.store(to_server, Ordering::SeqCst);
+            self.drip_to_client.store(to_client, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for DripProxy {
+        /// 停止转发线程并等待其退出，避免测试留下后台线程。
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

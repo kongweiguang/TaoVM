@@ -1775,6 +1775,9 @@ impl HostAuthority {
         stop: &AtomicBool,
     ) -> ProtocolResult<()> {
         let confirm_deadline = Instant::now() + REFRESH_CONFIRM_TIMEOUT;
+        // 首次检查 stop/撤销前就收紧写超时，避免拒绝/关闭帧在异常慢连接上
+        // 沿用握手期的大超时，拖住停止或撤销流程。
+        channel.set_io_timeout(REFRESH_WAIT_SLICE)?;
         loop {
             self.refresh_wait_check(channel, record, stop)?;
             if Instant::now() >= confirm_deadline {
@@ -1784,8 +1787,18 @@ impl HostAuthority {
                 });
             }
             channel.set_io_timeout(REFRESH_WAIT_SLICE)?;
-            match channel.recv::<GuestFrame>() {
-                Ok(GuestFrame::RefreshConfirm(confirm)) => {
+            let wait = confirm_deadline
+                .saturating_duration_since(Instant::now())
+                .min(REFRESH_WAIT_SLICE)
+                .max(Duration::from_millis(1));
+            match channel.recv_step::<GuestFrame>(wait) {
+                Ok(Some(GuestFrame::RefreshConfirm(confirm))) => {
+                    if Instant::now() >= confirm_deadline {
+                        channel.shutdown();
+                        return Err(ProtocolError::Timeout {
+                            stage: "refresh_confirm",
+                        });
+                    }
                     if confirm.validate().is_err()
                         || !constant_time_code_eq(confirmation_code, &confirm.confirmation_code)
                     {
@@ -1826,8 +1839,8 @@ impl HostAuthority {
                         }
                     }
                 }
-                Ok(_) => return self.deny(channel, DenialReason::MalformedRequest),
-                Err(ProtocolError::Timeout { .. }) => continue,
+                Ok(Some(_)) => return self.deny(channel, DenialReason::MalformedRequest),
+                Ok(None) | Err(ProtocolError::Timeout { .. }) => continue,
                 Err(error) => {
                     channel.shutdown();
                     return Err(error);
@@ -1862,8 +1875,8 @@ impl HostAuthority {
                 }
             }
             channel.set_io_timeout(REFRESH_WAIT_SLICE)?;
-            match channel.recv::<GuestFrame>() {
-                Ok(GuestFrame::RefreshConfirm(confirm)) => {
+            match channel.recv_step::<GuestFrame>(REFRESH_WAIT_SLICE) {
+                Ok(Some(GuestFrame::RefreshConfirm(confirm))) => {
                     if confirm.validate().is_err()
                         || !constant_time_code_eq(confirmation_code, &confirm.confirmation_code)
                     {
@@ -1919,15 +1932,15 @@ impl HostAuthority {
                         RefreshWait::Waiting => {}
                     }
                 }
-                Ok(GuestFrame::Close(close)) => {
+                Ok(Some(GuestFrame::Close(close))) => {
                     let _ = channel.send(&HostFrame::Close(Close {
                         reason: close.reason,
                     }));
                     channel.shutdown();
                     return Err(ProtocolError::Closed(close.reason));
                 }
-                Ok(_) => return self.deny(channel, DenialReason::MalformedRequest),
-                Err(ProtocolError::Timeout { .. }) => {}
+                Ok(Some(_)) => return self.deny(channel, DenialReason::MalformedRequest),
+                Ok(None) | Err(ProtocolError::Timeout { .. }) => {}
                 Err(error) => {
                     channel.shutdown();
                     return Err(error);
@@ -2369,9 +2382,25 @@ impl HostAuthority {
                 close_gracefully(channel, CloseReason::Superseded);
                 return finish!(CloseReason::Superseded);
             }
+            let now = Instant::now();
+            let heartbeat_deadline = last_activity + self.shared.policy.heartbeat.timeout;
+            if now >= heartbeat_deadline {
+                close_gracefully(channel, CloseReason::HeartbeatTimeout);
+                return finish!(CloseReason::HeartbeatTimeout);
+            }
+            let wait = heartbeat_deadline
+                .saturating_duration_since(now)
+                .min(slice)
+                .max(Duration::from_millis(1));
 
-            match channel.recv::<GuestFrame>() {
-                Ok(frame) => {
+            match channel.recv_step::<GuestFrame>(wait) {
+                Ok(Some(frame)) => {
+                    // 完整帧也必须在总心跳期限内到达；滴灌补齐的迟到帧不能
+                    // 被当作有效活动继续延长会话。
+                    if Instant::now() >= last_activity + self.shared.policy.heartbeat.timeout {
+                        close_gracefully(channel, CloseReason::HeartbeatTimeout);
+                        return finish!(CloseReason::HeartbeatTimeout);
+                    }
                     if stop.load(Ordering::Relaxed) {
                         close_gracefully(channel, CloseReason::ServerShutdown);
                         return finish!(CloseReason::ServerShutdown);
@@ -2386,7 +2415,23 @@ impl HostAuthority {
                     }
                     match frame {
                         GuestFrame::Ping(ping) => {
-                            channel.send(&HostFrame::Pong(Pong { seq: ping.seq }))?;
+                            // 活跃会话默认 io_timeout 只是读轮询切片；整帧回复
+                            // 必须用协商的心跳总期限，且写阻塞期间仍要能响应
+                            // stop/撤销/会话取代，不能停在阻塞写里直到总期限。
+                            if let Err(error) = self.send_active_reply(
+                                channel,
+                                stop.as_ref(),
+                                &record,
+                                facts.machine_uuid,
+                                session_id,
+                                &HostFrame::Pong(Pong { seq: ping.seq }),
+                            ) {
+                                if let ProtocolError::Closed(reason) = error {
+                                    close_gracefully(channel, reason);
+                                    return finish!(reason);
+                                }
+                                return Err(error);
+                            }
                             last_activity = Instant::now();
                             heartbeats = heartbeats.saturating_add(1);
                         }
@@ -2423,8 +2468,20 @@ impl HostAuthority {
                                         tracker.transition(Phase::Failed)?;
                                         return Err(error);
                                     }
-                                    channel
-                                        .send(&HostFrame::Data(DataFrame { payload: response }))?;
+                                    if let Err(error) = self.send_active_reply(
+                                        channel,
+                                        stop.as_ref(),
+                                        &record,
+                                        facts.machine_uuid,
+                                        session_id,
+                                        &HostFrame::Data(DataFrame { payload: response }),
+                                    ) {
+                                        if let ProtocolError::Closed(reason) = error {
+                                            close_gracefully(channel, reason);
+                                            return finish!(reason);
+                                        }
+                                        return Err(error);
+                                    }
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
@@ -2450,12 +2507,8 @@ impl HostAuthority {
                         }
                     }
                 }
-                Err(ProtocolError::Timeout { .. }) => {
-                    if last_activity.elapsed() >= self.shared.policy.heartbeat.timeout {
-                        close_gracefully(channel, CloseReason::HeartbeatTimeout);
-                        return finish!(CloseReason::HeartbeatTimeout);
-                    }
-                }
+                Ok(None) => continue,
+                Err(ProtocolError::Timeout { .. }) => continue,
                 Err(error) => {
                     channel.shutdown();
                     tracker.transition(Phase::Failed)?;
@@ -2468,6 +2521,50 @@ impl HostAuthority {
     /// 判断指定会话是否仍是该机器的最新会话。
     fn is_current_session(&self, machine_uuid: Uuid, session_id: Uuid) -> bool {
         lock(&self.shared.sessions).get(&machine_uuid) == Some(&session_id)
+    }
+
+    /// 活跃会话写回复期间的取消判据。
+    ///
+    /// 返回正常关闭原因而不是传输错误：stop、撤销、会话取代都是权威终止条件，
+    /// 即使发生在半帧回复发送中，也应以对应原因结束会话并尽快通知调用方；
+    /// 传输层会丢弃不确定的部分帧，不允许后续复用或 flush。
+    fn active_send_cancel_reason(
+        &self,
+        stop: &AtomicBool,
+        record: &PairedGuestRecord,
+        machine_uuid: Uuid,
+        session_id: Uuid,
+    ) -> Option<CloseReason> {
+        if stop.load(Ordering::Relaxed) {
+            Some(CloseReason::ServerShutdown)
+        } else if self.is_revoked(&record.guest.fingerprint) {
+            Some(CloseReason::Revoked)
+        } else if !self.is_current_session(machine_uuid, session_id) {
+            Some(CloseReason::Superseded)
+        } else {
+            None
+        }
+    }
+
+    /// 发送宿主活动会话的回复帧。
+    ///
+    /// 使用协商心跳总期限作为整帧写期限（不能用 poll_slice 截断），同时通过
+    /// 非阻塞等待短切片检查 stop/撤销/会话取代，使宿主 stop 与撤销不被慢读
+    /// 或不读回复的来宾拖到心跳超时；取消或真实写错误由传输层统一 poison。
+    #[allow(clippy::too_many_arguments)]
+    fn send_active_reply<T: Serialize>(
+        &self,
+        channel: &mut TlsChannel,
+        stop: &AtomicBool,
+        record: &PairedGuestRecord,
+        machine_uuid: Uuid,
+        session_id: Uuid,
+        frame: &T,
+    ) -> ProtocolResult<()> {
+        let deadline = Instant::now() + self.shared.policy.heartbeat.timeout;
+        channel.send_until_cancellable(frame, deadline, || {
+            self.active_send_cancel_reason(stop, record, machine_uuid, session_id)
+        })
     }
 
     /// 结束会话并生成报告。
@@ -2501,10 +2598,15 @@ impl HostAuthority {
 }
 
 /// 发送关闭帧并短暂等待对端读完。
+///
+/// 收尾等待也受总期限约束；慢速滴灌字节不能拖住停止/撤销后的关闭流程。
 fn close_gracefully(channel: &mut TlsChannel, reason: CloseReason) {
-    let _ = channel.send(&HostFrame::Close(Close { reason }));
+    // 发送 Close 与等待对端读完都限制在 100ms，避免对端不读/慢读时收尾
+    // 沿用会话默认的大写超时而阻塞停止或撤销流程。
+    let deadline = Instant::now() + Duration::from_millis(100);
     let _ = channel.set_io_timeout(Duration::from_millis(100));
-    let _ = channel.recv::<GuestFrame>();
+    let _ = channel.send_until(&HostFrame::Close(Close { reason }), deadline);
+    let _ = channel.recv_until::<GuestFrame>(Instant::now() + Duration::from_millis(100));
     channel.shutdown();
 }
 
@@ -2512,7 +2614,8 @@ fn close_gracefully(channel: &mut TlsChannel, reason: CloseReason) {
 ///
 /// 配对交换与连接打开阶段可能等待对端帧；固定一次 `frame_timeout` 读取会让
 /// 服务停止被拖到 10 秒，且对端滴灌半帧时无法及时退出。这里保持原总超时语义，
-/// 只把等待拆成有界切片并在每片前检查 `stop`；帧缓冲仍由 `TlsChannel` 保留。
+/// 每次只做一次有界缓冲读取尝试，使 stop 与总 deadline 在每次读后都可检查；
+/// 半帧缓冲仍由 `TlsChannel` 保留。
 fn recv_guest_until_stop(
     channel: &mut TlsChannel,
     stop: &AtomicBool,
@@ -2521,24 +2624,33 @@ fn recv_guest_until_stop(
     let deadline = Instant::now() + timeout;
     loop {
         if stop.load(Ordering::Relaxed) {
+            let _ = channel.set_io_timeout(timeout);
             return Err(ProtocolError::Closed(CloseReason::ServerShutdown));
         }
         let now = Instant::now();
         if now >= deadline {
+            let _ = channel.set_io_timeout(timeout);
             return Err(ProtocolError::Timeout { stage: "frame" });
         }
         let slice = deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(100))
             .max(Duration::from_millis(1));
-        channel.set_io_timeout(slice)?;
-        match channel.recv::<GuestFrame>() {
-            Ok(frame) => {
+        match channel.recv_step::<GuestFrame>(slice) {
+            Ok(Some(frame)) => {
+                if Instant::now() >= deadline {
+                    let _ = channel.set_io_timeout(timeout);
+                    return Err(ProtocolError::Timeout { stage: "frame" });
+                }
                 channel.set_io_timeout(timeout)?;
                 return Ok(frame);
             }
+            Ok(None) => continue,
             Err(ProtocolError::Timeout { stage: "frame" }) => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                let _ = channel.set_io_timeout(timeout);
+                return Err(error);
+            }
         }
     }
 }
@@ -3881,5 +3993,300 @@ mod tests {
         // 硬上界 = 待批 + 2 * 批准；不断重批也只能走到硬上界。
         let hard = now + book.pending_ttl + book.approval_ttl * 2;
         assert!(book.view(hard).is_none());
+    }
+
+    /// 建立一对真实 TLS 通道：返回（宿主侧通道，来宾侧通道）。
+    ///
+    /// 直接使用 TlsChannel 握手而不经过业务配对，用于精确模拟慢速滴灌字节
+    /// 与 stop 时序；测试结束后由两侧 Drop 关闭套接字。
+    fn tls_channel_pair(io_timeout: Duration) -> (TlsChannel, TlsChannel) {
+        let host_identity = Identity::generate(IdentityRole::Host, Uuid::new_v4()).unwrap();
+        let guest_identity = Identity::generate(IdentityRole::Guest, Uuid::new_v4()).unwrap();
+        let server_config =
+            tls::server_config(&host_identity, ServerPeerPolicy::AnyValidSelfSigned).unwrap();
+        let client_config =
+            tls::client_config(&guest_identity, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            TlsChannel::accept(tcp, server_config, Duration::from_secs(2), io_timeout).unwrap()
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        let client = TlsChannel::connect(
+            tcp,
+            client_config,
+            ServerName::try_from("taovm-guest-test").unwrap(),
+            Duration::from_secs(2),
+            io_timeout,
+        )
+        .unwrap();
+        let server_channel = server.join().unwrap();
+        (server_channel, client)
+    }
+
+    /// 真实 TLS 通道经由单连接 TCP 代理，测试可在握手完成后按方向
+    /// 逐字节延迟转发，用于验证 TLS 记录内部的慢速拆片不会绕过期限。
+    fn tls_channel_pair_via_proxy(
+        io_timeout: Duration,
+    ) -> (
+        TlsChannel,
+        TlsChannel,
+        crate::transport::test_net::DripProxy,
+    ) {
+        let host_identity = Identity::generate(IdentityRole::Host, Uuid::new_v4()).unwrap();
+        let guest_identity = Identity::generate(IdentityRole::Guest, Uuid::new_v4()).unwrap();
+        let server_config =
+            tls::server_config(&host_identity, ServerPeerPolicy::AnyValidSelfSigned).unwrap();
+        let client_config =
+            tls::client_config(&guest_identity, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            TlsChannel::accept(tcp, server_config, Duration::from_secs(2), io_timeout).unwrap()
+        });
+        let proxy = crate::transport::test_net::DripProxy::start(addr);
+        let tcp = TcpStream::connect(proxy.addr).unwrap();
+        let client = TlsChannel::connect(
+            tcp,
+            client_config,
+            ServerName::try_from("taovm-guest-test").unwrap(),
+            Duration::from_secs(2),
+            io_timeout,
+        )
+        .unwrap();
+        let server_channel = server.join().unwrap();
+        (server_channel, client, proxy)
+    }
+
+    /// 回归：单个 TLS 记录的 TCP 字节被持续慢速送达时，宿主读取的总期限
+    /// 仍必须按端到端 timeout 生效，不能被 rustls 内部完整记录循环拖长。
+    #[test]
+    fn tls_record_fragmentation_cannot_extend_host_frame_deadline() {
+        let (mut server_channel, mut client_channel, proxy) =
+            tls_channel_pair_via_proxy(Duration::from_millis(100));
+        proxy.set_drip(true, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = thread::spawn(move || {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &GuestFrame::Data(DataFrame {
+                    payload: serde_json::json!({"pad": "x".repeat(256)}),
+                }),
+            )
+            .unwrap();
+            client_channel.write_plaintext_for_test(&frame).unwrap();
+        });
+        let started = Instant::now();
+        let error = recv_guest_until_stop(&mut server_channel, &stop, Duration::from_millis(500))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        client.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Timeout { stage: "frame" }),
+            "expected bounded frame timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "returned before the configured host deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "slow TLS-record bytes extended the host deadline: {elapsed:?}"
+        );
+    }
+
+    /// 回归：慢速 TLS 记录拆片期间也必须保持停止轮询，宿主不能在
+    /// 单个记录未读完时把 stop 拖到记录结束之后。
+    #[test]
+    fn tls_record_fragmentation_does_not_delay_host_stop() {
+        let (mut server_channel, mut client_channel, proxy) =
+            tls_channel_pair_via_proxy(Duration::from_millis(100));
+        proxy.set_drip(true, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = thread::spawn(move || {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &GuestFrame::Data(DataFrame {
+                    payload: serde_json::json!({"pad": "y".repeat(256)}),
+                }),
+            )
+            .unwrap();
+            client_channel.write_plaintext_for_test(&frame).unwrap();
+        });
+        let stop_setter = Arc::clone(&stop);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            stop_setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error =
+            recv_guest_until_stop(&mut server_channel, &stop, Duration::from_secs(2)).unwrap_err();
+        let elapsed = started.elapsed();
+        client.join().unwrap();
+        stopper.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Closed(CloseReason::ServerShutdown)),
+            "expected shutdown after stop, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "slow TLS-record bytes delayed host stop handling: {elapsed:?}"
+        );
+    }
+
+    /// 回归：续接确认等待期间，来宾只发送半个慢速 TLS 记录时，停止信号
+    /// 仍须在 100ms 切片内生效，不能卡在无界 channel.recv() 中。
+    #[test]
+    fn refresh_confirm_wait_remains_stoppable_during_slow_tls_record() {
+        let target = Uuid::new_v4();
+        let authority = open_authority(FlakyStore::new(), target, RunSecret::generate().unwrap());
+        let guest_identity = Identity::generate(IdentityRole::Guest, target).unwrap();
+        let paired = record(&guest_identity, target);
+        let (mut server_channel, mut client_channel, proxy) =
+            tls_channel_pair_via_proxy(REFRESH_WAIT_SLICE);
+        proxy.set_drip(true, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let client = thread::spawn(move || {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &GuestFrame::Data(DataFrame {
+                    payload: serde_json::json!({"pad": "q".repeat(256)}),
+                }),
+            )
+            .unwrap();
+            client_channel.write_plaintext_for_test(&frame).unwrap();
+        });
+        let stop_setter = Arc::clone(&stop);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            stop_setter.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let error = authority
+            .await_refresh_session(
+                &mut server_channel,
+                &paired,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "000000",
+                &"11".repeat(32),
+                &stop,
+            )
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        client.join().unwrap();
+        stopper.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Closed(CloseReason::ServerShutdown)),
+            "expected shutdown after stop, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "slow TLS-record bytes delayed refresh wait stop handling: {elapsed:?}"
+        );
+    }
+
+    /// 回归：对端在每个切片内持续滴灌字节也不能延长 recv_guest_until_stop
+    /// 的总期限；宿主必须按端到端 timeout 返回 timeout at frame。
+    #[test]
+    fn slow_drip_cannot_extend_host_frame_deadline() {
+        let (mut server_channel, mut client_channel) = tls_channel_pair(Duration::from_millis(100));
+        let stop = Arc::new(AtomicBool::new(false));
+        let client_stop = Arc::clone(&stop);
+        let client = thread::spawn(move || {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &GuestFrame::Data(DataFrame {
+                    payload: serde_json::json!({"pad": "x".repeat(256)}),
+                }),
+            )
+            .unwrap();
+            let mut index = 0usize;
+            while !client_stop.load(Ordering::Relaxed) && index < frame.len() {
+                thread::sleep(Duration::from_millis(20));
+                if client_channel
+                    .write_plaintext_for_test(&frame[index..index + 1])
+                    .is_err()
+                {
+                    break;
+                }
+                index += 1;
+            }
+        });
+        let started = Instant::now();
+        let error = recv_guest_until_stop(&mut server_channel, &stop, Duration::from_millis(500))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        client.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Timeout { stage: "frame" }),
+            "expected frame timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "host deadline fired too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "slow drip bypassed host deadline: {elapsed:?}"
+        );
+    }
+
+    /// 回归：慢速滴灌半帧期间置位 stop 必须在短切片内中止等待并返回关闭错误，
+    /// 不能等到整帧补齐或总静默超时。
+    #[test]
+    fn slow_drip_does_not_delay_host_stop() {
+        let (mut server_channel, mut client_channel) = tls_channel_pair(Duration::from_millis(100));
+        let client_stop = Arc::new(AtomicBool::new(false));
+        let client_flag = Arc::clone(&client_stop);
+        let client = thread::spawn(move || {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &GuestFrame::Data(DataFrame {
+                    payload: serde_json::json!({"pad": "y".repeat(512)}),
+                }),
+            )
+            .unwrap();
+            let mut index = 0usize;
+            while !client_flag.load(Ordering::Relaxed) && index < frame.len() {
+                thread::sleep(Duration::from_millis(20));
+                if client_channel
+                    .write_plaintext_for_test(&frame[index..index + 1])
+                    .is_err()
+                {
+                    break;
+                }
+                index += 1;
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let setter_stop = Arc::clone(&stop);
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            setter_stop.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let error =
+            recv_guest_until_stop(&mut server_channel, &stop, Duration::from_secs(2)).unwrap_err();
+        let elapsed = started.elapsed();
+        client_stop.store(true, Ordering::Relaxed);
+        setter.join().unwrap();
+        client.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Closed(CloseReason::ServerShutdown)),
+            "expected shutdown stop, got {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "slow drip delayed host stop: {elapsed:?}"
+        );
     }
 }

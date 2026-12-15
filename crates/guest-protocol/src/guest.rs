@@ -1242,7 +1242,9 @@ impl GuestClient {
             {
                 return PendingPoll::Lost;
             }
-            pending.channel.recv::<HostFrame>()
+            pending
+                .channel
+                .recv_until::<HostFrame>(Instant::now() + REFRESH_POLL_SLICE)
         };
         match poll_result {
             Ok(HostFrame::SessionAccept(accept)) => {
@@ -1756,24 +1758,112 @@ impl GuestSession {
         self.local_machine_uuid
     }
 
-    /// 发送一个应用数据帧。
+    /// 检查会话是否仍可收发；接收/发送失败后已标记失败的会话只能重连。
     ///
-    /// 仅做大小上限与通道转交；语义由数据面解释。应用数据与心跳共用同一
-    /// 认证连接，但仍受帧大小和会话关闭检查约束。
-    pub fn send_data(&mut self, payload: &serde_json::Value) -> ProtocolResult<()> {
-        validate_application_payload(payload)?;
-        self.channel.send(&GuestFrame::Data(DataFrame {
-            payload: payload.clone(),
-        }))
+    /// 为什么必须显式失败：P12 应用数据帧没有请求关联号；一旦某个请求在超时
+    /// 后仍有旧响应在途或残留半帧，继续发送新请求会把旧响应当成新响应。任何
+    /// 使传输状态不确定的错误都必须把整个会话置为不可用，而不是允许复用。
+    fn ensure_active(&self) -> ProtocolResult<()> {
+        if self.tracker.phase() == Phase::Active {
+            Ok(())
+        } else {
+            Err(ProtocolError::ProtocolViolation {
+                reason: "session is not active; reconnect required",
+            })
+        }
     }
 
-    /// 接收一个应用数据帧。
+    /// 在接收到期或真实发送失败后终止会话并关闭底层连接。
     ///
-    /// 心跳响应会被跳过；对端关闭转换为稳定错误；其它控制帧属于协议违规。
-    /// 返回 `Some` 表示收到数据，`None` 仅为将来无数据路径保留。
-    pub fn recv_data(&mut self) -> ProtocolResult<Option<serde_json::Value>> {
+    /// 接收到期时丢弃未解析的旧响应/半帧缓冲；发送失败时通道已在传输层
+    /// poison，`shutdown` 只硬中止套接字、不 flush 旧请求密文。此后所有
+    /// `send_data`/`request_data`/`ping`/`recv_data` 都被 `ensure_active` 拒绝，
+    /// 不会误取旧响应、复用旧请求或自动重放。
+    fn fail_transport(&mut self) {
+        if !matches!(self.tracker.phase(), Phase::Closed | Phase::Failed) {
+            let _ = self.tracker.transition(Phase::Failed);
+        }
+        self.channel.shutdown();
+    }
+
+    /// 通过活跃会话发送一帧，并统一处理真实发送故障。
+    ///
+    /// 本地序列化/帧大小预检错误发生在传输层写流之前，通道不会 poison，
+    /// 会话保持 Active 并原样返回错误；只要本次错误来自真实写流失败（或通道
+    /// 已被 poison），就立刻将会话置为 Failed，禁止后续复用与重放。
+    fn send_active_frame<T: Serialize>(
+        &mut self,
+        frame: &T,
+        deadline: Instant,
+    ) -> ProtocolResult<()> {
+        self.ensure_active()?;
+        let outcome = self.channel.send_until(frame, deadline);
+        if outcome.is_err() && self.channel.is_transport_failed() {
+            self.fail_transport();
+        }
+        outcome
+    }
+
+    /// 发送一个应用数据帧。
+    ///
+    /// 整帧写期限使用协商的 `heartbeat.timeout`，不能用活跃会话的心跳轮询
+    /// 切片截断；仅做大小上限与通道转交，语义由数据面解释。应用数据与心跳
+    /// 共用同一认证连接，但必须处于 Active 阶段；真实发送失败后会话置为
+    /// Failed，不得再发送请求。
+    pub fn send_data(&mut self, payload: &serde_json::Value) -> ProtocolResult<()> {
+        let deadline = Instant::now() + self.heartbeat.timeout;
+        self.send_data_until(payload, deadline)
+    }
+
+    /// 在显式端到端 deadline 内发送应用数据帧，供请求把发送与响应纳入同一
+    /// 总期限；本地校验仍先于任何写流操作，不改变单纯预检错误语义。
+    fn send_data_until(
+        &mut self,
+        payload: &serde_json::Value,
+        deadline: Instant,
+    ) -> ProtocolResult<()> {
+        self.ensure_active()?;
+        validate_application_payload(payload)?;
+        self.send_active_frame(
+            &GuestFrame::Data(DataFrame {
+                payload: payload.clone(),
+            }),
+            deadline,
+        )
+    }
+
+    /// 在已认证会话的端到端 deadline 内接收一个完整 HostFrame。
+    ///
+    /// 使用带缓冲读取的 `recv_until`：每次读后重新检查剩余期限，慢速连续字节
+    /// 不能绕过总期限；半帧字节在有效等待期内保留。待重到期后立即将会话置为
+    /// Failed 并关闭通道，因为无请求关联号的旧响应/半帧不能在后续请求中复用。
+    /// 纯空闲到期返回 `HeartbeatTimeout`，已收到半帧（或未解析字节）到期返回
+    /// `Timeout{stage:"frame"}`；Close、断连、TLS/帧错误立即原样返回。
+    fn recv_host_frame_until(&mut self, deadline: Instant) -> ProtocolResult<HostFrame> {
+        self.ensure_active()?;
+        self.channel.set_io_timeout(self.heartbeat.poll_slice())?;
+        match self.channel.recv_until::<HostFrame>(deadline) {
+            Ok(frame) => Ok(frame),
+            Err(ProtocolError::Timeout { stage: "frame" }) => {
+                let partial = self.channel.has_partial_frame();
+                self.fail_transport();
+                if partial {
+                    Err(ProtocolError::Timeout { stage: "frame" })
+                } else {
+                    Err(ProtocolError::HeartbeatTimeout)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 在显式端到端 deadline 内等待一个应用数据帧。
+    ///
+    /// 心跳 Pong 被跳过但不重置总期限；Close 映射为稳定关闭错误并立即返回；
+    /// 其它控制帧仍按协议违规拒绝；不重发请求、不忽略半帧。
+    fn recv_data_until(&mut self, deadline: Instant) -> ProtocolResult<Option<serde_json::Value>> {
         loop {
-            match self.channel.recv::<HostFrame>()? {
+            match self.recv_host_frame_until(deadline)? {
                 HostFrame::Data(frame) => {
                     validate_application_payload(&frame.payload)?;
                     return Ok(Some(frame.payload));
@@ -1796,46 +1886,57 @@ impl GuestSession {
         }
     }
 
+    /// 接收一个应用数据帧。
+    ///
+    /// 等待上限是协商的心跳超时（端到端期限），而不是单个 500ms 内的 IO
+    /// 轮询切片；期间切片超时继续等待并保留半帧，心跳 Pong 跳过，对端关闭
+    /// 转换为稳定错误，其它控制帧属于协议违规。返回 `Some` 表示收到数据，
+    /// `None` 仅为将来无数据路径保留。
+    pub fn recv_data(&mut self) -> ProtocolResult<Option<serde_json::Value>> {
+        let deadline = Instant::now() + self.heartbeat.timeout;
+        self.recv_data_until(deadline)
+    }
+
     /// 发送一个请求并等待单个应用响应。
+    ///
+    /// 发送与响应共用同一个 `heartbeat.timeout` 端到端期限（发送同样不能被
+    /// 轮询切片截断）；请求只发送一次，响应跨过 IO 轮询切片继续读，不因
+    /// 切片超时重发非幂等请求。真实发送失败立即使会话失败并返回错误；本地
+    /// 序列化/预检错误保持原错误码且不终止会话。收到 Close/断连立即返回。
     pub fn request_data(
         &mut self,
         payload: &serde_json::Value,
     ) -> ProtocolResult<serde_json::Value> {
-        self.send_data(payload)?;
-        self.recv_data()?.ok_or(ProtocolError::ProtocolViolation {
-            reason: "application response missing",
-        })
+        let deadline = Instant::now() + self.heartbeat.timeout;
+        self.send_data_until(payload, deadline)?;
+        self.recv_data_until(deadline)?
+            .ok_or(ProtocolError::ProtocolViolation {
+                reason: "application response missing",
+            })
     }
 
-    /// 发送心跳。
+    /// 发送心跳；整帧写期限与接收相同，使用协商的心跳总期限而非轮询切片。
     pub fn ping(&mut self, seq: u64) -> ProtocolResult<()> {
-        self.channel.send(&GuestFrame::Ping(Ping { seq }))
+        let deadline = Instant::now() + self.heartbeat.timeout;
+        self.send_active_frame(&GuestFrame::Ping(Ping { seq }), deadline)
     }
 
     /// 等待指定序号的心跳响应。
+    ///
+    /// 与数据请求共用同一端到端期限与切片重读逻辑：轮询切片超时只唤醒检查，
+    /// 纯空闲到期返回 HeartbeatTimeout，半帧到期返回 frame timeout，不会把
+    /// 半帧当作新帧或吞掉；Close/断连/协议违规仍立即返回。
     pub fn wait_pong(&mut self, seq: u64) -> ProtocolResult<()> {
-        let started = Instant::now();
-        loop {
-            match self.channel.recv::<HostFrame>() {
-                Ok(HostFrame::Pong(pong)) if pong.seq == seq => return Ok(()),
-                Ok(HostFrame::Pong(_)) => {
-                    return Err(ProtocolError::ProtocolViolation {
-                        reason: "unexpected pong sequence",
-                    });
-                }
-                Ok(HostFrame::Close(close)) => return Err(map_close(close.reason)),
-                Ok(_) => {
-                    return Err(ProtocolError::ProtocolViolation {
-                        reason: "unexpected frame while waiting for pong",
-                    });
-                }
-                Err(ProtocolError::Timeout { .. }) => {
-                    if started.elapsed() >= self.heartbeat.timeout {
-                        return Err(ProtocolError::HeartbeatTimeout);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+        let deadline = Instant::now() + self.heartbeat.timeout;
+        match self.recv_host_frame_until(deadline)? {
+            HostFrame::Pong(pong) if pong.seq == seq => Ok(()),
+            HostFrame::Pong(_) => Err(ProtocolError::ProtocolViolation {
+                reason: "unexpected pong sequence",
+            }),
+            HostFrame::Close(close) => Err(map_close(close.reason)),
+            _ => Err(ProtocolError::ProtocolViolation {
+                reason: "unexpected frame while waiting for pong",
+            }),
         }
     }
 
@@ -1865,9 +1966,21 @@ impl GuestSession {
         if self.tracker.phase() == Phase::Active {
             self.tracker.transition(Phase::Closing)?;
         }
-        let _ = self.channel.send(&GuestFrame::Close(Close {
-            reason: CloseReason::ClientClosed,
-        }));
+        let close_deadline = Instant::now() + Duration::from_millis(200);
+        if self
+            .channel
+            .send_until(
+                &GuestFrame::Close(Close {
+                    reason: CloseReason::ClientClosed,
+                }),
+                close_deadline,
+            )
+            .is_err()
+            && self.channel.is_transport_failed()
+        {
+            self.fail_transport();
+            return Ok(());
+        }
         let _ = self.channel.set_io_timeout(Duration::from_millis(200));
         let _ = self.channel.recv::<HostFrame>();
         self.channel.shutdown();
@@ -1935,8 +2048,12 @@ fn map_close(reason: CloseReason) -> ProtocolError {
 mod tests {
     use super::*;
     use crate::tls::ServerPeerPolicy;
+    use crate::wire::Pong;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     /// 在非阻塞回环监听上等待连接，超时直接失败，避免回归时测试永久挂起。
     fn accept_with_deadline(listener: &TcpListener, timeout: Duration) -> TcpStream {
@@ -2072,5 +2189,834 @@ mod tests {
         assert!(!pre_handshake_recoverable(&ProtocolError::Denied(
             DenialReason::IdentityRevoked,
         )));
+    }
+
+    /// 构造轮询切片明显短于总心跳期限的活动会话策略。
+    ///
+    /// 用于让测试在窄时限内区分“500ms 内的 IO 轮询切片”与协商的端到端
+    /// 心跳期限，同时保持认证/握手/帧上限参数正常。
+    fn poll_timeout_policy(interval_ms: u64, timeout_ms: u64) -> ChannelPolicy {
+        ChannelPolicy {
+            heartbeat: HeartbeatPolicy::from_millis(interval_ms, timeout_ms).unwrap(),
+            handshake_timeout: Duration::from_secs(2),
+            frame_timeout: Duration::from_secs(2),
+            pairing: crate::pairing::PairingPolicy {
+                ttl: Duration::from_secs(5),
+                max_attempts: 3,
+            },
+            max_concurrent_connections: 2,
+        }
+    }
+
+    /// 在真实 TLS 回环上建立一对活动会话通道与 GuestSession。
+    ///
+    /// 只完成 TLS 与阶段机初始化，不经过业务配对状态机；用于精确控制响应
+    /// 延迟、半帧、断连与关闭帧时序，直接验证 GuestSession 的期限语义。
+    fn active_tls_session_pair(policy: &ChannelPolicy) -> (GuestSession, TlsChannel) {
+        let host_uuid = Uuid::new_v4();
+        let guest_uuid = Uuid::new_v4();
+        let host_identity = Identity::generate(IdentityRole::Host, host_uuid).unwrap();
+        let guest_identity = Identity::generate(IdentityRole::Guest, guest_uuid).unwrap();
+        let server_config =
+            tls::server_config(&host_identity, ServerPeerPolicy::AnyValidSelfSigned).unwrap();
+        let client_config =
+            tls::client_config(&guest_identity, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let io_timeout = policy.heartbeat.poll_slice();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            TlsChannel::accept(tcp, server_config, Duration::from_secs(2), io_timeout).unwrap()
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        let channel = TlsChannel::connect(
+            tcp,
+            client_config,
+            ServerName::try_from(TLS_SERVER_NAME).unwrap(),
+            Duration::from_secs(2),
+            io_timeout,
+        )
+        .unwrap();
+        let server_channel = server.join().unwrap();
+        let mut tracker = PhaseTracker::new();
+        tracker.transition(Phase::TcpConnected).unwrap();
+        tracker.transition(Phase::SecureChannel).unwrap();
+        tracker.transition(Phase::Negotiated).unwrap();
+        tracker.transition(Phase::Active).unwrap();
+        let session = GuestSession {
+            channel,
+            tracker,
+            session_id: Uuid::new_v4(),
+            host_generation: 1,
+            local_machine_uuid: guest_uuid,
+            peer: host_identity.peer_identity(),
+            protocol: crate::version::CURRENT_VERSION,
+            capabilities: CapabilityOffer::implemented().advertised,
+            heartbeat: policy.heartbeat,
+        };
+        (session, server_channel)
+    }
+
+    /// 与 `active_tls_session_pair` 相同，但客户端与服务器之间经过一条 TCP
+    /// 代理，便于在真实 TLS 之外把单个记录逐字节延迟送达而不改动产品路径。
+    fn active_tls_session_pair_via_proxy(
+        policy: &ChannelPolicy,
+    ) -> (
+        GuestSession,
+        TlsChannel,
+        crate::transport::test_net::DripProxy,
+    ) {
+        let host_uuid = Uuid::new_v4();
+        let guest_uuid = Uuid::new_v4();
+        let host_identity = Identity::generate(IdentityRole::Host, host_uuid).unwrap();
+        let guest_identity = Identity::generate(IdentityRole::Guest, guest_uuid).unwrap();
+        let server_config =
+            tls::server_config(&host_identity, ServerPeerPolicy::AnyValidSelfSigned).unwrap();
+        let client_config =
+            tls::client_config(&guest_identity, ClientPeerPolicy::AnyValidSelfSigned).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let io_timeout = policy.heartbeat.poll_slice();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            TlsChannel::accept(tcp, server_config, Duration::from_secs(2), io_timeout).unwrap()
+        });
+        let proxy = crate::transport::test_net::DripProxy::start(addr);
+        let tcp = TcpStream::connect(proxy.addr).unwrap();
+        let channel = TlsChannel::connect(
+            tcp,
+            client_config,
+            ServerName::try_from(TLS_SERVER_NAME).unwrap(),
+            Duration::from_secs(2),
+            io_timeout,
+        )
+        .unwrap();
+        let server_channel = server.join().unwrap();
+        let mut tracker = PhaseTracker::new();
+        tracker.transition(Phase::TcpConnected).unwrap();
+        tracker.transition(Phase::SecureChannel).unwrap();
+        tracker.transition(Phase::Negotiated).unwrap();
+        tracker.transition(Phase::Active).unwrap();
+        let session = GuestSession {
+            channel,
+            tracker,
+            session_id: Uuid::new_v4(),
+            host_generation: 1,
+            local_machine_uuid: guest_uuid,
+            peer: host_identity.peer_identity(),
+            protocol: crate::version::CURRENT_VERSION,
+            capabilities: CapabilityOffer::implemented().advertised,
+            heartbeat: policy.heartbeat,
+        };
+        (session, server_channel, proxy)
+    }
+
+    /// 把响应帧编码成原始线上字节，供服务器夹具切分半帧。
+    fn encoded_data_frame(payload: serde_json::Value) -> Vec<u8> {
+        let mut wire = Vec::new();
+        crate::transport::write_frame(&mut wire, &HostFrame::Data(DataFrame { payload })).unwrap();
+        wire
+    }
+
+    /// 回归：单个 TLS 记录的 TCP 字节被持续慢速送达时，rustls 内部的
+    /// `prepare_read`/`complete_io` 不能绕过请求总期限；否则总期限会被
+    /// 任意长记录累加延长，调用方永久无法按超时返回。
+    #[test]
+    fn tls_record_tcp_fragmentation_cannot_extend_request_deadline() {
+        let policy = poll_timeout_policy(50, 600);
+        let (mut session, mut server_channel, proxy) = active_tls_session_pair_via_proxy(&policy);
+        let request = serde_json::json!({"op":"tls_record_drip"});
+        let server_request = request.clone();
+        let response = serde_json::json!({"pad":"z".repeat(256)});
+        let server_response = response.clone();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(frame) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            assert_eq!(frame.payload, server_request);
+            // 单次写入完整帧字节，尽量形成一个完整 TLS 记录；代理在 TCP 层
+            // 逐字节延迟，使 rustls 只能逐字节读完整个记录。
+            let wire = encoded_data_frame(server_response);
+            server_channel.write_plaintext_for_test(&wire).unwrap();
+        });
+        proxy.set_drip(false, true);
+        let started = Instant::now();
+        let error = session.request_data(&request).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                error,
+                ProtocolError::HeartbeatTimeout | ProtocolError::Timeout { stage: "frame" }
+            ),
+            "expected deadline timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "returned before the configured request deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1_100),
+            "slow TLS-record bytes extended the request deadline: {elapsed:?}"
+        );
+        server.join().unwrap();
+    }
+
+    /// 回归：真实响应延迟超过 IO 轮询切片但未达协商心跳总期限时必须成功，
+    /// 且同一个非幂等请求只发送一次，不能因切片超时重发。
+    #[test]
+    fn request_data_waits_past_poll_slice_without_resending() {
+        let policy = poll_timeout_policy(50, 900);
+        let poll_slice = policy.heartbeat.poll_slice();
+        let delay = Duration::from_millis(400);
+        assert!(delay > poll_slice, "fixture delay must exceed poll slice");
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"non_idempotent","seq":1});
+        let server_request = request.clone();
+        let response = serde_json::json!({"ok":true});
+        let server_response = response.clone();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(frame) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            assert_eq!(frame.payload, server_request);
+            thread::sleep(delay);
+            server_channel
+                .send(&HostFrame::Data(DataFrame {
+                    payload: server_response,
+                }))
+                .unwrap();
+            server_channel
+                .set_io_timeout(Duration::from_millis(150))
+                .unwrap();
+            match server_channel.recv::<GuestFrame>() {
+                Err(ProtocolError::Timeout { stage: "frame" }) => {}
+                other => panic!("request was resent or unexpected frame: {other:?}"),
+            }
+        });
+        let started = Instant::now();
+        let reply = session.request_data(&request).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(reply, response);
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "delayed response returned before fixture delay: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3));
+        server.join().unwrap();
+    }
+
+    /// 回归：无响应时等待到协商心跳总期限才过期，不能在单个轮询切片就
+    /// 失败；过期后不重发请求。
+    #[test]
+    fn request_data_idle_timeout_uses_end_to_end_deadline() {
+        let policy = poll_timeout_policy(50, 800);
+        let poll_slice = policy.heartbeat.poll_slice();
+        assert!(policy.heartbeat.timeout > poll_slice * 2);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"no_response"});
+        let server_request = request.clone();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(frame) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            assert_eq!(frame.payload, server_request);
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            server_channel
+                .set_io_timeout(Duration::from_millis(150))
+                .unwrap();
+            match server_channel.recv::<GuestFrame>() {
+                Err(_) => {}
+                Ok(frame) => panic!("request was resent after idle timeout: {frame:?}"),
+            }
+        });
+        let started = Instant::now();
+        let error = session.request_data(&request).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, ProtocolError::HeartbeatTimeout),
+            "expected heartbeat timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(550),
+            "idle timeout fired at poll slice: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3));
+        let reuse_error = session
+            .request_data(&serde_json::json!({"op":"after_timeout"}))
+            .unwrap_err();
+        assert!(
+            matches!(reuse_error, ProtocolError::ProtocolViolation { .. }),
+            "expected failed-session rejection, got {reuse_error:?}"
+        );
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// 回归：半帧跨过多个 IO 轮询切片到达时，已读部分必须保留并继续
+    /// 补齐为同一帧，不能被当成新长度或丢弃。
+    #[test]
+    fn recv_data_reassembles_half_frame_across_poll_slices() {
+        let policy = poll_timeout_policy(50, 1000);
+        let poll_slice = policy.heartbeat.poll_slice();
+        let delay = Duration::from_millis(350);
+        assert!(delay > poll_slice);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"half_frame"});
+        let response = serde_json::json!({"part":[1,2,3]});
+        let server_response = response.clone();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(_) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            let wire = encoded_data_frame(server_response);
+            server_channel.write_plaintext_for_test(&wire[..2]).unwrap();
+            thread::sleep(delay);
+            server_channel.write_plaintext_for_test(&wire[2..]).unwrap();
+            server_channel
+                .set_io_timeout(Duration::from_millis(150))
+                .unwrap();
+            match server_channel.recv::<GuestFrame>() {
+                Err(ProtocolError::Timeout { stage: "frame" }) => {}
+                other => panic!("request was resent or unexpected frame: {other:?}"),
+            }
+        });
+        let started = Instant::now();
+        let reply = session.request_data(&request).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(reply, response);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "half-frame response returned too early: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3));
+        server.join().unwrap();
+    }
+
+    /// 回归：已收到半帧但总期限到期返回 frame timeout（与纯空闲的
+    /// HeartbeatTimeout 区分），随后会话置为 Failed/关闭；旧响应不能被后续
+    /// 请求误取，也不得再向同一会话发送新请求或自动重放。
+    #[test]
+    fn partial_frame_timeout_fails_session_without_stale_response_reuse() {
+        let policy = poll_timeout_policy(50, 700);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"partial_timeout"});
+        let response = serde_json::json!({"after_timeout":true});
+        let server_response = response.clone();
+        let (continue_tx, continue_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(_) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            let wire = encoded_data_frame(server_response);
+            server_channel.write_plaintext_for_test(&wire[..2]).unwrap();
+            continue_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let _ = server_channel.write_plaintext_for_test(&wire[2..]);
+            server_channel
+                .set_io_timeout(Duration::from_millis(150))
+                .unwrap();
+            match server_channel.recv::<GuestFrame>() {
+                Err(_) => {}
+                Ok(frame) => panic!("new request sent on poisoned session: {frame:?}"),
+            }
+        });
+        let started = Instant::now();
+        let error = session.request_data(&request).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, ProtocolError::Timeout { stage: "frame" }),
+            "expected frame timeout for partial frame, got {error:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "partial frame timeout fired at poll slice: {elapsed:?}"
+        );
+        let stale = session.recv_data().unwrap_err();
+        assert!(matches!(stale, ProtocolError::ProtocolViolation { .. }));
+        let replay = session
+            .request_data(&serde_json::json!({"op":"must_not_send"}))
+            .unwrap_err();
+        assert!(
+            matches!(replay, ProtocolError::ProtocolViolation { .. }),
+            "expected poisoned session rejection, got {replay:?}"
+        );
+        continue_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// 回归：对端在每个轮询切片内持续滴灌半帧字节也不能绕过端到端期限；
+    /// 请求必须在总期限附近失败而不是拖到完整帧或对端停止写入。
+    #[test]
+    fn slow_continuous_bytes_cannot_extend_request_deadline() {
+        let policy = poll_timeout_policy(50, 600);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"slow_drip"});
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(_) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            let wire = encoded_data_frame(serde_json::json!({
+                "pad": "x".repeat(256)
+            }));
+            let mut index = 0usize;
+            while !server_stop.load(Ordering::Relaxed) && index < wire.len() {
+                thread::sleep(Duration::from_millis(20));
+                if server_channel
+                    .write_plaintext_for_test(&wire[index..index + 1])
+                    .is_err()
+                {
+                    break;
+                }
+                index += 1;
+            }
+            if index < wire.len() && !server_stop.load(Ordering::Relaxed) {
+                let _ = server_channel.write_plaintext_for_test(&wire[index..]);
+            }
+            server_channel
+                .set_io_timeout(Duration::from_millis(150))
+                .unwrap();
+            let _ = server_channel.recv::<GuestFrame>();
+        });
+        let started = Instant::now();
+        let error = session.request_data(&request).unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Timeout { stage: "frame" }),
+            "expected frame timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "slow drip timeout fired too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "slow drip bypassed end-to-end deadline: {elapsed:?}"
+        );
+    }
+
+    /// 回归：等待响应期间对端断开必须立即传播断连错误，不能误报为轮询
+    /// 超时或等到总期限；断连前半帧也不能被解释成新帧。
+    #[test]
+    fn disconnect_during_wait_propagates_peer_closed() {
+        let policy = poll_timeout_policy(50, 1000);
+        let poll_slice = policy.heartbeat.poll_slice();
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"disconnect"});
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(_) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            let wire = encoded_data_frame(serde_json::json!({"never":true}));
+            server_channel.write_plaintext_for_test(&wire[..2]).unwrap();
+            thread::sleep(poll_slice + Duration::from_millis(80));
+            drop(server_channel);
+        });
+        let started = Instant::now();
+        let error = session.request_data(&request).unwrap_err();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::PeerClosed),
+            "expected peer closed, got {error:?}"
+        );
+        assert!(
+            elapsed >= poll_slice,
+            "disconnect should occur after one partial-frame poll slice: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(900));
+    }
+
+    /// 回归：等待响应期间宿主发来 Close 必须立即按关闭原因返回，不能
+    /// 继续等到响应期限或重发请求。
+    #[test]
+    fn close_frame_during_wait_returns_close_reason_without_retry() {
+        let policy = poll_timeout_policy(50, 1200);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let request = serde_json::json!({"op":"close"});
+        let server_request = request.clone();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(frame) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            assert_eq!(frame.payload, server_request);
+            server_channel
+                .send(&HostFrame::Close(Close {
+                    reason: CloseReason::ServerShutdown,
+                }))
+                .unwrap();
+            server_channel
+                .set_io_timeout(Duration::from_millis(150))
+                .unwrap();
+            match server_channel.recv::<GuestFrame>() {
+                Err(ProtocolError::Timeout { stage: "frame" }) => {}
+                other => panic!("request was resent after close: {other:?}"),
+            }
+        });
+        let started = Instant::now();
+        let error = session.request_data(&request).unwrap_err();
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+        assert!(
+            matches!(error, ProtocolError::Closed(CloseReason::ServerShutdown)),
+            "expected host close reason, got {error:?}"
+        );
+        assert!(elapsed < Duration::from_millis(800));
+    }
+
+    /// 同源回归：wait_pong 也必须跨过轮询切片等待延迟 Pong，不能把
+    /// 切片超时当成心跳超时。
+    #[test]
+    fn wait_pong_waits_past_poll_slice_for_delayed_pong() {
+        let policy = poll_timeout_policy(50, 900);
+        let poll_slice = policy.heartbeat.poll_slice();
+        let delay = Duration::from_millis(350);
+        assert!(delay > poll_slice);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Ping(ping) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected ping");
+            };
+            thread::sleep(delay);
+            server_channel
+                .send(&HostFrame::Pong(Pong { seq: ping.seq }))
+                .unwrap();
+        });
+        session.ping(7).unwrap();
+        let started = Instant::now();
+        session.wait_pong(7).unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(300));
+        assert!(elapsed < Duration::from_secs(3));
+        server.join().unwrap();
+    }
+
+    /// 回归：本地应用负载/序列化预检错误必须保持原错误码且不能结束会话。
+    /// 只有真实进入写流后的失败才使传输状态不确定；预检失败后同一会话仍可
+    /// 正常完成后续请求。
+    #[test]
+    fn local_precheck_error_does_not_poison_active_session() {
+        let policy = poll_timeout_policy(50, 900);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let oversized = serde_json::json!({
+            "op": "oversized",
+            "pad": "x".repeat(crate::wire::MAX_APPLICATION_BYTES),
+        });
+        let send_error = session.send_data(&oversized).unwrap_err();
+        assert!(
+            matches!(send_error, ProtocolError::FrameTooLarge { .. }),
+            "expected local frame size rejection, got {send_error:?}"
+        );
+        let request_error = session.request_data(&oversized).unwrap_err();
+        assert!(
+            matches!(request_error, ProtocolError::FrameTooLarge { .. }),
+            "expected local request precheck rejection, got {request_error:?}"
+        );
+
+        let request = serde_json::json!({"op":"after_precheck"});
+        let response = serde_json::json!({"ok":true});
+        let server_response = response.clone();
+        let server = thread::spawn(move || {
+            server_channel
+                .set_io_timeout(Duration::from_secs(2))
+                .unwrap();
+            let GuestFrame::Data(frame) = server_channel.recv::<GuestFrame>().unwrap() else {
+                panic!("expected data request");
+            };
+            assert_eq!(frame.payload["op"], "after_precheck");
+            server_channel
+                .send(&HostFrame::Data(DataFrame {
+                    payload: server_response,
+                }))
+                .unwrap();
+        });
+        let reply = session.request_data(&request).unwrap();
+        assert_eq!(reply, response);
+        server.join().unwrap();
+    }
+
+    /// 回归：真实对端暂停读取使单次发送阻塞超过心跳轮询切片但未达心跳总期限，
+    /// 对端恢复读取后发送必须成功；发送整帧的总期限不能用 poll_slice 截断。
+    #[test]
+    fn send_deadline_uses_end_to_end_timeout_not_poll_slice() {
+        let policy = poll_timeout_policy(50, 1_200);
+        let poll_slice = policy.heartbeat.poll_slice();
+        let threshold = poll_slice + Duration::from_millis(100);
+        assert!(policy.heartbeat.timeout > threshold * 2);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let (drain_tx, drain_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            server_channel
+                .set_io_timeout(Duration::from_millis(100))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut data_frames = 0usize;
+            let mut answered_ping = None;
+            while Instant::now() < deadline {
+                match server_channel
+                    .recv_until::<GuestFrame>(Instant::now() + Duration::from_millis(200))
+                {
+                    Ok(GuestFrame::Data(_)) => data_frames += 1,
+                    Ok(GuestFrame::Ping(ping)) => {
+                        answered_ping = Some(ping.seq);
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        server_channel
+                            .send_until(&HostFrame::Pong(Pong { seq: ping.seq }), deadline)
+                            .unwrap();
+                    }
+                    Ok(GuestFrame::Close(close)) => {
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        let _ = server_channel.send_until(&HostFrame::Close(close), deadline);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(ProtocolError::Timeout { stage: "frame" }) => continue,
+                    Err(_) => break,
+                }
+            }
+            (data_frames, answered_ping)
+        });
+
+        let watch = Arc::new(Mutex::new((false, Instant::now())));
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher_watch = Arc::clone(&watch);
+        let watcher_done = Arc::clone(&done);
+        let watcher_drain = drain_tx.clone();
+        let watcher = thread::spawn(move || {
+            while !watcher_done.load(Ordering::Relaxed) {
+                let should_drain = {
+                    let state = watcher_watch.lock().unwrap();
+                    state.0 && state.1.elapsed() >= threshold
+                };
+                if should_drain {
+                    let _ = watcher_drain.send(());
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let pad = "x".repeat(crate::wire::MAX_APPLICATION_BYTES.saturating_sub(1024));
+        let mut slow_send_elapsed = None;
+        let mut send_error = None;
+        for seq in 0..384u64 {
+            let payload = serde_json::json!({"op":"fill","seq":seq,"pad":pad});
+            let started = Instant::now();
+            {
+                let mut state = watch.lock().unwrap();
+                state.0 = true;
+                state.1 = started;
+            }
+            let result = session.send_data(&payload);
+            let elapsed = started.elapsed();
+            watch.lock().unwrap().0 = false;
+            match result {
+                Ok(()) if elapsed >= threshold => {
+                    slow_send_elapsed = Some(elapsed);
+                    break;
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    send_error = Some((error, elapsed));
+                    break;
+                }
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        // 即使发送提前失败也要释放服务端线程，避免测试收尾悬空。
+        let _ = drain_tx.send(());
+        watcher.join().unwrap();
+
+        if let Some((error, elapsed)) = send_error {
+            drop(session);
+            let _ = server.join();
+            panic!("send failed instead of waiting past poll slice: {error:?} after {elapsed:?}");
+        }
+        let slow_elapsed =
+            slow_send_elapsed.expect("fixture never produced a send slower than poll slice");
+        assert!(
+            slow_elapsed >= threshold,
+            "slow send unblocked before poll slice threshold: {slow_elapsed:?}"
+        );
+        assert!(
+            slow_elapsed < policy.heartbeat.timeout,
+            "slow send exceeded end-to-end heartbeat deadline: {slow_elapsed:?}"
+        );
+
+        session.ping(42).unwrap();
+        session.wait_pong(42).unwrap();
+        session.close().unwrap();
+        let (data_frames, answered_ping) = server.join().unwrap();
+        assert!(data_frames >= 1, "server did not receive drained frames");
+        assert_eq!(answered_ping, Some(42));
+    }
+
+    /// 回归：真实对端完全不读取时，发送必须按心跳总期限超时（不是轮询切片），
+    /// 并立即把会话置为 Failed、中止底层传输：后续收发均被拒绝，析构也不能
+    /// 把已超时的旧请求从 TLS 缓冲补发出去或交给下一次请求复用。
+    #[test]
+    fn send_timeout_poisons_session_and_drop_does_not_flush_half_frame() {
+        let policy = poll_timeout_policy(50, 700);
+        let (mut session, mut server_channel) = active_tls_session_pair(&policy);
+        let (drain_tx, drain_rx) = mpsc::channel::<usize>();
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // 收到排空信号前不读取任何客户端字节，制造真实发送阻塞。
+            let expected_frames = drain_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            server_channel
+                .set_io_timeout(Duration::from_millis(100))
+                .unwrap();
+            let mut seen_seqs = Vec::new();
+            let mut saw_after_timeout = false;
+            // 等先前成功写入的完整帧被读完后通知主线程开始析构；旧实现此时
+            // 若在析构中 flush 残留 TLS 缓冲，超时帧会在这里被补发出来。
+            let drain_deadline = Instant::now() + Duration::from_secs(3);
+            while seen_seqs.len() < expected_frames && Instant::now() < drain_deadline {
+                match server_channel
+                    .recv_until::<GuestFrame>(Instant::now() + Duration::from_millis(250))
+                {
+                    Ok(GuestFrame::Data(frame)) => {
+                        let op = frame.payload.get("op").and_then(|v| v.as_str());
+                        if op == Some("fill") {
+                            if let Some(seq) = frame.payload.get("seq").and_then(|v| v.as_u64()) {
+                                seen_seqs.push(seq);
+                            }
+                        } else if op == Some("after_timeout") {
+                            saw_after_timeout = true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(ProtocolError::Timeout { stage: "frame" }) => continue,
+                    Err(_) => break,
+                }
+            }
+            ready_tx.send(()).unwrap();
+            let drain_deadline = Instant::now() + Duration::from_millis(700);
+            while Instant::now() < drain_deadline {
+                match server_channel
+                    .recv_until::<GuestFrame>(Instant::now() + Duration::from_millis(150))
+                {
+                    Ok(GuestFrame::Data(frame)) => {
+                        let op = frame.payload.get("op").and_then(|v| v.as_str());
+                        if op == Some("fill") {
+                            if let Some(seq) = frame.payload.get("seq").and_then(|v| v.as_u64()) {
+                                seen_seqs.push(seq);
+                            }
+                        } else if op == Some("after_timeout") {
+                            saw_after_timeout = true;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(ProtocolError::Timeout { stage: "frame" }) => continue,
+                    Err(_) => break,
+                }
+            }
+            (seen_seqs, saw_after_timeout)
+        });
+
+        let pad = "x".repeat(crate::wire::MAX_APPLICATION_BYTES.saturating_sub(1024));
+        let mut timeout_info = None;
+        for seq in 0..384u64 {
+            let payload = serde_json::json!({"op":"fill","seq":seq,"pad":pad});
+            let started = Instant::now();
+            match session.send_data(&payload) {
+                Ok(()) => {}
+                Err(error) => {
+                    timeout_info = Some((seq, error, started.elapsed()));
+                    break;
+                }
+            }
+        }
+        let Some((timed_out_seq, error, elapsed)) = timeout_info else {
+            let _ = drain_tx.send(0);
+            drop(session);
+            let _ = server.join();
+            panic!("real peer not reading never caused a send timeout");
+        };
+        assert!(
+            matches!(error, ProtocolError::Timeout { stage: "frame" }),
+            "expected send frame timeout, got {error:?}"
+        );
+        assert!(
+            elapsed >= policy.heartbeat.timeout - Duration::from_millis(150),
+            "send timeout used poll slice instead of heartbeat timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < policy.heartbeat.timeout + Duration::from_secs(1),
+            "send timeout exceeded bounded heartbeat deadline: {elapsed:?}"
+        );
+
+        let reuse_send = session
+            .send_data(&serde_json::json!({"op":"after_timeout"}))
+            .unwrap_err();
+        assert!(matches!(
+            reuse_send,
+            ProtocolError::ProtocolViolation { .. }
+        ));
+        let reuse_request = session
+            .request_data(&serde_json::json!({"op":"after_timeout"}))
+            .unwrap_err();
+        assert!(matches!(
+            reuse_request,
+            ProtocolError::ProtocolViolation { .. }
+        ));
+        let reuse_ping = session.ping(1).unwrap_err();
+        assert!(matches!(
+            reuse_ping,
+            ProtocolError::ProtocolViolation { .. }
+        ));
+        let reuse_recv = session.recv_data().unwrap_err();
+        assert!(matches!(
+            reuse_recv,
+            ProtocolError::ProtocolViolation { .. }
+        ));
+
+        drain_tx.send(timed_out_seq as usize).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(session);
+        let (seen_seqs, saw_after_timeout) = server.join().unwrap();
+        assert!(
+            !saw_after_timeout,
+            "new request was sent on poisoned session"
+        );
+        assert!(
+            !seen_seqs.contains(&timed_out_seq),
+            "timed-out request {timed_out_seq} was flushed on drop or replayed; seen={seen_seqs:?}"
+        );
+        assert!(
+            seen_seqs.iter().all(|seq| *seq < timed_out_seq),
+            "unexpected frame order after timeout: {seen_seqs:?}"
+        );
     }
 }
