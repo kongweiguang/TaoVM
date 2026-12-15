@@ -98,6 +98,21 @@ enum Command {
         #[command(subcommand)]
         command: InstallCommand,
     },
+    /// 已登记运行时元数据（只读；导入/切换在管理器完成）
+    Runtime {
+        #[command(subcommand)]
+        command: RuntimeCommand,
+    },
+    /// 网络配置与转发事实（只读；修改在机器配置页完成）
+    Network {
+        #[command(subcommand)]
+        command: NetworkCommand,
+    },
+    /// 来宾 Tools 互通状态（只读；配对/重连由用户操作）
+    Tools {
+        #[command(subcommand)]
+        command: ToolsCommand,
+    },
     /// 停机一致性快照（创建/取消/列表；不含恢复、删除与克隆）
     Snapshot {
         #[command(subcommand)]
@@ -174,6 +189,16 @@ enum VmCommand {
         #[arg(long)]
         generation: Option<u64>,
     },
+    /// 在已确认运行的受控会话内重启来宾（同一进程与代次，不是 stop+start）
+    Restart {
+        vm_id: String,
+        #[arg(long)]
+        generation: Option<u64>,
+    },
+    /// 读取这台机器已脱敏的活动记录（只读）
+    Logs { vm_id: String },
+    /// 只读聚合诊断（机器/存储/运行时/资源/互通/网络/活动）
+    Diagnose { vm_id: String },
     /// 请求暂停
     Pause { vm_id: String },
     /// 请求继续
@@ -403,6 +428,30 @@ enum InstallCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum RuntimeCommand {
+    /// 列出已登记的运行时元数据（不含宿主路径；不导入、不切换）
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum NetworkCommand {
+    /// 读取一台机器的网络配置与转发事实（只读；桥接网卡名隐藏）
+    Get {
+        /// 虚拟机标识
+        vm: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolsCommand {
+    /// 读取来宾互通快照与执行/文件面状态（只读；不返回配对码/密钥）
+    Status {
+        /// 虚拟机标识
+        vm: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SnapshotCommand {
     /// 列出快照、无法创建的原因与当前复制进度（只读）
     List {
@@ -581,6 +630,23 @@ async fn run(cli: Cli) -> ExitCode {
             InstallCommand::Status { vm } => {
                 let args = args::encode(&args::VmRefArgs { vm_id: vm.clone() });
                 run_client(&cli, ControlOp::InstallStatus, args).await
+            }
+        },
+        Command::Runtime { command } => match command {
+            RuntimeCommand::List => {
+                run_client(&cli, ControlOp::RuntimeList, serde_json::Value::Null).await
+            }
+        },
+        Command::Network { command } => match command {
+            NetworkCommand::Get { vm } => {
+                let args = args::encode(&args::VmRefArgs { vm_id: vm.clone() });
+                run_client(&cli, ControlOp::NetworkGet, args).await
+            }
+        },
+        Command::Tools { command } => match command {
+            ToolsCommand::Status { vm } => {
+                let args = args::encode(&args::VmRefArgs { vm_id: vm.clone() });
+                run_client(&cli, ControlOp::ToolsStatus, args).await
             }
         },
         Command::Snapshot { command } => run_snapshot(&cli, command).await,
@@ -788,6 +854,25 @@ async fn run_vm(cli: &Cli, command: &VmCommand) -> ExitCode {
                 expected_generation: *generation,
             });
             run_client(cli, ControlOp::VmStop, args).await
+        }
+        VmCommand::Restart { vm_id, generation } => {
+            let args = args::encode(&args::RestartVmArgs {
+                vm_id: vm_id.clone(),
+                expected_generation: *generation,
+            });
+            run_client(cli, ControlOp::VmRestart, args).await
+        }
+        VmCommand::Logs { vm_id } => {
+            let args = args::encode(&args::VmRefArgs {
+                vm_id: vm_id.clone(),
+            });
+            run_client(cli, ControlOp::VmLogs, args).await
+        }
+        VmCommand::Diagnose { vm_id } => {
+            let args = args::encode(&args::VmRefArgs {
+                vm_id: vm_id.clone(),
+            });
+            run_client(cli, ControlOp::VmDiagnose, args).await
         }
         VmCommand::Pause { vm_id } => {
             let args = args::encode(&args::VmRefArgs {
@@ -2438,6 +2523,64 @@ mod tests {
             written.command,
             Command::Vm {
                 command: VmCommand::FileWrite { .. }
+            }
+        ));
+    }
+
+    /// P15/P16 新增 CLI 命令各有独立入口：重启、日志/诊断以及运行时/网络/Tools
+    /// 只读分组；参数形状由同一 clap 解析器验证。
+    #[test]
+    fn restart_and_read_only_diagnostics_parse() {
+        let vm_id = "11111111-1111-4111-8111-111111111111";
+        let restart = Cli::try_parse_from(["taovm", "vm", "restart", vm_id, "--generation", "3"])
+            .expect("parse restart");
+        assert!(matches!(
+            restart.command,
+            Command::Vm {
+                command: VmCommand::Restart {
+                    generation: Some(3),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["taovm", "vm", "logs", vm_id])
+                .expect("parse logs")
+                .command,
+            Command::Vm {
+                command: VmCommand::Logs { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["taovm", "vm", "diagnose", vm_id])
+                .expect("parse diagnose")
+                .command,
+            Command::Vm {
+                command: VmCommand::Diagnose { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["taovm", "runtime", "list"])
+                .expect("parse runtime list")
+                .command,
+            Command::Runtime {
+                command: RuntimeCommand::List
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["taovm", "network", "get", vm_id])
+                .expect("parse network get")
+                .command,
+            Command::Network {
+                command: NetworkCommand::Get { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["taovm", "tools", "status", vm_id])
+                .expect("parse tools status")
+                .command,
+            Command::Tools {
+                command: ToolsCommand::Status { .. }
             }
         ));
     }

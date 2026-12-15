@@ -99,6 +99,19 @@ pub struct StopVmArgs {
     pub expected_generation: Option<u64>,
 }
 
+/// Reboot a machine inside its existing controlled session.
+///
+/// 为什么不用 `StopVmArgs` 的停止/启动语义：重启必须是同一进程/代次的来宾内复位，
+/// 不是两段可独立失败的 stop+start。`expected_generation` 只做可选代次守卫；
+/// 真正的运行态与受控会话证明由共享应用用例复查，旧代次或未确认会话不会触达引擎。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartVmArgs {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
+}
+
 /// List tasks, optionally only one machine's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1037,6 +1037,18 @@ impl ImageSync {
     pub fn status(&mut self, service: &mut TransferService) -> TextSyncStatus {
         let _ = self.refresh(service);
         let blocker = self.blocker();
+        Self::status_from(self, blocker)
+    }
+
+    /// 纯只读状态：不刷新/不取消/不取基线/不探测平台剪贴板；未探测就绪时
+    /// 保持 `ready=false` 并使用 `ReadOnlySnapshot`，避免虚假可用。
+    pub fn status_read_only(&self) -> TextSyncStatus {
+        let blocker = self.blocker_read_only();
+        Self::status_from(self, blocker)
+    }
+
+    /// 共用状态组装，保持文本/图片只读与普通路径的计数和字段一致。
+    fn status_from(&self, blocker: Option<TextSyncBlocker>) -> TextSyncStatus {
         TextSyncStatus {
             ready: blocker.is_none(),
             blocker,
@@ -1053,6 +1065,29 @@ impl ImageSync {
             cancelled: self.cancelled,
             last_error: self.last_rejection,
         }
+    }
+
+    /// 纯读取阻塞判断：只凭内存状态，不触碰平台剪贴板/锁屏探测。
+    fn blocker_read_only(&self) -> Option<TextSyncBlocker> {
+        let Some(binding) = &self.binding else {
+            return Some(TextSyncBlocker::NotBound);
+        };
+        if self.locked {
+            return Some(TextSyncBlocker::Locked);
+        }
+        if self.suspended {
+            return Some(TextSyncBlocker::Suspended);
+        }
+        if binding.role == Role::Host && !self.focused {
+            return Some(TextSyncBlocker::Unfocused);
+        }
+        if self.policy.direction == taovm_transfer::ClipboardDirection::Off {
+            return Some(TextSyncBlocker::DirectionDisabled);
+        }
+        if !self.policy.allow_images {
+            return Some(TextSyncBlocker::ImagesDisabled);
+        }
+        Some(TextSyncBlocker::ReadOnlySnapshot)
     }
 
     /// 未就绪原因；不修改状态，供发送前快速判断。
@@ -1316,6 +1351,26 @@ mod tests {
         )
         .unwrap()
         .with_caller_lock_evidence()
+    }
+
+    /// 纯只读图片状态不刷新权限/锁屏、不取消 pending、不读取平台剪贴板。
+    #[test]
+    fn status_read_only_never_touches_clipboard_or_refreshes() {
+        let root = TempDir::new().unwrap();
+        let mut service = test_service(root.path());
+        let clipboard = Arc::new(Mutex::new(InMemoryTextClipboard::ready()));
+        clipboard.lock().unwrap().set_image(synthetic_png());
+        let mut sync = ready_sync(&clipboard, true);
+        let grant = grant(Role::Host);
+        sync.bind(&grant).unwrap();
+        sync.set_focus(&mut service, true).unwrap();
+        sync.set_locked(&mut service, false).unwrap();
+        clipboard.lock().unwrap().clear();
+        let status = sync.status_read_only();
+        assert!(!status.ready);
+        assert_eq!(status.blocker, Some(TextSyncBlocker::ReadOnlySnapshot));
+        assert_eq!(clipboard.lock().unwrap().image_reads(), 0);
+        assert_eq!(clipboard.lock().unwrap().image_writes(), 0);
     }
 
     /// 图片默认关闭：即使协商了能力，未开启图片策略时状态 blocker 明确且不碰剪贴板。

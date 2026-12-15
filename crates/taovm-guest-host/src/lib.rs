@@ -1305,6 +1305,64 @@ impl Channel {
         }
     }
 
+    /// 纯只读文本同步状态；不触发 refresh/取消/基线读取，也不探测平台剪贴板。
+    ///
+    /// 无可信数据面或未注入文本协调器时返回明确的只读未探测原因，而不是
+    /// 调用 `TextSyncSettings::readiness`（Windows 上会打开剪贴板）。
+    fn text_status_read_only(&self) -> TextSyncStatus {
+        if let Some(data) = &self.data {
+            let state = lock(data);
+            if let Some(status) = state.text_status_read_only() {
+                return status;
+            }
+        }
+        let Some(settings) = &self.text_settings else {
+            return TextSyncStatus::unavailable(TextSyncBlocker::AdapterUnavailable);
+        };
+        let mut status = TextSyncStatus::unavailable(TextSyncBlocker::ReadOnlySnapshot);
+        status.direction = settings.policy.direction;
+        status
+    }
+
+    /// 图片同步纯只读状态；不调用 refresh/取消/基线读取或平台就绪探测。
+    fn image_status_read_only(&self) -> ImageSyncStatus {
+        let data_image_missing = if let Some(data) = &self.data {
+            let state = lock(data);
+            if let Some(status) = state.image_status_read_only() {
+                return status;
+            }
+            !state.has_image_sync()
+        } else {
+            false
+        };
+        let Some(settings) = &self.text_settings else {
+            return ImageSyncStatus::unavailable(TextSyncBlocker::AdapterUnavailable);
+        };
+        if !settings.policy.allow_images {
+            let mut status = ImageSyncStatus::unavailable(TextSyncBlocker::ImagesDisabled);
+            status.direction = settings.policy.direction;
+            return status;
+        }
+        let live_missing_capability = data_image_missing && {
+            let monitor = lock(&self.monitor);
+            monitor.live.as_ref().is_some_and(|live| {
+                !live
+                    .view
+                    .capabilities
+                    .iter()
+                    .any(|name| name == "clipboard_image")
+            })
+        };
+        let blocker = if live_missing_capability {
+            TextSyncBlocker::CapabilityMissing
+        } else {
+            TextSyncBlocker::ReadOnlySnapshot
+        };
+        let mut status = ImageSyncStatus::unavailable(blocker);
+        status.direction = settings.policy.direction;
+        status
+    }
+
     /// 文本同步状态；没有配置/未授权时也必须返回明确原因，不能显示就绪。
     fn text_status(&self) -> TextSyncStatus {
         if let Some(data) = &self.data {
@@ -2109,6 +2167,24 @@ impl GuestChannelService {
         }
     }
 
+    /// 纯只读文本同步状态；通道不存在时报告未绑定，不访问平台剪贴板。
+    pub fn text_sync_status_read_only(&self, machine: Uuid) -> TextSyncStatus {
+        let channels = lock(&self.channels);
+        match channels.get(&machine) {
+            Some(channel) => channel.text_status_read_only(),
+            None => TextSyncStatus::unavailable(TextSyncBlocker::NotBound),
+        }
+    }
+
+    /// 纯只读图片同步状态；与文本同样不触发刷新或平台剪贴板探测。
+    pub fn image_sync_status_read_only(&self, machine: Uuid) -> TextSyncStatus {
+        let channels = lock(&self.channels);
+        match channels.get(&machine) {
+            Some(channel) => channel.image_status_read_only(),
+            None => TextSyncStatus::unavailable(TextSyncBlocker::NotBound),
+        }
+    }
+
     /// 文本同步状态；通道不存在时明确报告未绑定，而非“就绪”。
     pub fn text_sync_status(&self, machine: Uuid) -> TextSyncStatus {
         let channels = lock(&self.channels);
@@ -2354,6 +2430,27 @@ impl GuestChannelService {
             .map_err(|error| GuestHostError::image_sync_not_ready(error.code()))
     }
 
+    /// 执行面纯只读状态；不推进终端超时/状态机，仅读取当前快照。
+    pub fn exec_status_read_only(&self, machine: Uuid) -> ExecStatusView {
+        let plane = lock(&self.channels)
+            .get(&machine)
+            .and_then(|channel| channel.exec.clone());
+        match plane {
+            Some(plane) => plane.status_read_only(),
+            None => ExecStatusView {
+                enabled: self.settings.exec.is_some(),
+                connected: false,
+                session_id: None,
+                host_generation: None,
+                taken_over: false,
+                queued: 0,
+                live: 0,
+                terminals: Vec::new(),
+                last_error: None,
+            },
+        }
+    }
+
     /// 执行面状态。
     ///
     /// 未配置执行面时返回 `enabled=false` 而不是错误：界面需要能展示“这台机器
@@ -2491,6 +2588,24 @@ impl GuestChannelService {
         match self.exec_plane(machine) {
             Ok(plane) => plane.audit(limit),
             Err(_) => Vec::new(),
+        }
+    }
+
+    /// 文件面纯只读状态；不推进操作超时/状态机，仅读取当前快照。
+    pub fn file_status_read_only(&self, machine: Uuid) -> FileStatusView {
+        let plane = lock(&self.channels)
+            .get(&machine)
+            .and_then(|channel| channel.files.clone());
+        match plane {
+            Some(plane) => plane.status_read_only(),
+            None => FileStatusView {
+                enabled: self.settings.files.is_some(),
+                connected: false,
+                fence: None,
+                queued: 0,
+                live: 0,
+                last_error: None,
+            },
         }
     }
 

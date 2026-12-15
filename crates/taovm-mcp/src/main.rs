@@ -351,6 +351,11 @@ fn tool_catalog() -> Vec<Tool> {
                     | ControlOp::TaskGet
                     | ControlOp::ImageList
                     | ControlOp::InstallStatus
+                    | ControlOp::RuntimeList
+                    | ControlOp::NetworkGet
+                    | ControlOp::ToolsStatus
+                    | ControlOp::VmLogs
+                    | ControlOp::VmDiagnose
                     // 状态读取可重复；截图不可：每次调用都可能返回新的一帧，
                     // 把旧帧序号当成“同一次调用”会让 AI 拿过期坐标去点击。
                     | ControlOp::ScreenState
@@ -381,6 +386,24 @@ fn tool_description(op: ControlOp) -> String {
         }
         ControlOp::VmStop | ControlOp::VmPause | ControlOp::VmResume => {
             "。没有运行会话时返回 INVALID_STATE；引擎不可用时返回结构化不可用。"
+        }
+        ControlOp::VmRestart => {
+            "。只在已确认运行的受控会话内做来宾内复位，保持同一进程与代次；不是 stop+start。未运行、未确认会话或用户接管时拒绝，失败保持运行状态并返回引擎原因。"
+        }
+        ControlOp::RuntimeList => {
+            "。只读；只列出已登记运行时的身份/版本/哈希/验证状态，不含宿主目录、可执行文件路径，也不导入或切换运行时。"
+        }
+        ControlOp::NetworkGet => {
+            "。只读；返回网络模式、配置转发与本次启动的转发事实（confirmed/observed 等）；桥接网卡名隐藏，不返回宿主路径，不修改配置。"
+        }
+        ControlOp::ToolsStatus => {
+            "。只读；返回互通快照的连接/协商能力/阻断/引导与执行面、文件面状态；不含配对码、密钥、指纹、会话标识或宿主路径，不开启配对或重连。"
+        }
+        ControlOp::VmLogs => {
+            "。只读；只返回已脱敏的稳定活动类型/标签/结果码与时间，不含原始错误、路径、命令或凭据。"
+        }
+        ControlOp::VmDiagnose => {
+            "。只读聚合：机器摘要、引擎/存储诊断、运行时状态、真实资源采样、互通、网络/转发与最近活动。单个子项读取失败以结构化错误显示；不启动探测或改变状态。"
         }
         ControlOp::VmUpdate => {
             "。共享目录、固件、删除与缩小磁盘不在此接口范围：这些动作需要用户在管理器中单独确认。"
@@ -531,6 +554,18 @@ fn tool_schema(op: ControlOp) -> Map<String, Value> {
         ControlOp::VmGet | ControlOp::VmPause | ControlOp::VmResume | ControlOp::VmMetrics => {
             object(json!({"vm_id": vm_id}), json!(["vm_id"]))
         }
+        ControlOp::VmRestart => object(
+            json!({
+                "vm_id": vm_id,
+                "expected_generation": {"type": "integer", "minimum": 0, "description": "省略时使用当前会话代次；不一致会被拒绝"},
+            }),
+            json!(["vm_id"]),
+        ),
+        ControlOp::RuntimeList => object(json!({}), json!([])),
+        ControlOp::NetworkGet
+        | ControlOp::ToolsStatus
+        | ControlOp::VmLogs
+        | ControlOp::VmDiagnose => object(json!({"vm_id": vm_id}), json!(["vm_id"])),
         ControlOp::VmCreate => object(
             json!({
                 "name": {"type": "string", "description": "名称，1 至 64 个字符，重名会被拒绝"},
@@ -904,7 +939,11 @@ impl ServerHandler for TaovmMcp {
                  来宾文件接口只访问来宾 Tools 显式授权的根与根内相对路径，不接收任意宿主路径、不新增宿主共享，也不把宿主共享目录当来宾文件系统。\
                  安装、破坏性重试、永久删除、共享目录、缩小磁盘、任意宿主命令、停机与任意文本输入不在接口范围内，需要用户单独确认。\
                  停机一致性快照只提供列出、受理（后台复制）、取消与从已核验快照克隆成新机器：snapshot_create 返回只代表已受理，\
-                 必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；就地恢复、快照删除与整机迁移不在接口范围内。",
+                 必须用 snapshot_list 的 running/last_run 与磁盘条目看真实结果；就地恢复、快照删除与整机迁移不在接口范围内。\
+                 只读诊断：runtime_list 只列元数据、network_get 只读配置/转发事实、tools_status 只读互通快照、vm_logs 只读已脱敏活动、\
+                 vm_diagnose 聚合已有只读状态；不返回宿主路径、配对码或密钥。vm_restart 仅在已确认运行的受控会话内做来宾内复位，\
+                 不是 stop+start；用户接管期间所有写操作（含 vm_restart）被拒绝，只读诊断仍可用。\
+                 计划中存在但当前阶段未实现的工具会在 control_status 的 unimplemented 中给出稳定原因；withheld 是需要用户单独确认或永不提供的能力。",
                 label = self.client_label,
             ))
     }
@@ -1091,6 +1130,12 @@ fn validate_arguments(op: ControlOp, arguments: &Value) -> Result<(), ControlErr
         ControlOp::VmGet | ControlOp::VmPause | ControlOp::VmResume | ControlOp::VmMetrics => {
             args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ())
         }
+        ControlOp::VmRestart => args::decode::<args::RestartVmArgs>(arguments.clone()).map(|_| ()),
+        ControlOp::RuntimeList => args::decode_empty(arguments.clone()),
+        ControlOp::NetworkGet
+        | ControlOp::ToolsStatus
+        | ControlOp::VmLogs
+        | ControlOp::VmDiagnose => args::decode::<args::VmRefArgs>(arguments.clone()).map(|_| ()),
         ControlOp::VmCreate => args::decode::<args::CreateVmArgs>(arguments.clone()).map(|_| ()),
         ControlOp::VmUpdate => args::decode::<args::UpdateVmArgs>(arguments.clone()).map(|_| ()),
         ControlOp::VmStart => args::decode::<args::StartVmArgs>(arguments.clone()).map(|_| ()),
@@ -1545,5 +1590,74 @@ mod tests {
             !redacted.hint().unwrap_or_default().contains("D:\\Temp"),
             "{redacted}"
         );
+    }
+
+    /// P15/P16 新增操作的工具 schema 与共享参数结构体一致：vm_restart 可带可选代次，
+    /// 只读诊断只需要 vm_id；runtime_list 无参数并封闭多余字段。
+    #[test]
+    fn restart_and_read_only_diagnostics_use_shared_arguments() {
+        let restart = tool_schema(ControlOp::VmRestart);
+        assert_eq!(restart.get("required"), Some(&json!(["vm_id"])));
+        assert!(validate_arguments(ControlOp::VmRestart, &json!({"vm_id": "x"})).is_ok());
+        assert!(
+            validate_arguments(
+                ControlOp::VmRestart,
+                &json!({"vm_id": "x", "expected_generation": 2})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arguments(
+                ControlOp::VmRestart,
+                &json!({"vm_id": "x", "mode": "stop_start"})
+            )
+            .is_err()
+        );
+        let runtime = tool_schema(ControlOp::RuntimeList);
+        assert_eq!(runtime.get("required"), Some(&json!([])));
+        assert!(validate_arguments(ControlOp::RuntimeList, &json!({})).is_ok());
+        assert!(validate_arguments(ControlOp::RuntimeList, &json!({"vm_id": "x"})).is_err());
+        for op in [
+            ControlOp::NetworkGet,
+            ControlOp::ToolsStatus,
+            ControlOp::VmLogs,
+            ControlOp::VmDiagnose,
+        ] {
+            assert!(validate_arguments(op, &json!({})).is_err(), "{}", op.wire());
+            assert!(
+                validate_arguments(op, &json!({"vm_id": "x"})).is_ok(),
+                "{}",
+                op.wire()
+            );
+        }
+    }
+
+    /// 工具目录里的新增只读诊断必须同时标记只读与幂等；vm_restart 是写操作。
+    #[test]
+    fn restart_and_diagnostics_annotations_are_honest() {
+        let tools = tool_catalog();
+        for op in [
+            ControlOp::RuntimeList,
+            ControlOp::NetworkGet,
+            ControlOp::ToolsStatus,
+            ControlOp::VmLogs,
+            ControlOp::VmDiagnose,
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == op.wire())
+                .expect("tool");
+            let annotations = tool.annotations.as_ref().expect("annotations");
+            assert_eq!(annotations.read_only_hint, Some(true), "{}", op.wire());
+            assert_eq!(annotations.idempotent_hint, Some(true), "{}", op.wire());
+        }
+        let restart = tools
+            .iter()
+            .find(|tool| tool.name == ControlOp::VmRestart.wire())
+            .expect("restart");
+        let annotations = restart.annotations.as_ref().expect("annotations");
+        assert_eq!(annotations.read_only_hint, Some(false));
+        assert_eq!(annotations.destructive_hint, Some(false));
+        assert_eq!(annotations.idempotent_hint, Some(false));
     }
 }

@@ -58,14 +58,15 @@ use taovm_application::{
     ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus, ControlResult,
     CreateMachineRequest, DisklessCheckResult, EngineAvailability, GuestExecAuditEntry,
     GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
-    GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileUploadResult,
-    GuestFileWriteResult, GuestInteropService, GuestInteropSnapshot, GuestPairingStarted,
-    GuestRevokeResult, HostShortcut, HostShortcutExport, HostWindowObservation, HostWindowPull,
-    ImageDownloadObserver, ImageDownloadOutcome, ImageDownloadRequest, ImageDownloadStatus,
-    ImageImportObserver, ImageImportRequest, ImageImportResult, ImageLibrary, ImageLibraryView,
-    ImageRecord, ImageScanResult, ImageUsage, MachineList, MachineRuntimeStatus, MachineService,
-    ObservationResult, OperationGuard, OperationResult, PreservedDownload, RestoreInstallObserver,
-    RestoreInstallRequest, RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
+    GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileStatus,
+    GuestFileUploadResult, GuestFileWriteResult, GuestInteropReadOnly, GuestInteropService,
+    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, HostShortcut, HostShortcutExport,
+    HostWindowObservation, HostWindowPull, ImageDownloadObserver, ImageDownloadOutcome,
+    ImageDownloadRequest, ImageDownloadStatus, ImageImportObserver, ImageImportRequest,
+    ImageImportResult, ImageLibrary, ImageLibraryView, ImageRecord, ImageScanResult, ImageUsage,
+    MachineList, MachineRuntimeStatus, MachineService, ObservationResult, OperationGuard,
+    OperationResult, PreservedDownload, RestoreInstallObserver, RestoreInstallRequest,
+    RestoreInstallResult, RestoreInstallStatus, RestoreLaunchAbandonRequest,
     RestorePreflightRequest, RestorePreflightResult, RestorePreparationStatus,
     RestorePrepareObserver, RestorePrepareResult, RunSecretIssuer, RunSessionAuthority,
     RuntimeImportRequest, RuntimeInspection, RuntimeRegistration, ServiceError, ServiceErrorCode,
@@ -1616,10 +1617,24 @@ impl WorkbenchBackend for ManagerBackend {
     }
 
     /// 来宾重启保持同一会话/代次；失败时不回退成已关机。
+    ///
+    /// 无令牌入口保留给工作台与旧调用方：内部仍复用带持有人/取消令牌的共享路径，
+    /// 不另外实现第二套重启逻辑。
     fn restart_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
-        let result = self
-            .service
-            .restart_machine(id, Self::holder()?, &Self::cancel());
+        self.restart_machine_cancellable(id, Self::holder()?, &Self::cancel())
+    }
+
+    /// 控制通道（CLI/MCP）使用同一应用用例，但记入已配对客户端持有人并接受请求取消。
+    ///
+    /// 重启仍由 `MachineService::restart_machine` 校验运行态、受控证明与租约；这里只
+    /// 记录结果活动，不会把它改写成 stop+start 或新代次。
+    fn restart_machine_cancellable(
+        &self,
+        id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        let result = self.service.restart_machine(id, holder, cancel);
         self.record_activity_result(
             id,
             ActivityKind::PowerRestarted,
@@ -2516,6 +2531,11 @@ impl WorkbenchBackend for ManagerBackend {
         self.guest.snapshot(id)
     }
 
+    /// 纯读取互通快照：不关闭失效通道，供 `tools_status`/`vm_diagnose` 等只读入口使用。
+    fn guest_interop_read_only(&self, id: MachineId) -> Result<GuestInteropReadOnly, ServiceError> {
+        self.guest.read_only_status(id)
+    }
+
     /// 用户主动发起的首次配对。前置条件（已观测运行 + 真实运行秘密）由应用层
     /// 检查；这里不再放宽。
     fn guest_begin_pairing(&self, id: MachineId) -> Result<GuestPairingStarted, ServiceError> {
@@ -3396,6 +3416,11 @@ impl WorkbenchBackend for ManagerBackend {
     /// 来宾执行面状态：只读。
     fn guest_exec_status(&self, id: MachineId) -> Result<GuestExecStatus, ServiceError> {
         self.guest.exec_status(id)
+    }
+
+    /// 来宾文件面状态：只读，用于 tools_status 与 available_now 的能力协商核对。
+    fn guest_file_status(&self, id: MachineId) -> Result<GuestFileStatus, ServiceError> {
+        self.guest.file_status(id)
     }
 
     /// 受理一条属于 `owner` 的来宾命令；只代表已受理。

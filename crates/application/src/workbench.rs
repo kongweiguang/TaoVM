@@ -26,10 +26,11 @@ use crate::apps::{
 use crate::cancel::CancelToken;
 use crate::console::{ConsoleControl, ConsoleControlResult, ConsoleFrame, ConsoleSessionStatus};
 use crate::guest::{
-    GuestExecAuditEntry, GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal,
-    GuestFileCompletion, GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead,
-    GuestFileUploadResult, GuestFileWriteResult, GuestInteropSnapshot, GuestPairingStarted,
-    GuestRevokeResult,
+    GuestBlocker, GuestBlockerCode, GuestBootstrap, GuestChannelStatus, GuestExecAuditEntry,
+    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
+    GuestFileListing, GuestFileMoveResult, GuestFilePending, GuestFileRead, GuestFileStatus,
+    GuestFileUploadResult, GuestFileWriteResult, GuestImageStatus, GuestInteropReadOnly,
+    GuestInteropSnapshot, GuestPairingStarted, GuestRevokeResult, GuestTextStatus,
 };
 use crate::host::{HostProbeRequest, HostReport};
 use crate::image::{
@@ -842,6 +843,20 @@ pub trait WorkbenchBackend: Send + Sync {
     /// engine's reason, not a fabricated success.
     fn restart_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError>;
 
+    /// Holder- and token-aware in-place reboot for external entry points.
+    ///
+    /// 默认转发到旧的无令牌实现，保证未覆盖的替身后端仍能编译；生产管理器必须
+    /// 覆盖它，把已配对客户端持有人与请求取消令牌传到共享应用用例，而不是把
+    /// CLI/MCP 重启记成工作台操作或无法取消。
+    fn restart_machine_cancellable(
+        &self,
+        id: MachineId,
+        _holder: ClientHolder,
+        _cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        self.restart_machine(id)
+    }
+
     /// Reconcile a machine whose state is waiting for engine confirmation.
     fn observe_machine(&self, id: MachineId) -> Result<ObservationResult, ServiceError>;
 
@@ -1592,6 +1607,68 @@ pub trait WorkbenchBackend: Send + Sync {
     /// bootstrap 步骤说明原因，不得返回一个看似可用的通道。
     fn guest_interop(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError>;
 
+    /// 纯读取互通快照：返回相同安全字段，但绝不关闭/终止旧通道或写任何状态。
+    ///
+    /// 控制通道的 `tools_status` / `vm_diagnose` 必须在用户接管期间仍保持严格
+    /// 只读，因此与带收敛副作用的 [`Self::guest_interop`] 分成两个入口。默认
+    /// 实现只用机器列表合成最小只读快照，绝不回退调用可能带副作用的旧方法；
+    /// 生产管理器覆盖为来宾互通服务的纯读取路径。
+    fn guest_interop_read_only(&self, id: MachineId) -> Result<GuestInteropReadOnly, ServiceError> {
+        let machine = self
+            .list_machines()?
+            .machines
+            .into_iter()
+            .find(|machine| machine.id() == id)
+            .ok_or_else(|| {
+                ServiceError::new(ServiceErrorCode::NotFound, format!("找不到虚拟机 {id}"))
+                    .with_hint("用 vm_list 列出可用标识")
+            })?;
+        let tools_enabled = machine.spec().guest_tools;
+        let mut blockers = Vec::new();
+        if !tools_enabled {
+            blockers.push(GuestBlocker::new(
+                GuestBlockerCode::GuestToolsDisabled,
+                "这台虚拟机的配置关闭了 TaoVM Tools",
+                "启用 Tools 后先在来宾中完成首次配对；关闭期间不会建立通道",
+            ));
+        }
+        let mut image = if tools_enabled {
+            GuestImageStatus::default()
+        } else {
+            GuestImageStatus::unavailable("guest_tools_disabled")
+        };
+        image.enabled = machine.spec().clipboard_images;
+        Ok(GuestInteropReadOnly {
+            snapshot: GuestInteropSnapshot {
+                machine_id: id,
+                machine_name: machine.name().as_str().to_owned(),
+                lifecycle: machine.state(),
+                observation_confirmed: machine
+                    .session()
+                    .is_some_and(taovm_domain::RunSession::is_verified),
+                channel: GuestChannelStatus::default(),
+                blockers,
+                text: if tools_enabled {
+                    GuestTextStatus::default()
+                } else {
+                    GuestTextStatus::unavailable("guest_tools_disabled")
+                },
+                image,
+                bootstrap: GuestBootstrap {
+                    family: machine.spec().guest.family,
+                    steps: Vec::new(),
+                },
+                notes: Vec::new(),
+                can_begin_pairing: false,
+            },
+            // 默认实现不调用任何可能带刷新/状态推进的旧状态方法；生产管理器
+            // 必须覆盖为来宾互通服务的统一无副作用只读快照。
+            exec: GuestExecStatus::disabled(),
+            files: GuestFileStatus::disabled(),
+            binding_stale: false,
+        })
+    }
+
     /// 用户主动发起的首次配对（或重新生成配对码）。
     ///
     /// 合同：只能在你已观测运行的虚拟机上执行；运行秘密必须来自真实运行会话，
@@ -2279,6 +2356,14 @@ pub trait WorkbenchBackend: Send + Sync {
     /// 来宾执行面状态；未启用执行面的后端返回 `GuestExecStatus::disabled()`。
     fn guest_exec_status(&self, _id: MachineId) -> Result<GuestExecStatus, ServiceError> {
         Ok(GuestExecStatus::disabled())
+    }
+
+    /// 来宾文件面状态；未启用文件面的后端返回 `GuestFileStatus::disabled()`。
+    ///
+    /// 默认实现保持只读且保守：测试替身不需要实现它，但也不会被能力发现误报为
+    /// 已协商 `guest_files`。真实管理器覆盖并把来宾通道的文件面围栏事实转出来。
+    fn guest_file_status(&self, _id: MachineId) -> Result<GuestFileStatus, ServiceError> {
+        Ok(GuestFileStatus::disabled())
     }
 
     /// 受理一条属于 `owner`（已配对客户端）的结构化命令。

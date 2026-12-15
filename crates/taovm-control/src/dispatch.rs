@@ -32,8 +32,9 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use taovm_application::{
-    CancelToken, EngineAvailability, GuestExecMode, GuestExecOutput, GuestExecRequest,
-    GuestExecStatus, GuestExecTerminal, GuestFileCompletion, MAX_CONCURRENT_SNAPSHOT_TASKS,
+    CancelToken, EngineAvailability, GuestBlocker, GuestBlockerCode, GuestExecMode,
+    GuestExecOutput, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
+    GuestFileStatus, GuestImageStatus, GuestTextStatus, MAX_CONCURRENT_SNAPSHOT_TASKS,
     MAX_SNAPSHOTS_PER_MACHINE, METRICS_BACKGROUND_INTERVAL_MS, METRICS_FOREGROUND_INTERVAL_MS,
     MachineList, MachineMetrics, MetricsReading, SNAPSHOT_LABEL_MAX_CHARS, ServiceErrorCode,
     SnapshotCloneRequest, SnapshotCreateRequest, SnapshotEntry, SnapshotOrigin, SnapshotRunOutcome,
@@ -289,6 +290,40 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                     .stop_machine_cancellable(id, generation, ctx.holder()?, &ctx.cancel)?;
             Ok(json!({"machine": machine_view(&result.machine)}))
         }
+        // 来宾内就地重启：只调用共享应用用例，绝不拆成 stop+start。运行态、
+        // 已验证会话与租约持有人由用例复核；失败保持原运行状态并透传引擎原因。
+        ControlOp::VmRestart => {
+            let request: args::RestartVmArgs = args::decode(args)?;
+            let id = parse_machine_id(&request.vm_id)?;
+            if let Some(expected) = request.expected_generation {
+                let machine = find_machine(ctx, &request.vm_id)?;
+                match machine.session_generation() {
+                    Some(current) if current == expected => {}
+                    Some(current) => {
+                        return Err(ControlError::new(
+                            ServiceErrorCode::InvalidState.as_str(),
+                            format!("会话代次为 {current}，请求重启的是 {expected}"),
+                        )
+                        .with_hint("重新读取 vm_get 的会话代次后再重启；旧代次不会重启新会话"));
+                    }
+                    None => {
+                        return Err(ControlError::new(
+                            ServiceErrorCode::InvalidState.as_str(),
+                            "该虚拟机没有可重启的运行会话",
+                        )
+                        .with_hint("只有运行中且有受控证明的会话可以重启"));
+                    }
+                }
+            }
+            let result = ctx
+                .backend
+                .restart_machine_cancellable(id, ctx.holder()?, &ctx.cancel)
+                .map_err(|error| annotate_engine_gap(ctx, error.into()))?;
+            Ok(json!({
+                "machine": machine_view(&result.machine),
+                "generation": result.machine.session_generation(),
+            }))
+        }
         ControlOp::VmPause => {
             let request: args::VmRefArgs = args::decode(args)?;
             let id = parse_machine_id(&request.vm_id)?;
@@ -380,6 +415,32 @@ pub fn dispatch(op: ControlOp, args: Value, ctx: &DispatchContext) -> Result<Val
                 "vm_name": machine.name().as_str(),
                 "status": status,
             }))
+        }
+        // 只读诊断五件套：运行环境元数据、网络/转发事实、互通快照、已脱敏活动
+        // 记录与聚合状态。全部只读，不启动进程、不写配置、不接触宿主路径/密钥。
+        ControlOp::RuntimeList => {
+            args::decode_empty(args)?;
+            runtime_list(ctx)
+        }
+        ControlOp::NetworkGet => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            network_get_json(ctx, &machine)
+        }
+        ControlOp::ToolsStatus => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            tools_status_json(ctx, &machine)
+        }
+        ControlOp::VmLogs => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            vm_logs_json(ctx, &machine, usize::MAX)
+        }
+        ControlOp::VmDiagnose => {
+            let request: args::VmRefArgs = args::decode(args)?;
+            let machine = find_machine(ctx, &request.vm_id)?;
+            vm_diagnose_json(ctx, &machine)
         }
         // P16b 观察：控制台会话、帧、尺寸、接管与当前写入权。观察到的一切都
         // 来自 P10 已持有的唯一 QMP 会话；控制面不开第二条通道。
@@ -1803,6 +1864,7 @@ fn host_capabilities(ctx: &DispatchContext) -> Result<Value, ControlError> {
         "authorization": authorization_json(ctx),
         "capabilities": capability_json(ctx),
         "withheld": withheld_json(),
+        "unimplemented": unimplemented_json(),
     }))
 }
 
@@ -1823,6 +1885,7 @@ fn control_status(ctx: &DispatchContext) -> Result<Value, ControlError> {
         "screen": screen_json(ctx),
         "capabilities": capability_json(ctx),
         "withheld": withheld_json(),
+        "unimplemented": unimplemented_json(),
     }))
 }
 
@@ -2032,6 +2095,598 @@ pub(crate) fn image_list_json(
         "images": images,
         "issues": issues,
     })
+}
+
+/// 统一把外发说明文本里的宿主绝对路径替换为占位符。
+///
+/// 为什么在构造视图时也做一次：服务端响应出口还会统一脱敏，但直接调用
+/// `dispatch` 的单测或未来复用路径不应因此看到数据根。纯文本替换不改变字段语义。
+fn safe_channel_text(raw: &str) -> String {
+    crate::redact::redact_host_paths(raw).into_owned()
+}
+
+/// 结构化错误的安全 JSON 视图；只保留稳定码、说明、下一步与可重试标记。
+fn control_error_json(error: &ControlError) -> Value {
+    json!({
+        "code": error.code(),
+        "message": safe_channel_text(error.message()),
+        "hint": error.hint().map(safe_channel_text),
+        "retryable": error.is_retryable(),
+    })
+}
+
+/// 把一个只读子组件包装成“成功数据或结构化错误”。
+///
+/// 聚合诊断里单个子系统读取失败不能抹掉其他只读事实；错误仍保留稳定码，
+/// 调用方可以区分“没有该项”与“该项读取失败”。
+fn component_json<T>(result: Result<T, ControlError>, map: impl FnOnce(T) -> Value) -> Value {
+    match result {
+        Ok(value) => map(value),
+        Err(error) => json!({"available": false, "error": control_error_json(&error)}),
+    }
+}
+
+/// 进程内“正在运行且会话已核验”的控制证明。
+///
+/// 为什么不能只看 `state == running`：重启和运行态写操作都要求已验证的运行
+/// 会话；重开后仅有状态记录的机器没有控制证明，不能对其宣称可重启。
+fn has_verified_control(machine: &taovm_domain::Machine) -> bool {
+    matches!(
+        machine.state(),
+        taovm_domain::LifecycleState::Running | taovm_domain::LifecycleState::Paused
+    ) && machine
+        .session()
+        .is_some_and(taovm_domain::RunSession::is_verified)
+}
+
+/// 注册运行时元数据的安全视图。
+///
+/// 不输出 `destination`/`install_rel`/可执行文件路径：这些是宿主目录上下文，
+/// 会进入 AI 会话记录；只保留身份、版本、哈希、验证状态与用户固件摘要。
+fn runtime_list_json(registrations: &[taovm_application::RuntimeRegistration]) -> Value {
+    let runtimes: Vec<Value> = registrations
+        .iter()
+        .map(|registration| {
+            json!({
+                "runtime_id": registration.runtime_id.canonical(),
+                "kind": registration.kind,
+                "version": registration.version,
+                "build": registration.build,
+                "api": registration.api,
+                "commit": registration.commit,
+                "manifest_sha256": registration.manifest_sha256,
+                "verified": registration.verified,
+                "already_registered": registration.already_registered,
+                "user_firmware": registration.user_firmware.as_ref().map(|firmware| json!({
+                    "origin": firmware.origin,
+                    "label": firmware.label,
+                    "sha256": firmware.sha256,
+                    "size_bytes": firmware.size_bytes,
+                    "bindable": firmware.bindable,
+                })),
+                "host_path_hidden": true,
+            })
+        })
+        .collect();
+    json!({
+        "count": runtimes.len(),
+        "runtimes": runtimes,
+        "host_path_hidden": true,
+    })
+}
+
+/// `runtime_list` 入口：只读已登记元数据，不读取或校验运行时目录内容。
+fn runtime_list(ctx: &DispatchContext) -> Result<Value, ControlError> {
+    let registrations = ctx.backend.registered_runtimes()?;
+    Ok(runtime_list_json(&registrations))
+}
+
+/// 网络模式的安全视图：桥接模式只保留隐藏标记，绝不带出宿主网卡名称。
+fn network_mode_json(mode: &NetworkMode) -> Value {
+    match mode {
+        NetworkMode::Nat => json!({"mode": "nat"}),
+        NetworkMode::Bridged { .. } => json!({"mode": "bridged", "interface_hidden": true}),
+        NetworkMode::HostOnly => json!({"mode": "host_only"}),
+        NetworkMode::Disconnected => json!({"mode": "disconnected"}),
+    }
+}
+
+/// 配置里的环回转发规则：地址固定为 127.0.0.1，不接收宿主路径或网卡名。
+fn port_forwards_json(forwards: &[taovm_domain::PortForward]) -> Vec<Value> {
+    forwards
+        .iter()
+        .map(|forward| {
+            json!({
+                "host_address": taovm_domain::LOOPBACK_FORWARD_HOST,
+                "host_port": forward.host_port(),
+                "guest_port": forward.guest_port(),
+            })
+        })
+        .collect()
+}
+
+/// 端口转发状态机的稳定字符串；调用方按它分支，不解析中文标签。
+fn port_forward_state_str(state: taovm_application::PortForwardStateView) -> &'static str {
+    use taovm_application::PortForwardStateView as State;
+    match state {
+        State::NotRequested => "not_requested",
+        State::Confirmed => "confirmed",
+        State::Observed => "observed",
+        State::Unconfirmed => "unconfirmed",
+        State::Invalidated => "invalidated",
+    }
+}
+
+/// 转发证据来源的结构化白名单：只认可已知来源码，不转发任意原始标签文本。
+fn forwarding_source_code(raw: Option<&str>) -> Option<&'static str> {
+    match raw {
+        Some(label) if label.starts_with("本次运行会话") => Some("run_session"),
+        Some(label) if label.starts_with("运行许可") => Some("persisted_run"),
+        Some(label) if label.starts_with("安装阶段") => Some("install_phase"),
+        Some(_) => Some("other"),
+        None => None,
+    }
+}
+
+/// 转发报告的结构化白名单视图。
+///
+/// 不直接回传应用层 `facts`/`missing`/`detail` 自由文本，也不输出 `pid` /
+/// `process_start_time`：真实 `build_report()` 会把进程 PID 与启动时间写进这些
+/// 文本，原样透传会绕过字段裁剪。这里只由状态枚举与逐条结构化规则推导允许的
+/// 代码与端口事实，文本说明固定为白名单常量，不包含宿主进程身份。
+fn forwarding_report_json(report: &taovm_application::PortForwardReportView) -> Value {
+    use taovm_application::PortForwardStateView as State;
+    let mut facts = Vec::new();
+    let mut missing = Vec::new();
+    let (detail, state_fact) = match report.state {
+        State::NotRequested => ("本次启动未登记回环转发规则", Some("no_forward_requested")),
+        State::Confirmed => (
+            "受控会话已确认回环转发监听",
+            Some("controlled_session_confirmed"),
+        ),
+        State::Observed => (
+            "仅观察到启动证据与端口占用，未确认监听来源",
+            Some("listener_observed"),
+        ),
+        State::Unconfirmed => ("转发证据不完整，未确认监听归属", None),
+        State::Invalidated => (
+            "转发已失效或不再由本次会话监听",
+            Some("forwarding_invalidated"),
+        ),
+    };
+    if let Some(code) = state_fact {
+        facts.push(json!({"code": code}));
+    }
+    match report.state {
+        State::Observed => missing.push(json!({"code": "control_channel_missing"})),
+        State::Unconfirmed => missing.push(json!({"code": "forwarding_evidence_incomplete"})),
+        _ => {}
+    }
+    for rule in &report.rules {
+        if rule.listener_present {
+            facts.push(json!({
+                "code": "listener_present",
+                "host_port": rule.host_port,
+                "guest_port": rule.guest_port,
+            }));
+        } else if matches!(report.state, State::Observed | State::Confirmed) {
+            missing.push(json!({
+                "code": "listener_absent",
+                "host_port": rule.host_port,
+                "guest_port": rule.guest_port,
+            }));
+        }
+        if rule.qemu_reported {
+            facts.push(json!({
+                "code": "qemu_reported",
+                "host_port": rule.host_port,
+                "guest_port": rule.guest_port,
+            }));
+        }
+    }
+    json!({
+        "available": true,
+        "state": port_forward_state_str(report.state),
+        "state_label": report.state.label(),
+        "confirmed": report.state.is_confirmed(),
+        "usable": report.state.is_usable(),
+        "generation": report.generation,
+        "source": forwarding_source_code(report.source.as_deref()),
+        "rules": report.rules.iter().map(|rule| json!({
+            "host_address": taovm_domain::LOOPBACK_FORWARD_HOST,
+            "host_port": rule.host_port,
+            "guest_port": rule.guest_port,
+            "listener_present": rule.listener_present,
+            "qemu_reported": rule.qemu_reported,
+        })).collect::<Vec<_>>(),
+        "facts": facts,
+        "missing": missing,
+        "detail": detail,
+        "checked_at_ms": report.checked_at.millis(),
+    })
+}
+
+/// `network_get` 视图：配置与真实转发事实分块并列，转发报告读不到时不伪造状态。
+///
+/// 目标是只读诊断而非配置编辑：不修改网络或转发，不返回桥接网卡名与任意宿主
+/// 路径；配置与当前启动证据可能不同，因此两段都标明来源。
+fn network_get_json(
+    ctx: &DispatchContext,
+    machine: &taovm_domain::Machine,
+) -> Result<Value, ControlError> {
+    let spec = machine.spec();
+    let network = network_mode_json(&spec.network);
+    let port_forwards = port_forwards_json(&spec.port_forwards);
+    let forwarding = match ctx.backend.port_forward_report(machine.id()) {
+        Ok(report) => forwarding_report_json(&report),
+        Err(error) => {
+            let error: ControlError = error.into();
+            json!({
+                "available": false,
+                "state": "unavailable",
+                "state_label": "无法读取转发报告",
+                "confirmed": false,
+                "usable": false,
+                "rules": [],
+                "facts": [],
+                "missing": [{"code": "forwarding_report_unavailable"}],
+                "detail": "转发报告暂不可读；不把配置当成已监听",
+                "error": control_error_json(&error),
+            })
+        }
+    };
+    Ok(json!({
+        "vm_id": machine.id().canonical(),
+        "vm_name": machine.name().as_str(),
+        "state": machine.state().as_str(),
+        "state_label": machine.state().label(),
+        "network": network.clone(),
+        "port_forwards": port_forwards.clone(),
+        "config": {
+            "network": network,
+            "port_forwards": port_forwards,
+            "guest_tools": spec.guest_tools,
+            "ubuntu_tools_network": spec.ubuntu_tools_network,
+        },
+        "forwarding": forwarding,
+        "host_path_hidden": true,
+    }))
+}
+
+/// 执行面状态的安全 JSON 视图；终端详情/程序参数不在这里重复展开。
+///
+/// `available` 表示能力已配置且当前已绑定协商会话，与发现清单使用同一
+/// 判定；关闭 Tools、失效绑定或未连接时不能只把状态查询成功当成可用。
+fn guest_exec_status_json(status: &taovm_application::GuestExecStatus) -> Value {
+    json!({
+        "available": status.enabled && status.connected,
+        "enabled": status.enabled,
+        "connected": status.connected,
+        "taken_over": status.taken_over,
+        "live": status.live,
+        "queued": status.queued,
+        "last_error": status.last_error.as_ref().map(|failure| json!({
+            "code": failure.code,
+            "action": safe_channel_text(&failure.action),
+            "at_ms": failure.at.millis(),
+        })),
+    })
+}
+
+/// 文件面状态的安全 JSON 视图；只保留协商/连接与计数事实。
+///
+/// 与执行面相同，`available` 只反映已配置且同代次会话完成协商绑定。
+fn guest_file_status_json(status: &taovm_application::GuestFileStatus) -> Value {
+    json!({
+        "available": status.enabled && status.connected,
+        "enabled": status.enabled,
+        "connected": status.connected,
+        "queued": status.queued,
+        "live": status.live,
+        "last_error": status.last_error.as_ref().map(|failure| json!({
+            "code": failure.code,
+            "action": safe_channel_text(&failure.action),
+            "at_ms": failure.at.millis(),
+        })),
+    })
+}
+
+/// 引导步骤状态的稳定字符串。
+fn guest_step_state_str(state: taovm_application::GuestStepState) -> &'static str {
+    use taovm_application::GuestStepState as State;
+    match state {
+        State::Ready => "ready",
+        State::NeedsUser => "needs_user",
+        State::Unavailable => "unavailable",
+        State::Unverified => "unverified",
+    }
+}
+
+/// `tools_status` 视图：只从纯读取互通快照与执行/文件面状态派生安全字段。
+///
+/// 为什么逐字段构造而不是直接序列化 `GuestInteropSnapshot`：快照里有宿主证书
+/// 指纹、待批续接请求（其确认码是 `skip` 字段）等界面/安全上下文；AI 只需要
+/// 是否连接、协商了哪些能力、阻断原因与下一步。配对窗口只报是否开启，不返回
+/// 配对码；已配对来宾只报数量，不返回指纹或配对标识。查询走
+/// `guest_interop_read_only`，不关闭失效通道，用户接管期间也可安全调用。
+/// 控制层再按调用入口的机器记录统一裁剪关闭 Tools 的机器：即使适配器或旧
+/// 后端仍报连接/使能，顶层、exec/files 与阻断原因也必须一致为禁用，避免
+/// 把配置关闭的能力显示成可用。
+fn tools_status_json(
+    ctx: &DispatchContext,
+    machine: &taovm_domain::Machine,
+) -> Result<Value, ControlError> {
+    let read_only = ctx.backend.guest_interop_read_only(machine.id())?;
+    let tools_enabled = machine.spec().guest_tools;
+    let mut snapshot = read_only.snapshot.clone();
+    if !tools_enabled {
+        // 与应用的只读快照保持同样的视图抑制；只改快照副本，不触碰适配器、
+        // 通道或其他机器状态。
+        snapshot.channel.listening = false;
+        snapshot.channel.address = None;
+        snapshot.channel.listener_error = None;
+        snapshot.channel.listener_port = None;
+        snapshot.channel.guest_endpoint = None;
+        snapshot.channel.guest_endpoint_verified = false;
+        snapshot.channel.pending_refresh = None;
+        snapshot.channel.run_generation = None;
+        snapshot.channel.pairing = None;
+        snapshot.channel.session = None;
+        snapshot.can_begin_pairing = false;
+        snapshot.text = GuestTextStatus::unavailable("guest_tools_disabled");
+        snapshot.image = GuestImageStatus::unavailable("guest_tools_disabled");
+        snapshot.image.enabled = machine.spec().clipboard_images;
+        if !snapshot
+            .blockers
+            .iter()
+            .any(|blocker| blocker.code == GuestBlockerCode::GuestToolsDisabled)
+        {
+            snapshot.blockers.push(GuestBlocker::new(
+                GuestBlockerCode::GuestToolsDisabled,
+                "这台虚拟机的配置关闭了 TaoVM Tools",
+                "启用 Tools 后先在来宾中完成首次配对；关闭期间不会建立通道",
+            ));
+        }
+    }
+    let snapshot = &snapshot;
+    let channel = &snapshot.channel;
+    let session = channel.session.as_ref().map(|session| {
+        json!({
+            "open": session.is_open(),
+            "protocol": session.protocol,
+            "capabilities": session.capabilities,
+            "host_generation": session.host_generation,
+            "opened_at_ms": session.opened_at.millis(),
+            "closed_at_ms": session.closed_at.map(|time| time.millis()),
+            "close_reason": session.close_reason,
+            "heartbeats": session.heartbeats,
+        })
+    });
+    let disabled_exec = GuestExecStatus::disabled();
+    let disabled_files = GuestFileStatus::disabled();
+    let exec = guest_exec_status_json(if tools_enabled {
+        &read_only.exec
+    } else {
+        &disabled_exec
+    });
+    let files = guest_file_status_json(if tools_enabled {
+        &read_only.files
+    } else {
+        &disabled_files
+    });
+    Ok(json!({
+        "vm_id": machine.id().canonical(),
+        "vm_name": machine.name().as_str(),
+        "lifecycle": snapshot.lifecycle.as_str(),
+        "lifecycle_label": snapshot.lifecycle.label(),
+        "observation_confirmed": snapshot.observation_confirmed,
+        "tools_enabled": machine.spec().guest_tools,
+        "connected": snapshot.connected(),
+        "binding_stale": read_only.binding_stale,
+        "can_begin_pairing": snapshot.can_begin_pairing,
+        "blockers": snapshot.blockers.iter().map(|blocker| json!({
+            "code": blocker.code.as_str(),
+            "message": safe_channel_text(&blocker.message),
+            "hint": safe_channel_text(&blocker.hint),
+        })).collect::<Vec<_>>(),
+        "channel": {
+            "listening": channel.listening,
+            "address": channel.address,
+            "guest_endpoint": channel.guest_endpoint,
+            "guest_endpoint_verified": channel.guest_endpoint_verified,
+            "run_generation": channel.run_generation,
+            "paired_guest_count": channel.paired_guests.len(),
+            "pairing_window_open": channel.pairing.is_some(),
+            "pending_refresh": channel.pending_refresh.is_some(),
+            "listener_error": channel.listener_error.as_deref().map(safe_channel_text),
+            "registry_error": channel.registry_error.as_deref().map(safe_channel_text),
+            "last_failure": channel.last_failure.as_ref().map(|failure| json!({
+                "code": failure.code,
+                "action": safe_channel_text(&failure.action),
+                "at_ms": failure.at.millis(),
+            })),
+            "session": session,
+        },
+        "text": {
+            "ready": snapshot.text.ready,
+            "blocker": snapshot.text.blocker,
+            "direction": snapshot.text.direction,
+            "pending": snapshot.text.pending,
+            "applied": snapshot.text.applied,
+            "suppressed": snapshot.text.suppressed,
+            "cancelled": snapshot.text.cancelled,
+            "last_error": snapshot.text.last_error,
+        },
+        "image": {
+            "enabled": snapshot.image.enabled,
+            "ready": snapshot.image.ready,
+            "blocker": snapshot.image.blocker,
+            "direction": snapshot.image.direction,
+            "pending": snapshot.image.pending,
+            "applied": snapshot.image.applied,
+            "suppressed": snapshot.image.suppressed,
+            "cancelled": snapshot.image.cancelled,
+            "last_error": snapshot.image.last_error,
+        },
+        "bootstrap": {
+            "family": snapshot.bootstrap.family.as_str(),
+            "steps": snapshot.bootstrap.steps.iter().map(|step| json!({
+                "title": safe_channel_text(&step.title),
+                "detail": safe_channel_text(&step.detail),
+                "state": guest_step_state_str(step.state),
+                "state_label": step.state.label(),
+            })).collect::<Vec<_>>(),
+        },
+        "exec": exec,
+        "files": files,
+        "notes": snapshot.notes.iter().map(|note| safe_channel_text(note)).collect::<Vec<_>>(),
+    }))
+}
+
+/// 活动分类的稳定字符串，供 vm_logs 与 vm_diagnose 共用。
+fn activity_category_str(category: taovm_application::ActivityCategory) -> &'static str {
+    use taovm_application::ActivityCategory as Category;
+    match category {
+        Category::Power => "power",
+        Category::Config => "config",
+        Category::Task => "task",
+        Category::Connection => "connection",
+    }
+}
+
+/// 活动严重程度的稳定字符串。
+fn activity_severity_str(severity: taovm_application::ActivitySeverity) -> &'static str {
+    use taovm_application::ActivitySeverity as Severity;
+    match severity {
+        Severity::Info => "info",
+        Severity::Success => "success",
+        Severity::Warning => "warning",
+        Severity::Error => "error",
+    }
+}
+
+/// 已脱敏活动记录的 JSON 视图。
+///
+/// 只映射闭集事件类型、中文标签与稳定结果码，不读取数据库原始 detail；活动
+/// 仓储本身也有界，`limit` 只用于聚合诊断进一步截断响应体积。
+fn vm_logs_json(
+    ctx: &DispatchContext,
+    machine: &taovm_domain::Machine,
+    limit: usize,
+) -> Result<Value, ControlError> {
+    let records = ctx.backend.machine_activity(machine.id())?;
+    let entries: Vec<Value> = records
+        .iter()
+        .take(limit)
+        .map(|record| {
+            json!({
+                "id": record.id,
+                "at_ms": record.at.millis(),
+                "kind": record.kind.as_str(),
+                "kind_label": record.label(),
+                "category": activity_category_str(record.kind.category()),
+                "severity": activity_severity_str(record.kind.severity()),
+                "detail_code": record.detail_code,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "vm_id": machine.id().canonical(),
+        "vm_name": machine.name().as_str(),
+        "count": entries.len(),
+        "total": records.len(),
+        "truncated": records.len() > entries.len(),
+        "entries": entries,
+        "note": "只包含已脱敏的稳定事件类型与结果码；不含原始错误、路径、命令或凭据",
+    }))
+}
+
+/// 单机运行时状态的安全视图；省略安装相对路径与宿主目标路径。
+fn runtime_status_json(status: &taovm_application::MachineRuntimeStatus) -> Value {
+    json!({
+        "available": true,
+        "bound": status.bound,
+        "runtime_id": status.runtime_id.map(|id| id.canonical()),
+        "runtime_label": status.runtime_label,
+        "manifest_sha256": status.manifest_sha256,
+        "runtime_present": status.runtime_present,
+        "manifest_matches": status.manifest_matches,
+        "engine_hash_matches": status.engine_hash_matches,
+        "firmware_matches": status.firmware_matches,
+        "firmware_label": status.firmware_label,
+        "ready": status.ready,
+        "blockers": status.blockers.iter().map(|item| safe_channel_text(item)).collect::<Vec<_>>(),
+        "notes": status.notes.iter().map(|item| safe_channel_text(item)).collect::<Vec<_>>(),
+        "host_path_hidden": true,
+    })
+}
+
+/// `vm_diagnose` 聚合视图：每项独立读取，单个读取失败以结构化错误返回。
+///
+/// 全部组件都来自已有只读查询（机器/存储/运行时/采样缓存/互通/网络/活动）；
+/// 不启动探测进程、不请求新采样、不创建 QMP 会话，也不改变任何聚合状态。
+fn vm_diagnose_json(
+    ctx: &DispatchContext,
+    machine: &taovm_domain::Machine,
+) -> Result<Value, ControlError> {
+    let now_ms = crate::registry::now_ms();
+    let machine_view_json = machine_view(machine);
+    let storage = component_json(
+        ctx.backend.diagnostics().map_err(ControlError::from),
+        |diagnostics| {
+            json!({
+                "available": true,
+                "schema_version": diagnostics.schema_version,
+                "journal_mode": diagnostics.journal_mode,
+                "machine_count": diagnostics.machine_count,
+                "runtime_count": diagnostics.runtime_count,
+                "quick_check": diagnostics.quick_check,
+            })
+        },
+    );
+    let runtime = component_json(
+        ctx.backend
+            .machine_runtime_status(machine.id())
+            .map_err(ControlError::from),
+        |status| runtime_status_json(&status),
+    );
+    let metrics = component_json(
+        ctx.backend
+            .machine_metrics(machine.id())
+            .map_err(ControlError::from),
+        |sample| metrics_view(machine, sample.as_ref(), now_ms),
+    );
+    let tools = match tools_status_json(ctx, machine) {
+        Ok(value) => value,
+        Err(error) => json!({"available": false, "error": control_error_json(&error)}),
+    };
+    let network = match network_get_json(ctx, machine) {
+        Ok(value) => value,
+        Err(error) => json!({"available": false, "error": control_error_json(&error)}),
+    };
+    let logs = match vm_logs_json(ctx, machine, 20) {
+        Ok(value) => value,
+        Err(error) => json!({"available": false, "error": control_error_json(&error)}),
+    };
+    Ok(json!({
+        "vm_id": machine.id().canonical(),
+        "vm_name": machine.name().as_str(),
+        "state": machine.state().as_str(),
+        "state_label": machine.state().label(),
+        "revision": machine.revision(),
+        "generation": machine.generation(),
+        "has_verified_control": has_verified_control(machine),
+        "machine": machine_view_json,
+        "engine": engine_json(&ctx.backend.engine_availability()),
+        "storage": storage,
+        "runtime": runtime,
+        "metrics": metrics,
+        "tools": tools,
+        "network": network,
+        "logs": logs,
+        "read_only": true,
+        "note": "聚合只读快照；不启动探测进程、不触发新采样、不改变任何状态；文本字段不含宿主路径",
+    }))
 }
 
 /// 快照页的只读视图：一致性阻断、证据、清单、目录问题与正在跑的任务。
@@ -2386,75 +3041,170 @@ fn authorization_json(ctx: &DispatchContext) -> Value {
     })
 }
 
-/// 当前是否至少有一台机器存在已连接且已协商 `guest_exec` 的执行面。
+/// 一次能力发现所需的真实前置条件快照。
 ///
-/// 为什么发现清单不能只看控制入口开关与 `paused`：`available_now=true` 是调用方
-/// 判断“下一步能否直接调用”的依据；没有 Tools 会话或来宾未协商 `guest_exec` 时，
-/// 写类调用会分别得到 `exec_not_connected` / `exec_capability_missing`，此时继续
-/// 报 true 属于误导。`GuestExecStatus.connected` 只在宿主握手把执行面围栅绑定
-/// 成功后才为真（未协商时同样是 false 并带 `last_error`），`enabled` 排除未配置
-/// 执行面的后端；`taken_over` 为真时拒绝新提交，所以可写还要求未接管。
+/// 为什么集中收集：`available_now` 要反映调用方现在能否直接调用，而不是只看入口
+/// 开关。无机器、当前没有运行/已验证会话、Tools 未连接或未协商对应能力（执行面/
+/// 文件面）都必须如实为 false。读取失败按不可用处理，不向调用方虚报可用，也不改变
+/// 任何状态。
+#[derive(Debug, Default)]
+struct DiscoveryFacts {
+    has_machine: bool,
+    has_running: bool,
+    has_running_verified: bool,
+    has_paused_verified: bool,
+    has_verified_active: bool,
+    engine_available: bool,
+    exec_connected: bool,
+    exec_writable: bool,
+    file_connected: bool,
+}
+
+/// 从现有只读后端接口收集发现条件。
 ///
-/// 返回值是（只读可用，可写可用）：`terminal_read` 在接管期间仍允许，但需要
-/// 执行面已连接；写类操作需要已连接且未被接管。读取机器或状态失败一律按不可用
-/// 处理，不向调用方虚报可用，也不改变现有 `WorkbenchBackend` 接口。
-fn exec_availability(ctx: &DispatchContext) -> (bool, bool) {
-    let Ok(list) = ctx.backend.list_machines() else {
-        return (false, false);
+/// 约束：不新增/不执行探测、不启动通道、不签发凭据；`guest_exec_status` 只在
+/// 适配器真正绑定已协商 `guest_exec` 的会话后报 `connected=true`，`guest_file_status`
+/// 同理代表已协商并绑定 `guest_files`。配置关闭 Tools 的机器直接跳过平面状态，
+/// 与 `tools_status` 顶层一致按禁用处理；任一读取失败都保持对应能力 false。
+fn discovery_facts(ctx: &DispatchContext) -> DiscoveryFacts {
+    let mut facts = DiscoveryFacts {
+        engine_available: ctx.backend.engine_availability().available,
+        ..DiscoveryFacts::default()
     };
-    let mut connected = false;
-    let mut writable = false;
+    let Ok(list) = ctx.backend.list_machines() else {
+        return facts;
+    };
+    facts.has_machine = !list.machines.is_empty();
     for machine in &list.machines {
-        let Ok(status) = ctx.backend.guest_exec_status(machine.id()) else {
-            continue;
-        };
-        if status.enabled && status.connected {
-            connected = true;
-            if !status.taken_over {
-                writable = true;
+        let running = machine.state() == taovm_domain::LifecycleState::Running;
+        let paused = machine.state() == taovm_domain::LifecycleState::Paused;
+        let verified = machine
+            .session()
+            .is_some_and(taovm_domain::RunSession::is_verified);
+        facts.has_running |= running;
+        facts.has_running_verified |= running && verified;
+        facts.has_paused_verified |= paused && verified;
+        facts.has_verified_active |= (running || paused) && verified;
+        if machine.spec().guest_tools
+            && let Ok(status) = ctx.backend.guest_interop_read_only(machine.id())
+            && !status.binding_stale
+        {
+            if status.exec.enabled && status.exec.connected {
+                facts.exec_connected = true;
+                if !status.exec.taken_over {
+                    facts.exec_writable = true;
+                }
+            }
+            if status.files.enabled && status.files.connected {
+                facts.file_connected = true;
             }
         }
-        if connected && writable {
+        if facts.has_running_verified
+            && facts.has_paused_verified
+            && facts.has_verified_active
+            && facts.exec_connected
+            && facts.exec_writable
+            && facts.file_connected
+        {
             break;
         }
     }
-    (connected, writable)
+    facts
+}
+
+/// 按真实前置条件计算单个操作的 `available_now`。
+///
+/// 规则分层：入口开关与接管只放行读操作（已由 `guard` 强制）；主机级只读/建机
+/// 不依赖已有机器；其余机器级操作要求至少有机器；运行态电源/屏幕/重启要求已有
+/// 运行或已验证会话；执行面与文件面分别要求 Tools 已连接且已协商对应能力。
+fn op_available_now(op: ControlOp, paused: bool, facts: &DiscoveryFacts) -> bool {
+    match op {
+        // 主机级能力与不依赖单台机器的列表/创建：入口启用且（若为写操作）未接管。
+        ControlOp::HostInfo
+        | ControlOp::HostCapabilities
+        | ControlOp::ControlStatus
+        | ControlOp::VmList
+        | ControlOp::VmCreate
+        | ControlOp::TaskList
+        | ControlOp::ImageList
+        | ControlOp::RuntimeList => true,
+        // 执行面：读写分离；连接事实已包含是否协商 `guest_exec`。
+        ControlOp::GuestExec
+        | ControlOp::TerminalCreate
+        | ControlOp::TerminalWrite
+        | ControlOp::TerminalClose => !paused && facts.exec_writable,
+        ControlOp::TerminalRead => facts.exec_connected,
+        // 文件面：读写分离；连接事实已包含是否协商 `guest_files`。
+        ControlOp::FileList | ControlOp::FileRead | ControlOp::FileDownload => facts.file_connected,
+        ControlOp::FileWrite | ControlOp::FileUpload | ControlOp::FileMove => {
+            !paused && facts.file_connected
+        }
+        // 电源与重启：必须有真实机器与会话证明，不能只看入口开关。
+        ControlOp::VmStart => !paused && facts.engine_available && facts.has_machine,
+        ControlOp::VmStop => !paused && facts.has_verified_active,
+        ControlOp::VmPause => !paused && facts.has_running_verified,
+        ControlOp::VmResume => !paused && facts.has_paused_verified,
+        ControlOp::VmRestart => !paused && facts.has_running_verified,
+        // 屏幕观察与输入依赖运行中的控制台会话；状态/释放至少要有目标机器。
+        ControlOp::ScreenState | ControlOp::InputRelease => facts.has_machine,
+        ControlOp::ScreenCapture
+        | ControlOp::ScreenRegion
+        | ControlOp::InputClaim
+        | ControlOp::MouseMove
+        | ControlOp::MouseClick
+        | ControlOp::MouseDrag
+        | ControlOp::Scroll
+        | ControlOp::KeyPress
+        | ControlOp::Hotkey => facts.has_running,
+        // 其余机器级只读/配置/任务/快照/应用窗口/网络/诊断：至少存在一台机器。
+        ControlOp::VmGet
+        | ControlOp::VmUpdate
+        | ControlOp::VmMetrics
+        | ControlOp::TaskGet
+        | ControlOp::TaskCancel
+        | ControlOp::InstallStatus
+        | ControlOp::NetworkGet
+        | ControlOp::ToolsStatus
+        | ControlOp::VmLogs
+        | ControlOp::VmDiagnose
+        | ControlOp::SnapshotList
+        | ControlOp::SnapshotCreate
+        | ControlOp::SnapshotCancel
+        | ControlOp::VmClone
+        | ControlOp::AppList
+        | ControlOp::AppLaunch
+        | ControlOp::AppAttach
+        | ControlOp::WindowList
+        | ControlOp::WindowFocus => facts.has_machine,
+    }
 }
 
 /// Operation catalogue with availability computed from the current gates, so a
 /// client can explain a refusal without guessing.
 ///
-/// `guest_exec`/`terminal_*` 的 `available_now` 还会核对至少一台机器的执行面已
-/// 连接且协商了 `guest_exec`（见 [`exec_availability`]），避免未连接 Tools 或
-/// 未协商能力时虚报可执行；具体调用仍按 `vm_id` 校验运行态、允许列表与终端归属。
+/// `guest_exec`/`terminal_*` 的 `available_now` 核对至少一台机器已连接且协商了
+/// `guest_exec`；`file_*` 核对 `guest_files`；`vm_restart` 核对运行且已验证的
+/// 受控会话；其他机器级操作无机器时为 false。具体调用仍会按 `vm_id` 复核运行态、
+/// 允许列表、归属与错误分类。
 fn capability_json(ctx: &DispatchContext) -> Value {
     let paused = ctx.paused;
     let enabled = ctx.enabled;
-    let (exec_connected, exec_writable) = if enabled {
-        exec_availability(ctx)
+    let facts = if enabled {
+        discovery_facts(ctx)
     } else {
-        (false, false)
+        DiscoveryFacts::default()
     };
     Value::Array(
         ControlOp::ALL
             .iter()
             .map(|op| {
                 let gate_available = enabled && (!paused || op.allowed_while_paused());
-                let available_now = match *op {
-                    ControlOp::GuestExec
-                    | ControlOp::TerminalCreate
-                    | ControlOp::TerminalWrite
-                    | ControlOp::TerminalClose => enabled && !paused && exec_writable,
-                    ControlOp::TerminalRead => enabled && exec_connected,
-                    _ => gate_available,
-                };
+                let available_now = gate_available && op_available_now(*op, paused, &facts);
                 json!({
                     "op": op.wire(),
                     "summary": op.summary(),
                     "read_only": op.is_read_only(),
                     "needs_user_confirmation": op.needs_user_confirmation(),
-                    // The entry must be enabled and, while the user holds control,
-                    // only reads (plus an explicit release) are available.
                     "available_now": available_now,
                 })
             })
@@ -2468,7 +3218,34 @@ fn withheld_json() -> Value {
     Value::Array(
         WITHHELD_OPS
             .iter()
-            .map(|(op, reason)| json!({"op": op, "reason": reason}))
+            .map(|(op, reason)| {
+                json!({
+                    "op": op,
+                    "status": "withheld",
+                    "reason_code": "withheld",
+                    "reason": reason,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Plan 7.2 tools that exist only as planned API names so far.
+///
+/// 与 `withheld` 分开列出：调用方不会把“这阶段还没接”误认为“永远禁止”；
+/// 每个条目给出稳定 `reason_code` 与说明，便于规划而不是静默缺席。
+fn unimplemented_json() -> Value {
+    Value::Array(
+        crate::wire::UNIMPLEMENTED_OPS
+            .iter()
+            .map(|(op, reason)| {
+                json!({
+                    "op": op,
+                    "status": "not_implemented",
+                    "reason_code": "not_implemented",
+                    "reason": reason,
+                })
+            })
             .collect(),
     )
 }

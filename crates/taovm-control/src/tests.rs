@@ -75,11 +75,12 @@ fn labels_are_bounded_and_control_characters_removed() {
 
 #[test]
 fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
-    // 48 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
-    // + P19d 的 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件。
+    // 54 = P15b 的 16 项 + P16b 的 11 项屏幕/输入（含 screen_region）+ P21 的 4 项快照/克隆
+    // + P19d 的 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件
+    // + P15/P16 补全：vm_restart、runtime_list、network_get、tools_status、vm_logs、vm_diagnose。
     // 清单长度是刻意断言的：新增一个操作必须同时改文档、CLI、MCP 目录与测试，不能
     // 让“顺手多暴露一个”静默通过。
-    assert_eq!(ControlOp::ALL.len(), 48);
+    assert_eq!(ControlOp::ALL.len(), 54);
     for op in ControlOp::ALL {
         assert_eq!(ControlOp::parse(op.wire()), Some(op));
         // Exposed operations are never destructive: those actions stay absent.
@@ -90,7 +91,9 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "install_start",
         "install_retry",
         "install_cancel",
+        "task_retry",
         "share_mount",
+        "share_unmount",
         "host_command",
         // P16b 同样不提供“停止控制台”与文本逃逸口（局部截图已由受控的 screen_region 提供）。
         "console_stop",
@@ -125,6 +128,13 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
         "file_upload",
         "file_download",
         "file_move",
+        // P15/P16 矩阵补齐：重启与只读诊断。
+        "vm_restart",
+        "runtime_list",
+        "network_get",
+        "tools_status",
+        "vm_logs",
+        "vm_diagnose",
     ] {
         assert!(
             ControlOp::parse(exposed).is_some(),
@@ -143,6 +153,24 @@ fn operation_catalogue_is_exact_and_has_no_destructive_entry() {
     for (name, reason) in wire::WITHHELD_OPS {
         assert!(!reason.is_empty(), "{name} must explain why it is withheld");
         assert!(!reason.contains('\n'), "{name} reason must be one line");
+        assert!(
+            ControlOp::parse(name).is_none(),
+            "{name} 不能同时在可调用目录"
+        );
+    }
+    for (name, reason) in wire::UNIMPLEMENTED_OPS {
+        assert!(!reason.is_empty(), "{name} must explain the stable gap");
+        assert!(!reason.contains('\n'), "{name} reason must be one line");
+        assert!(
+            ControlOp::parse(name).is_none(),
+            "{name} 未实现时不能可调用"
+        );
+        assert!(
+            !wire::WITHHELD_OPS
+                .iter()
+                .any(|(withheld, _)| *withheld == name),
+            "{name} 不能同时归类为 withheld 与 unimplemented"
+        );
     }
 }
 
@@ -201,6 +229,11 @@ fn read_only_set_matches_the_takeover_rule() {
                         | ControlOp::TaskGet
                         | ControlOp::ImageList
                         | ControlOp::InstallStatus
+                        | ControlOp::RuntimeList
+                        | ControlOp::NetworkGet
+                        | ControlOp::ToolsStatus
+                        | ControlOp::VmLogs
+                        | ControlOp::VmDiagnose
                         | ControlOp::ScreenState
                         | ControlOp::ScreenCapture
                         | ControlOp::ScreenRegion
@@ -223,9 +256,10 @@ fn read_only_set_matches_the_takeover_rule() {
             assert!(!op.is_read_only(), "{op:?} 不能是只读操作");
         }
     }
-    // 20 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
-    // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读 + 3 项文件只读。
-    assert_eq!(read_only, 20);
+    // 25 = P15b 的 9 项 + P16b 的 3 项屏幕观察（状态/整帧/局部）+ P21c 的快照列举 +
+    // P19d 的应用目录与窗口列表 + P11 的资源查询 + P16 的终端只读 + 3 项文件只读
+    // + P15/P16 的 5 项只读诊断。
+    assert_eq!(read_only, 25);
     // 接管期间允许的写类操作只有两类“减少控制面自己造成的影响”的动作：交回写入权与
     // 停止自己受理的快照；不能让接管把释放/停止路径也锁死。
     for op in ControlOp::ALL {

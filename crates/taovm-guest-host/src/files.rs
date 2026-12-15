@@ -80,6 +80,20 @@ impl HostFilePlane {
         }
     }
 
+    /// 纯只读状态快照；与 `status` 相同字段，但不调用 `tick`，不推进操作超时/终止状态。
+    pub fn status_read_only(&self) -> FileStatusView {
+        let state = lock(&self.state);
+        let snapshot: FilePlaneSnapshot = state.snapshot();
+        FileStatusView {
+            enabled: true,
+            connected: snapshot.fence.is_some(),
+            fence: snapshot.fence,
+            queued: snapshot.queued,
+            live: snapshot.live,
+            last_error: lock(&self.failure).clone(),
+        }
+    }
+
     /// 状态快照；读取前先收敛超时。
     pub fn status(&self) -> FileStatusView {
         let now = unix_ms_now();

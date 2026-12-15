@@ -544,6 +544,38 @@ impl HostTransferState {
             .and_then(|binding| SessionId::new(binding.session_id()).ok())
     }
 
+    /// 纯只读文本同步状态：不触发 refresh/取消/基线读取，也不探测平台剪贴板。
+    ///
+    /// 未探测平台就绪时保持 `ready=false`（`read_only_snapshot`），只用于只读
+    /// 诊断与发现快照；正常界面刷新仍走 `text_status`。焦点不匹配时覆盖原因为
+    /// `unfocused`，与普通状态保持同一优先级。
+    pub fn text_status_read_only(&self) -> Option<TextSyncStatus> {
+        let sync = self.text_sync.as_ref()?;
+        let mut status = sync.status_read_only();
+        if let Some(binding) = sync.binding()
+            && binding.role() == Role::Host
+            && self.service.focused_machine() != Some(binding.peer().machine)
+        {
+            status.ready = false;
+            status.blocker = Some(TextSyncBlocker::Unfocused);
+        }
+        Some(status)
+    }
+
+    /// 纯只读图片同步状态：不刷新权限/锁屏、不取消 pending、不触碰平台剪贴板。
+    pub fn image_status_read_only(&self) -> Option<ImageSyncStatus> {
+        let sync = self.image_sync.as_ref()?;
+        let mut status = sync.status_read_only();
+        if let Some(binding) = sync.binding()
+            && binding.role() == Role::Host
+            && self.service.focused_machine() != Some(binding.peer().machine)
+        {
+            status.ready = false;
+            status.blocker = Some(TextSyncBlocker::Unfocused);
+        }
+        Some(status)
+    }
+
     /// 读取文本同步状态；未启用时返回 `None`，由宿主适配器映射成不可用。
     ///
     /// 就绪必须同时包含“数据面焦点确实指向当前绑定的对端”：`TextSync` 只管

@@ -1157,6 +1157,113 @@ fn external_cli_and_mcp_flow() {
     );
     assert_eq!(tasks["count"], json!(0), "{tasks}");
 
+    // P15/P16：CLI 与 MCP/控制面共用同一用例。只读诊断不需要 VM 启动，
+    // 关机的 Linux 机器上 vm_restart 必须由共享用例拒绝且保持关机。
+    let runtime_list = cli_json(
+        &exe,
+        &[
+            "runtime",
+            "list",
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(runtime_list["count"], json!(0), "{runtime_list}");
+    let network_get = cli_json(
+        &exe,
+        &[
+            "network",
+            "get",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(network_get["network"]["mode"], json!("disconnected"));
+    assert!(!network_get.to_string().contains(&data_arg));
+    let tools_status = cli_json(
+        &exe,
+        &[
+            "tools",
+            "status",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(tools_status["tools_enabled"], json!(false));
+    assert_eq!(tools_status["connected"], json!(false));
+    assert!(!tools_status.to_string().contains(&data_arg));
+    let logs = cli_json(
+        &exe,
+        &[
+            "vm",
+            "logs",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert!(logs["count"].as_u64().is_some(), "{logs}");
+    assert!(!logs.to_string().contains(&data_arg));
+    let diagnose = cli_json(
+        &exe,
+        &[
+            "vm",
+            "diagnose",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(diagnose["read_only"], json!(true));
+    assert_eq!(diagnose["vm_id"], json!(vm_id));
+    assert!(!diagnose.to_string().contains(&data_arg));
+    let restart_error = cli_error(
+        &exe,
+        &[
+            "vm",
+            "restart",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        1,
+    );
+    assert_eq!(restart_error["code"], json!("TAOVM_APP_INVALID_STATE"));
+    let after_restart = cli_json(
+        &exe,
+        &[
+            "vm",
+            "get",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(after_restart["observed"]["state"], json!("STOPPED"));
+
     // 8. Human output exists alongside --json.
     let (status, human, _) = run_cli(
         &exe,
@@ -1301,10 +1408,11 @@ fn external_cli_and_mcp_flow() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap_or_default())
         .collect();
-    // 48 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
-    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件。
+    // 54 = P15b 的 16 项 + P16b 的 11 项屏幕/输入 + P21 的 4 项快照/克隆 + P19d 的
+    // 5 项应用/窗口 + P11 的 1 项资源查询 + P16 的 5 项来宾命令/终端 + 6 项来宾文件
+    // + P15/P16 的 vm_restart 与 5 项只读诊断。
     // 这个数字是外部客户端实际看到的目录长度，必须与 `ControlOp::ALL`、CLI 与文档同步。
-    assert_eq!(names.len(), 48, "{names:?}");
+    assert_eq!(names.len(), 54, "{names:?}");
     for expected in [
         "host_info",
         "host_capabilities",
@@ -1314,6 +1422,7 @@ fn external_cli_and_mcp_flow() {
         "vm_update",
         "vm_start",
         "vm_stop",
+        "vm_restart",
         "vm_pause",
         "vm_resume",
         // P11：真实引擎进程资源采样（只读）。
@@ -1324,6 +1433,12 @@ fn external_cli_and_mcp_flow() {
         "image_list",
         "install_status",
         "control_status",
+        // P15/P16 只读诊断矩阵。
+        "runtime_list",
+        "network_get",
+        "tools_status",
+        "vm_logs",
+        "vm_diagnose",
         // P16b：屏幕与唯一写入权。
         "screen_state",
         "screen_capture",
@@ -1371,13 +1486,25 @@ fn external_cli_and_mcp_flow() {
     for withheld in [
         "vm_delete",
         "share_mount",
+        "share_unmount",
         "host_command",
         "install_start",
         "install_retry",
         "install_cancel",
+        "task_retry",
         // P16b 同样不提供“停止控制台”与文本逃逸口（局部截图已由受控的 screen_region 提供）。
         "console_stop",
         "text_type",
+        // 计划但没有接入控制面的工具不能直接出现在 tools/list。
+        "host_diagnostics",
+        "runtime_check",
+        "runtime_install",
+        "runtime_switch",
+        "network_update",
+        "port_forward_manage",
+        "share_list",
+        "tools_install_guide",
+        "tools_reconnect",
         // P19d 不把应用控制扩成关窗、窗口截取或远程改尺寸。
         "app_close",
         "window_capture",
@@ -1554,6 +1681,95 @@ fn external_cli_and_mcp_flow() {
         source_path_text.contains("INVALID_REQUEST"),
         "source_path must be rejected by closed args: {}",
         redact_ids(source_path_text)
+    );
+
+    // P15/P16：MCP 外部客户端也能走通只读诊断，并将 vm_restart 落到共享应用用例。
+    // 这里机器是关机的 Linux 配置：重启必须被拒绝且机器保持 STOPPED，只读诊断仍成功。
+    mcp.send(&call(51, "vm_restart", json!({"vm_id": vm_id})).to_string());
+    let restart = mcp.wait_json(51, Duration::from_secs(20));
+    assert_eq!(restart["result"]["isError"], json!(true), "{restart}");
+    let restart_text = restart["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        restart_text.contains("TAOVM_APP_INVALID_STATE"),
+        "vm_restart must use the shared use case: {}",
+        redact_ids(restart_text)
+    );
+    for (id, name, arguments, expected) in [
+        (52, "runtime_list", json!({}), "\"count\": 0"),
+        (
+            53,
+            "network_get",
+            json!({"vm_id": vm_id}),
+            "\"mode\": \"disconnected\"",
+        ),
+        (
+            54,
+            "tools_status",
+            json!({"vm_id": vm_id}),
+            "\"connected\": false",
+        ),
+        (55, "vm_logs", json!({"vm_id": vm_id}), "\"entries\""),
+        (
+            56,
+            "vm_diagnose",
+            json!({"vm_id": vm_id}),
+            "\"read_only\": true",
+        ),
+    ] {
+        mcp.send(&call(id, name, arguments).to_string());
+        let answer = mcp.wait_json(id, Duration::from_secs(20));
+        assert_eq!(
+            answer["result"]["isError"],
+            json!(false),
+            "{name}: {}",
+            redact_ids(&answer.to_string())
+        );
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains(expected), "{name}: {}", redact_ids(text));
+        assert!(!text.contains(&data_arg), "{name}: {}", redact_ids(text));
+        assert!(
+            !text.contains(&mcp_home_arg),
+            "{name}: {}",
+            redact_ids(text)
+        );
+    }
+    mcp.send(&call(57, "control_status", json!({})).to_string());
+    let matrix = mcp.wait_json(57, Duration::from_secs(20));
+    assert_eq!(matrix["result"]["isError"], json!(false), "{matrix}");
+    let matrix_text = matrix["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let matrix_json: Value = serde_json::from_str(matrix_text).unwrap_or_else(|error| {
+        panic!(
+            "non-JSON control_status ({error}): {}",
+            redact_ids(matrix_text)
+        )
+    });
+    let ops: Vec<&str> = matrix_json["data"]["capabilities"]
+        .as_array()
+        .expect("capabilities")
+        .iter()
+        .filter_map(|entry| entry["op"].as_str())
+        .collect();
+    assert_eq!(ops.len(), 54, "{ops:?}");
+    assert!(
+        matrix_json["data"]["withheld"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(
+                |item| item["op"] == json!("vm_delete") && item["status"] == json!("withheld")
+            ))
+    );
+    assert!(
+        matrix_json["data"]["unimplemented"]
+            .as_array()
+            .is_some_and(|items| items
+                .iter()
+                .any(|item| item["op"] == json!("host_diagnostics")
+                    && item["reason_code"] == json!("not_implemented")))
     );
 
     // A second host started from the same configuration must not run: one
@@ -1791,6 +2007,39 @@ fn external_cli_and_mcp_flow() {
         2,
     );
     assert_eq!(paused["code"], json!("AI_CONTROL_STOPPED"), "{paused}");
+    let paused_restart = cli_error(
+        &exe,
+        &[
+            "vm",
+            "restart",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+        2,
+    );
+    assert_eq!(
+        paused_restart["code"],
+        json!("AI_CONTROL_STOPPED"),
+        "{paused_restart}"
+    );
+    let paused_diagnose = cli_json(
+        &exe,
+        &[
+            "vm",
+            "diagnose",
+            &vm_id,
+            "--data-root",
+            &data_arg,
+            "--client-home",
+            &cli_home_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(paused_diagnose["read_only"], json!(true));
     let listed = cli_json(
         &exe,
         &[

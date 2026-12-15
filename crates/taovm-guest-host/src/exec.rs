@@ -95,6 +95,23 @@ impl HostExecPlane {
         })
     }
 
+    /// 纯只读状态快照；与 `status` 相同字段，但不调用 `tick`，不推进超时/终止状态。
+    pub fn status_read_only(&self) -> ExecStatusView {
+        let state = lock(&self.state);
+        let snapshot = state.snapshot();
+        ExecStatusView {
+            enabled: true,
+            connected: snapshot.fence.is_some(),
+            session_id: snapshot.fence.map(|fence| fence.session_id),
+            host_generation: snapshot.fence.map(|fence| fence.host_generation),
+            taken_over: snapshot.taken_over,
+            queued: snapshot.queued,
+            live: snapshot.live,
+            terminals: snapshot.terminals,
+            last_error: lock(&self.failure).clone(),
+        }
+    }
+
     /// 状态快照；读取前先收敛超时，避免界面看到“早已过期却仍在运行”。
     pub fn status(&self) -> ExecStatusView {
         let now = unix_ms_now();

@@ -356,6 +356,8 @@ pub enum ControlOp {
     VmUpdate,
     VmStart,
     VmStop,
+    /// 来宾内就地复位（同一进程/代次），只允许已确认运行且有受控会话证明的机器。
+    VmRestart,
     VmPause,
     VmResume,
     // P11 资源监控：只读查询引擎进程的实际采样值。受信客户端可用它观察运行中的
@@ -366,6 +368,13 @@ pub enum ControlOp {
     TaskCancel,
     ImageList,
     InstallStatus,
+    // P15/P16 只读诊断：只读取已经存在的运行时元数据、配置/转发事实、
+    // 来宾互通快照与已脱敏活动记录，不触发安装、启动或配置写入。
+    RuntimeList,
+    NetworkGet,
+    ToolsStatus,
+    VmLogs,
+    VmDiagnose,
     // P16b 屏幕与输入。观察三项（状态/整帧/局部）只读，其余都必须先取得唯一写入权。
     ScreenState,
     ScreenCapture,
@@ -410,7 +419,7 @@ pub enum ControlOp {
 impl ControlOp {
     /// Complete catalogue. `taovm-cli` and `taovm-mcp` both render discovery from
     /// this array, so a tool cannot exist on one surface only.
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 54] = [
         Self::HostInfo,
         Self::HostCapabilities,
         Self::ControlStatus,
@@ -420,6 +429,7 @@ impl ControlOp {
         Self::VmUpdate,
         Self::VmStart,
         Self::VmStop,
+        Self::VmRestart,
         Self::VmPause,
         Self::VmResume,
         Self::VmMetrics,
@@ -428,6 +438,11 @@ impl ControlOp {
         Self::TaskCancel,
         Self::ImageList,
         Self::InstallStatus,
+        Self::RuntimeList,
+        Self::NetworkGet,
+        Self::ToolsStatus,
+        Self::VmLogs,
+        Self::VmDiagnose,
         Self::ScreenState,
         Self::ScreenCapture,
         Self::ScreenRegion,
@@ -473,6 +488,7 @@ impl ControlOp {
             Self::VmUpdate => "vm_update",
             Self::VmStart => "vm_start",
             Self::VmStop => "vm_stop",
+            Self::VmRestart => "vm_restart",
             Self::VmPause => "vm_pause",
             Self::VmResume => "vm_resume",
             Self::VmMetrics => "vm_metrics",
@@ -481,6 +497,11 @@ impl ControlOp {
             Self::TaskCancel => "task_cancel",
             Self::ImageList => "image_list",
             Self::InstallStatus => "install_status",
+            Self::RuntimeList => "runtime_list",
+            Self::NetworkGet => "network_get",
+            Self::ToolsStatus => "tools_status",
+            Self::VmLogs => "vm_logs",
+            Self::VmDiagnose => "vm_diagnose",
             Self::ScreenState => "screen_state",
             Self::ScreenCapture => "screen_capture",
             Self::ScreenRegion => "screen_region",
@@ -539,6 +560,11 @@ impl ControlOp {
                 | Self::TaskGet
                 | Self::ImageList
                 | Self::InstallStatus
+                | Self::RuntimeList
+                | Self::NetworkGet
+                | Self::ToolsStatus
+                | Self::VmLogs
+                | Self::VmDiagnose
                 | Self::ScreenState
                 | Self::ScreenCapture
                 | Self::ScreenRegion
@@ -629,6 +655,9 @@ impl ControlOp {
             Self::VmUpdate => "修改名称、描述、处理器、内存或磁盘（磁盘只能增大；不含共享与固件）",
             Self::VmStart => "请求启动虚拟机；预检不足时返回结构化拒绝，不伪造运行状态",
             Self::VmStop => "请求正常关机；必须匹配运行代次",
+            Self::VmRestart => {
+                "在已确认运行的受控会话内重启来宾（保持同一进程与代次；不是 stop+start，接管期间拒绝）"
+            }
             Self::VmPause => "请求暂停运行中的虚拟机",
             Self::VmResume => "请求继续已暂停的虚拟机",
             Self::VmMetrics => {
@@ -652,6 +681,21 @@ impl ControlOp {
             }
             Self::InstallStatus => {
                 "读取安装/恢复阶段、重开对账结果与安全下一步（只读；仅 macOS ARM64 有 P09 阶段，其他系统返回稳定拒绝）"
+            }
+            Self::RuntimeList => {
+                "只读列出已登记的运行时元数据（不含宿主路径、可执行文件路径或导入/切换动作）"
+            }
+            Self::NetworkGet => {
+                "只读读取网络配置与转发事实（桥接网卡名隐藏；不含宿主路径，不修改配置或转发）"
+            }
+            Self::ToolsStatus => {
+                "只读读取来宾互通快照（连接/协商能力/阻断/执行面与文件面状态；不含配对码、密钥、指纹或宿主路径）"
+            }
+            Self::VmLogs => {
+                "只读读取这台机器已脱敏的活动记录（稳定事件类型与结果码，不含原始错误、路径、命令或凭据）"
+            }
+            Self::VmDiagnose => {
+                "只读聚合诊断（机器摘要、引擎/存储、运行时、资源、互通、网络/转发与最近活动；不修改任何状态）"
             }
             Self::ScreenState => {
                 "只读控制台状态：会话代次、启动代次、画面尺寸、帧年龄、指针能力、用户接管与当前写入权持有者"
@@ -725,8 +769,9 @@ impl ControlOp {
 /// Operations that are intentionally absent from the catalogue.
 ///
 /// They are listed in discovery so a caller learns the rule instead of guessing,
-/// but sending one is refused as an unknown operation.
-pub const WITHHELD_OPS: [(&str, &str); 16] = [
+/// but sending one is refused as an unknown operation. This is policy, not a
+/// temporary gap: every entry requires user confirmation or is forbidden forever.
+pub const WITHHELD_OPS: [(&str, &str); 18] = [
     (
         "vm_delete",
         "永久删除磁盘与配置属于破坏性操作，必须由用户在管理器中单独确认，控制通道不提供",
@@ -740,12 +785,20 @@ pub const WITHHELD_OPS: [(&str, &str); 16] = [
         "破坏性重试会再次擦写系统盘，必须由用户在当前页面确认具体尝试号",
     ),
     (
+        "task_retry",
+        "安装/破坏性任务重试必须由用户确认具体尝试号；控制接口不提供隐式重跑",
+    ),
+    (
         "install_cancel",
         "安装任务的取消只在机器页面提供：管理器尚未向控制面暴露安装会话的取消句柄",
     ),
     (
         "share_mount",
         "新增宿主共享目录必须由用户单独确认，控制通道不提供",
+    ),
+    (
+        "share_unmount",
+        "移除宿主共享会影响正在进行的来宾访问，必须由用户在管理器共享页操作",
     ),
     (
         "host_command",
@@ -787,6 +840,74 @@ pub const WITHHELD_OPS: [(&str, &str); 16] = [
     (
         "window_resize",
         "远程改宿主窗口尺寸需要真实窗口与多 DPI 验收；控制面暂不提供，避免把未验证的坐标当成能力",
+    ),
+];
+
+/// Plan 7.2 tools that are not implemented in the control plane yet.
+///
+/// 与 [`WITHHELD_OPS`] 的区别是语义：这些条目不是安全策略永久拒绝，而是当前阶段
+/// 还没有接入控制面。发现清单把它们单独列出并给出稳定原因，避免计划工具静默缺席。
+/// 发送其中任何名字仍然按未知操作拒绝（不在 [`ControlOp::ALL`] 中）。
+pub const UNIMPLEMENTED_OPS: [(&str, &str); 15] = [
+    (
+        "host_diagnostics",
+        "尚未提供独立宿主诊断入口；用 host_capabilities 查看只读宿主探测，用 vm_diagnose 查看单机聚合状态",
+    ),
+    (
+        "image_inspect",
+        "控制面尚未接入镜像详情检查；用 image_list 查看引用、信任与占用",
+    ),
+    (
+        "image_import",
+        "镜像导入需要用户选择本机文件并由管理器中执行；控制面不接收宿主路径",
+    ),
+    (
+        "image_verify",
+        "镜像完整重哈希需要用户显式发起；控制面不提供长任务或文件路径入口",
+    ),
+    (
+        "runtime_check",
+        "运行时就绪检查尚未接入控制面；runtime_list 只列出已登记元数据",
+    ),
+    (
+        "runtime_install",
+        "运行时导入需要用户确认可信来源并写入数据根；控制面不提供导入入口",
+    ),
+    (
+        "runtime_switch",
+        "运行时切换会改写机器绑定；必须由用户在机器设置页操作",
+    ),
+    (
+        "network_update",
+        "网络配置修改尚未接入控制面；在机器配置页修改，network_get 只读",
+    ),
+    (
+        "port_forward_manage",
+        "端口转发增删尚未接入控制面；在机器配置页修改，network_get 只读",
+    ),
+    (
+        "text_send",
+        "文本发送/剪贴板写入尚未接入控制面；不使用剪贴板替代键鼠输入",
+    ),
+    (
+        "clipboard_read",
+        "宿主剪贴板读取尚未接入控制面；不把用户剪贴板暴露给 AI 调用方",
+    ),
+    (
+        "clipboard_write",
+        "宿主剪贴板写入尚未接入控制面；不把用户剪贴板暴露给 AI 调用方",
+    ),
+    (
+        "share_list",
+        "共享目录台账只读视图尚未接入控制面；不读取或显示宿主共享路径",
+    ),
+    (
+        "tools_install_guide",
+        "Tools 安装引导尚未接入控制面；按互通页步骤在来宾中安装并配对",
+    ),
+    (
+        "tools_reconnect",
+        "Tools 重连尚未接入控制面；由用户在工作台互通页重连或重新配对",
     ),
 ];
 

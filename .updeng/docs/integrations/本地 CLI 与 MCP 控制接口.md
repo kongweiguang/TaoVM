@@ -95,6 +95,7 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `vm_update` | 否 | `vm_id`、可选 `name`/`description`/`cpu_count`/`memory_mib`/`disk_gib`/`expected_revision` | `machine`（裁剪视图）、`outcomes[]`（`field`/`effect`/`applied`） |
 | `vm_start` | 否 | `vm_id`、可选 `expected_revision` | 成功时 `machine`/`generation`/`applied_pending` |
 | `vm_stop` | 否 | `vm_id`、可选 `expected_generation` | `machine`（裁剪视图） |
+| `vm_restart` | 否 | `vm_id`、可选 `expected_generation` | `machine`（裁剪视图）、`generation`（保持同一会话代次）；只在已确认运行的受控会话内做来宾内复位，不是 stop+start；未运行、未确认会话、旧代次或用户接管时拒绝，失败保持运行状态 |
 | `vm_pause` / `vm_resume` | 否 | `vm_id` | `machine`（裁剪视图） |
 | `vm_metrics` | 是 | `vm_id` | `available`、`reason`/`reason_code`、`state_note`（Ubuntu 会话不写领域状态时说明）、`sampling`、`metrics`（有值时：`pid`/`generation`/`paused`/`sampled_at_ms`/`age_ms`/`cpu_percent`/`cpu_history_percent`/`memory_bytes`/`disk_read_bytes`/`disk_written_bytes`；计数不可读时为 `null` 并带 `counter_note`） |
 | `task_list` | 是 | 可选 `vm_id` | `count`、`tasks[]`（含 `vm_id`/`vm_name`/`task`） |
@@ -102,6 +103,11 @@ S → C  {"t":"pair_state","state":"pending|approved|denied|expired"}
 | `task_cancel` | 否 | `vm_id`、`task_id`、可选 `expected_revision` | `machine`、`operation` |
 | `image_list` | 是 | 无 | `count`、`images[]`（`reference_id`/`display_name`/`format`/`trust`/`presence`/`in_use`/`used_by`/`host_path_hidden`）、`issues[]` |
 | `install_status` | 是 | `vm_id` | `vm_id`、`vm_name`、`status`（阶段、介质回执、`reconciliation`、`may_launch`、`retry`、`active`、`next_action`） |
+| `runtime_list` | 是 | 无 | `count`、`runtimes[]`（`runtime_id`/`kind`/`version`/`build`/`api`/`commit`/`manifest_sha256`/`verified`/`already_registered`/`user_firmware`/`host_path_hidden`）；只列已登记元数据，不导入、不切换、不返回 `destination`/`install_rel` 或可执行文件路径 |
+| `network_get` | 是 | `vm_id` | `vm_id`/`vm_name`/`state`、`network`（桥接只给 `interface_hidden:true`）、`port_forwards[]`（`host_address` 固定 `127.0.0.1`/`host_port`/`guest_port`）、`config`、`forwarding`（`state` 取 `not_requested|confirmed|observed|unconfirmed|invalidated|unavailable`，`confirmed`/`usable`、`generation`、`source` 为白名单来源码、`rules[]` 仅结构化端口/监听事实、`facts[]`/`missing[]` 为白名单 `{code,...}` 对象、`detail` 为固定安全说明、`checked_at_ms`）；不原样返回转发报告的 facts/missing/detail 文本，不返回 pid/启动时间或宿主路径；报告读不到时 `available=false` 并给结构化错误，不把配置当成已监听 |
+| `tools_status` | 是 | `vm_id` | `vm_id`/`vm_name`、`lifecycle`、`observation_confirmed`、`tools_enabled`、`connected`、`binding_stale`、`can_begin_pairing`、`blockers[]`、`channel`（listening/address/guest_endpoint/run_generation/配对与续接是否待处理/安全失败/`session` 的能力与打开状态）、`text`/`image` 就绪摘要（纯读取路径不刷新/取消/读取或探测平台剪贴板，未探测时 blocker=`read_only_snapshot`）、`bootstrap`、`exec`/`files`（`available=enabled&&connected`；关闭 Tools 时两者与顶层统一禁用）、`notes`；整个视图由同一机器记录与可信代次的无副作用快照生成，配置关闭 Tools 时不查询适配器状态并以 `guest_tools_disabled` 抑制顶层/exec/files/剪贴板与发现，失效绑定或旧代次时 `exec`/`files` 与剪贴板状态一并抑制；不含配对码、确认码、密钥、宿主/设备指纹、会话标识或宿主路径 |
+| `vm_logs` | 是 | `vm_id` | `vm_id`/`vm_name`、`count`/`total`/`truncated`、`entries[]`（`id`/`at_ms`/`kind`/`kind_label`/`category`/`severity`/`detail_code`）；只读取已脱敏活动记录（稳定事件类型与结果码，不含原始错误、路径、命令或凭据） |
+| `vm_diagnose` | 是 | `vm_id` | `read_only:true`、顶层 `vm_id`/`vm_name`/`state`/`state_label`/`revision`/`generation`/`has_verified_control`，以及 `machine`、`engine`、`storage`、`runtime`（安全视图）、`metrics`、`tools`、`network`、`logs`（最近 20 条）；每项独立读取，单子项失败以 `available:false + error{code,message,hint,retryable}` 呈现，不启动探测、不请求新采样、不改状态；全部文本路径按统一规则脱敏 |
 | `screen_state` | 是 | `vm_id` | 会话/启动代次、阶段、`attached`、`absolute_pointer`、`taken_over`、`local_window`、`ai_authority`、`can_send_input`（AI 能不能写）、`frame`（含 `age_ms`）、`writer`、`pixel_source`、`verified_guest_pixels=false` |
 | `screen_capture` | 是 | `vm_id`、可选 `expect_session`/`expect_generation`/`after_frame`/`timeout_ms` | `frame`、`image.mime/bytes/base64` |
 | `screen_region` | 是 | `vm_id`、`x`/`y`/`width`/`height`（原图像素，必填）、可选 `expect_session`/`expect_generation`/`after_frame`/`timeout_ms` | `frame`（完整原图标记）、`region`（`x`/`y`/`width`/`height`）、`image.mime/bytes/base64`（PNG 只含该区域，尺寸=`region.width x region.height`） |
@@ -187,7 +193,14 @@ P16 来宾文件接口的完整语义、安全校验、分块与错误码见 [gu
 
 `install_status` 的**恢复阶段只适用于 macOS ARM64**：P09 的恢复布局会拒绝其他系统，控制通道原样返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`，消息给出实际系统（例如 `P09 only adopts macOS ARM64 machines, got linux x86_64`）；不会伪造“尚未准备”。macOS ARM64 且无 recovery 时才是 `recovery_exists=false`。
 
-明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`share_mount`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。受限的 `file_read` 等六项来宾文件操作已入目录：只访问来宾显式授权根与根内相对路径，不接受宿主管径；新增宿主共享与任意宿主文件路径仍不提供。`vm_clone` 已提供，但语义是从快照建**新机器**；就地恢复/覆盖、删除与整机迁移仍不提供。安装取消只在机器页面提供（管理器尚未向控制面暴露安装会话取消句柄）。`vm_update` 没有共享目录与固件字段，因此“新增共享”无法表达。永久删除、磁盘覆盖、破坏性快照恢复、新增宿主共享目录、缩小磁盘、安装与破坏性重试必须由用户在管理器中单独确认。`vm_recover`/`vm_abandon` 需要用户先判断进程是否仍在运行，AI 不能代替用户做出该声明；`control_status.withheld` 会列出这条规则。`console_stop` 会取消 P09 令牌并导致进程退出，必须由用户在机器页面确认；`text_type`（任意文本，含中文与输入法）尚未实现，控制面只发送具名键与可打印 ASCII 组合键。局部截图已由受控的只读操作 `screen_region` 提供（只输出所选区域并与 `screen_capture` 共用权限、帧标记、过期/会话语义、6 MiB 上限与取帧限流）。快照的恢复、删除与整机迁移同理：它们会写回或丢掉数据，恢复/删除只由工作台快照页逐次确认，整机在线迁移不提供。P05/P21 的“从列表移除/已移除列表恢复/永久删除”同样只存在于工作台本机界面：无损移除/恢复和删除预检/执行都不在控制操作目录内，控制通道既不能隐藏/恢复机器，也不能替用户输入目标名称或确认永久删除；`vm_delete` 继续明确拒绝。`vm_list`/`vm_get` 与镜像占用只按工作台活动列表暴露，已移除但仍保留配置的机器不出现在控制面，且镜像库仍把它们计为占用直到在工作台恢复或永久删除。
+明确**不提供**（不在目录内，调用返回 `UNKNOWN_OPERATION` / MCP 协议错误）：
+`vm_delete`、`install_start`、`install_retry`、`install_cancel`、`task_retry`、`share_mount`、`share_unmount`、`host_command`、`vm_recover`、`vm_abandon`、`console_stop`、`text_type`、`snapshot_restore`、`snapshot_delete`、`vm_migrate`、`app_close`、`window_capture`、`window_resize`。`control_status`/`host_capabilities` 的 `withheld[]` 逐项给出 `{op,status:"withheld",reason_code:"withheld",reason}`；这些是策略或授权边界（破坏性、需用户单独确认或永不提供），不是“顺手漏接”。
+
+计划 7.2 中尚未接入控制面的工具单独出现在 `control_status`/`host_capabilities` 的 `unimplemented[]`，每项给出稳定 `reason_code:"not_implemented"` 与原因，不会悄悄出现在可调用目录，也不会混入 `withheld`：`host_diagnostics`、`image_inspect`、`image_import`、`image_verify`、`runtime_check`、`runtime_install`、`runtime_switch`、`network_update`、`port_forward_manage`、`text_send`、`clipboard_read`、`clipboard_write`、`share_list`、`tools_install_guide`、`tools_reconnect`。计划 7.2 的 73 个工具在测试中用硬编码清单逐一断言恰好归入“可调用 / withheld / 未实现稳定原因”之一。
+
+受限的 `file_read` 等六项来宾文件操作已入目录：只访问来宾显式授权根与根内相对路径，不接受宿主路径；`vm_clone` 语义是从已核验快照建**新机器**，就地恢复/覆盖、删除与整机迁移仍不提供；恢复/删除只由工作台快照页逐次确认，整机在线迁移不提供。安装取消、永久删除、破坏性重试、新增/移除宿主共享、缩小磁盘与文本逃逸口仍按上表拒绝；`vm_list`/`vm_get` 与镜像占用只按工作台活动列表暴露，已移除但仍保留配置的机器不出现在控制面，且镜像库仍把它们计为占用直到在工作台恢复或永久删除。
+
+`control_status`/`host_capabilities` 的 `capabilities[].available_now` 按真实前置条件计算：除入口启用与接管门外，主机级/建机操作不依赖机器；其余机器级操作无机器时为 false；`vm_start` 还需构建的引擎可用；`vm_stop` 需已确认运行/暂停的会话，`vm_pause`/`vm_restart` 需已确认运行且已验证的会话，`vm_resume` 需已验证的暂停会话（多台机器扫描必须保留暂停事实，不能因运行中机器满足其它条件提前退出）；`screen_capture`/区域/输入类需有运行中的机器；`guest_exec`/`terminal_*` 与 `file_*` 的可用性统一从同一台机器的无副作用只读互通快照（含同代次执行面/文件面状态）读取，配置关闭 Tools 的机器直接跳过平面状态并全部为 false，失效绑定或旧代次时也全部抑制为 false；执行面连接已包含协商 `guest_exec`，文件面连接已包含协商 `guest_files`，写类还要求未接管。用户接管期间读操作与 `input_release`/`snapshot_cancel` 的规则不变。
 
 ## 6. 响应与错误
 
@@ -236,7 +249,13 @@ taovm-cli [--data-root DIR] [--client-home DIR] [--json] [--timeout-ms MS] <命�
 host                                  启动无界面管理器（独占数据根，入口默认关闭）
 pair [--kind cli|mcp] [--client-label <名称>]  一次性配对；MCP 必须给名称或 --client-home
 status                                管理器、入口、授权、接管状态
-vm list | get <id> | create | update | start | stop | pause | resume | metrics <id>
+vm list | get <id> | create | update | start | stop | restart | pause | resume | metrics <id>
+vm restart <id> [--generation N]       仅对已确认运行的受控会话做来宾内复位（同一进程/代次，不是 stop+start）
+vm logs <id>                          已脱敏活动记录（只读；稳定事件类型与结果码）
+vm diagnose <id>                      只读聚合诊断（机器/存储/运行时/资源/互通/网络/活动）
+runtime list                          已登记运行时元数据（只读；不含宿主路径，不导入/切换）
+network get <vm>                      网络配置与转发事实（只读；桥接网卡名隐藏）
+tools status <vm>                     来宾 Tools 互通快照与执行/文件面状态（只读；不含配对码/密钥）
 task list [--vm <id>] | get <vm> <task> | cancel <vm> <task>
 image list                            镜像库引用、可信状态与占用（不含宿主路径）
 install status <vm>                   安装/恢复阶段与重开对账结果（只读）
@@ -292,7 +311,8 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 
 - `vm create --name <名称> --guest <macos|windows|linux> [--arch …] [--cpu N] [--memory-mib N] [--disk-gib N]`。
 - `vm update <id> [--name …] [--description …] [--cpu N] [--memory-mib N] [--disk-gib N] [--revision N]`；`--disk-gib` 只能增大，缩小返回 `NOT_PERMITTED`。
-- `vm start <id> [--revision N]`；`vm stop <id> [--generation N]`。
+- `vm start <id> [--revision N]`；`vm stop <id> [--generation N]`；`vm restart <id> [--generation N]`（只在已确认运行的受控会话内重置，保持同一进程/代次；接管期间写类拒绝）。
+- `runtime list`、`network get <vm>`、`tools status <vm>`、`vm logs <vm>`、`vm diagnose <vm>` 均为只读；不返回宿主路径、配对码或密钥；`vm diagnose` 聚合失败子项以结构化错误呈现。
 - `vm metrics <id>`：只读最近一次引擎进程采样；没有有效会话时打印原因（`reason_code`），不打印 0%。
 - `--timeout-ms` 是客户端时限（上限 90000）。到时客户端发送一次取消并等待 2 秒；若操作已完成则返回真实结果，否则报 `TIMEOUT` 并提示可能仍在收尾。Ctrl+C 走同一取消路径。写操作也会收到同一个取消令牌，并在提交前检查，所以“取消成功”意味着尚未提交（已提交则返回真实结果）。
 - `--json` 输出单行信封：`{"ok":true,"data":…}` / `{"ok":false,"error":{…}}`。
@@ -368,16 +388,16 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 - **MCP 不回传宿主绝对路径**：工具结果与 `initialize` 的 instructions 中的配对提示只给 `--client-label "<名称>"`（显式目录时为 `--client-home <该客户端配置中的身份目录>`）与“`--data-root` 使用本 MCP 配置中的同一目录”，不打印真实数据根/身份目录；服务端把其余文本中的已知路径也替换为占位符，错误码保留。CLI 终端是人类界面，仍显示可复制的完整路径。
 
 - stdio 只承载 MCP 帧，诊断写 stderr。
-- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 48 个工具（P16b 的 11 项屏幕/键鼠，含 `screen_region` + P21 的 4 项快照/克隆 + P19d 的 5 项应用/窗口 + P11 的 `vm_metrics` + P16 的 5 项来宾命令/终端 + 6 项来宾文件），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`file_list`/`file_read`/`file_download` 只读且幂等，`file_write`/`file_upload`/`file_move` 不是；文件工具参数不包含任何宿主路径字段。`screen_capture`/`screen_region` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics` 只读且幂等（不会为查询启动采样）。
+- `initialize` 返回 `serverInfo.name = "taovm"`、`capabilities.tools = {}` 与说明；`tools/list` 返回第 5 节的 54 个工具（在原有 48 项上新增 `vm_restart`、`runtime_list`、`network_get`、`tools_status`、`vm_logs`、`vm_diagnose`），并带 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`。`file_list`/`file_read`/`file_download` 只读且幂等，`file_write`/`file_upload`/`file_move` 不是；文件工具参数不包含任何宿主路径字段。`screen_capture`/`screen_region` 不是幂等操作（每次调用可能返回新帧），因此 `idempotentHint=false`；`snapshot_list` 是只读且幂等，`snapshot_create`/`snapshot_cancel`/`vm_clone` 不是幂等写入；`app_list`/`window_list` 是只读，`app_launch`/`app_attach`/`window_focus` 不是。`vm_metrics`、`runtime_list`、`network_get`、`tools_status`、`vm_logs`、`vm_diagnose` 只读且幂等（诊断不为查询启动采样或探测）。`vm_restart` 不是只读也不是幂等写入；只读注解与 `ControlOp::is_read_only` 一致。
 - **截图返回为 MCP `image` 内容块**：`screen_capture`/`screen_region` 的工具结果里有两块内容——文本块是元数据（帧标记 + `image.mime`/`image.bytes`，**不含** base64）+ `screen_region` 的区域矩形，图像块是 `image/png` 的 base64。`structuredContent` 同样不含 base64。客户端不需要解析自然语言就能拿到帧序号。`screen_region` 的图像块只含所选区域；帧标记与后续键鼠输入仍使用原图坐标。
 - **写入权令牌不进工具结果**：`input_claim` 的结果把 `lease_token` 换成 `lease_token_held: true`，并提示下一步。后续 `mouse_*`/`key_press`/`hotkey` 由服务自动带入本进程保存的令牌；调用方不需要也不应该索要它。服务只保留自己取到的令牌，不会借用其他实例的。
 - `screen_capture`/`screen_region` 的应答可以超过 128 KiB（最多 6 MiB），其余工具应答仍受协议帧上限约束；两道界限都来自操作目录，不来自负载。
 - 未取权就发键鼠返回 `WRITER_LEASE_REQUIRED`；另一个客户端持有写入权时取权返回 `WRITER_LEASE_HELD`；被拒绝的输入不会重试。
 - `tools/list` 不要求已配对（不暴露机器数据）；`tools/call` 才校验入口与授权。入口关闭时工具结果 `isError=true`，文本以 `AI_CONTROL_STOPPED:` 开头并提示用户在设置页启用；未配对时以 `PAIRING_REQUIRED:` 开头并给出用户操作步骤。
 - 工具返回的机器数据是裁剪视图（不含共享宿主路径、网卡名、待生效值、镜像路径）；磁盘缩小会被 `NOT_PERMITTED` 拒绝。
-- 未配对、已撤销、用户接管、入口关闭的分支与 P15b 一致：分别以 `PAIRING_REQUIRED:` / `AUTHORIZATION_REVOKED:` / `AI_CONTROL_STOPPED:` 开头；接管期间 `screen_state`/`screen_capture`/`screen_region`/`input_release` 仍可用。
+- 未配对、已撤销、用户接管、入口关闭的分支与 P15b 一致：分别以 `PAIRING_REQUIRED:` / `AUTHORIZATION_REVOKED:` / `AI_CONTROL_STOPPED:` 开头；接管期间 `screen_state`/`screen_capture`/`screen_region`/`input_release`/`snapshot_cancel` 与所有只读诊断（`runtime_list`/`network_get`/`tools_status`/`vm_logs`/`vm_diagnose`）仍可用，写操作（含 `vm_restart`）被拒绝。
 - 工具结果统一为 `{"ok":true,"data":…}` / `{"ok":false,"error":{…}}`，同时放在文本块与 `structuredContent`，调用方无需解析自然语言。
-- 未知工具（含 `vm_delete`、`install_start`、`console_stop`、`text_type` 等）返回 JSON-RPC 错误 `-32601` 并列出可用工具。
+- 未知工具（含 `vm_delete`、`install_start`、`console_stop`、`text_type` 等 withheld 项与 `host_diagnostics`、`runtime_check` 等 unimplemented 项）返回 JSON-RPC 错误 `-32601` 并列出可用工具；发现面可在 `control_status` 的 `withheld[]` / `unimplemented[]` 读到各自稳定原因。
 - 取消：发送 `notifications/cancelled`（`requestId` 为对应请求 id）。MCP SDK 按规范丢弃被取消请求的响应；设置页/管理器窗口会打印 `已收到取消请求：<操作>`，可用后续读取请求确认服务仍在运行。
 - 单次调用默认时限 60 秒（`--timeout-ms` 可调）。`host_capabilities` 运行一次真实只读宿主探测（固定脚本、不接受调用方提供的路径），通常数秒，可能返回 `BUSY`；该工具会启动 PowerShell。
 
@@ -408,7 +428,7 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 4. 第二个管理器（`host --data-root <同一目录>`）→ 立即失败，stderr 含“已有 TaoVM 管理器”。
 5. `taovm-cli pair --data-root "<规范绝对路径>"`（CLI 身份）→ 客户端打印 `配对码：XXXX-XXXX`；在设置页输入该码 → 客户端输出“配对已批准”，授权数 +1。再次 `pair` → “此前已配对”。设置页与客户端提示中的 `--data-root` 使用同一规范绝对路径（可含空格/中文）。
 6. `vm create`/`vm list`/`vm get`/`vm update` 成功；`vm update --disk-gib <更小值>` → `NOT_PERMITTED`；`vm start` 在未绑定运行时/未完成安装时返回 `TAOVM_APP_RUNTIME_UNAVAILABLE` 且状态仍为 `STOPPED`（引擎在构建层不可用时为 `TAOVM_APP_ENGINE_UNAVAILABLE` 并附带原因）；`vm pause`/`vm stop` 返回 `TAOVM_APP_INVALID_STATE`；`task list` 为 0；`image list` 返回镜像库（无引用时为 0）。`install status` 对 macOS ARM64 无恢复机器返回 `recovery_exists=false`，对 Linux/Windows 返回 `TAOVM_APP_RESTORE_PREFLIGHT_FAILED`（P09 仅接受 macOS ARM64）且不启动任何东西。
-7. 启动 `taovm-mcp --client-label codex`（或再加 `--client-home <隔离目录>`），`initialize` → `tools/list`（48 个，含 `screen_region`、`vm_metrics`、`snapshot_list`/`snapshot_create`/`snapshot_cancel`/`vm_clone`、`app_list`/`app_launch`/`app_attach`/`window_list`/`window_focus` 与 `guest_exec`/`terminal_create`/`terminal_write`/`terminal_read`/`terminal_close` 与 `file_list`/`file_read`/`file_write`/`file_upload`/`file_download`/`file_move`）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`，且文本不含数据根/身份目录（只给 `--client-label "codex"` 与“`--data-root` 使用本 MCP 配置中的同一目录”）；用 `taovm-cli pair --kind mcp --client-label codex`（显式目录时加 `--client-home <同一目录>`）单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用；未给 `--client-label`/`--client-home` 的 MCP 服务拒绝启动。
+7. 启动 `taovm-mcp --client-label codex`（或再加 `--client-home <隔离目录>`），`initialize` → `tools/list`（54 个，含 `vm_restart`、`runtime_list`、`network_get`、`tools_status`、`vm_logs`、`vm_diagnose` 与既有屏幕/快照/应用/命令/文件工具）→ 未配对时 `tools/call` 返回 `PAIRING_REQUIRED`，且文本不含数据根/身份目录（只给 `--client-label "codex"` 与“`--data-root` 使用本 MCP 配置中的同一目录”）；用 `taovm-cli pair --kind mcp --client-label codex`（显式目录时加 `--client-home <同一目录>`）单独配对后，`vm_list`/`host_info`/`vm_start` 返回真实结果。CLI 与 MCP 默认身份目录不同，不能共用；未给 `--client-label`/`--client-home` 的 MCP 服务拒绝启动。只读诊断无需启动虚拟机即可调用；关机机器上 `vm_restart` 返回 `TAOVM_APP_INVALID_STATE` 且保持 `STOPPED`。
 8. `tools/call host_capabilities` 后立刻发 `notifications/cancelled` → 管理器输出 `已收到取消请求：host_capabilities`；随后任意读取请求正常返回。
 9. 关闭并重开工作台 → 入口重新关闭（需再次启用），两个客户端仍可调用（授权持久化），机器记录保留。
 10. 设置页“一键停止 AI 控制” → 写入返回 `AI_CONTROL_STOPPED`、读取仍成功；恢复后写入恢复。关闭入口后连读取也拒绝，重新启用后恢复。
@@ -419,7 +439,35 @@ snapshot clone <vm> <snapshot_id> [--name …] --yes  从已核验快照克隆�
 
 ## 11. 已验证范围与待确认
 
-本轮（P16 `screen_region`）已执行（Windows 11 x64，隔离临时根与合成控制台，无真实虚拟机、无 GUI、无网络）：
+本轮（P15/P16 操作矩阵补齐，隔离临时根与合成后端/真实管理器组合；无真实虚拟机、无 GUI、无网络，未运行真实外部命名管道进程测试，由主控后续复跑）：
+
+- `cargo check --offline --locked -j 1 -p taovm-control -p taovm-cli -p taovm-mcp`：通过（未做全仓编译）。
+- `cargo test --offline --locked -j 1 -p taovm-control --lib`：73 项通过，覆盖 54 项目录/25 项只读集合/新增 `withheld[]` 与 `unimplemented[]` 形状及重叠禁止。
+- `cargo test --offline --locked -j 1 -p taovm-control --test control_channel`（定向）：`plan_7_2_tool_matrix_is_fully_classified`（73 项硬编码清单逐一归类）、`capability_available_now_reflects_machine_tools_and_negotiation`（无机器/无 Tools/未协商 `guest_exec` 与 `guest_files`/接管）、`read_only_diagnostics_and_restart_redact_sensitive_facts`（路径、指纹、确认码、会话标识裁剪与重启持有人/旧代次/接管拒绝）、`read_only_diagnostics_work_against_real_manager_and_restart_rejects_stopped`（真实管理器只读诊断与关机重启拒绝）及既有 `guest_exec_available_now_requires_connected_negotiated_session` 全部通过。
+- `cargo test --offline --locked -j 1 -p taovm-cli --lib`：18 项通过（含新增 CLI 子命令解析与只读诊断输出路径断言）。
+- `cargo test --offline --locked -j 1 -p taovm-mcp --bin taovm-mcp`：14 项通过（含新增 `vm_restart`/只读诊断 schema、参数校验与只读/幂等注解断言）。
+- `cargo test --offline --locked -j 1 -p taovm-mcp --test external_client --no-run`：外部客户端测试代码已编译，但**未运行**真实命名管道外部客户端流程（按任务限制由主控复跑；本轮未启用真实客户端、未读写实际用户资料）。
+- `cargo clippy --offline --locked -j 1 -p taovm-control -p taovm-cli -p taovm-mcp --all-targets -- -D warnings`：通过（含测试目标；未做全仓 clippy）。
+
+返工轮（审查发现 1-3）定向回归：
+- `cargo test --offline --locked -j 1 -p taovm-control --test control_channel vm_resume_available_now_keeps_paused_fact_across_multiple_machines`：通过（多机提前退出条件保留暂停事实，`vm_resume.available_now=true`）。
+- `cargo test --offline --locked -j 1 -p taovm-control --test control_channel read_only_diagnostics_and_restart_redact_sensitive_facts`：通过；真实风格转发 facts/missing/detail 文本中的 PID/启动时间与路径不进入 `network_get`（转发 `facts`/`missing` 改为白名单结构化对象），`tools_status`/`vm_diagnose` 走纯读取互通接口且旧有副作用入口计数为 0。
+- `cargo test --offline --locked -j 1 -p taovm-application --lib snapshot_read_only_reports_stale_binding_without_closing_channel`：通过（纯读取快照不调用 `stop_if_generation`/`stop`，不修改适配器通道；旧 text/image 状态入口计数为 0；失效绑定同时抑制 exec/files 与剪贴板状态；原 `snapshot` 仍执行收敛）。
+- `cargo test --offline --locked -j 1 -p taovm-control --test control_channel stale_binding_suppresses_read_only_planes_and_discovery`：通过（失效绑定时 `tools_status`/`vm_diagnose` 的 exec/files/binding_stale 与发现清单均一致抑制）。
+- `cargo test --offline --locked -j 1 -p taovm-transfer-session --lib status_read_only_never_touches_clipboard_or_refreshes`：2 项通过（文本与图片纯只读状态不触发 clipboard read/write/readiness/refresh）。
+
+返工轮 3（剪贴板副作用与失效绑定平面一致性）：
+- 新增 transfer-session 纯只读状态 `TextSync::status_read_only` / `ImageSync::status_read_only` 与 `TextSyncBlocker::ReadOnlySnapshot`，不调用 `refresh`/`cancel_all`/`prime_local`/平台剪贴板就绪探测，未探测时保持 `ready=false`。
+- guest-host 增加文本/图片/执行面/文件面纯只读状态（执行面/文件面不调用 `tick`），应用层 `read_only_status` 在同一可信代次/失效判定下返回 `GuestInteropReadOnly`（snapshot+exec+files+binding_stale），控制面 `tools_status`/`vm_diagnose`/`discovery_facts` 统一使用它；失效绑定同时抑制所有依赖能力。
+- 已执行：`cargo test --offline --locked -j 1 -p taovm-application --lib snapshot_read_only_reports_stale_binding_without_closing_channel`、`cargo test --offline --locked -j 1 -p taovm-control --test control_channel stale_binding_suppresses_read_only_planes_and_discovery`、`cargo test --offline --locked -j 1 -p taovm-control --test control_channel read_only_diagnostics`、`cargo test --offline --locked -j 1 -p taovm-transfer-session --lib status_read_only_never_touches_clipboard_or_refreshes` 均通过。
+- 未执行：真实来宾内的 `vm_restart`（需要本机设置页启用 AI 控制并批准客户端，且机器已安装并可运行）；真实第三方 MCP 客户端；外部命名管道进程流程的本次实跑；全仓测试/clippy/xtask；真实 GUI。
+
+返工轮 4（关闭 Tools 的 Linux 机器只读平面统一）：
+- 应用层 `GuestInteropService::read_only_status` 改为一次性加载机器后复用 `snapshot_for_machine(false)`，顶层通道与执行/文件面共用同一机器状态、Tools 开关和已验证当前运行代次；`guest_tools=false` 时跳过适配器状态查询，返回顶层抑制、`exec/files` disabled 与 `guest_tools_disabled` 阻塞；运行代次/失效绑定不一致时统一清零平面连接与活动事实，仍不关闭通道、不访问剪贴板、不触发旧状态保留副作用。
+- 控制面 `tools_status_json` / `discovery_facts` 对关闭 Tools 的机器统一按配置禁用裁剪，`exec/files.available` 改为 `enabled && connected`，确保 `tools_status`、`vm_diagnose` 与 `available_now` 三处一致为 false。
+- 新增回归：`taovm-application --lib guest::tests` 53 项通过（含 `read_only_status_disabled_tools_suppresses_snapshot_exec_files_without_side_effects`、`read_only_status_aligns_exec_files_with_top_level_generation`）；`taovm-control --test control_channel read_only` 5 项通过（含 `disabled_tools_suppresses_read_only_planes_and_discovery`）；`available_now` 定向 3 项和 `plan_7_2_tool_matrix_is_fully_classified` 通过；`cargo clippy --offline --locked -j 1 -p taovm-control -p taovm-cli -p taovm-mcp -p taovm-application -p taovm-manager --all-targets -- -D warnings` 与 `cargo fmt --all -- --check` 通过。
+
+既往轮次（P16 `screen_region`）已执行（Windows 11 x64，隔离临时根与合成控制台，无真实虚拟机、无 GUI、无网络）：
 
 - `cargo test --offline --locked -j 2 -p taovm-control --lib`：71 项通过，覆盖区域像素逐字节等于原图裁剪、零宽高/越界/`u32` 溢出明确拒绝且不触发取帧、会话/启动代次与 `screen_capture` 同义、目录/只读/应答上限与参数形状；新增 `screenshot_final_json_limit_returns_error_and_keeps_connection` 锁定整帧/区域共用最终 JSON 帧上限（恰好在边界成功、超 1 字节返回结构化 `SCREEN_CAPTURE_TOO_LARGE` 且下一次调用仍成功）。
 - `cargo test --offline --locked -j 2 -p taovm-control --test screen_channel`：7 项通过（新增 `region_capture_returns_only_the_region_and_keeps_original_frame_identity`，覆盖真实管道上的区域 PNG 尺寸、原图 `frame` 标记、越界/溢出拒绝与用户接管期间只读可用）。

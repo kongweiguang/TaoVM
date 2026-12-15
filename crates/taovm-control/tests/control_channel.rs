@@ -20,13 +20,18 @@ use std::{
     time::{Duration, Instant},
 };
 use taovm_application::{
-    CancelToken, ControlResult, GuestExecFailure, GuestExecPhase, GuestExecRequest,
-    GuestExecStatus, GuestExecTerminal, GuestFileCompletion, GuestFileListing, GuestFilePending,
-    GuestFilePendingContext, GuestFileRead, MachineList, ObservationResult, OperationResult,
-    ServiceError, ServiceErrorCode, SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary,
-    SnapshotObservation, SnapshotObserver, SnapshotOrigin, SnapshotPhase, SnapshotReadiness,
-    SnapshotRunOutcome, SnapshotTaskStatus, SnapshotVerifyReport, StartResult, StoreError,
-    UpdateResult, WorkbenchBackend, WorkbenchPreferences, WorkspaceDiagnostics,
+    ActivityKind, ActivityRecord, CancelToken, ControlResult, GuestBlocker, GuestBlockerCode,
+    GuestBootstrap, GuestBootstrapStep, GuestChannelStatus, GuestConnection, GuestExecFailure,
+    GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
+    GuestFileFailure, GuestFileListing, GuestFilePending, GuestFilePendingContext, GuestFileRead,
+    GuestFileStatus, GuestImageStatus, GuestInteropReadOnly, GuestInteropSnapshot,
+    GuestPairingWindow, GuestRefreshRequest, GuestStepState, GuestTextStatus, MachineList,
+    MachineRuntimeStatus, ObservationResult, OperationResult, PortForwardReportView,
+    PortForwardRuleView, PortForwardStateView, RuntimeRegistration, ServiceError, ServiceErrorCode,
+    SnapshotCreateRequest, SnapshotEntry, SnapshotLibrary, SnapshotObservation, SnapshotObserver,
+    SnapshotOrigin, SnapshotPhase, SnapshotReadiness, SnapshotRunOutcome, SnapshotTaskStatus,
+    SnapshotVerifyReport, StartResult, StoreError, UpdateResult, WorkbenchBackend,
+    WorkbenchPreferences, WorkspaceDiagnostics,
     host::{HostProbeRequest, HostReport},
 };
 use taovm_control::{
@@ -34,8 +39,9 @@ use taovm_control::{
     IdentityOptions, ManagerHost, codes, identity, pipe, wire,
 };
 use taovm_domain::{
-    GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine, MachineId, MachineName,
-    MachineSpec, NetworkMode, SharedFolder, SnapshotId, Timestamp,
+    ClientHolder, ClientKind, GuestArch, GuestFamily, GuestProfile, HostPlatform, Machine,
+    MachineId, MachineName, MachineSpec, NetworkMode, RuntimeId, SharedFolder, SnapshotId,
+    Timestamp,
 };
 use taovm_manager::Manager;
 
@@ -1090,6 +1096,28 @@ struct SnapshotProbe {
     /// `snapshot_observation` 的调用次数。`snapshot_list` 必须只读一次：两次读取会
     /// 在“上一条结束、下一条受理”的窗口里把两次不同的运行拼在同一个响应里。
     observation_calls: std::sync::atomic::AtomicU64,
+    /// 发现清单回归：伪文件面是否断连（默认连接，共享同一 Tools 会话语义）。
+    guest_file_disconnected: std::sync::atomic::AtomicBool,
+    /// 发现清单回归：伪文件面是否演示“来宾未协商 guest_files”。
+    guest_file_capability_missing: std::sync::atomic::AtomicBool,
+    /// `vm_restart` 进入伪后端的次数与收到的持有人标签。
+    restart_calls: std::sync::atomic::AtomicU64,
+    restart_holder: Mutex<Option<String>>,
+    /// 可配置的重启结果；未设置时返回 fake_unused，避免未覆盖用例误以为成功。
+    restart_result: Mutex<Option<ControlResult>>,
+    /// `runtime_list` 的元数据夹具；可包含宿主路径以验证响应不会回传。
+    runtime_registrations: Mutex<Vec<RuntimeRegistration>>,
+    /// `vm_logs` / `vm_diagnose` 的活动记录夹具。
+    activity: Mutex<Vec<ActivityRecord>>,
+    /// `tools_status` 的互通快照夹具；可包含敏感字段以验证裁剪。
+    guest_interop: Mutex<Option<GuestInteropSnapshot>>,
+    /// 记录控制面是否误用带收敛副作用的旧互通入口。
+    guest_interop_calls: std::sync::atomic::AtomicU64,
+    guest_interop_read_only_calls: std::sync::atomic::AtomicU64,
+    /// `network_get` 的转发报告夹具；可包含宿主路径以验证脱敏。
+    port_report: Mutex<Option<PortForwardReportView>>,
+    /// `vm_diagnose` 的运行时状态夹具。
+    machine_runtime: Mutex<Option<MachineRuntimeStatus>>,
 }
 
 /// 伪后端可控阻塞闸：进入后通知测试并等待释放。
@@ -1161,8 +1189,12 @@ impl SnapshotProbe {
     fn set_guest_connected(&self, connected: bool) {
         self.guest_disconnected
             .store(!connected, std::sync::atomic::Ordering::SeqCst);
+        self.guest_file_disconnected
+            .store(!connected, std::sync::atomic::Ordering::SeqCst);
         if connected {
             self.guest_capability_missing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.guest_file_capability_missing
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -1174,6 +1206,26 @@ impl SnapshotProbe {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.guest_capability_missing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.guest_file_disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.guest_file_capability_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 只改变文件面的协商结果，用于证明 `available_now` 分别看各自的协商能力。
+    fn set_guest_file_capability_missing(&self) {
+        self.guest_file_disconnected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.guest_file_capability_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 恢复文件面已连接状态，供测试在同一条机器上交替核对。
+    fn set_guest_file_connected(&self) {
+        self.guest_file_disconnected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.guest_file_capability_missing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 当前伪执行面事件序列。
@@ -1419,6 +1471,51 @@ fn snapshot_backend() -> (Arc<SlowWriteBackend>, Arc<SnapshotProbe>, SlowWriteCo
 }
 
 impl SlowWriteBackend {
+    /// 生成/返回互通快照夹具；两个入口共用，避免夹具行为分叉。
+    fn guest_interop_fixture(
+        &self,
+        id: MachineId,
+    ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
+        if let Some(snapshot) = self
+            .snap
+            .guest_interop
+            .lock()
+            .expect("guest interop")
+            .clone()
+        {
+            return Ok(snapshot);
+        }
+        let machine = self
+            .snap
+            .machines
+            .lock()
+            .expect("machines")
+            .iter()
+            .find(|machine| machine.id() == id)
+            .cloned()
+            .ok_or_else(|| {
+                ServiceError::new(ServiceErrorCode::NotFound, format!("找不到虚拟机 {id}"))
+            })?;
+        Ok(GuestInteropSnapshot {
+            machine_id: id,
+            machine_name: machine.name().as_str().to_owned(),
+            lifecycle: machine.state(),
+            observation_confirmed: machine
+                .session()
+                .is_some_and(taovm_domain::RunSession::is_verified),
+            channel: GuestChannelStatus::default(),
+            blockers: Vec::new(),
+            text: GuestTextStatus::default(),
+            image: GuestImageStatus::default(),
+            bootstrap: GuestBootstrap {
+                family: machine.spec().guest.family,
+                steps: Vec::new(),
+            },
+            notes: Vec::new(),
+            can_begin_pairing: false,
+        })
+    }
+
     /// 取消回执：基于当前登记的任务生成，绝不伪造“已取消完成”。
     fn cancel_status(&self, id: MachineId, origin: SnapshotOrigin) -> SnapshotTaskStatus {
         let mut status = self.snap.running().unwrap_or_else(|| {
@@ -1486,6 +1583,28 @@ impl WorkbenchBackend for SlowWriteBackend {
             machines: self.snap.machines.lock().expect("machines").clone(),
             issues: Vec::new(),
         })
+    }
+
+    /// 伪活动记录：只返回显式夹具，最对最新顺序不反向处理（真实管理器新到旧）。
+    fn machine_activity(&self, id: MachineId) -> Result<Vec<ActivityRecord>, ServiceError> {
+        Ok(self
+            .snap
+            .activity
+            .lock()
+            .expect("activity")
+            .iter()
+            .filter(|record| record.machine_id == Some(id))
+            .cloned()
+            .collect())
+    }
+
+    /// 发现清单需要稳定的引擎可用事实；Windows x64 仿真后端声明已接入。
+    fn engine_availability(&self) -> taovm_application::EngineAvailability {
+        taovm_application::EngineAvailability {
+            available: true,
+            message: "测试后端已接入引擎".to_owned(),
+            hint: None,
+        }
     }
 
     /// The write under test: enter, wait for the test, check the token, commit.
@@ -1645,14 +1764,42 @@ impl WorkbenchBackend for SlowWriteBackend {
     fn registered_runtimes(
         &self,
     ) -> Result<Vec<taovm_application::RuntimeRegistration>, ServiceError> {
-        Err(fake_unused("registered_runtimes"))
+        Ok(self
+            .snap
+            .runtime_registrations
+            .lock()
+            .expect("runtime registrations")
+            .clone())
     }
 
     fn machine_runtime_status(
         &self,
-        _id: MachineId,
+        id: MachineId,
     ) -> Result<taovm_application::MachineRuntimeStatus, ServiceError> {
-        Err(fake_unused("machine_runtime_status"))
+        if let Some(status) = self
+            .snap
+            .machine_runtime
+            .lock()
+            .expect("machine runtime")
+            .clone()
+        {
+            return Ok(status);
+        }
+        Ok(taovm_application::MachineRuntimeStatus {
+            bound: false,
+            runtime_id: None,
+            runtime_label: None,
+            manifest_sha256: None,
+            install_rel: None,
+            runtime_present: false,
+            manifest_matches: false,
+            engine_hash_matches: false,
+            firmware_matches: false,
+            firmware_label: "未绑定".to_owned(),
+            ready: false,
+            blockers: vec![format!("虚拟机 {id} 尚未绑定运行时")],
+            notes: Vec::new(),
+        })
     }
 
     fn bind_machine_runtime(
@@ -1777,8 +1924,34 @@ impl WorkbenchBackend for SlowWriteBackend {
         taovm_application::NetworkScope::nat_only()
     }
 
-    fn restart_machine(&self, _id: MachineId) -> Result<ControlResult, ServiceError> {
-        Err(fake_unused("restart_machine"))
+    fn restart_machine(&self, id: MachineId) -> Result<ControlResult, ServiceError> {
+        let holder =
+            ClientHolder::new(ClientKind::Desktop, "测试工作台").map_err(ServiceError::from)?;
+        self.restart_machine_cancellable(id, holder, &CancelToken::new())
+    }
+
+    /// 记录控制通道传入的持有人与调用次数；只有测试显式放置结果时才成功。
+    fn restart_machine_cancellable(
+        &self,
+        _id: MachineId,
+        holder: ClientHolder,
+        cancel: &CancelToken,
+    ) -> Result<ControlResult, ServiceError> {
+        cancel.check()?;
+        self.snap
+            .restart_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.snap.restart_holder.lock().expect("restart holder") = Some(holder.label);
+        match self
+            .snap
+            .restart_result
+            .lock()
+            .expect("restart result")
+            .clone()
+        {
+            Some(result) => Ok(result),
+            None => Err(fake_unused("restart_machine")),
+        }
     }
 
     fn recover_machine(&self, _id: MachineId) -> Result<Machine, ServiceError> {
@@ -1867,9 +2040,60 @@ impl WorkbenchBackend for SlowWriteBackend {
 
     fn guest_interop(
         &self,
-        _id: MachineId,
+        id: MachineId,
     ) -> Result<taovm_application::GuestInteropSnapshot, ServiceError> {
-        Err(fake_unused("guest_interop"))
+        self.snap
+            .guest_interop_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.guest_interop_fixture(id)
+    }
+
+    /// 纯读取入口：与旧入口共用夹具，但单独计数，测试可证明只读诊断不触达旧路径。
+    fn guest_interop_read_only(&self, id: MachineId) -> Result<GuestInteropReadOnly, ServiceError> {
+        self.snap
+            .guest_interop_read_only_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let snapshot = self.guest_interop_fixture(id)?;
+        let binding_stale = snapshot
+            .blockers
+            .iter()
+            .any(|blocker| blocker.code == GuestBlockerCode::ChannelBindingStale);
+        let raw_exec = self.guest_exec_status(id)?;
+        let raw_files = self.guest_file_status(id)?;
+        let exec = if binding_stale {
+            GuestExecStatus {
+                enabled: raw_exec.enabled,
+                connected: false,
+                session_id: None,
+                host_generation: None,
+                taken_over: raw_exec.taken_over,
+                live: 0,
+                queued: 0,
+                terminals: Vec::new(),
+                last_error: raw_exec.last_error,
+            }
+        } else {
+            raw_exec
+        };
+        let files = if binding_stale {
+            GuestFileStatus {
+                enabled: raw_files.enabled,
+                connected: false,
+                session_id: None,
+                host_generation: None,
+                queued: 0,
+                live: 0,
+                last_error: raw_files.last_error,
+            }
+        } else {
+            raw_files
+        };
+        Ok(GuestInteropReadOnly {
+            snapshot,
+            exec,
+            files,
+            binding_stale,
+        })
     }
 
     fn guest_begin_pairing(
@@ -1950,14 +2174,37 @@ impl WorkbenchBackend for SlowWriteBackend {
         Err(fake_unused("guest_stop"))
     }
 
-    /// P11c/P14c 的转发报告与连接区域。与上面的约定相同：显式拒绝而不是默认为空，
-    /// 这样假后端永远不会被当成“能报告真实转发/真实 SSH 状态”的实现；今后给
-    /// `WorkbenchBackend` 再加必实现方法时，这个夹具也会在编译期报错。
+    /// P11c/P14c 的转发报告与连接区域。未设置夹具时返回无运行证据的只读报告，
+    /// 使 network_get/vm_diagnose 可测试且不伪造“已确认监听”。
     fn port_forward_report(
         &self,
-        _id: MachineId,
+        id: MachineId,
     ) -> Result<taovm_application::PortForwardReportView, ServiceError> {
-        Err(fake_unused("port_forward_report"))
+        if let Some(report) = self.snap.port_report.lock().expect("port report").clone() {
+            return Ok(report);
+        }
+        let generation = self
+            .snap
+            .machines
+            .lock()
+            .expect("machines")
+            .iter()
+            .find(|machine| machine.id() == id)
+            .and_then(|machine| machine.session_generation())
+            .unwrap_or(0);
+        Ok(PortForwardReportView {
+            machine_id: id,
+            generation,
+            source: None,
+            pid: None,
+            process_start_time: None,
+            rules: Vec::new(),
+            facts: Vec::new(),
+            missing: vec!["没有受控运行证据；不把当前配置当作已监听".to_owned()],
+            state: PortForwardStateView::Unconfirmed,
+            detail: "尚未观察本次启动的转发证据".to_owned(),
+            checked_at: Timestamp::from_millis(1),
+        })
     }
 
     fn ssh_connection(
@@ -2347,6 +2594,32 @@ impl WorkbenchBackend for SlowWriteBackend {
             last_error: capability_missing.then(|| GuestExecFailure {
                 code: "exec_capability_missing".to_owned(),
                 action: "在 Tools 启用命令数据面并重新连接".to_owned(),
+                at: Timestamp::from_millis(1),
+            }),
+        })
+    }
+
+    /// 伪文件面状态：单独模拟 `guest_files` 的协商/断开，供 available_now 与 tools_status 核对。
+    fn guest_file_status(&self, _id: MachineId) -> Result<GuestFileStatus, ServiceError> {
+        let capability_missing = self
+            .snap
+            .guest_file_capability_missing
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let connected = !self
+            .snap
+            .guest_file_disconnected
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !capability_missing;
+        Ok(GuestFileStatus {
+            enabled: true,
+            connected,
+            session_id: Some("5e550000-1111-4222-8333-444455556666".to_owned()),
+            host_generation: Some(1),
+            queued: 0,
+            live: 0,
+            last_error: capability_missing.then(|| GuestFileFailure {
+                code: "file_capability_missing".to_owned(),
+                action: "在 Tools 启用文件数据面并重新连接".to_owned(),
                 at: Timestamp::from_millis(1),
             }),
         })
@@ -3508,6 +3781,99 @@ fn snapshot_machine(name: &str) -> Machine {
         Timestamp::from_millis(1),
     )
     .expect("machine")
+}
+
+/// 造一台经真实领域状态机确认运行（或再暂停）的机器，供多机发现前置条件回归。
+fn verified_state_machine(name: &str, paused: bool) -> Machine {
+    use taovm_domain::{
+        CapabilityEntry, CapabilityId, CapabilityReport, CapabilitySource, CapabilityStatus,
+        EngineObservation, EngineState, FirmwareDigests, FirmwareSelection, RebindPolicy,
+        RuntimeApiVersion, RuntimeChannel, RuntimeDescriptor, RuntimeKind, RuntimeVersion,
+        Sha256Hex,
+    };
+    let spec = MachineSpec::new(
+        MachineName::parse(name).expect("name"),
+        GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+    );
+    let mut machine = Machine::create(
+        MachineId::new_v4(),
+        spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .expect("machine");
+    let digest = |seed: &str| {
+        let byte = seed.bytes().fold(0u8, |acc, value| acc.wrapping_add(value));
+        Sha256Hex::parse(&format!("{byte:02x}").repeat(32)).expect("digest")
+    };
+    let descriptor = RuntimeDescriptor {
+        id: RuntimeId::new_v4(),
+        kind: RuntimeKind::Stambha,
+        version: RuntimeVersion::parse("preview.3").expect("version"),
+        build: "c3f40085".to_owned(),
+        api: RuntimeApiVersion::parse("0.1.0").expect("api"),
+        channel: RuntimeChannel::Alpha,
+        manifest_sha256: digest("manifest"),
+        install_rel: "stambha/preview.3".to_owned(),
+        verified: true,
+        registered_at: Timestamp::from_millis(1),
+    };
+    let digests = FirmwareDigests {
+        edk2_code: digest("edk2"),
+        edk2_vars: Some(digest("vars")),
+        boot_efi: Some(digest("efi")),
+    };
+    let report = CapabilityReport::from_engine(
+        CapabilitySource::new("stub-engine", "0.0.0").expect("source"),
+        vec![CapabilityEntry {
+            id: CapabilityId::MachineStart,
+            status: CapabilityStatus::available("stub engine start verified in test")
+                .expect("status"),
+        }],
+    )
+    .expect("report");
+    machine
+        .bind_runtime(
+            &descriptor,
+            FirmwareSelection::RuntimeDefault,
+            digests,
+            RebindPolicy::refuse(),
+            Timestamp::from_millis(2),
+        )
+        .expect("bind runtime");
+    machine
+        .set_capabilities(report, Timestamp::from_millis(3))
+        .expect("capabilities");
+    let holder = ClientHolder::new(ClientKind::Desktop, "测试").expect("holder");
+    let plan = machine
+        .begin_start(holder, machine.revision(), Timestamp::from_millis(4))
+        .expect("begin start");
+    machine
+        .confirm_running(
+            &EngineObservation::from_engine(
+                EngineState::Running,
+                plan.generation,
+                "stub-engine 0.0.0",
+            ),
+            Timestamp::from_millis(5),
+        )
+        .expect("confirm running");
+    if paused {
+        machine
+            .begin_pause(plan.lease.id(), Timestamp::from_millis(6))
+            .expect("begin pause");
+        machine
+            .confirm_paused(
+                &EngineObservation::from_engine(
+                    EngineState::Paused,
+                    plan.generation,
+                    "stub-engine 0.0.0",
+                ),
+                Timestamp::from_millis(7),
+            )
+            .expect("confirm paused");
+    }
+    machine
 }
 
 /// `snapshot_list` 的请求参数。
@@ -6084,4 +6450,1182 @@ async fn real_channel_slow_file_poll_policy_is_timely_and_reports_outcome_unknow
         drop(client);
         stop_backend_host(task, &console).await;
     }
+}
+
+/// 计划 7.2 的硬编码工具清单：每个工具必须且只能归入“可调用 / withheld /
+/// 未实现稳定原因”之一。这个测试不依赖目录生成器，避免两边同时漏掉同一工具时
+/// 仍然互相通过。
+#[test]
+fn plan_7_2_tool_matrix_is_fully_classified() {
+    const PLAN: [(&str, &str); 73] = [
+        ("host_info", "callable"),
+        ("host_capabilities", "callable"),
+        ("host_diagnostics", "unimplemented"),
+        ("vm_list", "callable"),
+        ("vm_get", "callable"),
+        ("vm_create", "callable"),
+        ("vm_update", "callable"),
+        ("vm_delete", "withheld"),
+        ("vm_start", "callable"),
+        ("vm_stop", "callable"),
+        ("vm_restart", "callable"),
+        ("vm_pause", "callable"),
+        ("vm_resume", "callable"),
+        ("install_start", "withheld"),
+        ("task_get", "callable"),
+        ("task_cancel", "callable"),
+        ("task_retry", "withheld"),
+        ("image_list", "callable"),
+        ("image_inspect", "unimplemented"),
+        ("image_import", "unimplemented"),
+        ("image_verify", "unimplemented"),
+        ("runtime_list", "callable"),
+        ("runtime_check", "unimplemented"),
+        ("runtime_install", "unimplemented"),
+        ("runtime_switch", "unimplemented"),
+        ("snapshot_list", "callable"),
+        ("snapshot_create", "callable"),
+        ("snapshot_restore", "withheld"),
+        ("vm_clone", "callable"),
+        ("network_get", "callable"),
+        ("network_update", "unimplemented"),
+        ("port_forward_manage", "unimplemented"),
+        ("screen_capture", "callable"),
+        ("screen_region", "callable"),
+        ("screen_state", "callable"),
+        ("mouse_click", "callable"),
+        ("mouse_move", "callable"),
+        ("mouse_drag", "callable"),
+        ("scroll", "callable"),
+        ("key_press", "callable"),
+        ("hotkey", "callable"),
+        ("text_send", "unimplemented"),
+        ("text_type", "withheld"),
+        ("clipboard_read", "unimplemented"),
+        ("clipboard_write", "unimplemented"),
+        ("guest_exec", "callable"),
+        ("terminal_create", "callable"),
+        ("terminal_write", "callable"),
+        ("terminal_read", "callable"),
+        ("terminal_close", "callable"),
+        ("file_list", "callable"),
+        ("file_read", "callable"),
+        ("file_write", "callable"),
+        ("file_upload", "callable"),
+        ("file_download", "callable"),
+        ("file_move", "callable"),
+        ("share_list", "unimplemented"),
+        ("share_mount", "withheld"),
+        ("share_unmount", "withheld"),
+        ("app_list", "callable"),
+        ("app_launch", "callable"),
+        ("app_attach", "callable"),
+        ("app_close", "withheld"),
+        ("window_list", "callable"),
+        ("window_capture", "withheld"),
+        ("window_focus", "callable"),
+        ("window_resize", "withheld"),
+        ("tools_status", "callable"),
+        ("tools_install_guide", "unimplemented"),
+        ("tools_reconnect", "unimplemented"),
+        ("vm_logs", "callable"),
+        ("vm_metrics", "callable"),
+        ("vm_diagnose", "callable"),
+    ];
+    assert_eq!(PLAN.len(), 73);
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, expected) in PLAN {
+        assert!(
+            seen.insert(name),
+            "hard-coded plan list has duplicate {name}"
+        );
+        let callable = ControlOp::parse(name).is_some();
+        let withheld = wire::WITHHELD_OPS.iter().any(|(op, _)| *op == name);
+        let unimplemented = wire::UNIMPLEMENTED_OPS.iter().any(|(op, _)| *op == name);
+        let classifications =
+            usize::from(callable) + usize::from(withheld) + usize::from(unimplemented);
+        assert_eq!(
+            classifications, 1,
+            "{name} must be classified exactly once (callable={callable}, withheld={withheld}, unimplemented={unimplemented})"
+        );
+        match expected {
+            "callable" => assert!(callable, "{name} must be callable"),
+            "withheld" => assert!(withheld, "{name} must be explicitly withheld"),
+            "unimplemented" => assert!(
+                unimplemented,
+                "{name} must have a stable not-implemented reason"
+            ),
+            other => panic!("unknown expected classification {other} for {name}"),
+        }
+    }
+    for op in ControlOp::ALL {
+        assert!(
+            !wire::WITHHELD_OPS
+                .iter()
+                .any(|(name, _)| *name == op.wire()),
+            "{} cannot be both callable and withheld",
+            op.wire()
+        );
+        assert!(
+            !wire::UNIMPLEMENTED_OPS
+                .iter()
+                .any(|(name, _)| *name == op.wire()),
+            "{} cannot be both callable and unimplemented",
+            op.wire()
+        );
+    }
+    for (name, reason) in wire::UNIMPLEMENTED_OPS {
+        assert!(!reason.is_empty(), "{name} needs a stable reason");
+        assert!(
+            ControlOp::parse(name).is_none(),
+            "{name} must not be callable"
+        );
+        assert!(
+            !wire::WITHHELD_OPS.iter().any(|(op, _)| *op == name),
+            "{name} cannot be both withheld and unimplemented"
+        );
+    }
+}
+
+/// 发现清单的 `available_now` 必须反映真实前置条件：无机器、无 Tools 连接或
+/// 未协商对应能力时，依赖它们的操作不得报 true；只读诊断在接管期间仍可用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capability_available_now_reflects_machine_tools_and_negotiation() {
+    let root = TempRoot::new("matrix-available");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "matrix-available", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let available = |status: &Value, op: &str| -> bool {
+        status["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .iter()
+            .find(|entry| entry["op"] == json!(op))
+            .unwrap_or_else(|| panic!("missing {op} in discovery"))["available_now"]
+            .as_bool()
+            .expect("available_now must be a boolean")
+    };
+
+    // 1) 无机器：主机级操作可用，机器级/诊断/重启都不可用。
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in [
+        "host_info",
+        "host_capabilities",
+        "control_status",
+        "vm_list",
+        "vm_create",
+        "task_list",
+        "image_list",
+        "runtime_list",
+    ] {
+        assert!(available(&status, op), "{op} must be host-level available");
+    }
+    for op in [
+        "vm_get",
+        "vm_restart",
+        "network_get",
+        "tools_status",
+        "vm_logs",
+        "vm_diagnose",
+        "snapshot_list",
+        "screen_state",
+        "guest_exec",
+        "terminal_read",
+        "file_list",
+        "file_write",
+    ] {
+        assert!(
+            !available(&status, op),
+            "{op} must not be available_now without any machine: {status}"
+        );
+    }
+
+    // 2) 有机器但已关机：只读诊断可用；重启/停/暂停仍不可用（没有运行证明）。
+    let machine = snapshot_machine("矩阵机");
+    let vm_id = machine.id().canonical();
+    probe.machines.lock().expect("machines").push(machine);
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in [
+        "vm_get",
+        "network_get",
+        "tools_status",
+        "vm_logs",
+        "vm_diagnose",
+        "snapshot_list",
+        "screen_state",
+        "vm_start",
+    ] {
+        assert!(
+            available(&status, op),
+            "{op} must be available with a machine"
+        );
+    }
+    for op in [
+        "vm_restart",
+        "vm_stop",
+        "vm_pause",
+        "vm_resume",
+        "screen_capture",
+    ] {
+        assert!(
+            !available(&status, op),
+            "{op} must be false without a running verified session: {status}"
+        );
+    }
+    assert!(available(&status, "guest_exec"));
+    assert!(available(&status, "terminal_read"));
+    assert!(available(&status, "file_list"));
+
+    // 3) 两个能力分别核对：文件未协商不影响已协商的执行面，反之亦然。
+    probe.set_guest_file_capability_missing();
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    assert!(available(&status, "guest_exec"));
+    assert!(available(&status, "terminal_read"));
+    assert!(!available(&status, "file_list"));
+    assert!(!available(&status, "file_write"));
+    probe.set_guest_capability_missing();
+    probe.set_guest_file_connected();
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    assert!(!available(&status, "guest_exec"));
+    assert!(!available(&status, "terminal_read"));
+    assert!(available(&status, "file_list"));
+    assert!(available(&status, "file_write"));
+    probe.set_guest_connected(false);
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in ["guest_exec", "terminal_read", "file_list", "file_write"] {
+        assert!(
+            !available(&status, op),
+            "{op} must be false while disconnected"
+        );
+    }
+    probe.set_guest_connected(true);
+
+    // 4) 用户接管：只读与诊断仍可用，写操作（含 vm_restart）不可用。
+    assert!(console.takeover().contains("已接管"));
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    for op in [
+        "runtime_list",
+        "network_get",
+        "tools_status",
+        "vm_logs",
+        "vm_diagnose",
+        "file_list",
+        "terminal_read",
+    ] {
+        assert!(
+            available(&status, op),
+            "{op} must remain readable while paused"
+        );
+    }
+    for op in [
+        "vm_restart",
+        "vm_create",
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_close",
+        "file_write",
+        "file_upload",
+        "file_move",
+    ] {
+        assert!(!available(&status, op), "{op} must be false while paused");
+    }
+
+    // 接管期间实际写调用仍被拒绝，诊断读取仍成功。
+    let refused = client
+        .call(
+            ControlOp::VmRestart,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("vm_restart must be refused while paused");
+    assert_eq!(refused.code(), codes::AI_CONTROL_STOPPED, "{refused:?}");
+    for op in [
+        ControlOp::RuntimeList,
+        ControlOp::NetworkGet,
+        ControlOp::ToolsStatus,
+        ControlOp::VmLogs,
+        ControlOp::VmDiagnose,
+    ] {
+        let args = if matches!(op, ControlOp::RuntimeList) {
+            Value::Null
+        } else {
+            json!({"vm_id": vm_id})
+        };
+        let result = client
+            .call(op, args, CancelToken::new())
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{} must stay available while paused: {error:?}", op.wire())
+            });
+        assert!(!result.to_string().contains("SENSITIVE"), "{result}");
+    }
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// 只读诊断与重启的隔离回归：敏感快照/路径/指纹/确认码不进入控制响应，
+/// `vm_restart` 调用共享重启用例并携带配对持有人，接管后拒绝且不触达后端。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_diagnostics_and_restart_redact_sensitive_facts() {
+    let root = TempRoot::new("matrix-diag");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "matrix", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let machine = snapshot_machine("诊断目标");
+    let machine_id = machine.id();
+    let vm_id = machine_id.canonical();
+    let data_root = root.data().to_string_lossy().to_string();
+    probe
+        .machines
+        .lock()
+        .expect("machines")
+        .push(machine.clone());
+
+    // 运行时元数据带绝对目标路径与相对目录名：响应只能保留身份/哈希/验证事实。
+    *probe
+        .runtime_registrations
+        .lock()
+        .expect("runtime registrations") = vec![RuntimeRegistration {
+        runtime_id: RuntimeId::new_v4(),
+        kind: "stambha".to_owned(),
+        version: "preview.3".to_owned(),
+        build: "abc123".to_owned(),
+        api: "0.1.0".to_owned(),
+        commit: "preview.3".to_owned(),
+        manifest_sha256: "a".repeat(64),
+        install_rel: "secret-runtime-dir".to_owned(),
+        destination: format!("{data_root}\\runtimes\\secret-runtime-dir"),
+        verified: true,
+        already_registered: true,
+        user_firmware: None,
+    }];
+
+    // 转发报告与互通快照故意携带路径、指纹、会话标识与一次性确认码。
+    *probe.port_report.lock().expect("port report") = Some(PortForwardReportView {
+        machine_id,
+        generation: 0,
+        source: Some("受控会话".to_owned()),
+        pid: Some(424242),
+        process_start_time: Some(987654),
+        rules: vec![PortForwardRuleView {
+            host_port: 2222,
+            guest_port: 22,
+            listener_present: false,
+            qemu_reported: false,
+        }],
+        facts: vec![format!(
+            "QEMU 进程仍存活：pid 424242（启动时间 987654）；日志位于 {data_root}\\net.log"
+        )],
+        missing: vec![format!(
+            "pid 424242 进程启动时间 987654 的证据文件 {data_root}\\forward.json 不可读"
+        )],
+        state: PortForwardStateView::Unconfirmed,
+        detail: format!("pid 424242 启动时间 987654 读取 {data_root}\\forward.json 未完成"),
+        checked_at: Timestamp::from_millis(11),
+    });
+    let mut channel = GuestChannelStatus {
+        listening: true,
+        address: Some("127.0.0.1:51234".to_owned()),
+        host_uuid: Some("SENSITIVE-HOST-UUID".to_owned()),
+        host_fingerprint: Some("SENSITIVE-HOST-FP".to_owned()),
+        run_generation: Some(1),
+        pairing: Some(GuestPairingWindow {
+            expires_in_ms: 30_000,
+            attempts_left: 2,
+        }),
+        pending_refresh: Some(GuestRefreshRequest {
+            request_id: "SENSITIVE-REQUEST".to_owned(),
+            guest_machine_uuid: "SENSITIVE-MACHINE".to_owned(),
+            guest_fingerprint: "SENSITIVE-GUEST-FP".to_owned(),
+            host_generation: 1,
+            requested_at: Timestamp::from_millis(1),
+            expires_at: Timestamp::from_millis(2),
+            approved: false,
+            confirmed: true,
+            capabilities: vec!["guest_exec".to_owned(), "guest_files".to_owned()],
+            confirmation_code: "SENSITIVE-CODE".to_owned(),
+        }),
+        session: Some(GuestConnection {
+            session_id: "SENSITIVE-SESSION".to_owned(),
+            peer_machine_uuid: "SENSITIVE-PEER-MACHINE".to_owned(),
+            peer_fingerprint: "SENSITIVE-PEER-FP".to_owned(),
+            protocol: "3.3".to_owned(),
+            capabilities: vec!["guest_exec".to_owned(), "guest_files".to_owned()],
+            host_generation: 1,
+            opened_at: Timestamp::from_millis(3),
+            closed_at: None,
+            close_reason: None,
+            heartbeats: 4,
+        }),
+        ..GuestChannelStatus::default()
+    };
+    channel.last_failure = Some(taovm_application::GuestChannelFailure {
+        code: "probe".to_owned(),
+        action: format!("检查 {data_root}\\probe 后重试"),
+        at: Timestamp::from_millis(5),
+    });
+    *probe.guest_interop.lock().expect("guest interop") = Some(GuestInteropSnapshot {
+        machine_id,
+        machine_name: "诊断目标".to_owned(),
+        lifecycle: machine.state(),
+        observation_confirmed: false,
+        channel,
+        blockers: vec![GuestBlocker::new(
+            GuestBlockerCode::ListenerFailed,
+            format!("监听诊断 {data_root}\\channel.log"),
+            format!("检查 {data_root}\\channel.log 后重试"),
+        )],
+        text: GuestTextStatus::default(),
+        image: GuestImageStatus::default(),
+        bootstrap: GuestBootstrap {
+            family: GuestFamily::Linux,
+            steps: vec![GuestBootstrapStep {
+                title: "检查通道".to_owned(),
+                detail: format!("路径 {data_root}\\bootstrap"),
+                state: GuestStepState::NeedsUser,
+            }],
+        },
+        notes: vec![format!("诊断包不读取 {data_root}\\secret")],
+        can_begin_pairing: false,
+    });
+    *probe.activity.lock().expect("activity") = vec![ActivityRecord {
+        id: 7,
+        at: Timestamp::from_millis(123),
+        machine_id: Some(machine_id),
+        kind: ActivityKind::MachineCreated,
+        detail_code: Some("TAOVM_APP_OK".to_owned()),
+    }];
+    *probe.restart_result.lock().expect("restart result") = Some(ControlResult {
+        machine: machine.clone(),
+    });
+
+    // runtime_list：元数据可见，路径/目录名不可见。
+    let runtimes = client
+        .call(ControlOp::RuntimeList, Value::Null, CancelToken::new())
+        .await
+        .expect("runtime_list");
+    assert_eq!(runtimes["count"], json!(1));
+    assert_eq!(runtimes["runtimes"][0]["verified"], json!(true));
+    assert_eq!(runtimes["runtimes"][0]["host_path_hidden"], json!(true));
+    let runtime_text = runtimes.to_string();
+    assert!(!runtime_text.contains(&data_root), "{runtime_text}");
+    assert!(
+        !runtime_text.contains("secret-runtime-dir"),
+        "{runtime_text}"
+    );
+    assert!(!runtime_text.contains("destination"), "{runtime_text}");
+
+    // network_get：配置与转发事实可读，结构化白名单不转发原始报告文本。
+    let network = client
+        .call(
+            ControlOp::NetworkGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("network_get");
+    assert_eq!(network["network"]["mode"], json!("nat"));
+    assert_eq!(network["forwarding"]["state"], json!("unconfirmed"));
+    assert_eq!(network["forwarding"]["confirmed"], json!(false));
+    assert_eq!(network["forwarding"]["rules"][0]["host_port"], json!(2222));
+    assert_eq!(
+        network["forwarding"]["missing"][0]["code"],
+        json!("forwarding_evidence_incomplete")
+    );
+    let network_text = network.to_string();
+    assert!(!network_text.contains(&data_root), "{network_text}");
+    assert!(!network_text.contains("424242"), "{network_text}");
+    assert!(!network_text.contains("987654"), "{network_text}");
+    assert!(!network_text.contains("进程启动时间"), "{network_text}");
+    assert!(!network_text.contains("pid"), "{network_text}");
+
+    // tools_status：只交付协商能力与安全状态，不交付指纹/确认码/会话标识/路径。
+    let tools = client
+        .call(
+            ControlOp::ToolsStatus,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("tools_status");
+    assert_eq!(tools["connected"], json!(true));
+    assert_eq!(tools["tools_enabled"], json!(true));
+    assert_eq!(
+        tools["channel"]["session"]["capabilities"],
+        json!(["guest_exec", "guest_files"])
+    );
+    assert_eq!(tools["channel"]["pairing_window_open"], json!(true));
+    assert_eq!(tools["channel"]["pending_refresh"], json!(true));
+    assert_eq!(tools["exec"]["connected"], json!(true));
+    assert_eq!(tools["files"]["connected"], json!(true));
+    let tools_text = tools.to_string();
+    for sensitive in [
+        data_root.as_str(),
+        "SENSITIVE-HOST-UUID",
+        "SENSITIVE-HOST-FP",
+        "SENSITIVE-REQUEST",
+        "SENSITIVE-GUEST-FP",
+        "SENSITIVE-CODE",
+        "SENSITIVE-SESSION",
+        "SENSITIVE-PEER-MACHINE",
+        "SENSITIVE-PEER-FP",
+        "confirmation_code",
+        "host_fingerprint",
+        "peer_fingerprint",
+    ] {
+        assert!(
+            !tools_text.contains(sensitive),
+            "tools_status leaked {sensitive}: {tools_text}"
+        );
+    }
+    assert!(tools_text.contains("<路径>"), "{tools_text}");
+    assert_eq!(
+        probe
+            .guest_interop_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "tools_status must use the pure read-only interop interface"
+    );
+    assert!(
+        probe
+            .guest_interop_read_only_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1,
+        "tools_status must use the pure read-only interop interface"
+    );
+
+    // vm_logs：只有封闭事件类型/标签/结果码与时间。
+    let logs = client
+        .call(
+            ControlOp::VmLogs,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_logs");
+    assert_eq!(logs["count"], json!(1));
+    assert_eq!(logs["entries"][0]["kind"], json!("machine_created"));
+    assert_eq!(logs["entries"][0]["detail_code"], json!("TAOVM_APP_OK"));
+    assert_eq!(logs["entries"][0]["at_ms"], json!(123));
+    assert!(!logs.to_string().contains(&data_root));
+
+    // vm_diagnose：聚合状态可读、只读标记为真、路径同样脱敏。
+    let diagnose = client
+        .call(
+            ControlOp::VmDiagnose,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_diagnose");
+    assert_eq!(diagnose["read_only"], json!(true));
+    assert_eq!(diagnose["vm_id"], json!(vm_id));
+    assert_eq!(diagnose["machine"]["id"], json!(vm_id));
+    assert_eq!(diagnose["storage"]["quick_check"], json!("ok"));
+    assert_eq!(diagnose["tools"]["connected"], json!(true));
+    assert_eq!(diagnose["network"]["network"]["mode"], json!("nat"));
+    assert_eq!(diagnose["logs"]["count"], json!(1));
+    let diagnose_text = diagnose.to_string();
+    assert!(!diagnose_text.contains(&data_root), "{diagnose_text}");
+    assert!(diagnose_text.contains("<路径>"), "{diagnose_text}");
+    assert!(!diagnose_text.contains("SENSITIVE-"), "{diagnose_text}");
+    assert_eq!(
+        probe
+            .guest_interop_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "vm_diagnose must not use the reconciling interop snapshot path"
+    );
+
+    // vm_restart：走共享重启用例，配对持有人传入后端；错误代次在触达后端前拒绝。
+    let restarted = client
+        .call(
+            ControlOp::VmRestart,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_restart");
+    assert_eq!(restarted["machine"]["id"], json!(vm_id));
+    assert_eq!(
+        probe
+            .restart_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        probe
+            .restart_holder
+            .lock()
+            .expect("restart holder")
+            .as_deref(),
+        Some("matrix")
+    );
+    let stale = client
+        .call(
+            ControlOp::VmRestart,
+            json!({"vm_id": vm_id, "expected_generation": 99}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("mismatched generation must be refused before backend");
+    assert_eq!(stale.code(), "TAOVM_APP_INVALID_STATE", "{stale:?}");
+    assert_eq!(
+        probe
+            .restart_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 接管期间写操作拒绝，重启不触达后端；只读诊断仍成功。
+    assert!(console.takeover().contains("已接管"));
+    let refused = client
+        .call(
+            ControlOp::VmRestart,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("vm_restart must be rejected during takeover");
+    assert_eq!(refused.code(), codes::AI_CONTROL_STOPPED, "{refused:?}");
+    assert_eq!(
+        probe
+            .restart_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    for op in [
+        ControlOp::RuntimeList,
+        ControlOp::NetworkGet,
+        ControlOp::ToolsStatus,
+        ControlOp::VmLogs,
+        ControlOp::VmDiagnose,
+    ] {
+        let args = if matches!(op, ControlOp::RuntimeList) {
+            Value::Null
+        } else {
+            json!({"vm_id": vm_id})
+        };
+        client
+            .call(op, args, CancelToken::new())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{} must remain available during takeover: {error:?}",
+                    op.wire()
+                )
+            });
+    }
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// 真实管理器路径的只读诊断与重启拒绝：不启动虚拟机、不触达用户数据根，
+/// 只验证控制面到管理器/应用层的可达性与真实拒绝分支。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_diagnostics_work_against_real_manager_and_restart_rejects_stopped() {
+    let root = TempRoot::new("matrix-real-manager");
+    let host = start_host(&root).await;
+    let client = pair_identity(&root, &host.console, "matrix-real", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let created = client
+        .call(
+            ControlOp::VmCreate,
+            json!({"name": "诊断真实机", "guest_family": "linux"}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("create machine");
+    let vm_id = created["id"].as_str().expect("machine id").to_owned();
+    let data_root = root.data().to_string_lossy().to_string();
+
+    let runtimes = client
+        .call(ControlOp::RuntimeList, Value::Null, CancelToken::new())
+        .await
+        .expect("runtime_list");
+    assert_eq!(runtimes["count"], json!(0));
+
+    let network = client
+        .call(
+            ControlOp::NetworkGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("network_get");
+    assert_eq!(network["network"]["mode"], json!("disconnected"));
+    assert_eq!(network["port_forwards"], json!([]));
+    assert!(!network.to_string().contains(&data_root));
+
+    let tools = client
+        .call(
+            ControlOp::ToolsStatus,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("tools_status");
+    assert_eq!(tools["tools_enabled"], json!(false));
+    assert_eq!(tools["connected"], json!(false));
+    assert!(!tools.to_string().contains(&data_root));
+
+    let logs = client
+        .call(
+            ControlOp::VmLogs,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_logs");
+    assert!(logs["count"].as_u64().is_some());
+    assert!(!logs.to_string().contains(&data_root));
+
+    let diagnose = client
+        .call(
+            ControlOp::VmDiagnose,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_diagnose");
+    assert_eq!(diagnose["read_only"], json!(true));
+    assert_eq!(diagnose["vm_id"], json!(vm_id));
+    assert!(!diagnose.to_string().contains(&data_root));
+
+    // 关机的机器不能重启：必须由共享用例拒绝，且不会被改成 stop+start 或其他状态。
+    let refused = client
+        .call(
+            ControlOp::VmRestart,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("stopped machine must refuse restart");
+    assert_eq!(refused.code(), "TAOVM_APP_INVALID_STATE", "{refused:?}");
+    let after = client
+        .call(
+            ControlOp::VmGet,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_get");
+    assert_eq!(after["state"], json!("STOPPED"));
+
+    // 接管期间：读取仍可用，重启由控制守卫拒绝。
+    assert!(host.console.takeover().contains("已接管"));
+    let paused = client
+        .call(
+            ControlOp::VmRestart,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect_err("takeover must reject restart");
+    assert_eq!(paused.code(), codes::AI_CONTROL_STOPPED, "{paused:?}");
+    for op in [
+        ControlOp::RuntimeList,
+        ControlOp::NetworkGet,
+        ControlOp::ToolsStatus,
+        ControlOp::VmLogs,
+        ControlOp::VmDiagnose,
+    ] {
+        let args = if matches!(op, ControlOp::RuntimeList) {
+            Value::Null
+        } else {
+            json!({"vm_id": vm_id})
+        };
+        client
+            .call(op, args, CancelToken::new())
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{} must stay readable during takeover: {error:?}",
+                    op.wire()
+                )
+            });
+    }
+
+    stop_host(host).await;
+}
+
+/// 发现清单回归：多台机器时，已确认暂停的机器不能因前面运行中机器满足
+/// 其它条件而被提前退出条件漏记，导致 `vm_resume.available_now` 误报 false。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vm_resume_available_now_keeps_paused_fact_across_multiple_machines() {
+    let root = TempRoot::new("resume-available-multi");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "resume-discovery", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let running = verified_state_machine("运行机", false);
+    let paused = verified_state_machine("暂停机", true);
+    {
+        let mut machines = probe.machines.lock().expect("machines");
+        // 先放运行中机器（且执行面/文件面默认已连接）；旧提前退出条件会在
+        // 第一台机器处 break，漏掉后面的暂停事实。
+        machines.push(running);
+        machines.push(paused);
+    }
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    let available = |op: &str| -> bool {
+        status["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .iter()
+            .find(|entry| entry["op"] == json!(op))
+            .unwrap_or_else(|| panic!("missing {op}"))["available_now"]
+            .as_bool()
+            .expect("boolean")
+    };
+    assert!(
+        available("vm_resume"),
+        "paused verified machine must make vm_resume available: {status}"
+    );
+    assert!(available("vm_pause"));
+    assert!(available("vm_stop"));
+    assert!(available("vm_restart"));
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// 失效通道绑定必须同时抑制互通、执行面与文件面：只读 `tools_status` /
+/// `vm_diagnose` 不得从旧平面报 connected=true，发现清单也不得误报可用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_binding_suppresses_read_only_planes_and_discovery() {
+    let root = TempRoot::new("stale-read-only-planes");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "stale-discovery", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let machine = snapshot_machine("失效绑定机");
+    let vm_id = machine.id().canonical();
+    probe
+        .machines
+        .lock()
+        .expect("machines")
+        .push(machine.clone());
+    *probe.guest_interop.lock().expect("guest interop") = Some(GuestInteropSnapshot {
+        machine_id: machine.id(),
+        machine_name: machine.name().as_str().to_owned(),
+        lifecycle: machine.state(),
+        observation_confirmed: false,
+        channel: GuestChannelStatus::default(),
+        blockers: vec![GuestBlocker::new(
+            GuestBlockerCode::ChannelBindingStale,
+            "来宾通道绑定已失效（只读检查未关闭它）",
+            "在互通页或生命周期操作中收敛旧通道",
+        )],
+        text: GuestTextStatus::unavailable("channel_binding_stale"),
+        image: GuestImageStatus::unavailable("channel_binding_stale"),
+        bootstrap: GuestBootstrap {
+            family: GuestFamily::Linux,
+            steps: Vec::new(),
+        },
+        notes: Vec::new(),
+        can_begin_pairing: false,
+    });
+
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    let available = |op: &str| -> bool {
+        status["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .iter()
+            .find(|entry| entry["op"] == json!(op))
+            .unwrap_or_else(|| panic!("missing {op}"))["available_now"]
+            .as_bool()
+            .expect("boolean")
+    };
+    for op in [
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_read",
+        "terminal_close",
+        "file_list",
+        "file_read",
+        "file_write",
+        "file_upload",
+        "file_download",
+        "file_move",
+    ] {
+        assert!(
+            !available(op),
+            "{op} must be unavailable while the binding is stale: {status}"
+        );
+    }
+
+    let tools = client
+        .call(
+            ControlOp::ToolsStatus,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("tools_status");
+    assert_eq!(tools["binding_stale"], json!(true));
+    assert_eq!(tools["connected"], json!(false));
+    assert_eq!(tools["exec"]["available"], json!(false));
+    assert_eq!(tools["exec"]["connected"], json!(false));
+    assert_eq!(tools["exec"]["live"], json!(0));
+    assert_eq!(tools["files"]["available"], json!(false));
+    assert_eq!(tools["files"]["connected"], json!(false));
+    assert_eq!(tools["files"]["live"], json!(0));
+
+    let diagnose = client
+        .call(
+            ControlOp::VmDiagnose,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_diagnose");
+    assert_eq!(diagnose["tools"]["binding_stale"], json!(true));
+    assert_eq!(diagnose["tools"]["exec"]["connected"], json!(false));
+    assert_eq!(diagnose["tools"]["files"]["connected"], json!(false));
+    assert_eq!(
+        probe
+            .guest_interop_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stale read-only diagnostics must use the pure interop interface"
+    );
+
+    drop(client);
+    stop_backend_host(task, &console).await;
+}
+
+/// 关闭 Tools 的 Linux 机器：控制面顶层、exec/files 与发现清单必须统一按
+/// 同一机器配置/状态判定，不能因旧后端仍返回 enabled+connected 就误报可用；
+/// 只读诊断不得走带收敛副作用旧入口。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabled_tools_suppresses_read_only_planes_and_discovery() {
+    let root = TempRoot::new("disabled-tools-read-only-planes");
+    let (backend, probe, _control) = snapshot_backend();
+    let (console, task, _lines) = start_backend_host(&root, backend).await;
+    let client = pair_identity(&root, &console, "disabled-discovery", identity::KIND_MCP)
+        .await
+        .expect("pairing");
+    let spec = MachineSpec::new(
+        MachineName::parse("关闭 Tools 的 Linux 机").expect("name"),
+        GuestProfile::new(GuestFamily::Linux, GuestArch::X86_64),
+    );
+    assert!(!spec.guest_tools, "Linux x64 Tools must default to closed");
+    let machine = Machine::create(
+        MachineId::new_v4(),
+        spec,
+        HostPlatform::WindowsX64,
+        Timestamp::from_millis(1),
+    )
+    .expect("machine");
+    let vm_id = machine.id().canonical();
+    probe
+        .machines
+        .lock()
+        .expect("machines")
+        .push(machine.clone());
+    *probe.guest_interop.lock().expect("guest interop") = Some(GuestInteropSnapshot {
+        machine_id: machine.id(),
+        machine_name: machine.name().as_str().to_owned(),
+        lifecycle: machine.state(),
+        observation_confirmed: false,
+        channel: GuestChannelStatus {
+            listening: true,
+            address: Some("127.0.0.1:51234".to_owned()),
+            listener_port: Some(50_000),
+            guest_endpoint: Some("10.0.2.2:50000".to_owned()),
+            guest_endpoint_verified: true,
+            pending_refresh: Some(GuestRefreshRequest {
+                request_id: "SENSITIVE-REQUEST".to_owned(),
+                guest_machine_uuid: machine.id().canonical(),
+                guest_fingerprint: "SENSITIVE-FP".to_owned(),
+                host_generation: 1,
+                requested_at: Timestamp::from_millis(1),
+                expires_at: Timestamp::from_millis(2),
+                approved: false,
+                confirmed: false,
+                capabilities: vec!["guest_exec".to_owned()],
+                confirmation_code: "SENSITIVE-CODE".to_owned(),
+            }),
+            run_generation: Some(1),
+            session: Some(GuestConnection {
+                session_id: "SENSITIVE-SESSION".to_owned(),
+                peer_machine_uuid: "SENSITIVE-PEER".to_owned(),
+                peer_fingerprint: "SENSITIVE-FP".to_owned(),
+                protocol: "3.3".to_owned(),
+                capabilities: vec!["guest_exec".to_owned(), "guest_files".to_owned()],
+                host_generation: 1,
+                opened_at: Timestamp::from_millis(3),
+                closed_at: None,
+                close_reason: None,
+                heartbeats: 1,
+            }),
+            ..GuestChannelStatus::default()
+        },
+        blockers: Vec::new(),
+        text: GuestTextStatus {
+            ready: true,
+            direction: "both".to_owned(),
+            ..GuestTextStatus::default()
+        },
+        image: GuestImageStatus::default(),
+        bootstrap: GuestBootstrap {
+            family: GuestFamily::Linux,
+            steps: Vec::new(),
+        },
+        notes: Vec::new(),
+        can_begin_pairing: true,
+    });
+
+    let status = client
+        .call(ControlOp::ControlStatus, Value::Null, CancelToken::new())
+        .await
+        .expect("control status");
+    let available = |op: &str| -> bool {
+        status["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .iter()
+            .find(|entry| entry["op"] == json!(op))
+            .unwrap_or_else(|| panic!("missing {op}"))["available_now"]
+            .as_bool()
+            .expect("boolean")
+    };
+    for op in [
+        "guest_exec",
+        "terminal_create",
+        "terminal_write",
+        "terminal_read",
+        "terminal_close",
+        "file_list",
+        "file_read",
+        "file_write",
+        "file_upload",
+        "file_download",
+        "file_move",
+    ] {
+        assert!(
+            !available(op),
+            "{op} must be unavailable while Tools is disabled: {status}"
+        );
+    }
+
+    let tools = client
+        .call(
+            ControlOp::ToolsStatus,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("tools_status");
+    assert_eq!(tools["tools_enabled"], json!(false));
+    assert_eq!(tools["connected"], json!(false));
+    assert_eq!(tools["binding_stale"], json!(false));
+    assert_eq!(tools["can_begin_pairing"], json!(false));
+    assert_eq!(tools["channel"]["listening"], json!(false));
+    assert_eq!(tools["channel"]["address"], Value::Null);
+    assert_eq!(tools["channel"]["guest_endpoint"], Value::Null);
+    assert_eq!(tools["channel"]["guest_endpoint_verified"], json!(false));
+    assert_eq!(tools["channel"]["pending_refresh"], json!(false));
+    assert_eq!(tools["channel"]["session"], Value::Null);
+    assert_eq!(tools["text"]["ready"], json!(false));
+    assert_eq!(tools["text"]["blocker"], json!("guest_tools_disabled"));
+    assert_eq!(tools["image"]["ready"], json!(false));
+    assert_eq!(tools["image"]["blocker"], json!("guest_tools_disabled"));
+    for plane in ["exec", "files"] {
+        assert_eq!(tools[plane]["enabled"], json!(false), "{plane}: {tools}");
+        assert_eq!(tools[plane]["available"], json!(false), "{plane}: {tools}");
+        assert_eq!(tools[plane]["connected"], json!(false), "{plane}: {tools}");
+        assert_eq!(tools[plane]["live"], json!(0), "{plane}: {tools}");
+    }
+    assert!(
+        tools["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .any(|blocker| blocker["code"] == json!("guest_tools_disabled")),
+        "disabled Tools blocker must be present: {tools}"
+    );
+    assert!(!tools.to_string().contains("SENSITIVE-"), "{tools}");
+
+    let diagnose = client
+        .call(
+            ControlOp::VmDiagnose,
+            json!({"vm_id": vm_id}),
+            CancelToken::new(),
+        )
+        .await
+        .expect("vm_diagnose");
+    assert_eq!(diagnose["tools"]["tools_enabled"], json!(false));
+    assert_eq!(diagnose["tools"]["connected"], json!(false));
+    for plane in ["exec", "files"] {
+        assert_eq!(
+            diagnose["tools"][plane]["enabled"],
+            json!(false),
+            "diagnose {plane}: {diagnose}"
+        );
+        assert_eq!(
+            diagnose["tools"][plane]["available"],
+            json!(false),
+            "diagnose {plane}: {diagnose}"
+        );
+        assert_eq!(
+            diagnose["tools"][plane]["connected"],
+            json!(false),
+            "diagnose {plane}: {diagnose}"
+        );
+    }
+    assert_eq!(
+        probe
+            .guest_interop_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "disabled Tools diagnostics must use the pure interop interface"
+    );
+    assert!(
+        probe
+            .guest_interop_read_only_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 1
+    );
+
+    drop(client);
+    stop_backend_host(task, &console).await;
 }

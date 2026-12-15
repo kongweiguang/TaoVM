@@ -922,6 +922,55 @@ impl GuestExecStatus {
     }
 }
 
+/// 文件面最近一次失败；只保留稳定码与下一步，不含宿主路径或来宾文件内容。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileFailure {
+    /// 稳定原因码。
+    pub code: String,
+    /// 面向用户的下一步动作。
+    pub action: String,
+    /// 发生时间。
+    pub at: Timestamp,
+}
+
+/// 来宾文件面状态快照。
+///
+/// 为什么与控制面分开放：文件操作能否调用取决于同一 P12 TLS 会话是否协商并绑定了
+/// `guest_files`，不能只看执行面的 `guest_exec` 连接或控制入口开关。该视图只读，
+/// 不打开通道、不读写宿主文件，也不暴露来宾根路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileStatus {
+    /// 是否配置了文件面。
+    pub enabled: bool,
+    /// 是否有已认证的 Tools 会话绑定了文件面。
+    pub connected: bool,
+    /// 绑定的 P12 会话标识。
+    pub session_id: Option<String>,
+    /// 宿主权威运行代次。
+    pub host_generation: Option<u64>,
+    /// 排队中的文件动作数。
+    pub queued: usize,
+    /// 尚未终局的文件操作数。
+    pub live: usize,
+    /// 最近一次失败。
+    pub last_error: Option<GuestFileFailure>,
+}
+
+impl GuestFileStatus {
+    /// 未配置文件面的默认快照；调用方必须把它显示为不可用而不是空状态成功。
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            connected: false,
+            session_id: None,
+            host_generation: None,
+            queued: 0,
+            live: 0,
+            last_error: None,
+        }
+    }
+}
+
 /// 结构化来宾命令请求（程序与参数分离，不经过 shell）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestExecRequest {
@@ -1367,9 +1416,22 @@ pub trait GuestChannelHost: Send + Sync {
         Ok(GuestTextStatus::unavailable("not_configured"))
     }
 
+    /// 纯只读文本同步状态；不得触发刷新、取消、基线读取或平台剪贴板探测。
+    fn text_status_read_only(&self, _id: MachineId) -> Result<GuestTextStatus, GuestChannelError> {
+        Ok(GuestTextStatus::unavailable("read_only_snapshot"))
+    }
+
     /// 当前图片同步状态；默认明确未配置，不能让旧适配器看起来支持图片。
     fn image_status(&self, _id: MachineId) -> Result<GuestImageStatus, GuestChannelError> {
         Ok(GuestImageStatus::unavailable("not_configured"))
+    }
+
+    /// 纯只读图片同步状态；不得触发刷新、取消、基线读取或平台剪贴板探测。
+    fn image_status_read_only(
+        &self,
+        _id: MachineId,
+    ) -> Result<GuestImageStatus, GuestChannelError> {
+        Ok(GuestImageStatus::unavailable("read_only_snapshot"))
     }
 
     /// 显式发送一张合成/用户选择的图片；必须经过宿主图片协调器准入。
@@ -1431,6 +1493,21 @@ pub trait GuestChannelHost: Send + Sync {
     /// 执行面状态；未配置时返回 `GuestExecStatus::disabled()`。
     fn exec_status(&self, _id: MachineId) -> GuestExecStatus {
         GuestExecStatus::disabled()
+    }
+
+    /// 执行面纯只读状态；默认不触达任何状态机，返回未配置。
+    fn exec_status_read_only(&self, _id: MachineId) -> GuestExecStatus {
+        GuestExecStatus::disabled()
+    }
+
+    /// 文件面状态；未配置时返回 `GuestFileStatus::disabled()`。
+    fn file_status(&self, _id: MachineId) -> GuestFileStatus {
+        GuestFileStatus::disabled()
+    }
+
+    /// 文件面纯只读状态；默认不触达任何状态机，返回未配置。
+    fn file_status_read_only(&self, _id: MachineId) -> GuestFileStatus {
+        GuestFileStatus::disabled()
     }
 
     /// 受理一条属于 `owner` 的结构化命令；只表示已受理，不代表已执行成功。
@@ -1848,6 +1925,24 @@ impl GuestInteropSnapshot {
     }
 }
 
+/// 控制通道只读诊断使用的统一无副作用快照。
+///
+/// 为什么把执行面/文件面也放进同一个快照：失效通道绑定时 `snapshot` 副本会
+/// 抑制旧通道，若调用方再分别读取旧平面的 `connected`，会出现顶层断开但 exec/
+/// files 仍可用的矛盾。这里的四项都基于同一台机器、同一可信代次与同一只读
+/// 判定生成，且所有子查询都不触发刷新、取消、剪贴板或状态机推进。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestInteropReadOnly {
+    /// 纯只读互通快照（已抑制失效活绑定）。
+    pub snapshot: GuestInteropSnapshot,
+    /// 执行面纯读取状态；失效绑定时 connected 强制为 false。
+    pub exec: GuestExecStatus,
+    /// 文件面纯读取状态；失效绑定时 connected 强制为 false。
+    pub files: GuestFileStatus,
+    /// 是否检测到失效运行代次的通道绑定（未关闭，仅在视图中抑制）。
+    pub binding_stale: bool,
+}
+
 /// 配对动作结果：快照 + 只显示一次的配对码。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestPairingStarted {
@@ -1916,29 +2011,118 @@ impl GuestInteropService {
     /// 而引擎确认代次已终止时由 [`Self::run_terminated`] 直接关闭，因此清理不依赖
     /// 用户先打开互通页，也不依赖界面刷新。
     pub fn snapshot(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.snapshot_inner(id, true).map(|(snapshot, _)| snapshot)
+    }
+
+    /// 纯只读互通快照：与 `snapshot` 返回同样的安全字段，但绝不关闭通道、调用
+    /// `stop_if_generation` 或触发任何生命周期收敛。
+    ///
+    /// 为什么需要单独入口：控制通道的 `tools_status` / `vm_diagnose` 在用户接管
+    /// 期间仍可调用，必须是严格只读；失效绑定只在返回值里被抑制并标为 stale，
+    /// 不在查询路径上修改适配器状态。
+    pub fn snapshot_read_only(&self, id: MachineId) -> Result<GuestInteropSnapshot, ServiceError> {
+        self.snapshot_inner(id, false).map(|(snapshot, _)| snapshot)
+    }
+
+    /// 统一只读诊断快照：同一可信代次/失效判定下返回互通、执行面与文件面状态。
+    ///
+    /// 全部子查询走无副作用只读路径（不刷新、不取消、不探测平台剪贴板、不推进
+    /// 终端/文件状态机）；失效绑定、关闭 Tools 或当前没有同代次已验证会话时同时
+    /// 抑制所有依赖能力，避免顶层 connected=false 而 exec/files 仍报告
+    /// enabled/connected 或发现清单误报可用。关闭 Tools 时连纯状态也不触达，
+    /// 只用配置事实返回 disabled，确保不依赖适配器自行记得检查开关。
+    pub fn read_only_status(&self, id: MachineId) -> Result<GuestInteropReadOnly, ServiceError> {
         let machine = self.machine(id)?;
+        let (snapshot, binding_stale) = self.snapshot_for_machine(&machine, false)?;
+        if !machine.spec().guest_tools {
+            return Ok(GuestInteropReadOnly {
+                snapshot,
+                exec: GuestExecStatus::disabled(),
+                files: GuestFileStatus::disabled(),
+                binding_stale,
+            });
+        }
+        let expected_generation = current_generation(&machine);
+        let session_current = snapshot.connected()
+            && snapshot.channel.run_generation == expected_generation
+            && snapshot.channel.session.as_ref().is_some_and(|session| {
+                session.is_open() && Some(session.host_generation) == expected_generation
+            });
+        let live_session = !binding_stale && session_current;
+        let raw_exec = self.channels.exec_status_read_only(id);
+        let raw_files = self.channels.file_status_read_only(id);
+        let exec =
+            suppress_exec_status_without_live_session(raw_exec, live_session, expected_generation);
+        let files =
+            suppress_file_status_without_live_session(raw_files, live_session, expected_generation);
+        Ok(GuestInteropReadOnly {
+            snapshot,
+            exec,
+            files,
+            binding_stale,
+        })
+    }
+
+    /// `snapshot` 与 `snapshot_read_only` 的共同实现；仅 `reconcile_stale` 区分
+    /// 是否允许关闭失效通道。false 路径不得执行任何写/终止调用。
+    fn snapshot_inner(
+        &self,
+        id: MachineId,
+        reconcile_stale: bool,
+    ) -> Result<(GuestInteropSnapshot, bool), ServiceError> {
+        let machine = self.machine(id)?;
+        self.snapshot_for_machine(&machine, reconcile_stale)
+    }
+
+    /// 基于已加载机器生成快照；只读诊断与普通快照共用同一份机器状态、Tools
+    /// 开关和运行代次，避免两次读仓储之间配置变化造成顶层与平面结论分裂。
+    fn snapshot_for_machine(
+        &self,
+        machine: &Machine,
+        reconcile_stale: bool,
+    ) -> Result<(GuestInteropSnapshot, bool), ServiceError> {
+        let id = machine.id();
+        let tools_enabled = machine.spec().guest_tools;
         let mut channel = self.channels.status(id);
         let mut stale_channel_unclosed = false;
-        match self.close_stale_channel(&machine, &channel) {
-            StaleChannelOutcome::NotStale => {}
-            StaleChannelOutcome::Closed(_) => {
-                channel = self.channels.status(id);
-            }
-            StaleChannelOutcome::Unclosed { still_stale, .. } => {
-                channel = self.channels.status(id);
-                // 关闭失败（例如另一个进程持有旧通道）或绑定仍是失效状态时，必须
-                // 让快照收敛：不能把旧监听/旧会话/旧配对窗口当现状。
-                if still_stale {
-                    stale_channel_unclosed = true;
-                    suppress_live_channel(&mut channel);
+        if channel_binding_is_stale(machine, &channel) {
+            if reconcile_stale {
+                match self.close_stale_channel(machine, &channel) {
+                    StaleChannelOutcome::NotStale => {}
+                    StaleChannelOutcome::Closed(_) => {
+                        channel = self.channels.status(id);
+                    }
+                    StaleChannelOutcome::Unclosed { still_stale, .. } => {
+                        channel = self.channels.status(id);
+                        // 关闭失败（例如另一个进程持有旧通道）或绑定仍是失效状态时，必须
+                        // 让快照收敛：不能把旧监听/旧会话/旧配对窗口当现状。
+                        if still_stale {
+                            stale_channel_unclosed = true;
+                            suppress_live_channel(&mut channel);
+                        }
+                    }
                 }
+            } else {
+                // 纯读取路径只隐藏失效活绑定，不关闭或修改适配器状态。
+                suppress_live_channel(&mut channel);
+                stale_channel_unclosed = true;
             }
         }
         let observation_confirmed = machine
             .session()
             .is_some_and(taovm_domain::RunSession::is_verified);
-        if !is_running(&machine) {
+        if !is_running(machine) {
             suppress_live_channel(&mut channel);
+        }
+        if !tools_enabled {
+            // 配置明确关闭 Tools 时，即使适配器仍抱着旧通道也不能在顶层显示
+            // 已连接；这里只抑制视图，不关闭通道，保持只读契约。顺便隐藏旧
+            // 监听端口/固定端点/待批续接，避免配置已关闭却展示下一次连接线索。
+            suppress_live_channel(&mut channel);
+            channel.listener_port = None;
+            channel.guest_endpoint = None;
+            channel.guest_endpoint_verified = false;
+            channel.pending_refresh = None;
         }
         // Ubuntu x64 的 Continue+Tools 不走 Stambha 的 10.0.2.2 转发，而是固定
         // guestfwd 别名；界面显示的端点必须与实际 argv 一致。没有真实来宾验收
@@ -1949,25 +2133,51 @@ impl GuestInteropService {
         }
         let credential_state = self.credentials.state(id);
         let (mut blockers, _) =
-            self.blockers(&machine, observation_confirmed, &credential_state, &channel);
+            self.blockers(machine, observation_confirmed, &credential_state, &channel);
         if stale_channel_unclosed {
-            blockers.push(GuestBlocker::new(
-                GuestBlockerCode::ChannelBindingStale,
-                "上一个运行代次的来宾通道未能关闭",
-                "另一个 TaoVM 进程可能仍在监听旧秘密；请关闭该进程，或在它的互通页停止通道后重试",
-            ));
+            blockers.push(if reconcile_stale {
+                GuestBlocker::new(
+                    GuestBlockerCode::ChannelBindingStale,
+                    "上一个运行代次的来宾通道未能关闭",
+                    "另一个 TaoVM 进程可能仍在监听旧秘密；请关闭该进程，或在它的互通页停止通道后重试",
+                )
+            } else {
+                GuestBlocker::new(
+                    GuestBlockerCode::ChannelBindingStale,
+                    "来宾通道绑定已失效（只读检查未关闭它）",
+                    "在互通页或生命周期操作中收敛旧通道；本只读查询不会关闭通道",
+                )
+            });
         }
         let can_begin_pairing = blockers.is_empty();
-        let mut text = match self.channels.text_status(id) {
-            Ok(status) => status,
-            Err(error) => GuestTextStatus::unavailable(error.code()),
+        let mut text = if tools_enabled {
+            match if reconcile_stale {
+                self.channels.text_status(id)
+            } else {
+                self.channels.text_status_read_only(id)
+            } {
+                Ok(status) => status,
+                Err(error) => GuestTextStatus::unavailable(error.code()),
+            }
+        } else {
+            // Tools 明确关闭时不查询适配器状态（避免任何平台/剪贴板触达），
+            // 直接给出配置层的稳定不可用原因。
+            GuestTextStatus::unavailable("guest_tools_disabled")
         };
-        let mut image = match self.channels.image_status(id) {
-            Ok(status) => status,
-            Err(error) => GuestImageStatus::unavailable(error.code()),
+        let mut image = if tools_enabled {
+            match if reconcile_stale {
+                self.channels.image_status(id)
+            } else {
+                self.channels.image_status_read_only(id)
+            } {
+                Ok(status) => status,
+                Err(error) => GuestImageStatus::unavailable(error.code()),
+            }
+        } else {
+            GuestImageStatus::unavailable("guest_tools_disabled")
         };
         image.enabled = machine.spec().clipboard_images;
-        if !is_running(&machine) {
+        if tools_enabled && !is_running(machine) {
             // 通道停止后不能沿用上一代的“已就绪”；保留计数但明确不可用。
             let cancelled = text.cancelled;
             text = GuestTextStatus::unavailable("not_running");
@@ -1977,6 +2187,12 @@ impl GuestInteropService {
             image = GuestImageStatus::unavailable("not_running");
             image.cancelled = cancelled;
             image.enabled = enabled;
+        }
+        if tools_enabled && stale_channel_unclosed && !reconcile_stale {
+            // 只读路径不关闭旧通道，也不允许旧绑定继续支撑剪贴板就绪。
+            text = GuestTextStatus::unavailable("channel_binding_stale");
+            image = GuestImageStatus::unavailable("channel_binding_stale");
+            image.enabled = machine.spec().clipboard_images;
         }
         let bootstrap = bootstrap_for(machine.spec().guest.family);
         let mut notes = vec![
@@ -1988,10 +2204,12 @@ impl GuestInteropService {
                 .to_owned(),
         ];
         if stale_channel_unclosed {
-            notes.push(
+            notes.push(if reconcile_stale {
                 "上一次运行的通道绑定已失效，但端口仍被另一个进程持有；旧监听不会被当作当前通道。"
-                    .to_owned(),
-            );
+                    .to_owned()
+            } else {
+                "检测到失效的运行代次通道绑定；只读查询不会关闭或修改通道。".to_owned()
+            });
         }
         if channel.listening && channel.paired_guests.is_empty() {
             notes.push("正在等待来宾发起首次配对；未配对的证书不会完成握手。".to_owned());
@@ -2001,19 +2219,22 @@ impl GuestInteropService {
         }
         // 文本状态由专用卡片展示（带真实原因码的中文说明与计数）；不再把
         // 原始 `not_running` 之类的原因码写进说明，也不在关机时重复报一次。
-        Ok(GuestInteropSnapshot {
-            machine_id: machine.id(),
-            machine_name: machine.name().as_str().to_owned(),
-            lifecycle: machine.state(),
-            observation_confirmed,
-            channel,
-            blockers,
-            text,
-            image,
-            bootstrap,
-            notes,
-            can_begin_pairing,
-        })
+        Ok((
+            GuestInteropSnapshot {
+                machine_id: machine.id(),
+                machine_name: machine.name().as_str().to_owned(),
+                lifecycle: machine.state(),
+                observation_confirmed,
+                channel,
+                blockers,
+                text,
+                image,
+                bootstrap,
+                notes,
+                can_begin_pairing,
+            },
+            stale_channel_unclosed,
+        ))
     }
 
     /// 按机器当前代次收敛互通状态：关闭旧代次的监听与会话。
@@ -2574,6 +2795,30 @@ impl GuestInteropService {
         let machine = self.machine(id)?;
         self.require_guest_tools(&machine)?;
         Ok(self.channels.exec_status(id))
+    }
+
+    /// 来宾执行面纯只读状态：不推进终端/超时状态机。
+    pub fn exec_status_read_only(&self, id: MachineId) -> Result<GuestExecStatus, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        Ok(self.channels.exec_status_read_only(id))
+    }
+
+    /// 来宾文件面纯只读状态：不推进文件操作/超时状态机。
+    pub fn file_status_read_only(&self, id: MachineId) -> Result<GuestFileStatus, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        Ok(self.channels.file_status_read_only(id))
+    }
+
+    /// 来宾文件面状态：只读；同样先核对 Tools 开关与机器存在性。
+    ///
+    /// 与执行面分开查询，避免把 `guest_exec` 已协商误报成 `guest_files` 已协商；
+    /// 未配置或未绑定时由适配器返回 `enabled/connected=false`。
+    pub fn file_status(&self, id: MachineId) -> Result<GuestFileStatus, ServiceError> {
+        let machine = self.machine(id)?;
+        self.require_guest_tools(&machine)?;
+        Ok(self.channels.file_status(id))
     }
 
     /// 受理一条来宾命令。只表示“已受理”：执行结果必须用 [`Self::exec_read`] 或
@@ -3219,6 +3464,65 @@ fn is_running(machine: &Machine) -> bool {
     )
 }
 
+/// 仅当顶层会话仍打开且与本机当前运行代次一致时保留执行面实时事实。
+///
+/// 为什么按纯读取路径再收敛一次：适配器状态可能来自旧会话或旧代次；若只
+/// 看平面自己的 `connected`，顶层已经因失效绑定/关机/未验证被抑制时仍会
+/// 报出可用。收敛只改视图，不调用 `tick`、关闭通道或清状态；保留配置
+/// 事实（enabled/taken_over/last_error），但把连接、会话标识、代次和活动
+/// 计数清零，供发现层与诊断层得到一致结论。
+fn suppress_exec_status_without_live_session(
+    raw: GuestExecStatus,
+    live_session: bool,
+    expected_generation: Option<u64>,
+) -> GuestExecStatus {
+    let connected = live_session
+        && raw.connected
+        && expected_generation.is_some()
+        && raw.host_generation == expected_generation;
+    if connected {
+        return raw;
+    }
+    GuestExecStatus {
+        enabled: raw.enabled,
+        connected: false,
+        session_id: None,
+        host_generation: None,
+        taken_over: raw.taken_over,
+        live: 0,
+        queued: 0,
+        terminals: Vec::new(),
+        last_error: raw.last_error,
+    }
+}
+
+/// 文件面与执行面共用同一顶层会话/代次判定；不一致时只清零活动绑定字段。
+///
+/// 约束与执行面相同：不触碰文件系统、剪贴板或任何状态机，只保留适配器
+/// 是否配置了文件面及最近失败，避免失效代次继续显示 queued/live/围栏。
+fn suppress_file_status_without_live_session(
+    raw: GuestFileStatus,
+    live_session: bool,
+    expected_generation: Option<u64>,
+) -> GuestFileStatus {
+    let connected = live_session
+        && raw.connected
+        && expected_generation.is_some()
+        && raw.host_generation == expected_generation;
+    if connected {
+        return raw;
+    }
+    GuestFileStatus {
+        enabled: raw.enabled,
+        connected: false,
+        session_id: None,
+        host_generation: None,
+        queued: 0,
+        live: 0,
+        last_error: raw.last_error,
+    }
+}
+
 /// 抹掉“当前通道正在工作”的事实，保留持久的已配对列表与注册表错误。
 ///
 /// 已配对来宾与离线注册表错误属于持久事实（离线撤销仍要用），不能随监听
@@ -3445,6 +3749,10 @@ mod tests {
         refresh_requests: Mutex<Vec<String>>,
         /// 运行中剪贴板策略更新记录（方向, 图片开关）。
         clipboard_changes: Mutex<Vec<(ClipboardPolicy, bool)>>,
+        /// 纯只读状态原语被调用的次数；证明只读快照不走带副作用的旧入口。
+        read_only_status_calls: AtomicUsize,
+        /// 带 refresh/平台探测副作用的旧状态入口调用次数；只读路径必须保持 0。
+        old_status_calls: AtomicUsize,
     }
 
     impl GuestChannelHost for RecordingHost {
@@ -3657,6 +3965,70 @@ mod tests {
             status.paired_guests.clear();
             status.pairing = None;
             Ok(status.clone())
+        }
+
+        /// 文本同步状态：记录旧入口被调用，证明只读路径不会误入它。
+        fn text_status(&self, _id: MachineId) -> Result<GuestTextStatus, GuestChannelError> {
+            self.old_status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GuestTextStatus::unavailable("not_configured"))
+        }
+
+        /// 图片同步状态：记录旧入口被调用。
+        fn image_status(&self, _id: MachineId) -> Result<GuestImageStatus, GuestChannelError> {
+            self.old_status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GuestImageStatus::unavailable("not_configured"))
+        }
+
+        /// 纯只读文本状态：测试不触达真实剪贴板。
+        fn text_status_read_only(
+            &self,
+            _id: MachineId,
+        ) -> Result<GuestTextStatus, GuestChannelError> {
+            self.read_only_status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GuestTextStatus::unavailable("read_only_snapshot"))
+        }
+
+        /// 纯只读图片状态：测试不触达真实剪贴板。
+        fn image_status_read_only(
+            &self,
+            _id: MachineId,
+        ) -> Result<GuestImageStatus, GuestChannelError> {
+            self.read_only_status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(GuestImageStatus::unavailable("read_only_snapshot"))
+        }
+
+        /// 纯只读执行面状态：故意报告 connected=true，代次跟随当前通道夹具，
+        /// 既验证同代次会被保留，也验证失效/关闭 Tools 时会被统一抑制。
+        fn exec_status_read_only(&self, _id: MachineId) -> GuestExecStatus {
+            self.read_only_status_calls.fetch_add(1, Ordering::SeqCst);
+            let generation = self.status.lock().unwrap().run_generation.or(Some(2));
+            GuestExecStatus {
+                enabled: true,
+                connected: true,
+                session_id: Some("00000000-0000-4000-8000-000000000007".to_owned()),
+                host_generation: generation,
+                taken_over: false,
+                live: 1,
+                queued: 0,
+                terminals: Vec::new(),
+                last_error: None,
+            }
+        }
+
+        /// 纯只读文件面状态：故意报告 connected=true，代次跟随当前通道夹具，
+        /// 供同一机器状态/代次与关闭 Tools 的回归核对。
+        fn file_status_read_only(&self, _id: MachineId) -> GuestFileStatus {
+            self.read_only_status_calls.fetch_add(1, Ordering::SeqCst);
+            let generation = self.status.lock().unwrap().run_generation.or(Some(2));
+            GuestFileStatus {
+                enabled: true,
+                connected: true,
+                session_id: Some("00000000-0000-4000-8000-000000000007".to_owned()),
+                host_generation: generation,
+                queued: 0,
+                live: 0,
+                last_error: None,
+            }
         }
     }
 
@@ -4135,6 +4507,276 @@ mod tests {
             snapshot.channel.guest_endpoint.as_deref(),
             Some("10.0.2.2:50000")
         );
+    }
+
+    /// 纯只读快照不得关闭失效通道：只隐藏失效活绑定并报告 stale，不调用
+    /// `stop_if_generation`/`stop`；真正带收敛的 `snapshot` 行为保持原样。
+    #[test]
+    fn snapshot_read_only_reports_stale_binding_without_closing_channel() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.run_generation = Some(current + 1);
+            status.pairing = Some(GuestPairingWindow {
+                expires_in_ms: 60_000,
+                attempts_left: 3,
+            });
+            status.session = Some(GuestConnection {
+                session_id: "00000000-0000-4000-8000-000000000006".to_owned(),
+                peer_machine_uuid: id.canonical(),
+                peer_fingerprint: "cc".repeat(32),
+                protocol: "3.0".to_owned(),
+                capabilities: vec!["pairing".to_owned()],
+                host_generation: current + 1,
+                opened_at: Timestamp::from_millis(200),
+                closed_at: None,
+                close_reason: None,
+                heartbeats: 1,
+            });
+        }
+
+        let snapshot = service.snapshot_read_only(id).unwrap();
+        let read_only = service.read_only_status(id).unwrap();
+        assert!(
+            host.stop_if_generation_calls.lock().unwrap().is_empty(),
+            "read-only snapshot must never stop a channel"
+        );
+        assert!(
+            host.calls.lock().unwrap().is_empty(),
+            "read-only snapshot must not call any mutating host method"
+        );
+        assert!(
+            host.read_only_status_calls.load(Ordering::SeqCst) >= 4,
+            "snapshot/read_only_status must use pure status methods"
+        );
+        assert_eq!(
+            host.old_status_calls.load(Ordering::SeqCst),
+            0,
+            "read-only snapshots must not use text/image status paths with refresh side effects"
+        );
+        let remaining = host.status.lock().unwrap().clone();
+        assert!(
+            remaining.listening,
+            "the adapter channel must stay untouched"
+        );
+        assert_eq!(remaining.run_generation, Some(current + 1));
+        assert!(remaining.pairing.is_some());
+        assert!(remaining.session.is_some());
+        assert!(!snapshot.channel.listening);
+        assert!(snapshot.channel.session.is_none());
+        assert!(snapshot.channel.pairing.is_none());
+        assert!(snapshot.channel.run_generation.is_none());
+        assert!(!snapshot.can_begin_pairing);
+        assert_eq!(
+            snapshot.text.blocker.as_deref(),
+            Some("channel_binding_stale")
+        );
+        assert_eq!(
+            snapshot.image.blocker.as_deref(),
+            Some("channel_binding_stale")
+        );
+        assert!(
+            snapshot
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == GuestBlockerCode::ChannelBindingStale),
+            "read-only caller must see the stale binding is still present: {:?}",
+            snapshot.blockers
+        );
+        assert!(
+            snapshot
+                .notes
+                .iter()
+                .any(|note| note.contains("只读查询不会关闭")),
+            "notes must state the read-only guarantee: {:?}",
+            snapshot.notes
+        );
+        assert!(read_only.binding_stale);
+        assert!(!read_only.snapshot.connected());
+        assert!(
+            !read_only.exec.connected,
+            "stale binding must suppress exec"
+        );
+        assert!(
+            !read_only.files.connected,
+            "stale binding must suppress files"
+        );
+        assert_eq!(read_only.exec.live, 0);
+
+        // 原入口仍执行收敛，证明拆分没有改变既有生命周期语义。
+        let closed = service.snapshot(id).unwrap();
+        assert_eq!(
+            *host.stop_if_generation_calls.lock().unwrap(),
+            vec![current + 1]
+        );
+        assert!(!closed.channel.listening);
+    }
+
+    /// 关闭 Tools 的 Linux 机器：即使适配器仍抱着活的同代次通道并自报
+    /// exec/files enabled+connected，只读状态也必须统一为禁用，且不关闭通道、
+    /// 不调用带副作用旧状态或平台剪贴板路径。
+    #[test]
+    fn read_only_status_disabled_tools_suppresses_snapshot_exec_files_without_side_effects() {
+        let machine = running_machine_with(spec().with_guest_tools(false));
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.listener_port = Some(50_000);
+            status.guest_endpoint = Some("10.0.2.2:50000".to_owned());
+            status.guest_endpoint_verified = true;
+            status.pending_refresh = Some(GuestRefreshRequest {
+                request_id: "disabled-refresh".to_owned(),
+                guest_machine_uuid: id.canonical(),
+                guest_fingerprint: "dd".repeat(32),
+                host_generation: current,
+                requested_at: Timestamp::from_millis(100),
+                expires_at: Timestamp::from_millis(200),
+                approved: false,
+                confirmed: false,
+                capabilities: vec!["guest_exec".to_owned()],
+                confirmation_code: "redacted".to_owned(),
+            });
+            status.run_generation = Some(current);
+            status.session = Some(GuestConnection {
+                session_id: "00000000-0000-4000-8000-000000000004".to_owned(),
+                peer_machine_uuid: id.canonical(),
+                peer_fingerprint: "dd".repeat(32),
+                protocol: "3.0".to_owned(),
+                capabilities: vec!["guest_exec".to_owned(), "guest_files".to_owned()],
+                host_generation: current,
+                opened_at: Timestamp::from_millis(200),
+                closed_at: None,
+                close_reason: None,
+                heartbeats: 1,
+            });
+        }
+
+        let read_only = service.read_only_status(id).unwrap();
+        assert!(!read_only.binding_stale);
+        assert!(!read_only.snapshot.connected());
+        assert!(!read_only.snapshot.channel.listening);
+        assert!(read_only.snapshot.channel.address.is_none());
+        assert!(read_only.snapshot.channel.listener_port.is_none());
+        assert!(read_only.snapshot.channel.guest_endpoint.is_none());
+        assert!(!read_only.snapshot.channel.guest_endpoint_verified);
+        assert!(read_only.snapshot.channel.pending_refresh.is_none());
+        assert!(read_only.snapshot.channel.session.is_none());
+        assert!(!read_only.snapshot.can_begin_pairing);
+        assert!(
+            read_only
+                .snapshot
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == GuestBlockerCode::GuestToolsDisabled),
+            "disabled Tools must carry the stable blocker: {:?}",
+            read_only.snapshot.blockers
+        );
+        assert_eq!(
+            read_only.snapshot.text.blocker.as_deref(),
+            Some("guest_tools_disabled")
+        );
+        assert!(!read_only.snapshot.image.ready);
+        assert_eq!(
+            read_only.snapshot.image.blocker.as_deref(),
+            Some("guest_tools_disabled")
+        );
+        assert!(!read_only.exec.enabled);
+        assert!(!read_only.exec.connected);
+        assert!(read_only.exec.session_id.is_none());
+        assert!(read_only.exec.host_generation.is_none());
+        assert_eq!(read_only.exec.live, 0);
+        assert_eq!(read_only.exec.queued, 0);
+        assert!(!read_only.files.enabled);
+        assert!(!read_only.files.connected);
+        assert!(read_only.files.session_id.is_none());
+        assert!(read_only.files.host_generation.is_none());
+        assert_eq!(read_only.files.live, 0);
+        assert_eq!(read_only.files.queued, 0);
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(host.stop_if_generation_calls.lock().unwrap().is_empty());
+        assert_eq!(host.old_status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            host.read_only_status_calls.load(Ordering::SeqCst),
+            0,
+            "disabled Tools must not even query adapter status planes"
+        );
+        let remaining = host.status.lock().unwrap().clone();
+        assert!(
+            remaining.listening,
+            "disabled view must not close the channel"
+        );
+        assert_eq!(remaining.run_generation, Some(current));
+        assert!(remaining.session.is_some());
+    }
+
+    /// 顶层与 exec/files 使用同一当前代次：同代次有效会话保留连接；一旦
+    /// 绑定换成旧代次，三个平面同时抑制且不触发关闭/旧状态副作用。
+    #[test]
+    fn read_only_status_aligns_exec_files_with_top_level_generation() {
+        let machine = running_machine();
+        let id = machine.id();
+        let current = machine.session().unwrap().generation();
+        let (service, _, host, _) = service(machine, available());
+        {
+            let mut status = host.status.lock().unwrap();
+            status.listening = true;
+            status.address = Some("127.0.0.1:50000".to_owned());
+            status.run_generation = Some(current);
+            status.session = Some(GuestConnection {
+                session_id: "00000000-0000-4000-8000-000000000005".to_owned(),
+                peer_machine_uuid: id.canonical(),
+                peer_fingerprint: "ee".repeat(32),
+                protocol: "3.0".to_owned(),
+                capabilities: vec!["guest_exec".to_owned(), "guest_files".to_owned()],
+                host_generation: current,
+                opened_at: Timestamp::from_millis(200),
+                closed_at: None,
+                close_reason: None,
+                heartbeats: 1,
+            });
+        }
+
+        let current_view = service.read_only_status(id).unwrap();
+        assert!(!current_view.binding_stale);
+        assert!(current_view.snapshot.connected());
+        assert_eq!(current_view.snapshot.channel.run_generation, Some(current));
+        assert!(current_view.exec.enabled);
+        assert!(current_view.exec.connected);
+        assert_eq!(current_view.exec.host_generation, Some(current));
+        assert_eq!(current_view.exec.live, 1);
+        assert!(current_view.files.enabled);
+        assert!(current_view.files.connected);
+        assert_eq!(current_view.files.host_generation, Some(current));
+
+        {
+            let mut status = host.status.lock().unwrap();
+            status.run_generation = Some(current + 1);
+            if let Some(session) = status.session.as_mut() {
+                session.host_generation = current + 1;
+            }
+        }
+        let stale_view = service.read_only_status(id).unwrap();
+        assert!(stale_view.binding_stale);
+        assert!(!stale_view.snapshot.connected());
+        assert!(!stale_view.exec.connected);
+        assert_eq!(stale_view.exec.live, 0);
+        assert!(stale_view.exec.session_id.is_none());
+        assert!(stale_view.exec.host_generation.is_none());
+        assert!(!stale_view.files.connected);
+        assert!(stale_view.files.session_id.is_none());
+        assert!(stale_view.files.host_generation.is_none());
+        assert!(host.calls.lock().unwrap().is_empty());
+        assert!(host.stop_if_generation_calls.lock().unwrap().is_empty());
+        assert_eq!(host.old_status_calls.load(Ordering::SeqCst), 0);
     }
 
     /// `stop → start` 后本进程仍抱着上一代（g1）通道：快照必须关闭它。

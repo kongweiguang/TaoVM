@@ -47,6 +47,7 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::VmUpdate => update_detail(data),
         ControlOp::VmStart => machine_change(data, "已请求启动"),
         ControlOp::VmStop => machine_change(data, "已请求关机"),
+        ControlOp::VmRestart => machine_change(data, "已请求来宾内重启（同一进程与代次）"),
         ControlOp::VmPause => machine_change(data, "已请求暂停"),
         ControlOp::VmResume => machine_change(data, "已请求继续"),
         ControlOp::VmMetrics => vm_metrics(data),
@@ -58,6 +59,11 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::ControlStatus => control_status(data),
         ControlOp::ImageList => image_list(data),
         ControlOp::InstallStatus => install_status(data),
+        ControlOp::RuntimeList => runtime_list(data),
+        ControlOp::NetworkGet => network_get(data),
+        ControlOp::ToolsStatus => tools_status(data),
+        ControlOp::VmLogs => vm_logs(data),
+        ControlOp::VmDiagnose => vm_diagnose(data),
         ControlOp::ScreenState => screen_state(data),
         ControlOp::ScreenCapture => screen_capture(data),
         ControlOp::ScreenRegion => screen_region(data),
@@ -87,6 +93,269 @@ pub fn summarize(op: ControlOp, data: &Value) -> String {
         ControlOp::FileUpload => file_upload_summary(data),
         ControlOp::FileMove => file_move_summary(data),
     }
+}
+
+/// 运行时列表摘要：只显示元数据，不打印任何宿主目录。
+fn runtime_list(data: &Value) -> String {
+    let runtimes = data
+        .get("runtimes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if runtimes.is_empty() {
+        return "没有已登记的运行时；在管理器 → 设置 → 运行环境中导入".to_owned();
+    }
+    let mut text = format!("已登记运行时：{} 个", runtimes.len());
+    for runtime in &runtimes {
+        text.push_str(&format!(
+            "\n  {}  {} {}  api={}  verified={}",
+            runtime
+                .get("runtime_id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            runtime.get("kind").and_then(Value::as_str).unwrap_or("?"),
+            runtime
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            runtime.get("api").and_then(Value::as_str).unwrap_or("?"),
+            runtime
+                .get("verified")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ));
+    }
+    text
+}
+
+/// 网络与转发事实摘要；配置与启动证据分开标明，不把配置当已监听。
+fn network_get(data: &Value) -> String {
+    let mode = data
+        .get("network")
+        .and_then(|network| network.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let forwards = data
+        .get("port_forwards")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let forwarding = data.get("forwarding").unwrap_or(&Value::Null);
+    let mut text = format!(
+        "虚拟机：{}（{}）\n网络模式：{mode}\n配置转发：{} 条",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("state").and_then(Value::as_str).unwrap_or("?"),
+        forwards.len()
+    );
+    for forward in &forwards {
+        text.push_str(&format!(
+            "\n  {}:{} -> 来宾 {}",
+            forward
+                .get("host_address")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1"),
+            forward
+                .get("host_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            forward
+                .get("guest_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ));
+    }
+    text.push_str(&format!(
+        "\n转发事实：{}（usable={}）",
+        forwarding
+            .get("state_label")
+            .and_then(Value::as_str)
+            .unwrap_or("未知"),
+        forwarding
+            .get("usable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    ));
+    if let Some(detail) = forwarding.get("detail").and_then(Value::as_str)
+        && !detail.is_empty()
+    {
+        text.push_str(&format!("\n  {detail}"));
+    }
+    text
+}
+
+/// 互通状态摘要：只显示连接、协商能力与阻断，不输出配对码或密钥。
+fn tools_status(data: &Value) -> String {
+    let channel = data.get("channel").unwrap_or(&Value::Null);
+    let capabilities = channel
+        .get("session")
+        .and_then(|session| session.get("capabilities"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let mut text = format!(
+        "Tools：{}（connected={}，listening={}，配对窗口={}）\n已协商能力：{}",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        channel
+            .get("listening")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        channel
+            .get("pairing_window_open")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        if capabilities.is_empty() {
+            "未连接或未协商"
+        } else {
+            &capabilities
+        }
+    );
+    for key in ["exec", "files"] {
+        let plane = data.get(key).unwrap_or(&Value::Null);
+        text.push_str(&format!(
+            "\n{key} 面：enabled={} connected={}",
+            plane
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            plane
+                .get("connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ));
+    }
+    if let Some(blockers) = data.get("blockers").and_then(Value::as_array)
+        && !blockers.is_empty()
+    {
+        text.push_str(&format!("\n阻断：{} 项", blockers.len()));
+        for blocker in blockers {
+            text.push_str(&format!(
+                "\n  [{}] {}",
+                blocker.get("code").and_then(Value::as_str).unwrap_or("?"),
+                blocker
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+            ));
+        }
+    }
+    text
+}
+
+/// 已脱敏活动记录摘要。
+fn vm_logs(data: &Value) -> String {
+    let entries = data
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return format!(
+            "虚拟机「{}」还没有活动记录",
+            data.get("vm_name").and_then(Value::as_str).unwrap_or("?")
+        );
+    }
+    let mut text = format!("活动记录：{} 条（仅稳定类型与结果码）", entries.len());
+    for entry in &entries {
+        text.push_str(&format!(
+            "\n  #{} {}  {}（{}）{}",
+            entry.get("id").and_then(Value::as_i64).unwrap_or(0),
+            entry.get("kind").and_then(Value::as_str).unwrap_or("?"),
+            entry
+                .get("kind_label")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            entry.get("severity").and_then(Value::as_str).unwrap_or("?"),
+            entry
+                .get("detail_code")
+                .and_then(Value::as_str)
+                .map(|code| format!(" [{code}]"))
+                .unwrap_or_default(),
+        ));
+    }
+    text
+}
+
+/// 聚合诊断摘要：输出已有只读事实，不输出任何宿主路径。
+fn vm_diagnose(data: &Value) -> String {
+    let engine = data.get("engine").unwrap_or(&Value::Null);
+    let storage = data.get("storage").unwrap_or(&Value::Null);
+    let runtime = data.get("runtime").unwrap_or(&Value::Null);
+    let metrics = data.get("metrics").unwrap_or(&Value::Null);
+    let tools = data.get("tools").unwrap_or(&Value::Null);
+    let network = data.get("network").unwrap_or(&Value::Null);
+    let logs = data.get("logs").unwrap_or(&Value::Null);
+    format!(
+        "诊断：{}（{}，{}）\n运行引擎：{}\n存储：schema {}，{}，quick_check {}\n运行时：ready={}，bound={}\n资源：available={}（{}）\nTools：connected={}，blockers={}\n网络：{}；转发 {}（usable={}）\n最近活动：{} 条\n说明：{} 只读聚合",
+        data.get("vm_name").and_then(Value::as_str).unwrap_or("?"),
+        data.get("state").and_then(Value::as_str).unwrap_or("?"),
+        data.get("vm_id").and_then(Value::as_str).unwrap_or("?"),
+        engine_line(engine),
+        storage
+            .get("schema_version")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        storage
+            .get("journal_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        storage
+            .get("quick_check")
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        runtime
+            .get("ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        runtime
+            .get("bound")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        metrics
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        metrics
+            .get("reason_code")
+            .and_then(Value::as_str)
+            .unwrap_or("-"),
+        tools
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        tools
+            .get("blockers")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0),
+        network
+            .get("network")
+            .and_then(|item| item.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        network
+            .get("forwarding")
+            .and_then(|item| item.get("state_label"))
+            .and_then(Value::as_str)
+            .unwrap_or("?"),
+        network
+            .get("forwarding")
+            .and_then(|item| item.get("usable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        logs.get("count").and_then(Value::as_u64).unwrap_or(0),
+        data.get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    )
 }
 
 /// 目录列举摘要：只打印根标识、相对路径与条目名称/类型/大小，不包含宿主路径。
@@ -2172,5 +2441,61 @@ mod tests {
             &json!({"root": "work", "from": "a", "to": "b", "overwritten": false}),
         );
         assert!(moved.contains("a -> b"), "{moved}");
+    }
+
+    /// P15/P16 只读诊断的人类摘要不打印任何宿主路径，并保留关键事实与原因。
+    #[test]
+    fn diagnostic_summaries_are_path_free() {
+        let runtime = summarize(
+            ControlOp::RuntimeList,
+            &json!({"count": 1, "runtimes": [{"runtime_id": "r1", "kind": "stambha", "version": "preview.3", "api": "0.1.0", "verified": true}]}),
+        );
+        assert!(runtime.contains("r1"), "{runtime}");
+        let network = summarize(
+            ControlOp::NetworkGet,
+            &json!({
+                "vm_name": "机",
+                "state": "stopped",
+                "network": {"mode": "nat"},
+                "port_forwards": [{"host_address": "127.0.0.1", "host_port": 2222, "guest_port": 22}],
+                "forwarding": {"state_label": "已确认监听", "usable": true, "detail": "<路径>"}
+            }),
+        );
+        assert!(network.contains("127.0.0.1:2222"), "{network}");
+        let tools = summarize(
+            ControlOp::ToolsStatus,
+            &json!({
+                "vm_name": "机",
+                "connected": true,
+                "channel": {"listening": true, "pairing_window_open": false, "session": {"capabilities": ["guest_exec"]}},
+                "exec": {"enabled": true, "connected": true},
+                "files": {"enabled": true, "connected": false},
+                "blockers": []
+            }),
+        );
+        assert!(tools.contains("guest_exec"), "{tools}");
+        let logs = summarize(
+            ControlOp::VmLogs,
+            &json!({"vm_name": "机", "entries": [{"id": 1, "kind": "machine_created", "kind_label": "虚拟机已创建", "severity": "info"}]}),
+        );
+        assert!(logs.contains("machine_created"), "{logs}");
+        let diagnose = summarize(
+            ControlOp::VmDiagnose,
+            &json!({
+                "vm_id": "id",
+                "vm_name": "机",
+                "state": "stopped",
+                "read_only": true,
+                "engine": {"available": true, "message": "已接入"},
+                "storage": {"schema_version": 1, "journal_mode": "wal", "quick_check": "ok"},
+                "runtime": {"bound": false, "ready": false},
+                "metrics": {"available": false, "reason_code": "no_sample"},
+                "tools": {"connected": false, "blockers": []},
+                "network": {"network": {"mode": "nat"}, "forwarding": {"state_label": "待确认", "usable": false}},
+                "logs": {"count": 1}
+            }),
+        );
+        assert!(diagnose.contains("只读聚合"), "{diagnose}");
+        assert!(!diagnose.contains("C:\\"), "{diagnose}");
     }
 }

@@ -511,6 +511,8 @@ pub enum TextSyncBlocker {
     DirectionDisabled,
     /// 用户没有开启图片剪贴板（与文本独立，默认关闭）。
     ImagesDisabled,
+    /// 只读快照没有执行平台剪贴板/权限探测；不能据此声称就绪。
+    ReadOnlySnapshot,
 }
 
 impl TextSyncBlocker {
@@ -527,6 +529,7 @@ impl TextSyncBlocker {
             Self::Unfocused => "unfocused",
             Self::DirectionDisabled => "direction_disabled",
             Self::ImagesDisabled => "images_disabled",
+            Self::ReadOnlySnapshot => "read_only_snapshot",
         }
     }
 }
@@ -1527,6 +1530,21 @@ impl TextSync {
     pub fn status(&mut self, service: &mut TransferService) -> TextSyncStatus {
         let _ = self.refresh(service);
         let blocker = self.blocker();
+        Self::status_from(self, blocker)
+    }
+
+    /// 纯只读状态：不调用 `refresh`/`cancel_all`/`prime_local`，也不查询平台
+    /// 剪贴板或锁屏探测；只从内存绑定、策略与已记录计数导出。
+    ///
+    /// 因为未做平台探测，所有条件看似满足时也以 `ReadOnlySnapshot` 保持
+    /// `ready=false`，避免把未探测状态报告为可写。
+    pub fn status_read_only(&self) -> TextSyncStatus {
+        let blocker = self.blocker_read_only();
+        Self::status_from(self, blocker)
+    }
+
+    /// 由协调器字段组装状态；两条路径共用，避免只读计数/阻塞字段漂移。
+    fn status_from(&self, blocker: Option<TextSyncBlocker>) -> TextSyncStatus {
         TextSyncStatus {
             ready: blocker.is_none(),
             blocker,
@@ -1543,6 +1561,28 @@ impl TextSync {
             cancelled: self.cancelled,
             last_error: self.last_rejection,
         }
+    }
+
+    /// 纯读取阻塞判断：只凭内存状态，不触碰平台剪贴板/锁屏探测。
+    fn blocker_read_only(&self) -> Option<TextSyncBlocker> {
+        let Some(binding) = &self.binding else {
+            return Some(TextSyncBlocker::NotBound);
+        };
+        if self.locked {
+            return Some(TextSyncBlocker::Locked);
+        }
+        if self.suspended {
+            return Some(TextSyncBlocker::Suspended);
+        }
+        if binding.role == Role::Host && !self.focused {
+            return Some(TextSyncBlocker::Unfocused);
+        }
+        if self.policy.direction == ClipboardDirection::Off {
+            return Some(TextSyncBlocker::DirectionDisabled);
+        }
+        // 平台就绪/锁屏探测属于可能触发剪贴板打开或状态变更的路径，
+        // 只读快照不执行它，也不默认报告 ready。
+        Some(TextSyncBlocker::ReadOnlySnapshot)
     }
 
     /// 未就绪原因；不修改状态，供发送前快速判断。
@@ -1641,7 +1681,7 @@ fn is_host(binding: &TextSyncBinding) -> bool {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use taovm_transfer::{
         ClipboardContent, ClipboardDirection, ClipboardPolicy, EndpointIdentity, Generation,
         ReceiptStatus, ServiceConfig, SessionGrant, TransferLimits, TransferService,
@@ -1801,6 +1841,65 @@ mod tests {
             clipboard.lock().unwrap().readiness(),
             ClipboardReadiness::PermissionRequired
         );
+        let _ = session;
+    }
+
+    /// 纯只读状态不刷新权限/锁屏、不取消 pending、不读取平台剪贴板。
+    #[test]
+    fn status_read_only_never_touches_clipboard_or_refreshes() {
+        struct CountingClipboard {
+            reads: Arc<AtomicUsize>,
+            writes: Arc<AtomicUsize>,
+            readiness_calls: Arc<AtomicUsize>,
+        }
+        impl TextClipboardIo for CountingClipboard {
+            fn write_text(&mut self, _text: &str) -> Result<(), SinkError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn read_text(&mut self) -> Result<Option<String>, SinkError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some("secret".to_owned()))
+            }
+            fn readiness(&self) -> ClipboardReadiness {
+                self.readiness_calls.fetch_add(1, Ordering::SeqCst);
+                ClipboardReadiness::Ready
+            }
+        }
+        let root = TempDir::new().unwrap();
+        let dir = TempDir::new_in(root.path()).unwrap();
+        let mut service = service(dir.path());
+        service.set_focus(Uuid::from_u128(20)).unwrap();
+        let session = service
+            .open_session(grant(Role::Host), Default::default())
+            .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let readiness_calls = Arc::new(AtomicUsize::new(0));
+        let shared = shared_text_clipboard(CountingClipboard {
+            reads: Arc::clone(&reads),
+            writes: Arc::clone(&writes),
+            readiness_calls: Arc::clone(&readiness_calls),
+        });
+        let mut sync = TextSync::new(
+            shared,
+            policy(ClipboardDirection::Both),
+            TransferLimits::default(),
+        )
+        .unwrap()
+        .with_caller_lock_evidence();
+        sync.set_locked(&mut service, false).unwrap();
+        sync.bind(&grant(Role::Host)).unwrap();
+        sync.set_focus(&mut service, true).unwrap();
+        reads.store(0, Ordering::SeqCst);
+        writes.store(0, Ordering::SeqCst);
+        readiness_calls.store(0, Ordering::SeqCst);
+        let status = sync.status_read_only();
+        assert!(!status.ready);
+        assert_eq!(status.blocker, Some(TextSyncBlocker::ReadOnlySnapshot));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        assert_eq!(readiness_calls.load(Ordering::SeqCst), 0);
         let _ = session;
     }
 

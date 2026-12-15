@@ -22,21 +22,21 @@ use taovm_application::{
     CancelToken, GuestChannelError, GuestChannelFailure, GuestChannelHost, GuestChannelStatus,
     GuestConnection, GuestExecAuditEntry, GuestExecMode, GuestExecOutput, GuestExecOutputChunk,
     GuestExecPhase, GuestExecRequest, GuestExecStatus, GuestExecTerminal, GuestFileCompletion,
-    GuestFileEntry, GuestFileListing, GuestFileMoveResult, GuestFilePending,
-    GuestFilePendingContext, GuestFileRead, GuestFileUploadResult, GuestFileWaitResource,
-    GuestFileWriteResult, GuestImageStatus, GuestPairedIdentity, GuestPairingCode,
-    GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome, GuestRunCredential,
-    GuestRunCredentialState, GuestRunCredentials, GuestTextStatus, MachineRepository,
-    RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
+    GuestFileEntry, GuestFileFailure, GuestFileListing, GuestFileMoveResult, GuestFilePending,
+    GuestFilePendingContext, GuestFileRead, GuestFileStatus, GuestFileUploadResult,
+    GuestFileWaitResource, GuestFileWriteResult, GuestImageStatus, GuestPairedIdentity,
+    GuestPairingCode, GuestPairingWindow, GuestRefreshRequest, GuestRevokeOutcome,
+    GuestRunCredential, GuestRunCredentialState, GuestRunCredentials, GuestTextStatus,
+    MachineRepository, RunSecretIssuer, RunSecretSource, ServiceError, ServiceErrorCode,
 };
 use taovm_domain::{
     ClipboardPolicy as DomainClipboardPolicy, GuestFamily, LifecycleState, MachineId, Timestamp,
 };
 use taovm_guest_host::{
     AuditEntry, ExecMode, ExecPolicy, ExecRequest, ExecStatusView, FileOperationView, FileOutcome,
-    FileRequest, FileWaitTicket, GuestChannelService, GuestChannelTransport, GuestHostError,
-    GuestHostStatus, ListenerState, OutputPage, OutputStream, PairingOffer, TerminalPhase,
-    TerminalView, generate_run_secret,
+    FileRequest, FileStatusView, FileWaitTicket, GuestChannelService, GuestChannelTransport,
+    GuestHostError, GuestHostStatus, ListenerState, OutputPage, OutputStream, PairingOffer,
+    TerminalPhase, TerminalView, generate_run_secret,
 };
 use taovm_transfer::ClipboardDirection;
 use taovm_transfer_session::{ImageSyncStatus, TextSyncStatus};
@@ -632,10 +632,24 @@ impl GuestChannelHost for ManagerGuestHost {
         ))
     }
 
+    /// 纯只读文本状态：不刷新/取消/取基线，也不探测平台剪贴板。
+    fn text_status_read_only(&self, id: MachineId) -> Result<GuestTextStatus, GuestChannelError> {
+        Ok(guest_text_status(
+            self.service.text_sync_status_read_only(id.as_uuid()),
+        ))
+    }
+
     /// 图片状态原样透传；未启用/未就绪原因由协调器给出，界面不自行推断。
     fn image_status(&self, id: MachineId) -> Result<GuestImageStatus, GuestChannelError> {
         Ok(guest_image_status(
             self.service.image_sync_status(id.as_uuid()),
+        ))
+    }
+
+    /// 纯只读图片状态：不刷新权限/锁屏、不取消 pending、不探测平台剪贴板。
+    fn image_status_read_only(&self, id: MachineId) -> Result<GuestImageStatus, GuestChannelError> {
+        Ok(guest_image_status(
+            self.service.image_sync_status_read_only(id.as_uuid()),
         ))
     }
 
@@ -694,6 +708,21 @@ impl GuestChannelHost for ManagerGuestHost {
     /// 执行面状态：适配器未配置执行面时仍返回 `enabled=false` 的完整快照。
     fn exec_status(&self, id: MachineId) -> GuestExecStatus {
         guest_exec_status(self.service.exec_status(id.as_uuid()))
+    }
+
+    /// 执行面纯只读状态：不推进终端超时/状态机。
+    fn exec_status_read_only(&self, id: MachineId) -> GuestExecStatus {
+        guest_exec_status(self.service.exec_status_read_only(id.as_uuid()))
+    }
+
+    /// 文件面状态：只读，适配器未配置文件面时返回 `enabled=false`。
+    fn file_status(&self, id: MachineId) -> GuestFileStatus {
+        guest_file_status(self.service.file_status(id.as_uuid()))
+    }
+
+    /// 文件面纯只读状态：不推进操作超时/状态机。
+    fn file_status_read_only(&self, id: MachineId) -> GuestFileStatus {
+        guest_file_status(self.service.file_status_read_only(id.as_uuid()))
     }
 
     /// 受理命令：请求先换算成规则层 DTO，再按来宾系统家族做产品策略复核，
@@ -1442,6 +1471,23 @@ fn guest_exec_status(status: ExecStatusView) -> GuestExecStatus {
                 action: failure.action,
                 at: unix_ms(failure.at_unix_ms),
             }),
+    }
+}
+
+/// 文件面状态换算；只保留围栏代次、计数与稳定错误码，不携带任何路径。
+fn guest_file_status(status: FileStatusView) -> GuestFileStatus {
+    GuestFileStatus {
+        enabled: status.enabled,
+        connected: status.connected,
+        session_id: status.fence.map(|fence| fence.session_id.to_string()),
+        host_generation: status.fence.map(|fence| fence.host_generation),
+        queued: status.queued,
+        live: status.live,
+        last_error: status.last_error.map(|failure| GuestFileFailure {
+            code: failure.code,
+            action: failure.action,
+            at: unix_ms(failure.at_unix_ms),
+        }),
     }
 }
 
