@@ -222,10 +222,12 @@ impl Workbench {
     }
 
     /// About panel doubles as the keyboard reference. It is the only in-app
-    /// place besides menus where shortcut labels appear.
+    /// place besides menus where shortcut labels appear. The identity/summary
+    /// and footer stay outside the scroll viewport so the close button never sits
+    /// against the last shortcut row at 790×600 or 960×700.
     pub(super) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = dialog_width(window.bounds().size.width, 470.);
-        let content_max_height = about_scroll_height(window.bounds().size.height);
+        let shortcuts_max_height = about_scroll_height(window.bounds().size.height);
         let weak = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let close_weak = weak.clone();
@@ -236,14 +238,40 @@ impl Workbench {
                     v_flex()
                         .gap_3()
                         .w_full()
+                        .child(about_identity(cx))
                         .child(
                             div()
-                                .id("about-scroll")
-                                .max_h(content_max_height)
-                                .overflow_y_scroll()
-                                .child(about_content(cx)),
+                                .w_full()
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(ABOUT_SUMMARY),
                         )
-                        .child(h_flex().justify_end().child(
+                        .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_semibold()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("快捷键"),
+                                )
+                                .child(
+                                    div()
+                                        .id("about-scroll")
+                                        .w_full()
+                                        .max_h(shortcuts_max_height)
+                                        .overflow_y_scroll()
+                                        .pr_1()
+                                        .pb_1()
+                                        .child(about_shortcuts(cx)),
+                                ),
+                        )
+                        .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+                        .child(h_flex().w_full().justify_end().child(
                             Button::new("about-close").primary().label("关闭").on_click(
                                 move |_, window, cx| {
                                     Workbench::close_dialog_with_focus(&close_weak, window, cx)
@@ -544,79 +572,70 @@ fn row(
     components::info_row(cx, label, value, mono)
 }
 
-/// Concise current product summary shared by the F1 About dialog. It avoids
-/// enumerating stale subsystem statuses; capabilities not yet wired stay named
-/// as not ready without claiming implemented ones are missing.
-pub(super) const ABOUT_SUMMARY: &str = "TaoVM 是本地优先的虚拟机工作台，支持配置与镜像管理、安装与生命周期管理、\
-     只读桌面观察、文本剪贴板与本地 MCP 控制。\
-     图片/文件剪贴板、文件传输和独立应用窗口尚未就绪。";
+/// Durable one-sentence product summary shared by the F1 About dialog. It must
+/// not enumerate current capabilities or unready subsystems: those lists go stale
+/// quickly and already contradicted the shipped implementation.
+pub(super) const ABOUT_SUMMARY: &str = crate::PRODUCT_SUMMARY;
 
-/// About content. Static and cheap, rebuilt only while the dialog exists.
-fn about_content(cx: &App) -> impl IntoElement {
-    v_flex()
-        .gap_4()
-        .child(
-            h_flex()
-                .items_center()
-                .gap_3()
-                .child(components::themed_brand_mark(px(48.), cx))
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_size(px(16.)).font_semibold().child(PRODUCT_NAME))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("版本 {}", env!("CARGO_PKG_VERSION"))),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(cx.theme().muted_foreground)
-                .child(ABOUT_SUMMARY),
-        )
-        .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+/// Brand, product name and version block. Kept separate from the scroll viewport
+/// so the product identity remains visible while longer shortcut lists scroll.
+fn about_identity(cx: &App) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap_3()
+        .child(components::themed_brand_mark(px(48.), cx))
         .child(
             v_flex()
                 .gap_1()
-                .child(shortcut_row(cx, "新建虚拟机", shortcuts::NEW_MACHINE_LABEL))
-                .child(shortcut_row(
-                    cx,
-                    "重命名所选虚拟机",
-                    shortcuts::RENAME_SELECTED_LABEL,
-                ))
-                .child(shortcut_row(
-                    cx,
-                    "收起 / 展开侧栏",
-                    shortcuts::TOGGLE_SIDEBAR_LABEL,
-                ))
-                .child(shortcut_row(cx, "聚焦搜索", shortcuts::FOCUS_SEARCH_LABEL))
-                .child(shortcut_row(
-                    cx,
-                    "列表中上移（手动排序）",
-                    shortcuts::MOVE_MACHINE_UP_LABEL,
-                ))
-                .child(shortcut_row(
-                    cx,
-                    "列表中下移（手动排序）",
-                    shortcuts::MOVE_MACHINE_DOWN_LABEL,
-                ))
-                .child(shortcut_row(
-                    cx,
-                    "循环切换外观",
-                    shortcuts::CYCLE_APPEARANCE_LABEL,
-                ))
-                .child(shortcut_row(cx, "关于", shortcuts::SHOW_ABOUT_LABEL))
-                .child(shortcut_row(
-                    cx,
-                    "关闭弹窗 / 清除搜索",
-                    shortcuts::CLOSE_OVERLAY_LABEL,
-                )),
+                .child(div().text_size(px(16.)).font_semibold().child(PRODUCT_NAME))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("版本 {}", env!("CARGO_PKG_VERSION"))),
+                ),
         )
+}
+
+/// Compact shortcut reference inside About. Rows use the same labels as the
+/// registered bindings so the reference cannot drift from actual shortcuts.
+fn about_shortcuts(cx: &App) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(shortcut_row(cx, "新建虚拟机", shortcuts::NEW_MACHINE_LABEL))
+        .child(shortcut_row(
+            cx,
+            "重命名所选虚拟机",
+            shortcuts::RENAME_SELECTED_LABEL,
+        ))
+        .child(shortcut_row(
+            cx,
+            "收起 / 展开侧栏",
+            shortcuts::TOGGLE_SIDEBAR_LABEL,
+        ))
+        .child(shortcut_row(cx, "聚焦搜索", shortcuts::FOCUS_SEARCH_LABEL))
+        .child(shortcut_row(
+            cx,
+            "列表中上移（手动排序）",
+            shortcuts::MOVE_MACHINE_UP_LABEL,
+        ))
+        .child(shortcut_row(
+            cx,
+            "列表中下移（手动排序）",
+            shortcuts::MOVE_MACHINE_DOWN_LABEL,
+        ))
+        .child(shortcut_row(
+            cx,
+            "循环切换外观",
+            shortcuts::CYCLE_APPEARANCE_LABEL,
+        ))
+        .child(shortcut_row(cx, "关于", shortcuts::SHOW_ABOUT_LABEL))
+        .child(shortcut_row(
+            cx,
+            "关闭弹窗 / 清除搜索",
+            shortcuts::CLOSE_OVERLAY_LABEL,
+        ))
 }
 
 /// Whether a stored window handle still refers to a live window.
@@ -659,15 +678,22 @@ fn child_window_options(
 mod tests {
     use super::ABOUT_SUMMARY;
 
-    /// F1 About must not regress to the stale denial of text clipboard and MCP
-    /// support, while still being concise about not-ready subsystems.
+    /// F1 About is a durable one-sentence product description: no stale
+    /// not-ready list, no stale capability inventory and no internal enum names.
     #[test]
-    fn about_summary_matches_current_capabilities() {
-        assert!(ABOUT_SUMMARY.contains("文本剪贴板"));
-        assert!(ABOUT_SUMMARY.contains("本地 MCP 控制"));
-        assert!(!ABOUT_SUMMARY.contains("MCP 仍未接入"));
-        assert!(!ABOUT_SUMMARY.contains("剪贴板/文件传输与 MCP"));
-        assert!(ABOUT_SUMMARY.contains("图片/文件剪贴板"));
-        assert!(ABOUT_SUMMARY.contains("尚未就绪"));
+    fn about_summary_is_one_durable_sentence() {
+        assert_eq!(ABOUT_SUMMARY.matches('。').count(), 1);
+        assert!(ABOUT_SUMMARY.ends_with('。'));
+        for stale in [
+            "只读桌面观察",
+            "尚未就绪",
+            "图片/文件剪贴板",
+            "文件传输",
+            "独立应用窗口",
+            "MCP",
+            "Ready",
+        ] {
+            assert!(!ABOUT_SUMMARY.contains(stale), "stale phrase: {stale}");
+        }
     }
 }

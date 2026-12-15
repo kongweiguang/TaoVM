@@ -647,7 +647,7 @@ impl Workbench {
                         .w_full()
                         .disabled(locked),
                 )
-                .child(suffix(cx, "GB"))
+                .child(suffix(cx, "GiB"))
                 .into_any_element(),
             FieldId::Disk => h_flex()
                 .w(px(160.))

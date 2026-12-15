@@ -373,9 +373,9 @@ pub fn effect_summary(active: bool) -> String {
             "运行中：立即生效 {immediate} 项，{next_start} 项下次启动生效；{requires_stopped} 项需关机后改，{immutable} 项不可改"
         )
     } else {
-        format!(
-            "已关机：保存后即写入当前配置；{requires_stopped} 项需关机后改，{immutable} 项不可改"
-        )
+        // 停机时“需关机后改”的字段已经可编辑；再提示需要关机既自相矛盾，
+        // 也会让用户误以为当前保存不会写入。
+        format!("已关机：保存后即写入当前配置；{immutable} 项不可改")
     }
 }
 
@@ -392,8 +392,8 @@ pub struct PendingRow {
 /// 当前值只取已提交的 `MachineSpec`，待应用值只取 `PendingChanges`：两者都是 P04
 /// 已持久化的状态，视图不自行推断“启动后大概会变成什么”。顺序跟随待生效列表
 /// （同字段去重后保留最后一次写入），所以界面与重启后的真实结果一致。与当前
-/// 配置完全相同的空操作记录不会出现在差异表里，避免界面显示“当前 8 GB / 待应用
-/// 8 GB”并给用户一个没有实际作用的重启入口；后端仍会保留/清除原始记录。
+/// 配置完全相同的空操作记录不会出现在差异表里，避免界面显示“当前 8 GiB / 待应用
+/// 8 GiB”并给用户一个没有实际作用的重启入口；后端仍会保留/清除原始记录。
 pub fn pending_rows(machine: &Machine) -> Vec<PendingRow> {
     machine
         .pending()
@@ -861,21 +861,22 @@ impl BackgroundWork {
 }
 
 /// Human memory label in GiB. Domain stores MiB, so the conversion belongs in one
-/// place instead of being repeated by the overview and the wizard.
+/// place instead of being repeated by the overview, config and wizard. The unit
+/// is explicitly GiB because 4096 MiB must read as 4 GiB rather than 4 GB.
 pub fn memory_gib_label(mib: u64) -> String {
     let gib = mib as f64 / 1024.;
     if (gib - gib.round()).abs() < f64::EPSILON {
-        format!("{} GB", gib.round() as u64)
+        format!("{} GiB", gib.round() as u64)
     } else {
-        format!("{gib:.1} GB")
+        format!("{gib:.1} GiB")
     }
 }
 
 /// 资源卡的字节文案。
 ///
 /// 为什么单独写：进程指标是字节数，卡片空间很小；同一个值在折叠行、三列指标与
-/// 其它界面必须一致。按 1024 进位与 `memory_gib_label` 的 GB 口径保持一致，
-/// 避免同一台机器在“内存”配置行与资源卡显示两种单位。
+/// 其它界面必须一致。按 1024 进位并保留二进制单位缩写，避免与内存的 GiB
+/// 口径混淆（资源卡本身沿用紧凑字节后缀）。
 pub fn metrics_bytes_label(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -1404,7 +1405,7 @@ mod tests {
     fn pending_values_are_formatted_per_field() {
         use taovm_domain::{ClipboardPolicy, ConfigChange, DisplayMode, NetworkMode, SharedFolder};
 
-        assert_eq!(change_value(&ConfigChange::memory_mib(32_768)), "32 GB");
+        assert_eq!(change_value(&ConfigChange::memory_mib(32_768)), "32 GiB");
         assert_eq!(change_value(&ConfigChange::cpu_count(6)), "6 核");
         assert_eq!(change_value(&ConfigChange::disk_gib(128)), "128 GB");
         assert_eq!(
@@ -1831,6 +1832,8 @@ mod tests {
         let stopped = effect_summary(false);
         assert!(stopped.starts_with("已关机："));
         assert!(stopped.contains("保存后即写入当前配置"));
+        // 已关机时“需关机后改”的字段已经可编辑，摘要不能再自相矛盾。
+        assert!(!stopped.contains("需关机后改"));
         // 同一份分组数据：两个状态的不可改项数量一致。
         let immutable = effect_groups()
             .iter()
@@ -1932,9 +1935,10 @@ mod tests {
     /// more precision than the stored integer.
     #[test]
     fn memory_and_time_labels_are_stable() {
-        assert_eq!(memory_gib_label(16_384), "16 GB");
-        assert_eq!(memory_gib_label(12_288), "12 GB");
-        assert_eq!(memory_gib_label(8_192), "8 GB");
+        assert_eq!(memory_gib_label(16_384), "16 GiB");
+        assert_eq!(memory_gib_label(12_288), "12 GiB");
+        assert_eq!(memory_gib_label(8_192), "8 GiB");
+        assert_eq!(memory_gib_label(4096), "4 GiB");
         assert_eq!(
             relative_time(
                 Timestamp::from_millis(1_000),

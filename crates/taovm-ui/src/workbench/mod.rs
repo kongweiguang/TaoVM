@@ -2733,20 +2733,34 @@ pub(crate) fn dialog_width(window_width: Pixels, preferred_max: f32) -> Pixels {
     px((window_width.as_f32() - 96.).clamp(320., preferred_max.max(320.)))
 }
 
-/// About body scroll bound so the footer stays reachable at the minimum window.
+/// About shortcut-list scroll bound so the fixed identity, summary and footer stay
+/// inside the window at 790×600 and 960×700. The header/summary/footer sit outside
+/// the scroll area, so the budget here only covers the shortcut viewport.
 pub(crate) fn about_scroll_height(window_height: Pixels) -> Pixels {
-    px((window_height.as_f32() - 210.).clamp(120., 420.))
+    px((window_height.as_f32() - 350.).clamp(120., 350.))
 }
 
-/// One label/shortcut row in About. The key cap is visual only.
+/// One label/shortcut row in About. The key cap is visual only; rows span the
+/// full viewport width so labels and key caps stay aligned instead of drifting
+/// between wrapped scroll content and the fixed footer.
 fn shortcut_row(cx: &App, label: &'static str, keys: &'static str) -> impl IntoElement {
     h_flex()
+        .w_full()
         .items_center()
         .justify_between()
+        .gap_3()
+        .min_h(px(24.))
         .py_0p5()
-        .child(div().text_size(px(12.)).child(label))
         .child(
             div()
+                .min_w_0()
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
                 .px_1p5()
                 .py_0p5()
                 .rounded(px(4.))
@@ -2927,7 +2941,8 @@ mod tests {
     fn dialogs_fit_the_minimum_window() {
         assert_eq!(dialog_width(px(790.), 470.), px(470.));
         assert_eq!(dialog_width(px(400.), 470.), px(320.));
-        assert_eq!(about_scroll_height(px(600.)), px(390.));
+        assert_eq!(about_scroll_height(px(600.)), px(250.));
+        assert_eq!(about_scroll_height(px(700.)), px(350.));
         assert_eq!(about_scroll_height(px(200.)), px(120.));
     }
 }

@@ -193,7 +193,7 @@ impl DefaultsEditor {
     }
 
     /// Parse and validate the three text fields against the same ranges the
-    /// domain enforces. Memory is stored in MiB but edited in whole GB to match
+    /// domain enforces. Memory is stored in MiB but edited in whole GiB to match
     /// the wizard and config editor.
     pub(super) fn parse(
         &self,
@@ -228,15 +228,15 @@ impl DefaultsEditor {
             UiError::new(
                 "TAOVM_DEFAULTS_MEMORY",
                 "内存需要整数",
-                Some("按整 GB 保存；macOS ARM 至少需要 12 GB"),
+                Some("按整 GiB 保存；macOS ARM 至少需要 12 GiB"),
             )
         })?;
         let max_memory_gb = MachineSpec::MAX_MEMORY_MIB / 1024;
         if !(1..=max_memory_gb).contains(&memory_gb) {
             return Err(UiError::new(
                 "TAOVM_DEFAULTS_MEMORY",
-                format!("内存需要在 1 至 {max_memory_gb} GB 之间"),
-                Some("按整 GB 保存；macOS ARM 至少需要 12 GB"),
+                format!("内存需要在 1 至 {max_memory_gb} GiB 之间"),
+                Some("按整 GiB 保存；macOS ARM 至少需要 12 GiB"),
             ));
         }
 

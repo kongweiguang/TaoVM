@@ -798,7 +798,7 @@ impl Workbench {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(cx.theme().muted_foreground)
-                    .child("创建后可在概览绑定运行环境并完成全新安装；安装到 Ready 后即可启动。"),
+                    .child("创建后可在概览绑定运行环境并完成全新安装；安装就绪后即可启动。"),
             )
             .child(h_flex().gap_2().child(action).child(import));
         if let Some(error) = self.snapshots.action_error.clone() {

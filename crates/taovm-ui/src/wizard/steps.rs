@@ -684,7 +684,7 @@ impl WizardView {
             cx,
             "内存",
             if self.family == GuestFamily::Macos {
-                "macOS ARM 至少 12 GB；分配内存不等于来宾可用内存。"
+                "macOS ARM 至少 12 GiB；分配内存不等于来宾可用内存。"
             } else {
                 "按 256 MiB 步进保存；不会占满宿主。"
             },
@@ -692,7 +692,7 @@ impl WizardView {
                 .items_center()
                 .gap_2()
                 .child(Input::new(&self.memory_gb).small().w(px(110.)))
-                .child(suffix(cx, "GB"))
+                .child(suffix(cx, "GiB"))
                 .into_any_element(),
         );
         let disk = field_block(

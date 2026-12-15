@@ -256,7 +256,7 @@ impl SettingsView {
         defaults_cpu_input.update(cx, |state, cx| {
             state.set_value(defaults_editor.baseline.cpu_count.to_string(), window, cx)
         });
-        let defaults_memory_input = cx.new(|cx| InputState::new(window, cx).placeholder("GB"));
+        let defaults_memory_input = cx.new(|cx| InputState::new(window, cx).placeholder("GiB"));
         defaults_memory_input.update(cx, |state, cx| {
             state.set_value(
                 (defaults_editor.baseline.memory_mib / 1024).to_string(),

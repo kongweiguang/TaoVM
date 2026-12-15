@@ -27,3 +27,8 @@ pub use workbench::Workbench;
 
 /// Product name shared by window titles, title bars and About.
 pub const PRODUCT_NAME: &str = "TaoVM";
+
+/// Durable one-line product description shared by the About dialog and settings.
+/// It deliberately avoids enumerating capabilities so it cannot drift into a
+/// stale implemented/not-ready status list as subsystems change.
+pub const PRODUCT_SUMMARY: &str = "TaoVM 是一个本地优先的虚拟机工作台。";

@@ -180,7 +180,7 @@ impl FieldId {
             Self::Description => "立即生效。最多 512 个字符，不包含控制字符。",
             Self::Guest => "创建后不可修改。系统与架构由建机向导决定；需要其他架构时新建一台。",
             Self::Cpu => "保存后写入期望配置；运行中的改动会进入待生效列表。",
-            Self::Memory => "运行中的改动在下次启动生效。macOS ARM 至少需要 12 GB。",
+            Self::Memory => "运行中的改动在下次启动生效。macOS ARM 至少需要 12 GiB。",
             Self::Disk => "运行中的改动在下次启动生效。这里不会删除或改写现有磁盘。",
             Self::Display => {
                 "运行中的改动在下次启动生效。固定分辨率需在 320×240 至 8192×8192 之间。"
@@ -286,7 +286,7 @@ impl ConfigEditor {
         let name = text_input(window, cx, "虚拟机名称", spec.name.as_str());
         let description = text_input(window, cx, "描述（可选）", &spec.description);
         let cpu = text_input(window, cx, "核", &spec.cpu_count.to_string());
-        let memory_gb = text_input(window, cx, "GB", &(spec.memory_mib / 1024).to_string());
+        let memory_gb = text_input(window, cx, "GiB", &(spec.memory_mib / 1024).to_string());
         let disk_gb = text_input(window, cx, "GB", &spec.disk_gib.to_string());
         let bridge = text_input(
             window,

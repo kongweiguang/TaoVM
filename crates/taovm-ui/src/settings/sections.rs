@@ -204,8 +204,8 @@ impl SettingsView {
                     cx,
                     "内存",
                     &self.defaults_memory_input,
-                    "GB",
-                    "macOS 至少 12 GB",
+                    "GiB",
+                    "macOS 至少 12 GiB",
                     saving,
                 ))
                 .child(defaults_field(
@@ -1460,7 +1460,7 @@ impl SettingsView {
         v_flex()
             .w_full()
             .gap_4()
-            .child(section_heading(cx, "关于", "本地优先的虚拟机工作台。"))
+            .child(section_heading(cx, "关于", crate::PRODUCT_SUMMARY))
             .child(
                 components::card(cx).child(
                     v_flex()
@@ -1489,12 +1489,6 @@ impl SettingsView {
                                         ),
                                 ),
                         )
-                        .child(fact_row_inner(
-                            cx,
-                            "当前可用功能",
-                            "配置与镜像管理、安装与生命周期、文本剪贴板、可选图片剪贴板、本地 CLI/MCP 控制",
-                            "文件剪贴板、文件传输与独立应用窗口尚未就绪；图片剪贴板默认关闭且仅验证平台可声明可用；AI 控制默认关闭。",
-                        ))
                         .child(fact_row_inner(
                             cx,
                             "数据位置",

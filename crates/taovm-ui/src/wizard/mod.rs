@@ -193,7 +193,7 @@ impl WizardView {
         let memory_value = (resolved.memory_mib / 1024).to_string();
         let disk_value = resolved.disk_gib.to_string();
         let cpu = text_input(window, cx, "核", &cpu_value);
-        let memory_gb = text_input(window, cx, "GB", &memory_value);
+        let memory_gb = text_input(window, cx, "GiB", &memory_value);
         let disk_gb = text_input(window, cx, "GB", &disk_value);
         let bridge = text_input(window, cx, "网卡名称", "");
         let network = resolved.network.clone();
