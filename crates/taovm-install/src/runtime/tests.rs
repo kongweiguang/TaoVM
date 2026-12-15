@@ -253,6 +253,238 @@ impl RunTerminalObserver for RecordingObserver {
     }
 }
 
+/// 用通道固定观察者正在执行的窗口，避免依赖线程调度或延长睡眠复现竞态。
+struct BlockingObserver {
+    entered: std::sync::mpsc::Sender<(Uuid, u64)>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl RunTerminalObserver for BlockingObserver {
+    /// 通知测试回调已进入，再等待释放，以检验停止等待的真实先后顺序。
+    fn session_terminated(&self, machine_id: Uuid, generation: u64) {
+        self.entered.send((machine_id, generation)).unwrap();
+        let _ = self.release.lock().unwrap().recv();
+    }
+}
+
+/// 合成终态只描述进程事实，不依赖真实设备或系统进程。
+fn observer_test_exit(reason: RunExitReason) -> RunExit {
+    let success = matches!(
+        reason,
+        RunExitReason::GuestShutdown | RunExitReason::UserStop
+    );
+    RunExit {
+        code: Some(if success { 0 } else { 1 }),
+        success,
+        terminated: false,
+        reason,
+        waited_ms: 0,
+        reclaimed: true,
+    }
+}
+
+/// 已发布终态不能让停止等待越过仍在执行的观察者；正常退出、停止、崩溃、
+/// 启动失败与未确认回收都保留原事实，重复终态也不能提前结束第一次回调。
+#[test]
+fn terminal_wait_waits_for_observer_completion() {
+    for terminal in [
+        RunState::Exited(observer_test_exit(RunExitReason::GuestShutdown)),
+        RunState::Exited(observer_test_exit(RunExitReason::UserStop)),
+        RunState::Exited(observer_test_exit(RunExitReason::EngineCrash)),
+        RunState::Exited(observer_test_exit(RunExitReason::LaunchFailed)),
+        RunState::Unverified,
+    ] {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let observer = Arc::new(BlockingObserver {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let session =
+            RunSession::prepare(Uuid::nil(), 9, Duration::ZERO, Some(observer), Vec::new());
+        let finishing = {
+            let session = Arc::clone(&session);
+            let terminal = terminal.clone();
+            std::thread::spawn(move || session.finish(terminal))
+        };
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (Uuid::nil(), 9)
+        );
+        assert_eq!(session.current_state(), terminal);
+        let waited_for_callback = matches!(
+            session.wait_terminal(Duration::ZERO),
+            TerminalWait::TimedOut
+        );
+        session.finish(RunState::Unverified);
+        let still_waiting = matches!(
+            session.wait_terminal(Duration::ZERO),
+            TerminalWait::TimedOut
+        );
+        let unchanged = session.current_state() == terminal;
+        release_tx.send(()).unwrap();
+        finishing.join().unwrap();
+        assert!(
+            waited_for_callback && still_waiting,
+            "terminal wait returned before observer completed"
+        );
+        assert!(
+            unchanged,
+            "a duplicate terminal must not overwrite the first"
+        );
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "observer must run exactly once"
+        );
+        match terminal {
+            RunState::Exited(expected) => match session.wait_terminal(Duration::ZERO) {
+                TerminalWait::Exited(actual) => assert_eq!(actual, expected),
+                _ => panic!("expected confirmed exit"),
+            },
+            RunState::Unverified => assert!(matches!(
+                session.wait_terminal(Duration::ZERO),
+                TerminalWait::Unverified
+            )),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// 停止先后两条路径都须等待回调；等待期间旧会话被观测移除并换代时，
+/// 旧停止操作不能把新会话从表里删掉。
+#[test]
+fn stop_waits_for_observer_and_preserves_replacement_session() {
+    for terminal_first in [false, true] {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let session = RunSession::prepare(
+            Uuid::nil(),
+            9,
+            Duration::ZERO,
+            Some(Arc::new(BlockingObserver {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            })),
+            Vec::new(),
+        );
+        session.set_state(RunState::Running);
+        let engine = Arc::new(RuntimeEngine::new(PathBuf::new()));
+        engine
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(Uuid::nil(), Arc::clone(&session));
+        let finish = |session: &Arc<RunSession>| {
+            let session = Arc::clone(session);
+            std::thread::spawn(move || {
+                session.finish(RunState::Exited(observer_test_exit(
+                    RunExitReason::UserStop,
+                )))
+            })
+        };
+        let first_finish = terminal_first.then(|| finish(&session));
+        if terminal_first {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let stopping = {
+            let engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                stopped_tx.send(engine.stop(Uuid::nil(), 9)).unwrap();
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let finishing = if let Some(finishing) = first_finish {
+            finishing
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.stop_requested() {
+                assert!(Instant::now() < deadline, "stop was not requested");
+                std::thread::yield_now();
+            }
+            let finishing = finish(&session);
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            finishing
+        };
+        let early = stopped_rx.recv_timeout(Duration::from_millis(100));
+        let returned_early = early.is_ok();
+        let replacement = if terminal_first {
+            None
+        } else {
+            assert!(matches!(
+                engine.observe(Uuid::nil(), Some(9)).unwrap().state,
+                RunState::Exited(_)
+            ));
+            let replacement =
+                RunSession::prepare(Uuid::nil(), 10, Duration::ZERO, None, Vec::new());
+            engine
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(Uuid::nil(), Arc::clone(&replacement));
+            Some(replacement)
+        };
+        release_tx.send(()).unwrap();
+        finishing.join().unwrap();
+        let stopped = match early {
+            Ok(result) => result,
+            Err(_) => stopped_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        };
+        stopping.join().unwrap();
+        assert!(!returned_early, "stop returned before observer completed");
+        assert!(stopped.unwrap().reclaimed);
+        assert!(entered_rx.try_recv().is_err());
+        if let Some(replacement) = replacement {
+            assert!(Arc::ptr_eq(
+                &engine.session_opt(Uuid::nil()).unwrap(),
+                &replacement
+            ));
+        } else {
+            assert!(engine.session_opt(Uuid::nil()).is_none());
+        }
+    }
+}
+
+/// 观察者 panic 被隔离后仍须唤醒停止等待，不能丢失已确认退出。
+#[test]
+fn observer_panic_still_completes_terminal_wait() {
+    struct PanicObserver;
+    impl RunTerminalObserver for PanicObserver {
+        /// 注入回调异常，验证监督线程仍能结算终态。
+        fn session_terminated(&self, _: Uuid, _: u64) {
+            panic!("observer fixture panic");
+        }
+    }
+    let session = RunSession::prepare(
+        Uuid::nil(),
+        9,
+        Duration::ZERO,
+        Some(Arc::new(PanicObserver)),
+        Vec::new(),
+    );
+    session.finish(RunState::Exited(observer_test_exit(
+        RunExitReason::GuestShutdown,
+    )));
+    assert!(matches!(
+        session.wait_terminal(Duration::ZERO),
+        TerminalWait::Exited(_)
+    ));
+}
+
+/// 未确认回收仍须返回原有错误并丢弃旧句柄，不能因等待观察者变成成功退出。
+#[test]
+fn unverified_stop_keeps_its_error_and_forgets_old_session() {
+    let engine = RuntimeEngine::new(PathBuf::new());
+    let session = RunSession::prepare(Uuid::nil(), 9, Duration::ZERO, None, Vec::new());
+    session.finish(RunState::Unverified);
+    engine.sessions.lock().unwrap().insert(Uuid::nil(), session);
+    let error = engine.stop(Uuid::nil(), 9).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ProcessTimeout);
+    assert!(engine.session_opt(Uuid::nil()).is_none());
+}
+
 /// 来宾自己跑崩（没有任何用户动作）：终态通知必须先于任何观察发生。
 ///
 /// 为什么必须测这条：授权废止不能等界面刷新或重开。监督线程是唯一能在崩溃瞬间
@@ -949,8 +1181,8 @@ fn preflight_is_read_only_and_reports_verifiable_evidence() {
     fixture.cleanup();
 }
 
-/// 计划里出现安装器槽位时必须拒绝：正常运行不能重新进入安装器。
-/// 同时证明 installer 未退役并不妨碍正常运行（不要求退役、也不使用它）。
+/// 计划里出现安装器槽位时必须拒绝并通知本代次终态；installer 未退役不应
+/// 阻碍正常运行，且失败不得包装成成功或产生重复通知。
 #[test]
 fn a_plan_that_reuses_the_installer_is_rejected_before_spawn() {
     let fixture = ready_fixture("run-installer");
@@ -990,9 +1222,15 @@ fn a_plan_that_reuses_the_installer_is_rejected_before_spawn() {
                 ),
             })
         })));
+    let observer = Arc::new(RecordingObserver::default());
+    engine.set_terminal_observer(observer.clone());
     let failure = engine
         .start(&request(&fixture, 1), InstallCancelToken::new())
         .expect_err("installer argv");
+    assert_eq!(
+        *observer.events.lock().unwrap(),
+        vec![(fixture.machine_id, 1)]
+    );
     assert_eq!(failure.error.code(), ErrorCode::PathEscape);
     assert!(!failure.may_have_started);
     assert_eq!(
@@ -1006,7 +1244,7 @@ fn a_plan_that_reuses_the_installer_is_rejected_before_spawn() {
     fixture.cleanup();
 }
 
-/// 计划阶段取消（用户/上层取消）不能创建进程，且要留下可对账的退出记录。
+/// 计划阶段取消不能创建进程，须保留取消错误与可对账记录，并通知本代次一次。
 #[test]
 fn cancelled_boot_plan_starts_nothing_and_records_the_failure() {
     let fixture = ready_fixture("run-cancel");
@@ -1027,15 +1265,44 @@ fn cancelled_boot_plan_starts_nothing_and_records_the_failure() {
                 ),
             })
         })));
+    let observer = Arc::new(RecordingObserver::default());
+    engine.set_terminal_observer(observer.clone());
     let failure = engine
         .start(&request(&fixture, 1), InstallCancelToken::new())
         .expect_err("cancelled plan");
+    assert_eq!(
+        *observer.events.lock().unwrap(),
+        vec![(fixture.machine_id, 1)]
+    );
     assert_eq!(failure.error.code(), ErrorCode::Cancelled);
     assert!(!failure.may_have_started);
     assert_eq!(spawns.load(Ordering::SeqCst), 0);
     let stored = engine.session_record(fixture.machine_id).unwrap().unwrap();
     assert_eq!(stored.phase, RunSessionPhase::Exited);
     assert_eq!(stored.exit_reason, Some(RunExitReason::LaunchFailed));
+    assert!(!engine.active_session(fixture.machine_id));
+    fixture.cleanup();
+}
+
+/// 真实取消令牌在启动阶段被读取后，已创建的会话仍要通知一次；不能把取消
+/// 包装成成功，也不能留下活动会话或启动真实进程。
+#[test]
+fn cancelled_token_notifies_the_created_session_once() {
+    let fixture = ready_fixture("run-terminal-cancel-token");
+    let engine = engine(&fixture);
+    let observer = Arc::new(RecordingObserver::default());
+    engine.set_terminal_observer(observer.clone());
+    let cancel = InstallCancelToken::new();
+    cancel.cancel();
+    let failure = engine
+        .start(&request(&fixture, 4), cancel)
+        .expect_err("cancelled launch");
+    assert_eq!(failure.error.code(), ErrorCode::Cancelled);
+    assert!(!failure.may_have_started);
+    assert_eq!(
+        *observer.events.lock().unwrap(),
+        vec![(fixture.machine_id, 4)]
+    );
     assert!(!engine.active_session(fixture.machine_id));
     fixture.cleanup();
 }

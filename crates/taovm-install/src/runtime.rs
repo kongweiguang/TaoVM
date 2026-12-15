@@ -468,7 +468,7 @@ pub enum ControlHandle {
 /// 翻译成 `RunSessionAuthority::terminate` 与关闭监听是装配层的事。
 ///
 /// 调用约束：在监督线程里同步调用，每次会话只通知一次；实现必须短、不得阻塞、
-/// 不得 panic 传播，否则会影响会话的终态写回。
+/// 不得同步等待同一会话的停止结果，也不得 panic 传播，否则会影响会话收尾。
 pub trait RunTerminalObserver: Send + Sync {
     /// 会话到达终态（`Exited`/`Unverified`）；`generation` 是该会话绑定的代次。
     fn session_terminated(&self, machine_id: Uuid, generation: u64);
@@ -1093,37 +1093,29 @@ impl RuntimeEngine {
         }
     }
 
-    /// 停止一台运行中的机器，返回真实退出事实。
+    /// 停止会话并等待真实退出事实及观察者完成；已发布终态也不能绕过通知。
     pub fn stop(&self, machine_id: Uuid, generation: u64) -> Result<RunExit> {
         let session = self.session(machine_id)?;
         session.ensure_generation(generation)?;
         let status = session.current_state();
-        if let RunState::Exited(exit) = status {
-            self.forget(machine_id);
-            return Ok(exit);
+        if !matches!(status, RunState::Exited(_) | RunState::Unverified) {
+            session.request_stop();
         }
-        if status == RunState::Unverified {
-            // 监督线程已结束但没拿到回收事实；不能返回假的退出。丢掉内存会话，
-            // 让下一次启动/观测回到许可 + 进程身份：进程仍存活时会被拒绝。
-            self.forget(machine_id);
-            return Err(stop_unconfirmed());
-        }
-        session.request_stop();
         match session.wait_terminal(STOP_TIMEOUT) {
             TerminalWait::Exited(exit) => {
                 // 退出事实已写回磁盘；丢掉内存会话，下一次启动才会看到“已结束”而不是
                 // 被自己的旧会话挡住。观察仍可从许可文件得到同一退出记录。
-                self.forget(machine_id);
+                self.forget_session(machine_id, &session);
                 Ok(exit)
             }
             TerminalWait::Unverified => {
-                self.forget(machine_id);
+                self.forget_session(machine_id, &session);
                 Err(stop_unconfirmed())
             }
             TerminalWait::TimedOut => Err(blocked(
                 ErrorCode::ProcessTimeout,
                 format!(
-                    "已请求停止，但 {} 秒内没有回收到进程退出事实",
+                    "已请求停止，但 {} 秒内未完成退出确认与会话收尾",
                     STOP_TIMEOUT.as_secs()
                 ),
                 "先刷新状态确认；不要按 PID 结束进程，也不要把未确认当作已关机",
@@ -1998,6 +1990,20 @@ impl RuntimeEngine {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&machine_id);
+    }
+
+    /// 等待期间旧会话可能已被观察移除并换代；只移除原句柄，不能误删新会话。
+    fn forget_session(&self, machine_id: Uuid, expected: &Arc<RunSession>) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if sessions
+            .get(&machine_id)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            sessions.remove(&machine_id);
+        }
     }
 }
 
@@ -2976,8 +2982,12 @@ pub struct RunSession {
     control: Mutex<SessionControl>,
     state: Mutex<RunState>,
     work: Condvar,
+    /// 只与状态锁配对，避免监督循环与停止等待在不同锁上共用条件变量。
+    terminal_changed: Condvar,
     started_at: Instant,
     finished: AtomicBool,
+    /// 在状态锁保护下发布；停止返回前必须等待观察者调用结束。
+    terminal_observer_finished: AtomicBool,
     /// 本次启动写进 argv 的回环转发规则。报告只能引用它，不能拿当前配置反推。
     forwards: Vec<LoopbackForward>,
     /// 礼貌关机宽限；由引擎配置（测试可缩短），不改变停止顺序。
@@ -2989,8 +2999,8 @@ pub struct RunSession {
 }
 
 impl RunSession {
-    /// 新建尚未启动的会话；pid 与状态由监督线程填写，同时注册只唤醒自身
-    /// 条件变量、不访问 QMP 的 ConsoleHub 唤醒钩子。
+    /// 新建尚未启动的会话；终态等待与控制队列分用条件变量，ConsoleHub
+    /// 钩子只唤醒自身且不访问 QMP，避免新增锁序和第二条控制路径。
     fn prepare(
         machine_id: Uuid,
         generation: u64,
@@ -3011,8 +3021,10 @@ impl RunSession {
             }),
             state: Mutex::new(RunState::Starting),
             work: Condvar::new(),
+            terminal_changed: Condvar::new(),
             started_at: Instant::now(),
             finished: AtomicBool::new(false),
+            terminal_observer_finished: AtomicBool::new(false),
             forwards,
             stop_grace,
             terminal_observer,
@@ -3077,7 +3089,8 @@ impl RunSession {
         self.work.notify_all();
     }
 
-    /// 记录终态；只写一次，避免退出后被控制命令改写。
+    /// 只接受首次终态；先发布 finished，再在状态锁外通知观察者，最后唤醒
+    /// 停止等待，防止调用方在授权和通道尚未收尾时继续执行。
     ///
     /// 终态同时是“授权必须结束”的事实，因此这里在锁外通知一次观察者：
     /// - 锁外调用：观察者会去取授权/通道的锁，不能与状态锁嵌套；
@@ -3088,13 +3101,24 @@ impl RunSession {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if self.finished.load(Ordering::SeqCst) {
+            return;
+        }
         *state = exit;
         self.finished.store(true, Ordering::SeqCst);
         drop(state);
         // 通过与 wait_for_work 相同的 control 锁通知：避免终态写入落在
-        // “谓词检查→wait_timeout”之间时丢失唤醒，同时仍唤醒 wait_terminal。
+        // “谓词检查→wait_timeout”之间时丢失唤醒。
         self.wake_supervisor();
         self.notify_terminated();
+        // 同一状态锁串联谓词检查与完成通知，避免等待者错过最后一次唤醒。
+        let _state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.terminal_observer_finished
+            .store(true, Ordering::SeqCst);
+        self.terminal_changed.notify_all();
     }
 
     /// 通知终态观察者（最多一次）。
@@ -3160,8 +3184,8 @@ impl RunSession {
             .stop_requested
     }
 
-    /// 阻塞等待终态。`Unverified` 是“监督线程已结束但没有回收事实”，与超时
-    /// 分开：它已经把会话置为未确认，不能当成“还在等”或“已停止”。
+    /// 等待终态及观察者完成，且始终受调用方超时约束；`Unverified` 是没有
+    /// 回收事实，不能当成“已停止”，也不能与等待超时混为一谈。
     fn wait_terminal(&self, timeout: Duration) -> TerminalWait {
         let deadline = Instant::now() + timeout;
         let mut state = self
@@ -3169,17 +3193,19 @@ impl RunSession {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         loop {
-            match &*state {
-                RunState::Exited(exit) => return TerminalWait::Exited(exit.clone()),
-                RunState::Unverified => return TerminalWait::Unverified,
-                _ => {}
+            if self.terminal_observer_finished.load(Ordering::SeqCst) {
+                match &*state {
+                    RunState::Exited(exit) => return TerminalWait::Exited(exit.clone()),
+                    RunState::Unverified => return TerminalWait::Unverified,
+                    _ => {}
+                }
             }
             let now = Instant::now();
             if now >= deadline {
                 return TerminalWait::TimedOut;
             }
             let (next, _) = self
-                .work
+                .terminal_changed
                 .wait_timeout(state, deadline - now)
                 .unwrap_or_else(|poison| poison.into_inner());
             state = next;
