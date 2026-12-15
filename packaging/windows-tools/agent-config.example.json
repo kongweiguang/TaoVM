@@ -1,0 +1,36 @@
+{
+  "peer": "127.0.0.1:54321",
+  "peer_transport": "loopback",
+  "machine_uuid": "00000000-0000-4000-8000-000000000000",
+  "heartbeat_interval_ms": 5000,
+  "heartbeat_timeout_ms": 15000,
+  "heartbeat_count": 0,
+  "idle_ms": 0,
+  "reconnect_attempts": 3,
+  "transfer": {
+    "staging_root": "__TAOVM_DATA_ROOT__/staging",
+    "text_sync": {
+      "adapter": "system",
+      "direction": "both"
+    }
+  },
+  "exec": {
+    "allowed_programs": [
+      "whoami",
+      "hostname"
+    ],
+    "allow_shell_interpreters": false
+  },
+  "store": {
+    "kind": "platform"
+  },
+  "agent": {
+    "max_attempts": 12,
+    "retry_window_ms": 30000,
+    "slow_retry_ms": 30000,
+    "approval_poll_ms": 1000,
+    "approval_poll_max_ms": 5000,
+    "backoff_ms": 200,
+    "poll_ms": 250
+  }
+}

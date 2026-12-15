@@ -2,9 +2,10 @@
 
 # TaoVM Windows x64 本地分发（P21）
 
-本目录提供 Windows x64 的**离线**打包、校验、用户级并排安装、回退与卸载流程。
-它只分发宿主程序（`taovm-desktop.exe`、`taovm-cli.exe`、`taovm-mcp.exe`）和安装
-脚本，**不包含**运行时、固件、IPSW、虚拟磁盘、镜像或任何凭据。
+本目录提供 Windows x64 宿主程序的**离线**打包、校验、用户级并排安装、回退与
+卸载流程。它只分发宿主程序（`taovm-desktop.exe`、`taovm-cli.exe`、`taovm-mcp.exe`）
+和安装脚本，**不包含**运行时、固件、IPSW、虚拟磁盘、镜像或任何凭据；Windows
+来宾 Tools 的用户级安装包归 `packaging/windows-tools/`，不在本目录。
 
 ## 产物
 
@@ -141,5 +142,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\tests\life
 - 自动更新、增量更新、安装时联网。
 - 运行时、固件、IPSW、虚拟磁盘或任何凭据。Linux 来宾只读 Tools 介质由
   `packaging/linux/` 与 `cargo xtask linux-media` 另行制作/校验；`taovm-tools`
-  macOS 来宾安装包见 `packaging/macos/`。
+  macOS 来宾安装包见 `packaging/macos/`；Windows 来宾 Tools 用户级安装包见
+  `packaging/windows-tools/`（只含来宾 `taovm-tools.exe`，本目录不包含）。
 - 删除用户数据。

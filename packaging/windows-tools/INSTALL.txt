@@ -1,0 +1,93 @@
+@author kongweiguang
+
+TaoVM Tools Windows x64 用户级安装包（P12/P20 本地开发版，未签名）
+================================================================
+
+本包只包含固定二进制 taovm-tools.exe、本说明、一份非秘密示例配置与用户级
+安装/校验/启动/卸载脚本。不含任何密钥、配对码、运行秘密、用户数据、日志、
+运行时、固件或虚拟机磁盘；不联网、不需要管理员权限、不写注册表、不建计划
+任务、不自动执行配对或启动。
+
+包内固定文件
+------------
+
+- payload/bin/taovm-tools.exe
+- payload/share/INSTALL.txt（本说明）
+- payload/share/agent-config.example.json（非秘密示例配置）
+- tools/TaoVmToolsPackage.psm1
+- tools/install-user.ps1
+- tools/start-tools.ps1
+- tools/uninstall-user.ps1
+- tools/verify-package.ps1
+- manifest.json 与 SHA256SUMS
+
+使用（解包后）在普通 PowerShell 中运行，不需要管理员：
+
+1. 校验包（未签名开发版必须显式接受未签名状态）：
+
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\verify-package.ps1 `
+       -Package <包目录或 .zip> -AllowUnsigned
+
+2. 安装到当前用户前缀（默认 %LOCALAPPDATA%\Programs\TaoVM Tools）：
+
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-user.ps1 `
+       -Package <包目录或 .zip> -AllowUnsigned
+
+   可自定义 -Root 与 -DataRoot（支持中文和空格路径）。程序文件与数据/身份
+   目录必须互不包含；身份仍由 taovm-secure-store 的 Windows DPAPI 槽位保存。
+   安装不会创建或修改数据/身份目录，也不会启动程序。
+
+3. 可选登录自启动（只有用户显式加 -LaunchAtLogin 才会生成）：
+
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-user.ps1 `
+       -Package <包目录或 .zip> -Root <安装根> -AllowUnsigned -LaunchAtLogin
+
+   启动项是当前用户 Startup 文件夹下的 “TaoVM Tools.lnk”，只引用安装后的
+   taovm-tools.exe、安装后的非秘密配置 config\agent.json、日志重定向与
+   --agent 参数；不含配对码、运行秘密或密钥。自动化测试必须用 -StartupDir
+   指向临时模拟目录，绝不修改真实启动项或用户目录。
+
+   （自定义启动目录安装后卸载时需要再次传入相同 -StartupDir；未传则拒绝卸载
+   并保留快捷方式/程序/状态，需显式传入后重新运行。）
+
+4. 手动启动（安装器不会自动启动）：
+
+   交互式首次配对（在终端里无回显输入一次性配对码）：
+       powershell -NoProfile -ExecutionPolicy Bypass -File tools\start-tools.ps1 -Root <安装根>
+
+   后台入口（只用已持久化 DPAPI 运行凭据，不读配对码，不创建身份）：
+       powershell -NoProfile -ExecutionPolicy Bypass -File tools\start-tools.ps1 -Root <安装根> -Agent -LogPath <日志文件>
+
+   未配对时后台入口输出 agent_pairing_required（code=guest_identity_missing，
+   退出码 3），不连接宿主、不创建身份。配置只从 stdin 读取，不进入命令行；
+   日志只包含工具的结构化事件，不含配对码/运行秘密/密钥。
+
+5. 卸载（保留用户数据与身份）：
+
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\uninstall-user.ps1 `
+       -Root <安装根> [-StartupDir <安装时相同的自定义启动目录>]
+
+   卸载只删除固定程序文件白名单，以及能证明归属且未修改的生成配置（state
+   记录 owned=true、source=example、配置/示例模板摘要一致且模板重算一致）；
+   无法证明时保留配置并在输出说明原因。登录快捷方式只允许清理系统实际 Startup
+   目录或本次显式传入的 -StartupDir 下、且 state 启用/摘要/完整命令结构都匹配的
+   本安装产物；自定义 Startup 目录必须在卸载时再次明确传入，state 指向其他
+   任意路径时整体预检失败不删任何东西。不读取、不删除数据/身份根中的 DPAPI 身份
+   与配对记录，也不删除用户修改过的配置、logs 下的日志或安装根内未知文件。
+   state 被篡改增删路径表也不会扩大卸载删除范围；任何路径链出现重解析点
+   （junction/符号链接）时卸载整体预检失败、不删任何文件。
+
+安全边界
+--------
+
+- 未签名状态固定为 unsigned（no-signing-certificate）；校验只证明内容与清单
+  一致，不证明发布者身份。本阶段禁止签名或发布。
+- 安装先冻结并校验整包快照，再在互斥体内完成路径隔离/重解析点/现有状态/配置/
+  启动项预检与备份事务；失败回滚旧程序/配置/state/启动项，不留首次安装半成品。
+- 配置递归拒绝秘密字段与所有未知嵌套字段（包括 files.roots 元素），store 必须
+  是 platform/DPAPI。
+- 示例配置仅含非秘密字段；Windows 受信命令只列 whoami 与 hostname，禁止 shell
+  解释器，且执行器空参数安全约束依赖独立执行器安全任务，本安装包不把 exec
+  作为可用前提。
+- 本包不读取真实身份、不执行真实配对；真实 Windows 11 来宾内的配对与登录
+  自启动验收需要可用来宾系统，当前未完成。
