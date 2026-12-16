@@ -16,10 +16,10 @@ use crate::window_images::WindowImages;
 use crate::workbench::disabled_menu_item;
 use crate::workbench::drop::{self, GuestDropUi};
 use ::gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, ExternalPaths, FocusHandle, Focusable,
-    ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels,
-    Render, RenderImage, ScrollDelta, SharedString, Styled as _, StyledImage as _, Subscription,
-    Task, Window, div, img, point, px, size,
+    AnyElement, App, AppContext as _, Bounds, Context, DevicePixels, ExternalPaths, FocusHandle,
+    Focusable, ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    Pixels, Point, Render, RenderImage, ScrollDelta, SharedString, Size, Styled as _,
+    StyledImage as _, Subscription, Task, Window, div, img, point, px, size,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -40,7 +40,8 @@ use std::{
 };
 use taovm_application::{
     ConsoleControl, ConsoleErrorInfo, ConsoleFrame, ConsoleModifier, ConsoleNamedKey,
-    ConsolePointerButton, ConsoleSessionStatus, ConsoleStrokeKey, ServiceError, WorkbenchBackend,
+    ConsolePointerButton, ConsoleSessionStatus, ConsoleStrokeKey, ServiceError, ServiceErrorCode,
+    WorkbenchBackend,
 };
 use taovm_domain::MachineId;
 
@@ -257,6 +258,71 @@ fn is_frame_mismatch_rejection(error: &ServiceError) -> bool {
         && error.message().starts_with("input_frame_mismatch:")
 }
 
+/// 仅识别写出前的几何拒绝。回执与会话快照使用同一个子码和错误正文。
+fn is_unsent_outside_guest_area(code: &str, detail: &str) -> bool {
+    code == "pointer_outside_guest_area"
+        && detail.starts_with("input outside_guest_area (sent=false):")
+}
+
+/// 缩放竞态下的黑边拒绝可直接丢弃，其他控制失败仍显示在页脚。
+fn control_error_for_footer(error: &ServiceError) -> Option<ConsoleErrorInfo> {
+    if error.code() == ServiceErrorCode::ConsoleInputRejected
+        && error
+            .message()
+            .split_once(": ")
+            .is_some_and(|(code, detail)| is_unsent_outside_guest_area(code, detail))
+    {
+        return None;
+    }
+    Some(ConsoleErrorInfo {
+        code: error.wire_code().to_owned(),
+        message: error.message().to_owned(),
+        ambiguous: false,
+    })
+}
+
+struct ViewportHit {
+    point: (f64, f64),
+    viewport: (f64, f64),
+}
+
+/// 用绘制时的 Contain 矩形判定命中。回传整个画布的设备像素坐标和尺寸，
+/// 由后端按原有规则完成来宾像素和 QMP 绝对轴换算。
+fn project_viewport_point(
+    canvas: Bounds<Pixels>,
+    frame_size: Size<DevicePixels>,
+    position: Point<Pixels>,
+    device_scale: f32,
+) -> Option<ViewportHit> {
+    let width = canvas.size.width.as_f32();
+    let height = canvas.size.height.as_f32();
+    if width <= 0.0
+        || height <= 0.0
+        || u32::from(frame_size.width) == 0
+        || u32::from(frame_size.height) == 0
+    {
+        return None;
+    }
+    let guest = ObjectFit::Contain.get_bounds(canvas, frame_size);
+    let end = guest.bottom_right();
+    if !(position.x >= guest.origin.x
+        && position.x < end.x
+        && position.y >= guest.origin.y
+        && position.y < end.y)
+    {
+        return None;
+    }
+
+    let scale = f64::from(device_scale);
+    let viewport = (f64::from(width) * scale, f64::from(height) * scale);
+    let x = f64::from(position.x.as_f32() - canvas.origin.x.as_f32()) * scale;
+    let y = f64::from(position.y.as_f32() - canvas.origin.y.as_f32()) * scale;
+    (x >= 0.0 && x < viewport.0 && y >= 0.0 && y < viewport.1).then_some(ViewportHit {
+        point: (x, y),
+        viewport,
+    })
+}
+
 /// 独立桌面观察窗口。
 pub struct DesktopView {
     backend: Arc<dyn WorkbenchBackend>,
@@ -273,7 +339,6 @@ pub struct DesktopView {
     notice_generation: u64,
     /// Canvas 的实际 prepaint 边界，用于把窗口坐标换成视口坐标。
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    viewport: Option<(f64, f64)>,
     last_viewport_sent: Option<(f64, f64)>,
     input_busy: bool,
     input: LocalInputQueue,
@@ -345,7 +410,6 @@ impl DesktopView {
             notice: None,
             notice_generation: 0,
             canvas_bounds,
-            viewport: None,
             last_viewport_sent: None,
             input_busy: false,
             input: LocalInputQueue::new(),
@@ -437,7 +501,7 @@ impl DesktopView {
         .detach();
     }
 
-    /// 切换会话时清除旧输入，并向新会话同步当前画布焦点。
+    /// 切换会话时清除旧输入并同步画布焦点。状态刷新也过滤未写出的黑边拒绝。
     fn apply_status(&mut self, result: Result<ConsoleSessionStatus, ServiceError>) {
         match result {
             Ok(mut status) => {
@@ -461,7 +525,14 @@ impl DesktopView {
                     self.input.rebind_session();
                     status.frame = None;
                 }
-                self.error = status.last_error.clone();
+                self.error = status
+                    .last_error
+                    .as_ref()
+                    .filter(|error| {
+                        error.ambiguous
+                            || !is_unsent_outside_guest_area(&error.code, &error.message)
+                    })
+                    .cloned();
                 self.status = status;
             }
             Err(error) => {
@@ -657,7 +728,7 @@ impl DesktopView {
     /// 串行提交控制命令；一次只允许一个在途，完成后再取下一条。
     ///
     /// 先传递画布焦点，再发送与当前帧绑定的输入。释放后的新输入等待新帧，
-    /// 遇到未写出的旧帧拒绝也按原顺序等待下一帧。
+    /// 遇到未写出的旧帧拒绝也按原顺序等待下一帧。黑边拒绝直接丢弃。
     fn flush_input(&mut self, cx: &mut Context<Self>) {
         if self.input_busy {
             return;
@@ -719,12 +790,8 @@ impl DesktopView {
                                     retry_epoch,
                                     bound_frame.expect("frame bound"),
                                 );
-                            } else {
-                                this.error = Some(ConsoleErrorInfo {
-                                    code: error.wire_code().to_owned(),
-                                    message: error.message().to_owned(),
-                                    ambiguous: false,
-                                });
+                            } else if let Some(error) = control_error_for_footer(&error) {
+                                this.error = Some(error);
                             }
                         }
                     }
@@ -754,33 +821,19 @@ impl DesktopView {
         cx.notify();
     }
 
-    /// 把窗口坐标换算成相对 Canvas 的设备像素；越界返回 `None`。
-    fn viewport_point(
-        &mut self,
-        window: &Window,
-        position: ::gpui::Point<Pixels>,
-    ) -> Option<(f64, f64)> {
-        let bounds = self.canvas_bounds.get();
-        let width = bounds.size.width.as_f32();
-        let height = bounds.size.height.as_f32();
-        if width <= 0. || height <= 0. {
-            return None;
-        }
-        let scale = f64::from(window.scale_factor());
-        let x = f64::from(position.x.as_f32() - bounds.origin.x.as_f32()) * scale;
-        let y = f64::from(position.y.as_f32() - bounds.origin.y.as_f32()) * scale;
-        if x < 0. || y < 0. || x >= f64::from(width) * scale || y >= f64::from(height) * scale {
-            return None;
-        }
-        self.viewport = Some((f64::from(width) * scale, f64::from(height) * scale));
-        Some((x, y))
+    /// 用当前显示槽中的真实图像尺寸命中画面，避免状态回执中的帧尺寸替代画面。
+    fn viewport_point(&self, window: &Window, position: Point<Pixels>) -> Option<ViewportHit> {
+        let image_size = self.images.get(&())?.size(0);
+        project_viewport_point(
+            self.canvas_bounds.get(),
+            image_size,
+            position,
+            window.scale_factor(),
+        )
     }
 
     /// 视口变化时先发一次 SetViewport，再发指针；两者在同一串行队列中。
-    fn ensure_viewport(&mut self, cx: &mut Context<Self>) {
-        let Some(viewport) = self.viewport else {
-            return;
-        };
+    fn ensure_viewport(&mut self, viewport: (f64, f64), cx: &mut Context<Self>) {
         if self.last_viewport_sent == Some(viewport) {
             return;
         }
@@ -803,34 +856,44 @@ impl DesktopView {
         }
     }
 
-    /// 点击时同步画布焦点，有可用帧时再换算来宾坐标。
+    /// 先检查来宾画面命中，再同步焦点与 AI 接管。留白点击保持现有输入状态。
     fn on_mouse_down(
         &mut self,
         event: &::gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let hit = if self.images.has_frame() && self.frame_seq != 0 {
+            let Some(hit) = self.viewport_point(window, event.position) else {
+                // 画布的 track_focus 也有默认点击聚焦行为。
+                window.prevent_default();
+                return;
+            };
+            Some(hit)
+        } else {
+            None
+        };
         window.focus(&self.focus_handle, cx);
         if !self.sync_canvas_focus(window, cx) {
             return;
         }
-        if !self.images.has_frame() || self.frame_seq == 0 {
+        let Some(ViewportHit {
+            point: (x, y),
+            viewport,
+        }) = hit
+        else {
             self.show_notice("还没有可用画面；等待 QMP 单帧后再操作", cx);
             return;
-        }
+        };
         if !self.status.absolute_pointer {
             self.show_notice("当前会话尚无绝对指针，画布聚焦后可用键盘", cx);
             return;
         }
-        // 用户动手 = 立即接管：必须在计算坐标前就发出，避免把旧缩放下的坐标带上去。
-        self.take_over_if_ai_writes(cx);
-        let Some((x, y)) = self.viewport_point(window, event.position) else {
-            return;
-        };
         let Some(button) = pointer_button(event.button) else {
             return;
         };
-        self.ensure_viewport(cx);
+        self.take_over_if_ai_writes(cx);
+        self.ensure_viewport(viewport, cx);
         self.queue_control(
             ConsoleControl::PointerPress {
                 frame_seq: self.frame_seq,
@@ -854,27 +917,28 @@ impl DesktopView {
         self.queue_control(ConsoleControl::PointerRelease { button }, cx);
     }
 
-    /// 画布聚焦且当前会话有绝对指针时，合并位置更新。
+    /// 仅合并画面内的移动。拖入黑边后仍走原有抬起事件释放来宾按钮。
     fn on_mouse_move(
         &mut self,
         event: &::gpui::MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sync_canvas_focus(window, cx)
-            || !self.images.has_frame()
-            || !self.status.absolute_pointer
-        {
+        let Some(ViewportHit {
+            point: (x, y),
+            viewport,
+        }) = self.viewport_point(window, event.position)
+        else {
+            return;
+        };
+        if !self.sync_canvas_focus(window, cx) || !self.status.absolute_pointer {
             return;
         }
-        // AI 正在写时指针归 AI：掠过的移动既不改画面也不夺权（后端也同样忽略）。
+        // AI 持有写入权时，只处理用户主动点击或按键发起的接管。
         if self.status.ai_authority {
             return;
         }
-        let Some((x, y)) = self.viewport_point(window, event.position) else {
-            return;
-        };
-        self.ensure_viewport(cx);
+        self.ensure_viewport(viewport, cx);
         // 只保留最新位置；如果一次输入在途，后续移动不会排成“鼠标轨迹回放”。
         self.input.set_pointer(x, y);
         self.flush_input(cx);
@@ -1658,6 +1722,104 @@ fn single_ascii(key: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 竖长窗口的上下黑边都忽略，包括实机反馈中的落点与下边界。
+    #[test]
+    fn tall_canvas_ignores_top_and_bottom_letterbox() {
+        let canvas = Bounds::new(point(px(0.), px(0.)), size(px(1119.), px(1308.)));
+        let frame_size = size(1920u32.into(), 1080u32.into());
+        for y in [100.0, 339.0, 968.71875, 1180.0] {
+            assert!(
+                project_viewport_point(canvas, frame_size, point(px(390.), px(y)), 1.0).is_none()
+            );
+        }
+    }
+
+    /// 宽窗口的左右黑边都忽略，计算应考虑画布在窗口内的偏移。
+    #[test]
+    fn wide_canvas_ignores_left_and_right_letterbox() {
+        let canvas = Bounds::new(point(px(10.), px(20.)), size(px(1000.), px(450.)));
+        let frame_size = size(1920u32.into(), 1080u32.into());
+        for x in [50.0, 109.0, 910.0, 980.0] {
+            assert!(
+                project_viewport_point(canvas, frame_size, point(px(x), px(245.)), 1.25).is_none()
+            );
+        }
+    }
+
+    /// 横竖布局的四角与中心沿用完整视口原点和尺寸，保留 DPI 换算后的精度。
+    #[test]
+    fn guest_corners_and_center_preserve_canvas_coordinates() {
+        let frame_size = size(1920u32.into(), 1080u32.into());
+        for (layout, points) in [
+            (
+                (1119., 1308.),
+                [
+                    (0., 339.28125),
+                    (1118., 339.28125),
+                    (0., 968.),
+                    (1118., 968.),
+                    (559.5, 654.),
+                ],
+            ),
+            (
+                (1000., 450.),
+                [
+                    (100., 0.),
+                    (899., 0.),
+                    (100., 449.),
+                    (899., 449.),
+                    (500., 225.),
+                ],
+            ),
+        ] {
+            let origin = point(px(10.), px(20.));
+            let canvas = Bounds::new(origin, size(px(layout.0), px(layout.1)));
+            for (x, y) in points {
+                let hit = project_viewport_point(
+                    canvas,
+                    frame_size,
+                    point(origin.x + px(x), origin.y + px(y)),
+                    1.25,
+                )
+                .expect("guest corner or center");
+                assert_eq!(hit.point, (f64::from(x) * 1.25, f64::from(y) * 1.25));
+                assert_eq!(
+                    hit.viewport,
+                    (f64::from(layout.0) * 1.25, f64::from(layout.1) * 1.25)
+                );
+            }
+        }
+    }
+
+    /// 未写出的黑边拒绝不进页脚，保留已发送和其他输入拒绝的错误反馈。
+    #[test]
+    fn unsent_letterbox_rejection_does_not_create_footer_error() {
+        let code = "pointer_outside_guest_area";
+        let detail = "input outside_guest_area (sent=false): (390, 1180) is outside the guest rect";
+        let rejected = ServiceErrorCode::ConsoleInputRejected;
+        let error = ServiceError::new(rejected, format!("{code}: {detail}"));
+        assert!(control_error_for_footer(&error).is_none());
+        assert!(is_unsent_outside_guest_area(code, detail));
+
+        for error in [
+            ServiceError::new(
+                rejected,
+                format!("{code}: {}", detail.replace("sent=false", "sent=true")),
+            ),
+            ServiceError::new(
+                rejected,
+                "input_focus_lost: input focus_lost (sent=false): focus was lost",
+            ),
+            ServiceError::new(
+                ServiceErrorCode::ConsoleUnavailable,
+                format!("{code}: {detail}"),
+            ),
+        ] {
+            let footer = control_error_for_footer(&error).expect("visible error");
+            assert_eq!(footer.message, error.message());
+        }
+    }
 
     fn frame(width: u32, height: u32, pixel: u8) -> ConsoleFrame {
         ConsoleFrame {
