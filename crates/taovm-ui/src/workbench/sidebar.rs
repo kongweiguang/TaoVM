@@ -741,8 +741,7 @@ impl Workbench {
         }
     }
 
-    /// 图标栏单格。仅由 `uniform_list` 的可见范围调用，菜单与浮层登记
-    /// 继续走完整的 `machine_menu`/`ContextMenuSlot`，不为不可见机器构造按钮。
+    /// 图标栏单格。可见单格与完整列表共用菜单和浮层登记。
     fn render_rail_tile(
         &self,
         machine: &Machine,
@@ -753,7 +752,6 @@ impl Workbench {
         let selected = self.selected == Some(id);
         let state = machine.state();
         let sort = self.preferences.sort;
-        let console_active = self.console_active(id);
         let install_entry = self.install_entry(id);
         let ubuntu_menu = self.ubuntu_menu_state(id);
         let context_machine = machine.clone();
@@ -801,10 +799,10 @@ impl Workbench {
                         favorite,
                         sort,
                         state,
-                        console_active,
                         install_entry,
                         ubuntu: ubuntu_menu,
                     },
+                    cx,
                 );
                 // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
                 // 登记不等焦点：菜单没拿到键盘焦点时，Esc 仍得由工作台关掉它。
@@ -1055,19 +1053,7 @@ impl Workbench {
             }))
     }
 
-    /// 这台机器是否有活动桌面/安装会话。
-    ///
-    /// 侧栏行、图标栏与页头都要据此决定“打开桌面”是否可用；集中一处避免三份
-    /// 表达式各自漂移（已有实现里就出现过只看安装任务、漏掉桌面会话的写法）。
-    pub(super) fn console_active(&self, id: MachineId) -> bool {
-        self.installation
-            .view(id)
-            .is_some_and(|view| view.install_running())
-    }
-
-    /// One machine row, or the inline rename editor when this row is being
-    /// renamed. `group`/`index` describe the rendered position so a drag shows its
-    /// 1px insertion line in exactly the group the pointer is over.
+    /// Render a sidebar row or its inline editor. The group and index keep the drag target local.
     fn render_machine_row(
         &self,
         cx: &mut Context<Self>,
@@ -1079,7 +1065,6 @@ impl Workbench {
     ) -> AnyElement {
         let id = machine.id();
         let selected = self.selected == Some(id);
-        let console_active = self.console_active(id);
         let install_entry = self.install_entry(id);
         let ubuntu_menu = self.ubuntu_menu_state(id);
         let renaming = self
@@ -1239,10 +1224,10 @@ impl Workbench {
                         favorite,
                         sort,
                         state,
-                        console_active,
                         install_entry,
                         ubuntu: ubuntu_menu,
                     },
+                    cx,
                 );
                 // 菜单项齐了再登记：空菜单不会被绘制，也不会发关闭事件。
                 menu_slot.attach(cx.entity().downgrade(), cx);
@@ -1965,25 +1950,24 @@ pub(super) struct MachineMenuContext {
     pub favorite: bool,
     pub sort: MachineSort,
     pub state: LifecycleState,
-    pub console_active: bool,
     /// 持久化阶段对应的导航入口，供菜单与页头共用。
     pub install_entry: Option<&'static str>,
     /// Ubuntu 机器的入口事实；其它家族为 None。
     pub ubuntu: Option<super::ubuntu::UbuntuMenuState>,
 }
 
-/// Shared machine menu for right-click and the header "more" button.
+/// Build both menus from the desktop entry at open time, using the machine ID captured by the row.
 pub(super) fn machine_menu(
     menu: PopupMenu,
     weak: ::gpui::WeakEntity<Workbench>,
     machine: &Machine,
     context: MachineMenuContext,
+    cx: &App,
 ) -> PopupMenu {
     let MachineMenuContext {
         favorite,
         sort,
         state,
-        console_active,
         install_entry,
         ubuntu,
     } = context;
@@ -1992,6 +1976,27 @@ pub(super) fn machine_menu(
     let chain = super::installation_chain_for(machine.spec().guest.family);
     let macos_installation = matches!(chain, Some(super::InstallChain::Macos));
     let ubuntu_installation = matches!(chain, Some(super::InstallChain::Ubuntu));
+    let desktop = weak.upgrade().map_or(Err("虚拟机不在列表中"), |workbench| {
+        let workbench = workbench.read(cx);
+        workbench
+            .machines
+            .iter()
+            .find(|machine| machine.id() == id)
+            .ok_or("虚拟机不在列表中")
+            .and_then(|machine| workbench.desktop_entry(machine))
+    });
+    let desktop_label = if ubuntu_installation {
+        "打开控制台"
+    } else {
+        "打开桌面"
+    };
+    let open_weak = weak.clone();
+    let menu = menu.item(match desktop {
+        Ok(_) => PopupMenuItem::new(desktop_label).on_click(move |_, window, cx| {
+            let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
+        }),
+        Err(reason) => disabled_menu_item(desktop_label, reason),
+    });
     if ubuntu_installation {
         return ubuntu_machine_menu(menu, weak, machine, favorite, sort, ubuntu);
     }
@@ -2022,13 +2027,9 @@ pub(super) fn machine_menu(
         .blocking_text()
         .unwrap_or_else(|| "引擎未报告可关机".to_owned());
 
-    // 安装会话优先；运行中的机器也可能有可观察的控制台（即使重开后只能看）。
-    let console_active = console_active || running || paused;
-
     let start_weak = weak.clone();
     let guide_weak = weak.clone();
     let recover_weak = weak.clone();
-    let open_weak = weak.clone();
     let edit_weak = weak.clone();
     let snapshot_weak = weak.clone();
     let rename_weak = weak.clone();
@@ -2044,13 +2045,6 @@ pub(super) fn machine_menu(
     let activity_weak = weak.clone();
 
     let mut menu = menu
-        .item(if console_active {
-            PopupMenuItem::new("打开桌面").on_click(move |_, window, cx| {
-                let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
-            })
-        } else {
-            disabled_menu_item("打开桌面", "没有正在运行的控制台会话")
-        })
         .item(if let Some(label) = install_entry {
             PopupMenuItem::new(label).on_click(move |_, window, cx| {
                 let _ = guide_weak.update(cx, |this, cx| this.guide_to_install(id, window, cx));
@@ -2196,7 +2190,7 @@ pub(super) fn machine_menu(
             );
     }
 
-    let menu = append_management_items(menu, weak, machine, console_active);
+    let menu = append_management_items(menu, weak, machine, desktop.is_ok());
     menu.separator()
         .item(
             PopupMenuItem::new("查看日志").on_click(move |_, window, cx| {
@@ -2209,7 +2203,7 @@ pub(super) fn machine_menu(
 /// Ubuntu 机器的右键/更多菜单。
 ///
 /// 与 macOS 菜单分开：这里没有恢复、安装 Ready、正常关机或重启等 P09 语义；
-/// 只提供只读试用、打开安装卡片、从系统盘启动、打开/停止本次控制台。安装永远
+/// 只提供只读试用、打开安装卡片、从系统盘启动和停止本次会话。安装永远
 /// 只打开卡片，不在这里直接创建磁盘。
 fn ubuntu_machine_menu(
     menu: PopupMenu,
@@ -2223,7 +2217,6 @@ fn ubuntu_machine_menu(
         entry: None,
         active: false,
         paused: false,
-        console_ready: false,
         can_trial: false,
         can_install: false,
         can_continue: false,
@@ -2233,9 +2226,7 @@ fn ubuntu_machine_menu(
     let id = machine.id();
     let revision = machine.revision();
     let active = state.active;
-    let console_ready = state.console_ready;
     let session = state.session.unwrap_or(0);
-    let open_weak = weak.clone();
     let stop_weak = weak.clone();
     let refresh_weak = weak.clone();
     let edit_weak = weak.clone();
@@ -2246,21 +2237,7 @@ fn ubuntu_machine_menu(
     let down_weak = weak.clone();
     let activity_weak = weak.clone();
 
-    let mut menu = menu.item(if active && console_ready {
-        PopupMenuItem::new("打开控制台").on_click(move |_, window, cx| {
-            let _ = open_weak.update(cx, |this, cx| this.open_desktop_id(id, window, cx));
-        })
-    } else {
-        disabled_menu_item(
-            "打开控制台",
-            if active {
-                "控制台正在准备；稍后刷新状态"
-            } else {
-                "先启动 Ubuntu 会话"
-            },
-        )
-    });
-
+    let mut menu = menu;
     // 动作顺序由归一入口决定：已有系统盘时先“从系统盘启动”、不提供安装；
     // 只在状态尚未读取时保留“去概览确认”的引导项。
     if let Some(entry) = state.entry {

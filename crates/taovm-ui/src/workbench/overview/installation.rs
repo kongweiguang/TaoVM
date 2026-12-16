@@ -561,6 +561,7 @@ impl Workbench {
 
     /// Render the "安装与恢复" card. Normal view is deliberately short; one
     /// details toggle reveals hashes and backend diagnostics.
+    /// 按来宾路径呈现安装状态，并把同机桌面入口传入恢复卡片。
     pub(super) fn render_installation(
         &self,
         machine: &Machine,
@@ -651,7 +652,7 @@ impl Workbench {
                         .child("尚未读取运行环境。"),
                 );
             }
-            if let Some(restore) = self.render_restore_status(false, cx) {
+            if let Some(restore) = self.render_restore_status(machine, false, cx) {
                 body = body.child(restore);
             }
             return components::card(cx)
@@ -674,7 +675,8 @@ impl Workbench {
         }
         // One recovery status card only: persisted preparation, media receipt and
         // process reconciliation are read from one value, never rendered twice.
-        if let Some(restore) = self.render_restore_status(status.bound && status.ready, cx) {
+        if let Some(restore) = self.render_restore_status(machine, status.bound && status.ready, cx)
+        {
             body = body.child(restore);
         }
         if status.bound
@@ -864,9 +866,10 @@ impl Workbench {
     /// two different "current" stages. It never writes or deletes recovery files.
     /// Authorization controls are only rendered when the backend says the current
     /// state may launch; a blocked/orphan/unknown process gets an explanation,
-    /// not a fake retry button.
+    /// not a fake retry button. The desktop action follows the same gate as the header.
     fn render_restore_status(
         &self,
+        machine: &Machine,
         runtime_ready: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1128,6 +1131,8 @@ impl Workbench {
 
         if running {
             let progress = current_progress.as_ref();
+            let desktop = self.desktop_entry(machine);
+            let machine_id = machine.id();
             let detail = match progress {
                 Some(progress) => progress_line(progress),
                 None => "后台任务正在运行；等待阶段回报".to_owned(),
@@ -1155,12 +1160,10 @@ impl Workbench {
                                 .small()
                                 .icon(IconName::Monitor)
                                 .label("打开桌面")
-                                .tooltip("QMP 单帧观察窗口；关闭窗口不会停止虚拟机")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let Some(machine) = this.selected_machine() else {
-                                        return;
-                                    };
-                                    this.open_desktop_id(machine.id(), window, cx);
+                                .disabled(desktop.is_err())
+                                .tooltip(desktop.map_or_else(|reason| reason, |entry| entry.hint()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_desktop_id(machine_id, window, cx);
                                 })),
                         )
                         .child(

@@ -1966,6 +1966,11 @@ impl WorkbenchBackend for SlowWriteBackend {
         Err(fake_unused("abandon_unconfirmed_run"))
     }
 
+    /// 这套控制通道写入夹具没有本地控制台会话。
+    fn has_live_console(&self, _id: MachineId) -> bool {
+        false
+    }
+
     fn console_status(
         &self,
         _id: MachineId,

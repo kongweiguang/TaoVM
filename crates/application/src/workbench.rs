@@ -1188,8 +1188,11 @@ pub trait WorkbenchBackend: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<RestoreInstallStatus, ServiceError>;
 
-    /// 读取某台机器的桌面控制台状态。只读；没有活动安装/恢复会话时返回
-    /// `attached=false` 与明确原因，不创建进程或 QMP 连接。
+    /// 查询已加载机器是否持有连接中的控制台会话。工作台可在渲染时调用，只读内存
+    /// 会话表，不读取磁盘、访问 QMP 或等待帧与控制命令。
+    fn has_live_console(&self, id: MachineId) -> bool;
+
+    /// 在后台读取完整控制台状态。没有活动会话时返回 `attached=false` 与明确原因。
     fn console_status(&self, id: MachineId) -> Result<ConsoleSessionStatus, ServiceError>;
 
     /// 等待一帧新画面。`expected_session` 必须来自 `console_status`/上一帧；

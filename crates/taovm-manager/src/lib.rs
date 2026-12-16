@@ -2232,6 +2232,11 @@ impl WorkbenchBackend for ManagerBackend {
         result
     }
 
+    /// 查询工作台入口需要的内存会话标记，完整状态由后台读取。
+    fn has_live_console(&self, id: MachineId) -> bool {
+        ManagerBackend::has_live_console(self, id)
+    }
+
     /// P10：读取同一台机器的 QMP 控制台状态；没有活动会话时给出原因。
     fn console_status(&self, id: MachineId) -> Result<ConsoleSessionStatus, ServiceError> {
         ManagerBackend::console_status(self, id)

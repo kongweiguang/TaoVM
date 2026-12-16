@@ -237,8 +237,7 @@ impl Workbench {
             )
     }
 
-    /// Header for one machine: real name, status, guest identity and actions.
-    /// Only "编辑配置" is the filled primary action; start and more are secondary.
+    /// Keep lifecycle actions available alongside the desktop when both apply.
     fn render_machine_header(
         &self,
         machine: &Machine,
@@ -250,7 +249,6 @@ impl Workbench {
         let favorite = self.preferences.is_favorite(machine.id());
         let sort = self.preferences.sort;
         let state = machine.state();
-        let running = state == taovm_domain::LifecycleState::Running;
         let paused = state == taovm_domain::LifecycleState::Paused;
         let macos_installation = super::macos_installation_only(machine.spec().guest.family);
         // P20d：Linux 机器的入口从 Ubuntu 状态派生，不再落到“启动不可用/查看原因”。
@@ -264,8 +262,11 @@ impl Workbench {
             }) => Some(ubuntu_status_badge(cx, session_paused)),
             _ => None,
         };
-        let install_running = self.console_active(machine.id());
-        let console_active = running || paused || install_running;
+        let install_running = self
+            .installation
+            .view(machine.id())
+            .is_some_and(|view| view.install_running());
+        let desktop = self.desktop_entry(machine);
         let install_task_label = if self
             .installation
             .view(machine.id())
@@ -318,6 +319,12 @@ impl Workbench {
             None
         };
         let intent = state.is_intent();
+        let running = state == taovm_domain::LifecycleState::Running;
+        let desktop_visible = ubuntu_entry.is_none() && (desktop.is_ok() || running || paused);
+        let other_action_visible = !desktop_visible
+            || needs_observation
+            || intent
+            || (paused && (can_control || desktop.is_err()));
         let description = if machine.spec().description.is_empty() {
             format!(
                 "{} {} · 创建于 {}",
@@ -393,77 +400,88 @@ impl Workbench {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .child(if let Some(entry) = ubuntu_entry {
-                        self.render_ubuntu_header_action(machine, entry, cx)
-                    } else if needs_observation {
-                        Button::new("machine-observe")
-                            .secondary()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("刷新状态")
-                            .on_click(cx.listener(|this, _, _window, cx| this.observe_selected(cx)))
-                    } else if intent {
-                        Button::new("machine-recover")
-                            .secondary()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .label("恢复状态")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_recover_confirmation(window, cx)
-                            }))
-                    } else if running || install_running {
-                        Button::new("machine-desktop")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Maximize)
-                            .label("打开桌面")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_desktop_id(header_machine_id, window, cx)
-                            }))
-                    } else if paused && can_control {
-                        Button::new("machine-resume")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label("继续")
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.run_lifecycle(super::LifecycleAction::Resume, cx)
-                            }))
-                    } else if paused {
-                        // 暂停中但没有控制句柄：继续必失败，不把按钮扮成可用。
-                        Button::new("machine-reason")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Info)
-                            .label("查看原因")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_limitation("暂不能继续", &control_reason, window, cx)
-                            }))
-                    } else if let Some(label) = install_entry {
-                        Button::new("machine-install")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.guide_to_install(header_machine_id, window, cx)
-                            }))
-                    } else if can_start {
-                        Button::new("machine-start")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Play)
-                            .label("启动")
-                            .on_click(cx.listener(|this, _, _window, cx| this.start_selected(cx)))
-                    } else {
-                        Button::new("machine-reason")
-                            .secondary()
-                            .small()
-                            .icon(IconName::Info)
-                            .label("查看原因")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_limitation("暂不能启动", &blocked_detail, window, cx)
-                            }))
+                    .when(desktop_visible, |this| {
+                        this.child(
+                            Button::new("machine-desktop")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Maximize)
+                                .label("打开桌面")
+                                .disabled(desktop.is_err())
+                                .when_some(desktop.err(), |this, reason| this.tooltip(reason))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_desktop_id(header_machine_id, window, cx)
+                                })),
+                        )
+                    })
+                    .when(other_action_visible, |this| {
+                        this.child(if let Some(entry) = ubuntu_entry {
+                            self.render_ubuntu_header_action(machine, entry, desktop, cx)
+                        } else if needs_observation {
+                            Button::new("machine-observe")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("刷新状态")
+                                .on_click(
+                                    cx.listener(|this, _, _window, cx| this.observe_selected(cx)),
+                                )
+                        } else if intent {
+                            Button::new("machine-recover")
+                                .secondary()
+                                .small()
+                                .icon(IconName::RefreshCw)
+                                .label("恢复状态")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_recover_confirmation(window, cx)
+                                }))
+                        } else if paused && can_control {
+                            Button::new("machine-resume")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label("继续")
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.run_lifecycle(super::LifecycleAction::Resume, cx)
+                                }))
+                        } else if paused {
+                            // 暂停中但没有控制句柄：继续必失败，不把按钮扮成可用。
+                            Button::new("machine-reason")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Info)
+                                .label("查看原因")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_limitation("暂不能继续", &control_reason, window, cx)
+                                }))
+                        } else if let Some(label) = install_entry {
+                            Button::new("machine-install")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.guide_to_install(header_machine_id, window, cx)
+                                }))
+                        } else if can_start {
+                            Button::new("machine-start")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label("启动")
+                                .on_click(
+                                    cx.listener(|this, _, _window, cx| this.start_selected(cx)),
+                                )
+                        } else {
+                            Button::new("machine-reason")
+                                .secondary()
+                                .small()
+                                .icon(IconName::Info)
+                                .label("查看原因")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_limitation("暂不能启动", &blocked_detail, window, cx)
+                                }))
+                        })
                     })
                     .when(self.tab != DetailTab::Config, |this| {
                         this.child(
@@ -484,7 +502,7 @@ impl Workbench {
                             "更多操作",
                             "更多操作",
                         )
-                        .dropdown_menu(move |menu, _, _| {
+                        .dropdown_menu(move |menu, _, cx| {
                             machine_menu(
                                 menu,
                                 weak.clone(),
@@ -493,38 +511,34 @@ impl Workbench {
                                     favorite,
                                     sort,
                                     state,
-                                    console_active,
                                     install_entry,
                                     ubuntu: ubuntu_menu,
                                 },
+                                cx,
                             )
                         }),
                     ),
             )
     }
 
-    /// Ubuntu 页头主动作：读取中/打开控制台/看原因/打开卡片。
-    ///
-    /// Ubuntu 页头主动作由归一入口决定：已有可启动盘时“从系统盘启动”是明确
-    /// 主操作并进入确认；安装永远不直接开始，只能从卡片确认进入。
-    /// 运行中的会话先打开控制台（监控与控制台入口）。
+    /// Ubuntu 页头优先使用同机桌面入口，启动与安装动作沿用 Ubuntu 状态。
     fn render_ubuntu_header_action(
         &self,
         machine: &Machine,
         entry: super::ubuntu::UbuntuEntry,
+        desktop: Result<super::dialogs::DesktopOpen, &'static str>,
         cx: &mut Context<Self>,
     ) -> Button {
         use super::ubuntu::{UbuntuPrimaryAction, ubuntu_primary_action};
         let id = machine.id();
         let revision = machine.revision();
         let pending = self.ubuntu.pending.is_some();
-        let console_ready = self
-            .ubuntu
-            .status
-            .as_ref()
-            .and_then(|status| status.session.as_ref())
-            .is_some_and(|view| view.console_session > 0);
-        match ubuntu_primary_action(entry) {
+        let action = if desktop.is_ok() {
+            UbuntuPrimaryAction::OpenConsole
+        } else {
+            ubuntu_primary_action(entry)
+        };
+        match action {
             UbuntuPrimaryAction::Loading => Button::new("machine-ubuntu-loading")
                 .secondary()
                 .small()
@@ -535,10 +549,8 @@ impl Workbench {
                 .small()
                 .icon(IconName::Maximize)
                 .label("打开控制台")
-                .disabled(!console_ready)
-                .when(!console_ready, |this| {
-                    this.tooltip("控制台正在准备；稍后刷新状态")
-                })
+                .disabled(desktop.is_err())
+                .when_some(desktop.err(), |this, reason| this.tooltip(reason))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_desktop_id(id, window, cx)),
                 ),
@@ -850,8 +862,7 @@ impl Workbench {
         empty.into_any_element()
     }
 
-    /// Overview: honest desktop preview, configuration summary and capability
-    /// limitations. The preview deliberately contains no simulated guest image.
+    /// Render the overview and use the shared desktop entry for the preview action and hint.
     fn render_overview(
         &mut self,
         machine: &Machine,
@@ -862,15 +873,8 @@ impl Workbench {
         let machine_id = machine.id();
         let revision = machine.revision();
         let active = machine.state().is_active();
-        let runtime_ready = self
-            .installation
-            .runtime_status
-            .as_ref()
-            .is_some_and(|status| status.bound && status.ready);
-        let console_active = self
-            .installation
-            .view(machine_id)
-            .is_some_and(|view| view.install_running());
+        let desktop = self.desktop_entry(machine);
+        let desktop_hint = desktop.map_or_else(|reason| reason, |entry| entry.hint());
         let draft_dirty = self.config_has_unsaved_changes(cx);
         // Boot evidence lives in the live catalog row, not in the machine's
         // binding snapshot; show it only while that exact reference is loaded.
@@ -1108,87 +1112,67 @@ impl Workbench {
             self.render_ubuntu_preview(machine, cx)
         } else {
             components::card(cx)
-            .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .max_h(px(360.))
-                    .aspect_ratio(16. / 9.)
-                    .bg(rgb(0x10151D))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::Monitor)
-                            .size(px(34.))
-                            .text_color(rgb(0x8A97A8)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_semibold()
-                            .text_color(rgb(0xD6DDE7))
-                            .child("暂无画面"),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(320.))
-                            .text_center()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(rgb(0x8A97A8))
-                            .child(
-                                "恢复/首次启动任务运行时，可在独立窗口观察 QMP 单帧；\
-                                 这不是原生桌面采集。",
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_3()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("桌面"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(if runtime_ready {
-                                        "运行环境已就绪；开始恢复/首次启动后可打开桌面观察窗口。"
-                                    } else {
-                                        "绑定并准备运行环境后可打开桌面观察窗口。"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        Button::new("overview-desktop")
-                            .secondary()
-                            .small()
-                            .label("打开桌面")
-                            .disabled(!console_active)
-                            .tooltip(if console_active {
-                                "打开 QMP 单帧观察窗口；关闭窗口不会停止虚拟机"
-                            } else {
-                                "先开始恢复/首次启动并等待 QEMU 启动；窗口不会自行启动进程"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_desktop_id(machine_id, window, cx)
-                            })),
-                    ),
-            )
-            .into_any_element()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .max_h(px(360.))
+                        .aspect_ratio(16. / 9.)
+                        .bg(rgb(0x10151D))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(gpui_kit::assets::IconName::Monitor)
+                                .size(px(34.))
+                                .text_color(rgb(0x8A97A8)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_semibold()
+                                .text_color(rgb(0xD6DDE7))
+                                .child("暂无画面"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .px_4()
+                        .py_3()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child("桌面"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(desktop_hint),
+                                ),
+                        )
+                        .child(
+                            Button::new("overview-desktop")
+                                .secondary()
+                                .small()
+                                .label("打开桌面")
+                                .disabled(desktop.is_err())
+                                .tooltip(desktop_hint)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_desktop_id(machine_id, window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element()
         };
 
         let resources = self.render_metrics_card(machine, cx, metrics);

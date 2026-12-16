@@ -2731,6 +2731,7 @@ impl Workbench {
 
     /// List keyboard navigation. The list owns focus after a row click, so Up,
     /// Down, Home and End cannot steal keys from the search field.
+    /// Enter opens the selected machine's desktop through the same entry as the buttons.
     ///
     /// Alt+↑/↓ 是无鼠标排序替代，和菜单项共用同一个投射函数；它只在本列表
     /// 持有焦点时生效，不会在搜索框或配置输入框里劫持上下键。
@@ -2759,6 +2760,13 @@ impl Workbench {
             return;
         }
         if modifiers != ::gpui::Modifiers::default() {
+            return;
+        }
+        if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+            cx.stop_propagation();
+            if let Some(id) = self.selected.filter(|_| !event.is_held) {
+                self.open_desktop_id(id, window, cx);
+            }
             return;
         }
         let ordered = crate::model::ordered_machines(

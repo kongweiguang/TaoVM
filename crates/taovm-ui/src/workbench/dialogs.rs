@@ -7,7 +7,6 @@
 //! diagnostics are modal dialogs because they are short and must return focus to
 //! the action that opened them.
 
-use super::installation::TaskStatus;
 use super::{ToastKind, Workbench, about_scroll_height, dialog_width, shortcut_row};
 use crate::{
     PRODUCT_NAME, components, desktop::DesktopView, settings, shortcuts, wizard::WizardView,
@@ -24,13 +23,74 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use taovm_application::WorkspaceDiagnostics;
+use taovm_domain::{GuestFamily, LifecycleState, Machine, MachineId};
+
+/// 桌面窗口连接到当前会话，也可在安装准备期间显示等待连接。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DesktopOpen {
+    WaitForRestore,
+    Connected,
+}
+
+impl DesktopOpen {
+    /// 概览提示同时适用于按钮和无预览帧时的说明。
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::WaitForRestore => "安装任务进行中，控制台连接后会显示画面。",
+            Self::Connected => "在独立窗口查看控制台。关闭窗口后，虚拟机会继续运行。",
+        }
+    }
+}
+
+/// 以实际连接为准。活动安装任务保留等待连接入口，生命周期只用于解释阻断。
+fn desktop_open_mode(
+    family: GuestFamily,
+    state: LifecycleState,
+    live_console: bool,
+    restore_active: bool,
+    ubuntu_active: bool,
+) -> Result<DesktopOpen, &'static str> {
+    if live_console {
+        return Ok(DesktopOpen::Connected);
+    }
+    if restore_active {
+        return Ok(DesktopOpen::WaitForRestore);
+    }
+    Err(if state.is_active() || ubuntu_active {
+        "当前没有可观察的控制台会话"
+    } else if family == GuestFamily::Linux {
+        "先启动 Ubuntu 会话，控制台就绪后即可打开"
+    } else {
+        "启动虚拟机或开始安装后可打开桌面"
+    })
+}
 
 impl Workbench {
-    /// P10：打开这台机器的桌面观察窗口。只有活动安装/恢复任务才允许打开；
-    /// 窗口会显示 QMP 单帧，不可用时给出原因与重试，不伪造画面。
+    /// 按同机实时连接与安装进度生成桌面入口，供渲染和点击时复核。
+    pub(super) fn desktop_entry(&self, machine: &Machine) -> Result<DesktopOpen, &'static str> {
+        let id = machine.id();
+        let restore_active = self
+            .installation
+            .view(id)
+            .is_some_and(|view| view.install_running());
+        let ubuntu_active = self
+            .ubuntu
+            .status
+            .as_ref()
+            .is_some_and(|status| status.machine_id == id && status.session.is_some());
+        desktop_open_mode(
+            machine.spec().guest.family,
+            machine.state(),
+            self.backend.has_live_console(id),
+            restore_active,
+            ubuntu_active,
+        )
+    }
+
+    /// 在用户触发时复核同一个桌面入口。观察窗口复用同一台机器的会话并异步取帧。
     pub(super) fn open_desktop_id(
         &mut self,
-        id: taovm_domain::MachineId,
+        id: MachineId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -38,35 +98,8 @@ impl Workbench {
             self.show_toast("先选择一台虚拟机", ToastKind::Info, cx);
             return;
         };
-        let ubuntu_session = self
-            .ubuntu
-            .status
-            .as_ref()
-            .filter(|status| status.machine_id == id)
-            .and_then(|status| status.session.clone());
-        let available = self.installation.view(id).is_some_and(|view| {
-            view.status
-                .value
-                .as_ref()
-                .is_some_and(|status| status.active)
-                || view.install.status == TaskStatus::Running
-        }) || ubuntu_session
-            .as_ref()
-            .is_some_and(|view| view.console_session > 0);
-        if !available {
-            self.show_toast(
-                if machine.spec().guest.family == taovm_domain::GuestFamily::Linux {
-                    if ubuntu_session.is_some() {
-                        "控制台正在准备；稍后刷新状态后再打开"
-                    } else {
-                        "先开始只读试用；控制台就绪后可打开"
-                    }
-                } else {
-                    "后台恢复/首次启动任务未运行；先开始安装并等待 QEMU 启动，桌面窗口不会自行启动进程"
-                },
-                ToastKind::Info,
-                cx,
-            );
+        if let Err(reason) = self.desktop_entry(machine) {
+            self.show_toast(reason, ToastKind::Info, cx);
             return;
         }
         if let Some(handle) = self
@@ -597,8 +630,7 @@ fn about_identity(cx: &App) -> impl IntoElement {
         )
 }
 
-/// Compact shortcut reference inside About. Rows use the same labels as the
-/// registered bindings so the reference cannot drift from actual shortcuts.
+/// List shortcut labels in About and note when an action requires list focus.
 fn about_shortcuts(cx: &App) -> impl IntoElement {
     v_flex()
         .w_full()
@@ -608,6 +640,11 @@ fn about_shortcuts(cx: &App) -> impl IntoElement {
             cx,
             "重命名所选虚拟机",
             shortcuts::RENAME_SELECTED_LABEL,
+        ))
+        .child(shortcut_row(
+            cx,
+            "打开所选虚拟机的桌面（列表持焦时）",
+            shortcuts::OPEN_DESKTOP_LABEL,
         ))
         .child(shortcut_row(
             cx,
@@ -676,7 +713,100 @@ fn child_window_options(
 
 #[cfg(test)]
 mod tests {
-    use super::ABOUT_SUMMARY;
+    use super::{ABOUT_SUMMARY, DesktopOpen, desktop_open_mode};
+    use taovm_domain::{GuestFamily, LifecycleState};
+
+    /// 安装完成后冷启动，概览按钮和实际打开动作都使用当前连接。暂停不会断开会话。
+    #[test]
+    fn installed_macos_enables_desktop_while_running_or_paused() {
+        for state in [LifecycleState::Running, LifecycleState::Paused] {
+            assert_eq!(
+                desktop_open_mode(GuestFamily::Macos, state, true, false, false),
+                Ok(DesktopOpen::Connected)
+            );
+            assert_eq!(
+                desktop_open_mode(GuestFamily::Macos, state, false, false, false),
+                Err("当前没有可观察的控制台会话")
+            );
+        }
+    }
+
+    /// 停机且没有安装任务时，直接打开和预览按钮都得到下一步提示。
+    #[test]
+    fn stopped_macos_without_install_has_no_desktop() {
+        assert_eq!(
+            desktop_open_mode(
+                GuestFamily::Macos,
+                LifecycleState::Stopped,
+                false,
+                false,
+                false
+            ),
+            Err("启动虚拟机或开始安装后可打开桌面")
+        );
+    }
+
+    /// 恢复、首次启动和设置助理共用安装会话，握手前仍可观察等待状态。
+    #[test]
+    fn restore_and_setup_open_during_install_even_while_lifecycle_is_stopped() {
+        assert_eq!(
+            desktop_open_mode(
+                GuestFamily::Macos,
+                LifecycleState::Stopped,
+                false,
+                true,
+                false
+            ),
+            Ok(DesktopOpen::WaitForRestore)
+        );
+        assert_eq!(
+            desktop_open_mode(
+                GuestFamily::Macos,
+                LifecycleState::Stopped,
+                true,
+                true,
+                false
+            ),
+            Ok(DesktopOpen::Connected)
+        );
+    }
+
+    /// Ubuntu 会话独立于领域生命周期，连接存在时也能从非当前机器的菜单打开。
+    #[test]
+    fn ubuntu_uses_live_console_even_when_cached_status_is_missing() {
+        for ubuntu_active in [false, true] {
+            assert_eq!(
+                desktop_open_mode(
+                    GuestFamily::Linux,
+                    LifecycleState::Stopped,
+                    true,
+                    false,
+                    ubuntu_active
+                ),
+                Ok(DesktopOpen::Connected)
+            );
+        }
+        assert_eq!(
+            desktop_open_mode(
+                GuestFamily::Linux,
+                LifecycleState::Stopped,
+                false,
+                false,
+                true
+            ),
+            Err("当前没有可观察的控制台会话")
+        );
+        assert_eq!(
+            desktop_open_mode(
+                GuestFamily::Linux,
+                LifecycleState::Stopped,
+                false,
+                false,
+                false
+            ),
+            Err("先启动 Ubuntu 会话，控制台就绪后即可打开")
+        );
+    }
 
     /// F1 About is a durable one-sentence product description: no stale
     /// not-ready list, no stale capability inventory and no internal enum names.

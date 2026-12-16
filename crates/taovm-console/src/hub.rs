@@ -742,6 +742,13 @@ impl ConsoleHub {
         self.wake_external();
     }
 
+    /// 用会话身份判断 QMP 是否仍连接。短锁与会话结束标记同步，渲染入口无需等待取帧或输入。
+    pub fn has_live_session(&self) -> bool {
+        let _session = self.text_session();
+        !self.end_requested.load(Ordering::Acquire)
+            && self.text_cancel.session.load(Ordering::Relaxed) != 0
+    }
+
     /// 读取状态快照。
     pub fn status(&self) -> HubStatus {
         let state = self.lock();
@@ -1649,17 +1656,19 @@ mod tests {
         }
     }
 
-    /// 新会话递增代次，旧会话的帧请求被拒绝；关闭观察不会被当成停止。
+    /// 会话代次决定入口可用性，首帧和窗口观察状态不影响连接判断。
     #[test]
     fn session_generation_and_detach_are_explicit() {
         let root = std::env::temp_dir().join(format!("taovm-hub-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let hub = ConsoleHub::new();
+        assert!(!hub.has_live_session());
         let mut channel = TestChannel::new(32, 24);
         let session = hub
             .begin_session("设置助理", &mut channel, options(&root))
             .expect("begin");
         assert!(session >= 1);
+        assert!(hub.has_live_session());
         let err = hub
             .wait_frame(session + 1, 0, Duration::from_millis(10))
             .expect_err("stale session");
@@ -1670,7 +1679,9 @@ mod tests {
         hub.serve(&mut channel, Instant::now());
         assert!(!hub.status().watching);
         assert!(hub.status().attached, "detach must not end the VM session");
+        assert!(hub.has_live_session());
         hub.end_session("phase ended");
+        assert!(!hub.has_live_session());
         assert!(!hub.status().attached);
         assert!(hub.status().ended.is_some());
     }
@@ -1913,7 +1924,7 @@ mod tests {
         );
     }
 
-    /// 取帧/QMP 最慢时关窗也不能等锁：detach 只写原子量并唤醒监督线程。
+    /// 慢速 QMP 取帧期间，桌面入口查询和关窗均不等待会话状态锁。
     #[test]
     fn detach_does_not_wait_for_slow_capture() {
         struct SlowChannel {
@@ -1985,11 +1996,12 @@ mod tests {
                 std::thread::yield_now();
             }
             let started = Instant::now();
+            assert!(hub.has_live_session());
             hub.detach(session);
             let elapsed = started.elapsed();
             assert!(
                 elapsed < Duration::from_millis(100),
-                "detach blocked behind capture/admission for {elapsed:?}"
+                "live session probe or detach blocked behind capture/admission for {elapsed:?}"
             );
             assert!(serve.join().expect("serve thread"));
             assert!(!hub.status().watching);
@@ -3821,6 +3833,7 @@ mod tests {
         assert!(hub.serve(&mut channel, t0 + INTERACTIVE_CAPTURE_INTERVAL));
         assert_eq!(channel.screendump_requests, 2);
         let status = hub.status();
+        assert!(!hub.has_live_session());
         assert!(!status.attached);
         assert!(status.frame.is_none());
         assert!(status.ended.is_some());

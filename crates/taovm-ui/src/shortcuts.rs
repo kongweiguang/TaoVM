@@ -48,6 +48,9 @@ pub const NEW_MACHINE_LABEL: &str = "Ctrl+N";
 
 pub const RENAME_SELECTED_LABEL: &str = "F2";
 
+/// 列表持焦时打开所选虚拟机的桌面。
+pub const OPEN_DESKTOP_LABEL: &str = "Enter";
+
 /// 列表获得焦点时移动所选机器在手动顺序中的位置。macOS 的 Alt 写作 Option，
 /// 与工具栏提示保持一致；不另设全局绑定，以免在输入框里劫持上下键。
 #[cfg(target_os = "macos")]
@@ -70,13 +73,13 @@ pub const INPUT_CONTEXT: &str = "Input";
 
 /// One line per shortcut for the headless `--check` output.
 ///
-/// This is generated from the same constants as keybinding registration, so a
-/// future host port cannot accidentally document a different key.
+/// Keep the headless and in-app shortcut labels in sync, including list actions.
 pub fn summary() -> String {
     format!(
-        "新建 {} · 重命名 {} · 侧栏 {} · 搜索 {} · 外观 {} · 关于 {} · 关闭 {} · 手动排序 {} / {}",
+        "新建 {} · 重命名 {} · 打开桌面 {}（列表） · 侧栏 {} · 搜索 {} · 外观 {} · 关于 {} · 关闭 {} · 手动排序 {} / {}",
         NEW_MACHINE_LABEL,
         RENAME_SELECTED_LABEL,
+        OPEN_DESKTOP_LABEL,
         TOGGLE_SIDEBAR_LABEL,
         FOCUS_SEARCH_LABEL,
         CYCLE_APPEARANCE_LABEL,

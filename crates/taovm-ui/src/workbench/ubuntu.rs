@@ -464,7 +464,6 @@ impl Workbench {
             entry: Some(UbuntuEntry::from_status(Some(status))),
             active: session.is_some(),
             paused: session.is_some_and(|view| view.paused),
-            console_ready: session.is_some_and(|view| view.console_session > 0),
             can_trial: status.can_trial,
             can_install: status.can_install,
             can_continue: status.can_continue,
@@ -550,10 +549,7 @@ impl Workbench {
         self.ubuntu_session_action(id, session, UbuntuSessionAction::Stop, cx);
     }
 
-    /// 渲染 Ubuntu 桌面预览卡。
-    ///
-    /// 与 macOS 共享的预览不同：Ubuntu 没有“恢复/首次启动”阶段，也不把 QMP 单帧
-    /// 这类内部实现细节当作用户文案。运行中直接给“打开控制台/停止本次会话”。
+    /// 用统一桌面入口渲染 Ubuntu 预览，停止操作仍使用本次 Ubuntu 会话编号。
     pub(super) fn render_ubuntu_preview(
         &self,
         machine: &Machine,
@@ -565,10 +561,9 @@ impl Workbench {
             .ubuntu
             .status
             .as_ref()
+            .filter(|status| status.machine_id == id)
             .and_then(|status| status.session.clone());
-        let console_ready = session
-            .as_ref()
-            .is_some_and(|view| view.console_session > 0);
+        let desktop = self.desktop_entry(machine);
         let active = session.is_some();
         let (title, subtitle) = match entry {
             UbuntuEntry::Active { paused, .. } => (
@@ -577,13 +572,12 @@ impl Workbench {
                 } else {
                     "Ubuntu 正在运行"
                 },
-                if paused {
-                    "在 Ubuntu 卡片继续或停止本次会话。".to_owned()
-                } else if console_ready {
-                    "可打开本次控制台；关闭窗口不会停止。".to_owned()
-                } else {
-                    "控制台正在准备，请稍后刷新。".to_owned()
-                },
+                match desktop {
+                    Err(reason) => reason,
+                    Ok(_) if paused => "在 Ubuntu 卡片继续或停止本次会话。",
+                    Ok(_) => "可打开本次控制台，关闭窗口后会话继续运行。",
+                }
+                .to_owned(),
             ),
             UbuntuEntry::Loading => ("正在读取 Ubuntu 状态", "稍候会显示控制台入口。".to_owned()),
             UbuntuEntry::NeedsAttention => ("上次运行还没有确认结束", self.ubuntu_reason()),
@@ -669,11 +663,8 @@ impl Workbench {
                                     .secondary()
                                     .small()
                                     .label("打开控制台")
-                                    .disabled(!active || !console_ready)
-                                    .when(!active, |this| this.tooltip("先启动 Ubuntu 会话"))
-                                    .when(active && !console_ready, |this| {
-                                        this.tooltip("控制台正在准备；稍后刷新状态")
-                                    })
+                                    .disabled(desktop.is_err())
+                                    .when_some(desktop.err(), |this, reason| this.tooltip(reason))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_desktop_id(id, window, cx)
                                     })),
@@ -790,7 +781,7 @@ impl Workbench {
         );
     }
 
-    /// 渲染 Ubuntu 安装卡。只含用户动作与事实。
+    /// 渲染 Ubuntu 安装卡，控制台使用同一桌面入口，控制动作仍绑定原会话编号。
     pub(super) fn render_ubuntu_installation(
         &self,
         machine: &Machine,
@@ -1262,7 +1253,7 @@ impl Workbench {
         // adopted 会话不画必失败的暂停/继续/停止/控制台按钮。
         if let Some(view) = session.as_ref().filter(|_| running || paused) {
             let session_id = view.session;
-            let console_ready = view.console_session > 0;
+            let console_ready = self.desktop_entry(machine).is_ok();
             if can_stop || can_pause || can_resume || console_ready {
                 body = body.child(
                     h_flex()
@@ -1596,7 +1587,7 @@ pub(super) enum UbuntuEntry {
     /// 状态尚未读取（或读取失败后重试中）。
     Loading,
     /// 本次 Ubuntu 会话正在运行或暂停。
-    Active { paused: bool, console_ready: bool },
+    Active { paused: bool },
     /// 上次运行未结算，先处理残留。
     NeedsAttention,
     /// 已有可启动内容的系统盘：从系统盘启动是主操作，不能覆盖盘。
@@ -1610,7 +1601,7 @@ pub(super) enum UbuntuEntry {
 }
 
 impl UbuntuEntry {
-    /// 从应用层状态派生入口；不读取其它机器的数据。
+    /// 从应用层状态派生 Ubuntu 生命周期入口，桌面可用性由实际连接判定。
     pub(super) fn from_status(status: Option<&UbuntuInstallStatus>) -> Self {
         let Some(status) = status else {
             return Self::Loading;
@@ -1621,7 +1612,6 @@ impl UbuntuEntry {
         if let Some(view) = status.session.as_ref() {
             return Self::Active {
                 paused: view.paused,
-                console_ready: view.console_session > 0,
             };
         }
         if status.needs_reconciliation {
@@ -1699,7 +1689,6 @@ pub(super) struct UbuntuMenuState {
     pub entry: Option<UbuntuEntry>,
     pub active: bool,
     pub paused: bool,
-    pub console_ready: bool,
     pub can_trial: bool,
     pub can_install: bool,
     pub can_continue: bool,
@@ -1784,10 +1773,7 @@ mod tests {
         });
         assert_eq!(
             UbuntuEntry::from_status(Some(&active)),
-            UbuntuEntry::Active {
-                paused: false,
-                console_ready: true
-            }
+            UbuntuEntry::Active { paused: false }
         );
     }
 
@@ -1808,10 +1794,7 @@ mod tests {
             UbuntuPrimaryAction::Trial
         );
         assert_eq!(
-            ubuntu_primary_action(UbuntuEntry::Active {
-                paused: false,
-                console_ready: true
-            }),
+            ubuntu_primary_action(UbuntuEntry::Active { paused: false }),
             UbuntuPrimaryAction::OpenConsole
         );
         assert_eq!(
@@ -1848,10 +1831,7 @@ mod tests {
             UbuntuEntry::Loading,
             UbuntuEntry::NeedsAttention,
             UbuntuEntry::Blocked,
-            UbuntuEntry::Active {
-                paused: false,
-                console_ready: true,
-            },
+            UbuntuEntry::Active { paused: false },
         ] {
             assert!(ubuntu_actions(entry).is_empty(), "{entry:?}");
         }

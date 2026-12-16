@@ -80,6 +80,12 @@ impl ManagerBackend {
         &self.runtime_engine
     }
 
+    /// 工作台入口使用与取帧相同的会话归属，短锁内读取当前连接状态。
+    pub(crate) fn has_live_console(&self, id: MachineId) -> bool {
+        self.console_owner(id)
+            .is_some_and(|owner| owner.hub().has_live_session())
+    }
+
     /// 读取控制台状态。只读，不创建 QMP；没有活动会话时明确说明原因。
     pub(crate) fn console_status(
         &self,
