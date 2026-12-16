@@ -1209,7 +1209,7 @@ impl WizardView {
                 .items_center()
                 .gap_2()
                 .pr_2()
-                .child(components::themed_brand_mark(px(20.), cx))
+                .child(components::themed_brand_mark(::gpui::rems(1.5), cx))
                 .child(div().text_size(px(13.)).font_semibold().child("新建虚拟机")),
         )
     }

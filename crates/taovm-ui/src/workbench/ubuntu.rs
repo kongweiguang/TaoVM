@@ -15,10 +15,10 @@ use super::{DetailTab, ToastKind, Workbench};
 use crate::components;
 use ::gpui::{
     AnyElement, AppContext as _, Context, IntoElement, ParentElement as _, PathPromptOptions,
-    Styled as _, Window, div, px, rgb,
+    Styled as _, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
 };
@@ -593,64 +593,35 @@ impl Workbench {
         };
         let session_id = session.as_ref().map(|view| view.session).unwrap_or(0);
         components::card(cx)
-            .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .max_h(px(360.))
-                    .aspect_ratio(16. / 9.)
-                    .bg(rgb(0x10151D))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(gpui_kit::assets::IconName::Monitor)
-                            .size(px(34.))
-                            .text_color(rgb(0x8A97A8)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_semibold()
-                            .text_color(rgb(0xD6DDE7))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(340.))
-                            .text_center()
-                            .text_size(px(11.5))
-                            .line_height(px(17.))
-                            .text_color(rgb(0x8A97A8))
-                            .child(subtitle),
-                    ),
-            )
+            .child(components::card_header(cx, "Ubuntu 控制台"))
+            .child(components::desktop_preview_state(cx, title, subtitle))
             .child(
                 h_flex()
                     .items_center()
                     .justify_between()
                     .px_4()
-                    .py_3()
+                    .py_2()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .gap_0p5()
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(components::status_dot(if desktop.is_ok() {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            }))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Ubuntu 控制台"),
-                            )
-                            .child(
-                                div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(11.5))
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(if active {
-                                        "只对本次会话有效"
-                                    } else {
-                                        "启动 Ubuntu 会话后可打开"
+                                    .child(match desktop {
+                                        Ok(_) if active => "只对本次会话有效",
+                                        Ok(_) => "可打开观察窗口",
+                                        Err(_) => "控制台暂不可用",
                                     }),
                             ),
                     )

@@ -21,7 +21,7 @@ use ::gpui::{
     Styled as _, Subscription, Window, div, list, px, uniform_list,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::Input,
@@ -654,9 +654,17 @@ impl Workbench {
             .child(
                 v_flex()
                     .w_full()
-                    .p_3()
-                    .gap_2()
-                    .child(Input::new(&self.search).small().w_full())
+                    .px_2()
+                    .pt_3()
+                    .pb_2()
+                    .gap_1()
+                    .child(
+                        Input::new(&self.search)
+                            .w_full()
+                            .px_2()
+                            .gap_2()
+                            .prefix(components::nav_icon(IconName::Search, cx)),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -1013,7 +1021,7 @@ impl Workbench {
             .ghost()
             .compact()
             .w_full()
-            .justify_start()
+            .aria_expanded(!collapsed)
             .icon(if collapsed {
                 IconName::ChevronRight
             } else {
@@ -1054,6 +1062,7 @@ impl Workbench {
     }
 
     /// Render a sidebar row or its inline editor. The group and index keep the drag target local.
+    /// Fixed icon and favorite slots give long names one flexible lane.
     fn render_machine_row(
         &self,
         cx: &mut Context<Self>,
@@ -1126,11 +1135,7 @@ impl Workbench {
         // 一份堆字符串，100 行列表每帧可少掉上百次分配。
         let name: SharedString = machine.name().as_str().into();
         let family = machine.spec().guest.family;
-        let meta = format!(
-            "{} · {}",
-            machine.spec().guest.family.label(),
-            machine.spec().guest.arch.label()
-        );
+        let meta = machine.spec().guest.arch.label();
 
         let row = div()
             .id(::gpui::ElementId::Name(
@@ -1140,7 +1145,7 @@ impl Workbench {
             .h(px(45.))
             .px_2()
             .py_1()
-            .rounded(px(8.))
+            .rounded(cx.theme().radius_lg)
             .border_1()
             .border_color(if selected {
                 cx.theme().list_active_border
@@ -1155,7 +1160,7 @@ impl Workbench {
             .when(!selected, |this| {
                 this.hover(|this| this.bg(cx.theme().list_hover))
             })
-            .cursor_pointer()
+            .cursor_default()
             // A row drag reorders the manual order. The payload carries the name so
             // the ghost never has to look the machine up again mid-drag.
             .on_drag(
@@ -1255,25 +1260,28 @@ impl Workbench {
                             )
                             .child(
                                 h_flex()
+                                    .min_w_0()
                                     .items_center()
                                     .gap_1()
+                                    .child(components::status_dot(components::status_color(
+                                        cx,
+                                        display_state,
+                                    )))
                                     .child(
                                         div()
-                                            .size(px(5.))
-                                            .rounded(px(2.5))
-                                            .bg(components::status_color(cx, display_state)),
-                                    )
-                                    .child(
-                                        div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(11.5))
                                             .text_color(cx.theme().muted_foreground)
                                             .child(status_text),
                                     )
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(11.5))
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(meta),
+                                            .child(format!("· {meta}")),
                                     ),
                             ),
                     )
@@ -1288,7 +1296,9 @@ impl Workbench {
                             if favorite { "取消收藏" } else { "收藏" },
                             if favorite { "取消收藏" } else { "收藏" },
                         )
+                        .small()
                         .selected(favorite)
+                        .when(favorite, |this| this.text_color(cx.theme().link))
                         .on_click(
                             cx.listener(move |this, _, _window, cx| this.toggle_favorite(id, cx)),
                         ),
@@ -1457,7 +1467,7 @@ impl Workbench {
                     .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
             )
     }
-    /// Bottom navigation. Task count is real and only shown when non-zero.
+    /// Use the same leading icon lane as search, with a true pending task count.
     fn render_sidebar_footer(&self, tasks: usize, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .w_full()
@@ -1466,79 +1476,40 @@ impl Workbench {
             .border_t_1()
             .border_color(cx.theme().sidebar_border)
             .child(
-                Button::new("nav-images")
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .accessibility_label("镜像库")
-                    .selected(self.page == WorkspacePage::Images)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::GalleryVerticalEnd)
-                                    .size(px(15.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(div().text_size(px(12.)).child("镜像库")),
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _window, cx| {
-                            this.set_page(WorkspacePage::Images, cx)
-                        }),
-                    ),
+                components::navigation_row(
+                    "nav-images",
+                    IconName::GalleryVerticalEnd,
+                    "镜像库",
+                    self.page == WorkspacePage::Images,
+                    cx,
+                )
+                .on_click(
+                    cx.listener(|this, _, _window, cx| this.set_page(WorkspacePage::Images, cx)),
+                ),
             )
             .child(
-                Button::new("nav-tasks")
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .accessibility_label(if tasks == 0 {
-                        "任务中心"
+                components::navigation_row(
+                    "nav-tasks",
+                    IconName::Inbox,
+                    if tasks == 0 {
+                        "任务中心".to_owned()
                     } else {
-                        "任务中心，有待处理任务"
-                    })
-                    .selected(self.page == WorkspacePage::Tasks)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::Inbox)
-                                    .size(px(15.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(div().text_size(px(12.)).child(if tasks == 0 {
-                                "任务中心".to_owned()
-                            } else {
-                                format!("任务中心 ({tasks})")
-                            })),
-                    )
-                    .on_click(
-                        cx.listener(|this, _, _window, cx| this.set_page(WorkspacePage::Tasks, cx)),
-                    ),
+                        format!("任务中心 ({tasks})")
+                    },
+                    self.page == WorkspacePage::Tasks,
+                    cx,
+                )
+                .accessibility_label(if tasks == 0 {
+                    "任务中心"
+                } else {
+                    "任务中心，有待处理任务"
+                })
+                .on_click(
+                    cx.listener(|this, _, _window, cx| this.set_page(WorkspacePage::Tasks, cx)),
+                ),
             )
             .child(
-                Button::new("nav-settings")
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .accessibility_label("设置")
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(IconName::Settings2)
-                                    .size(px(15.))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(div().text_size(px(12.)).child("设置")),
-                    )
+                components::navigation_row("nav-settings", IconName::Settings2, "设置", false, cx)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_settings(crate::settings::SettingsSection::General, window, cx)
                     })),

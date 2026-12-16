@@ -80,11 +80,7 @@ impl SettingsView {
         v_flex()
             .w_full()
             .gap_4()
-            .child(section_heading(
-                cx,
-                "外观",
-                "浅色、深色和跟随系统共用一套语义令牌；深色不是浅色的反相。",
-            ))
+            .child(section_heading(cx, "外观", "为所有 TaoVM 窗口选择主题。"))
             .child(
                 components::card(cx).child(
                     v_flex()
@@ -127,7 +123,8 @@ impl SettingsView {
 
     /// Global new-machine defaults. The form is deliberately compact and wraps
     /// at the 720px minimum window; saving goes through the workbench's single
-    /// preferences queue and failures stay inline with an explicit retry.
+    /// preferences queue and failures stay inline with an explicit retry. The
+    /// submit row has its own separator so it reads as the form commitment.
     pub(super) fn render_defaults(&self, cx: &mut Context<Self>) -> AnyElement {
         let parsed = self.parsed_defaults(cx);
         let save_state = self.defaults.save_state.clone();
@@ -185,7 +182,7 @@ impl SettingsView {
             );
         }
 
-        let mut body = v_flex().w_full().gap_3();
+        let mut body = v_flex().w_full().gap_4();
         body = body.child(
             h_flex()
                 .w_full()
@@ -278,7 +275,14 @@ impl SettingsView {
         } else {
             ("与已保存一致。", None)
         };
-        let mut save_row = h_flex().w_full().flex_wrap().items_center().gap_3();
+        let mut save_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(cx.theme().border);
         save_row = save_row.child(
             Button::new("settings-defaults-save")
                 .primary()
@@ -689,7 +693,7 @@ impl SettingsView {
         body.into_any_element()
     }
 
-    /// Channel card: state, counters and the four user decisions.
+    /// Channel card. Group the four decisions under the channel state and scope.
     pub(super) fn render_control_channel(
         &self,
         cx: &mut Context<Self>,
@@ -753,16 +757,7 @@ impl SettingsView {
                             .font_semibold()
                             .child("本地控制通道"),
                     )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(px(9999.))
-                            .bg(cx.theme().muted)
-                            .text_size(px(11.5))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(snapshot.status_label()),
-                    ),
+                    .child(settings_status_badge(cx, snapshot.status_label())),
             )
             .child(
                 div()
@@ -1455,7 +1450,7 @@ impl SettingsView {
         elements
     }
 
-    /// About page. Version and host are real build facts.
+    /// Give the product mark, name and version one aligned identity block.
     pub(super) fn render_about(&self, cx: &mut Context<Self>) -> AnyElement {
         v_flex()
             .w_full()
@@ -1470,12 +1465,15 @@ impl SettingsView {
                             h_flex()
                                 .items_center()
                                 .gap_3()
-                                .child(components::themed_brand_mark(px(42.), cx))
+                                .child(components::themed_brand_mark(::gpui::rems(3.), cx))
                                 .child(
                                     v_flex()
                                         .gap_1()
                                         .child(
-                                            div().text_size(px(15.)).font_semibold().child("TaoVM"),
+                                            div()
+                                                .text_lg()
+                                                .font_semibold()
+                                                .child(crate::PRODUCT_NAME),
                                         )
                                         .child(
                                             div()
@@ -1637,6 +1635,7 @@ fn short_hash(hash: &str) -> String {
     }
 }
 
+/// Standard settings group with one shared card inset and a consistent row rhythm.
 fn section(
     cx: &App,
     title: &'static str,
@@ -1646,7 +1645,7 @@ fn section(
     let card = components::card(cx).child(
         v_flex()
             .p_4()
-            .gap_2()
+            .gap_3()
             .child(
                 v_flex()
                     .gap_1()
@@ -1744,16 +1743,7 @@ fn disabled_row(
                 .justify_between()
                 .gap_3()
                 .child(div().text_size(px(12.)).font_medium().child(label))
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(9999.))
-                        .bg(cx.theme().muted)
-                        .text_size(px(11.5))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(status),
-                ),
+                .child(settings_status_badge(cx, status)),
         )
         .child(
             div()
@@ -1763,6 +1753,19 @@ fn disabled_row(
                 .child(reason),
         )
         .into_any_element()
+}
+
+/// Compact neutral status badge used across read-only settings groups.
+fn settings_status_badge(cx: &App, label: &'static str) -> Div {
+    div()
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(cx.theme().muted)
+        .text_size(px(11.5))
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
 }
 
 /// Mono fact row for paths.

@@ -34,6 +34,7 @@ use gpui_kit::*;
 use taovm_application::ControlChannelState;
 
 impl Workbench {
+    /// Give the brand a fixed leading position and keep global commands quiet.
     fn render_title_bar(&self, cx: &mut Context<Self>, metrics: LayoutMetrics) -> impl IntoElement {
         let appearance = appearance::current(cx);
         let toggle_icon = if self.preferences.sidebar_collapsed {
@@ -60,6 +61,16 @@ impl Workbench {
                     h_flex()
                         .items_center()
                         .gap_2()
+                        .child(components::themed_brand_mark(px(23.), cx))
+                        .when(!metrics.narrow, |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(PRODUCT_NAME),
+                            )
+                        })
                         .child(
                             components::icon_button(
                                 "toggle-sidebar",
@@ -74,16 +85,6 @@ impl Workbench {
                                 cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
                             ),
                         )
-                        .child(components::themed_brand_mark(px(23.), cx))
-                        .when(!metrics.narrow, |this| {
-                            this.child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(PRODUCT_NAME),
-                            )
-                        })
                         .when(!metrics.tight, |this| {
                             this.child(
                                 div()
@@ -109,6 +110,7 @@ impl Workbench {
                         .child(
                             Button::new("new-machine")
                                 .secondary()
+                                .outline()
                                 .small()
                                 .icon(IconName::Plus)
                                 .when(metrics.narrow, |this| {
@@ -158,7 +160,18 @@ impl Workbench {
         let diagnostics = self.startup_notices.len()
             + self.load_issues.len()
             + usize::from(self.pref_error.is_some());
-        let narrow = metrics.narrow;
+        let control_ink = match self.control_snapshot.channel {
+            ControlChannelState::Unavailable { .. } => cx.theme().muted_foreground,
+            ControlChannelState::Running if self.control_snapshot.paused => cx.theme().warning,
+            ControlChannelState::Running if self.control_snapshot.enabled => cx.theme().ring,
+            ControlChannelState::Running => cx.theme().muted_foreground,
+        };
+        let running_ink = if running_machines > 0 {
+            cx.theme().success
+        } else {
+            cx.theme().muted_foreground
+        };
+        let control_label = self.control_status_label();
 
         h_flex()
             .h(px(if metrics.very_compact_height {
@@ -172,27 +185,42 @@ impl Workbench {
             .justify_between()
             .px_3()
             .gap_3()
-            .bg(cx.theme().title_bar)
+            .bg(cx.theme().status_bar)
             .border_t_1()
-            .border_color(cx.theme().title_bar_border)
+            .border_color(cx.theme().status_bar_border)
             .child(
                 h_flex()
+                    .min_w_0()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("本机 · {}", self.host.label())),
                     )
-                    .when(!narrow, |this| {
-                        this.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{} 台正常运行", running_machines)),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h_3()
+                            .flex_shrink_0()
+                            .bg(cx.theme().status_bar_border),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(components::status_dot(running_ink))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{running_machines} 台运行中")),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
@@ -202,8 +230,15 @@ impl Workbench {
                         Button::new("status-mcp")
                             .ghost()
                             .compact()
-                            .text_size(px(11.5))
-                            .label(self.control_status_label())
+                            .small()
+                            .accessibility_label(control_label)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(components::status_dot(control_ink))
+                                    .child(div().text_size(px(11.5)).child(control_label)),
+                            )
                             .tooltip(self.control_tooltip())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_settings(
@@ -216,6 +251,7 @@ impl Workbench {
                     .child(
                         Button::new("status-tasks")
                             .ghost()
+                            .small()
                             .compact()
                             .text_size(px(11.5))
                             .label(if running_tasks == 0 {
@@ -230,6 +266,7 @@ impl Workbench {
                     .child(
                         Button::new("status-diagnostics")
                             .ghost()
+                            .small()
                             .compact()
                             .text_size(px(11.5))
                             .icon(IconName::CircleAlert)

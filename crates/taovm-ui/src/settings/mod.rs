@@ -13,7 +13,7 @@ use ::gpui::{
     ParentElement as _, Render, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -95,6 +95,26 @@ impl SettingsSection {
             Self::Updates => "下载与更新",
             Self::Diagnostics => "开发与诊断",
             Self::About => "关于",
+        }
+    }
+
+    /// 分类用同一套线性图标，固定槽位由导航组件提供。
+    fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName as Glyph;
+        match self {
+            Self::General => Glyph::Settings2,
+            Self::Appearance => Glyph::Palette,
+            Self::Defaults => Glyph::SlidersHorizontal,
+            Self::Storage => Glyph::HardDrive,
+            Self::Runtime => Glyph::Cpu,
+            Self::Network => Glyph::Network,
+            Self::Interop => Glyph::Cable,
+            Self::Input => Glyph::Keyboard,
+            Self::Mcp => Glyph::Bot,
+            Self::Privacy => Glyph::Shield,
+            Self::Updates => Glyph::Download,
+            Self::Diagnostics => Glyph::Activity,
+            Self::About => Glyph::Info,
         }
     }
 
@@ -869,7 +889,7 @@ impl SettingsView {
         let query = self.query(cx);
         let mut nav = v_flex()
             .id("settings-nav")
-            .w(px(208.))
+            .w(::gpui::rems(13.))
             .h_full()
             .flex_shrink_0()
             .overflow_y_scroll()
@@ -878,22 +898,28 @@ impl SettingsView {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
-            .child(Input::new(&self.search).small().w_full());
+            .child(
+                div().pb_2().child(
+                    Input::new(&self.search)
+                        .w_full()
+                        .px_2()
+                        .gap_2()
+                        .prefix(components::nav_icon(IconName::Search, cx)),
+                ),
+            );
         for section in SettingsSection::ALL {
-            if !query.is_empty() && !section.matches(&query) {
+            if !section.matches(&query) {
                 continue;
             }
             nav = nav.child(
-                Button::new(format!("settings-nav-{}", section.label()))
-                    .ghost()
-                    .small()
-                    .w_full()
-                    .justify_start()
-                    .label(section.label())
-                    .selected(self.section == section && query.is_empty())
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.select(section, window, cx)),
-                    ),
+                components::navigation_row(
+                    format!("settings-nav-{}", section.label()),
+                    section.icon(),
+                    section.label(),
+                    self.section == section && query.is_empty(),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.select(section, window, cx))),
             );
         }
         if query.is_empty() {

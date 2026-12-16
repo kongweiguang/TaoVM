@@ -13,9 +13,7 @@ use super::{
 };
 use crate::model::LayoutMetrics;
 use crate::{components, model};
-use ::gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px, rgb,
-};
+use ::gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, Window, div, px};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -238,6 +236,7 @@ impl Workbench {
     }
 
     /// Keep lifecycle actions available alongside the desktop when both apply.
+    /// The admitted desktop owns the primary slot when both actions are visible.
     fn render_machine_header(
         &self,
         machine: &Machine,
@@ -325,6 +324,7 @@ impl Workbench {
             || needs_observation
             || intent
             || (paused && (can_control || desktop.is_err()));
+        let desktop_is_primary = desktop_visible && desktop.is_ok();
         let description = if machine.spec().description.is_empty() {
             format!(
                 "{} {} · 创建于 {}",
@@ -370,8 +370,9 @@ impl Workbench {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
-                                            .text_size(px(22.))
+                                            .text_xl()
                                             .font_semibold()
                                             .text_color(cx.theme().foreground)
                                             .child(machine.name().as_str().to_owned()),
@@ -404,6 +405,7 @@ impl Workbench {
                         this.child(
                             Button::new("machine-desktop")
                                 .secondary()
+                                .when(desktop_is_primary, |button| button.primary())
                                 .small()
                                 .icon(IconName::Maximize)
                                 .label("打开桌面")
@@ -415,7 +417,7 @@ impl Workbench {
                         )
                     })
                     .when(other_action_visible, |this| {
-                        this.child(if let Some(entry) = ubuntu_entry {
+                        let action = if let Some(entry) = ubuntu_entry {
                             self.render_ubuntu_header_action(machine, entry, desktop, cx)
                         } else if needs_observation {
                             Button::new("machine-observe")
@@ -481,15 +483,20 @@ impl Workbench {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_limitation("暂不能启动", &blocked_detail, window, cx)
                                 }))
-                        })
+                        };
+                        this.child(action.when(!desktop_is_primary, |button| button.primary()))
                     })
                     .when(self.tab != DetailTab::Config, |this| {
                         this.child(
                             Button::new("machine-edit")
-                                .primary()
+                                .secondary()
+                                .outline()
                                 .small()
                                 .icon(IconName::Settings2)
-                                .label("编辑配置")
+                                .when(metrics.tight, |this| {
+                                    this.tooltip("编辑配置").accessibility_label("编辑配置")
+                                })
+                                .when(!metrics.tight, |this| this.label("编辑配置"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.set_tab(DetailTab::Config, window, cx)
                                 })),
@@ -897,7 +904,7 @@ impl Workbench {
                 v_flex()
                     .px_4()
                     .pb_3()
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "状态",
                         // Ubuntu 会话不写领域生命周期；这里叠加展示真实动作状态，
@@ -909,13 +916,13 @@ impl Workbench {
                         },
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "系统",
                         format!("{} {}", spec.guest.family.label(), spec.guest.arch.label()),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "安装镜像",
                         match &spec.image {
@@ -929,7 +936,7 @@ impl Workbench {
                         },
                         spec.image.is_some(),
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "镜像校验",
                         match &spec.image {
@@ -972,50 +979,50 @@ impl Workbench {
                         false,
                     ))
                     .when_some(live_image_boot, |this, boot| {
-                        this.child(components::info_row(
+                        this.child(components::inspector_row(
                             cx,
                             "启动方式",
                             format!("{boot}（镜像库实时证据）"),
                             false,
                         ))
                     })
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "处理器",
                         format!("{} 核", spec.cpu_count),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "内存",
                         model::memory_gib_label(spec.memory_mib),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "磁盘",
                         format!("{} GB", spec.disk_gib),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "网络",
                         model::network_label(&spec.network),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "显示",
                         model::display_label(spec.display),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "剪贴板",
                         spec.clipboard.label(),
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "TaoVM Tools",
                         if spec.guest_tools {
@@ -1025,13 +1032,12 @@ impl Workbench {
                         },
                         false,
                     ))
-                    .child(components::info_row(
+                    .child(components::inspector_row(
                         cx,
                         "创建时间",
                         model::relative_time(machine.created_at(), now()),
                         false,
                     ))
-                    .child(components::hairline(cx))
                     .child(
                         h_flex()
                             .w_full()
@@ -1112,52 +1118,39 @@ impl Workbench {
             self.render_ubuntu_preview(machine, cx)
         } else {
             components::card(cx)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w_full()
-                        .max_h(px(360.))
-                        .aspect_ratio(16. / 9.)
-                        .bg(rgb(0x10151D))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::Monitor)
-                                .size(px(34.))
-                                .text_color(rgb(0x8A97A8)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_semibold()
-                                .text_color(rgb(0xD6DDE7))
-                                .child("暂无画面"),
-                        ),
-                )
+                .child(components::card_header(cx, "桌面"))
+                .child(components::desktop_preview_state(
+                    cx,
+                    "暂无画面",
+                    desktop_hint,
+                ))
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
                         .px_4()
-                        .py_3()
+                        .py_2()
+                        .gap_2()
                         .child(
-                            v_flex()
-                                .gap_0p5()
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .child(components::status_dot(components::status_color(
+                                    cx,
+                                    machine.state(),
+                                )))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .font_semibold()
-                                        .text_color(cx.theme().foreground)
-                                        .child("桌面"),
-                                )
-                                .child(
-                                    div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(11.5))
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(desktop_hint),
+                                        .child(if desktop.is_ok() {
+                                            "可打开观察窗口"
+                                        } else {
+                                            machine.state().label()
+                                        }),
                                 ),
                         )
                         .child(
@@ -1186,14 +1179,22 @@ impl Workbench {
         };
         let pending_panel = self.render_pending_overview_card(machine, cx);
         let installation = self.render_installation(machine, cx);
+        // Favor the preview for active machines and admitted desktop sessions.
+        let has_session =
+            active || desktop.is_ok() || self.ubuntu_session_indicator(machine_id).is_some();
+        let (first, second) = if has_session {
+            (preview, installation)
+        } else {
+            (installation, preview)
+        };
         let main = v_flex()
             .flex_1()
             .min_w_0()
             .gap_4()
             .when_some(pending_panel, |this, panel| this.child(panel))
             .when_some(rebind_panel, |this, panel| this.child(panel))
-            .child(installation)
-            .child(preview)
+            .child(first)
+            .child(second)
             .child(apps)
             .child(resources);
 
@@ -1438,6 +1439,7 @@ impl Workbench {
                     } else {
                         IconName::ChevronDown
                     })
+                    .aria_expanded(expanded)
                     .accessibility_label(if expanded {
                         "折叠资源监控"
                     } else {
@@ -1515,6 +1517,7 @@ impl Workbench {
                         disk_hint,
                         disk_meter(cx, *disk_read_bytes, *disk_written_bytes),
                     );
+                    // Stack metrics when a narrow window limits their reading width.
                     let columns = if metrics.narrow {
                         v_flex()
                             .w_full()
@@ -1545,7 +1548,7 @@ impl Workbench {
                         .child(columns)
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(11.5))
                                 .text_color(cx.theme().muted_foreground)
                                 .child(format!(
                                     "采样 {} · pid {pid} · 仅显示引擎进程计数，不读取来宾内部",
@@ -1646,12 +1649,13 @@ fn metrics_badge(
     h_flex()
         .items_center()
         .gap_1()
-        .px_2()
-        .py_0p5()
-        .rounded(px(999.))
-        .bg(color.alpha(0.12))
-        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
-        .child(div().text_size(px(11.)).text_color(color).child(text))
+        .child(components::status_dot(color))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(cx.theme().muted_foreground)
+                .child(text),
+        )
 }
 
 /// 一列指标：图标 + 标签、主值、说明与一个 22px 的图形。
@@ -1667,7 +1671,7 @@ fn metric_column(
 ) -> Div {
     v_flex()
         .flex_1()
-        .min_w(px(120.))
+        .min_w_0()
         .gap_1()
         .child(
             h_flex()
@@ -1686,8 +1690,8 @@ fn metric_column(
                 ),
         )
         .child(
-            div()
-                .text_size(px(19.))
+            components::numeric_text(cx)
+                .text_lg()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
                 .child(value),
@@ -1695,7 +1699,7 @@ fn metric_column(
         .child(chart)
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(11.5))
                 .text_color(cx.theme().muted_foreground)
                 .child(hint),
         )
@@ -1710,7 +1714,7 @@ fn metric_divider(cx: &App) -> Div {
 fn cpu_sparkline(cx: &App, history: &[f32], vcpus: u16) -> AnyElement {
     let mut line = h_flex()
         .w_full()
-        .h(px(22.))
+        .h_6()
         .items_end()
         .gap(px(1.))
         .overflow_hidden();
@@ -1734,9 +1738,9 @@ fn cpu_sparkline(cx: &App, history: &[f32], vcpus: u16) -> AnyElement {
                 div()
                     .flex_1()
                     .min_w(px(1.))
-                    .h(px(3.0 + fraction * 19.0))
-                    .rounded(px(1.))
-                    .bg(cx.theme().ring.alpha(0.2 + fraction * 0.65)),
+                    .h(::gpui::rems(0.15 + fraction * 1.1))
+                    .rounded_full()
+                    .bg(cx.theme().ring.alpha(0.50 + fraction * 0.45)),
             );
         }
     }
@@ -1795,7 +1799,12 @@ fn disk_meter(cx: &App, read: Option<u64>, written: Option<u64>) -> AnyElement {
                     .w(::gpui::relative(read_fraction))
                     .bg(cx.theme().ring),
             )
-            .child(div().h_full().flex_1().bg(cx.theme().warning.alpha(0.75)));
+            .child(
+                div()
+                    .h_full()
+                    .flex_1()
+                    .bg(cx.theme().muted_foreground.alpha(0.65)),
+            );
     }
     h_flex()
         .w_full()

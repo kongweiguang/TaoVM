@@ -6,42 +6,30 @@
 //! mutations stay in the owning view; a component never performs I/O or calls the
 //! backend itself.
 
-use ::gpui::{AnyElement, App, Div, Hsla, ParentElement as _, SharedString, Styled as _, div, px};
+use ::gpui::{
+    AnyElement, App, Div, Hsla, InteractiveElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px, svg,
+};
 use gpui_kit::assets::IconName as GuestIconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use taovm_domain::{ChangeEffect, GuestFamily, LifecycleState};
 
-/// The mark is three accent-coloured layers at the reviewed opacities rather
-/// than a square tile with white glyphs: DESIGN.md treats it as one brand colour
-/// so it stays legible on both surface ladders.
-pub fn themed_brand_mark(size: Pixels, cx: &App) -> Div {
-    let accent = cx.theme().ring;
-    let bar_height = (size.as_f32() * 0.14).max(2.);
-    let bar_width = size.as_f32() * 0.70;
-    let gap = size.as_f32() * 0.10;
-    let mut bars = v_flex()
-        .items_center()
-        .justify_center()
-        .gap(px(gap))
-        .w_full()
-        .h_full();
-    for (index, opacity) in [0.32, 0.58, 0.95].into_iter().enumerate() {
-        let width = bar_width - index as f32 * size.as_f32() * 0.12;
-        bars = bars.child(
-            div()
-                .w(px(width))
-                .h(px(bar_height))
-                .rounded(px(bar_height / 2.))
-                .bg(accent.alpha(opacity)),
-        );
-    }
-    div().size(size).flex_shrink_0().child(bars)
+/// Embed the authored mark independently of Kit's icon catalogue. GPUI uses
+/// the SVG's alpha mask with the current celadon ink when the theme changes.
+pub fn themed_brand_mark(size: impl Into<Length>, cx: &App) -> Div {
+    const MARK: &[u8] = include_bytes!("../../../assets/brand/taovm-mark.svg");
+    div()
+        .size(size.into())
+        .flex_shrink_0()
+        .child(svg().data(MARK).size_full().text_color(cx.theme().ring))
 }
 
 /// System tile. Lucide's platform symbols replace rough two-letter labels so the
@@ -55,7 +43,7 @@ pub fn guest_tile(family: GuestFamily, size: Pixels, cx: &App) -> Div {
     div()
         .size(size)
         .flex_shrink_0()
-        .rounded(px(size.as_f32() * 0.27))
+        .rounded(cx.theme().radius.min(size / 4.))
         .bg(cx.theme().accent)
         .flex()
         .items_center()
@@ -76,9 +64,10 @@ pub fn status_badge(cx: &App, state: LifecycleState) -> Div {
         .items_center()
         .gap_1()
         .px_2()
-        .rounded(px(9999.))
+        .rounded_full()
+        .flex_shrink_0()
         .bg(soft)
-        .child(div().size(px(6.)).rounded(px(3.)).bg(color))
+        .child(status_dot(color))
         .child(
             div()
                 .text_size(px(11.5))
@@ -86,6 +75,11 @@ pub fn status_badge(cx: &App, state: LifecycleState) -> Div {
                 .text_color(color)
                 .child(state.label()),
         )
+}
+
+/// A fixed slot for semantic state ink. Pair it with visible text at the call site.
+pub fn status_dot(color: Hsla) -> Div {
+    div().size_1p5().flex_shrink_0().rounded_full().bg(color)
 }
 
 /// Status text without the badge chrome, for dense list rows.
@@ -140,11 +134,12 @@ pub fn effect_badge(cx: &App, effect: ChangeEffect) -> Div {
 pub fn card(cx: &App) -> Div {
     div()
         .w_full()
-        .rounded(px(11.))
+        .min_w_0()
+        .rounded(cx.theme().radius_lg)
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().popover)
-        .shadow_sm()
+        .bg(cx.theme().group_box)
+        .text_color(cx.theme().group_box_foreground)
 }
 
 /// Card header with one title and optional trailing element.
@@ -200,6 +195,108 @@ pub fn info_row(
         )
 }
 
+/// The inspector uses a fixed label lane. Let the value shrink within its own
+/// lane and keep the full string available on hover and to assistive technology.
+pub fn inspector_row(
+    cx: &App,
+    label: &'static str,
+    value: impl Into<SharedString>,
+    mono: bool,
+) -> Div {
+    let value = value.into();
+    let tooltip = value.clone();
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .py_1p5()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .w_20()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .id(format!("inspector-value-{label}"))
+                .flex_1()
+                .min_w_0()
+                .text_right()
+                .truncate()
+                .text_size(px(12.))
+                .font_medium()
+                .when(mono, |this| {
+                    this.font_family(cx.theme().mono_font_family.clone())
+                })
+                .aria_label(value.clone())
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(value),
+        )
+}
+
+/// Align navigation content inside Kit's centered Button content slot. The
+/// button keeps keyboard, focus and selection semantics, including its name.
+pub fn navigation_row(
+    id: impl Into<::gpui::ElementId>,
+    icon: impl Into<Icon>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .ghost()
+        .w_full()
+        .h_8()
+        .px_2()
+        .border_1()
+        .selected(selected)
+        .when(selected, |this| {
+            this.border_color(cx.theme().list_active_border)
+        })
+        .accessibility_label(label.clone())
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(nav_icon(icon, cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .when(selected, |this| this.font_semibold())
+                        .child(label),
+                ),
+        )
+}
+
+/// Use the same fixed icon lane for leading search and navigation glyphs.
+pub fn nav_icon(icon: impl Into<Icon>, cx: &App) -> Div {
+    h_flex()
+        .size_4()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(
+            Icon::new(icon)
+                .size_3p5()
+                .text_color(cx.theme().muted_foreground),
+        )
+}
+
+/// Monospace for changing numeric readings, using Kit's resolved platform font.
+pub fn numeric_text(cx: &App) -> Div {
+    div().font_family(cx.theme().mono_font_family.clone())
+}
+
 /// One icon button with a mandatory accessible name and tooltip.
 pub fn icon_button(
     id: impl Into<::gpui::ElementId>,
@@ -249,10 +346,10 @@ pub fn notice_panel(
         .w_full()
         .gap_1()
         .p_3()
-        .rounded(px(8.))
+        .rounded(cx.theme().radius)
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().accent.alpha(0.55))
+        .bg(cx.theme().muted)
         .child(
             h_flex()
                 .gap_2()
@@ -297,8 +394,8 @@ pub fn empty_state(
         .text_center()
         .child(
             div()
-                .size(px(44.))
-                .rounded(px(12.))
+                .size_11()
+                .rounded(cx.theme().radius_lg)
                 .bg(cx.theme().accent)
                 .flex()
                 .items_center()
@@ -325,6 +422,38 @@ pub fn empty_state(
                 ),
         )
         .when_some(action, |this, action| this.child(action))
+}
+
+/// A compact, explicitly empty viewport. Reserve full image proportions for
+/// actual frames, so a missing preview does not push actions below the fold.
+pub fn desktop_preview_state(
+    cx: &App,
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+) -> Div {
+    div().px_4().pt_2().child(
+        h_flex()
+            .min_h_24()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .p_4()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .child(nav_icon(GuestIconName::Monitor, cx))
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_sm().font_semibold().child(title.into()))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(hint.into()),
+                    ),
+            ),
+    )
 }
 
 /// Separator line that does not turn into a second border.

@@ -733,7 +733,7 @@ mod windows_impl {
 
     /// Write a Shell Link to a temporary name using IShellLinkW + IPersistFile.
     /// The target, working directory and single argument are all absolute and
-    /// validated before this point.
+    /// validated before this point. Icon index zero refers to the bundled group.
     fn write_shell_link(
         path: &Path,
         target: &Path,
@@ -770,6 +770,8 @@ mod windows_impl {
         unsafe {
             link.SetPath(&target_string)
                 .map_err(|error| shell_error("无法设置快捷方式目标", error))?;
+            link.SetIconLocation(&target_string, 0)
+                .map_err(|error| shell_error("无法设置快捷方式图标", error))?;
             link.SetArguments(&arguments_string)
                 .map_err(|error| shell_error("无法设置快捷方式参数", error))?;
             link.SetWorkingDirectory(&working_string)

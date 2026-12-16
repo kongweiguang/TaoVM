@@ -49,7 +49,7 @@ use taovm_application::app_shortcuts::{
 use taovm_application::apps::{
     AppCapability, AppsMutation, AppsOpenResult, AppsOpenStep, AppsSnapshot, AppsSort,
     AppsWindowInfo, AppsWindowInstance, AppsWindowKey, AppsWindowOwnerId, BundleId,
-    CapabilityStatus, GroupKind, MAX_LAYOUT_ENTRIES, OpenMode, StreamPhase, WindowRole,
+    CapabilityStatus, GroupKind, Limitation, MAX_LAYOUT_ENTRIES, OpenMode, StreamPhase, WindowRole,
 };
 use taovm_domain::{Machine, MachineId};
 
@@ -273,6 +273,7 @@ impl Default for AppsPanel {
             add_kind: GroupKind::QuickLaunch,
             selected: Vec::new(),
             manage_open: false,
+            details_open: false,
             windows: HashMap::new(),
             reserved_owners: HashMap::new(),
             pending_windows: Vec::new(),
@@ -305,6 +306,8 @@ pub(super) struct AppsPanel {
     add_kind: GroupKind,
     selected: Vec<BundleId>,
     manage_open: bool,
+    /// Per-selection disclosure for the backend capability report.
+    details_open: bool,
     /// Last (machine, generation) an automatic request was made for. It prevents a
     /// failing backend from being retried on every frame; the user can still
     /// refresh explicitly or switch machines.
@@ -362,6 +365,7 @@ impl Workbench {
         self.apps.fixture_seeded = false;
         self.apps.add_open = false;
         self.apps.manage_open = false;
+        self.apps.details_open = false;
         self.apps.selected.clear();
         // pending_windows/pending_activate 均按 (machine, key) 划分；切机时保留
         // 其他机器的待建/待置前意图，不能因重置面板把它们一起丢掉。
@@ -1954,7 +1958,8 @@ impl Workbench {
     }
 
     /// Render the section. `machine` is the selected record, which supplies the
-    /// generation used for routing and the name used in window titles.
+    /// generation used for routing and the name used in window titles. Keep
+    /// capability diagnostics behind one disclosure so the next step is visible.
     pub(super) fn render_apps_card(
         &mut self,
         machine: &Machine,
@@ -2000,45 +2005,48 @@ impl Workbench {
                 }),
             ));
 
-        let header = components::card_header(cx, "常用应用").child(
-            h_flex()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .flex_wrap()
-                .child(mode_segments)
-                .child(
-                    Button::new("apps-add")
-                        .ghost()
-                        .compact()
-                        .label("添加应用…")
-                        .disabled(self.apps.loading)
-                        .when(self.apps.loading, |this| this.tooltip("正在读取应用目录"))
-                        .when(!self.apps.loading, |this| {
-                            this.tooltip("从应用目录搜索并多选，加入当前分组")
-                        })
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            let kind = this.apps.mode;
-                            this.open_app_add(kind, cx);
-                        })),
-                )
-                .child(
-                    Button::new("apps-manage")
-                        .ghost()
-                        .compact()
-                        .label("管理应用…")
-                        .disabled(self.apps.loading)
-                        .when(self.apps.loading, |this| this.tooltip("正在读取应用目录"))
-                        .when(!self.apps.loading, |this| {
-                            this.tooltip("调整顺序、移除入口、排序方式与导出宿主快捷方式")
-                        })
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.apps.manage_open = true;
-                            this.apps.add_open = false;
-                            cx.notify();
-                        })),
-                ),
-        );
+        let header = components::card_header(cx, "常用应用")
+            .gap_2()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(mode_segments)
+                    .child(
+                        Button::new("apps-add")
+                            .ghost()
+                            .compact()
+                            .label("添加应用…")
+                            .disabled(self.apps.loading)
+                            .when(self.apps.loading, |this| this.tooltip("正在读取应用目录"))
+                            .when(!self.apps.loading, |this| {
+                                this.tooltip("从应用目录搜索并多选，加入当前分组")
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                let kind = this.apps.mode;
+                                this.open_app_add(kind, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("apps-manage")
+                            .ghost()
+                            .compact()
+                            .label("管理应用…")
+                            .disabled(self.apps.loading)
+                            .when(self.apps.loading, |this| this.tooltip("正在读取应用目录"))
+                            .when(!self.apps.loading, |this| {
+                                this.tooltip("调整顺序、移除入口、排序方式与导出宿主快捷方式")
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.apps.manage_open = true;
+                                this.apps.add_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
 
         let mut body = v_flex().px_4().pb_3().gap_2();
         if let Some(error) = self.apps.error.clone() {
@@ -2051,29 +2059,6 @@ impl Workbench {
                     .unwrap_or_else(|| SharedString::from("重试或查看诊断")),
             ));
         }
-        if let Some(snapshot) = self.apps.snapshot.as_ref()
-            && let Some(detail) = snapshot.adapter_detail.as_ref()
-        {
-            let title = if snapshot.adapter.is_fixture() {
-                "隔离夹具（仅验证）"
-            } else {
-                "应用通道未就绪"
-            };
-            // A fixture may serve a synthetic session on a stopped machine. Say
-            // so explicitly: the machine is not running and nothing here is a
-            // real guest fact.
-            let offline = snapshot.adapter.is_fixture() && snapshot.machine_generation.is_none();
-            let text = if offline {
-                format!(
-                    "{detail} · {} · 机器未运行，仅为合成会话，不代表安装或启动成功",
-                    snapshot.readiness_label
-                )
-            } else {
-                format!("{detail} · {}", snapshot.readiness_label)
-            };
-            body = body.child(components::notice_panel(cx, title, text));
-        }
-
         if self.apps.loading {
             body = body.child(text_line(cx, "正在读取应用目录…", 12.));
         }
@@ -2090,6 +2075,26 @@ impl Workbench {
                 .is_some_and(|entry| entry.status.is_usable())
         });
 
+        if !self.apps.loading
+            && !catalog_usable
+            && let Some(snapshot) = self.apps.snapshot.as_ref()
+        {
+            let (status, next_step) = apps_catalog_guidance(snapshot);
+            body = body.child(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .py_1()
+                    .child(components::nav_icon(gpui_kit::assets::IconName::Info, cx))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{status}。{next_step}")),
+                    ),
+            );
+        }
         match group {
             Some(group) if !group.slots.is_empty() => {
                 let mut grid = h_flex().flex_wrap().gap_2();
@@ -2182,72 +2187,13 @@ impl Workbench {
                 }
                 body = body.child(grid);
             }
-            _ => {
-                body = body.child(text_line(cx, "暂无常用应用", 12.));
-                body = body.child(text_line(
-                    cx,
-                    if catalog_usable {
-                        "从“添加应用…”选择要固定到这里的应用。"
-                    } else {
-                        "应用目录尚未就绪；在来宾运行 taovm-tools --apps 后再刷新，这里不会放示例应用或占位图标。"
-                    },
-                    11.5,
-                ));
+            _ if catalog_usable => {
+                body = body.child(text_line(cx, "从“添加应用…”选择要固定到这里的应用。", 12.));
             }
+            _ => {}
         }
 
-        // Capability rows: shown when something is blocked or degraded, with the
-        // fixed next step from the rule layer. A user must be able to tell why a
-        // tile is disabled.
-        if let Some(snapshot) = self.apps.snapshot.as_ref() {
-            let blocked: Vec<_> = snapshot
-                .report
-                .entries
-                .iter()
-                .filter(|entry| !entry.status.is_usable() || entry.status.limitation().is_some())
-                .collect();
-            if !blocked.is_empty() {
-                let mut gate = v_flex().gap_1().pt_1();
-                gate = gate.child(text_line(cx, "能力状态", 11.5));
-                for entry in blocked.iter().take(7) {
-                    gate = gate.child(
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .text_size(px(11.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(entry.capability.label()),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(cx.theme().foreground)
-                                            .child(status_text(entry.status)),
-                                    )
-                                    .when_some(entry.action, |this, action| {
-                                        this.child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .line_height(px(16.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(action),
-                                        )
-                                    }),
-                            ),
-                    );
-                }
-                body = body.child(gate);
-            }
-        }
-
-        let mut footer = h_flex().gap_2().pt_1();
+        let mut footer = h_flex().items_center().flex_wrap().gap_2().pt_1();
         let fixture_mode = self
             .apps
             .snapshot
@@ -2271,14 +2217,45 @@ impl Workbench {
                     this.refresh_apps(machine_id, generation, cx);
                 })),
         );
-        if fixture_mode {
-            footer = footer.child(text_line(
-                cx,
-                "隔离夹具提供合成应用、合成帧与一个合成对话框；不是真实来宾，也不提供输入。",
-                11.,
-            ));
+        if let Some(snapshot) = self.apps.snapshot.as_ref() {
+            let count = snapshot.report.entries.len();
+            if count > 0 {
+                let expanded = self.apps.details_open;
+                footer = footer.child(
+                    Button::new("apps-capabilities")
+                        .ghost()
+                        .small()
+                        .icon(if expanded {
+                            gpui_kit::assets::IconName::ChevronUp
+                        } else {
+                            gpui_kit::assets::IconName::ChevronDown
+                        })
+                        .aria_expanded(expanded)
+                        .label(if expanded {
+                            "收起能力明细".to_owned()
+                        } else {
+                            format!("查看 {count} 项能力明细")
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.apps.details_open = !this.apps.details_open;
+                            cx.notify();
+                        })),
+                );
+            }
         }
         body = body.child(footer);
+        if fixture_mode {
+            body = body.child(text_line(
+                cx,
+                "隔离夹具提供合成应用、合成帧与合成对话框。输入不可用。",
+                11.5,
+            ));
+        }
+        if self.apps.details_open
+            && let Some(snapshot) = self.apps.snapshot.as_ref()
+        {
+            body = body.child(render_app_capabilities(cx, snapshot));
+        }
 
         if self.apps.add_open {
             body = body.child(self.render_app_add_panel(cx));
@@ -2703,6 +2680,64 @@ fn matches_query(entry: &taovm_application::apps::AppEntry, query: &str) -> bool
     }
     entry.display_name().as_str().to_lowercase().contains(query)
         || entry.bundle_id().as_str().to_lowercase().contains(query)
+}
+
+/// Summarize the catalog blocker from backend evidence. Technical detail and
+/// other capability limitations stay in the report below the disclosure.
+fn apps_catalog_guidance(snapshot: &AppsSnapshot) -> (&'static str, &'static str) {
+    let catalog = snapshot.report.entry(AppCapability::AppCatalog);
+    match catalog.and_then(|entry| entry.status.limitation()) {
+        Some(Limitation::HelperMissing | Limitation::HelperDisconnected) => (
+            "应用目录尚未连接",
+            "连接来宾的 TaoVM Tools 并运行 macOS 应用助手，然后刷新目录。",
+        ),
+        Some(reason) => ("应用目录暂不可用", reason.action()),
+        None => (
+            "应用目录尚未就绪",
+            "检查来宾的 TaoVM Tools 连接后刷新目录。",
+        ),
+    }
+}
+
+/// Show all reported entries, including partial and unverified capabilities,
+/// with the source reasons and recovery actions intact.
+fn render_app_capabilities(cx: &::gpui::App, snapshot: &AppsSnapshot) -> impl IntoElement {
+    v_flex()
+        .w_full()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .when_some(snapshot.adapter_detail.as_deref(), |this, detail| {
+            this.child(text_line(
+                cx,
+                &format!("{detail} · {}", snapshot.readiness_label),
+                11.5,
+            ))
+        })
+        .children(snapshot.report.entries.iter().map(|entry| {
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(
+                    div()
+                        .w(::gpui::rems(7.))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_medium()
+                        .child(entry.capability.label()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_size(px(11.5)).child(status_text(entry.status)))
+                        .when_some(entry.action, |this, action| {
+                            this.child(text_line(cx, action, 11.5))
+                        }),
+                )
+        }))
 }
 
 /// Fixed status text for a capability row. `Degraded` keeps its reason, so a

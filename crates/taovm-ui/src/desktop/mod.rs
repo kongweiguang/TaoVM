@@ -12,14 +12,16 @@
 //! - 失焦、用户接管与旧帧都先停手；后端闸门仍会再次校验，界面不是安全边界；
 //! - 没有画面、通道断开、会话代次变化都显示原因与重试，不伪造“已就绪”。
 
+use crate::components;
 use crate::window_images::WindowImages;
 use crate::workbench::disabled_menu_item;
 use crate::workbench::drop::{self, GuestDropUi};
 use ::gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, DevicePixels, ExternalPaths, FocusHandle,
     Focusable, ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    Pixels, Point, Render, RenderImage, ScrollDelta, SharedString, Size, Styled as _,
-    StyledImage as _, Subscription, Task, Window, div, img, point, px, size,
+    Pixels, Point, Render, RenderImage, ScrollDelta, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    div, img, point, px, size,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -27,6 +29,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1162,58 +1165,63 @@ impl DesktopView {
         // 正常运行会话没有“停止任务”；在闭包外先算好，避免捕获 `&self`。
         let runtime_session = self.status.phase == "运行中";
         let has_frame = self.images.has_frame();
+        let connection_ink = if attached {
+            cx.theme().success
+        } else {
+            cx.theme().muted_foreground
+        };
+        let connection_label = if attached { "已连接" } else { "未连接" };
+        let session_detail = format!(
+            "{} · 会话 {} · {connection_label}",
+            self.status.phase, self.session
+        );
         h_flex()
-            .h(px(48.))
+            .h_10()
             .flex_shrink_0()
             .items_center()
             .gap_2()
             .px_3()
             .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .border_color(cx.theme().title_bar_border)
+            .bg(cx.theme().title_bar)
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .child(self.machine_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .bg(cx.theme().muted.alpha(0.18))
-                                    .text_size(px(10.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("QMP 单帧 · 未验证真实桌面"),
-                            ),
-                    )
+                    .items_center()
+                    .gap_3()
                     .child(
                         div()
+                            .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} · 会话 {} · {}",
-                                self.status.phase,
-                                self.session,
-                                if attached { "已连接" } else { "未连接" }
-                            )),
+                            .text_sm()
+                            .font_semibold()
+                            .child(self.machine_name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .id("desktop-session-status")
+                            .items_center()
+                            .min_w_0()
+                            .gap_1()
+                            .aria_description(session_detail.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(session_detail.clone()).build(window, cx)
+                            })
+                            .child(components::status_dot(connection_ink))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("{} · {connection_label}", self.status.phase)),
+                            ),
                     ),
             )
             .child(
                 Button::new("desktop-screenshot")
-                    .secondary()
+                    .ghost()
                     .small()
                     .icon(IconName::Camera)
                     .label("截图")
@@ -1224,7 +1232,7 @@ impl DesktopView {
             )
             .child(
                 Button::new("desktop-fullscreen")
-                    .secondary()
+                    .ghost()
                     .small()
                     .icon(IconName::Maximize)
                     .label(if fullscreen { "退出全屏" } else { "全屏" })
@@ -1234,7 +1242,7 @@ impl DesktopView {
             )
             .child(
                 Button::new("desktop-more")
-                    .secondary()
+                    .ghost()
                     .small()
                     .icon(IconName::Ellipsis)
                     // 图标按钮没有可见文字，可访问名称与提示必须自带中文，
@@ -1404,7 +1412,7 @@ impl DesktopView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(::gpui::rgb(0x0B0F14))
+            .bg(cx.theme().muted)
             .track_focus(&self.focus_handle)
             .on_mouse_down(::gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(::gpui::MouseButton::Right, cx.listener(Self::on_mouse_down))
@@ -1429,6 +1437,8 @@ impl DesktopView {
             .into_any_element()
     }
 
+    /// Frame metadata and source remain visible. Session notes go in a tooltip,
+    /// while input ownership, session termination and errors stay inline.
     fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let frame = self
             .status
@@ -1445,15 +1455,22 @@ impl DesktopView {
             "无绝对指针".to_owned()
         };
         let last_error = self.error.clone();
+        let frame_metadata = format!("{frame} · {pointer}");
+        let note = self
+            .status
+            .notes
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "关闭窗口会保留虚拟机运行状态。".to_owned());
         v_flex()
             .flex_shrink_0()
             .w_full()
             .gap_1()
             .px_3()
-            .py_2()
+            .py_1p5()
             .border_t_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .border_color(cx.theme().status_bar_border)
+            .bg(cx.theme().status_bar)
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     div()
@@ -1547,24 +1564,26 @@ impl DesktopView {
                     .justify_between()
                     .gap_3()
                     .child(
-                        div()
+                        components::numeric_text(cx)
+                            .id("desktop-frame-metadata")
+                            .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{frame} · {pointer} · {}",
-                                self.status
-                                    .notes
-                                    .last()
-                                    .cloned()
-                                    .unwrap_or_else(|| "关闭窗口不会停止虚拟机".to_owned())
-                            )),
+                            .aria_label(frame_metadata.clone())
+                            .aria_description(note.clone())
+                            .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx))
+                            .child(frame_metadata),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .id("desktop-frame-source")
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
                             .text_color(cx.theme().muted_foreground)
-                            .child("画面来源：QMP screendump（PPM），非原生桌面采集"),
+                            .aria_description("画面来自 QMP screendump（PPM），每次采集一帧。")
+                            .tooltip(|window, cx| Tooltip::new("画面来自 QMP screendump（PPM），每次采集一帧。").build(window, cx))
+                            .child("画面来源：QMP 单帧（PPM）"),
                     ),
             )
             .into_any_element()
